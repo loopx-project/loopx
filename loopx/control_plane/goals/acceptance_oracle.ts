@@ -33,6 +33,9 @@ export interface AcceptanceOracle extends JsonObject {
   input_refs: string[];
   output_refs: string[];
 }
+export function isPythonInterpreterName(executableName: string): boolean {
+  return /^python(?:3(?:\.\d+)?)?(?:\.exe)?$/.test(executableName);
+}
 export function normalizeAcceptanceOracle(value: unknown, criterion: JsonObject): AcceptanceOracle {
   const row = canonicalAuthorityObject(value, "acceptance oracle");
   keys(row, ["kind", "source_id", "input_refs", "output_refs"]);
@@ -52,7 +55,7 @@ export function normalizeAcceptanceOracle(value: unknown, criterion: JsonObject)
   const hostInterpreterPath = executableName === argv[0] || /^(?:\/|[A-Za-z]:[\\/])/.test(argv[0] ?? "");
   const pinnedScript = typeof argv[1] === "string" && !argv[1].startsWith("-")
     && pins.some(pin => pin.path === argv[1]);
-  const pythonScript = hostInterpreterPath && /^python(?:3(?:\.\d+)?)?(?:\.exe)?$/.test(executableName)
+  const pythonScript = hostInterpreterPath && isPythonInterpreterName(executableName)
     && pinnedScript;
   const runtimePythonScript = argv[0] === "loopx:python" && argv.length === 2
     && pinnedScript && argv[1].endsWith(".py");

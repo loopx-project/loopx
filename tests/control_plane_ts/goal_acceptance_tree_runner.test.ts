@@ -171,6 +171,42 @@ test("No-Harm Gate projectAcceptanceTreeTurnGuidance stays silent during healthy
   );
 });
 
+test("paired measurement rejects different programs but allows different input data", async t => {
+  const root = await mkdtemp(join(tmpdir(), "loopx-measure-"));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const baseline = join(root, "baseline"), candidate = join(root, "candidate");
+  const source = 'import {readFileSync} from "node:fs"; console.log(Number(readFileSync(process.argv[2], "utf8")))';
+  for (const cwd of [baseline, candidate]) {
+    await mkdir(cwd);
+    await writeFile(join(cwd, "input"), "10");
+    await writeFile(join(cwd, "measure.mjs"), source);
+  }
+  const measure = (measure_argv: string[]) => runAcceptanceTreeLeaves({
+    tree: bootstrapAcceptanceTree({
+      goal_id: "measure", objective: "Compare latency",
+      metrics: [{id: "metric.time", metric: "latency", unit: "ms", higher_is_better: false, measure_argv}],
+    }),
+    workspaceRoot: candidate, baselineWorkspaceRoot: baseline, candidateRef: "candidate",
+  });
+  const argv = [process.execPath, "measure.mjs", "input"];
+  const file = join(candidate, "measure.mjs");
+  await writeFile(file, source.replace('utf8"))', 'utf8")) / 2'));
+  await assert.rejects(measure(argv), /measurement program/);
+  await assert.rejects(measure([process.execPath, file, "input"]), /outside the candidate/);
+  await assert.rejects(measure([process.execPath, "../candidate/measure.mjs"]), /outside the candidate/);
+  await assert.rejects(measure(["python3", "measure.py"]), /must exist in both/);
+  await assert.rejects(measure(["python3", "-m", "measure"]), /immediate script/);
+  await assert.rejects(measure(["./measure.mjs"]), /differs between workspaces/);
+  await writeFile(file, source);
+  await writeFile(join(candidate, "input"), "7");
+  const result = await measure(argv);
+  assert.equal(result.metric_readings[0]?.value, 7);
+  assert.equal(result.metric_readings[0]?.runner_strategy, "paired_abba");
+  const drift = 'import {appendFileSync} from "node:fs"; appendFileSync(process.argv[1], " "); console.log(5)';
+  for (const cwd of [baseline, candidate]) await writeFile(join(cwd, "measure.mjs"), drift);
+  await assert.rejects(measure(argv), /measurement program/);
+});
+
 test("runAcceptanceTreeLeaves enforces two-arm baseline preconditions before recording paired_abba and rejects invalid explicit baseline paths", async () => {
   const scratch = await mkdtemp(join(tmpdir(), "loopx-tree-runner-"));
   try {
