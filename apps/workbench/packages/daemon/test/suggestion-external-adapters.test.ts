@@ -302,6 +302,36 @@ test('deduplicates identical fingerprints, caps candidates at five, and serves s
   assert.equal(body.dropped_over_cap_count, 1);
   assert.equal(body.candidates.length, 5);
   assert.equal(body.candidates.find((c: any) => c.title.includes('#1'))?.evidence_level, 'observed');
+
+  // Per-item source_kind type isolation: valid strings keep both entries, while unknown or non-string source_kind
+  // (array ["acceptance"] or object {"toString":"other"}) rejects index 0 with HTTP 200 and preserves entry 1.
+  const secondDoc = baseDocItem({ doc_id: 'doc-second', clause_id: 'c-2', title: 'Second valid doc gap' });
+  for (const validKind of ['doc_registry', 'acceptance'] as const) {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${permanentToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ items: [baseDocItem({ source_kind: validKind, doc_id: 'doc-first' }), secondDoc] }),
+    });
+    assert.equal(res.status, 200);
+    const json = await res.json() as any;
+    assert.equal(json.candidates.length, 2);
+    assert.equal(json.rejected.length, 0);
+    assert.ok(json.candidates.some((c: any) => c.source_kind === validKind && c.problem_summary.includes('[doc-first#c-1]')));
+  }
+  for (const badKind of ['unknown_source', ['acceptance'], { toString: 'other' }] as unknown[]) {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${permanentToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ items: [baseDocItem({ source_kind: badKind, doc_id: 'doc-first' }), secondDoc] }),
+    });
+    assert.equal(res.status, 200);
+    const json = await res.json() as any;
+    assert.equal(json.rejected.length, 1);
+    assert.equal(json.rejected[0]?.index, 0);
+    assert.equal(json.rejected[0]?.reason_code, 'unknown_source_kind');
+    assert.equal(json.candidates.length, 1);
+    assert.ok(json.candidates[0]?.problem_summary.includes('[doc-second#c-2]'));
+  }
 });
 
 test('scrubs Core-incompatible secrets/paths and rejects unsafe SVG content, oversized SVGs, directives, and proposal_id collisions', () => {

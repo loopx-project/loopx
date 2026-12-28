@@ -719,7 +719,9 @@ export function normalizeDocRegistryGapDigest(
 ): { observation: ExternalSourceObservation; candidate: ExternalSuggestionCandidate } {
   if (!isValidSuggestionGoalId(goalId)) fail('invalid_schema', 'goal_id must be a safe Core identifier');
   const raw = asObject(rawInput, 'doc_registry');
-  const sourceKind = raw.source_kind === 'acceptance' ? 'acceptance' : 'doc_registry';
+  const sourceKind = raw.source_kind === undefined
+    ? 'doc_registry'
+    : literalOf(raw.source_kind, ['doc_registry', 'acceptance'] as const, 'source_kind');
   const docId = requiredCleanText(raw, 'doc_id', 120);
   const clauseId = requiredCleanText(raw, 'clause_id', 120);
   const observedWindow = typeof raw.observed_window === 'string' && raw.observed_window.trim() ? requiredCleanText(raw, 'observed_window', 80) : 'current_revision';
@@ -777,15 +779,19 @@ export function normalizeExternalSuggestionBatch(input: {
 
   for (let index = 0; index < input.items.length; index += 1) {
     const rawItem = input.items[index];
-    const sourceKindRaw = typeof rawItem === 'object' && rawItem !== null && !Array.isArray(rawItem)
-      ? String((rawItem as Record<string, unknown>).source_kind ?? '')
-      : '';
+    let sourceKindLabel = 'unknown';
     try {
       const obj = asObject(rawItem, `items[${index}]`);
-      if (!EXTERNAL_SUGGESTION_SOURCE_KINDS.includes(sourceKindRaw as ExternalSuggestionSourceKind)) {
-        fail('unknown_source_kind', `Unsupported external source_kind: ${sourceKindRaw || '(missing)'}`);
+      const rawKind = obj.source_kind;
+      if (typeof rawKind !== 'string') {
+        fail('unknown_source_kind', 'source_kind must be a string');
       }
-      const kind = sourceKindRaw as ExternalSuggestionSourceKind;
+      const trimmedKind = rawKind.trim();
+      sourceKindLabel = isSafeCoreId(trimmedKind) ? trimmedKind.slice(0, 48) : 'unknown';
+      if (!EXTERNAL_SUGGESTION_SOURCE_KINDS.includes(rawKind as ExternalSuggestionSourceKind)) {
+        fail('unknown_source_kind', `Unsupported external source_kind: ${sourceKindLabel}`);
+      }
+      const kind = rawKind as ExternalSuggestionSourceKind;
       const normalized = kind === 'oss_teardown'
         ? normalizeOssTeardownDigest(input.goal_id, obj)
         : kind === 'community'
@@ -811,7 +817,7 @@ export function normalizeExternalSuggestionBatch(input: {
     } catch (error) {
       rejected.push({
         index,
-        source_kind: sourceKindRaw || 'unknown',
+        source_kind: sourceKindLabel,
         reason_code: error instanceof ExternalAdapterValidationError ? error.reasonCode : 'invalid_schema',
         reason: error instanceof Error ? error.message : String(error),
       });
