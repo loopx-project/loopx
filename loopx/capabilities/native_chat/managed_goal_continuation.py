@@ -46,7 +46,7 @@ from .managed_retry import (
     owns_attempt, recent_automatic_turns, recovery_probe, retained_choice_owner, retry_candidate, scheduled_followup,
     needs_settlement_journal, steered_wait, superseded_stop, task_stop_observation, _owned_execution,
 )
-from .startup_timing import slow_startup
+from ...control_plane.runtime.startup_timing import slow_startup
 from .steward_commands import (
     NativeStewardCommandError,
     native_agent_todos,

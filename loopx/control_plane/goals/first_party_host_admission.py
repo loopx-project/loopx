@@ -33,6 +33,7 @@ from ..projects.registry_codec import (
     project_registry_transaction,
 )
 from ..effect_program import TurnProviderStepKind
+from ..runtime.startup_timing import slow_startup
 from ..todos.contract import normalize_todo_claimed_by
 from .activation import goal_activation_state, goal_authority_generation
 from .source_session_registry_state import (
@@ -650,28 +651,33 @@ class FirstPartyHostGoalAdmission:
     def _legacy_lifetime(self, *, operation: str, launch: bool) -> Iterator[None]:
         source = self.legacy_source_admission
         owners = (source, self) if source is not None else (self,)
-        with _local_host_access(*(owner.registry_path for owner in owners)), ExitStack() as scope:
+        with ExitStack() as scope:
+            with slow_startup("host_queue"):
+                scope.enter_context(_local_host_access(*(owner.registry_path for owner in owners)))
             # Activation writes source then global projection. Check both in
             # that same order, retaining the source lock through dispatch.
             for owner in owners:
                 owner._check_legacy_registry(scope, operation=operation, launch=launch)
-            yield
+            with slow_startup("host_dispatch") if launch else nullcontext():
+                yield
 
     def _check_legacy_registry(self, scope: ExitStack, *, operation: str, launch: bool) -> None:
         try:
-            transaction = scope.enter_context(project_registry_transaction(
-                self.registry_path, operation=operation,
-            ))
+            with slow_startup("registry_open"):
+                transaction = scope.enter_context(project_registry_transaction(
+                    self.registry_path, operation=operation,
+                ))
         except (OSError, TypeError, ValueError) as exc:
             raise FirstPartyHostRuntimeRejected("goal_authority_unavailable") from exc
         authority = _legacy_goal_authority(transaction.payload_copy(), self.goal_id, self.agent_id)
         if launch:
-            self._decision(
-                "launch", legacy_authority=authority,
-                registry_witness=transaction.source_read_witness(),
-                launch_decision=(self.launch_decision_reader(self.registry_path)
-                    if self.launch_decision_reader is not None else None),
-            )
+            with slow_startup("launch_recheck"):
+                self._decision(
+                    "launch", legacy_authority=authority,
+                    registry_witness=transaction.source_read_witness(),
+                    launch_decision=(self.launch_decision_reader(self.registry_path)
+                        if self.launch_decision_reader is not None else None),
+                )
         else:
             self._decision("require_current", legacy_authority=authority)
 

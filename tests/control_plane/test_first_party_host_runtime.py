@@ -130,7 +130,16 @@ def test_legacy_launch_stale_registry_requires_fresh_plan_without_rewriting_iden
 
 
 @pytest.mark.parametrize("mirror", [False, True])
-def test_launch_rechecks_current_work_without_coupling_unrelated_goals(tmp_path: Path, mirror: bool) -> None:
+def test_launch_rechecks_current_work_without_coupling_unrelated_goals(
+    tmp_path: Path, mirror: bool, monkeypatch, caplog,
+) -> None:
+    from types import SimpleNamespace
+    from loopx.control_plane.runtime import startup_timing
+
+    now = 0
+    monkeypatch.setattr(startup_timing, "time", SimpleNamespace(
+        monotonic_ns=lambda: now, thread_time_ns=lambda: 0, time_ns=lambda: now,
+    ))
     source = (tmp_path / "source.json").resolve()
     source.write_text(json.dumps({"schema_version": "0.2", "goals": [{"id": "release"}]}))
     registry = source
@@ -143,6 +152,8 @@ def test_launch_rechecks_current_work_without_coupling_unrelated_goals(tmp_path:
     current = {"should_run": True, "status_health_ok": True, "effective_action": "normal_run"}
 
     def recheck(path):
+        nonlocal now
+        now += 8_000_000_000
         checked.append(path)
         return {"planned_effective_action": "normal_run", "current": current}
 
@@ -159,6 +170,9 @@ def test_launch_rechecks_current_work_without_coupling_unrelated_goals(tmp_path:
     changed = source.read_bytes()
     with admission.launch_lifetime(operation="fixture_launch"):
         assert checked == ([source, registry] if mirror else [source])
+        now += 6_000_000_000
+    assert [message.split(" stage=")[1].split()[0] for message in caplog.messages
+            if message.startswith("Slow LoopX startup")] == ["launch_recheck"] * len(checked) + ["host_dispatch"]
     assert source.read_bytes() == changed
     current["should_run"] = False
     with pytest.raises(FirstPartyHostRuntimeRejected, match="goal_launch_not_allowed"):
