@@ -12,7 +12,6 @@ import hashlib
 import io
 import keyword
 import re
-import textwrap
 import tokenize
 from collections.abc import Iterator, Sequence
 from dataclasses import asdict, dataclass
@@ -29,26 +28,19 @@ DEFAULT_SIMILARITY_THRESHOLD = 0.35
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
-_DEF_LINE_RE = re.compile(r"^\s*(?:async\s+)?def\s+[A-Za-z_][A-Za-z0-9_]*\s*\(")
 
 KernelSpec = tuple[str, str, tuple[tuple[str, ...], ...]]  # id, canonical owner, signatures
 CANONICAL_KERNELS: tuple[KernelSpec, ...] = (
-    ("private-regular-file", "loopx/control_plane/runtime/private_permissions.py",
-     (("S_ISREG", "lstat", "O_NOFOLLOW"), ("S_ISREG", "O_NOFOLLOW", "st_nlink"), ("S_ISREG", "st_uid", "st_mode"))),
-    ("windows-reparse-0x400", "loopx/control_plane/runtime/private_permissions.py",
-     (("0x400", "st_file_attributes"), ("0x400", "reparse"), ("FILE_ATTRIBUTE_REPARSE_POINT",))),
-    ("atomic-json-write", "loopx/file_lock.py",
-     (("os", "replace", "fsync"), ("mkstemp", "os", "replace"), ("json", "dump", "os", "replace"))),
-    ("bounded-regular-read", "loopx/capabilities/decision_context/profile.py",
-     (("S_ISREG", "st_size", "read"), ("S_ISREG", "O_NONBLOCK", "read"), ("fstat", "S_ISREG", "read"))),
-    ("posix-open-flags", "loopx/control_plane/runtime/file_paths.py",
-     (("getattr", "os", "O_NOFOLLOW"), ("O_RDONLY", "O_NOFOLLOW"), ("os", "open", "O_DIRECTORY"))),
+    ("private-regular-file", "loopx/control_plane/runtime/private_permissions.py", (("S_ISREG", "lstat", "O_NOFOLLOW"), ("S_ISREG", "O_NOFOLLOW", "st_nlink"), ("S_ISREG", "st_uid", "st_mode"))),
+    ("windows-reparse-0x400", "loopx/control_plane/runtime/private_permissions.py", (("0x400", "st_file_attributes"), ("0x400", "reparse"), ("FILE_ATTRIBUTE_REPARSE_POINT",))),
+    ("atomic-json-write", "loopx/file_lock.py", (("os", "replace", "fsync"), ("mkstemp", "os", "replace"), ("json", "dump", "os", "replace"))),
+    ("bounded-regular-read", "loopx/capabilities/decision_context/profile.py", (("S_ISREG", "st_size", "read"), ("S_ISREG", "O_NONBLOCK", "read"), ("fstat", "S_ISREG", "read"))),
+    ("posix-open-flags", "loopx/control_plane/runtime/file_paths.py", (("getattr", "os", "O_NOFOLLOW"), ("O_RDONLY", "O_NOFOLLOW"), ("os", "open", "O_DIRECTORY"))),
 )
 
 @dataclass(frozen=True, slots=True)
 class HelperFingerprint:
     """Normalized structural fingerprint of one added Python helper function."""
-
     path: str
     symbol: str
     line: int
@@ -59,7 +51,6 @@ class HelperFingerprint:
 @dataclass(frozen=True, slots=True)
 class DuplicateKernelFinding:
     """One shadow finding; ``severity`` is advisory and ``blocking`` is false."""
-
     kind: str  # "canonical_kernel" | "cross_pr_clone"
     path: str
     symbol: str
@@ -89,26 +80,40 @@ def _sanitize_repo_path(raw: str) -> str:
     return "" if not parts or ".." in parts else "/".join(parts)
 
 
-def _helper_sources_from_hunk(
-    file_path: str, reconstructed: list[tuple[int, str, bool]]
-) -> Iterator[tuple[str, int, str]]:
-    for position, (lineno, text, is_added) in enumerate(reconstructed):
-        if not is_added or not _DEF_LINE_RE.match(text):
+def _helper_sources_from_hunk(file_path: str, reconstructed: list[tuple[int, str, bool]]) -> Iterator[tuple[str, int, str]]:
+    flat = "\n".join(text.lstrip() for _, text, _ in reconstructed)
+    logical_rows: set[int] = set()
+    def_rows: list[int] = []
+    at_line_start = True
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(flat).readline):
+            if tok.type == tokenize.NEWLINE:
+                at_line_start = True
+            elif tok.type not in (tokenize.NL, tokenize.COMMENT, tokenize.INDENT, tokenize.DEDENT, tokenize.ENDMARKER):
+                if at_line_start:
+                    logical_rows.add(tok.start[0])
+                    at_line_start = False
+                if tok.type == tokenize.NAME and tok.string == "def":
+                    def_rows.append(tok.start[0])
+    except (tokenize.TokenError, IndentationError):
+        pass
+    for row in def_rows:
+        if not 1 <= row <= len(reconstructed) or not reconstructed[row - 1][2]:
             continue
+        lineno, text, _ = reconstructed[row - 1]
         indent = len(text) - len(text.lstrip())
-        end = position + 1
-        while end < len(reconstructed):
-            next_text = reconstructed[end][1]
-            if next_text.strip() and len(next_text) - len(next_text.lstrip()) <= indent:
-                break
-            end += 1
-        source = textwrap.dedent("\n".join(item[1] for item in reconstructed[position:end]))
+        end = min((
+            candidate - 1 for candidate in logical_rows
+            if candidate > row and len(reconstructed[candidate - 1][1]) - len(reconstructed[candidate - 1][1].lstrip()) <= indent
+        ), default=len(reconstructed))
+        prefix = text[:indent]
+        source = "\n".join(line[indent:] if prefix and line.startswith(prefix) else line for _, line, _ in reconstructed[row - 1 : end])
         yield file_path, lineno, source
 
 
 def _iter_added_helper_sources(diff_text: str) -> Iterator[tuple[str, int, str]]:
     """Yield (relative_path, def_line, source) for added Python helper definitions."""
-    lines = diff_text.splitlines()
+    lines = diff_text.replace("\r\n", "\n").split("\n")
     file_path = ""
     index = 0
     while index < len(lines):
@@ -197,9 +202,7 @@ def _shingles(tokens: tuple[str, ...]) -> frozenset[str]:
     grams = [tokens] if len(tokens) < _SHINGLE_SIZE else [
         tokens[i : i + _SHINGLE_SIZE] for i in range(len(tokens) - _SHINGLE_SIZE + 1)
     ]
-    return frozenset(
-        hashlib.blake2b("\x1f".join(gram).encode("utf-8"), digest_size=8).hexdigest() for gram in grams
-    )
+    return frozenset(hashlib.blake2b("\x1f".join(gram).encode("utf-8"), digest_size=8).hexdigest() for gram in grams)
 
 
 def extract_added_helper_fingerprints(diff_text: str) -> tuple[HelperFingerprint, ...]:
@@ -208,7 +211,7 @@ def extract_added_helper_fingerprints(diff_text: str) -> tuple[HelperFingerprint
     for file_path, line, source in _iter_added_helper_sources(diff_text):
         try:
             tree = ast.parse(source)
-        except SyntaxError:
+        except (SyntaxError, ValueError):
             continue
         node = next((child for child in tree.body if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))), None)
         if node is None or node.end_lineno is None:
@@ -218,18 +221,11 @@ def extract_added_helper_fingerprints(diff_text: str) -> tuple[HelperFingerprint
             continue
         tokens = _normalize_tokens(source, node)
         if tokens:
-            fingerprints.append(HelperFingerprint(
-                file_path, node.name, line + node.lineno - 1, _shingles(tokens), frozenset(tokens)
-            ))
+            fingerprints.append(HelperFingerprint(file_path, node.name, line + node.lineno - 1, _shingles(tokens), frozenset(tokens)))
     return tuple(fingerprints)
 
 
-def detect_duplicate_kernels(
-    diff_text: str,
-    *,
-    peer_fingerprints: Sequence[HelperFingerprint] = (),
-    similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD,
-) -> tuple[DuplicateKernelFinding, ...]:
+def detect_duplicate_kernels(diff_text: str, *, peer_fingerprints: Sequence[HelperFingerprint] = (), similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD) -> tuple[DuplicateKernelFinding, ...]:
     """Return shadow findings for canonical-kernel clones and cross-PR helper clones."""
     findings: list[DuplicateKernelFinding] = []
     for fingerprint in extract_added_helper_fingerprints(diff_text):
@@ -239,21 +235,12 @@ def detect_duplicate_kernels(
             signature = next((s for s in signatures if all(t in fingerprint.tokens for t in s)), ())
             if not signature:
                 continue
-            findings.append(
-                DuplicateKernelFinding(
-                    kind="canonical_kernel",
-                    path=fingerprint.path,
-                    symbol=fingerprint.symbol,
-                    line=fingerprint.line,
-                    similarity=1.0,
-                    canonical_kernel=kernel_id,
-                    canonical_owner=owner,
-                    evidence=(
-                        f"added helper re-implements canonical kernel '{kernel_id}' owned by {owner}; "
-                        f"matched signature: {'+'.join(signature)}"
-                    ),
-                )
-            )
+            findings.append(DuplicateKernelFinding(
+                kind="canonical_kernel", path=fingerprint.path, symbol=fingerprint.symbol, line=fingerprint.line,
+                similarity=1.0, canonical_kernel=kernel_id, canonical_owner=owner,
+                evidence=(f"added helper re-implements canonical kernel '{kernel_id}' owned by {owner}; "
+                          f"matched signature: {'+'.join(signature)}"),
+            ))
         for peer in peer_fingerprints:
             peer_path = _sanitize_repo_path(peer.path)
             if not peer_path:
@@ -266,31 +253,17 @@ def detect_duplicate_kernels(
             if not (raw_similarity >= similarity_threshold):
                 continue
             similarity = round(raw_similarity, 3)
-            findings.append(
-                DuplicateKernelFinding(
-                    kind="cross_pr_clone",
-                    path=fingerprint.path,
-                    symbol=fingerprint.symbol,
-                    line=fingerprint.line,
-                    similarity=similarity,
-                    peer_path=peer_path,
-                    peer_symbol=peer.symbol,
-                    evidence=(
-                        "added helper matches peer helper with token-shingle Jaccard "
-                        f"{similarity} (shared {shared} of {len(union)} shingles)"
-                    ),
-                )
-            )
+            findings.append(DuplicateKernelFinding(
+                kind="cross_pr_clone", path=fingerprint.path, symbol=fingerprint.symbol, line=fingerprint.line,
+                similarity=similarity, peer_path=peer_path, peer_symbol=peer.symbol,
+                evidence=("added helper matches peer helper with token-shingle Jaccard "
+                          f"{similarity} (shared {shared} of {len(union)} shingles)"),
+            ))
     findings.sort(key=lambda f: (f.path, f.line, f.symbol, f.kind, f.peer_path or "", f.peer_symbol or ""))
     return tuple(findings)
 
 
-def evaluate_duplicate_kernels_shadow(
-    diff_text: str,
-    *,
-    peer_fingerprints: Sequence[HelperFingerprint] = (),
-    similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD,
-) -> dict[str, Any]:
+def evaluate_duplicate_kernels_shadow(diff_text: str, *, peer_fingerprints: Sequence[HelperFingerprint] = (), similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD) -> dict[str, Any]:
     """Return a JSON-serializable, non-blocking shadow report."""
     findings = detect_duplicate_kernels(diff_text, peer_fingerprints=peer_fingerprints, similarity_threshold=similarity_threshold)
     return {

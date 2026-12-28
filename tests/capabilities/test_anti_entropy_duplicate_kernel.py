@@ -5,21 +5,15 @@ import textwrap
 from dataclasses import replace
 
 from loopx.capabilities.anti_entropy.duplicate_kernel import (
-    DEFAULT_SIMILARITY_THRESHOLD,
-    DUPLICATE_KERNEL_RULE_ID,
-    detect_duplicate_kernels,
-    evaluate_duplicate_kernels_shadow,
-    extract_added_helper_fingerprints,
+    DEFAULT_SIMILARITY_THRESHOLD, DUPLICATE_KERNEL_RULE_ID, detect_duplicate_kernels,
+    evaluate_duplicate_kernels_shadow, extract_added_helper_fingerprints,
 )
 
 
 def _new_file_diff(path: str, body: str) -> str:
     lines = textwrap.dedent(body).splitlines()
     added = "\n".join(f"+{line}" for line in lines)
-    return (
-        f"diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n"
-        f"+++ b/{path}\n@@ -0,0 +1,{len(lines)} @@\n{added}\n"
-    )
+    return f"diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{len(lines)} @@\n{added}\n"
 
 
 def _modified_file_diff(path: str, header: str, lines: list[str]) -> str:
@@ -99,12 +93,8 @@ def test_canonical_kernel_match_is_shadow_advisory() -> None:
     canonical = [f for f in findings if f.kind == "canonical_kernel"]
     assert len(canonical) == 1
     finding = canonical[0]
-    assert (finding.rule_id, finding.severity, finding.shadow, finding.blocking) == (
-        DUPLICATE_KERNEL_RULE_ID, "advisory", True, False,
-    )
-    assert (finding.path, finding.symbol, finding.line) == (
-        "loopx/control_plane/turn_driver/epoch_prefetch_io.py", "_is_reparse_point", 1,
-    )
+    assert (finding.rule_id, finding.severity, finding.shadow, finding.blocking) == (DUPLICATE_KERNEL_RULE_ID, "advisory", True, False)
+    assert (finding.path, finding.symbol, finding.line) == ("loopx/control_plane/turn_driver/epoch_prefetch_io.py", "_is_reparse_point", 1)
     assert (finding.similarity, finding.canonical_kernel) == (1.0, "windows-reparse-0x400")
     assert finding.canonical_owner == "loopx/control_plane/runtime/private_permissions.py"
     report = evaluate_duplicate_kernels_shadow(diff)
@@ -176,6 +166,19 @@ def test_paths_cannot_escape_repository_or_leak_absolute_paths() -> None:
 
 
 _REPARSE_ADDED = [f"+{line}" for line in _REPARSE_HELPER.splitlines()]
+_WRAPPED_REPARSE_HELPER = _REPARSE_HELPER.replace(
+    "def _is_reparse_point(path: Path) -> bool:\n", "def _is_reparse_point(\n    path: Path,\n) -> bool:\n"
+)
+_TRIPLE_STRING_HELPER = '''\
+def _quote_query(path: Path) -> str:
+    query = """
+SELECT 1
+FROM t
+"""
+    if path:
+        return query.strip()
+    return ""
+'''
 
 
 def test_mixed_indentation_block_keeps_added_helper() -> None:
@@ -197,3 +200,23 @@ def test_deleted_line_starting_with_dashes_does_not_split_file() -> None:
         "--- old note", *_REPARSE_ADDED,
     ])
     assert [(fp.symbol, fp.line) for fp in extract_added_helper_fingerprints(diff)] == [("_is_reparse_point", 3)]
+
+
+def test_wrapped_signature_and_nested_method_keep_complete_helpers() -> None:
+    diff = _new_file_diff("loopx/control_plane/turn_driver/wrapped.py", _WRAPPED_REPARSE_HELPER)
+    assert [(fp.symbol, fp.line) for fp in extract_added_helper_fingerprints(diff)] == [("_is_reparse_point", 1)]
+    assert [f.canonical_kernel for f in detect_duplicate_kernels(diff)] == ["windows-reparse-0x400"]
+    nested = _new_file_diff("loopx/control_plane/turn_driver/nested.py", "class Store:\n" + textwrap.indent(_WRAPPED_REPARSE_HELPER, "    "))
+    assert [(fp.symbol, fp.line) for fp in extract_added_helper_fingerprints(nested)] == [("_is_reparse_point", 2)]
+
+
+def test_triple_quoted_column_zero_content_keeps_complete_helper() -> None:
+    diff = _new_file_diff("loopx/control_plane/turn_driver/query.py", _TRIPLE_STRING_HELPER)
+    assert [(fp.symbol, fp.line) for fp in extract_added_helper_fingerprints(diff)] == [("_quote_query", 1)]
+
+
+def test_def_like_text_inside_string_fixture_is_not_extracted() -> None:
+    body = f'HELPER = """\n{_REPARSE_HELPER}"""\nNOTE = """\ndef helper():\n    pass\n"""\n'
+    diff = _new_file_diff("loopx/fixtures.py", body)
+    assert extract_added_helper_fingerprints(diff) == ()
+    assert detect_duplicate_kernels(diff) == ()
