@@ -556,7 +556,7 @@ export function indexedEvents(
 
 function indexedRuns(
   snapshot: QuotaSettlementReadbackSnapshot,
-  identity: SettlementIdentity,
+  identity: Pick<SettlementIdentity, "goal_id" | "agent_id" | "turn_instance_id">,
 ): readonly JsonObject[] {
   return snapshot.runsByTurn.get(
     turnKey(identity.goal_id, identity.agent_id, identity.turn_instance_id)!,
@@ -572,10 +572,7 @@ export function committedMonitorPollFromSnapshot(
   if (snapshot.goalId !== identity.goal_id) {
     throw new EffectRuntimeRequestError("monitor poll snapshot scope mismatch");
   }
-  const runs = snapshot.runsByTurn.get(
-    turnKey(identity.goal_id, identity.agent_id, identity.turn_instance_id)!,
-  ) ?? [];
-  return [...runs].reverse().find((run) =>
+  return [...indexedRuns(snapshot, identity)].reverse().find((run) =>
     quotaOwnerOwnsProjection(owner, run.goal_ref) &&
     run.classification === "quota_monitor_poll" &&
     optionalString(run.goal_id) === identity.goal_id &&
