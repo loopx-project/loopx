@@ -281,6 +281,8 @@ def test_default_runtime_request_budget_covers_typed_projection_calls(
 @pytest.mark.parametrize("method", [
     "runtime.run_context_retention.project", "quota.prior_host_turn_closeout.preflight",
     "todo.read", "quota.turn_envelope.evaluate", "goal.vision_checkpoint.evaluate",
+    "turn_journal.find_instance", "turn_journal.find_instances",
+    "turn_journal.find_settlement", "turn_journal.observed_capabilities",
 ])
 @pytest.mark.parametrize("transport", ["tcp", "stdio"])
 def test_local_reads_separate_response_wait_from_dispatch(monkeypatch, method, transport):
