@@ -9,12 +9,12 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Iterable
 
+from . import runner
 from .planner import (
     REPO_ROOT,
     build_catalog_canary_profiles,
     build_quality_surface_catalog_audit,
 )
-from .runner import build_canary_smoke_suite_run
 from .smoke_profiles import list_smoke_suite_profiles
 
 
@@ -67,24 +67,30 @@ def _profile_script_owners() -> tuple[dict[str, set[str]], dict[str, dict[str, A
     return owners, profile_by_id
 
 
-def _smoke_profile_owners() -> dict[str, set[str]]:
+def _smoke_inventory() -> tuple[set[str], dict[str, set[str]]]:
+    # Match profiles on discovered names, then attribute each alias to the
+    # same normalized script as the full suite. Never reuse across reports.
+    inventory = runner._smoke_script_paths(REPO_ROOT.resolve())
+    checks, _ = runner._discover_smoke_suite_checks(suite="full-public", inventory=inventory)
+    scripts: dict[str, str] = {}
+    for check in checks:
+        command = check["command"]
+        check["normalized"] = runner.normalize_canary_command(command, repo_root=REPO_ROOT)
+        if script := _script_from_check(check):
+            scripts[command] = script
+
     owners: dict[str, set[str]] = defaultdict(set)
     for profile in list_smoke_suite_profiles():
-        profile_id = str(profile.get("id") or "")
-        if not profile_id:
-            continue
-        preview = build_canary_smoke_suite_run(
-            suite=str(profile.get("suite") or "full-public"),
-            profiles=[profile_id],
-            execute=False,
+        selected, _ = runner._discover_smoke_suite_checks(
+            inventory=inventory,
+            suite=profile["suite"],
+            modules=profile["modules"],
+            exclude_modules=profile["exclude_modules"],
         )
-        for check in preview.get("selected_checks", []):
-            if not isinstance(check, dict):
-                continue
-            script = _script_from_check(check)
-            if script:
-                owners[script].add(f"smoke-profile:{profile_id}")
-    return owners
+        for check in selected:
+            if script := scripts.get(check["command"]):
+                owners[script].add(f"smoke-profile:{profile['id']}")
+    return set(scripts.values()), owners
 
 
 def _release_profile_ids() -> set[str]:
@@ -420,17 +426,9 @@ def build_smoke_fleet_health(
 
     review_limit = max(1, int(review_limit))
     slow_threshold_seconds = max(0.0, float(slow_threshold_seconds))
-    full_preview = build_canary_smoke_suite_run(suite="full-public", execute=False)
-    inventory_scripts = sorted(
-        {
-            _script_from_check(check)
-            for check in full_preview.get("selected_checks", [])
-            if isinstance(check, dict) and _script_from_check(check)
-        }
-    )
-    inventory_set = set(inventory_scripts)
+    inventory_set, smoke_owners = _smoke_inventory()
+    inventory_scripts = sorted(inventory_set)
     catalog_owners, catalog_profiles = _profile_script_owners()
-    smoke_owners = _smoke_profile_owners()
     release_profile_ids = _release_profile_ids()
     release_scripts: set[str] = set()
     for profile_id in release_profile_ids:

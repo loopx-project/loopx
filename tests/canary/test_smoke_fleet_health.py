@@ -202,3 +202,47 @@ def test_cli_rejects_invalid_counts_even_with_complete_passing_coverage(
     assert report["receipt_health"]["accepted_receipt_count"] == 1
     assert sum(item["kind"] == "invalid_receipt" for item in report["warnings"]) == 4
     assert "private detail" not in json.dumps(report)
+
+
+def test_profile_coverage_uses_discovered_names_and_refreshes_between_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.canary import runner, smoke_health, smoke_profiles
+
+    examples = tmp_path / "examples"
+    examples.mkdir()
+    monkeypatch.setattr(runner, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(smoke_health, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(smoke_profiles, "SMOKE_SUITE_PROFILE_MANIFEST", {
+        "watch": {"suite": "full-public", "modules": ["quota"], "exclude_modules": ["benchmark"]},
+        "daily": {"suite": "default-public", "modules": ["quota"], "exclude_modules": ["benchmark"]},
+    })
+    workflow = tmp_path / smoke_health.PR_FAST_WORKFLOW
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text("\n".join(smoke_health.PR_FAST_SCRIPTS), encoding="utf-8")
+    target = examples / "plain-smoke.py"
+    target.write_text("raise AssertionError('inventory must not execute')", encoding="utf-8")
+    alias = examples / "quota-smoke.py"
+    try:
+        alias.symlink_to(target.name)
+    except OSError as exc:
+        pytest.skip(f"symlink creation unavailable: {exc}")
+    (examples / "benchmark-quota-smoke.py").write_text("", encoding="utf-8")
+
+    def owners() -> dict[str, set[str]]:
+        report = build_smoke_fleet_health(include_inventory=True)
+        return {
+            row["script"]: {o for o in row["targeted_owners"] if o.startswith("smoke-profile:")}
+            for row in report["inventory"]
+        }
+
+    # Selection uses the alias, but coverage belongs to the normalized script.
+    quota = {"smoke-profile:daily", "smoke-profile:watch"}
+    assert owners() == {"examples/plain-smoke.py": quota, "examples/benchmark-quota-smoke.py": set()}
+    alias.unlink()
+    alias.write_text("", encoding="utf-8")
+    assert owners() == {
+        "examples/plain-smoke.py": set(),
+        "examples/benchmark-quota-smoke.py": set(),
+        "examples/quota-smoke.py": quota,
+    }

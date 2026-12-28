@@ -723,31 +723,11 @@ def run_canary_smoke_check(
     return _run_check(check, timeout_seconds=max(1.0, timeout_seconds), repo_root=repo_root)
 
 
-def _smoke_script_relative(script: Path, repo_root: Path | None = None) -> str:
-    repo_root = (repo_root or REPO_ROOT).resolve()
-    return script.relative_to(repo_root).as_posix()
-
-
-def _smoke_script_filter_keys(script: Path, repo_root: Path | None = None) -> set[str]:
-    repo_root = (repo_root or REPO_ROOT).resolve()
-    examples_root = repo_root / "examples"
-    return {
-        script.name,
-        _smoke_script_relative(script, repo_root=repo_root),
-        script.relative_to(examples_root).as_posix(),
-    }
-
-
-def _smoke_script_check(script: Path, *, source: str = "suite", repo_root: Path | None = None) -> dict[str, Any]:
-    repo_root = (repo_root or REPO_ROOT).resolve()
-    return {
-        "source": source,
-        "profile_id": "smoke-suite",
-        "profile_title": "Smoke suite",
-        "tier": "default",
-        "command": f"python3 {_smoke_script_relative(script, repo_root=repo_root)}",
-        "reason": "tracked public smoke script",
-    }
+def _smoke_script_paths(repo_root: Path) -> list[Path]:
+    examples = repo_root / "examples"
+    if not examples.is_dir():
+        raise ValueError("canary examples are missing; run from a complete source checkout")
+    return sorted(path.relative_to(examples) for path in examples.rglob("*-smoke.py") if path.is_file())
 
 
 def _normalize_script_filter(script: str) -> str:
@@ -764,11 +744,10 @@ def _normalize_script_filter(script: str) -> str:
     return path.name if path.suffix else value
 
 
-def _matches_modules(script: Path, modules: list[str], repo_root: Path | None = None) -> bool:
-    repo_root = (repo_root or REPO_ROOT).resolve()
+def _matches_modules(script: Path, modules: list[str]) -> bool:
     if not modules:
         return True
-    examples_relative = script.relative_to(repo_root / "examples").as_posix().lower()
+    examples_relative = script.as_posix().lower()
     haystack = f"{script.name.lower()} {examples_relative}"
     stem_tokens = {
         token for token in re.split(r"[-_./]+", examples_relative.removesuffix(script.suffix)) if token
@@ -795,40 +774,41 @@ def _matches_modules(script: Path, modules: list[str], repo_root: Path | None = 
 
 def _discover_smoke_suite_checks(
     *,
+    inventory: Sequence[Path],
     suite: str,
     modules: list[str] | None = None,
     exclude_modules: list[str] | None = None,
     scripts: list[str] | None = None,
-    repo_root: Path | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    repo_root = (repo_root or REPO_ROOT).resolve()
     normalized_suite = suite if suite in SMOKE_SUITE_CHOICES else "default-public"
     modules = list(modules or [])
     exclude_modules = list(exclude_modules or [])
     requested_scripts = {
         script for script in (_normalize_script_filter(item) for item in (scripts or [])) if script
     }
-    if not (repo_root / "examples").is_dir():
-        raise ValueError("canary examples are missing; run from a complete source checkout")
-    all_scripts = sorted(path for path in (repo_root / "examples").rglob("*-smoke.py") if path.is_file())
-    if normalized_suite == "default-public":
-        all_scripts = [
-            script for script in all_scripts
-            if script.name not in EXPLICIT_GROUPED_SMOKES
-        ]
-    selected: list[Path] = []
+    selected: list[dict[str, Any]] = []
     missing_scripts = set(requested_scripts)
-    for script in all_scripts:
-        script_filter_keys = _smoke_script_filter_keys(script, repo_root=repo_root)
-        if requested_scripts and requested_scripts.isdisjoint(script_filter_keys):
+    for script in inventory:
+        if normalized_suite == "default-public" and script.name in EXPLICIT_GROUPED_SMOKES:
             continue
-        if not _matches_modules(script, modules, repo_root=repo_root):
+        relative = f"examples/{script.as_posix()}"
+        keys = (script.name, relative, script.as_posix()) if requested_scripts else ()
+        if requested_scripts and requested_scripts.isdisjoint(keys):
             continue
-        if exclude_modules and _matches_modules(script, exclude_modules, repo_root=repo_root):
-            missing_scripts.difference_update(script_filter_keys)
+        if not _matches_modules(script, modules):
             continue
-        selected.append(script)
-        missing_scripts.difference_update(script_filter_keys)
+        # A requested script excluded by policy is still a known script.
+        missing_scripts.difference_update(keys)
+        if exclude_modules and _matches_modules(script, exclude_modules):
+            continue
+        selected.append({
+            "source": "suite",
+            "profile_id": "smoke-suite",
+            "profile_title": "Smoke suite",
+            "tier": "default",
+            "command": f"python3 {relative}",
+            "reason": "tracked public smoke script",
+        })
     warnings = [
         {
             "kind": "unknown_script",
@@ -837,7 +817,7 @@ def _discover_smoke_suite_checks(
         }
         for script in sorted(missing_scripts)
     ]
-    return [_smoke_script_check(script, repo_root=repo_root) for script in selected], warnings
+    return selected, warnings
 
 
 def _dedupe_checks(checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1035,7 +1015,7 @@ def build_canary_smoke_suite_run(
             modules=modules,
             exclude_modules=exclude_modules,
             scripts=scripts,
-            repo_root=repo_root,
+            inventory=_smoke_script_paths(repo_root),
         )
         selected.extend(suite_checks)
         warnings.extend(suite_warnings)
