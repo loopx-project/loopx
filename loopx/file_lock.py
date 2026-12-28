@@ -144,10 +144,11 @@ def _prepare_windows_lock(lock_file: TextIO) -> None:
     lock_file.seek(0)
 
 
-def _try_acquire_kernel_lock(lock_file: TextIO) -> bool:
+def _try_acquire_kernel_lock(lock_file: TextIO, *, shared: bool = False) -> bool:
     if fcntl is not None:
         try:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+            fcntl.flock(lock_file.fileno(), mode | fcntl.LOCK_NB)
         except OSError as exc:
             if not _lock_is_busy(exc):
                 raise
@@ -805,6 +806,22 @@ def exclusive_file_lock(
                 record=record,
             )
             _release_kernel_lock(lock_file)
+
+
+@contextmanager
+def try_shared_file_lock(path: Path) -> Iterator[Path | None]:
+    """Shared POSIX reader or conservative exclusive Windows fallback."""
+    target = _lock_path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = _open_lock_descriptor(target, flags=os.O_CREAT | os.O_RDWR)
+    with os.fdopen(descriptor, "r+", encoding="utf-8") as stream:
+        if not _try_acquire_kernel_lock(stream, shared=True):
+            yield None
+            return
+        try:
+            yield target
+        finally:
+            _release_kernel_lock(stream)
 
 
 @contextmanager

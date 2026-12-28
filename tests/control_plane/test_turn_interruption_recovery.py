@@ -74,9 +74,11 @@ RETIRED = {
 LIVE_REVOKE = {
     "revoked_before_write": ("before_prepare", 0, 0),
     "revoked_after_write_admission": ("writeback_before_effect", 1, 0),
+    "revoked_publish_first": ("spend_before_effect", 1, 1),
     "revoked_after_spend_admission": ("spend_before_effect", 1, 1),
 }
 ABA = {
+    "revoked_delete_first": ("writeback_before_effect", True),
     "revoked_resume": ("before_prepare", False),
     "revoked_recreate": ("before_prepare", True),
     "revoked_resume_retry": ("writeback_before_effect", False),
@@ -85,6 +87,7 @@ ABA = {
 RESTORE_AT = {
     **{case: cut for case, (cut, _) in ABA.items()},
     **{case: cut for case, (cut, _, _) in LIVE_REVOKE.items()},
+    "revoked_kill_publisher": "spend_before_effect",
     "revoked_missing_generation": "writeback_before_effect",
     **RETIRED,
     "revoked_retry": "writeback_before_effect",
@@ -210,6 +213,10 @@ def cycle_authority(registry, runtime, goal_id, *, recreate):
     if not recreate:
         change("active")
         return
+    recreate_stopped(registry, goal_id, original)
+
+
+def recreate_stopped(registry, goal_id, original):
     assert delete_stopped_goal(registry_path=registry, goal_id=goal_id, execute=True)["ok"]
     # Reuse even the exact original row through the bootstrap merge and writer.
     with project_registry_transaction(registry, operation="test_recreate") as tx:
@@ -339,7 +346,13 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
                 reason="Stop a Turn during settlement", execute=True,
             )
             assert stopped["written"] and stopped["readback"]["verified"]
-            process.send_signal(signal.SIGCONT)
+            if boundary in {"revoked_publish_first", "revoked_kill_publisher"}:
+                prior = registry.read_bytes()
+                with pytest.raises(ValueError, match="settlement is in flight"):
+                    delete_stopped_goal(registry_path=registry, goal_id=f.GOAL_ID, execute=True)
+                assert registry.read_bytes() == prior
+            if boundary != "revoked_kill_publisher":
+                process.send_signal(signal.SIGCONT)
 
         output = tmp_path / "first.stdout"
         errors = tmp_path / "first.stderr"
@@ -375,7 +388,11 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
             capture_path = Path(source["detail_ref"]["captured_decision"]["path"])
             capture = capture_path.read_bytes()
             assert REQUIREMENT in capture.decode()
-            if boundary in ABA and environment["FAULT_BOUNDARY"] == "before_prepare":
+            if boundary in {"revoked_publish_first", "revoked_kill_publisher"}:
+                original, = json.loads(registry.read_text())["goals"]
+            if boundary == "revoked_kill_publisher":
+                stop_during_attempt(running)
+            if boundary in ABA and not boundary.endswith("_retry"):
                 _, status = os.waitpid(running.pid, os.WUNTRACED)
                 assert os.WIFSTOPPED(status)
                 cycle_authority(registry, runtime, f.GOAL_ID, recreate=ABA[boundary][1])
@@ -401,6 +418,8 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
                     assert reply["error_code"] == "goal_stopped", json.dumps(reply)
                 assert reply["effects"]["state_written"] is bool(writes)
                 assert reply["effects"]["quota_spent"] is bool(spends)
+                if boundary == "revoked_publish_first":
+                    recreate_stopped(registry, f.GOAL_ID, original)
                 assert_export(workspace, downstream, 1)
                 assert_turn_observations(
                     settlement_observations(tmp_path, runtime, workspace, f.GOAL_ID),
@@ -435,8 +454,10 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
             "--execute",
         ]
         clean_env = {k: v for k, v in environment.items() if k != "FAULT_BOUNDARY"}
-        if boundary in ABA or boundary == "revoked_missing_generation":
-            if boundary == "revoked_missing_generation":
+        if boundary in ABA or boundary in {"revoked_missing_generation", "revoked_kill_publisher"}:
+            if boundary == "revoked_kill_publisher":
+                recreate_stopped(registry, f.GOAL_ID, original)
+            elif boundary == "revoked_missing_generation":
                 before.pop("goal_authority_generation")
                 journals[0].write_text(json.dumps(before))
             else:
