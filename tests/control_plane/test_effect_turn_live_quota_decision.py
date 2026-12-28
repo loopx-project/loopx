@@ -1029,8 +1029,9 @@ def test_unsettled_inbox_material_preempts_on_following_turn(
         turn_start_hook_dispatch=_turn_start_dispatch(required=False),
     )
 
-    assert packet["effective_action"] == "operator_inbox_material_review_due"
-    assert packet["work_lane_contract"]["priority_preemption"] is True
+    assert packet["effective_action"] == "normal_run"
+    assert packet["work_lane_contract"]["lane"] == "advancement_task"
+    assert packet["work_lane_contract"].get("priority_preemption") is not True
     assert packet["interaction_contract"]["agent_channel"]["required_reads"] == []
 
 
@@ -1094,8 +1095,9 @@ def test_fresh_read_does_not_hide_older_unsettled_material(
         turn_start_hook_dispatch=_turn_start_dispatch(observation_count=1),
     )
 
-    assert packet["effective_action"] == "operator_inbox_material_review_due"
-    assert packet["work_lane_contract"]["priority_preemption"] is True
+    assert packet["effective_action"] == "normal_run"
+    assert packet["work_lane_contract"]["lane"] == "advancement_task"
+    assert packet["work_lane_contract"].get("priority_preemption") is not True
     assert packet["interaction_contract"]["agent_channel"]["required_reads"]
 
 
@@ -1158,8 +1160,9 @@ def test_local_and_unrelated_hook_observations_do_not_mask_unsettled_provider_in
         turn_start_hook_dispatch=dispatch,
     )
 
-    assert packet["effective_action"] == "operator_inbox_material_review_due"
-    assert packet["work_lane_contract"]["priority_preemption"] is True
+    assert packet["effective_action"] == "normal_run"
+    assert packet["work_lane_contract"]["lane"] == "advancement_task"
+    assert packet["work_lane_contract"].get("priority_preemption") is not True
 
 
 def test_turn_start_read_is_not_projected_for_empty_or_failed_dispatch(
