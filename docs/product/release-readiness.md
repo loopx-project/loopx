@@ -697,6 +697,13 @@ Keep the version branch through publication and recovery. Named release creation
 the release build, artifact upload and Latest promotion check the tag against
 that same tip. The branch check does not replace the qualification manifest.
 
+For a manual build or upload recovery, select the reviewed workflow ref and
+pass the original product tag as `tag`. The workflow checks out its branch
+verifier at the workflow commit and reads the product version and Git history
+from the tagged checkout. This also works when the product predates
+`verify-branch`. Keep both commits in the release evidence. A missing branch,
+tag mismatch or unsynchronized fix blocks recovery before artifact download.
+
 Before paid calls or long suites, scan the clean candidate with a fresh local
 runtime. Stop on errors, including credential-shaped test literals. Keep this
 result for Lane A only while the commit and scanned inputs remain unchanged.

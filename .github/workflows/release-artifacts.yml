@@ -92,11 +92,28 @@ jobs:
           echo "SOURCE_DATE_EPOCH=${source_date_epoch}" >> "${GITHUB_ENV}"
           echo "PYTHONHASHSEED=0" >> "${GITHUB_ENV}"
 
+      - name: Check out reviewed publication tooling
+        if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: publication-tooling
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/release_artifacts.py
+            /loopx/control_plane/testing/release_metadata.py
+
       - name: Check frozen release branch and main synchronization
         if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python scripts/release_artifacts.py verify-branch --repo "$GITHUB_REPOSITORY" --tagged
+        run: |
+          set -euo pipefail
+          python -I publication-tooling/scripts/release_artifacts.py --project-root "$GITHUB_WORKSPACE" \
+            verify-branch --repo "$GITHUB_REPOSITORY" --tagged
+          # Leave only the product checkout for the build and source manifest.
+          mv publication-tooling "$RUNNER_TEMP/"
 
       - name: Build exact release frontend with previous delivery assets
         env:
@@ -756,16 +773,22 @@ jobs:
           fetch-depth: 0
           ref: ${{ needs.build.outputs.release-tag || inputs.tag }}
 
-      - name: Recheck the tagged candidate before upload or recovery
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python scripts/release_artifacts.py verify-branch --repo "$GITHUB_REPOSITORY" --tagged
-
       - name: Check out reviewed publication tooling
         uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           path: publication-tooling
+          persist-credentials: false
+
+      - name: Recheck the tagged candidate before upload or recovery
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.build.outputs.release-tag || inputs.tag }}
+        run: |
+          set -euo pipefail
+          python -I publication-tooling/scripts/release_artifacts.py --project-root "$GITHUB_WORKSPACE" validate-tag "$RELEASE_TAG"
+          python -I publication-tooling/scripts/release_artifacts.py --project-root "$GITHUB_WORKSPACE" \
+            verify-branch --repo "$GITHUB_REPOSITORY" --tagged
 
       - name: Verify the original tagged build before recovery
         if: inputs.validated_run_id != ''
@@ -776,7 +799,7 @@ jobs:
         run: |
           set -euo pipefail
           test -z "${BROWSER_FIXTURE_COMMIT}"
-          python publication-tooling/scripts/release_artifacts.py verify-publication-run \
+          python -I publication-tooling/scripts/release_artifacts.py --project-root "$GITHUB_WORKSPACE" verify-publication-run \
             --repo "$GITHUB_REPOSITORY" --run-id "$VALIDATED_RUN_ID" \
             --commit "$(git rev-parse HEAD)"
 
