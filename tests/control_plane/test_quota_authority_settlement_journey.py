@@ -217,6 +217,26 @@ def _execute(command: str, project: Path, runtime: Path, registry: Path):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_refresh_retry_cannot_report_an_old_lifetime_as_settled(tmp_path, provider):
+    from test_turn_interruption_recovery import cycle_authority
+
+    project, runtime, registry = cli._write_fixture(tmp_path)
+    cli._initialize_fixture_authority(project, runtime, provider=provider)
+    assert _guard(project, runtime, registry)[0] == 0
+    code, refreshed = _refresh(project, runtime, registry, "--delivery-boundary", "in_flight_continuation")
+    assert code == 0
+    command = refreshed["settlement_owed"]["command"]
+    assert _execute(command, project, runtime, registry)[0] == 0
+    cycle_authority(registry, runtime, cli.GOAL_ID, recreate=True)
+    log = rollout_event_log_path(runtime, cli.GOAL_ID)
+    index = log.parent / "runs" / "index.jsonl"
+    before = log.read_bytes(), index.read_bytes()
+    code, retry = _refresh(project, runtime, registry, "--delivery-boundary", "in_flight_continuation")
+    assert code != 0, retry.get("settlement_progress")
+    assert (log.read_bytes(), index.read_bytes()) == before
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_semantic_progress_replay_keeps_original_turn_after_todo_wait(tmp_path, provider):
     """Keep a public regression for a deferred Todo on both authority stores."""
     project, runtime, registry, _, _ = _source(
