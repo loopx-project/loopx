@@ -97,4 +97,84 @@ example : ([Event.rotate, .crash, .write 0 true 0].foldl step {}).writes = 0 := 
 example : ([Event.write 0 true 0, .spend true true 0, .loseReceipt,
     .crash, .spend true true 0, .repair true].foldl step {}).debits = 1 := by decide
 
+-- One journal lane. The registry transaction orders stop against admission.
+-- The provider publishes later, outside the lock. A pending value represents
+-- the current invocation's permission, never a durable retry credential.
+structure Lane where
+  durable : State := {}
+  pending : Option State := none
+  deriving DecidableEq
+
+inductive Action where
+  | prepareWrite (ticket : Nat) (sameActor : Bool)
+  | prepareSpend (sameEffect sameTerms : Bool)
+  | stop
+  | publish
+  | crashBeforeCommit
+
+def reserve (l : Lane) (e : Event) : Lane :=
+  if l.durable.live && l.pending.isNone then
+    {l with pending := some (step l.durable e)}
+  else l
+
+def run (l : Lane) : Action → Lane
+  | .prepareWrite ticket same => reserve l (.write ticket same 0)
+  | .prepareSpend same terms => reserve l (.spend same terms 0)
+  | .stop => ⟨step l.durable .retire, l.pending.map (step · .retire)⟩
+  | .publish => ⟨l.pending.getD l.durable, none⟩
+  | .crashBeforeCommit => {l with pending := none}
+
+def Valid (l : Lane) : Prop :=
+  Safe l.durable ∧ ∀ p, l.pending = some p → Safe p ∧ p.live = l.durable.live
+
+-- The only fresh permission comes from the original checked transition.
+-- Revoke and crash cannot manufacture a different authorized payload.
+theorem admittedPayload (l : Lane) (h : Valid l) (e : Event) (p : State)
+    (idle : l.pending = none) (granted : (reserve l e).pending = some p) :
+    l.durable.live = true ∧ p = step l.durable e ∧ Authorized l.durable e p := by
+  have auth := (advance l.durable e h.1).2
+  simp [reserve, idle] at granted
+  grind
+
+theorem validStep (l : Lane) (a : Action) (h : Valid l) : Valid (run l a) := by
+  rcases l with ⟨s, _ | p⟩ <;> cases a <;>
+    simp [Valid, run, reserve, step, Safe] at * <;> grind
+
+theorem validSchedule (as : List Action) (l : Lane) (h : Valid l) :
+    Valid (as.foldl run l) := by
+  induction as generalizing l with
+  | nil => exact h
+  | cons a rest ih => exact ih _ (validStep l a h)
+
+-- Whichever step won admission may finish once. Stop then absorbs every
+-- subsequent attempt, including a retry after losing the original process.
+theorem stoppedIdle (s : State) (h : s.live = false) (as : List Action) :
+    as.foldl run ⟨s, none⟩ = ⟨s, none⟩ := by
+  induction as with
+  | nil => rfl
+  | cons a rest ih =>
+    have idle : run ⟨s, none⟩ a = ⟨s, none⟩ := by
+      cases s <;> cases a <;> simp [run, reserve, step] at h ⊢ <;> simp [h]
+    simpa only [List.foldl_cons, idle] using ih
+
+theorem admittedFirst (s p : State) (rest : List Action) :
+    (Action.stop :: .publish :: rest).foldl run ⟨s, some p⟩ =
+      ⟨step p .retire, none⟩ :=
+  stoppedIdle (step p .retire) rfl rest
+
+theorem crashLosesGrant (s p : State) (rest : List Action) :
+    (Action.stop :: .crashBeforeCommit :: rest).foldl run ⟨s, some p⟩ =
+      ⟨step s .retire, none⟩ :=
+  stoppedIdle (step s .retire) rfl rest
+
+-- Both orderings at the two provider boundaries. The provider may still
+-- refuse an admitted operation, modeled as no durable commit.
+example : ([Action.stop, .prepareWrite 0 true, .publish].foldl run {}).durable.writes = 0 := by decide
+example : ([Action.prepareWrite 0 true, .stop, .publish, .prepareSpend true true,
+    .publish].foldl run {}).durable = {live := false, writes := 1} := by decide
+example : ([Action.prepareWrite 0 true, .publish, .prepareSpend true true, .stop,
+    .publish, .publish].foldl run {}).durable.debits = 1 := by decide
+example : ([Action.prepareWrite 0 true, .crashBeforeCommit, .stop,
+    .prepareWrite 0 true, .publish].foldl run {}).durable.writes = 0 := by decide
+
 end CrashRecovery
