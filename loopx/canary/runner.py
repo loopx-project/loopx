@@ -290,7 +290,6 @@ def _git_required_skip(normalized: dict[str, Any], repo_root: Path | None = None
 
 
 def _serial_smoke_reason(check: dict[str, Any], repo_root: Path | None = None) -> str:
-    repo_root = (repo_root or REPO_ROOT).resolve()
     normalized = check.get("normalized")
     if not isinstance(normalized, dict):
         normalized = normalize_canary_command(str(check.get("command") or ""), repo_root=repo_root)
@@ -580,6 +579,12 @@ def _run_check(
     if not normalized.get("ok"):
         result.update({"status": "skipped", "ok": False, "reason": normalized.get("reason")})
         return result
+    # Suite scheduling uses the planned target. An alias can change while
+    # queued, so require the fresh launch check to resolve to that target.
+    planned = check.get("normalized")
+    if check_index is not None and isinstance(planned, dict) and planned.get("script") != normalized["script"]:
+        result.update(status="skipped", ok=False, reason="smoke script changed after selection")
+        return result
     git_required_skip = _git_required_skip(normalized, repo_root=repo_root)
     if git_required_skip:
         result.update(git_required_skip)
@@ -859,32 +864,6 @@ def _coerce_parallel_jobs(value: int | None) -> int:
         return 1
 
 
-def _progress_check_started(
-    progress_callback: ProgressCallback | None,
-    *,
-    index: int,
-    total: int,
-    check: dict[str, Any],
-    repo_root: Path | None = None,
-) -> None:
-    repo_root = (repo_root or REPO_ROOT).resolve()
-    if not progress_callback:
-        return
-    normalized_check = normalize_canary_command(str(check.get("command") or ""), repo_root=repo_root)
-    progress_callback(
-        {
-            "schema_version": "canary_smoke_suite_progress_v0",
-            "event": "check_started",
-            "check_index": index,
-            "check_count": total,
-            "command": " ".join(
-                str(part) for part in normalized_check.get("display_argv") or []
-            )
-            or str(check.get("command") or ""),
-        }
-    )
-
-
 TERMINAL_REUSABLE_STATUSES = frozenset({
     "passed",
     "failed",
@@ -1129,6 +1108,18 @@ def build_canary_smoke_suite_run(
             })
             return False, [], detail
 
+        def start_check(index: int) -> None:
+            if progress_callback:
+                item = normalized[index - 1]
+                display = item["normalized"].get("display_argv") or []
+                progress_callback({
+                    "schema_version": "canary_smoke_suite_progress_v0",
+                    "event": "check_started",
+                    "check_index": index,
+                    "check_count": len(selected),
+                    "command": " ".join(map(str, display)) or str(item.get("command") or ""),
+                })
+
         reuse_all = bool(selected) and not uncached_indexes
         git_ok, tracked_before, git_stderr = (
             (False, [], "") if reuse_all else read_guard_paths("initial")
@@ -1140,14 +1131,8 @@ def build_canary_smoke_suite_run(
             )
         elif reuse_all:
             side_effect_guard["enforcement_reason"] = "all_checks_reused"
-            for index, check in enumerate(selected, start=1):
-                _progress_check_started(
-                    progress_callback,
-                    index=index,
-                    total=len(selected),
-                    check=check,
-                    repo_root=repo_root,
-                )
+            for index in reusable_matches:
+                start_check(index)
                 result = reusable_matches[index]
                 _progress_check_finished(
                     progress_callback,
@@ -1185,29 +1170,31 @@ def build_canary_smoke_suite_run(
             )
             if git_stderr:
                 side_effect_guard["git_status_unavailable_reason"] = git_stderr[-800:]
-            serial_indexes = {
-                index
+            serial_reasons = {
+                index: reason
                 for index in uncached_indexes
-                if _serial_smoke_reason(selected[index - 1], repo_root=repo_root)
+                if (reason := _serial_smoke_reason(normalized[index - 1], repo_root=repo_root))
             }
-            serial_check_count = len(serial_indexes)
+
+            def run_selected(index: int) -> dict[str, Any]:
+                result = run_check(normalized[index - 1], check_index=index)
+                if index in serial_reasons:
+                    result["serial_execution_required"] = True
+                    result["serial_execution_reason"] = serial_reasons[index]
+                return result
+
+            serial_check_count = len(serial_reasons)
             parallel_check_count = len(uncached_indexes) - serial_check_count
             if uncached_indexes and not fail_fast and parallel_check_count:
                 effective_parallel_jobs = min(requested_parallel_jobs, parallel_check_count)
             with _run_scoped_node_compile_cache(cleanup_failures, enabled=bool(uncached_indexes)):
                 if effective_parallel_jobs <= 1:
-                    for index, check in enumerate(selected, start=1):
-                        _progress_check_started(
-                            progress_callback,
-                            index=index,
-                            total=len(selected),
-                            check=check,
-                            repo_root=repo_root,
-                        )
+                    for index in range(1, len(selected) + 1):
+                        start_check(index)
                         if index in reusable_matches:
                             result = reusable_matches[index]
                         else:
-                            result = run_check(check, check_index=index)
+                            result = run_selected(index)
                             if side_effect_guard["enforced"]:
                                 after_ok, tracked_after, after_stderr = read_guard_paths(f"after check {index}")
                                 side_effects = sorted(set(tracked_after) - set(tracked_before))
@@ -1244,15 +1231,8 @@ def build_canary_smoke_suite_run(
                 else:
                     indexed_results: dict[int, dict[str, Any]] = {}
                     for index in sorted(reusable_matches):
-                        check = selected[index - 1]
                         reused = reusable_matches[index]
-                        _progress_check_started(
-                            progress_callback,
-                            index=index,
-                            total=len(selected),
-                            check=check,
-                            repo_root=repo_root,
-                        )
+                        start_check(index)
                         indexed_results[index] = reused
                         _progress_check_finished(
                             progress_callback,
@@ -1263,17 +1243,11 @@ def build_canary_smoke_suite_run(
                     with ThreadPoolExecutor(max_workers=effective_parallel_jobs) as executor:
                         futures = {}
                         for index in uncached_indexes:
-                            if index in serial_indexes:
+                            if index in serial_reasons:
                                 continue
                             check = selected[index - 1]
-                            _progress_check_started(
-                                progress_callback,
-                                index=index,
-                                total=len(selected),
-                                check=check,
-                                repo_root=repo_root,
-                            )
-                            future = executor.submit(copy_context().run, run_check, check, check_index=index)
+                            start_check(index)
+                            future = executor.submit(copy_context().run, run_selected, index)
                             futures[future] = (index, check)
                         for future in as_completed(futures):
                             index, check = futures[future]
@@ -1297,20 +1271,9 @@ def build_canary_smoke_suite_run(
                                 total=len(selected),
                                 result=result,
                             )
-                    for index in uncached_indexes:
-                        if index not in serial_indexes:
-                            continue
-                        check = selected[index - 1]
-                        _progress_check_started(
-                            progress_callback,
-                            index=index,
-                            total=len(selected),
-                            check=check,
-                            repo_root=repo_root,
-                        )
-                        result = run_check(check, check_index=index)
-                        result["serial_execution_required"] = True
-                        result["serial_execution_reason"] = _serial_smoke_reason(check, repo_root=repo_root)
+                    for index in serial_reasons:
+                        start_check(index)
+                        result = run_selected(index)
                         indexed_results[index] = result
                         _progress_check_finished(
                             progress_callback,
