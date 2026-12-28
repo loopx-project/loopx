@@ -1,9 +1,9 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, cast
 
-from datetime import datetime, timedelta
-
+from ..effect_runtime import effect_runtime_projection_result
 from .time import now_utc
 
 DECISION_FRESHNESS_WINDOW_DAYS = 7
@@ -35,10 +35,30 @@ DECISION_FRESHNESS_STATES = (
     "fresh",
 )
 
+_DECISION_FRESHNESS_METHOD = "runtime.decision_freshness.project"
+_DECISION_FRESHNESS_REQUEST_SCHEMA = "runtime_decision_freshness_request_v0"
+_UTC_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_WARNING_ITEM_WIRE_FIELDS = (
+    "goal_id",
+    "requires_decision_point_rebase",
+    "decision_kind",
+    "freshness_state",
+    "decision_at",
+    "classification",
+    "age_days",
+    "newer_event_count_7d",
+    "reason",
+)
+
 ParseTimestamp = Callable[[Any], Any]
 DecisionKinds = Callable[[dict[str, Any]], list[str]]
 EventClassForRun = Callable[[dict[str, Any]], str]
 BlankEventClassCounts = Callable[[], dict[str, int]]
+
+
+def _datetime_to_epoch_us(value: datetime) -> str:
+    aware = value.astimezone(timezone.utc) if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    return str((aware - _UTC_EPOCH) // timedelta(microseconds=1))
 
 
 def decision_event_kinds(
@@ -68,13 +88,22 @@ def decision_event_kinds(
 
 
 def decision_freshness_reason(*, stale_by_age: bool, newer_event_count: int) -> str:
-    if stale_by_age and newer_event_count:
-        return "decision older than freshness window and newer sampled events exist; rebase at decision point"
-    if stale_by_age:
-        return "decision older than freshness window; rebase at decision point"
-    if newer_event_count:
-        return "newer sampled events exist after decision; rebase at decision point"
-    return "no newer sampled events inside freshness window"
+    response = effect_runtime_projection_result(
+        _DECISION_FRESHNESS_METHOD,
+        {
+            "schema_version": _DECISION_FRESHNESS_REQUEST_SCHEMA,
+            "operation": "decision_freshness_reason",
+            "stale_by_age": stale_by_age,
+            "newer_event_count": newer_event_count,
+        },
+    )
+    reason = response.get("reason")
+    if not isinstance(reason, str):
+        raise RuntimeError(
+            "runtime.decision_freshness.project(decision_freshness_reason) "
+            "returned non-string reason"
+        )
+    return reason
 
 
 def build_decision_freshness_summary(
@@ -91,87 +120,45 @@ def build_decision_freshness_summary(
     now = now_utc()
     cutoff = now - timedelta(days=window_days)
     runs = [run for run in history.get("runs") or [] if isinstance(run, dict)]
-    items: list[dict[str, Any]] = []
-    stale_count = 0
-    rebase_required_count = 0
-    fresh_count = 0
 
-    indexed_runs: list[tuple[dict[str, Any], datetime, str]] = []
+    indexed_runs: list[dict[str, Any]] = []
     for run in runs:
         generated_at = parse_timestamp(run.get("generated_at"))
         if generated_at is None:
             continue
-        indexed_runs.append((run, generated_at, str(run.get("goal_id") or "unknown-goal")))
+        indexed_runs.append(
+            {
+                "goal_id": str(run.get("goal_id") or "unknown-goal"),
+                "generated_at_iso": generated_at.isoformat(),
+                "generated_at_epoch_us": _datetime_to_epoch_us(generated_at),
+                "classification": run.get("classification"),
+                "decision_kinds": list(decision_event_kinds(run)),
+                "event_class": str(event_class_for_run(run)),
+            }
+        )
 
-    for run, decision_at, goal_id in indexed_runs:
-        for decision_kind in decision_event_kinds(run):
-            newer_class_counts = blank_event_class_counts()
-            newer_event_count = 0
-            for other_run, other_at, other_goal_id in indexed_runs:
-                if other_goal_id != goal_id or other_at <= decision_at or other_at < cutoff:
-                    continue
-                newer_event_count += 1
-                newer_class_counts[event_class_for_run(other_run)] += 1
-
-            stale_by_age = decision_at < cutoff
-            if stale_by_age:
-                stale_count += 1
-            requires_rebase = stale_by_age or newer_event_count > 0
-            if requires_rebase:
-                rebase_required_count += 1
-            else:
-                fresh_count += 1
-            stale_rebase_required, rebase_required, fresh = DECISION_FRESHNESS_STATES
-            if stale_by_age:
-                freshness_state = stale_rebase_required
-            elif newer_event_count:
-                freshness_state = rebase_required
-            else:
-                freshness_state = fresh
-
-            items.append(
-                {
-                    "goal_id": goal_id,
-                    "decision_kind": decision_kind,
-                    "decision_at": decision_at.isoformat(),
-                    "classification": run.get("classification"),
-                    "age_days": round(max(0.0, (now - decision_at).total_seconds() / 86400), 2),
-                    "stale_by_age": stale_by_age,
-                    "newer_event_count_7d": newer_event_count,
-                    "newer_event_classes_7d": newer_class_counts,
-                    "freshness_state": freshness_state,
-                    "requires_decision_point_rebase": requires_rebase,
-                    "reason": decision_freshness_reason(
-                        stale_by_age=stale_by_age,
-                        newer_event_count=newer_event_count,
-                    ),
-                }
-            )
-
-    items.sort(
-        key=lambda item: (
-            1 if item["requires_decision_point_rebase"] else 0,
-            item["age_days"],
-            item["newer_event_count_7d"],
-            item["decision_at"],
-        ),
-        reverse=True,
-    )
-    return {
-        "available": True,
-        "source": "run_history",
-        "generated_at": now.isoformat(),
-        "sample_run_count": len(runs),
-        "window_days": window_days,
-        "proxy_note": proxy_note,
-        "summary": {
-            "decision_count": len(items),
-            "stale_count": stale_count,
-            "rebase_required_count": rebase_required_count,
-            "fresh_count": fresh_count,
+    response = effect_runtime_projection_result(
+        _DECISION_FRESHNESS_METHOD,
+        {
+            "schema_version": _DECISION_FRESHNESS_REQUEST_SCHEMA,
+            "operation": "build_summary",
+            "indexed_runs": indexed_runs,
+            "sample_run_count": len(runs),
+            "now_iso": now.isoformat(),
+            "now_epoch_us": _datetime_to_epoch_us(now),
+            "cutoff_epoch_us": _datetime_to_epoch_us(cutoff),
+            "blank_event_class_counts": dict(blank_event_class_counts()),
+            "window_days": window_days,
+            "item_limit": item_limit,
+            "proxy_note": proxy_note,
         },
-        "items": items[:item_limit],
-    }
+    )
+    summary = response.get("summary")
+    if not isinstance(summary, dict):
+        raise RuntimeError(
+            "runtime.decision_freshness.project(build_summary) returned non-object summary"
+        )
+    return summary
 
 
 def decision_freshness_warning(
@@ -184,39 +171,54 @@ def decision_freshness_warning(
     freshness = (
         cast(dict[str, Any], status_payload.get("decision_freshness_summary"))
         if isinstance(status_payload.get("decision_freshness_summary"), dict)
-        else {}
+        else None
     )
-    raw_items = cast(list[Any], freshness.get("items")) if isinstance(freshness.get("items"), list) else []
-    items: list[dict[str, Any]] = []
-    for item in raw_items:
-        if not isinstance(item, dict):
-            continue
-        if str(item.get("goal_id") or "") != goal_id:
-            continue
-        if item.get("requires_decision_point_rebase") is not True:
-            continue
-        items.append(
-            {
-                "goal_id": item.get("goal_id"),
-                "decision_kind": item.get("decision_kind"),
-                "freshness_state": item.get("freshness_state"),
-                "decision_at": item.get("decision_at"),
-                "classification": item.get("classification"),
-                "age_days": item.get("age_days"),
-                "newer_event_count_7d": item.get("newer_event_count_7d"),
-                "reason": item.get("reason"),
-            }
-        )
-
-    if not items:
+    if freshness is None:
         return None
-    summary = cast(dict[str, Any], freshness.get("summary")) if isinstance(freshness.get("summary"), dict) else {}
-    return {
-        "source": freshness.get("source") or "run_history",
-        "window_days": freshness.get("window_days"),
-        "message": message,
-        "rebase_required_count": len(items),
-        "global_rebase_required_count": summary.get("rebase_required_count"),
-        "global_stale_count": summary.get("stale_count"),
-        "items": items[:item_limit],
+    raw_items = freshness.get("items")
+    if not isinstance(raw_items, list) or not raw_items:
+        return None
+
+    wire_items = [
+        {field: item.get(field) for field in _WARNING_ITEM_WIRE_FIELDS if field in item}
+        for item in raw_items
+        if isinstance(item, dict)
+    ]
+    if not wire_items:
+        return None
+
+    summary = freshness.get("summary")
+    wire_summary: dict[str, Any] = {}
+    if isinstance(summary, dict):
+        for field in ("rebase_required_count", "stale_count"):
+            if field in summary:
+                wire_summary[field] = summary[field]
+
+    wire_freshness: dict[str, Any] = {
+        "items": wire_items,
+        "summary": wire_summary,
     }
+    if "source" in freshness:
+        wire_freshness["source"] = freshness["source"]
+    if "window_days" in freshness:
+        wire_freshness["window_days"] = freshness["window_days"]
+
+    response = effect_runtime_projection_result(
+        _DECISION_FRESHNESS_METHOD,
+        {
+            "schema_version": _DECISION_FRESHNESS_REQUEST_SCHEMA,
+            "operation": "build_warning",
+            "freshness": wire_freshness,
+            "goal_id": goal_id,
+            "item_limit": item_limit,
+            "message": message,
+        },
+    )
+    warning = response.get("warning")
+    if warning is None:
+        return None
+    if not isinstance(warning, dict):
+        raise RuntimeError(
+            "runtime.decision_freshness.project(build_warning) returned invalid warning"
+        )
+    return warning
