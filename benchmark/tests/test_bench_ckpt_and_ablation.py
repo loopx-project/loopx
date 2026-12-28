@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -734,6 +735,25 @@ def test_ckpt_ablation_lossless_resume_min_active_hours_and_plan_guard(tmp_path:
     assert invoked == [(1, "A1"), (2, "B1"), (3, "B2")]
     invoked.clear()
     args["resume"] = True
+    plan_id = json.loads((out_dir / "ablation-plan.json").read_bytes())["plan_sha256"]
+
+    def capture_finished() -> dict[int, str]:
+        # Freeze the fixture at settlement, before simulating any drift.
+        return {
+            int(f.parent.name.split("-")[1]): hashlib.sha256(f.read_bytes()).hexdigest()
+            for f in out_dir.glob("slot-*/slot-summary.json")
+        }
+
+    pins = capture_finished()
+    assert set(pins) == {1, 2}
+
+    def replay(plan_sha256: str) -> dict[int, str]:
+        assert plan_sha256 == plan_id
+        with pytest.raises(RuntimeError, match="contention"), clone_exclusive_lock(out_dir):
+            pytest.fail("Expected to hold the schedule lock during evidence replay")
+        return pins
+
+    args["resume_slot_hashes"] = replay
     with pytest.raises(ValueError, match="does not match"):
         run_ckpt_ablation(**{**args, "arm_ids": ("arm0_baseline", "arm3a_stride_only")})
     partial = out_dir / "slot-03-arm1_auto_fold-B2"
@@ -779,6 +799,12 @@ def test_ckpt_ablation_lossless_resume_min_active_hours_and_plan_guard(tmp_path:
         run_ckpt_ablation(**args, reverse_order=True)
     assert not invoked
 
+    with pytest.raises(ValueError, match="resume_slot_hashes"):
+        run_ckpt_ablation(**{**args, "resume_slot_hashes": None})
+    for invalid in (None, True, {}, {True: pins[1], 2: pins[2]}, {**pins, 4: pins[2]}, {1: pins[1], 2: False}):
+        with pytest.raises(ValueError, match="Cannot resume"):
+            run_ckpt_ablation(**{**args, "resume_slot_hashes": lambda _: invalid})
+    assert not invoked and not partial.exists()
     summary = run_ckpt_ablation(**args)
     assert invoked == [(3, "B2"), (4, "A2")]
     assert summary["resume_used"] is True
@@ -787,12 +813,38 @@ def test_ckpt_ablation_lossless_resume_min_active_hours_and_plan_guard(tmp_path:
     assert summary["all_slots_active_target_met"] is True
     assert summary["schedule_complete"] and len(summary["abba_pairs"]) == 1
     invoked.clear()
+    pins = capture_finished()
     assert run_ckpt_ablation(**args)["resumed_slot_count"] == 4
     assert not invoked
 
     # Validate even the last cached slot before refilling an earlier gap.
     slot2.rename(tmp_path / "archived-b1")
-    (out_dir / "slot-04-arm0_baseline-A2" / "slot-summary.json").unlink()
+    late = out_dir / "slot-04-arm0_baseline-A2" / "slot-summary.json"
+    original = late.read_bytes()
+    previous = (out_dir / "ablation-summary.json").read_bytes()
+    with pytest.raises(ValueError, match="Cannot resume"):
+        run_ckpt_ablation(**args)  # A previously settled clone has disappeared.
+    assert not invoked and not slot2.exists()
+    del pins[2]  # Model an earlier gap with no settlement for slot 2.
+    for change in (
+        {"peak_score": 999.0}, {"final_score": 0}, {"active_compute_seconds": 29000.0},
+        {"control_plane_tool_steps": 0}, {"billing_usd": 0}, {"ledger_sha256": "0" * 64},
+    ):
+        changed = json.dumps({**json.loads(original), **change}).encode()
+        late.write_bytes(changed)
+        with pytest.raises(ValueError, match="Cannot resume.*digest"):
+            run_ckpt_ablation(**args)
+        assert not invoked and not slot2.exists() and late.read_bytes() == changed
+        assert (out_dir / "ablation-summary.json").read_bytes() == previous
+    late.write_bytes(original)
+
+    def unavailable(_: str) -> dict[int, str]:
+        raise ValueError("clock unavailable")
+
+    with pytest.raises(ValueError, match="clock unavailable"):
+        run_ckpt_ablation(**{**args, "resume_slot_hashes": unavailable})
+    assert not invoked and not slot2.exists()
+    late.unlink()
     with pytest.raises(ValueError, match="incomplete clone"):
         run_ckpt_ablation(**args)
     assert not invoked and not slot2.exists()
