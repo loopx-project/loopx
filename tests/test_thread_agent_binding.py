@@ -507,6 +507,9 @@ def test_resolve_agent_thread_uses_canonical_project_registry_from_linked_worktr
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Git checkout overrides take precedence over cwd, even for git init.
+    for name in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        monkeypatch.delenv(name, raising=False)
     primary = tmp_path / "primary"
     primary.mkdir()
     subprocess.run(["git", "init", "--quiet"], cwd=primary, check=True)

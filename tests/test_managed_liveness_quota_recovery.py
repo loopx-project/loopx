@@ -938,7 +938,8 @@ def test_ts_recovers_zero_effect_pre_dispatch_resume_failed_on_quota_retry_slot(
     for field in ("prior", "preparation_source"):
         for delta in (
             {"started_at": completed_at}, {"automatic_advancement": False}, {"delta_count": 1},
-            {"error_code": "runtime_unavailable"}, {"upstream_turn_id": "started"},
+            {"error_code": "runtime_unavailable"}, {"error_code": "model_auth_unavailable"},
+            {"upstream_turn_id": "started"},
             {"first_event_at": completed_at}, {"response": {}}, {"loopx_request": req},
         ):
             changed = {**basis, field: {**basis[field], **delta}}

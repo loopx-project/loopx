@@ -15,10 +15,11 @@ from ...control_plane.agents.agent_scope_frontier import (
     ready_deferred_successor_reopen_candidate,
 )
 from ...control_plane.quota.effective_action import EffectiveAction
+from ...control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ...control_plane.todos.todo_semantics import advancement_snapshot_digest
 from ...control_plane.turn_driver.loop_controller import (
     ScheduledTurnCheck, ValidatedTurnReceipt, continuation_candidates, continuation_decision, scheduled_turn_followups,
-    resolve_validated_progress_continuation_step,
+    progress_identity, resolve_validated_progress_continuation_step,
 )
 from ...control_plane.work_items.action_selection_contract import action_portfolio_requires_explicit_selection
 from ...control_plane.work_items.work_lane import operator_inbox_capability
@@ -42,7 +43,7 @@ from .managed_retry import (
     completed_native_execution as _completed_native_execution,
     _progress_after_wait, _retry_across_executors, held_choice_ids, next_replan_attempt, progress_after_failed_start,
     progress_after_failed_choice, quota_cooldown_due_ms, quota_recovery_probe, reviewed_worker,
-    recent_automatic_turns, recovery_probe, retained_choice_owner, retry_candidate, scheduled_followup,
+    owns_attempt, recent_automatic_turns, recovery_probe, retained_choice_owner, retry_candidate, scheduled_followup,
     needs_settlement_journal, steered_wait, superseded_stop, task_stop_observation, _owned_execution,
 )
 from .startup_timing import slow_startup
@@ -60,6 +61,7 @@ from .steward_monitor_turns import (
     latest_advancement_attempt,
     resolve_advancement_attempt_id,
 )
+from .steward_turn_common import native_steward_client_id
 
 if TYPE_CHECKING:
     from .managed_history import ManagedHistory
@@ -337,33 +339,6 @@ def _bound_continuation_decision(
     )
 
 
-def _resolve_managed_advancement_operation_id(
-    store: Any,
-    actor: dict[str, Any],
-    todo: dict[str, Any],
-    *,
-    revision: str | None = None,
-    quota_decision: Mapping[str, Any] | None = None,
-    decision_builder: Callable[[str], Mapping[str, Any] | None] | None = None,
-    on_wait: Callable[[bool, Mapping[str, Any] | None], None] | None = None,
-    on_limit: Callable[[int], None] | None = None,
-    recover: Recover | None = None,
-    quota_recover: QuotaRecover | None = None,
-    max_turns: int | None = None, wake_decision: Mapping[str, Any] | None = None,
-    controller: Any = None, index: ManagedHistory | None = None,
-    owner_wake: bool = False,
-) -> str | None:
-    """Delegate bounded validated_progress continuation to control_plane.turn_driver.loop_controller."""
-    return _next_advancement(
-        store, actor, base=revision or advancement_turn_id(todo), todo_ids={str(todo.get("todo_id") or "")},
-        decision_for=lambda _, turn: quota_decision if quota_decision is not None else (
-            decision_builder(turn) if decision_builder is not None else None
-        ), max_turns=max_turns, on_wait=on_wait, on_limit=on_limit,
-        recover=recover, quota_recover=quota_recover, controller=controller, index=index,
-        wake_decision=wake_decision, owner_wake=owner_wake,
-    )
-
-
 def _replan_obligation(guard: Mapping[str, Any]) -> str | None:
     packet = guard.get("replan_action_packet")
     key = packet.get("obligation_id") if isinstance(packet, Mapping) else None
@@ -465,6 +440,7 @@ def _next_advancement(
     effects = {effect for _, effect in prefix.values()}
     if len(keys) != len(prefix) or len(effects) != len(prefix):
         return None
+    session = None
     slots = []
     for step in range(steps):
         if step in prefix:
@@ -473,9 +449,22 @@ def _next_advancement(
         cache: dict[str, Mapping[str, object] | None] = {}
         past = index is not None and index.has_later_attempt(base, step)
         probe = None if past else recover
-        candidate_operation = resolve_advancement_attempt_id(
-            store, actor, operation, cache=cache, controller=controller, recheck=probe if choices else None,
-        )
+        precommit = operation + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
+        # Read back existing progress before considering a new dispatch. A
+        # successful retry does not need permission to retry its parent again.
+        recorded, parents = index.retry_progress(operation, precommit) if index is not None else (None, ())
+        if recorded:
+            for token in parents:
+                client = native_steward_client_id(actor, token)
+                turn = store.turn_for_client(actor["session_id"], client)
+                if not turn or turn.get("client_turn_id") != client:
+                    return None
+                cache[token] = turn
+            candidate_operation = None
+        else:
+            candidate_operation = resolve_advancement_attempt_id(
+                store, actor, operation, cache=cache, controller=controller, recheck=probe if choices else None,
+            )
         if candidate_operation is not None:
             if index is not None and index.missing_attempt_is_gap(base, step, candidate_operation):
                 return None  # A previously discovered successor disappeared.
@@ -484,21 +473,33 @@ def _next_advancement(
             break
         # Include the same bounded retries on later steps as on the first.
         primary = cache.get(operation)
-        precommit_checked = (operation + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX) in cache
+        occupied = not recorded and cache.get(precommit) is not None
         if (index is not None and index.unretried_progress(operation)
                 and (_completed_native_execution(primary) or {}).get("result_kind") == "validated_progress"):
-            # The primary was just re-read. A speculative retry miss scans the entire session.
             latest_op, latest = operation, primary
         else:
             latest_entry = latest_advancement_attempt(store, actor, operation, cache, index=index)
             latest_op, latest = latest_entry if latest_entry is not None else (operation, None)
             if index is not None and index.has_later_quota_retry(operation, latest_op):
                 return None  # The contiguous read stopped before a recorded retry.
+        if recorded:
+            if latest is None or progress_identity(_completed_native_execution(latest) or {}) != recorded:
+                return None  # Discovery changed. Recheck on a fresh wake.
+            probe = None
+        if recorded or (occupied and index is not None):
+            # Occupancy avoids reissuing a retry. It never proves ownership.
+            bound = None if choices else (recorded[2] if recorded else next(iter(todo_ids)))
+            # A failure before dispatch may have no native result of its own.
+            if session is None:
+                session = store.load_session(actor["session_id"]) or {}
+            for token, turn in cache.items():
+                if turn is None:  # First unoccupied quota slot.
+                    continue
+                owner = retained_choice_owner(store, session, actor, turn)
+                if not owns_attempt(owner, turn, token, choices, todo_id=bound):
+                    return None
         if (latest is not None and primary is not None
-                and (latest is primary or (
-                    latest_op == operation + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
-                    and not precommit_checked
-                ))):
+                and (latest is primary or (latest_op == precommit and not occupied))):
             # Read persisted retries even when binding a choice. Only the idle
             # pump can offer a missing attempt, never a read-only recheck.
             retry, resolved = retry_candidate(store, actor, operation, primary, probe)
@@ -546,7 +547,6 @@ def _next_advancement(
     final_recovery = None
     windows = {}
     proof = None
-    session = None
     for i, (first, turn) in enumerate(attempts):
         following = attempts[i + 1][0] if i + 1 < len(attempts) else (
             cache.get(operation) if candidate_operation is not None else None
@@ -736,8 +736,8 @@ def current_advancement_choice(
     active = session.get("active_turn_id")
     index = managed_history(store, actor["session_id"], original, active=active)
     revision = persisted_revisions(store, controller, actor, original, index=index).get(todo_id)
-    return revision is not None and revision == revisions[todo_id] and _resolve_managed_advancement_operation_id(
-        store, actor, row, revision=revision, quota_decision=decision, wake_decision=decision,
+    return revision is not None and revision == revisions[todo_id] and _next_advancement(
+        store, actor, base=revision, todo_ids={todo_id}, decision_for=lambda *_: decision, wake_decision=decision,
         controller=controller, index=index,
     ) is not None
 
@@ -1080,19 +1080,8 @@ def advance_idle_session(
             **drift_facts,
         )
 
-    decision_snapshots: _BoundDecisionSnapshotCache = {}
-
-    def decision_for(todo_id: str, turn_id: str) -> Mapping[str, Any] | None:
-        return _bound_continuation_decision(
-            service.controller, actor=actor, session=session_row,
-            todo_id=todo_id, turn_instance_id=turn_id, allowed_reply_routes=effective_reply_routes,
-            snapshot_cache=decision_snapshots,
-        )
-
     activity = session_row.get("last_activity_at")
     observed = activity if isinstance(activity, str) else None
-    choices: dict[str, str] | None = None
-    bound: str | None = None
     from .managed_history import latest_intake, managed_history
     from .managed_progress import settle_displaced_progress
     from .managed_route import persisted_revisions
@@ -1146,20 +1135,25 @@ def advance_idle_session(
             record_check(service.controller, session, "waiting", **drift_facts)
             return None
     def idle_delegation_replan(*, require_pending: bool = False) -> dict[str, Any] | None:
+        from ...control_plane.goals.goal_frontier.projection import held_review_alternative
         from ...control_plane.quota.live_decision_turn_reads import pending_delegation_revision
 
         revision = pending_delegation_revision(guard, agent) if has_wait else None
-        if require_pending and not revision:
-            return None
-        if not revision:
-            review = material_review(guard)
-            if review is not None:
-                return review
         held = (not _after_reopen and has_frontier_hold and had_open_rows
                 and getattr(service.controller, "registry_path", None) is not None
                 and guard.get("should_run") is True
                 and guard.get("effective_action") == EffectiveAction.NORMAL_RUN.value)
-        digest = advancement_snapshot_digest(all_todos, agent) if held or revision else None
+        if not revision:
+            if require_pending:
+                return None
+            review = material_review(guard)
+            if review is not None or not held:
+                return review
+            if held_review_alternative(
+                guard.get("user_todo_summary"), guard.get("agent_todo_summary"), agent_id=agent,
+            ) is False:
+                return None
+        digest = advancement_snapshot_digest(all_todos, agent)
         if not digest:
             return None
         intake = latest_intake(history, digest, revision) if held else None
@@ -1168,70 +1162,96 @@ def advance_idle_session(
             proof["frontier_revision"] = revision
         return _submit_idle_replan(service, actor, review=proof, intake=intake, observed=observed, cancelled=cancelled)
 
-    # Resolve each slot once. A narrower choice reuses these exact offers.
-    offers: dict[str, str] = {}
+    from ...control_plane.quota.live_decision_turn_reads import read_live_quota_snapshot
+
     select = not displaced and len(rows) > 1 and action_portfolio_requires_explicit_selection(guard)
-    for row in rows:
-        if cancelled():
-            return None
-        tid = str(row["todo_id"])
-        try:
-            candidate = _resolve_managed_advancement_operation_id(
-                service.store, actor, row, revision=revisions[tid], on_wait=retained_wait,
-                recover=recovery_probe(service, actor, todo_id=tid),
-                quota_recover=quota_recovery_probe(service, actor, todo_id=tid),
-                decision_builder=partial(decision_for, tid), controller=service.controller, index=index,
-                wake_decision=guard, owner_wake=owner_wake,
-            )
-        except ValueError:
-            record_check(service.controller, session, "admission_failed", **drift_facts)
-            continue
-        if not candidate:
-            continue
-        if (not select or tid in resumed_choices
-                or ADVANCEMENT_QUOTA_RETRY_PREFIX in candidate
-                or ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX in candidate):
-            offers = {tid: candidate}
-            break
-        offers[tid] = candidate
-    if not offers:
-        return idle_delegation_replan()
 
-    while len(offers) > 1:
-        if cancelled():
-            return None
-        choices = {tid: revisions[tid] for tid in offers}
-        followup: dict[str, Any] = {}
-
-        def retain(operation_id: str, turn: Mapping[str, Any], exhausted: bool,
-                   proof: Mapping[str, Any] | None) -> None:
-            owner = retained_choice_owner(service.store, session_row, actor, turn)
-            followup.update(scheduled_followup(
-                owner, guard, turn, operation=operation_id, choices=choices, exhausted=exhausted,
-                stop_observation=None if exhausted else proof, recovery=proof if exhausted else None,
-            ))
-
-        operation = _next_advancement(
-            service.store, actor, base=choice_operation(choices), todo_ids=set(choices),
-            decision_for=decision_for, on_wait=retained_wait,
-            recover=recovery_probe(service, actor, choices=choices),
-            quota_recover=quota_recovery_probe(service, actor, choices=choices),
-            on_retained=retain, controller=service.controller, choices=choices, index=index,
-            drift_facts=drift_facts, owner_wake=owner_wake,
+    def submit(operation: str, **binding: Any) -> dict[str, Any] | None:
+        accepted, created = service.submit(
+            session, agent_id=agent, operation_id=operation, _automatic=True,
+            _observed_activity_at=observed, **binding,
         )
-        if operation:
-            break
-        retained = followup.get("exclude_todo_id")
-        if retained not in offers:
-            return idle_delegation_replan(require_pending=True)
-        del offers[retained]
-    else:
-        choices = None
-        bound, operation = next(iter(offers.items()))
+        return accepted if created else None
 
-    binding: dict[str, Any] = {"_advancement_choices": choices} if choices else {"todo_id": bound}
-    accepted, created = service.submit(
-        session, agent_id=agent, operation_id=operation, _automatic=True,
-        _observed_activity_at=observed, **binding,
-    )
-    return accepted if created else None
+    def reload() -> _BoundDecisionSnapshotCache:
+        # Don't mix newly assigned work or leases with this wake's history.
+        nonlocal has_wait, has_frontier_hold
+        holds: set[str] = set()
+        if cancelled() or native_agent_todos(service.controller, actor, holds) != all_todos or holds != execution_holds:
+            raise StaleCanonicalQuotaSourceError("managed candidate set changed")
+        has_wait, has_frontier_hold = bool(held), bool(user_action_held)
+        return {}
+
+    def resolve(decision_snapshots: _BoundDecisionSnapshotCache) -> Callable[[], dict[str, Any] | None] | None:
+        def decision_for(todo_id: str, turn_id: str) -> Mapping[str, Any] | None:
+            return _bound_continuation_decision(
+                service.controller, actor=actor, session=session_row,
+                todo_id=todo_id, turn_instance_id=turn_id, allowed_reply_routes=effective_reply_routes,
+                snapshot_cache=decision_snapshots,
+            )
+
+        # Admission probes only. Settlement, inbox delivery and dispatch stay outside the replay.
+        advance = partial(
+            _next_advancement, service.store, actor, decision_for=decision_for, on_wait=retained_wait,
+            controller=service.controller, index=index, owner_wake=owner_wake,
+        )
+        offers: dict[str, str] = {}
+        for row in rows:
+            if cancelled():
+                return None
+            tid = str(row["todo_id"])
+            try:
+                candidate = advance(
+                    base=revisions[tid], todo_ids={tid}, wake_decision=guard,
+                    recover=recovery_probe(service, actor, todo_id=tid),
+                    quota_recover=quota_recovery_probe(service, actor, todo_id=tid),
+                )
+            except StaleCanonicalQuotaSourceError:
+                raise
+            except ValueError:
+                record_check(service.controller, session, "admission_failed", **drift_facts)
+                continue
+            if not candidate:
+                continue
+            if (not select or tid in resumed_choices
+                    or ADVANCEMENT_QUOTA_RETRY_PREFIX in candidate
+                    or ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX in candidate):
+                return partial(submit, candidate, todo_id=tid)
+            offers[tid] = candidate
+
+        while len(offers) > 1:
+            if cancelled():
+                return None
+            choices = {tid: revisions[tid] for tid in offers}
+            followup: dict[str, Any] = {}
+
+            def retain(operation_id: str, turn: Mapping[str, Any], exhausted: bool,
+                       proof: Mapping[str, Any] | None) -> None:
+                owner = retained_choice_owner(service.store, session_row, actor, turn)
+                followup.update(scheduled_followup(
+                    owner, guard, turn, operation=operation_id, choices=choices, exhausted=exhausted,
+                    stop_observation=None if exhausted else proof, recovery=proof if exhausted else None,
+                ))
+
+            operation = advance(
+                base=choice_operation(choices), todo_ids=set(choices), choices=choices, on_retained=retain,
+                recover=recovery_probe(service, actor, choices=choices),
+                quota_recover=quota_recovery_probe(service, actor, choices=choices), drift_facts=drift_facts,
+            )
+            if operation:
+                return partial(submit, operation, _advancement_choices=choices)
+            retained = followup.get("exclude_todo_id")
+            if retained not in offers:
+                return partial(idle_delegation_replan, require_pending=True)
+            del offers[retained]
+        if not offers:
+            return idle_delegation_replan
+        tid, operation = next(iter(offers.items()))
+        return partial(submit, operation, todo_id=tid)
+
+    try:
+        _, dispatch = read_live_quota_snapshot({}, resolve, reload)
+    except StaleCanonicalQuotaSourceError:
+        record_check(service.controller, session, "checking", **drift_facts)
+        return None
+    return dispatch() if dispatch and not cancelled() else None

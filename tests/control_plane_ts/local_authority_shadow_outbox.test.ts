@@ -32,9 +32,11 @@ const GOAL_B = {
 };
 
 test("released Todo manifests replay without rewriting history and allow the next capture", async (t) => {
-  const withoutCreatedAt = ["created_at"];
+  const withoutRecommendation = ["supervise_recommendation"];
+  const withoutCreatedAt = [...withoutRecommendation, "created_at"];
   const withoutMonitorScope = [...withoutCreatedAt, "material_change_scope", "material_change_scope_generations"];
   for (const absent of [
+    withoutRecommendation,
     withoutCreatedAt,
     withoutMonitorScope,
     [...withoutMonitorScope, "completion_receipt_id"],
@@ -70,6 +72,7 @@ test("released Todo manifests replay without rewriting history and allow the nex
     const historicalFields = (history.transactions[1]!.projection.todo_read_model as JsonObject).contract_fields;
     const currentFields = (history.transactions[2]!.projection.todo_read_model as JsonObject).contract_fields as string[];
     assert.ok(currentFields.includes("created_at"));
+    assert.ok(currentFields.includes("supervise_recommendation"));
     assert.deepEqual(historicalFields, currentFields.filter((field) => !absent.includes(field)));
   }
 });

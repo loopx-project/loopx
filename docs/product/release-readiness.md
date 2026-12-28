@@ -1569,6 +1569,16 @@ Keep `--durations-path` unchanged across retries and write `--durations-out` to
 a separate file. A missing or mismatched timing cache causes only that
 group to rerun when recording durations.
 
+For multi-shard runs, each worker records a digest of the collected pytest
+node IDs and the positions of completed cases in that sorted list. The combined
+run must cover each position exactly once. Older shards without this evidence
+run again. If a partition fails this check, stabilize collection across workers
+and rerun without `--resume` before using the timings or receipt.
+
+多分片运行会核对各进程收集的测试 ID 集合，并按排序后的序号检查每项是否恰好执行一次。
+缺少这份证据的旧分片会重新执行。若发现集合不一致、重复或遗漏，先排查各进程的收集差异，
+再去掉 `--resume` 重跑，通过后再使用耗时数据和回执。
+
 Use a separate output directory for each concurrent run. The runner rejects
 a second writer before touching the first run’s receipts. For full-suite
 qualification, `--pytest-arg` accepts reporting options such as

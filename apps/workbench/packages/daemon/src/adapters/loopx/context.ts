@@ -56,22 +56,17 @@ export function goalContextBlock(
   const promptMode: SessionRetrievalPromptMode = !opts.sessionRetrievalEnabled
     ? 'off'
     : (opts.sessionRetrievalPromptMode ?? 'off');
-  if (promptMode === 'passive') {
-    if (peerEligible) {
-      lines.push('同一 Goal 实例中，使用 `loopx-context session locate --scope peers --execute` 查看已授权的对话引用。后续 timeline、search、read-slice 均保留 --scope peers 和返回的会话或执行绑定。');
-    }
-    lines.push('需要查看已派子任务的历史证据时，使用 `loopx-context session locate`。后续 timeline、search、read-slice 保留返回的 --binding-ref。默认预览，加 --execute 只读检索。');
-  } else if (promptMode === 'gated') {
-    const hints = opts.sessionRetrievalGatedHints;
-    if (peerEligible && hints?.peers) {
-      lines.push('同一 Goal 实例中，使用 `loopx-context session locate --scope peers --execute` 查看已授权的对话引用。后续 timeline、search、read-slice 均保留 --scope peers 和返回的会话或执行绑定。');
-    }
-    if (hints?.workers) {
-      lines.push('需要查看已派子任务的历史证据时，使用 `loopx-context session locate --scope workers --execute`。后续 timeline、search、read-slice 保留返回的 --binding-ref。');
-    }
-    if (hints?.handover) {
-      lines.push('需要回查交接前任或前序失败轮次的历史证据时，使用 `loopx-context session locate --scope handover --execute`。后续 timeline、search、read-slice 均保留 --scope handover 和返回的会话或执行绑定。');
-    }
+  const passive = promptMode === 'passive';
+  const hints = promptMode === 'gated' ? opts.sessionRetrievalGatedHints : undefined;
+  if (peerEligible && (passive || hints?.peers)) {
+    lines.push('依赖同一 Goal 的其他会话且摘要不足时，用 `loopx-context session locate --scope peers --execute` 核对已授权的结果。后续 timeline、search、read-slice 保留 --scope peers 和返回的会话或执行绑定。');
+  }
+  if (passive || hints?.workers) {
+    const locate = passive ? 'loopx-context session locate' : 'loopx-context session locate --scope workers --execute';
+    lines.push(`重派子任务前若失败原因不清，用 \`${locate}\` 回查已试方案。后续 timeline、search、read-slice 保留返回的 --binding-ref。${passive ? '默认预览，加 --execute 只读检索。' : ''}`);
+  }
+  if (hints?.handover) {
+    lines.push('接手或反复失败时，若不清楚哪些方案已被排除，用 `loopx-context session locate --scope handover --execute` 回查。后续 timeline、search、read-slice 保留 --scope handover 和返回的会话或执行绑定。');
   }
   lines.push(
     'Goal 的待办、验收和状态由核心维护，这里不要直接改；需要改动时说明你的建议，由用户在 Goal 页确认。',

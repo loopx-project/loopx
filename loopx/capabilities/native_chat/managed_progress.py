@@ -533,8 +533,10 @@ def _settlement_facts(
         basis["observed_effects"] = {
             "writeback": readback.writeback.failure.kind.value if readback.writeback.failure else None,
             "spend": readback.spend.failure.kind.value if readback.spend.failure else None,
+            "phase": readback.replay_phase.value,
+            "run": None if readback.writeback_run is None else _fields(readback.writeback_run, "settlement_identity"),
             "recorded": any(row is not None for row in (
-                readback.writeback_run, readback.writeback_event, readback.spend_run, readback.spend_event,
+                readback.writeback_event, readback.spend_run, readback.spend_event,
                 readback.completion_event, readback.supersede_event,
             )),
         }
