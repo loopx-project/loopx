@@ -633,6 +633,7 @@ def _choice_fixture(count=10):
 
 
 def _choice_payload(root, decision, host="codex-app-server", *, local_member=None):
+    from loopx.cli_commands.context_machine import OpeningRetention
     from loopx.cli_commands.turn_action_selection import _choice_prompt
 
     args = argparse.Namespace(goal_id=decision["goal_id"], agent_id="agent", turn_instance_id="choice", host=host)
@@ -640,7 +641,7 @@ def _choice_payload(root, decision, host="codex-app-server", *, local_member=Non
     if local_member is None:
         local_member = host == "codex-app-server"
     prompt = _choice_prompt(args, decision, root / "registry.json", root, None, automatic_ids=ids,
-                            local_member=local_member)
+                            opening=OpeningRetention() if local_member else None)
     return json.loads(prompt.split("\n", 1)[1])
 
 

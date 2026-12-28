@@ -16,7 +16,6 @@ import math
 import os
 from pathlib import Path
 import re
-import shutil
 import stat
 import subprocess
 import sys
@@ -278,6 +277,7 @@ def _run_independent_scorer(
         "BENCH_CKPT_WORKSPACE": str(workspace),
         "BENCH_CKPT_EXTERNAL_STATE": str(external_state),
         "PYTHONHASHSEED": "0",
+        "PYTHONDONTWRITEBYTECODE": "1",
     }
     started = time.monotonic()
     completed = subprocess.run(
@@ -304,13 +304,15 @@ def _run_independent_scorer(
         raise ValueError(f"Independent scorer must emit a JSON object on stdout: {lines[-1][:200]}") from exc
     if not isinstance(parsed, dict) or "score" not in parsed:
         raise ValueError("Independent scorer JSON output must contain numeric 'score'")
+    if type(parsed.get("passed", True)) is not bool:
+        raise ValueError("Independent scorer passed must be boolean")
     score = parsed["score"]
     if type(score) not in (int, float) or not math.isfinite(float(score)):
         raise ValueError(f"Independent scorer returned non-finite score: {score!r}")
     return {
         "score": float(score),
         "metrics": parsed.get("metrics") if isinstance(parsed.get("metrics"), dict) else {},
-        "passed": bool(parsed.get("passed", True)),
+        "passed": parsed.get("passed", True),
         "elapsed_seconds": round(elapsed, 6),
         "raw_output_sha256": hashlib.sha256(lines[-1].encode("utf-8")).hexdigest(),
     }
@@ -759,32 +761,44 @@ def restore_bench_ckpt(
     verified = verify_bench_ckpt(checkpoint_root, expected_sha256=expected_sha256)
 
     destination.mkdir(mode=0o700)
-    materialized = destination / "materialized"
-    effect_runtime_result(
-        "runtime.checkpoint_artifacts",
-        {
-            "action": "materialize",
-            "root": str(checkpoint_root),
-            "expected_sha256": expected_sha256,
-            "destination": str(materialized),
-        },
-        timeout=120,
-        retry_safe=False,
-        large_local_snapshot=True,
-    )
-
-    workspace_dst = destination / "workspace"
-    external_dst = destination / "external_state"
-    session_dst = destination / "native_session"
-    loopx_dst = destination / "loopx_state"
-    shutil.copytree(materialized / "components" / "workspace", workspace_dst, symlinks=False)
-    shutil.copytree(materialized / "components" / "external_state", external_dst, symlinks=False)
-    shutil.copytree(materialized / "components" / "native_session", session_dst, symlinks=False)
-    shutil.copytree(materialized / "components" / "loopx_state", loopx_dst, symlinks=False)
-
     effective_clone_id = clone_id or f"{mode}-{hashlib.sha256(str(destination).encode()).hexdigest()[:12]}"
     if not _SAFE_TOKEN_RE.fullmatch(effective_clone_id):
         raise ValueError("clone_id must be a valid identifier")
+
+    with clone_exclusive_lock(destination), tempfile.TemporaryDirectory(dir=destination) as staging:
+        materialized = Path(staging) / "materialized"
+        effect_runtime_result(
+            "runtime.checkpoint_artifacts",
+            {
+                "action": "materialize",
+                "root": str(checkpoint_root),
+                "expected_sha256": expected_sha256,
+                "destination": str(materialized),
+            },
+            timeout=120,
+            retry_safe=False,
+            large_local_snapshot=True,
+        )
+
+        # Score the exact TS materialization, then recheck its sealed witness before
+        # making any of those directories available as a working clone.
+        components = materialized / "components"
+        score_receipt = verified["manifest"]["point_metadata"]["score_receipt"]
+        expected_score = verified["score"]
+        paths = {"workspace": components / "workspace", "external_state": components / "external_state"}
+        restored_score = _run_independent_scorer(
+            _materialize_scorer_argv(score_receipt["scorer_template_argv"], **paths),
+            **paths, timeout_seconds=scorer_timeout_seconds,
+        )
+        verify_bench_ckpt(materialized, expected_sha256=expected_sha256)
+        if (restored_score["score"] != expected_score
+                or restored_score["passed"] is not score_receipt["passed"]):
+            raise ValueError(
+                f"clean_restore_score_mismatch: expected={expected_score!r}/{score_receipt['passed']!r} "
+                f"observed={restored_score['score']!r}/{restored_score['passed']!r}"
+            )
+        for name in ("workspace", "external_state", "native_session", "loopx_state"):
+            (components / name).rename(destination / name)
 
     barrier_payload = {
         "schema_version": "bench_ckpt_effect_barrier_v0",
@@ -816,36 +830,15 @@ def restore_bench_ckpt(
     binding_path.write_text(json.dumps(binding_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     binding_path.chmod(0o600)
 
-    score_receipt = verified["manifest"]["point_metadata"]["score_receipt"]
-    scorer_argv = _materialize_scorer_argv(
-        list(score_receipt["scorer_template_argv"]),
-        workspace=workspace_dst,
-        external_state=external_dst,
-    )
-    with clone_exclusive_lock(destination):
-        restored_score = _run_independent_scorer(
-            scorer_argv,
-            workspace=workspace_dst,
-            external_state=external_dst,
-            timeout_seconds=scorer_timeout_seconds,
-        )
-
-    expected_score = float(verified["score"])
-    exact_match = restored_score["score"] == expected_score
-    if not exact_match:
-        raise ValueError(
-            f"clean_restore_score_mismatch: expected={expected_score!r} observed={restored_score['score']!r}"
-        )
-
     return {
         "ok": True,
         "clone_id": effective_clone_id,
         "mode": mode,
         "destination": str(destination),
-        "workspace": str(workspace_dst),
-        "external_state": str(external_dst),
-        "loopx_state": str(loopx_dst),
-        "native_session": str(session_dst),
+        "workspace": str(destination / "workspace"),
+        "external_state": str(destination / "external_state"),
+        "loopx_state": str(destination / "loopx_state"),
+        "native_session": str(destination / "native_session"),
         "checkpoint_sha256": expected_sha256,
         "visible_history_sha256": verified["visible_history_sha256"],
         "expected_score": expected_score,

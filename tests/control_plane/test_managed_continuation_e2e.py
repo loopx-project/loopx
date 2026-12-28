@@ -18,8 +18,9 @@ from test_original_task_entry import (
 @pytest.mark.parametrize("storage_provider", ["file", "sqlite"])
 @pytest.mark.parametrize("mode", [
     "bound-contract", "legacy-contract", "persistent-contract",
-    "delayed", "delayed-choice", "observed-quota", "repeated-quota", "selected-quota", "selected-contract", "rejected-retry", "retry-contract",
-    "single", "repaired", "alternate", "ambiguous", "stale", "retained", "independent", "new-wait", "manual", "resume-choice", "resume-one",
+    "delayed", "delayed-choice", "delayed-auth", "delayed-auth-choice", "observed-quota", "repeated-quota",
+    "selected-quota", "selected-contract", "selected-timeout", "rejected-retry", "retry-contract",
+    "single", "repaired", "alternate", "ambiguous", "stale", "selection-race", "retained", "independent", "new-wait", "manual", "resume-choice", "resume-one",
     "choose-after-wait", "choose-after-limit", "recovered-limit", "choose-after-gate", "all-waits", "single-after-wait", "single-after-gate",
     "selection-gap", "selection-gap-intervening", "legacy-choice-gate", "resume-changed", "resume-reselected", "resume-agent",
 ])
@@ -42,9 +43,10 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     legacy_gate = mode == "legacy-choice-gate"
     if legacy_gate:
         mode = "single-after-gate"
-    delayed = mode in ("delayed", "delayed-choice")
+    delayed = mode in ("delayed", "delayed-choice", "delayed-auth", "delayed-auth-choice")
+    preparation_error = "model_auth_unavailable" if mode in ("delayed-auth", "delayed-auth-choice") else "resume_failed"
     if delayed:
-        mode = "single" if mode == "delayed" else "alternate"
+        mode = "alternate" if mode.endswith("-choice") else "single"
     bound_contract = mode in ("bound-contract", "legacy-contract", "persistent-contract")
     single = bound_contract or mode in ("observed-quota", "repeated-quota", "single", "resume-one", "repaired")
     waited = mode in ("resume-one", "resume-choice", "choose-after-wait")
@@ -194,6 +196,8 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         if policy["type"] == "workspaceWrite":
             if bound_contract:
                 assert "A rejected reply does not undo work" in prompt
+            if mode == "selected-timeout" and len(dispatches) == 2:
+                raise TimeoutError("Worker timed out")
             writes = sum(s == "workspaceWrite" for _, s in dispatches)
             if (bound_contract and (mode == "persistent-contract" or writes <= (2 if mode == "legacy-contract" else 1))
                     or (mode, len(dispatches)) in (("selected-contract", 2), ("retry-contract", 4))):
@@ -259,6 +263,19 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
 
     monkeypatch.setattr(CodexAppServerAdapter, "start_native_task_turn", answer)
 
+    if mode == "selection-race":
+        from loopx.cli_commands import turn_action_selection
+        from loopx.control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
+
+        original_read = turn_action_selection.resolve_turn_read
+
+        def lose_snapshot(read_owner):
+            if len(dispatches) == 1:
+                raise StaleCanonicalQuotaSourceError("Concurrent update after selection")
+            return original_read(read_owner)
+
+        monkeypatch.setattr(turn_action_selection, "resolve_turn_read", lose_snapshot)
+
     if mode == "manual":
         status, accepted = request(f"/api/chat/sessions/{sid}/native-turn", {"agent_id": "codex", "operation_id": "manual"})
         assert status == 202
@@ -311,7 +328,7 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
 
         def unavailable(*args, accepted_turn_id, **kwargs):
             rejected.append(accepted_turn_id)
-            raise CodexChatAgentError("session unavailable", error_code="resume_failed", gate=None)
+            raise CodexChatAgentError("session unavailable", error_code=preparation_error, gate=None)
 
         with monkeypatch.context() as patch:
             patch.setattr(controller, "_ensure_adapter_locked", unavailable)
@@ -391,6 +408,27 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     expected_bound = todo_id if single else None
     assert first["loopx_request"]["todo_id"] == expected_bound
     first_done = controller.wait_for_turn(session_id=sid, turn_id=first["turn_id"], timeout_sec=20)
+    if mode == "selection-race":
+        from loopx.capabilities.native_chat import steward_monitor_turns
+
+        failed = first_done["response"]["native_loopx"]
+        assert failed["error_code"] == "quota_canonical_source_changed"
+        assert failed["agent_selection"]["todo_id"] == choices[0]
+        assert failed["effects"] == dict(host_invoked=True, state_written=False,
+                                         quota_spent=False, scheduler_acknowledged=False)
+        assert not list((runtime / "goals/cart-repair/turns").glob("*.json"))
+        monkeypatch.setattr(turn_action_selection, "resolve_turn_read", original_read)
+        monkeypatch.setattr(steward_monitor_turns, "ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS", 0)
+        controller._steward_monitor_next_check.clear()
+        retry, = pump_managed_session_monitors(controller)
+        assert retry["client_turn_id"] == first["client_turn_id"] + ".precommit-retry"
+        assert retry["loopx_request"]["advancement_choices"] == first["loopx_request"]["advancement_choices"]
+        done = controller.wait_for_turn(session_id=sid, turn_id=retry["turn_id"], timeout_sec=20)
+        result = done["response"]["native_loopx"]
+        assert result["receipt"]["lineage"]["todo_id"] == choices[1] != choices[0]
+        assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
+        assert [scope for _, scope in dispatches] == ["readOnly", "readOnly", "workspaceWrite"]
+        return
     if mode == "independent":
         # A retained third attempt must leave space for the fourth sibling.
         assert set(offers[0]) == set(ids["todo_ids"]) - {retained_id}, offers
@@ -446,7 +484,7 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         choices.append(choices[0])
         _check_choice_retry(controller, first_done, dispatches, monkeypatch, mode)
         return
-    if mode in ("observed-quota", "repeated-quota", "selected-quota", "selected-contract"):
+    if mode in ("observed-quota", "repeated-quota", "selected-quota", "selected-contract", "selected-timeout"):
         from datetime import datetime
 
         from loopx.capabilities.native_chat import managed_goal_continuation, managed_retry
@@ -457,7 +495,8 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         if mode == "selected-contract":
             assert failed["validation_stage"] == "host_result_contract"
             assert "vision_unchanged_reason exceeds" in failed["reason"]
-            assert managed_retry.quota_cooldown_due_ms(first_done) is None
+        elif mode == "selected-timeout":
+            assert failed["host_failure"]["kind"] == "executor_timeout"
         else:
             assert failed["error_code"] == "quota_exhausted"
         selected = ids["todo_ids"][-1]
@@ -466,10 +505,10 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
             assert failed["effects"]["state_written"] is True
         else:
             complete_sibling(ids["todo_ids"][0], selected)
-        delay = 60_000 if mode == "selected-contract" else 7_200_000
+        quota = mode in ("observed-quota", "repeated-quota", "selected-quota")
+        delay = 7_200_000 if quota else 60_000
         due = int(datetime.fromisoformat(first_done["completed_at"]).timestamp() * 1000) + delay
-        if mode != "selected-contract":
-            assert managed_retry.quota_cooldown_due_ms(first_done) == due
+        assert managed_retry.quota_cooldown_due_ms(first_done) == (due if quota else None)
         now = due - 1
         clock = SimpleNamespace(time_ns=lambda: now * 1_000_000)
         monkeypatch.setattr(managed_retry, "time", clock)
@@ -524,8 +563,9 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         request_row = first["loopx_request"]
         revision = request_row["advancement_choices"][selected]
         history = managed_history(controller.store, sid, {selected: revision})
-        assert managed_retry._indexed_progress(
-            controller.store, request_row["actor"], selected, first_done, None, controller, history, revision=revision,
+        assert managed_retry.progress_after_failed_choice(
+            controller, controller.store, request_row["actor"], request_row["advancement_choices"],
+            first["client_turn_id"].removeprefix("managed."), first_done, None, index=history,
         )
         assert corrections == (["readOnly"] if mode == "selected-contract" else [])
         assert [scope for _, scope in dispatches] == ["readOnly", "workspaceWrite", *corrections, "workspaceWrite"]

@@ -1931,7 +1931,7 @@ def test_oar_adapter_emits_structured_work_steps_and_supports_live_image_steerin
 
 def test_slow_startup_records_only_timing_on_success_and_failure(monkeypatch, caplog):
     from types import SimpleNamespace
-    from loopx.capabilities.native_chat import startup_timing
+    from loopx.control_plane.runtime import startup_timing
 
     wall = iter([0, 4_999_999_999, 0, 5_000_000_000, 0, 9_000_000_000])
     cpu = iter([0, 0, 9_000_000, 0, 4_000_000])
@@ -1947,6 +1947,6 @@ def test_slow_startup_records_only_timing_on_success_and_failure(monkeypatch, ca
         with startup_timing.slow_startup("adapter_prepare"):
             raise ValueError("private")
     assert caplog.messages == [
-        "Slow Chat startup stage=replan_history end_ms=10000 elapsed_ms=5000 thread_cpu_ms=9 returned=True",
-        "Slow Chat startup stage=adapter_prepare end_ms=10000 elapsed_ms=9000 thread_cpu_ms=4 returned=False",
+        "Slow LoopX startup stage=replan_history end_ms=10000 elapsed_ms=5000 thread_cpu_ms=9 returned=True",
+        "Slow LoopX startup stage=adapter_prepare end_ms=10000 elapsed_ms=9000 thread_cpu_ms=4 returned=False",
     ]

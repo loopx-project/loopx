@@ -355,10 +355,11 @@ def _public_boundary_changed_files_run(
             unreadable_files = [str(item) for item in boundary.get("unreadable_files") or []]
             missing_roots = [str(item) for item in boundary.get("missing_scan_roots") or []]
             warnings = [str(item) for item in boundary.get("warnings") or []]
+            credential_refs = [str(item) for item in boundary.get("credential_reference_hits") or []]
             complete_ok = bool(boundary.get("ok")) and not (
                 unreadable_directories or unreadable_files or missing_roots
             )
-            label = "completed with warnings" if warnings else "clean"
+            label = "completed with warnings" if warnings or credential_refs else "clean"
             check.update(
                 {
                     "status": "passed" if complete_ok else "failed",
@@ -370,13 +371,14 @@ def _public_boundary_changed_files_run(
                         else ""
                     ),
                     "stderr_tail": "\n".join(dict.fromkeys(
-                        hits + warnings + unreadable_files + unreadable_directories + missing_roots
+                        hits + warnings + credential_refs + unreadable_files + unreadable_directories + missing_roots
                     ))[-800:],
                     "boundary": {
                         "scanned_files": boundary.get("scanned_files"),
                         "skipped_private_state_files": boundary.get("skipped_private_state_files"),
                         "allowed_hits": boundary.get("allowed_hits"),
                         "hit_count": len(hits),
+                        "credential_reference_count": len(credential_refs),
                         "unreadable_directory_count": len(unreadable_directories),
                     },
                 }

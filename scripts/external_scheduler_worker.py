@@ -457,37 +457,17 @@ def _host_retry_replan(state: dict[str, Any], payload: dict[str, Any],
 
 
 def _qualified_retryable_turn_host_failure(raw_failure: Any) -> dict[str, Any] | None:
-    """Validate a Turn host_failure record via the TS owner and require remaining retry budget."""
-    if not isinstance(raw_failure, dict):
-        return None
-    from loopx.control_plane.turn_driver.host_failure import normalize_host_failure_record
+    from loopx.control_plane.turn_driver.host_failure import host_failure_retry_available
 
     try:
-        normalized = normalize_host_failure_record(raw_failure)
+        if isinstance(raw_failure, dict) and host_failure_retry_available(raw_failure):
+            return {"attempt": raw_failure["attempt"], "backoff_seconds": raw_failure["retry"]["backoff_seconds"]}
     except (RuntimeError, TypeError, ValueError):
-        return None
-    if normalized.get("retryable") is not True:
-        return None
-    retry = _mapping(normalized.get("retry"))
-    try:
-        attempt_num = int(normalized["attempt"])
-        max_attempts = int(retry["max_attempts"])
-        backoff_seconds = int(retry["backoff_seconds"])
-    except (KeyError, TypeError, ValueError):
-        return None
-    if attempt_num < 1 or attempt_num >= max_attempts or backoff_seconds < 1:
-        return None
-    return {
-        "attempt": attempt_num,
-        "max_attempts": max_attempts,
-        "backoff_seconds": backoff_seconds,
-    }
+        pass
+    return None
 
 
-def _uncommitted_replan_resumable_turn(
-    result: CappedProcessResult, attempt: dict[str, Any],
-) -> tuple[str, int | None] | None:
-    """Qualify a wrapped mode=turn uncommitted validation or retryable host failure carrying resume_turn_key."""
+def _uncommitted_turn(result: CappedProcessResult) -> dict[str, Any] | None:
     if result.failure_kind is not None or result.returncode != 1:
         return None
     try:
@@ -506,17 +486,54 @@ def _uncommitted_replan_resumable_turn(
     turn_exec = payload["turn_execution"]
     effects = _mapping(turn_exec.get("effects"))
     spend_count = turn_exec.get("quota_slot_spend_count")
-    resume_key = turn_exec.get("resume_turn_key")
-    result_kind = turn_exec.get("result_kind")
     if (turn_exec.get("schema_version") != "loopx_turn_execution_v0"
             or turn_exec.get("ok") is not False
             or turn_exec.get("status") != "failed"
+            or turn_exec.get("reason") == "codex_cli_stop_unconfirmed"
             or type(spend_count) is not int or spend_count != 0
             or effects.get("state_written") is not False
             or effects.get("quota_spent") is not False
-            or effects.get("scheduler_acknowledged") is not False
-            or not isinstance(resume_key, str)
-            or not _ENVELOPED_TURN_KEY_RE.fullmatch(resume_key)):
+            or effects.get("scheduler_acknowledged") is not False):
+        return None
+    return turn_exec
+
+
+def _turn_work_host_failure_backoff(result: CappedProcessResult) -> int | None:
+    from loopx.control_plane.effect_runtime import effect_runtime_result
+
+    turn = _uncommitted_turn(result)
+    if not turn or turn.get("result_kind") != "host_failure":
+        return None
+    # Forward only the public failure projection. A delay grants no replay.
+    fields = ("status", "result_kind", "error_code", "host_failure", "quota_reset_seconds")
+    try:
+        delay = effect_runtime_result("quota.cooldown", {"turn": {k: turn.get(k) for k in fields}})
+    except (RuntimeError, ValueError, TypeError):
+        return None
+    return delay if type(delay) is int and delay > 0 else None
+
+
+def _turn_work_cooldown_identity(payload: dict[str, Any], args: argparse.Namespace) -> dict[str, Any] | None:
+    todo = _mapping(payload.get("selected_todo")).get("todo_id")
+    if not isinstance(todo, str) or not todo.strip():
+        return None
+    try:
+        scope = _admission_scope(payload, args)
+    except ValueError:
+        return None
+    return {**scope, "effective_action": payload.get("effective_action"), "todo_id": todo}
+
+
+def _uncommitted_replan_resumable_turn(
+    result: CappedProcessResult, attempt: dict[str, Any],
+) -> tuple[str, int | None] | None:
+    """Qualify a wrapped mode=turn uncommitted validation or retryable host failure carrying resume_turn_key."""
+    turn_exec = _uncommitted_turn(result)
+    if not turn_exec:
+        return None
+    resume_key = turn_exec.get("resume_turn_key")
+    result_kind = turn_exec.get("result_kind")
+    if not isinstance(resume_key, str) or not _ENVELOPED_TURN_KEY_RE.fullmatch(resume_key):
         return None
     if attempt.get("turn_key") is not None and resume_key != attempt["turn_key"]:
         return None
@@ -541,8 +558,7 @@ def _uncommitted_replan_resumable_turn(
                 or receipt.get("failed_phase") != "validation"):
             return None
     elif result_kind == "host_failure":
-        if (turn_exec.get("reason") == "codex_cli_stop_unconfirmed"
-                or receipt.get("result_kind") != "host_failure"
+        if (receipt.get("result_kind") != "host_failure"
                 or receipt.get("failed_phase") != "host_execute"
                 or receipt.get("completed_phases") != []):
             return None
@@ -1154,6 +1170,8 @@ def _run_worker_locked(
                 wake_failure_kind = None
                 wake_failed = False
                 wake_stderr_tail = ""
+                work_identity: dict[str, Any] | None = None
+                turn_host_retry_backoff: int | None = None
                 if args.wake_cmd:
                     environment = None
                     handoff = None
@@ -1200,20 +1218,25 @@ def _run_worker_locked(
                         _log("status=replan_outcome_unknown next=use_original_host_recovery "
                              "goal_complete=false new_wake=false")
                         return 2
-                    if not host_guard and retry_replan is not None:
-                        replan_delay = max(
-                            0.0, float(retry_replan.get("not_before") or 0.0) - clock()
-                        )
-                        if replan_delay > 0:
-                            _log(
-                                f"status=host_failure_backoff seconds={replan_delay:.3f} new_wake=false"
-                            )
+                    attempt = retry_replan if retry_replan is not None else _replan_attempt(payload, args)
+                    work_identity = (
+                        _turn_work_cooldown_identity(payload, args)
+                        if not host_guard and attempt is None
+                        else None
+                    )
+                    cooldown = _mapping(state.get("turn_work_backoff"))
+                    deadline = (retry_replan or {}).get("not_before")
+                    if work_identity and cooldown.get("work_identity") == work_identity:
+                        deadline = cooldown.get("not_before")
+                    if not host_guard and type(deadline) in (float, int) and math.isfinite(deadline):
+                        delay = deadline - clock()
+                        if delay > 0:
+                            _log(f"status=host_failure_backoff seconds={delay:.3f} new_wake=false")
                             if once:
                                 return 2
-                            sleep(min(replan_delay, 60.0))
+                            sleep(min(delay, 60.0))
                             retry_after_error = True
                             break
-                    attempt = retry_replan if retry_replan is not None else _replan_attempt(payload, args)
                     if attempt is not None:
                         attempts = state.setdefault("replan_attempts", [])
                         original = next((previous for previous in attempts
@@ -1284,7 +1307,6 @@ def _run_worker_locked(
                             observation_unavailable = True
                     wake_failed = (wake_failure_kind is not None or wake_rc != 0
                                    or failure is not None or observation_unavailable)
-                    turn_host_retry_backoff: int | None = None
                     if attempt is not None:
                         # The transport observation follows the guarded Host check.
                         # Acknowledgement and spend still belong to original settlement.
@@ -1323,6 +1345,8 @@ def _run_worker_locked(
                             _save_state(state_path, state)
                             if attempt["status"] == "unknown":
                                 _observe_worker_replan(payload, args, attempt, "replan_outcome_unknown")
+                    elif not host_guard and not expected_stop and wake_failed:
+                        turn_host_retry_backoff = _turn_work_host_failure_backoff(wake_result)
                     if observation_unavailable:
                         # Keep the original started Host and its pending witness for reconciliation.
                         _log("status=host_failure_hold kind=unknown reason=host_observation_unavailable "
@@ -1332,6 +1356,8 @@ def _run_worker_locked(
                         _log(f"status=wake_requested_stop wake_rc={wake_rc}")
                         if host_guard:
                             state["host_attempt"].update(status="stopped", stop_exit_code=wake_rc)
+                        else:
+                            state.pop("turn_work_backoff", None)
                         save({
                             "reset_token": decision.reset_token, "unchanged_count": 0,
                             **({"last_wake_rc": wake_rc, "last_wake_status": "wake_requested_stop"}
@@ -1366,6 +1392,15 @@ def _run_worker_locked(
                     + (f" stderr_tail={shlex.quote(wake_stderr_tail)}" if wake_stderr_tail else "")
                 )
                 if wake_failed:
+                    effective_backoff = max(5, int(args.error_backoff_seconds), turn_host_retry_backoff or 0)
+                    if not host_guard:
+                        if work_identity is not None and turn_host_retry_backoff is not None:
+                            state["turn_work_backoff"] = {
+                                "work_identity": work_identity,
+                                "not_before": clock() + effective_backoff,
+                            }
+                        else:
+                            state.pop("turn_work_backoff", None)
                     save({
                             "reset_token": decision.reset_token,
                             "unchanged_count": unchanged_count,
@@ -1382,18 +1417,24 @@ def _run_worker_locked(
                     if host_guard:
                         retry_after_error = True
                         break
-                    effective_backoff = max(
-                        5,
-                        int(args.error_backoff_seconds),
-                        int(turn_host_retry_backoff or 0),
-                    )
                     _log(
                         "status=wake_failed_backoff "
                         f"backoff_seconds={effective_backoff}"
                     )
-                    sleep(effective_backoff)
+                    sleep(
+                        min(float(effective_backoff), 60.0)
+                        if work_identity is not None and turn_host_retry_backoff is not None
+                        else effective_backoff
+                    )
                     retry_after_error = True
                 else:
+                    if (work_identity is not None
+                            and _mapping(state.get("turn_work_backoff")).get("work_identity") == work_identity):
+                        state.pop("turn_work_backoff", None)
+                        save({
+                            "reset_token": decision.reset_token,
+                            "unchanged_count": 0,
+                        })
                     unchanged_count = 0
                     wake_completed = bool(args.wake_cmd)
                 break

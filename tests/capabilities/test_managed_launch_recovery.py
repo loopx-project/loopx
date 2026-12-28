@@ -69,7 +69,10 @@ def test_ended_worker_before_native_context_recovers_once(steward, tmp_path, mon
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("event_saved", [False, True])
-def test_lost_chat_reply_advances_only_from_original_settlement(steward, tmp_path, monkeypatch, provider, event_saved):
+@pytest.mark.parametrize("portfolio", [False, True])
+def test_lost_chat_reply_advances_only_from_original_settlement(
+    steward, tmp_path, monkeypatch, provider, event_saved, portfolio,
+):
     from loopx.capabilities.native_chat import managed_progress
     from loopx.chat.runtime import WORKER_EXITED_CODE
     from loopx.managed_runtime.session_poll import idle_for_poll
@@ -77,6 +80,11 @@ def test_lost_chat_reply_advances_only_from_original_settlement(steward, tmp_pat
     store, runtime, *_ = steward
     service, sid, owner, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider, checkpoint=True)
     actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+    if portfolio:
+        from test_managed_displaced_progress import _add_sibling, _select_task
+
+        sibling = _add_sibling(runtime, actor)
+        _select_task(monkeypatch, task)
     before = _start_count(capture)
     append = store.append_event
     run = runtime._run_turn
@@ -119,6 +127,31 @@ def test_lost_chat_reply_advances_only_from_original_settlement(steward, tmp_pat
 
     assert recover(loopx_request={**prior["loopx_request"], "todo_id": "other"}) is None
     assert recover(_automatic_continuation=False) is None
+    if portfolio:
+        request = prior["loopx_request"]
+        offered = request["advancement_choices"]
+        assert set(offered) == {task, sibling} and original["agent_selection"]["todo_id"] == task
+        # Keeping the revision digest alone cannot authenticate another task.
+        replaced = {sibling: offered[sibling], "todo_other": offered[task]}
+        assert recover(loopx_request={**request, "advancement_choices": replaced}) is None
+        changed = {**offered, sibling: "advancement." + "0" * 40}
+        assert recover(loopx_request={**request, "advancement_choices": changed}) is None
+        with monkeypatch.context() as mismatch:
+            read_journal = managed_progress.load_turn_journal
+
+            def wrong_selection(path):
+                journal = read_journal(path)
+                journal["plan"]["work_contract"]["action_selection_qualification"]["requested_todo_id"] = sibling
+                return journal
+
+            mismatch.setattr(managed_progress, "load_turn_journal", wrong_selection)
+            assert recover() is None
+        if event_saved:
+            with monkeypatch.context() as mismatch:
+                wrong = {**original, "agent_selection": {"host_invoked": True, "todo_id": sibling}}
+                altered = [{**e, "payload": wrong} if e["kind"] == "native_loopx.result" else e for e in events]
+                mismatch.setattr(store, "recovery_events", lambda *a, **k: altered)
+                assert recover() is None
     with monkeypatch.context() as missing:
         missing.setattr(managed_progress, "find_loopx_turn_key_by_instance", lambda *a, **k: None)
         assert recover() is None
@@ -140,6 +173,8 @@ def test_lost_chat_reply_advances_only_from_original_settlement(steward, tmp_pat
     assert _start_count(capture) == before + 1
     following = continuation.advance_idle_session(service, actor)
     assert following["client_turn_id"] == prior["client_turn_id"] + ".progress.1"
+    if portfolio:
+        assert following["loopx_request"]["advancement_choices"] == offered
     next_result = finish(runtime, following)["response"]["native_loopx"]
     assert next_result["receipt"]["settlement_effect_id"] != original["receipt"]["settlement_effect_id"]
     assert recover()["receipt"] == original["receipt"]

@@ -120,7 +120,6 @@ from .settlement_precedence import (
     _execution_obligation as _execution_obligation,
     _resolve_external_evidence_observation,
     deferred_receipt_bound_skip_fields,
-    reference_duplicate_fallback_guidance as reference_duplicate_fallback_guidance,
     settled_replay_fields,
     apply_settled_monitor_precedence,
     HEARTBEAT_SETTLED_REPLAY_REASON,
@@ -1021,6 +1020,7 @@ def _resolve_quota_should_run_route(
                     external_evidence_observation=external_evidence_observation,
                 ),
                 monitor_debt_active=prepared.monitor_debt_arbitration.get("active") is True,
+                held_frontier_reviewed=prepared.held_frontier_reviewed and normal_delivery_allowed,
             )
         )
         had_frontier_before_alert = agent_scope_frontier is not None

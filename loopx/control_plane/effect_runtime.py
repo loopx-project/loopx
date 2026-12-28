@@ -31,6 +31,7 @@ from ..file_lock import (
     process_is_alive,
 )
 from .content_digest import BARE_SHA256_PATTERN
+from .runtime.startup_timing import observe_exchange
 from .runtime.child_reaper import (
     linux_thread_group_is_zombie as _linux_thread_group_is_zombie,
     reap_exited_runtime_child as _reap_exited_runtime_child,
@@ -896,6 +897,7 @@ def _request_with_info(
                     raise EffectRuntimeResponseAmbiguous(method, timeout=response_timeout or timeout) from exc
         finally:
             elapsed = time.monotonic() - started
+            observe_exchange(elapsed)
             if response_timeout is not None and elapsed >= 5.0:
                 logging.getLogger(__name__).warning(
                     "Slow local Effect read method=%s elapsed_ms=%d", method, elapsed * 1000,

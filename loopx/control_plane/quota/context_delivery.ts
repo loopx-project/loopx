@@ -5,7 +5,7 @@ import {parseExactGoalRef} from "../goals/goal_instance_identity.ts";
 import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import {TURN_ENVELOPE_BUDGET_BYTES} from "./turn_envelope_budget.ts";
 import {capturedOutcomeSelection, isRoutineNormalRun} from "./turn_envelope_scoping.ts";
-import {isReusablePeerDigest} from "../goals/peer_coordination_digest.ts";
+import {isReusablePeerDigest} from "../goals/peer_digest_contract.ts";
 import {GOAL_OUTCOMES_SCHEMA} from "../goals/outcome_requirements.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {jsonObject, requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
@@ -255,6 +255,49 @@ const MANAGED_REUSABLE_TASK_KEYS = new Set([
   "context_details", "context_reference_instruction", "capability_gate",
   "task_orchestration_contract", "execution_policy", "todo_backlog_hygiene",
 ]);
+
+/** Keep intent readable without the baseline. Only verified task navigation
+ * can select an outcome. Its evidence and peer history stay reusable. */
+function intentPaths(context: JsonObject, surface: Surface): Path[] {
+  if (surface === "managed_inbox") return [];
+  const prefix = surface === "managed_model_input" ? ["request", "task_context"] : [];
+  const descend = (root: JsonObject, path: string[]) =>
+    path.reduce<JsonObject | null>((row, key) => jsonObject(row?.[key]), root);
+  const task = descend(context, prefix);
+  if (!task) return [];
+  const paths: Path[] = [];
+  const pin = (path: Path, row: unknown, fields: string[]) => {
+    const value = jsonObject(row);
+    if (value) for (const key of fields) if (Object.hasOwn(value, key)) paths.push([...path, key]);
+  };
+  const horizon = surface === "turn_envelope" ? ["action", "planning_horizon"] : ["planning_horizon"];
+  for (const carrier of [horizon, ["autonomous_replan_obligation", "replan_context"]]) {
+    pin([...prefix, ...carrier, "core_goal"], descend(task, carrier)?.core_goal,
+      ["objective", "objective_missing", "objective_source", "objective_revision", "objective_digest"]);
+  }
+  const work = surface === "work_context" ? [] : surface === "turn_envelope" ? ["work_context"]
+    : ["interaction_contract", "agent_channel", "work_context"];
+  const sources = descend(task, work)?.sources;
+  if (Array.isArray(sources)) sources.forEach((entry, index) => {
+    const source = jsonObject(entry);
+    if (source?.source !== "goal_acceptance") return;
+    const content = jsonObject(source.content);
+    if (content?.ok === false || content?.read_complete === false
+        || (content?.status != null && content.status !== "loaded")) return;
+    const contract = jsonObject(content?.goal_acceptance_contract);
+    const base = [...prefix, ...work, "sources", index, "content", "goal_acceptance_contract"];
+    pin([...base, "goal_objective"], contract?.goal_objective, ["objective", "revision", "digest"]);
+    const rows = jsonObject(contract?.outcome_requirements)?.outcomes;
+    const selected = capturedOutcomeSelection(task, source);
+    if (!Array.isArray(rows) || !selected?.expanded) return;
+    const {ids, expanded} = selected;
+    ids.forEach((id, i) => {
+      if (expanded.has(id)) pin([...base, "outcome_requirements", "outcomes", i], rows[i],
+        ["id", "objective", "revision"]);
+    });
+  });
+  return paths;
+}
 
 /** Current controls are forced into the change tree even when equal. This avoids
  * duplicating them in both a fresh frame and a patch. Static authoring guidance
@@ -920,7 +963,8 @@ export function encodeContextDelivery(request: JsonObject, legacyQuotaFields: re
   if ((!fileBacked || surface === "managed_model_input") && (!before.valid || !after.valid)) return fullResult("source_not_reusable");
   // The presentation owner may require navigation without opening the base.
   // This does not turn file continuity into confirmed model delivery.
-  const changes = changeTree(prior, context, fileBacked && surface !== "managed_model_input" ? fileNavigation : after.paths, fileBacked,
+  const controls = fileBacked && surface !== "managed_model_input" ? fileNavigation : after.paths;
+  const changes = changeTree(prior, context, [...controls, ...intentPaths(context, surface)], fileBacked,
     {identity, before: ["baseline", "context"], after: ["context"], immutableSource,
       ...(request.source_edits === true ? {values} : {})});
   const delta: JsonObject = {schema_version: VERSION, mode: "delta", target, base: binding,
@@ -996,9 +1040,10 @@ export function restoreContextDelivery(request: JsonObject, legacyQuotaFields: r
     const encodings = [fileBacked && surface !== "managed_model_input" ? navigation : after.paths];
     if (navigation.length > 1) encodings.push([UNREAD_INDEX_PATH]); // Earlier progressive captures.
     if (navigation.length) encodings.push([]); // Ordinary file codec without progressive navigation.
+    const intent = intentPaths(currentContext, surface);
     let expected: ReturnType<typeof currentChanges> | undefined;
     for (const paths of encodings) {
-      const changes = currentChanges(paths);
+      const changes = currentChanges([...paths, ...intent]);
       if (matches(changes)) { expected = changes; break; }
     }
     if (expected === undefined) return fallback();

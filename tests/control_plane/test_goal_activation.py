@@ -21,6 +21,7 @@ from loopx.control_plane.goals.activation import (
     goal_activation_state,
 )
 from loopx.control_plane.goals.activation_service import set_goal_activation_state
+from loopx.control_plane.goals.turn_publication import deletion_barrier
 from loopx.control_plane.goals import deletion_service
 from loopx.control_plane.goals.deletion_service import delete_stopped_goal
 from loopx.control_plane.scheduler.execution_context import (
@@ -30,7 +31,7 @@ from loopx.control_plane.scheduler.execution_context import (
 from loopx.control_plane.testing.quota_fixtures import quota_status_payload
 from loopx.global_registry import sync_project_registry_to_global
 from loopx.history import load_registry
-from loopx.quota import build_quota_should_run, quota_status
+from loopx.quota import build_quota_plan, build_quota_should_run, quota_status
 from loopx.registry import registry_goals
 
 
@@ -949,6 +950,16 @@ def test_delete_stopped_goal_recovers_interrupted_registry_commit(
         expected_state_fingerprint=preview["observed_state_fingerprint"],
         expected_source_basis=preview["source_basis"],
     )
+    # Neither retry route may bypass a publisher using the source registry.
+    snapshots = [path.read_bytes() for path in connected_registries]
+    with deletion_barrier(source_registry, "goal-one"):
+        with pytest.raises(ValueError, match="settlement is in flight"):
+            delete_stopped_goal(
+                registry_path=retry_registry, goal_id="goal-one", execute=True,
+                expected_state_fingerprint=preview["observed_state_fingerprint"],
+                expected_source_basis=preview["source_basis"],
+            )
+    assert [path.read_bytes() for path in connected_registries] == snapshots
     recovered = delete_stopped_goal(
         registry_path=retry_registry,
         goal_id="goal-one",
@@ -1679,3 +1690,49 @@ def test_owner_confirmed_typed_action_stops_orphaned_global_goal(
         goal_activation_state(_goal(global_registry, "orphaned-goal"))
         is GoalActivationState.STOPPED
     )
+
+
+def test_stopped_goal_quota_plan_preserves_configured_compute(
+    connected_registries: tuple[Path, Path],
+) -> None:
+    _source_registry, global_registry = connected_registries
+    assert _stop_goal(global_registry)["ok"] is True
+
+    stopped_goal = _goal(global_registry)
+    first_projection = quota_status(stopped_goal, waiting_on="codex")
+    assert first_projection["configured_compute"] == 1.0
+    assert first_projection["configured_allowed_slots"] == 4
+    assert first_projection["compute"] == 0.0
+    assert first_projection["allowed_slots"] == 0
+    assert first_projection["pause_cause"] == "goal_stopped"
+
+    # Re-projecting an already-projected stopped Goal row (as build_quota_plan
+    # does when reading run_history.goals from status) must preserve the
+    # configured quota while keeping effective allocation at zero.
+    projected_goal_row = {**stopped_goal, "registry_member": True, "quota": first_projection}
+    second_projection = quota_status(projected_goal_row, waiting_on="codex")
+    assert second_projection["configured_compute"] == 1.0
+    assert second_projection["configured_allowed_slots"] == 4
+    assert second_projection["compute"] == 0.0
+    assert second_projection["allowed_slots"] == 0
+    assert second_projection["state"] == "paused"
+    assert second_projection["pause_cause"] == "goal_stopped"
+
+    status_payload = {
+        "attention_queue": {"items": []},
+        "goals": [projected_goal_row],
+        "run_history": {"goals": [projected_goal_row]},
+    }
+    plan = build_quota_plan(status_payload, mode="status")
+    paused_rows = plan["groups"]["paused"]
+    goal_row = next(row for row in paused_rows if row["goal_id"] == "goal-one")
+    assert goal_row["quota"]["configured_compute"] == 1.0
+    assert goal_row["quota"]["configured_allowed_slots"] == 4
+    assert goal_row["quota"]["compute"] == 0.0
+    assert goal_row["quota"]["allowed_slots"] == 0
+    assert goal_row["quota"]["pause_cause"] == "goal_stopped"
+
+    should_run = build_quota_should_run(status_payload, goal_id="goal-one")
+    assert should_run["should_run"] is False
+    assert should_run["quota"]["configured_compute"] == 1.0
+    assert should_run["quota"]["compute"] == 0.0

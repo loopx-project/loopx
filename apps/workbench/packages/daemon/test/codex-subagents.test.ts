@@ -255,6 +255,60 @@ test('Codex rollout observer merges collab items, tool call pairs, wait states, 
   } finally { f.close(); }
 });
 
+test('Codex task paths correlate host replies without granting a child conversation or exposing names', async t => {
+  const f = fixture();
+  t.after(() => { clearCodexSubagentObserverCache(); f.close(); });
+  const path = rolloutFile(f.configDir);
+  const call = (call_id: string, name = 'spawn_agent', args = {}) => ({
+    type: 'function_call', call_id, name, arguments: JSON.stringify(args),
+  });
+  const result = (call_id: string, output: unknown) => ({
+    type: 'function_call_output', call_id, output: typeof output === 'string' ? output : JSON.stringify(output),
+  });
+  const alpha = '/root/private_alpha';
+  const beta = '/root/private_beta';
+  const reply = (author: string, kind = 'FINAL_ANSWER', recipient = '/root') => ({
+    type: 'agent_message', author, recipient, content: [{ type: 'input_text',
+      text: `Message Type: ${kind}\nTask name: ${recipient}\nSender: ${author}\nPayload:\nprivate_result` }],
+  });
+  const records = (...items: unknown[]) => items.map(payload => ({ type: 'response_item', payload }));
+  const observe = async (id = parentId) => {
+    const rows = await observeCodexSubagentsFromDisk(f.configDir, id);
+    assert.ok(rows);
+    assert.doesNotMatch(JSON.stringify(rows), /private_|taskKey/);
+    assert.ok(rows.every(row => !row.conversationId || row.conversationId === childId));
+    return Object.fromEntries(rows.map(row => [row.callId, row.status]));
+  };
+  const append = (...items: unknown[]) => appendFileSync(path, records(...items).map(r => JSON.stringify(r)).join('\n') + '\n');
+  writeRollout(path, records(call('a'), call('b'), result('b', { task_name: beta }), result('a', { task_name: alpha }),
+    call('c'), result('c', 'collab spawn failed: capacity'), call('d'), result('d', {}),
+    call('e'), result('e', { agent_id: childId, task_name: '/root/dual' }),
+    reply(beta, 'MESSAGE'), reply(alpha, 'FINAL_ANSWER', '/root/other'), reply('/root/unknown'),
+    { ...reply(beta), type: 'message', role: 'assistant' }, { ...reply(alpha), author: beta }));
+  const initial = { a: 'running', b: 'running', c: 'failed', d: 'running', e: 'running' };
+  assert.deepEqual(await observe(), initial);
+  append(reply(alpha), reply(alpha), call('a'), result('a', { task_name: alpha }), reply('/root/dual'));
+  assert.deepEqual(await observe(), { ...initial, a: 'completed', e: 'completed' });
+  append(call('follow', 'followup_task', { target: 'private_alpha' }), result('follow', ''));
+  assert.equal((await observe()).a, 'running');
+  append(call('list', 'list_agents'), result('list', { agents: [
+    { agent_name: beta, agent_status: { errored: 'private_result' } },
+    { agent_name: '/root/unknown', agent_status: 'running' },
+  ] }), reply(alpha));
+  const ended = { ...initial, a: 'completed', b: 'failed', e: 'completed' };
+  assert.deepEqual(await observe(), ended);
+  const other = 'synthetic-parent-other';
+  writeRollout(rolloutFile(f.configDir, other), records(call('a'), result('a', { task_name: alpha })));
+  assert.deepEqual(await observe(other), { a: 'running' });
+  append(call('x'), result('x', { task_name: '/root/shared' }), call('y'), result('y', { task_name: '/root/shared' }),
+    reply('/root/shared'));
+  assert.deepEqual(await observe(), { ...ended, x: 'running', y: 'running' });
+  const archived = 'synthetic-parent-archive';
+  const large = records(call('z'), result('z', { task_name: beta }), { type: 'message', text: 'x'.repeat(1100000) }, reply(beta));
+  writeFileSync(rolloutFile(f.configDir, archived) + '.zst', zstdCompressSync(Buffer.from(large.map(r => JSON.stringify(r)).join('\n') + '\n')));
+  assert.deepEqual(await observe(archived), { z: 'completed' });
+});
+
 test('Codex rollout observer rejects traversal, symlinks, wrong sessions, and foreign senders', async () => {
   const f = fixture();
   clearCodexSubagentObserverCache();

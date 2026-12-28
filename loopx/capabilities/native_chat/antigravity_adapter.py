@@ -311,6 +311,9 @@ class AntigravityAdapter:
         self._send_lock = threading.Lock()
         self._active_turn_id: str | None = None
         self._active_cascade_id: str | None = None
+        self._active_start_step_index: int | None = None
+        self._active_isolated_cascade = False
+        self._active_steered_inputs: list[str] = []
         self._cancel_acknowledged = False
         self._launch_guard: Callable[[], AbstractContextManager[None]] | None = None
         self._steward_report_reader: Callable[[str, object], JsonDict] | None = None
@@ -462,8 +465,64 @@ class AntigravityAdapter:
             "streaming": True,
             "resume": True,
             "interrupt": True,
-            "steering": False,
+            "steering": True,
         }
+
+    def steer_turn(
+        self,
+        message: str,
+        expected_turn_id: str,
+        client_message_id: str | None = None,
+    ) -> JsonDict:
+        """Inject one mid-turn user message into the exact active Antigravity cascade."""
+        _ = client_message_id
+        text = str(message or "").strip()
+        selected = str(expected_turn_id or "").strip()
+        if not text or not selected:
+            raise ValueError("steering requires a message and expected active turn id")
+        if self._closed or self._interrupted.is_set():
+            raise CodexChatAgentError(
+                "Antigravity session is not active for steering.",
+                gate=None,
+                error_code="steer_turn_mismatch",
+            )
+        with self._send_lock:
+            self._check_interrupted()
+            target_cascade_id = self._active_cascade_id
+            start_idx = self._active_start_step_index
+            if (
+                self._active_turn_id != selected
+                or not target_cascade_id
+                or start_idx is None
+                or self._read_only_review
+                or self._active_isolated_cascade
+            ):
+                raise CodexChatAgentError(
+                    "Antigravity active turn changed before steering.",
+                    gate=None,
+                    error_code="steer_turn_mismatch",
+                )
+            traj = self._post_idempotent(
+                "GetCascadeTrajectory",
+                {"cascadeId": target_cascade_id},
+                timeout=5.0,
+            )
+            status = str(traj.get("status") or "")
+            total_steps = _as_int(traj.get("numTotalSteps"))
+            if status != "CASCADE_RUN_STATUS_RUNNING" or total_steps <= start_idx:
+                raise CodexChatAgentError(
+                    "Antigravity turn is no longer running for live steering.",
+                    gate=None,
+                    error_code="steer_turn_mismatch",
+                )
+            send_payload: JsonDict = {
+                "cascadeId": target_cascade_id,
+                "items": [{"text": text}],
+                "cascadeConfig": self._build_cascade_config(),
+            }
+            self._post("SendUserCascadeMessage", send_payload, timeout=15.0)
+            self._active_steered_inputs.append(text)
+        return {"landed": "steered", "delivery_mode": "mid_turn_steer"}
 
     def start_turn_with_attachments(
         self, message: str, event_sink: EventSink | None = None,
@@ -512,6 +571,9 @@ class AntigravityAdapter:
         finally:
             self._active_turn_id = None
             self._active_cascade_id = None
+            self._active_start_step_index = None
+            self._active_isolated_cascade = False
+            self._active_steered_inputs = []
             self._read_only_review = False
             self._pending_context_delta_state = None
 
@@ -595,6 +657,9 @@ class AntigravityAdapter:
                 self._check_interrupted()
                 self._active_turn_id = turn_id
                 self._active_cascade_id = target_cascade_id
+                self._active_start_step_index = start_step_index
+                self._active_isolated_cascade = isolated_cascade
+                self._active_steered_inputs = []
                 if event_sink is not None:
                     event_sink("turn.started", {
                         "upstream_turn_id": turn_id, "threadId": target_cascade_id,
@@ -612,20 +677,11 @@ class AntigravityAdapter:
         stream_filter = VisibleResponseStreamFilter()
         emitted_visible_delta = False
         emitted_text_by_step: dict[int, str] = {}
+        steered_reset_steps: set[int] = set()
         activity = AntigravityActivity(self.work_dir)
         latest_response_text = ""
-        effective_idle_timeout = (
-            self.idle_timeout_sec if idle_timeout_sec is None else idle_timeout_sec
-        )
         last_progress_at = time.monotonic()
         idle_status_since: float | None = None
-        transport_error_since: float | None = None
-        reconnected_at: float | None = None
-        idle_grace = (
-            effective_idle_timeout
-            if effective_idle_timeout is not None
-            else ANTIGRAVITY_IDLE_TIMEOUT_SEC
-        )
         summary_probe_unsupported = False
         last_summary_key: tuple[object, ...] | None = None
         last_steps_poll_at = last_progress_at
@@ -633,51 +689,18 @@ class AntigravityAdapter:
         deadline = last_progress_at + self.hard_timeout_sec if self.hard_timeout_sec is not None else None
         previous_progress: list[tuple[object, ...]] | None = None
         saw_running_or_new_step = False
-        observed_native_errors: set[int] = set()
+        window = _cascade.CascadePollWindow(
+            deadline, self.hard_timeout_sec, self.idle_timeout_sec if idle_timeout_sec is None else idle_timeout_sec,
+            event_sink, time.monotonic,
+        )
         incomplete_running_polls = 0
-        observation_limit = 10.0
         retry_state: dict[str, int | None] = {"count": 0, "last_error_idx": None, "await_total": None, "idle_polls": 0}
-
-        def timeout(kind: str) -> None:
-            limit = (
-                self.hard_timeout_sec
-                if kind == "hard"
-                else (effective_idle_timeout if effective_idle_timeout is not None else idle_grace)
-            )
-            detail: JsonDict = {
-                "kind": kind,
-                "limit_seconds": limit,
-                "native_error_count": len(observed_native_errors),
-            }
-            if event_sink is not None:
-                event_sink("agent.phase", {
-                    "method": "native/timeout", "timeout": detail,
-                    "label": "原生助手达到执行时限" if kind == "hard" else "等待原生助手进展超时",
-                })
-            error = CodexChatAgentError(
-                f"Antigravity did not finish before the turn deadline ({kind} timeout).",
-                gate=None, error_code="response_timeout",
-            )
-            error.native_error_info = {"timeout": detail}
-            raise error
-
-        def _observe_budget(final_read_deadline: float | None) -> float:
-            now = time.monotonic()
-            if deadline is not None and now >= deadline:
-                timeout("hard")
-            budget = observation_limit if deadline is None else min(observation_limit, deadline - now)
-            if final_read_deadline is not None:
-                budget = min(budget, final_read_deadline - now)
-                if budget <= 0:
-                    timeout("idle")
-            return budget
 
         def observe(
             method: str, args: JsonMap, final_read_deadline: float | None,
             *, include_cascade_id: bool = True,
         ) -> JsonMap | None:
-            nonlocal transport_error_since, reconnected_at
-            remaining = _observe_budget(final_read_deadline)
+            remaining = window.budget(final_read_deadline)
             payload: JsonDict = (
                 {"cascadeId": target_cascade_id, **args} if include_cascade_id else dict(args)
             )
@@ -689,58 +712,33 @@ class AntigravityAdapter:
                 if _is_endpoint_refreshable_error(exc) and self._refresh_endpoint(
                     sent_url, sent_token, timeout=min(5.0, remaining), deadline=deadline,
                 ):
-                    retry_timeout = _observe_budget(final_read_deadline)
+                    retry_timeout = window.budget(final_read_deadline)
                     try:
                         result = self._post(method, payload, timeout=retry_timeout)
                     except CodexChatAgentError as retry_exc:
                         failure_exc = retry_exc
                     else:
-                        transport_error_since = None
-                        reconnected_at = time.monotonic()
-                        if deadline is not None and time.monotonic() >= deadline:
-                            timeout("hard")
+                        window.recovered(refreshed=True)
                         return result
-                if deadline is not None and time.monotonic() >= deadline:
-                    timeout("hard")
+                if deadline is not None:
+                    window.check_deadline(time.monotonic())
                 if failure_exc.error_code != "antigravity_transport_error":
                     raise failure_exc
                 if final_read_deadline is not None:
                     self._check_interrupted()
-                    timeout("idle")
-                err_now = time.monotonic()
-                if transport_error_since is None:
-                    transport_error_since = err_now
-                elif err_now - transport_error_since >= (
-                    effective_idle_timeout if effective_idle_timeout is not None else 60.0
-                ):
-                    raise failure_exc
-                self._interrupted.wait(
-                    1.0 if deadline is None else min(1.0, max(0.0, deadline - err_now))
-                )
+                    window.timeout("idle")
+                self._interrupted.wait(window.retry_delay(failure_exc))
                 return None
-            else:
-                if transport_error_since is not None:
-                    reconnected_at = time.monotonic()
-                transport_error_since = None
-                if deadline is not None and time.monotonic() >= deadline:
-                    timeout("hard")
-                return result
+            window.recovered()
+            return result
 
         while True:
             now = time.monotonic()
-            if deadline is not None and now >= deadline:
-                timeout("hard")
+            window.check_deadline(now)
             self._check_interrupted()
             final_read_deadline = None
-            idle_due = (
-                effective_idle_timeout is not None and now - last_progress_at >= effective_idle_timeout
-            ) or (idle_status_since is not None and now - idle_status_since >= idle_grace)
-            if idle_due:
-                final_read_deadline = (
-                    min(now + observation_limit, deadline)
-                    if deadline is not None
-                    else now + observation_limit
-                )
+            if window.idle_due(now, last_progress_at, idle_status_since):
+                final_read_deadline = window.final_deadline(now)
             else:
                 poll_count += 1
                 wait_sec = 0.25 if poll_count <= 8 else (0.5 if poll_count <= 24 else 1.0)
@@ -773,14 +771,13 @@ class AntigravityAdapter:
                     now = time.monotonic()
                     if s_status == "CASCADE_RUN_STATUS_RUNNING":
                         idle_status_since = None
-                        reconnected_at = None
+                        window.reconnected_at = None
                         if (
                             last_summary_key == mod_key
                             and saw_running_or_new_step
                             and now - last_steps_poll_at < 5.0
                         ):
-                            if deadline is not None and now >= deadline:
-                                timeout("hard")
+                            window.check_deadline(now)
                             continue
                         last_summary_key, last_steps_poll_at = mod_key, now
                         traj = {"status": s_status, "numTotalSteps": s_total}
@@ -793,7 +790,7 @@ class AntigravityAdapter:
             status = str(traj.get("status") or "")
             if status == "CASCADE_RUN_STATUS_RUNNING":
                 # A steps-page reconnect below invalidates this status sample.
-                reconnected_at = None
+                window.reconnected_at = None
             total_steps = _as_int(traj.get("numTotalSteps"))
             if _obs._awaiting_transient_continuation(
                 retry_state, status=status, total_steps=total_steps, final_read_deadline=final_read_deadline,
@@ -802,6 +799,7 @@ class AntigravityAdapter:
             if status == "CASCADE_RUN_STATUS_RUNNING" or total_steps > start_step_index:
                 saw_running_or_new_step = True
 
+            steered_snapshot: tuple[str, ...] = ()
             current_steps: list[IndexedStep] = []
             observed_total = total_steps
             if total_steps > start_step_index:
@@ -845,6 +843,8 @@ class AntigravityAdapter:
                     incomplete_running_polls = 0
                     current_steps, observed_total = loaded
                 if current_steps:
+                    with self._send_lock:
+                        steered_snapshot = tuple(self._active_steered_inputs)
                     text_now, step_emitted = _cascade._process_turn_steps(
                         current_steps,
                         runtime_profile=self.runtime_profile,
@@ -853,8 +853,9 @@ class AntigravityAdapter:
                         activity=activity,
                         stream_filter=stream_filter,
                         emitted_text_by_step=emitted_text_by_step,
-                        observed_native_errors=observed_native_errors,
+                        observed_native_errors=window.native_errors,
                         on_retire_active_turn=self._retire_active_turn,
+                        steered_inputs=steered_snapshot, steered_reset_steps=steered_reset_steps,
                     )
                     if text_now:
                         latest_response_text = text_now
@@ -872,12 +873,8 @@ class AntigravityAdapter:
             else:
                 idle_status_since = None
             self._check_interrupted()
-            if deadline is not None and now >= deadline:
-                timeout("hard")
-            idle_expired = final_read_deadline is not None and (
-                (effective_idle_timeout is not None and now - last_progress_at >= effective_idle_timeout)
-                or (idle_status_since is not None and now - idle_status_since >= idle_grace)
-            )
+            window.check_deadline(now)
+            idle_expired = final_read_deadline is not None and window.idle_due(now, last_progress_at, idle_status_since)
             if saw_running_or_new_step and status == "CASCADE_RUN_STATUS_IDLE" and observed_total == total_steps:
                 if _obs._try_continue_transient_step_error(
                     current_steps, cascade_id=target_cascade_id, total_steps=total_steps,
@@ -886,7 +883,7 @@ class AntigravityAdapter:
                     send_lock=self._send_lock, post_fn=self._post,
                     cascade_config_fn=self._build_cascade_config, wait_fn=self._interrupted.wait,
                     check_interrupted_fn=self._check_interrupted, monotonic_fn=lambda: time.monotonic(),
-                    timeout_fn=timeout, event_sink=event_sink,
+                    timeout_fn=window.timeout, event_sink=event_sink,
                 ):
                     stream_filter, latest_response_text = VisibleResponseStreamFilter(), ""
                     if not emitted_visible_delta:
@@ -895,13 +892,17 @@ class AntigravityAdapter:
                     continue
                 if _cascade._verify_idle_terminal(
                     current_steps, full_prompt=full_prompt, read_only_review=self._read_only_review,
-                    idle_expired=idle_expired, timeout_fn=timeout, on_retire_active_turn=self._retire_active_turn,
-                    cancel_grace_active=reconnected_at is not None
-                    and now - reconnected_at < ANTIGRAVITY_RECONNECT_CANCEL_GRACE_SEC,
+                    idle_expired=idle_expired, timeout_fn=window.timeout, on_retire_active_turn=self._retire_active_turn,
+                    cancel_grace_active=window.reconnected_at is not None
+                    and now - window.reconnected_at < ANTIGRAVITY_RECONNECT_CANCEL_GRACE_SEC,
                 ):
+                    with self._send_lock:
+                        if tuple(self._active_steered_inputs) != steered_snapshot:
+                            continue
+                        self._retire_active_turn()
                     break
             elif idle_expired:
-                timeout("idle")
+                window.timeout("idle")
 
         if event_sink is not None:
             self._check_interrupted()
@@ -939,6 +940,7 @@ class AntigravityAdapter:
             self._recent_history = _rollover_history([
                 *self._recent_history,
                 {"role": "user", "content": message},
+                *[{"role": "user", "content": steered} for steered in self._active_steered_inputs],
                 {"role": "assistant", "content": str(parsed.get("message") or "")},
             ])
         if event_sink is not None:

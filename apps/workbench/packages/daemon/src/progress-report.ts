@@ -20,21 +20,32 @@ export interface ProgressReport {
 }
 
 /** Protocol words agents write; not translated. */
-const STAGES: Record<string, ProgressStage> = { 进行中: 'doing', 待验收: 'review', 需要你: 'blocked' };
+const STAGES = { 进行中: 'doing', 待验收: 'review', 需要你: 'blocked' } as const satisfies Record<string, ProgressStage>;
+type ProgressWord = keyof typeof STAGES;
 const LINE = /^\s*[*_`>-]*\s*\[进度\]\s*(进行中|待验收|需要你)\s*(?:[:：\-—]\s*)?(.*?)[*_`\s]*$/;
 const MAX_NOTE = 200;
 const MARK = '<loopx-context kind="progress">';
 /** Marks from before the rename to loopx-context, still in older messages. */
 const LEGACY_MARKS = ['<loochat-progress>', '<limi-progress>'];
 
-/** The last progress line in a turn's answer, or null when the agent did not write one. */
-export function parseProgress(answer: string): { stage: ProgressStage; note: string } | null {
-  let found: { stage: ProgressStage; note: string } | null = null;
-  for (const line of answer.split('\n')) {
-    const match = LINE.exec(line);
-    if (match) found = { stage: STAGES[match[1]], note: match[2].trim().slice(0, MAX_NOTE) };
+/** Last protocol line, keeping the speaker's stage word for text-only surfaces. */
+export function lastProgressLine(answer: string): { word: ProgressWord; note: string } | null {
+  // Skip prose without allocating a line array for a long transcript.
+  for (let end = answer.length; end > 0;) {
+    const marker = answer.lastIndexOf('[进度]', end - 1);
+    if (marker < 0) break;
+    const start = answer.lastIndexOf('\n', marker) + 1;
+    const next = answer.indexOf('\n', marker);
+    const match = LINE.exec(answer.slice(start, next < 0 ? undefined : next));
+    if (match) return { word: match[1] as ProgressWord, note: match[2].trim() };
+    end = start;
   }
-  return found;
+  return null;
+}
+
+export function parseProgress(answer: string): { stage: ProgressStage; note: string } | null {
+  const line = lastProgressLine(answer);
+  return line && { stage: STAGES[line.word], note: line.note.slice(0, MAX_NOTE) };
 }
 
 /** Appended to what the person sent, the way collaboration appends its own; never shown to them. */

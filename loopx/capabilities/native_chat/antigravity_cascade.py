@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import datetime
 import hashlib
 import json
@@ -83,6 +84,83 @@ _CONTINUATION_BOUNDARY_SYSTEM_STEPS = frozenset({
     "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
     "CORTEX_STEP_TYPE_CHECKPOINT",
 })
+
+
+@dataclass
+class CascadePollWindow:
+    """Per-turn deadlines and transport recovery for cascade reads only."""
+
+    deadline: float | None
+    hard_timeout: float | None
+    idle_timeout: float | None
+    event_sink: EventSink | None
+    monotonic: Callable[[], float]
+    native_errors: set[int] = field(default_factory=set)
+    reconnected_at: float | None = None
+    _transport_error_since: float | None = None
+
+    _read_limit = 10.0
+
+    @property
+    def idle_grace(self) -> float:
+        return self.idle_timeout if self.idle_timeout is not None else ANTIGRAVITY_IDLE_TIMEOUT_SEC
+
+    def timeout(self, kind: str) -> None:
+        limit = self.hard_timeout if kind == "hard" else self.idle_grace
+        detail: JsonDict = {
+            "kind": kind,
+            "limit_seconds": limit,
+            "native_error_count": len(self.native_errors),
+        }
+        if self.event_sink is not None:
+            self.event_sink("agent.phase", {
+                "method": "native/timeout", "timeout": detail,
+                "label": "原生助手达到执行时限" if kind == "hard" else "等待原生助手进展超时",
+            })
+        error = CodexChatAgentError(
+            f"Antigravity did not finish before the turn deadline ({kind} timeout).",
+            gate=None, error_code="response_timeout",
+        )
+        error.native_error_info = {"timeout": detail}
+        raise error
+
+    def check_deadline(self, now: float) -> None:
+        if self.deadline is not None and now >= self.deadline:
+            self.timeout("hard")
+
+    def idle_due(self, now: float, progress: float, idle_since: float | None) -> bool:
+        return (self.idle_timeout is not None and now - progress >= self.idle_timeout) or (
+            idle_since is not None and now - idle_since >= self.idle_grace
+        )
+
+    def final_deadline(self, now: float) -> float:
+        end = now + self._read_limit
+        return end if self.deadline is None else min(end, self.deadline)
+
+    def budget(self, final_deadline: float | None) -> float:
+        now = self.monotonic()
+        self.check_deadline(now)
+        budget = self._read_limit if self.deadline is None else min(self._read_limit, self.deadline - now)
+        if final_deadline is not None:
+            budget = min(budget, final_deadline - now)
+            if budget <= 0:
+                self.timeout("idle")
+        return budget
+
+    def recovered(self, *, refreshed: bool = False) -> None:
+        if refreshed or self._transport_error_since is not None:
+            self.reconnected_at = self.monotonic()
+        self._transport_error_since = None
+        if self.deadline is not None:
+            self.check_deadline(self.monotonic())
+
+    def retry_delay(self, failure: CodexChatAgentError) -> float:
+        now = self.monotonic()
+        if self._transport_error_since is None:
+            self._transport_error_since = now
+        elif now - self._transport_error_since >= (self.idle_timeout if self.idle_timeout is not None else 60.0):
+            raise failure
+        return 1.0 if self.deadline is None else min(1.0, max(0.0, self.deadline - now))
 
 
 class CascadeReader(Protocol):
@@ -650,6 +728,16 @@ def _validate_review_envelope(latest_response_text: str) -> None:
         ) from exc
 
 
+def _matches_steering_prefix(segments: Sequence[Sequence[IndexedStep]], sent: Sequence[str]) -> bool:
+    """Each observed extra input must match the next accepted send, including repeats."""
+    expected = iter(sent)
+    return all(
+        _native_user_input_text(step) == next(expected, False)
+        for segment in segments for _, step in segment[1:]
+        if step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT"
+    )
+
+
 def _process_turn_steps(
     current_steps: list[IndexedStep],
     *,
@@ -661,13 +749,15 @@ def _process_turn_steps(
     emitted_text_by_step: dict[int, str],
     observed_native_errors: set[int],
     on_retire_active_turn: Callable[[], None],
+    steered_inputs: Sequence[str] = (),
+    steered_reset_steps: set[int] | None = None,
 ) -> tuple[str, bool]:
     """Validate observed steps and emit bounded activity/delta events."""
     # Read-only review checks its entire suffix and verifies one input at completion.
     segments = [] if read_only_review else _split_turn_segments(current_steps)
     if segments is None or (
         runtime_profile == "restricted"
-        and any(sum(s.get("type") == "CORTEX_STEP_TYPE_USER_INPUT" for _, s in seg) > 1 for seg in segments)
+        and not _matches_steering_prefix(segments, steered_inputs)
     ):
         on_retire_active_turn()
         raise CodexChatAgentError(
@@ -675,10 +765,22 @@ def _process_turn_steps(
             gate=None, error_code="upstream_transport_failure",
         )
     active_segment_start = segments[-1][0][0] if segments and segments[-1] else 0
+    opening_step_idx = current_steps[0][0] if current_steps else 0
     latest_response_text = ""
     emitted_visible_delta = False
     for step_idx, step in current_steps:
         step_type, step_status = str(step.get("type") or ""), str(step.get("status") or "")
+        if (
+            step_idx > opening_step_idx
+            and step_type == "CORTEX_STEP_TYPE_USER_INPUT"
+            and not _is_transient_continue_input(step)
+            and steered_reset_steps is not None
+            and step_idx not in steered_reset_steps
+        ):
+            steered_reset_steps.add(step_idx)
+            stream_filter.envelope_started = False
+            stream_filter.marker_pending = ""
+            stream_filter._code_ticks = 0
         if read_only_review and step_type not in {
             "CORTEX_STEP_TYPE_USER_INPUT",
             "CORTEX_STEP_TYPE_PLANNER_RESPONSE",

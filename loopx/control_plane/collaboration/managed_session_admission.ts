@@ -27,6 +27,7 @@ import {turnPlanWorkSource} from "../quota/turn_envelope.ts";
 import {projectGoalCreationExecutionRequest} from "../goals/creation_execution.ts";
 import { monitorObservation } from "./monitor_observation_hash.ts";
 import {
+  type ManagedAttemptSlot,
   type ManagedRetryDecision,
   computeManagedQuotaAttempt,
   evaluateManagedRetryDelay,
@@ -238,7 +239,8 @@ function sameWorkAfterHandoff(session: JsonObject, request: JsonObject, prior: J
     && (receiverStart === undefined || cutover <= receiverStart);
 }
 
-function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObject, moved: boolean): boolean {
+function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObject, moved: boolean,
+                          unclaimed = false): boolean {
   const event = jsonObject(basis.selection_event), choice = jsonObject(event?.agent_selection);
   const completed = prior.status === "completed" && isDeepStrictEqual(jsonObject(prior.response)?.native_loopx, event);
   const interrupted = moved && prior.status === "interrupted" && prior.response === null;
@@ -246,11 +248,19 @@ function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObj
   const rejectedChoice = completed && event?.error_code === "turn_todo_selection_rejected"
     && choice?.host_invoked === true && typeof choice.todo_id === "string" && !!choice.todo_id
     && isManagedUnboundSelectionRejection(event, choice.todo_id);
+  // A read-only proposal can outlive its quota snapshot. Re-enter selection
+  // from the original offer only with an exact trace and no worker effects.
+  const staleChoice = completed && !moved && !!event
+    && (event.error_code === "quota_canonical_source_changed" || (unclaimed && event.error_code === undefined))
+    && event.selection_rejection === undefined && effects?.state_written === false
+    && prior.delta_count === 0 && prior.upstream_turn_id === null
+    && choice?.host_invoked === true && typeof choice.todo_id === "string"
+    && Object.hasOwn(jsonObject(request.advancement_choices) ?? {}, choice.todo_id);
   const unselected = event?.selection_required === undefined && event?.turn_instance_id === undefined;
   const cadenceReservedSelection = completed && choice?.host_invoked === true
     && basis.selection_quota_recovery !== true
     && (event?.error_code === "action_selection_required"
-      || (unselected && event?.error_code === undefined)
+      || (unselected && event?.error_code === undefined && choice.todo_id === null)
       || rejectedChoice);
   if (!event || !(completed || interrupted) || prior.has_error !== false || prior.error_code !== null
       || typeof prior.started_at !== "string"
@@ -259,7 +269,7 @@ function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObj
           && !(interrupted && prior.first_event_at === null && event.error_code === "interrupted"))
       || event.ok !== false || event.schema_version !== "loopx_turn_execution_v0" || event.mode !== "run_once"
       || event.effects_scope !== "current_invocation"
-      || (!rejectedChoice && choice?.todo_id !== null)
+      || (!rejectedChoice && !staleChoice && choice?.todo_id !== null)
       || !effects || Object.keys(effects).length !== 4 || typeof effects.state_written !== "boolean"
       || effects.scheduler_acknowledged !== false || effects.quota_spent !== false
       || effects.host_invoked !== choice?.host_invoked || (event.replayed != null && event.replayed !== false)
@@ -275,7 +285,7 @@ function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObj
   }
   return choice.host_invoked === true
     && Object.keys(choice).every(k => ["host_invoked", "todo_id", "usage"].includes(k))
-    && ((rejectedChoice && unselected && event.quota_reset_seconds === undefined)
+    && (((rejectedChoice || staleChoice) && unselected && event.quota_reset_seconds === undefined)
       || (event.selection_rejection === undefined
         && (unselected && (event.error_code === undefined || event.error_code === "quota_exhausted"
             || (interrupted && event.error_code === "interrupted"))
@@ -411,12 +421,15 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
   const moved = automatic && sameWorkAfterHandoff(session, request, prior);
   if (basis.selection_event !== undefined) {
     const receiver = operation.endsWith(".precommit-retry");
+    // An older untyped failure with a verified missing claim can use
+    // only the primary precommit slot, never a handoff or a quota retry.
+    const unclaimed = !receiver && sameRequest && prior.claim_missing === true;
     return automatic && (sameRequest || moved) && request.advancement_choices !== undefined
       && /^advancement\.choice\.[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?(?:\.precommit-retry)?$/u.test(operation)
       && (receiver
         ? selectionRetry(session, request, prior, basis, sameRequest)
         : basis.selection_source === undefined && basis.selection_quota_recovery === undefined)
-      && unboundSelection(prior, request, basis, moved);
+      && unboundSelection(prior, request, basis, moved, unclaimed);
   }
   if (!sameRequest && !moved) {
     // The current checkout and Goal lifetime have already been admitted.
@@ -530,20 +543,29 @@ function boundQuotaHandoff(session: JsonObject, request: JsonObject, prior: Json
   return lower !== null && lower <= start;
 }
 
-/** The short retry must follow a matching unstarted attempt in the same slot. */
-function resumeFailureAfterRefusal(
-  session: JsonObject, request: JsonObject, slot: string, basis: JsonObject, retry: JsonObject, stop: bigint,
+/** A short retry must qualify before joining the numbered backoff sequence. */
+function allowsPreparationRetry(
+  session: JsonObject, request: JsonObject, attempt: ManagedAttemptSlot, basis: JsonObject, retry: JsonObject, stop: bigint,
 ): boolean {
+  if (attempt.stage === "primary" || attempt.stage === "quota_retry") return true;
+  if (attempt.stage !== "precommit_retry") return false;
+  const slot = attempt.base_slot;
+  if (basis.obligation == null && retry.error_code === "runtime_unavailable") {
+    return basis.preparation_source === undefined;
+  }
   const first = jsonObject(basis.preparation_source);
   if (!first || first.session_id !== retry.session_id || first.client_turn_id !== "managed." + slot
       || first.origin !== "native_loopx" || first.loopx_execution !== true || first.automatic_advancement !== true
-      || retry.started_at !== null || retry.error_code !== "resume_failed"
+      || retry.started_at !== null
       || !isDeepStrictEqual(first.loopx_request, {...request, turn_instance_id: "managed-session." + slot})) return false;
   const end = typeof first.completed_at === "string" ? parseTodoTimestampMicros(first.completed_at) : null;
   const next = typeof retry.created_at === "string" ? parseTodoTimestampMicros(retry.created_at) : null;
   if (end === null || next === null || end >= next || next > stop) return false;
   if (basis.obligation == null) {
-    return isManagedPreDispatchFailure(first) && first.started_at === null && first.error_code === "resume_failed";
+    return first.started_at === null && isManagedPreDispatchFailure(first)
+      && first.error_code === retry.error_code
+      && (retry.error_code === "resume_failed"
+        || (request.host === "codex-app-server" && retry.error_code === "model_auth_unavailable"));
   }
   // Two OAR executors can have identical requests. A handoff during or
   // after the refusal cannot authorize recovery on the receiving endpoint.
@@ -654,18 +676,8 @@ function quotaRecoveryAttempt(
         || (!refusedReview && !isManagedPreDispatchFailure(prior))) {
       return {retry_allowed: false};
     }
-    if (parsed.preliminary_suffix !== null) {
-      const runtimeUnavailableRetry = !review
-        && basis.preparation_source === undefined
-        && parsed.preliminary_suffix === "precommit-retry"
-        && prior.error_code === "runtime_unavailable"
-        && isManagedPreDispatchFailure(prior);
-      if (!runtimeUnavailableRetry && (parsed.preliminary_suffix !== "precommit-retry"
-          || !resumeFailureAfterRefusal(session, request, slot, basis, prior, completedMicros))) {
-        return {retry_allowed: false};
-      }
-    }
-    return afterDelay("pre_dispatch_recovery");
+    return allowsPreparationRetry(session, request, parsed, basis, prior, completedMicros)
+      ? afterDelay("pre_dispatch_recovery") : {retry_allowed: false};
   }
   if (prior.status !== "completed" || prior.error_code != null || prior.has_error === true
       || !result || result.ok !== false || result.schema_version !== "loopx_turn_execution_v0"
@@ -676,11 +688,12 @@ function quotaRecoveryAttempt(
   }
   let qualified = false;
   if (request.advancement_choices !== undefined) {
-    // A completed selection already carries its event in the original receipt.
+    const stale = result.error_code === "quota_canonical_source_changed";
     if (!sameRequest || request.todo_id !== null || basis.journal !== "absent"
-        || !unboundSelection(prior, request, {...basis, selection_event: result}, false)) {
+        || !unboundSelection(prior, request, stale ? basis : {...basis, selection_event: result}, false)) {
       return {retry_allowed: false};
     }
+    if (stale) return afterDelay("transient_prehost");
     if (result.error_code === "turn_todo_selection_rejected") {
       return afterDelay("selection_rejected");
     }
@@ -927,21 +940,15 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   if (page !== undefined && (typeof page !== "string" || !ENVELOPED_SHA256_PATTERN.test(page))) {
     throw new EffectRuntimeRequestError("inbox review requires the original page");
   }
-  if (request.idle_delegation !== undefined) {
-    const proof = requireJsonObject(request.idle_delegation, "idle delegation review");
+  const delegation = request.idle_delegation !== undefined;
+  if (delegation || request.held_frontier_bypass !== undefined) {
+    const proof = requireJsonObject(delegation ? request.idle_delegation : request.held_frontier_bypass, "held review");
     if (!/^managed-session\.replan\.[a-f0-9]{40}(?:\.|$)/.test(request.turn_instance_id) ||
-      Object.keys(proof).length !== 2 || typeof proof.held_advancement_digest !== "string" ||
+      Object.keys(proof).length !== (delegation ? 2 : 1) || typeof proof.held_advancement_digest !== "string" ||
       !BARE_SHA256_PATTERN.test(proof.held_advancement_digest) ||
-      !readDelegationReviewFrontierRevision("unlinked_incoming_delegation", proof.frontier_revision)) {
-      throw new EffectRuntimeRequestError("idle review requires the original automatic delegation revision");
-    }
-  }
-  if (request.held_frontier_bypass !== undefined) {
-    const proof = requireJsonObject(request.held_frontier_bypass, "held frontier bypass review");
-    if (!/^managed-session\.replan\.[a-f0-9]{40}(?:\.|$)/.test(request.turn_instance_id) ||
-      Object.keys(proof).length !== 1 || typeof proof.held_advancement_digest !== "string" ||
-      !BARE_SHA256_PATTERN.test(proof.held_advancement_digest)) {
-      throw new EffectRuntimeRequestError("held frontier bypass requires the original held advancement digest");
+      (delegation && !readDelegationReviewFrontierRevision("unlinked_incoming_delegation", proof.frontier_revision))) {
+      throw new EffectRuntimeRequestError(delegation ? "idle review requires the original automatic delegation revision"
+        : "held frontier bypass requires the original held advancement digest");
     }
   }
   if (request.registered_watch !== undefined) {

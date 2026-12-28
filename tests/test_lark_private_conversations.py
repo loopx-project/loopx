@@ -1255,22 +1255,36 @@ def _drain_app_projection(transport, predicate):
         time.sleep(.02)
 
 
-@pytest.mark.parametrize("fault", [
-    "truncated_json", "vanished_during_scan", "invalid_utf8",
-    {"deliveries": ["invalid"]}, {"deliveries": {"terminal": "invalid"}},
-    {"context_recovery": {"version": 1, "presentation_key": "new"},
-     "deliveries": {"terminal": {"verified": True}, "terminal.recovery.new": []}},
-    {"triage": False}, {"context_recovery": "invalid"}, {"answer_images": []},
+@pytest.mark.parametrize("faults", [
+    pytest.param(("truncated_json", "vanished_during_scan", "invalid_utf8"), id="discovery"),
+    pytest.param((
+        {"deliveries": ["invalid"]}, {"deliveries": {"terminal": "invalid"}},
+        {"context_recovery": {"version": 1, "presentation_key": "new"},
+         "deliveries": {"terminal": {"verified": True}, "terminal.recovery.new": []}},
+    ), id="receipt"),
+    pytest.param(({"triage": False}, {"context_recovery": "invalid"}, {"answer_images": []}), id="metadata"),
 ])
-def test_unreadable_private_delivery_does_not_hold_other_original_replies(fast_ordinary, monkeypatch, fault):
+def test_unreadable_private_delivery_does_not_hold_other_original_replies(fast_ordinary, monkeypatch, faults):
     from loopx.extensions.lark import private_delivery_discovery
 
     _store, runtime, provider, transport = connect(fast_ordinary)
-    originals = {}
-    with closing(runtime):
+    delivered = set()
+
+    def verify(path, event):
+        terminal = json.loads(path.read_text())["deliveries"]["terminal"]
+        assert terminal["verified"]
+        ref = terminal["attempt"]["message_ref"]
+        assert provider.messages[ref]["chat_id"] == event["chat_id"]
+        assert ref not in delivered
+        delivered.add(ref)
+
+    # Reuse the two conversations, but admit fresh requests and recover both
+    # replies before the next fault. Old receipts must stay out of both scans.
+    for index, fault in enumerate(faults):
+        originals = {}
         for profile in ("notes-app", "steward-app"):
-            event = provider.event(profile, f"independent-{profile}", f"Complete the original {profile} request")
-            transport.admit(profile, event)
+            event = provider.event(profile, f"independent-{profile}-{index}", f"Complete the original {profile} request")
+            assert transport.admit(profile, event)["status"] == "durably_accepted"
             request = identity_ref(transport._binding(profile)["provider_ref"], event["message_id"])
             native = transport.core.read_request(request)
             result = runtime.wait_for_turn(session_id=native["session_id"], turn_id=native["turn_id"], timeout_sec=10)
@@ -1302,27 +1316,25 @@ def test_unreadable_private_delivery_does_not_hold_other_original_replies(fast_o
                         claim(held)
                 assert held.read_bytes() == unchanged
             for discover in (transport.pending_body_paths, transport.pending_delivery_paths):
-                assert discover() == [healthy]
+                assert discover() == [healthy], fault
 
             requests = fast_ordinary[4].read_bytes()
             writes_before = len(provider.writes)
             transport.reconcile()
-            final = json.loads(healthy.read_text())["deliveries"]["terminal"]
-            assert final["verified"]
-            assert provider.messages[final["attempt"]["message_ref"]]["chat_id"] == healthy_event["chat_id"]
+            verify(healthy, healthy_event)
             assert held.read_bytes() == unchanged
             assert all(profile != "notes-app" for profile, _ in provider.writes[writes_before:])
 
         if fault != "vanished_during_scan":
             held.write_bytes(saved)
         transport.reconcile()
-        final = json.loads(held.read_text())["deliveries"]["terminal"]
-        assert final["verified"]
-        assert provider.messages[final["attempt"]["message_ref"]]["chat_id"] == held_event["chat_id"]
+        verify(held, held_event)
         sent = list(provider.writes)
         transport.reconcile()
         assert provider.writes == sent
         assert fast_ordinary[4].read_bytes() == requests
+
+    assert sum(json.loads(line)["method"] == "turn/start" for line in requests.splitlines()) == 2 * len(faults)
 
 
 def test_app_projection_recovers_original_receipt_and_revocation_blocks_remaining_messages(ordinary):  # noqa: F811
@@ -1593,26 +1605,16 @@ def test_group_mention_text_does_not_invent_a_control(fast_ordinary, raw_text, i
         assert row["message"].endswith(f"\n\nCurrent user message:\n{rendered}")
 
 
-@pytest.mark.parametrize("failure", ["wrong_sender"])
-@pytest.mark.parametrize("control", [False])
-def test_group_raw_readback_failure_cannot_fall_back_to_display_authority(fast_ordinary, failure, control):
+def test_group_raw_readback_failure_cannot_fall_back_to_display_authority(fast_ordinary):
     store, runtime, provider, transport = connect_group(fast_ordinary)
     root = provider.topic("raw-root", "Explain this project")
-    reply = provider.topic("raw-reply", "/stop" if control else "Compare its configuration", root=root["message_id"])
+    reply = provider.topic("raw-reply", "Compare its configuration", root=root["message_id"])
 
     def conflicting_provider(args, cwd=None, timeout=None):
         result = provider(args, cwd, timeout)
         if "api" in args and "GET" in args:
-            if failure == "unavailable":
-                return {"returncode": 1, "stdout": '{"code":999}', "stderr": ""}
-            if failure == "code_error":
-                return {**result, "stdout": json.dumps({**json.loads(result["stdout"]), "code": 999})}
             payload = json.loads(result["stdout"])
-            message = dict(payload["data"]["items"][0])
-            message.update({"wrong_sender": {"sender": {"id": "ou_other", "sender_type": "user"}},
-                            "wrong_chat": {"chat_id": "oc_other"}, "wrong_type": {"msg_type": "image"},
-                            "wrong_root": {"root_id": "om_other_root"}}[failure])
-            payload["data"]["items"] = [message]
+            payload["data"]["items"][0]["sender"] = {"id": "ou_other", "sender_type": "user"}
             return {**result, "stdout": json.dumps(payload)}
         return result
 
@@ -1756,9 +1758,23 @@ def test_group_outbound_source_verification_reads_fresh_envelopes_without_displa
             f"/open-apis/im/v1/messages/{event['message_id']}",
         }
         # Every outbound attempt must re-read the root: no cross-attempt cache.
-        provider.messages[root["message_id"]]["mentions"] = []
+        original = provider.messages[root["message_id"]]
+        mentions = original["mentions"]
+        original["mentions"] = []
         assert not transport._source_verified(record)
         assert not provider.writes
+        original["mentions"] = mentions
+        assert transport._source_verified(record)
+
+        # Reconciliation must reject a new sender before fetching the root.
+        provider.calls.clear()
+        provider.messages[event["message_id"]]["sender"] = {"id": "ou_other", "sender_type": "user"}
+        transport.reconcile()
+        assert not provider.writes
+        assert not transport.core.read_request(record["request_ref"]).get("delivery_verified")
+        reads = [args[args.index("GET") + 1] for args in provider.calls if "GET" in args]
+        assert any(url.endswith(event["message_id"]) for url in reads)
+        assert not any(url.endswith(root["message_id"]) for url in reads)
 
 
 @pytest.fixture
@@ -1783,30 +1799,10 @@ def completed_group_stop(fast_ordinary):
         yield runtime, provider, transport, root, event, record
 
 
-@pytest.mark.parametrize("change", ["revoke"])
-def test_completed_stop_batch_retains_source_and_grant_fences(completed_group_stop, change):
-    _, provider, transport, root, event, record = completed_group_stop
-    message, original = provider.messages[event["message_id"]], provider.messages[root["message_id"]]
-    if change in {"sender", "chat", "type", "root", "parent", "thread"}:
-        field, value = {"sender": ("sender", {"id": "ou_other", "sender_type": "user"}),
-            "chat": ("chat_id", "oc_other"), "type": ("msg_type", "image"),
-            "root": ("root_id", "om_other"), "parent": ("parent_id", "om_other"),
-            "thread": ("thread_id", "omt_other")}[change]
-        message[field] = value
-    elif change == "mention":
-        original["mentions"] = []
-    elif change == "root_sender":
-        original["sender"] = {"id": "ou_other", "sender_type": "app"}
-    elif change == "root_parent":
-        original["parent_id"] = "om_other"
-    elif change == "root_chat":
-        original["chat_id"] = "oc_other"
-    elif change == "app":
-        provider.profile_apps["notes-app"] = "cli_other"
-    elif change == "bot":
-        provider.bot_ready = False
-    else:
-        transport.bindings.disconnect(record["binding_id"], expected_revision=transport.bindings.read()["revision"])
+def test_completed_stop_batch_retains_source_and_grant_fences(completed_group_stop):
+    _, provider, transport, _, _, record = completed_group_stop
+    assert transport._source_verified(record)
+    transport.bindings.disconnect(record["binding_id"], expected_revision=transport.bindings.read()["revision"])
     assert not transport._source_verified(record)
     assert not provider.writes and not provider.reaction_creates
 
@@ -1894,24 +1890,15 @@ def test_nested_private_reply_deduplicates_when_thread_history_is_unavailable(or
         assert sum(args[args.index("--message-id") + 1] == reply_id for args in replies) == 1
 
 
-@pytest.mark.parametrize("change", ["app_replaced"])
-def test_group_admission_joins_fresh_identity_and_core_rechecks_source_changes(fast_ordinary, change):
+def test_group_admission_joins_fresh_identity_and_core_rechecks_source_changes(fast_ordinary):
     store, runtime, provider, transport = connect_group(fast_ordinary)
     with closing(runtime):
         event = provider.topic("admission-change", "Explain the project")
-        binding = next(row for row in transport.bindings.read()["bindings"]
-                       if row["transport_ref"] == "notes-app")
         original_source = transport._group_source_message
 
         def changed(profile, message_id):
             message = original_source(profile, message_id)
-            if change == "bot_unavailable":
-                provider.bot_ready = False
-            elif change == "app_replaced":
-                provider.profile_apps[profile] = "cli_replacement"
-            else:
-                transport.bindings.disconnect(binding["binding_id"],
-                    expected_revision=transport.bindings.read()["revision"])
+            provider.profile_apps[profile] = "cli_replacement"
             return message
 
         transport._group_source_message = changed
@@ -1920,50 +1907,6 @@ def test_group_admission_joins_fresh_identity_and_core_rechecks_source_changes(f
         assert transport.core.pending() == []
         assert store.list_sessions() == []
         assert not provider.writes and not provider.reaction_creates
-
-
-@pytest.mark.parametrize("drift", ["sender"])
-def test_group_outbound_envelopes_fail_closed_on_source_or_grant_drift(fast_ordinary, drift):
-    _, runtime, provider, transport = connect_group(fast_ordinary)
-    with closing(runtime):
-        root = provider.topic("fence-root", "/status")
-        event = provider.topic("fence-follow", "/status", root=root["message_id"])
-        assert transport.admit("notes-app", event)["status"] == "command_recorded"
-        record = json.loads(next(transport.root.glob("*.json")).read_text())
-        provider.calls.clear()
-        message, original = provider.messages[event["message_id"]], provider.messages[root["message_id"]]
-        if drift == "sender":
-            message["sender"] = {"id": "ou_other", "sender_type": "user"}
-        elif drift == "chat":
-            message["chat_id"] = "oc_other"
-        elif drift == "type":
-            message["msg_type"] = "image"
-        elif drift == "root":
-            message["root_id"] = "om_other"
-        elif drift == "parent":
-            message["parent_id"] = "om_other"
-        elif drift == "thread":
-            message["thread_id"] = "omt_other"
-        elif drift == "mention":
-            original["mentions"] = []
-        elif drift == "root_sender":
-            original["sender"]["sender_type"] = "app"
-        elif drift == "root_parent":
-            original["parent_id"] = "om_other"
-        elif drift == "root_chat":
-            original["chat_id"] = "oc_other"
-        elif drift == "app":
-            provider.profile_apps["notes-app"] = "cli_other"
-        elif drift == "bot":
-            provider.bot_ready = False
-        else:
-            transport.bindings.disconnect(record["binding_id"], expected_revision=transport.bindings.read()["revision"])
-        transport.reconcile()
-        assert not provider.writes
-        assert not transport.core.read_request(record["request_ref"]).get("delivery_verified")
-        if drift in {"sender", "chat", "type", "root", "parent", "thread"}:
-            assert not any("GET" in args and args[args.index("GET") + 1].endswith(root["message_id"])
-                           for args in provider.calls)
 
 
 def _private_mention_event(provider, profile, name, text):

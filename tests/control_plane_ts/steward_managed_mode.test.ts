@@ -133,6 +133,17 @@ test("signal-unavailable custom monitors admit exactly one zero-effect recovery 
     );
   }
 
+  const timeout = {...original, error: "TypeScript Effect runtime returned no verifiable response for chat.store.transact (request budget 10s); the operation may have committed. Read its exact durable receipt before any retry"};
+  const retry = (patch: object) => admitStewardManagedTurn({...input,
+    monitor_restart_basis: {...basis, original: timeout, ...patch}});
+  assert.equal(retry({}).observation_only, true);
+  for (const unsafe of [
+    {poll_absent: false}, {old_worker_excluded: false}, {lease_available: false},
+    {original: {...timeout, delta_count: 1}}, {original: {...timeout, upstream_turn_id: "started"}},
+    {original: {...timeout, error: timeout.error + " extra"}},
+    {event_kinds: ["turn.queued", "agent.phase", "manager.context", "turn.completed", "turn.failed"]},
+  ]) assert.throws(() => retry(unsafe), /watch restart/);
+
   // Legacy terminal monitor turns whose replay-only agent.phase was compacted away
   // remain recoverable when event_compaction_revision (including 19-digit Python
   // st_mtime_ns > Number.MAX_SAFE_INTEGER) and exact zero-effect events hold.

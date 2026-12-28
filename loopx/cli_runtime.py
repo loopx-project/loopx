@@ -36,6 +36,7 @@ _REGISTRY_OPTIONAL_COMMANDS = frozenset(
         "first-run-report",
         "usage-ping",
         "performance-diagnosis",
+        "preset",
         "integration-branch",
         "new-project-prompt",
         "resolve-agent-thread",
@@ -93,6 +94,9 @@ _FULL_INSTALL_SELECTED_COMMANDS: frozenset[str] = frozenset(
         "pr-review",
         "benchmark",
         "issue-fix",
+        "material-lifecycle",
+        "content-ops",
+        "value-connectors",
         "deepresearch",
         "external-evidence",
         "agent-turn-recall",
@@ -139,10 +143,10 @@ class LoopXArgumentParser(argparse.ArgumentParser):
         finally:
             self._validating_argument_metavar = previous
 
-    def _get_formatter(self) -> argparse.HelpFormatter:
+    def _get_formatter(self, *args: Any, **kwargs: Any) -> argparse.HelpFormatter:
         if self.__dict__.get("_validating_argument_metavar"):
             return _ARGUMENT_VALIDATOR_FORMATTER
-        return super()._get_formatter()
+        return super()._get_formatter(*args, **kwargs)
 
     def _hint_prog(self) -> str:
         """Keep short PATH launches, but never redirect a hint to another install."""
@@ -351,6 +355,10 @@ def resolve_cli_registry(
     if _static_plan_batch_schema_request(args):
         # Static plan-batch schema reads no Goal or runtime-root state;
         # option validation still runs in handle_todo_command.
+        return registry_path, registry_was_configured
+    if args.command == "preset":
+        # Beginner preset catalog/rendering is static and reads no registry or
+        # runtime-root state; dual-registry conflicts must not break it.
         return registry_path, registry_was_configured
     if str(args.registry) == HOST_GLOBAL_REGISTRY_SELECTOR:
         try:
@@ -785,6 +793,18 @@ def _build_selected_parser(command: str) -> LoopXArgumentParser:
         from .capabilities.issue_fix.cli import register_issue_fix_commands
 
         register_issue_fix_commands(subparsers, add_subcommand_format)
+    elif command == "material-lifecycle":
+        from .capabilities.material_lifecycle.cli import register_material_lifecycle_commands
+
+        register_material_lifecycle_commands(subparsers, add_subcommand_format)
+    elif command == "content-ops":
+        from .capabilities.content_ops.cli import register_content_ops_commands
+
+        register_content_ops_commands(subparsers, add_subcommand_format)
+    elif command == "value-connectors":
+        from .capabilities.value_connectors.cli import register_value_connector_commands
+
+        register_value_connector_commands(subparsers, add_subcommand_format)
     elif command == "deepresearch":
         from .cli_commands.deepresearch import register_deepresearch_command
 
@@ -1419,6 +1439,24 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
             output_format=output_format,
             print_payload=print_payload,
         )
+    elif args.command == "material-lifecycle":
+        from .capabilities.material_lifecycle.cli import handle_material_lifecycle_command
+
+        result = handle_material_lifecycle_command(
+            args, output_format=output_format, print_payload=print_payload,
+        )
+    elif args.command == "content-ops":
+        from .capabilities.content_ops.cli import handle_content_ops_command
+
+        result = handle_content_ops_command(
+            args, output_format=output_format, print_payload=print_payload,
+        )
+    elif args.command == "value-connectors":
+        from .capabilities.value_connectors.cli import handle_value_connector_command
+
+        result = handle_value_connector_command(
+            args, output_format=output_format, print_payload=print_payload,
+        )
     elif args.command == "deepresearch":
         from .cli_commands.deepresearch import handle_deepresearch_command
 
@@ -1457,8 +1495,10 @@ def _registered_root_command_names(available_commands: frozenset[str] | None) ->
 def _available_selected_commands() -> frozenset[str]:
     from .capabilities.agent_turn_recall.catalog_entry import agent_turn_recall_installed
     from .capabilities.benchmark_catalog.catalog_entry import benchmark_toolkit_installed
+    from .capabilities.content_ops.catalog_entry import content_ops_installed
     from .capabilities.deep_research.catalog_entry import research_workflows_installed
     from .capabilities.issue_fix.catalog_entry import issue_fix_workflow_installed
+    from .capabilities.material_lifecycle.catalog_entry import material_lifecycle_installed
     from .capabilities.pr_review_queue.catalog_entry import pull_request_review_installed
 
     commands = set(_SELECTED_COMMANDS | _CORE_UPDATE_COMMANDS | {"machine-config"})
@@ -1470,6 +1510,10 @@ def _available_selected_commands() -> frozenset[str]:
         commands.add("pr-review")
     if issue_fix_workflow_installed(builtin_cli_present=False):
         commands.add("issue-fix")
+    if material_lifecycle_installed(builtin_cli_present=False):
+        commands.add("material-lifecycle")
+    if content_ops_installed(builtin_cli_present=False):
+        commands.update(("content-ops", "value-connectors"))
     if research_workflows_installed(builtin_cli_present=False):
         commands.update(("explore", "deepresearch", "external-evidence"))
     return frozenset(commands)
@@ -1700,6 +1744,34 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
             from .capabilities.issue_fix.cli import register_issue_fix_commands as register
 
         register(subparsers, add_subcommand_format)
+        return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
+    if command == "material-lifecycle" and _standalone_core():
+        parser, subparsers = build_cli_parser()
+        from .capabilities.material_lifecycle.catalog_entry import (
+            MATERIAL_LIFECYCLE_INSTALL_HINT,
+            material_lifecycle_installed,
+        )
+
+        if not material_lifecycle_installed(builtin_cli_present=False):
+            parser.error(f"material-lifecycle is unavailable in the standalone core. {MATERIAL_LIFECYCLE_INSTALL_HINT}")
+        from .capabilities.material_lifecycle.cli import register_material_lifecycle_commands
+
+        register_material_lifecycle_commands(subparsers, add_subcommand_format)
+        return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
+    if command in {"content-ops", "value-connectors"} and _standalone_core():
+        parser, subparsers = build_cli_parser()
+        from .capabilities.content_ops.catalog_entry import CONTENT_OPS_INSTALL_HINT, content_ops_installed
+
+        if not content_ops_installed(builtin_cli_present=False):
+            parser.error(f"{command} is unavailable in the standalone core. {CONTENT_OPS_INSTALL_HINT}")
+        if command == "content-ops":
+            from .capabilities.content_ops.cli import register_content_ops_commands
+
+            register_content_ops_commands(subparsers, add_subcommand_format)
+        else:
+            from .capabilities.value_connectors.cli import register_value_connector_commands
+
+            register_value_connector_commands(subparsers, add_subcommand_format)
         return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
     if command in {"explore", "deepresearch", "external-evidence"} and _standalone_core():
         parser, subparsers = build_cli_parser()

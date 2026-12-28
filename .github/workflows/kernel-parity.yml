@@ -1,0 +1,67 @@
+name: Kernel parity
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/kernel-parity.yml"
+      - "regression/*Parity.mjs"
+      - "regression/*.lean"
+      - "loopx/control_plane/quota/**"
+      - "loopx/control_plane/coordination/**"
+      - "loopx/control_plane/work_items/**"
+      - "loopx/control_plane/turn_driver/**"
+      - "loopx/control_plane/goals/first_party_host_admission.py"
+      - "loopx/control_plane/goals/first_party_host_runtime.ts"
+      - "loopx/control_plane/goals/activation.py"
+      - "loopx/control_plane/goals/activation_service.py"
+      - "loopx/control_plane/goals/deletion_basis.py"
+      - "loopx/control_plane/goals/deletion_service.py"
+      - "loopx/control_plane/goals/deletion_recovery.py"
+      - "loopx/control_plane/goals/turn_publication.py"
+      - "loopx/file_lock.py"
+      - "loopx/control_plane/projects/registry_codec.py"
+      - "tests/control_plane/turn_interruption_driver.py"
+      - "tests/control_plane/test_verify_tree_release_invariants.py"
+      - "tests/control_plane/test_turn_interruption_recovery.py"
+      - "tests/control_plane_ts/quota_spend_commit.test.ts"
+      - "tests/control_plane_ts/quota_void_commit.test.ts"
+      - "package-lock.json"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  lean:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+      - run: npm ci --ignore-scripts
+      - name: Install pinned Lean for this job
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 https://github.com/leanprover/lean4/releases/download/v4.22.0/lean-4.22.0-linux.tar.zst -o lean.tar.zst
+          echo '85097a4d659fe388193a5efb0c413b880e101f1290cc41d00eb60847b18f064e  lean.tar.zst' | sha256sum -c -
+          tar --zstd -xf lean.tar.zst
+          echo "$PWD/lean-4.22.0-linux/bin" >> "$GITHUB_PATH"
+      - name: Check extracted guards and executable observations
+        run: |
+          node regression/RecoveryParity.mjs
+          node regression/SettlementParity.mjs
+          lean -DwarningAsError=true regression/CrashRecovery.lean
+      - name: Exercise native quota recovery across interrupted appends
+        run: >-
+          node --test tests/control_plane_ts/quota_spend_commit.test.ts
+          tests/control_plane_ts/quota_void_commit.test.ts
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e '.[test]'
+      - run: python -m pytest -q tests/control_plane/test_verify_tree_release_invariants.py -k turn_settlement_and_quota_spend_idempotent_replay
+      - name: Race CLI recovery and refuse retired Goals on File and SQLite
+        run: >-
+          python -m pytest -q tests/control_plane/test_turn_interruption_recovery.py
+          -k 'before_effect or spend_run_only or retired or revoked or normal_export'

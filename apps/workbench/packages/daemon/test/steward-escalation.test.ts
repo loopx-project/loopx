@@ -59,7 +59,7 @@ async function harness(t: TestContext, trusted = false) {
   manager.loopx = loopx;
   const ledger = new StewardLedgerService({
     store, manager, adapters, loopx, dataDir, coreUrl: null,
-    supervision: { enabled: false, startTimer: false, autoReviewOnIdle: false },
+    supervision: { enabled: false, startTimer: false },
   });
   const servers: Server[] = [];
   t.after(async () => {

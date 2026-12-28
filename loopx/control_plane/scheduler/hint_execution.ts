@@ -61,10 +61,25 @@ export function applyHintExecutionContext(hint: JsonObject, context: JsonObject,
   hint.app_automation = {applicability: "not_applicable", reason_code: `cadence_owned_by_${context.scheduler_owner}`,
     apply: "none", host_action: "none", ack_required: false, no_spend_for_cadence_change: true};
   omitAppResetFields(hint);
-  hint.execution_phase = {schema_version: "scheduler_execution_phase_v0", host_surface: context.host_surface,
+  hint.execution_phase = ownedExecutionPhase(context);
+  if (continuation) hint.goal_runtime_continuation = continuation;
+  return hint;
+}
+
+function ownedExecutionPhase(context: JsonObject): JsonObject {
+  return {schema_version: "scheduler_execution_phase_v0", host_surface: context.host_surface,
     scheduler_owner: context.scheduler_owner, disposition: `${context.scheduler_owner}_owned`, completed: true,
     apply_needed: false, ack_needed: false, acknowledged: false,
     completion_reason: "selected scheduler owner requires no Codex App apply or ACK"};
-  if (continuation) hint.goal_runtime_continuation = continuation;
-  return hint;
+}
+
+// The Turn driver binds the owner before launch. Only an App automation
+// needs live cadence facts to decide whether to apply or acknowledge a change.
+export function turnExecutionPhase(context: JsonObject): JsonObject {
+  const owner = context.scheduler_owner;
+  if (context.valid !== true || context.source !== "loopx_turn" || typeof context.host_surface !== "string" || !context.host_surface
+      || context.codex_app_applicability !== "not_applicable" || context.app_automation_applicability === "applicable"
+      || (owner !== "agent_cli_loop" && owner !== "outer_controller" && owner !== "none"))
+    throw new EffectRuntimeRequestError("expected a validated non-App Turn scheduler context");
+  return ownedExecutionPhase(context);
 }

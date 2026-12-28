@@ -64,12 +64,19 @@ export const replanCadenceScenario = {
         },
       });
       const { page } = context;
-      async function applyGoalPreview(name = "应用此预览") {
-        const response = page.waitForResponse((value) =>
-          value.url().includes("/api/chat/goal-configuration/apply") && value.request().method() === "POST");
-        await page.getByRole("button", { name, exact: true }).click();
-        const settled = await response;
-        if (!settled.ok()) throw new Error(await settled.text());
+      async function clickGoalAction(action, name) {
+        // Observe both promises immediately, even when a disabled button outlives the response wait.
+        const [response] = await Promise.all([
+          page.waitForResponse(value => new URL(value.url()).pathname === `/api/chat/goal-configuration/${action}`
+            && value.request().method() === "POST"),
+          page.getByRole("button", { name, exact: true }).click(),
+        ]);
+        if (!response.ok()) throw new Error(`Goal ${action} failed (${response.status()}): ${await response.text()}`);
+      }
+
+      async function previewAndApplyGoal(previewName = "预览变更", applyName = "应用此预览") {
+        await clickGoalAction("preview", previewName);
+        await clickGoalAction("apply", applyName);
       }
 
       async function selectMachineCadence() {
@@ -131,8 +138,7 @@ export const replanCadenceScenario = {
       if (await unit.inputValue() !== "effective_turns" || await count.inputValue() !== "3") {
         throw new Error("JSON-to-form conversion lost the effective review interval");
       }
-      await page.getByRole("button", { name: "预览变更", exact: true }).click();
-      await applyGoalPreview();
+      await previewAndApplyGoal();
       const converted = await readGoalCadence();
       if (converted.effective_configuration.configuration.count !== 3
         || converted.effective_configuration.configuration.count_unit !== "effective_turns") {
@@ -168,8 +174,7 @@ export const replanCadenceScenario = {
       await advanced.click();
       assert.equal(await horizonGoal.isChecked(), true);
       await horizonGoal.uncheck();
-      await page.getByRole("button", { name: "预览变更", exact: true }).click();
-      await applyGoalPreview();
+      await previewAndApplyGoal();
       await reopenGoalCadence();
       await advanced.click();
       assert.equal(await horizonGoal.isChecked(), false);
@@ -179,8 +184,7 @@ export const replanCadenceScenario = {
       assert.equal(horizonReadback.current.count, undefined);
       await page.screenshot({ path: resolve(outputDir, "planning-horizon-goal-disabled.png"), animations: "disabled" });
       await horizonGoal.check();
-      await page.getByRole("button", { name: "预览变更", exact: true }).click();
-      await applyGoalPreview();
+      await previewAndApplyGoal();
       await reopenGoalCadence();
       await advanced.click();
       assert.equal(await horizonGoal.isChecked(), true);
@@ -190,8 +194,7 @@ export const replanCadenceScenario = {
       await page.getByRole("button", { name: "编辑 JSON", exact: true }).click();
       await page.locator("#goal-configuration-json").fill(JSON.stringify({yardstick_enabled: false}));
       await page.getByRole("button", { name: "返回表单", exact: true }).click();
-      await page.getByRole("button", { name: "预览变更", exact: true }).click();
-      await applyGoalPreview();
+      await previewAndApplyGoal();
       await changeMachineCount(4);
       if ((await readGoalCadence()).effective_configuration.configuration.count !== 4) {
         throw new Error("Option-only Goal did not follow a later machine policy");
@@ -203,8 +206,7 @@ export const replanCadenceScenario = {
         count_unit: "effective_turns", count: 4, yardstick_enabled: false,
       }));
       await page.getByRole("button", { name: "返回表单", exact: true }).click();
-      await page.getByRole("button", { name: "预览变更", exact: true }).click();
-      await applyGoalPreview();
+      await previewAndApplyGoal();
       if ((await readGoalCadence()).current.count !== 4) {
         throw new Error("JSON-to-form lost an explicit cadence matching the machine policy");
       }
@@ -215,8 +217,7 @@ export const replanCadenceScenario = {
       await page.getByRole("button", { name: "编辑 JSON", exact: true }).click();
       await page.locator("#goal-configuration-json").fill(JSON.stringify({ yardstick_enabled: false }));
       await page.getByRole("button", { name: "返回表单", exact: true }).click();
-      await page.getByRole("button", { name: "预览变更", exact: true }).click();
-      await applyGoalPreview();
+      await previewAndApplyGoal();
       const intervalCleared = await readGoalCadence();
       if (JSON.stringify(intervalCleared.current) !== JSON.stringify({ yardstick_enabled: false })
         || intervalCleared.effective_configuration.configuration.count !== 3) {
@@ -225,9 +226,9 @@ export const replanCadenceScenario = {
       await reopenGoalCadence();
       await waitForInputValue(count, "3");
       await yardstick.check();
-      await page.getByRole("button", { name: "预览变更", exact: true }).click();
+      await clickGoalAction("preview", "预览变更");
       const delayedReadback = holdGoalReadback();
-      await applyGoalPreview();
+      await clickGoalAction("apply", "应用此预览");
       await delayedReadback.started;
       assert.equal(await count.isDisabled(), true, "A committed write must keep the editor closed until its readback settles");
       assert.equal(await yardstick.isDisabled(), true);
@@ -246,20 +247,17 @@ export const replanCadenceScenario = {
         throw new Error("Goal option-only override pinned or lost the inherited review interval");
       }
       await count.fill("2");
-      await page.getByRole("button", { name: "预览变更", exact: true }).click();
-      await applyGoalPreview();
+      await previewAndApplyGoal();
       await page.getByRole("button", { name: "恢复沿用设备默认", exact: true }).waitFor();
       goalCadence = await readGoalCadence();
       if (goalCadence.effective_configuration.source !== "goal_override" || goalCadence.current.count !== 2) throw new Error("Goal override readback failed");
       if (goalCadence.current.yardstick_enabled !== true) throw new Error("Goal Yardstick choice was lost by the interval edit");
       if ((await request(base)).machine_configuration.namespaces.todo_replan_cadence.yardstick_enabled === true) throw new Error("Goal override changed the machine preference");
       await yardstick.uncheck();
-      await page.getByRole("button", { name: "预览变更", exact: true }).click();
-      await applyGoalPreview();
+      await previewAndApplyGoal();
       await page.getByRole("button", { name: "恢复沿用设备默认", exact: true }).waitFor();
       if ((await readGoalCadence()).current.yardstick_enabled !== false) throw new Error("Goal Yardstick opt-out failed");
-      await page.getByRole("button", { name: "恢复沿用设备默认", exact: true }).click();
-      await applyGoalPreview();
+      await previewAndApplyGoal("恢复沿用设备默认");
       await page.getByRole("button", { name: "恢复沿用设备默认", exact: true }).waitFor({ state: "detached" });
       goalCadence = await readGoalCadence();
       if (goalCadence.effective_configuration.source !== "machine_default" || goalCadence.effective_configuration.configuration.count !== 3) throw new Error("Goal clear did not restore device policy");
@@ -284,13 +282,11 @@ export const replanCadenceScenario = {
       if (await englishUnit.inputValue() !== "effective_turns") throw new Error("English editor lost the unit");
       assert.equal(await page.getByLabel(/^Stride strategy/).count(), 0, "the removed stride switch must not render");
       await englishCount.fill("1");
-      await page.getByRole("button", { name: "Preview changes", exact: true }).click();
-      await applyGoalPreview("Apply preview");
+      await previewAndApplyGoal("Preview changes", "Apply preview");
       await page.getByRole("button", { name: "Use device defaults", exact: true }).waitFor();
       if ((await readGoalCadence()).current.count !== 1) throw new Error("English override was not applied");
       await page.screenshot({ path: resolve(outputDir, "replan-cadence-goal-english.png"), animations: "disabled" });
-      await page.getByRole("button", { name: "Use device defaults", exact: true }).click();
-      await applyGoalPreview("Apply preview");
+      await previewAndApplyGoal("Use device defaults", "Apply preview");
       await page.getByRole("button", { name: "Use device defaults", exact: true }).waitFor({ state: "detached" });
       if ((await readGoalCadence()).effective_configuration.configuration.count !== 3) throw new Error("English clear did not restore device policy");
       const remove = { namespace: "todo_replan_cadence", operation: "remove" };
@@ -302,9 +298,9 @@ export const replanCadenceScenario = {
       await waitForInputValue(englishCount, "6");
       if (await englishUnit.inputValue() !== "effective_turns") throw new Error("Goal editor did not restore product defaults");
       await englishCount.fill("5");
-      await page.getByRole("button", { name: "Preview changes", exact: true }).click();
+      await clickGoalAction("preview", "Preview changes");
       const failedReadback = holdGoalReadback();
-      await applyGoalPreview("Apply preview");
+      await clickGoalAction("apply", "Apply preview");
       await failedReadback.started;
       assert.equal(await englishCount.isDisabled(), true);
       const committedApplies = goalApplyCount;
@@ -335,12 +331,12 @@ export const replanCadenceScenario = {
       await englishCount.fill("4");
       assert.equal(await page.getByRole("button", {name: "Apply preview", exact: true}).isDisabled(), true,
         "Editing after recovery still requires a fresh preview");
-      await page.getByRole("button", {name: "Preview changes", exact: true}).click();
+      await clickGoalAction("preview", "Preview changes");
       await page.locator(".personal-capability-preview").waitFor();
       assert.equal(goalPreviews.length, previewsBeforeRetry + 1);
       assert.equal(goalPreviews.at(-1).configuration.count, 4, "The new preview uses the edited value");
       assert.equal((await readGoalCadence()).current.count, 5, "Preview does not replace the recovered committed value");
-      await applyGoalPreview("Apply preview");
+      await clickGoalAction("apply", "Apply preview");
       await page.waitForFunction(element => !element.disabled, await englishCount.elementHandle());
       assert.equal(goalApplyCount, committedApplies + 1);
       assert.equal((await readGoalCadence()).current.count, 4, "A fresh preview can be applied after readback recovery");
@@ -358,15 +354,13 @@ export const replanCadenceScenario = {
       assert.equal(await englishYardstick.isChecked(), true);
       assert.equal((await readGoalCadence()).current.yardstick_enabled, undefined);
       await englishCount.fill("3");
-      await page.getByRole("button", {name: "Preview changes", exact: true}).click();
-      await applyGoalPreview("Apply preview");
+      await previewAndApplyGoal("Preview changes", "Apply preview");
       await reopenGoalCadence();
       assert.equal((await readGoalCadence()).current.yardstick_enabled, undefined,
         "saving a different option must preserve live measurement inheritance");
       assert.equal(await englishYardstick.isChecked(), true);
       await englishYardstick.uncheck();
-      await page.getByRole("button", {name: "Preview changes", exact: true}).click();
-      await applyGoalPreview("Apply preview");
+      await previewAndApplyGoal("Preview changes", "Apply preview");
       await reopenGoalCadence();
       assert.equal(await englishYardstick.isChecked(), false);
       assert.equal((await readGoalCadence()).current.yardstick_enabled, false);
@@ -378,15 +372,13 @@ export const replanCadenceScenario = {
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false);
       await page.setViewportSize({width: 1512, height: 982});
       await englishYardstick.check();
-      await page.getByRole("button", {name: "Preview changes", exact: true}).click();
-      await applyGoalPreview("Apply preview");
+      await previewAndApplyGoal("Preview changes", "Apply preview");
       await reopenGoalCadence();
       assert.equal((await readGoalCadence()).current.yardstick_enabled, true);
       await page.getByRole("button", {name: "Edit JSON", exact: true}).click();
       await page.locator("#goal-configuration-json").fill(JSON.stringify({count_unit: "effective_turns", count: 3}));
       await page.getByRole("button", {name: "Back to form", exact: true}).click();
-      await page.getByRole("button", {name: "Preview changes", exact: true}).click();
-      await applyGoalPreview("Apply preview");
+      await previewAndApplyGoal("Preview changes", "Apply preview");
       await reopenGoalCadence();
       assert.equal((await readGoalCadence()).current.yardstick_enabled, undefined);
       assert.equal(await englishYardstick.isChecked(), true, "clearing only the switch restores independent device inheritance");

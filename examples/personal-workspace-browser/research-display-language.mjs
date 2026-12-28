@@ -88,26 +88,46 @@ Path(sys.argv[1]).write_text(json.dumps({'goal_id':goal,'display_name':'合成�
 
 export const researchDisplayLanguageScenario = {
   id: "research-display-language",
+  requiresBackendReadback: true,
   async run({browser}) {
     const directory = await mkdtemp(resolve(tmpdir(), "loopx-display-language-"));
     let owner;
     try {
       const path = resolve(directory, "capture.json"), capture = await displayFixture(path);
       owner = await startHistoryOwner(path);
+      async function readFixture() {
+        const response = await fetch(`${owner.base}/fixture/readback`);
+        assert.ok(response.ok, `History readback failed: HTTP ${response.status}`);
+        const value = await response.json();
+        assert.equal(value.ok, true);
+        return value;
+      }
       for (const width of [1440, 390]) {
         const page = await browser.newPage({viewport: {width, height: 1000}, reducedMotion: "reduce"});
         const context = page.context();
         // Model an appended analysis version becoming visible in the same
         // real owner's catalog after this page has already read its snapshot.
-        let newVersionVisible = false, rejectedSubmission = false;
-        await page.route(url => url.pathname === "/api/chat/research-analysis", async route => {
-          if (route.request().method() !== "GET") return route.continue();
+        const analysisUrl = url => url.origin === owner.base && url.pathname === "/api/chat/research-analysis";
+        function analysisRead(request, packId, language) {
+          const url = new URL(request.url());
+          return request.method() === "GET" && analysisUrl(url) && !url.searchParams.has("compare_pack_id")
+            && url.searchParams.get("goal_id") === owner.goal_id && url.searchParams.get("pack_id") === packId
+            && url.searchParams.get("output_language") === language;
+        }
+        let newVersionVisible = false, retryPackId;
+        await page.route(analysisUrl, async route => {
+          const request = route.request();
+          if (request.method() !== "GET") return route.continue();
+          // Only the desktop partial snapshot needs to offer a retry. All later
+          // reads, including recovery after refusal, use the real response.
+          const offerRetry = retryPackId && analysisRead(request, retryPackId, "zh");
+          if (newVersionVisible && !offerRetry) return route.continue();
+          if (offerRetry) retryPackId = undefined;
           const response = await route.fetch();
+          if (!response.ok()) return route.fulfill({response});
           const value = await response.json();
-          if (!newVersionVisible) value.catalog.packs = value.catalog.packs.filter(pack => pack.title !== "部分译文");
-          // Fault-inject advertised analysis availability for the refusal
-          // case only. The real fixture HTTP owner still rejects every POST.
-          if (rejectedSubmission) value.execution_enabled = true;
+          if (offerRetry) value.execution_enabled = true;
+          else value.catalog.packs = value.catalog.packs.filter(pack => pack.title !== "部分译文");
           await route.fulfill({response, json: value});
         });
         const url = `${owner.base}/chat/?goalId=${owner.goal_id}&view=research&statusUrl=%2Fstatus.json`;
@@ -120,12 +140,12 @@ export const researchDisplayLanguageScenario = {
         assert.match(await history.locator(".research-route-caption").first().innerText(), /是否在固定预算/);
         const scope = history.locator(".research-progress > header select").first();
         assert.equal(await scope.locator("option").filter({hasText: "部分译文"}).count(), 0);
-        const beforeRefresh = await fetch(`${owner.base}/fixture/readback`).then(response => response.json());
+        const beforeRefresh = await readFixture();
         const selectedScope = await scope.inputValue(), selectedUrl = page.url();
         newVersionVisible = true;
         await history.getByRole("button", {name: "刷新记录", exact: true}).click();
         await scope.locator("option").filter({hasText: "部分译文"}).waitFor({state: "attached", timeout: 5000});
-        const afterRefresh = await fetch(`${owner.base}/fixture/readback`).then(response => response.json());
+        const afterRefresh = await readFixture();
         assert.ok(afterRefresh.history_reads > beforeRefresh.history_reads, "One refresh reloads history as well as the analysis catalog");
         assert.equal(afterRefresh.mutation_attempts, beforeRefresh.mutation_attempts, "Refreshing never executes analysis");
         assert.equal(await scope.inputValue(), selectedScope, "Refreshing preserves the selected analysis version");
@@ -336,7 +356,23 @@ export const researchDisplayLanguageScenario = {
         assert.equal(await analysis.locator(".analysis-episode[open]").count(), 1, "Citation return retains the selected episode");
         assert(await analysis.evaluate(element => element.scrollWidth <= element.clientWidth + 1));
         await history.getByRole("button", {name: "关闭分析", exact: true}).click();
-        await scope.selectOption({label: "部分译文"});
+        // A refused read cannot render the expected translation. Keep the DOM checks
+        // and report the failed read without waiting for the page assertion to expire.
+        async function checkAnalysisRead(packId, language, action) {
+          assert.ok(packId);
+          const [response] = await Promise.all([
+            page.waitForResponse(candidate => analysisRead(candidate.request(), packId, language)),
+            action(),
+          ]);
+          if (!response.ok()) throw new Error(`Analysis read failed (${language}, ${width}px): HTTP ${response.status()}`);
+          return response;
+        }
+        async function selectAnalysis(label, offerRetry = false) {
+          const packId = await scope.getByRole("option", {name: label, exact: true}).getAttribute("value");
+          if (offerRetry) retryPackId = packId;
+          return checkAnalysisRead(packId, "zh", () => scope.selectOption({value: packId}));
+        }
+        const partial = await selectAnalysis("部分译文", width === 1440);
         await history.locator(".research-display-language > span").filter({hasText: /译文 \d+ \/ \d+/}).waitFor();
         assert.match(await history.locator(".research-route-caption").first().innerText(), /Does V18/, "Missing/invalid title remains original");
         await allRecords.locator(":scope > summary").click();
@@ -354,17 +390,34 @@ export const researchDisplayLanguageScenario = {
         await page.screenshot({path: resolve(outputDir, `research-display-version-partial-${width}.png`), animations: "disabled"});
         await allRecords.locator(":scope > summary").click();
         if (width === 1440) {
-          const before = await fetch(`${owner.base}/fixture/readback`).then(response => response.json());
+          const before = await readFixture();
           assert.equal(before.mutation_attempts, 0, "Reading, language and original toggles never execute");
-          rejectedSubmission = true;
-          await history.getByRole("button", {name: "刷新记录", exact: true}).click();
+          const {pack} = await partial.json();
+          assert.ok(pack.analysis_key);
+          assert.equal(pack.pack_id, await scope.inputValue());
           await history.locator(".research-analysis-entry-actions > button").click();
-          await history.getByRole("button", {name: "重新分析并补全译文", exact: true}).click();
+          const recovery = await checkAnalysisRead(pack.pack_id, "zh", async () => {
+            // A generic error alert also appears for server failures and wrong requests.
+            const [refusal] = await Promise.all([
+              page.waitForResponse(response => response.request().method() === "POST" && analysisUrl(new URL(response.url()))),
+              history.getByRole("button", {name: "重新分析并补全译文", exact: true}).click(),
+            ]);
+            assert.equal(refusal.status(), 405, "The read-only owner must refuse the retry");
+            const request = refusal.request().postDataJSON();
+            assert.equal(request.goal_id, owner.goal_id);
+            assert.equal(request.pack_id, pack.pack_id);
+            assert.equal(request.analysis_key, pack.analysis_key);
+            assert.equal(request.output_language, "zh");
+            assert.equal(request.retry, true);
+          });
+          const saved = await recovery.json();
+          assert.notEqual(saved.execution_enabled, true);
+          assert.equal(saved.pack.analysis_key, pack.analysis_key);
           await history.getByRole("alert").filter({hasText: "分析请求未完成，已保存结果保留。"}).waitFor();
           assert.match(await history.locator(".research-display-language").innerText(), /译文 \d+ \/ \d+/);
           await history.getByRole("button", {name: "关闭分析", exact: true}).click();
         }
-        await scope.selectOption({label: "其他来源"});
+        await selectAnalysis("其他来源");
         await history.getByText("译文版本不适用，显示原文", {exact: true}).waitFor();
         assert.match(await history.locator(".research-route-caption").first().innerText(), /Does V18/);
         await allRecords.locator(":scope > summary").click();
@@ -375,11 +428,14 @@ export const researchDisplayLanguageScenario = {
         assert.equal(await allRecords.locator(".research-history-records > li strong").first().innerText(), capture.events[0].title,
           "A mismatched source cannot retain the previous translation's search aliases");
         await allRecords.locator(":scope > summary").click();
-        await scope.selectOption({label: "完整固定快照"});
+        await selectAnalysis("完整固定快照");
         await original.waitFor();
-        await page.reload({waitUntil: "domcontentloaded"}); await original.waitFor();
+        const completePack = await scope.inputValue();
+        const reload = () => page.reload({waitUntil: "domcontentloaded"});
+        await checkAnalysisRead(completePack, "zh", reload);
+        await original.waitFor();
         await page.evaluate(() => localStorage.setItem("loopx-pw-locale", "en"));
-        await page.reload({waitUntil: "domcontentloaded"});
+        await checkAnalysisRead(completePack, "en", reload);
         await history.getByRole("button", {name: "Show originals", exact: true}).waitFor();
         assert.match(await history.locator(".research-route-caption").first().innerText(), /Does V18/);
         await history.locator('.research-route-caption button').first().click(); await reader.waitFor();
@@ -397,14 +453,14 @@ export const researchDisplayLanguageScenario = {
         await reader.focus(); await reader.press('Escape');
         assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "No page-level narrow overflow");
         await page.addInitScript(() => Object.defineProperty(globalThis.crypto, "subtle", {value: undefined}));
-        await page.reload({waitUntil: "domcontentloaded"});
+        await checkAnalysisRead(completePack, "en", reload);
         await history.getByText("Translation cannot be checked; showing originals", {exact: true}).waitFor();
         assert.match(await history.locator(".research-route-caption").first().innerText(), /Does V18/);
         await context.close();
       }
-      const readback = await fetch(`${owner.base}/fixture/readback`).then(response => response.json());
+      const readback = await readFixture();
       assert.equal(readback.mutation_attempts, 1); assert.equal(readback.source_unchanged, true);
-      return {coverageEntries: [], note: "Whole-history translation/original reading, partial/invalid/source/language isolation with actual SQLite/HTTP; browsing never writes, one explicit retry is refused without losing saved results."};
+      return {coverageEntries: [], backendReadbackVerified: true, note: "Whole-history translation/original reading, partial/invalid/source/language isolation with actual SQLite/HTTP; browsing never writes, one explicit retry is refused without losing saved results."};
     } finally {await owner?.close(); await rm(directory, {recursive: true, force: true});}
   },
 };

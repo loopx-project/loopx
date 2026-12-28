@@ -130,6 +130,8 @@ def test_discovery_facts_do_not_cross_sessions(failed_source):
     queued, created = store.create_queued_turn(second["session_id"], client_turn_id="other-source-input",
         message="Only the second source has queued input", origin="web")
     assert created
+    store.append_message(second["session_id"], role="user", turn_id=queued["turn_id"],
+        text="Only the second source has queued input", origin="web")
     reads = external_conversations._RecoveryDiscoveryReads(transport.core)
     assert not reads.queued(row["session_id"])
     assert reads.queued(second["session_id"])

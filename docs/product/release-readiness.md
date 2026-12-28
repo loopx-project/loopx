@@ -695,9 +695,9 @@ out four independent qualification lanes in parallel:
    (using single-wave shard concurrency via `default_pytest_parallelism`), then
    settle with `uv run --extra test loopx canary release-qualification --manifest-json <release-qualification-manifest.json> --repo-root .`.
 
-   Prepare the Chat bundle before parallel lanes start. A full run checks
-   packaged Chat assets against the candidate source before any tests, even
-   with `--resume`. See [the retry instructions](#release-chat-assets).
+   Prepare the root Node dependencies and Chat bundle before starting the lanes.
+   A full run checks packaged Chat assets against the candidate source before
+   any tests, even with `--resume`. See [setup and retries](#release-chat-assets).
 
    On hosts with spare capacity, run the same pinned pack command with
    `--only-verify-tree` in a separate output directory alongside pytest. Omit
@@ -785,7 +785,7 @@ before it exists on `registry.npmjs.org` (`HTTP 404` catch-22):
 
 **更换候选时先核对已有结果。** 在本机发布记录中保留新旧提交、原结果摘要与时间、输入差异、复用依据和重跑范围。逐项比较测试、执行器、夹具、工具链、依赖锁、构建参数和环境。证据缺失、失败、中断、已过期或无法确认等价的部分重跑。
 
-- 同一冻结提交可保留已验证的成功回执，用 `--resume` 补齐缺少的分片和私仓包，最后重新汇总九项验收。
+- 同一冻结提交可保留已验证的成功回执，用 `--resume` 补齐缺少的分片和私仓包，最后重新汇总九项验收。pytest 分片还需匹配 Python 可执行文件路径和子进程的 `PATH`，包括 `--extra-bin-dir` 的顺序。若在原路径替换了工具或依赖，请去掉 `--resume` 重跑。
 - 换了提交，可沿用具有独立版本、源码和输入均未变化、产物摘要一致的组件及其独立测试结果。保留原始出处。例如 DSH 插件要核对已发布标签与新旧候选的目录树、包摘要和测试记录，仍需实测与本次 Core 的兼容性、按包名安装和线上分发。仅版本号相同不足以复用。
 - 九项绑定提交的验收仍须对应当前候选。禁止把旧回执换成新提交号或跨候选拼接实网模型结果。发布前重新核对线上资产、签名、更新源、发布正文和远端引用。
 
@@ -1509,6 +1509,20 @@ loopx canary release-qualification \
 
 <a id="release-chat-assets"></a>
 
+**Source checkout.** Before running the full pytest suite, install the locked
+Node dependencies at the repository root with `npm ci --ignore-scripts`.
+The Turn tests start the OAR adapter even with a simulated Codex host.
+If they report `codex_cli_oar_host_unavailable`, check
+`npm ls --depth=0 @botiverse/oar` in that checkout. Building Chat assets
+only prepares the dashboard dependencies. After replacing dependencies,
+use a fresh output directory and rerun without `--resume`.
+
+**源码检出目录。** 跑全量 pytest 前，在仓库根目录执行 `npm ci --ignore-scripts`。
+即使用模拟 Codex 宿主，Turn 测试也会启动 OAR 适配器。如果出现
+`codex_cli_oar_host_unavailable`，在同一目录执行 `npm ls --depth=0 @botiverse/oar`
+核对版本。构建 Chat 资源只准备仪表盘依赖。更换依赖后，换用新输出目录并去掉
+`--resume` 重跑。
+
 **Chat assets.** When the candidate packages `web/chat/`, the full command
 runs `scripts/chat_bundle.py verify --source` before offline packs, preflight
 or shard reuse. A missing or stale bundle stops the run without installing
@@ -1562,10 +1576,22 @@ Use `--shards` to fix the partition count across retries. For example,
 `--shards 8 --max-workers 2 --resume` keeps eight groups and runs at most
 two at once. Setting only `--shards` keeps the default concurrency limit.
 Explicitly setting both options overrides that limit. Reuse requires the
-same clean commit, tree, partition and pytest selection. Keep the input
-`--durations-path` unchanged across retries and write `--durations-out` to
+same clean commit, tree, partition, pytest selection, Python executable path
+and effective worker `PATH` (including the order of `--extra-bin-dir` entries).
+If you replace tools or dependencies in place, rerun without `--resume`.
+Keep `--durations-path` unchanged across retries and write `--durations-out` to
 a separate file. A missing or mismatched timing cache causes only that
 group to rerun when recording durations.
+
+For multi-shard runs, each worker records a digest of the collected pytest
+node IDs and the positions of completed cases in that sorted list. The combined
+run must cover each position exactly once. Older shards without this evidence
+run again. If a partition fails this check, stabilize collection across workers
+and rerun without `--resume` before using the timings or receipt.
+
+多分片运行会核对各进程收集的测试 ID 集合，并按排序后的序号检查每项是否恰好执行一次。
+缺少这份证据的旧分片会重新执行。若发现集合不一致、重复或遗漏，先排查各进程的收集差异，
+再去掉 `--resume` 重跑，通过后再使用耗时数据和回执。
 
 Use a separate output directory for each concurrent run. The runner rejects
 a second writer before touching the first run’s receipts. For full-suite
