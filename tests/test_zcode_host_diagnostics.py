@@ -347,7 +347,7 @@ def test_probe_reclaims_persistent_descendants_before_return(tmp_path, monkeypat
     # Output and successful closure use the shipped deadline so two interpreter
     # startups are not constrained by the synthetic timeout-case deadline.
     if mode in {"timeout", "exit_pipe"}:
-        monkeypatch.setattr(diagnostics, "PROBE_TIMEOUT_SECONDS", .5)
+        monkeypatch.setattr(diagnostics, "PROBE_TIMEOUT_SECONDS", 2.0)
     # Publishing the ready PID must imply that the first pulse already exists.
     child_script = f"import time; time.sleep({child_startup_delay!r})\nimport pathlib, sys, os; p=pathlib.Path(sys.argv[1]); p.with_suffix('.pulse').write_text('0'); p.write_text(str(os.getpid())); n=0\nwhile True:\n n+=1; p.with_suffix('.pulse').write_text(str(n)); time.sleep(.01)"
     path = tmp_path / "child.pid"

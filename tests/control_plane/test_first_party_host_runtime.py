@@ -154,6 +154,7 @@ def test_launch_rechecks_current_work_without_coupling_unrelated_goals(tmp_path:
             payload = transaction.payload_copy()
             payload["goals"][0]["display_name"] = "Renamed"
             payload["goals"].append({"id": "other"})
+            payload["goal_authority_generations"] = {"other": 2}
             transaction.commit(payload)
     changed = source.read_bytes()
     with admission.launch_lifetime(operation="fixture_launch"):
@@ -174,6 +175,32 @@ def test_launch_rechecks_current_work_without_coupling_unrelated_goals(tmp_path:
         with pytest.raises(FirstPartyHostRuntimeRejected, match="stale_goal_authority"):
             with admission.launch_lifetime(operation="fixture_changed"):
                 pytest.fail("the original work can no longer start")
+
+
+def test_mirror_uses_the_source_turn_generation(tmp_path: Path) -> None:
+    source = tmp_path / "source.json"
+    mirror = tmp_path / "global.json"
+    source.write_text(json.dumps({"schema_version": "0.2", "goals": [{"id": "release"}]}))
+    mirror.write_text(json.dumps({"schema_version": "0.2", "goals": [
+        {"id": "release", "source_registry": str(source)},
+    ]}))
+
+    def plan(path):
+        return FirstPartyHostGoalAdmission.for_plan(
+            registry_path=path, goal_id="release", planned_goal_ref=None,
+        )
+
+    old = plan(mirror)
+    assert old.turn_generation == plan(source).turn_generation
+    with project_registry_transaction(source, operation="fixture_generation") as tx:
+        registry = tx.payload_copy()
+        registry["goal_authority_generations"] = {"release": 1}
+        tx.commit(registry)
+    with pytest.raises(FirstPartyHostRuntimeRejected, match="stale_goal_authority"):
+        old.require_running(operation="fixture_replay")
+    fresh = plan(mirror)
+    assert old.turn_generation != fresh.turn_generation == plan(source).turn_generation
+    fresh.require_running(operation="fixture_fresh")
 
 
 def test_local_host_wait_rechecks_quota_and_keeps_other_registries_independent(tmp_path, monkeypatch):

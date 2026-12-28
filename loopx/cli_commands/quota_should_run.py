@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import inspect
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
@@ -534,15 +533,6 @@ def execute_quota_should_run(
         "context_navigation": outcome_navigation,
         "goal_ref": goal_ref,
     }
-    fresh_status = not bool(cache_metadata and cache_metadata.get("hit") is True)
-    decision_params = inspect.signature(decision_builder).parameters
-    accepts_reuse = "reuse_fresh_canonical_snapshot" in decision_params or any(
-        param.kind is inspect.Parameter.VAR_KEYWORD
-        for param in decision_params.values()
-    )
-    if fresh_status and accepts_reuse:
-        decision_kwargs["reuse_fresh_canonical_snapshot"] = True
-
     def repair(exc: Exception) -> bool:
         if preview or not is_malformed_settlement_state_error(exc):
             return False
@@ -554,10 +544,8 @@ def execute_quota_should_run(
 
     def decide(status: dict[str, object]) -> dict[str, object]:
         execution.status_payload = status
-        try:
-            return decision_builder(status, **decision_kwargs)
-        finally:
-            decision_kwargs.pop("reuse_fresh_canonical_snapshot", None)
+        cached = status is context.status_payload and (cache_metadata or {}).get("hit") is True
+        return decision_builder(status, reuse_fresh_canonical_snapshot=not cached, **decision_kwargs)
 
     status_payload, payload = read_live_quota_snapshot(
         status_payload, decide, context.reload_status, repair=repair,

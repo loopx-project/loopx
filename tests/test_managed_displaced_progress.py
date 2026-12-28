@@ -1004,6 +1004,15 @@ def test_repeated_wait_offers_replan_for_due_peer_task(steward, tmp_path, monkey
             assert turn["response"]["native_loopx"]["result_kind"] == "wait"
             monkeypatch.setattr(managed_retry, "time", SimpleNamespace(time_ns=lambda: time.time_ns() + 65_000_000_000))
 
+        if intake == "none":
+            # No incoming work or due alternative. A held task must not
+            # rebuild the entire Quota decision to rediscover itself.
+            from unittest.mock import patch as observe
+
+            with observe.object(continuation, "_should_run_guard", wraps=continuation._should_run_guard) as guard:
+                assert continuation.advance_idle_session(service, actor) is None
+                assert guard.call_count == 1
+
         sibling = _add_sibling(runtime, actor, priority="P1")
         retained.extend([sibling, task])
         cli(runtime, "todo", "update", "--goal-id", actor["goal_id"], "--todo-id", sibling, "--agent-id", actor["agent_id"],

@@ -18,7 +18,7 @@ from test_original_task_entry import (
 @pytest.mark.parametrize("storage_provider", ["file", "sqlite"])
 @pytest.mark.parametrize("mode", [
     "bound-contract", "legacy-contract", "persistent-contract",
-    "delayed", "delayed-choice", "observed-quota", "repeated-quota",
+    "delayed", "delayed-choice", "delayed-auth", "delayed-auth-choice", "observed-quota", "repeated-quota",
     "selected-quota", "selected-contract", "selected-timeout", "rejected-retry", "retry-contract",
     "single", "repaired", "alternate", "ambiguous", "stale", "retained", "independent", "new-wait", "manual", "resume-choice", "resume-one",
     "choose-after-wait", "choose-after-limit", "recovered-limit", "choose-after-gate", "all-waits", "single-after-wait", "single-after-gate",
@@ -43,9 +43,10 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     legacy_gate = mode == "legacy-choice-gate"
     if legacy_gate:
         mode = "single-after-gate"
-    delayed = mode in ("delayed", "delayed-choice")
+    delayed = mode in ("delayed", "delayed-choice", "delayed-auth", "delayed-auth-choice")
+    preparation_error = "model_auth_unavailable" if mode in ("delayed-auth", "delayed-auth-choice") else "resume_failed"
     if delayed:
-        mode = "single" if mode == "delayed" else "alternate"
+        mode = "alternate" if mode.endswith("-choice") else "single"
     bound_contract = mode in ("bound-contract", "legacy-contract", "persistent-contract")
     single = bound_contract or mode in ("observed-quota", "repeated-quota", "single", "resume-one", "repaired")
     waited = mode in ("resume-one", "resume-choice", "choose-after-wait")
@@ -314,7 +315,7 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
 
         def unavailable(*args, accepted_turn_id, **kwargs):
             rejected.append(accepted_turn_id)
-            raise CodexChatAgentError("session unavailable", error_code="resume_failed", gate=None)
+            raise CodexChatAgentError("session unavailable", error_code=preparation_error, gate=None)
 
         with monkeypatch.context() as patch:
             patch.setattr(controller, "_ensure_adapter_locked", unavailable)

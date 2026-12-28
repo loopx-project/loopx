@@ -323,6 +323,7 @@ def _reconcile_stream_attribution(
     pending_request: tuple[str, dict[str, int], dict[str, int], dict[str, int], Mapping[str, Any]] | None = None
     prev_tc: tuple[dict[str, int], dict[str, int]] | None = None
     compaction_total = dict.fromkeys(_COUNTER_FIELDS, 0)
+    needs_fresh_checkpoint = False
     for kind, value in stream_events:
         if kind == "request":
             response_id = str(value["response_id"])
@@ -365,17 +366,22 @@ def _reconcile_stream_attribution(
             tot, last = value
             if prev_tc is not None and (tot, last) == prev_tc:
                 if require_distinct_checkpoints and any(last.values()):
-                    return None
+                    # A repeated notification cannot account for a pending request.
+                    # Only a later matched advance can disambiguate a stale total.
+                    if pending_request is not None:
+                        return None
+                    needs_fresh_checkpoint = True
                 continue
             prev_tc = (tot, last)
             if all(last[key] == 0 for key in _COUNTER_FIELDS):
                 continue
             if pending_request is None or pending_request[1] != last:
                 return None
+            needs_fresh_checkpoint = False
             pending_request = None
         else:
             return None
-    return compaction_total if pending_request is None else None
+    return compaction_total if pending_request is None and not needs_fresh_checkpoint else None
 
 
 def _one_completed_turn(

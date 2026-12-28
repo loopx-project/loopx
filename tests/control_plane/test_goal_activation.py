@@ -21,6 +21,7 @@ from loopx.control_plane.goals.activation import (
     goal_activation_state,
 )
 from loopx.control_plane.goals.activation_service import set_goal_activation_state
+from loopx.control_plane.goals.turn_publication import deletion_barrier
 from loopx.control_plane.goals import deletion_service
 from loopx.control_plane.goals.deletion_service import delete_stopped_goal
 from loopx.control_plane.scheduler.execution_context import (
@@ -949,6 +950,16 @@ def test_delete_stopped_goal_recovers_interrupted_registry_commit(
         expected_state_fingerprint=preview["observed_state_fingerprint"],
         expected_source_basis=preview["source_basis"],
     )
+    # Neither retry route may bypass a publisher using the source registry.
+    snapshots = [path.read_bytes() for path in connected_registries]
+    with deletion_barrier(source_registry, "goal-one"):
+        with pytest.raises(ValueError, match="settlement is in flight"):
+            delete_stopped_goal(
+                registry_path=retry_registry, goal_id="goal-one", execute=True,
+                expected_state_fingerprint=preview["observed_state_fingerprint"],
+                expected_source_basis=preview["source_basis"],
+            )
+    assert [path.read_bytes() for path in connected_registries] == snapshots
     recovered = delete_stopped_goal(
         registry_path=retry_registry,
         goal_id="goal-one",

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   cp,
@@ -241,6 +242,47 @@ async function previewForUnrelatedEffect(
     replayRequest(runtimeRoot, "requested-effect"),
   );
 }
+
+test("lease and spend replay identities survive a host locale change", () => {
+  const root = new URL("../../loopx/control_plane/", import.meta.url);
+  const spend = new URL("quota/spend_commit.ts", root);
+  const lease = new URL("work_items/task_lease_operation_identity.ts", root);
+  const input = request(null, { preview: preview({ checkpoint_required: true }) });
+  const script = `import {evaluateQuotaSpendCommit} from ${JSON.stringify(spend.href)};
+    import {taskLeaseDigest} from ${JSON.stringify(lease.href)};
+    const result = await evaluateQuotaSpendCommit(${JSON.stringify(input)});
+    console.log(taskLeaseDigest({k_1: [], aa_: -271}), result.request_digest);`;
+  const digest = (locale: string) => execFileSync(process.execPath,
+    ["--input-type=module", "-e", script],
+    { encoding: "utf8", env: { ...process.env, LC_ALL: locale, LANG: locale } });
+  const baseline = digest("en_US.UTF-8");
+  assert.equal(digest("da_DK.UTF-8"), baseline);
+  assert.equal(digest("cs_CZ.UTF-8"), baseline);
+});
+
+test("a pre-upgrade Czech receipt replays only the original spend", async (t) => {
+  const runtime = await tempRuntime(t);
+  const spend = new URL("../../loopx/control_plane/quota/spend_commit.ts", import.meta.url);
+  const input = request(runtime, { preview: preview({ checkpoint_required: true }) });
+  const script = `import {evaluateQuotaSpendCommit} from ${JSON.stringify(spend.href)};
+    const input = ${JSON.stringify(input)};
+    // Recreate the old default collation only inside the disposable writer.
+    const compare = String.prototype.localeCompare;
+    String.prototype.localeCompare = function (other) { return compare.call(this, other); };
+    const original = await evaluateQuotaSpendCommit(input);
+    String.prototype.localeCompare = compare;
+    const retry = await evaluateQuotaSpendCommit(input);
+    input.preview.checkpoint_required = false;
+    const changed = await evaluateQuotaSpendCommit(input);
+    console.log(original.status, retry.status, changed.status,
+      original.request_digest !== retry.request_digest);`;
+  const env = { ...process.env, LANG: "cs_CZ.UTF-8", LC_ALL: "cs_CZ.UTF-8" };
+  const result = execFileSync(process.execPath, ["--input-type=module", "-e", script],
+    { encoding: "utf8", env });
+  assert.equal(result.trim(), "written replayed conflict true");
+  const index = await readFile(join(runtime, "goals", goalId, "runs", "index.jsonl"), "utf8");
+  assert.equal(index.trim().split("\n").length, 1);
+});
 
 test("preview constructs the typed public-safe spend record without writing", async () => {
   const result = await evaluateQuotaSpendCommit(request(null));
@@ -1167,6 +1209,13 @@ test("concurrent settlement retries share one debit across quota observation cha
   ]);
   assert.deepEqual(outcomes.map((result) => result.status).sort(), ["replayed", "written"]);
   const committed = outcomes.find((result) => result.written)!;
+  const ref = `${identity.effect_id}#quota_spend`;
+  assert.equal(committed.record?.effect_ref, ref);
+  assert.equal(requireJsonObject(committed.record?.quota_event, "event").effect_ref, ref);
+  const mismatched = await evaluateQuotaSpendCommit(request(null, {
+    effect_id: ref, preview: preview({...stable, todo_id: "todo_other"}),
+  }));
+  assert.equal(mismatched.record?.effect_ref, undefined);
   const indexPath = String(committed.payload.index_path);
   const originalRows = await readFile(indexPath, "utf8");
   assert.equal(originalRows.trim().split("\n").length, 1);

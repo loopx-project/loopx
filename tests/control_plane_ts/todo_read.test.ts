@@ -451,16 +451,30 @@ for (const provider of ["file", "sqlite"] as const) {
     };
 
     const origReadFile = fsPromises.readFile.bind(fsPromises);
-    const origStat = fsPromises.stat.bind(fsPromises);
+    const origStat = fsPromises.lstat.bind(fsPromises);
+    const origOpen = fsPromises.open.bind(fsPromises);
+    const logHandles = new WeakSet<object>();
+    t.mock.method(fsPromises, "open", async (...args: Parameters<typeof origOpen>) => {
+      const handle = await origOpen(...args);
+      if (args[0] === logPath) logHandles.add(handle);
+      return handle;
+    });
+    t.after(() => {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    });
 
     // 1) Missing log (ENOENT) created with pr_merge before post-projection stat check -> refuse reuse.
     {
       let injected = false;
-      const readHook = t.mock.method(fsPromises, "readFile", async (pathArg: unknown, ...rest: unknown[]) => {
+      // Projection and snapshot prechecks precede the exclusive reader's
+      // missing-path observation. Publish just after that observation.
+      let missing = 0;
+      const readHook = t.mock.method(fsPromises, "lstat", async (pathArg: unknown, ...rest: unknown[]) => {
         try {
-          return await (origReadFile as (...args: unknown[]) => Promise<unknown>)(pathArg, ...rest);
+          return await (origStat as (...args: unknown[]) => Promise<unknown>)(pathArg, ...rest);
         } catch (error) {
-          if (!injected && pathArg === logPath && (error as NodeJS.ErrnoException)?.code === "ENOENT") {
+          if (pathArg === logPath && (error as NodeJS.ErrnoException).code === "ENOENT" && ++missing === 3) {
             injected = true;
             writeFileSync(logPath, mergeEvent, "utf8");
           }
@@ -484,7 +498,7 @@ for (const provider of ["file", "sqlite"] as const) {
       let injected = false;
       const readHook = t.mock.method(fsPromises, "readFile", async (pathArg: unknown, ...rest: unknown[]) => {
         const bytes = await (origReadFile as (...args: unknown[]) => Promise<unknown>)(pathArg, ...rest);
-        if (!injected && pathArg === logPath) {
+        if (!injected && logHandles.has(pathArg as object)) {
           injected = true;
           appendFileSync(logPath, mergeEvent, "utf8");
         }
@@ -508,10 +522,10 @@ for (const provider of ["file", "sqlite"] as const) {
       let injected = false;
       const readHook = t.mock.method(fsPromises, "readFile", async (pathArg: unknown, ...rest: unknown[]) => {
         const bytes = await (origReadFile as (...args: unknown[]) => Promise<unknown>)(pathArg, ...rest);
-        if (pathArg === logPath) sawRead = true;
+        if (logHandles.has(pathArg as object)) sawRead = true;
         return bytes;
       });
-      const statHook = t.mock.method(fsPromises, "stat", async (pathArg: unknown, ...rest: unknown[]) => {
+      const statHook = t.mock.method(fsPromises, "lstat", async (pathArg: unknown, ...rest: unknown[]) => {
         const info = await (origStat as (...args: unknown[]) => Promise<unknown>)(pathArg, ...rest);
         if (sawRead && !injected && pathArg === logPath) {
           injected = true;

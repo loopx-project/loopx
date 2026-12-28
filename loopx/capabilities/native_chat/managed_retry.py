@@ -773,7 +773,7 @@ def quota_recovery_probe(
             return None
         source = None
         if (pre_dispatch and operation.endswith(ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX)
-                and prior.get("error_code") == "resume_failed"):
+                and prior.get("error_code") in ("resume_failed", "model_auth_unavailable")):
             # A subsequent direct reply owns the gap. Never resurrect an older
             # failure or infer a pair from a missing/truncated message tail.
             tail = service.store.previous_reply_turns(sid, errors_only=True, limit=2)
@@ -1302,7 +1302,7 @@ def _journal_observation(
         return None
     try:
         goal = validate_goal_id_path_segment(actor["goal_id"])
-        _, root = native_goal_source(controller, goal)
+        registry, root = native_goal_source(controller, goal)
         journal = load_turn_journal(turn_journal_path(root, goal_id=goal, turn_key=key))
         if not journal or journal.get("settlement_result") != execution.get("settlement_result"):
             return None
@@ -1375,6 +1375,21 @@ def _journal_observation(
                     validation=journal["task_validation"], host_kind=journal["host_result"]["result_kind"],
                     cited=stride["reference_context_id"], cited_obligation=stride["reference_obligation_id"],
                 )
+            if "status" not in execution and proof["recovery_decision"].get("resume_from") == "durable_writeback":
+                from ...cli_commands.turn_settlement_probes import read_original_settlement
+                from ...control_plane.effect_program import SettlementIdentity
+                from .managed_progress import writeback_facts
+
+                bound = SettlementIdentity(goal, actor["agent_id"], None, facts["request_instance"],
+                                           replan_obligation_id=facts["obligation"])
+                if (bound.as_dict() != facts["identity"]
+                        or (plan.get("goal_ref") or {}).get("goal_instance_id") != actor.get("goal_instance_id")):
+                    return None
+                readback = read_original_settlement(runtime_root=root, registry_path=registry,
+                                                    goal_ref=plan.get("goal_ref"), settlement_identity=bound)
+                facts.update(writeback_facts(readback, bound, journal.get("effect_attempts") or {}))
+                facts["journal_result_kind"] = journal["result_kind"]
+                facts["inspection"]["last_recovery"] = proof["last_recovery"]
         return facts
     except (KeyError, OSError, ValueError, TypeError, RuntimeError):
         # Never infer zero task effects from an unavailable or ambiguous journal.

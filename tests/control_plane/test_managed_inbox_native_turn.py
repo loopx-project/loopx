@@ -1247,10 +1247,11 @@ def test_live_group_mention_steers_running_turn_and_deduplicates_idle_fallback(
 
 
 @pytest.mark.parametrize("storage_provider", ["file", "sqlite"])
+@pytest.mark.parametrize("delay_delivery", [False, True], ids=["during-post", "before-receipt"])
 def test_live_steering_completing_while_immediate_post_in_flight_settles_final_answer(
-    environment, cart_host, storage_provider, monkeypatch
+    environment, cart_host, storage_provider, monkeypatch, delay_delivery
 ):
-    """If the steered Turn finishes while the immediate receipt post is paused, final answer, OnIt cleanup, and ACK still settle."""
+    """Final answer, OnIt cleanup and ACK survive completion before or during the immediate post."""
     import threading
 
     from loopx.extensions.lark import inbox_reply
@@ -1295,27 +1296,25 @@ def test_live_steering_completing_while_immediate_post_in_flight_settles_final_a
         == 200
     )
 
-    # Host completion can arrive right after the steer RPC, before the sender
-    # persists delivery. Force that ordering instead of relying on timing.
-    from loopx.capabilities.native_chat import queued_admission
-    from loopx.chat import ingress_receipts
+    if delay_delivery:
+        # Let completion reach the steering barrier before persisting delivery.
+        from loopx.capabilities.native_chat import queued_admission
 
-    observed_pending = threading.Event()
-    read_receipt = ingress_receipts.read_chat_json
-    record_delivery = queued_admission.record_steering_delivery
+        completion_waiting = threading.Event()
+        wait = controller.steering_writes.wait
+        record_delivery = queued_admission.record_steering_delivery
 
-    def observe_read(path):
-        row = read_receipt(path)
-        if row.get("mode") == "live_steering" and row.get("status") == "pending" and row.get("native_steering"):
-            observed_pending.set()
-        return row
+        def observe_wait(session_id, turn_id):
+            completion_waiting.set()
+            return wait(session_id, turn_id)
 
-    def finish_delivery(*args, **kwargs):
-        assert observed_pending.wait(timeout=8)
-        return record_delivery(*args, **kwargs)
+        def finish_delivery(*args, **kwargs):
+            (project / "hold-turn").unlink(missing_ok=True)
+            assert completion_waiting.wait(timeout=8)
+            return record_delivery(*args, **kwargs)
 
-    monkeypatch.setattr(ingress_receipts, "read_chat_json", observe_read)
-    monkeypatch.setattr(queued_admission, "record_steering_delivery", finish_delivery)
+        monkeypatch.setattr(controller.steering_writes, "wait", observe_wait)
+        monkeypatch.setattr(queued_admission, "record_steering_delivery", finish_delivery)
 
     immediate_post_entered = threading.Event()
     release_immediate_post = threading.Event()

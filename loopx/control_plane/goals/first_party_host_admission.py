@@ -34,7 +34,7 @@ from ..projects.registry_codec import (
 )
 from ..effect_program import TurnProviderStepKind
 from ..todos.contract import normalize_todo_claimed_by
-from .activation import goal_activation_state
+from .activation import goal_activation_state, goal_authority_generation
 from .source_session_registry_state import (
     exact_goal_ref,
     guard_path,
@@ -331,7 +331,10 @@ def _legacy_goal_authority(registry: Mapping[str, Any], goal_id: str, agent_id: 
         # Routing and defaults apply to every Goal. A sibling's registration
         # and the timestamp of the last registry write do not.
         running_authority = {
-            "registry": {k: v for k, v in registry.items() if k not in {"goals", "updated_at"}},
+            "registry": {k: v for k, v in registry.items() if k not in {
+                "goals", "updated_at", "goal_authority_generations",
+            }},
+            "generation": goal_authority_generation(registry, goal_id),
             "work": _legacy_running_authority(dict(goal), agent_id),
         }
     except (TypeError, ValueError):
@@ -378,6 +381,27 @@ class FirstPartyHostGoalAdmission:
     launch_decision_reader: Callable[[Path], Mapping[str, Any]] | None = None
     legacy_running_authority_sha256: str | None = None
     agent_id: str | None = None
+    legacy_generation: int = 0
+
+    @property
+    def turn_generation(self) -> str:
+        # A mirror and a direct request for the same source share a fence.
+        owner = self.legacy_source_admission or self
+        return configuration_payload_revision({
+            "source": str(owner.registry_path), "goal_id": owner.goal_id,
+            "generation": owner.legacy_generation,
+        })
+
+    def require_turn_recovery(self, journal: Mapping[str, Any]) -> None:
+        """Revalidate under the source lock before any recovery mutation."""
+        with self.launch_lifetime(operation="turn_recovery_lifetime"):
+            recorded = journal.get("goal_authority_generation")
+            if recorded is None and journal.get("status") == "committed":
+                # Historical terminal readback has no new provider attempt.
+                return
+            expected = None if self.source_profile else self.turn_generation
+            if recorded != expected:
+                raise FirstPartyHostRuntimeRejected("stale_goal_authority")
 
     @classmethod
     def for_plan(
@@ -396,6 +420,7 @@ class FirstPartyHostGoalAdmission:
         legacy_registry_witness = None
         legacy_source_admission = None
         legacy_running_authority_sha256 = None
+        legacy_generation = 0
         if not source_profile and requested_registry.is_file():
             source_profile = (
                 load_project_registry(requested_registry).get("profile_id")
@@ -406,6 +431,7 @@ class FirstPartyHostGoalAdmission:
                     requested_registry, operation="first_party_host_launch_capture",
                 ) as transaction:
                     registry = transaction.payload_copy()
+                    legacy_generation = goal_authority_generation(registry, goal_id)
                     legacy_registry_witness = transaction.source_read_witness()
                     legacy_running_authority_sha256 = _legacy_goal_authority(
                         registry, goal_id, agent_id,
@@ -429,6 +455,7 @@ class FirstPartyHostGoalAdmission:
                                 planned_goal_ref=None, source_profile=False,
                                 agent_id=agent_id,
                                 legacy_registry_witness=transaction.source_read_witness(),
+                                legacy_generation=goal_authority_generation(registry, goal_id),
                                 legacy_running_authority_sha256=_legacy_goal_authority(
                                     registry, goal_id, agent_id,
                                 ).get("running_authority_sha256"),
@@ -441,6 +468,7 @@ class FirstPartyHostGoalAdmission:
             planned_goal_ref=planned_goal_ref,
             source_profile=source_profile,
             agent_id=agent_id,
+            legacy_generation=legacy_generation,
             legacy_registry_witness=legacy_registry_witness,
             legacy_source_admission=legacy_source_admission,
             legacy_running_authority_sha256=legacy_running_authority_sha256,

@@ -1035,6 +1035,8 @@ def execute_steward_turn(
             if kind == "user_action_required" and isinstance(next_action, str) and next_action != managed_answer:
                 stopped_answer = "\n\n".join(filter(None, (managed_answer, next_action)))
             if kind == "wait" and not stopped_answer:
+                # Host completion may precede the receipt that qualifies the answer.
+                host.controller.steering_writes.wait(session_id, turn_id)
                 stopped_answer = _resolve_live_steered_wait_answer(
                     host.store,
                     session_id=session_id,

@@ -595,6 +595,7 @@ def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapt
     mode: str,
 ) -> None:
     import json
+    import threading
     from loopx.capabilities.native_chat import steward_turn_execution as ste
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
 
@@ -693,6 +694,9 @@ def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapt
         def turn_for_client(self, *_a: Any, **_kw: Any) -> None:
             return None
 
+        def queued_turns(self, _sid: str) -> list[dict[str, Any]]:
+            return []
+
     class _FakeHost:
         store = _FakeStore()
         controller = type(
@@ -702,6 +706,7 @@ def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapt
                 "registry_path": tmp_path / "registry.json",
                 "coordination_runtime_root": tmp_path / "runtime",
                 "store": store,
+                "closed": threading.Event(),
             },
         )()
         bindings = None
@@ -855,6 +860,10 @@ def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapt
     monkeypatch.setattr(
         "loopx.capabilities.native_chat.steward_managed_mode.ManagedSessionTurn.prepare_validation",
         prepare_validation,
+    )
+    monkeypatch.setattr(
+        "loopx.capabilities.native_chat.steward_managed_mode.ManagedSessionTurn.admit",
+        lambda *_a, **_kw: {},
     )
 
     def read_inbox(*, receiver: Any, **_kw: Any) -> str:

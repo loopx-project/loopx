@@ -212,6 +212,10 @@ def _idempotency_body(payload: Mapping[str, Any]) -> dict[str, Any]:
 
 def _open_rollout_log(path: Path, mode: str) -> BinaryIO:
     """Bind tail repair, append and reads to a single regular file."""
+    if mode not in ("rb", "a+b"):
+        raise ValueError("rollout logs require binary read or append mode")
+    append = mode == "a+b"
+
     def checked_entry() -> os.stat_result:
         entry = path.lstat()
         if stat.S_ISLNK(entry.st_mode):
@@ -223,10 +227,10 @@ def _open_rollout_log(path: Path, mode: str) -> BinaryIO:
     try:
         before = checked_entry()
     except FileNotFoundError:
-        if mode != "a+b":
+        if not append:
             raise
         before = None
-    flags = os.O_RDWR | os.O_APPEND if mode == "a+b" else os.O_RDONLY
+    flags = os.O_RDWR | os.O_APPEND if append else os.O_RDONLY
     if before is None:
         flags |= os.O_CREAT | os.O_EXCL
     fd = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -237,7 +241,7 @@ def _open_rollout_log(path: Path, mode: str) -> BinaryIO:
                 or not os.path.samestat(opened, checked_entry())
                 or (before is not None and not os.path.samestat(opened, before))):
             raise OSError(errno.EINVAL, "rollout log changed while opening", path)
-        return os.fdopen(fd, mode)
+        return os.fdopen(fd, "a+b") if append else os.fdopen(fd, "rb")
     except BaseException:
         os.close(fd)
         raise

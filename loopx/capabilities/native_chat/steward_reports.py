@@ -29,7 +29,8 @@ from ..periodic_report.private_generation import (
     prepare_private_report,
     report_prompt,
 )
-from .steward_commands import native_command, native_goal_source
+from .project_context import native_goal_source
+from .steward_commands import native_command
 from .steward_managed_mode import ManagedSessionTurn, StewardManagedMode
 from .steward_turn_common import (
     StewardBindingsProtocol,
