@@ -261,16 +261,16 @@ def test_each_request_rechecks_canonical_authority(authority, decision):
 @pytest.mark.parametrize("expired", ["process", "deadline"])
 def test_registry_wait_rechecks_original_process_and_deadline(authority, monkeypatch, expired):
     waiting = threading.Event()
-    original = first_party_host_admission.project_registry_transaction
+    original = first_party_host_admission.host_registry_snapshot
 
     @contextmanager
-    def observed_transaction(*args, **kwargs):
+    def observed_snapshot(*args, **kwargs):
         if kwargs.get("operation") == "provider_request_dispatch":
             waiting.set()
-        with original(*args, **kwargs) as transaction:
-            yield transaction
+        with original(*args, **kwargs) as snapshot:
+            yield snapshot
 
-    monkeypatch.setattr(first_party_host_admission, "project_registry_transaction", observed_transaction)
+    monkeypatch.setattr(first_party_host_admission, "host_registry_snapshot", observed_snapshot)
     with _upstream() as upstream, _process() as process:
         guard, _receipt, wake = authority.invocation(
             upstream.base_url, "contended", timeout=1.5 if expired == "deadline" else None,
