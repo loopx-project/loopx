@@ -35,10 +35,12 @@ exact suite can run unchanged against a next-gen rewrite (TypeScript, Rust, or G
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import hashlib
 import json
 import os
 import shlex
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -351,6 +353,14 @@ def test_vt_proj_budget_01_start_goal_compact_projection_lifecycle_and_read_only
         cwd=project_dir,
         home_dir=home_dir,
     )
+
+    # The first SQLite reader after a write can rebuild the shared WAL index.
+    # Prime it without running a LoopX query, then hash every file, including
+    # the database, WAL and shared memory, across the entire read-only sequence.
+    for wal in runtime_root.rglob("*.sqlite-wal"):
+        database = wal.with_suffix(".sqlite")
+        with closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)) as reader:
+            reader.execute("SELECT count(*) FROM sqlite_schema").fetchone()
 
     before_project = _snapshot_tree(project_dir / ".loopx")
     before_runtime = _snapshot_tree(runtime_root)
