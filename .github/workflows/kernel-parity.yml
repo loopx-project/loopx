@@ -53,6 +53,8 @@ jobs:
           node regression/SettlementParity.mjs
           lean -DwarningAsError=true regression/CrashRecovery.lean
       - name: Exercise native quota recovery across interrupted appends
+        env:
+          LOOPX_TEST_NATIVE_LEAN: "1"
         run: >-
           node --test tests/control_plane_ts/quota_spend_commit.test.ts
           tests/control_plane_ts/quota_void_commit.test.ts

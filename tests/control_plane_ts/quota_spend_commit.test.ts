@@ -1966,3 +1966,43 @@ test("a new lifetime leaves an interrupted old transaction untouched", async t =
   await assert.rejects(evaluateQuotaSpendCommit(fresh), /receipt address mismatch/);
   await assert.rejects(evaluateQuotaSpendCommit({...first, goal_lifetime_id: "invalid"}), /legacy spend lifetime/);
 });
+
+test("interrupted spend recovery uses the prepared lifetime address", async t => {
+  const checks = ["open CrashRecovery.PreparedAppend"];
+  for (const [owner, suffix] of ["", "a", "b"].entries()) {
+    const root = await tempRuntime(t);
+    const index = join(spendRunsDir(root), "index.jsonl");
+    const params = request(root, suffix ? { goal_lifetime_id: "sha256:" + suffix.repeat(64) } : {});
+    const { path } = await killSpend(params, "partial");
+    const torn = await readFile(index);
+    assert.equal(torn.length, 10);
+    const prepared = await readFile(path);
+    await assert.rejects(evaluateQuotaSpendCommit({
+      ...replayRequest(root, String(params.effect_id)),
+      ...(owner === 0 ? { goal_lifetime_id: "sha256:" + "a".repeat(64) } : {}),
+    }), { code: "malformed_run_index" });
+    const unchanged = await readFile(path);
+    assert.deepEqual(await readFile(index), torn);
+    assert.deepEqual(unchanged, prepared);
+    const premature = JSON.parse(unchanged.toString()).status === "committed";
+    assert.equal((await evaluateQuotaSpendCommit(params)).status, "repaired");
+    const repaired = await readFile(index, "utf8");
+    const rows = repaired.trim().split("\n").map(line => JSON.parse(line));
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].goal_lifetime_id, params.goal_lifetime_id);
+    const committed = JSON.parse(await readFile(path, "utf8")).status === "committed";
+    assert.ok(committed);
+    assert.equal((await evaluateQuotaSpendCommit(params)).status, "replayed");
+    assert.equal(await readFile(index, "utf8"), repaired);
+    checks.push(
+      `example : (recover 0 ${owner} ${owner === 0 ? 1 : 0} true ⟨0, none, false⟩).committed = ${premature} := by decide`,
+      `example : recover 0 ${owner} ${owner} true (recover 0 ${owner} ${owner} true ⟨0, none, false⟩) = ⟨${rows.length}, some 0, ${committed}⟩ := by rfl`,
+    );
+  }
+  if (process.env.LOOPX_TEST_NATIVE_LEAN === "1") {
+    const model = await readFile(new URL("../../regression/CrashRecovery.lean", import.meta.url), "utf8");
+    execFileSync("lean", ["-DwarningAsError=true", "--stdin"], {
+      input: model + "\n" + checks.join("\n") + "\n", timeout: 90000,
+    });
+  }
+});

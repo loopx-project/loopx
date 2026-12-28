@@ -283,6 +283,46 @@ example : ([Op.crash, .otherAppend, .publish, .finish].foldl (step 0) ⟨0, none
 example : ([Op.publish, .crash, .otherAppend, .publish, .finish].foldl (step 0) ⟨0, none, false⟩)
     = ⟨2, some 0, true⟩ := by rfl
 
+-- Fix the effect key. Zero denotes the unsuffixed legacy address. Other
+-- numbers denote distinct lifetime addresses, assuming no storage collision.
+-- The admission input includes fresh authority, capacity and tail validation.
+def recover (basis owner lookup : Nat) (admitted : Bool) (s : State) : State :=
+  if owner = lookup ∧ admitted then step basis (step basis s .publish) .finish else s
+
+-- A bound on writes alone also accepts implementations that never recover.
+theorem completesIff (b owner lookup : Nat) (ok : Bool) :
+    (recover b owner lookup ok ⟨b, none, false⟩).committed = true ↔
+      owner = lookup ∧ ok = true := by
+  unfold recover
+  split <;> simp_all [step]
+
+theorem exactLookup (reader : Nat → Nat) :
+    (∀ b owner, (recover b owner (reader owner) true ⟨b, none, false⟩).committed = true) ↔
+      reader = id := by
+  constructor
+  · intro h
+    funext owner
+    exact ((completesIff ..).mp (h 0 owner)).1.symm
+  · rintro rfl b owner
+    exact (completesIff ..).mpr ⟨rfl, rfl⟩
+
+theorem stableAfterRecovery (b owner : Nat) (attempts : List (Nat × Bool)) :
+    attempts.foldl (fun s a => recover b owner a.1 a.2 s)
+      (recover b owner owner true ⟨b, none, false⟩) = ⟨b + 1, some b, true⟩ := by
+  have first : recover b owner owner true ⟨b, none, false⟩ = ⟨b + 1, some b, true⟩ := by
+    simp [recover, step]
+  rw [first]
+  induction attempts with
+  | nil => rfl
+  | cons a rest ih =>
+    have fixed : recover b owner a.1 a.2 ⟨b + 1, some b, true⟩ = ⟨b + 1, some b, true⟩ := by
+      unfold recover
+      split <;> simp [step]
+    rw [List.foldl_cons, fixed, ih]
+
+-- Dropping the suffix loses a valid debit even though no duplicate appears.
+example : (recover 0 1 0 true ⟨0, none, false⟩).position = none := by decide
+
 end PreparedAppend
 
 namespace Publication
