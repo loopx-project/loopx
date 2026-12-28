@@ -489,6 +489,7 @@ def shard_selection_fingerprint(
             "durations_sha256": hashlib.sha256(seed).hexdigest() if seed is not None else None,
             "extra_pytest_args": list(extra_pytest_args),
             # Invalidate shards run before the current isolation rules.
+            "collection_hook": "pytest_itemcollected",
             "excluded_pytest_env": _PYTEST_EXCLUDED_ENV,
             "plugin_autoload_disabled": bool(os.environ.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD")),
         }
@@ -547,6 +548,14 @@ def _junit_report(
     )
 
 
+def _with_junit(row: dict[str, Any], report: _JUnitReport | None) -> dict[str, Any]:
+    # Counts and case identities are reconstructed from XML on every resume.
+    return {
+        **row, "counts": report.counts if report else {},
+        "junit_cases_sha256": report.cases_sha256 if report else None,
+    }
+
+
 def _reusable_shard(
     summary_path: Path,
     xml_path: Path,
@@ -576,7 +585,7 @@ def _reusable_shard(
     report = _junit_report(xml_path)
     if not report or report.sha256 != data.get("junit_sha256") or report.counts["failed_count"]:
         return None
-    row = {**data, "resumed": True, "counts": report.counts, "junit_cases_sha256": report.cases_sha256}
+    row = _with_junit({**data, "resumed": True}, report)
     return row if _valid_partition(row) else None
 
 
@@ -711,16 +720,25 @@ class _PytestNamespace:
         self.root = Path(tempfile.mkdtemp(prefix=prefix, dir=_shard_temp_base_dir())).resolve()
         self.remove = not keep_failed
 
-    def command(self, python_bin: Path, partition_path: Path | None = None) -> list[str]:
-        entry = ["-m", "pytest"]
-        if partition_path is not None:
-            # Keep the candidate first on PYTHONPATH, never the helper directory.
-            entry = ["-P", str(REPO_ROOT / "scripts/ci/release_pytest.py"), str(partition_path)]
+    def command(self, python_bin: Path) -> list[str]:
+        # Keep the candidate first on PYTHONPATH, never the helper directory.
         return [
-            str(python_bin), *entry, "-q",
+            str(python_bin), "-P", str(REPO_ROOT / "scripts/ci/release_pytest.py"),
+            str(self.root / "partition.json"), "-q",
             "-o", "tmp_path_retention_policy=failed",
             "-o", f"cache_dir={self.root / 'pytest-cache'}",
         ]
+
+    def partition_evidence(self, report: _JUnitReport | None, exit_code: int) -> dict[str, Any]:
+        evidence: dict[str, Any] = {"junit_sha256": report.sha256 if report else None}
+        if exit_code == 0:
+            try:
+                partition = read_release_json(self.root / "partition.json")
+            except (OSError, ValueError):
+                return evidence  # Missing partition fails validation and prevents reuse.
+            evidence["partition"] = partition
+            evidence["partition_digest"] = _canonical_sha256([evidence["junit_sha256"], partition])
+        return evidence
 
     def shutdown(self, runtime_stopper: Any) -> None:
         if runtime_stopper is not None:
@@ -786,7 +804,15 @@ def run_preflight(
             print(f"Release preflight JUnit report {reason}. See preflight.log.", file=sys.stderr)
             exit_code = 1
         if exit_code == 0:
-            attempt.remove = True
+            evidence = attempt.partition_evidence(report, exit_code)
+            if _complete_partition([_with_junit(evidence, report)]):
+                attempt.remove = True
+            else:
+                print(
+                    "Release preflight partition is incomplete or disagrees with JUnit. See preflight.log.",
+                    file=sys.stderr,
+                )
+                exit_code = 1
         receipt["wall_seconds"] = time.perf_counter() - start
         receipt["exit_code"] = exit_code
     summary.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
@@ -839,8 +865,7 @@ def _run_shard(
         root = attempt.root
         env = _isolated_env(root, repo_root=repo_root, tool_path=tool_path)
         timings = root / "durations.json"
-        partition_path = root / "partition.json"
-        cmd = attempt.command(python_bin, partition_path)
+        cmd = attempt.command(python_bin)
         if (repo_root / "scripts" / "ci" / "pytest_timing.py").is_file():
             cmd.extend(["-p", "scripts.ci.pytest_timing", "--ci-stall-after", "120"])
         # A child may outlive its runner. Only the parent holding the output
@@ -884,15 +909,14 @@ def _run_shard(
         finally:
             attempt.shutdown(runtime_stopper)
         report = _junit_report(attempt_xml, publish_to=xml_path)
-        partition = read_release_json(partition_path) if result.returncode == 0 else None
+        evidence = attempt.partition_evidence(report, result.returncode)
         measured = timings.read_bytes() if result.returncode == 0 and store_durations else None
         if measured is not None:
             write_bytes_atomic(timing_cache, measured)
         # Keep the originals until the shard's evidence has been published.
         if (
             result.returncode == 0 and report is not None and not report.counts["failed_count"]
-            and isinstance(partition, dict)
-            and _partition_matches_junit(partition, report.counts, report.cases_sha256)
+            and _valid_partition(_with_junit(evidence, report))
         ):
             attempt.remove = True
         cleanup = "removed_after_runtime_shutdown" if attempt.remove else "retained_for_diagnosis"
@@ -900,7 +924,6 @@ def _run_shard(
         "source": dict(source),
         "current_source": current_source,
         "selection_fingerprint": selection_fingerprint,
-        "junit_sha256": report.sha256 if report else None,
         "group": group,
         "groups": shards,
         "exit_code": result.returncode,
@@ -911,16 +934,11 @@ def _run_shard(
         "resumed": False,
         "operator_state_used": False,
     }
-    if partition is not None:
-        receipt["partition"] = partition
-        receipt["partition_digest"] = _canonical_sha256([receipt["junit_sha256"], partition])
+    receipt.update(evidence)
     if measured is not None:
         receipt["timings_sha256"] = hashlib.sha256(measured).hexdigest()
     write_bytes_atomic(summary_path, (json.dumps(receipt, indent=2) + "\n").encode())
-    return {
-        **receipt, "counts": report.counts if report else {},
-        "junit_cases_sha256": report.cases_sha256 if report else None,
-    }, measured
+    return _with_junit(receipt, report), measured
 
 
 def _load_durations_mapping(raw: bytes) -> dict[str, float]:

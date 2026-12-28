@@ -865,6 +865,37 @@ def test_qualify_release_commit_runs_end_to_end_on_clean_repo(tmp_path: Path) ->
     assert str(tmp_path) not in json.dumps(receipt)
 
 
+def test_release_cannot_drop_a_collected_failure_before_splitting(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from scripts.qualify_release_commit import main
+
+    repo = _clean_release_repo(tmp_path, {"test_sample.py": "def test_ok(): pass\n"})
+    (repo / "tests/test_sample.py").write_text(
+        "def test_ok(): pass\ndef test_regression(): assert False\n", encoding="utf-8"
+    )
+    (repo / "tests/conftest.py").write_text(
+        "import pytest\n"
+        "@pytest.hookimpl(tryfirst=True)\n"
+        "def pytest_collection_modifyitems(config, items):\n"
+        "    config.hook.pytest_deselected(items=[items.pop()])\n", encoding="utf-8"
+    )
+    _git(repo, "add", "tests")
+    _git(repo, "commit", "-m", "Filter a collected regression")
+    out = tmp_path / "out"
+    args = ["--repo-root", str(repo), "--output-dir", str(out), "--no-keep-failed-namespaces"]
+    assert main([*args, "--shards", "1", "--preflight-since", "HEAD^"]) == 1
+    assert "partition" in capsys.readouterr().err
+    assert not (out / "pytest-shard-1.log").exists()
+    assert not (out / "receipt-pytest.json").exists()
+
+    for retry in ([], ["--resume"]):
+        assert main([*args, "--shards", "1", "--no-pytest-split", *retry]) == 1
+        assert "partition" in capsys.readouterr().err
+        receipt = json.loads((out / "receipt-pytest.json").read_text())
+        assert receipt["status"] == "failed" and receipt["summary"]["passed_count"] == 1
+
+
 @pytest.mark.parametrize("fault", ["test_failure", "masked_failure", "missing_report"])
 def test_failed_release_preflight_cannot_leave_a_passing_wave(tmp_path: Path, fault: str) -> None:
     repo = _clean_release_repo(tmp_path, {

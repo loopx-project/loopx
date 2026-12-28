@@ -31,10 +31,10 @@ class Partition:
         if report.skipped:
             self.item_skips.add(report.nodeid)
 
-    @pytest.hookimpl(tryfirst=True)
-    def pytest_collection_modifyitems(self, items: list[pytest.Item]) -> None:
-        # Both splitters run trylast. Sorting a copy preserves their input order.
-        self.collected = sorted(item.nodeid for item in items)
+    def pytest_itemcollected(self, item: pytest.Item) -> None:
+        # A conftest with tryfirst can filter items before any other
+        # collection_modifyitems hook with the same priority.
+        self.collected.append(item.nodeid)
 
     def pytest_runtest_logfinish(self, nodeid: str) -> None:
         self.completed.append(nodeid)
@@ -48,6 +48,7 @@ class Partition:
 
     def write(self, path: Path) -> None:
         # Ordinals are comparable across workers only for the same collection.
+        self.collected.sort()
         positions = {nodeid: index for index, nodeid in enumerate(self.collected)}
         if len(positions) != len(self.collected) or any(nodeid not in positions for nodeid in self.completed):
             raise ValueError("Ambiguous pytest release partition")

@@ -1569,14 +1569,17 @@ Keep `--durations-path` unchanged across retries and write `--durations-out` to
 a separate file. A missing or mismatched timing cache causes only that
 group to rerun when recording durations.
 
-For multi-shard runs, each worker records a digest of the collected pytest
-node IDs and the positions of completed cases in that sorted list. The combined
-run must cover each position exactly once. Older shards without this evidence
-run again. If a partition fails this check, stabilize collection across workers
-and rerun without `--resume` before using the timings or receipt.
+Preflight checks the tests it selects. Full qualification checks the whole
+collection, even with one worker. Both record pytest item IDs before plugins
+can filter or split the list. Every collected item must finish exactly once
+across the relevant workers. Each worker’s JUnit case names and skip outcomes
+must match its observations. Older cached shards rerun once. If coverage is
+incomplete, check for filters and inconsistent collection across workers,
+then rerun without `--resume` before using the timings or receipt.
 
-多分片运行会核对各进程收集的测试 ID 集合，并按排序后的序号检查每项是否恰好执行一次。
-缺少这份证据的旧分片会重新执行。若发现集合不一致、重复或遗漏，先排查各进程的收集差异，
+预检核对选定的测试，完整认证核对全部测试，单进程也一样。两者都在插件筛选或分片前
+记录 pytest 收集的用例 ID。所有进程合计必须恰好执行每项一次，各进程的 JUnit 用例名和
+跳过状态须与实际观测相符。旧缓存分片会重新执行一次。若覆盖不完整，先检查筛选条件和各进程的收集差异，
 再去掉 `--resume` 重跑，通过后再使用耗时数据和回执。
 
 Use a separate output directory for each concurrent run. The runner rejects
