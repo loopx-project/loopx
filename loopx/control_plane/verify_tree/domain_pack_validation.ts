@@ -45,7 +45,8 @@ function checkTreeBinding(manifest: DomainPackManifest, tree: DomainVerifyTreePa
     };
   }
 
-  if (domainPackManifestRequiresZeroEgress(manifest) && !tree.zeroEgressRequired) {
+  if (typeof tree.zeroEgressRequired !== "boolean" ||
+      (domainPackManifestRequiresZeroEgress(manifest) && !tree.zeroEgressRequired)) {
     return {
       ok: false,
       violations: [{
@@ -186,11 +187,13 @@ export async function runDomainPackOperator<Input, Output>(
   if (external?.ok === false) {
     return external;
   }
+  // The bound tree can require stricter isolation than the manifest. Keep
+  // this separate from the host observations and the registered manifest digest.
   const qualification = qualifyDomainPackExecution({
     ...host.qualification,
     manifest,
     ...(external === undefined ? {} : { mounted_verify_tree_packs: [external.observation] }),
-  });
+  }, request.tree.zeroEgressRequired);
   if (!qualification.qualified) {
     return { ok: false, findings: [], violations: qualification.violations };
   }

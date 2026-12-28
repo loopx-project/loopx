@@ -1857,6 +1857,31 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
           }},
         }},
       }};
+      // Pin a real external tree and candidate so that qualification is the
+      // only barrier between an invalid observation and the operator.
+      const observation = externalHost.qualification;
+      const invalidFlag = validateDomainPackTree(manifest, {{ ...tree, zeroEgressRequired: "false" }});
+      assert.equal(invalidFlag.ok, false);
+      const weakerManifest = {{
+        ...privateManifest,
+        byoc_policy: {{ ...manifest.byoc_policy, zero_egress_required: false }},
+        external_event_ledger: {{ ...manifest.external_event_ledger, zero_egress_required: false }},
+      }};
+      for (const [declaration, qualification, code] of [
+        [privateManifest, {{ ...observation, byoc_guard: {{ ...observation.byoc_guard, ready: "false" }} }},
+          "byoc_zero_egress_guard_not_ready"],
+        [privateManifest, {{ ...observation, byoc_guard: {{ ...observation.byoc_guard, telemetry_suppressed: 1 }} }},
+          "byoc_zero_egress_guard_not_ready"],
+        [weakerManifest, {{ env: {{ [pin.mount_env_var]: verifier }} }}, "byoc_zero_egress_env_required"],
+      ]) {{
+        const refused = await runDomainPackOperator({{ ...input, manifest: declaration }}, {{
+          ...externalHost, qualification,
+          operator: {{ ...externalHost.operator, manifestDigest: validateDomainPackManifest(declaration).manifest_digest }},
+        }});
+        assert.equal(calls, 0, code);
+        assert.equal(refused.ok, false);
+        assert.ok(refused.violations.some(item => item.code === code));
+      }}
       for (const invalidLimit of [NaN, Infinity, -Infinity, -0.01, 0, 0.2501]) {{
         const thresholdInput = {{ ...privateInput, tree: withTaxLimit(invalidLimit) }};
         const invalid = await runDomainPackOperator(thresholdInput, externalHost);
@@ -1905,6 +1930,22 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
       assert.equal(wrongTier.violations[0].code, "domain_verify_tree_external_binding_mismatch");
       assert.equal(calls, 1);
       assert.equal(git(repository, "worktree", "list", "--porcelain").split("worktree ").length, 2);
+      // Stronger tree requirements can be satisfied without changing the
+      // registered manifest. The optional path still works without a guard.
+      for (const required of [true, false]) {{
+        const result = await runDomainPackOperator({{
+          ...input, tree: {{ ...tree, zeroEgressRequired: required }}, manifest: weakerManifest,
+        }}, {{
+          ...externalHost,
+          qualification: required ? observation : {{ env: {{ [pin.mount_env_var]: verifier }} }},
+          operator: {{ ...externalHost.operator, manifestDigest: validateDomainPackManifest(weakerManifest).manifest_digest }},
+        }});
+        assert.equal(result.ok, true);
+        assert.equal(result.qualification.zero_egress_enforced, required);
+        assert.equal(result.output, candidate);
+        assert.ok(!existsSync(workspacePath));
+      }}
+      assert.equal(calls, 3);
       console.log(JSON.stringify({{ manifest, tree, mixedTree }}));
     """
     proc = subprocess.run(

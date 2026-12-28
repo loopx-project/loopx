@@ -244,6 +244,25 @@ test("qualifyDomainPackExecution rejects unset or invalid LOOPX_BYOC_ZERO_EGRESS
   );
 });
 
+test("only an unset mode or explicit zero leaves optional isolation off", () => {
+  const manifest = makeValidManifest({
+    external_event_ledger: {
+      enabled: false, schema_version: EXTERNAL_EVENT_LEDGER_CONTRACT_VERSION,
+      editable_by_owner: true, zero_egress_required: false,
+    },
+    byoc_policy: {
+      zero_egress_required: false, network_policy: "loopback_only",
+      allowed_hosts: [], require_telemetry_suppressed: true,
+    },
+  });
+  for (const mode of [undefined, "0", ""]) {
+    const receipt = qualifyDomainPackExecution({ manifest, env: { LOOPX_BYOC_ZERO_EGRESS: mode } });
+    assert.equal(receipt.qualified, mode !== "");
+    assert.equal(receipt.zero_egress_enforced, mode === "");
+    assert.equal(receipt.violations.some(v => v.code === "invalid_byoc_zero_egress_env"), mode === "");
+  }
+});
+
 test("qualifyDomainPackExecution verifies mounted VerifyTree pins and blocks local_path leaks", () => {
   const sha256 = "a".repeat(64);
   const rev = "b".repeat(40);
