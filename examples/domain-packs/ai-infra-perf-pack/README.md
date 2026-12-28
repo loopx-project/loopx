@@ -33,3 +33,26 @@ read the operator and has no filesystem write permission. The verifier retains
 its literal-prefix oracle in the parent process. This local L0/L1 example uses
 public fixtures. Kernel execution, GPU profiling and the sealed Tier 2 evaluator
 remain separate stages.
+
+### Share just the trace digest
+
+Run the same oracle with the pack's read-only CLI tool to omit the workload
+and timing samples from the result.
+
+```sh
+node --experimental-strip-types examples/domain-packs/ai-infra-perf-pack/verify.ts "$(git rev-parse HEAD)" trace-digest
+```
+
+Compare `traceSha256` with `tier0.traceSha256` from the first command. They
+must agree. The manifest digest changes because this command declares its
+tool and output policy. An unknown command fails before the handler runs.
+The host supplies the handler for the pinned manifest. The runner matches
+its tool ID, capability, command, input schema version and any required
+execution flag. It never invokes a shell from a manifest declaration.
+
+For `digest_only` the host returns a lowercase SHA-256 string. For
+`opaque_summary_ref` it returns `ref:` followed by 32 lowercase hexadecimal
+digits identifying a host-owned summary. The host must generate an opaque,
+non-authorizing identifier and enforce access on lookup. Core checks the
+shape, discards invalid results and suppresses projected operator error
+details. This example uses public fixtures and no external database.

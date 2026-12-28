@@ -1735,6 +1735,57 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
       assert.ok(detachedDomain.findings.some((finding) =>
         finding.code === "BROKEN_NODE_REF" && finding.subject === "domain"));
       assert.equal(calls, 1);
+      // Exercise the CLI and projection boundary against the same pinned external tree.
+      const cli = {{ command: "sample-trace", inputSchemaVersion: "trace_v1", execute: true }};
+      const tool = {{
+        tool_id: "sample.trace", command: cli.command, input_schema_version: cli.inputSchemaVersion,
+        capability_id: input.capabilityId, side_effect: "read_only", requires_execute_flag: true,
+      }};
+      let projectedCalls = 0;
+      const dispatch = (output, invocation = cli, toolId = tool.tool_id, mode = "digest_only", binding = pin) => {{
+        const declared = {{ ...privateManifest, cli_tools: [tool], domain_state_projection: {{
+          storage_backend: "external_out_of_tree", namespace: "sample.trace", projection_mode: mode,
+          core_schema_coupling: false, zero_egress_required: true,
+        }} }};
+        return runDomainPackOperator({{ ...input, manifest: declared, cli: invocation }}, {{
+          ...externalHost, externalVerifyTree: binding, operator: {{
+            ...externalHost.operator, manifestDigest: validateDomainPackManifest(declared).manifest_digest,
+            cliToolId: toolId, run: async () => {{
+              projectedCalls++;
+              if (output instanceof Error) throw output;
+              return output;
+            }},
+          }},
+        }});
+      }};
+      const digest = sha(candidate);
+      for (const invalid of [null, {{ ...cli, command: "other" }}, {{ ...cli, inputSchemaVersion: "trace_v2" }},
+          {{ ...cli, execute: "true" }}, {{ ...cli, execute: false }}]) {{
+        const refused = await dispatch(digest, invalid);
+        assert.equal(refused.violations[0].code, "domain_pack_cli_binding_mismatch");
+      }}
+      const otherTool = await dispatch(digest, cli, "unregistered");
+      assert.equal(otherTool.violations[0].code, "domain_pack_cli_binding_mismatch");
+      const staleToolMount = await dispatch(digest, cli, tool.tool_id, "digest_only", {{ ...pin, pinned_revision: "0".repeat(40) }});
+      assert.equal(staleToolMount.violations[0].code, "verify_tree_pack_unverified");
+      assert.equal(projectedCalls, 0);
+      const ref = "ref:" + digest.slice(0, 32);
+      for (const [mode, expected, wrong] of [["digest_only", digest, ref], ["opaque_summary_ref", ref, digest]]) {{
+        const receipt = await dispatch(expected, cli, tool.tool_id, mode);
+        assert.equal(receipt.ok, true);
+        assert.equal(receipt.output, expected);
+        assert.equal(receipt.observedExternalVerifyTree.manifest_sha256, pin.manifest_sha256);
+        const invalid = await dispatch(wrong, cli, tool.tool_id, mode);
+        assert.equal(invalid.violations[0].code, "domain_pack_invalid_state_projection");
+      }}
+      for (const value of [{{ digest, privateRow: "synthetic-canary" }}, new Error("synthetic-canary")]) {{
+        const rejected = await dispatch(value);
+        assert.equal(rejected.ok, false);
+        assert.equal(rejected.violations[0].code, value instanceof Error
+          ? "domain_pack_projected_operator_failed" : "domain_pack_invalid_state_projection");
+        assert.ok(!JSON.stringify(rejected).includes("synthetic-canary"));
+      }}
+      assert.equal(projectedCalls, 6);
       const unavailable = await runDomainPackOperator(privateInput, {{
         ...externalHost,
         qualification: {{
