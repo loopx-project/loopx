@@ -41,7 +41,7 @@ import {
   QUOTA_SPEND_COMMIT_REQUEST_SCHEMA,
 } from "../../loopx/control_plane/quota/spend_commit.ts";
 import {
-  readQuotaAccountingEventFromRun,
+  readQuotaSpendEventFromRun,
 } from "../../loopx/control_plane/quota/accounting_artifact_transaction.ts";
 
 const goalId = "quota-spend-transaction";
@@ -1441,7 +1441,7 @@ test("concurrent exact-effect retries serialize to one spend", async (t) => {
   assert.equal((await readFile(indexPath, "utf8")).trim().split("\n").length, 1);
 });
 
-test("readQuotaAccountingEventFromRun resolves checkpoint-relocated run json_path and rejects arbitrary outside paths", async (t) => {
+test("readQuotaSpendEventFromRun resolves checkpoint-relocated run json_path and rejects arbitrary outside paths", async (t) => {
   const originalRoot = await tempRuntime(t);
   const relocatedRoot = await tempRuntime(t);
   const originalRunsDir = join(originalRoot, "goals", goalId, "runs");
@@ -1473,8 +1473,7 @@ test("readQuotaAccountingEventFromRun resolves checkpoint-relocated run json_pat
     "utf8",
   );
 
-  const event = await readQuotaAccountingEventFromRun(
-    "spend",
+  const event = await readQuotaSpendEventFromRun(
     relocatedRunsDir,
     { effect_ref: "quota-spend-effect-1", json_path: originalJson },
     goalId,
@@ -1498,7 +1497,7 @@ test("readQuotaAccountingEventFromRun resolves checkpoint-relocated run json_pat
 
   for (const unsafePath of [otherGoalJson, outsideJson]) {
     await assert.rejects(
-      () => readQuotaAccountingEventFromRun("spend", relocatedRunsDir, { effect_ref: "quota-spend-effect-1", json_path: unsafePath }, goalId),
+      () => readQuotaSpendEventFromRun(relocatedRunsDir, { effect_ref: "quota-spend-effect-1", json_path: unsafePath }, goalId),
       /quota spend json_path must stay inside the goal runs directory/,
     );
   }
@@ -1703,7 +1702,7 @@ async function assertSharedHardLink(artifact: string, outside: string): Promise<
   assert.equal(linked.ino, target.ino);
 }
 
-test("readQuotaAccountingEventFromRun does not accept an in-directory hard link as a zero spend", async (t) => {
+test("readQuotaSpendEventFromRun does not accept an in-directory hard link as a zero spend", async (t) => {
   const runtimeRoot = await tempRuntime(t);
   const runsDir = join(runtimeRoot, "goals", goalId, "runs");
   await mkdir(runsDir, { recursive: true });
@@ -1712,7 +1711,7 @@ test("readQuotaAccountingEventFromRun does not accept an in-directory hard link 
   await writeFile(artifact, JSON.stringify(record), "utf8");
   const row = quotaSpendIndexRow(artifact);
 
-  const counted = await readQuotaAccountingEventFromRun("spend", runsDir, row, goalId);
+  const counted = await readQuotaSpendEventFromRun(runsDir, row, goalId);
   assert.equal(counted?.slots, 2);
 
   const outside = join(runtimeRoot, "outside-zero.json");
@@ -1721,12 +1720,12 @@ test("readQuotaAccountingEventFromRun does not accept an in-directory hard link 
   await unlink(artifact);
   await link(outside, artifact);
 
-  assert.equal(await readQuotaAccountingEventFromRun("spend", runsDir, row, goalId), null);
+  assert.equal(await readQuotaSpendEventFromRun(runsDir, row, goalId), null);
   assert.deepEqual(await readFile(outside), outsideBytes);
   await assertSharedHardLink(artifact, outside);
 });
 
-test("readQuotaAccountingEventFromRun does not accept a relocated hard link as a zero spend", async (t) => {
+test("readQuotaSpendEventFromRun does not accept a relocated hard link as a zero spend", async (t) => {
   const originalRoot = await tempRuntime(t);
   const relocatedRoot = await tempRuntime(t);
   const fileName = "spend.json";
@@ -1744,7 +1743,7 @@ test("readQuotaAccountingEventFromRun does not accept a relocated hard link as a
   await link(outside, relocatedJson);
 
   assert.equal(
-    await readQuotaAccountingEventFromRun("spend", relocatedRunsDir, quotaSpendIndexRow(originalJson), goalId),
+    await readQuotaSpendEventFromRun(relocatedRunsDir, quotaSpendIndexRow(originalJson), goalId),
     null,
   );
   assert.deepEqual(await readFile(outside), outsideBytes);

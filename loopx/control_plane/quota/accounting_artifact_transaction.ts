@@ -881,7 +881,7 @@ export async function relocateTransactionReceipt<T extends RelocatableTransactio
   return located;
 }
 
-export async function readQuotaAccountingEventFromRun(
+async function readQuotaAccountingEventFromRun(
   kind: QuotaAccountingArtifactKind,
   runsDir: string,
   run: JsonObject,
@@ -976,6 +976,9 @@ export async function readQuotaAccountingEventFromRun(
   }
   return event;
 }
+
+export const readQuotaSpendEventFromRun = readQuotaAccountingEventFromRun.bind(null, "spend");
+export const readQuotaVoidEventFromRun = readQuotaAccountingEventFromRun.bind(null, "void");
 
 export async function lookupQuotaAccountingReplay(
   kind: QuotaAccountingArtifactKind,

@@ -8,7 +8,8 @@ import {
   nextQuotaAccountingArtifactPaths,
   quotaAccountingIndexDigest,
   readQuotaAccountingIndex,
-  readQuotaAccountingEventFromRun,
+  readQuotaSpendEventFromRun,
+  readQuotaVoidEventFromRun,
   renderQuotaSlotMarkdown,
   type QuotaAccountingArtifactPrepareContext,
   type QuotaAccountingArtifactPreparation,
@@ -379,7 +380,7 @@ async function readSpendTarget(
   owner: QuotaAccountingOwner,
 ): Promise<TargetSpend | null> {
   if (run.classification !== QUOTA_SLOT_SPENT_CLASSIFICATION) return null;
-  const event = await readQuotaAccountingEventFromRun("spend", runsDir, run, goalId);
+  const event = await readQuotaSpendEventFromRun(runsDir, run, goalId);
   if (event?.event_type !== QUOTA_SLOT_SPENT_CLASSIFICATION) return null;
   requireQuotaOwnerProjection(owner, run.goal_ref, "quota void target");
   requireQuotaOwnerProjection(
@@ -539,7 +540,7 @@ async function remainingTargetSlots(
     if (row.classification !== QUOTA_SLOT_VOIDED_CLASSIFICATION || !inScope(row)) continue;
     const at = spendInstant(row.generated_at);
     if (cutoff !== null && at !== null && at < cutoff) continue;
-    const prior = await readQuotaAccountingEventFromRun("void", runsDir, row, request.goal_id);
+    const prior = await readQuotaVoidEventFromRun(runsDir, row, request.goal_id);
     if (prior?.event_type !== QUOTA_SLOT_VOIDED_CLASSIFICATION) continue;
     requireQuotaOwnerProjection(request.owner, prior.goal_ref, "quota void event");
     if (prior.voided_run_generated_at !== stamp) {
