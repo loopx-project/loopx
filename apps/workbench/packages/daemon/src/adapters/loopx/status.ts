@@ -381,10 +381,15 @@ export class GoalStatusUnavailable extends Error {
 }
 
 /** Projects the `loopx status --goal-id` payload. A missing or foreign goal is an error, not a guess. */
-export function projectGoalState(payload: any, goalId: string): GoalState {
+export function projectGoalState(payload: any, goalId: string, instance?: string | null): GoalState {
   if (payload?.goal_filter !== goalId || !Array.isArray(payload?.attention_queue?.items)) throw new Error('invalid_status_scope');
   const goal = Array.isArray(payload.run_history?.goals) ? payload.run_history.goals.find((g: any) => g?.id === goalId) : undefined;
   if (goal && (goal.registry_member === false || goal.status === 'legacy-runtime')) throw new Error('goal_not_found');
+  // A later directory read can see the original Goal again. Check the status
+  // snapshot itself before sharing its title or action. Older CLIs omit the field.
+  if (instance && goal && Object.hasOwn(goal, 'goal_instance_id') && goal.goal_instance_id !== instance) {
+    throw new GoalStatusUnavailable();
+  }
   const row = payload.attention_queue.items.find((i: any) => i?.goal_id === goalId && i?.status !== 'status_collection_failed');
   if (!row) {
     if (goal?.registry_member === true) {
@@ -411,13 +416,13 @@ export function projectGoalState(payload: any, goalId: string): GoalState {
   };
 }
 
-export function readGoalState(goalId: string, cli: LoopxCli = cliFromEnv(), timeoutMs = 20000): Promise<GoalState> {
+export function readGoalState(goalId: string, cli: LoopxCli = cliFromEnv(), timeoutMs = 20000, instance?: string | null): Promise<GoalState> {
   const [exe, ...prefix] = cli.command;
   const args = [...prefix, ...cliSourceArgs(cli), '--format', 'json', 'status', '--goal-id', goalId, '--limit', '1'];
   return new Promise((resolve, reject) => {
     execFile(exe, args, { cwd: cli.cwd, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, LOOPX_USAGE_PING: '0' } }, (err, stdout) => {
       // status may exit nonzero for unrelated contract warnings; only a valid scoped payload counts.
-      try { resolve(projectGoalState(JSON.parse(stdout), goalId)); }
+      try { resolve(projectGoalState(JSON.parse(stdout), goalId, instance)); }
       catch (parse) { reject(err && !stdout ? new Error(`loopx_unavailable: ${err.message}`) : parse); }
     });
   });
@@ -433,7 +438,7 @@ export class GoalStateCache {
     refresh?: Promise<GoalState>;
     title?: string;
   }>();
-  constructor(private readonly read: (goalId: string) => Promise<GoalState>, private readonly ttlMs = 10000, private readonly now = Date.now) {}
+  constructor(private readonly read: (goalId: string, instance: string | null) => Promise<GoalState>, private readonly ttlMs = 10000, private readonly now = Date.now) {}
 
   // A status read is keyed by the requested instance, before the directory confirms it.
   discardValue(goalId: string, instance: string): void {
@@ -471,7 +476,7 @@ export class GoalStateCache {
       return entry.refresh ??= entry.pending.then(refresh, refresh);
     }
     if (!fresh && entry?.instance === instance && entry.value && this.now() - entry.at < this.ttlMs) return Promise.resolve(entry.value);
-    const pending = this.read(goalId).then((result) => {
+    const pending = this.read(goalId, instance).then((result) => {
       const title = this.entries.get(goalId)?.title;
       const value = title ? { ...result, title } : result;
       this.entries.set(goalId, { at: this.now(), value, instance });

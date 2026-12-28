@@ -395,8 +395,8 @@ test('a title arriving before the scan cannot rename the previous instance', asy
 function replacementWorld() {
   const dataDir = mkdtempSync(join(tmpdir(), 'loopx-brief-'));
   const file = join(dataDir, 'status.json');
-  const publish = (title: string) => writeFileSync(file, JSON.stringify({
-    goal_filter: 'g-core', run_history: { goals: [{ id: 'g-core', display_name: title }] },
+  const publish = (title: string, goal_instance_id?: string | null) => writeFileSync(file, JSON.stringify({
+    goal_filter: 'g-core', run_history: { goals: [{ id: 'g-core', display_name: title, goal_instance_id }] },
     attention_queue: { items: [{ goal_id: 'g-core', recommended_action: title + ' task' }] },
   }));
   const service = new LoopxService({ dataDir, core, adapters: new Map(), dirs: { all: () => [] } as never,
@@ -405,6 +405,27 @@ function replacementWorld() {
     workspace: goalRoot, permission: 'read_only' as const, goalTitle: 'Original' };
   return { service, original, publish };
 }
+
+test('a restored directory cannot certify status read from a different Goal instance', async () => {
+  const { service, original, publish } = replacementWorld();
+  service.bindings.set('first', original);
+  service.bindings.set('sibling', original);
+  try {
+    recoveryInstance = 'old';
+    for (const instance of ['new', null, '']) {
+      publish('Replacement', instance);
+      const detail = await service.goal('first', true);
+      assert.equal(detail.state, null);
+      assert.equal(detail.error, 'goal_status_unavailable');
+      assert.equal(service.info('sibling')?.goalTitle, 'Original');
+      publish('Original', 'old');
+      assert.match(await service.context('sibling'), /Original task/);
+    }
+    publish('Renamed', 'old');
+    assert.equal((await service.goal('first', true)).state?.title, 'Renamed');
+    assert.equal(service.info('sibling')?.goalTitle, 'Renamed');
+  } finally { recoveryInstance = undefined; }
+});
 
 test('a failed or empty directory lookup withholds unverified status without deleting the binding', async () => {
   try {

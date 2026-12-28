@@ -241,7 +241,7 @@ export class LoopxService implements LoopxHooks {
       }
     }
     const cli = this.cli = deps.cli ?? cliFromEnv();
-    this.states = new GoalStateCache((goalId) => readGoalState(goalId, cli));
+    this.states = new GoalStateCache((goalId, instance) => readGoalState(goalId, cli, undefined, instance));
     this.core = deps.core ?? coreUrl();
     this.sessions = new ManagedSessions(this.core);
     // Staging ids are client supplied. They must never resolve to a conversation's files.

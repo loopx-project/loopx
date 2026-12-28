@@ -239,6 +239,37 @@ def test_status_reuses_one_history_scan_without_hiding_runtime_only_audit(
     ]
 
 
+def test_scoped_status_keeps_the_instance_read_with_its_title(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_source_fixture
+
+    registry, runtime = _write_fixture(tmp_path)
+    for goal in (REGISTERED_GOAL_ID, SECOND_REGISTERED_GOAL_ID):
+        initialize_canonical_source_fixture(runtime, goal, state_path=registry.parent.parent / f"{goal}.md")
+    source = json.loads(registry.read_text(encoding="utf-8"))
+    source["goals"][0].update(goal_instance_id="first-edition", display_name="First")
+    registry.write_text(json.dumps(source), encoding="utf-8")
+    original_read = Path.read_bytes
+
+    def replace_after_read(path: Path) -> bytes:
+        data = original_read(path)
+        if path == registry:
+            source["goals"][0].update(goal_instance_id="second-edition", display_name="Second")
+            registry.write_text(json.dumps(source), encoding="utf-8")
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", replace_after_read)
+
+    def rows(goal_id):
+        return collect_status(registry_path=registry, runtime_root_override=str(runtime),
+                              goal_id=goal_id, limit=1)["run_history"]["goals"]
+
+    for title, instance in [("First", "first-edition"), ("Second", "second-edition")]:
+        row, = rows(REGISTERED_GOAL_ID)
+        assert (row["display_name"], row["goal_instance_id"]) == (title, instance)
+    assert rows(SECOND_REGISTERED_GOAL_ID)[0]["goal_instance_id"] is None
+    assert all("goal_instance_id" not in row for row in rows(None))
+
+
 def test_status_inspects_members_and_boundary_at_the_same_revision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     registry, runtime = _write_fixture(tmp_path)
     original_read = Path.read_bytes

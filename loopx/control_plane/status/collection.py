@@ -512,6 +512,14 @@ def collect_status(
     attach_goal_acceptance_observations(payload, history=history)
     attach_goal_artifact_lifecycle_projections(payload, history=history)
     registry_members = registry_goals(registry)
+    # Bind scoped status to the same registry snapshot as its title. Keep this
+    # display field out of the history records used for quota accounting.
+    if goal_filter:
+        member = next((g for g in registry_members if g.get("id") == goal_filter), None)
+        if member is not None:
+            for row in runtime_summaries["run_history"]["goals"]:
+                if row.get("id") == goal_filter and row.get("registry_member") is True:
+                    row["goal_instance_id"] = member.get("goal_instance_id")
     sources = [
         source_fact("registry", last_read_at=registry_read_at, item_count=len(registry_members)),
         source_fact(
