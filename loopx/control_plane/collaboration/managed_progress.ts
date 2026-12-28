@@ -292,15 +292,16 @@ export function recoverableProgress(
       || execution.agent_id !== actor.agent_id || execution.todo_id !== todo.todo_id
       || lease?.schema_version !== "task_lease_v0" || typeof facts.lease_active !== "boolean"
       || lease.goal_id !== actor.goal_id || lease.owner !== actor.agent_id || lease.todo_id !== todo.todo_id
+      || typeof facts.progress_source !== "string" || !BARE_SHA256_PATTERN.test(facts.progress_source)
       || typeof facts.writeback_source !== "string" || !BARE_SHA256_PATTERN.test(facts.writeback_source)
       || !positive(version) || !positive(epoch) || !positive(proof?.expected_version)
       || !positive(execution.lease_epoch) || proof.idempotency_key !== request.turn_instance_id) return null;
 
   const delta = version - proof.expected_version;
   if (delta < 0 || epoch - execution.lease_epoch !== delta) return null;
-  const prefix = "progress." + createHash("sha256")
-    .update(JSON.stringify([key, facts.writeback_source, request.turn_instance_id, proof.expected_version,
-      execution.lease_epoch])).digest("hex") + ".validation-recovery.";
+  const leaseKey = (source: string, generation: number) => "progress." + createHash("sha256")
+    .update(JSON.stringify([key, source, request.turn_instance_id, proof.expected_version,
+      execution.lease_epoch])).digest("hex") + ".validation-recovery." + generation;
   if (delta === 0) {
     const expired = observedTime(lease.expires_at), completed = observedTime(prior.completed_at);
     const released = observedTime(lease.released_at);
@@ -311,7 +312,13 @@ export function recoverableProgress(
           || acquired < started || released < acquired || released > completed) return null;
     } else if (expired > completed
         || !(lease.status === "active" || (lease.status === "released" && released && released >= expired))) return null;
-  } else if (lease.idempotency_key !== prefix + (version - 1)
-      || !(lease.status === "active" || (lease.status === "released" && !facts.lease_active))) return null;
-  return {lease_key: prefix + (facts.lease_active ? version - 1 : version)};
+  } else {
+    // A retained pre-upgrade lease is valid only with its exact original fence.
+    // Reuse an active key verbatim. New generations always bind to the task.
+    if (lease.idempotency_key !== leaseKey(facts.progress_source, version - 1)
+        && lease.idempotency_key !== leaseKey(facts.writeback_source, version - 1)) return null;
+    if (lease.status === "active" && facts.lease_active) return {lease_key: lease.idempotency_key};
+    if (facts.lease_active || (lease.status !== "active" && lease.status !== "released")) return null;
+  }
+  return {lease_key: leaseKey(facts.progress_source, version)};
 }

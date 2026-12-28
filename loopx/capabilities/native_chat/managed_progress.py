@@ -552,7 +552,7 @@ def _settlement_facts(
     if obligation:
         return basis
     from ...control_plane.quota.execution_preparation import progress_writeback_source
-    row, basis["writeback_source"] = progress_writeback_source(root, goal, tid)
+    row, basis["progress_source"], basis["writeback_source"] = progress_writeback_source(root, goal, tid)
     lease = native_command(service.controller, ["task-lease", "inspect", "--goal-id", goal, "--todo-id", tid])
     basis.update(
         lease_active=lease.get("active"), lease=lease.get("lease"),
