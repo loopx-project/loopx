@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,16 @@ from ..projects.registry_codec import SOURCE_SESSION_PROFILE_ID
 
 
 QUOTA_SOURCE_ADMISSION_SCHEMA = "loopx_quota_source_admission_v0"
+
+
+# Carries only the caller's lookup terms through status and settlement reads.
+# The native transaction owner validates them against the current Goal.
+spend_retry: ContextVar[dict[str, Any] | None] = ContextVar("spend_retry", default=None)
+
+
+def spend_retry_fields(goal_id: str) -> dict[str, Any]:
+    retry = spend_retry.get()
+    return {"spend_retry": retry} if retry and retry["goal_id"] == goal_id else {}
 
 
 def _planned_goal_ref(

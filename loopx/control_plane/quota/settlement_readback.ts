@@ -32,6 +32,7 @@ import {
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { hasMonitorPollTransaction } from "./monitor_poll_commit.ts";
 import {
+  preparedSpendPrefix,
   readQuotaSpendEventFromRun,
   verifyCommittedQuotaAccountingArtifactTransaction,
 } from "./accounting_artifact_transaction.ts";
@@ -358,12 +359,22 @@ function decodeRequest(
   };
 }
 
+interface SpendRetryRead {
+  terms: JsonObject;
+  owner: QuotaProjectionScope;
+}
+
 async function readRunReceipts(
-  path: string,
+  path: string, goalId: string,
+  retry: SpendRetryRead | undefined,
   tolerateMalformedHistory: boolean = false,
 ): Promise<readonly JsonObject[]> {
   const snapshot = await readReceiptLogSnapshot(path);
   if (!tolerateMalformedHistory && snapshot?.firstErrorLine != null) {
+    if (retry?.terms.slots === ORIGINAL_TURN_SPEND_SLOTS) {
+      const prefix = await preparedSpendPrefix(path, goalId, quotaGoalRef(retry.owner), retry.terms);
+      if (prefix) return prefix;
+    }
     throw new EffectRuntimeRequestError(
       `settlement readback line ${snapshot.firstErrorLine} is malformed`,
       "malformed_settlement_state",
@@ -503,6 +514,7 @@ export async function readQuotaSettlementSnapshot(
   goalId: string,
   rolloutSnapshot?: GoalRolloutEventSnapshot | null,
   tolerateMalformedHistory: boolean = false,
+  retry?: SpendRetryRead,
 ): Promise<QuotaSettlementReadbackSnapshot> {
   settlementScope(runtimeRoot, goalId);
   if (
@@ -523,13 +535,10 @@ export async function readQuotaSettlementSnapshot(
     rolloutSnapshot === undefined
       ? readGoalRolloutEventSnapshot(runtimeRoot, goalId)
       : Promise.resolve(rolloutSnapshot),
-    readRunReceipts(join(goalRoot, "runs", "index.jsonl"), tolerateMalformedHistory),
+    readRunReceipts(join(goalRoot, "runs", "index.jsonl"), goalId, retry, tolerateMalformedHistory),
   ]);
-  // Settlement-authority callers keep failing closed on the first damaged row.
-  // The scheduler follow-up route only needs the receipts it can actually read,
-  // so it opts into the same tolerant view the heartbeat reader already uses.
-  // Both views still ignore an unterminated row: the append owner will drop it
-  // before writing the next record.
+  // Only scheduler follow-up tolerates unrelated damage. Exact spend retry
+  // uses the verified pre-append index and keeps rollout validation strict.
   return indexSettlementSnapshot(
     runtimeRoot,
     goalId,
@@ -783,16 +792,10 @@ function findStepEvent(
   ) ?? null;
 }
 
-/**
- * Resolve the Turn's effective receipt, or null when it persisted no guard.
- *
- * The identity rule lives in one module, so the readback resolves the effective
- * receipt through the same reduction the closeout selector uses.
- */
-function effectiveHeartbeatReceipt(
-  events: readonly JsonObject[],
-  identity: Pick<SettlementIdentity, "goal_id" | "agent_id" | "turn_instance_id">,
-): JsonObject | null {
+type ReceiptTurn = Pick<SettlementIdentity, "goal_id" | "agent_id" | "turn_instance_id">;
+
+/** Keep ledger order for both the first admission and the effective receipt. */
+function turnHeartbeatEntries(events: readonly JsonObject[], identity: ReceiptTurn) {
   const entries: { fact: HeartbeatReceiptFact; value: JsonObject }[] = [];
   for (const event of events) {
     if (event.event_kind !== "quota_should_run") continue;
@@ -801,27 +804,11 @@ function effectiveHeartbeatReceipt(
     if (optionalString(event.run_id) !== identity.turn_instance_id) continue;
     entries.push({ fact: heartbeatReceiptFactFromEvent(event), value: event });
   }
-  return entries.length === 0
-    ? null
-    : selectEffectiveHeartbeatReceipt(identity.goal_id, identity.agent_id, entries);
+  return entries;
 }
 
-/** First bound receipt in the same already filtered Turn list. */
-function admissionHeartbeatReceipt(
-  events: readonly JsonObject[],
-  identity: Pick<SettlementIdentity, "goal_id" | "agent_id" | "turn_instance_id">,
-): JsonObject | null {
-  const entries: { fact: HeartbeatReceiptFact; value: JsonObject }[] = [];
-  for (const event of events) {
-    if (event.event_kind !== "quota_should_run") continue;
-    if (optionalString(event.goal_id) !== identity.goal_id) continue;
-    if (optionalString(event.agent_id) !== identity.agent_id) continue;
-    if (optionalString(event.run_id) !== identity.turn_instance_id) continue;
-    entries.push({ fact: heartbeatReceiptFactFromEvent(event), value: event });
-  }
-  return entries.length === 0
-    ? null
-    : selectAdmissionHeartbeatReceipt(identity.goal_id, identity.agent_id, entries);
+function effectiveHeartbeatReceipt(events: readonly JsonObject[], identity: ReceiptTurn): JsonObject | null {
+  return selectEffectiveHeartbeatReceipt(identity.goal_id, identity.agent_id, turnHeartbeatEntries(events, identity));
 }
 
 type AdmittedClaimLeaseEpoch = {
@@ -1622,8 +1609,9 @@ function readQuotaSettlementFromRequest(
   const runs = indexedRuns(snapshot, identity).filter((run) =>
     quotaOwnerOwnsProjection(request.owner, run.goal_ref)
   );
-  const heartbeatReceipt = effectiveHeartbeatReceipt(events, identity);
-  const admissionReceipt = admissionHeartbeatReceipt(events, identity);
+  const entries = turnHeartbeatEntries(events, identity);
+  const heartbeatReceipt = selectEffectiveHeartbeatReceipt(identity.goal_id, identity.agent_id, entries);
+  const admissionReceipt = selectAdmissionHeartbeatReceipt(identity.goal_id, identity.agent_id, entries);
   if (heartbeatReceipt === null) {
     return failedReadback(
       failedIdentity(
@@ -2103,6 +2091,7 @@ export async function readQuotaSettlement(value: unknown): Promise<JsonObject> {
           request.goal_id,
           undefined,
           request.tolerate_malformed_history,
+          input.spend_retry ? {terms: requireJsonObject(input.spend_retry, "spend_retry"), owner: request.owner} : undefined,
         ), {matchedSpend});
       const identity = jsonObject(jsonObject(jsonObject(result.identity)?.result)?.value);
       const receipt = spendReceiptTerms(matchedSpend.receipt);

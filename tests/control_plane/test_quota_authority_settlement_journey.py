@@ -1919,6 +1919,60 @@ def _race_spend(monkeypatch, project, runtime, registry, attempt):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_only_exact_owed_spend_can_recover_a_partial_index_append(tmp_path, monkeypatch, provider):
+    project, runtime, registry = cli._write_fixture(tmp_path)
+    cli._initialize_fixture_authority(project, runtime, provider=provider)
+    code, guard = _guard(project, runtime, registry)
+    assert code == 0 and guard["decision"] == "run", guard
+    code, refreshed = _refresh(project, runtime, registry, "--delivery-boundary", "in_flight_continuation")
+    assert code == 0, refreshed
+    args = shlex.split(refreshed["settlement_owed"]["command"])[1:]
+    index = runtime / "goals" / cli.GOAL_ID / "runs" / "index.jsonl"
+    before = index.read_bytes()
+
+    # Interrupt only this disposable CLI's index append after a real prepare.
+    hook = tmp_path / "interrupt.mjs"
+    hook.write_text("""
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+const open = fs.open;
+fs.open = async (path, ...options) => {
+  const file = await open(path, ...options);
+  if (String(path) === process.env.TEST_SPEND_INDEX) {
+    const write = file.writeFile.bind(file);
+    file.writeFile = async (data, ...opts) => {
+      if (!String(data).startsWith("{")) return write(data, ...opts);
+      await write(data.slice(0, 10));
+      process.exit(74);
+    };
+  }
+  return file;
+};
+syncBuiltinESMExports();
+""")
+
+    def spend(argv):
+        return cli._run_cli(registry, runtime, *argv, cwd=project, via_subprocess=True)
+
+    with monkeypatch.context() as env:
+        env.setenv("NODE_OPTIONS", f"--import={hook.as_uri()}")
+        env.setenv("TEST_SPEND_INDEX", str(index.resolve()))
+        assert spend(args)[0] != 0
+    torn = index.read_bytes()
+    assert torn.startswith(before) and len(torn) == len(before) + 10
+    other = args.copy()
+    other[args.index("--turn-instance-id") + 1] = "other-turn"
+    for invalid in (other, [arg for arg in args if arg != "--execute"]):
+        assert spend(invalid)[0] != 0
+        assert index.read_bytes() == torn
+    for appended in (True, False):
+        code, result = spend(args)
+        assert code == 0 and result["appended"] is appended, result
+        assert result["settlement_identity"] == refreshed["settlement_identity"]
+        assert cli._spend_run_count(runtime) == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("binding", ["explicit", "inferred", "unbound"])
 def test_spend_index_conflict_keeps_its_diagnostic_and_retries_the_same_turn(
     tmp_path, monkeypatch, capsys, provider, binding,

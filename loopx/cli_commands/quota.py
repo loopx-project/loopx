@@ -506,6 +506,23 @@ def handle_quota_command(
             operator_inbox_urgency_projector=operator_inbox_urgency_projector,
         )
 
+    # A retry-specific prefix must never populate the general status cache.
+    if (
+        args.quota_command == "spend-slot"
+        and getattr(args, "execute", False)
+        and getattr(args, "turn_instance_id", None)
+        and not getattr(args, "write_projection_cache", False)
+    ):
+        from ..control_plane.quota.accounting_admission import spend_retry
+
+        keys = (
+            "goal_id", "agent_id", "turn_instance_id", "todo_id", "replan_obligation_id", "slots", "source",
+        )
+        token = spend_retry.set({key: getattr(args, key, None) for key in keys})
+        try:
+            return execute()
+        finally:
+            spend_retry.reset(token)
     if not is_guard or limit is None:
         return execute()
     from .quota_failure_report import run_with_quota_failure_reader

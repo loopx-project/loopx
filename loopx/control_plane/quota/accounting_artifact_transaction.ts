@@ -2,7 +2,7 @@ import { createHash, type Hash } from "node:crypto";
 import { access, lstat, open, readFile, realpath } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
-import type { JsonObject } from "../effect_program.ts";
+import { settlementIdentity, settlementIdentityPayload, type JsonObject } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {
   appendJsonLine,
@@ -603,12 +603,12 @@ export function renderQuotaSlotMarkdown(
   return `${lines.join("\n")}\n`;
 }
 
-function repairedTruncatedTail(
+function verifiedInterruptedAppend(
   content: Buffer,
   expectedRecord: JsonObject,
   expectedIndexDigest: string | null,
   expectedIndexBytes: number,
-): string | null {
+): { records: JsonObject[]; prefix: string; line: string } | null {
   if (content.length <= expectedIndexBytes) return null;
   const validPrefix = content.subarray(0, expectedIndexBytes);
   const truncatedTail = content.subarray(expectedIndexBytes);
@@ -628,8 +628,41 @@ function repairedTruncatedTail(
     return null;
   }
   const validPrefixText = validPrefix.toString("utf8");
-  parseQuotaAccountingIndex(validPrefixText);
-  return `${validPrefixText}${expectedLine.toString("utf8")}`;
+  return {
+    records: parseQuotaAccountingIndex(validPrefixText),
+    prefix: validPrefixText,
+    line: expectedLine.toString("utf8"),
+  };
+}
+
+/** Read only the pre-append records. A retry must still pass fresh admission
+ * and the locked transaction must verify the request before it can repair. */
+export async function preparedSpendPrefix(
+  indexPath: string, goalId: string, goalRef: JsonObject | null, retry: JsonObject,
+): Promise<readonly JsonObject[] | null> {
+  if (retry.goal_id !== goalId || typeof retry.agent_id !== "string" ||
+      typeof retry.turn_instance_id !== "string" || !retry.turn_instance_id ||
+      typeof retry.source !== "string") return null;
+  const identity = settlementIdentity({
+    goal_id: goalId, agent_id: retry.agent_id, turn_instance_id: retry.turn_instance_id,
+    todo_id: optionalString(retry.todo_id, "todo_id"),
+    replan_obligation_id: optionalString(retry.replan_obligation_id, "replan_obligation_id"),
+  });
+  const effect = identity.effect_id + "#quota_spend";
+  const runs = dirname(indexPath);
+  const contract = contractFor("spend");
+  const receipt = await readReceipt(contract, transactionPath(contract, runs, effect), runs);
+  if (!receipt || receipt.status !== "prepared" || receipt.effect_id !== effect ||
+      ownerConflict(receipt.goal_ref ?? null, goalRef, contract.label) ||
+      canonicalJson(receipt.record.settlement_identity) !== canonicalJson(settlementIdentityPayload(identity))) return null;
+  const event = jsonObject(receipt.record.quota_event);
+  if (!event || event.slots !== retry.slots || event.source !== retry.source) return null;
+  const bytes = await readOptionalBytes(indexPath);
+  if (!bytes) return null;
+  return verifiedInterruptedAppend(
+    bytes, indexRecordBeforeRelocation(receipt, receipt.index_record),
+    receipt.expected_index_digest, receipt.expected_index_bytes,
+  )?.records ?? null;
 }
 
 function effectIdentityValue(
@@ -1293,14 +1326,14 @@ async function scanReceiptIndex(
     const indexBytes = await readOptionalBytes(receipt.index_path);
     const recovered = indexBytes === null
       ? null
-      : repairedTruncatedTail(
+      : verifiedInterruptedAppend(
         indexBytes,
         indexRecordBeforeRelocation(receipt, receipt.index_record),
         receipt.expected_index_digest,
         receipt.expected_index_bytes,
       );
     if (recovered === null) throw error;
-    await atomicWriteText(receipt.index_path, recovered);
+    await atomicWriteText(receipt.index_path, recovered.prefix + recovered.line);
     return {
       scan: await scanQuotaAccountingIndex(receipt.index_path, scanOptions),
       repaired: true,
