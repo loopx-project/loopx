@@ -235,6 +235,56 @@ example : let r := [Change.stop, .resume].foldl applyChange {}
 
 end GoalLifetime
 
+-- Track retries with one fixed observation until the prepared receipt
+-- commits. A refreshed observation starts a new attempt. Revisions count
+-- complete rows, ignoring an empty file and the
+-- separator written by appendJsonLine. Under the index lock, every competing
+-- append advances the revision. An intact matching row already owns its slot.
+namespace PreparedAppend
+
+structure State where
+  revision : Nat
+  position : Option Nat := none
+  committed : Bool := false
+
+inductive Op where
+  | crash | otherAppend | publish | finish
+
+def step (basis : Nat) (s : State) : Op → State
+  | .crash => s
+  | .otherAppend => { s with revision := s.revision + 1 }
+  | .publish =>
+    if s.position.isNone && s.revision == basis then
+      { s with revision := s.revision + 1, position := some s.revision }
+    else s
+  | .finish => if s.position.isSome then { s with committed := true } else s
+
+def valid (basis : Nat) (s : State) : Prop :=
+  basis ≤ s.revision ∧
+  (s.committed = true → s.position = some basis) ∧
+  (∀ p, s.position = some p → p = basis ∧ p < s.revision)
+
+theorem preserves (basis : Nat) (s : State) (op : Op) (h : valid basis s) :
+    valid basis (step basis s op) := by
+  rcases s with ⟨rev, pos, done⟩
+  cases op <;> cases pos <;> simp [valid, step] at * <;> (try split) <;> simp_all <;> grind
+
+theorem schedules (basis : Nat) (ops : List Op) (s : State) (h : valid basis s) :
+    valid basis (ops.foldl (step basis) s) := by
+  induction ops generalizing s with
+  | nil => exact h
+  | cons op rest ih => exact ih _ (preserves basis s op h)
+
+theorem originalPosition (basis : Nat) (ops : List Op) :
+    valid basis (ops.foldl (step basis) { revision := basis }) :=
+  schedules basis ops _ (by simp [valid])
+
+example : ([Op.crash, .otherAppend, .publish, .finish].foldl (step 0) ⟨0, none, false⟩).position = none := by decide
+example : ([Op.publish, .crash, .otherAppend, .publish, .finish].foldl (step 0) ⟨0, none, false⟩)
+    = ⟨2, some 0, true⟩ := by rfl
+
+end PreparedAppend
+
 namespace Publication
 
 -- One source and Goal ID. 'first' is a ghost lower bound on all tickets
