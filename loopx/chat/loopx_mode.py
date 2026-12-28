@@ -119,18 +119,18 @@ OWNER_OPERATIONS = {"configure", "start", "resume", "pause", "exit", "message"}
 def execution_guidance(turn: dict | None) -> str:
     """GUIDANCE plus the exact reason a host-initiated Turn started."""
     request = (turn or {}).get("loopx_request") or {}
-    if request.get("recheck"):
-        return GUIDANCE + "\n" + artifact_recheck.guidance(request["recheck"])
+    parts = [GUIDANCE]
     wake = request.get("wake") if request.get("operation") == "wake" else None
-    if not isinstance(wake, dict) or not wake.get("operation_id"):
-        return GUIDANCE
-    return (
-        GUIDANCE
-        + "\nThis Turn started because delegated operation "
-        + str(wake["operation_id"])
-        + " returned an accepted result. Read it with action=read before continuing;"
-        " member acceptance is not Goal completion."
-    )
+    if isinstance(wake, dict) and wake.get("operation_id"):
+        parts.append(
+            "This Turn started because delegated operation "
+            + str(wake["operation_id"])
+            + " returned an accepted result. Read it with action=read before continuing;"
+            " member acceptance is not Goal completion."
+        )
+    if request.get("recheck"):
+        parts.append(artifact_recheck.guidance(request["recheck"]))
+    return "\n".join(parts)
 
 
 class ChatLoopXMode:

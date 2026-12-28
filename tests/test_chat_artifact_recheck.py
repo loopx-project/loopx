@@ -149,3 +149,75 @@ def test_preview_uses_the_previous_operation_id_and_rejects_cross_binding_replay
     target["id"] = "other"
     with pytest.raises(ValueError, match="fresh"):
         artifact_recheck.prepare(service, session, SELECTION)
+
+
+@pytest.mark.parametrize("wake_operation_id", ["other-op", "new-review"])
+def test_recheck_wake_guidance_preserves_returning_operation_without_widening_dispatch(
+    mode, monkeypatch, wake_operation_id  # noqa: F811
+):
+    import json
+
+    from loopx.chat.loopx_mode import execution_guidance
+    from loopx.collaboration_mcp import execution_row_path
+
+    service, sid, repo, settings, calls = mode
+    apply(mode, "configure", settings=settings)
+    service.store.update_session(sid, native_goal={"status": "blocked", "tokensUsed": 2})
+    plan = {
+        "operation_id": "new-review",
+        "agent_id": "reviewer",
+        "todo_id": "review-task",
+        "selection": SELECTION,
+        "inputs": [],
+    }
+    monkeypatch.setattr(artifact_recheck, "prepare", lambda *_: plan)
+    apply(mode, "resume", operation_id="new-review", settings=settings, recheck=SELECTION)
+    service.store.update_session(
+        sid, active_turn_id=None, native_goal={"status": "blocked", "tokensUsed": 2}
+    )
+    calls.clear()
+
+    intent_id = ("b" if wake_operation_id == "other-op" else "c") * 64
+    record = execution_row_path(service.store.root.parent, "research", "coordinator", wake_operation_id)
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(json.dumps({
+        "operation_id": wake_operation_id,
+        "status": "accepted",
+        "wake": {
+            "schema_version": "loopx_delegation_wake_intent_v0",
+            "intent_id": intent_id,
+            "requester": {"goal_id": "research", "agent_id": "coordinator", "goal_ref": None},
+            "operation_id": wake_operation_id,
+            "request_id": "request-wake",
+            "conversation": {"session_id": sid, "turn_id": "lead-turn"},
+            "state": "pending",
+        },
+    }))
+
+    service.wake(sid, record, goal_context=lambda: {"project": repo, "objective": "Review"})
+    assert len(calls) == 1
+    turn = service.store.turn_for_client(sid, "wake-" + intent_id[:32])
+    assert turn is not None
+    text = execution_guidance(turn)
+    wake_notice = (
+        f"This Turn started because delegated operation {wake_operation_id} returned an accepted result. "
+        "Read it with action=read before continuing; member acceptance is not Goal completion."
+    )
+    assert wake_notice in text
+    recheck_notice = "The owner has confirmed a selective recheck."
+    assert recheck_notice in text
+    assert text.index(wake_notice) < text.index(recheck_notice)
+    assert '"operation_id": "new-review"' in text
+
+    assert artifact_recheck.guard(plan, {"action": "read", "operation_id": wake_operation_id}) == {
+        "action": "read",
+        "operation_id": wake_operation_id,
+    }
+    if wake_operation_id != plan["operation_id"]:
+        for forbidden in (
+            {"action": "start", "binding_id": "review", "operation_id": wake_operation_id, "brief": {"inputs": []}},
+            {"action": "resume", "operation_id": wake_operation_id},
+            {"action": "revalidate", "operation_id": wake_operation_id},
+        ):
+            with pytest.raises(ValueError):
+                artifact_recheck.guard(plan, forbidden)
