@@ -5,6 +5,8 @@ on:
       - ".github/workflows/kernel-parity.yml"
       - "regression/*Parity.mjs"
       - "regression/*.lean"
+      - "loopx/control_plane/goals/acceptance_tree.ts"
+      - "tests/control_plane_ts/goal_acceptance_tree.test.ts"
       - "loopx/control_plane/quota/**"
       - "loopx/control_plane/coordination/**"
       - "loopx/control_plane/work_items/**"
@@ -51,6 +53,8 @@ jobs:
         run: |
           node regression/RecoveryParity.mjs
           node regression/SettlementParity.mjs
+          node regression/AcceptanceParity.mjs
+          node --test --test-name-pattern="retained gate evidence" tests/control_plane_ts/goal_acceptance_tree.test.ts
           lean -DwarningAsError=true regression/CrashRecovery.lean
       - name: Exercise native quota recovery across interrupted appends
         run: >-
