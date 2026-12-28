@@ -130,6 +130,12 @@ def _ready_settlement_guard(tmp_path, monkeypatch, project, runtime, registry, p
         ("file", "index_busy", False),
         ("sqlite", "index_busy", False),
         ("sqlite", "index_stop", False),
+        ("file", "index_release", False),
+        ("sqlite", "index_release", False),
+        ("sqlite", "index_committed", False),
+        ("file", "index_owed", False),
+        ("file", "index_renew", False),
+        ("sqlite", "index_renew", False),
         ("file", "maintenance_busy", False),
         ("sqlite", "maintenance_busy", True),
         ("file", "maintenance_stop", False),
@@ -200,10 +206,25 @@ def test_ready_native_guard_publishes_a_runnable_settlement_plan(tmp_path, monke
                        "<outcome>": "outcome_progress", "<file>": shlex.quote(str(vision))}.items():
         command = command.replace(key, value)
     command += " --no-global-sync --suppress-external-sinks"
-    if case in {"index_busy", "index_stop"}:
+    if case.startswith("index_"):
         from types import SimpleNamespace
 
         from loopx import file_lock
+
+        if case in {"index_committed", "index_owed"}:
+            first = command if case == "index_committed" else command.replace("--settle-turn --settlement-receipt", "")
+            rc, written = _run_generated_cli(first, registry_path=registry, cwd=project)
+            assert rc == 0 and written["appended"], written
+            assert _spend_run_count(runtime) == int(case == "index_committed")
+        if case in {"index_release", "index_committed", "index_owed", "index_renew"}:
+            action = "renew" if case == "index_renew" else "release"
+            proof = cli["execution_preparation"]["lease_proof"]
+            rc, changed = _run_cli(
+                registry, runtime, "task-lease", action, "--goal-id", GOAL_ID, "--todo-id", TODO_ID,
+                "--owner", AGENT_ID, "--idempotency-key", proof["idempotency_key"],
+                "--expected-version", str(proof["expected_version"]), cwd=project,
+            )
+            assert rc == 0 and changed["renewed" if action == "renew" else "released"], changed
 
         index = runtime / "goals" / GOAL_ID / "runs" / "index.jsonl"
         writer = """
@@ -240,7 +261,14 @@ with exclusive_run_index_lock(Path(sys.argv[1]), operation="peer"):
                 time=file_lock.time.time, monotonic=lambda: elapsed, sleep=poll,
             ))
             rc, result = _run_generated_cli(command, registry_path=registry, cwd=project)
+            if case == "index_release":
+                assert rc and result["error_code"] == "refresh_task_lease_unavailable", result
+                assert not result["appended"] and _spend_run_count(runtime) == 0
+                assert elapsed < 12 and peer.poll() is None
+                return
         assert elapsed >= 12
+        if case in {"index_committed", "index_owed"}:
+            assert result["idempotent_replay"]
         if case == "index_stop":
             assert rc != 0 and not result["appended"] and _spend_run_count(runtime) == 0
             assert "stopped" in result["error"].lower()

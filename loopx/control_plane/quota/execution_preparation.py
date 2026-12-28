@@ -736,6 +736,37 @@ def _todo_superseded_for_turn(
     )
 
 
+def check_waiting_execution(
+    *, runtime_root: Path, registry_path: Path, goal_id: str, agent_id: str,
+    todo_id: str, turn_instance_id: str, requested_proof: Mapping[str, Any],
+    allow_same_generation_lease_renewal: bool,
+) -> None:
+    """Cancel a stale first write only. Never authorize a write from a poll."""
+    from .settlement import SettlementIdentity, read_heartbeat_settlement
+
+    snapshot = _read_execution_snapshot(runtime_root, goal_id, todo_id)
+    if not snapshot or snapshot["todo"].get("status") != "open" or snapshot.get("handoff_mode") != "hard_lease":
+        return
+    current = _project_execution_facts(_execution_facts(snapshot, goal_id, todo_id, agent_id))
+    if current.get("state") == "ready" and current.get("lease_proof") == requested_proof:
+        return
+    # A previous attempt can already have committed. Only inspect the ledger
+    # when the requested proof changed, and leave all replay to locked admission.
+    prior = read_heartbeat_settlement(
+        runtime_root, registry_path=registry_path, goal_id=goal_id,
+        agent_id=agent_id, todo_id=todo_id, turn_instance_id=turn_instance_id, include_record_bodies=False,
+    )
+    if not prior or not prior.pending_writeback_for(SettlementIdentity(goal_id, agent_id, todo_id, turn_instance_id)):
+        return
+    if not _hard_lease_execution_bound(
+        snapshot=snapshot, goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
+        requested_proof=dict(requested_proof), settlement=prior,
+        allow_same_generation_lease_renewal=allow_same_generation_lease_renewal,
+        validation_recovery_turn_instance_id=None,
+    ):
+        raise RefreshTaskLeaseUnavailable("Execution lease changed while waiting for Turn writeback.")
+
+
 class WritebackLockBusy(LockAcquireTimeoutError):
     """A pending writeback lost a nonblocking acquisition before any append."""
 

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -59,7 +59,7 @@ def quota_accounting_admission(
     operation: str,
     lock_legacy_index: bool = True,
     handoff_legacy_index: bool = False,
-    wait_for_writeback: bool = False,
+    check_writeback_wait: Callable[[], None] | None = None,
 ) -> Iterator[dict[str, Any] | None]:
     """Hold quota's index/source locks until the TypeScript owner adopts them."""
 
@@ -78,7 +78,7 @@ def quota_accounting_admission(
 
     waited = False
 
-    def check_wait() -> bool:
+    def check_wait(*, acquired: bool = False) -> bool:
         from ..goals.activation import goal_is_stopped
         from ..work_items.recommendation_source_io import load_recommendation_source_goal
 
@@ -89,18 +89,22 @@ def quota_accounting_admission(
         if goal is None or goal_is_stopped(goal):
             raise ValueError("Goal stopped or unavailable while waiting for Turn writeback.")
         waited = True
+        # A source-session receipt read needs this same index. Once acquired,
+        # normal settlement admission handles replay and execution authority.
+        if not acquired and not source_profile and check_writeback_wait is not None:
+            check_writeback_wait()
         return True
 
     index_path = root / "goals" / goal_id / "runs" / "index.jsonl"
     lock = (
-        exclusive_run_index_lock(index_path, operation=operation, pending_write=check_wait if wait_for_writeback else None)
+        exclusive_run_index_lock(index_path, operation=operation, pending_write=check_wait if check_writeback_wait else None)
         if source_profile or handoff_legacy_index
         else exclusive_file_lock(index_path, operation=operation)
     )
     with lock:
         if waited:
             # A stop can arrive between the last slow probe and acquisition.
-            check_wait()
+            check_wait(acquired=True)
         if not source_profile:
             from ..goals.turn_publication import check_turn_publication
 
