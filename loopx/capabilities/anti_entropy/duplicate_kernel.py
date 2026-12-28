@@ -1,8 +1,9 @@
 """Shadow duplicate-kernel detector for cross-PR anti-entropy analysis.
 
 Pure shadow signal: never changes default-off anti-entropy Turn injection and
-never blocks. Findings carry only repository-relative paths, a similarity
-score, and a short evidence summary -- no raw code, logs, or absolute paths.
+never blocks; modified-file extraction requires post-image source_files.
+Findings carry only repository-relative paths, similarity, and short evidence
+-- no raw code, logs, or absolute paths.
 """
 
 from __future__ import annotations
@@ -13,11 +14,11 @@ import io
 import keyword
 import re
 import tokenize
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from .oracles import _is_doc_file, decode_git_diff_path, parse_diff_git_header
+from .oracles import decode_git_diff_path, parse_diff_git_header
 
 DUPLICATE_KERNEL_RULE_ID = "DUPLICATE_KERNEL_CANDIDATE"
 
@@ -80,84 +81,89 @@ def _sanitize_repo_path(raw: str) -> str:
     return "" if not parts or ".." in parts else "/".join(parts)
 
 
-def _helper_sources_from_hunk(file_path: str, reconstructed: list[tuple[int, str, bool]]) -> Iterator[tuple[str, int, str]]:
-    flat = "\n".join(text.lstrip() for _, text, _ in reconstructed)
-    logical_rows: set[int] = set()
-    def_rows: list[int] = []
-    at_line_start = True
-    try:
-        for tok in tokenize.generate_tokens(io.StringIO(flat).readline):
-            if tok.type == tokenize.NEWLINE:
-                at_line_start = True
-            elif tok.type not in (tokenize.NL, tokenize.COMMENT, tokenize.INDENT, tokenize.DEDENT, tokenize.ENDMARKER):
-                if at_line_start:
-                    logical_rows.add(tok.start[0])
-                    at_line_start = False
-                if tok.type == tokenize.NAME and tok.string == "def":
-                    def_rows.append(tok.start[0])
-    except (tokenize.TokenError, IndentationError):
-        pass
-    for row in def_rows:
-        if not 1 <= row <= len(reconstructed) or not reconstructed[row - 1][2]:
-            continue
-        lineno, text, _ = reconstructed[row - 1]
-        indent = len(text) - len(text.lstrip())
-        end = min((
-            candidate - 1 for candidate in logical_rows
-            if candidate > row and len(reconstructed[candidate - 1][1]) - len(reconstructed[candidate - 1][1].lstrip()) <= indent
-        ), default=len(reconstructed))
-        prefix = text[:indent]
-        source = "\n".join(line[indent:] if prefix and line.startswith(prefix) else line for _, line, _ in reconstructed[row - 1 : end])
-        yield file_path, lineno, source
-
-
-def _iter_added_helper_sources(diff_text: str) -> Iterator[tuple[str, int, str]]:
-    """Yield (relative_path, def_line, source) for added Python helper definitions."""
+def _iter_diff_files(diff_text: str) -> Iterator[tuple[str, bool, set[int], dict[int, str]]]:
+    """Yield (path, is_new_file, added_line_numbers, new_file_lines) per diff section."""
     lines = diff_text.replace("\r\n", "\n").split("\n")
-    file_path = ""
     index = 0
     while index < len(lines):
         line = lines[index]
-        if line.startswith("diff --git "):
-            paths = parse_diff_git_header(line)
-            file_path = _sanitize_repo_path(decode_git_diff_path(paths[1], is_source=False)) if paths else ""
+        if not line.startswith("diff --git "):
             index += 1
             continue
-        if line.startswith("--- ") and index + 1 < len(lines) and lines[index + 1].startswith("+++ "):
-            file_path = _sanitize_repo_path(decode_git_diff_path(lines[index + 1][4:].strip(), is_source=False))
-            index += 2
-            continue
-        header = _HUNK_HEADER_RE.match(line)
-        if not header or not file_path:
-            index += 1
-            continue
-        old_rem = int(header.group(2)) if header.group(2) is not None else 1
-        new_rem = int(header.group(4)) if header.group(4) is not None else 1
-        new_lineno = int(header.group(3))
-        reconstructed: list[tuple[int, str, bool]] = []
+        paths = parse_diff_git_header(line)
+        file_path = _sanitize_repo_path(decode_git_diff_path(paths[1], is_source=False)) if paths else ""
+        is_new = False
+        added: set[int] = set()
+        new_lines: dict[int, str] = {}
         index += 1
-        while index < len(lines) and (old_rem > 0 or new_rem > 0):
-            hline = lines[index]
-            if hline.startswith("\\"):
+        while index < len(lines) and not lines[index].startswith("diff --git "):
+            line = lines[index]
+            if line.startswith("new file mode "):
+                is_new = True
                 index += 1
                 continue
-            tag = hline[:1]
-            if tag == "+":
-                reconstructed.append((new_lineno, hline[1:], True))
-                new_lineno += 1
-                new_rem -= 1
-            elif tag == "-":
-                old_rem -= 1
-            elif tag == " " or hline == "":
-                reconstructed.append((new_lineno, hline[1:] if tag == " " else "", False))
-                new_lineno += 1
-                old_rem -= 1
-                new_rem -= 1
-            else:
-                break
+            if line.startswith("--- ") and index + 1 < len(lines) and lines[index + 1].startswith("+++ "):
+                if line.strip() == "--- /dev/null":
+                    is_new = True
+                if not file_path:
+                    file_path = _sanitize_repo_path(decode_git_diff_path(lines[index + 1][4:].strip(), is_source=False))
+                index += 2
+                continue
+            header = _HUNK_HEADER_RE.match(line)
+            if not header:
+                index += 1
+                continue
+            old_rem = int(header.group(2)) if header.group(2) is not None else 1
+            new_rem = int(header.group(4)) if header.group(4) is not None else 1
+            new_lineno = int(header.group(3))
             index += 1
-        if not _is_doc_file(file_path) and file_path.lower().endswith(_PYTHON_EXTENSIONS):
-            yield from _helper_sources_from_hunk(file_path, reconstructed)
+            while index < len(lines) and (old_rem > 0 or new_rem > 0):
+                hline = lines[index]
+                if hline.startswith("\\"):
+                    index += 1
+                    continue
+                tag = hline[:1]
+                if tag == "+":
+                    if file_path:
+                        added.add(new_lineno)
+                        if is_new:
+                            new_lines[new_lineno] = hline[1:]
+                    new_lineno += 1
+                    new_rem -= 1
+                elif tag == "-":
+                    old_rem -= 1
+                elif tag == " " or hline == "":
+                    if file_path and is_new:
+                        new_lines[new_lineno] = hline[1:] if tag == " " else ""
+                    new_lineno += 1
+                    old_rem -= 1
+                    new_rem -= 1
+                else:
+                    break
+                index += 1
+        if file_path and added:
+            yield file_path, is_new, added, new_lines
+
+
+def _fingerprints_from_source(file_path: str, source: str, added_lines: set[int]) -> Iterator[HelperFingerprint]:
+    normalized = source.replace("\r\n", "\n").replace("\r", "\n")
+    try:
+        tree = ast.parse(normalized)
+    except (SyntaxError, ValueError, RecursionError):
+        return
+    lines = normalized.split("\n")
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or node.lineno not in added_lines:
+            continue
+        if node.end_lineno is None or node.end_lineno - node.lineno + 1 < _MIN_FUNCTION_LINES:
+            continue
+        raw = lines[node.lineno - 1 : node.end_lineno]
+        indent = len(raw[0]) - len(raw[0].lstrip())
+        prefix = raw[0][:indent]
+        segment = "\n".join(line[indent:] if prefix and line.startswith(prefix) else line for line in raw)
+        tokens = _normalize_tokens(segment, node)
+        if tokens:
+            yield HelperFingerprint(file_path, node.name, node.lineno, _shingles(tokens), frozenset(tokens))
 
 
 def _bound_local_names(node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
@@ -205,30 +211,27 @@ def _shingles(tokens: tuple[str, ...]) -> frozenset[str]:
     return frozenset(hashlib.blake2b("\x1f".join(gram).encode("utf-8"), digest_size=8).hexdigest() for gram in grams)
 
 
-def extract_added_helper_fingerprints(diff_text: str) -> tuple[HelperFingerprint, ...]:
-    """Extract fingerprints of added Python helpers; short functions and docs are exempt."""
+def extract_added_helper_fingerprints(diff_text: str, *, source_files: Mapping[str, str] | None = None) -> tuple[HelperFingerprint, ...]:
+    """Extract added Python helper fingerprints; modified files require post-image source_files."""
     fingerprints: list[HelperFingerprint] = []
-    for file_path, line, source in _iter_added_helper_sources(diff_text):
-        try:
-            tree = ast.parse(source)
-        except (SyntaxError, ValueError):
+    sources = source_files or {}
+    for file_path, is_new, added_lines, new_lines in _iter_diff_files(diff_text):
+        if not file_path.lower().endswith(_PYTHON_EXTENSIONS):
             continue
-        node = next((child for child in tree.body if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))), None)
-        if node is None or node.end_lineno is None:
+        if file_path in sources:
+            source = sources[file_path]
+        elif is_new:
+            source = "\n".join(new_lines.get(n, "") for n in range(1, max(new_lines, default=0) + 1))
+        else:
             continue
-        line_count = node.end_lineno - node.lineno + 1
-        if line_count < _MIN_FUNCTION_LINES:
-            continue
-        tokens = _normalize_tokens(source, node)
-        if tokens:
-            fingerprints.append(HelperFingerprint(file_path, node.name, line + node.lineno - 1, _shingles(tokens), frozenset(tokens)))
+        fingerprints.extend(_fingerprints_from_source(file_path, source, added_lines))
     return tuple(fingerprints)
 
 
-def detect_duplicate_kernels(diff_text: str, *, peer_fingerprints: Sequence[HelperFingerprint] = (), similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD) -> tuple[DuplicateKernelFinding, ...]:
+def detect_duplicate_kernels(diff_text: str, *, peer_fingerprints: Sequence[HelperFingerprint] = (), similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD, source_files: Mapping[str, str] | None = None) -> tuple[DuplicateKernelFinding, ...]:
     """Return shadow findings for canonical-kernel clones and cross-PR helper clones."""
     findings: list[DuplicateKernelFinding] = []
-    for fingerprint in extract_added_helper_fingerprints(diff_text):
+    for fingerprint in extract_added_helper_fingerprints(diff_text, source_files=source_files):
         for kernel_id, owner, signatures in CANONICAL_KERNELS:
             if fingerprint.path == owner:
                 continue
@@ -263,9 +266,9 @@ def detect_duplicate_kernels(diff_text: str, *, peer_fingerprints: Sequence[Help
     return tuple(findings)
 
 
-def evaluate_duplicate_kernels_shadow(diff_text: str, *, peer_fingerprints: Sequence[HelperFingerprint] = (), similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD) -> dict[str, Any]:
+def evaluate_duplicate_kernels_shadow(diff_text: str, *, peer_fingerprints: Sequence[HelperFingerprint] = (), similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD, source_files: Mapping[str, str] | None = None) -> dict[str, Any]:
     """Return a JSON-serializable, non-blocking shadow report."""
-    findings = detect_duplicate_kernels(diff_text, peer_fingerprints=peer_fingerprints, similarity_threshold=similarity_threshold)
+    findings = detect_duplicate_kernels(diff_text, peer_fingerprints=peer_fingerprints, similarity_threshold=similarity_threshold, source_files=source_files)
     return {
         "schema_version": "loopx_anti_entropy_duplicate_kernel_shadow_v0", "rule_id": DUPLICATE_KERNEL_RULE_ID,
         "shadow": True, "blocking": False, "similarity_threshold": similarity_threshold,

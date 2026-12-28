@@ -86,7 +86,6 @@ def _save_json_atomic(destination: Path, payload: dict[str, object]) -> None:
     Path(temporary).unlink(missing_ok=True)
 """
 
-
 def test_canonical_kernel_match_is_shadow_advisory() -> None:
     diff = _new_file_diff("loopx/control_plane/turn_driver/epoch_prefetch_io.py", _REPARSE_HELPER)
     findings = detect_duplicate_kernels(diff)
@@ -103,7 +102,6 @@ def test_canonical_kernel_match_is_shadow_advisory() -> None:
     assert "/Users/" not in json.dumps(report, ensure_ascii=False)
     assert report["findings"][0]["path"].startswith("loopx/")
 
-
 def test_other_canonical_kernels_are_matched() -> None:
     diff = _new_file_diff("loopx/mod_a.py", _BOUNDED_POSIX_HELPER) + _new_file_diff("loopx/mod_b.py", _ATOMIC_JSON_HELPER)
     matched = {(f.path, f.canonical_kernel) for f in detect_duplicate_kernels(diff) if f.kind == "canonical_kernel"}
@@ -111,7 +109,6 @@ def test_other_canonical_kernels_are_matched() -> None:
     assert ("loopx/mod_a.py", "posix-open-flags") in matched
     assert ("loopx/mod_a.py", "private-regular-file") in matched
     assert ("loopx/mod_b.py", "atomic-json-write") in matched
-
 
 def test_small_functions_and_docs_config_are_exempt() -> None:
     diff = (
@@ -122,14 +119,12 @@ def test_small_functions_and_docs_config_are_exempt() -> None:
     assert extract_added_helper_fingerprints(diff) == ()
     assert detect_duplicate_kernels(diff) == ()
 
-
 def test_unrelated_helpers_do_not_false_positive() -> None:
     peers = extract_added_helper_fingerprints(_new_file_diff("loopx/turn.py", _REPARSE_HELPER))
     diff = _new_file_diff("loopx/reports.py", _UNRELATED_HELPER)
     assert len(peers) == 1
     assert detect_duplicate_kernels(diff) == ()
     assert detect_duplicate_kernels(diff, peer_fingerprints=peers) == ()
-
 
 def test_cross_pr_renamed_clone_is_detected() -> None:
     first = _new_file_diff("loopx/control_plane/turn_driver/epoch_prefetch_io.py", _REPARSE_HELPER)
@@ -150,11 +145,9 @@ def test_cross_pr_renamed_clone_is_detected() -> None:
     same_location = _new_file_diff("loopx/control_plane/turn_driver/epoch_prefetch_io.py", _REPARSE_HELPER_RENAMED)
     assert any(f.kind == "cross_pr_clone" for f in detect_duplicate_kernels(same_location, peer_fingerprints=extract_added_helper_fingerprints(first)))
 
-
 def test_canonical_owner_is_not_flagged_as_clone() -> None:
     findings = detect_duplicate_kernels(_new_file_diff("loopx/control_plane/runtime/private_permissions.py", _REPARSE_HELPER))
     assert not [f for f in findings if f.kind == "canonical_kernel" and f.canonical_kernel == "windows-reparse-0x400"]
-
 
 def test_paths_cannot_escape_repository_or_leak_absolute_paths() -> None:
     assert extract_added_helper_fingerprints(_new_file_diff("../../private/leak.py", _REPARSE_HELPER)) == ()
@@ -166,9 +159,7 @@ def test_paths_cannot_escape_repository_or_leak_absolute_paths() -> None:
 
 
 _REPARSE_ADDED = [f"+{line}" for line in _REPARSE_HELPER.splitlines()]
-_WRAPPED_REPARSE_HELPER = _REPARSE_HELPER.replace(
-    "def _is_reparse_point(path: Path) -> bool:\n", "def _is_reparse_point(\n    path: Path,\n) -> bool:\n"
-)
+_WRAPPED_REPARSE_HELPER = _REPARSE_HELPER.replace("def _is_reparse_point(path: Path) -> bool:\n", "def _is_reparse_point(\n    path: Path,\n) -> bool:\n")
 _TRIPLE_STRING_HELPER = '''\
 def _quote_query(path: Path) -> str:
     query = """
@@ -180,27 +171,24 @@ FROM t
     return ""
 '''
 
-
 def test_mixed_indentation_block_keeps_added_helper() -> None:
-    diff = _modified_file_diff("loopx/control_plane/turn_driver/mixed.py", "@@ -10,2 +10,11 @@", [
-        "     existing = 1", "-    old_value = 2", "+    new_value = 3", *_REPARSE_ADDED,
-    ])
-    assert [(fp.symbol, fp.line) for fp in extract_added_helper_fingerprints(diff)] == [("_is_reparse_point", 12)]
-
+    path = "loopx/control_plane/turn_driver/mixed.py"
+    diff = _modified_file_diff(path, "@@ -10,2 +10,11 @@", ["     existing = 1", "-    old_value = 2", "+    new_value = 3", *_REPARSE_ADDED])
+    source = "\n".join(["def existing():", *(f"    step = {i}" for i in range(1, 9)), "    existing = 1", "    new_value = 3", *_REPARSE_HELPER.splitlines()]) + "\n"
+    assert extract_added_helper_fingerprints(diff) == ()
+    assert [(fp.symbol, fp.line) for fp in extract_added_helper_fingerprints(diff, source_files={path: source})] == [("_is_reparse_point", 12)]
 
 def test_blank_context_line_preserves_new_line_numbers() -> None:
-    diff = _modified_file_diff("loopx/control_plane/turn_driver/spaced.py", "@@ -6,2 +6,11 @@", [
-        "     first = 1", " ", *_REPARSE_ADDED,
-    ])
-    assert [(fp.symbol, fp.line) for fp in extract_added_helper_fingerprints(diff)] == [("_is_reparse_point", 8)]
-
+    path = "loopx/control_plane/turn_driver/spaced.py"
+    diff = _modified_file_diff(path, "@@ -6,2 +6,11 @@", ["     first = 1", " ", *_REPARSE_ADDED])
+    source = "\n".join(["def existing():", *(f"    step = {i}" for i in range(1, 5)), "    first = 1", "", *_REPARSE_HELPER.splitlines()]) + "\n"
+    assert [(fp.symbol, fp.line) for fp in extract_added_helper_fingerprints(diff, source_files={path: source})] == [("_is_reparse_point", 8)]
 
 def test_deleted_line_starting_with_dashes_does_not_split_file() -> None:
-    diff = _modified_file_diff("loopx/control_plane/turn_driver/note.py", "@@ -3,1 +3,9 @@", [
-        "--- old note", *_REPARSE_ADDED,
-    ])
-    assert [(fp.symbol, fp.line) for fp in extract_added_helper_fingerprints(diff)] == [("_is_reparse_point", 3)]
-
+    path = "loopx/control_plane/turn_driver/note.py"
+    diff = _modified_file_diff(path, "@@ -3,1 +3,9 @@", ["--- old note", *_REPARSE_ADDED])
+    source = "\n".join(["# existing note", "", *_REPARSE_HELPER.splitlines()]) + "\n"
+    assert [(fp.symbol, fp.line) for fp in extract_added_helper_fingerprints(diff, source_files={path: source})] == [("_is_reparse_point", 3)]
 
 def test_wrapped_signature_and_nested_method_keep_complete_helpers() -> None:
     diff = _new_file_diff("loopx/control_plane/turn_driver/wrapped.py", _WRAPPED_REPARSE_HELPER)
@@ -209,14 +197,28 @@ def test_wrapped_signature_and_nested_method_keep_complete_helpers() -> None:
     nested = _new_file_diff("loopx/control_plane/turn_driver/nested.py", "class Store:\n" + textwrap.indent(_WRAPPED_REPARSE_HELPER, "    "))
     assert [(fp.symbol, fp.line) for fp in extract_added_helper_fingerprints(nested)] == [("_is_reparse_point", 2)]
 
-
 def test_triple_quoted_column_zero_content_keeps_complete_helper() -> None:
     diff = _new_file_diff("loopx/control_plane/turn_driver/query.py", _TRIPLE_STRING_HELPER)
     assert [(fp.symbol, fp.line) for fp in extract_added_helper_fingerprints(diff)] == [("_quote_query", 1)]
-
 
 def test_def_like_text_inside_string_fixture_is_not_extracted() -> None:
     body = f'HELPER = """\n{_REPARSE_HELPER}"""\nNOTE = """\ndef helper():\n    pass\n"""\n'
     diff = _new_file_diff("loopx/fixtures.py", body)
     assert extract_added_helper_fingerprints(diff) == ()
     assert detect_duplicate_kernels(diff) == ()
+
+def test_modified_hunk_after_docstring_close_extracts_helper_from_source() -> None:
+    path = "loopx/control_plane/turn_driver/checkpoint.py"
+    diff = _modified_file_diff(path, "@@ -2,3 +2,12 @@", ['     """', "     doc", '     """', *_REPARSE_ADDED])
+    source = "\n".join(["def existing():", '    """', "    doc", '    """', *_REPARSE_HELPER.splitlines()]) + "\n"
+    assert extract_added_helper_fingerprints(diff) == ()
+    assert [(fp.symbol, fp.line) for fp in extract_added_helper_fingerprints(diff, source_files={path: source})] == [("_is_reparse_point", 5)]
+    assert [f.canonical_kernel for f in detect_duplicate_kernels(diff, source_files={path: source})] == ["windows-reparse-0x400"]
+
+def test_modified_file_string_fixture_does_not_yield_fake_helper() -> None:
+    path = "loopx/control_plane/turn_driver/fixture.py"
+    diff = _modified_file_diff(path, "@@ -5,0 +6,9 @@", [f"+{line}" for line in _REPARSE_HELPER.splitlines()])
+    source = "\n".join(['FIXTURE = """', *(f"line {i}" for i in range(1, 5)), *_REPARSE_HELPER.splitlines(), '"""']) + "\n"
+    assert extract_added_helper_fingerprints(diff) == ()
+    assert extract_added_helper_fingerprints(diff, source_files={path: source}) == ()
+    assert detect_duplicate_kernels(diff, source_files={path: source}) == ()
