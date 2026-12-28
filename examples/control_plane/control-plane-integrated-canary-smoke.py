@@ -210,7 +210,13 @@ def assert_bounded_delivery_state_machine_bundle(quota_payload: dict[str, Any]) 
     assert agent_channel["must_attempt"] is True, contract
     assert agent_channel["delivery_allowed"] is True, contract
     assert agent_channel["quiet_noop_allowed"] is False, contract
-    assert agent_channel["primary_action"].startswith(f"{CANARY_TODO_ID}: [P1]"), contract
+    selected = quota_payload["selected_todo"]
+    action = quota_payload["agent_lane_next_action"]
+    assert selected["todo_id"] == action["todo_id"] == CANARY_TODO_ID, selected
+    assert selected["claimed_by"] == action["claimed_by"] == AGENT_ID, selected
+    assert selected["priority"] == action["priority"] == "P1", selected
+    guidance, _, suggestion = agent_channel["primary_action"].partition("\n")
+    assert guidance and suggestion == f"Suggestion: {CANARY_TODO_ID}: [P1] {CANARY_TODO_TITLE}", agent_channel
     cli_channel = contract["cli_channel"]
     assert cli_channel["spend_allowed_now"] is False, contract
     assert cli_channel["spend_after_validation"] is True, contract
