@@ -81,6 +81,18 @@ def _safe_rel_path(rel_path: str) -> bool:
     return not p.is_absolute() and ".." not in p.parts and rel_path != ""
 
 
+def _resolve_local_commit(
+    commit_refs: dict[str, CommitRef],
+    commit_trees: dict[str, dict[str, FileEntry]],
+    ref: CommitRef,
+) -> dict[str, FileEntry] | None:
+    """Return the stored tree only when ``ref`` matches the local CommitRef exactly."""
+    stored = commit_refs.get(ref.commit_id)
+    if stored is None or stored != ref:
+        return None
+    return commit_trees.get(ref.commit_id)
+
+
 @dataclass
 class _WorkspaceState:
     base_commit: CommitRef
@@ -120,8 +132,9 @@ class InMemorySnapshotProvider:
         return self._store_tree(dict(files), None)
 
     def fork(self, parent: CommitRef, workspace_id: str) -> OpResult:
-        if parent.commit_id not in self._commits:
-            return OpResult(OperationStatus.FAILED, detail=f"unknown parent commit: {parent.commit_id}")
+        parent_tree = _resolve_local_commit(self._commit_meta, self._commits, parent)
+        if parent_tree is None:
+            return OpResult(OperationStatus.FAILED, detail=f"unknown or mismatched parent commit: {parent.commit_id}")
         existing = self._workspaces.get(workspace_id)
         if existing is not None and (existing.dirty or existing.unknown_pending or existing.interrupted):
             return OpResult(
@@ -130,7 +143,7 @@ class InMemorySnapshotProvider:
             )
         self._workspaces[workspace_id] = _WorkspaceState(
             base_commit=parent,
-            working=dict(self._commits[parent.commit_id]),
+            working=dict(parent_tree),
         )
         return OpResult(OperationStatus.OK, commit=parent, detail="forked")
 
@@ -188,17 +201,17 @@ class InMemorySnapshotProvider:
         return OpResult(OperationStatus.OK, commit=new_ref, detail="committed")
 
     def merge(self, source_a: CommitRef, source_b: CommitRef, base: CommitRef, workspace_id: str) -> OpResult:
+        t_base = _resolve_local_commit(self._commit_meta, self._commits, base)
+        t_a = _resolve_local_commit(self._commit_meta, self._commits, source_a)
+        t_b = _resolve_local_commit(self._commit_meta, self._commits, source_b)
+        if t_base is None or t_a is None or t_b is None:
+            return OpResult(OperationStatus.FAILED, detail="missing or mismatched commit for 3-way merge")
         existing = self._workspaces.get(workspace_id)
         if existing is not None and (existing.dirty or existing.unknown_pending or existing.interrupted):
             return OpResult(
                 OperationStatus.REFUSED,
                 detail=f"workspace has uncommitted or unreconciled state; discard before reuse: {workspace_id}",
             )
-        t_base = self._commits.get(base.commit_id)
-        t_a = self._commits.get(source_a.commit_id)
-        t_b = self._commits.get(source_b.commit_id)
-        if t_base is None or t_a is None or t_b is None:
-            return OpResult(OperationStatus.FAILED, detail="missing commit for 3-way merge")
         merged = dict(t_base)
         conflicts: list[str] = []
         all_paths = sorted(set(t_base) | set(t_a) | set(t_b))
@@ -237,8 +250,10 @@ class InMemorySnapshotProvider:
         self._workspaces.pop(workspace_id, None)
 
     def export_patch(self, base: CommitRef, target: CommitRef) -> dict[str, FileEntry | None]:
-        t_base = self._commits[base.commit_id]
-        t_target = self._commits[target.commit_id]
+        t_base = _resolve_local_commit(self._commit_meta, self._commits, base)
+        t_target = _resolve_local_commit(self._commit_meta, self._commits, target)
+        if t_base is None or t_target is None:
+            raise ValueError("unknown or mismatched commit ref for export_patch")
         patch: dict[str, FileEntry | None] = {}
         for path in sorted(set(t_base) | set(t_target)):
             if t_base.get(path) != t_target.get(path):
@@ -317,14 +332,15 @@ class LocalWorktreeProvider:
         )
 
     def fork(self, parent: CommitRef, workspace_id: str) -> OpResult:
-        if parent.commit_id not in self._meta:
-            return OpResult(OperationStatus.FAILED, detail=f"unknown parent commit: {parent.commit_id}")
+        parent_tree = _resolve_local_commit(self._commit_refs, self._meta, parent)
+        if parent_tree is None:
+            return OpResult(OperationStatus.FAILED, detail=f"unknown or mismatched parent commit: {parent.commit_id}")
         if workspace_id in self._ws_base and self._has_unreconciled_state(workspace_id):
             return OpResult(
                 OperationStatus.REFUSED,
                 detail=f"workspace has uncommitted or unreconciled state; discard before reuse: {workspace_id}",
             )
-        entries = dict(self._meta[parent.commit_id])
+        entries = dict(parent_tree)
         self._materialize(self._ws_dir / workspace_id, entries)
         self._meta.pop(f"_ws:{workspace_id}", None)
         self._ws_base[workspace_id] = parent
@@ -407,16 +423,16 @@ class LocalWorktreeProvider:
         return OpResult(OperationStatus.OK, commit=ref, detail="committed")
 
     def merge(self, source_a: CommitRef, source_b: CommitRef, base: CommitRef, workspace_id: str) -> OpResult:
+        t_base = _resolve_local_commit(self._commit_refs, self._meta, base)
+        t_a = _resolve_local_commit(self._commit_refs, self._meta, source_a)
+        t_b = _resolve_local_commit(self._commit_refs, self._meta, source_b)
+        if t_base is None or t_a is None or t_b is None:
+            return OpResult(OperationStatus.FAILED, detail="missing or mismatched commit for 3-way merge")
         if workspace_id in self._ws_base and self._has_unreconciled_state(workspace_id):
             return OpResult(
                 OperationStatus.REFUSED,
                 detail=f"workspace has uncommitted or unreconciled state; discard before reuse: {workspace_id}",
             )
-        t_base = self._meta.get(base.commit_id)
-        t_a = self._meta.get(source_a.commit_id)
-        t_b = self._meta.get(source_b.commit_id)
-        if t_base is None or t_a is None or t_b is None:
-            return OpResult(OperationStatus.FAILED, detail="missing commit for 3-way merge")
         merged = dict(t_base)
         conflicts: list[str] = []
         for path in sorted(set(t_base) | set(t_a) | set(t_b)):
@@ -464,8 +480,10 @@ class LocalWorktreeProvider:
             self._ws_interrupted[workspace_id] = True
 
     def export_patch(self, base: CommitRef, target: CommitRef) -> dict[str, FileEntry | None]:
-        t_base = self._meta[base.commit_id]
-        t_target = self._meta[target.commit_id]
+        t_base = _resolve_local_commit(self._commit_refs, self._meta, base)
+        t_target = _resolve_local_commit(self._commit_refs, self._meta, target)
+        if t_base is None or t_target is None:
+            raise ValueError("unknown or mismatched commit ref for export_patch")
         return {
             path: t_target.get(path)
             for path in sorted(set(t_base) | set(t_target))

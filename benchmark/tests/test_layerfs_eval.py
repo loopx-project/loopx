@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -284,6 +285,78 @@ def test_a2_and_a3_reject_interrupted_commits_and_reverted_empty_commits_while_k
     assert "empty_commit_on_reverted_edit" in by_id["A2"].detail
     assert by_id["A3"].passed is False
     assert "interrupted_workspace_commit_not_rejected" in by_id["A3"].detail
+
+
+def test_foreign_and_tampered_commit_refs_rejected_across_providers(tmp_path: Path) -> None:
+    pairs = [
+        (
+            InMemorySnapshotProvider(store_id="store-a"),
+            InMemorySnapshotProvider(store_id="store-b"),
+            None,
+        ),
+        (
+            LocalWorktreeProvider(tmp_path / "wt-store-a", store_id="store-a"),
+            LocalWorktreeProvider(tmp_path / "wt-store-b", store_id="store-b"),
+            tmp_path / "wt-store-a",
+        ),
+    ]
+
+    for prov_a, prov_b, root_a in pairs:
+        ref_a = prov_a.init_base({"f": FileEntry(content=b"a")})
+        ref_b = prov_b.init_base({"f": FileEntry(content=b"b")})
+        assert ref_a.commit_id == ref_b.commit_id
+        assert ref_a.root_digest != ref_b.root_digest
+
+        # 1) Foreign store CommitRef with colliding commit_id must be rejected without creating workspace.
+        foreign_res = prov_a.fork(ref_b, "foreign")
+        assert foreign_res.status is OperationStatus.FAILED
+        assert foreign_res.commit is None
+        assert prov_a.read_file("foreign", "f") is None
+
+        # 2) Valid local CommitRef forks cleanly and reads expected local tree content.
+        local_res = prov_a.fork(ref_a, "existing")
+        assert local_res.status is OperationStatus.OK
+        assert local_res.commit == ref_a
+        assert prov_a.read_file("existing", "f") == FileEntry(content=b"a")
+        assert prov_a.write_file("existing", "f", FileEntry(content=b"local-edit")).status is OperationStatus.OK
+        c_local = prov_a.commit("existing")
+        assert c_local.status is OperationStatus.OK and c_local.commit is not None
+
+        # 3) Mismatched refs (foreign, store_id-only, root_digest-only, parent_commit_id-only)
+        # must be rejected BEFORE replacing an existing clean workspace, leaving it untouched.
+        tampered_refs = [
+            ref_b,
+            replace(ref_a, store_id="other-store"),
+            replace(ref_a, root_digest="0" * 64),
+            replace(ref_a, parent_commit_id="c9999"),
+        ]
+        for bad_ref in tampered_refs:
+            res_new = prov_a.fork(bad_ref, "never-created")
+            assert res_new.status is OperationStatus.FAILED
+            assert res_new.commit is None
+            assert prov_a.read_file("never-created", "f") is None
+
+            res_existing = prov_a.fork(bad_ref, "existing")
+            assert res_existing.status is OperationStatus.FAILED
+            assert res_existing.commit is None
+            assert prov_a.read_file("existing", "f") == FileEntry(content=b"local-edit")
+            if root_a is not None:
+                assert (root_a / "_workspaces" / "existing" / "f").read_bytes() == b"local-edit"
+
+            merge_bad = prov_a.merge(bad_ref, c_local.commit, ref_a, "existing")
+            assert merge_bad.status is OperationStatus.FAILED
+            assert prov_a.read_file("existing", "f") == FileEntry(content=b"local-edit")
+
+            with pytest.raises(ValueError, match="unknown or mismatched commit ref"):
+                prov_a.export_patch(bad_ref, c_local.commit)
+            with pytest.raises(ValueError, match="unknown or mismatched commit ref"):
+                prov_a.export_patch(ref_a, bad_ref)
+
+        # 4) Local control: valid ref_a still forks cleanly onto a new workspace and replaces clean "existing".
+        ok_refork = prov_a.fork(ref_a, "existing")
+        assert ok_refork.status is OperationStatus.OK
+        assert ok_refork.commit == ref_a
+        assert prov_a.read_file("existing", "f") == FileEntry(content=b"a")
 
 
 def test_dod_attribution_distinguishes_positive_and_inconclusive() -> None:
