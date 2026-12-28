@@ -397,18 +397,14 @@ def test_expired_automatic_repair_keeps_original_effects(steward, tmp_path, monk
 
 
 def _interrupt_scheduler(service, actor, monkeypatch):
-    from loopx.cli_commands import turn_run_once
+    from loopx.control_plane.scheduler import scheduler_hint
     from loopx.control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 
-    read = turn_run_once.build_live_quota_should_run_decision
-
-    def stale(status, **kwargs):
-        if kwargs.get("route_source") == "loopx_turn_run_once":
-            raise StaleCanonicalQuotaSourceError("Competing scheduler snapshot")
-        return read(status, **kwargs)
+    def stale(context):
+        raise StaleCanonicalQuotaSourceError("legacy scheduler snapshot invalidated")
 
     with monkeypatch.context() as patch:
-        patch.setattr(turn_run_once, "build_live_quota_should_run_decision", stale)
+        patch.setattr(scheduler_hint, "turn_execution_phase", stale)
         with pytest.raises(ValueError, match="no confirmed receipt"):
             progress.settle_idle_progress(service, actor)
 
