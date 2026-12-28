@@ -197,6 +197,34 @@ def _selection_admission() -> dict[str, Any]:
     return admit_params
 
 
+def test_only_first_verified_stale_proposal_can_skip_cooldown():
+    params = _selection_admission()
+    retry = params["continuation_retry"]
+    retry["cooled"] = False
+    native = retry["selection_event"]
+    native["agent_selection"]["todo_id"] = "todo_one"
+    native["error_code"] = "quota_canonical_source_changed"
+
+    def allowed():
+        return effect_runtime_result("collaboration.session.managed_turn.admit", params)["retry_allowed"]
+
+    assert not allowed()  # Already on the second attempt.
+    source = retry.pop("selection_source")
+    retry.pop("selection_quota_recovery")
+    params["request"] = source["loopx_request"]
+    retry["prior"].update(source)
+    assert allowed()
+    native["effects"]["state_written"] = True
+    assert not allowed()
+    native["effects"]["state_written"] = False
+    retry["journal"] = "unknown"
+    assert not allowed()
+    retry["journal"] = "absent"
+    native["agent_selection"]["todo_id"] = None
+    native["error_code"] = "quota_exhausted"
+    assert not allowed()
+
+
 def _local_observation(native: dict[str, Any]) -> dict[str, Any]:
     native["effects"]["state_written"] = True
     row = {"schema_version": "loopx_turn_start_capability_hook_result_v0", "phase": "turn_start",

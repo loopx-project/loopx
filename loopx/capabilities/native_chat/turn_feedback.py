@@ -5,6 +5,7 @@ from collections.abc import Callable, Mapping
 from itertools import product
 from typing import TYPE_CHECKING
 
+from ...control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ...hosts.errors import UNSUPPORTED_MODEL_ERROR_CODE
 
 if TYPE_CHECKING:
@@ -23,7 +24,27 @@ _UNSUPPORTED_MODEL_CAUSE = "执行器当前不支持会话所选的模型。"
 _UNSUPPORTED_MODEL_NEXT_STEP = "请为该执行器换一个当前账户可用的模型，或修正它的默认模型后再继续。"
 
 
+_RESELECT = "选任务时依据有更新，需要按最新状态重选。原选择未执行，未扣任务额度。"
+_WRITE_PENDING = "写回时任务状态有更新。执行结果尚未写入，未扣任务额度。"
+
+
+def _changed_source_feedback(result: Mapping[str, object]) -> str | None:
+    if result.get("error_code") != StaleCanonicalQuotaSourceError.code or result.get("ok") is not False:
+        return None
+    from .managed_retry import stale_selection
+
+    if stale_selection(result):
+        return _RESELECT
+    effects = result.get("effects")
+    if (result.get("result_kind") == "writeback_failed" and isinstance(effects, Mapping)
+            and effects.get("state_written") is False and effects.get("quota_spent") is False):
+        return _WRITE_PENDING
+    return None
+
+
 def incomplete_turn_feedback(result: Mapping[str, object]) -> str:
+    if changed := _changed_source_feedback(result):
+        return changed
     kind = result.get("result_kind")
     unsupported_model = result.get("error_code") == UNSUPPORTED_MODEL_ERROR_CODE
     quota_exhausted = result.get("error_code") == "quota_exhausted"
@@ -94,7 +115,7 @@ _WAIT_REASONS = {
     "missing_host_execution_evidence": "结果缺少工作证据。请让助手补充改动记录或验证结果。",
     "unsupported_host_result_kind": "无法识别助手提交的结果类型。请让助手按任务要求重新提交已有结果。",
 }
-_GENERATED_COPIES = _FAILURE_COPIES | {_WAIT_COPY, LEGACY_FALLBACK}
+_GENERATED_COPIES = _FAILURE_COPIES | {_WAIT_COPY, LEGACY_FALLBACK, _WRITE_PENDING}
 _PROJECTION_FIELDS = frozenset(("wait_reason", "progress_recovered", "progress_summary", "progress_recovery_phase"))
 _RECOVERED = {
     "durable_writeback": "本轮进展已补写。首次写回未完成。",
@@ -167,7 +188,8 @@ def _feedback(
         return {}
     original = incomplete_turn_feedback(result)
     is_interval_wait = result.get("status") == "interval_wait" or result.get("error_code") == "interval_wait"
-    if text not in (LEGACY_FALLBACK, original) and not (is_interval_wait and text in _FAILURE_COPIES):
+    refresh = text in _FAILURE_COPIES and (is_interval_wait or _changed_source_feedback(result) is not None)
+    if text not in (LEGACY_FALLBACK, original) and not refresh:
         return {}
     if store is not None and controller is not None and result.get("result_kind") == "wait":
         return _wait_feedback(turn, result, controller, store, session)
@@ -181,7 +203,7 @@ def _feedback(
                 if summary:
                     return {**feedback, "text": f"{summary}\n\n{feedback['text']}", "progress_summary": summary}
             return feedback
-    return {"text": original} if (text == LEGACY_FALLBACK or (is_interval_wait and text != original)) else {}
+    return {"text": original} if text != original else {}
 
 
 def project_native_turn_feedback(
@@ -275,6 +297,7 @@ def project_native_terminal_feedback(
             return True  # Unavailable history cannot authorize another copy.
 
     update = _feedback(turn, text, store=store, controller=controller, already_shown=already_shown)
-    if not (update.get("progress_recovered") or update.get("wait_reason")):
+    if not (update.get("progress_recovered") or update.get("wait_reason")
+            or (update and response["native_loopx"].get("error_code") == StaleCanonicalQuotaSourceError.code)):
         return event
     return {**event, "payload": {**payload, "response": {**response, "message": update["text"]}}}

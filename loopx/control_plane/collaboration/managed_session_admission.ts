@@ -409,7 +409,7 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
       || !prior || prior.session_id !== session.session_id || prior.client_turn_id !== "managed." + operation
       || prior.origin !== "native_loopx" || prior.loopx_execution !== true
       || prior.delta_count !== 0 || (prior.upstream_turn_id != null && !oarInputRefusal)
-      || basis.cooled !== true || basis.before_start !== true
+      || basis.before_start !== true
       || !matchesReplanAttempt(prior.automatic_advancement, request, attempt, basis.obligation)) return false;
   const codex = request.host === "codex-app-server";
   const sameRequest = isDeepStrictEqual(prior.loopx_request, request);
@@ -424,13 +424,20 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
     // An older untyped failure with a verified missing claim can use
     // only the primary precommit slot, never a handoff or a quota retry.
     const unclaimed = !receiver && sameRequest && prior.claim_missing === true;
-    return automatic && (sameRequest || moved) && request.advancement_choices !== undefined
+    // Only a first, read-only choice invalidated by its source can be
+    // reconsidered immediately. unboundSelection still verifies the trace.
+    const reconsider = basis.cooled === false && !receiver && sameRequest
+      && result?.error_code === "quota_canonical_source_changed"
+      && typeof jsonObject(result.agent_selection)?.todo_id === "string";
+    return (basis.cooled === true || reconsider) && automatic && (sameRequest || moved)
+      && request.advancement_choices !== undefined
       && /^advancement\.choice\.[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?(?:\.precommit-retry)?$/u.test(operation)
       && (receiver
         ? selectionRetry(session, request, prior, basis, sameRequest)
         : basis.selection_source === undefined && basis.selection_quota_recovery === undefined)
       && unboundSelection(prior, request, basis, moved, unclaimed);
   }
+  if (basis.cooled !== true) return false;
   if (!sameRequest && !moved) {
     // The current checkout and Goal lifetime have already been admitted.
     // An automatic attempt that never started may predate checkout isolation.

@@ -161,6 +161,16 @@ def _selector_event(native: Mapping[str, Any]) -> bool:
     )
 
 
+def stale_selection(result: Mapping[str, Any]) -> bool:
+    """A read-only proposal, never permission to dispatch or to repeat work."""
+    return (result.get("error_code") == StaleCanonicalQuotaSourceError.code
+            and result.get("ok") is False and result.get("effects_scope") == "current_invocation"
+            and _selector_event(result) and isinstance(result["agent_selection"].get("todo_id"), str)
+            and bool(result["agent_selection"]["todo_id"])
+            and result.get("effects") == dict(host_invoked=True, state_written=False,
+                                               quota_spent=False, scheduler_acknowledged=False))
+
+
 def _unbound_choice(operation: str, turn: Mapping[str, Any]) -> bool:
     if not operation.startswith("advancement.choice.") or turn.get("_automatic_continuation") is not True:
         return False
@@ -584,8 +594,11 @@ def recovery_probe(
                 record_check(service.controller, sid, "scheduled", next_eligible_at_ms=due_ms)
             return False
         cooldown = steward_monitor_turns.ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS
-        if (not timestamp_age_at_least(prior.get("completed_at"), cooldown, now=None)
-                or has_steward_delivery_output(prior) or not prior.get("turn_id")):
+        cooled = timestamp_age_at_least(prior.get("completed_at"), cooldown, now=None)
+        if has_steward_delivery_output(prior) or not prior.get("turn_id"):
+            return False
+        if not cooled and not (choices and stale_selection(completed_native_execution(prior) or {})
+                               and timestamp_age_at_least(prior.get("completed_at"), 0, now=None)):
             return False
         request = service._request(sid, actor["agent_id"], operation, todo_id)
         if watch is not None:
@@ -725,7 +738,7 @@ def recovery_probe(
                 and receipt.get("goal_id") == actor["goal_id"] and receipt.get("decision_read_from_provider") is True
                 and receipt.get("legacy_fallback_used") is False
             )
-        result = service.admit(request, continuation_retry={"prior": observed, "cooled": True,
+        result = service.admit(request, continuation_retry={"prior": observed, "cooled": cooled,
             **({"selection_source": source} if source else {}),
             **({"selection_quota_recovery": True} if selection_quota_recovery else {}),
             **({"selection_event": projected} if selection_only else {}),
