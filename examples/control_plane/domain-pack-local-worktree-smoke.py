@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -88,9 +89,7 @@ def run_json(command: list[str], data: Any) -> Any:
     return json.loads(result.stdout)
 
 
-def evaluate(pack: Pack) -> dict[str, Any]:
-    from domain_pack_interaction import BUILTINS, evaluate_replay
-
+def check_contract(pack: Pack, builtins: tuple[str, ...], *, writes: bool = False) -> dict[str, Any]:
     from loopx.capabilities.catalog import domain_pack_capability_observations
     from loopx.control_plane.domain_pack_manifest import (
         qualify_domain_pack_execution,
@@ -100,9 +99,11 @@ def evaluate(pack: Pack) -> dict[str, Any]:
     manifest = pack.manifest()
     interaction_sample = pack.name == "interaction"
     registry = domain_pack_capability_observations()
-    if interaction_sample:
+    if writes:
+        manifest["capabilities"][0]["side_effect"] = "workspace_write"
+    if builtins:
         manifest["builtin_capabilities"] = [
-            {"capability_id": name, "required": True} for name in BUILTINS
+            {"capability_id": name, "required": True} for name in builtins
         ]
     assert validate_domain_pack_manifest(manifest)["ok"]
     # A local fixture may exercise the providers, never claim BYOC qualification.
@@ -112,10 +113,11 @@ def evaluate(pack: Pack) -> dict[str, Any]:
         "byoc_zero_egress_env_required", "byoc_zero_egress_guard_unavailable",
     }:
         raise RuntimeError(f"unexpected local qualification: {codes}")
-    if interaction_sample:
+    if builtins:
+        unavailable_id = "reward-memory" if interaction_sample else builtins[0]
         unavailable = qualify_domain_pack_execution(
             manifest, env={}, registered_capabilities=[
-                {**row, "ready": False} if row["capability_id"] == "reward-memory" else row
+                {**row, "ready": False} if row["capability_id"] == unavailable_id else row
                 for row in registry
             ],
         )
@@ -128,6 +130,20 @@ def evaluate(pack: Pack) -> dict[str, Any]:
     )
     assert not tree["valid"] and tree["violationCodes"] == ["WRITE_BOUNDARY_VIOLATION"], tree
     assert tree["brokenReference"], tree
+    return {
+        "pack": pack.pack_id,
+        "verify_tree_violations": tree["violationCodes"],
+        "qualification_violations": codes,
+        "ledgers": tree.get("ledgers"),
+    }
+
+
+def evaluate(pack: Pack) -> dict[str, Any]:
+    from domain_pack_interaction import BUILTINS, evaluate_replay
+
+    interaction_sample = pack.name == "interaction"
+    contract = check_contract(pack, BUILTINS if interaction_sample else ())
+    ledgers = contract.pop("ledgers")
     counterexamples = []
     replays = []
     for index, (inputs, expected) in enumerate(pack.cases):
@@ -138,16 +154,14 @@ def evaluate(pack: Pack) -> dict[str, Any]:
         assert defective != expected
         counterexamples.append({"code": "sample_trace_mismatch", "expected": expected, "observed": defective})
         if interaction_sample:
-            replays.append(evaluate_replay(tree["ledgers"][index], inputs, expected, observed, defective))
+            replays.append(evaluate_replay(ledgers[index], inputs, expected, observed, defective))
     if interaction_sample:
         assert [r["diagnostics"]["repetition"] for r in replays] == [False, False, True]
     return {
-        "pack": pack.pack_id,
+        **contract,
         **({"builtins": BUILTINS, "replays": replays} if interaction_sample else {}),
         "cases_passed": len(pack.cases),
         "counterexamples": counterexamples,
-        "verify_tree_violations": tree["violationCodes"],
-        "qualification_violations": codes,
     }
 
 
@@ -163,6 +177,11 @@ def main() -> None:
 
     if not __debug__:
         parser.error("local verification requires Python assertions")
+    # Pin the checkout even when a host release is already on PYTHONPATH.
+    sys.path.insert(0, str(ROOT))
+    os.environ["LOOPX_USAGE_PING"] = "0"
+    from domain_pack_engineering import ENGINEERING_BUILTINS, run_engineering
+
     packs = (
         Pack("pipeline", "Completions follow input order", "A later input retires first", (
             ([3, 1, 2], [3, 4, 6]),
@@ -176,7 +195,15 @@ def main() -> None:
              [0, 0, 0, 0, 0, 0]),
         )),
     )
-    print(json.dumps({"ok": True, "scope": "local_synthetic", "samples": [evaluate(pack) for pack in packs]}))
+    samples = [evaluate(pack) for pack in packs]
+    engineering = Pack(
+        "engineering", "Only the verified repair can reuse a quality receipt",
+        "Verifier bytes change at the same path after review", (),
+    )
+    contract = check_contract(engineering, ENGINEERING_BUILTINS, writes=True)
+    contract.pop("ledgers")
+    samples.append({**contract, **run_engineering()})
+    print(json.dumps({"ok": True, "scope": "local_synthetic", "samples": samples}))
 
 
 if __name__ == "__main__":
