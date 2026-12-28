@@ -375,6 +375,11 @@ function group(todos: any): TodoGroup {
   return { total, open, items, complete: items.length === total };
 }
 
+// Only an explicit registry tombstone can retire a live thread on a direct read.
+export class GoalUnregistered extends Error {
+  constructor() { super('goal_not_found'); }
+}
+
 /** A registered Goal can lack attention details, notably while it is stopped. */
 export class GoalStatusUnavailable extends Error {
   constructor(readonly goalTitle?: string, readonly stopped = false) { super('goal_status_unavailable'); }
@@ -384,7 +389,7 @@ export class GoalStatusUnavailable extends Error {
 export function projectGoalState(payload: any, goalId: string, instance?: string | null): GoalState {
   if (payload?.goal_filter !== goalId || !Array.isArray(payload?.attention_queue?.items)) throw new Error('invalid_status_scope');
   const goal = Array.isArray(payload.run_history?.goals) ? payload.run_history.goals.find((g: any) => g?.id === goalId) : undefined;
-  if (goal && (goal.registry_member === false || goal.status === 'legacy-runtime')) throw new Error('goal_not_found');
+  if (goal && (goal.registry_member === false || goal.status === 'legacy-runtime')) throw new GoalUnregistered();
   // A directory read can see the original Goal again after a replacement.
   // Only the status snapshot itself can identify its title and next action.
   if (instance && goal?.goal_instance_id !== instance) throw new GoalStatusUnavailable();

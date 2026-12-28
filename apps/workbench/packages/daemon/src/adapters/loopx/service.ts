@@ -20,7 +20,7 @@ import { AgentHandoff } from './agent-handoff.js';
 import { ManagedGoals } from './managed-goals.js';
 import { isValidManagedSubagentId, ManagedSessionSubagents } from './managed-subagents.js';
 import { attachedHandoff, coreUrl, localCore } from './proxy.js';
-import { cliFromEnv, ControllerProfileContextConflict, GoalStateCache, GoalStatusUnavailable, OAR_MANAGED_WORKBENCH_RUNTIMES, oarRuntimeForAdapter, previewControllerProfile, readControllerLaunch, readControllerTurn, readGoalState, startControllerRole, submitControllerInput, type ControllerProfileInput, type ControllerTurnSubject, type GoalState, type LoopxCli } from './status.js';
+import { cliFromEnv, ControllerProfileContextConflict, GoalStateCache, GoalStatusUnavailable, GoalUnregistered, OAR_MANAGED_WORKBENCH_RUNTIMES, oarRuntimeForAdapter, previewControllerProfile, readControllerLaunch, readControllerTurn, readGoalState, startControllerRole, submitControllerInput, type ControllerProfileInput, type ControllerTurnSubject, type GoalState, type LoopxCli } from './status.js';
 import { isSessionLoopxCleared, type LoopxLookup, type SessionLoopx } from '../../session-enrich.js';
 
 export interface LoopxDeps {
@@ -582,12 +582,18 @@ export class LoopxService implements LoopxHooks {
   private async boundState(threadId: string, binding: LoopxBinding, refresh = false) {
     let state: GoalState | null = null;
     let error: string | undefined;
+    let unregistered = false;
     if (!binding.goalMissing) {
       try { state = await this.states.get(binding.goalId, refresh, binding.goalInstanceId); }
-      catch (err) { error = err instanceof Error ? err.message : String(err); }
+      catch (err) {
+        // Background context reads must not retire a worker's binding.
+        unregistered = refresh && !!binding.goalInstanceId && err instanceof GoalUnregistered;
+        error = err instanceof Error ? err.message : String(err);
+      }
     }
     const matches = !binding.goalMissing ? await this.sameInstance(binding) : undefined;
-    if (matches === false) {
+    // A later directory read can already confirm recovery of the original instance.
+    if (matches === false || (unregistered && matches !== true)) {
       if (this.bindings.get(threadId) === binding && this.bindings.observeGoal(threadId, null)) {
         this.manager?.announceLoopx(threadId);
       }

@@ -412,6 +412,48 @@ function replacementWorld(dataDir = mkdtempSync(join(tmpdir(), 'loopx-brief-')))
   return { service, original, publish, show };
 }
 
+test('a scoped registry removal isolates the refreshed thread before another scan', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loopx-withdrawn-'));
+  try {
+    const { service, original, show } = replacementWorld(dir);
+    service.bindings.set('detail', original);
+    service.bindings.set('context', original);
+    writeFileSync(join(dir, 'status.json'), JSON.stringify({
+      goal_filter: 'g-core', run_history: { goals: [{ id: 'g-core', registry_member: false }] },
+      attention_queue: { items: [{ goal_id: 'g-core', recommended_action: 'Stale request' }] },
+    }));
+    recoveryInstance = undefined;
+    const result = await service.goal('detail', true);
+    assert.equal(result.state, null);
+    assert.equal(result.binding.goalMissing, true);
+    assert.doesNotMatch(await service.context('context'), /Stale request/);
+    assert.equal(service.info('context')?.missing, undefined);
+    assert.equal(service.info('detail')?.missing, true);
+    assert.equal(service.info('detail')?.goalTitle, 'Original');
+    recoveryInstance = 'old';
+    show('old');
+    await service.syncSessions([]);
+    for (const id of ['detail', 'context']) assert.equal(service.info(id)?.missing, undefined);
+  } finally { recoveryInstance = undefined; rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('an incomplete status or a restored directory does not retire the original thread', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loopx-unconfirmed-'));
+  try {
+    const { service, original } = replacementWorld(dir);
+    service.bindings.set('direct', original);
+    for (const registered of [undefined, false]) {
+      recoveryInstance = registered === false ? 'old' : undefined;
+      writeFileSync(join(dir, 'status.json'), JSON.stringify({
+        goal_filter: 'g-core', run_history: { goals: [{ id: 'g-core', registry_member: registered }] },
+        attention_queue: { items: [] },
+      }));
+      assert.equal((await service.goal('direct', true)).state, null);
+      assert.equal(service.info('direct')?.missing, undefined);
+    }
+  } finally { recoveryInstance = undefined; rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('a restored directory cannot certify status read from a different Goal instance', async () => {
   const { service, original, publish } = replacementWorld();
   service.bindings.set('first', original);
