@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+import importlib.util
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+from types import ModuleType
 
 import pytest
 
@@ -313,31 +316,71 @@ def test_standard_loop_pack_runner_rejects_hard_links_and_symlinked_parents(
     assert "symlink" in sym_payload["packs"][0]["error"].lower()
 
 
+@pytest.fixture
+def runner(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    spec = importlib.util.spec_from_file_location("run_standard_packs", RUNNER)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_standard_pack_rejects_misplaced_manifest_before_qualification_or_smoke(
+    runner: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    def unexpected(*args: object, **kwargs: object) -> None:
+        pytest.fail("a mismatched pack must never qualify or launch its smoke")
+
+    monkeypatch.setattr(runner, "qualify_domain_pack_execution", unexpected)
+    monkeypatch.setattr(runner, "_isolated_smoke_env", unexpected)
+    issue = runner.STANDARD_PACK_BY_SLUG["issue-fix"]
+    review = runner.STANDARD_PACK_BY_SLUG["exact-head-pr-review"]
+    for selected, misplaced in ((issue, review), (review, issue)):
+        swapped = replace(selected, manifest_relpath=misplaced.manifest_relpath)
+        result = runner.verify_standard_pack(swapped)
+        assert not result["ok"] and result["stage"] == "manifest_validation"
+        assert result["slug"] == selected.slug
+        assert result["smoke_executed"] is False and "receipt_digest" not in result
+
+    raw = json.loads((REPO_ROOT / issue.manifest_relpath).read_text(encoding="utf-8"))
+    by_kind = {cap["kind"]: cap for cap in raw["capabilities"]}
+    operator, verifier = by_kind["operator"], by_kind["verifier"]
+    other = dict(verifier, entrypoint=review.smoke_relpath)
+    path = tmp_path / "manifest.json"
+    candidate = replace(issue, manifest_relpath=str(path))
+    for invalid in (
+        dict(raw, pack_id=review.pack_id),
+        dict(raw, capabilities=[operator, other]),
+        dict(raw, capabilities=[operator, dict(verifier, kind="adapter")]),
+        dict(raw, capabilities=[operator, verifier, dict(other, capability_id="extra.verifier")]),
+    ):
+        path.write_text(json.dumps(invalid), encoding="utf-8")
+        result = runner.verify_standard_pack(candidate, validate_only=True)
+        assert not result["ok"] and result["stage"] == "manifest_validation"
+        assert result["smoke_executed"] is False and "receipt_digest" not in result
+
+
 def test_standard_loop_pack_runner_does_not_forward_env_secrets_or_self_certify_capabilities(
     monkeypatch: pytest.MonkeyPatch,
+    runner: ModuleType,
 ) -> None:
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("run_standard_packs_mod", RUNNER)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
-
     captured: list[dict[str, object]] = []
-    original_qualify = mod.qualify_domain_pack_execution
+    original_qualify = runner.qualify_domain_pack_execution
 
     def _spy_qualify(*args: object, **kwargs: object) -> dict[str, object]:
         captured.append(dict(kwargs))
         return original_qualify(*args, **kwargs)
 
-    monkeypatch.setattr(mod, "qualify_domain_pack_execution", _spy_qualify)
+    monkeypatch.setattr(runner, "qualify_domain_pack_execution", _spy_qualify)
     monkeypatch.setenv("LOOPX_TEST_SECRET_TOKEN", "do-not-forward")
     monkeypatch.delenv("LOOPX_BYOC_ZERO_EGRESS", raising=False)
 
-    res = mod.verify_manifest_file(
+    res = runner.verify_manifest_file(
         PACKS_ROOT / "exact-head-pr-review" / "manifest.json",
-        slug="exact-head-pr-review",
+        standard=runner.STANDARD_PACK_BY_SLUG["exact-head-pr-review"],
         live_byoc=True,
     )
     assert res["ok"] is False
@@ -348,15 +391,9 @@ def test_standard_loop_pack_runner_does_not_forward_env_secrets_or_self_certify_
 
 def test_standard_loop_pack_runner_forwards_capability_registry_observations_when_supported(
     monkeypatch: pytest.MonkeyPatch,
+    runner: ModuleType,
 ) -> None:
-    import importlib.util
     from loopx.capabilities import catalog as capability_catalog
-
-    spec = importlib.util.spec_from_file_location("run_standard_packs_reg_mod", RUNNER)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
 
     observed_kwargs: list[dict[str, object]] = []
     sample_obs = [
@@ -394,10 +431,10 @@ def test_standard_loop_pack_runner_forwards_capability_registry_observations_whe
         )
         return {"qualified": True, "receipt_digest": "a" * 64}
 
-    monkeypatch.setattr(mod, "qualify_domain_pack_execution", _qualify_with_registry)
-    res = mod.verify_manifest_file(
+    monkeypatch.setattr(runner, "qualify_domain_pack_execution", _qualify_with_registry)
+    res = runner.verify_manifest_file(
         PACKS_ROOT / "issue-fix" / "manifest.json",
-        slug="issue-fix",
+        standard=runner.STANDARD_PACK_BY_SLUG["issue-fix"],
         live_byoc=False,
     )
     assert res["ok"] is True

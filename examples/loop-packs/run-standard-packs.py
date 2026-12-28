@@ -39,6 +39,7 @@ from loopx.control_plane.domain_pack_manifest import (  # noqa: E402
 @dataclass(frozen=True, slots=True)
 class StandardPackSpec:
     slug: str
+    pack_id: str
     manifest_relpath: str
     smoke_relpath: str
     guide_relpath: str
@@ -47,18 +48,21 @@ class StandardPackSpec:
 STANDARD_PACKS: tuple[StandardPackSpec, ...] = (
     StandardPackSpec(
         slug="issue-fix",
+        pack_id="standard.issue_fix",
         manifest_relpath="examples/loop-packs/issue-fix/manifest.json",
         smoke_relpath="examples/issue-fix-acceptance-loop-smoke.py",
         guide_relpath="docs/guides/first-bugfix-loop.md",
     ),
     StandardPackSpec(
         slug="exact-head-pr-review",
+        pack_id="standard.exact_head_pr_review",
         manifest_relpath="examples/loop-packs/exact-head-pr-review/manifest.json",
         smoke_relpath="examples/pr-review-command-smoke.py",
         guide_relpath="docs/guides/standard-loop-packs.md",
     ),
     StandardPackSpec(
         slug="long-horizon-ablation",
+        pack_id="standard.long_horizon_ablation",
         manifest_relpath="examples/loop-packs/long-horizon-ablation/manifest.json",
         smoke_relpath="examples/ml-experiment-domain-pack-smoke.py",
         guide_relpath="docs/guides/standard-loop-packs.md",
@@ -144,11 +148,11 @@ def _load_manifest_regular_file(
 def verify_manifest_file(
     manifest_path: Path,
     *,
-    slug: str = "custom",
-    check_repo_entrypoints: bool = False,
+    standard: StandardPackSpec | None = None,
     live_byoc: bool = False,
 ) -> dict[str, Any]:
     """Validate and qualify a single manifest JSON file fail-closed."""
+    slug = standard.slug if standard else "custom"
     observation_mode = (
         "live_host_probe" if live_byoc else "synthetic_offline_preview"
     )
@@ -174,7 +178,22 @@ def verify_manifest_file(
         }
 
     manifest = validation["manifest"]
-    if check_repo_entrypoints:
+    if standard is not None:
+        # Each starter runs exactly one pinned smoke. Check the same validated
+        # snapshot before qualification, including for --validate-only.
+        verifiers = [
+            cap["entrypoint"] for cap in manifest["capabilities"] if cap["kind"] == "verifier"
+        ]
+        if manifest["pack_id"] != standard.pack_id or verifiers != [standard.smoke_relpath]:
+            return {
+                "slug": slug,
+                "ok": False,
+                "stage": "manifest_validation",
+                "byoc_observation_mode": observation_mode,
+                "error": f"expected {standard.pack_id} with sole verifier {standard.smoke_relpath}",
+                "smoke_executed": False,
+            }
+
         missing_entrypoints = [
             cap["entrypoint"]
             for cap in manifest["capabilities"]
@@ -257,8 +276,7 @@ def verify_standard_pack(
     smoke_path = REPO_ROOT / spec.smoke_relpath
     record = verify_manifest_file(
         manifest_path,
-        slug=spec.slug,
-        check_repo_entrypoints=True,
+        standard=spec,
         live_byoc=live_byoc,
     )
     if not record["ok"]:
@@ -352,7 +370,6 @@ def main(argv: list[str] | None = None) -> int:
         results = [
             verify_manifest_file(
                 Path(args.manifest).expanduser(),
-                slug="custom",
                 live_byoc=live_byoc,
             )
         ]
