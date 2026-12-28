@@ -436,6 +436,50 @@ def test_session_resume_preserves_live_model_free_watch_after_client_restart(ste
     assert not any(row["kind"] == "turn.failed" for row in store.events_after(sid, turn["turn_id"], None))
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_accepted_background_watch_survives_lost_dispatch(steward, tmp_path, monkeypatch, provider):
+    import json
+
+    store, runtime, sender, transport, _, capture, _ = steward
+    _, actor, monitor = prepared(steward, tmp_path, monkeypatch, provider)
+    transport.reconcile()
+    watch = monitor.current(actor)
+    used, calls, writes = spent_slots(monitor, actor), capture.read_bytes(), list(sender.writes)
+    with monkeypatch.context() as stopped:
+        stopped.setattr(runtime, "_start_accepted_turn_worker", lambda **_kw: True)
+        queued, = pump_steward_monitors(runtime)
+    sid, tid = queued["session_id"], queued["turn_id"]
+    store.update_session(sid, last_error_code="runtime_error")  # from an earlier observation
+    transcript = store.messages(sid)
+    runtime._steward_monitor_next_check.clear()
+    resumed, = pump_steward_monitors(runtime)
+    assert resumed["turn_id"] == tid and resumed["loopx_request"] == queued["loopx_request"]
+    assert finish(runtime, resumed)["response"]["native_loopx"]["status"] == "observed"
+    assert monitor.current(actor)["next_due_at"] != watch["next_due_at"]
+    assert store.messages(sid)[:len(transcript)] == transcript
+    assert sum(row.get("turn_id") == tid and row.get("role") == "user" for row in store.messages(sid)) == 1
+    runtime._steward_monitor_next_check.clear()
+    assert not pump_steward_monitors(runtime)
+    rows = (runtime.coordination_runtime_root / "goals" / actor["goal_id"] / "runs" / "index.jsonl").read_text()
+    assert sum(json.loads(line).get("classification") == "quota_monitor_poll" for line in rows.splitlines()) == 1
+    transport.reconcile()
+    assert capture.read_bytes() == calls and sender.writes == writes and spent_slots(monitor, actor) == used
+
+
+def test_queued_watch_with_execution_evidence_stays_closed(steward, tmp_path, monkeypatch):
+    store, runtime, *_ = steward
+    _, actor, monitor = prepared(steward, tmp_path, monkeypatch)
+    watch = monitor.current(actor)
+    with monkeypatch.context() as stopped:
+        stopped.setattr(runtime, "_start_accepted_turn_worker", lambda **_kw: True)
+        queued, = pump_steward_monitors(runtime)
+    sid, tid = queued["session_id"], queued["turn_id"]
+    store.append_event(sid, tid, kind="agent.phase", payload={"phase": "manager_context"})
+    runtime._steward_monitor_next_check.clear()
+    assert not pump_steward_monitors(runtime)
+    assert store.load_turn(sid, tid)["status"] == "queued" and monitor.current(actor) == watch
+
+
 def stopped_watch(steward, tmp_path, monkeypatch, provider, audience):
     store, runtime, _, transport, _, capture, _ = steward
     if audience == "managed":
@@ -681,8 +725,15 @@ def test_stopped_watch_recovery_preserves_unknown_effects_user_priority_and_one_
     if stopped_recovery is not None:
         assert store.load_turn(sid, stopped_recovery["turn_id"]) == stopped_recovery
     if background_recovered:
-        # The owning App conversation still mirrors the queued user input.
-        # The background observation must not add a provider message of its own.
+        # Editable input is private to the queue until the foreground host claims it.
+        assert queued_request is not None
+        assert all(row["turn_id"] != queued_request["turn_id"] for row in store.messages(foreground_sid))
+        transport._web_projection_scan_at = 0
+        transport.reconcile()
+        assert steward[2].writes == writes
+        claimed = store.claim_next_queued_turn(foreground_sid, host_claim_id="foreground")
+        assert claimed and claimed["turn_id"] == queued_request["turn_id"]
+        # Only the claimed user message is mirrored. Recovery adds no message of its own.
         transport._web_projection_scan_at = 0
         writes.append(("steward-app", "**你（App）**\n\n" + queued_request["message"]))
     transport.reconcile()
@@ -868,6 +919,7 @@ def test_rejected_poll_reuses_the_due_watch_after_release(steward, tmp_path, mon
 
 
 @pytest.mark.parametrize(("error_code", "error_message", "fail_before_context"), [
+    ("runtime_error", "TypeScript Effect runtime returned no verifiable response for chat.store.transact (request budget 10s); the operation may have committed. Read its exact durable receipt before any retry", False),
     ("runtime_error", "disk I/O error", False),
     ("lock_acquire_timeout", "file lock acquisition timed out (recorded holder pid 4189)", False),
 ])

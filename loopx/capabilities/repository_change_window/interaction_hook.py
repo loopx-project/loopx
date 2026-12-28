@@ -8,6 +8,7 @@ from ...control_plane.capability_hooks import (
     INTERACTION_PROJECTION_HOOK_RESULT_SCHEMA_VERSION,
     InteractionProjectionHookRegistration,
 )
+from ...repository_identity import has_git_marker
 from .git_hook import git_hook_provider_status
 from .repository import RepositoryChangeWindowError
 
@@ -23,6 +24,8 @@ def repository_delivery_interaction_hook(
     """Register the capability's path-free local delivery projection."""
 
     def produce() -> Mapping[str, Any]:
+        if not has_git_marker(repo_path):
+            return _not_applicable_result()
         try:
             status = git_hook_provider_status(repo_path=repo_path)
         except (OSError, RepositoryChangeWindowError):

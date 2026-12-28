@@ -241,6 +241,44 @@ export interface ManagerTurnSegment {
   steer: ManagerTurnSteerMarker;
 }
 
+/** A historical work replay segment separated by a `turn.steered` marker. */
+export interface ManagerWorkSegment {
+  steps: ManagerWorkStep[];
+  steered?: ManagerTurnSteerMarker;
+}
+
+function parseTurnSteerMarker(event: ManagerEvent, fallbackId: string): ManagerTurnSteerMarker {
+  const payload = event.payload ?? {};
+  const eventId = typeof event.id === 'string' && event.id ? event.id : undefined;
+  const clientIngressId = typeof payload.client_ingress_id === 'string' && payload.client_ingress_id
+    ? payload.client_ingress_id : undefined;
+  const messageId = typeof payload.message_id === 'string' && payload.message_id
+    ? payload.message_id : undefined;
+  const queuedTurnId = typeof payload.queued_turn_id === 'string' && payload.queued_turn_id
+    ? payload.queued_turn_id : undefined;
+  const message = typeof payload.message === 'string' && payload.message.trim()
+    ? payload.message : undefined;
+  const createdAt = event.createdAt || undefined;
+  return {
+    id: clientIngressId || messageId || queuedTurnId || eventId || fallbackId,
+    ...(eventId ? { eventId } : {}),
+    ...(clientIngressId ? { clientIngressId } : {}),
+    ...(messageId ? { messageId } : {}),
+    ...(queuedTurnId ? { queuedTurnId } : {}),
+    ...(message ? { message } : {}),
+    ...(createdAt ? { createdAt } : {}),
+  };
+}
+
+function sameTurnSteerMarker(prior: ManagerTurnSteerMarker, next: ManagerTurnSteerMarker): boolean {
+  return Boolean(
+    (next.clientIngressId && prior.clientIngressId === next.clientIngressId)
+    || (next.messageId && prior.messageId === next.messageId)
+    || (!next.clientIngressId && !next.messageId && next.queuedTurnId && prior.queuedTurnId === next.queuedTurnId)
+    || (!next.clientIngressId && !next.messageId && !next.queuedTurnId && next.eventId && prior.eventId === next.eventId),
+  );
+}
+
 /** Match a persisted user row to a steer marker within the active turn to prevent duplicate rendering. */
 export function matchesTurnSteerMarker(
   message: Pick<ManagerMessage, 'id' | 'role' | 'turnId' | 'clientIngressId'>,
@@ -1514,34 +1552,9 @@ export function applyManagerEvent(turn: ManagerTurn, event: ManagerEvent): Manag
       };
     }
     case 'turn.steered': {
-      const eventId = typeof event.id === 'string' && event.id ? event.id : undefined;
-      const clientIngressId = typeof payload.client_ingress_id === 'string' && payload.client_ingress_id
-        ? payload.client_ingress_id : undefined;
-      const messageId = typeof payload.message_id === 'string' && payload.message_id
-        ? payload.message_id : undefined;
-      const queuedTurnId = typeof payload.queued_turn_id === 'string' && payload.queued_turn_id
-        ? payload.queued_turn_id : undefined;
-      const message = typeof payload.message === 'string' && payload.message.trim()
-        ? payload.message : undefined;
-      const id = clientIngressId || messageId || queuedTurnId || eventId
-        || `steer-${(turn.priorSegments?.length ?? 0) + 1}`;
-      const alreadyClaimed = turn.priorSegments?.some(seg => Boolean(
-        (clientIngressId && seg.steer.clientIngressId === clientIngressId)
-        || (messageId && seg.steer.messageId === messageId)
-        || (!clientIngressId && !messageId && queuedTurnId && seg.steer.queuedTurnId === queuedTurnId)
-        || (!clientIngressId && !messageId && !queuedTurnId && eventId && seg.steer.eventId === eventId),
-      ));
-      if (alreadyClaimed) return turn;
-      const steeredAt = event.createdAt || undefined;
-      const steer: ManagerTurnSteerMarker = {
-        id,
-        ...(eventId ? { eventId } : {}),
-        ...(clientIngressId ? { clientIngressId } : {}),
-        ...(messageId ? { messageId } : {}),
-        ...(queuedTurnId ? { queuedTurnId } : {}),
-        ...(message ? { message } : {}),
-        ...(steeredAt ? { createdAt: steeredAt } : {}),
-      };
+      const steer = parseTurnSteerMarker(event, `steer-${(turn.priorSegments?.length ?? 0) + 1}`);
+      if (turn.priorSegments?.some(seg => sameTurnSteerMarker(seg.steer, steer))) return turn;
+      const steeredAt = steer.createdAt;
       const segment: ManagerTurnSegment = {
         steps: turn.steps,
         workSteps: turn.workSteps ?? [],
@@ -1641,6 +1654,8 @@ const TERMINAL_KINDS = new Set(['turn.completed', 'turn.failed', 'turn.interrupt
 export async function readManagerWork(token: string | undefined, sessionId: string, turnId: string, signal: AbortSignal) {
   const path = buildManagerTurnEventsPath(sessionId, turnId);
   const actions = new Map<string, ManagerWorkStep>();
+  const stepSegment = new Map<string, number>();
+  const steers: ManagerTurnSteerMarker[] = [];
   let startedAt: string | undefined;
   let endedAt: string | undefined;
   let completed = false;
@@ -1649,18 +1664,19 @@ export async function readManagerWork(token: string | undefined, sessionId: stri
   let sawStructuredStep = false;
   let summary: ManagerEvent['stepOutcomes'];
   let pending = '';
-  const legacyPhases: Array<{ title: string; count: number }> = [];
+  const legacyPhases: Array<{ title: string; count: number; segment: number }> = [];
   const pushLegacyPhase = (rawLabel: string) => {
     const clean = rawLabel.trim().replace(/\s+/g, ' ');
     const key = clean.replace(/[.。…]+$/g, '').trim().toLowerCase();
     if (!key || STEWARD_NOISE_STATUS_LABELS.has(key)) return;
     const title = stripStewardStatusActorPrefix(clean).slice(0, 160);
     if (!title) return;
+    const segment = steers.length;
     const last = legacyPhases.at(-1);
-    if (last && last.title === title) {
+    if (last && last.segment === segment && last.title === title) {
       last.count += 1;
     } else if (legacyPhases.length < LIVE_WORK_LIMIT) {
-      legacyPhases.push({ title, count: 1 });
+      legacyPhases.push({ title, count: 1, segment });
     }
   };
   const workWindow = new WorkStepWindow(2048);
@@ -1670,8 +1686,12 @@ export async function readManagerWork(token: string | undefined, sessionId: stri
       if (signal.aborted) return;
       if (event.kind === 'turn.started') startedAt ??= event.createdAt;
       if (event.kind === 'turn.steered') {
-        // Pre-steer prose belongs before the steered user message, never to a post-steer step.
-        pending = '';
+        const steer = parseTurnSteerMarker(event, `steer-${steers.length + 1}`);
+        if (!steers.some(prior => sameTurnSteerMarker(prior, steer))) {
+          steers.push(steer);
+          // Pre-steer prose belongs before the steered user message, never to a post-steer step.
+          pending = '';
+        }
         return;
       }
       if (event.kind === 'answer.delta' && typeof event.payload.text === 'string') {
@@ -1682,10 +1702,14 @@ export async function readManagerWork(token: string | undefined, sessionId: stri
       if (event.kind === 'agent.phase') {
         if (event.payload.step && typeof event.payload.step === 'object') {
           sawStructuredStep = true;
+          const rawId = (event.payload.step as Record<string, unknown>).id;
+          const stepId = typeof rawId === 'string' ? rawId : '';
+          const existed = stepId !== '' && actions.has(stepId);
           if (recordManagerWorkStep(actions, event.payload.step, pending, workWindow)) {
             if (pending.length > WORK_NOTE_LIMIT) partial = true;
             pending = '';
           }
+          if (!existed && stepId !== '' && actions.has(stepId)) stepSegment.set(stepId, steers.length);
         } else if (!sawStructuredStep && typeof event.payload.label === 'string') {
           pushLegacyPhase(event.payload.label);
         }
@@ -1703,20 +1727,30 @@ export async function readManagerWork(token: string | undefined, sessionId: stri
   if (!completed || signal.aborted) throw new Error('Incomplete turn history');
   if (!sawStructuredStep && !actions.size && !summary?.count && legacyPhases.length > 0) {
     legacyPhases.forEach((entry, index) => {
+      const stepId = `phase-${index + 1}`;
       recordManagerWorkStep(actions, {
-        id: `phase-${index + 1}`,
+        id: stepId,
         kind: 'tool',
         state: terminalKind === 'turn.failed' && index === legacyPhases.length - 1 ? 'failed' : 'completed',
         title: entry.title,
         ...(entry.count > 1 ? { count: entry.count } : {}),
       }, '', workWindow);
+      if (actions.has(stepId)) stepSegment.set(stepId, entry.segment);
     });
   }
   const steps = [...actions.values()];
+  const segments: ManagerWorkSegment[] | undefined = steers.length > 0
+    ? Array.from({ length: steers.length + 1 }, (_, index) => ({
+        steps: steps.filter(step => (stepSegment.get(step.id) ?? 0) === index),
+        ...(index < steers.length ? { steered: steers[index]! } : {}),
+      }))
+    : undefined;
   const commandsAndTools = workActions(steps);
   if (steps.length || !summary?.count) summary = undefined;
   return {
-    steps, partial: partial || workWindow.partial, startedAt, endedAt, outcomes: Boolean(summary),
+    steps,
+    ...(segments ? { segments } : {}),
+    partial: partial || workWindow.partial, startedAt, endedAt, outcomes: Boolean(summary),
     count: summary?.count ?? commandsAndTools.length,
     failed: summary?.failed ?? commandsAndTools.filter(step => step.state === 'failed').length,
   };

@@ -216,6 +216,7 @@ def _agent_scope_no_candidate_frontier(
     vision_wait_state: Mapping[str, object] | None = None,
     due_monitor_can_be_preempted: bool = False,
     monitor_debt_active: bool = False,
+    held_frontier_reviewed: bool = False,
 ) -> dict[str, object] | None:
     if not candidate_should_run or not _agent_identity_has_scoped_lane(agent_identity):
         return None
@@ -234,6 +235,7 @@ def _agent_scope_no_candidate_frontier(
             "has_vision_wait_state": bool(vision_wait_state),
             "due_monitor_can_be_preempted": bool(due_monitor_can_be_preempted),
             "monitor_debt_active": bool(monitor_debt_active),
+            "held_frontier_reviewed": held_frontier_reviewed,
         },
     )
     if decision is None:

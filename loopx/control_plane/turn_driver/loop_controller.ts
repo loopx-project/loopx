@@ -8,7 +8,7 @@ import {isKnownReadyLeasePreparation} from "../work_items/execution_preparation.
 import { jsonObject, type JsonObject } from "../runtime_decode.ts";
 import { COMPLETE_TURN_DECISION_VERSION, completePlanningFacts,
   turnEnvelopeRoute as typedTurnRoute } from "../quota/turn_envelope.ts";
-import { isQuotaExhaustedHostFailure, quotaCooldownSeconds, replanFollowup } from "../quota/run_decision.ts";
+import { isQuotaExhaustedHostFailure, quotaCooldownSeconds, replanFollowup, taskStopWindow } from "../quota/run_decision.ts";
 import { requireAgentCadenceReadback } from "../quota/automation_cadence.ts";
 import { EffectiveAction } from "../quota/effective_action.generated.ts";
 import { stripPythonWhitespace } from "../coordination/todo_agents.ts";
@@ -23,7 +23,7 @@ import {
   blockedNoSpendWriteback, completionOutcome, ControllerTypeError, isUnspentAttempt, isValidatedWork,
   materialEffect, qualifyTurnResult, requireThat,
 } from "./turn_result.ts";
-import { hostFailureRecordRequest, normalizeHostFailure } from "./host_failure.ts";
+import { hostFailureRecordRequest, hostFailureRetryCheck, normalizeHostFailure } from "./host_failure.ts";
 import { taskValidationFailure } from "./task_validation_failure.ts";
 import { TURN_CONTROLLER_CONTRACT, TURN_RESULT_KINDS,
   type LoopXTurnRouteValue, type LoopDispositionValue } from "./turn_contract_generated.ts";
@@ -100,7 +100,7 @@ function progressHistory(params: JsonObject): JsonObject {
   const allowed = new Set(ids);
   const latest = new Map<string, JsonObject>();
   const turns = new Set<string>(), effects = new Set<string>();
-  let incomplete = 0, incompleteRetry: JsonObject | undefined;
+  let incomplete = 0, waits = 0, stopWindow: JsonObject | undefined;
   let finalTodo = "";
   for (const [index, value] of runs.entries()) {
     const run = object(value);
@@ -121,7 +121,7 @@ function progressHistory(params: JsonObject): JsonObject {
           : closedBoundWindow(run, bounds.lineage, proof)),
       "a non-progress attempt needs its original task journal");
       if (final) return {requires_window: true};
-      incomplete = 0;
+      incomplete = waits = 0;
       turns.add(key);
       effects.add(effect);
       continue;
@@ -144,14 +144,15 @@ function progressHistory(params: JsonObject): JsonObject {
           && (final || (ids.length === 1 && closedTaskWindow(run, proof))),
       "only a verified stop may close a task window");
       if (final && repair) return {requires_window: true};
-      // Count only consecutive malformed replies in this verified history.
-      // A genuine wait is a dependency, not another failed attempt.
-      incomplete = receipt.result_kind === "wait" && proof.incomplete_result === true ? incomplete + 1 : 0;
-      if (final && incomplete && proof.delivered_live_steer !== true) {
-        incompleteRetry = incompleteWindow(incomplete, proof);
-      }
+      // Count only matching journal-backed waits. Model output errors and
+      // ordinary dependencies must never extend one another's streak.
+      const waiting = receipt.result_kind === "wait";
+      incomplete = waiting && proof.incomplete_result === true ? incomplete + 1 : 0;
+      waits = waiting && !incomplete && ids.length === 1 && proof.delivered_live_steer !== true
+        && closedTaskWindow(run, proof) ? waits + 1 : 0;
+      if (final) stopWindow = taskStopWindow(receipt.result_kind, proof, incomplete, waits);
     } else {
-      incomplete = 0;
+      incomplete = waits = 0;
       requireThat((receipt.result_kind === "validated_progress" || receipt.result_kind === "replan_required")
         && receipt.status === "committed" && run.status === "committed"
         && (!has(run, "ok") || run.ok === true) && (!has(run, "dry_run") || run.dry_run === false)
@@ -168,7 +169,7 @@ function progressHistory(params: JsonObject): JsonObject {
   requireThat(latest.size === ids.length && finalTodo === bounds.lineage.todo_id,
     "progress history must cover every Todo and end on the requested lineage");
   const exhausted = latest.get(finalTodo)?.status === "committed" && bounds.completed_turns === bounds.max_turns;
-  return {latest: [...latest.values()], exhausted, ...(incompleteRetry && {incomplete_retry: incompleteRetry})};
+  return {latest: [...latest.values()], exhausted, ...(stopWindow && {stop_window: stopWindow})};
 }
 
 interface Rule {id: string; when: Record<string, readonly (string | boolean)[]>;
@@ -416,9 +417,15 @@ function scheduledFollowup(params: JsonObject): JsonObject {
   // A single integrity check covers this snapshot. Every receipt still has
   // to prove its own selection or its position in the same replan obligation.
   if (!Array.isArray(params.checks)) return {};
-  return {followups: params.checks.map((candidate, index) =>
+  // Review slots include cooldowns and waits. Only verified host failures
+  // consume the retry budget carried between pages of this obligation.
+  const count = params.host_failure_count ?? 0;
+  if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) return {};
+  const history = {host_failure_count: count};
+  const followups = params.checks.map((candidate, index) =>
     scheduledReceipt(object(candidate), decision, fresh, actor, params.obligation, params.pending_delegation,
-      typeof params.wait_count === "number" ? params.wait_count + index : null))};
+      typeof params.wait_count === "number" ? params.wait_count + index : null, history));
+  return params.obligation ? {followups, ...history} : {followups};
 }
 
 function interruptedInvocation(original: JsonObject): boolean {
@@ -541,17 +548,6 @@ function stoppedBeforeWriteback(result: JsonObject, evidence: unknown): boolean 
     && object(result.agent_selection).host_invoked === true
     && object(result.agent_selection).todo_id === binding.todo_id
     && turnStartHookMutation(result) !== null;
-}
-
-// A recheck may request fresh Quota admission. It never grants a Turn.
-function incompleteWindow(count: number, proof: JsonObject): JsonObject {
-  if (count === 1) return {recheck: true};
-  const now = proof.observed_at_ms;
-  if (count > 4 || typeof now !== "number" || !Number.isSafeInteger(now)
-      || typeof proof.stop !== "string" || !proof.stop.includes("T")) return {};
-  const due = Date.parse(proof.stop) + 300_000 * 2 ** (count - 2);
-  if (!Number.isSafeInteger(due)) return {};
-  return now >= due ? {recheck: true} : {next_eligible_at_ms: due};
 }
 
 function nextTaskWindow(decision: JsonObject, actor: JsonObject, proof: JsonObject, waiting = false, minSeconds = 0): number | null {
@@ -755,6 +751,19 @@ function provenReplanRejection(result: JsonObject, observed: JsonObject, obligat
   }
 }
 
+// Both callers have already matched the receipt against the original journal.
+// Qualification here does not grant another invocation.
+function observedHostFailure(result: JsonObject, observed: JsonObject): JsonObject | null {
+  try {
+    const failure = normalizeHostFailure(result.host_failure);
+    return failure.attempt === observed.attempt && (failure.retryable === true || failure.kind === "unknown")
+      ? failure : null;
+  } catch (error) {
+    if (error instanceof EffectRuntimeRequestError) return null;
+    throw error;
+  }
+}
+
 /** The independent monitor remains due after a failed read. This can only
  * close the old window, never retry its host or certify a successful poll. */
 function closedWatch(result: JsonObject, evidence: unknown, decision: JsonObject, actor: JsonObject): boolean {
@@ -799,8 +808,7 @@ function closedWatch(result: JsonObject, evidence: unknown, decision: JsonObject
     if (contractValidationFailed) {
       return typeof observed.attempt === "number" && Number.isInteger(observed.attempt) && observed.attempt >= 1;
     }
-    const failure = normalizeHostFailure(result.host_failure);
-    return failure.attempt === observed.attempt && (failure.retryable === true || failure.kind === "unknown");
+    return observedHostFailure(result, observed) !== null;
   } catch (error) {
     if (error instanceof EffectRuntimeRequestError) return false;
     throw error;
@@ -841,19 +849,21 @@ function directProgress(params: JsonObject): boolean {
       || next.replayed !== false || next.dry_run !== false) return false;
   if (!has(params, "execution")) return true; // Gap eligibility is checked by its original recovery owner.
   const previous = object(params.execution), effects = object(previous.effects);
+  const observed = object(params.stop_observation);
+  const worker = params.indexed === true && previous.status === "failed" && observed.journal_host === params.source
+    && workerFailureDelay(previous, observed) !== null;
   if (params.indexed) {
     const actor = object(params.actor);
     if (!originalScheduledExecution(next, actor) || qualifyExecution(next).status !== "committed"
         || object(object(next.receipt).lineage).todo_id !== params.todo_id) return false;
-    const proof = object(params.stop_observation);
-    if (proof.automatic === true && !isSelectionFailureCandidate(previous)) {
+    if (observed.automatic === true && !worker) {
       const todo = text(params.todo_id), selected = object(previous.agent_selection);
       const receipt = object(previous.receipt), later = object(next.receipt);
       return !!todo && selected.todo_id === todo && selected.host_invoked === true
         && (interruptedSelection(previous) || (isSelectedRepair(previous) && originalScheduledExecution(previous, actor)
           && object(receipt.lineage).todo_id === todo))
-        && taskBinding(actor, proof, previous, todo) === true
-        && proof.turn_key !== later.turn_key && object(proof.identity).effect_id !== later.settlement_effect_id;
+        && taskBinding(actor, observed, previous, todo) === true
+        && observed.turn_key !== later.turn_key && object(observed.identity).effect_id !== later.settlement_effect_id;
     }
   }
   if (previous.replayed !== false || effects.quota_spent !== false || effects.scheduler_acknowledged !== false) return false;
@@ -867,10 +877,9 @@ function directProgress(params: JsonObject): boolean {
   const actor = object(params.actor), later = object(next.receipt);
   // The host may have acted even when its failure is unclassified. Only the
   // later commit counts. Never retry or settle the old selection here.
-  const failure = object(previous.host_failure), observed = object(params.stop_observation);
-  const reconciled = (observed.automatic !== true && previous.result_kind === "host_failure"
-      && previous.error_code === "quota_exhausted" && failure.kind === "quota_exhausted")
-    || (observed.journal_host === params.source && selectedUnspentFailure(previous, observed));
+  const failure = object(previous.host_failure);
+  const reconciled = worker || (observed.automatic !== true && previous.result_kind === "host_failure"
+      && previous.error_code === "quota_exhausted" && failure.kind === "quota_exhausted");
   const unsettledHostFailure = (failure.kind === "executor_timeout" || failure.kind === "unknown")
     && previous.error_code == null
     && previous.mode === "run_once" && object(previous.host).kind === params.source
@@ -951,7 +960,7 @@ function closedBoundWindow(run: JsonObject, actor: JsonObject, proof: JsonObject
       && binding?.binding_kind === "todo" && binding.todo_id === todo
       && proof.source === proof.journal_host && proof.source === proof.target
       && run.status === "failed" && originalScheduledExecution(run, actor, false)
-      && repeatableTurnStart(run) && unspentWorkerFailure(run, proof);
+      && repeatableTurnStart(run) && workerFailureDelay(run, proof, reviewed) !== null;
   }
   if (run.status !== "committed" || (run.result_kind !== "repair_required" && !blockedNoSpendWriteback(run))) return false;
   const eligibility = object(receipt.commit_eligibility), recorded = object(object(proof.inspection).recorded_effects);
@@ -969,40 +978,54 @@ function closedBoundWindow(run: JsonObject, actor: JsonObject, proof: JsonObject
     && taskBinding(actor, proof, run, todo) === true;
 }
 
-function isSelectionFailureCandidate(result: JsonObject): boolean {
-  return isQuotaExhaustedHostFailure(result)
-    || (result.result_kind === "validation_failed" && result.validation_stage === "host_result_contract");
+function retryDelaySeconds(failure: JsonObject): number | null {
+  return hostFailureRetryCheck(failure, true)?.outcome === "passed" ? Number(object(failure.retry).backoff_seconds) : null;
 }
 
-// The work host may already have acted. Only a fresh bound Turn can inspect
-// that work. Neither the original selection nor its rejected reply is replayed.
-function selectedUnspentFailure(result: JsonObject, proof: JsonObject): boolean {
-  return isSelectionFailureCandidate(result) && stoppedBeforeWriteback(result, proof) && unspentWorkerFailure(result, proof);
+function hostCodeMatches(code: unknown, kind: unknown): boolean {
+  return code == null || code === kind
+    || (kind === "transport_lost" && code === "transport_disconnected")
+    || (kind === "executor_timeout" && (code === "idle_timeout" || code === "hard_timeout"));
 }
 
-function unspentWorkerFailure(result: JsonObject, proof: JsonObject): boolean {
-  const host = object(result.host), failure = object(result.host_failure);
+// A closed worker attempt may open a fresh task window. Never replay the
+// selector or settle its failed receipt. Unclassified failures need a review.
+function workerFailureDelay(result: JsonObject, proof: JsonObject, reviewed = false): number | null {
+  const host = object(result.host);
   if (proof.journal_host !== host.kind || !text(host.kind)
-      || host.executable !== "built-in" || !unspentFirstFailure(result, proof)) return false;
+      || host.executable !== "built-in" || !unspentFirstFailure(result, proof)) return null;
   if (result.result_kind === "validation_failed") {
-    return result.error_code == null && !has(result, "host_failure")
-      && proof.automatic === true && isDeepStrictEqual(result.admission, proof.admission);
+    return result.error_code == null && proof.automatic === true
+      && isDeepStrictEqual(result.admission, proof.admission) ? 0 : null;
   }
-  return (result.error_code == null || result.error_code === "quota_exhausted")
-    && isDeepStrictEqual(failure, hostFailureRecordRequest({kind: failure.kind, attempt_text: "1"}));
+  if (isQuotaExhaustedHostFailure(result)) {
+    const kind = object(result.host_failure).kind;
+    return (result.error_code == null || result.error_code === "quota_exhausted")
+      && isDeepStrictEqual(result.host_failure, hostFailureRecordRequest({kind, attempt_text: "1"}))
+      ? quotaCooldownSeconds(result) : null;
+  }
+  const failure = observedHostFailure(result, proof);
+  if (!failure || !hostCodeMatches(result.error_code, failure.kind)) return null;
+  if (failure.kind === "unknown") return reviewed ? 0 : null;
+  return retryDelaySeconds(failure);
 }
 
 function retainedSelection(decision: JsonObject, actor: JsonObject, proof: JsonObject,
     result: JsonObject, todo: string): JsonObject {
   const held = {exclude_todo_id: todo};
-  const bound = result.status === "failed"
-    ? selectedUnspentFailure(result, proof) && proof.automatic === true
-      && repeatableTurnStart(result, isQuotaExhaustedHostFailure(result))
-      && proof.source === proof.journal_host && (proof.source === proof.target || changedExecutor(proof))
-    : taskBinding(actor, proof, result, todo);
-  if (bound === null) return {};
-  if (!bound) return held;
-  const cooldown = isQuotaExhaustedHostFailure(result) ? quotaCooldownSeconds(result) : 0;
+  let cooldown = 0;
+  if (result.status === "failed") {
+    const delay = workerFailureDelay(result, proof);
+    const sameHost = proof.source === proof.target;
+    if (delay === null || proof.automatic !== true || !stoppedBeforeWriteback(result, proof)
+        || !repeatableTurnStart(result, result.result_kind === "host_failure") || proof.source !== proof.journal_host
+        || (!sameHost && (object(result.host_failure).retryable === true || !changedExecutor(proof)))) return held;
+    cooldown = delay;
+  } else {
+    const bound = taskBinding(actor, proof, result, todo);
+    if (bound === null) return {};
+    if (!bound) return held;
+  }
   const due = nextTaskWindow(decision, actor, proof, false, cooldown);
   const now = proof.observed_at_ms;
   return due !== null && typeof now === "number" && Number.isSafeInteger(now) && now >= due ? {resume_todo_id: todo} : held;
@@ -1021,7 +1044,8 @@ function isSelectedRepair(result: JsonObject): boolean {
 }
 
 function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonObject, actor: JsonObject,
-  requestedObligation: unknown, pendingDelegation: unknown, waitCount: number | null): JsonObject {
+  requestedObligation: unknown, pendingDelegation: unknown, waitCount: number | null,
+  history: {host_failure_count: number}): JsonObject {
   const result = object(params.execution), receipt = object(result.receipt), origin = object(receipt.lineage);
   if (has(params, "watch_observation")) {
     return requestedObligation == null && fresh.route !== "replan_required"
@@ -1055,13 +1079,14 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
   const rejected = fresh.route === "replan_required"
     && (result.result_kind === "validation_failed" || result.result_kind === "writeback_failed"
       || result.result_kind === "host_failure");
+  const failure = object(result.host_failure);
   const failedChoice = fresh.route !== "replan_required"
     && result.status === "failed"
     && result.ok === false
     && (result.result_kind === "host_failure" || result.result_kind === "validation_failed")
     && (result.result_kind !== "host_failure"
-      || ((!text(result.error_code) || result.error_code === "quota_exhausted")
-        && object(result.host_failure).kind !== "contract_rejected"))
+      || (failure.kind !== "contract_rejected" && (!text(result.error_code) || result.error_code === "quota_exhausted"
+        || (failure.retryable === true && hostCodeMatches(result.error_code, failure.kind)))))
     && object(result.agent_selection).host_invoked === true
     && object(result.effects).host_invoked === true
     && object(result.effects).quota_spent === false
@@ -1081,23 +1106,32 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
         || requestedObligation !== obligation) return {};
     if (stopped && result.result_kind === "wait") return replanFollowup(decision, waitCount, null);
     const observed = object(params.review_observation);
+    let retryAfterSeconds: number | undefined;
     if (result.result_kind === "host_failure") {
       if (!provenReplanHostFailure(result, observed, obligation)) return {};
       if (isQuotaExhaustedHostFailure(result)) {
         const attempt = typeof waitCount === "number" && Number.isSafeInteger(waitCount) && waitCount >= 1 ? waitCount : 1;
         return replanFollowup(decision, waitCount, null, quotaCooldownSeconds(result, attempt));
       }
-      // An unknown outcome never grants a retry. The existing changed-basis
-      // check below may open a distinct review of the same obligation.
-      const host = object(result.host);
-      if (result.error_code != null || host.kind !== "codex-app-server" || host.kind !== observed.source
-          || host.executable !== "built-in" || !isDeepStrictEqual(result.host_failure,
-            hostFailureRecordRequest({kind: "unknown", attempt_text: "1"}))) return {};
+      // The original request remains terminal. Unknown outcomes still
+      // require a changed basis. Only explicit policy can retry unchanged work.
+      const host = object(result.host), failure = observedHostFailure(result, observed);
+      if (!failure || host.kind !== observed.source || host.executable !== "built-in") return {};
+      const code = result.error_code;
+      if (failure.kind === "unknown") {
+        if (code != null || host.kind !== "codex-app-server") return {};
+      } else {
+        if (observed.journal_host !== host.kind || object(result.effects).state_written !== false) return {};
+        if (!hostCodeMatches(code, failure.kind)) return {};
+        const delay = retryDelaySeconds({...failure, attempt: ++history.host_failure_count});
+        if (delay === null) return {};
+        retryAfterSeconds = delay;
+      }
     } else if (!provenReplanRejection(result, observed, obligation)) return {};
     return replanFollowup(decision, waitCount, {
       obligation: observed.obligation, deliveredObligation: observed.delivered_obligation,
       context: observed.context, deliveredContext: observed.delivered,
-      priorDelegation: observed.pending_delegation, pendingDelegation,
+      priorDelegation: observed.pending_delegation, pendingDelegation, retryAfterSeconds,
     });
   }
   if (decision.effective_action !== EffectiveAction.NORMAL_RUN || requestedObligation != null) return {};
@@ -1123,11 +1157,55 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
   const heldChoice = result.status === "stopped" && (result.result_kind === "wait"
     || result.result_kind === "user_action_required");
   // A committed repair retains its own obligation, never continuation credit.
-  if (isSelectedRepair(result) || (failedChoice && isSelectionFailureCandidate(result)))
+  if (isSelectedRepair(result) || failedChoice)
     return retainedSelection(decision, actor, proof, result, text(origin.todo_id));
-  if (heldChoice || failedChoice || (params.exhausted === true && result.result_kind === "validated_progress"
+  if (heldChoice || (params.exhausted === true && result.result_kind === "validated_progress"
       && qualifyExecution(result).status === "committed")) return {exclude_todo_id: origin.todo_id};
   return {};
+}
+
+/** Project a failed invocation onto the caller's existing pending record.
+ * This never authorizes a new host invocation or settles the original Turn. */
+function pendingAfterFailure(params: JsonObject): JsonObject {
+  const result = object(params.execution), effects = object(result.effects);
+  const observed = object(result.journal_observation), recorded = object(observed.recorded_effects);
+  const failure = object(result.host_failure), code = result.error_code;
+  const resuming = params.resuming === true;
+  const preserve = {resume_turn_key: result.resume_turn_key};
+  const hold = resuming ? {pause_before_dispatch: true} : preserve;
+  if (unresolvedHostStart(observed) || preparedSpend(observed)) return hold;
+  // A confirmed lease rejection on the original writeback retry is terminal
+  // for the stale attempt, even when the journal still records preparation.
+  const recovery = jsonObject(observed.recovery_decision) ?? jsonObject(result.recovery_decision)
+    ?? object(object(result.recovery).planned);
+  if (resuming && (effects.host_invoked == null || effects.host_invoked === false)
+      && code === "refresh_task_lease_unavailable" && recovery.resume_from === "durable_writeback"
+      && recovery.reinvoke_host === false && (!preparedWriteback(observed) || recovery.retry_failed === true))
+    return {retire_reason: "frozen_writeback_failed"};
+  if (preparedWriteback(observed)) return hold;
+  if ((code === "current_turn_work_changed" || code === "current_turn_selection_changed"
+      || code === "goal_launch_not_allowed")
+      && has(effects, "host_invoked") && (effects.host_invoked === false || effects.host_invoked === null)
+      && !effects.durable_writeback && !effects.quota_spent && !effects.scheduler_acknowledged
+      && observed.available !== false && observed.status === "observed" && observed.scope === "original_turn"
+      && observed.error == null && observed.readback_error == null && observed.journal_consistent === true
+      && recorded.quota_spent === false && recorded.scheduler_acknowledged === false
+      && (has(recorded, "state_written") ? recorded.state_written : recorded.durable_writeback) === false
+      && (!has(recorded, "durable_writeback") || recorded.durable_writeback === false)) {
+    // A pre-dispatch guard can increment the first attempt before rejecting it.
+    const rejected = recorded.host_invoked === null && effects.host_invoked === false
+      && isDeepStrictEqual(observed.completed_phases, []) && failure.kind === "contract_rejected"
+      && object(params.integer_facts).failure_attempt === "1";
+    return recorded.host_invoked === false || rejected ? {retire_reason: code} : hold;
+  }
+  if (!resuming) return preserve;
+  if (effects.host_invoked === false && result.result_kind === "validation_failed"
+      && result.validation_stage === "task_postcondition" && object(result.validation).status === "failed")
+    return recovery.can_continue === false ? {retire_reason: "frozen_task_postcondition_failed"}
+      : {...preserve, pause_postcondition: true};
+  if (effects.host_invoked === false && result.result_kind === "writeback_failed")
+    return {retire_reason: "frozen_writeback_failed"};
+  return preserve;
 }
 
 /** One request carries all facts for the chosen public boundary. Preserve Python
@@ -1135,6 +1213,7 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
 export function controllerRequest(params: JsonObject): JsonObject {
   try {
     switch (params.operation) {
+      case "pending_after_failure": return {ok: true, value: pendingAfterFailure(params)};
       case "direct_progress": return {ok: true, value: {eligible: directProgress(params)}};
       case "continuation_candidates": return {ok: true, value: continuationCandidates(params)};
       case "receipt": {

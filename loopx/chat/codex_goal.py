@@ -97,7 +97,7 @@ class CodexGoalDriver:
         self.stopped = threading.Event()
         self.mutation_lock = threading.RLock()
         self.turn_start_handler: Callable[[str], None] | None = None
-        self.resume_context: str | None = None
+        self.first_turn_context: str | None = None
 
     def read(self) -> dict[str, Any] | None:
         raw = self.session._request(
@@ -217,9 +217,22 @@ class CodexGoalDriver:
                     + str(command.objective)
                 )
                 if execution_context:
-                    objective = execution_context + "\n\nCurrent Goal objective:\n" + str(command.objective)
+                    scoped = execution_context + "\n\nCurrent Goal objective:\n" + str(command.objective)
+                    # Codex limits the persisted objective to 4,000 characters.
+                    # Deliver oversized context through the same fenced first
+                    # turn as resume, preserving both the guidance and evidence.
+                    if len(scoped) <= 4000:
+                        objective = scoped
+                    else:
+                        self.first_turn_context = execution_context
+                        objective = (
+                            "Use the LoopX collaboration guidance and scoped evidence supplied at turn start "
+                            "before acting. Keep the current Goal and its authority boundaries. "
+                            "Mark only this native Codex Goal complete after verifying the outcome.\n\n"
+                            + str(command.objective)
+                        )
             else:
-                self.resume_context = execution_context
+                self.first_turn_context = execution_context
                 if not current or current["status"] in {
                     NativeGoalStatus.ACTIVE,
                     NativeGoalStatus.COMPLETE,
@@ -362,8 +375,8 @@ class CodexGoalDriver:
                     current_turn = self.session.current_turn_id = turn_id
                     delta_items.clear()
                     emit("turn.started", {"upstream_turn_id": turn_id})
-                    if self.resume_context:
-                        context, self.resume_context = self.resume_context, None
+                    if self.first_turn_context:
+                        context, self.first_turn_context = self.first_turn_context, None
                         self.session.steer(context, expected_turn_id=turn_id)
                     if self.turn_start_handler:
                         self.turn_start_handler(turn_id)
