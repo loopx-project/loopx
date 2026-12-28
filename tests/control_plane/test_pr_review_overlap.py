@@ -350,3 +350,13 @@ def test_pending_base_attribution_is_per_peer_and_requires_actual_pending_scope_
     )[(REPO, 5)])[4]
     assert declared_overlap["pending_base_pr"] is True
     assert declared_overlap["pending_base_overlap"] is True
+    now = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
+    closed_pending = _by_number(_compute_open_pr_module_overlaps(
+        [
+            _pr(7, [{"path": runtime_a}]),
+            _pr(8, [{"path": runtime_a}], state="MERGED", mergedAt="2026-12-26T10:00:00Z"),
+        ],
+        default_repository=REPO, reference_time=now,
+    )[(REPO, 7)])[8]
+    assert closed_pending["pending_base_pr"] is True
+    assert closed_pending["pending_base_overlap"] is True

@@ -356,7 +356,7 @@ def compute_open_pr_module_overlaps(
                         for item in shared_helpers[:_CHANGE_WINDOW_LIMIT]
                     ],
                     "pending_base_pr": bool(peer.pending_base),
-                    "pending_base_overlap": bool(peer.is_open and pending_overlap),
+                    "pending_base_overlap": bool(pending_overlap),
                     "same_scope_duplicate": bool(
                         peer.is_open and target.primary_paths and target.primary_paths == peer.primary_paths
                     ),
@@ -430,6 +430,29 @@ def select_helper_enrichment_rows(
             continue
         selected.append(row)
     return selected
+
+
+def split_recent_closed_peers_by_complete_files(
+    rows: Sequence[_Row],
+) -> tuple[list[_Row], list[_Row]]:
+    """Split recent peers into complete GraphQL file lists and REST fallback rows."""
+    with_files: list[_Row] = []
+    without_files: list[_Row] = []
+    for row in rows:
+        files = row.get("files")
+        changed_files = row.get("changedFiles")
+        complete = (
+            isinstance(files, list)
+            and bool(files)
+            and (not isinstance(changed_files, int) or changed_files == len(files))
+            and all(
+                isinstance(item, Mapping)
+                and isinstance(item.get("path") or item.get("filename"), str)
+                for item in files
+            )
+        )
+        (with_files if complete else without_files).append(row)
+    return with_files, without_files
 
 
 def select_recent_closed_peer_rows(

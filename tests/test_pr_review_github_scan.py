@@ -4,6 +4,7 @@ import json
 import subprocess
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -79,12 +80,16 @@ def test_live_scan_omitted_state_queries_open_and_bounded_recent_closed(
 def test_scan_enriches_changed_helpers_only_for_overlapping_code_candidates(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    now = datetime.now(timezone.utc)
+    recent_at = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     paths = {
         21: "docs/a.md", 22: "docs/b.md",
         31: "loopx/control_plane/turn_driver/a.py",
         32: "loopx/capabilities/pr_review_queue/b.py",
         41: "loopx/control_plane/runtime/a.py",
         42: "loopx/control_plane/runtime/b.py",
+        43: "loopx/control_plane/runtime/c.py",
+        51: "docs/closed.md",
     }
     rows = [
         {
@@ -92,7 +97,16 @@ def test_scan_enriches_changed_helpers_only_for_overlapping_code_candidates(
             "changedFiles": 1, "headRefOid": "a" * 40, "baseRefOid": "c" * 40,
             "updatedAt": "2026-08-12T00:00:00Z",
         }
-        for number in paths
+        for number in paths if number not in (43, 51)
+    ]
+    closed_rows = [
+        {
+            "number": number, "title": f"PR {number}", "state": "MERGED", "isDraft": False,
+            "changedFiles": 1, "additions": 1, "deletions": 0,
+            "files": [{"path": paths[number], "additions": 1, "deletions": 0}],
+            "updatedAt": recent_at, "closedAt": recent_at, "mergedAt": recent_at,
+        }
+        for number in (43, 51)
     ]
     calls: list[list[str]] = []
     patch = "--- a/x.py\n+++ b/x.py\n@@ -0,0 +1,1 @@\n+def candidate_helper(path):\n"
@@ -101,9 +115,10 @@ def test_scan_enriches_changed_helpers_only_for_overlapping_code_candidates(
         del cwd
         calls.append(args)
         if args[:2] == ["pr", "list"]:
-            return rows if args[args.index("--state") + 1] == "open" else []
+            return rows if args[args.index("--state") + 1] == "open" else closed_rows
         if args[:3] == ["api", "--paginate", "--slurp"]:
-            matched = next(number for number in (41, 42) if f"/pulls/{number}/files" in args[3])
+            matched = next(number for number in (41, 42, 43)
+                           if f"/pulls/{number}/files" in args[3])
             return [[{"filename": paths[matched], "additions": 1, "deletions": 0, "patch": patch}]]
         raise AssertionError(args)
 
@@ -120,12 +135,16 @@ def test_scan_enriches_changed_helpers_only_for_overlapping_code_candidates(
         int(call[3].split("/pulls/", 1)[1].split("/files", 1)[0])
         for call in calls if call[:3] == ["api", "--paginate", "--slurp"]
     )
-    assert api_targets == [41, 42]
+    assert api_targets == [41, 42, 43]
     by_number = {row["number"]: row for row in scan["pull_requests"]}
     for number in (21, 22, 31, 32):
         assert "changed_helpers" not in by_number[number]["files"][0]
     for number in (41, 42):
         assert by_number[number]["files"][0]["changed_helpers"] == ["candidate_helper"]
+    peers = {row["number"]: row for row in scan["overlap_peers"]}
+    assert set(peers) == {43, 51}
+    assert peers[43]["files"][0]["changed_helpers"] == ["candidate_helper"]
+    assert "changed_helpers" not in peers[51]["files"][0]
 
 
 def _rows() -> list[dict[str, object]]:

@@ -23,25 +23,18 @@ from .capabilities.pr_review_queue import (
     scheduling_tier,
 )
 from .capabilities.pr_review_queue.change_window_overlap import (  # noqa: F401
-    PENDING_BASE_PATHS as PENDING_BASE_PATHS,
-    PENDING_BASE_PATH_PREFIXES as PENDING_BASE_PATH_PREFIXES,
     RECENT_CLOSED_PR_WINDOW_HOURS,
     _RECENT_CLOSED_PEER_LIST_LIMIT,
     _RECENT_CLOSED_PEER_LIST_MAX_LIMIT,
-    changed_helpers as _changed_helpers,
     compute_open_pr_module_overlaps as _compute_open_pr_module_overlaps,
     extract_pr_module_roots as _extract_pr_module_roots,
-    filtered_helper_names as _filtered_helper_names,
     github_search_date as _github_search_date,
     helper_enrichment_candidate_keys as _helper_enrichment_candidate_keys,
     helpers_from_patch_text as _helpers_from_patch_text,
     include_pr_in_window as _include_pr_in_window,
-    is_pending_base_pr as _is_pending_base_pr,
-    normalized_pr_state as _normalized_pr_state,
-    normalized_repo_path as _normalized_repo_path,
-    pr_paths as _pr_paths,
     select_helper_enrichment_rows as _select_helper_enrichment_rows,
     select_recent_closed_peer_rows as _select_recent_closed_peer_rows,
+    split_recent_closed_peers_by_complete_files as _split_recent_closed_peers_by_complete_files,
 )
 from .capabilities.pr_review_queue.github_source import (
     PR_LIST_FIELDS,
@@ -249,6 +242,7 @@ def scan_github_pull_requests(
 
     detailed: list[dict[str, Any]] = []
     overlap_peers: list[dict[str, Any]] = []
+    peer_rows_for_helpers: list[dict[str, Any]] = []
     seen_numbers: set[str] = set()
     state_scans: list[dict[str, Any]] = []
 
@@ -339,7 +333,7 @@ def scan_github_pull_requests(
                     "--limit",
                     str(peer_limit),
                     "--json",
-                    ",".join(PR_LIST_FIELDS),
+                    ",".join((*PR_LIST_FIELDS, "files")),
                     *peer_search_args,
                     *repo_args,
                 ],
@@ -349,24 +343,28 @@ def scan_github_pull_requests(
             closed_rows = []
         peer_candidates = cast(list[dict[str, Any]], _select_recent_closed_peer_rows(
             closed_rows, cutoff=cutoff, exclude_numbers=seen_numbers))
-        if peer_candidates:
+        peer_rows_for_helpers, rest_peers = _split_recent_closed_peers_by_complete_files(
+            peer_candidates)
+        overlap_peers = list(peer_rows_for_helpers)
+        if rest_peers:
             peer_results = _attach_pr_review_details_concurrently(
-                peer_candidates,
+                rest_peers,
                 repository=api_repository,
                 cwd=cwd,
                 attach=_attach_changed_window_peer_files,
                 run_gh_json=_run_gh_json,
             )
-            overlap_peers = [
-                row for row, ok in zip(peer_candidates, peer_results, strict=True) if ok
-            ]
+            overlap_peers.extend(
+                row for row, ok in zip(rest_peers, peer_results, strict=True) if ok
+            )
     candidate_keys = _helper_enrichment_candidate_keys(
         [*detailed, *overlap_peers],
         default_repository=api_repository,
         code_suffixes=CODE_EXTENSIONS,
     )
     helper_rows = _select_helper_enrichment_rows(
-        detailed, candidate_keys=candidate_keys, default_repository=api_repository)
+        [*detailed, *peer_rows_for_helpers],
+        candidate_keys=candidate_keys, default_repository=api_repository)
     if helper_rows:
         _attach_pr_review_details_concurrently(
             helper_rows,
