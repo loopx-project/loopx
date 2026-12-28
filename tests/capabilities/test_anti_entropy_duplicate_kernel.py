@@ -1,0 +1,171 @@
+from __future__ import annotations
+
+import json
+import textwrap
+from dataclasses import replace
+
+from loopx.capabilities.anti_entropy.duplicate_kernel import (
+    DEFAULT_SIMILARITY_THRESHOLD,
+    DUPLICATE_KERNEL_RULE_ID,
+    detect_duplicate_kernels,
+    evaluate_duplicate_kernels_shadow,
+    extract_added_helper_fingerprints,
+)
+
+
+def _new_file_diff(path: str, body: str) -> str:
+    lines = textwrap.dedent(body).splitlines()
+    added = "\n".join(f"+{line}" for line in lines)
+    return (
+        f"diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n"
+        f"+++ b/{path}\n@@ -0,0 +1,{len(lines)} @@\n{added}\n"
+    )
+
+
+_REPARSE_HELPER = """\
+def _is_reparse_point(path: Path) -> bool:
+    info = path.lstat()
+    if getattr(info, "st_file_attributes", 0) & 0x400:
+        return True
+    if path.is_symlink():
+        return False
+    if not path.exists():
+        return True
+    return False
+"""
+
+_REPARSE_HELPER_RENAMED = """\
+def _looks_like_reparse(target: Path) -> bool:
+    entry = target.lstat()
+    if getattr(entry, "st_file_attributes", 0) & 0x400:
+        return True
+    if target.is_symlink():
+        return False
+    if not target.exists():
+        return True
+    return False
+"""
+
+_TINY_REPARSE_HELPER = """\
+def _tiny(path):
+    info = path.lstat()
+    return bool(getattr(info, "st_file_attributes", 0) & 0x400)
+"""
+
+_UNRELATED_HELPER = """\
+def summarize_orders(orders: list[int]) -> int:
+    if not orders:
+        return 0
+    total = 0
+    for order in orders:
+        if order < 0:
+            continue
+        total += order
+    return total
+"""
+
+_BOUNDED_POSIX_HELPER = """\
+def _open_bounded(path: Path) -> bytes:
+    entry = os.lstat(path)
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size > LIMIT:
+        raise ValueError("invalid")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    if entry.st_dev != info.st_dev:
+        raise ValueError("changed")
+    with os.fdopen(fd, "rb") as handle:
+        return handle.read(LIMIT + 1)
+"""
+
+_ATOMIC_JSON_HELPER = """\
+def _save_json_atomic(destination: Path, payload: dict[str, object]) -> None:
+    fd, temporary = tempfile.mkstemp(dir=destination.parent)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, destination)
+    Path(temporary).unlink(missing_ok=True)
+"""
+
+
+def test_canonical_kernel_match_is_shadow_advisory() -> None:
+    diff = _new_file_diff("loopx/control_plane/turn_driver/epoch_prefetch_io.py", _REPARSE_HELPER)
+    findings = detect_duplicate_kernels(diff)
+    canonical = [f for f in findings if f.kind == "canonical_kernel"]
+    assert len(canonical) == 1
+    finding = canonical[0]
+    assert (finding.rule_id, finding.severity, finding.shadow, finding.blocking) == (
+        DUPLICATE_KERNEL_RULE_ID, "advisory", True, False,
+    )
+    assert (finding.path, finding.symbol, finding.line) == (
+        "loopx/control_plane/turn_driver/epoch_prefetch_io.py", "_is_reparse_point", 1,
+    )
+    assert (finding.similarity, finding.canonical_kernel) == (1.0, "windows-reparse-0x400")
+    assert finding.canonical_owner == "loopx/control_plane/runtime/private_permissions.py"
+    report = evaluate_duplicate_kernels_shadow(diff)
+    assert (report["rule_id"], report["shadow"], report["blocking"]) == (DUPLICATE_KERNEL_RULE_ID, True, False)
+    assert report["finding_count"] == len(findings)
+    assert "/Users/" not in json.dumps(report, ensure_ascii=False)
+    assert report["findings"][0]["path"].startswith("loopx/")
+
+
+def test_other_canonical_kernels_are_matched() -> None:
+    diff = _new_file_diff("loopx/mod_a.py", _BOUNDED_POSIX_HELPER) + _new_file_diff("loopx/mod_b.py", _ATOMIC_JSON_HELPER)
+    matched = {(f.path, f.canonical_kernel) for f in detect_duplicate_kernels(diff) if f.kind == "canonical_kernel"}
+    assert ("loopx/mod_a.py", "bounded-regular-read") in matched
+    assert ("loopx/mod_a.py", "posix-open-flags") in matched
+    assert ("loopx/mod_a.py", "private-regular-file") in matched
+    assert ("loopx/mod_b.py", "atomic-json-write") in matched
+
+
+def test_small_functions_and_docs_config_are_exempt() -> None:
+    diff = (
+        _new_file_diff("loopx/control_plane/tiny.py", _TINY_REPARSE_HELPER)
+        + _new_file_diff("docs/notes.md", f"```python\n{_REPARSE_HELPER}```\n")
+        + _new_file_diff("config/settings.json", '{"kernel": "getattr(info, \'st_file_attributes\', 0) & 0x400"}')
+    )
+    assert extract_added_helper_fingerprints(diff) == ()
+    assert detect_duplicate_kernels(diff) == ()
+
+
+def test_unrelated_helpers_do_not_false_positive() -> None:
+    peers = extract_added_helper_fingerprints(_new_file_diff("loopx/turn.py", _REPARSE_HELPER))
+    diff = _new_file_diff("loopx/reports.py", _UNRELATED_HELPER)
+    assert len(peers) == 1
+    assert detect_duplicate_kernels(diff) == ()
+    assert detect_duplicate_kernels(diff, peer_fingerprints=peers) == ()
+
+
+def test_cross_pr_renamed_clone_is_detected() -> None:
+    first = _new_file_diff("loopx/control_plane/turn_driver/epoch_prefetch_io.py", _REPARSE_HELPER)
+    second = _new_file_diff("loopx/control_plane/heartbeat/quiet_turn_store.py", _REPARSE_HELPER_RENAMED)
+    clones = [
+        f for f in detect_duplicate_kernels(second, peer_fingerprints=extract_added_helper_fingerprints(first))
+        if f.kind == "cross_pr_clone"
+    ]
+    assert len(clones) == 1
+    clone = clones[0]
+    assert (clone.rule_id, clone.shadow, clone.blocking) == (DUPLICATE_KERNEL_RULE_ID, True, False)
+    assert (clone.path, clone.symbol) == ("loopx/control_plane/heartbeat/quiet_turn_store.py", "_looks_like_reparse")
+    assert (clone.peer_path, clone.peer_symbol) == (
+        "loopx/control_plane/turn_driver/epoch_prefetch_io.py", "_is_reparse_point",
+    )
+    assert clone.similarity >= DEFAULT_SIMILARITY_THRESHOLD
+    assert "Jaccard" in clone.evidence and clone.canonical_kernel is None
+    same_location = _new_file_diff("loopx/control_plane/turn_driver/epoch_prefetch_io.py", _REPARSE_HELPER_RENAMED)
+    assert any(f.kind == "cross_pr_clone" for f in detect_duplicate_kernels(same_location, peer_fingerprints=extract_added_helper_fingerprints(first)))
+
+
+def test_canonical_owner_is_not_flagged_as_clone() -> None:
+    findings = detect_duplicate_kernels(_new_file_diff("loopx/control_plane/runtime/private_permissions.py", _REPARSE_HELPER))
+    assert not [f for f in findings if f.kind == "canonical_kernel" and f.canonical_kernel == "windows-reparse-0x400"]
+
+
+def test_paths_cannot_escape_repository_or_leak_absolute_paths() -> None:
+    assert extract_added_helper_fingerprints(_new_file_diff("../../private/leak.py", _REPARSE_HELPER)) == ()
+    peers = extract_added_helper_fingerprints(_new_file_diff("loopx/a.py", _REPARSE_HELPER))
+    leaked = replace(peers[0], path="/Users/private/leak.py")
+    found = detect_duplicate_kernels(_new_file_diff("loopx/b.py", _REPARSE_HELPER_RENAMED), peer_fingerprints=(leaked,))
+    payload = json.dumps([f.to_dict() for f in found])
+    assert "/Users/" not in payload and "private/leak" not in payload
