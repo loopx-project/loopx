@@ -577,6 +577,15 @@ function uniquifySpendGeneratedAt(
   );
 }
 
+function spendPublicationTime(request: QuotaSpendCommitRequest, records: readonly JsonObject[]): string {
+  return uniquifySpendGeneratedAt(
+    request.generated_at,
+    records,
+    request.goal_id,
+    request.effect_id,
+  );
+}
+
 async function stampUniqueSpendRequest(
   request: QuotaSpendCommitRequest,
   indexPath: string,
@@ -596,12 +605,7 @@ async function stampUniqueSpendRequest(
     }
     return { request, record: buildSpendRecord(request, fingerprint) };
   }
-  const generatedAt = uniquifySpendGeneratedAt(
-    request.generated_at,
-    records,
-    request.goal_id,
-    request.effect_id,
-  );
+  const generatedAt = spendPublicationTime(request, records);
   if (generatedAt === request.generated_at) {
     return { request, record: buildSpendRecord(request, fingerprint) };
   }
