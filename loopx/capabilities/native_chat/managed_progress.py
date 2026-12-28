@@ -285,6 +285,9 @@ def _committed_progress(
         return None
     evidence = read_original_settlement(
         runtime_root=root, registry_path=registry, goal_ref=plan.get("goal_ref"), settlement_identity=identity,
+        # A lost Chat reply has no returned execution to corroborate the
+        # debit. Ask Quota to verify the committed transaction on this read.
+        confirm_spend_ref=f"{identity.effect_id}#quota_spend" if failure is None else None,
     )
     # A pending Vision checkpoint still belongs to Quota. It needs no live
     # executor after a committed receipt and both original effects are proven.
