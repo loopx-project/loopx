@@ -108,21 +108,21 @@ def _build_fixture_run(root: Path) -> dict[str, object]:
     }
 
 
+def _pack_fixture(destination: Path, fx: dict, *, task_id: str = "grid_turing_robot", **overrides) -> dict:
+    inputs = {"workspace": fx["workspace"], "scorer_argv": fx["scorer_argv"], **overrides}
+    return pack_bench_ckpt(
+        destination=destination, task_id=task_id, stage="mid_plateau",
+        external_state=fx["external_state"], rollout_path=fx["rollout"],
+        turn_id="turn-003", seq=3, loopx_state=fx["loopx_state"], **inputs,
+    )
+
+
 def test_pack_verify_double_clean_restore_and_dual_mode_isolation(tmp_path: Path) -> None:
     fx = _build_fixture_run(tmp_path / "src")
     ckpt_dir = (tmp_path / "ckpt-mid-plateau").resolve()
 
-    packed = pack_bench_ckpt(
-        destination=ckpt_dir,
-        task_id="grid_turing_robot",
-        stage="mid_plateau",
-        workspace=fx["workspace"],
-        external_state=fx["external_state"],
-        rollout_path=fx["rollout"],
-        turn_id="turn-003",
-        seq=3,
-        loopx_state=fx["loopx_state"],
-        scorer_argv=fx["scorer_argv"],
+    packed = _pack_fixture(
+        ckpt_dir, fx,
         dead_end_fingerprints=fx["dead_ends"],
         elapsed_wall_seconds=16200.0,
         effective_turns=18,
@@ -169,11 +169,7 @@ def test_matching_score_cannot_hide_changed_restore(tmp_path: Path, mutation: st
     with (fx["external_state"] / "score.py").open("a") as stream:
         stream.write(f"if 'restore-b-attached' in str(ws): {mutation}\n")
     root = (tmp_path / "point").resolve()
-    packed = pack_bench_ckpt(
-        destination=root, task_id="test", stage="mid_plateau", workspace=fx["workspace"],
-        external_state=fx["external_state"], rollout_path=fx["rollout"], turn_id="turn-003",
-        seq=3, loopx_state=fx["loopx_state"], scorer_argv=fx["scorer_argv"],
-    )
+    packed = _pack_fixture(root, fx, task_id="test")
     out = (tmp_path / "qualify").resolve()
     with pytest.raises((ValueError, RuntimeError), match="artifact members differ|clean_restore_score_mismatch"):
         qualify_local_bundle(root, packed["checkpoint_sha256"], out)
@@ -190,18 +186,7 @@ def test_summary_only_archives_and_tampering_are_rejected(tmp_path: Path) -> Non
     (summary_ws / "evidence.json").write_text('{"files": 4}\n', encoding="utf-8")
     (summary_ws / "summary.json").write_text('{"score": 50.0}\n', encoding="utf-8")
     with pytest.raises(ValueError, match="summary_only_archive_rejected"):
-        pack_bench_ckpt(
-            destination=(tmp_path / "bad-ckpt-1").resolve(),
-            task_id="grid_turing_robot",
-            stage="mid_plateau",
-            workspace=summary_ws,
-            external_state=fx["external_state"],
-            rollout_path=fx["rollout"],
-            turn_id="turn-003",
-            seq=3,
-            loopx_state=fx["loopx_state"],
-            scorer_argv=fx["scorer_argv"],
-        )
+        _pack_fixture((tmp_path / "bad-ckpt-1").resolve(), fx, workspace=summary_ws)
 
     # 2. Rollout missing exact (turn_id, seq) boundary must be rejected.
     bad_rollout = (tmp_path / "summary-rollout.jsonl").resolve()
@@ -211,18 +196,7 @@ def test_summary_only_archives_and_tampering_are_rejected(tmp_path: Path) -> Non
 
     # 3. Byte tamper after sealing fails TS runtime.checkpoint_artifacts verification.
     ckpt_dir = (tmp_path / "tamper-ckpt").resolve()
-    packed = pack_bench_ckpt(
-        destination=ckpt_dir,
-        task_id="grid_turing_robot",
-        stage="mid_plateau",
-        workspace=fx["workspace"],
-        external_state=fx["external_state"],
-        rollout_path=fx["rollout"],
-        turn_id="turn-003",
-        seq=3,
-        loopx_state=fx["loopx_state"],
-        scorer_argv=fx["scorer_argv"],
-    )
+    packed = _pack_fixture(ckpt_dir, fx)
     (ckpt_dir / "components" / "workspace" / "solver.py").write_text("# tampered\n", encoding="utf-8")
     with pytest.raises(Exception):
         verify_bench_ckpt(ckpt_dir, expected_sha256=packed["checkpoint_sha256"])
@@ -231,18 +205,7 @@ def test_summary_only_archives_and_tampering_are_rejected(tmp_path: Path) -> Non
 def test_lock_contention_and_historical_effect_replay_guards(tmp_path: Path) -> None:
     fx = _build_fixture_run(tmp_path / "src")
     ckpt_dir = (tmp_path / "ckpt").resolve()
-    packed = pack_bench_ckpt(
-        destination=ckpt_dir,
-        task_id="vliw_kernel_optimization",
-        stage="mid_plateau",
-        workspace=fx["workspace"],
-        external_state=fx["external_state"],
-        rollout_path=fx["rollout"],
-        turn_id="turn-003",
-        seq=3,
-        loopx_state=fx["loopx_state"],
-        scorer_argv=fx["scorer_argv"],
-    )
+    packed = _pack_fixture(ckpt_dir, fx, task_id="vliw_kernel_optimization")
     clone = (tmp_path / "clone-1").resolve()
     restore_bench_ckpt(
         checkpoint_root=ckpt_dir,
@@ -295,19 +258,7 @@ def test_abba_ablation_smoke_switches_compute_guard_and_fault_policy(tmp_path: P
     # 4. Full deterministic <15m ABBA 4-arm ablation smoke from one checkpoint_sha256.
     fx = _build_fixture_run(tmp_path / "src")
     ckpt_dir = (tmp_path / "ckpt-smoke").resolve()
-    packed = pack_bench_ckpt(
-        destination=ckpt_dir,
-        task_id="grid_turing_robot",
-        stage="mid_plateau",
-        workspace=fx["workspace"],
-        external_state=fx["external_state"],
-        rollout_path=fx["rollout"],
-        turn_id="turn-003",
-        seq=3,
-        loopx_state=fx["loopx_state"],
-        scorer_argv=fx["scorer_argv"],
-        dead_end_fingerprints=fx["dead_ends"],
-    )
+    packed = _pack_fixture(ckpt_dir, fx, dead_end_fingerprints=fx["dead_ends"])
     plan = build_abba_schedule(checkpoint_sha256=packed["checkpoint_sha256"], blocks=1)
     assert plan["total_slots"] == 12  # 3 treatments x 4 ABBA slots (A1, B1, B2, A2)
     assert [s["abba_position"] for s in plan["slots"][:4]] == ["A1", "B1", "B2", "A2"]
@@ -384,29 +335,13 @@ def test_scorer_argv_relocation_source_removed_and_unrelocatable_rejection(tmp_p
 
     # 1. Pack both standalone (--config <path>) and joined (--config=<path>) forms.
     ckpt_split = (tmp_path / "ckpt-split-args").resolve()
-    packed_split = pack_bench_ckpt(
-        destination=ckpt_split,
-        task_id="grid_turing_robot",
-        stage="mid_plateau",
-        workspace=fx["workspace"],
-        external_state=fx["external_state"],
-        rollout_path=fx["rollout"],
-        turn_id="turn-003",
-        seq=3,
-        loopx_state=fx["loopx_state"],
+    packed_split = _pack_fixture(
+        ckpt_split, fx,
         scorer_argv=[sys.executable, str(scorer_path), "--config", str(cfg_file), "--state", str(state_file)],
     )
     ckpt_joined = (tmp_path / "ckpt-joined-args").resolve()
-    packed_joined = pack_bench_ckpt(
-        destination=ckpt_joined,
-        task_id="grid_turing_robot",
-        stage="mid_plateau",
-        workspace=fx["workspace"],
-        external_state=fx["external_state"],
-        rollout_path=fx["rollout"],
-        turn_id="turn-003",
-        seq=3,
-        loopx_state=fx["loopx_state"],
+    packed_joined = _pack_fixture(
+        ckpt_joined, fx,
         scorer_argv=[sys.executable, str(scorer_path), f"--config={cfg_file}", f"--state={state_file}"],
     )
 
@@ -423,18 +358,7 @@ def test_scorer_argv_relocation_source_removed_and_unrelocatable_rejection(tmp_p
     for idx, bad_argv in enumerate(bad_argvs):
         bad_dst = (tmp_path / f"ckpt-bad-{idx}").resolve()
         with pytest.raises(ValueError, match="unrelocatable_scorer_arg"):
-            pack_bench_ckpt(
-                destination=bad_dst,
-                task_id="grid_turing_robot",
-                stage="mid_plateau",
-                workspace=fx["workspace"],
-                external_state=fx["external_state"],
-                rollout_path=fx["rollout"],
-                turn_id="turn-003",
-                seq=3,
-                loopx_state=fx["loopx_state"],
-                scorer_argv=bad_argv,
-            )
+            _pack_fixture(bad_dst, fx, scorer_argv=bad_argv)
         assert not bad_dst.exists()
 
     # 3. Remove the entire original source directory BEFORE verifying and restoring so
@@ -488,19 +412,7 @@ def test_simulated_driver_cannot_emit_real_subscription_evidence_tier(tmp_path: 
     """Default, explicit, and wrapped smoke drivers must never emit long_horizon_real_subscription."""
     fx = _build_fixture_run(tmp_path / "src-tier")
     ckpt_dir = (tmp_path / "ckpt-tier").resolve()
-    packed = pack_bench_ckpt(
-        destination=ckpt_dir,
-        task_id="grid_turing_robot",
-        stage="mid_plateau",
-        workspace=fx["workspace"],
-        external_state=fx["external_state"],
-        rollout_path=fx["rollout"],
-        turn_id="turn-003",
-        seq=3,
-        loopx_state=fx["loopx_state"],
-        scorer_argv=fx["scorer_argv"],
-        dead_end_fingerprints=fx["dead_ends"],
-    )
+    packed = _pack_fixture(ckpt_dir, fx, dead_end_fingerprints=fx["dead_ends"])
 
     two_arms = ("arm0_baseline", "arm1_auto_fold")
     for label, driver in (
@@ -596,7 +508,12 @@ def test_long_horizon_manifest_and_cli_entrypoints(tmp_path: Path) -> None:
     assert manifest["compute_boundary"]["local_subscription_only"] is True
     assert manifest["fault_only_stop_policy"]["abort_on_plateau"] is False
     assert len(manifest["stepped_milestones"]) == 3
-    for task_id in ("grid_turing_robot", "vliw_kernel_optimization", "ffmpeg_deterministic_opt"):
+    for task_id in (
+        "ad_placement_optimization",
+        "grid_turing_robot",
+        "vliw_kernel_optimization",
+        "ffmpeg_deterministic_opt",
+    ):
         req = build_one_click_capture_request(task_id=task_id)
         assert req["trigger"] == "fresh_replan"
         assert req["controller_handoff"] is True
@@ -652,6 +569,16 @@ def test_long_horizon_manifest_and_cli_entrypoints(tmp_path: Path) -> None:
     qual = json.loads(qual_proc.stdout)
     assert qual["passed"] is True
     assert qual["double_restore_score_match"] is True
+
+    cmd = [
+        sys.executable, "-m", "benchmark.runtime.ckpt_ablation", "smoke", "--reverse-order",
+        "--root", str(ckpt_dir), "--expected-sha256", packed["checkpoint_sha256"],
+        "--output", str(tmp_path / "baab"), "--arm", "arm0_baseline", "--arm", "arm3a_stride_only",
+    ]
+    first = json.loads(subprocess.check_output(cmd))
+    resumed = json.loads(subprocess.check_output([*cmd, "--resume"]))
+    assert first["schedule_complete"] and resumed["resumed_slot_count"] == 4
+    assert resumed["abba_pairs"] == first["abba_pairs"]
 
 
 def test_native_codex_ordinal_rollout_prefix_extraction(tmp_path: Path) -> None:
@@ -709,13 +636,7 @@ def test_embedded_worker_journals_and_dual_replay(tmp_path: Path, monkeypatch: p
     checkpoint = tmp_path / "bundle"
 
     def pack():
-        return pack_bench_ckpt(
-            destination=checkpoint, task_id="grid_turing_robot", stage="mid_plateau",
-            workspace=fx["workspace"], external_state=fx["external_state"],
-            rollout_path=fx["rollout"], turn_id="turn-003", seq=3,
-            loopx_state=fx["loopx_state"], scorer_argv=fx["scorer_argv"],
-            dead_end_fingerprints=fx["dead_ends"],
-        )
+        return _pack_fixture(checkpoint, fx, dead_end_fingerprints=fx["dead_ends"])
 
     marker = authority / "benchmark-pending-turn.json"
     marker.write_text("{}")
@@ -763,3 +684,151 @@ def test_embedded_worker_journals_and_dual_replay(tmp_path: Path, monkeypatch: p
     monkeypatch.setattr(bench_ckpt, "assert_not_historical_effect_replay", drop_last_attached)
     with pytest.raises(RuntimeError, match="replay was not rejected"):
         qualify_local_bundle(checkpoint, sealed["checkpoint_sha256"], tmp_path / "qualify")
+
+
+def test_ckpt_ablation_lossless_resume_min_active_hours_and_plan_guard(tmp_path: Path) -> None:
+    fx = _build_fixture_run(tmp_path / "resume-src")
+    ckpt_dir = (tmp_path / "resume-ckpt").resolve()
+    packed = _pack_fixture(
+        ckpt_dir, fx,
+        task_id="ad_placement_optimization",
+        dead_end_fingerprints=fx["dead_ends"],
+    )
+    out_dir = tmp_path / "ablation-resume-out"
+    arms = ("arm0_baseline", "arm1_auto_fold")
+    invoked: list[tuple[int, str]] = []
+
+    def flaky_driver(slot: dict[str, object], clone_info: dict[str, object], ckpt: dict[str, object]) -> dict[str, object]:
+        invoked.append((slot["slot_index"], slot["abba_position"]))
+        assert slot["slot_budget_policy"]["active_compute_seconds"] == 28800
+        if slot["slot_index"] == 3 and len(invoked) == 3:
+            raise RuntimeError("simulated interruption at slot 3")
+        base = float(ckpt["score"])
+        gain = 2.0 if slot["arm_id"] != "arm0_baseline" else 0.5
+        return {
+            "peak_score": base + gain,
+            "final_score": base + gain,
+            "effective_turns": 10,
+            "control_plane_seconds": 10.0,
+            "total_wall_seconds": 31000.0,
+            "active_compute_seconds": 28980.0,
+            "active_compute_hours": 8.05,
+            "peak_context_tokens": 12000,
+            "cold_prefill_tokens": 2000,
+            "cached_input_tokens": 9000,
+            "uncached_input_tokens": 1000,
+            "output_tokens": 500,
+            "attempted_fingerprints": ["ok-1"],
+            "billing_usd": "unknown",
+            "stop_reason": "active_target_met",
+            "anomalies": [],
+        }
+
+    args = dict(
+        checkpoint_root=ckpt_dir, expected_sha256=packed["checkpoint_sha256"],
+        output_dir=out_dir, arm_ids=arms, arm_driver=flaky_driver,
+        evidence_tier="long_horizon_real_subscription", min_active_hours_per_slot=8.0, env={},
+    )
+    with pytest.raises(RuntimeError, match="simulated interruption"):
+        run_ckpt_ablation(**args)
+    assert invoked == [(1, "A1"), (2, "B1"), (3, "B2")]
+    invoked.clear()
+    args["resume"] = True
+    with pytest.raises(ValueError, match="does not match"):
+        run_ckpt_ablation(**{**args, "arm_ids": ("arm0_baseline", "arm3a_stride_only")})
+    partial = out_dir / "slot-03-arm1_auto_fold-B2"
+    marker = partial / "preserve.txt"
+    marker.write_text("existing work")
+    with pytest.raises(ValueError, match="incomplete clone"):
+        run_ckpt_ablation(**args)
+    assert not invoked and marker.read_text() == "existing work"
+
+    # Simulate a stopped worker whose interrupted clone was independently archived.
+    partial.rename(tmp_path / "archived-interrupted-clone")
+    slot2 = out_dir / "slot-02-arm1_auto_fold-B1"
+    saved = slot2 / "slot-summary.json"
+    original = saved.read_bytes()
+    for edits in (
+        {"active_compute_seconds": 28799.9999, "active_compute_hours": 8.0},
+        {"active_compute_seconds": None}, {"active_target_met": False},
+        {"peak_score": True}, {"final_score": None},
+        {"active_compute_verified": False}, {"retry_splitting_verified": False},
+        {"active_budget_met": False}, {"total_wall_seconds": 1000}, {"driver_name": "unrelated"},
+        {"restored_score_verified": 1}, {"evidence_tier": "deterministic_smoke"},
+        {"plan_sha256": "0" * 64},
+    ):
+        modified = json.dumps({**json.loads(original), **edits})
+        saved.write_text(modified)
+        with pytest.raises(ValueError, match="Cannot (resume|reuse)"):
+            run_ckpt_ablation(**args)
+        assert not invoked and saved.read_text() == modified
+    saved.write_bytes(original)
+    binding = slot2 / "clone-binding.json"
+    payload = binding.read_bytes()
+    binding.write_text(json.dumps({**json.loads(payload), "clone_id": "other"}))
+    with pytest.raises(ValueError, match="different restored clone"):
+        run_ckpt_ablation(**args)
+    binding.write_bytes(payload)
+    with clone_exclusive_lock(slot2), pytest.raises(RuntimeError, match="contention"):
+        run_ckpt_ablation(**args)
+    with clone_exclusive_lock(out_dir), pytest.raises(RuntimeError, match="contention"):
+        run_ckpt_ablation(**args)
+    with pytest.raises(ValueError, match="does not match"):
+        run_ckpt_ablation(**args, score_direction="lower_is_better")
+    with pytest.raises(ValueError, match="does not match"):
+        run_ckpt_ablation(**args, reverse_order=True)
+    assert not invoked
+
+    summary = run_ckpt_ablation(**args)
+    assert invoked == [(3, "B2"), (4, "A2")]
+    assert summary["resume_used"] is True
+    assert summary["resumed_slot_count"] == 2
+    assert summary["min_active_hours_per_slot"] == 8.0
+    assert summary["all_slots_active_target_met"] is True
+    assert summary["schedule_complete"] and len(summary["abba_pairs"]) == 1
+    invoked.clear()
+    assert run_ckpt_ablation(**args)["resumed_slot_count"] == 4
+    assert not invoked
+
+    # Validate even the last cached slot before refilling an earlier gap.
+    slot2.rename(tmp_path / "archived-b1")
+    (out_dir / "slot-04-arm0_baseline-A2" / "slot-summary.json").unlink()
+    with pytest.raises(ValueError, match="incomplete clone"):
+        run_ckpt_ablation(**args)
+    assert not invoked and not slot2.exists()
+
+
+def test_quarantine_shared_tmp_paths_fail_closed_and_concurrent_quarantine(tmp_path: Path) -> None:
+    from benchmark.runtime.ckpt_ablation import quarantine_shared_tmp_paths
+
+    watched_dir = tmp_path / "sentinel-dir"
+    watched_file = tmp_path / "sentinel.py"
+    watched_dir.mkdir()
+    (watched_dir / "stray.py").write_text("x = 1\n", encoding="utf-8")
+    watched_file.write_text("y = 2\n", encoding="utf-8")
+
+    # Default (quarantine_dir=None) fails closed without moving anything.
+    with pytest.raises(RuntimeError, match="Contamination sentinel failed"):
+        quarantine_shared_tmp_paths([watched_dir, watched_file])
+    assert watched_dir.exists() and watched_file.exists()
+
+    # With quarantine_dir, relocates atomically and writes public-safe JSONL (zero local absolute paths).
+    qdir = tmp_path / "quarantine"
+    audit = tmp_path / "tmp-quarantine.jsonl"
+    res = quarantine_shared_tmp_paths(
+        [watched_dir, watched_file],
+        quarantine_dir=qdir,
+        audit_log_path=audit,
+        slot_id="slot-01-B1",
+    )
+    assert res["clean"] is True
+    assert res["quarantined_count"] == 2
+    assert not watched_dir.exists() and not watched_file.exists()
+    lines = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(lines) == 2
+    assert {r["entry_name"] for r in lines} == {"sentinel-dir", "sentinel.py"}
+    for line in audit.read_text(encoding="utf-8").splitlines():
+        assert str(tmp_path) not in line
+    # Subsequent check is clean no-op.
+    clean = quarantine_shared_tmp_paths([watched_dir, watched_file], quarantine_dir=qdir, audit_log_path=audit)
+    assert clean == {"clean": True, "quarantined_count": 0, "quarantined_entries": []}

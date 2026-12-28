@@ -16,10 +16,26 @@ from .managed_retry import (
     automatic_advancement, completed_native_execution,
 )
 from .steward_monitor_turns import (
+    ADVANCEMENT_ADMISSION_RETRY_SUFFIX,
     ADVANCEMENT_ATTEMPT_SUFFIXES,
     ADVANCEMENT_QUOTA_RETRY_PREFIX,
     is_advancement_attempt_suffix,
 )
+
+
+def latest_intake(history: Sequence[Mapping[str, Any]], digest: str, revision: str | None) -> dict[str, str] | None:
+    """Locate a committed review of the same work. Core still checks the ACK."""
+    if history:
+        latest = history[0]
+        match latest.get("loopx_request"), completed_native_execution(latest):
+            case (
+                {"idle_delegation": {"held_advancement_digest": held, "frontier_revision": str(prior)}},
+                {"result_kind": "replan_required", "receipt": {
+                    "status": "committed", "lineage": {"replan_obligation_id": str(key)},
+                }},
+            ) if key and prior and held == digest and revision in (None, prior):
+                return {"frontier_revision": prior, "obligation_id": key}
+    return None
 
 
 def _reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
@@ -68,6 +84,9 @@ def _attempt_reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
         if result.get("ok") is False and result.get("resume_turn_key") and result.get("journal_observation"):
             return ref
         if result.get("result_kind") == "replan_required" and result.get("status") == "committed":
+            # A review of parked work is not an external change to that work.
+            if "held_frontier_bypass" in request or "idle_delegation" in request:
+                return ref
             completed = parse_timestamp(turn.get("completed_at")) or started
             return {**ref, "stop_superseder": completed}
         return {}
@@ -166,6 +185,22 @@ class ManagedHistory:
         if operation in self.last_quota_ordinal:
             return None
         return self.progress.get("managed." + operation)
+
+    def retry_progress(
+        self, operation: str, precommit: str,
+    ) -> tuple[tuple[str, str, str, str, str] | None, tuple[str, ...]]:
+        """Locate committed progress and any intervening admission that must be reread."""
+        if ("managed." + precommit not in self.progress
+                or "managed." + operation + ADVANCEMENT_ADMISSION_RETRY_SUFFIX in self.progress):
+            return None, ()
+        admission = precommit + ADVANCEMENT_ADMISSION_RETRY_SUFFIX
+        nested = admission if "managed." + admission in self.progress else None
+        quota = self.last_quota_ordinal.get(operation)
+        if nested and not quota:
+            return None, ()  # The admission supersedes the precommit result.
+        token = operation + ADVANCEMENT_QUOTA_RETRY_PREFIX + quota[1] if quota else precommit
+        parents = (operation, precommit, nested) if nested else (operation, precommit)
+        return self.progress.get("managed." + token), parents
 
     def missing_attempt_is_gap(self, base: str, step: int, candidate: str) -> bool:
         """A later slot or an existing retry rules out a fresh dispatch."""

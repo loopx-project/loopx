@@ -120,7 +120,6 @@ async function waitFor(predicate: () => boolean, timeoutMs = 4000): Promise<void
 interface HarnessOptions {
   dir?: string;
   supervisionEnabled?: boolean;
-  autoReviewOnIdle?: boolean;
 }
 
 // A file-owned, stateless Core fixture cannot inherit ambient proposals.
@@ -189,7 +188,6 @@ async function createHandoffIsolationHarness(opts: HarnessOptions = {}) {
     supervision: {
       enabled: opts.supervisionEnabled ?? true,
       startTimer: false,
-      autoReviewOnIdle: opts.autoReviewOnIdle ?? true,
       now: () => clockMs,
     },
   });
@@ -964,12 +962,14 @@ test('automatic supervision requires the original parent instance for grants and
     supervision.setLoopAutoSupervision({ ...route, enabled: false });
     assert.deepEqual(supervision.setLoopAutoSupervision({ ...route, enabled: true }).grantedTaskIds, []);
     assert.throws(() => supervision.grantTaskSupervision(task.id), /parent_goal_mismatch/);
+    await assert.rejects(supervision.reviewTask(task.id), /parent_goal_mismatch/);
     assert.equal(supervision.getTaskGrant(task.id)?.revokedAt, null);
     h.loopx.bindings.set(main.id, original);
     assert.deepEqual(supervision.setLoopAutoSupervision({ ...route, enabled: false }).revokedTaskIds, [task.id]);
     assert.ok(supervision.getTaskGrant(task.id)?.revokedAt);
     assert.deepEqual(supervision.setLoopAutoSupervision({ ...route, enabled: true }).grantedTaskIds, [task.id]);
-    assert.equal((await supervision.tick(h.now())).reviewsRun, 1);
+    assert.equal((await supervision.tick(h.now())).reviewsRun, 0);
+    assert.equal((await supervision.reviewTask(task.id)).verdict, 'pending_verification');
     assert.equal(supervision.listTaskReviews(task.id).length, 1);
   } finally {
     await h.close();

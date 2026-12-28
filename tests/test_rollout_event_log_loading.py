@@ -212,13 +212,14 @@ def test_rollout_read_keeps_missing_file_behavior(tmp_path: Path, limit: int | N
     ("[]", "must contain an object"),
     ('{"schema_version":"other"}', "must use loopx_rollout_event_v0"),
 ])
+@pytest.mark.parametrize("run_id", [None, "other-turn"])
 def test_strict_rollout_read_still_reports_the_original_line(
-    tmp_path: Path, row: str, message: str,
+    tmp_path: Path, row: str, message: str, run_id: str | None,
 ) -> None:
     log = tmp_path / "events.jsonl"
     log.write_text("\n" + row + "\n", encoding="utf-8")
     with pytest.raises(ValueError, match="rollout event log line 2 " + message):
-        list(iter_rollout_events(log, strict=True))
+        list(iter_rollout_events(log, strict=True, run_id=run_id))
 
 
 def _quota_run_event(*, run_id, recorded_at):

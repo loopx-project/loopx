@@ -1007,8 +1007,7 @@ class ManagedSessionTurn:
                _automatic: bool = False, _creation_request: dict[str, Any] | None = None,
                _registered_watch: dict[str, Any] | None = None,
                _observed_activity_at: str | None = None,
-               _idle_delegation: dict[str, str] | None = None,
-               _held_frontier_bypass: dict[str, str] | None = None,
+               _held_review: dict[str, str] | None = None,
                _material_review_page_ref: str | None = None,
                _advancement_choices: dict[str, str] | None = None) -> tuple[dict[str, Any], bool]:
         from ...attached_session import managed_session_goal_commit
@@ -1029,14 +1028,11 @@ class ManagedSessionTurn:
                 if (row.get("active_turn_id") or self.store.queued_turns(session_id)
                         or (_observed_activity_at is not None and _observed_activity_at != row.get("last_activity_at"))):
                     raise ChatTurnPreconditionFailed("the managed conversation advanced during admission")
-                if _idle_delegation is not None:
+                if _held_review is not None:
+                    from .managed_retry import bind_held_review
                     if todo_id or not operation_id.startswith("replan."):
-                        raise ValueError("intake requires an unbound review")
-                    request["idle_delegation"] = _idle_delegation
-                if _held_frontier_bypass is not None:
-                    if todo_id or not operation_id.startswith("replan."):
-                        raise ValueError("held frontier bypass requires an unbound review")
-                    request["held_frontier_bypass"] = _held_frontier_bypass
+                        raise ValueError("held work requires an unbound review")
+                    bind_held_review(request, _held_review)
                 if _registered_watch is not None:
                     request["registered_watch"] = _registered_watch
                 if _advancement_choices is not None:

@@ -160,6 +160,9 @@ LOCAL_CONTROL_READS = frozenset({
     "todo.read",
     "quota.turn_envelope.evaluate",
     "goal.vision_checkpoint.evaluate",
+    # The same read-only journal scan backs recovery, settlement and capability evidence.
+    "turn_journal.find_instance", "turn_journal.find_instances",
+    "turn_journal.find_settlement", "turn_journal.observed_capabilities",
 })
 
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 import json
 import math
@@ -17,6 +18,7 @@ from pathlib import Path
 import statistics
 import time
 from typing import Any, Callable
+from uuid import uuid4
 
 from benchmark.runtime.bench_ckpt import (
     BENCH_CKPT_RESTORE_MODES,
@@ -26,10 +28,13 @@ from benchmark.runtime.bench_ckpt import (
 )
 from benchmark.runtime.bench_ckpt_configs import DEFAULT_FAULT_ONLY_STOP_POLICY
 from benchmark.runtime.codex import CONTEXT_STRATEGY_MODES
+from loopx.file_lock import write_bytes_atomic, write_json_atomic
 
 
 CKPT_ABLATION_PLAN_SCHEMA = "ckpt_ablation_plan_v0"
 CKPT_ABLATION_SUMMARY_SCHEMA = "ckpt_ablation_summary_v0"
+CKPT_ABLATION_SLOT_SUMMARY_SCHEMA = "ckpt_ablation_slot_summary_v0"
+TMP_QUARANTINE_RECORD_SCHEMA = "ckpt_ablation_tmp_quarantine_v0"
 
 FOLD_MODES = ("off", "high_watermark")
 SESSION_RETRIEVAL_MODES = ("off", "t_gated")
@@ -369,6 +374,7 @@ def build_abba_schedule(
     arm_ids: list[str] | tuple[str, ...] = DEFAULT_FOUR_ARM_IDS,
     baseline_arm_id: str = "arm0_baseline",
     blocks: int = 1,
+    reverse_order: bool = False,
     restore_mode: str = "managed_runtime",
     slot_budget: SlotBudgetPolicy | None = None,
     score_direction: str = "higher_is_better",
@@ -376,6 +382,8 @@ def build_abba_schedule(
     """Build a balanced ABBA execution schedule from one immutable checkpoint_sha256."""
     if restore_mode not in BENCH_CKPT_RESTORE_MODES:
         raise ValueError(f"restore_mode must be one of {BENCH_CKPT_RESTORE_MODES}")
+    if type(reverse_order) is not bool:
+        raise ValueError("reverse_order must be a boolean")
     if type(blocks) is not int or blocks < 1 or blocks > 16:
         raise ValueError("blocks must be an integer between 1 and 16")
     if baseline_arm_id not in CANONICAL_ABLATION_ARMS:
@@ -398,12 +406,10 @@ def build_abba_schedule(
     for block_idx in range(1, blocks + 1):
         for treatment_id in treatments:
             pair_id = f"pair-b{block_idx}-{treatment_id}"
-            sequence = (
-                ("A1", baseline_arm_id),
-                ("B1", treatment_id),
-                ("B2", treatment_id),
-                ("A2", baseline_arm_id),
-            )
+            # Keep A as the baseline for scoring even when treatment runs first.
+            a1, a2 = ("A1", baseline_arm_id), ("A2", baseline_arm_id)
+            b1, b2 = ("B1", treatment_id), ("B2", treatment_id)
+            sequence = (b1, a1, a2, b2) if reverse_order else (a1, b1, b2, a2)
             for position, aid in sequence:
                 slot_idx += 1
                 contract = CANONICAL_ABLATION_ARMS[aid]
@@ -477,7 +483,7 @@ def deterministic_smoke_arm_driver(
     )
 
     candidate_file = workspace / "candidate_state.json"
-    current_state = (
+    current_state: dict[str, Any] = (
         json.loads(candidate_file.read_text(encoding="utf-8"))
         if candidate_file.is_file()
         else {"bonus": 0.0, "attempts": []}
@@ -633,7 +639,7 @@ def _score_improvement(score: float, base_score: float, score_direction: str) ->
 
 
 def _resolve_arm_coverage_mode(rows: list[dict[str, Any]]) -> str:
-    modes = [row.get("control_plane_coverage_mode", "wrapper_only") for row in rows]
+    modes: list[str] = [row.get("control_plane_coverage_mode", "wrapper_only") for row in rows]
     if any(mode not in CONTROL_PLANE_COVERAGE_MODES for mode in modes):
         raise ValueError(f"control_plane_coverage_mode must be one of {CONTROL_PLANE_COVERAGE_MODES}")
     # Use the weakest observation, including a legacy slot with no coverage label.
@@ -644,7 +650,7 @@ def _observed_total(
     rows: list[dict[str, Any]], field: str, *, seconds: bool = False, positive: bool = False,
 ) -> int | float | None:
     """Missing or invalid observations cannot contribute a zero to an arm total."""
-    total = 0
+    total: int | float = 0
     for row in rows:
         value = row.get(field)
         if type(value) is not int and not (seconds and type(value) is float):
@@ -881,10 +887,7 @@ def summarize_ablation_results(
             return True
         # Wall minus quota pauses may still include scoring and retries.
         target = plan.get("slot_budget_policy", {}).get("active_compute_seconds")
-        if type(target) is not int or target <= 0 or "active_compute_seconds" not in row:
-            return False
-        active = _active_seconds([row], "full_control_plane_cli")
-        return active is not None and active >= target
+        return _slot_meets_active_target(row, target) if target is not None else False
 
     pairs_by_id: dict[str, list[dict[str, Any]]] = {}
     for entry in slot_results:
@@ -894,7 +897,7 @@ def summarize_ablation_results(
     counterexamples: list[dict[str, Any]] = []
     for pair_id, rows in sorted(pairs_by_id.items()):
         observed = {(r["slot_index"], r["abba_position"], r["arm_id"]) for r in rows}
-        if observed != expected.get(pair_id) or not all(map(meets_budget, rows)):
+        if len(observed) != len(rows) or observed != expected.get(pair_id) or not all(map(meets_budget, rows)):
             continue
         a_rows = [r for r in rows if r["abba_position"] in {"A1", "A2"}]
         b_rows = [r for r in rows if r["abba_position"] in {"B1", "B2"}]
@@ -968,7 +971,7 @@ def summarize_ablation_results(
 
 
 def render_ablation_markdown(summary: dict[str, Any]) -> str:
-    def percent(value):
+    def percent(value: float | None) -> str:
         return f"{value:.2%}" if value is not None else "n/a"
 
     lines = [
@@ -1010,6 +1013,104 @@ def render_ablation_markdown(summary: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def quarantine_shared_tmp_paths(
+    watched_paths: list[Path] | tuple[Path, ...],
+    *,
+    quarantine_dir: Path | None = None,
+    audit_log_path: Path | None = None,
+    slot_id: str = "shared",
+) -> dict[str, Any]:
+    """Fail on shared entries unless the caller requests same-filesystem quarantine."""
+    watched = [Path(p) for p in watched_paths]
+    present = [p for p in watched if p.exists() or p.is_symlink()]
+    if not present:
+        return {"clean": True, "quarantined_count": 0, "quarantined_entries": []}
+    if quarantine_dir is None:
+        names = [p.name for p in present]
+        raise RuntimeError(f"Contamination sentinel failed: stale shared tmp entries present: {names}")
+
+    qdir = Path(quarantine_dir).resolve()
+    qdir.mkdir(parents=True, exist_ok=True)
+    quarantined_entries: list[dict[str, Any]] = []
+    if not slot_id or any(not (ch.isalnum() or ch in "-_.") for ch in slot_id):
+        raise ValueError("Invalid quarantine slot_id")
+    for src in present:
+        dest = qdir / f"{slot_id}-{uuid4().hex}"
+        try:
+            os.replace(src, dest)
+        except FileNotFoundError:
+            # A sibling may have moved this sentinel. Recheck all paths below.
+            continue
+        record = {
+            "schema_version": TMP_QUARANTINE_RECORD_SCHEMA,
+            "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "slot_id": slot_id,
+            "entry_name": src.name,
+            "quarantined_name": dest.name,
+            "action": "quarantined",
+        }
+        quarantined_entries.append(record)
+        if audit_log_path is not None:
+            audit_path = Path(audit_log_path)
+            audit_path.parent.mkdir(parents=True, exist_ok=True)
+            with audit_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, sort_keys=True) + "\n")
+
+    remaining = [p.name for p in watched if p.exists() or p.is_symlink()]
+    if remaining:
+        raise RuntimeError(
+            f"Contamination sentinel failed after quarantine: remaining shared tmp entries: {remaining}"
+        )
+    return {
+        "clean": True,
+        "quarantined_count": len(quarantined_entries),
+        "quarantined_entries": quarantined_entries,
+    }
+
+
+def _slot_meets_active_target(row: dict[str, Any], target: int | None) -> bool:
+    """Never infer active time from wall time or rounded display hours."""
+    if any(row.get(key, True) is not True for key in (
+        "active_target_met", "active_compute_verified", "retry_splitting_verified", "active_budget_met",
+    )):
+        return False
+    if target is None:
+        return True
+    if type(target) is not int or target <= 0 or "active_compute_seconds" not in row:
+        return False
+    active = _active_seconds([row], "full_control_plane_cli")
+    return active is not None and active >= target
+
+
+def _read_finished_slot(
+    directory: Path, identity: dict[str, Any], target: int | None,
+) -> dict[str, Any]:
+    path = directory / "slot-summary.json"
+    if directory.is_symlink() or path.is_symlink() or not path.is_file():
+        raise ValueError("Cannot resume an incomplete clone; preserve it for driver recovery")
+    with clone_exclusive_lock(directory):
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        binding = directory / "clone-binding.json"
+        if binding.is_symlink() or not binding.is_file():
+            raise ValueError("Cannot resume without the original clone binding")
+        bound = json.loads(binding.read_text(encoding="utf-8"))
+        if not isinstance(bound, dict) or (
+            bound.get("clone_id"), bound.get("source_checkpoint_sha256"), bound.get("mode")
+        ) != (identity["clone_id"], identity["checkpoint_sha256"], identity["restore_mode"]):
+            raise ValueError("Cannot resume a different restored clone")
+    if not isinstance(saved, dict) or any(
+        type(saved.get(key)) is not type(value) or saved[key] != value
+        for key, value in identity.items()
+    ):
+        raise ValueError("Cannot resume a slot with mismatched identity or restoration evidence")
+    for key in ("peak_score", "final_score"):
+        if type(saved.get(key)) not in (int, float) or not math.isfinite(saved[key]):
+            raise ValueError(f"Cannot reuse a slot without a finite {key}")
+    if not _slot_meets_active_target(saved, target):
+        raise ValueError("Cannot reuse a short or unmeasured slot; preserve it for driver recovery")
+    return saved
+
+
 def run_ckpt_ablation(
     *,
     checkpoint_root: Path,
@@ -1017,6 +1118,7 @@ def run_ckpt_ablation(
     output_dir: Path,
     arm_ids: list[str] | tuple[str, ...] = DEFAULT_FOUR_ARM_IDS,
     blocks: int = 1,
+    reverse_order: bool = False,
     restore_mode: str = "managed_runtime",
     local_subscription_only: bool = True,
     env: dict[str, str] | None = None,
@@ -1024,14 +1126,33 @@ def run_ckpt_ablation(
     evidence_tier: str = "deterministic_smoke",
     score_direction: str = "higher_is_better",
     slot_budget: SlotBudgetPolicy | None = None,
+    resume: bool = False,
+    min_active_hours_per_slot: float | None = None,
+    watched_tmp_paths: list[Path] | tuple[Path, ...] | None = None,
+    tmp_quarantine_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Verify checkpoint, enforce compute boundary, derive ABBA clones, run, and summarize."""
+    if type(resume) is not bool:
+        raise ValueError("resume must be a boolean")
+    if min_active_hours_per_slot is not None and (
+        not isinstance(min_active_hours_per_slot, (int, float))
+        or isinstance(min_active_hours_per_slot, bool)
+        or not math.isfinite(float(min_active_hours_per_slot))
+        or float(min_active_hours_per_slot) <= 0.0
+    ):
+        raise ValueError("min_active_hours_per_slot must be a finite positive number when provided")
     driver, driver_kind, driver_name = _resolve_arm_driver(arm_driver)
     _validate_driver_evidence_tier(
         evidence_tier=evidence_tier,
         driver_kind=driver_kind,
         driver_name=driver_name,
     )
+    if min_active_hours_per_slot is not None:
+        minimum = math.ceil(min_active_hours_per_slot * 3600)
+        if slot_budget is None:
+            slot_budget = SlotBudgetPolicy(active_compute_seconds=minimum)
+        elif slot_budget.active_compute_seconds < minimum:
+            raise ValueError("slot budget is below min_active_hours_per_slot")
     if slot_budget is None and evidence_tier == "long_horizon_real_subscription":
         slot_budget = SlotBudgetPolicy()
     if slot_budget is not None:
@@ -1045,63 +1166,125 @@ def run_ckpt_ablation(
         checkpoint_sha256=expected_sha256,
         arm_ids=arm_ids,
         blocks=blocks,
+        reverse_order=reverse_order,
         restore_mode=restore_mode,
         slot_budget=slot_budget,
         score_direction=score_direction,
     )
     output_dir = Path(output_dir).resolve()
-    if output_dir.exists():
+    target = slot_budget.active_compute_seconds if slot_budget is not None else None
+    plan_path = output_dir / "ablation-plan.json"
+    existing = output_dir.exists()
+    if existing and not resume:
         raise ValueError(f"Ablation output directory already exists: {output_dir}")
-    output_dir.mkdir(parents=True, mode=0o700)
-    (output_dir / "ablation-plan.json").write_text(
-        json.dumps(plan, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
+    if existing and (not plan_path.is_file() or plan_path.is_symlink()):
+        raise ValueError("Cannot resume without the original ablation-plan.json")
+    if not existing:
+        output_dir.mkdir(parents=True, mode=0o700)
 
-    slot_results: list[dict[str, Any]] = []
-    for slot in plan["slots"]:
-        clone_dir = output_dir / f"slot-{slot['slot_index']:02d}-{slot['arm_id']}-{slot['abba_position']}"
-        clone_info = restore_bench_ckpt(
-            checkpoint_root=checkpoint_root,
-            expected_sha256=expected_sha256,
-            destination=clone_dir,
-            mode=slot["restore_mode"],
-            clone_id=f"s{slot['slot_index']:02d}-{slot['abba_position'].lower()}-{slot['arm_id']}",
+    with clone_exclusive_lock(output_dir):
+        if existing:
+            prior = json.loads(plan_path.read_text(encoding="utf-8"))
+            if json.dumps(prior, sort_keys=True) != json.dumps(plan, sort_keys=True):
+                raise ValueError("Cannot resume: existing ablation-plan.json does not match requested plan")
+        else:
+            write_json_atomic(plan_path, plan, sort_keys=True)
+
+        audit_log_path = output_dir / "tmp-quarantine.jsonl" if tmp_quarantine_dir is not None else None
+        quarantine_events_total = 0
+        resumed = 0
+        prepared = []
+        # Check every existing slot before a single new driver call, even after a gap.
+        for slot in plan["slots"]:
+            index = slot["slot_index"]
+            position = slot["abba_position"]
+            arm = slot["arm_id"]
+            clone_dir = output_dir / f"slot-{index:02d}-{arm}-{position}"
+            identity = {
+                "schema_version": CKPT_ABLATION_SLOT_SUMMARY_SCHEMA,
+                "status": "finished",
+                "checkpoint_sha256": expected_sha256,
+                "plan_sha256": plan["plan_sha256"],
+                "evidence_tier": evidence_tier,
+                "slot_index": index,
+                "pair_id": slot["pair_id"],
+                "abba_position": position,
+                "arm_id": arm,
+                "restore_mode": slot["restore_mode"],
+                "clone_id": f"s{index:02d}-{position.lower()}-{arm}",
+                "restored_score_verified": True,
+                "driver_kind": driver_kind,
+                "driver_name": driver_name,
+            }
+            cached = None
+            if clone_dir.exists() or clone_dir.is_symlink():
+                cached = _read_finished_slot(clone_dir, identity, target)
+                resumed += 1
+            prepared.append((slot, clone_dir, identity, cached))
+
+        slot_results: list[dict[str, Any]] = []
+        for slot, clone_dir, identity, cached in prepared:
+            if cached is not None:
+                slot_results.append(cached)
+                continue
+            if watched_tmp_paths:
+                qres = quarantine_shared_tmp_paths(
+                    watched_tmp_paths,
+                    quarantine_dir=tmp_quarantine_dir,
+                    audit_log_path=audit_log_path,
+                    slot_id=clone_dir.name,
+                )
+                quarantine_events_total += int(qres["quarantined_count"])
+
+            clone_info = restore_bench_ckpt(
+                checkpoint_root=checkpoint_root,
+                expected_sha256=expected_sha256,
+                destination=clone_dir,
+                mode=slot["restore_mode"],
+                clone_id=identity["clone_id"],
+            )
+            if clone_info["score_exact_match"] is not True or clone_info["clone_id"] != identity["clone_id"]:
+                raise ValueError("Restoration did not match the scheduled clone")
+            with clone_exclusive_lock(clone_dir):
+                driver_slot = dict(slot, score_direction=score_direction)
+                if slot_budget is not None:
+                    driver_slot["slot_budget_policy"] = slot_budget.to_dict()
+                run_result = driver(driver_slot, clone_info, verified)
+                if run_result.get("status") == "completed":
+                    run_result = dict(run_result, status="finished")
+                if any(
+                    type(run_result[k]) is not type(identity[k]) or run_result[k] != identity[k]
+                    for k in identity.keys() & run_result.keys()
+                ):
+                    raise ValueError("Driver cannot replace scheduled slot identity")
+                slot_record = {**run_result, **identity}
+                if target is not None:
+                    slot_record["active_target_hours"] = target / 3600
+                    slot_record["active_target_met"] = _slot_meets_active_target(slot_record, target)
+                write_json_atomic(clone_dir / "slot-summary.json", slot_record, sort_keys=True)
+                slot_results.append(slot_record)
+
+        summary = summarize_ablation_results(
+            plan=plan,
+            checkpoint_info=verified,
+            slot_results=slot_results,
+            evidence_tier=evidence_tier,
+            driver_kind=driver_kind,
+            driver_name=driver_name,
+            score_direction=score_direction,
         )
-        with clone_exclusive_lock(clone_dir):
-            driver_slot = dict(slot, score_direction=score_direction)
-            if slot_budget is not None:
-                driver_slot["slot_budget_policy"] = slot_budget.to_dict()
-            run_result = driver(driver_slot, clone_info, verified)
-        slot_results.append({
-            "slot_index": slot["slot_index"],
-            "pair_id": slot["pair_id"],
-            "abba_position": slot["abba_position"],
-            "arm_id": slot["arm_id"],
-            "restore_mode": slot["restore_mode"],
-            "clone_id": clone_info["clone_id"],
-            "restored_score_verified": clone_info["score_exact_match"],
-            "driver_kind": driver_kind,
-            "driver_name": driver_name,
-            **run_result,
-        })
-
-    summary = summarize_ablation_results(
-        plan=plan,
-        checkpoint_info=verified,
-        slot_results=slot_results,
-        evidence_tier=evidence_tier,
-        driver_kind=driver_kind,
-        driver_name=driver_name,
-        score_direction=score_direction,
-    )
-    summary["compute_boundary_check"] = compute_check
-    (output_dir / "ablation-summary.json").write_text(
-        json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
-    (output_dir / "ablation-summary.md").write_text(
-        render_ablation_markdown(summary), encoding="utf-8"
-    )
-    return summary
+        summary["compute_boundary_check"] = compute_check
+        summary["resume_used"] = resume
+        summary["resumed_slot_count"] = resumed
+        summary["tmp_quarantine_events_count"] = quarantine_events_total
+        if min_active_hours_per_slot is not None:
+            summary["min_active_hours_per_slot"] = float(min_active_hours_per_slot)
+            summary["all_slots_active_target_met"] = all(
+                _slot_meets_active_target(s, target) for s in slot_results
+            )
+        write_json_atomic(output_dir / "ablation-summary.json", summary, sort_keys=True)
+        write_bytes_atomic(output_dir / "ablation-summary.md", render_ablation_markdown(summary).encode())
+        return summary
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1121,7 +1304,14 @@ def main(argv: list[str] | None = None) -> int:
     p_smoke.add_argument("--arm", action="append", dest="arms", default=None)
     p_smoke.add_argument("--blocks", type=int, default=1)
     p_smoke.add_argument("--restore-mode", choices=BENCH_CKPT_RESTORE_MODES, default="managed_runtime")
+    p_smoke.add_argument("--resume", action="store_true", help="Reuse verified finished slots, preserving incomplete clones for driver recovery")
+    p_smoke.add_argument("--min-active-hours-per-slot", type=float, default=None)
 
+    for command in (p_plan, p_smoke):
+        command.add_argument(
+            "--reverse-order", action="store_true",
+            help="Run BAAB for each pair, keeping A as baseline and B as treatment",
+        )
     args = parser.parse_args(argv)
     arms = tuple(args.arms) if args.arms else DEFAULT_FOUR_ARM_IDS
     if args.command == "plan":
@@ -1129,6 +1319,7 @@ def main(argv: list[str] | None = None) -> int:
             checkpoint_sha256=args.checkpoint_sha256,
             arm_ids=arms,
             blocks=args.blocks,
+            reverse_order=args.reverse_order,
             restore_mode=args.restore_mode,
         )
     else:
@@ -1138,9 +1329,12 @@ def main(argv: list[str] | None = None) -> int:
             output_dir=args.output.resolve(),
             arm_ids=arms,
             blocks=args.blocks,
+            reverse_order=args.reverse_order,
             restore_mode=args.restore_mode,
             local_subscription_only=True,
             evidence_tier="deterministic_smoke",
+            resume=bool(args.resume),
+            min_active_hours_per_slot=args.min_active_hours_per_slot,
         )
     print(json.dumps(out, indent=2, sort_keys=True))
     return 0

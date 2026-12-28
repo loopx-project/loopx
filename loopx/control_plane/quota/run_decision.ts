@@ -195,6 +195,26 @@ export function quotaCooldownRequest(params: JsonObject): number | null {
     ? Number((failure.retry as JsonObject).backoff_seconds) : null;
 }
 
+function waitRecheckSeconds(attempt: number): number {
+  return 60 * Math.min(60, 2 ** Math.min(attempt - 1, 6));
+}
+
+/** A stopped task can yield to planning or request a fresh check. Neither
+ * grants execution. Only malformed replies exhaust automatic retries. */
+export function taskStopWindow(kind: unknown, proof: JsonObject, incomplete: number, waits: number): JsonObject | undefined {
+  if (kind === "user_action_required") return {review_if_idle: true};
+  if (proof.delivered_live_steer === true || (!incomplete && waits < 2)) return;
+  if (incomplete === 1) return {recheck: true};
+  const now = proof.observed_at_ms;
+  if (incomplete > 4 || typeof now !== "number" || !Number.isSafeInteger(now)
+      || typeof proof.stop !== "string" || !proof.stop.includes("T")) return {};
+  const seconds = incomplete ? 300 * 2 ** (incomplete - 2) : waitRecheckSeconds(waits);
+  const due = Date.parse(proof.stop) + seconds * 1000;
+  if (!Number.isSafeInteger(due)) return {};
+  if (now >= due) return {recheck: true};
+  return {next_eligible_at_ms: due, ...(!incomplete && {review_if_idle: true})};
+}
+
 /** Narrow an already admitted Quota decision using a qualified prior attempt.
  * A quiet wait has no rejected basis. Neither branch can grant a new Turn. */
 export function replanFollowup(decision: JsonObject, attempt: number | null, rejected: {
@@ -225,9 +245,8 @@ export function replanFollowup(decision: JsonObject, attempt: number | null, rej
       return {recheck_after_seconds: 0};
     }
   }
-  const baseDelay = 60 * Math.min(60, 2 ** Math.min(attempt - 1, 6));
   const boundedMin = Number.isInteger(minDelaySeconds) && minDelaySeconds > 0 ? minDelaySeconds : 0;
-  return {recheck_after_seconds: Math.max(boundedMin, baseDelay)};
+  return {recheck_after_seconds: Math.max(boundedMin, waitRecheckSeconds(attempt))};
 }
 
 // A periodic replan can share a Turn with a chosen Todo. The replan still needs

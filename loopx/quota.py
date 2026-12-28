@@ -408,7 +408,7 @@ def goal_quota_with_spend_ledger(
             continue
         generated_at = _parse_timestamp(run.get("generated_at"))
         unreadable_event_count += _note_unparseable_quota_stamp(run, generated_at, unreadable_reasons, runs_dir=runs_dir, goal_id=goal_id)
-        if generated_at is None or generated_at < window_start or generated_at > current_time:
+        if generated_at is None or generated_at < window_start:
             continue
         contribution, unreadable_reason = quota_slot_observation(
             run,
@@ -477,7 +477,6 @@ def quota_status(
     spent_slots = _int_number(payload.get("spent_slots"), default=0)
     allowed_slots = _int_number(payload.get("allowed_slots"), default=0)
     unreadable_count = _int_number(payload.get("unreadable_event_count"), default=0)
-
     if goal_is_stopped(goal):
         state = "paused"
         reason = "goal is stopped by owner; automatic agent turns are paused"

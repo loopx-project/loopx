@@ -8,7 +8,7 @@ import {isKnownReadyLeasePreparation} from "../work_items/execution_preparation.
 import { jsonObject, type JsonObject } from "../runtime_decode.ts";
 import { COMPLETE_TURN_DECISION_VERSION, completePlanningFacts,
   turnEnvelopeRoute as typedTurnRoute } from "../quota/turn_envelope.ts";
-import { isQuotaExhaustedHostFailure, quotaCooldownSeconds, replanFollowup } from "../quota/run_decision.ts";
+import { isQuotaExhaustedHostFailure, quotaCooldownSeconds, replanFollowup, taskStopWindow } from "../quota/run_decision.ts";
 import { requireAgentCadenceReadback } from "../quota/automation_cadence.ts";
 import { EffectiveAction } from "../quota/effective_action.generated.ts";
 import { stripPythonWhitespace } from "../coordination/todo_agents.ts";
@@ -100,7 +100,7 @@ function progressHistory(params: JsonObject): JsonObject {
   const allowed = new Set(ids);
   const latest = new Map<string, JsonObject>();
   const turns = new Set<string>(), effects = new Set<string>();
-  let incomplete = 0, incompleteRetry: JsonObject | undefined;
+  let incomplete = 0, waits = 0, stopWindow: JsonObject | undefined;
   let finalTodo = "";
   for (const [index, value] of runs.entries()) {
     const run = object(value);
@@ -121,7 +121,7 @@ function progressHistory(params: JsonObject): JsonObject {
           : closedBoundWindow(run, bounds.lineage, proof)),
       "a non-progress attempt needs its original task journal");
       if (final) return {requires_window: true};
-      incomplete = 0;
+      incomplete = waits = 0;
       turns.add(key);
       effects.add(effect);
       continue;
@@ -144,14 +144,15 @@ function progressHistory(params: JsonObject): JsonObject {
           && (final || (ids.length === 1 && closedTaskWindow(run, proof))),
       "only a verified stop may close a task window");
       if (final && repair) return {requires_window: true};
-      // Count only consecutive malformed replies in this verified history.
-      // A genuine wait is a dependency, not another failed attempt.
-      incomplete = receipt.result_kind === "wait" && proof.incomplete_result === true ? incomplete + 1 : 0;
-      if (final && incomplete && proof.delivered_live_steer !== true) {
-        incompleteRetry = incompleteWindow(incomplete, proof);
-      }
+      // Count only matching journal-backed waits. Model output errors and
+      // ordinary dependencies must never extend one another's streak.
+      const waiting = receipt.result_kind === "wait";
+      incomplete = waiting && proof.incomplete_result === true ? incomplete + 1 : 0;
+      waits = waiting && !incomplete && ids.length === 1 && proof.delivered_live_steer !== true
+        && closedTaskWindow(run, proof) ? waits + 1 : 0;
+      if (final) stopWindow = taskStopWindow(receipt.result_kind, proof, incomplete, waits);
     } else {
-      incomplete = 0;
+      incomplete = waits = 0;
       requireThat((receipt.result_kind === "validated_progress" || receipt.result_kind === "replan_required")
         && receipt.status === "committed" && run.status === "committed"
         && (!has(run, "ok") || run.ok === true) && (!has(run, "dry_run") || run.dry_run === false)
@@ -168,7 +169,7 @@ function progressHistory(params: JsonObject): JsonObject {
   requireThat(latest.size === ids.length && finalTodo === bounds.lineage.todo_id,
     "progress history must cover every Todo and end on the requested lineage");
   const exhausted = latest.get(finalTodo)?.status === "committed" && bounds.completed_turns === bounds.max_turns;
-  return {latest: [...latest.values()], exhausted, ...(incompleteRetry && {incomplete_retry: incompleteRetry})};
+  return {latest: [...latest.values()], exhausted, ...(stopWindow && {stop_window: stopWindow})};
 }
 
 interface Rule {id: string; when: Record<string, readonly (string | boolean)[]>;
@@ -549,17 +550,6 @@ function stoppedBeforeWriteback(result: JsonObject, evidence: unknown): boolean 
     && turnStartHookMutation(result) !== null;
 }
 
-// A recheck may request fresh Quota admission. It never grants a Turn.
-function incompleteWindow(count: number, proof: JsonObject): JsonObject {
-  if (count === 1) return {recheck: true};
-  const now = proof.observed_at_ms;
-  if (count > 4 || typeof now !== "number" || !Number.isSafeInteger(now)
-      || typeof proof.stop !== "string" || !proof.stop.includes("T")) return {};
-  const due = Date.parse(proof.stop) + 300_000 * 2 ** (count - 2);
-  if (!Number.isSafeInteger(due)) return {};
-  return now >= due ? {recheck: true} : {next_eligible_at_ms: due};
-}
-
 function nextTaskWindow(decision: JsonObject, actor: JsonObject, proof: JsonObject, waiting = false, minSeconds = 0): number | null {
   if (typeof proof.stop !== "string" || !proof.stop.includes("T")) return null;
   const ended = Date.parse(proof.stop);
@@ -859,19 +849,21 @@ function directProgress(params: JsonObject): boolean {
       || next.replayed !== false || next.dry_run !== false) return false;
   if (!has(params, "execution")) return true; // Gap eligibility is checked by its original recovery owner.
   const previous = object(params.execution), effects = object(previous.effects);
+  const observed = object(params.stop_observation);
+  const worker = params.indexed === true && previous.status === "failed" && observed.journal_host === params.source
+    && workerFailureDelay(previous, observed) !== null;
   if (params.indexed) {
     const actor = object(params.actor);
     if (!originalScheduledExecution(next, actor) || qualifyExecution(next).status !== "committed"
         || object(object(next.receipt).lineage).todo_id !== params.todo_id) return false;
-    const proof = object(params.stop_observation);
-    if (proof.automatic === true && !isSelectionFailureCandidate(previous)) {
+    if (observed.automatic === true && !worker) {
       const todo = text(params.todo_id), selected = object(previous.agent_selection);
       const receipt = object(previous.receipt), later = object(next.receipt);
       return !!todo && selected.todo_id === todo && selected.host_invoked === true
         && (interruptedSelection(previous) || (isSelectedRepair(previous) && originalScheduledExecution(previous, actor)
           && object(receipt.lineage).todo_id === todo))
-        && taskBinding(actor, proof, previous, todo) === true
-        && proof.turn_key !== later.turn_key && object(proof.identity).effect_id !== later.settlement_effect_id;
+        && taskBinding(actor, observed, previous, todo) === true
+        && observed.turn_key !== later.turn_key && object(observed.identity).effect_id !== later.settlement_effect_id;
     }
   }
   if (previous.replayed !== false || effects.quota_spent !== false || effects.scheduler_acknowledged !== false) return false;
@@ -885,10 +877,9 @@ function directProgress(params: JsonObject): boolean {
   const actor = object(params.actor), later = object(next.receipt);
   // The host may have acted even when its failure is unclassified. Only the
   // later commit counts. Never retry or settle the old selection here.
-  const failure = object(previous.host_failure), observed = object(params.stop_observation);
-  const reconciled = (observed.automatic !== true && previous.result_kind === "host_failure"
-      && previous.error_code === "quota_exhausted" && failure.kind === "quota_exhausted")
-    || (observed.journal_host === params.source && selectedUnspentFailure(previous, observed));
+  const failure = object(previous.host_failure);
+  const reconciled = worker || (observed.automatic !== true && previous.result_kind === "host_failure"
+      && previous.error_code === "quota_exhausted" && failure.kind === "quota_exhausted");
   const unsettledHostFailure = (failure.kind === "executor_timeout" || failure.kind === "unknown")
     && previous.error_code == null
     && previous.mode === "run_once" && object(previous.host).kind === params.source
@@ -969,7 +960,7 @@ function closedBoundWindow(run: JsonObject, actor: JsonObject, proof: JsonObject
       && binding?.binding_kind === "todo" && binding.todo_id === todo
       && proof.source === proof.journal_host && proof.source === proof.target
       && run.status === "failed" && originalScheduledExecution(run, actor, false)
-      && repeatableTurnStart(run) && unspentWorkerFailure(run, proof);
+      && repeatableTurnStart(run) && workerFailureDelay(run, proof, reviewed) !== null;
   }
   if (run.status !== "committed" || (run.result_kind !== "repair_required" && !blockedNoSpendWriteback(run))) return false;
   const eligibility = object(receipt.commit_eligibility), recorded = object(object(proof.inspection).recorded_effects);
@@ -987,40 +978,54 @@ function closedBoundWindow(run: JsonObject, actor: JsonObject, proof: JsonObject
     && taskBinding(actor, proof, run, todo) === true;
 }
 
-function isSelectionFailureCandidate(result: JsonObject): boolean {
-  return isQuotaExhaustedHostFailure(result)
-    || (result.result_kind === "validation_failed" && result.validation_stage === "host_result_contract");
+function retryDelaySeconds(failure: JsonObject): number | null {
+  return hostFailureRetryCheck(failure, true)?.outcome === "passed" ? Number(object(failure.retry).backoff_seconds) : null;
 }
 
-// The work host may already have acted. Only a fresh bound Turn can inspect
-// that work. Neither the original selection nor its rejected reply is replayed.
-function selectedUnspentFailure(result: JsonObject, proof: JsonObject): boolean {
-  return isSelectionFailureCandidate(result) && stoppedBeforeWriteback(result, proof) && unspentWorkerFailure(result, proof);
+function hostCodeMatches(code: unknown, kind: unknown): boolean {
+  return code == null || code === kind
+    || (kind === "transport_lost" && code === "transport_disconnected")
+    || (kind === "executor_timeout" && (code === "idle_timeout" || code === "hard_timeout"));
 }
 
-function unspentWorkerFailure(result: JsonObject, proof: JsonObject): boolean {
-  const host = object(result.host), failure = object(result.host_failure);
+// A closed worker attempt may open a fresh task window. Never replay the
+// selector or settle its failed receipt. Unclassified failures need a review.
+function workerFailureDelay(result: JsonObject, proof: JsonObject, reviewed = false): number | null {
+  const host = object(result.host);
   if (proof.journal_host !== host.kind || !text(host.kind)
-      || host.executable !== "built-in" || !unspentFirstFailure(result, proof)) return false;
+      || host.executable !== "built-in" || !unspentFirstFailure(result, proof)) return null;
   if (result.result_kind === "validation_failed") {
-    return result.error_code == null && !has(result, "host_failure")
-      && proof.automatic === true && isDeepStrictEqual(result.admission, proof.admission);
+    return result.error_code == null && proof.automatic === true
+      && isDeepStrictEqual(result.admission, proof.admission) ? 0 : null;
   }
-  return (result.error_code == null || result.error_code === "quota_exhausted")
-    && isDeepStrictEqual(failure, hostFailureRecordRequest({kind: failure.kind, attempt_text: "1"}));
+  if (isQuotaExhaustedHostFailure(result)) {
+    const kind = object(result.host_failure).kind;
+    return (result.error_code == null || result.error_code === "quota_exhausted")
+      && isDeepStrictEqual(result.host_failure, hostFailureRecordRequest({kind, attempt_text: "1"}))
+      ? quotaCooldownSeconds(result) : null;
+  }
+  const failure = observedHostFailure(result, proof);
+  if (!failure || !hostCodeMatches(result.error_code, failure.kind)) return null;
+  if (failure.kind === "unknown") return reviewed ? 0 : null;
+  return retryDelaySeconds(failure);
 }
 
 function retainedSelection(decision: JsonObject, actor: JsonObject, proof: JsonObject,
     result: JsonObject, todo: string): JsonObject {
   const held = {exclude_todo_id: todo};
-  const bound = result.status === "failed"
-    ? selectedUnspentFailure(result, proof) && proof.automatic === true
-      && repeatableTurnStart(result, isQuotaExhaustedHostFailure(result))
-      && proof.source === proof.journal_host && (proof.source === proof.target || changedExecutor(proof))
-    : taskBinding(actor, proof, result, todo);
-  if (bound === null) return {};
-  if (!bound) return held;
-  const cooldown = isQuotaExhaustedHostFailure(result) ? quotaCooldownSeconds(result) : 0;
+  let cooldown = 0;
+  if (result.status === "failed") {
+    const delay = workerFailureDelay(result, proof);
+    const sameHost = proof.source === proof.target;
+    if (delay === null || proof.automatic !== true || !stoppedBeforeWriteback(result, proof)
+        || !repeatableTurnStart(result, result.result_kind === "host_failure") || proof.source !== proof.journal_host
+        || (!sameHost && (object(result.host_failure).retryable === true || !changedExecutor(proof)))) return held;
+    cooldown = delay;
+  } else {
+    const bound = taskBinding(actor, proof, result, todo);
+    if (bound === null) return {};
+    if (!bound) return held;
+  }
   const due = nextTaskWindow(decision, actor, proof, false, cooldown);
   const now = proof.observed_at_ms;
   return due !== null && typeof now === "number" && Number.isSafeInteger(now) && now >= due ? {resume_todo_id: todo} : held;
@@ -1074,13 +1079,14 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
   const rejected = fresh.route === "replan_required"
     && (result.result_kind === "validation_failed" || result.result_kind === "writeback_failed"
       || result.result_kind === "host_failure");
+  const failure = object(result.host_failure);
   const failedChoice = fresh.route !== "replan_required"
     && result.status === "failed"
     && result.ok === false
     && (result.result_kind === "host_failure" || result.result_kind === "validation_failed")
     && (result.result_kind !== "host_failure"
-      || ((!text(result.error_code) || result.error_code === "quota_exhausted")
-        && object(result.host_failure).kind !== "contract_rejected"))
+      || (failure.kind !== "contract_rejected" && (!text(result.error_code) || result.error_code === "quota_exhausted"
+        || (failure.retryable === true && hostCodeMatches(result.error_code, failure.kind)))))
     && object(result.agent_selection).host_invoked === true
     && object(result.effects).host_invoked === true
     && object(result.effects).quota_spent === false
@@ -1116,12 +1122,10 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
         if (code != null || host.kind !== "codex-app-server") return {};
       } else {
         if (observed.journal_host !== host.kind || object(result.effects).state_written !== false) return {};
-        if (code != null && code !== failure.kind
-            && !(failure.kind === "transport_lost" && code === "transport_disconnected")
-            && !(failure.kind === "executor_timeout" && (code === "idle_timeout" || code === "hard_timeout"))) return {};
-        const attempt = ++history.host_failure_count;
-        if (hostFailureRetryCheck({...failure, attempt}, true)?.outcome !== "passed") return {};
-        retryAfterSeconds = Number(object(failure.retry).backoff_seconds);
+        if (!hostCodeMatches(code, failure.kind)) return {};
+        const delay = retryDelaySeconds({...failure, attempt: ++history.host_failure_count});
+        if (delay === null) return {};
+        retryAfterSeconds = delay;
       }
     } else if (!provenReplanRejection(result, observed, obligation)) return {};
     return replanFollowup(decision, waitCount, {
@@ -1153,9 +1157,9 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
   const heldChoice = result.status === "stopped" && (result.result_kind === "wait"
     || result.result_kind === "user_action_required");
   // A committed repair retains its own obligation, never continuation credit.
-  if (isSelectedRepair(result) || (failedChoice && isSelectionFailureCandidate(result)))
+  if (isSelectedRepair(result) || failedChoice)
     return retainedSelection(decision, actor, proof, result, text(origin.todo_id));
-  if (heldChoice || failedChoice || (params.exhausted === true && result.result_kind === "validated_progress"
+  if (heldChoice || (params.exhausted === true && result.result_kind === "validated_progress"
       && qualifyExecution(result).status === "committed")) return {exclude_todo_id: origin.todo_id};
   return {};
 }

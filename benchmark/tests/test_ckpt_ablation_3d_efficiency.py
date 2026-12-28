@@ -208,3 +208,51 @@ def test_plan_binds_lower_score_direction_and_smoke_cannot_certify():
     study["score_direction"] = "higher_is_better"
     with pytest.raises(ValueError, match="score_direction"):
         summarize_ablation_results(**study)
+
+
+@pytest.mark.parametrize("treatment", ["arm1_auto_fold", "arm3a_stride_only"])
+def test_counterbalanced_replication_retains_baseline_and_signed_gain(treatment):
+    args = dict(
+        checkpoint_sha256="a" * 64,
+        arm_ids=("arm0_baseline", treatment),
+        slot_budget=SlotBudgetPolicy(),
+        score_direction="lower_is_better",
+    )
+    forward = build_abba_schedule(**args)
+    assert forward == build_abba_schedule(**args, reverse_order=False)
+    assert [s["abba_position"] for s in forward["slots"]] == ["A1", "B1", "B2", "A2"]
+    with pytest.raises(ValueError, match="reverse_order"):
+        build_abba_schedule(**args, reverse_order="false")
+    reverse = build_abba_schedule(**args, reverse_order=True)
+    assert reverse["plan_sha256"] != forward["plan_sha256"]
+    assert [s["abba_position"] for s in reverse["slots"]] == ["B1", "A1", "A2", "B2"]
+    assert [s["arm_id"] for s in reverse["slots"]] == [
+        treatment, "arm0_baseline", "arm0_baseline", treatment,
+    ]
+    study = _study()
+    samples = {s["abba_position"]: s for s in study["slot_results"]}
+    study["plan"] = reverse
+    study["slot_results"] = [
+        {**samples[s["abba_position"]], **s} for s in reverse["slots"]
+    ]
+    summary = summarize_ablation_results(**study)
+    assert summary["schedule_complete"]
+    assert summary["abba_pairs"][0]["abba_paired_net_gain"] == 23.5
+
+
+def test_retry_evidence_from_active_clock_controls_pair_eligibility(tmp_path):
+    from benchmark.runtime.active_clock_ledger import ActiveClockLedger
+
+    study = _study()
+    slot = study["slot_results"][1]
+    for retries in (0, 1):
+        path = tmp_path / f"ledger-{retries}.jsonl"
+        ledger = ActiveClockLedger.open(path)
+        ledger.append_interval("active_compute", 0, 7200, unsplit_retry_count=retries)
+        ledger.append_interval("quota_wait", 7200, 10000)
+        clock = ActiveClockLedger.open(path).summarize(min_active_compute_seconds=7200)
+        slot.update(clock)
+        assert slot["active_compute_seconds"] == 7200
+        summary = summarize_ablation_results(**study)
+        assert summary["schedule_complete"] is (retries == 0)
+        assert len(summary["abba_pairs"]) == 1 - retries
