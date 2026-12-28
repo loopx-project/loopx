@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from loopx.control_plane.effect_runtime import EffectRuntimeRejected
 from loopx.control_plane.goals.goal_frontier import (
     GOAL_TERMINAL_SOURCE_COMPLETENESS_SCHEMA_VERSION,
     GOAL_TERMINAL_STATE_SCHEMA_VERSION,
@@ -89,6 +90,12 @@ def test_inbox_reply_prevents_replan_and_precedes_normal_delivery() -> None:
     assert decision.should_run is True
     assert decision.normal_delivery_allowed is True
     assert decision.effective_action == "lark_inbox_reply_due"
+
+
+@pytest.mark.parametrize("invalid", [0, None, "false"])
+def test_legacy_material_flag_still_requires_a_boolean(invalid: object) -> None:
+    with pytest.raises(EffectRuntimeRejected, match="inbox_material_review_due must be a boolean"):
+        _resolve(inbox_material_review_due=invalid)
 
 
 def test_material_review_does_not_preempt_replan() -> None:
