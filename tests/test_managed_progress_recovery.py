@@ -378,6 +378,8 @@ def test_prepared_writeback_lock_timeout_uses_released_generation_once(steward, 
     _, root = commands.native_goal_source(runtime, actor["goal_id"])
     acquire = execution_preparation.exclusive_mutation_file_lock
 
+    wait_budget = execution_preparation.CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS
+    assert wait_budget > 0
     timeouts = []
 
     @contextmanager
@@ -387,7 +389,7 @@ def test_prepared_writeback_lock_timeout_uses_released_generation_once(steward, 
             # first writeback must still yield immediately to that writer.
             assert path == execution_preparation.shadow_maintenance_lock_target(root, actor["goal_id"])
             timeouts.append(kwargs.get("timeout_seconds"))
-            if "timeout_seconds" not in kwargs:
+            if kwargs.get("timeout_seconds") == wait_budget:
                 # The unlocked wait succeeds, but the writer wins again
                 # when the original settlement retries admission.
                 with acquire(path, **kwargs) as locked:
@@ -413,7 +415,7 @@ def test_prepared_writeback_lock_timeout_uses_released_generation_once(steward, 
         turn = runtime.wait_for_turn(session_id=sid, turn_id=accepted["turn_id"], timeout_sec=45)
     failed, req = turn["response"]["native_loopx"], turn["loopx_request"]
     actor = req["actor"]
-    assert timeouts == [0, None, 0]
+    assert timeouts == [0, wait_budget, 0]
     assert failed["error_code"] == "lock_acquire_timeout"
     assert failed["journal_observation"]["recovery_decision"]["resume_from"] == "durable_writeback"
     saved = capture.read_bytes()
