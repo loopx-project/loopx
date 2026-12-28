@@ -19,8 +19,10 @@ def _automatic_review(steward, tmp_path, monkeypatch, provider):
     store, runtime, *_ = steward
     service, sid, owner, _ = _due_review(steward, tmp_path, monkeypatch, provider)
     agent, goal = owner["agent_id"], owner["goal_id"]
-    cli(runtime, "todo", "add", "--goal-id", goal, "--role", "agent", "--text", "Check the follow-up.",
-        "--claimed-by", agent, "--action-kind", "validate", "--execute")
+    followup = cli(
+        runtime, "todo", "add", "--goal-id", goal, "--role", "agent", "--text", "Check the follow-up.",
+        "--claimed-by", agent, "--action-kind", "validate", "--execute",
+    )["todo_id"]
     service.configure_continuation(sid, agent_id=agent, continue_goal=True)
     actor = service._request(sid, agent, "preview")["actor"]
     send = CodexAppServerAdapter.start_native_task_turn
@@ -30,14 +32,21 @@ def _automatic_review(steward, tmp_path, monkeypatch, provider):
         calls.append(policy["type"])
         send(adapter, prompt, sink, policy, **kwargs)
         data = prompt.split("Steward governance replan context (data):\n", 1)[1]
-        return {"message": json.dumps(_decision(json.JSONDecoder().raw_decode(data)[0]))}
+        decision = _decision(json.JSONDecoder().raw_decode(data)[0])
+        vision = json.loads(decision["agent_vision_json"])
+        vision["todo_delta"] = [f"retain:{followup}"]
+        return {"message": json.dumps({**decision, "agent_vision_json": json.dumps(vision)})}
 
     monkeypatch.setattr(CodexAppServerAdapter, "start_native_task_turn", answer)
     return service, sid, actor, calls
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_contended_review_finishes_original_write_once(steward, tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("error", ["lock_acquire_timeout", "stale_goal_authority"])
+def test_interrupted_review_finishes_original_write_once(steward, tmp_path, monkeypatch, provider, error):
+    from loopx.authority import register_authority_source
+    from loopx.capabilities.native_chat.managed_route import _reviewed_work
+    from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
     from loopx.capabilities.native_chat import managed_progress as progress
     from loopx.cli_commands import turn_run_once
     from loopx.file_lock import exclusive_file_lock
@@ -55,19 +64,43 @@ def test_contended_review_finishes_original_write_once(steward, tmp_path, monkey
         with exclusive_file_lock(index, operation="peer"), exclusive_file_lock(index, operation="write", timeout_seconds=0):
             pytest.fail("concurrent writer admitted")
 
+    lifetime = FirstPartyHostGoalAdmission.running_lifetime
+
+    def publish_material(admission, *, operation):
+        if operation == "turn_settlement_prepare":
+            register_authority_source(
+                registry_path=runtime.registry_path, goal_id=goal, source_id="candidate", source_ref=None,
+                source_kind="doc", role="proposed_design", freshness="current", owner_status="proposed",
+                gate_status="owner_review_pending", boundary="private_redacted", revision="1",
+                conflict_rule=None, topic="draft", dry_run=False,
+            )
+        return lifetime(admission, operation=operation)
+
     with monkeypatch.context() as patch:
-        patch.setattr(turn_run_once, "refresh_turn_candidate", contend)
+        if error == "lock_acquire_timeout":
+            patch.setattr(turn_run_once, "refresh_turn_candidate", contend)
+        else:
+            patch.setattr(FirstPartyHostGoalAdmission, "running_lifetime", publish_material)
         turn = finish(runtime, continuation.advance_idle_session(service, actor))
     failure = turn["response"]["native_loopx"]
-    assert failure["error_code"] == "lock_acquire_timeout"
+    assert failure["error_code"] == error
     path = turn_journal_path(root, goal_id=goal, turn_key=failure["resume_turn_key"])
     original = load_turn_journal(path)
     assert original["task_validation"]["ok"] and original["status"] == "in_progress"
     guard = continuation.check_continuation(service, actor, (), session=store.load_session(sid))[1]
     packet = guard["replan_action_packet"]
     facts = progress._settlement_facts(service, turn, failure, root, review=packet)
+    assert (facts["writeback_attempt"] is None) == (error == "stale_goal_authority")
+    assert not _reviewed_work(runtime, actor, turn)
+    if error == "stale_goal_authority":
+        for change in ({"effects": {**failure["effects"], "quota_spent": True}}, {"replayed": False},
+                       {"turn_start_capability_hook_dispatch": None}, {"agent_selection": {}}):
+            altered = {**facts, "failure": {**facts["failure"], **change}}
+            assert not service.admit(turn["loopx_request"], progress_settlement=altered)["resume_progress"]
     for change in ({"current_context": "stale"}, {"current_obligation": "different"}, {"pending_writeback": False},
-                   {"writeback_attempt": {**facts["writeback_attempt"], "effect_ref": "other"}},
+                   {"writeback_attempt": {"status": "prepared", "effect_ref": "other"}},
+                   {"inspection": {**facts["inspection"], "recorded_effects": {}}},
+                   {"failure": {**facts["failure"], "error_code": "goal_stopped"}},
                    {"observed_effects": {**facts["observed_effects"], "recorded": True}},
                    {"observed_effects": {}}, {"later": []}):
         assert not service.admit(turn["loopx_request"], progress_settlement={**facts, **change})["resume_progress"]
@@ -80,6 +113,8 @@ def test_contended_review_finishes_original_write_once(steward, tmp_path, monkey
     identity = original["plan"]["transaction"]["settlement_plan"]["identity"]
     rows = [r for r in map(json.loads, index.read_text().splitlines()) if r.get("settlement_identity") == identity]
     assert len(rows) == 2 and rows[-1]["classification"] == "quota_slot_spent"
+    retained, = saved["host_result"]["agent_vision"]["todo_delta"]
+    assert _reviewed_work(runtime, actor, turn) == {retained.removeprefix("retain:")}
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

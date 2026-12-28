@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { turnStartHookMutation } from "../capability_hooks.ts";
 import { blockedCloseout } from "./blocked_closeout.ts";
 /** Lower-bound observations of the original Turn, never new execution effects. */
 export interface RecordedTurnEffects {
@@ -52,6 +53,30 @@ export function reachedWriteback(observation: JsonObject): boolean {
     && decision.resume_from === "durable_writeback" && recorded.host_invoked === true
     && recorded.quota_spent === false && recorded.scheduler_acknowledged === false
     && isDeepStrictEqual(observation.completed_phases, ["host_execute", "typed_result", "validation"]);
+}
+
+export function interruptedInvocation(original: JsonObject): boolean {
+  return original.mode === "run_once" && original.effects_scope === "current_invocation"
+    && !["receipt", "status", "result_kind", "quota_slot_spend_count", "replayed", "settlement_result",
+         "dry_run", "execution_mode"].some(key => Object.hasOwn(original, key));
+}
+
+export function beforeWriteback(observation: JsonObject): boolean {
+  const decision = object(observation.recovery_decision);
+  return observation.journal_status === "in_progress" && reachedWriteback(observation)
+    && decision.action === "continue" && decision.can_continue === true && decision.reason === "resume_in_progress"
+    && object(observation.recorded_effects).state_written === false;
+}
+
+/** A registry change stopped a validated review before its first effect.
+ * Quota and the original Goal lifetime still have to admit the write. */
+export function interruptedReviewWrite(result: JsonObject, observation: JsonObject): boolean {
+  const effects = object(result.effects);
+  return interruptedInvocation(result) && !Object.hasOwn(result, "agent_selection")
+    && result.error_code === "stale_goal_authority" && beforeWriteback(observation)
+    && observation.scope === "original_turn" && observation.status === "observed" && effects.host_invoked === true
+    && effects.quota_spent === false && effects.scheduler_acknowledged === false
+    && typeof effects.state_written === "boolean" && effects.state_written === turnStartHookMutation(result, true);
 }
 
 export function preparedWriteback(observation: JsonObject): boolean {
