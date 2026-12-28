@@ -15,6 +15,8 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 import json
 import math
 import os
@@ -64,6 +66,35 @@ _BARE_SHA256_B = "b" * 64
 _BARE_SHA256_C = "c" * 64
 _BARE_SHA256_D = "d" * 64
 _TOLERANCE_SECONDS = 1e-9
+
+
+def validate_overhead_ratio(value: float) -> float:
+    if type(value) not in (int, float) or not 0 < value <= 1:
+        raise ValueError("max_overhead_ratio must be a finite ratio in (0, 1]")
+    return float(value)
+
+
+def _parse_ratio(text: str) -> float:
+    try:
+        ratio = validate_overhead_ratio(float(text))
+        if Decimal(text) != Decimal(str(ratio)):
+            raise ValueError("ratio would change when serialized")
+        return ratio
+    except (ValueError, InvalidOperation) as exc:
+        raise argparse.ArgumentTypeError(f"expected a decimal ratio in (0, 1]: {exc}") from exc
+
+
+def add_overhead_limit_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--max-overhead-ratio", type=_parse_ratio,
+        help="Inclusive limit on each measured overhead share in (0, 1], e.g. 0.10 for 10%%. "
+             "Omit for legacy strict <5%% comparisons.",
+    )
+
+
+def within_overhead_limit(part: float, total: float, limit: float) -> bool:
+    """Compare decimal measurements and integer counters without rounding their quotient."""
+    return Fraction(str(part)) <= Fraction(str(limit)) * Fraction(str(total))
 
 
 def _require_non_negative_finite(value: Any, label: str) -> float:
@@ -504,13 +535,14 @@ class ActiveClockLedger:
         total_tool_calls: int | None = None,
         control_plane_context_tokens: int | None = None,
         total_context_tokens: int | None = None,
-        max_overhead_ratio: float = DEFAULT_MAX_CONTROL_PLANE_OVERHEAD_RATIO,
+        max_overhead_ratio: float | None = None,
     ) -> dict[str, Any]:
-        """Compute verified active compute, remaining 8h budget, and 3D <5% control-plane overhead."""
+        """Compute verified active compute, remaining 8h budget, and 3D control-plane overhead."""
         min_active = _require_non_negative_int(min_active_compute_seconds, "min_active_compute_seconds")
-        max_ratio = _require_non_negative_finite(max_overhead_ratio, "max_overhead_ratio")
-        if max_ratio <= 0.0 or max_ratio > 1.0:
-            raise ValueError("max_overhead_ratio must be in (0, 1]")
+        max_ratio = (
+            DEFAULT_MAX_CONTROL_PLANE_OVERHEAD_RATIO if max_overhead_ratio is None
+            else validate_overhead_ratio(max_overhead_ratio)
+        )
 
         totals: dict[str, float] = {kind: 0.0 for kind in EXECUTION_INTERVAL_KINDS}
         epochs: list[str] = []
@@ -538,12 +570,18 @@ class ActiveClockLedger:
 
         def dimension(part: float | None, total: float | None) -> dict[str, Any]:
             # Compare before rounding. Missing measurements have no verdict.
-            ratio = part / float(total) if part is not None and total else None
+            ratio = within = None
+            if part is not None and total:
+                ratio = part / float(total)
+                within = (
+                    ratio < max_ratio if max_overhead_ratio is None
+                    else within_overhead_limit(part, total, max_ratio)
+                )
             return {
                 "numerator": part,
                 "denominator": round(total, 6) if total is not None else None,
                 "ratio": round(ratio, 6) if ratio is not None else None,
-                "within_limit": ratio < max_ratio if ratio is not None else None,
+                "within_limit": within,
             }
 
         def counters(metric: str, part: int | None, total: int | None) -> dict[str, Any]:
@@ -586,6 +624,7 @@ class ActiveClockLedger:
             "active_budget_met": active_budget_met,
             "control_plane_overhead": {
                 "max_overhead_ratio": max_ratio,
+                **({"overhead_comparison": "<="} if max_overhead_ratio is not None else {}),
                 **dimensions,
                 "all_dimensions_measured": all_dims_known,
                 "all_dimensions_within_limit": all_dims_within,
@@ -792,6 +831,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_sum = sub.add_parser("summarize", help="Validate and summarize a JSONL active-clock ledger.")
+    add_overhead_limit_argument(p_sum)
     p_sum.add_argument("--ledger", type=Path, required=True)
     p_sum.add_argument("--min-active-seconds", type=int, default=FORMAL_SLOT_MIN_ACTIVE_SECONDS)
     p_sum.add_argument("--control-plane-tool-calls", type=int, default=None)
@@ -820,6 +860,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ledger = ActiveClockLedger.open(args.ledger)
         payload = ledger.summarize(
             min_active_compute_seconds=args.min_active_seconds,
+            max_overhead_ratio=args.max_overhead_ratio,
             control_plane_tool_calls=args.control_plane_tool_calls,
             total_tool_calls=args.total_tool_calls,
             control_plane_context_tokens=args.control_plane_context_tokens,

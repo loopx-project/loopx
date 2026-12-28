@@ -222,6 +222,47 @@ topology; omitted behavior is unchanged. Select it only for new attempts and
 retain the setting in each arm's runtime receipt. It changes routing, not
 credentials, allowed ports, task input or feedback policy.
 
+## Checkpoint ABBA overhead limits
+
+Choose the limit before scheduling. For example, to allow up to 10% per slot
+on a baseline and Auto Fold pair, use the same arguments for planning and
+the deterministic smoke run.
+
+```bash
+uv run --extra test python -m benchmark.runtime.ckpt_ablation plan \
+  --checkpoint-sha256 "$SHA" --arm arm1_auto_fold --max-overhead-ratio 0.10
+uv run --extra test python -m benchmark.runtime.ckpt_ablation smoke \
+  --root "$BUNDLE" --expected-sha256 "$SHA" --output "$OUT" \
+  --arm arm1_auto_fold --max-overhead-ratio 0.10
+```
+
+The CLI and the Python `max_overhead_ratio` argument on `build_abba_schedule`
+and `run_ckpt_ablation` take a finite fraction in `(0, 1]`. Use
+decimals that round-trip through a JSON number. The plan digest binds the normalized ratio and the inclusive
+comparison. Repeat the same value with `--resume` (`0.100` equals `0.10`).
+Changing or dropping it requires a separate plan. Omission (Python `None`)
+preserves legacy plan identity, strict <5% comparisons and `*_under_5pct`
+fields for compatibility. Keep frozen receipts unchanged.
+
+For explicit limits, inspect `max_overhead_ratio`, `overhead_comparison` and
+`slots` in `ablation-summary.json`. Each slot must meet the limit separately
+for control seconds over active seconds, control tool steps over all tool
+steps and control token-steps over cumulative token-steps. Equality passes.
+The Markdown table shows weighted arm ratios. Check `over_limit_slots`
+for individual breaches even when a partner lacks data. Missing measurements
+remain unknown (`null` in the affected `*_within_limit` verdict absent a known
+breach). Only a complete schedule with full CLI coverage on all three axes can
+set `all_arms_three_dim_control_plane_verified` to true. Smoke measures wrapper
+time only. Overhead checks do not change paired scores or active budgets.
+
+For a separate interval diagnostic, pass the same option to
+`python -m benchmark.runtime.active_clock_ledger summarize --ledger "$LEDGER"`
+or pass `max_overhead_ratio` to `ActiveClockLedger.summarize`. The runner exposes
+an explicit ratio to the slot driver. The clock retains its own denominators
+(active plus control seconds, tool calls and context tokens). Its exit status
+checks active budget only. Read `control_plane_overhead` for the diagnostic,
+and use the ABBA report above for certification.
+
 ## Inert checkpoint capture
 
 This is a developer prerequisite for the [research checkpoint contract](../docs/architecture/rfcs/hierarchical-agent-stride-control-v0.md#77-research-state-branching-and-matched-continuation),

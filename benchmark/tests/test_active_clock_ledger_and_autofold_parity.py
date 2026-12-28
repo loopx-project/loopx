@@ -551,3 +551,31 @@ def test_overhead_unrounded_boundary_and_subset_exceeds_total(
         edge_ledger.summarize(control_plane_tool_calls=12, total_tool_calls=10)
     with pytest.raises(ValueError, match="control_plane_context_tokens cannot exceed total_context_tokens"):
         edge_ledger.summarize(control_plane_context_tokens=1000, total_context_tokens=500)
+
+
+def test_explicit_limit_uses_inclusive_clock_and_unrounded_counters(tmp_path, capsys):
+    path = tmp_path / "limits.jsonl"
+    ledger = ActiveClockLedger.open(path)
+    ledger.append_interval("active_compute", 0, 900)
+    ledger.append_interval("control_plane", 900, 1000)
+    before = path.read_bytes()
+    args = [
+        "summarize", "--ledger", str(path), "--min-active-seconds", "900",
+        "--control-plane-tool-calls", "1", "--total-tool-calls", "10",
+        "--control-plane-context-tokens", "100", "--total-context-tokens", "1000",
+    ]
+    for limit, expected in (("0.099", False), ("0.100", True), ("0.101", True)):
+        assert main([*args, "--max-overhead-ratio", limit]) == 0
+        overhead = json.loads(capsys.readouterr().out)["control_plane_overhead"]
+        assert overhead["max_overhead_ratio"] == float(limit)
+        assert overhead["overhead_comparison"] == "<="
+        assert overhead["all_dimensions_within_limit"] is expected
+        for name in ("wall_seconds", "tool_calls", "context_tokens"):
+            assert overhead[name]["within_limit"] is expected
+    partial = ledger.summarize(max_overhead_ratio=0.1)["control_plane_overhead"]
+    assert partial["all_dimensions_within_limit"] is None
+    breached = ledger.summarize(
+        max_overhead_ratio=0.1, control_plane_context_tokens=10**18 + 1, total_context_tokens=10**19,
+    )["control_plane_overhead"]
+    assert breached["all_dimensions_within_limit"] is False
+    assert path.read_bytes() == before

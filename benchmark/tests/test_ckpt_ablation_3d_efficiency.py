@@ -10,11 +10,12 @@ from benchmark.runtime.ckpt_ablation import (
 )
 
 
-def _study():
+def _study(limit=None):
     plan = build_abba_schedule(
         checkpoint_sha256="a" * 64,
         arm_ids=("arm0_baseline", "arm1_auto_fold"),
         slot_budget=SlotBudgetPolicy(),
+        max_overhead_ratio=limit,
     )
     slots = [
         dict(
@@ -330,3 +331,134 @@ def test_reverse_repeats_use_plan_indices_and_unrounded_token_counts():
     assert summary["arms"]["arm1_auto_fold"]["over_limit_slots"] == {
         "loopx_cli_context_token_steps_tax": [1, 8]
     }
+
+
+@pytest.mark.parametrize(
+    "field,boundary,axis",
+    [
+        ("control_plane_seconds", 720, "wall_clock_control_plane_tax"),
+        ("control_plane_tool_steps", 6, "loopx_cli_tool_step_tax"),
+        ("control_plane_token_steps", 800_000, "loopx_cli_context_token_steps_tax"),
+    ],
+)
+@pytest.mark.parametrize("index", range(4))
+def test_configured_limit_uses_each_slot_and_preserves_pairs(index, field, boundary, axis):
+    study = _study()
+    row = study["slot_results"][index]
+    row[field] = boundary
+    legacy = summarize_ablation_results(**study)
+    for limit, passed in ((0.099, False), (0.1, True), (0.101, True)):
+        study["plan"] = _study(limit)["plan"]
+        result = summarize_ablation_results(**study)
+        assert result["max_overhead_ratio"] == limit
+        assert result["overhead_comparison"] == "<="
+        assert result["all_arms_three_dim_control_plane_verified"] is passed
+        assert result["abba_pairs"] == legacy["abba_pairs"]
+        assert result["slots"][index][field] == boundary
+        assert "5pct" not in str(result)
+        arm = result["arms"][row["arm_id"]]
+        assert arm["over_limit_slots"] == ({} if passed else {axis: [index + 1]})
+        report = render_ablation_markdown(result)
+        assert "< 5%" not in report and str(limit) in report
+        if not passed:
+            assert f"{axis} at slots {index + 1}" in report
+
+    # A weighted arm ratio below the limit cannot clear a single breach.
+    study["plan"] = _study(0.1)["plan"]
+    row[field] += 1
+    arm = summarize_ablation_results(**study)["arms"][row["arm_id"]]
+    assert arm["over_limit_slots"] == {axis: [index + 1]}
+    assert arm["three_dim_overhead_status"] == "fail"
+    assert arm["control_plane_overhead_ratio"] < 0.1
+    assert arm["tool_call_efficiency"]["control_plane_tool_step_ratio"] < 0.1
+    assert arm["context_occupancy_efficiency"]["control_plane_token_steps_share"] < 0.1
+
+
+@pytest.mark.parametrize("coverage", ["unmeasured", "wrapper_only", "full_control_plane_cli"])
+def test_missing_partner_keeps_known_breach_and_unknown_cost(coverage):
+    study = _study(0.1)
+    measured, other = study["slot_results"][1:3]
+    other["control_plane_coverage_mode"] = coverage
+    del other["control_plane_tool_steps"]
+    arm = summarize_ablation_results(**study)["arms"]["arm1_auto_fold"]
+    assert arm["tool_call_efficiency"]["control_plane_tool_step_within_limit"] is None
+    assert arm["three_dim_overhead_status"] not in ("pass", "fail")
+    assert arm["three_dim_overhead_within_limit"] is None
+    measured.update(control_plane_seconds=721, control_plane_tool_steps=7, control_plane_token_steps=800_001)
+    arm = summarize_ablation_results(**study)["arms"]["arm1_auto_fold"]
+    assert arm["three_dim_overhead_status"] == "fail"
+    assert arm["tool_call_efficiency"]["control_plane_tool_step_ratio"] is None
+    assert arm["over_limit_slots"] == {
+        "wall_clock_control_plane_tax": [2],
+        "loopx_cli_tool_step_tax": [2],
+        "loopx_cli_context_token_steps_tax": [2],
+    }
+
+
+def test_limits_do_not_round_counts_or_upgrade_smoke_coverage():
+    study = _study(0.1)
+    row = study["slot_results"][1]
+    row.update(cumulative_token_steps=10**19, control_plane_token_steps=10**18)
+    assert summarize_ablation_results(**study)["all_arms_three_dim_control_plane_verified"]
+    row["control_plane_token_steps"] += 1
+    assert not summarize_ablation_results(**study)["all_arms_three_dim_control_plane_verified"]
+    study["evidence_tier"] = "deterministic_smoke"
+    result = summarize_ablation_results(**study)
+    assert not result["all_arms_three_dim_control_plane_verified"]
+    assert not result["arms"]["arm1_auto_fold"]["over_limit_slots"]
+
+
+@pytest.mark.parametrize("bad", [True, False, "0.1", 0, -0.01, 1.01, float("inf"), float("nan")])
+def test_invalid_overhead_limit(bad):
+    with pytest.raises(ValueError, match="max_overhead_ratio"):
+        _study(bad)
+
+
+def test_legacy_plan_and_explicit_upper_endpoint():
+    legacy = _study()
+    assert "max_overhead_ratio" not in legacy["plan"]
+    assert "< 5%" in render_ablation_markdown(summarize_ablation_results(**legacy))
+    assert _study(0.05)["plan"]["plan_sha256"] != legacy["plan"]["plan_sha256"]
+    for limit in (0.05, 1):
+        study = _study(limit)
+        for row in study["slot_results"]:
+            row.update(control_plane_seconds=limit * 7200, control_plane_tool_steps=int(limit * 60),
+                       control_plane_token_steps=int(limit * 8_000_000))
+        assert summarize_ablation_results(**study)["all_arms_three_dim_control_plane_verified"]
+
+
+def test_reject_policy_or_slot_from_another_plan():
+    study = _study(0.1)
+    study["plan"]["max_overhead_ratio"] = 0.101
+    with pytest.raises(ValueError, match="plan digest"):
+        summarize_ablation_results(**study)
+    study["plan"] = _study(0.101)["plan"]
+    study["slot_results"][0]["plan_sha256"] = _study(0.1)["plan"]["plan_sha256"]
+    with pytest.raises(ValueError, match="slot plan_sha256"):
+        summarize_ablation_results(**study)
+
+
+def test_plan_cli_validates_before_serialization(capsys):
+    import json
+    from benchmark.runtime.ckpt_ablation import main
+
+    args = ["plan", "--checkpoint-sha256", "a" * 64, "--max-overhead-ratio"]
+    for text in ("10%", "NaN", "1.1", "-0.1", "1e-400", "0.100000000000000001"):
+        with pytest.raises(SystemExit) as exc:
+            main([*args, text])
+        assert exc.value.code == 2
+        assert "--max-overhead-ratio" in capsys.readouterr().err
+    assert main([*args, "0.100"]) == 0
+    assert json.loads(capsys.readouterr().out) == build_abba_schedule(
+        checkpoint_sha256="a" * 64, max_overhead_ratio=0.1,
+    )
+
+
+def test_unmeasured_time_remains_unknown_unless_another_slot_fails():
+    study = _study(0.1)
+    del study["slot_results"][0]["control_plane_seconds"]
+    summary = summarize_ablation_results(**study)
+    assert summary["all_arms_control_plane_within_limit"] is None
+    assert "unknown" in render_ablation_markdown(summary)
+    study["slot_results"][1]["control_plane_seconds"] = 721
+    assert summarize_ablation_results(**study)["all_arms_control_plane_within_limit"] is False
