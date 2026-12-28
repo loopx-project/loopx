@@ -7,7 +7,7 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -30,6 +30,7 @@ from .joined_chat_speak_policy import (
     evaluate_joined_chat_event,
     joined_chat_policy_store_path,
     materialize_joined_chat_route,
+    protected_joined_chat_message_ids,
 )
 from .goal_channel_operation import (
     handle_goal_channel_operation_callback,
@@ -1083,6 +1084,7 @@ def run_lark_event_collector(
     self_message_skipped_count = 0
     joined_fast_track_count = 0
     joined_speak_request_count = 0
+    joined_pruned_ambient_count = 0
     routed_chat_ids: set[str] = set()
     try:
         # Callback-only collection shares the existing callback/recovery owner;
@@ -1177,6 +1179,15 @@ def run_lark_event_collector(
                 if "create_time_tz" not in enriched
                 else None
             )
+            dynamic_max_ambient: int | None = None
+            dynamic_protected_ids: Collection[str] = ()
+            if route.get("dynamic_joined") is True:
+                configured_cap = int(joined_policy.get("max_ambient_events_per_chat") or 0)
+                if configured_cap > 0 and joined_store_path is not None:
+                    protected_ids = protected_joined_chat_message_ids(joined_store_path, chat_id)
+                    if protected_ids is not None:
+                        dynamic_max_ambient = configured_cap
+                        dynamic_protected_ids = protected_ids
             result = ingest_lark_event_inbox(
                 project=config["project"],
                 config_path=route["event_inbox_config_ref"],
@@ -1190,9 +1201,12 @@ def run_lark_event_collector(
                 ],
                 live_received_at_ms=received_at_ms,
                 execute=True,
+                max_ambient_events=dynamic_max_ambient,
+                protected_message_ids=dynamic_protected_ids,
             )
             if int(result.get("accepted_count") or 0) == 0:
                 continue
+            joined_pruned_ambient_count += int(result.get("pruned_ambient_count") or 0)
             captured_count += 1
             routed_chat_ids.add(chat_id)
             verified_count += int(enriched.get("reply_context_verified") is True)
@@ -1294,6 +1308,7 @@ def run_lark_event_collector(
         result["joined_chats_dynamic_route_count"] = len(dynamic_routes_by_chat)
         result["joined_chats_fast_track_count"] = joined_fast_track_count
         result["joined_chats_speak_request_count"] = joined_speak_request_count
+        result["joined_chats_pruned_ambient_count"] = joined_pruned_ambient_count
     if not config["collect_messages"]:
         result["collect_messages"] = False
     if callbacks_enabled:

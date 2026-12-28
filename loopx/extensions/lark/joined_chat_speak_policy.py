@@ -103,6 +103,8 @@ def _validate_message_id(message_id: str | None) -> str:
 
 
 MAX_PROPOSED_INTENT_CHARS = 400
+DEFAULT_MAX_AMBIENT_EVENTS_PER_CHAT = 500
+MAX_AMBIENT_EVENTS_PER_CHAT_LIMIT = 10000
 
 
 def _normalize_intent(intent: str | None) -> str:
@@ -160,6 +162,7 @@ def parse_joined_chats_policy(
             "read_only_alert_chat_ids": [],
             "exclude_chat_ids": [],
             "allow_proactive_speak_requests": True,
+            "max_ambient_events_per_chat": 0,
             "reply_template": {},
         }
     if not isinstance(raw, Mapping):
@@ -174,6 +177,7 @@ def parse_joined_chats_policy(
         "read_only_alert_chat_ids",
         "exclude_chat_ids",
         "allow_proactive_speak_requests",
+        "max_ambient_events_per_chat",
         "reply_template",
     }
     unknown = set(raw) - allowed_fields
@@ -189,6 +193,23 @@ def parse_joined_chats_policy(
     allow_proactive = raw.get("allow_proactive_speak_requests", True)
     if not isinstance(allow_proactive, bool):
         raise ValueError("collector joined_chats_policy.allow_proactive_speak_requests must be a boolean")
+    default_max_ambient = (
+        DEFAULT_MAX_AMBIENT_EVENTS_PER_CHAT
+        if enabled and mode == JOINED_CHAT_MODE_OBSERVE_ALL
+        else 0
+    )
+    raw_max_ambient = raw.get("max_ambient_events_per_chat", default_max_ambient)
+    if (
+        isinstance(raw_max_ambient, bool)
+        or not isinstance(raw_max_ambient, int)
+        or raw_max_ambient < 0
+        or raw_max_ambient > MAX_AMBIENT_EVENTS_PER_CHAT_LIMIT
+    ):
+        raise ValueError(
+            "collector joined_chats_policy.max_ambient_events_per_chat must be an integer between 0 and "
+            f"{MAX_AMBIENT_EVENTS_PER_CHAT_LIMIT}"
+        )
+    max_ambient_events_per_chat = raw_max_ambient
 
     def _id_list(key: str, pattern: re.Pattern[str]) -> list[str]:
         items = raw.get(key) or []
@@ -243,12 +264,43 @@ def parse_joined_chats_policy(
         "read_only_alert_chat_ids": read_only_alert_chat_ids,
         "exclude_chat_ids": exclude_chat_ids,
         "allow_proactive_speak_requests": allow_proactive,
+        "max_ambient_events_per_chat": max_ambient_events_per_chat,
         "reply_template": reply_tpl,
     }
 
 
 def _policy_lock_path(store_path: Path) -> Path:
     return store_path.with_name(f".{store_path.name}.lock")
+
+
+def protected_joined_chat_message_ids(
+    store_path: Path, chat_id: str
+) -> frozenset[str] | None:
+    """Return message IDs protected from ambient retention pruning, or None if unreadable."""
+    cleaned_chat_id = str(chat_id or "").strip()
+    if not store_path.is_file():
+        return frozenset()
+    try:
+        state = _load_store(store_path)
+    except ValueError:
+        return None
+    protected: set[str] = set()
+    row = state["chats"].get(cleaned_chat_id)
+    if isinstance(row, Mapping):
+        for field in ("approved_message_ids", "ack_pending_message_ids"):
+            for mid in row.get(field) or ():
+                if isinstance(mid, str) and mid.strip():
+                    protected.add(mid.strip())
+    for req in state["requests"]:
+        if (
+            isinstance(req, Mapping)
+            and req.get("chat_id") == cleaned_chat_id
+            and req.get("status") == "pending"
+        ):
+            mid = str(req.get("message_id") or "").strip()
+            if mid:
+                protected.add(mid)
+    return frozenset(protected)
 
 
 def _empty_store() -> dict[str, Any]:

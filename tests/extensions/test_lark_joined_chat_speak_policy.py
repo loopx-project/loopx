@@ -2079,3 +2079,146 @@ def test_reopen_request_id_stays_unique_across_history_pruning_and_blocks_stale_
 
     status = inspect_joined_chat_speak_status(store_path)
     assert [row["request_id"] for row in status["pending_requests"]] == [reopened_id]
+
+
+def test_joined_chats_policy_validates_max_ambient_events_per_chat(tmp_path: Path) -> None:
+    from loopx.extensions.lark.joined_chat_speak_policy import (
+        DEFAULT_MAX_AMBIENT_EVENTS_PER_CHAT,
+        MAX_AMBIENT_EVENTS_PER_CHAT_LIMIT,
+        parse_joined_chats_policy,
+    )
+
+    project = _init_git_project(tmp_path)
+    base_raw = {
+        "enabled": True,
+        "mode": "observe_all_joined",
+        "inbox_root": ".loopx/inbox/joined-chats",
+        "reply_template": {
+            "bot_app_id": "cli_testbot001",
+            "bot_open_id": "ou_bot0000000001",
+            "bot_display_name": "SyntheticBot",
+            "sender_profile": "synthetic-bot",
+        },
+    }
+    defaulted = parse_joined_chats_policy(
+        base_raw, root=project, collector_profile="synthetic-bot", schema_version="lark_event_collector_config_v1"
+    )
+    assert defaulted["max_ambient_events_per_chat"] == DEFAULT_MAX_AMBIENT_EVENTS_PER_CHAT
+
+    disabled = parse_joined_chats_policy(
+        None, root=project, collector_profile="synthetic-bot", schema_version="lark_event_collector_config_v1"
+    )
+    assert disabled["max_ambient_events_per_chat"] == 0
+
+    explicit_zero = parse_joined_chats_policy(
+        {**base_raw, "max_ambient_events_per_chat": 0},
+        root=project,
+        collector_profile="synthetic-bot",
+        schema_version="lark_event_collector_config_v1",
+    )
+    assert explicit_zero["max_ambient_events_per_chat"] == 0
+
+    for bad in (-1, True, "500", MAX_AMBIENT_EVENTS_PER_CHAT_LIMIT + 1):
+        with pytest.raises(ValueError, match="max_ambient_events_per_chat"):
+            parse_joined_chats_policy(
+                {**base_raw, "max_ambient_events_per_chat": bad},
+                root=project,
+                collector_profile="synthetic-bot",
+                schema_version="lark_event_collector_config_v1",
+            )
+
+
+def test_collector_enforces_bounded_ambient_retention_for_dynamic_joined_chats(tmp_path: Path) -> None:
+    from loopx.extensions.lark.event_collector_runtime import run_lark_event_collector
+    from loopx.extensions.lark.joined_chat_speak_policy import (
+        joined_chat_route_key,
+        protected_joined_chat_message_ids,
+    )
+
+    project = _init_git_project(tmp_path)
+    cfg = _write_collector_fixture(
+        project,
+        joined_chats_policy={
+            "enabled": True,
+            "mode": "observe_all_joined",
+            "inbox_root": ".loopx/inbox/joined-chats",
+            "max_ambient_events_per_chat": 2,
+            "reply_template": {
+                "bot_app_id": "cli_testbot001",
+                "bot_open_id": "ou_bot0000000001",
+                "bot_display_name": "SyntheticBot",
+                "sender_profile": "synthetic-bot",
+            },
+        },
+    )
+    chat_id = "oc_ambientcap001"
+    store_path = joined_chat_policy_store_path(project, ".loopx/inbox/joined-chats")
+    # Register a pending proactive speak request targeting om_amb_0001 so it stays protected.
+    req = request_speak_grant(
+        store_path,
+        chat_id=chat_id,
+        trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+        message_id="om_amb_0001",
+        proposed_intent="Highlight matching fix",
+        execute=True,
+    )
+    assert req["ok"] is True
+    assert protected_joined_chat_message_ids(store_path, chat_id) == frozenset({"om_amb_0001"})
+
+    events = [
+        {
+            "schema_version": "lark_event_inbox_event_v0",
+            "event_id": f"evt_amb_{idx}",
+            "message_id": f"om_amb_{idx:04d}",
+            "create_time": str(1734150000000 + idx * 1000),
+            "chat_id": chat_id,
+            "sender_type": "user",
+            "sender_id": "ou_member_0001",
+            "content": json.dumps({"text": f"ambient update {idx}"}),
+            "mentions": [],
+        }
+        for idx in range(1, 6)
+    ]
+    events.insert(
+        2,
+        {
+            "schema_version": "lark_event_inbox_event_v0",
+            "event_id": "evt_mention_01",
+            "message_id": "om_mention_0001",
+            "create_time": "1734150002500",
+            "chat_id": chat_id,
+            "sender_type": "user",
+            "sender_id": "ou_member_0002",
+            "content": json.dumps({"text": "@SyntheticBot check this"}),
+            "mentions": [{"id": {"open_id": "ou_bot0000000001"}, "name": "SyntheticBot"}],
+        },
+    )
+    fake_cli = tmp_path / "fake-lark-cli-retention"
+    fake_cli.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "args = sys.argv[1:]\n"
+        "if 'event' in args and 'consume' in args:\n"
+        f"    for row in {events!r}:\n"
+        "        print(json.dumps(row, ensure_ascii=False), flush=True)\n"
+        "elif 'auth' in args:\n"
+        "    print(json.dumps({'app_id': 'cli_testbot001'}))\n",
+        encoding="utf-8",
+    )
+    fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
+    summary = run_lark_event_collector(
+        project=project,
+        config_path=cfg,
+        lark_cli_executable=str(fake_cli),
+    )
+    assert summary["captured_count"] == 6
+    assert summary["joined_chats_pruned_ambient_count"] == 3
+    route_dir = project / ".loopx/inbox/joined-chats" / joined_chat_route_key(chat_id)
+    surviving = sorted(p.stem for p in route_dir.glob("om_*.json"))
+    # om_amb_0001 (protected pending speak request) + om_mention_0001 (@Bot) + om_amb_0005 (newest ambient)
+    # survive while oldest unprotected ambient files (0002, 0003, 0004) are pruned to satisfy cap=2.
+    assert surviving == ["om_amb_0001", "om_amb_0005", "om_mention_0001"]
+
+    # Fail-closed: corrupt policy store must return None and disable pruning rather than risk deleting approved messages.
+    store_path.write_text("{invalid json", encoding="utf-8")
+    assert protected_joined_chat_message_ids(store_path, chat_id) is None
