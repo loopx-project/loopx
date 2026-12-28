@@ -277,7 +277,7 @@ def _finalize_candidate_and_build_result(
         host_name=host_name,
         allow_completion=bool((report_work or managed_completion or steward_advancement) and not governance_work),
     )
-    return as_dict(built), may_correct
+    return built, may_correct
 
 
 def _remediation_raw_reply_matches_turn(
@@ -1147,7 +1147,9 @@ def execute_steward_turn(
             normalize_advancement=normalize_advancement,
             normalize_report=normalize_report,
         )
-        if built.get("result_kind") != raw_kind:
+        from ...control_plane.turn_driver.host_candidate import DowngradedHostResult
+
+        if built.get("result_kind") != raw_kind and not isinstance(built, DowngradedHostResult):
             return None
         if managed_turn or steward_advancement:
             managed_answer = _managed_answer(built)

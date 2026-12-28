@@ -78,6 +78,8 @@ from .host_recovery import (
     assess_host_recovery, record_host_dispatch,
 )
 from .host_candidate import (
+    DowngradedHostResult,
+    missing_evidence_downgrade_reason,
     HOST_RESULT_EVIDENCE_LIMITS as HOST_RESULT_EVIDENCE_LIMITS,
     TEXT_LIMITS,
     LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION as LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION,
@@ -788,23 +790,26 @@ def _correct_host_result(
     host_runner: LocalChatHostRunner,
     *,
     completion_lifecycle_configured: bool,
+    downgrade_reason: str | None = None,
 ) -> dict[str, Any]:
     def can_correct(candidate: Mapping[str, Any]) -> bool:
         return candidate.get("turn_key") == request.get("turn_key") and (
             completion_lifecycle_configured or candidate.get("result_kind") != LoopXTurnResultKind.VALIDATED_COMPLETION.value
         )
 
-    unsupported_result_kind = _host_wait_classification(result) == "unsupported_host_result_kind"
+    wait_kind = _host_wait_classification(result)
+    unsupported_result_kind = wait_kind == "unsupported_host_result_kind"
+    missing_evidence_guidance = missing_evidence_downgrade_reason(result, downgrade_reason=downgrade_reason)
     if (
-        (validation.get("ok") and not unsupported_result_kind)
+        (validation.get("ok") and not unsupported_result_kind and not missing_evidence_guidance)
         or host_runner.remediate_contract is None
         or not can_correct(result)
     ):
         return validation
     # Keep the original failure (or normalized wait) until a correction passes.
     rejected = result
-    reason = RESULT_KIND_GUIDANCE if unsupported_result_kind else "; ".join(
-        validation.get("errors") or ["host result validation failed"]
+    reason = RESULT_KIND_GUIDANCE if unsupported_result_kind else (
+        missing_evidence_guidance or "; ".join(validation.get("errors") or ["host result validation failed"])
     )
     for attempt in range(1, MAX_HOST_RESULT_CORRECTIONS + 1):
         guidance = host_result_contract_retry_remediation({
@@ -824,13 +829,17 @@ def _correct_host_result(
             break
         if not isinstance(corrected, Mapping) or not can_correct(corrected):
             break
-        rejected = corrected
-        if _host_wait_classification(corrected) in ("unsupported_host_result_kind", "no_typed_host_result"):
+        corrected_guidance = missing_evidence_downgrade_reason(corrected)
+        rejected = dict(corrected)
+        if _host_wait_classification(rejected) in ("unsupported_host_result_kind", "no_typed_host_result"):
             reason = f"Return a complete JSON object. {RESULT_KIND_GUIDANCE}"
+            continue
+        if corrected_guidance:
+            reason = corrected_guidance
             continue
         revalidated = validate_loopx_turn_host_result(
             validation_plan,
-            corrected,
+            rejected,
             completion_lifecycle_configured=completion_lifecycle_configured,
             from_journal=False,
         )
@@ -911,6 +920,7 @@ def _host_result_stage(
     )
     stored_session_digest = None
     candidate = None
+    downgrade_reason = None
     checked_role_receipt: tuple[dict[str, Any], dict[str, Any]] | None = None
     if "typed_result" not in completed_phases:
         journal.pop("host_session_candidate", None)
@@ -1018,6 +1028,7 @@ def _host_result_stage(
                 pinned_session=pinned_session, rejected_launch=rejected_launch,
             )
         value = host_observation["value"]
+        downgrade_reason = value.downgrade_reason if isinstance(value, DowngradedHostResult) else None
         if isinstance(value, HostResultWithStoredSession):
             stored_session_digest = value.native_session_sha256
         candidate = value.candidate if isinstance(value, HostResultWithSessionCandidate) else None
@@ -1039,6 +1050,7 @@ def _host_result_stage(
         validation = _correct_host_result(
             validation_plan, request, result, validation, host_runner,
             completion_lifecycle_configured=completion_lifecycle_configured,
+            downgrade_reason=downgrade_reason,
         )
     # Keep the bound readback as its own typed fact: the caller that settles
     # the hold needs to know whether this launch proved it applied the bound,
