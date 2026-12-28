@@ -21,6 +21,7 @@ from ..effect_program import (
     interpret_turn_result_packet,
     settlement_result_payload,
 )
+from ..goals.turn_publication import turn_publication_scope
 from ..goals.first_party_host_admission import (
     FirstPartyHostGoalAdmission,
     FirstPartyHostRuntimeRejected,
@@ -1930,7 +1931,10 @@ def run_loopx_turn_once(
         if terminal is not None:
             return finish_recovery(terminal)
 
-        with settlement_admission() if settlement_admission is not None else nullcontext():
+        with (
+            settlement_admission() if settlement_admission is not None else nullcontext(),
+            turn_publication_scope(goal_admission, recovering=recovery_decision is not None),
+        ):
             settled = _typed_settlement_stage(
                 plan,
                 result,

@@ -234,4 +234,86 @@ example : let r := [Change.stop, .resume].foldl applyChange {}
           admits r 0 = false ∧ admits r 1 = true := by decide
 
 end GoalLifetime
+
+namespace Publication
+
+-- One source and Goal ID. 'first' is a ghost lower bound on all tickets
+-- in this lifetime. A pin spans every synchronous effect through its receipt.
+structure Store where
+  generation : Nat := 0
+  first : Nat := 0
+  stopped : Bool := false
+  present : Bool := true
+  pins : List Nat := []
+  deriving DecidableEq
+
+inductive Op where
+  | stop | resume | delete | create
+  | enter (ticket : Nat) -- one previously admitted step
+  | leave (ticket : Nat) -- completion or quiescent crash
+
+def offset (s : Store) : Nat := if s.stopped then 1 else 0
+
+def run (s : Store) : Op → Store
+  | .stop => if s.present && !s.stopped then
+      {s with generation := s.generation + 1, stopped := true} else s
+  | .resume => {s with stopped := false}
+  | .delete => if s.stopped && s.pins.isEmpty then
+      {s with first := s.generation, stopped := false, present := false} else s
+  | .create => {s with present := true}
+  | .enter t => if s.present && s.generation == t + offset s
+      then {s with pins := t :: s.pins} else s
+  | .leave t => {s with pins := s.pins.erase t}
+
+def Safe (s : Store) : Prop :=
+  s.first + offset s ≤ s.generation ∧
+  ∀ t ∈ s.pins, s.first ≤ t
+
+theorem preserve (s : Store) (op : Op) (h : Safe s) : Safe (run s op) := by
+  cases op with
+  | leave t => exact ⟨h.1, fun x hx => h.2 x (List.erase_subset hx)⟩
+  | create => exact h
+  | resume => exact ⟨Nat.le_trans (Nat.le_add_right _ _) h.1, h.2⟩
+  | delete =>
+    simp only [run]
+    split
+    · rename_i guard
+      simp at guard
+      simp [Safe, offset, guard.2]
+    · exact h
+  | stop =>
+    simp only [run]
+    split
+    · exact ⟨Nat.succ_le_succ (Nat.le_trans (Nat.le_add_right _ _) h.1), h.2⟩
+    · exact h
+  | enter t =>
+    simp only [run]
+    split
+    · rename_i guard
+      simp at guard
+      have bound := h.1
+      exact ⟨bound, List.forall_mem_cons.mpr ⟨by change s.first ≤ t; omega, h.2⟩⟩
+    · exact h
+
+theorem everySchedule (ops : List Op) (s : Store) (h : Safe s) :
+    Safe (ops.foldl run s) := by
+  induction ops generalizing s with
+  | nil => exact h
+  | cons op _ ih => exact ih _ (preserve s op h)
+
+theorem noLatePublish (ops : List Op) (t : Nat) (pin : t ∈ (ops.foldl run {}).pins) :
+    (ops.foldl run {}).first ≤ t :=
+  (everySchedule ops {} (by simp [Safe, offset])).2 t pin
+
+theorem deletionBlocked (s : Store) (t : Nat) (pin : t ∈ s.pins) :
+    run s .delete = s := by
+  have ne : s.pins ≠ [] := by intro e; simp [e] at pin
+  simp [run, ne]
+
+example : ([Op.stop, .delete, .create, .enter 0].foldl run {}).pins = [] := by decide
+example : ([Op.enter 0, .stop, .delete, .create].foldl run {}).first = 0 := by decide
+example : ([Op.enter 0, .stop, .enter 0, .leave 0, .delete].foldl run {}).pins = [0] := by decide
+example : ([Op.stop, .enter 0, .leave 0, .delete, .create, .enter 1].foldl run {}).pins = [1] := by decide
+
+end Publication
 end CrashRecovery

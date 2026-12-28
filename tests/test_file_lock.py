@@ -947,3 +947,23 @@ def test_lock_holder_machine_id_survives_dhcp_hostname_drift(
     )
     assert file_lock.lock_holder_liveness(target)[0] == file_lock.LOCK_HOLDER_FOREIGN_HOST
     file_lock.lock_holder_machine_id.cache_clear()
+
+
+def test_publication_readers_exclude_deletion_until_last_release(tmp_path: Path) -> None:
+    import os
+    from loopx.file_lock import try_exclusive_file_lock, try_shared_file_lock
+
+    target = tmp_path / "publication"
+    with try_shared_file_lock(target) as first:
+        assert first is not None
+        with try_shared_file_lock(target) as second:
+            if os.name == "posix":
+                assert second is not None
+            with try_exclusive_file_lock(target) as writer:
+                assert writer is None
+        with try_exclusive_file_lock(target) as writer:
+            assert writer is None
+    with try_exclusive_file_lock(target) as writer:
+        assert writer is not None
+        with try_shared_file_lock(target) as late:
+            assert late is None
