@@ -20,7 +20,7 @@ from test_original_task_entry import (
     "bound-contract", "legacy-contract", "persistent-contract",
     "delayed", "delayed-choice", "delayed-auth", "delayed-auth-choice", "observed-quota", "repeated-quota",
     "selected-quota", "selected-contract", "selected-timeout", "rejected-retry", "retry-contract",
-    "single", "repaired", "alternate", "ambiguous", "stale", "selection-race", "retained", "independent", "new-wait", "manual", "resume-choice", "resume-one",
+    "single", "repaired", "alternate", "peer-log", "ambiguous", "stale", "selection-race", "retained", "independent", "new-wait", "manual", "resume-choice", "resume-one",
     "choose-after-wait", "choose-after-limit", "recovered-limit", "choose-after-gate", "all-waits", "single-after-wait", "single-after-gate",
     "selection-gap", "selection-gap-intervening", "legacy-choice-gate", "resume-changed", "resume-reselected", "resume-agent",
 ])
@@ -262,6 +262,26 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         return {"message": json.dumps({"todo_id": chosen})}
 
     monkeypatch.setattr(CodexAppServerAdapter, "start_native_task_turn", answer)
+
+    if mode == "peer-log":
+        from loopx.control_plane import effect_runtime
+        from loopx.rollout_event_log import append_rollout_event, build_rollout_event, rollout_event_log_path
+
+        send = effect_runtime.effect_runtime_request
+        observations = []
+
+        def race(method, params, **kwargs):
+            if method == "todo.quota_planning.project" and dispatches and dispatches[-1][1] == "readOnly":
+                # Every guarded read after selection races a real, unrelated append.
+                # Retrying the whole read cannot reach the writable dispatch.
+                observations.append(len(dispatches))
+                append_rollout_event(rollout_event_log_path(runtime, "cart-repair"), build_rollout_event(
+                    goal_id="cart-repair", agent_id="peer", event_kind="evidence_log_read",
+                    status="completed", summary=f"Independent observation {len(observations)}.",
+                ))
+            return send(method, params, **kwargs)
+
+        monkeypatch.setattr(effect_runtime, "effect_runtime_request", race)
 
     if mode == "selection-race":
         from loopx.cli_commands import turn_action_selection
@@ -892,7 +912,7 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         return
     assert first_done["status"] == "completed", first_done.get("error")
     first_native = first_done["response"]["native_loopx"]
-    assert first_native["status"] == "committed", first_native
+    assert first_native.get("status") == "committed", first_native
     assert first_native["result_kind"] == "validated_progress", first_native
     assert first_native["effects"]["quota_spent"] is True
 
@@ -917,6 +937,8 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     assert dispatches[0][0] and len({thread for thread, _ in dispatches}) == 1
     expected = ["workspaceWrite"] if mode == "single" else ["readOnly", "workspaceWrite"]
     assert [scope for _, scope in dispatches] == expected * 2
+    if mode == "peer-log":
+        assert set(observations) == {1, 3}
 
 
 def _check_selection_gap_evidence(controller, failed, direct, monkeypatch):
