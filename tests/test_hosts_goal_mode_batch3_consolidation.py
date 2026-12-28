@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import importlib.util
 from importlib.util import resolve_name
 import json
 import os
@@ -166,7 +165,7 @@ def test_legacy_batch3_packages_are_thin_forwarding_shims_only() -> None:
             ), f"{pkg_name}/{py_name} does not delegate to {target_prefix}: {imported}"
 
 
-def test_agy_and_dsh_canonical_surfaces_and_compat_launcher(tmp_path: Path) -> None:
+def test_agy_and_dsh_canonical_surfaces_and_compat_launcher(tmp_path: Path, staged_core: Path) -> None:
     cmd = agy.build_antigravity_launchd_command(
         goal_id="g1",
         agent_id="a1",
@@ -217,14 +216,6 @@ def test_agy_and_dsh_canonical_surfaces_and_compat_launcher(tmp_path: Path) -> N
     assert compat_run.returncode == 0, compat_run.stderr
     assert json.loads(compat_run.stdout)["result_kind"] == "validated_progress"
 
-    spec = importlib.util.spec_from_file_location(
-        "batch3_core_prepare", REPO_ROOT / "packages" / "loopx-core" / "prepare.py"
-    )
-    assert spec is not None and spec.loader is not None
-    prepare_mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(prepare_mod)
-
-    staged = prepare_mod.prepare_core_source(tmp_path / "core-stage")
     for rel in (
         "loopx/agy_goal_mode/__init__.py",
         "loopx/agy_goal_mode/host_runtime.py",
@@ -243,7 +234,7 @@ def test_agy_and_dsh_canonical_surfaces_and_compat_launcher(tmp_path: Path) -> N
         "loopx/hosts/dsh/host_failure_map.py",
         "loopx/hosts/dsh/turn_host_adapter.py",
     ):
-        assert (staged / rel).is_file(), rel
+        assert (staged_core / rel).is_file(), rel
 
 
 def _build_pre_consolidation_stub_wheel(out_dir: Path) -> Path:

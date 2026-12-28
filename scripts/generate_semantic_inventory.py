@@ -18,6 +18,7 @@ from collections.abc import Mapping
 import json
 from pathlib import Path
 import sys
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -46,10 +47,18 @@ REGISTRY_RELATIVE = "loopx/semantics/vocabulary_v0.json"
 
 
 def load_semantic_registry(path: Path) -> dict:
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate semantic registry key {key!r}")
+            result[key] = value
+        return result
+
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
-        raise DevelopmentProbeError(f"cannot read semantic registry: {path}") from error
+        payload = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+    except (OSError, ValueError) as error:
+        raise DevelopmentProbeError(f"cannot read semantic registry: {path}: {error}") from error
     if not isinstance(payload, dict) or not isinstance(payload.get("vocabularies"), dict):
         raise DevelopmentProbeError(f"semantic registry has no vocabularies map: {path}")
     return payload

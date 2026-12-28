@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools==83.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "loopx-capability-material-lifecycle"
+dynamic = ["version", "dependencies"]
+description = "Backup-safe material inventory, ranked-entry rebuild, and bounded rerank workflows for matching LoopX Core."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "LICENSE-MIT"]
+
+[tool.setuptools.dynamic]
+version = {file = "VERSION"}
+dependencies = {file = "requires-core.txt"}
+
+[tool.setuptools.packages.find]
+include = [
+    "loopx",
+    "loopx.capabilities.material_lifecycle",
+    "loopx.control_plane.capabilities",
+]
+
+[tool.setuptools.package-data]
+"loopx.control_plane.capabilities" = ["material_wave_ranking.ts"]

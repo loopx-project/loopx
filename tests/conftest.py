@@ -132,6 +132,14 @@ def pytest_configure(config):
     config.stash[_CLEANUP_FAILURES] = []
 
 
+@pytest.fixture(scope="session")
+def staged_core(tmp_path_factory):
+    """Read-only source shared by package boundary checks in this pytest run."""
+    from tests.test_core_distribution import _prepare_module
+
+    return _prepare_module().prepare_core_source(tmp_path_factory.mktemp("core") / "source")
+
+
 @pytest.fixture
 def case_mktemp(request, tmp_path_factory):
     """Create a named temporary directory owned by the current test case."""
