@@ -22,6 +22,7 @@ def decision_context_configuration_descriptor() -> dict[str, Any]:
 
 DECISION_CONTEXT_CATALOG_ENTRY: dict[str, Any] = {
     "id": "decision-context",
+    "requires_network": False,
     "origin": "builtin",
     "visibility": "public",
     "provider_id": "loopx-core",

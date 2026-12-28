@@ -93,6 +93,7 @@ _COMPATIBILITY_COMMANDS = [
 
 ISSUE_FIX_CATALOG_ENTRY: dict[str, Any] = {
     "id": "issue-fix",
+    "requires_network": False,
     "origin": "builtin",
     "visibility": "public",
     "provider_id": "loopx-core",

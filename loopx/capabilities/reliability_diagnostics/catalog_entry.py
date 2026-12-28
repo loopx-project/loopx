@@ -17,6 +17,7 @@ _README = "loopx/capabilities/reliability_diagnostics/README.md"
 
 RELIABILITY_DIAGNOSTICS_CATALOG_ENTRY: dict[str, Any] = {
     "id": CAPABILITY_ID,
+    "requires_network": False,
     "origin": "builtin",
     "visibility": "public",
     "provider_id": "loopx-core",

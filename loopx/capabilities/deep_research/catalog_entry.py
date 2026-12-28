@@ -68,6 +68,7 @@ def research_workflows_installed(*, builtin_cli_present: bool | None = None) -> 
 
 DEEP_RESEARCH_CATALOG_ENTRY: dict[str, Any] = {
     "id": "deep-research",
+    "requires_network": True,
     "origin": "builtin",
     "visibility": "public",
     "provider_id": "loopx-core",

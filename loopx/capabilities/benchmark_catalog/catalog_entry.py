@@ -98,6 +98,7 @@ def benchmark_toolkit_installed(
 
 BENCHMARK_TOOLKIT_CATALOG_ENTRY: dict[str, Any] = {
     "id": "benchmark-toolkit",
+    "requires_network": False,
     "origin": "builtin",
     "visibility": "public",
     "provider_id": "loopx-core",

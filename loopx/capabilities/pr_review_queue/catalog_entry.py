@@ -49,6 +49,7 @@ def pull_request_review_installed(*, builtin_cli_present: bool | None = None) ->
 
 PR_REVIEW_CATALOG_ENTRY: dict[str, Any] = {
     "id": "pull-request-review",
+    "requires_network": True,
     "origin": "builtin",
     "visibility": "public",
     "provider_id": "loopx-core",

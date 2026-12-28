@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from loopx import cli_runtime, help_surface
-from loopx.capabilities.catalog import domain_pack_capability_observations
+from loopx.capabilities.catalog import build_capability_registry, domain_pack_capability_observations
 from loopx.control_plane import domain_pack_manifest as adapter
 
 
@@ -258,6 +258,43 @@ def test_clean_room_byoc_operator_template_manifest_and_fail_closed_hardening() 
     assert "cli_tool_forbidden_field" in hardened_codes
 
 
+@pytest.mark.parametrize(
+    ("declaration", "zero_egress", "violation"),
+    [
+        ({}, True, "byoc_zero_egress_builtin_capability_network_unattested"),
+        ({"requires_network": 0}, True, "byoc_zero_egress_builtin_capability_network_unattested"),
+        ({"requires_network": "false"}, True, "byoc_zero_egress_builtin_capability_network_unattested"),
+        ({"requires_network": True}, True, "byoc_zero_egress_builtin_capability_requires_network"),
+        ({"requires_network": False}, True, None),
+        ({}, False, None),
+    ],
+)
+def test_registry_preserves_network_evidence_for_domain_pack_qualification(
+    declaration: dict[str, object], zero_egress: bool, violation: str | None,
+) -> None:
+    registry = build_capability_registry()
+    record = registry.get("change-quality-qualification")
+    record.pop("requires_network", None)
+    record["id"] = "sample-builtin"
+    registry.register_capability(record | declaration)
+    observations = domain_pack_capability_observations(registry)
+    manifest = _sample_manifest(builtin_capabilities=[{"capability_id": "sample-builtin", "required": True}])
+    # Isolate the environment switch from the manifest's own enforcement.
+    manifest["byoc_policy"]["zero_egress_required"] = False
+    manifest["external_event_ledger"]["zero_egress_required"] = False
+    receipt = adapter.qualify_domain_pack_execution(
+        manifest,
+        env={"LOOPX_BYOC_ZERO_EGRESS": "1" if zero_egress else "0"},
+        byoc_guard={"ready": True, "reason": "loopback_only", "telemetry_suppressed": True},
+        mounted_verify_tree_packs=[],
+        available_capabilities=["sample.operator.run"],
+        registered_capabilities=observations,
+    )
+    assert receipt["zero_egress_enforced"] is zero_egress
+    assert receipt["qualified"] is (violation is None)
+    assert [item["code"] for item in receipt["violations"]] == ([] if violation is None else [violation])
+
+
 def test_builtin_capabilities_live_registry_qualification_and_zero_egress_enforcement() -> None:
     observations = domain_pack_capability_observations()
     assert len(observations) >= 20
@@ -377,7 +414,8 @@ def test_reserved_core_cli_commands_cover_live_core_cli_surface() -> None:
             if isinstance(value, str) and cmd_re.fullmatch(value):
                 core_commands.add(value)
     for group in help_surface.COMMAND_GROUPS:
-        items = group.get("commands", ()) if isinstance(group, dict) else group[1]
+        items = group["commands"]
+        assert isinstance(items, list)
         for item in items:
             raw = (
                 item.get("name") or item.get("command")

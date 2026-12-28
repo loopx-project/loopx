@@ -1242,11 +1242,15 @@ by TypeScript `loopx/control_plane/domain_pack/manifest.ts`
   without creating a parallel capability registry. Outer callers project the
   authoritative `CapabilityRegistry` via
   `loopx.capabilities.catalog.domain_pack_capability_observations()` into
-  compact, path-free `registered_capabilities` observations; TypeScript
-  `qualifyDomainPackExecution` remains the sole qualification owner and fails
-  closed on missing registry proofs, missing/unready required built-ins,
-  extension origin spoofing, `local_path` leakage, or network-requiring
-  built-ins under `LOOPX_BYOC_ZERO_EGRESS=1`.
+  compact, path-free `registered_capabilities` observations. TypeScript
+  `qualifyDomainPackExecution` checks registry evidence, built-in origin,
+  readiness of required capabilities and the absence of private paths.
+  Under zero egress, each referenced built-in must declare
+  `requires_network: false` in its own catalog entry. The adapter omits
+  missing or non-boolean declarations so qualification rejects them as
+  unattested. An explicit `true` identifies a network dependency. The
+  declaration covers local composition only. Providers still enforce
+  network and execution restrictions.
 - **Non-escalating Authority & Clean-Room Reference:**
   Every manifest requires `grants_goal_authority: false` and
   `grants_merge_authority: false`. Both `domain_state_projection` and

@@ -5,6 +5,7 @@ from typing import Any
 
 REWARD_MEMORY_CATALOG_ENTRY: dict[str, Any] = {
     "id": "reward-memory",
+    "requires_network": False,
     "origin": "builtin",
     "visibility": "public",
     "provider_id": "loopx-core",

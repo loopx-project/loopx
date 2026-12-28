@@ -5,6 +5,7 @@ from typing import Any
 
 VALUE_CONNECTORS_CATALOG_ENTRY: dict[str, Any] = {
     "id": "value-connectors",
+    "requires_network": True,
     "origin": "builtin",
     "visibility": "public",
     "provider_id": "loopx-core",

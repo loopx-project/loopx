@@ -519,19 +519,6 @@ def render_capability_detail_markdown(payload: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-# Built-in capabilities that require external network access and therefore
-# fail closed when composed into a LOOPX_BYOC_ZERO_EGRESS=1 DomainPack.
-NETWORK_REQUIRING_BUILTIN_CAPABILITIES: frozenset[str] = frozenset(
-    {
-        "connector-registry",
-        "deep-research",
-        "external-evidence-research",
-        "pull-request-review",
-        "value-connectors",
-    }
-)
-
-
 def domain_pack_capability_observations(
     registry: CapabilityRegistry | None = None,
 ) -> list[dict[str, str | bool]]:
@@ -545,21 +532,16 @@ def domain_pack_capability_observations(
     for record in resolved.records():
         provider_state = record.get("provider_state")
         ps = provider_state if isinstance(provider_state, Mapping) else {}
-        cap_id = str(record["id"])
-        explicit_network = record.get("requires_network")
-        requires_network = (
-            bool(explicit_network)
-            if isinstance(explicit_network, bool)
-            else cap_id in NETWORK_REQUIRING_BUILTIN_CAPABILITIES
-        )
-        observations.append(
-            {
-                "capability_id": cap_id,
-                "origin": str(record["origin"]),
-                "installed": bool(ps.get("installed", False)),
-                "enabled": bool(ps.get("enabled", False)),
-                "ready": bool(ps.get("ready", False)),
-                "requires_network": requires_network,
-            }
-        )
+        observation: dict[str, str | bool] = {
+            "capability_id": str(record["id"]),
+            "origin": str(record["origin"]),
+            "installed": bool(ps.get("installed", False)),
+            "enabled": bool(ps.get("enabled", False)),
+            "ready": bool(ps.get("ready", False)),
+        }
+        # Omission preserves unknown network requirements for the TypeScript owner.
+        requires_network = record.get("requires_network")
+        if isinstance(requires_network, bool):
+            observation["requires_network"] = requires_network
+        observations.append(observation)
     return observations
