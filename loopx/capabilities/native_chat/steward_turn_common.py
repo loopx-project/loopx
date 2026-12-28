@@ -24,6 +24,7 @@ from ...control_plane.work_items.delivery_outcome import DeliveryOutcome
 
 if TYPE_CHECKING:
     from ...chat.runtime import ChatRuntimeAdapter
+    from .turn_release import SteeringWrites
     from .steward_monitor import StewardMonitor
     from .steward_monitor_turns import (
         StewardControllerProtocol as _MonitorControllerProtocol,
@@ -188,6 +189,9 @@ class StewardManagedProtocol(Protocol):
 
 class StewardControllerProtocol(Protocol):
     """Outer Chat controller surface consumed by StewardTurnHost."""
+
+    @property
+    def steering_writes(self) -> SteeringWrites: ...
 
     @property
     def registry_path(self) -> Path | None: ...

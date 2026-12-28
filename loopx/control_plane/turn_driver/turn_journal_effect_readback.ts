@@ -68,11 +68,11 @@ export function beforeWriteback(observation: JsonObject): boolean {
     && object(observation.recorded_effects).state_written === false;
 }
 
-/** A registry change stopped a validated review before its first effect.
+/** A registry change stopped a validated Turn before its first effect.
  * Quota and the original Goal lifetime still have to admit the write. */
-export function interruptedReviewWrite(result: JsonObject, observation: JsonObject): boolean {
+export function interruptedTurnWrite(result: JsonObject, observation: JsonObject): boolean {
   const effects = object(result.effects);
-  return interruptedInvocation(result) && !Object.hasOwn(result, "agent_selection")
+  return interruptedInvocation(result)
     && result.error_code === "stale_goal_authority" && beforeWriteback(observation)
     && observation.scope === "original_turn" && observation.status === "observed" && effects.host_invoked === true
     && effects.quota_spent === false && effects.scheduler_acknowledged === false
@@ -84,6 +84,39 @@ export function preparedWriteback(observation: JsonObject): boolean {
   return observation.journal_status === "in_progress" && reachedWriteback(observation)
     && decision.action === "continue" && decision.can_continue === true && decision.reason === "resolve_prepared_effect"
     && object(observation.recorded_effects).state_written === null;
+}
+
+export function recoverableWrite(facts: JsonObject, effectId: string, {unprepared = false, allowReceipt = false} = {}): boolean {
+  // Core restores a missing refresh event from the original run. A run alone
+  // never authorizes another write, a different binding or a second debit.
+  const receiptOnly = allowReceipt && facts.pending_writeback === false;
+  const attempt = object(facts.writeback_attempt);
+  return (unprepared || (attempt?.status === "prepared" && attempt.effect_ref === effectId + "#durable_writeback"))
+    && isDeepStrictEqual(facts.observed_effects, {
+      writeback: "writeback_missing", spend: "receipt_missing", recorded: false,
+      phase: receiptOnly ? "settlement_pending" : "open",
+      run: receiptOnly ? {settlement_identity: facts.identity} : null,
+    });
+}
+
+export function unpreparedWrite(result: JsonObject, inspection: JsonObject, facts: JsonObject): boolean {
+  return interruptedTurnWrite(result, object(result.journal_observation)) && beforeWriteback(inspection)
+    && inspection.last_recovery === null && facts.writeback_attempt === null;
+}
+
+/** Both resuming the original review and considering a changed basis need the
+ * same proof that the original validated result has no durable effects. */
+export function pendingReviewWrite(result: JsonObject, inspection: JsonObject, facts: JsonObject, effectId: string): boolean {
+  const original = object(result.journal_observation);
+  const unprepared = unpreparedWrite(result, inspection, facts);
+  const effects = object(result.effects), hook = turnStartHookMutation(result, true);
+  const contended = result.error_code === "lock_acquire_timeout" && preparedWriteback(original)
+    && preparedWriteback(inspection) && effects.host_invoked === null && effects.quota_spent === null
+    && effects.scheduler_acknowledged === null && hook !== null && effects.state_written === (hook ? true : null);
+  return original.scope === "original_turn" && original.status === "observed"
+    && interruptedInvocation(result) && !Object.hasOwn(result, "agent_selection")
+    && !Object.hasOwn(result, "host_failure") && !Object.hasOwn(result, "scheduler") && (contended || unprepared)
+    && facts.pending_writeback === true && recoverableWrite(facts, effectId, {unprepared});
 }
 
 export function reachedSpend(observation: JsonObject): boolean {
