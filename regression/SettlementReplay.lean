@@ -36,6 +36,12 @@ def Retained (i : IndexObservation) : Prop :=
   | none => i.reserved = 0
   | some digest => i.present = true ∧ i.observed = some digest ∧ i.reserved ≤ i.bytes
 
+-- With the reserved prefix already validated, opening a missing file
+-- adds no bytes. Supplying a missing line terminator adds exactly one LF.
+def OpeningOnly (i : IndexObservation) (prefixLF endsLF : Bool) : Prop :=
+  (i.original = none ∧ i.bytes = 0) ∨
+  (i.reserved ≠ 0 ∧ prefixLF = false ∧ i.bytes = i.reserved + 1 ∧ endsLF = true)
+
 -- Reject a conflicting publication even after any number of lost receipts.
 def replay (debit : Terms) (visible : Bool) : List Event → Option Bool
   | [] => some visible

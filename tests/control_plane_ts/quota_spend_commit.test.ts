@@ -1000,6 +1000,51 @@ test("native spend crash before append can still repair an unchanged index", asy
   assert.equal((await readFile(receipt.index_path, "utf8")).trim().split("\n").length, 1);
 });
 
+for (const prefix of ["", '{"label":"原"}']) {
+  test(`opened ${prefix ? "separator" : "empty file"} permits only its original or current preview`, async (t) => {
+    const root = await tempRuntime(t);
+    const runs = join(root, "goals", goalId, "runs");
+    const index = join(runs, "index.jsonl");
+    await mkdir(runs, { recursive: true });
+    if (prefix) await writeFile(index, prefix);
+    const original = await quotaSpendIndexDigest(index);
+    const params = request(root, { expected_index_digest: original });
+    const { path } = await killSpend(params, "opened");
+    const opened = await quotaSpendIndexDigest(index);
+    assert.notEqual(opened, original);
+    assert.equal(await readFile(index, "utf8"), prefix ? prefix + "\n" : "");
+    const prepared = await readFile(path, "utf8");
+
+    async function reject(observation: string | null) {
+      const before = await readFile(index, "utf8");
+      const retry = await evaluateQuotaSpendCommit({ ...params, expected_index_digest: observation });
+      assert.equal(retry.status, "conflict");
+      assert.equal(retry.reason_code, "index_digest_conflict");
+      assert.equal(retry.index_digest, await quotaSpendIndexDigest(index));
+      assert.equal(await readFile(index, "utf8"), before);
+      assert.equal(await readFile(path, "utf8"), prepared);
+    }
+
+    await reject("sha256:" + "a".repeat(64));
+    const winner = await evaluateQuotaSpendCommit(request(root, {
+      effect_id: "quota-spend-other",
+      generated_at: "2026-08-25T12:01:00+08:00",
+      expected_index_digest: opened,
+    }));
+    assert.equal(winner.status, "written");
+    await reject(original);
+    await reject(opened);
+    const before = await readFile(index, "utf8");
+    const refreshed = { ...params, expected_index_digest: await quotaSpendIndexDigest(index) };
+    assert.equal((await evaluateQuotaSpendCommit(refreshed)).status, "repaired");
+    const repaired = await readFile(index, "utf8");
+    assert(repaired.startsWith(before));
+    assert.equal(JSON.parse(repaired.slice(before.length)).quota_spend_commit.effect_id, params.effect_id);
+    assert.equal((await evaluateQuotaSpendCommit(params)).status, "replayed");
+    assert.equal(await readFile(index, "utf8"), repaired);
+  });
+}
+
 test("prepared transaction repairs partial artifacts exactly once", async (t) => {
   const runtimeRoot = await tempRuntime(t);
   const params = request(runtimeRoot);

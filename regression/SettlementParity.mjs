@@ -21,6 +21,9 @@ function emit(node, names = operands) {
   if (ts.isParenthesizedExpression(node)) return emit(node.expression, names);
   const atom = names.get(node.getText());
   if (atom) return atom;
+  if (ts.isPrefixUnaryExpression(node) && node.operator === K.ExclamationToken) {
+    return '(!' + emit(node.operand, names) + ')';
+  }
   if (ts.isConditionalExpression(node)) {
     return '(if ' + emit(node.condition, names) + ' then ' + emit(node.whenTrue, names)
       + ' else ' + emit(node.whenFalse, names) + ')';
@@ -28,6 +31,13 @@ function emit(node, names = operands) {
   assert(ts.isBinaryExpression(node), "unsupported operand");
   if (node.operatorToken.kind === K.GreaterThanEqualsToken) {
     return '(decide (' + emit(node.left, names) + ' ≥ ' + emit(node.right, names) + '))';
+  }
+  if (node.operatorToken.kind === K.GreaterThanToken) {
+    return '(decide (' + emit(node.left, names) + ' > ' + emit(node.right, names) + '))';
+  }
+  if (node.operatorToken.kind === K.PlusToken) {
+    assert.equal(node.getText(), "expected + 1");
+    return '(' + emit(node.left, names) + ' + 1)';
   }
   const op = operators.get(node.operatorToken.kind);
   assert(op, "unsupported operator");
@@ -80,6 +90,59 @@ theorem guardParity (d : Terms) (q : Retry) :
   assert.doesNotMatch(output, /sorryAx|declaration uses 'sorry'/);
   console.log(output.trim());
 }
+
+// Scope: ordinary unexpired preparations with no torn-row restoration.
+// The native tests exercise the surrounding I/O.
+function preparedConflict(file) {
+  const owners = file.statements.filter(s => ts.isFunctionDeclaration(s)
+    && s.name?.text === "recoverReceiptArtifacts");
+  assert.equal(owners.length, 1);
+  const clauses = [];
+  function visit(n) {
+    if (ts.isIfStatement(n) && n.expression.getText() === 'receipt.status === "prepared"') {
+      assert(ts.isBlock(n.thenStatement));
+      assert(ts.isBlock(n.parent) && n.parent.parent.elseStatement === n.parent);
+      assert.equal(n.parent.parent.expression.getText(), "match");
+      const [prefix, prepared] = n.parent.statements;
+      assert.equal(prefix.getText(), "assertReceiptIndexPrefix(contract, receipt, scan);");
+      assert.equal(prepared, n);
+      const names = new Map([
+        ["indexConflict(request, scan.indexDigest)", "(!tsCurrent preview actual)"],
+        ["receipt.expected_index_bytes", "i.reserved"], ["receipt.expected_index_digest", "i.original"],
+        ["scan.byteLength", "i.bytes"], ["scan.endsWithNewline", "endsLF"],
+        ["scan.prefixEndsWithNewline", "prefixLF"], ["request.expectedIndexDigest", "preview"],
+        ["expired", "false"], ["indexRepaired", "false"],
+        ["null", "none"], ["0", "0"], ["1", "1"],
+      ]);
+      for (const stmt of n.thenStatement.statements) {
+        if (ts.isIfStatement(stmt)) {
+          assert(!stmt.elseStatement && ts.isReturnStatement(stmt.thenStatement));
+          assert.equal(stmt.thenStatement.expression.getText(), "conflict");
+          assert.equal(names.get("conflict"), "(!tsCurrent preview actual)");
+          clauses.push(emit(stmt.expression, names));
+          break;
+        }
+        bindConst(stmt, names);
+      }
+    }
+    ts.forEachChild(n, visit);
+  }
+  visit(owners[0]);
+  assert.equal(clauses.length, 1);
+  return clauses[0];
+}
+
+function bindConst(s, names) {
+  assert(ts.isVariableStatement(s) && (s.declarationList.flags & ts.NodeFlags.Const));
+  const ds = s.declarationList.declarations;
+  assert.equal(ds.length, 1);
+  assert(ts.isIdentifier(ds[0].name));
+  const name = ds[0].name.text;
+  assert(!names.has(name));
+  names.set(name, emit(ds[0].initializer, names));
+  return name;
+}
+
 // The scan and decoder supply safe byte counts and nullable digest identities.
 // Check the two guard functions, not the scanner, call sites or crash recovery.
 function extractIndex(text) {
@@ -103,12 +166,7 @@ function extractIndex(text) {
   ]);
   const statements = body("assertReceiptIndexPrefix", ["contract", "receipt", "scan"], 4);
   for (const [j, name] of ["expectedBytes", "expectedDigest", "prefixMatches"].entries()) {
-    const s = statements[j];
-    assert(ts.isVariableStatement(s) && (s.declarationList.flags & ts.NodeFlags.Const));
-    const ds = s.declarationList.declarations;
-    assert.equal(ds.length, 1);
-    assert.equal(ds[0].name.getText(), name);
-    names.set(name, emit(ds[0].initializer, names));
+    assert.equal(bindConst(statements[j], names), name);
   }
   const reject = statements[3];
   assert(ts.isIfStatement(reject) && !reject.elseStatement && ts.isBlock(reject.thenStatement));
@@ -128,10 +186,10 @@ function extractIndex(text) {
   const current = emit(guard.expression, new Map([
     ["request.expectedIndexDigest", "preview"], ["currentDigest", "actual"], ["null", "none"],
   ]));
-  return { retained, current };
+  return { retained, current, blocked: preparedConflict(file) };
 }
 
-function checkIndex({retained, current}) {
+function checkIndex({retained, current, blocked}) {
   const input = model + `
 open SettlementReplay
 def tsRetains (i : IndexObservation) : Bool := ${retained}
@@ -143,6 +201,24 @@ theorem retainedParity (i : IndexObservation) :
 theorem currentParity (preview actual : Option Nat) :
     tsCurrent preview actual = true ↔ preview = actual := by
   simp [tsCurrent]
+def tsBlocked (i : IndexObservation) (preview actual : Option Nat) (prefixLF endsLF : Bool) : Bool :=
+  ${blocked}
+theorem preparedParity (i : IndexObservation) (preview actual : Option Nat) (prefixLF endsLF : Bool) :
+    tsBlocked i preview actual prefixLF endsLF = false ↔
+      preview = actual ∨ (preview = i.original ∧ OpeningOnly i prefixLF endsLF) := by
+  rcases i with ⟨reserved, _ | digest, bytes, present, observed⟩ <;>
+    simp [tsBlocked, tsCurrent, OpeningOnly] <;> grind
+theorem extraRowBlocksStale (i : IndexObservation) (preview actual : Option Nat)
+    (prefixLF endsLF : Bool) (stale : preview ≠ actual) (extra : i.reserved + 1 < i.bytes) :
+    tsBlocked i preview actual prefixLF endsLF = true := by
+  cases h : tsBlocked i preview actual prefixLF endsLF with
+  | true => rfl
+  | false =>
+    have permitted := (preparedParity i preview actual prefixLF endsLF).mp h
+    simp [OpeningOnly, stale] at permitted
+    omega
+#print axioms extraRowBlocksStale
+#print axioms preparedParity
 #print axioms retainedParity
 #print axioms currentParity
 `;
@@ -155,6 +231,10 @@ const transaction = readFileSync("loopx/control_plane/quota/accounting_artifact_
 checkIndex(extractIndex(transaction));
 assert.throws(() => extractIndex(transaction.replace("if (!prefixMatches)", "if (prefixMatches)")));
 for (const [from, to] of [
+  ["receipt.expected_index_digest === null && scan.byteLength === 0", "scan.byteLength === 0"],
+  ["!scan.prefixEndsWithNewline", "scan.prefixEndsWithNewline"],
+  ["scan.byteLength === expected + 1", "scan.byteLength >= expected + 1"],
+  ["request.expectedIndexDigest !== receipt.expected_index_digest ||", "request.expectedIndexDigest !== request.expectedIndexDigest ||"],
   ["expectedBytes === 0", "expectedBytes === expectedBytes"],
   ["scan.byteLength >= expectedBytes", "scan.byteLength >= 0"],
   ["scan.prefixDigestAtCheckBytes === expectedDigest", "expectedDigest === expectedDigest"],
