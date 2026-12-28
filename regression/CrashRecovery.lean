@@ -1,0 +1,100 @@
+import Std
+
+namespace CrashRecovery
+
+-- One immutable Goal lifetime, Turn and effect key. Calls from either worker
+-- can be delayed indefinitely. Their snapshots need not be fresh or truthful.
+structure State where
+  epoch : Nat := 0
+  live : Bool := true
+  writes : Nat := 0
+  debits : Nat := 0
+  receipt : Bool := false
+  deriving DecidableEq
+
+inductive Event where
+  | rotate
+  | retire
+  | crash
+  | loseReceipt
+  | repair (sameEffect : Bool)
+  | write (ticket : Nat) (sameActor : Bool) (observedWrites : Nat)
+  | spend (sameEffect sameTerms : Bool) (observedDebits : Nat)
+
+-- The owner serializes commits for this key. Previously authorized writeback
+-- survives lease rotation; only its matching debit can finish. A retired Goal
+-- cannot authorize new work. sameEffect denotes the original Turn, actor
+-- and effect reference. sameTerms binds the charged count and source.
+-- These are inputs from identity checks outside this model.
+-- A process crash loses no durable business rows.
+def step (s : State) : Event → State
+  | .rotate => {s with epoch := s.epoch + 1}
+  | .retire => {s with live := false}
+  | .crash => s
+  | .loseReceipt => {s with receipt := false}
+  | .repair same => if s.live && same && s.debits == 1 then {s with receipt := true} else s
+  | .write ticket same _ =>
+    if s.live && same && ticket == s.epoch && s.writes == 0 then
+      {s with writes := s.writes + 1}
+    else s
+  | .spend same terms _ =>
+    if s.live && same && terms && s.writes == 1 && s.debits == 0 then
+      {s with debits := s.debits + 1}
+    else s
+
+def Safe (s : State) : Prop :=
+  s.writes ≤ 1 ∧ s.debits ≤ s.writes ∧ (s.receipt = true → s.debits = 1)
+
+-- Audit at the point of each effect, not against the final owner after rotation.
+def Authorized (s : State) (e : Event) (t : State) : Prop :=
+  (t.writes > s.writes → s.live = true ∧ ∃ seen, e = .write s.epoch true seen) ∧
+  (t.debits > s.debits → s.live = true ∧ s.writes = 1 ∧ ∃ seen, e = .spend true true seen) ∧
+  (s.receipt = false → t.receipt = true → s.live = true ∧ s.debits = 1 ∧ e = .repair true)
+
+theorem advance (s : State) (e : Event) (h : Safe s) :
+    Safe (step s e) ∧ Authorized s e (step s e) := by
+  cases e <;> simp [step, Safe, Authorized] at * <;> grind
+
+def Audit : State → List Event → Prop
+  | s, [] => Safe s
+  | s, e :: rest => Safe s ∧ Authorized s e (step s e) ∧ Audit (step s e) rest
+
+theorem everySchedule (events : List Event) (s : State) (h : Safe s) : Audit s events := by
+  induction events generalizing s with
+  | nil => exact h
+  | cons e rest ih =>
+    have proof := advance s e h
+    exact ⟨h, proof.2, ih _ proof.1⟩
+
+theorem fromEmpty (events : List Event) : Audit {} events :=
+  everySchedule events {} (by simp [Safe])
+
+-- Conditional progress only: a matching retry and repair must actually run.
+theorem finish (s : State) (h : Safe s) (live : s.live = true) (written : s.writes = 1) :
+    let t := step (step s (.spend true true 0)) (.repair true)
+    t.debits = 1 ∧ t.receipt = true := by
+  have bound := h.2.1
+  have casesDebit : s.debits = 0 ∨ s.debits = 1 := by omega
+  rcases casesDebit with zero | one <;> simp [step, *]
+
+-- A request sent before retirement can arrive afterwards. Even replay
+-- and receipt repair must not create new durable effects for that Goal.
+theorem retired (s : State) (h : s.live = false) (e : Event) :
+    (step s e).writes = s.writes ∧ (step s e).debits = s.debits ∧
+    (step s e).live = false ∧ ((step s e).receipt = true → s.receipt = true) := by
+  cases e <;> simp [step, h]
+
+-- Negative control: accepting a cached zero in place of a serialized
+-- read permits both competing recoveries to charge the very same key.
+private def staleSpend (s : State) (seen : Nat) : State :=
+  if s.live && s.writes == 1 && seen == 0 then {s with debits := s.debits + 1}
+  else s
+
+example : (staleSpend (staleSpend {writes := 1} 0) 0).debits = 2 := by decide
+
+-- A delayed writer may not reuse an earlier generation after rotation.
+example : ([Event.rotate, .crash, .write 0 true 0].foldl step {}).writes = 0 := by decide
+example : ([Event.write 0 true 0, .spend true true 0, .loseReceipt,
+    .crash, .spend true true 0, .repair true].foldl step {}).debits = 1 := by decide
+
+end CrashRecovery
