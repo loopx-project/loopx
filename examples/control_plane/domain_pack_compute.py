@@ -20,7 +20,14 @@ from loopx.capabilities.explore.result_log import (
 COMPUTE_BUILTINS = ("explore", "benchmark-toolkit", "performance-diagnosis")
 
 
-def _receipt(trial: dict[str, Any], *, stale: bool = False) -> dict[str, Any]:
+def paired_receipt(
+    trial: dict[str, Any],
+    *,
+    metric_node_id: str = "pipeline.cost",
+    metric: str = "additions",
+    unit: str = "operations",
+    stale: bool = False,
+) -> dict[str, Any]:
     gates = [
         {
             "gate_id": arm,
@@ -31,9 +38,9 @@ def _receipt(trial: dict[str, Any], *, stale: bool = False) -> dict[str, Any]:
         for arm, passed in trial["checks"].items()
     ]
     return build_acceptance_metric_efficiency_receipt(
-        metric_node_id="pipeline.cost",
-        metric="additions",
-        unit="operations",
+        metric_node_id=metric_node_id,
+        metric=metric,
+        unit=unit,
         higher_is_better=False,
         turn_index=0,
         candidate_ref=trial["candidate_ref"],
@@ -86,13 +93,13 @@ def run_compute(
         )
         assert good["checks"] == {"baseline": True, "candidate": True}
         assert bad["checks"] == {"baseline": True, "candidate": False}
-        stale = _receipt(good, stale=True)
+        stale = paired_receipt(good, stale=True)
         assert not stale["ratchet_eligible"] and stale["mismatched_gate_ids"] == [
             "baseline",
             "candidate",
         ]
         assert stale["metric_trajectory_point"]["status"] == "diagnostic_only"
-        failed_base = _receipt(
+        failed_base = paired_receipt(
             {**good, "checks": {"baseline": False, "candidate": True}}
         )
         assert not failed_base["ratchet_eligible"]
@@ -103,7 +110,7 @@ def run_compute(
         events = [node]
         statuses = {}
         for trial in (good, bad):
-            receipt = _receipt(trial)
+            receipt = paired_receipt(trial)
             point = receipt["metric_trajectory_point"]
             passed = trial["mode"] == "prefix"
             assert point["status"] == ("promoted" if passed else "diagnostic_only")

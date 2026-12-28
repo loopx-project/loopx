@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any, Never
 
 from loopx.capabilities import reliability_diagnostics as diagnostics
@@ -19,7 +22,7 @@ from loopx.capabilities.reward_memory.application import (
     execute_reward_memory_recall,
 )
 
-BUILTINS = ("decision-context", "reward-memory", "reliability-diagnostics")
+BUILTINS = ("decision-context", "reward-memory", "reliability-diagnostics", "benchmark-toolkit")
 GOAL = "goal:sample"
 OBSERVED = "2026-09-01T12:00:10Z"
 REVIEW = "2026-09-01T12:06:00Z"
@@ -38,6 +41,7 @@ class LocalFeedback:
     def retrieve(self, **request: Any) -> ContextProviderRetrieval:
         hits = []
         for revision in (1, 2):
+            summary = RULE if revision == 2 else "Reuse earlier approvals."
             record = {
                 "schema_version": REWARD_MEMORY_ACTIVE_RECORD_SCHEMA_VERSION,
                 "candidate_ref": f"feedback:{revision}",
@@ -45,12 +49,12 @@ class LocalFeedback:
                 "corpus_id": CORPUS,
                 "scope": {**SCOPE, "surface_ids": [SURFACE], "revision_ref": f"revision:{revision}"},
                 "lifecycle": {"state": "active"},
-                "content_summary": RULE if revision == 2 else "Reuse earlier approvals.",
+                "content_summary": summary,
             }
             hits.append(
                 ContextProviderItem(
                     resource_ref=f"{LOCATION}/{revision}",
-                    summary=record["content_summary"],
+                    summary=summary,
                     content=json.dumps(record),
                     score=1.0,
                 )
@@ -207,9 +211,10 @@ def evaluate_replay(
     """The fixed oracle trace alone scores the operator. Diagnostics never steer it."""
     revision = f"revision:{ledger['revision']}"
     claim = recall(revision)
-    decision = {"goal_id": GOAL, "decision_id": f"decision:{ledger['digest'][:16]}"}
+    decision_id = f"decision:{ledger['digest'][:16]}"
     evidence = build_decision_evidence_packet(
-        **decision,
+        goal_id=GOAL,
+        decision_id=decision_id,
         observed_at=OBSERVED,
         recalled_claims=[claim],
         changed_facts=[
@@ -224,7 +229,8 @@ def evaluate_replay(
     )
     option = {"option_id": "option:replay", "summary": "Check approval freshness."}
     proposal = build_decision_proposal(
-        **decision,
+        goal_id=GOAL,
+        decision_id=decision_id,
         evidence_packet_ref=evidence["packet_ref"],
         observed_at=OBSERVED,
         review_at=REVIEW,
@@ -237,7 +243,8 @@ def evaluate_replay(
     for run, trace in enumerate((observed, defective)):
         status = "verified" if trace == expected else "refuted"
         outcome = build_decision_outcome_receipt(
-            **decision,
+            goal_id=GOAL,
+            decision_id=decision_id,
             proposal_packet_ref=proposal["packet_ref"],
             recorded_at=REVIEW,
             review_at=REVIEW,
@@ -263,4 +270,54 @@ def evaluate_replay(
         "feedback": claim["claim_id"],
         "outcomes": results,
         "diagnostics": observe(events),
+    }
+
+
+def score_retries(run_json: Callable[[list[str], Any], Any]) -> dict[str, Any]:
+    """Use the same acceptance owner as the pipeline. Observer signals stay read-only."""
+    from domain_pack_compute import paired_receipt
+
+    judge = Path(__file__).with_name("domain-pack-interaction.mts")
+    result = run_json(["node", "--no-warnings", str(judge), sys.executable], None)
+    trials = result["trials"]
+    strict, stale, retry = trials
+    assert result["tampering_rejected"] and result["requested"] == 3
+    assert len({trial["acceptance_basis_ref"] for trial in trials}) == 1
+    assert len({trial["candidate_ref"] for trial in trials}) == 3
+    assert strict["value"] == stale["value"] == 0 and retry["value"] == 1
+
+    def receipt(trial: dict[str, Any], *, expired: bool = False) -> dict[str, Any]:
+        return paired_receipt(
+            trial,
+            metric_node_id="interaction.rework",
+            metric="extra_retries",
+            unit="per_requested_apply",
+            stale=expired,
+        )
+
+    statuses = {}
+    for trial in trials:
+        assert trial["baseline_value"] == 1
+        assert trial["checks"] == {"baseline": True, "candidate": trial is not stale}
+        scored = receipt(trial)
+        point = scored["metric_trajectory_point"]
+        assert point["failing_gate_ids"] == (["candidate"] if trial is stale else [])
+        assert scored["ratchet_eligible"] is (trial is strict)
+        statuses[trial["mode"]] = point["status"]
+    assert statuses == {
+        "strict": "promoted",
+        "stale": "diagnostic_only",
+        "retry": "regressed",
+    }
+    expired = receipt(strict, expired=True)
+    assert expired["mismatched_gate_ids"] == ["baseline", "candidate"]
+    assert not expired["ratchet_eligible"]
+    assert expired["metric_trajectory_point"]["status"] == "diagnostic_only"
+    return {
+        "requested_applies": result["requested"],
+        "baseline_retry_rate": strict["baseline_value"],
+        "retry_rate": strict["value"],
+        "status": statuses,
+        "stale_basis": expired["metric_trajectory_point"]["status"],
+        "tampering_rejected": result["tampering_rejected"],
     }
