@@ -202,8 +202,8 @@ export class GitManager {
       const head = entry.HEAD && /^[a-f0-9]{40,64}$/.test(entry.HEAD) ? entry.HEAD : null;
       let dirtyCount = 0;
       try {
-        const porcelain = (await git(resolved, ['status', '--porcelain', '-z'])).text;
-        dirtyCount = porcelain.split('\0').filter(Boolean).length;
+        // A rename carries its original path as a second field, so count entries rather than fields.
+        dirtyCount = statusFiles((await git(resolved, ['status', '--porcelain=v2', '-z'])).text).length;
       } catch {
         dirtyCount = 0;
       }
