@@ -20,6 +20,15 @@ export function sidebarReceiver(thread: Thread) {
   if (sessionId && agentId) return { sessionId, agentId, goalId: binding.goalId, instance: binding.goalInstanceId };
 }
 
+/** Cached directory rows can outlive a link while the next page is pending. */
+export function verifiedSidebarReceiver(thread: Thread, sessions?: ReadonlyMap<string, SidebarOriginal>) {
+  const hint = sidebarReceiver(thread);
+  if (!hint) return;
+  const session = sessions?.get(hint.sessionId);
+  if (session && session.goalId === hint.goalId && session.instance === hint.instance
+    && session.agentId === hint.agentId) return session;
+}
+
 /** Identity key covering only the fields that affect sidebar session discovery. */
 export function sidebarGoalsKey(goals: readonly LoopxGoal[]): string {
   return goals

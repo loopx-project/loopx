@@ -144,7 +144,7 @@ import { getLoopxHostId, setLoopxHostId } from './loopx/host-url';
 import { failureLabel, resolveStewardMonitorGoal, sortGoalTree, type LoopxGoal } from './loopx/status';
 import { resolveBoundStewardGoalId } from './loopx/lark-bridge';
 import { ActivityPage } from './components/ActivityPage';
-import { ObserveManagedActivity, sidebarReceiver, stabilizeSidebarGoals, useManagedSidebar } from './loopx/use-managed-sidebar';
+import { ObserveManagedActivity, sidebarReceiver, stabilizeSidebarGoals, useManagedSidebar, verifiedSidebarReceiver } from './loopx/use-managed-sidebar';
 import { scheduleStewardTasksRead } from './loopx/steward-tasks-loader';
 import { ManagedHandoffOwner } from './components/ManagedExecutorHandoff';
 import { LaunchedConversation, ManagedConversation, OriginalConversations, RecentReplies } from './components/OriginalConversations';
@@ -1592,10 +1592,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       }
     }
     if (!directoryPending && managedSessions) {
-      for (const row of managedSessions.values()) seen.set(row.sessionId, row);
+      for (const thread of listedThreads) {
+        const row = verifiedSidebarReceiver(thread, managedSessions);
+        if (row) seen.set(row.sessionId, row);
+      }
     }
     return [...seen.values()];
-  }, [originals, managedSessions, directoryPending]);
+  }, [originals, managedSessions, directoryPending, listedThreads]);
   const managedSubagents = useManagedSessionSubagents(api, allManagedSidebarSessions);
   const managedSubagentsByGoal = useMemo(
     () => buildManagedSubagentEntries(managedSubagents.data, allManagedSidebarSessions),

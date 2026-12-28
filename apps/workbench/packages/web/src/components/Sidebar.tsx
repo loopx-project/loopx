@@ -7,7 +7,7 @@ import { deriveGoalDispatchedAgents, filterSidebarDispatchedEntries, represented
 import type { ManagerDelegation } from '../loopx/manager';
 import { dispatchLabel } from './GoalDispatchedAgentsStrip';
 import { ManagedSubagentsNotice } from './StewardWorkSteps';
-import { sidebarReceiver, type SidebarOriginal } from '../loopx/use-managed-sidebar';
+import { verifiedSidebarReceiver, type SidebarOriginal } from '../loopx/use-managed-sidebar';
 import { formatManagedOriginalLabel } from '../loopx/original-conversations';
 import type { LarkBridgeSnapshot } from '../loopx/lark-bridge';
 import type { LoopxAttention, LoopxGoal } from '../loopx/status';
@@ -680,11 +680,7 @@ export function Sidebar({
   // reader, then match the member and lifetime from the verified directory.
   const receiverFor = (thread: Thread) => {
     if (hostId || merged || down || coreDirectory?.readOnly) return;
-    const hint = sidebarReceiver(thread);
-    if (!hint) return;
-    const session = coreDirectory?.managedSessions?.get(hint.sessionId);
-    if (session && session.goalId === hint.goalId && session.instance === hint.instance
-      && session.agentId === hint.agentId) return session;
+    return verifiedSidebarReceiver(thread, coreDirectory?.managedSessions);
   };
 
   /** Single-line quiet row: unified left SVG mode icon, single-line title, right status or time. */

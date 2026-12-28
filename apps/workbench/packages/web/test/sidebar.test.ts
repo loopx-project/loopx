@@ -873,3 +873,24 @@ test('unverified reloaded rows keep local activity without borrowing same-ID Goa
   assert.equal(sidebarReceiver(restored)?.instance, 'old');
   assert.equal(classifySidebarSession(restored, runtime).autoContinue, true);
 });
+
+test('sidebar activity requires a current receiver even when a directory refresh stalls', async () => {
+  const { verifiedSidebarReceiver } = await import('../src/loopx/use-managed-sidebar.js');
+  const binding = { goalId: 'river', goalTitle: 'Willow', goalAgentId: 'codex', managedAgentId: 'writer',
+    goalInstanceId: 'old', workspace: '/work/code', permission: 'workspace_auto', basis: 'workbench',
+    managedLaunch: { sessionId: 'a', confirmed: true } } satisfies NonNullable<Thread['loopx']>;
+  const cached = { sessionId: 'a', agentId: 'writer', instance: 'old', goalId: 'river', updatedAt: null, continueGoal: true };
+  const sessions = new Map([['a', cached]]);
+  const current = thread('linked', { loopx: binding });
+  assert.equal(verifiedSidebarReceiver(current, sessions), cached);
+  for (const patch of [{ goalMissing: true }, { goalInstanceId: 'new' }, { managedAgentId: 'editor' },
+    { goalId: 'lake' }, { managedLaunch: { sessionId: 'a', confirmed: false } }]) {
+    assert.equal(verifiedSidebarReceiver({ ...current, loopx: { ...binding, ...patch } }, sessions), undefined);
+  }
+  for (const state of [{ missing: true }, { instanceUnverified: true }]) {
+    assert.equal(verifiedSidebarReceiver({ ...current, loopxInfo: {
+      goalId: 'river', goalTitle: 'Willow', basis: 'workbench', source: 'launch', ...state,
+    } }, sessions), undefined);
+  }
+  assert.equal(verifiedSidebarReceiver(current, sessions), cached);
+});
