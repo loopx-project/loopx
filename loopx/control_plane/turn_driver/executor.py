@@ -1735,12 +1735,7 @@ def run_loopx_turn_once(
         recovery_decision: dict[str, Any] | None = None
         if journal is not None:
             if goal_admission is not None:
-                # One lifetime owner checks source instances and legacy registrations;
-                # recovery does not reserve another quota interval.
-                with goal_admission.launch_lifetime(
-                    operation="turn_recovery_lifetime",
-                ):
-                    pass
+                goal_admission.require_turn_recovery(journal)
             if recorded_plan is not None:
                 # Recovery uses the recorded source through Host dispatch,
                 # cached-result validation and settlement.
@@ -1853,6 +1848,8 @@ def run_loopx_turn_once(
         if journal is None or reserved_start:
             journal = journal or {
                 "schema_version": LOOPX_TURN_JOURNAL_SCHEMA_VERSION,
+                **({"goal_authority_generation": goal_admission.turn_generation}
+                   if goal_admission is not None and not goal_admission.enabled else {}),
                 "turn_key": turn_key,
                 "goal_id": goal_id,
                 "status": "in_progress",

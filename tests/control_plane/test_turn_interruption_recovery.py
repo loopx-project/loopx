@@ -34,7 +34,10 @@ from tests.control_plane.turn_interruption_oracle import (
     settlement_observations,
     spend_records,
 )
+from loopx.bootstrap import merge_goal
 from loopx.control_plane.goals.activation_service import set_goal_activation_state
+from loopx.control_plane.goals.deletion_service import delete_stopped_goal
+from loopx.control_plane.projects.registry_codec import project_registry_transaction
 from loopx.control_plane.quota.turn_envelope import (
     COMPLETE_TURN_PLAN_SCHEMA_VERSION,
     LOOPX_TURN_PLAN_SCHEMA_VERSION,
@@ -73,8 +76,16 @@ LIVE_REVOKE = {
     "revoked_after_write_admission": ("writeback_before_effect", 1, 0),
     "revoked_after_spend_admission": ("spend_before_effect", 1, 1),
 }
+ABA = {
+    "revoked_resume": ("before_prepare", False),
+    "revoked_recreate": ("before_prepare", True),
+    "revoked_resume_retry": ("writeback_before_effect", False),
+    "revoked_recreate_retry": ("writeback_before_effect", True),
+}
 RESTORE_AT = {
+    **{case: cut for case, (cut, _) in ABA.items()},
     **{case: cut for case, (cut, _, _) in LIVE_REVOKE.items()},
+    "revoked_missing_generation": "writeback_before_effect",
     **RETIRED,
     "revoked_retry": "writeback_before_effect",
     "writeback_receipt_only": "writeback",
@@ -182,6 +193,28 @@ def export_host(tmp_path, monkeypatch):
         yield client
     finally:
         client.terminate_contained_processes()
+
+
+def cycle_authority(registry, runtime, goal_id, *, recreate):
+    original, = json.loads(registry.read_text())["goals"]
+
+    def change(state):
+        result = set_goal_activation_state(
+            registry_path=registry, runtime_root_override=str(runtime),
+            goal_id=goal_id, state=state, actor_kind="owner",
+            reason="Exercise Turn authority generation", execute=True,
+        )
+        assert result["written"] and result["readback"]["verified"]
+
+    change("stopped")
+    if not recreate:
+        change("active")
+        return
+    assert delete_stopped_goal(registry_path=registry, goal_id=goal_id, execute=True)["ok"]
+    # Reuse even the exact original row through the bootstrap merge and writer.
+    with project_registry_transaction(registry, operation="test_recreate") as tx:
+        restored, action = merge_goal(tx.payload_copy(), original, force=False)
+        assert action == "appended" and tx.commit(restored)
 
 
 def setup_export(tmp_path, provider, fifo):
@@ -342,6 +375,20 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
             capture_path = Path(source["detail_ref"]["captured_decision"]["path"])
             capture = capture_path.read_bytes()
             assert REQUIREMENT in capture.decode()
+            if boundary in ABA and environment["FAULT_BOUNDARY"] == "before_prepare":
+                _, status = os.waitpid(running.pid, os.WUNTRACED)
+                assert os.WIFSTOPPED(status)
+                cycle_authority(registry, runtime, f.GOAL_ID, recreate=ABA[boundary][1])
+                running.send_signal(signal.SIGCONT)
+                running.wait(timeout=30)
+                assert running.returncode == 1
+                assert json.loads(output.read_text())["error_code"] == "stale_goal_authority"
+                assert_turn_observations(
+                    settlement_observations(tmp_path, runtime, workspace, f.GOAL_ID),
+                    plan, host=1, writebacks=0, debits=0,
+                    writeback_receipts=0, debit_receipts=0,
+                )
+                return
             if boundary in LIVE_REVOKE:
                 _, writes, spends = LIVE_REVOKE[boundary]
                 stop_during_attempt(running)
@@ -388,6 +435,22 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
             "--execute",
         ]
         clean_env = {k: v for k, v in environment.items() if k != "FAULT_BOUNDARY"}
+        if boundary in ABA or boundary == "revoked_missing_generation":
+            if boundary == "revoked_missing_generation":
+                before.pop("goal_authority_generation")
+                journals[0].write_text(json.dumps(before))
+            else:
+                cycle_authority(registry, runtime, f.GOAL_ID, recreate=ABA[boundary][1])
+            replay = subprocess.run(
+                [sys.executable, str(driver), *resume], cwd=ROOT, env=clean_env,
+                capture_output=True, text=True, timeout=60,
+            )
+            assert replay.returncode == 1, replay.stderr
+            assert json.loads(replay.stdout)["error_code"] == "stale_goal_authority"
+            assert json.loads(journals[0].read_text()) == before
+            assert observe() == at_cut
+            assert_export(workspace, downstream, 1)
+            return
         if boundary == "revoked_retry":
             # The old process left a prepared record but no provider row.
             # Revoke after restart's Host check, before reissuing the effect.
@@ -564,8 +627,9 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
     os.name != "posix", reason="the independent service uses a POSIX FIFO"
 )
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("cycle", [None, "resume", "recreate"])
 def test_normal_export_control_uses_the_same_requirements_and_result(
-    tmp_path, export_host, provider
+    tmp_path, export_host, provider, cycle
 ):
     service_file = tmp_path / "service.py"
     service_file.write_text(SERVICE)
@@ -580,6 +644,8 @@ def test_normal_export_control_uses_the_same_requirements_and_result(
         f, runtime, workspace, _registry, base = setup_export(
             tmp_path, provider, fifo
         )
+        if cycle:
+            cycle_authority(_registry, runtime, f.GOAL_ID, recreate=cycle == "recreate")
         export_host.health()
         normal = subprocess.run(
             [str(Path(sys.executable).with_name("loopx")), *base, "--execute"],
