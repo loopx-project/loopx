@@ -22,6 +22,20 @@ inductive Event where
 def matchesDebit (debit : Terms) (request : Retry) : Bool :=
   request.slots == debit.slots && request.source.getD debit.source == debit.source
 
+-- Digests are opaque identities. Retaining the original byte prefix is
+-- independent of whether the retry observed the latest full index.
+structure IndexObservation where
+  reserved : Nat
+  original : Option Nat
+  bytes : Nat
+  present : Bool
+  observed : Option Nat
+
+def Retained (i : IndexObservation) : Prop :=
+  match i.original with
+  | none => i.reserved = 0
+  | some digest => i.present = true ∧ i.observed = some digest ∧ i.reserved ≤ i.bytes
+
 -- Reject a conflicting publication even after any number of lost receipts.
 def replay (debit : Terms) (visible : Bool) : List Event → Option Bool
   | [] => some visible
