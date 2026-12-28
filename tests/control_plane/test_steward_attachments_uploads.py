@@ -400,7 +400,7 @@ def test_codex_image_and_file_prompt_path_never_enters_history(tmp_path: Path) -
         from loopx.capabilities.native_chat import queued_admission
 
         joining, joined = threading.Event(), threading.Event()
-        join = runtime._wait_in_flight_steering
+        join = runtime.steering_writes.wait
         record = queued_admission.record_steering_delivery
 
         def observe_join(session_id, turn_id):
@@ -415,7 +415,7 @@ def test_codex_image_and_file_prompt_path_never_enters_history(tmp_path: Path) -
             assert store.load_turn(sid, held["turn_id"])["status"] != "completed"
             record(*args, **kwargs)
 
-        with patch.object(runtime, "_wait_in_flight_steering", observe_join), patch.object(
+        with patch.object(runtime.steering_writes, "wait", observe_join), patch.object(
             queued_admission, "record_steering_delivery", slow_record
         ):
             for created in (True, False):

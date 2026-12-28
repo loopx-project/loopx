@@ -341,7 +341,6 @@ def send_native_steering(controller, adapter, *, session_id: str, active_turn_id
                          queued_turn_id: str | None, origin: str | None,
                          attachments: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Persist native identity before IO and settle its original receipt afterward."""
-    from contextlib import nullcontext
     from .antigravity_adapter import AntigravityAdapter
     from ...chat.oar_chat_adapter import OarChatAdapter
 
@@ -360,8 +359,7 @@ def send_native_steering(controller, adapter, *, session_id: str, active_turn_id
             }
         )
     controller.store.update_ingress_receipt(session_id, client_ingress_id, native_steering=native)
-    track = getattr(controller, "_track_in_flight_steering", None)
-    with (track(session_id, active_turn_id) if callable(track) else nullcontext()):
+    with controller.steering_writes.track(session_id, active_turn_id):
         try:
             delivery = adapter.steer_turn(message, upstream_turn_id, native["client_message_id"],
                                           **({"attachments": attachments} if attachments else {}))
