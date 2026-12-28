@@ -16,7 +16,7 @@ import { GoalHorizon } from './GoalHomeArt';
 import { formatDate, formatDateTime, formatNumber, t, type MessageKey } from '../i18n';
 import {
   asA2UISurface, validateA2UISurface, validateGoalSurfaceDataModel,
-  bind, classifyWorktreeTask, computeChartScale, formatMetricDelta, historyTailState, isA2UIBinding, isMetricUnavailable, localizeSynthesizedText, measuredSamples, metricTrendTone, resolveBinding, safeSurfaceUrl,
+  bind, chartTickFormatOptions, classifyWorktreeTask, computeChartScale, formatMetricDelta, historyTailState, isA2UIBinding, isMetricUnavailable, localizeSynthesizedText, measuredSamples, metricTrendTone, resolveBinding, safeSurfaceUrl,
   type A2UIActionBar, type A2UIChecklist, type A2UIComponent, type A2UIDataTable, type A2UIDiffPreview,
   type A2UIEvidenceList, type A2UIGrid, type A2UIHypothesisTree, type A2UIMemoryList, type A2UIMetricCard,
   type A2UISection, type A2UISolutionCompare, type A2UIStack, type A2UIStatusBanner,
@@ -314,17 +314,21 @@ function MetricCard({ component, resolve, ctx }: NodeProps<A2UIMetricCard>) {
   const change = value !== null && baseline != null && baseline !== 0
     ? (value - baseline) / Math.abs(baseline) : null;
   const formattedDelta = change ? null : formatMetricDelta(value, unit, delta, direction);
-  const improved = change && direction
-    ? (direction === 'lower_is_better' ? change < 0 : change > 0)
-    : formattedDelta?.improved ?? null;
+  const improved = state === 'fresh'
+    ? (change && direction
+      ? (direction === 'lower_is_better' ? change < 0 : change > 0)
+      : formattedDelta?.improved ?? null)
+    : null;
   const difference = change
     ? (change < 0 ? '↓ ' : '↑ ') + formatNumber(Math.abs(change), { style: 'percent', maximumFractionDigits: 1 })
     : formattedDelta?.text ?? null;
   const sparkBind = isA2UIBinding(component.sparkline) ? component.sparkline.$bind : undefined;
+  const sparkFreshness: MetricFreshness = historyTailState(spark, value) === 'unavailable' ? 'unavailable' : state;
   const trendTone = metricTrendTone({
     points: spark,
     direction,
     target,
+    freshness: sparkFreshness,
     watchVerdict: ownsWatch && sparkBind === '/metric/watchHistory' ? watch?.verdict : null,
   });
   const observedAt = moment(resolve(component.observedAt));
@@ -381,12 +385,20 @@ function TrendChart({ component, resolve, ctx }: NodeProps<A2UITrendChart>) {
   // Only a series explicitly bound to the reflection window (/metric/watchHistory) represents
   // the reflection verdict; /metric/history is live current history and must follow its own points.
   const watch = pointsBind === '/metric/watchHistory' ? ctx.data.metric?.watch : null;
-  const ownsWatch = Boolean(watch && watch.cycleId === ctx.data.loop?.cycleId && watch.freshness === 'fresh' && state === 'fresh');
+  const matchesWatchCycle = Boolean(watch && watch.cycleId === ctx.data.loop?.cycleId);
+  const effectiveFreshness: MetricFreshness = state !== 'fresh'
+    ? state
+    : historyTailState(points, null) === 'unavailable'
+      ? 'unavailable'
+      : matchesWatchCycle && watch!.freshness !== 'fresh'
+        ? watch!.freshness
+        : 'fresh';
   const tone = metricTrendTone({
     points,
     direction,
     target,
-    watchVerdict: ownsWatch ? watch?.verdict : null,
+    freshness: effectiveFreshness,
+    watchVerdict: matchesWatchCycle ? watch?.verdict : null,
   });
   const samples = measuredSamples(points);
   const last = samples.at(-1);
@@ -419,7 +431,7 @@ function TrendChart({ component, resolve, ctx }: NodeProps<A2UITrendChart>) {
   const ticks = scale.ticks.map((value, index) => ({
     value,
     top: y(value),
-    label: formatNumber(value, scale.isInteger ? { maximumFractionDigits: 0 } : { maximumFractionDigits: 3 })
+    label: formatNumber(value, chartTickFormatOptions(scale, value))
       + (index === 0 && unit ? ` ${unit}` : ''),
   }));
   // An outage leaves samples missing, at the end or in the middle, or the whole series stale: the chart says so.

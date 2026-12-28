@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { metricChange, metricTrendTone } from '../a2ui/goal-surface';
+import { historyTailState, metricChange, metricTrendTone } from '../a2ui/goal-surface';
 import { copyText } from '../clipboard';
 import { formatNumber, t } from '../i18n';
 import type { AcceptanceTreeView } from '../loopx/acceptance';
@@ -284,6 +284,7 @@ export function GoalHome({ token, goalId, detail, goal, tree, observations, prev
                   points: reading.history,
                   direction: reading.direction,
                   target: reading.target,
+                  freshness: historyTailState(reading.history, reading.current) === 'unavailable' ? 'unavailable' : reading.freshness,
                 })} />
                 {reading.target != null && <span>{t('a2ui.metric.target', [metricNumber(reading.target), reading.unit].filter(Boolean).join(' '))}</span>}
                 {delta && <span>{delta}</span>}

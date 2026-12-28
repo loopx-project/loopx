@@ -307,7 +307,7 @@ const scoped = `(${byGoal} OR (${byThread})) AND ${owned}`;
 
 const UNSAFE_PATH_RE = /(?:file:\/\/|\/(?:data\d+|home|Users|tmp|var|root)\/)/i;
 
-function sanitizeWorktreeSlug(raw: unknown): string | null {
+export function sanitizeWorktreeSlug(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim().replace(/[\\/]+$/, '');
   if (!trimmed) return null;

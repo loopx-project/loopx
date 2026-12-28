@@ -25,7 +25,7 @@ import {
   type TelemetryFreshness,
 } from './a2ui-goal-surface.js';
 import type { LoopxBindings } from './adapters/loopx/binding.js';
-import { deliveryChecks, goalQuota, GoalProgressReader, type GoalActivity } from './adapters/loopx/goal-progress.js';
+import { deliveryChecks, goalQuota, GoalProgressReader, sanitizeWorktreeSlug, type GoalActivity } from './adapters/loopx/goal-progress.js';
 import { projectSurfaceTrees } from './a2ui-verify-tree.js';
 import { HttpError } from './errors.js';
 import type { GoalSurfaceGenerator } from './goal-surface-generator.js';
@@ -2337,15 +2337,6 @@ function visualFromCycleOrDetail(cycle: LoopCycle | null, detail: ReturnType<typ
   return coerceVisual(cycle?.visual) ?? detail.visual;
 }
 
-function sanitizeWorktreeLabel(raw: unknown): string | undefined {
-  const value = boundedString(raw, 200);
-  if (!value) return undefined;
-  const trimmed = value.replace(/[\\/]+$/, '');
-  const base = trimmed.split(/[\\/]/).pop()?.trim() ?? '';
-  if (!base || base === '.' || base === '..') return undefined;
-  return base.replace(/[\x00-\x1f\s`"'<>]+/g, '-').slice(0, 80) || undefined;
-}
-
 function coercePr(raw: unknown): GoalPr | undefined {
   if (!isRecord(raw)) return undefined;
   const branch = boundedString(raw.branch, 300);
@@ -2354,7 +2345,7 @@ function coercePr(raw: unknown): GoalPr | undefined {
     const t = line.t === 'add' || line.t === 'del' || line.t === 'hunk' ? line.t : 'ctx';
     return { t, s: boundedString(line.s, 4000) ?? '' } satisfies GoalPrLine;
   }).slice(0, 400) : [];
-  const worktree = sanitizeWorktreeLabel(raw.worktree);
+  const worktree = sanitizeWorktreeSlug(raw.worktree) ?? undefined;
   const agent = boundedString(raw.agent, 64);
   return {
     ...(finiteNumber(raw.number) !== null ? { number: finiteNumber(raw.number)! } : {}),
@@ -2379,7 +2370,7 @@ function prFromLoopOrDetail(cycle: LoopCycle | null, detail: ReturnType<typeof n
       ? (cycle?.stage === 'building' ? 'running' : 'untested')
       : build.testStatus;
     const worktree = build.sandboxKey && !build.sandboxKey.startsWith('linked-')
-      ? sanitizeWorktreeLabel(build.sandboxKey)
+      ? (sanitizeWorktreeSlug(build.sandboxKey) ?? undefined)
       : undefined;
     const agent = boundedString(build.agent, 64);
     return {

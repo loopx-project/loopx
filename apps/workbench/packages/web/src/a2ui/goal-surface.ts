@@ -1182,6 +1182,19 @@ function metricFromRecord(raw: unknown, cycle: Record<string, unknown> | null, m
   };
 }
 
+const UNSAFE_WORKTREE_PATH_RE = /(?:file:\/\/|\/(?:data\d+|home|Users|tmp|var|root)\/)/i;
+
+export function sanitizeWorktreeSlug(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().replace(/[\\/]+$/, '');
+  if (!trimmed) return null;
+  const base = trimmed.split(/[\\/]/).pop()?.trim() ?? '';
+  if (!base || base === '.' || base === '..') return null;
+  const clean = base.replace(/[\x00-\x1f\s`"'<>]+/g, '-').slice(0, 80);
+  if (!clean || UNSAFE_WORKTREE_PATH_RE.test(clean)) return null;
+  return clean;
+}
+
 function prFromBuild(raw: unknown, cycleStage?: StitchCycleStage | null): GoalSurfacePullRequest | null {
   const buildShape = recordShape({ branch: stringShape,
     files: list(recordShape({ additions: numberShape, deletions: numberShape })),
@@ -1199,10 +1212,9 @@ function prFromBuild(raw: unknown, cycleStage?: StitchCycleStage | null): GoalSu
   const testStatus: GoalSurfacePullRequest['testStatus'] = build.testStatus === 'running'
     ? (cycleStage === 'building' ? 'running' : 'untested')
     : build.testStatus as 'passed' | 'failed' | 'untested';
-  const rawSandbox = typeof build.sandboxKey === 'string' && !build.sandboxKey.startsWith('linked-')
-    ? build.sandboxKey.trim().replace(/[\\/]+$/, '').split(/[\\/]/).pop()?.trim() ?? ''
-    : '';
-  const worktree = rawSandbox && rawSandbox !== '.' && rawSandbox !== '..' ? rawSandbox.slice(0, 80) : null;
+  const worktree = typeof build.sandboxKey === 'string' && !build.sandboxKey.startsWith('linked-')
+    ? sanitizeWorktreeSlug(build.sandboxKey)
+    : null;
   const agent = typeof build.agent === 'string' && build.agent.trim() ? build.agent.trim().slice(0, 64) : null;
   const pr: GoalSurfacePullRequest = {
     ...(build.prNumber != null ? { number: build.prNumber as number } : {}),
@@ -1578,8 +1590,10 @@ export function metricTrendTone(options: {
   direction?: MetricDirection | null;
   target?: number | null;
   watchVerdict?: GoalSurfaceMemoryVerdict | null;
+  freshness?: MetricFreshness | null;
 }): MetricTrendTone {
-  const { points, direction, target, watchVerdict } = options;
+  const { points, direction, target, watchVerdict, freshness } = options;
+  if (freshness && freshness !== 'fresh') return 'neutral';
   if (watchVerdict === 'regressed') return 'danger';
   if (watchVerdict === 'improved') return 'positive';
   if (watchVerdict === 'neutral' || watchVerdict === 'inconclusive') return 'neutral';
@@ -1616,6 +1630,39 @@ function nextNiceStep(rawStep: number, integerOnly: boolean): number {
   return integerOnly ? Math.max(1, Math.round(step)) : Number(step.toPrecision(12));
 }
 
+function cleanScaleFloat(value: number, step: number): number {
+  if (!Number.isFinite(value) || Math.abs(value) <= Math.abs(step) * 1e-9) return 0;
+  return Number(value.toPrecision(12));
+}
+
+/**
+ * Chooses Intl.NumberFormatOptions for TrendChart Y-axis tick labels from tick spacing
+ * so adjacent fractional ticks remain distinguishable while integer scales stay whole numbers.
+ */
+export function chartTickFormatOptions(scale: ChartScale, value: number): Intl.NumberFormatOptions {
+  if (scale.isInteger || value === 0) return { maximumFractionDigits: 0 };
+  let minStep = Infinity;
+  let maxAbs = 0;
+  for (let i = 0; i < scale.ticks.length; i++) {
+    const abs = Math.abs(scale.ticks[i]);
+    if (abs > maxAbs) maxAbs = abs;
+    if (i > 0) {
+      const diff = Math.abs(scale.ticks[i - 1] - scale.ticks[i]);
+      if (diff > 0 && diff < minStep) minStep = diff;
+    }
+  }
+  if (!Number.isFinite(minStep) || minStep <= 0) minStep = maxAbs || Math.abs(value);
+  let digits = Math.max(0, -Math.floor(Math.log10(minStep) + 1e-9));
+  while (digits < 20 && Math.abs(Math.round(minStep * 10 ** digits) - minStep * 10 ** digits) > 1e-6) {
+    digits += 1;
+  }
+  if (digits > 6 && maxAbs < 1e-6) {
+    const sig = Math.min(12, Math.max(2, Math.ceil(Math.log10((maxAbs || minStep) / minStep) - 1e-9) + 1));
+    return { notation: 'scientific', maximumSignificantDigits: sig };
+  }
+  return { maximumFractionDigits: Math.min(20, Math.max(3, digits)) };
+}
+
 /**
  * Computes clean Y-axis ticks using 1-2-5 nice steps:
  * - Integer series never produce fractional ticks (e.g. [0, 1, 5] -> [6, 4, 2, 0]).
@@ -1646,12 +1693,14 @@ export function computeChartScale(values: readonly number[]): ChartScale {
     }
     const pad = Math.abs(rawMax) * 0.2 || 1;
     const step = nextNiceStep(pad, false);
-    const floor = rawMin >= 0 ? Math.max(0, Number((Math.floor((rawMin - step) / step) * step).toFixed(10))) : Number((rawMin - step).toFixed(10));
-    const ceiling = Number((Math.ceil((rawMax + step) / step) * step).toFixed(10));
+    const floor = rawMin >= 0
+      ? Math.max(0, cleanScaleFloat(Math.floor((rawMin - step) / step) * step, step))
+      : cleanScaleFloat(Math.floor((rawMin - step) / step) * step, step);
+    const ceiling = cleanScaleFloat(Math.ceil((rawMax + step) / step) * step, step);
     const ticks: number[] = [];
     for (let i = 0; i <= 4; i++) {
-      const v = Number((ceiling - i * step).toFixed(10));
-      if (v < floor - 1e-9) break;
+      const v = cleanScaleFloat(ceiling - i * step, step);
+      if (v < floor - step * 1e-9) break;
       ticks.push(v);
     }
     return { floor, ceiling, ticks, isInteger: false };
@@ -1674,12 +1723,12 @@ export function computeChartScale(values: readonly number[]): ChartScale {
   const count = Math.max(1, Math.round((ceiling - floor) / step));
   const ticks: number[] = [];
   for (let i = 0; i <= count; i++) {
-    const val = isInteger ? Math.round(ceiling - i * step) : Number((ceiling - i * step).toFixed(10));
+    const val = isInteger ? Math.round(ceiling - i * step) : cleanScaleFloat(ceiling - i * step, step);
     ticks.push(Object.is(val, -0) ? 0 : val);
   }
   return {
-    floor: isInteger ? Math.round(floor) : Number(floor.toFixed(10)),
-    ceiling: isInteger ? Math.round(ceiling) : Number(ceiling.toFixed(10)),
+    floor: isInteger ? Math.round(floor) : cleanScaleFloat(floor, step),
+    ceiling: isInteger ? Math.round(ceiling) : cleanScaleFloat(ceiling, step),
     ticks,
     isInteger,
   };

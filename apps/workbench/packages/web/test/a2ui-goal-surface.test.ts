@@ -2277,6 +2277,141 @@ test('Slice 2: Watch MetricCard delta suppression, integer TrendChart ticks, and
   assert.equal(splitCharts.length, 2);
   assert.equal(splitCharts[0].props['data-tone'], 'danger', 'TrendChart on /metric/history must not be overridden by reflection improved verdict');
   assert.equal(splitCharts[1].props['data-tone'], 'positive', 'TrendChart on /metric/watchHistory preserves reflection improved verdict');
+
+  // Fractional Y-axis tick labels must remain distinct across small ratios while preserving integer ticks.
+  const trendOnlySpec = spec([
+    { id: 't', type: 'TrendChart', title: 'Low error rate', points: bind('/metric/history'), unit: bind('/metric/unit'), direction: bind('/metric/direction'), freshness: bind('/metric/freshness') },
+  ], 't');
+  const readYAxisTicks = (view: ReactTestRenderer) =>
+    view.root
+      .findAll(n => n.type === 'text' && n.props.className === 'gs-chart-tick' && n.props.textAnchor === 'end')
+      .map(n => ({ label: n.children.join(''), y: Number(n.props.y) }));
+
+  for (const loc of ['zh', 'en', 'ja'] as const) {
+    setLocale(loc);
+    const smallRatioRendered = await render(canvas({
+      surface: trendOnlySpec,
+      ctx: context(dataModel({
+        label: 'Error rate', current: 0.0003, unit: '', target: null, direction: 'lower_is_better',
+        freshness: 'fresh', history: [0.0001, 0.0002, 0.0003],
+      })),
+      fallback: null,
+    }));
+    const smallRatioTicks = readYAxisTicks(smallRatioRendered);
+    assert.deepEqual(smallRatioTicks.map(t => t.label), ['0.0003', '0.0002', '0.0001']);
+    assert.equal(new Set(smallRatioTicks.map(t => t.y)).size, smallRatioTicks.length, 'each Y tick has a distinct vertical position');
+    await unmountAll();
+  }
+  setLocale('zh');
+
+  const ultraSmallRendered = await render(canvas({
+    surface: trendOnlySpec,
+    ctx: context(dataModel({
+      label: 'Packet drop ratio', current: 3e-8, unit: '', target: null, direction: 'lower_is_better',
+      freshness: 'fresh', history: [1e-8, 2e-8, 3e-8],
+    })),
+    fallback: null,
+  }));
+  const ultraSmallTicks = readYAxisTicks(ultraSmallRendered);
+  assert.ok(ultraSmallTicks.length >= 3);
+  assert.equal(new Set(ultraSmallTicks.map(t => t.label)).size, ultraSmallTicks.length, 'ultra-small scientific tick labels stay distinct');
+  assert.ok(ultraSmallTicks.every(t => t.label !== '0' && t.label.length <= 8), 'ultra-small non-zero ticks stay compact and non-zero');
+  await unmountAll();
+
+  const offsetSmallStepRendered = await render(canvas({
+    surface: trendOnlySpec,
+    ctx: context(dataModel({
+      label: 'Offset ratio', current: 100.0003, unit: '', target: null, direction: 'lower_is_better',
+      freshness: 'fresh', history: [100.0001, 100.0002, 100.0003],
+    })),
+    fallback: null,
+  }));
+  const offsetTicks = readYAxisTicks(offsetSmallStepRendered);
+  assert.equal(new Set(offsetTicks.map(t => t.label)).size, offsetTicks.length, 'offset small-step tick labels stay distinct');
+  await unmountAll();
+
+  const integerControlRendered = await render(canvas({
+    surface: trendOnlySpec,
+    ctx: context(dataModel({
+      label: 'Findings', current: 5, unit: '', target: null, direction: 'lower_is_better',
+      freshness: 'fresh', history: [0, 1, 5],
+    })),
+    fallback: null,
+  }));
+  assert.deepEqual(readYAxisTicks(integerControlRendered).map(t => t.label), ['6', '4', '2', '0'], 'integer control keeps whole-number axis labels');
+
+  // Stale Watch reflection (watch.freshness='stale', verdict='inconclusive') must render neutral tone
+  // and must never mark formatted delta as data-improved="true".
+  const staleWatchSpec = spec([
+    { id: 'root', type: 'Stack', children: ['m', 't'] },
+    { id: 'm', type: 'MetricCard', label: bind('/metric/label'), value: bind('/metric/after'), unit: bind('/metric/unit'), target: bind('/metric/target'), direction: bind('/metric/direction'), delta: bind('/metric/afterDelta'), freshness: bind('/metric/watch/freshness'), sparkline: bind('/metric/watchHistory') },
+    { id: 't', type: 'TrendChart', title: 'Watch reflection', points: bind('/metric/watchHistory'), target: bind('/metric/target'), unit: bind('/metric/unit'), direction: bind('/metric/direction'), freshness: bind('/metric/watch/freshness') },
+  ]);
+  const staleWatchData: GoalSurfaceDocument['dataModel'] = {
+    goal: { id: 'g', title: 'Security findings', stage: 'watch', status: 'active' },
+    metric: {
+      ...metric({
+        label: 'Security findings', current: 0, unit: '', target: 0, direction: 'lower_is_better',
+        freshness: 'stale', history: [5, 0],
+      }),
+      after: 0,
+      afterDelta: '5 -> 0 (-5)',
+      watchHistory: [5, 0],
+      watch: { cycleId: 'cyc-stale', beforeValue: 5, afterValue: 0, verdict: 'inconclusive', freshness: 'stale' },
+    },
+    loop: { id: 'l-stale', template: 'security', autonomyMode: 'propose', state: 'watching', cycleId: 'cyc-stale', cycleStage: 'reflecting' },
+  };
+  const staleWatchView = await render(canvas({ surface: staleWatchSpec, ctx: context(staleWatchData), fallback: null }));
+  assert.equal(staleWatchView.root.findByProps({ className: 'gs-spark' }).props['data-tone'], 'neutral', 'stale reflection sparkline stays neutral');
+  assert.equal(staleWatchView.root.findByProps({ className: 'gs-chart-svg' }).props['data-tone'], 'neutral', 'stale reflection TrendChart stays neutral');
+  assert.equal(staleWatchView.root.findByProps({ className: 'gs-metric-delta' }).props['data-improved'], undefined, 'stale delta must not claim verified improvement');
+  await unmountAll();
+
+  // Outage / stale live series in TrendChart, GoalSurfaceOverview, and GoalHome must stay neutral.
+  const overviewGoal: LoopxGoal = {
+    goalId: 'g', title: 'Security', status: 'active', activationState: 'active',
+    objective: 'Zero findings', parentId: null, agents: [], lifecyclePhase: null, updatedAt: null,
+  };
+  const emptyDetail: LoopxGoalDetail = {
+    goalId: 'g', title: 'Security', activationState: 'active', status: 'active', waitingOn: null,
+    recommendedAction: null, hostTurns: null, channel: null, monitors: [],
+    userTodos: { items: [], total: 0, done: 0, open: 0, complete: true },
+    agentTodos: { items: [], total: 0, done: 0, open: 0, complete: true },
+  };
+  for (const nonFresh of [
+    { current: 0, freshness: 'stale' as const, history: [5, 0] },
+    { current: 0, freshness: 'unavailable' as const, history: [5, 0, null] },
+    { current: null, freshness: 'fresh' as const, history: [5, 0, null] },
+  ]) {
+    const nonFreshData: GoalSurfaceDocument['dataModel'] = {
+      goal: { id: 'g', title: 'Security', stage: 'explore', status: 'active' },
+      metric: metric({ label: 'Findings', unit: '', target: 0, direction: 'lower_is_better', ...nonFresh }),
+      evidence: [], solutions: [], selectedSolutionId: null, pr: null, loop: null,
+    };
+    const chartView = await render(canvas({ surface: trendOnlySpec, ctx: context(nonFreshData), fallback: null }));
+    assert.equal(chartView.root.findByProps({ className: 'gs-chart-svg' }).props['data-tone'], 'neutral');
+    await unmountAll();
+
+    const ovView = await render(React.createElement(GoalItemActions.Provider, { value: { discuss() {} } },
+      React.createElement(GoalSurfaceOverview, {
+        reader: { goal: overviewGoal, tree: null, onOpen() {} },
+        detail: emptyDetail, data: nonFreshData, children: null,
+      })));
+    const ovSparks = ovView.root.findAllByProps({ className: 'gs-spark' });
+    for (const s of ovSparks) assert.equal(s.props['data-tone'], 'neutral');
+    if (nonFresh.freshness === 'stale') assert.equal(ovSparks.length, 1);
+    await unmountAll();
+
+    const homeView = await render(React.createElement(GoalItemActions.Provider, { value: { discuss() {} } },
+      React.createElement(GoalHome, {
+        goalId: 'g', refreshKey: 1, detail: emptyDetail, goal: overviewGoal, tree: null,
+        observations: nonFreshData, draftEdits: {}, onChoose() {}, onDraft() {}, onOpen() {},
+      })));
+    const homeSparks = homeView.root.findAllByProps({ className: 'gs-spark' });
+    for (const s of homeSparks) assert.equal(s.props['data-tone'], 'neutral');
+    if (nonFresh.freshness === 'stale') assert.equal(homeSparks.length, 1);
+    await unmountAll();
+  }
 });
 
 test('since-last-view stays quiet on first visit or unchanged state, surfaces concrete diffs, and recedes on mark-read', async context => {
