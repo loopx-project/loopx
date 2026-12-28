@@ -599,7 +599,7 @@ def append_rollout_event_once(
     event_id = str(payload.get("event_id") or "").strip()
     if not event_id:
         raise ValueError("rollout event_id is required")
-    settlement = payload.get("event_kind") == "quota_spend"
+    turn_receipt = payload.get("event_kind") in ("quota_spend", "quota_should_run")
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with exclusive_cross_runtime_file_lock(
         log_path, operation="append_rollout_event_once"
@@ -621,13 +621,13 @@ def append_rollout_event_once(
                     continue
                 if _idempotency_body(existing) != _idempotency_body(payload):
                     raise ValueError(f"conflicting rollout event_id: {event_id}")
-            if settlement:
+            if turn_receipt:
                 _sync_existing_rollout_log(log_path)
             return existing, False
         if precondition is not None:
             precondition()
         _append_rollout_event_line(log_path, payload)
-        if settlement:
+        if turn_receipt:
             _sync_rollout_parent(log_path)
     return payload, True
 

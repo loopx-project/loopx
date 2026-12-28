@@ -19,6 +19,8 @@ on:
       - "loopx/control_plane/goals/turn_publication.py"
       - "loopx/file_lock.py"
       - "loopx/cli_commands/quota.py"
+      - "loopx/cli_commands/quota_should_run.py"
+      - "loopx/cli_commands/turn_settlement_probes.py"
       - "loopx/cli_rollout.py"
       - "loopx/quota.py"
       - "loopx/rollout_event_log.py"

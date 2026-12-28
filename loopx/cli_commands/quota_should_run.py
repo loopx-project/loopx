@@ -36,6 +36,7 @@ from ..control_plane.turn_driver.native_context_profile import context_delivery_
 from ..file_lock import LockAcquireTimeoutError
 from ..rollout_event_log import (
     RolloutAppendPreconditionChanged,
+    confirm_rollout_replay,
     iter_rollout_events,
     rollout_event_log_path,
 )
@@ -363,6 +364,12 @@ def _append_quota_heartbeat_receipt(
                 ),
                 **({"precondition": precondition} if precondition is not None else {}),
             )
+        if payload.get("rollout_event_log_error"):
+            fail_heartbeat_receipt(
+                payload, turn_instance_id=turn_instance_id, stall_observation=stall_observation,
+                reason="heartbeat receipt write failed; retry the same Turn",
+            )
+            return payload
         receipt = find_heartbeat_receipt(
             runtime_root,
             goal_id=args.goal_id,
@@ -701,6 +708,13 @@ def record_should_run_heartbeat_receipt(
         )
         return payload, False
     if heartbeat_receipt_existing and not upgrade_recovery_wait:
+        if not confirm_rollout_replay(runtime_root, args.goal_id):
+            fail_heartbeat_receipt(
+                payload, turn_instance_id=heartbeat_turn_id,
+                stall_observation=heartbeat_stall_observation,
+                reason="heartbeat receipt sync failed; retry the same Turn",
+            )
+            return payload, False
         export("render_existing_heartbeat_receipt_payload")(
             payload,
             receipt=heartbeat_receipt_existing,

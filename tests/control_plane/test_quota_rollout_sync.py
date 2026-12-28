@@ -4,6 +4,7 @@ import errno
 import json
 import os
 import subprocess
+from functools import partial
 
 import pytest
 from test_quota_authority_settlement_journey import (
@@ -14,6 +15,7 @@ from test_quota_authority_settlement_journey import (
     rollout_event_log_path,
 )
 
+from loopx.cli_commands import turn_settlement_probes as probes
 from loopx.cli_rollout import turn_rollout_identity_fields
 from loopx.rollout_event_log import append_rollout_event_once
 
@@ -35,7 +37,7 @@ def test_turn_retry_requires_rollout_sync(tmp_path, monkeypatch, provider, direc
     original = os.fsync
     observations = []
 
-    def run(fault):
+    def attempt(fault, operation, acknowledged):
         synced = []
 
         def observe(fd):
@@ -52,23 +54,33 @@ def test_turn_retry_requires_rollout_sync(tmp_path, monkeypatch, provider, direc
 
         with monkeypatch.context() as patch:
             patch.setattr(os, "fsync", observe)
-            code, reply = _execute(command, project, runtime, registry)
+            result = operation()
+        ack = acknowledged(result)
         events = [json.loads(line) for line in log.read_bytes().splitlines()]
         rows = [event for event in events if event["event_kind"] == "quota_spend"]
         debits = cli._spend_run_count(runtime)
         assert len(rows) == debits == 1
         assert rows[0]["run_id"] == cli.TURN_ID
-        assert reply["ok"] is (code == 0)
         observations.append(
-            f"⟨{log in synced}, {log.parent in synced}, {reply['ok']}, {debits}, {len(rows)}⟩".lower()
+            f"⟨{log in synced}, {log.parent in synced}, {ack}, {debits}, {len(rows)}⟩".lower()
         )
+        assert ack is (fault is None)
         if fault:
-            assert code != 0 and reply["receipt_repair_required"]
-            assert not reply.get("receipt_repaired")
             assert synced == ([log] if directory else [])
         else:
-            assert code == 0 and reply["idempotent_replay"] is True
             assert synced == [log, log.parent]
+        return result
+
+    def run(fault):
+        code, reply = attempt(
+            fault, partial(_execute, command, project, runtime, registry),
+            lambda result: result[1]["ok"],
+        )
+        assert reply["ok"] is (code == 0)
+        if fault:
+            assert reply["receipt_repair_required"] and not reply.get("receipt_repaired")
+        else:
+            assert reply["idempotent_replay"] is True
         return reply["settlement_identity"]
 
     fault = log.parent if directory else log
@@ -93,9 +105,55 @@ def test_turn_retry_requires_rollout_sync(tmp_path, monkeypatch, provider, direc
         patch.setattr(os, "fsync", fail_duplicate)
         with pytest.raises(OSError, match="duplicate receipt sync failed"):
             append_rollout_event_once(log, receipt, identity_fields=fields)
+
+    bound = probes.resolve_turn_settlement_identity(
+        {"settlement_plan": {"identity": identity}}, goal_id=cli.GOAL_ID,
+        agent_id=cli.AGENT_ID, selected_todo={"todo_id": cli.TODO_ID},
+    )
+    resolvers = []
+    effect = bound.effect_id + "#quota_spend"
+
+    def committed(result):
+        return result["kind"] == "committed"
+
+    for confirmation in (False, True):
+        resolve = probes.build_turn_settlement_resolvers(
+            goal_id=cli.GOAL_ID, registry_path=registry, runtime_root=runtime,
+            goal_ref=receipt.get("goal_ref"), selected_todo={"todo_id": cli.TODO_ID},
+            settlement_identity=bound,
+            require_effect_ref=partial(probes.require_settlement_effect_ref, settlement_identity=bound),
+            append_settlement_event=lambda *args, **kw: pytest.fail("unexpected repair"),
+            finish_explore_delivery=lambda value: value, spend_confirmation_only=confirmation,
+        )[2]
+        probe = partial(resolve, effect)
+        assert attempt(fault, probe, committed)["kind"] == "unknown"
+        resolvers.append(probe)
     assert run(fault) == identity
-    assert run(None) == identity
     assert before == (index.read_bytes(), log.read_bytes())
+
+    # The next admission uses the same log. Its own visible but unsynced
+    # guard must not authorize either initial delivery or a replay.
+    wake = partial(_guard, project, runtime, registry, turn_id="next-turn")
+
+    def admitted(result):
+        return result[1]["should_run"]
+
+    for _ in range(2):
+        code, guard = attempt(fault, wake, admitted)
+        assert code != 0 and guard["heartbeat_receipt"]["status"] == "write_failed"
+    retained = log.read_bytes()
+    assert retained.startswith(before[1])
+    assert run(None) == identity
+    for probe in resolvers:
+        assert attempt(None, probe, committed)["payload"]["ok"] is True
+    code, guard = attempt(None, wake, admitted)
+    assert code == 0 and guard["should_run"] is True
+    assert index.read_bytes() == before[0]
+    assert log.read_bytes() == retained
+    assert sum(
+        row["event_kind"] == "quota_should_run" and row.get("run_id") == "next-turn"
+        for row in map(json.loads, retained.splitlines())
+    ) == 1
     if os.environ.get("LOOPX_TEST_NATIVE_LEAN") == "1":
         model = cli.REPO_ROOT / "regression" / "RolloutDurability.lean"
         subprocess.run(
