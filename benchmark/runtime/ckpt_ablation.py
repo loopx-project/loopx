@@ -676,7 +676,9 @@ def _observed_total(
     return total
 
 
-def _active_seconds(rows: list[dict[str, Any]], coverage_mode: str) -> float | None:
+def _active_seconds(
+    rows: list[dict[str, Any]], coverage_mode: str, *, legacy: bool = False,
+) -> float | None:
     total = 0.0
     for row in rows:
         wall = _observed_total([row], "total_wall_seconds", seconds=True, positive=True)
@@ -688,7 +690,8 @@ def _active_seconds(rows: list[dict[str, Any]], coverage_mode: str) -> float | N
             active = _observed_total([row], "active_compute_seconds", seconds=True, positive=True)
             if active is None or available <= 0 or active > available + 1e-6:
                 return None
-        elif paused is not None or coverage_mode == "wrapper_only":
+        # Subtracting pauses can leave retries and scoring in the denominator.
+        elif coverage_mode == "wrapper_only" or (legacy and paused is not None):
             active = available
         else:
             return None
@@ -729,7 +732,7 @@ def _overhead_axis(
     complete = True
     for row, mode in zip(rows, modes, strict=True):
         if seconds:
-            size = _active_seconds([row], mode)
+            size = _active_seconds([row], mode, legacy=limit is None)
             total = None if total is None or size is None else total + size
             measured = mode != "unmeasured"
         else:

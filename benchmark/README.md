@@ -248,6 +248,8 @@ For explicit limits, inspect `max_overhead_ratio`, `overhead_comparison` and
 `slots` in `ablation-summary.json`. Each slot must meet the limit separately
 for control seconds over active seconds, control tool steps over all tool
 steps and control token-steps over cumulative token-steps. Equality passes.
+With full CLI coverage, missing active seconds leave the time share unknown.
+Subtracting quota waits alone can still include retries or judging.
 The Markdown table shows weighted arm ratios. Check `over_limit_slots`
 for individual breaches even when a partner lacks data. Missing measurements
 remain unknown (`null` in the affected `*_within_limit` verdict absent a known
@@ -261,7 +263,9 @@ or pass `max_overhead_ratio` to `ActiveClockLedger.summarize`. The runner expose
 an explicit ratio to the slot driver. The clock retains its own denominators
 (active plus control seconds, tool calls and context tokens). Its exit status
 checks active budget only. Read `control_plane_overhead` for the diagnostic,
-and use the ABBA report above for certification.
+and use the ABBA report above for certification. With an explicit limit, the
+clock sums durations from decimal timestamps and compares at microsecond
+precision. The displayed ratio is rounded separately.
 
 ## Inert checkpoint capture
 

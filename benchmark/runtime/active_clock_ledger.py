@@ -544,15 +544,23 @@ class ActiveClockLedger:
             else validate_overhead_ratio(max_overhead_ratio)
         )
 
+        # A float subtraction per interval can accumulate whole microseconds
+        # across restarts. Keep the original arithmetic for frozen summaries.
         totals: dict[str, float] = {kind: 0.0 for kind in EXECUTION_INTERVAL_KINDS}
+        exact: dict[str, Fraction] = {}
         epochs: list[str] = []
         unsplit_retries = 0
         for record in self._records:
-            totals[record.kind] += record.end_s - record.start_s
+            if max_overhead_ratio is None:
+                totals[record.kind] += record.end_s - record.start_s
+            else:
+                duration = Fraction(str(record.end_s)) - Fraction(str(record.start_s))
+                exact[record.kind] = exact.get(record.kind, Fraction()) + duration
             unsplit_retries += record.unsplit_retry_count
             if record.epoch_id not in epochs:
                 epochs.append(record.epoch_id)
 
+        totals.update({kind: float(round(value, 6)) for kind, value in exact.items()})
         active_s = round(totals["active_compute"], 6)
         wait_s = round(totals["quota_wait"], 6)
         pause_s = round(totals["pause"], 6)
@@ -593,8 +601,13 @@ class ActiveClockLedger:
                 raise ValueError(f"control_plane_{metric} cannot exceed total_{metric}")
             return dimension(part, total)
 
+        # Explicit limits compare ledger microseconds. Binary addition can
+        # otherwise turn an exact boundary into a breach before comparison.
+        wall_s = active_s + ctrl_s
+        if max_overhead_ratio is not None:
+            wall_s = round(wall_s, 6)
         dimensions = {
-            "wall_seconds": dimension(ctrl_s, active_s + ctrl_s if active_s > 0 else None),
+            "wall_seconds": dimension(ctrl_s, wall_s if active_s > 0 else None),
             "tool_calls": counters("tool_calls", control_plane_tool_calls, total_tool_calls),
             "context_tokens": counters("context_tokens", control_plane_context_tokens, total_context_tokens),
         }

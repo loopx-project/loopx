@@ -462,3 +462,19 @@ def test_unmeasured_time_remains_unknown_unless_another_slot_fails():
     assert "unknown" in render_ablation_markdown(summary)
     study["slot_results"][1]["control_plane_seconds"] = 721
     assert summarize_ablation_results(**study)["all_arms_control_plane_within_limit"] is False
+
+
+def test_explicit_time_share_needs_measured_active_seconds():
+    study = _study(0.1)
+    row, partner = study["slot_results"][1:3]
+    del row["active_compute_seconds"]  # Wall minus quota wait can include retries.
+    summary = summarize_ablation_results(**study)
+    assert not summary["schedule_complete"]
+    arm = summary["arms"]["arm1_auto_fold"]
+    assert arm["active_compute_seconds"] is None
+    assert arm["control_plane_within_limit"] is None
+    assert arm["three_dim_overhead_within_limit"] is None
+    partner["control_plane_seconds"] = 721
+    arm = summarize_ablation_results(**study)["arms"]["arm1_auto_fold"]
+    assert arm["over_limit_slots"] == {"wall_clock_control_plane_tax": [3]}
+    assert arm["control_plane_within_limit"] is False
