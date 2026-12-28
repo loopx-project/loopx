@@ -205,6 +205,23 @@ def _workspace_todo_reads(
         pending.result()
 
 
+def _attach_goal_observations(
+    payload: dict[str, Any], *, history: dict[str, Any], registry_members: list[dict[str, Any]]
+) -> None:
+    attach_goal_acceptance_observations(payload, history=history)
+    attach_goal_artifact_lifecycle_projections(payload, history=history)
+    # Bind the displayed title to its registry snapshot, outside quota history.
+    goal_id = payload["goal_filter"]
+    if not goal_id:
+        return
+    member = next((goal for goal in registry_members if goal.get("id") == goal_id), None)
+    if member is None:
+        return
+    for row in payload["run_history"]["goals"]:
+        if row.get("id") == goal_id and row.get("registry_member") is True:
+            row["goal_instance_id"] = member.get("goal_instance_id")
+
+
 def collect_status(
     *,
     registry_path: Path,
@@ -509,17 +526,8 @@ def collect_status(
         payload["goal_channel_notification_projection"] = (
             goal_channel_notification_projection
         )
-    attach_goal_acceptance_observations(payload, history=history)
-    attach_goal_artifact_lifecycle_projections(payload, history=history)
     registry_members = registry_goals(registry)
-    # Bind scoped status to the same registry snapshot as its title. Keep this
-    # display field out of the history records used for quota accounting.
-    if goal_filter:
-        member = next((g for g in registry_members if g.get("id") == goal_filter), None)
-        if member is not None:
-            for row in runtime_summaries["run_history"]["goals"]:
-                if row.get("id") == goal_filter and row.get("registry_member") is True:
-                    row["goal_instance_id"] = member.get("goal_instance_id")
+    _attach_goal_observations(payload, history=history, registry_members=registry_members)
     sources = [
         source_fact("registry", last_read_at=registry_read_at, item_count=len(registry_members)),
         source_fact(
