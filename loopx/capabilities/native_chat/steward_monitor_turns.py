@@ -410,44 +410,51 @@ def resolve_advancement_attempt_id(
             and nl.get("error_code") == "action_selection_required"
         )
 
-    existing = _cached_turn_lookup(
-        store, actor, base, cache, native_steward_client_id
-    )
-    if existing is None:
-        return base
-    primary_token = base
-    if _is_zero_effect_selection_deferred_advancement_turn(existing, now=now):
-        if not reconciled(base, existing):
-            return None
-        primary_token = base + ADVANCEMENT_ADMISSION_RETRY_SUFFIX
-        existing = _cached_turn_lookup(
-            store, actor, primary_token, cache, native_steward_client_id
-        )
-        if existing is None:
-            return primary_token
-    if recheck is not None and is_selection_required(existing):
-        # The selector may have saved an observation (state_written=True); let
-        # managed admission decide whether primary -> .precommit-retry is legal.
-        if not _past_precommit_cooldown(existing, now) or not recheck(primary_token, existing):
-            return None
-    elif not _is_precommit_retryable_advancement_turn(existing, now=now) or not reconciled(primary_token, existing):
-        return None
-    retry_token = primary_token + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
-    retry_existing = _cached_turn_lookup(
-        store, actor, retry_token, cache, native_steward_client_id
-    )
-    if retry_existing is None:
-        return retry_token
-    deferred = _is_zero_effect_selection_deferred_advancement_turn(retry_existing, now=now)
-    if deferred or is_selection_required(retry_existing):
-        retry_admission_token = retry_token + ADVANCEMENT_ADMISSION_RETRY_SUFFIX
-        found = _cached_turn_lookup(store, actor, retry_admission_token, cache, native_steward_client_id)
+    def lookup(token: str) -> Mapping[str, object] | None:
+        # Monitor diagnostics read the last occupied attempt on a refusal.
+        found = _cached_turn_lookup(store, actor, token, cache, native_steward_client_id)
         if found is None:
-            # The selector may have saved an observation. Only managed
-            # admission can distinguish that from a delivery effect.
-            check = reconciled if deferred else recheck
-            if check and check(retry_token, retry_existing):
-                return retry_admission_token
+            cache.pop(token, None)
+        return found
+
+    primary = base
+    turn = lookup(primary)
+    if turn is None:
+        return primary
+    if _is_zero_effect_selection_deferred_advancement_turn(turn, now=now):
+        if not reconciled(primary, turn):
+            return None
+        primary += ADVANCEMENT_ADMISSION_RETRY_SUFFIX
+        turn = lookup(primary)
+        if turn is None:
+            return primary
+
+    # A selector may have saved an observation. Only managed admission can
+    # distinguish it from a delivery effect.
+    if recheck is not None and is_selection_required(turn):
+        if not _past_precommit_cooldown(turn, now):
+            return None
+        check = recheck
+    elif _is_precommit_retryable_advancement_turn(turn, now=now):
+        check = reconciled
+    else:
+        return None
+
+    # Read an occupied retry without asking if it could be issued again.
+    # A new admission still needs fresh proof for both attempts, in order.
+    retry = primary + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
+    prior = lookup(retry)
+    if prior is None:
+        return retry if check(primary, turn) else None
+    if _is_zero_effect_selection_deferred_advancement_turn(prior, now=now):
+        admit = reconciled
+    elif recheck is not None and is_selection_required(prior):
+        admit = recheck
+    else:
+        return None
+    admission = retry + ADVANCEMENT_ADMISSION_RETRY_SUFFIX
+    if lookup(admission) is None and check(primary, turn) and admit(retry, prior):
+        return admission
     return None
 
 
