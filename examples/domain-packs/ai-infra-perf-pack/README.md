@@ -55,4 +55,26 @@ For `digest_only` the host returns a lowercase SHA-256 string. For
 digits identifying a host-owned summary. The host must generate an opaque,
 non-authorizing identifier and enforce access on lookup. Core checks the
 shape, discards invalid results and suppresses projected operator error
-details. This example uses public fixtures and no external database.
+details. The two commands above require no database.
+
+### Keep a synthetic trace in local PostgreSQL
+
+Run as a non-root user with matching `initdb`, `pg_ctl` and `psql` on
+`PATH` (tested with PostgreSQL 16.13). Only this mode needs PostgreSQL.
+
+```sh
+node --experimental-strip-types examples/domain-packs/ai-infra-perf-pack/verify.ts "$(git rev-parse HEAD)" trace-ref
+```
+
+The sample host creates a temporary cluster with a private Unix socket and
+no TCP listener. It ignores inherited database connection settings. It stores
+the reference trace and a random marker in the host's own table. The operator
+matches its replay digest and revision through a read-only view. The only
+domain field in the JSON receipt is `summaryRef`.
+
+The command checks that a different digest or revision finds no row. After
+restarting the server it verifies that the view reader cannot read the raw
+row even with the returned reference, then checks the original bytes and marker
+as the owner. The command removes the cluster on exit, so each reference is
+valid only inside its run. The pack declares a loopback policy. The socket
+configuration alone does not certify network isolation for the whole host.

@@ -195,12 +195,13 @@ function verify(cwd: string, entry: string) {
 
 const [commit, command, ...extra] = process.argv.slice(2);
 assert(commit && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit) && extra.length === 0,
-  "Pass a full Git commit ID and optionally trace-digest.");
-const verifier = readFileSync(fileURLToPath(import.meta.url));
-const pinned = execFileSync("git", [
-  "-C", repository, "show", commit + ":" + folder + "/verify.ts",
-]);
-assert(verifier.equals(pinned), "The verifier source must match the pinned revision.");
+  "Pass a full Git commit ID and optionally trace-digest or trace-ref.");
+const privateTrace = command === "trace-ref";
+for (const file of privateTrace ? ["verify.ts", "private-trace.ts"] : ["verify.ts"]) {
+  const verifier = readFileSync(new URL(file, import.meta.url));
+  const pinned = execFileSync("git", ["-C", repository, "show", commit + ":" + folder + "/" + file]);
+  assert(verifier.equals(pinned), "The verifier source must match the pinned revision.");
+}
 // The host owns the handler. Never evaluate a command or path from CLI input.
 const toolId = "ai-infra-perf.trace";
 const inputSchemaVersion = "prefix_replay_v0";
@@ -208,17 +209,22 @@ const projected = command !== undefined;
 const declaration = projected ? {
   ...manifest,
   cli_tools: [{
-    tool_id: toolId, command: "trace-digest", capability_id: capabilityId,
+    tool_id: toolId, command: privateTrace ? "trace-ref" : "trace-digest", capability_id: capabilityId,
     input_schema_version: inputSchemaVersion, side_effect: "read_only", requires_execute_flag: false,
   }],
-  domain_state_projection: {
+  domain_state_projection: privateTrace ? {
+    storage_backend: "self_hosted_postgres", namespace: "sample_prefix",
+    projection_mode: "opaque_summary_ref", core_schema_coupling: false, zero_egress_required: false,
+  } : {
     storage_backend: "external_out_of_tree", namespace: "sample.prefix",
     projection_mode: "digest_only", core_schema_coupling: false, zero_egress_required: false,
   },
 } : manifest;
 const binding = validateDomainPackManifest(declaration);
 assert(binding.ok && binding.manifest_digest, JSON.stringify(binding.violations));
-const result = await runDomainPackOperator({
+const manifestDigest = binding.manifest_digest;
+type Report = string | ReturnType<typeof verify>;
+const dispatch = (lookup?: (digest: string) => string) => runDomainPackOperator<null, Report>({
   manifest: declaration, tree, capabilityId, input: null,
   cli: projected ? { command, inputSchemaVersion } : undefined,
 }, {
@@ -228,20 +234,28 @@ const result = await runDomainPackOperator({
     available_capabilities: [capabilityId],
   },
   operator: {
-    capabilityId, manifestDigest: binding.manifest_digest,
+    capabilityId, manifestDigest,
     cliToolId: projected ? toolId : undefined,
     run: async (_input, { cwd }) => {
       const entry = resolve(cwd, manifest.capabilities[0]!.entrypoint);
       const report = verify(cwd, entry);
+      if (lookup) return lookup(report.tier0.traceSha256);
       return projected ? report.tier0.traceSha256 : report;
     },
   },
 });
+const result = privateTrace
+  ? await (await import("./private-trace.ts")).withPrivateTrace(
+      commit, JSON.stringify([expectedEdges, referenceReplay(skewed)]), dispatch,
+    )
+  : await dispatch();
 if (result.ok) {
   console.log(JSON.stringify({
     ok: true, commit: result.commit, manifestSha256: result.qualification.manifest_digest,
     zeroEgressEnforced: result.qualification.zero_egress_enforced,
-    ...(typeof result.output === "string" ? { traceSha256: result.output } : result.output),
+    ...(typeof result.output === "string"
+      ? { [privateTrace ? "summaryRef" : "traceSha256"]: result.output }
+      : result.output),
   }));
 } else {
   console.log(JSON.stringify(result));
