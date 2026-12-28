@@ -273,6 +273,28 @@ registers an already-installed subprocess entrypoint only after the manifest,
 API, permission, and doctor checks pass. It does not download packages or grant
 new permissions.
 
+### Domain Pack verification tiers
+
+For a private verifier, bind the operator to the exact pack, revision and
+manifest digest. The two contracts use these names for the same levels.
+
+| Domain Pack requirement | External VerifyTree binding |
+| --- | --- |
+| `L2_private_deep` | `L2_private_deep` |
+| `L3_held_out` | `L3_private_eval` |
+
+`runDomainPackOperator` checks the actual checkout against the external
+binding and keeps its original tier in the observation. One live binding
+covers one private level. Neither L2 nor L3 covers the other.
+
+Hosts supplying `mounted_verify_tree_packs` to `qualifyDomainPackExecution`
+or its Python adapter should report one `mounted_verified` summary per pack.
+Include all required private levels in `tiers` using either column. Only a
+single private level with both matching pins can omit `tiers`. An optional
+unmounted pack still reports a skip for public contributors. A conflicting
+summary fails qualification even for an optional pack. Mount qualification
+does not run verifier suites or establish that the candidate passed.
+
 ## Starter And Scaffold
 
 Create the next standalone extension through the same management surface. The

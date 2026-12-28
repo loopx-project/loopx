@@ -1610,14 +1610,14 @@ def test_verify_tree_rejects_one_sided_subsystem_links() -> None:
 
 
 @pytest.mark.parametrize(
-    ("pack_id", "invariant"),
+    ("pack_id", "invariant", "tier", "required"),
     [
-        ("sample.pipeline", "Completion order matches dispatch order"),
-        ("sample.interaction", "Approval binds the current revision"),
+        ("sample.pipeline", "Completion order matches dispatch order", "L2_private_deep", "L2_private_deep"),
+        ("sample.interaction", "Approval binds the current revision", "L3_private_eval", "L3_held_out"),
     ],
 )
 def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
-    pack_id: str, invariant: str, tmp_path: Path,
+    pack_id: str, invariant: str, tier: str, required: str, tmp_path: Path,
 ) -> None:
     module = (REPO_ROOT / "loopx/control_plane/verify_tree/index.ts").as_uri()
     script = f"""
@@ -1629,7 +1629,7 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
       import {{ runDomainPackOperator, validateDomainPackTree }} from {json.dumps(module)};
       import {{ qualifyDomainPackExecution, validateDomainPackManifest }} from "./loopx/control_plane/domain_pack/manifest.ts";
       import {{ validateDomainPackInput }} from "./loopx/control_plane/verify_tree/domain_pack_validate_cli.ts";
-      const [id, invariant, scratch] = process.argv.slice(1);
+      const [id, invariant, scratch, tier, required] = process.argv.slice(1);
       const tree = {{
         packId: id, packVersion: "1.0.0", zeroEgressRequired: true,
         rfcPair: ["example.en.md", "example.zh.md"],
@@ -1792,7 +1792,6 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
         mkdirSync(cwd);
         git(cwd, "init", "-q", "--template=");
       }}
-      const tier = "L2_private_deep";
       const sha = (value) => createHash("sha256").update(value).digest("hex");
       mkdirSync(join(verifier, "suites"));
       writeFileSync(join(verifier, "suites/test_oracle.py"), "def test_ok(): pass\\n");
@@ -1817,7 +1816,7 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
       }};
       const privateManifest = {{
         ...manifest, verify_tree_pack: {{
-          ...manifest.verify_tree_pack, tiers: ["L0_core", "L1_public", tier],
+          ...manifest.verify_tree_pack, tiers: ["L0_core", "L1_public", required],
           pinned_revision: externalHead, manifest_sha256: pin.manifest_sha256,
         }},
       }};
@@ -1899,17 +1898,29 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
         assert.equal(mismatch.violations[0].code, "verify_tree_pack_unverified");
         assert.ok(mismatch.findings.some((item) => item.code === finding));
       }}
-      const wrongTier = await runDomainPackOperator(privateInput, {{
-        ...externalHost, externalVerifyTree: {{ ...pin, tier: "L3_private_eval" }},
+      const otherTier = tier === "L2_private_deep" ? "L3_private_eval" : "L2_private_deep";
+      for (const wrong of [otherTier, "L3_held_out", "L1_public"]) {{
+        const wrongTier = await runDomainPackOperator(privateInput, {{
+          ...externalHost, externalVerifyTree: {{ ...pin, tier: wrong }},
+        }});
+        assert.equal(wrongTier.violations[0].code, "domain_verify_tree_external_binding_mismatch");
+      }}
+      // A live observation reused as a summary cannot qualify the other tier.
+      const stale = await runDomainPackOperator(privateInput, {{
+        ...externalHost, externalVerifyTree: undefined,
+        qualification: {{ ...externalHost.qualification, mounted_verify_tree_packs: [
+          {{ ...verified.observedExternalVerifyTree, tiers: [otherTier] }},
+        ] }},
       }});
-      assert.equal(wrongTier.violations[0].code, "domain_verify_tree_external_binding_mismatch");
+      assert.equal(stale.ok, false);
+      assert.equal(stale.violations[0].code, "verify_tree_pack_unverified");
       assert.equal(calls, 1);
       assert.equal(git(repository, "worktree", "list", "--porcelain").split("worktree ").length, 2);
       console.log(JSON.stringify({{ manifest, tree, mixedTree }}));
     """
     proc = subprocess.run(
         ["node", "--no-warnings", "--experimental-strip-types", "--input-type=module",
-         "-e", script, pack_id, invariant, str(tmp_path)],
+         "-e", script, pack_id, invariant, str(tmp_path), tier, required],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
