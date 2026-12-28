@@ -1617,8 +1617,9 @@ function readQuotaSettlementFromRequest(
   const runs = indexedRuns(snapshot, identity).filter((run) =>
     quotaOwnerOwnsProjection(request.owner, run.goal_ref)
   );
-  if (request.infer_turn_instance_id && runs.some(run => !ownerRuns.includes(run))) {
-    return failedReadback(failedIdentity("inferred Turn spans Goal lifetimes", "identity_mismatch"));
+  if ((request.infer_turn_instance_id || request.goal_lifetime_id) &&
+      runs.some(run => (run.goal_lifetime_id ?? null) !== (request.goal_lifetime_id ?? null))) {
+    return failedReadback(failedIdentity("Turn belongs to a different Goal lifetime", "identity_mismatch"));
   }
   const heartbeatReceipt = effectiveHeartbeatReceipt(events, identity);
   const admissionReceipt = admissionHeartbeatReceipt(events, identity);
@@ -2131,7 +2132,7 @@ export async function readQuotaSettlement(value: unknown): Promise<JsonObject> {
         const verified = await verifyCommittedQuotaAccountingArtifactTransaction({
           kind: "spend", runsDir: join(request.runtime_root, "goals", request.goal_id, "runs"),
           goalRef: quotaGoalRef(request.owner) ?? undefined, indexLockHeld, effectId: ref,
-          requestDigest: metadata.request_digest,
+          lifetimeId: request.goal_lifetime_id, requestDigest: metadata.request_digest,
         });
         if (verified.status !== "committed") {
           throw new EffectRuntimeRequestError(verified.reason, "malformed_settlement_state");

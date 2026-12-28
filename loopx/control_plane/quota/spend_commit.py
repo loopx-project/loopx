@@ -181,6 +181,10 @@ def replay_quota_spend_by_effect_ref(
         }
         if goal_ref is not None:
             request["goal_ref"] = dict(goal_ref)
+        else:
+            from ..goals.first_party_host_admission import legacy_lifetime_fields
+
+            request.update(legacy_lifetime_fields(registry_path, safe_goal_id))
         if source_admission is not None:
             request["source_admission"] = dict(source_admission)
         try:
@@ -361,6 +365,10 @@ def verify_committed_quota_spend_from_preview(
             goal_ref=goal_ref,
             source_admission=source_admission,
         )
+        if goal_ref is None:
+            from ..goals.first_party_host_admission import legacy_lifetime_fields
+
+            params.update(legacy_lifetime_fields(registry_path, safe_goal_id))
         params["operation"] = "verify_committed"
         try:
             result = effect_runtime_result(

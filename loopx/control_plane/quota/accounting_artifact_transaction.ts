@@ -105,6 +105,7 @@ export interface QuotaAccountingArtifactCommitRequest {
   runsDir: string;
   generatedAt: string;
   effectId: string;
+  lifetimeId?: string | null;
   requestDigest: string;
   expectedIndexDigest: string | null;
   goalRef?: JsonObject;
@@ -235,17 +236,22 @@ async function pathExists(path: string): Promise<boolean> {
   }
 }
 
+// Keep the original filename byte-for-byte for untagged rows. A distinct
+// suffix also separates prepared transactions before either artifact exists.
+function storageKey(effect: string, lifetime?: string | null): string {
+  const short = (value: string) => sha256(value).slice("sha256:".length, "sha256:".length + 24);
+  return lifetime == null ? short(effect) : short(effect) + "-" + short(lifetime);
+}
+
 export async function nextQuotaAccountingArtifactPaths(
   kind: QuotaAccountingArtifactKind,
   runsDir: string,
   generatedAt: string,
   effectId: string,
+  lifetimeId?: string | null,
 ): Promise<{ jsonPath: string; markdownPath: string }> {
   const contract = contractFor(kind);
-  const effectDigest = sha256(effectId).slice(
-    "sha256:".length,
-    "sha256:".length + 24,
-  );
+  const effectDigest = storageKey(effectId, lifetimeId);
   const base = `${runStem(generatedAt)}-${contract.artifactSlug}-${effectDigest}`;
   for (let index = 1; ; index += 1) {
     const stem = index === 1 ? base : `${base}-${index}`;
@@ -261,8 +267,9 @@ function transactionPath(
   contract: QuotaAccountingArtifactContract,
   runsDir: string,
   effectId: string,
+  lifetimeId?: string | null,
 ): string {
-  const digest = sha256(effectId).slice("sha256:".length, "sha256:".length + 24);
+  const digest = storageKey(effectId, lifetimeId);
   return join(runsDir, ".transactions", contract.transactionDirectory, `${digest}.json`);
 }
 
@@ -332,6 +339,7 @@ export function parseQuotaAccountingIndex(content: string | null): JsonObject[] 
 interface QuotaIndexScanOptions {
   kind?: QuotaAccountingArtifactKind;
   effectId?: string;
+  lifetimeId?: string | null;
   goalRef?: JsonObject | null;
   retainRecords: boolean;
   prefixCheckBytes?: number;
@@ -425,6 +433,7 @@ async function scanQuotaAccountingIndex(
     if (
       contract !== null &&
       options.effectId !== undefined &&
+      (record.goal_lifetime_id ?? null) === (options.lifetimeId ?? null) &&
       record.classification === contract.classification
     ) {
       const candidate = matchEffectIdentity(contract, record, options.effectId);
@@ -977,6 +986,7 @@ export async function lookupQuotaAccountingReplay(
   readOnly: boolean,
   goalRef: JsonObject | null = null,
   indexLockHeld = false,
+  lifetimeId?: string | null,
 ): Promise<{
   resolution: QuotaAccountingEffectResolution;
   indexDigest: string | null;
@@ -985,6 +995,7 @@ export async function lookupQuotaAccountingReplay(
     const scan = await scanQuotaAccountingIndex(indexPath, {
       kind,
       effectId,
+      lifetimeId,
       goalRef,
       retainRecords: false,
     });
@@ -1077,10 +1088,7 @@ function validateReceiptPaths(
     receipt.record.generated_at,
     "receipt.record.generated_at",
   );
-  const effectDigest = sha256(receipt.effect_id).slice(
-    "sha256:".length,
-    "sha256:".length + 24,
-  );
+  const effectDigest = storageKey(receipt.effect_id, receiptLifetime(receipt));
   const base = `${runStem(generatedAt)}-${contract.artifactSlug}-${effectDigest}`;
   const jsonName = basename(receipt.json_path);
   const jsonStem = jsonName.slice(0, -".json".length);
@@ -1176,10 +1184,19 @@ async function rejectSymlinkPath(path: string, label: string): Promise<void> {
   }
 }
 
+function receiptLifetime(receipt: QuotaAccountingArtifactReceipt): string | null {
+  const lifetime = optionalString(receipt.record.goal_lifetime_id, "record.goal_lifetime_id");
+  if (lifetime !== (receipt.index_record.goal_lifetime_id ?? null)) {
+    throw new EffectRuntimeRequestError("quota receipt lifetime mismatch", "malformed_transaction_receipt");
+  }
+  return lifetime;
+}
+
 async function readReceipt(
   contract: QuotaAccountingArtifactContract,
   path: string,
   runsDir: string,
+  lifetimeId?: string | null,
 ): Promise<QuotaAccountingArtifactReceipt | null> {
   const content = await readOptionalText(path);
   if (content === null) return null;
@@ -1194,6 +1211,10 @@ async function readReceipt(
   }
   const receipt = await relocateTransactionReceipt(runsDir, receiptObject(contract, value));
   validateReceiptPaths(contract, runsDir, receipt);
+  if (receiptLifetime(receipt) !== (lifetimeId ?? null) ||
+      path !== transactionPath(contract, runsDir, receipt.effect_id, lifetimeId)) {
+    throw new EffectRuntimeRequestError("quota receipt address mismatch", "malformed_transaction_receipt");
+  }
   await Promise.all([
     rejectSymlinkPath(receipt.json_path, `${contract.label} JSON artifact`),
     rejectSymlinkPath(receipt.markdown_path, `${contract.label} Markdown artifact`),
@@ -1274,6 +1295,7 @@ async function scanReceiptIndex(
   const scanOptions: QuotaIndexScanOptions = {
     kind,
     effectId: receipt.effect_id,
+    lifetimeId: receiptLifetime(receipt),
     goalRef: receipt.goal_ref ?? null,
     retainRecords: false,
     prefixCheckBytes: receipt.expected_index_bytes,
@@ -1392,6 +1414,7 @@ export interface QuotaAccountingArtifactVerifyRequest {
   kind: QuotaAccountingArtifactKind;
   runsDir: string;
   effectId: string;
+  lifetimeId?: string | null;
   requestDigest: string;
   goalRef?: JsonObject;
   indexLockHeld?: boolean;
@@ -1428,8 +1451,8 @@ export async function verifyCommittedQuotaAccountingArtifactTransaction(
   );
   const verify = async (): Promise<QuotaAccountingArtifactVerifyOutcome> => {
     await rejectSymlinkPath(indexPath, `${contract.label} run index`);
-    const receiptPath = transactionPath(contract, request.runsDir, request.effectId);
-    const existingReceipt = await readReceipt(contract, receiptPath, request.runsDir);
+    const receiptPath = transactionPath(contract, request.runsDir, request.effectId, request.lifetimeId);
+    const existingReceipt = await readReceipt(contract, receiptPath, request.runsDir, request.lifetimeId);
     if (!existingReceipt || existingReceipt.status !== "committed") {
       return {
         status: "not_found",
@@ -1469,6 +1492,7 @@ export async function verifyCommittedQuotaAccountingArtifactTransaction(
     const scan = await scanQuotaAccountingIndex(existingReceipt.index_path, {
       kind: request.kind,
       effectId: existingReceipt.effect_id,
+      lifetimeId: request.lifetimeId,
       goalRef: existingReceipt.goal_ref ?? null,
       retainRecords: false,
     });
@@ -1564,8 +1588,8 @@ export async function commitQuotaAccountingArtifactTransaction(
   );
   const commit = async (): Promise<QuotaAccountingArtifactCommitOutcome> => {
     await rejectSymlinkPath(indexPath, `${contract.label} run index`);
-    const receiptPath = transactionPath(contract, request.runsDir, request.effectId);
-    const existingReceipt = await readReceipt(contract, receiptPath, request.runsDir);
+    const receiptPath = transactionPath(contract, request.runsDir, request.effectId, request.lifetimeId);
+    const existingReceipt = await readReceipt(contract, receiptPath, request.runsDir, request.lifetimeId);
     if (existingReceipt) {
       const conflict = ownerConflict(
         existingReceipt.goal_ref ?? null,
@@ -1628,6 +1652,7 @@ export async function commitQuotaAccountingArtifactTransaction(
     const scan = await scanQuotaAccountingIndex(indexPath, {
       kind: request.kind,
       effectId: request.effectId,
+      lifetimeId: request.lifetimeId,
       goalRef: requestedGoalRef,
       retainRecords: request.kind === "void",
       deferParseError: true,
@@ -1667,6 +1692,7 @@ export async function commitQuotaAccountingArtifactTransaction(
       request.runsDir,
       request.generatedAt,
       request.effectId,
+      request.lifetimeId,
     );
     const preparation = await request.prepare({
       jsonPath,

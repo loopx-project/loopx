@@ -1796,3 +1796,56 @@ test("same-effect GoalRef validation follows CAS and only inspects the latest ma
     assert.equal(await readFile(index, "utf8"), content);
   }
 });
+
+test("recreated Goal cannot adopt or repair the original debit with the same effect key", async t => {
+  const root = await tempRuntime(t);
+  const first = request(root);
+  const original = await evaluateQuotaSpendCommit(first);
+  const indexPath = String(original.payload.index_path);
+  const originalBytes = await readFile(indexPath, "utf8");
+  const lifetime = {goal_lifetime_id: "sha256:" + "a".repeat(64)};
+  const lookup = replayRequest(root, String(first.effect_id));
+  const second = {...first, ...lifetime, expected_index_digest: await quotaSpendIndexDigest(indexPath)};
+  for (const read_only of [true, false]) {
+    const stale = await evaluateQuotaSpendCommit({...lookup, ...lifetime, read_only});
+    assert.equal(stale.payload.replay_found, false);
+  }
+  const verified = await evaluateQuotaSpendCommit({...second, operation: "verify_committed"});
+  assert.equal(verified.payload.replay_found, false);
+  assert.equal(await readFile(indexPath, "utf8"), originalBytes);
+  const fresh = await evaluateQuotaSpendCommit(second);
+  assert.equal(fresh.status, "written");
+  assert.notEqual(fresh.payload.json_path, original.payload.json_path);
+  const [a, b] = (await readFile(indexPath, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+  assert.notEqual(b.generated_at, a.generated_at);
+  assert.equal(b.goal_lifetime_id, lifetime.goal_lifetime_id);
+  for (const params of [first, second]) {
+    assert.equal((await evaluateQuotaSpendCommit(params)).status, "replayed");
+    assert.equal((await evaluateQuotaSpendCommit({...params, operation: "verify_committed"})).status, "replayed");
+  }
+  assert.equal((await readFile(indexPath, "utf8")).trim().split("\n").length, 2);
+});
+
+test("a new lifetime leaves an interrupted old transaction untouched", async t => {
+  const root = await tempRuntime(t);
+  const dir = join(spendRunsDir(root), ".transactions", "quota-spend");
+  const first = request(root);
+  const old = await evaluateQuotaSpendCommit(first);
+  const path = join(dir, (await readdir(dir))[0]);
+  const receipt = JSON.parse(await readFile(path, "utf8"));
+  const prepared = JSON.stringify({...receipt, status: "prepared"});
+  await writeFile(path, prepared);
+  for (const file of [old.payload.index_path, old.payload.json_path, old.payload.markdown_path]) {
+    await unlink(String(file));
+  }
+  const fresh = {...first, goal_lifetime_id: "sha256:" + "b".repeat(64)};
+  const next = await evaluateQuotaSpendCommit(fresh);
+  assert.equal(next.status, "written");
+  assert.equal(await readFile(path, "utf8"), prepared);
+  assert.notEqual(next.payload.json_path, old.payload.json_path);
+  assert.equal((await readFile(String(next.payload.index_path), "utf8")).trim().split("\n").length, 1);
+  const other = (await readdir(dir)).map(name => join(dir, name)).find(name => name !== path)!;
+  await writeFile(other, prepared);
+  await assert.rejects(evaluateQuotaSpendCommit(fresh), /receipt address mismatch/);
+  await assert.rejects(evaluateQuotaSpendCommit({...first, goal_lifetime_id: "invalid"}), /legacy spend lifetime/);
+});

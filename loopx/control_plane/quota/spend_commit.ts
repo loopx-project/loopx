@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { basename, isAbsolute, join } from "node:path";
 
 import { settlementIdentityPayload, type JsonObject } from "../effect_program.ts";
+import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {
   commitQuotaAccountingArtifactTransaction,
@@ -106,6 +107,7 @@ interface QuotaSpendCommitRequest {
 }
 
 interface QuotaSpendReplayRequest {
+  goal_lifetime_id?: string | null;
   schema_version: typeof QUOTA_SPEND_COMMIT_REQUEST_SCHEMA;
   operation: "replay";
   spend_request: JsonObject | null;
@@ -225,6 +227,16 @@ function compactDecision(value: unknown, label: string): CompactQuotaDecision {
   };
 }
 
+function legacyLifetime(request: JsonObject): string | null {
+  const lifetime = request.goal_lifetime_id;
+  if (lifetime == null) return null;
+  if (typeof lifetime !== "string" || !ENVELOPED_SHA256_PATTERN.test(lifetime)
+      || request.goal_ref != null || request.source_admission != null) {
+    throw new EffectRuntimeRequestError("invalid legacy spend lifetime");
+  }
+  return lifetime;
+}
+
 function replayRequestObject(value: unknown): QuotaSpendReplayRequest {
   const request = requiredObject(value, "quota.spend.commit replay params");
   if (request.schema_version !== QUOTA_SPEND_COMMIT_REQUEST_SCHEMA) {
@@ -241,6 +253,7 @@ function replayRequestObject(value: unknown): QuotaSpendReplayRequest {
   return {
     schema_version: QUOTA_SPEND_COMMIT_REQUEST_SCHEMA,
     operation: "replay",
+    goal_lifetime_id: legacyLifetime(request),
     spend_request: request.spend_request == null ? null : requiredObject(request.spend_request, "spend_request"),
     runtime_root: runtimeRoot,
     goal_id: goalId,
@@ -290,7 +303,7 @@ function requestObject(value: unknown): QuotaSpendCommitRequest {
   });
   return {
     schema_version: QUOTA_SPEND_COMMIT_REQUEST_SCHEMA,
-    goal_lifetime_id: optionalString(request.goal_lifetime_id, "goal_lifetime_id"),
+    goal_lifetime_id: legacyLifetime(request),
     effect_id: requestedEffectId || derivedEffectId(
       preview,
       goalId,
@@ -373,6 +386,7 @@ function requestDigest(request: QuotaSpendCommitRequest, locale = "en-US"): stri
 // compare the complete original request on that host, without rewriting it.
 function retainedSpendMatcher(request: QuotaSpendCommitRequest, record: JsonObject) {
   return (retained: JsonObject, digest: string, sourceRoot: string | null) => {
+    if ((retained.goal_lifetime_id ?? null) !== (request.goal_lifetime_id ?? null)) return false;
     if (matchesRetainedSettlementSpend(request, record, retained)) return true;
     const locale = Intl.Collator().resolvedOptions().locale;
     return locale !== "en-US" && digest === requestDigest(
@@ -524,13 +538,14 @@ function spendStampTaken(
   goalId: string,
   generatedAt: string,
   effectId: string,
+  lifetimeId?: string | null,
 ): boolean {
   const requestedInstant = parseTodoTimestampMicros(generatedAt);
   for (const run of records) {
     if (String(run.goal_id || goalId) !== goalId) continue;
     if (run.classification !== QUOTA_SLOT_SPENT_CLASSIFICATION) continue;
     const commit = jsonObject(run.quota_spend_commit);
-    if (commit?.effect_id === effectId) continue;
+    if (commit?.effect_id === effectId && (run.goal_lifetime_id ?? null) === (lifetimeId ?? null)) continue;
     const existing = String(run.generated_at ?? "");
     if (!existing) continue;
     if (existing === generatedAt) return true;
@@ -557,8 +572,9 @@ function uniquifySpendGeneratedAt(
   records: readonly JsonObject[],
   goalId: string,
   effectId: string,
+  lifetimeId?: string | null,
 ): string {
-  if (!spendStampTaken(records, goalId, requested, effectId)) return requested;
+  if (!spendStampTaken(records, goalId, requested, effectId, lifetimeId)) return requested;
   const match = SPEND_GENERATED_AT.exec(requested.trim());
   if (match === null || parseTodoTimestampMicros(requested) === null) {
     throw new EffectRuntimeRequestError(
@@ -570,7 +586,7 @@ function uniquifySpendGeneratedAt(
     const candidate = spendGeneratedAtWithMicros(requested, micros);
     if (
       candidate !== null &&
-      !spendStampTaken(records, goalId, candidate, effectId)
+      !spendStampTaken(records, goalId, candidate, effectId, lifetimeId)
     ) {
       return candidate;
     }
@@ -604,6 +620,7 @@ async function stampUniqueSpendRequest(
     records,
     request.goal_id,
     request.effect_id,
+    request.goal_lifetime_id,
   );
   if (generatedAt === request.generated_at) {
     return { request, record: buildSpendRecord(request, fingerprint) };
@@ -740,7 +757,7 @@ async function evaluateQuotaSpendReplay(
   const goalRef = quotaGoalRef(request.owner);
   const lookup = await withQuotaAccountingOwner(request.owner, async (indexLockHeld) => {
     const found = await lookupQuotaAccountingReplay(
-      "spend", indexPath, request.effect_id, request.read_only, goalRef, indexLockHeld,
+      "spend", indexPath, request.effect_id, request.read_only, goalRef, indexLockHeld, request.goal_lifetime_id,
     );
     const terms = request.spend_request;
     if (!terms || found.resolution.kind !== "matched") return found;
@@ -754,6 +771,7 @@ async function evaluateQuotaSpendReplay(
     if (typeof commit?.request_digest === "string") {
       const verified = await verifyCommittedQuotaAccountingArtifactTransaction({
         kind: "spend", runsDir: join(request.runtime_root, "goals", request.goal_id, "runs"),
+        lifetimeId: request.goal_lifetime_id,
         effectId: request.effect_id, requestDigest: commit.request_digest,
         goalRef: goalRef ?? undefined, indexLockHeld,
       });
@@ -999,6 +1017,7 @@ async function evaluateQuotaSpendVerifyCommitted(
       kind: "spend",
       runsDir,
       effectId: request.effect_id,
+      lifetimeId: request.goal_lifetime_id,
       requestDigest: fingerprint,
       ...(goalRef === null ? {} : { goalRef }),
       indexLockHeld,
@@ -1087,6 +1106,7 @@ export async function evaluateQuotaSpendCommit(
       runsDir,
       stamped.request.generated_at,
       stamped.request.effect_id,
+      stamped.request.goal_lifetime_id,
     );
     const payload = payloadFor(
       stamped.request,
@@ -1118,6 +1138,7 @@ export async function evaluateQuotaSpendCommit(
         runsDir,
         generatedAt: stamped.request.generated_at,
         effectId: stamped.request.effect_id,
+        lifetimeId: stamped.request.goal_lifetime_id,
         requestDigest: fingerprint,
         expectedIndexDigest: stamped.request.expected_index_digest,
         ...(goalRef === null ? {} : { goalRef }),

@@ -697,6 +697,19 @@ def test_normal_export_control_uses_the_same_requirements_and_result(
         writeback, spend = final_observation["runs"]
         assert bool(writeback.get("goal_lifetime_id")) == (cycle == "recreate")
         assert spend.get("goal_lifetime_id") == writeback.get("goal_lifetime_id")
+        from loopx.control_plane.quota.spend_commit import replay_quota_spend_by_effect_ref
+
+        def lookup_debit():
+            return replay_quota_spend_by_effect_ref(
+                runtime, registry_path=_registry, goal_id=f.GOAL_ID, agent_id=spend["agent_id"],
+                effect_ref=spend["quota_spend_commit"]["effect_id"], read_only=True,
+                spend_request={"slots": 1},
+            )
+
+        assert lookup_debit()["idempotent_replay"] is True
+        cycle_authority(_registry, runtime, f.GOAL_ID, recreate=True)
+        assert lookup_debit()["replay_found"] is False
+        assert settlement_observations(tmp_path, runtime, workspace, f.GOAL_ID) == final_observation
         with sqlite3.connect(downstream) as database:
             operations = database.execute(
                 "SELECT sequence,body FROM operations ORDER BY sequence"
@@ -741,3 +754,7 @@ def check_lifetime_inference(runtime, registry, observation, cycle):
     cycle_authority(registry, runtime, goal, recreate=True)
     assert read_heartbeat_settlement(runtime, **args) is None
     assert read_quota_spend_precheck(runtime, **args) is None
+    args.update(infer_turn_instance_id=False, turn_instance_id=writeback["turn_instance_id"])
+    stale = read_quota_spend_precheck(runtime, **args)
+    assert stale and stale.identity.failure and stale.identity.value is None
+    assert read_heartbeat_settlement(runtime, **args).writeback_run

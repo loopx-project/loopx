@@ -53,4 +53,40 @@ example : replay ⟨1, 0⟩ true [.loseReceipt, .publish ⟨1, none⟩] = some t
 example : replay ⟨1, 0⟩ true [.loseReceipt, .publish ⟨2, none⟩] = none := by decide
 example : replay ⟨1, 0⟩ true [.publish ⟨1, some 1⟩] = none := by decide
 
+
+-- A fixed Goal alias. A missing lifetime is the original one, never a wildcard.
+-- Rows are newest first. The caller supplies an authenticated lifetime.
+structure DebitRow where
+  lifetime : Nat
+  effect : Nat
+  position : Nat
+  deriving DecidableEq
+
+def lookup (lifetime effect : Nat) : List DebitRow → Option Nat
+  | [] => none
+  | row :: rows =>
+    if row.lifetime = lifetime ∧ row.effect = effect then some row.position
+    else lookup lifetime effect rows
+
+theorem replayOwner (lifetime effect position : Nat) (rows : List DebitRow)
+    (hit : lookup lifetime effect rows = some position) :
+    DebitRow.mk lifetime effect position ∈ rows := by
+  induction rows with
+  | nil => simp [lookup] at hit
+  | cons row rows ih =>
+    simp only [lookup] at hit
+    split at hit
+    · rcases row with ⟨l,e,p⟩
+      simp_all
+    · exact List.mem_cons_of_mem _ (ih hit)
+
+theorem foreignPrefix (lifetime effect : Nat) (newer prior : List DebitRow)
+    (other : ∀ row ∈ newer, row.lifetime ≠ lifetime) :
+    lookup lifetime effect (newer ++ prior) = lookup lifetime effect prior := by
+  induction newer with
+  | nil => rfl
+  | cons row rest ih =>
+    simp only [List.forall_mem_cons] at other
+    simp [lookup, other.1, ih other.2]
+
 end SettlementReplay

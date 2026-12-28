@@ -3,7 +3,10 @@
 // sources, null/undefined both omitted). The CLI test checks reachability.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { lookupQuotaAccountingReplay } from "../loopx/control_plane/quota/accounting_artifact_transaction.ts";
 import ts from "typescript";
 
 const K = ts.SyntaxKind;
@@ -80,4 +83,37 @@ for (const field of ["slots", "source"]) {
   assert.notEqual(mutant, source);
   const expression = extract(mutant);
   assert.throws(() => check(expression), error => error.status === 1 && error.stdout.includes("error:"));
+}
+
+// Compare the actual streaming ledger reader with the newest-first model.
+// Cover key reuse, repeated rows, and interleavings of two lifetime tags.
+const dir = mkdtempSync(join(tmpdir(), "quota-replay-"));
+try {
+  const path = join(dir, "index.jsonl");
+  const tag = n => n ? "sha256:" + "a".repeat(64) : null;
+  const cases = [model, "open SettlementReplay"];
+  async function observe(rows) {
+    writeFileSync(path, rows.map(([lifetime, effect], position) => JSON.stringify({
+      classification: "quota_slot_spent", effect_ref: String(effect), position,
+      ...(lifetime ? {goal_lifetime_id: tag(lifetime)} : {}),
+    }) + "\n").join(""));
+    const history = rows.map(([l, e], i) => `⟨${l},${e},${i}⟩`).reverse();
+    for (const lifetime of [0, 1]) for (const effect of [0, 1]) {
+      const {resolution} = await lookupQuotaAccountingReplay(
+        "spend", path, String(effect), true, null, false, tag(lifetime),
+      );
+      assert.notEqual(resolution.kind, "conflict");
+      const hit = resolution.kind === "matched" ? "some " + resolution.record.position : "none";
+      cases.push(`example : lookup ${lifetime} ${effect} [${history}] = ${hit} := by decide`);
+    }
+    if (rows.length < 3) {
+      for (const l of [0, 1]) for (const e of [0, 1]) await observe([...rows, [l, e]]);
+    }
+  }
+  await observe([]);
+  assert.equal(cases.length - 2, 340);
+  execFileSync("lean", ["-DwarningAsError=true", "--stdin"], {input: cases.join("\n") + "\n", encoding: "utf8"});
+  console.log("Lean checked 340 streaming replay observations.");
+} finally {
+  rmSync(dir, {recursive: true, force: true});
 }
