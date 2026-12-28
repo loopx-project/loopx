@@ -251,3 +251,238 @@ def test_missing_profile_is_actionable_for_a_new_ordinary_conversation(tmp_path,
 def test_invalid_profiles_or_hidden_settings_fail_before_native_start(fields):
     with pytest.raises(ValueError):
         normalize_codex_chat_defaults({"schema_version": CODEX_CHAT_DEFAULTS_SCHEMA_VERSION, **fields})
+
+
+def _write_fake_codex_app_server(tmp_path: Path, requests_log: Path, config_payload: dict[str, object]) -> Path:
+    from tests.control_plane.host_process_fixture import write_python_host_fixture
+
+    script = f"""#!{sys.executable}
+import json, sys
+log_path = {str(requests_log)!r}
+config_payload = {config_payload!r}
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    with open(log_path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(msg) + "\\n")
+    if "id" not in msg:
+        continue
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        result = {{"serverInfo": {{"name": "fake-codex"}}}}
+    elif method == "config/read":
+        result = {{"config": config_payload}}
+    elif method in {{"thread/start", "thread/resume"}}:
+        cfg = params.get("config") or {{}}
+        result = {{
+            "thread": {{"id": params.get("threadId") or "steward-thread-1"}},
+            "model": params.get("model"),
+            "reasoningEffort": cfg.get("model_reasoning_effort"),
+            "modelProvider": params.get("modelProvider") or config_payload.get("model_provider") or "openai",
+        }}
+    else:
+        result = {{}}
+    sys.stdout.write(json.dumps({{"id": msg["id"], "result": result}}) + "\\n")
+    sys.stdout.flush()
+"""
+    return write_python_host_fixture(tmp_path / "fake-codex", script)
+
+
+def test_steward_codex_vendor_default_inherits_custom_model_provider_on_start_and_resume(tmp_path, monkeypatch):
+    from loopx.chat.manager import MANAGER_AGENT_OBJECTIVE, open_manager_session
+
+    home = tmp_path / ".codex-custom"
+    home.mkdir()
+    (home / "config.toml").write_text(
+        'model = "custom-endpoint-model"\n'
+        'model_provider = "custom_gateway"\n'
+        'model_reasoning_effort = "high"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    monkeypatch.delenv("LOOPX_MANAGER_MODEL", raising=False)
+    monkeypatch.delenv("LOOPX_MANAGER_REASONING_EFFORT", raising=False)
+    requests_log = tmp_path / "codex-requests.jsonl"
+    fake_bin = _write_fake_codex_app_server(
+        tmp_path,
+        requests_log,
+        {
+            "model": "custom-endpoint-model",
+            "model_provider": "custom_gateway",
+            "model_reasoning_effort": "high",
+        },
+    )
+    store = ChatSessionStore(tmp_path / "runtime")
+    controller = ChatRuntimeController(store=store, codex_bin=str(fake_bin))
+    controller.codex_home = home
+    with closing(controller):
+        session, reused = open_manager_session(
+            controller=controller,
+            goal_id="goal-custom",
+            work_dir=tmp_path,
+            provider="lark",
+            audience="goal-notice\0goal-custom\0chat-1",
+        )
+        assert not reused
+        assert session["agent_model_id"] == "custom-endpoint-model"
+        assert session["agent_reasoning_effort"] == "high"
+
+    reopened = ChatRuntimeController(store=store, codex_bin=str(fake_bin))
+    reopened.codex_home = home
+    with closing(reopened):
+        resumed, reused_again = open_manager_session(
+            controller=reopened,
+            goal_id="goal-custom",
+            work_dir=tmp_path,
+            provider="lark",
+            audience="goal-notice\0goal-custom\0chat-1",
+        )
+        assert reused_again
+        assert resumed["session_id"] == session["session_id"]
+        assert resumed["agent_model_id"] == "custom-endpoint-model"
+        assert resumed["agent_reasoning_effort"] == "high"
+
+    records = [json.loads(line) for line in requests_log.read_text(encoding="utf-8").splitlines()]
+    starts = [row["params"] for row in records if row.get("method") == "thread/start"]
+    resumes = [row["params"] for row in records if row.get("method") == "thread/resume"]
+    assert len(starts) == 1
+    assert starts[0]["model"] == "custom-endpoint-model"
+    assert starts[0]["config"]["model_reasoning_effort"] == "high"
+    assert len(resumes) == 1
+    assert resumes[0]["model"] == "custom-endpoint-model"
+    assert resumes[0]["config"]["model_reasoning_effort"] == "high"
+    assert MANAGER_AGENT_OBJECTIVE
+
+
+@pytest.mark.parametrize("provider_line", ["", 'model_provider = "openai"\n'])
+def test_steward_codex_vendor_default_keeps_builtin_default_for_openai_provider(
+    tmp_path, monkeypatch, provider_line
+):
+    from loopx.chat.manager import MANAGER_MODEL_DEFAULT, MANAGER_REASONING_EFFORT_DEFAULT, open_manager_session
+
+    home = tmp_path / ".codex-openai"
+    home.mkdir()
+    (home / "config.toml").write_text(
+        f'{provider_line}model = "other-local-model"\nmodel_reasoning_effort = "low"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    monkeypatch.delenv("LOOPX_MANAGER_MODEL", raising=False)
+    monkeypatch.delenv("LOOPX_MANAGER_REASONING_EFFORT", raising=False)
+    requests_log = tmp_path / "codex-requests.jsonl"
+    fake_bin = _write_fake_codex_app_server(tmp_path, requests_log, {})
+    store = ChatSessionStore(tmp_path / "runtime")
+    controller = ChatRuntimeController(store=store, codex_bin=str(fake_bin))
+    controller.codex_home = home
+    with closing(controller):
+        session, _ = open_manager_session(
+            controller=controller,
+            goal_id="goal-openai",
+            work_dir=tmp_path,
+            provider="lark",
+            audience="goal-notice\0goal-openai\0chat-1",
+        )
+        assert session["agent_model_id"] == MANAGER_MODEL_DEFAULT
+        assert session["agent_reasoning_effort"] == MANAGER_REASONING_EFFORT_DEFAULT
+
+
+def test_steward_codex_explicit_override_outranks_custom_provider_config(tmp_path, monkeypatch):
+    from loopx.chat.manager import open_manager_session
+
+    home = tmp_path / ".codex-override"
+    home.mkdir()
+    (home / "config.toml").write_text(
+        'model = "custom-endpoint-model"\n'
+        'model_provider = "custom_gateway"\n'
+        'model_reasoning_effort = "low"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    monkeypatch.setenv("LOOPX_MANAGER_MODEL", "explicit-steward-model")
+    monkeypatch.setenv("LOOPX_MANAGER_REASONING_EFFORT", "medium")
+    requests_log = tmp_path / "codex-requests.jsonl"
+    fake_bin = _write_fake_codex_app_server(tmp_path, requests_log, {})
+    store = ChatSessionStore(tmp_path / "runtime")
+    controller = ChatRuntimeController(store=store, codex_bin=str(fake_bin))
+    controller.codex_home = home
+    with closing(controller):
+        session, _ = open_manager_session(
+            controller=controller,
+            goal_id="goal-override",
+            work_dir=tmp_path,
+            provider="lark",
+            audience="goal-notice\0goal-override\0chat-1",
+        )
+        assert session["agent_model_id"] == "explicit-steward-model"
+        assert session["agent_reasoning_effort"] == "medium"
+
+
+def test_steward_codex_allocation_and_adapter_configuration_propagate_vendor_default_source(tmp_path):
+    from loopx.capabilities.native_chat.model_settings import native_adapter_configuration
+    from loopx.capabilities.steward_executor import allocation as alloc
+    from loopx.chat.manager import MANAGER_AGENT_GOAL_ID, MANAGER_MODEL_SOURCE_VENDOR_DEFAULT
+
+    codex_allocation = {
+        "schema_version": alloc.MANAGER_EXECUTOR_ALLOCATION_SCHEMA_VERSION,
+        "selection_policy": "preferred",
+        "allocation_reason": "product_default",
+        "executor_endpoint": "codex",
+        "executor_endpoint_source": "product_default",
+        "executor_endpoint_default_reason": "steward_channel_default",
+        "configured_endpoint": None,
+        "eligible_endpoints": [],
+        "configuration_revision": "absent",
+        "available": True,
+        "model": "gpt-6.1-sol",
+        "model_source": MANAGER_MODEL_SOURCE_VENDOR_DEFAULT,
+        "reasoning_effort": "xhigh",
+        "configured_model": None,
+        "configured_reasoning_effort": None,
+    }
+    projected = alloc.manager_executor_model(codex_allocation)
+    assert projected is not None
+    assert projected["model_source"] == MANAGER_MODEL_SOURCE_VENDOR_DEFAULT
+    assert "configured_reasoning_effort" not in projected
+
+    controller = ChatRuntimeController(store=ChatSessionStore(tmp_path / "runtime"), codex_bin="fixture")
+    with closing(controller):
+        _, _, default_cfg = native_adapter_configuration(
+            controller,
+            agent_id="codex",
+            goal_id=MANAGER_AGENT_GOAL_ID,
+            objective="Inspect.",
+            manager_runtime=None,
+            executor_model=None,
+            agent_config=None,
+            execution_mode=False,
+        )
+        assert default_cfg["model_source"] == MANAGER_MODEL_SOURCE_VENDOR_DEFAULT
+        assert "configured_reasoning_effort" not in default_cfg
+
+        _, _, effort_only_cfg = native_adapter_configuration(
+            controller,
+            agent_id="codex",
+            goal_id=MANAGER_AGENT_GOAL_ID,
+            objective="Inspect.",
+            manager_runtime=None,
+            executor_model=None,
+            agent_config={"reasoning_effort": "medium"},
+            execution_mode=False,
+        )
+        assert effort_only_cfg["model_source"] == MANAGER_MODEL_SOURCE_VENDOR_DEFAULT
+        assert effort_only_cfg["configured_reasoning_effort"] == "medium"
+
+        _, _, explicit_model_cfg = native_adapter_configuration(
+            controller,
+            agent_id="codex",
+            goal_id=MANAGER_AGENT_GOAL_ID,
+            objective="Inspect.",
+            manager_runtime=None,
+            executor_model=None,
+            agent_config={"model": "explicit-model"},
+            execution_mode=False,
+        )
+        assert "model_source" not in explicit_model_cfg

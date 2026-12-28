@@ -1123,6 +1123,8 @@ class CodexAppServerAdapter:
         oar_scripted_turns: list[JsonDict] | None = None,
         workspace_instructions_loaded: bool = False,
         managed_context_reader: bool = False,
+        vendor_default_model: bool = False,
+        vendor_default_effort: bool = False,
     ) -> CodexAppServerAdapter:
         if working_continuation is not None:
             if resume_thread_id or history is not None or history_check is None:
@@ -1146,6 +1148,10 @@ class CodexAppServerAdapter:
                 managed_reader_kwargs: _ManagedContextReaderKwargs = (
                     {"managed_context_reader": True} if managed_context_reader else {}
                 )
+                if vendor_default_model:
+                    managed_reader_kwargs["vendor_default_model"] = True
+                if vendor_default_effort:
+                    managed_reader_kwargs["vendor_default_effort"] = True
                 session = CodexChatAgentSession.start(
                     codex_bin=codex_bin, work_dir=work_dir, goal_id=goal_id, objective=objective,
                     response_timeout_sec=startup_timeout_sec, idle_timeout_sec=idle_timeout_sec,
@@ -1464,6 +1470,8 @@ class NativeRuntimeContextDict(TypedDict, total=False):
 
 class _ManagedContextReaderKwargs(TypedDict, total=False):
     managed_context_reader: bool
+    vendor_default_model: bool
+    vendor_default_effort: bool
 
 
 class _NativeStartupKwargs(_ManagedContextReaderKwargs, total=False):
@@ -1516,7 +1524,11 @@ def start_runtime_adapter(controller: ChatRuntimeController, *, work_dir: Path, 
     """Build the native adapter from already-authorized runtime arguments."""
     from ...chat import coordination as _coordination
     from ...chat.loopx_mode import TOOL as COLLABORATION_TOOL
-    from ...chat.manager import MANAGER_AGENT_GOAL_ID, is_private_global_manager_scope
+    from ...chat.manager import (
+        MANAGER_AGENT_GOAL_ID,
+        MANAGER_MODEL_SOURCE_VENDOR_DEFAULT,
+        is_private_global_manager_scope,
+    )
     from ..manager_context.inspection import CONTEXT_READ_TOOL, READ_TOOL, STEWARD_LEDGER_TOOLS, STEWARD_WORKBENCH_TOOLS
 
     review_context = metadata_review_context or answer_review_context
@@ -1551,6 +1563,10 @@ def start_runtime_adapter(controller: ChatRuntimeController, *, work_dir: Path, 
         managed_read_default or isinstance(raw_scope, Mapping) and raw_scope.get("bound_steward") is True
     ):
         startup_kwargs["managed_context_reader"] = True
+    if model_config.get("model_source") == MANAGER_MODEL_SOURCE_VENDOR_DEFAULT:
+        startup_kwargs["vendor_default_model"] = True
+        if not model_config.get("configured_reasoning_effort"):
+            startup_kwargs["vendor_default_effort"] = True
     adapter = CodexAppServerAdapter.start(
         codex_bin=controller.codex_bin, account_runtime_root=controller.coordination_runtime_root,
         subscription=subscription,
