@@ -1034,3 +1034,50 @@ def test_repeated_wait_offers_replan_for_due_peer_task(steward, tmp_path, monkey
     result = finish(runtime, next_turn)["response"]["native_loopx"]
     assert result["receipt"]["lineage"]["todo_id"] == sibling
     assert result["quota_slot_spend_count"] == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("changes", [1, 2])
+def test_idle_choice_refreshes_all_offers_before_dispatch(steward, tmp_path, monkeypatch, provider, changes):
+    from loopx.control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
+    from test_managed_progress_recovery import _managed_progress
+    from test_native_steward_private import finish
+
+    service, sid, owner, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider, checkpoint=True)
+    runtime = steward[1]
+    actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+    sibling = _add_sibling(runtime, actor)
+    for row in continuation.native_agent_todos(runtime, actor):
+        turn, created = service.submit(
+            sid, agent_id=actor["agent_id"], operation_id=continuation.advancement_turn_id(row),
+            todo_id=row["todo_id"], _automatic=True,
+        )
+        assert created
+        assert finish(runtime, turn)["response"]["native_loopx"]["result_kind"] == "validated_progress"
+
+    before = capture.read_bytes()
+    calls = _select_task(monkeypatch, sibling)
+    bound = continuation._bound_continuation_decision
+    reads, snapshots = [], []
+
+    def observe(*args, **kwargs):
+        snapshots.append(kwargs["snapshot_cache"])
+        reads.append(kwargs["todo_id"])
+        decision = bound(*args, **kwargs)
+        # Interrupt the second real admission read, before the selector or worker runs.
+        if len(reads) in (2, 4)[:changes]:
+            raise StaleCanonicalQuotaSourceError("concurrent update")
+        return decision
+
+    monkeypatch.setattr(continuation, "_bound_continuation_decision", observe)
+    offered = continuation.advance_idle_session(service, actor)
+    assert reads[:2] == reads[2:] and set(reads) == {task, sibling}
+    assert snapshots[0] is snapshots[1] and snapshots[2] is snapshots[3] and snapshots[1] is not snapshots[2]
+    if changes == 2:
+        assert offered is None and not calls and before == capture.read_bytes()
+        return
+    assert set(offered["loopx_request"]["advancement_choices"]) == {task, sibling}
+    result = finish(runtime, offered)["response"]["native_loopx"]
+    assert calls == ["readOnly", "workspaceWrite"]
+    assert result["receipt"]["lineage"]["todo_id"] == sibling
+    assert result["quota_slot_spend_count"] == 1
