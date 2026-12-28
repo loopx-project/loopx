@@ -275,7 +275,7 @@ def resolve_quota_run_decision(
     replan_obligation: dict[str, Any] | None,
     goal_health_ok: bool,
     inbox_reply_due: bool,
-    inbox_material_review_due: bool,
+    inbox_material_review_due: bool = False,
     agent_frontier_id: str | None,
     registered_agent_ids: list[str],
     goal_frontier_projection: dict[str, Any] | None,
@@ -293,7 +293,7 @@ def resolve_quota_run_decision(
     scope = autonomous_replan_scope_decision(
         replan_obligation, agent_id=agent_frontier_id,
         registered_agent_ids=registered_agent_ids,
-    ) if replan_required and not (inbox_reply_due or inbox_material_review_due) else {}
+    ) if replan_required and not inbox_reply_due else {}
     repair_action = (stall_self_repair.get("effective_action")
         if isinstance(stall_self_repair, dict) else None)
     task_orchestration_lane_count = 0
