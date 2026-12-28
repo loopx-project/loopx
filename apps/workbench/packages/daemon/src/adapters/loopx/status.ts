@@ -427,6 +427,7 @@ export function readGoalState(goalId: string, cli: LoopxCli = cliFromEnv(), time
 export class GoalStateCache {
   private readonly entries = new Map<string, {
     at: number;
+    instance: string | null;
     value?: GoalState;
     pending?: Promise<GoalState>;
     refresh?: Promise<GoalState>;
@@ -434,31 +435,44 @@ export class GoalStateCache {
   }>();
   constructor(private readonly read: (goalId: string) => Promise<GoalState>, private readonly ttlMs = 10000, private readonly now = Date.now) {}
 
-  syncTitle(goalId: string, title: string): void {
+  syncTitle(goalId: string, title: string, instance?: string): void {
     const entry = this.entries.get(goalId);
+    // An ID-only receipt cannot name a pinned instance. Re-read on demand if the title changed.
+    if (entry?.instance && entry.instance !== instance) {
+      if (!instance && entry.value?.title !== title) entry.value = undefined;
+      return;
+    }
     if (entry?.value) entry.value = { ...entry.value, title };
     // A CLI read already in flight must not reinstall the pre-rename title.
     if (entry?.pending) entry.title = title;
   }
 
-  get(goalId: string, fresh = false): Promise<GoalState> {
+  get(goalId: string, fresh = false, instance: string | null = null): Promise<GoalState> {
     const entry = this.entries.get(goalId);
+    // Serialize reads for the same ID, but never share a result across binding instances.
+    if (entry?.pending && entry.instance !== instance) {
+      const next = () => this.get(goalId, fresh, instance);
+      return entry.pending.then(next, next);
+    }
     if (entry?.pending) {
       if (!fresh) return entry.refresh ?? entry.pending;
       // A read started before a Stop cannot authorize a later join. Share one
       // follow-up even if the old read fails or another caller starts it first.
-      const refresh = () => this.entries.get(goalId)?.pending ?? this.get(goalId, true);
+      const refresh = () => {
+        const active = this.entries.get(goalId);
+        return active?.instance === instance && active.pending ? active.pending : this.get(goalId, true, instance);
+      };
       return entry.refresh ??= entry.pending.then(refresh, refresh);
     }
-    if (!fresh && entry?.value && this.now() - entry.at < this.ttlMs) return Promise.resolve(entry.value);
+    if (!fresh && entry?.instance === instance && entry.value && this.now() - entry.at < this.ttlMs) return Promise.resolve(entry.value);
     const pending = this.read(goalId).then((result) => {
       const title = this.entries.get(goalId)?.title;
       const value = title ? { ...result, title } : result;
-      this.entries.set(goalId, { at: this.now(), value });
+      this.entries.set(goalId, { at: this.now(), value, instance });
       return value;
     },
       (err) => { this.entries.delete(goalId); throw err; });
-    this.entries.set(goalId, { at: entry?.at ?? 0, value: entry?.value, pending });
+    this.entries.set(goalId, { at: entry?.at ?? 0, value: entry?.instance === instance ? entry.value : undefined, pending, instance });
     return pending;
   }
 }

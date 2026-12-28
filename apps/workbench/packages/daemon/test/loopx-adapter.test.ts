@@ -63,6 +63,26 @@ test('refresh waits for a new observation and shares it across callers behind th
   assert.equal(reads, 2);
 });
 
+test('a pending status read and rename belong only to the requested Goal instance', async () => {
+  let reads = 0;
+  const cache = new GoalStateCache(async () => {
+    const revision = ++reads;
+    return { ...projectGoalState(payload(), 'g1'), title: 'Revision ' + revision, summary: 'Task ' + revision };
+  });
+  const first = cache.get('g1', false, 'a');
+  const others = Array.from({ length: 5 }, () => cache.get('g1', false, 'b'));
+  cache.syncTitle('g1', 'Renamed A', 'a');
+  cache.syncTitle('g1', 'Unverified');
+  assert.equal(reads, 1);
+  assert.equal((await first).title, 'Renamed A');
+  for (const state of await Promise.all(others)) {
+    assert.equal(state.title, 'Revision 2');
+    assert.equal(state.summary, 'Task 2');
+  }
+  assert.equal(reads, 2);
+  assert.equal((await cache.get('g1', false, 'a')).summary, 'Task 3');
+});
+
 test('an earlier failure cannot veto a queued refresh and a failed refresh drops the cache', async () => {
   let reads = 0;
   const cache = new GoalStateCache(async () => {

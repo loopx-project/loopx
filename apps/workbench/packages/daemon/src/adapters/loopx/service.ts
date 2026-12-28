@@ -275,7 +275,7 @@ export class LoopxService implements LoopxHooks {
   }
 
   private syncGoalTitles(titles: ReadonlyMap<string, GoalTitle>): void {
-    for (const [goalId, { title }] of titles) this.states.syncTitle(goalId, title);
+    for (const [goalId, { title, instance }] of titles) this.states.syncTitle(goalId, title, instance);
     for (const id of this.bindings.syncTitles(titles)) this.manager?.announceLoopx(id);
   }
 
@@ -379,12 +379,13 @@ export class LoopxService implements LoopxHooks {
     return instance ? instance === goalInstanceId : undefined;
   }
 
-  private async lookupGoal(goalId: string, missing?: LoopxBinding): ReturnType<LoopxLookup['goal']> {
+  private async lookupGoal(goalId: string, binding?: LoopxBinding): ReturnType<LoopxLookup['goal']> {
+    const missing = binding?.goalMissing ? binding : undefined;
     // A cached status may belong to a temporary same-ID replacement. Only refresh
     // for a matching recovery, and check that the instance survived the CLI read.
     if (missing?.goalInstanceId && !await this.sameInstance(missing)) return null;
     let title: string;
-    try { title = (await this.states.get(goalId, Boolean(missing?.goalInstanceId))).title; }
+    try { title = (await this.states.get(goalId, Boolean(missing?.goalInstanceId), binding?.goalInstanceId)).title; }
     catch (err) {
       if (!(err instanceof GoalStatusUnavailable)) {
         return err instanceof Error && err.message === 'goal_not_found' ? 'missing' : null;
@@ -433,7 +434,7 @@ export class LoopxService implements LoopxHooks {
     const instances = new Map<string, string | null>();
     // Bindings made here or earlier follow the core: a renamed Goal is renamed, a deleted one is marked.
     for (const [threadId, binding] of this.bindings.entries()) {
-      let found = await this.lookupGoal(binding.goalId, binding.goalMissing ? binding : undefined);
+      let found = await this.lookupGoal(binding.goalId, binding);
       if (!binding.goalMissing && binding.goalInstanceId && found !== 'missing') {
         const matches = await this.sameInstance(binding, instances);
         if (matches === undefined) continue;
@@ -546,7 +547,7 @@ export class LoopxService implements LoopxHooks {
     let state: GoalState | null = null;
     let error: string | undefined;
     if (!binding.goalMissing) {
-      try { state = await this.states.get(binding.goalId, refresh); }
+      try { state = await this.states.get(binding.goalId, refresh, binding.goalInstanceId); }
       catch (err) { error = err instanceof Error ? err.message : String(err); }
     }
     const matches = !binding.goalMissing ? await this.sameInstance(binding) : undefined;

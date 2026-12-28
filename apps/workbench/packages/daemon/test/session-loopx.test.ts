@@ -320,7 +320,7 @@ test('a missing binding recovers only with its original instance, even with a li
   try {
     recoveryInstance = 'new';
     await service.goal('live', true);
-    service.syncGoalTitle('g-core', 'Renamed');
+    service.syncGoalTitle('g-core', 'Renamed', 'new');
     await service.goal('live', false);
     assert.equal(service.info('live')?.goalTitle, 'Renamed');
     assert.equal(service.info('archived')?.goalTitle, 'Archived');
@@ -342,8 +342,10 @@ test('a missing binding recovers only with its original instance, even with a li
     assert.equal(service.info('archived')?.missing, true);
     assert.equal(service.info('archived')?.goalTitle, 'Archived');
 
-    // The live sibling's title is still cached under the shared ID at recovery.
-    service.syncGoalTitle('g-core', 'Replacement');
+    // Prime the live sibling explicitly after the failed recovery read.
+    recoveryInstance = 'new';
+    await service.goal('live', true);
+    service.syncGoalTitle('g-core', 'Replacement', 'new');
     await service.goal('live', false);
     assert.equal(service.info('live')?.goalTitle, 'Replacement');
     assert.equal(service.info('archived')?.goalTitle, 'Archived');
@@ -387,6 +389,42 @@ test('a title arriving before the scan cannot rename the previous instance', asy
       assert.equal(service.info('current')?.goalTitle, title);
       assert.equal(service.info('current')?.missing, undefined);
     }
+  } finally { recoveryInstance = undefined; }
+});
+
+test('a brief replacement between scans cannot lend its cached title or next action to the original', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'loopx-brief-'));
+  const file = join(dataDir, 'status.json');
+  const publish = (title: string) => writeFileSync(file, JSON.stringify({
+    goal_filter: 'g-core', run_history: { goals: [{ id: 'g-core', display_name: title }] },
+    attention_queue: { items: [{ goal_id: 'g-core', recommended_action: title + ' task' }] },
+  }));
+  const service = new LoopxService({ dataDir, core, adapters: new Map(), dirs: { all: () => [] } as never,
+    cli: { command: [process.execPath, '-e', 'process.stdout.write(require("node:fs").readFileSync(process.argv[1]))', '--', file] } });
+  const original = { goalId: 'g-core', goalInstanceId: 'old', managedAgentId: 'writer', goalAgentId: 'codex',
+    workspace: goalRoot, permission: 'read_only' as const, goalTitle: 'Original' };
+  service.bindings.set('first', original);
+  service.bindings.set('second', { ...original, goalInstanceId: 'new' });
+  try {
+    recoveryInstance = 'old';
+    publish('Original');
+    await service.goal('first', true);
+    service.observeGoalTitles({ once() {} } as ServerResponse)(new Map([['g-core', { title: 'Other', instance: 'new' }]]));
+    assert.equal((await service.goal('first', false)).state?.title, 'Original');
+    service.syncGoalTitle('g-core', 'Unconfirmed');
+    assert.equal((await service.goal('first', false)).state?.title, 'Original');
+
+    recoveryInstance = 'new';
+    publish('Other');
+    assert.equal((await service.goal('second', true)).state?.summary, 'Other task');
+    recoveryInstance = 'old';
+    publish('Restored');
+    const prompt = await service.context('first');
+    assert.match(prompt, /Restored task/);
+    assert.doesNotMatch(prompt, /Other task/);
+    assert.equal((await service.goal('first', false)).state?.title, 'Restored');
+    assert.equal(service.info('first')?.goalTitle, 'Restored');
+    assert.equal(service.info('second')?.goalTitle, 'Other');
   } finally { recoveryInstance = undefined; }
 });
 
