@@ -8,6 +8,8 @@ import json
 import hashlib
 import os
 import re
+import stat
+import sys
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -27,7 +29,7 @@ from ..effect_runtime import (
 )
 from ..quota.codex_session_usage import CODEX_USAGE_PROVIDER
 from ..quota.usage_collector import build_compact_usage_row
-from ..runtime.file_paths import open_binary_read_sharing_delete
+from ..runtime.file_paths import open_binary_read_sharing_delete, open_regular_capture
 from .turn_journal_runtime import (
     write_turn_journal,
 )
@@ -35,9 +37,58 @@ from .turn_journal_runtime import (
 
 LOOPX_TURN_JOURNAL_SCHEMA_VERSION = "loopx_turn_journal_v0"
 TURN_KEY_RE = re.compile(r"^sha256:(?P<digest>[0-9a-f]{64})$")
+MAX_TURN_JOURNAL_BYTES = 32 * 1024 * 1024
+MAX_CONTROLLER_LOCATOR_BYTES = 4096
+
+
+def _validate_goal_id_segment(goal_id: str) -> str:
+    if (
+        not isinstance(goal_id, str)
+        or not goal_id
+        or goal_id in (".", "..")
+        or any(sep in goal_id for sep in ("/", "\\", "\x00"))
+    ):
+        raise ValueError("Turn journal goal_id must be a single path segment")
+    return goal_id
+
+
+def _read_regular_bytes(path: Path, *, label: str, max_bytes: int) -> bytes | None:
+    """Read one bounded regular file without following symlinks; None if missing."""
+    if path.is_symlink():
+        raise ValueError(f"{label} cannot be a symlink")
+    if sys.platform != "win32":
+        try:
+            descriptor = open_regular_capture(path)
+        except FileNotFoundError:
+            return None
+        try:
+            info = os.fstat(descriptor)
+            if info.st_size > max_bytes:
+                raise ValueError(f"{label} exceeds maximum size ({max_bytes} bytes)")
+            with os.fdopen(descriptor, "rb") as stream:
+                descriptor = -1
+                data = stream.read(max_bytes + 1)
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+    else:
+        try:
+            with open_binary_read_sharing_delete(path) as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError(f"{label} must be a regular file")
+                if info.st_size > max_bytes:
+                    raise ValueError(f"{label} exceeds maximum size ({max_bytes} bytes)")
+                data = stream.read(max_bytes + 1)
+        except FileNotFoundError:
+            return None
+    if len(data) > max_bytes:
+        raise ValueError(f"{label} exceeds maximum size ({max_bytes} bytes)")
+    return data
 
 
 def turn_journal_path(runtime_root: Path, *, goal_id: str, turn_key: str) -> Path:
+    _validate_goal_id_segment(goal_id)
     match = TURN_KEY_RE.fullmatch(turn_key)
     if not match:
         raise ValueError("turn_key must be a sha256 digest")
@@ -45,11 +96,11 @@ def turn_journal_path(runtime_root: Path, *, goal_id: str, turn_key: str) -> Pat
 
 
 def load_turn_journal(path: Path) -> dict[str, Any] | None:
-    """Read one published snapshot while allowing the writer to replace it."""
-    try:
-        with open_binary_read_sharing_delete(path) as stream:
-            data = stream.read()
-    except FileNotFoundError:
+    """Read one published snapshot while rejecting symlinks, FIFOs, and oversized files."""
+    data = _read_regular_bytes(
+        path, label="LoopX Turn journal", max_bytes=MAX_TURN_JOURNAL_BYTES,
+    )
+    if data is None:
         return None
     value = json.loads(data.decode("utf-8"))
     if (
@@ -61,6 +112,8 @@ def load_turn_journal(path: Path) -> dict[str, Any] | None:
 
 
 def _controller_turn_locator(session_id: str) -> Path:
+    if not isinstance(session_id, str) or not session_id:
+        raise ValueError("Controller Turn locator requires a non-empty session_id")
     # The native profile identifies the session even when its Goal source is unavailable.
     native_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
     return native_home / "loopx" / "controller-sessions" / f"{hashlib.sha256(session_id.encode()).hexdigest()}.json"
@@ -70,23 +123,34 @@ def remember_controller_turn(
     journal_path: Path, session_id: str, *, goal_id: str, agent_id: str, turn_key: str,
 ) -> None:
     """Index only a previously published native Controller observation."""
+    _validate_goal_id_segment(goal_id)
+    if not isinstance(agent_id, str) or not agent_id:
+        raise ValueError("Original Controller Turn requires a non-empty agent_id")
+    if not TURN_KEY_RE.fullmatch(turn_key):
+        raise ValueError("Original Controller Turn requires a sha256 turn_key")
     route = _turn_journal_goal_route(journal_path)
     if route is None or route[1] != goal_id:
         raise ValueError("Original Controller Turn route is invalid")
+    locator = _controller_turn_locator(session_id)
+    if locator.is_symlink() or (locator.exists() and not locator.is_file()):
+        raise ValueError("Original Controller Turn locator must be a regular file")
     with turn_runtime_artifact_mutation(journal_path):
         write_json_atomic(
-            _controller_turn_locator(session_id),
+            locator,
             {"goal_id": goal_id, "agent_id": agent_id, "turn_key": turn_key},
             directory_mode=0o700, fsync_directory=True,
         )
 
 
 def find_controller_turn(session_id: str) -> dict[str, str] | None:
-    try:
-        with open_binary_read_sharing_delete(_controller_turn_locator(session_id)) as stream:
-            record = json.loads(stream.read(4096).decode("utf-8"))
-    except FileNotFoundError:
+    data = _read_regular_bytes(
+        _controller_turn_locator(session_id),
+        label="Original Controller Turn locator",
+        max_bytes=MAX_CONTROLLER_LOCATOR_BYTES,
+    )
+    if data is None:
         return None
+    record = json.loads(data.decode("utf-8"))
     if (not isinstance(record, dict) or set(record) != {"goal_id", "agent_id", "turn_key"}
             or not all(isinstance(value, str) and value for value in record.values())):
         raise ValueError("Original Controller Turn locator is invalid")

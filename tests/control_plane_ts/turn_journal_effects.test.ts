@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -10,7 +10,7 @@ import {
   acquireFileMutationLock,
   releaseFileMutationLock,
 } from "../../loopx/control_plane/effect_runtime_io.ts";
-import { commitTurnJournal } from "../../loopx/control_plane/turn_driver/turn_journal_effects.ts";
+import { commitTurnJournal, confirmTurnJournal } from "../../loopx/control_plane/turn_driver/turn_journal_effects.ts";
 import { interpretTurnJournal } from "../../loopx/control_plane/turn_driver/turn_journal.ts";
 import { advanceControllerInput, projectControllerInput, queueControllerInput } from "../../loopx/control_plane/turn_driver/controller_input.ts";
 
@@ -860,4 +860,58 @@ test("failed snapshots must name the next uncompleted phase", async () => {
       /must name the next uncompleted phase/,
     );
   });
+});
+
+test("commitTurnJournal and confirmTurnJournal fail closed on symlinks, directories, and missing confirms", async () => {
+  const root = await mkdtemp(join(tmpdir(), "loopx-journal-symlink-"));
+  try {
+    const missing = join(root, "missing.json");
+    await assert.rejects(
+      confirmTurnJournal({ path: missing, journal: journal() }),
+      (error: unknown) =>
+        error instanceof EffectRuntimeConflictError &&
+        error.code === "journal_transition_conflict",
+    );
+
+    const dirTarget = join(root, "as-dir.json");
+    await mkdir(dirTarget);
+    for (const op of [commitTurnJournal, confirmTurnJournal]) {
+      await assert.rejects(
+        op({ path: dirTarget, journal: journal() }),
+        (error: unknown) =>
+          error instanceof EffectRuntimeConflictError &&
+          error.code === "journal_snapshot_invalid",
+      );
+    }
+
+    if (process.platform !== "win32") {
+      const outside = join(root, "outside.json");
+      await writeFile(outside, `${JSON.stringify(journal())}\n`, "utf8");
+      const liveLink = join(root, "live-link.json");
+      await symlink(outside, liveLink);
+      for (const op of [commitTurnJournal, confirmTurnJournal]) {
+        await assert.rejects(
+          op({ path: liveLink, journal: journal() }),
+          (error: unknown) =>
+            error instanceof EffectRuntimeConflictError &&
+            error.code === "journal_snapshot_invalid",
+        );
+      }
+
+      const danglingTarget = join(root, "never-created.json");
+      const danglingLink = join(root, "dangling-link.json");
+      await symlink(danglingTarget, danglingLink);
+      for (const op of [commitTurnJournal, confirmTurnJournal]) {
+        await assert.rejects(
+          op({ path: danglingLink, journal: journal() }),
+          (error: unknown) =>
+            error instanceof EffectRuntimeConflictError &&
+            error.code === "journal_snapshot_invalid",
+        );
+      }
+      await assert.rejects(readFile(danglingTarget), { code: "ENOENT" });
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
