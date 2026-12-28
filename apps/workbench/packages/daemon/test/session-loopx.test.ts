@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -504,6 +504,82 @@ test('a direct replacement between scans cannot take over a live binding or its 
     await service.syncSessions([]);
     assert.equal(service.info('direct')?.missing, undefined, 'directory failure cannot establish deletion');
   } finally { recoveryInstance = undefined; }
+});
+
+test('session discovery distinguishes a fresh store from a dangling binding link', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'loopx-discovery-'));
+  const file = join(dataDir, 'loopx-threads.json');
+  const discover = async () => {
+    const service = new LoopxService({ dataDir, core, adapters: new Map(), dirs: { all: () => [] } as never });
+    let imports = 0;
+    service.attach({ threadOfSession: () => null, importSession: async () => { imports++; return null; } } as never);
+    await service.lookup().bindings();
+    await service.syncSessions([{ agent: 'codex', sessionId: 'next', updatedAt: null,
+      loopx: { goalId: 'g-core', goalTitle: 'Original', basis: 'core', source: 'binding' } }]);
+    return imports;
+  };
+  try {
+    assert.equal(await discover(), 1, 'a new profile allows import');
+    symlinkSync('unavailable.json', file);
+    assert.equal(await discover(), 0, 'a temporarily unavailable store cannot accept imports');
+    assert.equal(readlinkSync(file), 'unavailable.json');
+  } finally { rmSync(dataDir, { recursive: true, force: true }); }
+});
+
+test('a replacement read cannot erase a rejected sibling while isolating a pinned conversation', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'loopx-partial-'));
+  const file = join(dataDir, 'loopx-threads.json');
+  const pinned = { goalId: 'g-core', goalInstanceId: 'old', managedAgentId: 'writer', goalAgentId: 'codex',
+    workspace: goalRoot, permission: 'read_only', goalTitle: 'Original' };
+  const fake = fileURLToPath(new URL('./fixtures/fake-loopx.mjs', import.meta.url));
+  const open = () => new LoopxService({ dataDir, core, adapters: new Map(), dirs: { all: () => [] } as never,
+    cli: { command: [process.execPath, fake] } });
+  try {
+    for (const first of ['detail', 'context', 'scan']) {
+      const bytes = JSON.stringify({ pinned, other: { goalId: 'other', workspace: goalRoot } });
+      writeFileSync(file, bytes);
+      const service = open();
+      service.attach({
+        announceLoopx() {}, observeActivity() {}, threadOfSession: () => null,
+        importSession: () => assert.fail('a partial store cannot persist an auto-import'),
+      } as never);
+      await service.lookup().bindings();
+      const revision = service.bindings.revision;
+      recoveryInstance = 'new';
+      if (first === 'detail') assert.equal((await service.goal('pinned', true)).state, null);
+      if (first === 'context') assert.doesNotMatch(await service.context('pinned'), /Verify the plugin/);
+      if (first === 'scan') await service.syncSessions([]);
+      assert.equal(service.info('pinned')?.missing, true);
+      assert.notEqual(service.bindings.revision, revision);
+      assert.equal(service.info('pinned')?.goalTitle, 'Original');
+      assert.equal(readFileSync(file, 'utf8'), bytes);
+      recoveryInstance = 'old';
+      await service.syncSessions([]);
+      assert.equal(service.info('pinned')?.missing, undefined);
+      assert.match(await service.context('pinned'), /Verify the plugin/);
+      service.syncGoalTitle('g-core', 'Renamed', 'old');
+      assert.equal(service.info('pinned')?.goalTitle, 'Renamed');
+      await service.syncSessions([{ agent: 'codex', sessionId: 'next', updatedAt: null,
+        loopx: { goalId: 'g-core', goalTitle: 'Renamed', basis: 'core', source: 'binding' } }]);
+      assert.equal(readFileSync(file, 'utf8'), bytes);
+    }
+    for (const bytes of ['{', 'null', '[]']) {
+      writeFileSync(file, bytes);
+      const service = open();
+      await service.lookup().bindings();
+      service.attach({ threadOfSession: () => null, importSession: () => assert.fail('cannot import') } as never);
+      await service.syncSessions([{ agent: 'codex', sessionId: 'next', updatedAt: null,
+        loopx: { goalId: 'g-core', goalTitle: 'Renamed', basis: 'core', source: 'binding' } }]);
+      assert.equal(readFileSync(file, 'utf8'), bytes);
+    }
+    writeFileSync(file, JSON.stringify({ pinned }));
+    recoveryInstance = 'new';
+    await open().goal('pinned', true);
+    assert.equal(open().info('pinned')?.missing, true, 'healthy stores still persist the missing marker');
+  } finally {
+    recoveryInstance = undefined;
+    rmSync(dataDir, { recursive: true, force: true });
+  }
 });
 
 test('a delayed status read cannot revive a binding marked missing during the read', async () => {

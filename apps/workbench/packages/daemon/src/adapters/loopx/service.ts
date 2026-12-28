@@ -433,7 +433,7 @@ export class LoopxService implements LoopxHooks {
     for (const session of sessions) {
       if (session.loopx || !isSessionLoopxCleared(session) || this.bindings.get(session.sessionId)) continue;
       const thread = manager.threadOfSession(session.agent, session.sessionId);
-      if (thread && this.bindings.get(thread.id)?.basis === 'content') {
+      if (thread && !this.bindings.degraded && this.bindings.get(thread.id)?.basis === 'content') {
         this.bindings.delete(thread.id);
         manager.announceLoopx(thread.id);
       }
@@ -451,8 +451,8 @@ export class LoopxService implements LoopxHooks {
         if (!matches) found = 'missing';
       }
       if (found === null || this.bindings.get(threadId) !== binding) continue;
-      const patch: Partial<LoopxBinding> = found === 'missing' ? { goalMissing: true } : { goalMissing: undefined, goalTitle: found.title };
-      if (Boolean(binding.goalMissing) !== Boolean(patch.goalMissing) || (found !== 'missing' && binding.goalTitle !== found.title)) { this.bindings.update(threadId, patch); manager.announceLoopx(threadId); }
+      const title = found === 'missing' ? null : found.title;
+      if (this.bindings.observeGoal(threadId, title)) manager.announceLoopx(threadId);
     }
     const reserved = (sessionId: string) => this.managedUpstream.has(sessionId) || this.bindings.get(sessionId) !== null;
     for (const session of sessions) {
@@ -460,6 +460,8 @@ export class LoopxService implements LoopxHooks {
       if (!info || info.missing || info.source === 'workbench' || reserved(session.sessionId)) continue;
       let thread = manager.threadOfSession(session.agent, session.sessionId);
       if (!thread) {
+        // Never import new Goal sessions as unbound threads while the binding store cannot be persisted.
+        if (this.bindings.degraded) continue;
         // An incomplete Core scan cannot establish that this upstream is free to import.
         if (!this.managedUpstreamComplete) continue;
         // A conversation that is still being written to by its host is left until it has been quiet a while.
@@ -488,6 +490,7 @@ export class LoopxService implements LoopxHooks {
       try { if (root) registered = realpathSync(root); } catch { /* no verified project */ }
       if (registered && !isWithinWorkdirs(registered, this.deps.dirs.all())) registered = undefined;
       const workspace = registered ?? thread.cwd;
+      if (this.bindings.degraded) continue;
       const defaults = this.bindings.joinDefaults(info.goalId);
       const earlier = defaults?.workspace === registered ? defaults : undefined;
       // A fallback directory is enough to show history, never to inherit write access.
@@ -562,8 +565,7 @@ export class LoopxService implements LoopxHooks {
     }
     const matches = !binding.goalMissing ? await this.sameInstance(binding) : undefined;
     if (matches === false) {
-      if (this.bindings.get(threadId) === binding) {
-        this.bindings.update(threadId, { goalMissing: true });
+      if (this.bindings.get(threadId) === binding && this.bindings.observeGoal(threadId, null)) {
         this.manager?.announceLoopx(threadId);
       }
       return { binding: { ...binding, goalMissing: true }, state: null, error: 'goal_not_found' };
