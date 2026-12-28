@@ -12,6 +12,7 @@ from heapq import merge
 from itertools import chain, islice
 from pathlib import Path
 
+from .control_plane.runtime.startup_timing import turn_stage
 from .file_lock import exclusive_run_index_lock
 from .control_plane.presentation.goal_metadata import goal_parent_fields
 from .authority import goal_authority_registry_summary
@@ -889,6 +890,7 @@ def history_for_registry_members(history: Mapping[str, object], *, limit: int) -
     }
 
 
+@turn_stage("history")
 def collect_status_history(
     *, registry_path: Path, runtime_root: Path, goal_id: str | None, limit: int,
     status_include_runtime_goals: bool,
