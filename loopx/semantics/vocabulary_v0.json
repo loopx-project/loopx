@@ -494,6 +494,10 @@
         "loopx/control_plane/todos/user_gate.py::apply_scoped_user_gate_fallback_projection"
       ],
       "compatibility_only": {
+        "operator_inbox_material_review_due": {
+          "reason": "Retained Turn envelopes bind their original material review page. Live Quota no longer schedules this lane ahead of ordinary work.",
+          "retirement": "Remove when retained material review envelopes and their work-lane settlement identities are no longer supported."
+        },
         "boundary_projection_repair": {
           "reason": "Signed Turn envelopes can retain a prior scope repair. Preserve their original non-delivery route during recovery.",
           "retirement": "Remove with the last supported envelope reader that accepts these historical repair receipts."
