@@ -246,10 +246,10 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
     add(key, label, reason, 'tasks', source, item.text, basis, { task: { todoId: item.id, role } });
   };
   if (gate) add(`owner:${gate.gateId}`, t('loopx.home.owner'), gate.reason, 'acceptance', check, gate.reason, undefined, { acceptance: { ownerId: gate.gateId } });
-  if (failed) add(`failed:${failed.id}`, t('loopx.home.failed'), failed.title, 'acceptance', check, failed.title, { table }, gateTarget(failed));
   if (user) addTask('user', user, 'user');
   else if (detail.userTodos.open > 0) add('user', t('loopx.distance.blocker.userTodos', detail.userTodos.open),
     t('loopx.home.userReason'), 'tasks', taskLabel, t('loopx.distance.blocker.userTodos', detail.userTodos.open));
+  if (failed) add(`failed:${failed.id}`, t('loopx.home.failed'), failed.title, 'acceptance', check, failed.title, { table }, gateTarget(failed));
   const data = observations?.goal.id === detail.goalId ? observations : undefined;
   const tasks = data?.executionTasks;
   const progress = data?.latestProgress;

@@ -56,14 +56,17 @@ export function pendingUserTodosOf(
 export function GoalPendingUserTodos({
   detail,
   fallbackOpenCount,
+  focusedUserTodoId,
   onOpen,
 }: {
   detail?: LoopxGoalDetail;
   fallbackOpenCount?: number;
+  focusedUserTodoId?: string;
   onOpen: GoalSurfaceReader['onOpen'];
 }) {
   const { openCount, items } = pendingUserTodosOf(detail, fallbackOpenCount);
   if (openCount <= 0) return null;
+  if (openCount === 1 && items.length === 1 && items[0].id === focusedUserTodoId) return null;
   const shown = items.slice(0, 3);
   return (
     <section className="gs-user-todos" data-testid="goal-surface-user-todos" aria-label={t('loopx.tasks.lane.needsYou')}>
@@ -334,7 +337,8 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
   const stopped = goal.activationState === 'stopped' || status === 'stopped';
   const since = useSinceLooked(detail, goal.goalId, !finished && !stopped);
   const idle = finished || stopped || (!active && (status === 'connected_without_run' || status === 'idle'));
-  const candidates = active ? [step?.title ?? executionNext(tasks)?.title, data.goal.recommendedAction]
+  const userStep = !gate && !decision && !finished && scene === 'decision' && step?.destination === 'tasks';
+  const candidates = active || userStep ? [step?.title ?? executionNext(tasks)?.title, data.goal.recommendedAction]
     : [data.goal.recommendedAction, step?.title];
   const line = selectGoalSummary(title, candidates.map(s => s && goalDisplayTitle(s)));
   const next = decision ? t('loopx.home.owner') : gate ? goalDisplayTitle(gate.prompt)
@@ -349,6 +353,7 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
   const open = () => {
     if (decision) onOpen('acceptance', { acceptance: { ownerId: decision.gateId } });
     else if (openAcceptance) onOpen('acceptance', { acceptance: step.acceptance });
+    else if (userStep) onOpen('tasks', { task: step.task });
     else if (actions) actions.discuss(t('loopx.tasks.next', next));
     else onOpen('tasks', { task: step?.task });
   };
@@ -430,7 +435,8 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
       </div>}
     </header>
     {sinceChanges && sinceChanges.items.length > 0 && <SinceLastViewStrip {...sinceChanges} />}
-    <GoalPendingUserTodos detail={detail} fallbackOpenCount={reader.openUserTodoCount} onOpen={onOpen} />
+    <GoalPendingUserTodos detail={detail} fallbackOpenCount={reader.openUserTodoCount}
+      focusedUserTodoId={userStep ? step.task?.todoId : undefined} onOpen={onOpen} />
     <section className="gs-focus">
       <div className="gs-between">
         <strong><IconList size={16} />{t('loopx.accept.next')}</strong>
@@ -446,6 +452,7 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
       {basis && <p className="gs-proof">{proof}</p>}
       <button type="button" className="gs-continue" onClick={open}>
         {decision ? t('loopx.home.decision') : openAcceptance ? t('loopx.accept.title')
+          : userStep ? (step.task ? t('entity.openTask') : t('loopx.tabTasks'))
           : !actions ? t('loopx.tabTasks') : gate ? t('loopx.home.respond') : t('loopx.home.continue')}
         <IconArrowRight size={17} />
       </button>

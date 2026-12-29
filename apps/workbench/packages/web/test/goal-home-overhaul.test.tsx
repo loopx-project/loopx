@@ -135,6 +135,78 @@ test('a grouped Core blocker is not a failed run, and cannot replace an acceptan
   }
 });
 
+test('an open user decision precedes a failed check without hiding its target or an owner gate', () => {
+  const tree = (owner: boolean) => parseContract({ acceptance_tree: {
+    pending_owner_gate: owner ? { gate_id: 'relax', reason: 'Change the target' } : null,
+    schema_version: 'loopx_goal_acceptance_tree_v0', revision: 1,
+    gates: [{ id: 'export', title: 'Test export', verdict: 'failed' }],
+  } })!.acceptanceTree!;
+  const decision = { todo_id: 'share', text: 'Choose the report audience', status: 'open' };
+  const home = (status: string, owner = false) => goalHome(
+    makeDetail({ user_todos: { items: [{ ...decision, status }] } }), baseGoal,
+    tree(owner),
+  ).directions;
+  assert.deepEqual(home('open')[0].task, { todoId: 'share', role: 'user' });
+  assert.deepEqual(home('open')[1].acceptance, { gateId: 'export' });
+  assert.deepEqual(home('open', true)[0].acceptance, { ownerId: 'relax' });
+  for (const status of ['done', 'deferred', 'cancelled']) {
+    assert.deepEqual(home(status)[0].acceptance, { gateId: 'export' });
+  }
+});
+
+test('the overview opens the named user decision even with a competing suggestion and chat enabled', async () => {
+  const detail = makeDetail({ user_todos: { items: [
+    { todo_id: 'share', text: 'Choose the report audience', status: 'open' },
+  ] } });
+  const data = { goal: { ...goal, recommendedAction: 'Archive the draft' } };
+  for (const withDiscussion of [true, false]) {
+    const calls: unknown[] = [];
+    const reader: GoalSurfaceReader = { goal: baseGoal, tree: null, agents: [],
+      onOpen: (...args) => calls.push(args), onSelectConversation() {}, onNewConversation() {} };
+    const actions = withDiscussion ? { discuss: () => assert.fail('unexpected draft') } : null;
+    await withView(<GoalItemActions.Provider value={actions}>
+      <GoalSurfaceOverview reader={reader} detail={detail} data={data}>{null}</GoalSurfaceOverview>
+    </GoalItemActions.Provider>, view => {
+      const focus = view.root.findByProps({ className: 'gs-focus' });
+      assert.equal(focus.findByType('h2').children.join(''), 'Choose the report audience');
+      const button = focus.findByProps({ className: 'gs-continue' });
+      assert.equal(button.children[0], t('entity.openTask'));
+      button.props.onClick();
+      assert.deepEqual(calls, [['tasks', { task: { todoId: 'share', role: 'user' } }]]);
+    });
+  }
+});
+
+test('the single decision stays visible once, and additional user work keeps the list', async () => {
+  const first = { todo_id: 'audience', text: 'Choose the audience', status: 'open' };
+  const other = { todo_id: 'schedule', text: 'Choose the date', status: 'open' };
+  const reader: GoalSurfaceReader = { goal: baseGoal, tree: null, agents: [],
+    onOpen() {}, onSelectConversation() {}, onNewConversation() {} };
+  for (const items of [[first], [first, other]]) {
+    const detail = makeDetail({ user_todos: { items } });
+    await withView(<GoalSurfaceOverview reader={reader} detail={detail} data={{ goal }}>{null}</GoalSurfaceOverview>, view => {
+      assert.equal(view.root.findAllByProps({ 'data-testid': 'goal-surface-user-todos' }).length, items.length - 1);
+      if (items.length > 1) assert.equal(view.root.findByProps({ 'data-testid': 'goal-surface-user-todo-schedule' }).type, 'button');
+    });
+  }
+});
+
+test('a decision count without a visible task leads to the task list without starting a discussion', async () => {
+  const calls: unknown[] = [];
+  const reader: GoalSurfaceReader = { goal: baseGoal, tree: null, agents: [],
+    onOpen: (...args) => calls.push(args), onSelectConversation() {}, onNewConversation() {} };
+  const detail = makeDetail({ user_todos: { open_count: 2, total_count: 2, items: [] } });
+  await withView(<GoalItemActions.Provider value={{ discuss: () => assert.fail('unexpected draft') }}>
+    <GoalSurfaceOverview reader={reader} detail={detail} data={{ goal }}>{null}</GoalSurfaceOverview>
+  </GoalItemActions.Provider>, view => {
+    const button = view.root.findByProps({ className: 'gs-continue' });
+    assert.equal(button.children[0], t('loopx.tabTasks'));
+    button.props.onClick();
+    assert.deepEqual(calls, [['tasks', { task: undefined }]]);
+    assert.equal(view.root.findByProps({ 'data-testid': 'goal-surface-user-todos-open' }).type, 'button');
+  });
+});
+
 test('Goal Home preserves priority for active user actions, handles no-user-action cleanly, and honors unavailable coverage', () => {
   // 1. Active user action wins over both gaps and execution tasks.
   const withUser = makeDetail({
