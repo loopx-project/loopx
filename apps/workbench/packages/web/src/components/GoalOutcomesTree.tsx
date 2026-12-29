@@ -137,11 +137,18 @@ function OutcomeRow({ outcome, gateIds, focusGateId, onOpenTask }:
           {counts.outcomesWithGaps > 0 && (
             <span className="goal-outcome-tag">{t(`loopx.outcomes.work.${outcomeWorkGroup(outcome)}`)}</span>
           )}
-          <span className="goal-outcome-owner">{outcome.ownerAgentId || t('loopx.outcomes.noOwner')}</span>
+          <span className="goal-outcome-owner" data-missing={outcome.ownerRegistrationMissing}>
+            {!outcome.ownerAgentId ? t('loopx.outcomes.noOwner')
+              : outcome.ownerRegistrationMissing ? t('loopx.outcomes.missingOwner', outcome.ownerAgentId)
+              : t('loopx.outcomes.owner', outcome.ownerAgentId)}
+          </span>
           <CountChips counts={counts} />
         </span>
       </summary>
       <div className="goal-outcome-body">
+        {outcome.declarationOwnerAgentId && (
+          <span className="goal-outcome-origin">{t('loopx.outcomes.origin', outcome.declarationOwnerAgentId)}</span>
+        )}
         <ul className="goal-outcome-req-list">{outcome.requirements.map(renderRequirement)}</ul>
         <div className="goal-outcome-trace">
           <span className="goal-outcome-trace-label">{t('loopx.outcomes.linkedTasks')}</span>
@@ -179,13 +186,22 @@ export function GoalOutcomesTree({
 }: GoalOutcomesTreeProps) {
   const [expandedAll, setExpandedAll] = useState(false);
   const [group, setGroup] = useState<ReturnType<typeof outcomeWorkGroup> | null>(null);
-  const [todoQuery, setTodoQuery] = useState('');
+  const [byOwner, setByOwner] = useState(false);
+  const [search, setSearch] = useState('');
+  function changeMode(owner: boolean) {
+    if (owner === byOwner) return;
+    setByOwner(owner);
+    setGroup(null);
+    setSearch('');
+  }
 
   const summary = useMemo(() => summarizeOutcomeRequirements(outcomes), [outcomes]);
   const ordered = useMemo(() => prioritizeOutcomes(outcomes), [outcomes]);
 
-  const query = todoQuery.trim();
-  const filtered = query ? outcomesForTodo(ordered, query) : ordered;
+  const query = compact ? '' : search.trim();
+  const filtered = !query ? ordered : byOwner
+    ? ordered.filter(outcome => outcome.ownerAgentId === query)
+    : outcomesForTodo(ordered, query);
   const renderRow = (outcome: Outcome) => (
     <OutcomeRow key={outcome.id} outcome={outcome} gateIds={gateIds} focusGateId={focusGateId} onOpenTask={onOpenTask} />
   );
@@ -233,19 +249,26 @@ export function GoalOutcomesTree({
         </div>
       )}
 
-      {!compact && outcomes.length > 1 && (
+      {!compact && (outcomes.length > 1 || search) && (
         <div className="goal-outcomes-filter">
+          <div className="goal-work-groups">
+            <button type="button" className="ghost" aria-pressed={!byOwner} onClick={() => changeMode(false)}>
+              {t('loopx.outcomes.taskMode')}
+            </button>
+            <button type="button" className="ghost" aria-pressed={byOwner} data-testid="goal-outcomes-owner-mode"
+              onClick={() => changeMode(true)}>{t('loopx.outcomes.ownerMode')}</button>
+          </div>
           <IconSearch size={14} />
           <input
             type="search"
-            value={todoQuery}
-            onChange={e => { setGroup(null); setTodoQuery(e.target.value); }}
-            placeholder={t('loopx.outcomes.filterByTodoPlaceholder')}
-            aria-label={t('loopx.outcomes.filterByTodoLabel')}
+            value={search}
+            onChange={e => { setGroup(null); setSearch(e.target.value); }}
+            placeholder={byOwner ? t('loopx.outcomes.ownerId') : t('loopx.outcomes.taskId')}
+            aria-label={byOwner ? t('loopx.outcomes.ownerId') : t('loopx.outcomes.filterByTodoLabel')}
             data-testid="goal-outcomes-todo-filter"
           />
-          {todoQuery && (
-            <button type="button" className="ghost" onClick={() => setTodoQuery('')}>
+          {search && (
+            <button type="button" className="ghost" onClick={() => { setGroup(null); setSearch(''); }}>
               {t('common.close')}
             </button>
           )}
@@ -254,7 +277,7 @@ export function GoalOutcomesTree({
 
       {query && filtered.length === 0 ? (
         <p className="goal-outcomes-empty" data-testid="goal-outcomes-filter-empty">
-          {t('loopx.outcomes.filterEmpty', query)}
+          {byOwner ? t('loopx.outcomes.ownerEmpty') : t('loopx.outcomes.filterEmpty', query)}
         </p>
       ) : (
         <>

@@ -1143,14 +1143,19 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
 .goal-work-groups { display: flex; flex-wrap: wrap; gap: 4px; }
 .goal-work-groups button.ghost { color: var(--gs-ink-2); padding: 6px 9px; font-size: 12px; }
 .goal-work-groups button[aria-pressed="true"] { color: var(--gs-ink); background: color-mix(in srgb, currentColor 10%, transparent); }
+.managed-goal-page:has(.goal-outcomes-tree:not(.is-compact)) { max-width: 70rem; }
 .goal-outcomes-filter {
   display: flex; align-items: center; gap: 8px; padding: 0 10px; min-height: 36px;
   border: 1px solid var(--gs-line); border-radius: var(--radius-sm); background: var(--gs-well);
 }
+.goal-outcomes-filter:focus-within { border-color: var(--gs-ink-2); }
+.goal-outcomes-filter .goal-work-groups { flex: none; }
 .goal-outcomes-filter input {
   flex: 1 1 auto; min-width: 0; border: 0; background: transparent; color: var(--gs-ink);
   font: inherit; font-size: 13px; outline: none;
 }
+.goal-outcome-owner[data-missing] { color: var(--gs-warn-ink); }
+.goal-outcome-origin { font-size: 12px; color: var(--gs-ink-2); overflow-wrap: anywhere; }
 .goal-outcomes-empty { font-size: 13px; color: var(--gs-ink-2); padding: 6px 0; }
 .goal-outcomes-list { display: flex; flex-direction: column; gap: 6px; }
 .goal-outcome-row {
@@ -1163,10 +1168,11 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
 }
 .goal-outcome-summary::-webkit-details-marker { display: none; }
 .goal-outcome-title { flex: 1 1 200px; min-width: 0; font-weight: 550; color: var(--gs-ink); overflow-wrap: anywhere; }
-.goal-outcome-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-inline-start: auto; }
+.goal-outcome-badges { min-width: 0; max-width: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-inline-start: auto; }
 .goal-outcome-owner {
+  min-width: 0; overflow-wrap: anywhere;
   padding: 1px 6px; border-radius: var(--radius-xs); background: var(--gs-panel);
-  border: 1px solid var(--gs-line); font-family: var(--mono); font-size: 11px; color: var(--gs-ink-2);
+  border: 1px solid var(--gs-line); font-size: 12px; color: var(--gs-ink-2);
 }
 .goal-outcome-tag {
   display: inline-flex; align-items: center; padding: 1px 6px; border-radius: var(--radius-pill);
