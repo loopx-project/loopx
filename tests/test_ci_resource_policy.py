@@ -34,6 +34,7 @@ def event(
     return {
         "github": SimpleNamespace(
             event_name=name,
+            run_id=1,
             repository="owner/fixture",
             ref=f"refs/pull/{pr}/merge" if name == "pull_request" else "refs/heads/main",
             # Pull-request webhooks expose number at the payload root as well
@@ -91,7 +92,7 @@ def expression(value: str | bool, context: dict) -> str | bool:
     return re.sub(r"\$\{\{(.*?)\}\}", lambda item: str(evaluate(item[1])), value)
 
 
-@pytest.mark.parametrize("name", ["dco", "release-artifacts", "desktop-release-artifacts", "desktop-updater"])
+@pytest.mark.parametrize("name", ["dco", "kernel-parity", "release-artifacts", "desktop-release-artifacts", "desktop-updater"])
 def test_pr_supersession_is_scoped_to_one_pr_and_never_cancels_publication(name: str) -> None:
     concurrency = workflow(name)["concurrency"]
     first, second = event("pull_request", pr=101), event("pull_request", pr=102)
@@ -102,6 +103,14 @@ def test_pr_supersession_is_scoped_to_one_pr_and_never_cancels_publication(name:
         context = event(name, tag="v1.2.4")
         assert expression(concurrency["cancel-in-progress"], context) is False
         assert expression(concurrency["group"], first) != expression(concurrency["group"], context)
+
+
+def test_kernel_parity_supersedes_only_an_earlier_run_of_the_same_pr() -> None:
+    group = workflow("kernel-parity")["concurrency"]["group"]
+    for name in ("pull_request", "workflow_dispatch"):
+        first, second = event(name), event(name)
+        second["github"].run_id = 2
+        assert (expression(group, first) == expression(group, second)) is (name == "pull_request")
 
 
 def test_signed_desktop_prs_do_not_share_either_publication_channel() -> None:
@@ -131,15 +140,14 @@ def test_main_finishes_active_qualification_and_keeps_only_the_latest_pending_su
 @pytest.mark.parametrize("name", ["push", "pull_request", "pull_request_target", "schedule", "workflow_dispatch", "merge_group"])
 @pytest.mark.parametrize("cancelled", [False, True])
 @pytest.mark.parametrize("planned", [False, True])
-def test_cancelled_main_aggregates_stop_while_other_event_gates_remain_required(
+def test_cancelled_prs_keep_only_the_final_gate_and_cancelled_pushes_stop(
     job_id: str, name: str, cancelled: bool, planned: bool,
 ) -> None:
     context = event(name, backend=planned)
-    # always() also models failed upstream work: these jobs must still run
-    # their real rejection commands unless the main push itself is cancelled.
+    # An upstream failure alone still requires the planned aggregate.
     context.update(always=lambda: True, cancelled=lambda: cancelled)
     expected = planned if job_id != "merge-gate" else name != "pull_request_target"
-    if name == "push" and cancelled:
+    if cancelled and (name == "push" or (name == "pull_request" and job_id != "merge-gate")):
         expected = False
     assert expression(workflow("python-tests")["jobs"][job_id]["if"], context) is expected
 

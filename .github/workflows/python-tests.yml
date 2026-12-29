@@ -694,8 +694,11 @@ jobs:
 
   checks:
     # Preserve the required check name while exposing independent failure lanes.
-    # Cancelled main pushes must not retain runner-backed aggregate work.
-    if: always() && needs.changes.outputs.core_tests == 'true' && (github.event_name != 'push' || !cancelled())
+    # Stop intermediate aggregates on PR or push cancellation. The PR
+    # merge-gate still rejects any required aggregate that did not succeed.
+    if: >-
+      always() && needs.changes.outputs.core_tests == 'true' &&
+      (!cancelled() || (github.event_name != 'push' && github.event_name != 'pull_request'))
     needs: [changes, kernel-static-checks, kernel-contracts, typescript-coverage, dashboard-acceptance, chat-bundle-browser]
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -1061,7 +1064,9 @@ jobs:
 
   pytest:
     # Keep the required check name; a skipped/failed shard must not turn it green.
-    if: always() && needs.changes.outputs.python_tests == 'true' && (github.event_name != 'push' || !cancelled())
+    if: >-
+      always() && needs.changes.outputs.python_tests == 'true' &&
+      (!cancelled() || (github.event_name != 'push' && github.event_name != 'pull_request'))
     needs: [changes, checks, test-shard]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1198,7 +1203,9 @@ jobs:
 
   stage2c-correctness-e2e:
     # Preserve the public check name and reject failed, cancelled or skipped lanes.
-    if: always() && needs.changes.outputs.stage2c_tests == 'true' && (github.event_name != 'push' || !cancelled())
+    if: >-
+      always() && needs.changes.outputs.stage2c_tests == 'true' &&
+      (!cancelled() || (github.event_name != 'push' && github.event_name != 'pull_request'))
     needs: [changes, stage2c-suite]
     runs-on: ubuntu-latest
     timeout-minutes: 2
