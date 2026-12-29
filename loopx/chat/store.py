@@ -368,6 +368,7 @@ class ChatSessionStore(ChatTurnCompletionMixin, ChatEventStreamMixin, ChatIngres
             "git_changes": git_changes,
             "return_dispatch_provider": return_dispatch_provider, "return_source_message_id": return_source_message_id,
             "queue_input_revision": queue_input_revision,
+            "created_at": utc_now(),
             **({"error_code": error_code} if error_code else {}),
         }
         if message_id and origin == "manager_followup":

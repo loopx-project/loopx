@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import importlib
 import json
 import math
 import stat
@@ -48,13 +49,13 @@ MAX_INPUT_BYTES = 16 * 1024 * 1024
 
 
 def _optional_issue_fix_content_ops_cli() -> Any | None:
+    module_name = "loopx.capabilities.issue_fix.content_ops_cli"
     try:
-        from ..issue_fix import content_ops_cli
+        return importlib.import_module(module_name)
     except ModuleNotFoundError as exc:
-        if exc.name == "loopx.capabilities.issue_fix.content_ops_cli":
+        if exc.name == module_name:
             return None
         raise
-    return content_ops_cli
 
 
 def _input_byte_limit(text: str) -> int:

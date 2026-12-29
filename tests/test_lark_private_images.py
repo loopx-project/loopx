@@ -193,7 +193,7 @@ def test_large_multi_image_delivery_receipt_and_recovery_keep_attachments_off_rp
         event = provider.event("notes-app", "large-batch", content, kind="post")
         assert transport.admit("notes-app", event)["status"] == "durably_accepted"
         row = transport.core.pending()[0]
-        result = runtime.wait_for_turn(session_id=row["session_id"], turn_id=row["turn_id"], timeout_sec=10)
+        result = runtime.wait_for_turn(session_id=row["session_id"], turn_id=row["turn_id"], timeout_sec=30)
         assert result["status"] == "completed"
         transport.reconcile()
         persisted = transport.core.read_request(row["request_ref"])

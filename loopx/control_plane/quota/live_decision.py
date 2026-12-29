@@ -66,7 +66,6 @@ from .live_decision_turn_reads import (
     _fresh_operator_inbox_observation_count as _fresh_operator_inbox_observation_count,
     _fresh_operator_inbox_read_required as _fresh_operator_inbox_read_required,
     _fresh_read_covers_all_pending_material as _fresh_read_covers_all_pending_material,
-    _fresh_read_covers_pending_count,
     review_requests,
     _turn_start_required_reads,
     merge_turn_start_required_reads,
@@ -390,10 +389,10 @@ def build_live_quota_should_run_decision(
     guard_kwargs, admission_event_id = _split_receipt_bound_guard_fields(
         settlement_readback, receipt_bound_replan_obligation_id,
     )
-    fresh_inbox_count = _fresh_operator_inbox_observation_count(turn_start_hook_dispatch)
     decision_status_payload, authoritative_fallback_todo_items = (
         prepare_live_decision_status_payload(
             decision_status_payload, goal_id=goal_id, agent_id=agent_id, goal_ref=goal_ref,
+            reuse_fresh_canonical_snapshot=reuse_fresh_canonical_snapshot,
             registered_goal=registered_goal, registry_path=registry_path,
             runtime_root=runtime_root, guard_kwargs=guard_kwargs,
             admission_event_id=admission_event_id,
@@ -432,13 +431,7 @@ def build_live_quota_should_run_decision(
         codex_app_current_rrule=observed_rrule,
         codex_app_automation_id=observed_automation_id or None,
         scheduler_execution_context=resolved_context,
-        operator_inbox_urgency_projector=(
-            _fresh_read_covers_pending_count(
-                fresh_inbox_count, operator_inbox_urgency_projector,
-            )
-            if fresh_inbox_count > 0
-            else operator_inbox_urgency_projector
-        ),
+        operator_inbox_urgency_projector=operator_inbox_urgency_projector,
         receipt_bound_todo_id=receipt_bound_todo_id,
         native_validation_scope=native_validation_scope,
         requested_action_todo_id=requested_action_todo_id,

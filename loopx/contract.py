@@ -450,6 +450,7 @@ DEFAULT_SKIP_DIRS = {
     ".venv",
     "__pycache__",
     ".pytest_cache",
+    ".mypy_cache",
     ".ruff_cache",
     "build",
     "dist",
@@ -1554,8 +1555,9 @@ def scan_public_boundary(
 ) -> dict[str, Any]:
     """Check selected outgoing content, preserving findings and unread inputs.
 
-    ``hits`` retains rule locations; ``blocking_hits`` excludes ambiguous IP
-    advisories. ``ok`` requires no blocker or unread input. It
+    ``hits`` retains non-credential rule locations; downgraded credential
+    references remain in ``credential_reference_hits`` and ``blocking_hits``
+    excludes ambiguous IP advisories. ``ok`` requires no blocker or unread input. It
     never certifies an unrequested file, generated text or future publication.
     """
     hits: list[str] = []
@@ -1729,7 +1731,7 @@ def scan_public_boundary(
         "policy": policy,
         "hits": hits,
         "blocking_hits": blocking_hits,
-        "warnings": advisory_hits + credential_reference_hits,
+        "warnings": advisory_hits,
     }
 
 
@@ -1871,18 +1873,26 @@ def check_contract(
             for key, _, _ in _BOUNDARY_FAILURE_FIELDS
         }
         boundary_warnings = [str(item) for item in boundary.get("warnings") or []]
+        credential_reference_hits = [
+            str(item) for item in boundary.get("credential_reference_hits") or []
+        ]
         public_boundary_scan = {
             "state": "completed",
             "ok": bool(boundary.get("ok")) and not any(boundary_lists.values()),
             "scanned_files": int(boundary.get("scanned_files") or 0),
             **boundary_lists,
+            "credential_reference_hits": credential_reference_hits,
             "warnings": boundary_warnings,
         }
         for key, code, prefix in _BOUNDARY_FAILURE_FIELDS:
             for entry in boundary_lists[key]:
                 add_global_error(code, f"{prefix}{entry}")
         if public_boundary_scan["ok"]:
-            label = "completed with warnings" if boundary_warnings else "clean"
+            label = (
+                "completed with warnings"
+                if boundary_warnings or credential_reference_hits
+                else "clean"
+            )
             checks.append(f"public boundary scan {label}: {boundary.get('scanned_files')} files")
         else:
             for hit in boundary.get("blocking_hits", boundary.get("hits")) or []:

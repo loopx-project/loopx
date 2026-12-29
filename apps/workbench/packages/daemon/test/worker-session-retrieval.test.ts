@@ -2510,6 +2510,10 @@ test('promptMode decouples off, gated, and passive Goal prompt hints from backen
     process.env.LOOPX_WORKBENCH_SESSION_RETRIEVAL_PROMPT = 'passive';
     const passiveText = await h.loopx.context('goal-retry');
     assert.match(passiveText, /loopx-context session locate/);
+    assert.doesNotMatch(passiveText, /--scope peers/);
+    assert.match(await h.loopx.context('goal-main'), /--scope peers --execute/);
+    assert.match(passiveText, /--binding-ref/);
+    assert.doesNotMatch(passiveText, /--scope handover/);
     process.env.LOOPX_WORKBENCH_SESSION_RETRIEVAL_PROMPT = 'invalid_mode';
     assert.equal(h.manager.references.sessionRetrievalPromptMode(), 'off');
     assert.ok(!(await h.loopx.context('goal-main')).includes('loopx-context session'));

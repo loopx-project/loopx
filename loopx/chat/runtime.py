@@ -33,7 +33,7 @@ from ..capabilities.native_chat.codex_adapter import (
 from ..capabilities.native_chat.session_queue import notify_steward_lane_waiters
 from ..managed_runtime import require_managed_agent_session
 from ..capabilities.native_chat.turn_release import (
-    QueueClaimGate, TurnReleaseWakeup, guard_control, guard_submission, leased_worker, session_owner,
+    QueueClaimGate, SteeringWrites, TurnReleaseWakeup, guard_control, guard_submission, leased_worker, session_owner,
 )
 from ..control_plane.collaboration import conversation_scope
 from ..control_plane.runtime.effect_client_errors import EffectRuntimeResponseAmbiguous
@@ -323,6 +323,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         self.turn_done_events: dict[tuple[str, str], threading.Event] = {}
         self.turn_release_wakeup = TurnReleaseWakeup()
         self.lock = threading.RLock()
+        self.steering_writes = SteeringWrites()
         self.session_open_locks: dict[tuple[str, str, str], threading.Lock] = {}
         self.session_adapter_locks: dict[str, threading.Lock] = {}
         self.queue_claims = QueueClaimGate() if queue_rollover else None
@@ -1520,6 +1521,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                         self.store.append_event(session_id, turn_id, kind="steward.memory", payload=memory_receipt)
                 except Exception:  # noqa: BLE001 - memory writeback must fail open without breaking Turn completion.
                     pass
+            self.steering_writes.wait(session_id, turn_id)
             finalized = self.store.finalize_managed_turn_completion(
                 session_id,
                 turn_id,
