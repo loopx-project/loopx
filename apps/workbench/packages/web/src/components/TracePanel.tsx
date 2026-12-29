@@ -51,10 +51,11 @@ export function durationLabel(value: number): string {
   return minutes < 60 ? `${minutes}m ${String(seconds).padStart(2, '0')}s` : `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
 }
 
-/** 1.2K, 34K, 1.1M: token counts in the space of a chip. */
-function tokens(value: number): string {
+/** 1.2K, 34K, 1.1M: token counts in the space of a chip. Rounded before picking the unit, so a carry never leaves "1000K" or "10.0K". */
+export function tokenLabel(value: number): string {
   if (value < 1000) return String(value);
-  if (value < 1_000_000) return `${(value / 1000).toFixed(value < 10_000 ? 1 : 0)}K`;
+  const thousands = value < 10_000 ? Math.round(value / 100) / 10 : Math.round(value / 1000);
+  if (thousands < 1000) return `${thousands < 10 ? thousands.toFixed(1) : thousands}K`;
   return `${(value / 1_000_000).toFixed(1)}M`;
 }
 
@@ -76,9 +77,9 @@ function summaryOf(step: TraceStep): string {
   if (step.kind === 'request') {
     const used = step.tokens ?? {};
     const parts = [step.model ?? t('obs.scope.request')];
-    if (used.input !== undefined) parts.push(t('trace.input', tokens(used.input)));
-    if (used.output !== undefined) parts.push(t('trace.output', tokens(used.output)));
-    if (used.cacheRead) parts.push(t('trace.cache', tokens(used.cacheRead)));
+    if (used.input !== undefined) parts.push(t('trace.input', tokenLabel(used.input)));
+    if (used.output !== undefined) parts.push(t('trace.output', tokenLabel(used.output)));
+    if (used.cacheRead) parts.push(t('trace.cache', tokenLabel(used.cacheRead)));
     return parts.join(' · ');
   }
   return (step.text ?? '').replace(/\s+/g, ' ').trim();
@@ -273,7 +274,7 @@ export function TraceContent({ api, agents, threadId, turnId: initialTurn, onOpe
           <div>
             <dt>{t('obs.scope.request')}</dt>
             <dd>
-              {trace.totals.requests ? `${t('trace.times', trace.totals.requests)} · ${t('trace.input', tokens(trace.totals.input))} · ${t('trace.output', tokens(trace.totals.output))}` : t('obs.notReported')}
+              {trace.totals.requests ? `${t('trace.times', trace.totals.requests)} · ${t('trace.input', tokenLabel(trace.totals.input))} · ${t('trace.output', tokenLabel(trace.totals.output))}` : t('obs.notReported')}
             </dd>
           </div>
           <div className="wide">
