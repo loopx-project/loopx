@@ -144,7 +144,7 @@ import { getLoopxHostId, setLoopxHostId } from './loopx/host-url';
 import { failureLabel, resolveStewardMonitorGoal, sortGoalTree, type LoopxGoal } from './loopx/status';
 import { resolveBoundStewardGoalId } from './loopx/lark-bridge';
 import { ActivityPage } from './components/ActivityPage';
-import { ObserveManagedActivity, sidebarReceiver, stabilizeSidebarGoals, useManagedSidebar, verifiedSidebarReceiver } from './loopx/use-managed-sidebar';
+import { alignSidebarThreads, ObserveManagedActivity, sidebarReceiver, stabilizeSidebarGoals, useManagedSidebar, verifiedSidebarReceiver } from './loopx/use-managed-sidebar';
 import { scheduleStewardTasksRead } from './loopx/steward-tasks-loader';
 import { ManagedHandoffOwner } from './components/ManagedExecutorHandoff';
 import { LaunchedConversation, ManagedConversation, OriginalConversations, RecentReplies } from './components/OriginalConversations';
@@ -1514,7 +1514,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const topLevelThreads = useMemo(() => ownRows(threads), [threads]);
   // Her conversation is reached through her, from the sidebar's own row and the desk, not listed twice.
   // Dispatched child threads of an active Goal main conversation nest under their parent row.
-  const listedThreads = useMemo(
+  const visibleThreads = useMemo(
     () => topLevelThreads.filter((t) => t.id !== routerThreadId && !dispatchedParentByChild.has(t.id)),
     [topLevelThreads, routerThreadId, dispatchedParentByChild],
   );
@@ -1581,6 +1581,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const directoryPending = loopxRead.loading && !loopxStatus;
   const directoryPreview = useDirectoryPreview(directoryPending ? sidebarToken : undefined);
   const displayGoals = loopxStatus?.goals ?? directoryPreview ?? [];
+  const listedThreads = useMemo(
+    () => alignSidebarThreads(visibleThreads, sidebarGoals ?? directoryPreview),
+    [visibleThreads, sidebarGoals, directoryPreview],
+  );
   const { originals, managedSessions, observe } = useManagedSidebar(
     sidebarToken, directoryPending ? null : sidebarGoals, listedThreads,
   );

@@ -29,10 +29,28 @@ export function verifiedSidebarReceiver(thread: Thread, sessions?: ReadonlyMap<s
     && session.agentId === hint.agentId) return session;
 }
 
+/** Thread scans and the board refresh independently. A disagreement cannot
+ * tell us which arrived late. Keep the saved label and local activity until
+ * they agree, without changing the binding or declaring the Goal deleted. */
+export function alignSidebarThreads(threads: Thread[], goals?: readonly LoopxGoal[]): Thread[] {
+  if (!goals?.length) return threads;
+  const instances = new Map(goals.map(goal => [goal.goalId, goal.goalInstanceId]));
+  return threads.map(thread => {
+    const link = thread.loopx;
+    if (!link?.goalInstanceId || isIsolatedGoalLink(thread)) return thread;
+    const instance = instances.get(link.goalId);
+    if (!instance || instance === link.goalInstanceId) return thread;
+    return { ...thread, loopxInfo: {
+      goalId: link.goalId, goalTitle: link.goalTitle || link.goalId,
+      basis: link.basis ?? 'workbench', source: link.source ?? 'binding', instanceUnverified: true,
+    } };
+  });
+}
+
 /** Identity key covering only the fields that affect sidebar session discovery. */
 export function sidebarGoalsKey(goals: readonly LoopxGoal[]): string {
   return goals
-    .map(goal => `${goal.goalId}\0${goal.title}\0${(goal.registeredAgents ?? []).join('\u0001')}`)
+    .map(goal => `${goal.goalId}\0${goal.goalInstanceId ?? ''}\0${goal.title}\0${(goal.registeredAgents ?? []).join('\u0001')}`)
     .join('\n');
 }
 
@@ -189,15 +207,17 @@ export function useManagedSidebar(token: string | undefined, goals: readonly Loo
     }
     const managedSessions = new Map<string, SidebarOriginal>();
     // Drop rows on binding or roster changes before the refresh completes.
-    const current = new Map(goals?.map(goal => [goal.goalId, goal.registeredAgents]));
+    const current = new Map(goals?.map(goal => [goal.goalId, goal]));
     const originals: Directory = new Map();
     for (const [id, rows] of snapshot.rows) {
       // Unbound originals share a group by Goal ID. A cached row must not
       // follow a replacement into that group, even before the effect runs.
+      const goal = current.get(id);
       const active = attached.get(id);
       const visible: SidebarOriginal[] = [];
       for (const row of rows) {
-        if (goals && !current.get(id)?.includes(row.agentId)) continue;
+        if (goals && !goal?.registeredAgents?.includes(row.agentId)) continue;
+        if (goal?.goalInstanceId && row.instance && row.instance !== goal.goalInstanceId) continue;
         const instances = bound.get(row.sessionId);
         if (instances && (!row.instance || instances.has(null) || instances.has(row.instance))) {
           managedSessions.set(row.sessionId, row);

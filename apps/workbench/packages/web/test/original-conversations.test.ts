@@ -2459,8 +2459,9 @@ test('a replacement attachment never inherits a cached original while its direct
     loopx: { goalId: 'goal', goalInstanceId, goalMissing },
   }) as Threads[number];
   const frames: [string | null, boolean | undefined][][] = [];
+  let board = goals;
   function List({ threads }: { threads: Threads }) {
-    const { originals } = useManagedSidebar('owner', goals, threads);
+    const { originals } = useManagedSidebar('owner', board, threads);
     frames.push(originals?.get('goal')?.map(row => [row.instance, row.continueGoal]) ?? []);
     return null;
   }
@@ -2488,5 +2489,15 @@ test('a replacement attachment never inherits a cached original while its direct
     assert.deepEqual(frames.at(-1), [], 'conflicting active instances cannot identify a group');
   }
   await act(async () => ui.update(render(link('next'), link('lifetime', true))));
+  assert.deepEqual(frames.at(-1), [['next', undefined]]);
+
+  // No local pin remains. A directory with the same title and roster still
+  // cannot lend the previous receiver its controls while the index catches up.
+  frames.length = 0;
+  board = goals.map(goal => ({ ...goal, goalInstanceId: 'third' }));
+  await act(async () => ui.update(render()));
+  assert.ok(frames.length && frames.every(rows => rows.length === 0));
+  board = goals.map(goal => ({ ...goal, goalInstanceId: 'next' }));
+  await act(async () => ui.update(render()));
   assert.deepEqual(frames.at(-1), [['next', undefined]]);
 });

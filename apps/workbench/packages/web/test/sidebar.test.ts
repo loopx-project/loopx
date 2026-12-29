@@ -894,3 +894,43 @@ test('sidebar activity requires a current receiver even when a directory refresh
   }
   assert.equal(verifiedSidebarReceiver(current, sessions), cached);
 });
+
+test('a Goal directory and its threads can change instances in either order', async () => {
+  const { parseLoopxStatus } = await import('../src/loopx/status.js');
+  const { alignSidebarThreads, sidebarReceiver, stabilizeSidebarGoals } = await import('../src/loopx/use-managed-sidebar.js');
+  const directory = (instance: string | undefined, title: string) => parseLoopxStatus({
+    run_history: { goals: [{ id: 'river', goal_instance_id: instance, display_name: title }] },
+  }).goals;
+  const pinned = (instance: string, title: string) => thread(instance, {
+    loopx: { goalId: 'river', goalTitle: title, goalAgentId: 'codex', managedAgentId: 'writer',
+      goalInstanceId: instance, workspace: 'field', permission: 'workspace_auto', basis: 'workbench',
+      managedLaunch: { sessionId: instance, confirmed: true } },
+  });
+  const old = pinned('old', 'Willow');
+  const fresh = pinned('new', 'Reeds');
+  const first = stabilizeSidebarGoals(null, directory('old', 'Willow'));
+  assert.notEqual(stabilizeSidebarGoals(first, directory('new', 'Willow')), first);
+  for (const [a, b] of [[old, fresh], [fresh, old]] as const) {
+    const goals = directory(a.id, 'Renamed');
+    for (const rows of [[a, b], [b, a]]) {
+      const aligned = alignSidebarThreads(rows, goals);
+      const groups = groupLoopsByGoal(aligned.map(thread => ({ hostId: null, thread })), goals);
+      assert.equal(groups.length, 2);
+      const live = groups.find(group => group.available)!;
+      const waiting = groups.find(group => group.isolated)!;
+      assert.equal(live.title, 'Renamed');
+      assert.deepEqual(live.items.map(item => item.thread.id), [a.id]);
+      assert.equal(waiting.title, b.loopx!.goalTitle);
+      assert.equal(waiting.available, false);
+      const isolated = waiting.items[0]!.thread;
+      assert.equal(sidebarReceiver(isolated), undefined);
+      assert.equal(buildWorkspaceChips([isolated], { needsYouGoals: new Set(['river']), label: () => 'field' })[0]?.waiting, false);
+      assert.equal(buildWorkspaceChips([{ ...isolated, waiting: true }], { label: () => 'field' })[0]?.waiting, true);
+    }
+    assert.equal(sidebarReceiver(b)?.sessionId, b.id);
+    assert.equal(alignSidebarThreads([b], directory(b.id, 'Restored'))[0], b);
+    assert.equal(alignSidebarThreads([b], directory(undefined, 'Legacy'))[0], b);
+    const missing = { ...a, loopx: { ...a.loopx!, goalMissing: true } };
+    assert.equal(alignSidebarThreads([missing], goals)[0], missing);
+  }
+});
