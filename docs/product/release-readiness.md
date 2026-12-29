@@ -670,7 +670,10 @@ before promotion.
 Select an approved full commit on main with stable ancestry. Use a clean
 checkout of that commit and a full Git history. With branch creation authority,
 run the following once. Repeating the command at the same commit reads back the
-existing branch. It never resets a different tip.
+existing branch. It never resets a different tip. Before creating the branch,
+the tool reads the current remote `stable` commit and checks its ancestry.
+If the read fails or history is incomplete, restore access or fetch the
+missing history before retrying.
 
 ```bash
 git fetch origin main stable
@@ -684,6 +687,14 @@ that branch and review each fix through a PR. Never pull main into the release
 checkout. For each repair, open a corresponding PR into main or record the
 existing equivalent there. Retain the PRs and exact commits with the private
 release evidence. Do not apply an equivalent change twice.
+
+When a release fix reaches main through a cherry-pick or squash, the files may
+match while the tagged commit remains outside main's history. Once `stable`
+advances to that tag, the next release must be able to fast-forward from it.
+If the ancestry check fails, reconcile the missing history through a reviewed
+merge PR into main that preserves the release commit as an ancestor. Verify
+the resulting tree and rerun the ancestry check before selecting the next
+candidate. Keep the published branch and tag fixed.
 
 Run `verify-branch` from the selected checkout after each repair and before
 tagging. It reports the candidate and observed main commits. For each commit
