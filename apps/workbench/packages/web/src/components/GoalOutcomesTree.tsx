@@ -154,7 +154,9 @@ function OutcomeRow({ outcome, focusRequirement, onOpenTask }:
               })}
             </div>
           ) : (
-            <span className="goal-outcome-missing-link">{t('loopx.outcomes.noLinkedTask')}</span>
+            <span className="goal-outcome-missing-link">
+              {outcome.incompleteLinks ? t('loopx.outcomes.unavailableLinks') : t('loopx.outcomes.noLinkedTask')}
+            </span>
           )}
         </div>
       </div>

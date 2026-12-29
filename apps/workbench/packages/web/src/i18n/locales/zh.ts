@@ -6282,6 +6282,7 @@ export const zh = {
   'loopx.outcomes.notIndependentlyVerified': '未经独立验证',
   'loopx.outcomes.evidenceRefs': (count: number) => `证据引用（${count} 项）`,
   'loopx.outcomes.linkedTasks': '关联任务',
+  'loopx.outcomes.unavailableLinks': '无法确认当前目标的关联任务',
   'loopx.outcomes.noLinkedTask': '未记录关联任务',
   'loopx.outcomes.countFailed': (count: number) => `${count} 失败`,
   'loopx.outcomes.countUnverified': (count: number) => `${count} 未核验`,

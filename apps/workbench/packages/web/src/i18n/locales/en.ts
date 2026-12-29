@@ -6290,6 +6290,7 @@ export const en: Messages = {
   'loopx.outcomes.notIndependentlyVerified': 'Not independently verified',
   'loopx.outcomes.evidenceRefs': (count: number) => `Evidence references (${count})`,
   'loopx.outcomes.linkedTasks': 'Linked tasks',
+  'loopx.outcomes.unavailableLinks': 'Task links for this goal are unavailable',
   'loopx.outcomes.noLinkedTask': 'No linked task recorded',
   'loopx.outcomes.countFailed': (count: number) => `${count} failed`,
   'loopx.outcomes.countUnverified': (count: number) => `${count} unverified`,

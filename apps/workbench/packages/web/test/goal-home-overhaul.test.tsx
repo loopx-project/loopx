@@ -653,3 +653,34 @@ for (const sharedId of [true, false]) {
     });
   }
 }
+
+test('historical declarations keep requirements without contributing active work or reverse links', () => {
+  const historical = ownershipSample(false);
+  assert.deepEqual(historical[3].requirements, ownershipSample()[3].requirements);
+  assert.equal(historical[3].openWork, 0);
+  assert.deepEqual(outcomesForTodo(historical, 'reader'), []);
+  assert.deepEqual(prioritizeOutcomes(historical).map(o => o.id), historical.map(o => o.id));
+});
+
+for (const compact of [true, false]) {
+  test(`task navigation follows the Goal lifetime in the ${compact ? 'compact' : 'full'} tree`, async () => {
+    for (const marker of [{ current_lifetime: false }, { current_lifetime: 'false' }, { current_lifetime: true }, {}]) {
+      const current = !('current_lifetime' in marker) || marker.current_lifetime === true;
+      const { outcomes } = parseContract({ outcome_requirements: { ...marker, outcomes: [{
+        id: 'export', requirements: [{ id: 'read', description: 'Read back', status: 'unverified' }],
+        todo_ids: ['id-only'], work: [{ todo_id: 'active', status: 'open' }],
+      }] } })!;
+      const opened: string[] = [];
+      await withView(<GoalOutcomesTree compact={compact} outcomes={outcomes} onOpenTask={id => opened.push(id)} />, view => {
+        const chips = view.root.findAllByProps({ className: 'goal-outcome-task-chip' });
+        for (const chip of chips) chip.props.onClick();
+        assert.deepEqual(opened.sort(), current ? ['active', 'id-only'] : []);
+        assert.equal(outcomesForTodo(outcomes, 'id-only').length, current ? 1 : 0);
+        if (!current) {
+          assert.equal(view.root.findByProps({ className: 'goal-outcome-missing-link' }).children.join(''),
+            t('loopx.outcomes.unavailableLinks'));
+        }
+      });
+    }
+  });
+}

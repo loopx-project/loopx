@@ -197,12 +197,16 @@ function parseOutcomes(raw: unknown): Outcome[] {
     const outcome = record(o);
     const ownerAgentId = current && text(outcome.owner_agent_id);
     const origin = current && text(outcome.declaration_owner_agent_id);
-    const workItems: OutcomeWorkLink[] = list(outcome.work).map(w => {
+    // A recreated Goal can reuse task IDs. Keep its historical requirements
+    // readable, but never resolve either link source against the new Goal.
+    const work = current ? list(outcome.work) : [];
+    const declaredIds = current ? list(outcome.todo_ids) : [];
+    const workItems: OutcomeWorkLink[] = work.map(w => {
       const wr = record(w);
       const todoId = text(wr.todo_id);
       return todoId ? { todoId, status: text(wr.status) ?? 'unknown' } : null;
     }).filter((w): w is OutcomeWorkLink => w !== null);
-    const ids = list(outcome.todo_ids).map(text).filter((id): id is string => !!id);
+    const ids = declaredIds.map(text).filter((id): id is string => !!id);
     const todoIds = [...new Set([...ids, ...workItems.map(w => w.todoId)])];
     return {
       id: String(outcome.id ?? ''),
@@ -227,8 +231,8 @@ function parseOutcomes(raw: unknown): Outcome[] {
           } : null,
         };
       }),
-      openWork: list(outcome.work).filter(w => record(w).status !== 'done').length,
-      ...(workItems.length !== list(outcome.work).length || ids.length !== list(outcome.todo_ids).length
+      openWork: work.filter(w => record(w).status !== 'done').length,
+      ...(!current || workItems.length !== work.length || ids.length !== declaredIds.length
         ? { incompleteLinks: true } : {}),
       ...(ownerAgentId ? { ownerAgentId } : {}),
       ...(ownerAgentId && outcome.owner_registration_missing === true ? { ownerRegistrationMissing: true } : {}),
