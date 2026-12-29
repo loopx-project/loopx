@@ -1,5 +1,6 @@
 /** Deterministic history-to-replan policy. No IO, writes, or model authority. */
 import type { JsonObject } from "../effect_program.ts";
+import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {
   jsonObject, requireJsonObject, requireBoolean, requireNonEmptyString,
@@ -269,7 +270,7 @@ function observeRepeat(rows: readonly Run[]): JsonObject | null {
         typeof delta.unblocked_count !== "number" || !Number.isSafeInteger(delta.unblocked_count) ||
         delta.unblocked_count < 0) return null;
     const {artifact_before: a, artifact_after: b, validation_before: c, validation_after: d} = delta;
-    if (![a, b, c, d].every(v => typeof v === "string" && /^[a-f0-9]{64}$/.test(v))) return null;
+    if (![a, b, c, d].every(v => typeof v === "string" && BARE_SHA256_PATTERN.test(v))) return null;
     // A change between two executions also invalidates the zero-delta hypothesis.
     artifact ||= a !== b || b !== newest.artifact_after;
     validation ||= c !== d || d !== newest.validation_after;

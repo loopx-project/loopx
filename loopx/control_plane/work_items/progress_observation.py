@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 from collections.abc import Iterable, Mapping, Sequence
 from typing import cast
 
 from ...turn_identity import normalize_turn_instance_id
+from ..content_digest import BARE_SHA256_PATTERN
 from ..effect_runtime import (
     EffectRuntimeRejected,
     effect_runtime_request_scope,
@@ -127,7 +127,7 @@ def _execution_delta(value: object) -> dict[str, object] | None:
     }
     for key in ("artifact_before", "artifact_after", "validation_before", "validation_after"):
         digest = value.get(key)
-        if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
+        if not isinstance(digest, str) or not BARE_SHA256_PATTERN.fullmatch(digest):
             return None
         delta[key] = digest
     return delta
