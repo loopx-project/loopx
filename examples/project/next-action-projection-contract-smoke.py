@@ -16,6 +16,7 @@ from loopx.control_plane.coordination.local_authority import read_canonical_todo
 from loopx.control_plane.scheduler.execution_context import GENERIC_CLI_OUTER_CONTROLLER_SCHEDULER_CONTEXT  # noqa: E402
 from loopx.control_plane.testing.canary_harness import import_fixture_authority, run_json_cli  # noqa: E402
 from loopx.control_plane.todos.mutation_api import complete_goal_todo  # noqa: E402
+from loopx.history import write_reserved_run_artifacts  # noqa: E402
 from loopx.quota import build_quota_should_run  # noqa: E402
 from loopx.state_refresh import refresh_state_run  # noqa: E402
 from loopx.status import collect_status  # noqa: E402
@@ -123,16 +124,25 @@ def assert_bound_projection(provider: str) -> None:
         # Later observation-only runs must not evict the actor's current bound
         # receipt from the semantic history retained outside the recent window.
         index = runtime / "goals" / GOAL_ID / "runs" / "index.jsonl"
-        with index.open("a") as stream:
-            for number in range(80):
-                stream.write(json.dumps({"goal_id": GOAL_ID, "agent_id": "codex-side-bypass",
-                    "generated_at": f"2090-01-01T00:00:{number % 60:02d}+00:00",
-                    "classification": "quota_slot_spent"}) + "\n")
+        for number in range(80):
+            minute, second = divmod(number, 60)
+            observation = {
+                "goal_id": GOAL_ID, "agent_id": "codex-side-bypass",
+                "generated_at": f"2090-01-01T00:{minute:02d}:{second:02d}+00:00",
+                "classification": "scheduled_observation",
+                "monitor_event": {"event_type": "quota_monitor_poll"},
+            }
+            write_reserved_run_artifacts(
+                runs_dir=index.parent, generated_at=observation["generated_at"],
+                record=observation, index_record=observation.copy(), payload=observation.copy(),
+                render_markdown=lambda row: f"Observed at {row['generated_at']}\n",
+            )
         status = collect_status(registry_path=registry, runtime_root_override=str(runtime),
             limit=2)
         decision = build_quota_should_run(status, goal_id=GOAL_ID, agent_id="codex-side-bypass",
             scheduler_execution_context=GENERIC_CLI_OUTER_CONTROLLER_SCHEDULER_CONTEXT)
         assert decision["should_run"] is True
+        assert decision["quota"]["spent_slots"] == 0
         lane = decision["agent_lane_next_action"]
         assert lane["todo_id"] == "todo_side" and lane["next_step"] == step
         assert lane["text"] == "[P1] " + SIDE_AGENT_ACTION
@@ -183,6 +193,20 @@ def assert_bound_projection(provider: str) -> None:
         next_decision = build_quota_should_run(changed, goal_id=GOAL_ID, agent_id="codex-side-bypass",
             scheduler_execution_context=GENERIC_CLI_OUTER_CONTROLLER_SCHEDULER_CONTEXT)
         assert step not in next_decision["interaction_contract"]["agent_channel"]["primary_action"]
+
+        # A spend without its ledger source must still block automatic work.
+        with index.open("a") as stream:
+            stream.write(json.dumps({
+                "goal_id": GOAL_ID, "agent_id": "codex-side-bypass",
+                "generated_at": "2090-01-01T00:01:20+00:00",
+                "classification": "quota_slot_spent",
+            }) + "\n")
+        damaged = collect_status(registry_path=registry, runtime_root_override=str(runtime), limit=2)
+        blocked = build_quota_should_run(damaged, goal_id=GOAL_ID, agent_id="codex-side-bypass",
+            scheduler_execution_context=GENERIC_CLI_OUTER_CONTROLLER_SCHEDULER_CONTEXT)
+        assert blocked["should_run"] is False
+        assert blocked["quota"]["state"] == "blocked_health"
+        assert blocked["quota"]["unreadable_event_count"] == 1
 
 
 def main() -> None:

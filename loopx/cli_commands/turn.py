@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from .turn_action_selection import NativeTaskSelector
 
+from ..control_plane.runtime.startup_timing import turn_stage, turn_timing
 from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..control_plane.goals.first_party_host_admission import (
     FirstPartyHostGoalAdmission,
@@ -69,7 +70,7 @@ def handle_turn_command(
 ) -> int | None:
     if args.command != "turn":
         return None
-    with effect_runtime_request_scope():
+    with turn_timing(), effect_runtime_request_scope():
         return _handle_turn_command_scoped(
             args,
             registry_path=registry_path,
@@ -131,6 +132,7 @@ def _handle_turn_command_scoped(
     payload: dict[str, Any] = {}
     role_launch_fingerprint = None
     turn_start_hook_dispatch: dict[str, Any] = {}
+    launch_history = None
     preparation_state_written: bool | None = False
 
     def project_preparation_effects(value: dict[str, Any]) -> None:
@@ -547,9 +549,9 @@ def _handle_turn_command_scoped(
 
             from .turn_action_selection import resolve_fresh_turn
             from .turn_decision import resolve_turn_read
-            from ..control_plane.runtime.run_index_source import turn_history_scope
+            from ..control_plane.runtime.run_index_source import TurnHistorySource, turn_history_scope
 
-            with turn_history_scope():
+            with turn_history_scope() as history:
                 decision_owner, fresh = resolve_fresh_turn(
                     args, read_owner=read_decision_owner, registry_path=registry_path,
                     runtime_root=runtime_root, goal_ref=goal_ref, native_selector=native_task_selector,
@@ -567,7 +569,8 @@ def _handle_turn_command_scoped(
                 decision = compose_turn_decision(fresh, scheduler_execution_context=scheduler_context)
                 resume_requested, session_binding = resolve_turn_resume_session_binding(args)
                 if execution_preparer is not None and args.turn_command == "run-once" and args.execute:
-                    prepared_todo = execution_preparer(decision)
+                    with turn_stage("prepare"):
+                        prepared_todo = execution_preparer(decision)
                     if preparation_admission is not None and preparation_admission.get("admitted") is not True:
                         from ..control_plane.turn_driver.execution_readback import execution_payload
                         waiting_plan = build_loopx_turn_plan(
@@ -596,6 +599,10 @@ def _handle_turn_command_scoped(
                                 or (decision.get("selected_todo") or {}).get("todo_id") != prepared_todo
                                 or decision.get("normal_delivery_allowed") is not True):
                             raise ValueError(preparation_error)
+                if args.turn_command == "run-once" and args.execute and strict_goal_admission is None:
+                    # Only the raw index and its TS positions cross into the launch
+                    # check. The live guard reopens the file and reads authority anew.
+                    launch_history = TurnHistorySource(history.entry)
             if (
                 args.turn_command == "run-once"
                 and args.execute
@@ -922,6 +929,7 @@ def _handle_turn_command_scoped(
                 runtime_root_arg=runtime_root_arg,
                 goal_ref=goal_ref,
                 goal_admission=strict_goal_admission,
+                launch_history=launch_history,
                 operator_environ=operator_environ,
                 operator_inbox_urgency_projector=operator_inbox_urgency_projector,
                 turn_start_hook_dispatch=turn_start_hook_dispatch,

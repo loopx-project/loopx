@@ -840,6 +840,25 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
       host_failure: failure, observed_at_ms: reset, has_result: false, has_attempted_effect: false, attempt: 1,
       completed_phases: [], inspection: {...inspection, journal_status: "failed"}};
     assert.deepEqual(checkWait(observed, run), [{resume_todo_id: identity.todo_id}]);
+    const admission = {admitted: true, reserved: true, resumed: true, pre_model_admission: "managed_turn_only",
+      reason: "resumed_unstarted_reservation", min_interval_minutes: 3, next_eligible_at_ms: Date.parse(stopTime) + 180_000};
+    const cadence = {...choiceSource.automation_cadence_readback, eligibility: {state: "waiting",
+      reason: "minimum_interval_wait", eligible_now: false, next_eligible_at_ms: admission.next_eligible_at_ms}};
+    const reserved = {...run, admission, effects: {...zero, state_written: true}};
+    const witness = {...observed, admission, cadence};
+    assert.deepEqual(checkWait(witness, reserved), [{resume_todo_id: identity.todo_id}]);
+    for (const bad of [{observed_at_ms: reset - 1}, {automatic: false}, {has_attempted_effect: true},
+      {admission: null}, {cadence: null}, {cadence: {...cadence, agent_id: "other"}},
+      {cadence: {...cadence, min_interval_minutes: 4}}, {cadence: {...cadence, eligibility: {
+        ...cadence.eligibility, next_eligible_at_ms: reset + 1}}},
+      {inspection: {...observed.inspection, recorded_effects: {...zero, state_written: true}}}])
+      assert.deepEqual(checkWait({...witness, ...bad}, reserved), [held]);
+    for (const bad of [{resumed: false}, {reserved: false}, {admitted: false}, {reason: "minimum_interval_wait"}]) {
+      const inconsistent = {...admission, ...bad};
+      assert.deepEqual(checkWait({...witness, admission: inconsistent}, {...reserved, admission: inconsistent}), [held]);
+    }
+    for (const bad of [{admission: null}, {effects: zero}, {turn_start_capability_hook_dispatch: dispatch}])
+      assert.deepEqual(checkWait(witness, {...reserved, ...bad}), [held]);
     if (failure === timeout) {
       const after = (elapsed: number) => (controllerRequest({operation: "scheduled_followup", decision: noFloor,
         actor: identity, checks: [{execution: {...run, error_code: "idle_timeout"}, stop_observation: {

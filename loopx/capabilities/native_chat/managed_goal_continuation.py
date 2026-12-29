@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from ...extensions.managed_delivery import authorized_continuation_reply_routes
 from ...cli_commands.lark_inbox import build_lark_operator_inbox_urgency_projector
@@ -40,13 +40,13 @@ from .managed_material_review_recovery import (
 )
 from .managed_retry import (
     ADVANCEMENT_PROGRESS_STEP_PREFIX, QuotaRecover, Recover, automatic_advancement, choice_operation,
-    completed_native_execution as _completed_native_execution,
+    completed_native_execution as _completed_native_execution, stale_selection,
     _progress_after_wait, _retry_across_executors, held_choice_ids, next_replan_attempt, progress_after_failed_start,
     progress_after_failed_choice, quota_cooldown_due_ms, quota_recovery_probe, reviewed_worker,
     owns_attempt, recent_automatic_turns, recovery_probe, retained_choice_owner, retry_candidate, scheduled_followup,
     needs_settlement_journal, steered_wait, superseded_stop, task_stop_observation, _owned_execution,
 )
-from .startup_timing import slow_startup
+from ...control_plane.runtime.startup_timing import slow_startup
 from .steward_commands import (
     NativeStewardCommandError,
     native_agent_todos,
@@ -58,10 +58,10 @@ from .steward_monitor_turns import (
     ADVANCEMENT_QUOTA_RETRY_PREFIX,
     FOLLOWUP_TARGET_PREFIX,
     advancement_turn_id,
+    confirmed_advancement_attempt,
     latest_advancement_attempt,
     resolve_advancement_attempt_id,
 )
-from .steward_turn_common import native_steward_client_id
 
 if TYPE_CHECKING:
     from .managed_history import ManagedHistory
@@ -250,6 +250,9 @@ def should_wake_managed_continuation(
         if kind != "native_turn":
             return False
     result = recovered if recovered is not None else _completed_native_execution(turn)
+    if (result and recovered is None and turn.get("_automatic_continuation") is True
+            and stale_selection(result)):
+        return True
     if (not result or result.get("status") != "committed" or result.get("replayed")
             or result.get("result_kind") not in ("validated_progress", "replan_required")):
         return steered_wait(store, turn)
@@ -258,6 +261,21 @@ def should_wake_managed_continuation(
 
 
 _BoundDecisionSnapshotCache = dict[tuple[Path, Path, str, str], tuple[dict[str, Any], Mapping[str, Any]]]
+
+
+_Resolution = TypeVar("_Resolution")
+
+
+def _read_bound_decisions(
+    resolve: Callable[[_BoundDecisionSnapshotCache], _Resolution],
+    reload: Callable[[], _BoundDecisionSnapshotCache],
+) -> _Resolution:
+    """Keep provider provenance alive across all candidates, never across dispatch."""
+    from ...control_plane.effect_runtime import effect_runtime_request_scope
+    from ...control_plane.quota.live_decision_turn_reads import read_live_quota_snapshot
+
+    with effect_runtime_request_scope():
+        return read_live_quota_snapshot({}, resolve, reload)[1]
 
 
 def _bound_continuation_decision(
@@ -336,6 +354,7 @@ def _bound_continuation_decision(
             host=host_override or managed_session_host_for_session(session), execution_mode="isolated-headless"
         ),
         **admission_inputs,
+        reuse_fresh_canonical_snapshot=True,
     )
 
 
@@ -455,11 +474,8 @@ def _next_advancement(
         recorded, parents = index.retry_progress(operation, precommit) if index is not None else (None, ())
         if recorded:
             for token in parents:
-                client = native_steward_client_id(actor, token)
-                turn = store.turn_for_client(actor["session_id"], client)
-                if not turn or turn.get("client_turn_id") != client:
+                if confirmed_advancement_attempt(store, actor, token, cache) is None:
                     return None
-                cache[token] = turn
             candidate_operation = None
         else:
             candidate_operation = resolve_advancement_attempt_id(
@@ -813,25 +829,28 @@ def workspace_repair_decision(
 
     if not has_git_marker(Path(actor["workspace_path"])):
         return None
-    rows = native_agent_todos(service.controller, actor)
-    snapshots: _BoundDecisionSnapshotCache = {}
-    for candidate in _candidates(rows, actor["agent_id"], guard).values():
-        if candidate["todo_id"] == selected.get("todo_id") or not peer_candidate_requires_worktree(candidate):
-            continue
-        tid = str(candidate["todo_id"])
-        preview = _bound_continuation_decision(
-            service.controller, actor=actor, session=session, todo_id=tid,
-            turn_instance_id="managed-session." + advancement_turn_id(candidate), allowed_reply_routes=routes,
-            snapshot_cache=snapshots,
-        ) or {}
-        eligibility = (preview.get("automation_cadence_readback") or {}).get("eligibility") or {}
-        if (preview.get("effective_action") == EffectiveAction.AGENT_WORKSPACE_REPAIR.value
-                and preview.get("should_run") is True and preview.get("workspace_repair_allowed") is True
-                and (preview.get("selected_todo") or {}).get("todo_id") == tid
-                and (preview.get("workspace_guard") or {}).get("current_workspace") == "canonical_checkout"
-                and eligibility.get("eligible_now") is not False):
-            return preview
-    return None
+
+    def resolve(snapshots: _BoundDecisionSnapshotCache) -> Mapping[str, Any] | None:
+        rows = native_agent_todos(service.controller, actor)
+        for candidate in _candidates(rows, actor["agent_id"], guard).values():
+            if candidate["todo_id"] == selected.get("todo_id") or not peer_candidate_requires_worktree(candidate):
+                continue
+            tid = str(candidate["todo_id"])
+            preview = _bound_continuation_decision(
+                service.controller, actor=actor, session=session, todo_id=tid,
+                turn_instance_id="managed-session." + advancement_turn_id(candidate), allowed_reply_routes=routes,
+                snapshot_cache=snapshots,
+            ) or {}
+            eligibility = (preview.get("automation_cadence_readback") or {}).get("eligibility") or {}
+            if (preview.get("effective_action") == EffectiveAction.AGENT_WORKSPACE_REPAIR.value
+                    and preview.get("should_run") is True and preview.get("workspace_repair_allowed") is True
+                    and (preview.get("selected_todo") or {}).get("todo_id") == tid
+                    and (preview.get("workspace_guard") or {}).get("current_workspace") == "canonical_checkout"
+                    and eligibility.get("eligible_now") is not False):
+                return preview
+        return None
+
+    return _read_bound_decisions(resolve, dict)
 
 
 def check_continuation(service: Any, actor: dict[str, Any], routes: Sequence[str], *,
@@ -1114,7 +1133,7 @@ def advance_idle_session(
             return None
     # A previous choice stays stopped even when the remaining portfolio
     # no longer requires an explicit selection, unless superseded by an
-    # explicit owner wake or newer owner/replan turn.
+    # explicit owner wake or newer owner input.
     had_open_rows = bool(rows)
     resumed_choices: set[str] = set()
     user_action_held: set[str] = set()
@@ -1135,20 +1154,25 @@ def advance_idle_session(
             record_check(service.controller, session, "waiting", **drift_facts)
             return None
     def idle_delegation_replan(*, require_pending: bool = False) -> dict[str, Any] | None:
+        from ...control_plane.goals.goal_frontier.projection import held_review_alternative
         from ...control_plane.quota.live_decision_turn_reads import pending_delegation_revision
 
         revision = pending_delegation_revision(guard, agent) if has_wait else None
-        if require_pending and not revision:
-            return None
-        if not revision:
-            review = material_review(guard)
-            if review is not None:
-                return review
         held = (not _after_reopen and has_frontier_hold and had_open_rows
                 and getattr(service.controller, "registry_path", None) is not None
                 and guard.get("should_run") is True
                 and guard.get("effective_action") == EffectiveAction.NORMAL_RUN.value)
-        digest = advancement_snapshot_digest(all_todos, agent) if held or revision else None
+        if not revision:
+            if require_pending:
+                return None
+            review = material_review(guard)
+            if review is not None or not held:
+                return review
+            if held_review_alternative(
+                guard.get("user_todo_summary"), guard.get("agent_todo_summary"), agent_id=agent,
+            ) is False:
+                return None
+        digest = advancement_snapshot_digest(all_todos, agent)
         if not digest:
             return None
         intake = latest_intake(history, digest, revision) if held else None
@@ -1156,8 +1180,6 @@ def advance_idle_session(
         if revision and not intake:
             proof["frontier_revision"] = revision
         return _submit_idle_replan(service, actor, review=proof, intake=intake, observed=observed, cancelled=cancelled)
-
-    from ...control_plane.quota.live_decision_turn_reads import read_live_quota_snapshot
 
     select = not displaced and len(rows) > 1 and action_portfolio_requires_explicit_selection(guard)
 
@@ -1245,7 +1267,7 @@ def advance_idle_session(
         return partial(submit, operation, todo_id=tid)
 
     try:
-        _, dispatch = read_live_quota_snapshot({}, resolve, reload)
+        dispatch = _read_bound_decisions(resolve, reload)
     except StaleCanonicalQuotaSourceError:
         record_check(service.controller, session, "checking", **drift_facts)
         return None

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from ...control_plane.effect_runtime import EffectRuntimeRejected, EffectRuntimeStartupError, effect_runtime_result
+from .catalog_entry import reference_configuration_descriptor as reference_configuration_descriptor
 
 
 def content_reference_operation(operation: str, request: Mapping[str, Any]) -> dict[str, Any]:
@@ -27,6 +28,10 @@ def content_reference_operation(operation: str, request: Mapping[str, Any]) -> d
 
 def inspect_reference_materials(*, library_path: Path, goal_id: str, store_id: str, observed_at: str) -> dict[str, Any]:
     """Inventory the original bytes; never infer lifecycle state or claim a backup."""
+    from ..material_lifecycle.catalog_entry import MATERIAL_LIFECYCLE_INSTALL_HINT, material_lifecycle_installed
+
+    if not material_lifecycle_installed():
+        raise ValueError(f"material-lifecycle is unavailable in this environment. {MATERIAL_LIFECYCLE_INSTALL_HINT}")
     from ..material_lifecycle.inventory import build_material_store_inventory
 
     source = library_path.read_bytes()
@@ -57,11 +62,3 @@ def write_reference_artifact(path: Path, payload: Mapping[str, Any]) -> None:
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "wb") as output:
         output.write(data)
-
-
-def reference_configuration_descriptor() -> dict[str, Any]:
-    """Discover a native operation in the existing workbench, without a switch."""
-    return {"feature_id": "content_ops", "display_name": "Content production",
-            "availability": "local_artifact_preview",
-            "effect": "Prepare attributed outlines and source-bound local videos. Video rendering requires the optional local extension; source catalog writes and publishing remain separate.",
-            "documentation": {"path": "loopx/capabilities/content_ops/README.md"}}

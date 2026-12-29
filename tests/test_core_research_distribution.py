@@ -1,9 +1,7 @@
 """Research wheel ownership (with Explore as primary workflow) and installed journeys."""
 from __future__ import annotations
 
-import ast
 from hashlib import sha256
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -18,7 +16,10 @@ from loopx.capabilities.deep_research.catalog_entry import RESEARCH_MODULES
 from tests.test_core_distribution import (
     AGENT,
     GOAL,
+    REPOSITORY,
+    _assert_import_isolation,
     _environment,
+    _prepare_module,
     _prepare_task,
     _run,
     _spends,
@@ -28,21 +29,10 @@ from tests.test_core_distribution import (
 
 DISTRIBUTION = "loopx-capability-research"
 RESEARCH_ENABLED = os.environ.get("LOOPX_RESEARCH_TEST_ENABLED") == "1"
-REPOSITORY = Path(__file__).resolve().parents[1]
 
 
-def _load_prepare():
-    spec = importlib.util.spec_from_file_location(
-        "loopx_core_prepare_test", REPOSITORY / "packages/loopx-core/prepare.py",
-    )
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def test_core_and_research_bidirectional_staging_ownership(tmp_path):
-    prepare = _load_prepare()
+def test_core_and_research_bidirectional_staging_ownership(tmp_path, staged_core):
+    prepare = _prepare_module()
     tracked = prepare._tracked_loopx_sources(REPOSITORY)
     research_sources = {
         path.as_posix()
@@ -72,11 +62,10 @@ def test_core_and_research_bidirectional_staging_ownership(tmp_path):
     assert expected_explore_moved <= research_sources
     assert expected_research <= research_sources
 
-    core_staged = prepare.prepare_core_source(tmp_path / "core", repository=REPOSITORY)
     research_staged = prepare.prepare_capability_source(
         tmp_path / "research", DISTRIBUTION, repository=REPOSITORY,
     )
-    core_files = {p.relative_to(core_staged).as_posix() for p in (core_staged / "loopx").rglob("*") if p.is_file()}
+    core_files = {p.relative_to(staged_core).as_posix() for p in (staged_core / "loopx").rglob("*") if p.is_file()}
     res_files = {p.relative_to(research_staged).as_posix() for p in (research_staged / "loopx").rglob("*") if p.is_file()}
     assert res_files == research_sources
     assert set(RESEARCH_MODULES) == {
@@ -101,60 +90,12 @@ def test_core_and_research_bidirectional_staging_ownership(tmp_path):
         assert moved in res_files and moved not in core_files
 
 
-def test_core_staging_has_zero_unconditional_research_wheel_imports(tmp_path):
-    prepare = _load_prepare()
-    staged = prepare.prepare_core_source(tmp_path / "source", repository=REPOSITORY)
-    research_sources = prepare._optional_capability_sources(
-        prepare._tracked_loopx_sources(REPOSITORY)
-    )[DISTRIBUTION]
-    research_modules = {
-        ".".join(list(p.with_suffix("").parts)[:-1] if p.stem == "__init__" else p.with_suffix("").parts)
-        for p in research_sources
-        if p.suffix == ".py"
-    }
-
-    def _imported(node, mod_parts):
-        if isinstance(node, ast.Import):
-            return [a.name for a in node.names]
-        if isinstance(node, ast.ImportFrom):
-            base = mod_parts[:-node.level] if node.level else []
-            mod = ".".join([*base, *([node.module] if node.module else [])])
-            return [mod, *(f"{mod}.{a.name}" for a in node.names if mod)]
-        return []
-
-    def _scan(stmts, mod_parts, offenders, rel):
-        for stmt in stmts:
-            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
-                for target in _imported(stmt, mod_parts):
-                    if target in research_modules or any(target.startswith(r + ".") for r in research_modules):
-                        offenders.append(f"{rel}:{stmt.lineno}->{target}")
-            elif isinstance(stmt, ast.ClassDef):
-                _scan(stmt.body, mod_parts, offenders, rel)
-            elif isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.With, ast.AsyncWith, ast.While)):
-                if isinstance(stmt, ast.If) and ast.unparse(stmt.test) in {"TYPE_CHECKING", "typing.TYPE_CHECKING"}:
-                    continue
-                _scan(stmt.body, mod_parts, offenders, rel)
-                if not isinstance(stmt, (ast.With, ast.AsyncWith)):
-                    _scan(stmt.orelse, mod_parts, offenders, rel)
-            elif isinstance(stmt, ast.Try):
-                handlers = [ast.unparse(h.type) if h.type else "" for h in stmt.handlers]
-                if any("ModuleNotFoundError" in h or "ImportError" in h for h in handlers):
-                    continue
-                _scan(stmt.body, mod_parts, offenders, rel)
-                _scan(stmt.orelse, mod_parts, offenders, rel)
-                _scan(stmt.finalbody, mod_parts, offenders, rel)
-
-    offenders = []
-    for py_file in sorted((staged / "loopx").rglob("*.py")):
-        rel = py_file.relative_to(staged)
-        parts = list(rel.with_suffix("").parts)
-        mod_parts = parts[:-1] if parts[-1] == "__init__" else parts
-        _scan(ast.parse(py_file.read_text(encoding="utf-8")).body, mod_parts, offenders, rel.as_posix())
-    assert offenders == []
+def test_core_staging_has_zero_unconditional_research_wheel_imports(staged_core):
+    _assert_import_isolation(staged_core, {name.removesuffix(".__init__") for name in RESEARCH_MODULES})
 
 
 def test_installed_research_inventory_and_help_are_passive(core_python, tmp_path):
-    prepare = _load_prepare()
+    prepare = _prepare_module()
     expected_files = sorted(
         p.as_posix()
         for p in prepare._optional_capability_sources(prepare._tracked_loopx_sources(REPOSITORY))[DISTRIBUTION]

@@ -76,7 +76,7 @@ import type { ScriptedTurnSpec } from "./scripted_test_runtime.ts";
 import {
   assertLiveSelection,
   buildLoopxSessionOptions,
-  resumeReadbackOptions,
+  resumeSelectionOptions,
   type LoopxPermissionMode,
 } from "./session_policy.ts";
 import { encodeOarCollection, remainingOarRecordBytes } from "./session_wire.ts";
@@ -1161,46 +1161,39 @@ export class OarSessionHub {
       }
 
       const options = built.sessionOptions;
-      // ACP checks cwd before resume. Recheck incomplete evidence once per
-      // open, including model readback, without replaying a prompt.
+      let attempt = options;
       let recheckedDirectory = false;
-      const open = async (attempt: typeof options) => {
+      let selectionRetries = 0;
+      for (;;) {
         openSignal.throwIfAborted();
         try {
-          return await runtime.session(installation, attempt);
+          openedSession = await runtime.session(installation, attempt);
         } catch (error) {
-          if (recheckedDirectory || !attempt.resume || attempt.fork ||
-              !(error instanceof ResumeCwdError) || error.sessionId !== attempt.resume ||
-              error.requestedCwd !== attempt.cwd ||
-              (error.reason !== "listing_unavailable" && error.reason !== "cwd_unreported")) throw error;
-          recheckedDirectory = true;
-          openSignal.throwIfAborted();
-          return runtime.session(installation, attempt);
+          if (dshMaxTokens !== undefined && isDshMaxTokensUnsupportedError(error)) {
+            throw new EffectRuntimeRequestError(
+              "DSH runtime did not apply the requested per-request maxTokens limit",
+              "oar_dsh_output_token_limit_unsupported",
+            );
+          }
+          // One directory recheck across all attempts, always on the same thread.
+          if (!recheckedDirectory && attempt.resume && !attempt.fork &&
+              error instanceof ResumeCwdError && error.sessionId === attempt.resume &&
+              error.requestedCwd === attempt.cwd &&
+              (error.reason === "listing_unavailable" || error.reason === "cwd_unreported")) {
+            recheckedDirectory = true;
+            continue;
+          }
+          attempt = resumeSelectionOptions(runtime.id, attempt, error, selectionRetries++);
+          continue;
         }
-      };
-      let readbackOnly = false;
-      try {
-        openedSession = await open(options);
-      } catch (error) {
-        if (dshMaxTokens !== undefined && isDshMaxTokensUnsupportedError(error)) {
-          throw new EffectRuntimeRequestError(
-            "DSH runtime did not apply the requested per-request maxTokens limit",
-            "oar_dsh_output_token_limit_unsupported",
-          );
-        }
-        const resume = resumeReadbackOptions(runtime.id, options, error);
-        openedSession = await open(resume);
-        // A transient configuration fetch failure can leave an otherwise
-        // restored ACP session entirely blank. Reconnect once before any
-        // prompt or archive claim. Partial or conflicting values are final.
+        // A readback may itself lose the menu. Retry only a completely blank
+        // first readback, never a conflict or an unexpected thread.
+        if (attempt === options || selectionRetries !== 1 || openedSession.id !== attempt.resume ||
+            openedSession.model().value !== null || openedSession.effort().value !== null) break;
         openSignal.throwIfAborted();
-        if (openedSession.id === resume.resume && openedSession.model().value === null
-            && openedSession.effort().value === null) {
-          await openedSession.dispose();
-          openedSession = null;
-          openedSession = await open(resume);
-        }
-        readbackOnly = true;
+        await openedSession.dispose();
+        openedSession = null;
+        selectionRetries++;
       }
       const session = openedSession;
       openSignal.throwIfAborted();
@@ -1213,7 +1206,7 @@ export class OarSessionHub {
       if (params.fork && session.id === params.resume) {
         throw new EffectRuntimeRequestError("OAR did not fork a distinct native session", "oar_unsupported_session_option");
       }
-      if (readbackOnly) assertLiveSelection(session, options.model, options.effort);
+      if (selectionRetries) assertLiveSelection(session, options.model, options.effort);
       if (runtime.id === "codex") assertCodexResumePermissions(params, session);
       if (mcpBridge) {
         mcpBridge.setUsageProvider(() => ({

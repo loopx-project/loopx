@@ -169,6 +169,8 @@ export async function appendMessage(params: JsonObject): Promise<JsonObject> {
       : null;
   const errorCode =
     typeof params.error_code === "string" && params.error_code ? params.error_code : null;
+  const createdAt =
+    typeof params.created_at === "string" && params.created_at ? params.created_at : null;
 
   return await withChatLocks(paths, [mPath], async () => {
     const candidateId = opaqueId(
@@ -221,7 +223,7 @@ export async function appendMessage(params: JsonObject): Promise<JsonObject> {
             row.turn_id === candidateTurnId,
         );
       if (origin === "manager_followup" && !sourceStillLive && !archiveChecked) {
-        const cand: JsonObject = { ...candidate, created_at: utcNowIso() };
+        const cand: JsonObject = { ...candidate, created_at: createdAt || utcNowIso() };
         const outNumbers: SourceNumbers = new WeakMap();
         copySourceNumbersForTree(candidate, inputNumbers, outNumbers);
         const topTokens = inputNumbers.get(candidate);
@@ -257,6 +259,7 @@ export async function appendMessage(params: JsonObject): Promise<JsonObject> {
             ? params.queue_input_revision
             : null,
         errorCode,
+        createdAt,
       },
       inputNumbers,
     );

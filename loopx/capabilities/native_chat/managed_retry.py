@@ -144,36 +144,41 @@ def _retry_across_executors(
                for source, target, _ in _executor_handoffs(session))
 
 
-def _selection_rejected_unbound_choice(operation: str, turn: Mapping[str, Any]) -> bool:
-    if not operation.startswith("advancement.choice.") or turn.get("_automatic_continuation") is not True:
-        return False
-    native = completed_native_execution(turn) or {}
-    choice = native.get("agent_selection")
-    refusal = native.get("selection_rejection")
-    effects = native.get("effects")
+def _selector_event(native: Mapping[str, Any]) -> bool:
+    # Preserve the event boundary before projecting away provider prose. Core
+    # decides whether a proposed ID ever became a binding.
+    choice, effects = native.get("agent_selection"), native.get("effects")
     return (
-        native.get("ok") is False
-        and native.get("error_code") == "turn_todo_selection_rejected"
-        and isinstance(choice, Mapping) and choice.get("host_invoked") is True
-        and isinstance(choice.get("todo_id"), str) and bool(choice.get("todo_id"))
-        and isinstance(refusal, Mapping)
-        and refusal.get("state") == "rejected"
-        and refusal.get("recovery_action") == "reenter_guard_without_selection"
-        and refusal.get("requested_todo_id") == choice.get("todo_id")
-        and isinstance(effects, Mapping) and effects.get("quota_spent") is False
+        isinstance(choice, Mapping)
+        and (choice.get("host_invoked") is True
+             or (choice.get("host_invoked") is False and isinstance(effects, Mapping)
+                 and effects.get("state_written") is True))
+        and set(native) <= {
+            "ok", "schema_version", "mode", "error", "effects", "effects_scope", "agent_selection",
+            "turn_start_capability_hook_dispatch", "error_code", "selection_required", "turn_instance_id",
+            "action_portfolio", "selection_rejection",
+        }
     )
+
+
+def stale_selection(result: Mapping[str, Any]) -> bool:
+    """A read-only proposal, never permission to dispatch or to repeat work."""
+    return (result.get("error_code") == StaleCanonicalQuotaSourceError.code
+            and result.get("ok") is False and result.get("effects_scope") == "current_invocation"
+            and _selector_event(result) and isinstance(result["agent_selection"].get("todo_id"), str)
+            and bool(result["agent_selection"]["todo_id"])
+            and result.get("effects") == dict(host_invoked=True, state_written=False,
+                                               quota_spent=False, scheduler_acknowledged=False))
 
 
 def _unbound_choice(operation: str, turn: Mapping[str, Any]) -> bool:
     if not operation.startswith("advancement.choice.") or turn.get("_automatic_continuation") is not True:
         return False
-    if _selection_rejected_unbound_choice(operation, turn):
-        return True
     native = completed_native_execution(turn) or {}
+    selection = native.get("agent_selection")
     return (turn.get("status") == "interrupted" or (
-        native.get("ok") is False
-        and isinstance(native.get("agent_selection"), Mapping)
-        and native["agent_selection"].get("todo_id") is None))
+        native.get("ok") is False and isinstance(selection, Mapping)
+        and (selection.get("todo_id") is None or _selector_event(native))))
 
 
 def _quota_exhausted_unbound_choice(operation: str, turn: Mapping[str, Any]) -> bool:
@@ -269,9 +274,9 @@ def retry_candidate(
             # separately before a later observation window may open.
             return None, existing
         if (suffix in (ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX, ADVANCEMENT_ADMISSION_RETRY_SUFFIX)
-                and selecting
-                and (_quota_exhausted_unbound_choice(retry, existing)
-                     or _selection_rejected_unbound_choice(retry, existing))):
+                and receiver_choice
+                and (_is_quota_exhausted_native(existing_native)
+                     or existing_native["agent_selection"].get("todo_id") is not None)):
             # Bounded pre-commit/admission retries hit quota or an unbound selection refusal;
             # hand the verified unbound attempt to numbered .quota-retry.<N> recovery.
             return None, existing
@@ -589,8 +594,11 @@ def recovery_probe(
                 record_check(service.controller, sid, "scheduled", next_eligible_at_ms=due_ms)
             return False
         cooldown = steward_monitor_turns.ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS
-        if (not timestamp_age_at_least(prior.get("completed_at"), cooldown, now=None)
-                or has_steward_delivery_output(prior) or not prior.get("turn_id")):
+        cooled = timestamp_age_at_least(prior.get("completed_at"), cooldown, now=None)
+        if has_steward_delivery_output(prior) or not prior.get("turn_id"):
+            return False
+        if not cooled and not (choices and stale_selection(completed_native_execution(prior) or {})
+                               and timestamp_age_at_least(prior.get("completed_at"), 0, now=None)):
             return False
         request = service._request(sid, actor["agent_id"], operation, todo_id)
         if watch is not None:
@@ -621,22 +629,7 @@ def recovery_probe(
                     or not isinstance(events[-2].get("payload"), Mapping)):
                 return False
             native = events[-2]["payload"]
-        # Pass selection evidence intact to Core. Only Core classifies the refusal.
-        selection = native.get("agent_selection")
-        effects = native.get("effects")
-        # Zero-write preflight failures retain the regular admission path,
-        # including a planned Turn key on lock contention.
-        before_selection = (isinstance(selection, Mapping) and selection.get("host_invoked") is False
-                            and isinstance(effects, Mapping) and effects.get("state_written") is True)
-        selection_only = bool(
-            choices and isinstance(selection, Mapping) and selection.get("todo_id") is None
-            and (selection.get("host_invoked") is True or before_selection)
-            and set(native) <= {
-                "ok", "schema_version", "mode", "error", "effects", "effects_scope", "agent_selection",
-                "turn_start_capability_hook_dispatch", "error_code", "selection_required", "turn_instance_id",
-                "action_portfolio",
-            }
-        )
+        selection_only = bool(choices and _selector_event(native))
         refused = (native.get("error_code") == "stale_goal_authority" and bool(todo_id)
                    and not preparing and choices is None and watch is None and obligation is None)
         oar_input_refused = (
@@ -727,7 +720,20 @@ def recovery_probe(
                 source["inspection"] = inspect_loopx_turn_journal(
                     root, goal_id=actor["goal_id"], agent_id=actor["agent_id"], turn_key=key, retry_failed=True,
                 )
-        result = service.admit(request, continuation_retry={"prior": observed, "cooled": True,
+        # Older Turn errors lost the code between selection and claim. A
+        # missing journal alone cannot rule out an already committed claim.
+        if (selection_only and "error_code" not in native and native["agent_selection"].get("todo_id")
+                and journal == "absent" and not interrupted):
+            try:
+                claim, receipt = service.read_native_claim_receipt(actor["goal_id"], prior["turn_id"])
+            except (ValueError, RuntimeError, OSError):
+                return False
+            observed["claim_missing"] = (
+                receipt.get("status") == "missing" and receipt.get("operation_id") == claim
+                and receipt.get("goal_id") == actor["goal_id"] and receipt.get("decision_read_from_provider") is True
+                and receipt.get("legacy_fallback_used") is False
+            )
+        result = service.admit(request, continuation_retry={"prior": observed, "cooled": cooled,
             **({"selection_source": source} if source else {}),
             **({"selection_quota_recovery": True} if selection_quota_recovery else {}),
             **({"selection_event": projected} if selection_only else {}),
@@ -773,7 +779,7 @@ def quota_recovery_probe(
             return None
         source = None
         if (pre_dispatch and operation.endswith(ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX)
-                and prior.get("error_code") == "resume_failed"):
+                and prior.get("error_code") in ("resume_failed", "model_auth_unavailable")):
             # A subsequent direct reply owns the gap. Never resurrect an older
             # failure or infer a pair from a missing/truncated message tail.
             tail = service.store.previous_reply_turns(sid, errors_only=True, limit=2)
@@ -822,6 +828,13 @@ def quota_recovery_probe(
                 )
             elif journal != "absent":
                 return None
+        selection_trace = False
+        if choices and _selector_event(native) and native["agent_selection"].get("todo_id") is not None:
+            events = service.store.recovery_events(
+                sid, prior["turn_id"], compaction_revision=prior.get("event_compaction_revision"),
+            )
+            selection_trace = (_only_selection_or_preparation(events, native)
+                               and events[-1].get("payload") == {"response": prior.get("response")})
         projected = _retry_result(native, quota_worker=quota and not choices)
         if quota or native.get("error_code") == "turn_todo_selection_rejected":
             reset = _quota_reset_seconds(native)
@@ -844,6 +857,7 @@ def quota_recovery_probe(
             pre_dispatch_recovery=pre_dispatch,
             inspection=inspection,
             **({"preparation_source": source} if source else {}),
+            **({"selection_event": projected} if selection_trace else {}),
         )
         if due is not None:
             record_check(service.controller, sid, "scheduled", next_eligible_at_ms=due, reason=reason)
@@ -1302,7 +1316,7 @@ def _journal_observation(
         return None
     try:
         goal = validate_goal_id_path_segment(actor["goal_id"])
-        _, root = native_goal_source(controller, goal)
+        registry, root = native_goal_source(controller, goal)
         journal = load_turn_journal(turn_journal_path(root, goal_id=goal, turn_key=key))
         if not journal or journal.get("settlement_result") != execution.get("settlement_result"):
             return None
@@ -1341,20 +1355,14 @@ def _journal_observation(
                 completed_phases=journal["completed_phases"],
                 has_result="host_result" in journal, has_attempted_effect="effect_attempts" in journal,
             )
-            if "host_failure" in journal:
-                facts["host_failure"] = journal["host_failure"]
-            if "validation_stage" in journal:
-                facts["validation_stage"] = journal["validation_stage"]
-            if "task_validation" in journal:
-                facts["task_validation"] = journal["task_validation"]
-            if "admission" in journal:
-                facts["admission"] = journal["admission"]
+            for field in ("host_failure", "validation_stage", "task_validation", "admission"):
+                if field in journal:
+                    facts[field] = journal[field]
+        if watch or "admission" in facts:
+            facts["cadence"] = plan.get("work_contract", {}).get("automation_cadence_readback")
         if watch:
             selected = plan["route"]["selected_todo"]
-            facts.update(
-                cadence=plan["work_contract"]["automation_cadence_readback"],
-                selected={k: selected[k] for k in ("todo_id", "claimed_by", "task_class", "next_due_at", "status")},
-            )
+            facts["selected"] = {k: selected[k] for k in ("todo_id", "claimed_by", "task_class", "next_due_at", "status")}
         if review:
             from ...control_plane.quota.live_decision_turn_reads import review_delegations
             from ...control_plane.turn_driver.replan_successor import admitted_replan_obligation_and_packet
@@ -1375,6 +1383,21 @@ def _journal_observation(
                     validation=journal["task_validation"], host_kind=journal["host_result"]["result_kind"],
                     cited=stride["reference_context_id"], cited_obligation=stride["reference_obligation_id"],
                 )
+            if "status" not in execution and proof["recovery_decision"].get("resume_from") == "durable_writeback":
+                from ...cli_commands.turn_settlement_probes import read_original_settlement
+                from ...control_plane.effect_program import SettlementIdentity
+                from .managed_progress import writeback_facts
+
+                bound = SettlementIdentity(goal, actor["agent_id"], None, facts["request_instance"],
+                                           replan_obligation_id=facts["obligation"])
+                if (bound.as_dict() != facts["identity"]
+                        or (plan.get("goal_ref") or {}).get("goal_instance_id") != actor.get("goal_instance_id")):
+                    return None
+                readback = read_original_settlement(runtime_root=root, registry_path=registry,
+                                                    goal_ref=plan.get("goal_ref"), settlement_identity=bound)
+                facts.update(writeback_facts(readback, bound, journal.get("effect_attempts") or {}))
+                facts["journal_result_kind"] = journal["result_kind"]
+                facts["inspection"]["last_recovery"] = proof["last_recovery"]
         return facts
     except (KeyError, OSError, ValueError, TypeError, RuntimeError):
         # Never infer zero task effects from an unavailable or ambiguous journal.
