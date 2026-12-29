@@ -760,10 +760,11 @@ export function triageTodoBacklogHygiene(
   };
 
   if (onReviewDigest) {
-    // Keep the full report digest for triage receipts. Scan volume alone is
-    // not a finding. The review still covers every finding before pagination.
-    const {total_scanned: _volume, ...totals} = reportBody.totals;
-    onReviewDigest(sha256Hex(canonicalJson({...digestBasis, totals})));
+    // A healthy wait can change queue totals during another Agent's review.
+    // Bind the review to every finding before pagination and keep the full
+    // report (including totals) for exact triage acknowledgements.
+    const {totals: _totals, ...reviewBasis} = digestBasis;
+    onReviewDigest(sha256Hex(canonicalJson(reviewBasis)));
   }
   return {
     ...reportBody,

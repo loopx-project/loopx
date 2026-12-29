@@ -141,22 +141,23 @@ def canonical_todo_source_reference(value: dict[str, Any]) -> dict[str, Any] | N
         "changes": changes, "python_values": current.get("python_values", [])}
 
 
-def canonical_todo_authority_check(value: dict[str, Any]) -> dict[str, Any] | None:
-    from ..effect_runtime import todo_projection_request_identity
-
-    if (
-        not isinstance(value, _CanonicalTodoSummary)
-        or value.request_identity is not todo_projection_request_identity()
-        or not isinstance(value.read, dict)
-        or not isinstance(value.expected, dict)
-        or not isinstance(value.rollout_log_stat, dict)
-    ):
-        return None
-    return {
-        "read": value.read,
-        "expected_source": value.expected,
-        "rollout_log_stat": value.rollout_log_stat, "quota_basis": value.quota_basis,
-    }
+def collect_quota_authority_checks(sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Require intact source references and authority witnesses regardless of transport size."""
+    checks: list[dict[str, Any]] = []
+    for source in sources:
+        if (
+            not isinstance(source, _CanonicalTodoSummary)
+            or not isinstance(source.read, dict)
+            or not isinstance(source.expected, dict)
+            or not isinstance(source.rollout_log_stat, dict)
+            or canonical_todo_source_reference(source) is None
+        ):
+            return []
+        checks.append({
+            "read": source.read, "expected_source": source.expected,
+            "rollout_log_stat": source.rollout_log_stat, "quota_basis": source.quota_basis,
+        })
+    return checks
 
 
 class _QuotaProjectedSummary(dict[str, Any]):

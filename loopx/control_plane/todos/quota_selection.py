@@ -329,22 +329,6 @@ def _decode_quota_summary_wire(wire: Any, source: dict[str, Any]) -> dict[str, A
     return summary
 
 
-def collect_quota_authority_checks(sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Build head-verification checks for small already-loaded canonical snapshots."""
-    from .summary_item import canonical_todo_authority_check, canonical_todo_source_reference
-
-    checks: list[dict[str, Any]] = []
-    for source in sources:
-        items = source.get("items")
-        if isinstance(items, list) and len(items) > 500:
-            return []
-        check = canonical_todo_authority_check(source)
-        if check is None or canonical_todo_source_reference(source) is None:
-            return []
-        checks.append(check)
-    return checks
-
-
 def project_quota_wires_with_head_checks(
     requests: list[Any], *, authority_checks: list[dict[str, Any]], error: str,
 ) -> list[object]:

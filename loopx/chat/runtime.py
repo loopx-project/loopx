@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -318,6 +319,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         self.adapters: dict[str, ChatRuntimeAdapter] = {}
         self._managed_continuation_checks: dict[str, dict[str, object]] = {}
         self.compacting_history: set[str] = set()
+        self.pending_interrupts: Counter[tuple[str, str]] = Counter()
         self.cancelled_turns: set[tuple[str, str]] = set()
         self.turn_event_buffers: dict[tuple[str, str], _TurnEventBuffer] = {}
         self.turn_done_events: dict[tuple[str, str], threading.Event] = {}
@@ -1758,6 +1760,20 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
 
     @guard_control
     def interrupt_turn(self, *, session_id: str, turn_id: str) -> dict[str, Any]:
+        # The durable interrupt may become visible before adapter startup
+        # releases its lock. Count concurrent callers until each returns.
+        key = (session_id, turn_id)
+        with self.lock:
+            self.pending_interrupts[key] += 1
+        try:
+            return self._interrupt_turn(session_id=session_id, turn_id=turn_id)
+        finally:
+            with self.lock:
+                self.pending_interrupts[key] -= 1
+                if not self.pending_interrupts[key]:
+                    del self.pending_interrupts[key]
+
+    def _interrupt_turn(self, *, session_id: str, turn_id: str) -> dict[str, object]:
         # A new adapter can compact history while holding the adapter lock.
         # Publish an atomic stop for a still-queued managed Turn first, so its
         # live restoration guard can abort before the user's work is started.
