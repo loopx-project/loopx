@@ -47,6 +47,8 @@ jobs:
           echo '85097a4d659fe388193a5efb0c413b880e101f1290cc41d00eb60847b18f064e  lean.tar.zst' | sha256sum -c -
           tar --zstd -xf lean.tar.zst
           echo "$PWD/lean-4.22.0-linux/bin" >> "$GITHUB_PATH"
+      - name: Prove the supersede scan against pending obligations
+        run: node regression/ReplanGuardParity.mjs
       - name: Check extracted guards and executable observations
         run: |
           node regression/RecoveryParity.mjs
