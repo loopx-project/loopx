@@ -191,7 +191,7 @@ def scaffold_standard_loop_pack(
     target_dir = (
         Path(destination).expanduser()
         if destination is not None and str(destination).strip() != ""
-        else Path("packages") / f"loopx-pack-{template}"
+        else Path("packages") / f"loopx-pack-{plan['template']}"
     )
     _ensure_safe_target_directory(target_dir)
 

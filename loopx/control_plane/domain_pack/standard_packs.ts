@@ -15,6 +15,7 @@ import {
   EXTERNAL_EVENT_LEDGER_CONTRACT_VERSION,
   validateDomainPackManifest,
   type DomainPackManifest,
+  type DomainPackSideEffectMode,
   type DomainPackViolation,
 } from "./manifest.ts";
 
@@ -33,7 +34,14 @@ interface StandardPackBlueprint {
   readonly summary: string;
   readonly smoke_relpath: string;
   readonly guide_relpath: string;
-  readonly raw_manifest: Readonly<Record<string, unknown>>;
+  readonly pack_id: string;
+  readonly title: string;
+  readonly operator_id: string;
+  readonly operator_path: string;
+  readonly operator_effect: DomainPackSideEffectMode;
+  readonly verifier_id: string;
+  readonly ledger_enabled: boolean;
+  readonly loopback: boolean;
 }
 
 export interface StandardLoopPackEntry {
@@ -102,52 +110,14 @@ const STANDARD_PACK_BLUEPRINTS: readonly StandardPackBlueprint[] = [
       "Closed-loop issue reproduction, workspace fix, acceptance-loop verification, and evidence writeback.",
     smoke_relpath: "examples/issue-fix-acceptance-loop-smoke.py",
     guide_relpath: "docs/guides/first-bugfix-loop.md",
-    raw_manifest: {
-      schema_version: DOMAIN_PACK_MANIFEST_SCHEMA_VERSION,
-      pack_id: "standard.issue_fix",
-      pack_version: "0.1.0",
-      title: "Standard Issue Closed-Loop Fix Pack",
-      capabilities: [
-        {
-          capability_id: "standard.issue_fix.operator.loop",
-          kind: "operator",
-          entrypoint: "loopx/domain_packs/issue_fix.py",
-          side_effect: "workspace_write",
-          requires_network: false,
-        },
-        {
-          capability_id: "standard.issue_fix.verifier.acceptance",
-          kind: "verifier",
-          entrypoint: "examples/issue-fix-acceptance-loop-smoke.py",
-          side_effect: "read_only",
-          requires_network: false,
-        },
-      ],
-      verify_tree_pack: {
-        pack_id: "standard.issue_fix.verify_tree",
-        tiers: ["L0_core", "L1_public"],
-        manifest_sha256: null,
-        pinned_revision: null,
-        optional_for_public_contributors: true,
-      },
-      external_event_ledger: {
-        enabled: true,
-        schema_version: EXTERNAL_EVENT_LEDGER_CONTRACT_VERSION,
-        editable_by_owner: true,
-        zero_egress_required: true,
-      },
-      byoc_policy: {
-        zero_egress_required: true,
-        network_policy: "loopback_only",
-        allowed_hosts: ["127.0.0.1", "localhost"],
-        require_telemetry_suppressed: true,
-      },
-      authority_policy: {
-        grants_goal_authority: false,
-        grants_merge_authority: false,
-        require_explicit_owner_gate_for_external_writes: true,
-      },
-    },
+    pack_id: "standard.issue_fix",
+    title: "Standard Issue Closed-Loop Fix Pack",
+    operator_id: "standard.issue_fix.operator.loop",
+    operator_path: "loopx/domain_packs/issue_fix.py",
+    operator_effect: "workspace_write",
+    verifier_id: "standard.issue_fix.verifier.acceptance",
+    ledger_enabled: true,
+    loopback: true,
   },
   {
     slug: "exact-head-pr-review",
@@ -155,52 +125,14 @@ const STANDARD_PACK_BLUEPRINTS: readonly StandardPackBlueprint[] = [
       "Deterministic exact-head PR review packet, diff audit, and local-first readiness (wait_for_ci=false) with read-only review boundaries.",
     smoke_relpath: "examples/pr-review-command-smoke.py",
     guide_relpath: "CONTRIBUTING.md#5-minute-neutral-quickstart-standard-loop-packs",
-    raw_manifest: {
-      schema_version: DOMAIN_PACK_MANIFEST_SCHEMA_VERSION,
-      pack_id: "standard.exact_head_pr_review",
-      pack_version: "0.1.0",
-      title: "Standard Exact-Head PR Review Pack",
-      capabilities: [
-        {
-          capability_id: "standard.pr_review.operator.packet",
-          kind: "operator",
-          entrypoint: "loopx/pr_review.py",
-          side_effect: "read_only",
-          requires_network: false,
-        },
-        {
-          capability_id: "standard.pr_review.verifier.contract",
-          kind: "verifier",
-          entrypoint: "examples/pr-review-command-smoke.py",
-          side_effect: "read_only",
-          requires_network: false,
-        },
-      ],
-      verify_tree_pack: {
-        pack_id: "standard.exact_head_pr_review.verify_tree",
-        tiers: ["L0_core", "L1_public"],
-        manifest_sha256: null,
-        pinned_revision: null,
-        optional_for_public_contributors: true,
-      },
-      external_event_ledger: {
-        enabled: false,
-        schema_version: EXTERNAL_EVENT_LEDGER_CONTRACT_VERSION,
-        editable_by_owner: true,
-        zero_egress_required: true,
-      },
-      byoc_policy: {
-        zero_egress_required: true,
-        network_policy: "zero_egress",
-        allowed_hosts: [],
-        require_telemetry_suppressed: true,
-      },
-      authority_policy: {
-        grants_goal_authority: false,
-        grants_merge_authority: false,
-        require_explicit_owner_gate_for_external_writes: true,
-      },
-    },
+    pack_id: "standard.exact_head_pr_review",
+    title: "Standard Exact-Head PR Review Pack",
+    operator_id: "standard.pr_review.operator.packet",
+    operator_path: "loopx/pr_review.py",
+    operator_effect: "read_only",
+    verifier_id: "standard.pr_review.verifier.contract",
+    ledger_enabled: false,
+    loopback: false,
   },
   {
     slug: "long-horizon-ablation",
@@ -208,64 +140,79 @@ const STANDARD_PACK_BLUEPRINTS: readonly StandardPackBlueprint[] = [
       "Versioned hypothesis ledger, train/eval dataset window guards, and paired long-horizon ablation replanning.",
     smoke_relpath: "examples/ml-experiment-domain-pack-smoke.py",
     guide_relpath: "CONTRIBUTING.md#5-minute-neutral-quickstart-standard-loop-packs",
-    raw_manifest: {
-      schema_version: DOMAIN_PACK_MANIFEST_SCHEMA_VERSION,
-      pack_id: "standard.long_horizon_ablation",
-      pack_version: "0.1.0",
-      title: "Standard Long-Horizon Ablation Pack",
-      capabilities: [
-        {
-          capability_id: "standard.ablation.operator.experiment",
-          kind: "operator",
-          entrypoint: "loopx/domain_packs/ml_experiment.py",
-          side_effect: "read_only",
-          requires_network: false,
-        },
-        {
-          capability_id: "standard.ablation.verifier.evidence",
-          kind: "verifier",
-          entrypoint: "examples/ml-experiment-domain-pack-smoke.py",
-          side_effect: "read_only",
-          requires_network: false,
-        },
-      ],
-      verify_tree_pack: {
-        pack_id: "standard.long_horizon_ablation.verify_tree",
-        tiers: ["L0_core", "L1_public"],
-        manifest_sha256: null,
-        pinned_revision: null,
-        optional_for_public_contributors: true,
-      },
-      external_event_ledger: {
-        enabled: true,
-        schema_version: EXTERNAL_EVENT_LEDGER_CONTRACT_VERSION,
-        editable_by_owner: true,
-        zero_egress_required: true,
-      },
-      byoc_policy: {
-        zero_egress_required: true,
-        network_policy: "zero_egress",
-        allowed_hosts: [],
-        require_telemetry_suppressed: true,
-      },
-      authority_policy: {
-        grants_goal_authority: false,
-        grants_merge_authority: false,
-        require_explicit_owner_gate_for_external_writes: true,
-      },
-    },
+    pack_id: "standard.long_horizon_ablation",
+    title: "Standard Long-Horizon Ablation Pack",
+    operator_id: "standard.ablation.operator.experiment",
+    operator_path: "loopx/domain_packs/ml_experiment.py",
+    operator_effect: "read_only",
+    verifier_id: "standard.ablation.verifier.evidence",
+    ledger_enabled: true,
+    loopback: false,
   },
 ];
 
 const AVAILABLE_SLUGS: readonly StandardLoopPackSlug[] =
   STANDARD_PACK_BLUEPRINTS.map((bp) => bp.slug);
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+const DEFAULT_PACK_VERSION = "0.1.0";
+
+// List, show and init share the same operator, verifier and authority policy.
+function standardManifest(
+  pack: StandardPackBlueprint,
+  packId = pack.pack_id,
+  title = pack.title,
+  version = DEFAULT_PACK_VERSION,
+): Omit<DomainPackManifest, "manifest_digest"> {
+  return {
+    schema_version: DOMAIN_PACK_MANIFEST_SCHEMA_VERSION,
+    pack_id: packId,
+    pack_version: version,
+    title,
+    capabilities: [
+      {
+        capability_id: pack.operator_id,
+        kind: "operator",
+        entrypoint: pack.operator_path,
+        side_effect: pack.operator_effect,
+        requires_network: false,
+      },
+      {
+        capability_id: pack.verifier_id,
+        kind: "verifier",
+        entrypoint: pack.smoke_relpath,
+        side_effect: "read_only",
+        requires_network: false,
+      },
+    ],
+    verify_tree_pack: {
+      pack_id: `${packId}.verify_tree`,
+      tiers: ["L0_core", "L1_public"],
+      manifest_sha256: null,
+      pinned_revision: null,
+      optional_for_public_contributors: true,
+    },
+    external_event_ledger: {
+      enabled: pack.ledger_enabled,
+      schema_version: EXTERNAL_EVENT_LEDGER_CONTRACT_VERSION,
+      editable_by_owner: true,
+      zero_egress_required: true,
+    },
+    byoc_policy: {
+      zero_egress_required: true,
+      network_policy: pack.loopback ? "loopback_only" : "zero_egress",
+      allowed_hosts: pack.loopback ? ["127.0.0.1", "localhost"] : [],
+      require_telemetry_suppressed: true,
+    },
+    authority_policy: {
+      grants_goal_authority: false,
+      grants_merge_authority: false,
+      require_explicit_owner_gate_for_external_writes: true,
+    },
+  };
 }
 
 function buildValidatedEntry(blueprint: StandardPackBlueprint): StandardLoopPackEntry {
-  const result = validateDomainPackManifest(blueprint.raw_manifest);
+  const result = validateDomainPackManifest(standardManifest(blueprint));
   if (!result.ok || result.manifest === null || result.manifest_digest === null) {
     throw new Error(
       `built-in standard pack '${blueprint.slug}' failed manifest validation: ${JSON.stringify(result.violations)}`,
@@ -431,24 +378,23 @@ export function planStandardLoopPackScaffold(
     };
   }
 
-  const baseRaw = blueprint.raw_manifest;
   const overrideViolations: DomainPackViolation[] = [];
   const packId = resolveOptionalStringOverride(
     "pack_id",
     input.pack_id,
-    String(baseRaw.pack_id),
+    blueprint.pack_id,
     overrideViolations,
   );
   const title = resolveOptionalStringOverride(
     "title",
     input.title,
-    String(baseRaw.title),
+    blueprint.title,
     overrideViolations,
   );
   const packVersion = resolveOptionalStringOverride(
     "pack_version",
     input.pack_version,
-    String(baseRaw.pack_version),
+    DEFAULT_PACK_VERSION,
     overrideViolations,
   );
   if (overrideViolations.length > 0) {
@@ -461,21 +407,9 @@ export function planStandardLoopPackScaffold(
     };
   }
 
-  const rawVerifyTree = isPlainRecord(baseRaw.verify_tree_pack)
-    ? baseRaw.verify_tree_pack
-    : {};
-  const candidateRaw: Record<string, unknown> = {
-    ...baseRaw,
-    pack_id: packId,
-    pack_version: packVersion,
-    title,
-    verify_tree_pack: {
-      ...rawVerifyTree,
-      pack_id: `${packId}.verify_tree`,
-    },
-  };
-
-  const validated = validateDomainPackManifest(candidateRaw);
+  const validated = validateDomainPackManifest(
+    standardManifest(blueprint, packId, title, packVersion),
+  );
   if (!validated.ok || validated.manifest === null || validated.manifest_digest === null) {
     return {
       ok: false,

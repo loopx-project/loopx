@@ -121,6 +121,25 @@ def test_cli_domain_pack_list_and_show_are_neutral_and_non_escalating() -> None:
     assert "loopx domain-pack" in commands_out.stdout
 
 
+def test_default_destination_uses_the_resolved_template(tmp_path: Path) -> None:
+    args = ("domain-pack", "init", " issue-fix ", "--format", "json")
+    target = Path("packages") / "loopx-pack-issue-fix"
+    preview = _run_loopx(*args, cwd=tmp_path)
+    assert preview.returncode == 0, preview.stderr
+    assert Path(json.loads(preview.stdout)["destination"]) == target
+    assert not (tmp_path / "packages").exists()
+
+    created = _run_loopx(*args, "--execute", cwd=tmp_path)
+    assert created.returncode == 0, created.stderr
+    assert (tmp_path / target / "manifest.json").is_file()
+    repeat = _run_loopx(
+        "domain-pack", "init", "issue-fix", "--execute", "--format", "json", cwd=tmp_path
+    )
+    assert repeat.returncode == 1
+    assert "overwrite" in json.loads(repeat.stdout)["error"]
+    assert list((tmp_path / "packages").iterdir()) == [tmp_path / target]
+
+
 def test_cli_domain_pack_init_validate_qualify_and_refuse_overwrite(
     tmp_path: Path,
 ) -> None:
