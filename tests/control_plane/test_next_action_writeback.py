@@ -67,9 +67,10 @@ def write(registry, runtime, **kwargs):
 
 
 
-def routes(registry, runtime, root, *, goal_id=None):
+def routes(registry, runtime, root, *, goal_id=None, lane=None):
     status = collect_status(registry_path=registry, runtime_root_override=str(runtime),
-        goal_id=goal_id, limit=5, include_task_graph=True)
+        goal_id=goal_id, limit=5, include_task_graph=True,
+        agent_lane_id=lane, include_presentation_projections=lane is None)
     item = next(item for item in status["attention_queue"]["items"] if item["goal_id"] == "next-action-goal")
     return item, {r["agent_id"]: r for r in item.get("agent_next_actions", [])}
 
@@ -406,15 +407,15 @@ def test_explicit_retirement_cannot_revalidate_a_delayed_initial_basis(tmp_path)
 
 
 @pytest.mark.parametrize("change", ["none", "replace", "collision", "during_hash", "delete", "broken", "legacy"])
-@pytest.mark.parametrize("scoped", [True, False])
-def test_status_reuses_only_current_lane_history(tmp_path, monkeypatch, change, scoped):
+@pytest.mark.parametrize("scoped,lane", [(True, None), (False, None), (True, "agent-a")])
+def test_status_reuses_only_current_lane_history(tmp_path, monkeypatch, change, scoped, lane):
     import hashlib
 
     import loopx.history as history
-    from loopx.control_plane.work_items import recommendation_source_io as journal
+    from loopx.control_plane.runtime import run_index_source as journal
 
     registry, _, runtime, goal = fixture(tmp_path, ("agent-a", "agent-b"))
-    _, before = routes(registry, runtime, tmp_path, goal_id=goal["id"] if scoped else None)
+    _, before = routes(registry, runtime, tmp_path, goal_id=goal["id"] if scoped else None, lane=lane)
     for agent in before:
         write(registry, runtime, agent_id=agent, next_action="Continue " + agent,
               next_action_basis=before[agent]["next_action_basis"])
@@ -437,7 +438,7 @@ def test_status_reuses_only_current_lane_history(tmp_path, monkeypatch, change, 
     if change == "collision":
         # Even an indistinguishable filesystem revision cannot bypass the digest.
         revision = journal.run_index_source_revision(index)
-        monkeypatch.setattr(journal, "run_index_source_revision", lambda path: revision)
+        monkeypatch.setattr(journal, "_run_index_revision", lambda info: revision)
     if change == "during_hash":
         file_digest = hashlib.file_digest
 
@@ -472,9 +473,9 @@ def test_status_reuses_only_current_lane_history(tmp_path, monkeypatch, change, 
     monkeypatch.setattr(history, "read_run_index_snapshot", observed)
     if change == "broken":
         with pytest.raises(UnicodeDecodeError):
-            routes(registry, runtime, tmp_path, goal_id=goal["id"] if scoped else None)
+            routes(registry, runtime, tmp_path, goal_id=goal["id"] if scoped else None, lane=lane)
         return
-    _, after = routes(registry, runtime, tmp_path, goal_id=goal["id"] if scoped else None)
+    _, after = routes(registry, runtime, tmp_path, goal_id=goal["id"] if scoped else None, lane=lane)
     assert len(reads) == (1 if change == "none" else 2)
     if change == "delete":
         assert after == before

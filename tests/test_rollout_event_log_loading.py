@@ -233,28 +233,41 @@ def _quota_run_event(*, run_id, recorded_at):
     )
 
 
-@pytest.mark.parametrize("idempotent", [False, True])
+@pytest.mark.parametrize(
+    ("event_kind", "idempotent"),
+    [("quota_should_run", False), ("quota_should_run", True), ("todo_complete", False)],
+)
 @pytest.mark.parametrize(
     "torn_record",
     [
         b'{"schema_version":"loopx_rollout_event_v0"',
         b'{"summary":"' + "雪".encode()[:2],
+        # Even decodable JSON is uncommitted without the final newline.
+        b'{"agent_id":"agent-a","event_kind":"quota_should_run",'
+        b'"goal_id":"goal-a","run_id":"turn-lost",'
+        b'"schema_version":"loopx_rollout_event_v0"}',
+        # Force repair to search past the last 64 KiB for the committed row.
+        b'{"summary":"' + b"x" * 65536,
     ],
-    ids=["ascii", "mid-utf8"],
+    ids=["ascii", "mid-utf8", "complete-json", "multi-block"],
 )
 def test_append_starts_a_new_row_after_a_torn_final_record(
     tmp_path: Path,
     idempotent: bool,
+    event_kind: str,
     torn_record: bytes,
 ) -> None:
     log_path = tmp_path / "rollout-event-log.jsonl"
     existing = _quota_run_event(run_id="turn-before", recorded_at="2026-09-22T00:00:00Z")
-    log_path.write_bytes(
-        json.dumps(existing, sort_keys=True).encode("utf-8")
-        + b"\n"
-        + torn_record
-    )
-    event = _quota_run_event(run_id="turn-a", recorded_at="2026-09-23T00:00:00Z")
+    prefix = json.dumps(existing, sort_keys=True).encode() + b"\n"
+    log_path.write_bytes(prefix + torn_record)
+    recorded_at = "2026-09-23T00:00:00Z"
+    if event_kind == "quota_should_run":
+        event = _quota_run_event(run_id="turn-a", recorded_at=recorded_at)
+    else:
+        event = build_rollout_event(
+            goal_id="goal-a", event_kind=event_kind, agent_id="agent-a", recorded_at=recorded_at
+        )
 
     if idempotent:
         written, appended = append_rollout_event_once(
@@ -266,8 +279,10 @@ def test_append_starts_a_new_row_after_a_torn_final_record(
     else:
         written = append_rollout_event(log_path, event)
 
-    assert torn_record not in log_path.read_bytes()
-    assert load_rollout_events(log_path) == [existing, written]
+    assert written == event
+    assert log_path.read_bytes() == prefix + json.dumps(event, sort_keys=True).encode() + b"\n"
+    assert load_rollout_events(log_path) == [existing, event]
+    assert list(iter_rollout_events(log_path, strict=True)) == [existing, event]
 
 
 @pytest.mark.parametrize("idempotent", [False, True])
@@ -297,51 +312,6 @@ def test_unterminated_json_row_is_not_an_existing_record(
     assert log_path.read_bytes() == encoded + b"\n"
     assert load_rollout_events(log_path) == [event]
     assert written == event
-
-
-def test_a_torn_record_is_dropped_before_the_next_row(
-    tmp_path: Path,
-) -> None:
-    """Uncommitted torn bytes vanish; the log stays readable by every reader.
-
-    A torn write can hold a complete JSON object and still be missing its
-    committing newline.  The append owner drops those bytes instead of finishing
-    them, so no reader treats a row its writer never committed as an admission
-    and older strict readers still parse the history.
-    """
-
-    log_path = tmp_path / "rollout-event-log.jsonl"
-    committed = build_rollout_event(
-        goal_id="goal-a",
-        event_kind="quota_should_run",
-        agent_id="agent-a",
-        run_id="turn-before",
-        recorded_at="2026-09-22T00:00:00Z",
-    )
-    torn = (
-        b'{"agent_id":"agent-a","event_kind":"quota_should_run",'
-        b'"goal_id":"goal-a","run_id":"turn-lost",'
-        b'"schema_version":"loopx_rollout_event_v0"}'
-    )
-    log_path.write_bytes(
-        json.dumps(committed, sort_keys=True).encode("utf-8") + b"\n" + torn
-    )
-    appended = build_rollout_event(
-        goal_id="goal-a",
-        event_kind="todo_complete",
-        agent_id="agent-a",
-        recorded_at="2026-09-23T00:00:00Z",
-    )
-
-    append_rollout_event(log_path, appended)
-
-    assert torn not in log_path.read_bytes()
-    assert log_path.read_bytes() == (
-        json.dumps(committed, sort_keys=True).encode("utf-8") + b"\n"
-        + json.dumps(appended, sort_keys=True).encode("utf-8") + b"\n"
-    )
-    assert load_rollout_events(log_path) == [committed, appended]
-    assert list(iter_rollout_events(log_path, strict=True)) == [committed, appended]
 
 
 @pytest.mark.parametrize("idempotent", [False, True])
@@ -646,6 +616,15 @@ def test_rollout_log_refuses_unsafe_entry(tmp_path: Path, kind: str) -> None:
         assert not target.exists()
     else:
         assert target.read_bytes() == torn
+
+
+def test_rollout_log_rejects_text_and_truncating_modes_before_open(tmp_path: Path) -> None:
+    log = tmp_path / "events.jsonl"
+    log.write_bytes(b"existing\n")
+    for mode in ("r", "a", "wb"):
+        with pytest.raises(ValueError, match="binary read or append"):
+            rollout_event_log._open_rollout_log(log, mode)
+    assert log.read_bytes() == b"existing\n"
 
 
 def test_append_rollout_event_creates_exclusive_durable_file_and_fsyncs(

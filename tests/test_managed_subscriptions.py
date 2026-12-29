@@ -285,8 +285,8 @@ def test_subscription_reaches_first_message_and_cold_managed_turn(steward, tmp_p
         server.server_close()
 
 
-@pytest.mark.parametrize("fault", ["custom", "alias", "persistent", "alternate", "logged_in", "missing", "effort"])
-def test_subscription_rejects_inherited_routes_and_unsupported_models_before_thread_or_turn(fault):
+@pytest.mark.parametrize("fault", ["custom", "alias", "persistent", "alternate", "logged_in", "rpc", "missing", "effort"])
+def test_subscription_rejects_inherited_routes_and_unsupported_models_before_thread_or_turn(fault, caplog):
     config = {"config": {"model_provider": "openai", "cli_auth_credentials_store": "ephemeral"}, "layers": []}
     if fault == "custom":
         config["layers"].append({"config": {"openai_base_url": "https://example.invalid"}})
@@ -303,6 +303,8 @@ def test_subscription_rejects_inherited_routes_and_unsupported_models_before_thr
         if method == "account/read":
             return {"account": {"type": "chatgpt"} if fault == "logged_in" or request_id == 42 else None}
         if method == "account/login/start":
+            if fault == "rpc":
+                raise RuntimeError("sensitive provider detail")
             return {"type": "chatgptAuthTokens"}
         if method == "model/list":
             return {"data": [] if fault == "missing" else [{"id": "example", "supportedReasoningEfforts": []}]}
@@ -311,5 +313,8 @@ def test_subscription_rejects_inherited_routes_and_unsupported_models_before_thr
     session = SimpleNamespace(_request=rpc, _runtime_error=ValueError)
     with pytest.raises(CodexChatAgentError, match="subscription"):
         pins.authenticate(session, SimpleNamespace(read=lambda: {}), config, "example", "high")
-    if fault not in ("missing", "effort"):
+    if fault == "rpc":
+        assert caplog.messages == ["Managed subscription preparation failed stage=login"]
+        assert "sensitive provider detail" not in caplog.text
+    elif fault not in ("missing", "effort"):
         assert "account/login/start" not in seen

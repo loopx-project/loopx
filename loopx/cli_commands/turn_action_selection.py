@@ -13,6 +13,7 @@ import time
 from typing import Any
 
 from ..command_invocation import managed_todo_read
+from ..control_plane.runtime.startup_timing import turn_stage
 from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
 from ..control_plane.quota.effective_action import EffectiveAction
 from ..control_plane.turn_driver import codex_cli
@@ -204,6 +205,7 @@ def resolve_fresh_turn(
             raise
 
 
+@turn_stage("selector")
 def _native_choice(
     selector: NativeTaskSelector, admission: FirstPartyHostGoalAdmission, choice: AgentChoice, prompt: str,
     decision: Mapping[str, Any], turn_instance_id: str,

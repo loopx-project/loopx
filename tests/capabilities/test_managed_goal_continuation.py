@@ -25,6 +25,7 @@ def test_progress_admission_uses_the_session_executor_not_the_goal_agent(monkeyp
         session = {"agent_id": endpoint, "executor_endpoint_id": endpoint, "adapter_kind": adapter}
         facts = continuation._bound_continuation_decision(Mock(), actor=actor, session=session,
             todo_id="original", turn_instance_id="next", allowed_reply_routes=())
+        assert facts["reuse_fresh_canonical_snapshot"] is True
         assert facts["scheduler_execution_context"] == execution_context.scheduler_execution_context_for_turn(
             host=host, execution_mode="isolated-headless")
 
@@ -1045,13 +1046,17 @@ def test_adopt_claim_lease_transfer_blocks_second_live_turn_and_preserves_first_
 
         with monkeypatch.context() as patch:
             patch.setattr(steward_commands, "native_command", stale_inspect)
-            with pytest.raises(steward_commands.NativeStewardCommandError) as rejected:
+            from loopx.control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
+
+            with pytest.raises(StaleCanonicalQuotaSourceError) as rejected:
                 steward_commands.acquire_steward_task_lease(
                     ctrl, req2, "t2-auto", recovery=False, admission_retry=False,
                     claim_args=["todo", "claim", "--goal-id", "g1", "--todo-id", todo_id,
                                 "--agent-id", "worker", "--claimed-by", "worker"],
                 )
-        assert rejected.value.payload["error_code"] == "provider_revision_mismatch"
+        cause = rejected.value.__cause__
+        assert isinstance(cause, steward_commands.NativeStewardCommandError)
+        assert cause.payload["error_code"] == "provider_revision_mismatch"
         rc, current = run_cli("task-lease", "inspect", "--goal-id", "g1", "--todo-id", todo_id)
         assert rc == 0 and current["lease"] == lease1
 
@@ -2683,7 +2688,7 @@ def test_bound_continuation_decision_reuses_per_call_snapshot_cache_without_muta
     def fake_live_admission_inputs(**_kwargs):
         nonlocal admission_calls
         admission_calls += 1
-        return {"reuse_fresh_canonical_snapshot": False}
+        return {}
 
     def fake_build_decision(status, **kwargs):
         observed_statuses.append(status)

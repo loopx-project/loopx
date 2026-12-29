@@ -29,7 +29,7 @@ async function fixture(run: (path: string) => Promise<void>): Promise<void> {
 }
 
 test("overlapping reads share only identical bytes and decoding rules", { timeout: 15000 }, async (t) => {
-  const originalRead = fs.readFile;
+  const originalOpen = fs.open;
   for (const scenario of ["identical", "rewritten tail", "different schema"]) {
     await fixture(async (path) => {
       // A complete row large enough to yield during decoding, then a torn tail.
@@ -39,14 +39,19 @@ test("overlapping reads share only identical bytes and decoding rules", { timeou
       const firstRead = deferred();
       const bothRead = deferred();
       let reads = 0;
-      // Real file reads, released together so both snapshots have captured
-      // their own bytes before either decode can install a completed prefix.
-      const hook = t.mock.method(fs, "readFile", async (file: string) => {
-        const current = await originalRead(file);
-        if (++reads === 1) firstRead.resolve();
-        else bothRead.resolve();
-        await bothRead.promise;
-        return current;
+      // Release both readers after the real descriptor closes. A barrier at
+      // readFile can still let one decode finish while the other awaits close.
+      const hook = t.mock.method(fs, "open", async (...args: Parameters<typeof originalOpen>) => {
+        const handle = await originalOpen(...args);
+        if (args[0] !== path) return handle;
+        const close = handle.close.bind(handle);
+        handle.close = async () => {
+          await close();
+          if (++reads === 1) firstRead.resolve();
+          else bothRead.resolve();
+          await bothRead.promise;
+        };
+        return handle;
       });
       syncBuiltinESMExports();
       try {

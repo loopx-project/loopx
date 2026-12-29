@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Literal, overload
 
+from ...agents.agent_scope_frontier import agent_scope_item_claimed_by_agent_or_unclaimed
 from ...todos.resume_planning import read_todo_deferred_work_counts
 from ...todos.user_gate import open_todo_count
 
@@ -95,14 +96,48 @@ def _compact_todo_id(item: object) -> str | None:
     return text or None
 
 
+def ready_deferred_successor_count(summary: Payload | None, *, agent_id: str | None) -> int:
+    if not isinstance(summary, dict):
+        return 0
+    count = safe_non_negative_int(summary.get("current_agent_deferred_resume_count")) + safe_non_negative_int(
+        summary.get("unclaimed_deferred_resume_count")
+    )
+    if count:
+        return count
+    return sum(agent_scope_item_claimed_by_agent_or_unclaimed(item, agent_id=agent_id)
+               for item in _resume_candidates(summary))
+
+
+def held_review_alternative(
+    user: Payload | None, agent: Payload | None, *, agent_id: str | None,
+) -> bool | None:
+    """A partial preview cannot rule out work. Only positive evidence can trigger a review."""
+    if open_todo_count(user) or ready_deferred_successor_count(agent, agent_id=agent_id):
+        return True
+    if not isinstance(user, dict) or not isinstance(agent, dict):
+        return None
+    # Empty queues can omit the per-agent breakdown. Never infer zero from a bounded list.
+    def zero(n: object) -> bool:
+        return type(n) is int and n == 0
+
+    if zero(user.get("open_count")) and (zero(agent.get("deferred_count")) or (
+        zero(agent.get("current_agent_deferred_resume_count")) and zero(agent.get("unclaimed_deferred_resume_count"))
+    )):
+        return False
+    return None
+
+
+def _resume_candidates(source: Payload) -> list[Payload]:
+    rows = source.get("deferred_resume_candidates")
+    if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes, bytearray)):
+        return []
+    return [item for item in rows if isinstance(item, dict)]
+
+
 def _deferred_successors(summary: Payload | None, *, agent_id: str | None) -> Payload:
     source = summary if isinstance(summary, dict) else {}
     counts = read_todo_deferred_work_counts(source)
-    raw_candidates = source.get("deferred_resume_candidates")
-    candidates = [
-        item for item in (raw_candidates if isinstance(raw_candidates, Sequence) and not isinstance(raw_candidates, (str, bytes, bytearray)) else ())
-        if isinstance(item, dict)
-    ]
+    candidates = _resume_candidates(source)
     ready_todo_ids = [
         tid for item in candidates[:5] if (tid := _compact_todo_id(item))
     ]

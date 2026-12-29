@@ -477,6 +477,7 @@ def test_tty_human_progress_uses_inplace_bar_and_seals_on_stage_change():
 def test_tty_progress_redraw_fits_the_actual_stderr_terminal(monkeypatch):
     import fcntl
     import pty
+    import select
     import re
     import struct
     import termios
@@ -498,7 +499,16 @@ def test_tty_progress_redraw_fits_the_actual_stderr_terminal(monkeypatch):
                 clock[0] += 0.5
             emitter.emit({"stage": "verify", "status": "running"})
             emitter.finish({"stage": "verify", "status": "succeeded"})
-        raw = os.read(master, 4096).decode()
+        # A PTY can split even flushed output across reads. Frame it separately
+        # so a missing final newline still fails the assertion below.
+        os.write(slave, b"\0")
+        output = bytearray()
+        while not output.endswith(b"\0"):
+            assert select.select([master], [], [], 2)[0], "terminal output timed out"
+            chunk = os.read(master, 64)
+            assert chunk, "terminal closed before the end marker"
+            output.extend(chunk)
+        raw = output[:-1].decode()
     finally:
         os.close(slave)
         os.close(master)

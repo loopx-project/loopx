@@ -501,6 +501,20 @@ def numbered_retry_operations(operation: str) -> Iterator[str]:
         yield token
 
 
+def confirmed_advancement_attempt(
+    store: StewardSessionStoreProtocol,
+    actor: Mapping[str, object],
+    token: str,
+    cache: dict[str, Mapping[str, object] | None],
+) -> Mapping[str, object] | None:
+    from .steward_turn import native_steward_client_id
+
+    turn = _cached_turn_lookup(store, actor, token, cache, native_steward_client_id)
+    if turn is None or turn.get("client_turn_id") != native_steward_client_id(actor, token):
+        return None
+    return turn
+
+
 def latest_advancement_attempt(
     store: StewardSessionStoreProtocol,
     actor: Mapping[str, object],
@@ -510,13 +524,10 @@ def latest_advancement_attempt(
     index: object | None = None,
 ) -> tuple[str, Mapping[str, object]] | None:
     """Return the latest persisted attempt (including .precommit-retry and .quota-retry.N) for one slot."""
-    from .steward_turn import native_steward_client_id
-
     latest_quota: tuple[str, Mapping[str, object]] | None = None
     for token in numbered_retry_operations(operation):
-        expected_client = native_steward_client_id(actor, token)
-        turn = _cached_turn_lookup(store, actor, token, cache, native_steward_client_id)
-        if turn is None or turn.get("client_turn_id") != expected_client:
+        turn = confirmed_advancement_attempt(store, actor, token, cache)
+        if turn is None:
             break
         latest_quota = (token, turn)
     if latest_quota is not None:
@@ -527,9 +538,7 @@ def latest_advancement_attempt(
         if not suffix or (isinstance(indexed_progress, Mapping) and ("managed." + token) not in indexed_progress):
             turn = cache.get(token)
         else:
-            expected_client = native_steward_client_id(actor, token)
-            found = _cached_turn_lookup(store, actor, token, cache, native_steward_client_id)
-            turn = found if (found is not None and found.get("client_turn_id") == expected_client) else None
+            turn = confirmed_advancement_attempt(store, actor, token, cache)
         if turn is not None:
             return token, turn
     return None
