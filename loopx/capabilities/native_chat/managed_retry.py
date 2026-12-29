@@ -724,13 +724,8 @@ def recovery_probe(
         # missing journal alone cannot rule out an already committed claim.
         if (selection_only and "error_code" not in native and native["agent_selection"].get("todo_id")
                 and journal == "absent" and not interrupted):
-            from .steward_commands import native_claim_operation, native_command
-
-            claim = native_claim_operation(prior["turn_id"])
             try:
-                receipt = native_command(service.controller, [
-                    "todo", "receipt", "--goal-id", actor["goal_id"], "--operation-id", claim,
-                ])
+                claim, receipt = service.read_native_claim_receipt(actor["goal_id"], prior["turn_id"])
             except (ValueError, RuntimeError, OSError):
                 return False
             observed["claim_missing"] = (
