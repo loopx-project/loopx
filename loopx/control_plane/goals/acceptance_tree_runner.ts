@@ -55,8 +55,9 @@ export interface SpawnedCommandOutcome {
 }
 
 /** Only declared checker inputs are fixed. The candidate and its outputs can change. */
-async function requireGateFiles(gate: GateNode, workspace: string): Promise<void> {
-  for (const pin of validationFiles(gate.validation_files === undefined ? [] : gate.validation_files)) {
+async function requireLeafFiles(leaf: GateNode | MetricNode, workspace: string): Promise<void> {
+  if (leaf.validation_files === undefined) return;
+  for (const pin of validationFiles(leaf.validation_files)) {
     try {
       const file = assertNoSymlinkChain(workspace, pin.path);
       if (!statSync(file).isFile()) throw new Error();
@@ -64,9 +65,9 @@ async function requireGateFiles(gate: GateNode, workspace: string): Promise<void
       for await (const chunk of readPinStream(file)) digest.update(chunk);
       if (digest.digest("hex") === pin.sha256) continue;
     } catch {
-      // File errors can contain absolute machine paths. Keep the diagnostic scoped to the gate.
+      // File errors can contain absolute machine paths. Keep the diagnostic scoped to the leaf.
     }
-    throw new Error(`Gate '${gate.id}' validation files do not match the declared baseline`);
+    throw new Error(`Leaf '${leaf.id}' validation files do not match the declared baseline`);
   }
 }
 
@@ -264,13 +265,13 @@ async function runSingleGateLeaf(
     return null;
   }
 
-  await requireGateFiles(gate, options.workspaceRoot);
+  await requireLeafFiles(gate, options.workspaceRoot);
   const outcome = await runBoundedArgv({
     argv: gate.check_argv,
     cwd: options.workspaceRoot,
     timeoutSeconds: gate.timeout_seconds,
   });
-  await requireGateFiles(gate, options.workspaceRoot);
+  await requireLeafFiles(gate, options.workspaceRoot);
 
   if (outcome.timedOut) {
     return {
@@ -330,11 +331,13 @@ async function measureMetricOnce(
   if (!argv || argv.length === 0) {
     throw new Error(`MetricNode '${metric.id}' has no executable measure_argv`);
   }
+  await requireLeafFiles(metric, cwd);
   const outcome = await runBoundedArgv({
     argv,
     cwd,
     timeoutSeconds: metric.timeout_seconds ?? 30,
   });
+  await requireLeafFiles(metric, cwd);
   if (outcome.timedOut) {
     throw new Error(`MetricNode '${metric.id}' timed out after ${metric.timeout_seconds ?? 30}s`);
   }
@@ -482,14 +485,14 @@ export async function runAcceptanceTreeLeaves(
       const gate = pinned.get(id);
       if (!gate || used.has(id)) continue;
       used.add(id);
-      if (options.gateIds && !options.gateIds.includes(id)) await requireGateFiles(gate, options.workspaceRoot);
+      if (options.gateIds && !options.gateIds.includes(id)) await requireLeafFiles(gate, options.workspaceRoot);
     }
   }
   const receipts = await runSelectedLeaves(options);
   for (const id of receipts.executed_gate_ids) used.add(id);
   for (const id of used) {
     const gate = pinned.get(id);
-    if (gate) await requireGateFiles(gate, options.workspaceRoot);
+    if (gate) await requireLeafFiles(gate, options.workspaceRoot);
   }
   return receipts;
 }
@@ -539,6 +542,13 @@ async function runSelectedLeaves(options: RunAcceptanceTreeLeavesOptions): Promi
     }
   }
 
+  // A later measurement can change a previous metric's files on either arm.
+  const measured = new Set(executedMetricIds);
+  for (const metric of options.tree.metrics) {
+    if (!metric.validation_files || !measured.has(metric.id)) continue;
+    await requireLeafFiles(metric, options.workspaceRoot);
+    if (distinctBaselineCwd) await requireLeafFiles(metric, distinctBaselineCwd);
+  }
   return {
     candidate_ref: options.candidateRef,
     gate_results: gateResults,

@@ -52,4 +52,27 @@ example : (step fixed (.run [(0, 11), (1, 20)] fixed.pins fixed.pins true)).pass
 example : (step fixed (.run fixed.pins [(0, 10), (1, 21)] fixed.pins true)).passed = false := by decide
 example : (step fixed (.run fixed.pins fixed.pins fixed.pins true)).passed = true := by decide
 example : (step fixed (.run fixed.pins fixed.pins [] true)).passed = false := by decide
+
+-- Group observations by workspace. Interleaving is immaterial because both
+-- arms use the same immutable declaration throughout the measurement.
+structure Arm where
+  samples : List (Pins × Pins)
+  final : Pins
+
+def matchesPins (p : Pins) (a : Arm) : Bool :=
+  a.samples.all (fun s => s.1 == p && s.2 == p) && a.final == p
+
+def canPublish (p : Pins) (candidate : Arm) (baseline : Option Arm) : Bool :=
+  matchesPins p candidate && baseline.all (matchesPins p)
+
+def Stable (p : Pins) (a : Arm) : Prop :=
+  (∀ s ∈ a.samples, s.1 = p ∧ s.2 = p) ∧ a.final = p
+
+theorem publish_iff (p : Pins) (c : Arm) (b : Option Arm) :
+    canPublish p c b = true ↔ Stable p c ∧ ∀ a, b = some a → Stable p a := by
+  cases b <;> simp [canPublish, matchesPins, Stable, List.all_eq_true]
+
+example (p : Pins) : canPublish p ⟨[(p, p)], p⟩ none = true := by simp [publish_iff, Stable]
+example : canPublish fixed.pins ⟨[(fixed.pins, fixed.pins)], fixed.pins⟩
+    (some ⟨[(fixed.pins, []), (fixed.pins, fixed.pins)], fixed.pins⟩) = false := by decide
 end AcceptanceGateFiles

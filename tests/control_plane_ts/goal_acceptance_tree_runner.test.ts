@@ -321,3 +321,40 @@ test("runAcceptanceTreeLeaves enforces two-arm baseline preconditions before rec
     await rm(scratch, { recursive: true, force: true });
   }
 });
+
+test("a pinned yardstick survives draft replacement, each sample and later measurements", async t => {
+  const scratch = await mkdtemp(join(tmpdir(), "metric-pins-"));
+  t.after(() => rm(scratch, {recursive: true, force: true}));
+  const root = join(scratch, "candidate");
+  const baseline = join(scratch, "baseline");
+  await Promise.all([mkdir(root), mkdir(baseline)]);
+  const sha256 = (await import("node:crypto")).createHash("sha256").update("10").digest("hex");
+  const validation_files = [{path: "scale", sha256}];
+  const base = {goal_id: "scale", objective: "Measure latency"};
+  const metric = {id: "speed", metric: "speed", unit: "ms", higher_is_better: false,
+    measure_argv: [process.execPath, "-e", "console.log(1)"]};
+  const pinned = {...metric, validation_files};
+  const tree = bootstrapAcceptanceTree({...base, metrics: [pinned]});
+  const free = bootstrapAcceptanceTree({...base, metrics: [metric]});
+  assert.notEqual(tree.digest, free.digest);
+  assert.equal(free.digest, bootstrapAcceptanceTree({...base, metrics: [{...metric, validation_files: []}]}).digest);
+  for (const patch of [
+    {remove_metric_ids: ["speed"], upsert_metrics: [metric]},
+    {upsert_metrics: [{id: "speed", validation_files: []}]},
+  ]) {
+    const edit = evolveAcceptanceTree(tree, patch, "agent");
+    assert.equal(edit.status, "owner_gate_required");
+    assert.deepEqual(edit.tree.metrics, tree.metrics);
+  }
+  // ABBA would restore both files by the end of the round.
+  const change = "const fs=require('node:fs');" +
+    "fs.writeFileSync('scale',fs.readFileSync('scale','utf8')==='10'?'20':'10');console.log(1)";
+  const writer = {...metric, id: "writer", measure_argv: [process.execPath, "-e", change]};
+  const options = {workspaceRoot: root, baselineWorkspaceRoot: baseline, candidateRef: "new"};
+  for (const metrics of [[{...writer, validation_files}], [pinned, {...writer,
+    measure_argv: [process.execPath, "-e", "require('node:fs').writeFileSync('scale','20');console.log(1)"]}]]) {
+    for (const cwd of [root, baseline]) await writeFile(join(cwd, "scale"), "10");
+    await assert.rejects(runAcceptanceTreeLeaves({...options,
+      tree: bootstrapAcceptanceTree({...base, metrics})}), /declared baseline/);
+  }
+});

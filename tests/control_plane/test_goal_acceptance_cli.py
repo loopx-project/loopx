@@ -825,3 +825,42 @@ def test_run_tree_keeps_explicit_baseline_gate_inputs_fixed(acceptance_goal, cha
     assert held["pending_owner_gate"]["violations"][0]["code"] == "gate_check_rewritten"
     assert held["gates"] == fixed["goal_acceptance_contract"]["acceptance_tree"]["gates"]
     assert held["gates"][0]["validation_files"] == pins
+
+
+def test_run_tree_requires_same_measurement_files_in_both_arms(acceptance_goal):
+    project, document, cli, _ = acceptance_goal
+    baseline = project.parent / "baseline"
+    baseline.mkdir()
+    script = "from pathlib import Path\nprint(Path('scale').read_text())\n"
+    files = {"measure.py": script, "scale": "10"}
+    for root in (project, baseline):
+        for name, value in files.items():
+            (root / name).write_text(value)
+    pins = [{"path": k, "sha256": hashlib.sha256(v.encode()).hexdigest()} for k, v in files.items()]
+    document.write_text(json.dumps({"objective": "Keep the measurement method fixed.",
+        "metrics": [{"id": "speed", "metric": "latency", "unit": "ms", "higher_is_better": False,
+                     "measure_argv": [sys.executable, "measure.py"], "validation_files": pins}]}))
+    revision = cli("inspect")[1]["provider_revision"]
+    code, boot = cli("bootstrap-tree", "--document", str(document), "--agent-id", "agent-a",
+                     "--expected-provider-revision", revision, "--operation-id", "setup", "--execute")
+    assert code == 0, boot
+
+    def run(op):
+        return cli("run-tree", "--candidate-ref", op, "--baseline-cwd", str(baseline),
+                   "--agent-id", "agent-a", "--expected-provider-revision", boot["provider_revision"],
+                   "--operation-id", op, "--execute")
+
+    for op, path in [("baseline", baseline / "scale"), ("candidate", project / "measure.py")]:
+        path.write_text("20" if op == "baseline" else "print(1)")
+        code, drift = run(op)
+        assert code == 1, drift
+        assert "declared baseline" in str(drift)
+        current = cli("inspect")[1]
+        assert current["provider_revision"] == boot["provider_revision"]
+        assert current["goal_acceptance_contract"]["acceptance_tree"] == boot["goal_acceptance_contract"]["acceptance_tree"]
+        path.write_text(files[path.name])
+    code, accepted = run("unchanged")
+    assert code == 0, accepted
+    metric = accepted["goal_acceptance_contract"]["acceptance_tree"]["metrics"][0]
+    assert metric["validation_files"] == pins
+    assert metric["history"][-1]["candidate_ref"] == "unchanged"

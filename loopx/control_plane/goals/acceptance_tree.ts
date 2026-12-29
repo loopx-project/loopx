@@ -194,6 +194,7 @@ export interface MetricNode extends JsonObject {
   prerequisite_gate_ids: string[];
   runner_strategy: MetricRunnerStrategy;
   measure_argv?: string[] | null;
+  validation_files?: ReturnType<typeof validationFiles>;
   timeout_seconds?: number;
   sealed_holdout_ref: string | null;
   added_by?: GateNodeOrigin;
@@ -809,6 +810,8 @@ export function normalizeMetricNode(
     "invalid MetricNode runner_strategy",
   );
   const measureArgv = normalizeCheckArgv(raw.measure_argv);
+  const files = raw.validation_files === undefined ? [] : validationFiles(raw.validation_files);
+  treeRequire(!files.length || measureArgv !== null, "validation_files require an executable metric");
   const timeoutRaw = raw.timeout_seconds ?? 30;
   treeRequire(
     typeof timeoutRaw === "number" &&
@@ -855,6 +858,7 @@ export function normalizeMetricNode(
     primary: raw.primary !== false,
     prerequisite_gate_ids: prereqSet,
     runner_strategy: strategy as MetricRunnerStrategy,
+    ...(files.length ? {validation_files: files} : {}),
     ...(measureArgv !== null
       ? { measure_argv: measureArgv, timeout_seconds: timeoutRaw }
       : {}),
@@ -951,6 +955,24 @@ function computeMilestoneStatus(
   return "cold_start_ready";
 }
 
+function metricBasis(m: MetricNode) {
+  return {
+    id: m.id,
+    metric: m.metric,
+    unit: m.unit,
+    higher_is_better: m.higher_is_better,
+    primary: m.primary,
+    ...(m.composition ? { composition: m.composition } : {}),
+    prerequisite_gate_ids: m.prerequisite_gate_ids,
+    sealed_holdout_ref: m.sealed_holdout_ref,
+    ...(m.added_by !== undefined && m.added_by !== "cold_start"
+      ? { added_by: m.added_by }
+      : {}),
+    ...(m.measure_argv ? {measure_argv: m.measure_argv, timeout_seconds: m.timeout_seconds ?? 30} : {}),
+    ...(m.validation_files ? {validation_files: m.validation_files} : {}),
+  };
+}
+
 function gateBasis(g: GateNode) {
   return {id: g.id, check_argv: g.check_argv, timeout_seconds: g.timeout_seconds, threshold: g.threshold,
     sealed_holdout_ref: g.sealed_holdout_ref, external_pack_id: g.external_pack_id,
@@ -966,22 +988,7 @@ function acceptanceBasisDigest(fields: {
     schema_version: GOAL_ACCEPTANCE_TREE_SCHEMA,
     goal_id: fields.goal_id,
     gates: fields.gates.map(gateBasis),
-    metrics: fields.metrics.map((m) => ({
-      id: m.id,
-      metric: m.metric,
-      unit: m.unit,
-      higher_is_better: m.higher_is_better,
-      primary: m.primary,
-      ...(m.composition ? { composition: m.composition } : {}),
-      prerequisite_gate_ids: m.prerequisite_gate_ids,
-      sealed_holdout_ref: m.sealed_holdout_ref,
-      ...(m.added_by !== undefined && m.added_by !== "cold_start"
-        ? { added_by: m.added_by }
-        : {}),
-      ...(m.measure_argv !== undefined && m.measure_argv !== null
-        ? { measure_argv: m.measure_argv, timeout_seconds: m.timeout_seconds ?? 30 }
-        : {}),
-    })),
+    metrics: fields.metrics.map(metricBasis),
   });
 }
 
@@ -1003,24 +1010,11 @@ function treeContentDigest(fields: {
       : {}),
     gates: fields.gates.map(g => ({...gateBasis(g), title: g.title, tier: g.tier, added_by: g.added_by})),
     metrics: fields.metrics.map((m) => ({
-      id: m.id,
+      ...metricBasis(m),
       title: m.title,
-      metric: m.metric,
-      unit: m.unit,
-      higher_is_better: m.higher_is_better,
+      runner_strategy: m.runner_strategy,
       ...(m.theoretical_bound !== undefined && m.theoretical_bound !== null
         ? { theoretical_bound: m.theoretical_bound }
-        : {}),
-      primary: m.primary,
-      ...(m.composition ? { composition: m.composition } : {}),
-      prerequisite_gate_ids: m.prerequisite_gate_ids,
-      runner_strategy: m.runner_strategy,
-      sealed_holdout_ref: m.sealed_holdout_ref,
-      ...(m.added_by !== undefined && m.added_by !== "cold_start"
-        ? { added_by: m.added_by }
-        : {}),
-      ...(m.measure_argv !== undefined && m.measure_argv !== null
-        ? { measure_argv: m.measure_argv, timeout_seconds: m.timeout_seconds ?? 30 }
         : {}),
     })),
   });
@@ -1364,7 +1358,7 @@ export function evolveAcceptanceTree(
   const origin: GateNodeOrigin = isOwner ? "owner" : "agent_tightening";
   const treeUnmeasured = isTreeCompletelyUnmeasured(current);
   const isUnpinnedTurnZeroDraftMetric = (m: MetricNode): boolean =>
-    treeUnmeasured && (m.added_by ?? "cold_start") !== "owner";
+    treeUnmeasured && !m.validation_files?.length && (m.added_by ?? "cold_start") !== "owner";
   const violations: AcceptanceTreeRelaxationViolation[] = [];
 
   const gateMap = new Map<string, GateNode>(current.gates.map((g) => [g.id, g]));
@@ -1621,7 +1615,10 @@ export function evolveAcceptanceTree(
         knownGateIds,
         preservedOrigin,
       );
+      const pinsChanged = canonicalAuthoritySha256(existing.validation_files ?? []) !==
+        canonicalAuthoritySha256(probeMerged.validation_files ?? []);
       const definitionChanged =
+        pinsChanged ||
         JSON.stringify(probeMerged.composition) !== JSON.stringify(existing.composition) ||
         probeMerged.metric !== existing.metric ||
         probeMerged.unit !== existing.unit ||
@@ -1675,7 +1672,7 @@ export function evolveAcceptanceTree(
         violations.push({
           code: "primary_metric_redefined",
           subject: mid,
-          detail: `Redefining metric formula, unit, direction, or primary status on '${mid}' requires an Owner Gate.`,
+          detail: `Redefining metric formula, files, unit, direction, or primary status on '${mid}' requires an Owner Gate.`,
         });
       }
       if (
@@ -1693,14 +1690,14 @@ export function evolveAcceptanceTree(
       if (
         (!definitionChanged || isUnpinnedTurnZeroDraftMetric(existing)) &&
         existing.measure_argv != null &&
-        (existing.timeout_seconds !== merged.timeout_seconds ||
+        (pinsChanged || existing.timeout_seconds !== merged.timeout_seconds ||
           canonicalAuthoritySha256(existing.measure_argv) !==
             canonicalAuthoritySha256(merged.measure_argv ?? null))
       ) {
         violations.push({
           code: "metric_measure_rewritten",
           subject: mid,
-          detail: `Changing measure_argv or timeout_seconds on MetricNode '${mid}' requires an Owner Gate.`,
+          detail: `Changing measure_argv, validation_files or timeout_seconds on MetricNode '${mid}' requires an Owner Gate.`,
         });
       }
       if (
