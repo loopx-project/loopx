@@ -13,6 +13,7 @@ import {
   bootstrapGoalAcceptanceTree,
   createAcceptanceTreeReadArbiter,
   criterionStates,
+  requirementGateIds,
   gateCounts,
   displayStatus,
   mergeAcceptanceReadback,
@@ -1002,7 +1003,7 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onAskStew
   useEffect(() => setPending(null), [readback?.providerRevision, plan?.proposalId, writable]);
   const checks = contract?.checks ?? null;
   const outcomeReqs = (contract?.outcomes ?? []).flatMap(o => o.requirements);
-  const ownCriteria = checks ? criterionStates(checks).filter(c => !outcomeReqs.some(r => r.id === c.id && r.description === c.description)) : [];
+  const ownCriteria = checks ? criterionStates(checks) : [];
 
   const beginWrite = () => {
     const writeScope = scope;
@@ -1118,7 +1119,13 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onAskStew
   const showUnconfigured = !treeView && !plan && !checks && outcomeReqs.length === 0
     && !hasObservationContent;
   const region = useRef<HTMLElement>(null);
+  const requirement = focus && 'outcomeId' in focus
+    ? contract?.outcomes.find(out => out.id === focus.outcomeId)?.requirements.find(req => req.id === focus.requirementId)
+    : null;
+  const ids = requirementGateIds(contract?.outcomes ?? [], checks);
   const gateId = !contract?.acceptanceTree && focus && 'gateId' in focus ? focus.gateId : null;
+  const outcomeFocus = requirement ? ids.get(requirement) : gateId;
+  const checkFocus = gateId && !Array.from(ids.values()).includes(gateId) ? gateId : null;
   const gapIndex = focus && 'gap' in focus ? gaps.findIndex(gap => JSON.stringify(gap) === JSON.stringify(focus.gap)) : -1;
   useEffect(() => {
     if (!focus) return;
@@ -1130,7 +1137,7 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onAskStew
   return <section ref={region} tabIndex={focus ? -1 : undefined} className="goal-acceptance" aria-label={t('loopx.accept.title')} aria-busy={busy}>
     <div className="goal-acceptance-head">
       <h2>{t('loopx.accept.title')}</h2>
-      {checks ? <span className={`goal-accept-chip is-${displayStatus(checks)}`}>{statusWord(displayStatus(checks))}</span> : null}
+      {checks ? <span className={`goal-accept-chip is-${displayStatus(checks)}`}>{t('loopx.accept.checks')} · {statusWord(displayStatus(checks))}</span> : null}
       {writable && !contract?.acceptanceTree ? (
         <button
           type="button"
@@ -1143,6 +1150,10 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onAskStew
         </button>
       ) : null}
     </div>
+    {!readback && !failed && observation?.coverage === 'unavailable'
+      ? <p className="goal-failure" role="alert">{t('loopx.accept.unavailable')}</p> : null}
+    {observation?.coverage === 'partial' && (observation.truncated || observation.missingSources.length > 0)
+      ? <p className="goal-acceptance-note">{t('loopx.home.partialAcceptance')}</p> : null}
     {failed && treeView ? <p className="goal-failure" role="alert">
       {t('loopx.accept.unavailable')} <button type="button" className="ghost" onClick={() => reload({ allowEmptyTree: true })}>{t('common.retry')}</button>
     </p> : null}
@@ -1173,7 +1184,7 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onAskStew
     ) : null}
 
     {contract && contract.outcomes.length > 0 ? (
-      <GoalOutcomesTree outcomes={contract.outcomes} focusGateId={gateId} />
+      <GoalOutcomesTree outcomes={contract.outcomes} focusGateId={outcomeFocus} gateIds={ids} />
     ) : null}
 
     {plan ? <div className="goal-accept-plan">
@@ -1191,7 +1202,7 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onAskStew
     {checks ? <div className="goal-accept-checks">
       <h3>{t('loopx.accept.checks')}</h3>
       {ownCriteria.length ? <><p>{checks.objective}</p>
-      <ul>{ownCriteria.map(c => <li key={c.id} tabIndex={c.id === gateId ? -1 : undefined}>
+      <ul>{ownCriteria.map(c => <li key={c.id} tabIndex={c.id === checkFocus ? -1 : undefined}>
         <span className={`goal-accept-chip is-${c.state}`}>{statusWord(c.state)}</span><span>{c.description}</span>
       </li>)}</ul></> : null}
       <details><summary>{t('loopx.accept.receipt')}</summary>
@@ -1228,7 +1239,7 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onAskStew
 
     {observation && observation.coverage !== 'unavailable' ? <div className="goal-accept-observation">
       {observation.nextAction ? <div><h3>{t('loopx.accept.next')}</h3><p>{observation.nextAction}</p></div> : null}
-      <h3>{t('loopx.accept.gaps', gaps.length)}</h3>
+      {gaps.length > 0 && <h3>{t('loopx.accept.gaps', gaps.length)}</h3>}
       {gaps.map((gap, i) => <div className="goal-accept-gap" key={i} tabIndex={i === gapIndex ? -1 : undefined}>
         <p>{gap.reason ?? t('loopx.accept.unknown')}</p>
         {gap.resolutionHint ? <p>{gap.resolutionHint}</p> : null}

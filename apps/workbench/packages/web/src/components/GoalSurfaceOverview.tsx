@@ -5,7 +5,7 @@ import { GoalConversationsList, type GoalConversationActions } from './GoalConve
 import type { GoalSurfaceDataModel } from '../a2ui/goal-surface';
 import type { SinceChangeItem } from '../a2ui/since-last-view';
 import { formatDateTime, formatNumber, t } from '../i18n';
-import { summarizeGateCandidateScope, summarizeOutcomeRequirements, type AcceptanceTreeView } from '../loopx/acceptance';
+import { criterionStates, summarizeGateCandidateScope, summarizeOutcomeRequirements, type AcceptanceTreeView } from '../loopx/acceptance';
 import type { LoopxGoalDetail, LoopxTodoItem } from '../loopx/goal-detail';
 import { isTaskDone } from '../loopx/tasks';
 import { goalHome, goalPulse, type HomeDestination, type HomeTarget } from '../loopx/goal-home';
@@ -20,7 +20,7 @@ import { isWritableCadenceThread } from '../loopx/automation-cadence';
 import type { LoopxGoal } from '../loopx/status';
 import { draftQuestion, GoalSource } from './GoalHome';
 import { GoalVerification } from './GoalAcceptance';
-import { GoalOutcomesTree } from './GoalOutcomesTree';
+import { GoalOutcomesTree, outcomeCheckLabels } from './GoalOutcomesTree';
 import { GoalHorizon, IdeaArt } from './GoalHomeArt';
 import type { GoalTurns } from './GoalInlineTurns';
 import { GoalArtifact, GoalItemActions } from './GoalItemActions';
@@ -328,6 +328,14 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
   const isOngoingGoal = Boolean(
     outcomeSummary && (outcomeSummary.totalOutcomes >= 2 || outcomeSummary.outcomesWithGaps > 0),
   );
+  // A fallback tree includes outcome rows. Only the configured criteria are
+  // technical checks in that view. Native trees keep their candidate metadata.
+  const contract = observation?.contract;
+  const fallback = contract && !contract.acceptanceTree && outcomes.length > 0;
+  const criteria = fallback && contract.checks ? criterionStates(contract.checks) : [];
+  const technical = fallback
+    ? criteria.length ? { passed: criteria.filter(c => c.state === 'accepted').length, total: criteria.length } : null
+    : acceptanceGates;
   const checks = acceptanceGates
     ? t('loopx.accept.tree.gatesSummary', acceptanceGates.passed, acceptanceGates.total) : null;
   const active = !!(activity || data.latestProgress || checks || outcomeSummary);
@@ -384,18 +392,19 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
                 outcomeSummary.agentSelfReportedMet > 0 && t('loopx.progress.dim.outcomesSelfReview', outcomeSummary.agentSelfReportedMet),
                 outcomeSummary.historicalMet > 0 && t('loopx.outcomes.historicalMet', outcomeSummary.historicalMet),
                 outcomeSummary.unknownBasisMet > 0 && t('loopx.outcomes.unknownBasisMet', outcomeSummary.unknownBasisMet),
+                ...outcomeCheckLabels(outcomeSummary).map(item => item.label),
                 outcomeSummary.unverified > 0 && t('loopx.progress.dim.outcomesUnverified', outcomeSummary.unverified),
               ].filter(Boolean).join(' · ') || t('loopx.outcomes.summaryLine', outcomeSummary.totalOutcomes, outcomeSummary.totalRequirements)}
             </span>
           </div>
-          {acceptanceGates && (
-            <div className="gs-dimension" data-dimension="technical" data-mismatch={gateScope?.hasBasisMismatch || undefined}>
+          {technical && (
+            <div className="gs-dimension" data-dimension="technical" data-mismatch={(!fallback && gateScope?.hasBasisMismatch) || undefined}>
               <span className="gs-dim-label">{t('loopx.progress.dim.technical')}</span>
-              <strong className="gs-dim-value">{`${acceptanceGates.passed}/${acceptanceGates.total}`}</strong>
+              <strong className="gs-dim-value">{`${technical.passed}/${technical.total}`}</strong>
               <span className="gs-dim-meta">
-                {gateScope?.passedCount
+                {!fallback && gateScope?.passedCount
                   ? `${passedCandidateLabel(gateScope)}${gateScope.hasBasisMismatch ? ` · ${t('loopx.progress.dim.basisMismatch')}` : ` · ${t('loopx.progress.dim.historicalOnly')}`}`
-                  : checks}
+                  : fallback ? contract.checks?.objective || t('loopx.accept.checks') : checks}
               </span>
             </div>
           )}

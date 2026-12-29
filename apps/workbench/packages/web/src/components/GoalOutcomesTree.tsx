@@ -9,12 +9,14 @@ import {
   type AcceptanceStatus,
   type Outcome,
   type OutcomeRequirement,
+  type OutcomeRequirementsSummary,
   type VerificationLayer,
 } from '../loopx/acceptance';
 import { IconAlertTriangle, IconCheckCircle, IconChevron, IconSearch } from './icons';
 
 export interface GoalOutcomesTreeProps {
   outcomes: readonly Outcome[];
+  gateIds?: ReadonlyMap<OutcomeRequirement, string>;
   focusGateId?: string | null;
   /** Compact overview mode shows at most 3 prioritized open outcomes and collapses the rest. */
   compact?: boolean;
@@ -23,6 +25,18 @@ export interface GoalOutcomesTreeProps {
 }
 
 const COMPACT_DEFAULT_ROWS = 3;
+
+export function outcomeCheckLabels(counts: OutcomeRequirementsSummary) {
+  return (['held', 'partial', 'stale'] as const)
+    .filter(state => counts[state] > 0)
+    .map(state => ({ state, label: t(`loopx.accept.status.${state}`) + ' (' + counts[state] + ')' }));
+}
+
+function CheckBadges({ counts }: { counts: OutcomeRequirementsSummary }) {
+  return outcomeCheckLabels(counts).map(({ state, label }) => (
+    <span key={state} className={`goal-accept-chip is-${state}`}>{label}</span>
+  ));
+}
 
 function layerChipTone(layer: VerificationLayer): AcceptanceStatus {
   if (layer === 'accepted') return 'accepted';
@@ -54,16 +68,18 @@ function layerLabel(layer: VerificationLayer): string {
 
 function OutcomeRow({
   outcome,
+  gateIds,
   focusGateId,
   onOpenTask,
 }: {
   outcome: Outcome;
+  gateIds?: ReadonlyMap<OutcomeRequirement, string>;
   focusGateId?: string | null;
   onOpenTask?: (todoId: string) => void;
 }) {
   const counts = useMemo(() => summarizeOutcomeRequirements([outcome]), [outcome]);
   const pending = counts.totalRequirements - counts.failed - counts.accepted;
-  const hasFocus = Boolean(focusGateId && outcome.requirements.some(req => req.id === focusGateId));
+  const hasFocus = Boolean(focusGateId && outcome.requirements.some(req => (gateIds?.get(req) ?? req.id) === focusGateId));
   const workItems = outcome.workItems ?? [];
   const linkedTodoIds = outcome.todoIds ?? [];
 
@@ -77,7 +93,7 @@ function OutcomeRow({
         key={req.id}
         className="goal-outcome-req"
         data-layer={layer}
-        tabIndex={req.id === focusGateId ? -1 : undefined}
+        tabIndex={(gateIds?.get(req) ?? req.id) === focusGateId ? -1 : undefined}
       >
         <div className="goal-outcome-req-head">
           <span className={`goal-accept-chip is-${chipTone}`} data-verification-layer={layer}>
@@ -136,8 +152,9 @@ function OutcomeRow({
           {counts.agentSelfReportedMet > 0 && (
             <span className="goal-outcome-tag">{t('loopx.outcomes.countSelfReview', counts.agentSelfReportedMet)}</span>
           )}
-          {pending > 0 && (
-            <span className="goal-accept-chip is-unverified">{t('loopx.outcomes.countUnverified', pending)}</span>
+          <CheckBadges counts={counts} />
+          {counts.unverified > 0 && (
+            <span className="goal-accept-chip is-unverified">{t('loopx.outcomes.countUnverified', counts.unverified)}</span>
           )}
           {counts.accepted > 0 && (
             <span className="goal-accept-chip is-accepted">
@@ -198,6 +215,7 @@ function OutcomeRow({
  */
 export function GoalOutcomesTree({
   outcomes,
+  gateIds,
   focusGateId = null,
   compact = false,
   onOpenAcceptance,
@@ -252,6 +270,7 @@ export function GoalOutcomesTree({
               {t('loopx.outcomes.countFailed', summary.failed)}
             </span>
           )}
+          <CheckBadges counts={summary} />
           {summary.unverified > 0 && (
             <span className="goal-accept-chip is-unverified">
               {t('loopx.outcomes.countUnverified', summary.unverified)}
@@ -264,9 +283,9 @@ export function GoalOutcomesTree({
           )}
           {summary.historicalMet > 0 && <span className="goal-outcome-tag">{t('loopx.outcomes.historicalMet', summary.historicalMet)}</span>}
           {summary.unknownBasisMet > 0 && <span className="goal-outcome-tag">{t('loopx.outcomes.unknownBasisMet', summary.unknownBasisMet)}</span>}
-          {summary.accepted > 0 && (
-            <span className="goal-accept-chip is-accepted">
-              <IconCheckCircle size={12} />
+          {summary.totalRequirements > 0 && (
+            <span className={summary.accepted > 0 ? 'goal-accept-chip is-accepted' : 'goal-accept-chip is-unverified'}>
+              {summary.accepted > 0 && <IconCheckCircle size={12} />}
               {t('loopx.outcomes.countAccepted', summary.accepted, summary.totalRequirements)}
             </span>
           )}
@@ -317,7 +336,7 @@ export function GoalOutcomesTree({
                 <OutcomeRow
                   key={outcome.id}
                   outcome={outcome}
-                  focusGateId={focusGateId}
+                  gateIds={gateIds} focusGateId={focusGateId}
                   onOpenTask={onOpenTask}
                 />
               ))}
@@ -343,7 +362,8 @@ export function GoalOutcomesTree({
           )}
 
           {verifiedOutcomes.length > 0 && (
-            <details className="goal-outcomes-verified" data-testid="goal-outcomes-verified-group">
+            <details className="goal-outcomes-verified" data-testid="goal-outcomes-verified-group"
+              open={verifiedOutcomes.some(out => out.requirements.some(req => (gateIds?.get(req) ?? req.id) === focusGateId)) || undefined}>
               <summary>
                 <IconChevron size={13} />
                 <span>{t('loopx.outcomes.verifiedGroup', verifiedOutcomes.length)}</span>
@@ -353,7 +373,7 @@ export function GoalOutcomesTree({
                   <OutcomeRow
                     key={outcome.id}
                     outcome={outcome}
-                    focusGateId={focusGateId}
+                    gateIds={gateIds} focusGateId={focusGateId}
                     onOpenTask={onOpenTask}
                   />
                 ))}

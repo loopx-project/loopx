@@ -56,6 +56,7 @@ export interface Receipt { operationId: string; contractRevision: number; contra
 
 /** Checks the owner configured. Absent when only the default outcome requirements exist. */
 export interface Checks {
+  outcomeId?: string;
   revision: number;
   digest: string;
   objective: string;
@@ -382,43 +383,57 @@ export function outcomesForTodo(outcomes: readonly Outcome[], todoId: string): O
   );
 }
 
+/** A check may narrow an existing positive result only within its declared outcome.
+ * Core owns work coverage. A matching technical pass cannot promote a requirement. */
+function boundCriterion(outcome: Outcome, req: OutcomeRequirement, checks: Checks | null) {
+  return checks?.outcomeId === outcome.id && req.description
+    ? checks.criteria.find(c => c.id === req.id && c.description === req.description)
+    : undefined;
+}
+
+/** Share fallback IDs between the overview gates and the detail focus target.
+ * Native IDs exclude '/', so scoped display IDs cannot shadow an owner gate. */
+export function requirementGateIds(outcomes: readonly Outcome[], checks: Checks | null) {
+  const seen = new Set(checks?.criteria.map(c => c.id));
+  const repeated = new Set<string>();
+  for (const out of outcomes) {
+    for (const req of out.requirements) {
+      if (seen.has(req.id)) repeated.add(req.id);
+      seen.add(req.id);
+    }
+  }
+  const ids = new Map<OutcomeRequirement, string>();
+  for (const out of outcomes) {
+    for (const req of out.requirements) {
+      const scoped = repeated.has(req.id) && !boundCriterion(out, req, checks);
+      ids.set(req, scoped ? out.id + '/' + req.id : req.id);
+    }
+  }
+  return ids;
+}
+
 /** Unified AcceptanceTree read model: prefers native `acceptance_tree` and seamlessly projects legacy checks/outcomes into compact `GateNodeView`s so UI renders a single unified model. */
 export function resolveAcceptanceTreeView(contract: Contract | null | undefined): AcceptanceTreeView | null {
   if (!contract) return null;
   if (contract.acceptanceTree) return contract.acceptanceTree;
-  const gates: GateNodeView[] = [];
-  const seen = new Set<string>();
-  if (contract.checks) {
-    for (const c of criterionStates(contract.checks)) {
-      seen.add(c.id);
-      gates.push({
-        id: c.id,
-        title: c.description || c.id,
-        tier: 'default_on',
-        verdict: c.state === 'accepted' ? 'passed' : c.state === 'failed' ? 'failed' : 'unverified',
-        thresholdLabel: null,
-        counterexampleRef: null,
-        sealedHoldout: false,
-        externalPackId: null,
-        addedBy: 'owner',
-      });
-    }
-  }
+  const checks = contract.checks;
+  const criteria = checks ? criterionStates(checks) : [];
+  const gates = criteria.map(c => fallbackGate(c.id, c.description || c.id, c.state, 'owner'));
+  const byId = new Map(gates.map(g => [g.id, g]));
+  const ids = requirementGateIds(contract.outcomes, checks);
+  const shared = new Set<string>();
+  for (const [req, id] of ids) if (id !== req.id) shared.add(req.id);
   for (const out of contract.outcomes) {
     for (const req of out.requirements) {
-      if (seen.has(req.id)) continue;
-      seen.add(req.id);
-      gates.push({
-        id: req.id,
-        title: req.description || req.id,
-        tier: 'default_on',
-        verdict: req.status === 'accepted' ? 'passed' : req.status === 'failed' ? 'failed' : 'unverified',
-        thresholdLabel: null,
-        counterexampleRef: null,
-        sealedHoldout: false,
-        externalPackId: null,
-        addedBy: 'cold_start',
-      });
+      const id = ids.get(req)!;
+      const gate = byId.get(id);
+      const label = req.description || req.id;
+      if (gate) {
+        if (gate.verdict === 'passed') gate.verdict = gateVerdict(req.status);
+        if (shared.has(req.id)) gate.title = out.id + ' · ' + label;
+        continue;
+      }
+      gates.push(fallbackGate(id, id === req.id ? label : out.id + ' · ' + label, req.status, 'cold_start'));
     }
   }
   if (gates.length === 0) return null;
@@ -437,17 +452,36 @@ export function resolveAcceptanceTreeView(contract: Contract | null | undefined)
   };
 }
 
+function gateVerdict(state: AcceptanceStatus): GateNodeView['verdict'] {
+  return state === 'accepted' ? 'passed' : state === 'failed' ? 'failed' : 'unverified';
+}
+
+function fallbackGate(id: string, title: string, state: AcceptanceStatus, addedBy: GateNodeView['addedBy']): GateNodeView {
+  return {
+    id, title, addedBy, tier: 'default_on',
+    verdict: gateVerdict(state),
+    thresholdLabel: null, counterexampleRef: null, sealedHoldout: false, externalPackId: null,
+  };
+}
+
 /** The contract as the owner supplies it; `{}` (nothing declared) is a contract with nothing in it, not an error. */
 export function parseContract(raw: unknown): Contract | null {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
   const c = record(raw);
   const outcomes = parseOutcomes(c.outcome_requirements);
+  if (record(c.outcome_requirements).current_lifetime === false) {
+    for (const out of outcomes) {
+      for (const req of out.requirements) if (req.status === 'accepted') req.status = 'stale';
+    }
+  }
   const acceptanceTree = parseAcceptanceTree(c.acceptance_tree);
   let checks: Checks | null = null;
   if (Array.isArray(c.criteria)) {
     const v = record(c.verification);
     const scope = record(c.scope).kind;
+    const outcomeId = text(c.outcome_id);
     checks = {
+      ...(outcomeId ? { outcomeId } : {}),
       revision: Number(c.revision ?? 0), digest: String(c.digest ?? ''), objective: text(c.objective) ?? '', status: status(c.status),
       scope: scope === 'goal' || scope === 'all_advancement' || scope === 'selected_work' ? scope : null,
       criteria: c.criteria.map(item => {
@@ -460,6 +494,16 @@ export function parseContract(raw: unknown): Contract | null {
         results: list(v.results).map(r => { const x = record(r); return { criterionId: String(x.criterion_id ?? ''), passed: x.passed === true, exitCode: typeof x.exit_code === 'number' ? x.exit_code : null }; }),
       } : null,
     };
+  }
+  if (checks?.outcomeId) {
+    const states = new Map(criterionStates(checks).map(row => [row.id, row.state]));
+    for (const outcome of outcomes) {
+      if (outcome.id !== checks.outcomeId) continue;
+      for (const req of outcome.requirements) {
+        if (req.status !== 'accepted') continue;
+        req.status = boundCriterion(outcome, req, checks) ? states.get(req.id) ?? 'unverified' : 'unverified';
+      }
+    }
   }
   return {
     lifecycleState: text(c.lifecycle_state),
@@ -484,7 +528,7 @@ export function parseObservation(raw: unknown): Observation | null {
     guards: list(o.guards).map(g => { const x = record(g); return { reason: text(x.reason), evidenceRequired: text(x.evidence_required), scope: text(x.decision_scope), todoId: text(x.todo_id) }; }),
     nextAction: text(o.next_action),
     historicalCount: list(o.historical_progress).length,
-    contract: parseContract(o.goal_acceptance_contract),
+    contract: o.coverage === 'unavailable' ? null : parseContract(o.goal_acceptance_contract),
   };
 }
 
@@ -494,7 +538,8 @@ export function parseObservation(raw: unknown): Observation | null {
  */
 export function criterionStates(checks: Checks): Array<Criterion & { state: AcceptanceStatus }> {
   const receipt = checks.receipt;
-  const same = receipt?.contractRevision === checks.revision && receipt.contractDigest === checks.digest;
+  const same = checks.revision > 0 && !!checks.digest && receipt?.contractRevision === checks.revision
+    && receipt.contractDigest === checks.digest;
   const results = new Map(receipt?.results.map(r => [r.criterionId, r.passed]));
   return checks.criteria.map(c => {
     let state: AcceptanceStatus = 'unverified';
@@ -521,6 +566,7 @@ export function displayStatus(checks: Checks): AcceptanceStatus {
   if (states.includes('failed')) return 'failed';
   if (states.includes('stale')) return 'stale';
   if (states.includes('unverified')) return 'unverified';
+  if (states.includes('partial')) return 'partial';
   return checks.status;
 }
 

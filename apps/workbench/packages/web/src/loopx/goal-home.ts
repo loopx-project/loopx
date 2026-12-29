@@ -17,7 +17,7 @@ export type HomeScene = 'start' | 'decision' | 'work' | 'observation' | 'review'
 
 export interface HomeTarget {
   task?: Pick<TodoDetail, 'todoId' | 'role'>;
-  acceptance?: { gateId: string } | { ownerId: string } | { gap: Gap };
+  acceptance?: { outcomeId: string; requirementId: string } | { gateId: string } | { ownerId: string } | { gap: Gap };
 }
 
 export interface GoalPulseTurn {
@@ -267,7 +267,8 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
       ?? topUnmetOutcome.requirements.find(req => req.status !== 'accepted');
     if (unmetReq && distinct(topUnmetOutcome.objective || unmetReq.description)) {
       add('outcome:' + topUnmetOutcome.id, topUnmetOutcome.objective || unmetReq.description,
-        unmetReq.description || t('loopx.home.gap'), 'acceptance', check, unmetReq.description);
+        unmetReq.description || t('loopx.home.gap'), 'acceptance', check, unmetReq.description, undefined,
+        { acceptance: { outcomeId: topUnmetOutcome.id, requirementId: unmetReq.id } });
     }
   }
   if (!delivery || delivery.secondary) {

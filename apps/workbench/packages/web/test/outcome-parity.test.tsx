@@ -1,0 +1,166 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import * as React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { GoalAcceptance } from '../src/components/GoalAcceptance';
+import { GoalSurfaceOverview } from '../src/components/GoalSurfaceOverview';
+import { GoalItemActions } from '../src/components/GoalItemActions';
+import { t } from '../src/i18n';
+import {
+  mergeAcceptanceReadback, parseObservation, prioritizeOutcomes, resolveAcceptanceTreeView, summarizeOutcomeRequirements,
+} from '../src/loopx/acceptance';
+import { parseGoalDetail } from '../src/loopx/goal-detail';
+import { goalHome } from '../src/loopx/goal-home';
+import { deriveGoalDistance } from '../src/loopx/goal-progress';
+import type { LoopxGoal } from '../src/loopx/status';
+
+Object.assign(globalThis, { React });
+const goalId = 'guide';
+const detail = parseGoalDetail({ goal_filter: goalId, attention_queue: { items: [{ goal_id: goalId }] } }, goalId)!;
+
+function example({ reverse = false, sameText = true, owner = 'web', revision = 7, status = 'accepted',
+  digest = 'current', lifetime = true, covered = true, missing = false, coverage = 'partial', todo = null, oracle = 'current', scoped = true,
+}: { reverse?: boolean; sameText?: boolean; owner?: string; status?: string; revision?: number; missing?: boolean;
+  digest?: string; lifetime?: boolean; covered?: boolean; coverage?: string; todo?: string | null; oracle?: string; scoped?: boolean } = {}) {
+  const outcomes = ['web', 'print'].map(id => ({
+    id, owner_agent_id: id + '-editor', objective: 'Review ' + id,
+    requirements: [{ id: 'export', description: id === owner || sameText ? 'Open export' : 'Read appendix',
+      status: id === owner && covered ? 'accepted' : 'unverified' }],
+    work: [{ todo_id: 'prepare-' + id, status: 'done' }],
+  }));
+  const acceptance = parseObservation({
+    schema_version: 'goal_acceptance_observation_projection_v0', goal_id: goalId, coverage,
+    missing_sources: ['history'], truncated: true,
+    goal_acceptance_contract: {
+      outcome_id: scoped ? owner : undefined, revision: 7, digest: 'current', status, scope: { kind: 'goal' },
+      criteria: [{ id: 'export', description: 'Open export', oracle: { state: oracle } }],
+      verification: missing ? null : { operation_id: 'run', contract_revision: revision, contract_digest: digest,
+        todo_id: todo, results: [{ criterion_id: 'export', passed: true }] },
+      outcome_requirements: { current_lifetime: lifetime, outcomes: reverse ? outcomes.reverse() : outcomes },
+    },
+  })!;
+  const goal: LoopxGoal = { goalId, title: 'Guide', objective: 'Ship both editions', agents: [], parentId: null,
+    status: 'active', activationState: 'active', updatedAt: null, lifecyclePhase: null, acceptance };
+  const reader = { goal, tree: resolveAcceptanceTreeView(acceptance.contract), agents: [], onOpen() {}, onSelectConversation() {}, onNewConversation() {} };
+  const overview = () => renderToStaticMarkup(
+    <GoalItemActions.Provider value={null}>
+      <GoalSurfaceOverview reader={reader} detail={detail} data={{ goal: { id: goalId, title: goal.title } }}>
+        {null}
+      </GoalSurfaceOverview>
+    </GoalItemActions.Provider>,
+  );
+  const contract = acceptance.contract!;
+  const tree = resolveAcceptanceTreeView(contract)!;
+  const home = goalHome(detail, goal, tree);
+  const distance = deriveGoalDistance({ detail, goal, tree });
+  const render = (gateId: string) => renderToStaticMarkup(
+    <GoalAcceptance token={undefined} goal={goal} readOnly focus={{ gateId }} />,
+  );
+  return { goal, home, distance, tree, contract, render, overview };
+}
+
+test('same local id never transfers a receipt, including identical text and reordered outcomes', () => {
+  for (const reverse of [true, false]) for (const sameText of [true, false]) for (const owner of ['web', 'print']) {
+    const { contract, tree, home, render, distance, overview } = example({ reverse, sameText, owner });
+    const other = owner === 'web' ? 'print' : 'web';
+    const pending = tree.gates.find(g => g.verdict === 'unverified')!;
+    assert.equal(pending.id, other + '/export');
+    const link = home.directions.find(d => d.title === 'Review ' + other)?.acceptance;
+    assert.deepEqual(link, { outcomeId: other, requirementId: 'export' });
+    const screen = overview();
+    assert.ok(screen.includes(t('loopx.progress.dim.outcomesSummary', 1, 2)));
+    assert.match(screen, /data-dimension="technical"[^>]*>.*?<strong[^>]*>1\/1<\/strong>/);
+    assert.ok(screen.includes(t('loopx.home.partialAcceptance')));
+    assert.equal(distance.reached, false);
+    assert.equal(prioritizeOutcomes(contract.outcomes)[0].id, other);
+    const html = render(pending.id);
+    assert.ok(html.includes(t('loopx.outcomes.countAccepted', 1, 2)));
+    assert.ok(!html.includes(t('loopx.outcomes.countAccepted', 2, 2)));
+    assert.equal(html.match(/data-layer="accepted"/g)?.length, 1);
+    assert.equal(html.match(/data-layer="unverified"/g)?.length, 1);
+    assert.match(html, new RegExp('data-testid="goal-outcome-' + other + '"[^>]*open='));
+    assert.equal(html.match(/tabindex="-1" class="goal-outcome-req"|class="goal-outcome-req"[^>]*tabindex="-1"/g)?.length, 1);
+    assert.ok(!html.includes(t('loopx.accept.gaps', 0)));
+    assert.ok(html.includes(other + '-editor'));
+    assert.ok(!html.includes('bootstrap-acceptance-tree-btn'));
+  }
+});
+
+test('stale, missing and task-only checks cannot upgrade either outcome', () => {
+  for (const options of [{ revision: 6 }, { digest: 'old' }, { lifetime: false }, { covered: false }, { missing: true }, { todo: 'prepare-web' }, { oracle: 'stale' }]) {
+    const { contract, render, distance } = example(options);
+    assert.equal(summarizeOutcomeRequirements(contract.outcomes).accepted, 0);
+    assert.doesNotMatch(render('print/export'), /data-layer="accepted"/);
+    assert.equal(distance.reached, false);
+  }
+});
+
+test('unavailable reading keeps its warning and does not direct work from cached outcomes', () => {
+  const { home, distance, goal, render, overview } = example({ coverage: 'unavailable' });
+  assert.equal(distance.reached, false);
+  assert.equal(goal.acceptance?.truncated, true);
+  for (const view of [overview(), render('export')]) {
+    assert.ok(view.includes(t('loopx.accept.unavailable')));
+    assert.doesNotMatch(view, /data-layer="accepted"/);
+  }
+  assert.equal(home.directions.some(d => d.title === 'Review print'), false);
+});
+
+test('native checks and linked task completion do not certify an unmet outcome', () => {
+  const { goal, tree } = example();
+  const native = { ...tree, gates: [tree.gates[0]] };
+  const acceptance = { ...goal.acceptance!, truncated: false, missingSources: [] };
+  const technical = deriveGoalDistance({ detail, observation: acceptance, tree: native });
+  assert.equal(technical.completed, technical.total);
+  assert.equal(technical.reached, false);
+  assert.ok(technical.barPercent! < 100);
+  const outcomes = deriveGoalDistance({ detail, observation: acceptance });
+  assert.equal(outcomes.basis, 'acceptance_outcomes');
+  assert.equal(outcomes.completed, 1);
+  assert.equal(outcomes.total, 2);
+  const focus = { outcomeId: 'print', requirementId: 'export' };
+  for (const owner of ['web', 'print']) {
+    const fresh = example({ owner }).goal;
+    const contract = { ...fresh.acceptance!.contract!, acceptanceTree: native };
+    const updated = { ...fresh, acceptance: { ...fresh.acceptance!, contract } };
+    const html = renderToStaticMarkup(<GoalAcceptance token={undefined} goal={updated} readOnly focus={focus} />);
+    assert.match(html, /data-testid="goal-outcome-print"[^>]*open=/);
+    assert.doesNotMatch(html, /data-testid="goal-outcome-web"[^>]*open=/);
+  }
+});
+
+test('held, partial and stale checks stay distinct from missing evidence even in collapsed summaries', () => {
+  for (const status of ['held', 'partial', 'stale'] as const) {
+    const { overview, render, contract } = example({ status });
+    const counts = summarizeOutcomeRequirements(contract.outcomes);
+    assert.equal(counts[status], 1);
+    assert.equal(counts.unverified, 1);
+    for (const html of [overview(), render('export')]) {
+      const pills = html.split('class="goal-outcomes-pills">')[1].split('</div>')[0];
+      const row = html.split('data-testid="goal-outcome-web"')[1].split('</summary>')[0];
+      assert.ok(pills.includes(t('loopx.outcomes.countUnverified', 1)));
+      assert.ok(pills.includes(t('loopx.outcomes.countAccepted', 0, 2)));
+      for (const part of [pills, row]) assert.ok(part.includes(t(`loopx.accept.status.${status}`)));
+      assert.ok(!row.includes(t('loopx.outcomes.countUnverified', 1)));
+    }
+  }
+});
+
+test('a read started before reassignment cannot restore the previous outcome after a write', () => {
+  const read = (owner: string) => ({ goalId, providerRevision: owner, contract: example({ owner }).contract });
+  const old = read('web'), current = read('print');
+  assert.equal(mergeAcceptanceReadback(current, old, { discardStaleRead: true }), current);
+  assert.equal(mergeAcceptanceReadback(old, current), current);
+});
+
+test('a check without an outcome stays separate even when its id and text match both requirements', () => {
+  for (const reverse of [false, true]) {
+    const { tree, render, overview } = example({ scoped: false, covered: false, reverse });
+    assert.deepEqual(tree.gates.map(g => [g.id, g.verdict]).sort(), [
+      ['export', 'passed'], ['print/export', 'unverified'], ['web/export', 'unverified'],
+    ]);
+    assert.ok(overview().includes(t('loopx.progress.dim.outcomesSummary', 0, 2)));
+    assert.doesNotMatch(render('export'), /data-testid="goal-outcome-(?:web|print)"[^>]*open=/);
+    assert.match(render('print/export'), /data-testid="goal-outcome-print"[^>]*open=/);
+  }
+});

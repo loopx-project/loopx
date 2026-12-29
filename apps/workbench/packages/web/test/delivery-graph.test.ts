@@ -256,6 +256,11 @@ test('DeliveryChecks renders segmented bar, desktop SVG, mobile vertical spine, 
   assert.ok(root.findByProps({ 'data-testid': 'delivery-causal-svg' }));
   assert.ok(root.findByProps({ 'data-testid': 'delivery-causal-spine' }));
 
+  // This ratio counts work items even if no outcome check exists.
+  const end = root.findByProps({ 'data-node-kind': 'outcome' });
+  assert.ok(textOf(end).includes(t('loopx.tabTasks')));
+  assert.match(textOf(end), /3\/6/);
+
   // Completed pills default to collapsed.
   const completedDetails = root.findByProps({ 'data-testid': 'delivery-completed-pills' });
   assert.equal(completedDetails.props.open, false);

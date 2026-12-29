@@ -9,7 +9,7 @@
  *   a declared acceptance gap remains, or open todos still wait.
  * - Derives observed liveness exclusively from `hostTurns` (`turn_open`), never from stored status.
  */
-import { gateCounts, type AcceptanceTreeView, type Contract, type Observation } from './acceptance';
+import { criterionStates, gateCounts, summarizeOutcomeRequirements, type AcceptanceTreeView, type Contract, type Observation } from './acceptance';
 import type { LoopxGoalDetail } from './goal-detail';
 import { isPlaceholderGoalText } from './goal-summary';
 import { countHostTurnStates, type LoopxGoal } from './status';
@@ -107,56 +107,33 @@ function summarizeBasis(
     };
   }
 
-  // 2. Otherwise use explicit configured acceptance checks + receipt results.
-  const checks = contract?.checks ?? null;
-  if (checks && checks.criteria.length > 0) {
-    const total = checks.criteria.length;
-    const byId = new Map<string, boolean>();
-    for (const row of checks.receipt?.results ?? []) {
-      byId.set(row.criterionId, row.passed);
-    }
-    let passed = 0;
-    let failed = 0;
-    let unverified = 0;
-    for (const criterion of checks.criteria) {
-      const result = byId.get(criterion.id);
-      if (result === true) passed += 1;
-      else if (result === false || criterion.oracleState === 'failed') failed += 1;
-      else unverified += 1;
-    }
+  // Without a tree, use Core's outcome rows before falling back to technical checks.
+  const summary = summarizeOutcomeRequirements(contract?.outcomes ?? []);
+  if (summary.totalRequirements) {
     return {
-      basis: 'acceptance_checks',
-      completed: passed,
-      total,
-      failedChecks: failed,
-      unverifiedChecks: unverified,
+      basis: 'acceptance_outcomes',
+      completed: summary.accepted,
+      total: summary.totalRequirements,
+      failedChecks: summary.failed,
+      unverifiedChecks: summary.totalRequirements - summary.accepted - summary.failed,
     };
   }
 
-  // 3. Otherwise use outcome requirements when present.
-  if (contract && contract.outcomes.length > 0) {
-    const reqs = contract.outcomes.flatMap((o) => o.requirements);
-    if (reqs.length > 0) {
-      const total = reqs.length;
-      let accepted = 0;
-      let failed = 0;
-      let unverified = 0;
-      for (const req of reqs) {
-        if (req.status === 'accepted') accepted += 1;
-        else if (req.status === 'failed') failed += 1;
-        else unverified += 1;
-      }
-      return {
-        basis: 'acceptance_outcomes',
-        completed: accepted,
-        total,
-        failedChecks: failed,
-        unverifiedChecks: unverified,
-      };
-    }
+  const checks = contract?.checks;
+  if (checks?.criteria.length) {
+    const states = criterionStates(checks);
+    const completed = states.filter(c => c.state === 'accepted').length;
+    const failedChecks = states.filter(c => c.state === 'failed').length;
+    return {
+      basis: 'acceptance_checks',
+      completed,
+      total: states.length,
+      failedChecks,
+      unverifiedChecks: states.length - completed - failedChecks,
+    };
   }
 
-  // 4. Otherwise fall back to authoritative todo counts when any todos exist.
+  // Otherwise fall back to authoritative todo counts when any todos exist.
   const totalTodos = Math.max(0, detail.userTodos.total + detail.agentTodos.total);
   if (totalTodos > 0) {
     const doneTodos = Math.max(
@@ -206,9 +183,7 @@ export function deriveGoalDistance(input: {
   const totalTodos = Math.max(0, detail.userTodos.total + detail.agentTodos.total);
   const rawStatus = detail.status ?? goal?.status ?? null;
   const incompleteState = Boolean(rawStatus && INCOMPLETE_STATUSES.has(rawStatus));
-  const acceptanceCoverageUnavailable =
-    observation?.coverage === 'unavailable' &&
-    (basis === 'acceptance_gates' || basis === 'acceptance_checks' || basis === 'acceptance_outcomes');
+
   const observedLiveTurns = countHostTurnStates(detail.hostTurns ?? goal?.hostTurns).live;
 
   // Assemble concrete remaining blockers separating current progress from the Goal finish line.
@@ -238,12 +213,18 @@ export function deriveGoalDistance(input: {
       ? Math.max(0, Math.min(100, Math.round((completed / total) * 100)))
       : null;
 
+  // Technical gate coverage and outcome coverage are separate. A green tree
+  // cannot certify an unmet requirement, nor can a task count fill a missing read.
+  const outcomeGap = contract?.outcomes.some(out => out.requirements.some(req => req.status !== 'accepted'));
   const hasHardBlocker =
+    !!outcomeGap ||
+    observation?.coverage === 'unavailable' ||
+    !!observation?.truncated ||
+    !!observation?.missingSources.length ||
     pendingOwnerGate ||
     failedChecks > 0 ||
     gapCount > 0 ||
-    incompleteState ||
-    acceptanceCoverageUnavailable;
+    incompleteState;
   const hasRemainingWork =
     (remainingCount !== null && remainingCount > 0) ||
     openUserTodos > 0 ||
@@ -271,7 +252,7 @@ export function deriveGoalDistance(input: {
         ? 'reached'
         : failedChecks > 0 || incompleteState
           ? 'danger'
-          : pendingOwnerGate || openUserTodos > 0 || gapCount > 0 || acceptanceCoverageUnavailable
+          : pendingOwnerGate || openUserTodos > 0 || gapCount > 0 || (hasHardBlocker && percent === 100)
             ? 'attention'
             : 'progress';
 
