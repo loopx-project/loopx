@@ -9,14 +9,12 @@ from tests.control_plane.canonical_authority_fixture import continuation_invento
 
 
 def test_progress_admission_uses_the_session_executor_not_the_goal_agent(monkeypatch, tmp_path):
-    # Pre-import modules that bind collect_status / build_live_quota_should_run_decision at import time.
-    import loopx.cli_commands.turn_decision  # noqa: F401
-    from loopx.control_plane.quota import live_decision
+    from loopx.cli_commands import turn_decision
     from loopx.control_plane.scheduler import execution_context
 
     monkeypatch.setattr(continuation, "native_goal_source", lambda *_: (tmp_path / "registry.json", tmp_path))
-    monkeypatch.setattr("loopx.status.collect_status", lambda **_: {})
-    monkeypatch.setattr(live_decision, "build_live_quota_should_run_decision", lambda _, **facts: facts)
+    monkeypatch.setattr(turn_decision, "collect_status", lambda **_: {})
+    monkeypatch.setattr(turn_decision, "build_live_quota_should_run_decision", lambda _, **facts: facts)
     actor = {"goal_id": "goal", "agent_id": "writer", "session_id": "original"}
     for endpoint, adapter, host in [
         ("codex", "codex_app_server", "codex-app-server"),
@@ -2675,9 +2673,7 @@ def test_bound_continuation_decision_reuses_per_call_snapshot_cache_without_muta
     tmp_path, monkeypatch
 ) -> None:
     from types import SimpleNamespace
-    import loopx.cli_commands.quota_context as quota_context_mod
-    import loopx.control_plane.quota.live_decision as live_decision_mod
-    import loopx.status as status_mod
+    from loopx.cli_commands import turn_decision
 
     collect_calls = 0
     admission_calls = 0
@@ -2704,13 +2700,9 @@ def test_bound_continuation_decision_reuses_per_call_snapshot_cache_without_muta
             "seen_runs": list(status["goals"][0]["runs"]),
         }
 
-    # Load the launch caller before patching its imports. Otherwise a cold
-    # worker retains the test doubles for every subsequent real admission.
-    from loopx.cli_commands import turn_decision
-
-    monkeypatch.setattr(status_mod, "collect_status", fake_collect_status)
-    monkeypatch.setattr(quota_context_mod, "live_admission_inputs", fake_live_admission_inputs)
-    monkeypatch.setattr(live_decision_mod, "build_live_quota_should_run_decision", fake_build_decision)
+    monkeypatch.setattr(turn_decision, "collect_status", fake_collect_status)
+    monkeypatch.setattr(turn_decision, "live_admission_inputs", fake_live_admission_inputs)
+    monkeypatch.setattr(turn_decision, "build_live_quota_should_run_decision", fake_build_decision)
     monkeypatch.setattr(
         continuation,
         "native_goal_source",
@@ -2720,7 +2712,7 @@ def test_bound_continuation_decision_reuses_per_call_snapshot_cache_without_muta
     controller = SimpleNamespace(registry_path=tmp_path / "registry.json", coordination_runtime_root=tmp_path)
     actor = {"goal_id": "g1", "agent_id": "worker", "session_id": "s1"}
     session = {"session_id": "s1", "agent_id": "codex", "adapter_kind": "codex_app_server"}
-    snapshots: continuation._BoundDecisionSnapshotCache = {}
+    snapshots: turn_decision.TurnSnapshots = {}
 
     first = continuation._bound_continuation_decision(
         controller,
@@ -2745,7 +2737,15 @@ def test_bound_continuation_decision_reuses_per_call_snapshot_cache_without_muta
     assert first is not None and first["seen_runs"] == ["todo-1"]
     assert second is not None and second["seen_runs"] == ["todo-2"]
     assert observed_statuses[0] is not observed_statuses[1]
-    assert turn_decision.live_admission_inputs is not fake_live_admission_inputs
+    # The launch path shares the Quota reader but must not inherit either candidate snapshot.
+    args = SimpleNamespace(goal_id="g1", agent_id="worker", limit=0, available_capabilities=None)
+    launch = turn_decision._launch_quota_decision(
+        args, registry_path=controller.registry_path, runtime_root=tmp_path, goal_id="g1", agent_id="worker",
+        requested_action_todo_id="todo-2", turn_instance_id="managed-session.t2",
+    )
+    assert launch["seen_runs"] == ["todo-2"]
+    assert collect_calls == admission_calls == 2
+    assert all(status is not observed_statuses[-1] for status in observed_statuses[:2])
 
 
 def test_advance_idle_session_aborts_promptly_when_cancelled(tmp_path, monkeypatch) -> None:
