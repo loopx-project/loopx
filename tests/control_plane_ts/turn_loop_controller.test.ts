@@ -1065,3 +1065,27 @@ test("only independent same-task progress can supersede a verified unspent host 
     {progress: {...progress, receipt: {...progress.receipt, lineage: {...identity, todo_id: "other"}}}},
   ]) assert.deepEqual(check(bad), {eligible: false});
 });
+
+test("continuation uses the checked Quota route and retains only the reviewed task", () => {
+  const request = input("replan_required");
+  const decision = request.decision as JsonObject;
+  const receipt = {...request.receipt as JsonObject, status: "committed"};
+  const budget = {lineage: identity, max_turns: "2", completed_turns: "1"};
+  const eligible = (patch: JsonObject = {}, change: JsonObject = {}) => {
+    const response = controllerRequest({...request, operation: "progress_continuation", receipt, budget,
+      decision: {...decision, ...patch}, ...change});
+    return (response.value as JsonObject | undefined)?.eligible === true;
+  };
+  assert.equal(eligible(), true);
+  assert.equal(eligible({}, {budget: request.budget}), false);
+  assert.equal(eligible({}, {predecessor_turn_key: "other"}), false);
+  assert.equal(eligible({}, {receipt: {...receipt, status: "stopped"}}), false);
+  assert.equal(eligible({user: {action_required: true}}), false);
+  assert.equal(eligible({action_signature: {matches: false}}), false);
+  assert.equal(eligible({action: {...decision.action as JsonObject,
+    selected_todo: {todo_id: identity.todo_id, claimed_by: "peer"}}}), false);
+  const blocked = {writeback: {turn_binding_required: true}};
+  assert.equal(eligible(blocked), false);
+  assert.equal(eligible(blocked, {preparation: identity}), true);
+  assert.equal(eligible(blocked, {preparation: {...identity, todo_id: "other"}}), false);
+});
