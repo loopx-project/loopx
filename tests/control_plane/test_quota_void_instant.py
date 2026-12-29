@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from loopx.control_plane.quota.decision_summary import compact_quota_decision
 from loopx.control_plane.quota.slot_accounting import (
     build_quota_slot_void_preview_for_decision,
@@ -137,6 +139,56 @@ def test_void_preview_treats_equivalent_index_rows_as_one_debit(tmp_path: Path) 
     )
     assert ledger["spent_slots"] == 2
     assert ledger.get("unreadable_event_count", 0) == 0
+
+
+@pytest.mark.parametrize("alias_first", [True, False])
+def test_executed_void_ignores_equivalent_index_row_order(
+    tmp_path: Path, alias_first: bool,
+) -> None:
+    runtime_root = tmp_path / "runtime"
+    _write_spend(runtime_root, STORED_AT, slots=2, name="first")
+    _write_spend(runtime_root, UTC_OFFSET, slots=3, name="second")
+    runs_dir = runtime_root / "goals" / GOAL_ID / "runs"
+    index_path = runs_dir / "index.jsonl"
+    rows = [json.loads(line) for line in index_path.read_text(encoding="utf-8").splitlines()]
+    first = next(row for row in rows if row["generated_at"] == STORED_AT)
+    second = next(row for row in rows if row["generated_at"] == UTC_OFFSET)
+    alias = {**first, "generated_at": UTC_Z}
+    ordered = [alias, first, second] if alias_first else [first, alias, second]
+    index_path.write_text("".join(json.dumps(row) + "\n" for row in ordered), encoding="utf-8")
+
+    committed = commit_quota_slot_void(
+        {"runtime_root": str(runtime_root)},
+        goal_id=GOAL_ID,
+        voided_run_generated_at=STORED_AT,
+        before=_decision(5),
+        execute=True,
+        source="heartbeat",
+        reason_summary="void one debit despite an equivalent index alias",
+    )
+    assert committed["ok"] is True, committed
+    assert committed["appended"] is True
+
+    from loopx.history import load_index_snapshot
+
+    snapshot = load_index_snapshot(index_path, runs_dir=runs_dir, goal_id=GOAL_ID)
+    ledger = goal_quota_with_spend_ledger(
+        {"id": GOAL_ID, "quota": {"compute": 1.0, "window_hours": 24, "slot_minutes": 1}},
+        snapshot.records,
+        runs_dir=runs_dir,
+        now=datetime(2026, 8, 31, 2, 0, tzinfo=timezone.utc),
+    )
+    assert ledger["spent_slots"] == 3
+    assert ledger.get("unreadable_event_count", 0) == 0
+
+    summary = build_usage_summary(
+        {"runs": snapshot.records},
+        parse_timestamp=parse_timestamp,
+        now=datetime(2026, 8, 31, 2, 0, tzinfo=timezone.utc),
+        runtime_root=runtime_root,
+    )
+    assert summary["goals"][0]["quota_spend_slots_24h"] == 3
+    assert summary["goals"][0]["quota_spend_slots_7d"] == 3
 
 
 def test_void_preview_still_rejects_a_different_instant(tmp_path: Path) -> None:

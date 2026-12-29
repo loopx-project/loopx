@@ -11,6 +11,8 @@ from ..runtime.time import now_utc
 from .ledger_readback import (
     net_quota_slot_spend,
     note_unparseable_quota_stamp,
+    bind_quota_run_key_alias,
+    canonical_quota_void_key,
     quota_artifact_debit_key,
     quota_slot_observation,
     remember_quota_artifact_debit,
@@ -32,6 +34,26 @@ USAGE_METRIC_NAMES = (
     "cost_usd",
     "duration_ms",
 )
+
+
+def _canonicalize_usage_void_keys(
+    contributions: list[SlotContribution],
+    aliases_by_goal: dict[str, dict[str, str | None]],
+) -> list[SlotContribution]:
+    spend_keys: dict[str, set[str]] = {}
+    for (goal_id, run_key), kind, _slots in contributions:
+        if kind == "spent":
+            spend_keys.setdefault(goal_id, set()).add(run_key)
+    rewritten: list[SlotContribution] = []
+    for (goal_id, run_key), kind, slots in contributions:
+        if kind == "voided":
+            run_key = canonical_quota_void_key(
+                aliases_by_goal.get(goal_id, {}),
+                run_key,
+                spend_keys.get(goal_id, set()),
+            )
+        rewritten.append(((goal_id, run_key), kind, slots))
+    return rewritten
 
 
 def _goal_quota_spend_slots(
@@ -201,6 +223,10 @@ def build_usage_summary(
     slot_contributions_7d: list[SlotContribution] = []
     seen_quota_debits_7d: dict[tuple[str, object, str], int] = {}
     seen_quota_debits_24h: dict[tuple[str, object, str], int] = {}
+    debit_keys_7d: dict[tuple[str, object, str], str] = {}
+    debit_keys_24h: dict[tuple[str, object, str], str] = {}
+    run_key_aliases_7d: dict[str, dict[str, str | None]] = {}
+    run_key_aliases_24h: dict[str, dict[str, str | None]] = {}
     sample_count = 0
 
     for run in history.get("runs") or []:
@@ -246,20 +272,25 @@ def build_usage_summary(
                 goal["unreadable_event_count_7d"] = goal.get("unreadable_event_count_7d", 0) + 1
             elif slot_contribution is not None:
                 kind, run_key, slots = slot_contribution
-                debit = remember_quota_artifact_debit(
-                    seen_quota_debits_7d,
-                    quota_artifact_debit_key(
-                        run, generated_at=generated_at, kind=kind,
-                        runs_dir=_usage_runs_dir(runtime_root, goal_id),
-                        goal_id=goal_id,
-                    ),
-                    slots,
+                debit_key = quota_artifact_debit_key(
+                    run, generated_at=generated_at, kind=kind,
+                    runs_dir=_usage_runs_dir(runtime_root, goal_id),
+                    goal_id=goal_id,
                 )
+                debit = remember_quota_artifact_debit(seen_quota_debits_7d, debit_key, slots)
                 if debit == "conflict":
                     totals["unreadable_event_count_7d"] = totals.get("unreadable_event_count_7d", 0) + 1
                     goal["unreadable_event_count_7d"] = goal.get("unreadable_event_count_7d", 0) + 1
-                elif debit == "new":
-                    slot_contributions_7d.append(((goal_id, run_key), kind, slots))
+                else:
+                    if debit_key is not None and kind == "spent":
+                        canonical_key = debit_keys_7d.setdefault(debit_key, run_key)
+                        bind_quota_run_key_alias(
+                            run_key_aliases_7d.setdefault(goal_id, {}),
+                            run_key,
+                            canonical_key,
+                        )
+                    if debit == "new":
+                        slot_contributions_7d.append(((goal_id, run_key), kind, slots))
             if automation_event:
                 totals["automation_run_count_7d"] += 1
                 goal["automation_run_count_7d"] += 1
@@ -277,20 +308,25 @@ def build_usage_summary(
                 goal["unreadable_event_count_24h"] = goal.get("unreadable_event_count_24h", 0) + 1
             elif slot_contribution is not None:
                 kind, run_key, slots = slot_contribution
-                debit = remember_quota_artifact_debit(
-                    seen_quota_debits_24h,
-                    quota_artifact_debit_key(
-                        run, generated_at=generated_at, kind=kind,
-                        runs_dir=_usage_runs_dir(runtime_root, goal_id),
-                        goal_id=goal_id,
-                    ),
-                    slots,
+                debit_key = quota_artifact_debit_key(
+                    run, generated_at=generated_at, kind=kind,
+                    runs_dir=_usage_runs_dir(runtime_root, goal_id),
+                    goal_id=goal_id,
                 )
+                debit = remember_quota_artifact_debit(seen_quota_debits_24h, debit_key, slots)
                 if debit == "conflict":
                     totals["unreadable_event_count_24h"] = totals.get("unreadable_event_count_24h", 0) + 1
                     goal["unreadable_event_count_24h"] = goal.get("unreadable_event_count_24h", 0) + 1
-                elif debit == "new":
-                    slot_contributions_24h.append(((goal_id, run_key), kind, slots))
+                else:
+                    if debit_key is not None and kind == "spent":
+                        canonical_key = debit_keys_24h.setdefault(debit_key, run_key)
+                        bind_quota_run_key_alias(
+                            run_key_aliases_24h.setdefault(goal_id, {}),
+                            run_key,
+                            canonical_key,
+                        )
+                    if debit == "new":
+                        slot_contributions_24h.append(((goal_id, run_key), kind, slots))
             if automation_event:
                 totals["automation_run_count_24h"] += 1
                 goal["automation_run_count_24h"] += 1
@@ -301,6 +337,12 @@ def build_usage_summary(
                 _accumulate_usage(totals, usage_sample, "24h", observed_usage_metrics)
                 _accumulate_usage(goal, usage_sample, "24h", goal_metrics)
 
+    slot_contributions_24h = _canonicalize_usage_void_keys(
+        slot_contributions_24h, run_key_aliases_24h
+    )
+    slot_contributions_7d = _canonicalize_usage_void_keys(
+        slot_contributions_7d, run_key_aliases_7d
+    )
     goal_slots_24h, total_slots_24h = _goal_quota_spend_slots(slot_contributions_24h)
     goal_slots_7d, total_slots_7d = _goal_quota_spend_slots(slot_contributions_7d)
     totals["quota_spend_slots_24h"] = total_slots_24h

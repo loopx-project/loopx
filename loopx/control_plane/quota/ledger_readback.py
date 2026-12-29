@@ -809,6 +809,35 @@ def remember_quota_artifact_debit(
     return "conflict"
 
 
+def bind_quota_run_key_alias(
+    aliases: dict[str, str | None],
+    alias_key: str,
+    canonical_key: str,
+) -> None:
+    """Record another index spelling that still names the same debit."""
+
+    if not alias_key or alias_key == canonical_key:
+        return
+    if alias_key not in aliases:
+        aliases[alias_key] = canonical_key
+        return
+    if aliases[alias_key] != canonical_key:
+        aliases[alias_key] = None
+
+
+def canonical_quota_void_key(
+    aliases: dict[str, str | None],
+    void_key: str,
+    spend_keys: set[str],
+) -> str:
+    """Map a void onto the kept spend key when that alias is unique."""
+
+    if void_key in spend_keys:
+        return void_key
+    mapped = aliases.get(void_key, void_key)
+    return void_key if mapped is None else mapped
+
+
 def collect_goal_quota_ledger_runs(
     runs: Iterable[Mapping[str, Any]],
     *,
@@ -821,6 +850,8 @@ def collect_goal_quota_ledger_runs(
 
     contributions: list[tuple[str, str, int]] = []
     seen_quota_debits: dict[tuple[str, datetime, str], int] = {}
+    debit_keys: dict[tuple[str, datetime, str], str] = {}
+    run_key_aliases: dict[str, str | None] = {}
     spend_event_count = void_event_count = unreadable_event_count = 0
     unreadable_reasons: set[str] = set()
     resolved_runs_dir = _resolve_runs_dir(runs_dir) if runs_dir is not None else None
@@ -861,22 +892,22 @@ def collect_goal_quota_ledger_runs(
         if contribution is None:
             continue
         kind, run_key, slots = contribution
-        debit = remember_quota_artifact_debit(
-            seen_quota_debits,
-            quota_artifact_debit_key(
-                run,
-                generated_at=generated_at,
-                kind=kind,
-                runs_dir=runs_dir,
-                goal_id=goal_id,
-                runs_real=resolved_runs_dir,
-            ),
-            slots,
+        debit_key = quota_artifact_debit_key(
+            run,
+            generated_at=generated_at,
+            kind=kind,
+            runs_dir=runs_dir,
+            goal_id=goal_id,
+            runs_real=resolved_runs_dir,
         )
+        debit = remember_quota_artifact_debit(seen_quota_debits, debit_key, slots)
         if debit == "conflict":
             unreadable_event_count += 1
             unreadable_reasons.add(QUOTA_EVENT_UNREADABLE_EVENT_INVALID)
             continue
+        if debit_key is not None and kind == "spent":
+            canonical_key = debit_keys.setdefault(debit_key, run_key)
+            bind_quota_run_key_alias(run_key_aliases, run_key, canonical_key)
         if debit == "duplicate":
             continue
         contributions.append((run_key, kind, slots))
@@ -884,6 +915,17 @@ def collect_goal_quota_ledger_runs(
             spend_event_count += 1
         else:
             void_event_count += 1
+    spend_keys = {run_key for run_key, kind, _slots in contributions if kind == "spent"}
+    contributions = [
+        (
+            canonical_quota_void_key(run_key_aliases, run_key, spend_keys)
+            if kind == "voided"
+            else run_key,
+            kind,
+            slots,
+        )
+        for run_key, kind, slots in contributions
+    ]
     return (
         contributions,
         spend_event_count,
