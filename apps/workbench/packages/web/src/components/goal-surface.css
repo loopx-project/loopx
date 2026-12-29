@@ -11,7 +11,7 @@
  *
  * Status colours (good, warning, serious) appear with an icon and a word, never on their own.
  */
-.gs, .goal-acceptance .goal-outcomes-tree {
+.gs, .goal-acceptance .goal-outcomes-tree, .goal-detail-overview .goal-outcomes-tree {
   --gs-ink: var(--text);
   --gs-ink-2: var(--muted);
   --gs-faint: var(--faint);

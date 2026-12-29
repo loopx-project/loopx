@@ -879,3 +879,64 @@ for (const recovery of ['restored', 'revoked', 'still-denied', 'no-snapshot'] as
     }
   });
 }
+
+for (const mode of ['shared', 'distinct', 'checks', 'fallback', 'previous'] as const) {
+  test(`direct overview separates outcome requirements from technical checks: ${mode}`, async () => {
+    const goal_id = baseGoal.goalId;
+    const raw = {
+      ...(mode === 'checks' ? { criteria: [{ id: 'build', description: 'Build the package' }] } : {}),
+      outcome_requirements: { current_lifetime: mode !== 'previous', outcomes: [
+        exportOutcome, { id: 'archive', objective: 'Archive the report', work: [{ todo_id: 'save', status: 'open' }],
+          requirements: [{ id: mode === 'distinct' ? 'restore' : 'read', description: 'Restore the report', status: 'failed' }] },
+      ] },
+    };
+    const original = globalThis.fetch;
+    globalThis.fetch = async url => String(url).includes('/chat/goal-acceptance')
+      ? Response.json({ ok: true, goal_id, provider_revision: 'v1', goal_acceptance_contract: raw })
+      : Response.json({ goal_filter: goal_id, attention_queue: { items: [{ goal_id }] } });
+    try {
+      const current = mode === 'fallback' ? baseGoal : observed(parseContract(raw)!);
+      await withView(<GoalDetails goal={current} goalId={goal_id} directReader readOnlySession
+        token={mode} section="overview" threads={[]} onBrowseFiles={() => {}} />, view => {
+        const rows = (id: string) => view.root.findAllByProps({ 'data-testid': id });
+        assert.equal(rows('acceptance-tree-card').length, Number(mode === 'checks'));
+        if (mode === 'checks') {
+          assert.deepEqual(view.root.findByType(AcceptanceTreeAdaptiveCard).props.tree.gates.map((g: { id: string }) => g.id), ['build']);
+        }
+        assert.equal(rows('goal-outcomes-tree').length, Number(mode !== 'previous'));
+        if (mode === 'previous') return;
+        assert.equal(rows('goal-outcomes-counts')[0].children.join(''), t('loopx.outcomes.summaryLine', 2, 2));
+        assert.equal(rows('goal-outcome-export').length, 1);
+        assert.equal(rows('goal-outcome-archive')[0].findByProps({ className: 'goal-outcome-req' }).props['data-layer'], 'failed');
+      });
+    } finally { globalThis.fetch = original; }
+  });
+}
+
+test('direct overview drops the previous reader’s outcomes before a denied or incomplete read', async () => {
+  const original = globalThis.fetch;
+  const goal_id = baseGoal.goalId;
+  let mode = 'first';
+  globalThis.fetch = async url => {
+    if (!String(url).includes('/chat/goal-acceptance')) {
+      return Response.json({ goal_filter: goal_id, attention_queue: { items: [{ goal_id }] } });
+    }
+    if (mode === 'denied') return Response.json({}, { status: 403 });
+    return Response.json({ ok: true, goal_id, provider_revision: mode === 'empty' ? ' ' : mode,
+      goal_acceptance_contract: { revision: mode === 'first' ? 9 : 1, criteria: [],
+        outcome_requirements: { outcomes: [{ ...exportOutcome, id: mode }] } } });
+  };
+  const render = () => <GoalDetails goal={baseGoal} goalId={goal_id} directReader readOnlySession
+    token={mode} section="overview" threads={[]} onBrowseFiles={() => {}} />;
+  try {
+    await withView(render(), async view => {
+      assert.ok(view.root.findByProps({ 'data-testid': 'goal-outcome-first' }));
+      for (mode of ['denied', 'empty', 'next']) {
+        await act(async () => view.update(render()));
+        const rows = view.root.findAllByProps({ 'data-testid': 'goal-outcomes-tree' });
+        assert.equal(rows.length, Number(mode === 'next'));
+      }
+      assert.ok(view.root.findByProps({ 'data-testid': 'goal-outcome-next' }));
+    });
+  } finally { globalThis.fetch = original; }
+});
