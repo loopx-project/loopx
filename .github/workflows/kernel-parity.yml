@@ -14,6 +14,10 @@ on:
       - "loopx/control_plane/effect_runtime_io.ts"
       - "loopx/control_plane/coordination/**"
       - "loopx/control_plane/work_items/**"
+      - "loopx/control_plane/verify_tree/leaf_runner.ts"
+      - "loopx/control_plane/goals/acceptance_tree_runner.ts"
+      - "tests/control_plane_ts/goal_acceptance_tree_runner.test.ts"
+      - "tests/control_plane/test_goal_acceptance_tree_cli.py"
       - "loopx/control_plane/turn_driver/**"
       - "loopx/control_plane/goals/first_party_host_admission.py"
       - "loopx/control_plane/goals/first_party_host_runtime.ts"
@@ -80,6 +84,11 @@ jobs:
         env:
           LOOPX_TEST_NATIVE_LEAN: "1"
         run: node --test --test-name-pattern="revision-bound adoption" tests/control_plane_ts/leased_continuation.test.ts
+      - name: Verify frozen sample requirements and filtered metric runs
+        run: |
+          node regression/HoldoutParity.mjs
+          node --test --test-name-pattern="sealed leaf" tests/control_plane_ts/goal_acceptance_tree_runner.test.ts
+          python -m pytest -q tests/control_plane/test_goal_acceptance_tree_cli.py -k missing_sealed_sample
       - run: python -m pytest -q tests/control_plane/test_verify_tree_release_invariants.py -k turn_settlement_and_quota_spend_idempotent_replay
       - name: Verify settlement after competing index updates
         env:
