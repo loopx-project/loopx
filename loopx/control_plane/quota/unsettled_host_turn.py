@@ -132,10 +132,9 @@ def restore_receipt_bound_todo_source(
         if row.get("goal_id") != goal_id:
             continue
         asset = row.get("project_asset") or {}
-        source = select_planning_inventory_source_items(
-            row.get("agent_todos"), asset.get("agent_todos"), include_terminal=True,
-        )
-        if any(item.get("todo_id") == todo_id for item in source):
+        if select_planning_inventory_source_items(
+            row.get("agent_todos"), asset.get("agent_todos"), include_terminal=True, todo_id_filter=todo_id,
+        ):
             return payload
         bound = _bound_todo_item(registry_path=registry_path, runtime_root=runtime_root,
             goal_id=goal_id, todo_id=todo_id)

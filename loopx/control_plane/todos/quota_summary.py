@@ -640,14 +640,13 @@ def select_quota_todo_source_items(canonical_value: object, project_asset_value:
 
 def select_planning_inventory_source_items(
     canonical_value: object, project_asset_value: object, *, include_terminal: bool = False,
+    todo_id_filter: str | None = None,
 ) -> list[Payload]:
-    """Select the canonical non-terminal rows shared by planning read models."""
+    """Select the authoritative source before projecting the requested planning rows."""
     selected = _select_todo_source(canonical_value, project_asset_value)
-    return (
-        cast(list[Payload], todo_planning_source_items(selected[1], include_terminal=include_terminal))
-        if selected is not None
-        else []
-    )
+    return todo_planning_source_items(
+        selected[1], include_terminal=include_terminal, todo_id_filter=todo_id_filter,
+    ) if selected else []
 
 
 def _task_orchestration_authority_items(value: object, *, role: str) -> list[Payload] | None:
