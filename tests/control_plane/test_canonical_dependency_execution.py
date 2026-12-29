@@ -362,6 +362,66 @@ def test_replan_waiting_chain_retires_only_the_named_waiter(canonical_dependency
     assert cli(["todo", "list"], PREREQUISITE, via_subprocess=True)["todo"]["status"] == "open"
     terminal("supersede", PREREQUISITE, True)
     assert not snapshot()[1]
+    _check_replan_trace(checks)
+
+
+def test_waiting_chain_rearmed_edge_survives_a_stale_release(canonical_dependency, tmp_path):
+    cli = canonical_dependency
+    lease = _acquire(cli, WAITING, "agent-a", "waiting-original")["lease"]["version"]
+    revisions = []
+    checks, events = [], []
+
+    def observe(pending):
+        read = cli(["todo", "list"], WAITING, via_subprocess=True)
+        revision = read["authority_read"]["provider_revision"]
+        if revision not in revisions:
+            revisions.append(revision)
+        row = read["todo"]
+        assert row["status"] == "open"
+        if pending:
+            assert row["resume_when"] == f"todo_done:{PREREQUISITE}" and row["resume_ready"] is False
+        else:
+            assert not row.get("resume_when")
+        edges = [(1, 0)] if row.get("resume_when") else []
+        checks.append(f"example : ([{', '.join(events)}] : List ContextEvent).foldl receive "
+                      f"(⟨0, [(1, 0)]⟩, []) = (⟨{revisions.index(revision)}, {edges}⟩, []) := by decide")
+        return revision
+
+    def release(version, operation, *, stale=False):
+        reply = cli(["todo", "update"], WAITING, "--agent-id", "agent-a", "--clear-resume-when",
+                    "--task-lease-idempotency-key", "waiting-original", "--task-lease-expected-version", lease,
+                    "--update-expected-provider-revision", revisions[version], "--update-operation-id", operation,
+                    expected_exit=int(stale), via_subprocess=True)
+        events.append(f".edit ({version}, .release (1, 0))")
+        return reply
+
+    _arm_wait(cli, lease)
+    observe(True)
+    assert release(0, "initial-release")["status"] == "applied"
+    cleared = observe(False)
+    assert len(revisions) == 2
+    hook, _ = stage_review_fold(tmp_path, [], [PREREQUISITE, WAITING])
+
+    _arm_wait(cli, lease)
+    events.append(".edit (1, .requireWait (1, 0))")
+    rearmed = observe(True)
+    assert rearmed != cleared and len(revisions) == 3
+    hook("PostCompact")
+    delivered, = hook("SessionStart", source="compact")["semanticUnitCompactionHandoff"]["folds"]
+    assert not delivered["preserved_open_obligations"]
+    events.append(".deliver []")
+    assert observe(True) == rearmed
+    assert release(0, "initial-release")["status"] == "replayed"
+    assert observe(True) == rearmed
+    assert release(0, "delayed-release", stale=True)["error_code"] == "provider_revision_mismatch"
+    assert observe(True) == rearmed
+    assert release(2, "current-release")["status"] == "applied"
+    observe(False)
+    assert len(revisions) == 4
+    _check_replan_trace(checks)
+
+
+def _check_replan_trace(checks):
     if os.environ.get("LOOPX_VERIFY_REPLAN_LEAN") == "1":
         model = (REPO / "regression" / "ReplanObligations.lean").read_text()
         proof = subprocess.run(["lean", "-DwarningAsError=true", "--stdin"], text=True, timeout=60,

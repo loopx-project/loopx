@@ -125,21 +125,47 @@ theorem missingAfterHandoff (view : View) (events : List ContextEvent) (e : Edge
   rw [eraseDeliveries] at gone
   exact removed view.1 (edits events) e live gone
 
+theorem versionBound (s : Plan) (requests : List (Nat × Edit)) :
+    s.version ≤ (requests.foldl step s).version := by
+  induction requests generalizing s with
+  | nil => exact Nat.le_refl _
+  | cons r rs ih =>
+    apply Nat.le_trans _ (ih (step s r))
+    unfold step
+    cases h : revise s r.1 r.2 with
+    | none => exact Nat.le_refl _
+    | some t => simp [(advances h).2]
+
+-- Start at the successful addition, even if exactly this edge was released
+-- earlier. Any later disappearance needs its own, strictly newer discharge.
+theorem missingAfterRearm (s armed : Plan) (v : Nat) (e : Edge)
+    (notes : List Edge) (events : List ContextEvent)
+    (added : revise s v (.requireWait e) = some armed)
+    (gone : e ∉ (events.foldl receive (armed, notes)).1.pending) :
+    ∃ pre r post t, edits events = pre ++ r :: post ∧ v < r.1 ∧
+      revise (pre.foldl step armed) r.1 r.2 = some t ∧ discharged r.2 e = true := by
+  obtain ⟨rfl, inc⟩ := advances added
+  have live : e ∈ armed.pending := by
+    simp [revise, guard] at added
+    subst armed
+    simp
+  obtain ⟨pre, r, post, t, eq, ok, release⟩ :=
+    missingAfterHandoff (armed, notes) events e live gone
+  refine ⟨pre, r, post, t, eq, ?_, ok, release⟩
+  rw [(advances ok).1]
+  exact Nat.lt_of_lt_of_le (by omega : s.version < armed.version) (versionBound armed pre)
+
 theorem history (s : Plan) (requests : List (Nat × Edit)) (e : Edge)
     (live : e ∈ s.pending) (owed : ∀ r ∈ requests, discharged r.2 e = false) :
     s.version ≤ (requests.foldl step s).version ∧ e ∈ (requests.foldl step s).pending := by
-  induction requests generalizing s with
-  | nil => exact ⟨Nat.le_refl _, live⟩
-  | cons r rs ih =>
-    have tail := fun q h => owed q (List.mem_cons_of_mem r h)
-    simp only [List.foldl_cons, step] at *
-    cases h : revise s r.1 r.2 with
-    | none => exact ih s live tail
-    | some t =>
-      have kept := conserved h live (owed r (by simp))
-      have inc := (advances h).2
-      obtain ⟨bound, retained⟩ := ih t kept tail
-      exact ⟨Nat.le_trans (by omega : s.version ≤ t.version) bound, retained⟩
+  refine ⟨versionBound s requests, ?_⟩
+  apply Classical.byContradiction
+  intro gone
+  obtain ⟨pre, r, post, _, eq, _, release⟩ := removed s requests e live gone
+  exact Bool.false_ne_true ((owed r (by simp [eq])).symm.trans release)
+
+#guard (([.edit (1, .requireWait (1, 2)), .deliver [], .edit (0, .release (1, 2))] :
+    List ContextEvent).foldl receive (⟨1, []⟩, [])).1 == ⟨2, [(1, 2)]⟩
 
 example : (revise ⟨3, [(1, 2)]⟩ 3 (.supersede 2)).isNone := by decide
 example : (revise ⟨3, [(1, 2)]⟩ 3 (.supersede 4)).isSome := by decide
