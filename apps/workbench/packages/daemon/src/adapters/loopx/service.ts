@@ -356,12 +356,15 @@ export class LoopxService implements LoopxHooks {
   async autoRenameGoal(
     goalId: string,
     title: string,
-    opts: { expectedTitle?: string | null; threadId?: string | null } = {},
-  ): Promise<{ outcome: 'applied' | 'skipped_renamed'; title: string }> {
+    opts: { expectedTitle?: string | null; threadId?: string | null; shouldApply?: () => boolean } = {},
+  ): Promise<{ outcome: 'applied' | 'skipped_renamed' | 'aborted'; title: string }> {
     const cleanTitle = boundedVisibleText(title, 200);
     if (!cleanTitle) throw new HttpError(502, '取名的 agent 没有给出标题');
+    const canApply = () => (opts.shouldApply ? opts.shouldApply() : true);
+    if (!canApply()) return { outcome: 'aborted', title: '' };
     const expected = opts.expectedTitle?.trim() || null;
     const current = await this.readCoreGoalSummary(goalId);
+    if (!canApply()) return { outcome: 'aborted', title: '' };
     if (!current) throw new HttpError(404, 'LoopX 核心里没有这个 Goal');
     if (expected && current.title.trim() !== expected) {
       return { outcome: 'skipped_renamed', title: current.title };
@@ -369,7 +372,9 @@ export class LoopxService implements LoopxHooks {
     let done: any = null;
     try {
       for (let attempt = 0; attempt < 2; attempt++) {
+        if (!canApply()) return { outcome: 'aborted', title: '' };
         const { proposal } = await previewGoalRename(goalId, cleanTitle, randomUUID(), this.core);
+        if (!canApply()) return { outcome: 'aborted', title: '' };
         const basisTitle = typeof proposal?.canonical_update_basis?.current_title === 'string'
           ? proposal.canonical_update_basis.current_title.trim()
           : null;
@@ -387,6 +392,7 @@ export class LoopxService implements LoopxHooks {
               : 'preview_failed';
           throw new HttpError(409, `LoopX 核心拒绝更新目标标题（${reason}）`);
         }
+        if (!canApply()) return { outcome: 'aborted', title: '' };
         let applied: { proposal: any; turn: unknown };
         try {
           applied = await applyProposal(proposal.proposal_id, this.core);

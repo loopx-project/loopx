@@ -778,3 +778,160 @@ test('LoopxService.autoRenameGoal previews and applies Core goal.update, retries
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('disabling AutoTitle during Core preview (first attempt or stale retry) aborts before applyProposal while enabled control writes once', async () => {
+  const initialTitle = '12-29 | 预览窗口停用测试原始标题';
+  let coreTitle = initialTitle;
+  let previewCount = 0;
+  let applyRequests: string[] = [];
+  let appliedTitles: string[] = [];
+  let failFirstApplyStale = false;
+  let onPreview: ((attemptNumber: number) => void) | null = null;
+
+  const coreServer = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', c => chunks.push(c as Buffer));
+    req.on('end', () => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (req.method === 'GET' && url.pathname === '/status.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          run_history: {
+            goals: [{
+              id: 'goal-preview-race',
+              status: 'active',
+              registry_member: true,
+              display_name: coreTitle,
+              objective: '验证在等待 Core 预览与 stale 重试期间停用自动取名不会写入',
+              registered_agents: ['claude-code'],
+            }],
+          },
+        }));
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/actions/preview') {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        previewCount += 1;
+        onPreview?.(previewCount);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          proposal: {
+            proposal_id: `prop-race-${previewCount}`,
+            status: 'preview_ready',
+            action_kind: body.action_kind,
+            normalized_parameters: body.normalized_parameters,
+            canonical_update_basis: { current_title: coreTitle },
+          },
+        }));
+        return;
+      }
+      if (req.method === 'POST' && url.pathname.startsWith('/api/actions/prop-race-') && url.pathname.endsWith('/apply')) {
+        const id = url.pathname.split('/')[3]!;
+        applyRequests.push(id);
+        if (failFirstApplyStale && applyRequests.length === 1) {
+          res.writeHead(409, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            ok: false,
+            error: 'proposal is stale',
+            error_code: 'action_stale',
+            proposal: { proposal_id: id, status: 'stale', action_kind: 'goal.update' },
+          }));
+          return;
+        }
+        coreTitle = '精简后的目标标题';
+        appliedTitles.push(coreTitle);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          proposal: {
+            proposal_id: id,
+            status: 'applied',
+            action_kind: 'goal.update',
+            receipt: { outcome: 'goal_renamed', projection_verified: true, resource_ids: { goal_id: 'goal-preview-race', title: coreTitle } },
+          },
+        }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+
+  await new Promise<void>(r => coreServer.listen(0, '127.0.0.1', r));
+  const coreUrl = new URL(`http://127.0.0.1:${(coreServer.address() as AddressInfo).port}`);
+  const loopxDir = mkdtempSync(join(tmpdir(), 'loochat-preview-race-'));
+  const loopxCwd = join(loopxDir, 'project'); mkdirSync(loopxCwd);
+  const adapters = new Map<string, AgentAdapter>([['claude', new ClaudeAcpAdapter([process.execPath, join(here, 'fixtures/fake-acp.mjs')])]]);
+  const workdirs = new Workdirs([loopxCwd], join(loopxDir, 'dirs.json'), join(loopxDir, 'scratch'));
+  const loopx = new LoopxService({ dataDir: loopxDir, adapters, dirs: workdirs, core: coreUrl });
+  const h = await setup({ loopx });
+  loopx.attach(h.manager);
+  try {
+    await h.api('/api/extensions/autotitle/settings', 'PUT', { agent: 'claude' });
+    h.manager.askOnce = async () => '精简后的目标标题';
+
+    // 1. Disable during first Core preview before preview_ready returns -> 403, 0 applies, title preserved.
+    onPreview = () => { h.extensions.setEnabled(AUTOTITLE_ID, false); };
+    const firstDisableRes = await h.api('/api/loopx/goals/goal-preview-race/autotitle', 'POST');
+    assert.equal(firstDisableRes.status, 403);
+    assert.equal(previewCount, 1);
+    assert.equal(applyRequests.length, 0, 'applyProposal must not be called when disabled during first preview');
+    assert.equal(appliedTitles.length, 0);
+    assert.equal(coreTitle, initialTitle);
+    assert.equal(h.autotitle.status().error, null);
+
+    // 2. Disable during second Core preview after a stale apply retry -> 403, no second apply, title preserved.
+    previewCount = 0;
+    applyRequests = [];
+    appliedTitles = [];
+    failFirstApplyStale = true;
+    onPreview = (attemptNumber) => {
+      if (attemptNumber === 2) h.extensions.setEnabled(AUTOTITLE_ID, false);
+    };
+    h.extensions.setEnabled(AUTOTITLE_ID, true);
+    const retryDisableRes = await h.api('/api/loopx/goals/goal-preview-race/autotitle', 'POST');
+    assert.equal(retryDisableRes.status, 403);
+    assert.equal(previewCount, 2);
+    assert.equal(applyRequests.length, 1, 'only the first stale apply ran; second apply after disable must be aborted');
+    assert.equal(appliedTitles.length, 0);
+    assert.equal(coreTitle, initialTitle);
+    assert.equal(h.autotitle.status().error, null);
+
+    // 3. Background scheduleGoal disabled during preview -> silent abort, 0 applies, title preserved.
+    previewCount = 0;
+    applyRequests = [];
+    appliedTitles = [];
+    failFirstApplyStale = false;
+    onPreview = () => { h.extensions.setEnabled(AUTOTITLE_ID, false); };
+    h.extensions.setEnabled(AUTOTITLE_ID, true);
+    h.autotitle.scheduleGoal({
+      goalId: 'goal-preview-race',
+      threadId: null,
+      agent: 'claude',
+      objective: '验证后台自动取名在预览等待期停用时中止写入',
+      initialTitle,
+    });
+    await wait(() => previewCount === 1);
+    await new Promise(r => setTimeout(r, 100));
+    assert.equal(applyRequests.length, 0);
+    assert.equal(appliedTitles.length, 0);
+    assert.equal(coreTitle, initialTitle);
+    assert.equal(h.autotitle.status().error, null);
+
+    // 4. Control group (extension stays enabled across stale retry) -> 200, writes once, title updated.
+    previewCount = 0;
+    applyRequests = [];
+    appliedTitles = [];
+    failFirstApplyStale = true;
+    onPreview = null;
+    h.extensions.setEnabled(AUTOTITLE_ID, true);
+    const enabledRes = await h.api('/api/loopx/goals/goal-preview-race/autotitle', 'POST');
+    assert.equal(enabledRes.status, 200);
+    assert.deepEqual(await enabledRes.json(), { title: '精简后的目标标题' });
+    assert.equal(previewCount, 2);
+    assert.equal(appliedTitles.length, 1);
+    assert.equal(coreTitle, '精简后的目标标题');
+  } finally {
+    await h.close();
+    await new Promise<void>(r => coreServer.close(() => r()));
+    rmSync(loopxDir, { recursive: true, force: true });
+  }
+});

@@ -42,8 +42,8 @@ export interface AutoTitleGoalHost {
   autoRenameGoal(
     goalId: string,
     title: string,
-    opts: { expectedTitle?: string | null; threadId?: string | null },
-  ): Promise<{ outcome: 'applied' | 'skipped_renamed'; title: string }>;
+    opts: { expectedTitle?: string | null; threadId?: string | null; shouldApply?: () => boolean },
+  ): Promise<{ outcome: 'applied' | 'skipped_renamed' | 'aborted'; title: string }>;
 }
 
 export interface AutoTitleGoalInput {
@@ -332,6 +332,10 @@ export class AutoTitle implements DaemonExtension {
       throw new HttpError(501, '此 daemon 未连接 LoopX Goal 服务');
     }
     const namer = await this.namerForAgent(input.agent, settings);
+    if (!this.allowed()) {
+      if (automatic) return { title: '' };
+      throw new HttpError(403, '自动取名扩展未安装、已停用或缺少权限');
+    }
     if (!namer) {
       if (automatic) return { title: '' };
       throw new HttpError(409, '这个目标的 agent 没有已知价格的模型，自动模式不取名；可在自动取名设置里手动选一个 agent');
@@ -349,8 +353,13 @@ export class AutoTitle implements DaemonExtension {
       const renamed = await this.loopx.autoRenameGoal(input.goalId, title, {
         expectedTitle: input.initialTitle,
         threadId: input.threadId ?? null,
+        shouldApply: () => this.allowed(),
       });
-      if (renamed.outcome === 'applied') {
+      if (renamed.outcome === 'aborted') {
+        if (automatic) return { title: '' };
+        throw new HttpError(403, '自动取名扩展未安装、已停用或缺少权限');
+      }
+      if (renamed.outcome === 'applied' && this.allowed()) {
         this.store.saveHubSetting('autotitle.status', {
           ...this.status(),
           last: { threadId: input.threadId ?? input.goalId, goalId: input.goalId, title: renamed.title, at: new Date().toISOString() },
