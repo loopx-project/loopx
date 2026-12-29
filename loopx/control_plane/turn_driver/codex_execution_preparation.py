@@ -425,10 +425,8 @@ def builtin_execution_preparation_claim(
             or settlement_identity.binding_id != todo_id
         ):
             raise ValueError("execution preparation identity does not match its ordinary claim")
-        class StartDeferred(Exception):
-            pass
 
-        def before_bind() -> None:
+        def before_bind() -> bool:
             from ..quota.settlement import read_quota_spend_precheck
 
             original = read_quota_spend_precheck(
@@ -441,25 +439,23 @@ def builtin_execution_preparation_claim(
                     "This Turn is already settled; use --resume-turn-instance-id "
                     f"{exact_turn_instance_id} to read its confirmed journal before new work"
                 )
-            if admit_start is not None and not admit_start(settlement_identity):
-                raise StartDeferred
+            return admit_start is not None and admit_start(settlement_identity)
         # The receipt owner serializes this reservation with every later guard
         # binding.  Reserving the Turn before the ordinary claim closes the
         # check-to-claim race: a conflicting Todo either wins here or is refused
         # here, so the losing caller cannot acquire a lease first.
-        try:
-            ensure_turn_heartbeat_settlement_receipt(
-                runtime_root,
-                settlement_identity,
-                semantic_replan_guard_scoped=False,
-                semantic_replan_obligation_id=None,
-                prepared_lease_required=True,
-                selected_todo_at_admission=decision.get("selected_todo"),
-                agent_lane_at_admission=decision.get("agent_lane_next_action"),
-                goal_ref=goal_ref,
-                **({"before_bind": before_bind} if admit_start is not None else {}),
-            )
-        except StartDeferred:
+        receipt = ensure_turn_heartbeat_settlement_receipt(
+            runtime_root,
+            settlement_identity,
+            semantic_replan_guard_scoped=False,
+            semantic_replan_obligation_id=None,
+            prepared_lease_required=True,
+            selected_todo_at_admission=decision.get("selected_todo"),
+            agent_lane_at_admission=decision.get("agent_lane_next_action"),
+            goal_ref=goal_ref,
+            before_bind=before_bind if admit_start is not None else None,
+        )
+        if receipt is None:
             return None
     try:
         claim_receipt = _run_json(
