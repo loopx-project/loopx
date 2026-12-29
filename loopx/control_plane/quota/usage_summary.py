@@ -223,8 +223,6 @@ def build_usage_summary(
     slot_contributions_7d: list[SlotContribution] = []
     seen_quota_debits_7d: dict[tuple[str, object, str], int] = {}
     seen_quota_debits_24h: dict[tuple[str, object, str], int] = {}
-    debit_keys_7d: dict[tuple[str, object, str], str] = {}
-    debit_keys_24h: dict[tuple[str, object, str], str] = {}
     run_key_aliases_7d: dict[str, dict[str, str | None]] = {}
     run_key_aliases_24h: dict[str, dict[str, str | None]] = {}
     sample_count = 0
@@ -285,7 +283,6 @@ def build_usage_summary(
                     bucket = run_key
                     if debit_key is not None and kind == "spent":
                         bucket = debit_key[0]
-                        debit_keys_7d.setdefault(debit_key, bucket)
                         bind_quota_run_key_alias(
                             run_key_aliases_7d.setdefault(goal_id, {}),
                             run_key,
@@ -323,7 +320,6 @@ def build_usage_summary(
                     bucket = run_key
                     if debit_key is not None and kind == "spent":
                         bucket = debit_key[0]
-                        debit_keys_24h.setdefault(debit_key, bucket)
                         bind_quota_run_key_alias(
                             run_key_aliases_24h.setdefault(goal_id, {}),
                             run_key,

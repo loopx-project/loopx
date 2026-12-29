@@ -850,7 +850,6 @@ def collect_goal_quota_ledger_runs(
 
     contributions: list[tuple[str, str, int]] = []
     seen_quota_debits: dict[tuple[str, datetime, str], int] = {}
-    debit_keys: dict[tuple[str, datetime, str], str] = {}
     run_key_aliases: dict[str, str | None] = {}
     spend_event_count = void_event_count = unreadable_event_count = 0
     unreadable_reasons: set[str] = set()
@@ -908,7 +907,6 @@ def collect_goal_quota_ledger_runs(
         bucket = run_key
         if debit_key is not None and kind == "spent":
             bucket = debit_key[0]
-            debit_keys.setdefault(debit_key, bucket)
             bind_quota_run_key_alias(run_key_aliases, run_key, bucket)
         if debit == "duplicate":
             continue
