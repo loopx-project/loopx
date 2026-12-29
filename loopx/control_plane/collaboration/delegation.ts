@@ -564,12 +564,7 @@ export function delegationInventoryItem(params: JsonObject): JsonObject {
       requireThat(use.state === "current" || use.state === "unavailable", "invalid delegation current use");
       result.current_use = use;
     }
-    result.artifacts = observation.artifacts.map(value => {
-      const artifact = requireJsonObject(value, "accepted artifact");
-      requireThat(text(artifact.ref) && typeof artifact.sha256 === "string"
-        && BARE_SHA256_PATTERN.test(artifact.sha256), "invalid accepted artifact reference");
-      return {ref: artifact.ref, sha256: artifact.sha256};
-    });
+    result.artifacts = observation.artifacts.map(acceptedArtifact);
   }
   return result;
 }
@@ -811,12 +806,7 @@ function delegationWakeIntent(params: JsonObject): JsonObject {
     "requester conversation requires its session and Turn");
   const conversation = origin === null ? null : {session_id: origin.session_id, turn_id: origin.turn_id};
   requireThat(Array.isArray(requester.artifacts) && requester.artifacts.length > 0, "wake intent requires accepted artifacts");
-  const digests = requester.artifacts.map(value => {
-    const artifact = requireJsonObject(value, "accepted artifact");
-    requireThat(text(artifact.ref) && typeof artifact.sha256 === "string"
-      && BARE_SHA256_PATTERN.test(artifact.sha256), "invalid accepted artifact reference");
-    return {ref: artifact.ref, sha256: artifact.sha256};
-  });
+  const digests = requester.artifacts.map(acceptedArtifact);
   return {
     schema_version: "loopx_delegation_wake_intent_v0",
     intent_id: canonicalAuthoritySha256([requester.goal_id, requester.agent_id, requester.operation_id,
@@ -871,6 +861,13 @@ export function recoverValidatedDelegationSettlement(params: JsonObject): JsonOb
   };
 }
 
+function acceptedArtifact(value: unknown) {
+  const artifact = requireJsonObject(value, "accepted artifact");
+  requireThat(text(artifact.ref) && typeof artifact.sha256 === "string"
+    && BARE_SHA256_PATTERN.test(artifact.sha256), "invalid accepted artifact reference");
+  return {ref: artifact.ref, sha256: artifact.sha256};
+}
+
 /** Explicit requester decision backed by two current accepted executions. */
 export function recordDelegationAdoption(params: JsonObject): JsonObject {
   const source = requireJsonObject(params.source, "source execution");
@@ -881,15 +878,13 @@ export function recordDelegationAdoption(params: JsonObject): JsonObject {
   requireThat(Array.isArray(inputs), "consumer inputs required");
   const artifacts = source.artifacts;
   requireThat(Array.isArray(artifacts), "source artifacts required");
+  const accepted = artifacts.map(acceptedArtifact);
   const used = inputs.filter(raw => {
     const input = requireJsonObject(raw, "consumer input");
     if (!input.delegation) return false;
     const link = requireJsonObject(input.delegation, "delegation input");
     return link.operation_id === source.operation_id && link.relation === "uses"
-      && artifacts.some(raw => {
-        const artifact = requireJsonObject(raw, "source artifact");
-        return artifact.ref === link.ref && artifact.sha256 === input.sha256;
-      });
+      && accepted.some(artifact => artifact.ref === link.ref && artifact.sha256 === input.sha256);
   });
   requireThat(used.length > 0 && params.inputs_current === true,
     "adoption requires the accepted consumer's exact current uses input");
@@ -902,9 +897,6 @@ export function recordDelegationAdoption(params: JsonObject): JsonObject {
       const link = requireJsonObject(input.delegation, "delegation input");
       return {ref: link.ref, sha256: input.sha256};
     }),
-    consumer_artifacts: consumer.artifacts.map(raw => {
-      const artifact = requireJsonObject(raw, "consumer artifact");
-      return {ref: artifact.ref, sha256: artifact.sha256};
-    }),
+    consumer_artifacts: consumer.artifacts.map(acceptedArtifact),
   };
 }
