@@ -69,7 +69,7 @@ def test_new_pending_document_does_not_interrupt_review(steward, tmp_path, monke
     _change_registry_before_write(monkeypatch, runtime, actor["goal_id"], pending=True)
     result = finish(runtime, continuation.advance_idle_session(service, actor))["response"]["native_loopx"]
     assert '"candidate"' in runtime.registry_path.read_text()
-    assert calls == ["readOnly"] and result["status"] == "committed" and result["quota_slot_spend_count"] == 1
+    assert calls == ["workspaceWrite"] and result["status"] == "committed" and result["quota_slot_spend_count"] == 1
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -182,7 +182,7 @@ def test_interrupted_review_finishes_original_write_once(steward, tmp_path, monk
         updated = finish(runtime, continuation.advance_idle_session(service, actor))
         answer = updated["response"]["native_loopx"]
         assert answer["ok"] and updated["client_turn_id"] == turn["client_turn_id"] + ".review.1"
-        assert calls == ["readOnly", "readOnly"] and load_turn_journal(path) == original
+        assert calls == ["workspaceWrite", "workspaceWrite"] and load_turn_journal(path) == original
         assert due in _reviewed_work(runtime, actor, updated)
         rows = [r for r in map(json.loads, index.read_text().splitlines())
                 if (r.get("settlement_identity") or {}).get("replan_obligation_id") == facts["obligation"]]
@@ -207,7 +207,7 @@ def test_interrupted_review_finishes_original_write_once(steward, tmp_path, monk
     assert saved["status"] == "committed" and saved["scheduler"]["completed"]
     assert saved["host_result"] == original["host_result"] and saved["host_attempt_count"] == 1
     assert not settle_interrupted_review(service, actor, packet, restarted=False)
-    assert calls == ["readOnly"]
+    assert calls == ["workspaceWrite"]
     identity = original["plan"]["transaction"]["settlement_plan"]["identity"]
     rows = [r for r in map(json.loads, index.read_text().splitlines()) if r.get("settlement_identity") == identity]
     assert len(rows) == 2 and rows[-1]["classification"] == "quota_slot_spent"
@@ -299,7 +299,7 @@ def test_restart_finishes_original_review_only_with_matching_invocation(steward,
     packet = {"obligation_id": facts["obligation"], "stride_control": {"reference_context_id": facts["context"]}}
     assert not settle_interrupted_review(service, actor, packet)
     assert load_turn_journal(path) == result
-    assert result["host_attempt_count"] == 1 and calls == ["readOnly"]
+    assert result["host_attempt_count"] == 1 and calls == ["workspaceWrite"]
 
 
 def test_lost_ack_requires_one_matching_committed_result():
@@ -371,7 +371,7 @@ def test_automatic_settlement_before_debit_prepare(steward, tmp_path, monkeypatc
     assert journal["status"] == "committed" and journal["host_attempt_count"] == 1
     if review:
         from loopx.capabilities.native_chat.managed_route import _reviewed_work
-        assert calls == ["readOnly"]
+        assert calls == ["workspaceWrite"]
         retained, = journal["host_result"]["agent_vision"]["todo_delta"]
         assert _reviewed_work(runtime, actor, turn) == {retained.removeprefix("retain:")}
     else:
