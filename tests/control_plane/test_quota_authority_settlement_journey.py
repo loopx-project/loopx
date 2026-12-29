@@ -569,6 +569,111 @@ def test_recreated_goal_has_its_own_rolling_quota(tmp_path, provider, settlement
     assert cli._spend_run_count(runtime) == 3
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("registered", [False, True])
+@pytest.mark.parametrize("rebuilt", [False, True])
+def test_refresh_retry_cannot_relabel_a_status_after_recreation(
+    tmp_path, provider, registered, rebuilt, settlement_trace_checks,
+):
+    from loopx.control_plane.quota.spend_commit import (
+        record_quota_slot_spend_from_preview, verify_committed_quota_spend_from_preview,
+    )
+    from loopx.quota import build_quota_slot_preview, spend_quota_slot
+    from loopx.status import collect_status
+    from test_turn_interruption_recovery import cycle_authority
+    from tests.control_plane.turn_interruption_oracle import spend_records
+
+    project, runtime, registry = cli._write_fixture(tmp_path, claimed=registered)
+    goal = cli.GOAL_ID
+    agent = cli.AGENT_ID if registered else None
+    if not registered:
+        data = json.loads(registry.read_text())
+        data["goals"][0].pop("coordination")
+        registry.write_text(json.dumps(data))
+    cli._initialize_fixture_authority(project, runtime, provider=provider)
+    if rebuilt:
+        cycle_authority(registry, runtime, goal, recreate=True)
+
+    def observe():
+        return collect_status(
+            registry_path=registry, runtime_root_override=str(runtime), goal_id=goal,
+            agent_lane_id=agent, limit=1, include_presentation_projections=False,
+        )
+
+    def cache(flag):
+        code, reply = cli._run_cli(
+            registry, runtime, "quota", "spend-slot", "--goal-id", goal, "--source", "controller",
+            *(["--agent-id", agent] if agent else []), flag, cwd=project,
+        )
+        assert code == 0
+        return reply["status_projection_cache"]
+
+    def versions():
+        data = json.loads(registry.read_text())
+        return (data.get("goal_lifetimes", {}).get(goal, 0),
+                data.get("goal_authority_generations", {}).get(goal, 0))
+
+    stale = observe()
+    original = versions()
+    assert cache("--write-projection-cache")["written"]
+    assert cache("--use-projection-cache")["hit"]
+    cycle_authority(registry, runtime, goal, recreate=True)
+    current = versions()
+    assert current[0] > original[0]
+    assert cache("--use-projection-cache")["miss_reason"] == "goal_registry_changed"
+    fresh = observe()
+    args = dict(goal_id=goal, agent_id=agent, source="controller", registry_path=registry,
+                effect_ref="observed-window#quota_spend", slots=2)
+    preview = build_quota_slot_preview(stale, **args)
+    assert preview["ok"] and preview["expected_index_digest"] is None
+    assert preview.get("goal_lifetime_id") == stale["run_history"]["goals"][0].get("goal_lifetime_id")
+
+    commit_args = dict(goal_id=goal, registry_path=registry, source="controller")
+
+    def check(status, observed, recorded, *, prepared=None):
+        before = spend_records(runtime, goal)
+        try:
+            if prepared is None:
+                result = spend_quota_slot(status, execute=True, **args)
+            else:
+                result = record_quota_slot_spend_from_preview(prepared, status, execute=True, **commit_args)
+            accepted = result["ok"]
+        except ValueError as exc:
+            assert "different Goal lifetime" in str(exc)
+            accepted = False
+        after = spend_records(runtime, goal)
+        delta = len(after) - len(before)
+        assert after[:len(before)] == before
+        settlement_trace_checks.append(
+            f"#guard GoalLifetime.resolve {observed[0]} {current[0]} ⟨.active, {current[1]}⟩ "
+            f"{observed[1]} {str(recorded).lower()} == ({str(accepted).lower()}, {delta})"
+        )
+        return accepted, delta
+
+    assert check(stale, original, False) == (False, 0)
+    committed = build_quota_slot_preview(fresh, **args)
+    assert check(fresh, current, False, prepared=committed) == (True, 1)
+    row, = spend_records(runtime, goal)
+    assert row["goal_lifetime_id"] == fresh["run_history"]["goals"][0]["goal_lifetime_id"]
+    assert row["quota_spend_commit"]["effect_id"] == args["effect_ref"]
+    artifact = json.loads(Path(row["json_path"]).read_bytes())
+    assert artifact["goal_lifetime_id"] == row["goal_lifetime_id"]
+    assert artifact["quota_event"]["effect_ref"] == args["effect_ref"]
+    assert artifact["quota_event"]["slots"] == args["slots"]
+    if registered:
+        # A receipt for the same effect key on a later Goal cannot acknowledge
+        # the older request. Within one lifetime a stop preserves the receipt.
+        assert check(stale, original, True) == (False, 0)
+        cycle_authority(registry, runtime, goal, recreate=False)
+        resumed = versions()
+        assert resumed[0] == current[0] and resumed[1] > current[1]
+        prior, current = current, resumed
+        assert check(fresh, prior, True) == (True, 0)
+        recovery = verify_committed_quota_spend_from_preview(committed, fresh, **commit_args)
+        assert recovery and recovery["ok"] and not recovery["appended"]
+        assert spend_records(runtime, goal) == [row]
+
+
 @pytest.fixture(scope="module")
 def settlement_trace_checks():
     # Compile once for the batch. Only counts, local tag numbers, flags and

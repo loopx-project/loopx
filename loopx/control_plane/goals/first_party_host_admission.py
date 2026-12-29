@@ -454,17 +454,43 @@ def _legacy_source_registry(
 def legacy_lifetime_fields(
     registry_path: Path | None, goal_id: str, *, registry: Mapping[str, Any] | None = None,
 ) -> dict[str, str]:
-    """Identify a legacy projection by the durable source, never a mirror path."""
+    tag, _ = legacy_quota_owner(registry_path, goal_id, registry=registry)
+    return {"goal_lifetime_id": tag} if tag else {}
+
+
+def legacy_quota_owner(
+    registry_path: Path | None, goal_id: str, *, registry: Mapping[str, Any] | None = None,
+) -> tuple[str | None, int]:
+    """Read lifetime and authorization together from the source, never a mirror path."""
     if registry_path is None or (registry is None and not registry_path.is_file()):
-        return {}
+        return None, 0
     path = registry_path.expanduser().resolve()
     payload = registry if registry is not None else load_project_registry(path)
     source = _legacy_source_registry(payload, goal_id, path)
     if source is not None:
         path = source
         payload = load_project_registry(path)
-    tag = _lifetime_id(path, payload, goal_id)
-    return {"goal_lifetime_id": tag} if tag else {}
+    return _lifetime_id(path, payload, goal_id), goal_authority_generation(payload, goal_id)
+
+
+def legacy_quota_observation(
+    registry_path: Path, registry: Mapping[str, Any], goal: Mapping[str, Any],
+) -> dict[str, object]:
+    """Share the budget owner between history and cache validation."""
+    if goal.get("goal_instance_id"):
+        return {}
+    goal_id = str(goal["id"])
+    if goal.get("source_registry") or goal_lifetime(registry, goal_id):
+        lifetime, generation = legacy_quota_owner(registry_path, goal_id, registry=registry)
+    else:
+        # Avoid resolving a path or scanning all Goals for each original row.
+        lifetime, generation = None, goal_authority_generation(registry, goal_id)
+    fields: dict[str, object] = {}
+    if lifetime:
+        fields["goal_lifetime_id"] = lifetime
+    if generation:
+        fields["goal_authority_generation"] = generation
+    return fields
 
 
 def _lifetime_id(path: Path, payload: Mapping[str, Any], goal_id: str) -> str | None:

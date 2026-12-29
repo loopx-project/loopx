@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, Callable, Optional
 
 from ...boundary_authority import checkpointed_boundary_authority_display_summary
@@ -18,6 +19,16 @@ GoalProjection = Callable[[dict[str, Any]], Optional[dict[str, Any]]]
 RunCompactor = Callable[[dict[str, Any]], dict[str, Any]]
 QuotaStatus = Callable[[dict[str, Any]], dict[str, Any]]
 StatusNeutralRun = Callable[[dict[str, Any]], bool]
+
+
+def goal_status_row(payload: Mapping[str, object], goal_id: str) -> Mapping[str, object] | None:
+    """Index and membership must come from one unambiguous observation."""
+    history = payload.get("run_history")
+    goals = history.get("goals") if isinstance(history, Mapping) else None
+    if not isinstance(goals, list):
+        return None
+    rows = [row for row in goals if isinstance(row, Mapping) and row.get("id") == goal_id]
+    return rows[0] if len(rows) == 1 else None
 
 
 def latest_run(
@@ -97,6 +108,7 @@ def build_run_history(
                 **goal_parent_fields(goal),
                 "activation_state": goal.get("activation_state") or "active",
                 "registry_goal_digest": goal.get("registry_goal_digest"),
+                **{key: goal[key] for key in ("goal_lifetime_id", "goal_authority_generation") if key in goal},
                 "host_worker_observations": goal.get("host_worker_observations"),
                 "display_name": goal.get("display_name"),
                 "goal_objective": goal.get("goal_objective"),

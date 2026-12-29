@@ -371,6 +371,39 @@ theorem publishedDebt (r : Registry) (ticket owner current : Nat) (h : admits r 
 #guard grant ([Change.stop, .resume].foldl applyChange {}) 0 0 == none
 #guard grant {} 0 0 == some 0
 
+-- One standalone spend with otherwise valid terms. The observation owns
+-- the allowance even without an Agent lane. A recorded effect means an
+-- exact match, including the actor required for replay. Return success
+-- and new physical debits, never the preview's predicted usage.
+def resolve (observed owner : Nat) (current : Registry) (ticket : Nat)
+    (recorded : Bool) : Bool × Nat :=
+  if !Window.mayPublish observed owner true [observed] then (false, 0)
+  else if recorded then (true, 0)
+  else if admits current ticket then (true, 1)
+  else (false, 0)
+
+theorem retiredObservation (observed owner ticket : Nat) (r : Registry)
+    (changes : List Change) (recorded : Bool) (h : observed ≠ owner) :
+    resolve observed owner (changes.foldl applyChange r) ticket recorded = (false, 0) := by
+  simp [resolve, Window.stalePrefix observed owner observed true [] h]
+
+theorem retiredGrant (owner ticket : Nat) (r : Registry) (h : admits r ticket = true)
+    (changes : List Change) (recorded : Bool) :
+    resolve owner owner ((Change.stop :: changes).foldl applyChange r) ticket recorded =
+      (recorded, 0) := by
+  cases recorded <;> simp [resolve, Window.publicationIff]
+  exact noResurrection r ticket h changes
+
+theorem activeObservation (owner : Nat) (r : Registry) (h : r.status = .active) :
+    resolve owner owner r r.generation false = (true, 1) := by
+  simp [resolve, Window.publicationIff, fresh r h]
+
+#guard resolve 0 0 {} 0 false == (true, 1)
+#guard resolve 0 1 {} 0 false == (false, 0)
+#guard resolve 1 2 {} 0 true == (false, 0)
+#guard resolve 1 1 ⟨.active, 2⟩ 1 false == (false, 0)
+#guard resolve 1 1 ⟨.active, 2⟩ 1 true == (true, 0)
+
 end GoalLifetime
 
 -- Track retries with one fixed observation until the prepared receipt

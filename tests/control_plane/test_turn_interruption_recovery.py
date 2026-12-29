@@ -784,20 +784,28 @@ def check_lifetime_inference(runtime, registry, observation, cycle):
 
 
 def test_spend_preview_rejects_recreation_even_with_unchanged_empty_index(tmp_path):
+    from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
     from loopx.control_plane.quota.spend_commit import (
         record_quota_slot_spend_from_preview, verify_committed_quota_spend_from_preview,
     )
-    from loopx.control_plane.testing.quota_fixtures import quota_status_payload, quota_todo_item
     from loopx.quota import build_quota_slot_preview
+    from loopx.status import collect_status
+    import test_quota_settlement_cli as f
 
-    f = fixture_module()
-    _, runtime, _, registry = f._write_fixture(tmp_path, turn_count=2)
-    todo = quota_todo_item(todo_id="todo_quota_basis", title="Advance the bounded quota slice.")
-    status = quota_status_payload(goal_id=f.GOAL_ID, status="active", agent_todo_items=[todo],
-                                  recommended_action=todo["text"], next_action=todo["text"])
-    status["runtime_root"] = str(runtime)
-    status["run_history"]["goals"][0]["index_digest"] = None
-    args = dict(goal_id=f.GOAL_ID, registry_path=registry, source="heartbeat")
+    project, runtime, registry = f._write_fixture(tmp_path, claimed=False)
+    data = json.loads(registry.read_text())
+    data["goals"][0].pop("coordination")
+    registry.write_text(json.dumps(data))
+    f._initialize_fixture_authority(project, runtime)
+
+    def observe():
+        return collect_status(
+            registry_path=registry, runtime_root_override=str(runtime), goal_id=f.GOAL_ID,
+            limit=1, include_presentation_projections=False,
+        )
+
+    status = observe()
+    args = dict(goal_id=f.GOAL_ID, registry_path=registry, source="controller")
     preview = build_quota_slot_preview(status, **args)
     assert preview["ok"] and preview["expected_index_digest"] is None
     cycle_authority(registry, runtime, f.GOAL_ID, recreate=True)
@@ -806,7 +814,15 @@ def test_spend_preview_rejects_recreation_even_with_unchanged_empty_index(tmp_pa
     with pytest.raises(ValueError, match="different Goal lifetime"):
         verify_committed_quota_spend_from_preview(preview, status, **args)
     assert not spend_records(runtime, f.GOAL_ID)
+    status = observe()
     fresh = build_quota_slot_preview(status, **args)
     cycle_authority(registry, runtime, f.GOAL_ID, recreate=False)
-    assert record_quota_slot_spend_from_preview(fresh, status, execute=True, **args)["appended"]
+    with pytest.raises(FirstPartyHostRuntimeRejected) as stale:
+        record_quota_slot_spend_from_preview(fresh, status, execute=True, **args)
+    assert stale.value.code == "stale_goal_authority"
+    assert not spend_records(runtime, f.GOAL_ID)
+    status = observe()
+    resumed = build_quota_slot_preview(status, **args)
+    assert resumed["goal_lifetime_id"] == fresh["goal_lifetime_id"]
+    assert record_quota_slot_spend_from_preview(resumed, status, execute=True, **args)["appended"]
     assert len(spend_records(runtime, f.GOAL_ID)) == 1

@@ -30,23 +30,6 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def _goal_status_row(
-    payload: Mapping[str, object], goal_id: str
-) -> dict[str, object] | None:
-    history = payload.get("run_history")
-    goals = history.get("goals") if isinstance(history, Mapping) else None
-    if not isinstance(goals, list):
-        return None
-    return next(
-        (
-            item
-            for item in goals
-            if isinstance(item, dict) and item.get("id") == goal_id
-        ),
-        None,
-    )
-
-
 def _goal_attention_item(
     payload: Mapping[str, object], goal_id: str
 ) -> dict[str, object]:
@@ -102,7 +85,10 @@ def cached_goal_projection_miss_reason(
 ) -> str | None:
     """Return why a scheduler must reject this cached Goal projection."""
 
-    cached_goal = _goal_status_row(payload, goal_id)
+    from ..control_plane.goals.first_party_host_admission import legacy_quota_observation
+    from ..control_plane.runtime.run_history import goal_status_row
+
+    cached_goal = goal_status_row(payload, goal_id)
     if cached_goal is None:
         return "goal_registry_changed"
     registry = _resolve("load_registry")(registry_path)
@@ -110,6 +96,11 @@ def cached_goal_projection_miss_reason(
     if current_goal is None or cached_goal.get(
         "registry_goal_digest"
     ) != _resolve("goal_registry_digest")(current_goal):
+        return "goal_registry_changed"
+    owner = legacy_quota_observation(registry_path, registry, current_goal)
+    generation = cached_goal.get("goal_authority_generation", 0)
+    if (type(generation) is not int or generation != owner.get("goal_authority_generation", 0)
+            or cached_goal.get("goal_lifetime_id") != owner.get("goal_lifetime_id")):
         return "goal_registry_changed"
     try:
         cached_projection = _todo_source_projection(

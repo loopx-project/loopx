@@ -20,7 +20,6 @@ from .control_plane import compact_control_plane_policy
 from .control_plane.goals.activation import (
     GoalActivationState,
     goal_activation_state,
-    goal_lifetime,
     normalize_goal_activation_state,
 )
 from .control_plane.goals.legacy_event_source import LEGACY_TODO_EVENT_SOURCE_FIELDS
@@ -614,6 +613,7 @@ def collect_history(
         read_builtin_goal_machine_configuration,
         project_goal_with_builtin_machine_configuration,
     )
+    from .control_plane.goals.first_party_host_admission import legacy_quota_observation
     from .quota import goal_quota_with_spend_ledger, quota_with_unreadable_index_rows
 
     normalized_goal_id = _normalize_requested_goal_id(goal_id)
@@ -719,15 +719,10 @@ def collect_history(
         raw_guards = meta.get("guards")
         # Keep the audit timeline intact. Only the current lifetime owns a
         # rolling allowance, shared across all agents of that Goal.
+        owner = legacy_quota_observation(registry_path, resolved_registry, meta) if registry_member else {}
         ledger_runs = goal_runs
-        if registry_member and not meta.get("goal_instance_id") and (
-            goal_lifetime(resolved_registry, current_goal_id) or meta.get("source_registry")
-        ):
-            from .control_plane.goals.first_party_host_admission import legacy_lifetime_fields
-
-            lifetime = legacy_lifetime_fields(registry_path, current_goal_id, registry=resolved_registry)
-            if lifetime:
-                ledger_runs = [run for run in goal_runs if run.get("goal_lifetime_id") == lifetime["goal_lifetime_id"]]
+        if lifetime := owner.get("goal_lifetime_id"):
+            ledger_runs = [run for run in goal_runs if run.get("goal_lifetime_id") == lifetime]
         quota = goal_quota_with_spend_ledger(meta, ledger_runs, runs_dir=index_path.parent) if registry_member else None
         if quota is not None and index_snapshot.undecodable_count:
             # The undecodable rows may be the spend or void events the projection
@@ -760,6 +755,7 @@ def collect_history(
             **goal_parent_fields(meta),
             "activation_state": activation_state.value,
             "registry_goal_digest": registry_goal_digests.get(current_goal_id),
+            **owner,
             "host_worker_observations": read_host_worker_observations(
                 meta, resolve_goal_local_path(meta.get("state_file"), meta, fallback_base=registry_path.parent),
                 registry_goal_digest=registry_goal_digests[current_goal_id], runtime_root=runtime_root,

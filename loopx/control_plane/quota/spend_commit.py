@@ -40,25 +40,23 @@ def spend_preview_basis(
     status_payload: Mapping[str, object], goal_id: str, registry_path: Path | None,
     goal_ref: Mapping[str, object] | None,
 ) -> dict[str, object]:
-    """Capture the lifetime before planning. An unchanged index alone cannot rule out ABA."""
-    from ..goals.first_party_host_admission import legacy_lifetime_fields
+    """Retain the owner of the observed allowance, even if the index is empty."""
+    from ..goals.turn_publication import publication_constraints
+    from ..runtime.run_history import goal_status_row
 
     basis: dict[str, object] = {}
-    if goal_ref is None:
-        basis.update(legacy_lifetime_fields(registry_path, goal_id))
-    run_history = status_payload.get("run_history")
-    if not isinstance(run_history, Mapping) or not isinstance((goals := run_history.get("goals")), list):
+    goal = goal_status_row(status_payload, goal_id)
+    if goal is None or "index_digest" not in goal:
         return basis
-    for goal in goals:
-        if not isinstance(goal, Mapping) or str(goal.get("id") or "") != goal_id:
-            continue
-        if "index_digest" not in goal:
-            return basis
-        digest = goal.get("index_digest")
-        if digest is not None and not isinstance(digest, str):
-            raise ValueError("quota status index digest must be a string or null")
-        basis["expected_index_digest"] = digest
-        break
+    digest = goal.get("index_digest")
+    if digest is not None and not isinstance(digest, str):
+        raise ValueError("quota status index digest must be a string or null")
+    basis["expected_index_digest"] = digest
+    if registry_path is not None and goal_ref is None:
+        if "goal_lifetime_id" in goal:
+            basis["goal_lifetime_id"] = goal["goal_lifetime_id"]
+        if not publication_constraints():
+            basis["expected_goal_generation"] = goal.get("goal_authority_generation", 0)
     return basis
 
 
@@ -73,6 +71,7 @@ def _quota_spend_commit_request(
     goal_ref: Mapping[str, Any] | None = None,
     source_admission: Mapping[str, Any] | None = None,
     registry_path: Path | None = None,
+    verify_only: bool = False,
 ) -> dict[str, Any]:
     # Import lazily because runtime loads history, whose quota compatibility
     # surface re-exports this module during package initialization.
@@ -92,6 +91,7 @@ def _quota_spend_commit_request(
     request_preview = dict(preview)
     request_preview.pop("expected_index_digest", None)
     lifetime = request_preview.pop("goal_lifetime_id", None)
+    generation = request_preview.pop("expected_goal_generation", 0)
     request_preview["after_recommended_action"] = after.get("recommended_action")
     request = {
         "schema_version": QUOTA_SPEND_COMMIT_REQUEST_SCHEMA,
@@ -109,12 +109,20 @@ def _quota_spend_commit_request(
     if goal_ref is not None:
         request["goal_ref"] = dict(goal_ref)
     elif execute:
-        from ..goals.first_party_host_admission import legacy_lifetime_fields
+        from ..goals.first_party_host_admission import FirstPartyHostRuntimeRejected, legacy_quota_owner
+        from ..goals.turn_publication import publication_constraints
 
-        current = legacy_lifetime_fields(registry_path, goal_id)
-        if lifetime != current.get("goal_lifetime_id"):
+        owner, current = legacy_quota_owner(registry_path, goal_id)
+        if lifetime != owner:
             raise ValueError("quota spend preview belongs to a different Goal lifetime")
-        request.update(current)
+        # Check new standalone work. The Turn publisher checks its own grant.
+        standalone = "expected_goal_generation" in preview or not publication_constraints()
+        if not verify_only and standalone and (type(generation) is not int or generation != current):
+            raise FirstPartyHostRuntimeRejected("stale_goal_authority")
+        if owner:
+            request["goal_lifetime_id"] = owner
+    if verify_only:
+        request["operation"] = "verify_committed"
     if source_admission is not None:
         request["source_admission"] = dict(source_admission)
     return request
@@ -132,7 +140,8 @@ def _quota_spend_commit_result(
     settlement_identity: SettlementIdentity | None = None,
     goal_ref: Mapping[str, Any] | None = None,
     source_admission: Mapping[str, Any] | None = None,
-) -> Mapping[str, Any]:
+    verify_only: bool = False,
+) -> Mapping[str, Any] | None:
     params = _quota_spend_commit_request(
         preview,
         source=source,
@@ -143,6 +152,7 @@ def _quota_spend_commit_result(
         goal_ref=goal_ref,
         source_admission=source_admission,
         registry_path=registry_path,
+        verify_only=verify_only,
     )
     try:
         # The complete preview participates in the durable request digest. Keep
@@ -151,7 +161,7 @@ def _quota_spend_commit_result(
             "quota.spend.commit", params, large_local_snapshot=True,
         )
     except EffectRuntimeConflict as exc:
-        if exc.diagnostic_code == QuotaRunIndexConflict.reason_code:
+        if not verify_only and exc.diagnostic_code == QuotaRunIndexConflict.reason_code:
             raise QuotaRunIndexConflict(str(exc), settlement_identity=settlement_identity) from None
         raise ValueError(str(exc)) from None
     except EffectRuntimeRejected as exc:
@@ -160,10 +170,12 @@ def _quota_spend_commit_result(
         not isinstance(result, Mapping)
         or result.get("schema_version") != QUOTA_SPEND_COMMIT_RESULT_SCHEMA
     ):
+        if verify_only:
+            return None
         raise RuntimeError("TypeScript quota spend commit result shape mismatch")
     if result.get("status") == "conflict":
         reason = str(result.get("reason") or "quota spend commit conflict")
-        if result.get("reason_code") == QuotaRunIndexConflict.reason_code:
+        if not verify_only and result.get("reason_code") == QuotaRunIndexConflict.reason_code:
             raise QuotaRunIndexConflict(reason, settlement_identity=settlement_identity)
         raise ValueError(reason)
     return result
@@ -179,6 +191,7 @@ def replay_quota_spend_by_effect_ref(
     spend_request: Mapping[str, object] | None = None,
     registry_path: Path | None = None,
     goal_ref: Mapping[str, Any] | None = None,
+    status_payload: Mapping[str, object] | None = None,
 ) -> dict[str, Any]:
     """Ask the native quota transaction to validate an effect replay."""
 
@@ -215,8 +228,14 @@ def replay_quota_spend_by_effect_ref(
             request["goal_ref"] = dict(goal_ref)
         else:
             from ..goals.first_party_host_admission import legacy_lifetime_fields
+            from ..runtime.run_history import goal_status_row
 
-            request.update(legacy_lifetime_fields(registry_path, safe_goal_id))
+            owner = legacy_lifetime_fields(registry_path, safe_goal_id)
+            if registry_path is not None and status_payload is not None:
+                observed = goal_status_row(status_payload, safe_goal_id)
+                if observed is None or observed.get("goal_lifetime_id") != owner.get("goal_lifetime_id"):
+                    raise ValueError("quota spend preview belongs to a different Goal lifetime")
+            request.update(owner)
         if source_admission is not None:
             request["source_admission"] = dict(source_admission)
         try:
@@ -249,7 +268,7 @@ def build_quota_slot_spend_event(
         runtime_root=None,
         expected_index_digest=None,
     )
-    record = result.get("record")
+    record = result.get("record") if result is not None else None
     if not isinstance(record, Mapping):
         raise RuntimeError("TypeScript quota spend preview omitted its record")
     return dict(record)
@@ -298,7 +317,7 @@ def record_quota_slot_spend_from_preview(
             safe_goal_id,
         )
 
-        def commit(source_admission: Mapping[str, Any] | None) -> Mapping[str, Any]:
+        def commit(source_admission: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
             return _quota_spend_commit_result(
                 preview,
                 source=source,
@@ -355,7 +374,7 @@ def record_quota_slot_spend_from_preview(
             goal_ref=None,
             source_admission=None,
         )
-    payload = result.get("payload")
+    payload = result.get("payload") if result is not None else None
     if not isinstance(payload, Mapping):
         raise RuntimeError("TypeScript quota spend commit omitted its payload")
     return dict(payload)
@@ -387,35 +406,13 @@ def verify_committed_quota_spend_from_preview(
         operation="quota_spend_verify_committed",
         lock_legacy_index=False,
     ) as source_admission:
-        params = _quota_spend_commit_request(
-            preview,
-            source=source,
-            generated_at=now_local_iso(),
-            execute=True,
-            runtime_root=runtime_root,
-            expected_index_digest=None,
-            goal_ref=goal_ref,
-            source_admission=source_admission,
-            registry_path=registry_path,
+        result = _quota_spend_commit_result(
+            preview, source=source, generated_at=None, execute=True,
+            runtime_root=runtime_root, expected_index_digest=None,
+            goal_ref=goal_ref, source_admission=source_admission,
+            registry_path=registry_path, verify_only=True,
         )
-        params["operation"] = "verify_committed"
-        try:
-            result = effect_runtime_result(
-                "quota.spend.commit", params, large_local_snapshot=True,
-            )
-        except (EffectRuntimeConflict, EffectRuntimeRejected) as exc:
-            raise ValueError(str(exc)) from None
-    if (
-        not isinstance(result, Mapping)
-        or result.get("schema_version") != QUOTA_SPEND_COMMIT_RESULT_SCHEMA
-    ):
-        return None
-    status = result.get("status")
-    if status == "conflict":
-        raise ValueError(str(result.get("reason") or "quota spend commit conflict"))
-    if status != "replayed":
+    if result is None or result.get("status") != "replayed":
         return None
     payload = result.get("payload")
-    if not isinstance(payload, Mapping):
-        return None
-    return dict(payload)
+    return dict(payload) if isinstance(payload, Mapping) else None

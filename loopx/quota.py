@@ -1268,7 +1268,7 @@ def spend_quota_slot(
                 reason="effect-bound quota spend requires runtime_root",
             )
         replay = spend_commit.replay_quota_spend_by_effect_ref(
-            runtime_root, goal_id=safe_goal_id, effect_ref=normalized_effect_ref,
+            runtime_root, goal_id=safe_goal_id, effect_ref=normalized_effect_ref, status_payload=status_payload,
             agent_id=agent_id, read_only=not execute, registry_path=registry_path, goal_ref=goal_ref,
             spend_request={"slots": slots, "source": source, "todo_id": todo_id,
                            "replan_obligation_id": replan_obligation_id},
