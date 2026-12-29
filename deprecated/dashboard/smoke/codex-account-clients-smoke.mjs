@@ -1,32 +1,16 @@
 // Packaged settings + real Chat HTTP/native account store; synthetic process IO.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { once } from "node:events";
-import { createInterface } from "node:readline";
 import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
-import { resolveTestPython } from "../../../scripts/test-python.mjs";
+import { withAccountFixture } from "../../../examples/personal-workspace-browser/account-fixture.mjs";
 import { cleanupBrowserSmoke, launchBrowser, loadPlaywright, waitForHttp } from "../../../examples/dashboard-browser-smoke-support.mjs";
 
 process.env.LOOPX_PERSONAL_WORKSPACE_PACKAGED = "1";
-const { repoRoot, outputDir, port, startServer } = await import("../../../examples/personal-workspace-browser/fixture.mjs");
+const { outputDir, port, startServer } = await import("../../../examples/personal-workspace-browser/fixture.mjs");
 const { openWorkspacePage, fetchWorkspaceBackend } = await import("../../../examples/personal-workspace-browser/scenario-context.mjs");
-const fixture = spawn(resolveTestPython({ repoRoot }), ["-u", "deprecated/dashboard/smoke/codex-account-clients-fixture.py"],
-  { cwd: repoRoot, stdio: ["pipe", "pipe", "pipe"] });
-const exited = once(fixture, "exit");
-let stderr = "";
-fixture.stderr.on("data", value => { stderr += String(value); });
-const iterator = createInterface({ input: fixture.stdout })[Symbol.asyncIterator]();
-async function next() {
-  const line = await iterator.next();
-  assert.equal(line.done, false, stderr);
-  return JSON.parse(line.value);
-}
-async function command(value) { fixture.stdin.write(`${value}\n`); return next(); }
 let server, browser, workspace;
 const requests = [];
-try {
-  const { origin } = await next();
+async function verify({origin, control: command}) {
   server = await startServer();
   const url = `http://127.0.0.1:${port}/chat/?statusUrl=/status.json`;
   await waitForHttp(url);
@@ -90,14 +74,15 @@ try {
   assert.deepEqual(workspace.errors, []);
   console.log(JSON.stringify({ok: true, boundary: "packaged UI / real HTTP and native policy store / synthetic process IO",
     inventoryReads: inventoryReads(), effects: 0, fullOwnerCount: 21, recovery: ["unavailable", "partial", "empty", "sparse", "many"], languages: ["zh-CN", "en"]}));
+}
+
+try {
+  await withAccountFixture(verify);
 } catch (error) {
   if (workspace) console.error((await workspace.page.locator("body").innerText()).slice(0, 2500));
   throw error;
 } finally {
   await workspace?.close();
   await browser?.close();
-  fixture.stdin.end();
-  if (fixture.exitCode === null) await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 5000))]);
-  if (fixture.exitCode === null) fixture.kill("SIGTERM");
   await cleanupBrowserSmoke({server, fixturePaths: []});
 }

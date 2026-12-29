@@ -1,36 +1,19 @@
 // Packaged settings, real HTTP and private store; synthetic OpenAI/native IO.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { once } from "node:events";
-import { createInterface } from "node:readline";
 import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
-import { resolveTestPython } from "../../../scripts/test-python.mjs";
+import { withAccountFixture } from "../../../examples/personal-workspace-browser/account-fixture.mjs";
 import { cleanupBrowserSmoke, launchBrowser, loadPlaywright, waitForHttp } from "../../../examples/dashboard-browser-smoke-support.mjs";
 
 process.env.LOOPX_PERSONAL_WORKSPACE_PACKAGED = "1";
-process.env.LOOPX_API_FALLBACK_FIXTURE = "1";
-const { repoRoot, outputDir, port, startServer } = await import("../../../examples/personal-workspace-browser/fixture.mjs");
+const { outputDir, port, startServer } = await import("../../../examples/personal-workspace-browser/fixture.mjs");
 const { openWorkspacePage, fetchWorkspaceBackend } = await import("../../../examples/personal-workspace-browser/scenario-context.mjs");
-const fixture = spawn(resolveTestPython({ repoRoot }), ["-u", "deprecated/dashboard/smoke/codex-account-clients-fixture.py"],
-  { cwd: repoRoot, stdio: ["pipe", "pipe", "pipe"] });
-const exited = once(fixture, "exit");
-let stderr = "";
-fixture.stderr.on("data", value => { stderr += String(value); });
-const iterator = createInterface({ input: fixture.stdout })[Symbol.asyncIterator]();
-async function next() {
-  const line = await iterator.next();
-  assert.equal(line.done, false, stderr);
-  return JSON.parse(line.value);
-}
-async function command(value) { fixture.stdin.write(`${value}\n`); return next(); }
 let server, browser, workspace;
 let loseNextAdd = false;
 let addRequests = 0;
 const rejectedRequests = [];
 const syntheticKey = index => `sk-${"synthetic-only-".repeat(4)}${index}`;
-try {
-  const { origin } = await next();
+async function verify({origin, control: command}) {
   server = await startServer();
   const url = `http://127.0.0.1:${port}/chat/?statusUrl=/status.json`;
   await waitForHttp(url);
@@ -90,7 +73,7 @@ try {
   const native = page.getByTestId("codex-account-settings");
   await native.getByRole("checkbox", {name: "额度耗尽后自动切换", exact: true}).click();
   await page.waitForFunction(() => document.querySelector('[data-testid="codex-account-settings"] input[type="checkbox"]')?.checked);
-  await panel.getByRole("checkbox", {name: "订阅耗尽后使用 API（按用量计费）", exact: true}).click();
+  await panel.getByRole("checkbox", {name: "工作 Agent 订阅耗尽后使用 API（按用量计费）", exact: true}).click();
   await page.waitForFunction(() => document.querySelector('[data-testid="openai-key-settings"] input[type="checkbox"]')?.checked);
   await native.getByRole("button", {name: "检查额度", exact: true}).click();
   await native.locator("header").getByText(/当前 OPENAI-API/).waitFor();
@@ -146,7 +129,7 @@ try {
   });
   await page.screenshot({path: resolve(outputDir, "openai-observer-healthy-desktop.png"), animations: "disabled"});
   const automatic = native.getByRole("checkbox", {name: "Switch automatically when quota runs out", exact: true});
-  const fallback = panel.getByRole("checkbox", {name: "Use API after subscription exhaustion (usage based billing)", exact: true});
+  const fallback = panel.getByRole("checkbox", {name: "Use API after working Agent subscriptions are exhausted (usage based billing)", exact: true});
   async function configure(control) {
     const acknowledged = page.waitForResponse(response => response.url().endsWith("/api/chat/codex-accounts")
       && response.request().method() === "POST" && response.request().postDataJSON().operation === "configure");
@@ -201,7 +184,7 @@ try {
   await register.click();
   await native.locator("header").getByText(/Current PRIMARY/).waitFor();
   assert.equal(await native.getByRole("checkbox", {name: "Switch automatically when quota runs out", exact: true}).isChecked(), false);
-  assert.equal(await panel.getByRole("checkbox", {name: "Use API after subscription exhaustion (usage based billing)", exact: true}).isChecked(), false);
+  assert.equal(await fallback.isChecked(), false);
   // Quota reads may contend with the real observer. Permission writes must
   // still acknowledge and persist; only the deliberate registration hold and
   // that read-only conflict can return an error here.
@@ -212,11 +195,12 @@ try {
   assert.equal(workspace.errors.filter(error => error.includes("status of 409")).length, rejectedRequests.length);
   assert.ok(workspace.errors.every(error => error.includes("net::ERR_FAILED") || error.includes("status of 409")), workspace.errors.join("\n"));
   console.log(JSON.stringify({ok: true, boundary: "packaged UI / real HTTP, native policy and private store / synthetic process and OpenAI IO", added: 3, removed: 3, applicationWriteReplayed: false, automaticSwitches: 2, registrationRecovery: true, allowlistPreserved: true, revocationWhilePaused: true, revocationWithoutKeys: true}));
+}
+
+try {
+  await withAccountFixture(verify, {apiFallback: true});
 } finally {
   await workspace?.close();
   await browser?.close();
-  fixture.stdin.end();
-  if (fixture.exitCode === null) await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 5000))]);
-  if (fixture.exitCode === null) fixture.kill("SIGTERM");
   await cleanupBrowserSmoke({server, fixturePaths: []});
 }
