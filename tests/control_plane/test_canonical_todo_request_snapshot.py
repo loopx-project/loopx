@@ -68,11 +68,11 @@ def test_failed_snapshot_cannot_recover_inside_the_same_request(tmp_path, monkey
     assert authority.CanonicalTodoSnapshot().read(**args) == {'todos': []}
 
 
-def test_read_contract_rows_skips_todo_fields_copy_and_preserves_isolation(tmp_path, monkeypatch):
+def test_diagnostics_skips_todo_fields_copy_and_preserves_isolation(tmp_path, monkeypatch):
     calls = []
     source = {
         'provider_revision': 'rev-1',
-        'todo_contract_rows': [{'todo_id': 't1', 'status': 'open'}],
+        'todo_contract_diagnostics': {'checked': 1, 'diagnostics': [{'code': 'original'}]},
         '_todo_fields': {'agent_todos': {'items': [{'todo_id': 't1'}]}},
     }
 
@@ -81,14 +81,14 @@ def test_read_contract_rows_skips_todo_fields_copy_and_preserves_isolation(tmp_p
         return deepcopy(source)
 
     monkeypatch.setattr(authority, 'read_canonical_todos_if_promoted', read)
-    snapshot = authority.CanonicalTodoSnapshot()
-    args = dict(runtime_root=tmp_path, goal_id='goal-a')
-    contract_view = snapshot.read_contract_rows(**args)
-    assert '_todo_fields' not in contract_view
-    assert contract_view['todo_contract_rows'] == [{'todo_id': 't1', 'status': 'open'}]
-    contract_view['todo_contract_rows'][0]['status'] = 'mutated'
+    snapshot = authority.CanonicalTodoSnapshot(
+        contract_source=lambda goal: (tmp_path, ["a"]),
+    )
+    contract_view = snapshot.diagnostics(goal_id='goal-a')
+    assert contract_view == source['todo_contract_diagnostics']
+    contract_view['diagnostics'][0]['code'] = 'mutated'
 
-    full_view = snapshot.read(**args)
-    assert full_view['todo_contract_rows'] == [{'todo_id': 't1', 'status': 'open'}]
+    full_view = snapshot.read(runtime_root=tmp_path, goal_id='goal-a')
+    assert full_view['todo_contract_diagnostics']['diagnostics'][0]['code'] == 'original'
     assert full_view['_todo_fields']['agent_todos']['items'] == [{'todo_id': 't1'}]
     assert len(calls) == 1
