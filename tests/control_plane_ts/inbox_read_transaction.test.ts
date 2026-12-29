@@ -294,6 +294,23 @@ for (const field of ["goal_id", "agent_id"]) {
   });
 }
 
+test("a late linked Todo defers the entire page without exposing partial local advice", async t => {
+  const f = fixture(t), first = f.publish(1), last = f.publish(2);
+  mkdirSync(join(f.base, "links"));
+  writeFileSync(join(f.base, "links", first.request_id + ".json"), "{");
+  writeFileSync(join(f.base, "links", last.request_id + ".json"), JSON.stringify({
+    goal_id: last.goal_id, agent_id: last.agent_id, request_id: last.request_id, goal_ref: ref,
+    todo_ids: ["todo_linked"], evidence_ids: [],
+  }));
+  const prepared = await f.call("receiver_read");
+  const items = (prepared.result as JsonObject).items as JsonObject[];
+  assert.deepEqual(items.map(item => item.request_id), [first.request_id, last.request_id]);
+  assert.equal(items[0].warnings, undefined);
+  assert.equal(prepared.completed, undefined);
+  assert.equal(prepared.followthrough, undefined);
+  assert.equal(existsSync(join(f.base, "reads")), false);
+});
+
 test("input-provider work defers receipts until finalization", async t => {
   const f = fixture(t), request = f.publish(1, {brief: {inputs: [{ref: "artifact.txt"}]}});
   const prepared = await f.call("receiver_read");
