@@ -41,7 +41,7 @@ def _automatic_review(steward, tmp_path, monkeypatch, provider):
     return service, sid, actor, calls
 
 
-def _change_registry_before_write(patch, runtime, goal):
+def _change_registry_before_write(patch, runtime, goal, *, pending=False):
     from loopx.authority import register_authority_source
     from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
 
@@ -52,7 +52,7 @@ def _change_registry_before_write(patch, runtime, goal):
             register_authority_source(
                 registry_path=runtime.registry_path, goal_id=goal, source_id="candidate", source_ref=None,
                 source_kind="doc", role="proposed_design", freshness="current", owner_status="proposed",
-                gate_status="owner_review_pending", boundary="private_redacted", revision="1",
+                gate_status="owner_review_pending" if pending else "registered", boundary="private_redacted", revision="1",
                 conflict_rule=None, topic="draft", dry_run=False,
             )
         return lifetime(admission, operation=operation)
@@ -61,7 +61,20 @@ def _change_registry_before_write(patch, runtime, goal):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_registry_change_after_selection_recovers_only_original_answer(steward, tmp_path, monkeypatch, provider):
+def test_new_pending_document_does_not_interrupt_review(steward, tmp_path, monkeypatch, provider):
+    from test_native_steward_private import finish
+
+    _, runtime, *_ = steward
+    service, sid, actor, calls = _automatic_review(steward, tmp_path, monkeypatch, provider)
+    _change_registry_before_write(monkeypatch, runtime, actor["goal_id"], pending=True)
+    result = finish(runtime, continuation.advance_idle_session(service, actor))["response"]["native_loopx"]
+    assert '"candidate"' in runtime.registry_path.read_text()
+    assert calls == ["readOnly"] and result["status"] == "committed" and result["quota_slot_spend_count"] == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("pending", [True, False])
+def test_registry_change_after_selection_preserves_original_answer(steward, tmp_path, monkeypatch, provider, pending):
     from loopx.capabilities.native_chat import managed_progress as progress
     from loopx.capabilities.native_chat.managed_retry import choice_operation
     from test_managed_displaced_progress import _active, _add_sibling, _select_task
@@ -75,13 +88,21 @@ def test_registry_change_after_selection_recovers_only_original_answer(steward, 
     choices = _active(service, actor)
     calls = _select_task(monkeypatch, tid)
     with monkeypatch.context() as patch:
-        _change_registry_before_write(patch, runtime, goal)
+        _change_registry_before_write(patch, runtime, goal, pending=pending)
         accepted, created = service.submit(sid, agent_id=actor["agent_id"], operation_id=choice_operation(choices),
                                            _automatic=True, _advancement_choices=choices)
         assert created
         turn = finish(runtime, accepted)
-    failure, request = turn["response"]["native_loopx"], turn["loopx_request"]
-    assert failure["error_code"] == "stale_goal_authority" and failure["agent_selection"]["todo_id"] == tid
+    outcome, request = turn["response"]["native_loopx"], turn["loopx_request"]
+    assert outcome["agent_selection"]["todo_id"] == tid
+    if pending:
+        assert '"candidate"' in runtime.registry_path.read_text()
+        assert calls == ["readOnly", "workspaceWrite"]
+        assert outcome["status"] == "committed" and outcome["quota_slot_spend_count"] == 1
+        assert not progress.settle_idle_progress(service, request["actor"])
+        return
+    failure = outcome
+    assert failure["error_code"] == "stale_goal_authority"
     facts = progress._settlement_facts(service, turn, failure, root)
     assert facts["lease"]["status"] == "released" and facts["writeback_attempt"] is None
     for key, patch in (("failure", {"agent_selection": {"host_invoked": True, "todo_id": sibling}}),
@@ -295,3 +316,68 @@ def test_lost_ack_requires_one_matching_committed_result():
             append_native_result(store, "session", "turn", result)
         store.append_event.assert_called_once()
         store.events_after.assert_called_once_with("session", "turn", None)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("review", [False, True])
+def test_automatic_settlement_before_debit_prepare(steward, tmp_path, monkeypatch, provider, review):
+    from loopx.capabilities.native_chat import managed_progress as progress, steward_commands as commands
+    from loopx.control_plane.goals.first_party_host_admission import (
+        FirstPartyHostGoalAdmission, FirstPartyHostRuntimeRejected,
+    )
+    from test_managed_progress_recovery import _managed_progress
+    from test_native_steward_private import finish
+
+    store, runtime, *_ = steward
+    if review:
+        service, sid, actor, calls = _automatic_review(steward, tmp_path, monkeypatch, provider)
+    else:
+        service, sid, actor, tid, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
+    lifetime = FirstPartyHostGoalAdmission.running_lifetime
+    prepares = []
+
+    def unavailable(admission, *, operation):
+        if operation == "turn_settlement_prepare":
+            prepares.append(operation)
+            if len(prepares) == 2:
+                raise FirstPartyHostRuntimeRejected("goal_authority_unavailable")
+        return lifetime(admission, operation=operation)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(FirstPartyHostGoalAdmission, "running_lifetime", unavailable)
+        accepted = continuation.advance_idle_session(service, actor) if review else service.submit(
+            sid, agent_id=actor["agent_id"], operation_id="pre-debit", todo_id=tid, _automatic=True,
+        )[0]
+        turn = finish(runtime, accepted)
+    failure = turn["response"]["native_loopx"]
+    assert failure["error_code"] == "goal_authority_unavailable"
+    assert failure["journal_observation"]["recorded_effects"]["quota_spent"] is False
+    _, root = commands.native_goal_source(runtime, actor["goal_id"])
+    request = turn["loopx_request"]
+    actor = request["actor"]
+    facts = progress._settlement_facts(service, turn, failure, root)
+    assert service.admit(request, progress_settlement=facts)["resume_progress"]
+    assert facts["attempt"] is None and facts["pending_spend"] and facts["writeback_confirmed"]
+    for change in ({"attempt": {"status": "prepared"}}, {"pending_spend": False}, {"writeback_confirmed": False},
+                   {"spend_run": {"classification": "quota_slot_spent"}}, {"later": []},
+                   {"prior": {**facts["prior"], "_automatic_continuation": False}},
+                   {"failure": {**facts["failure"], "effects": {**failure["effects"], "quota_spent": None}}},
+                   {"inspection": {**facts["inspection"], "recorded_effects": {}}}):
+        assert not service.admit(request, progress_settlement={**facts, **change})["resume_progress"]
+    saved = None if review else capture.read_bytes()
+    assert progress.settle_idle_progress(service, actor)
+    assert not progress.settle_idle_progress(service, actor)
+    journal = load_turn_journal(turn_journal_path(root, goal_id=actor["goal_id"], turn_key=failure["resume_turn_key"]))
+    assert journal["status"] == "committed" and journal["host_attempt_count"] == 1
+    if review:
+        from loopx.capabilities.native_chat.managed_route import _reviewed_work
+        assert calls == ["readOnly"]
+        retained, = journal["host_result"]["agent_vision"]["todo_delta"]
+        assert _reviewed_work(runtime, actor, turn) == {retained.removeprefix("retain:")}
+    else:
+        assert capture.read_bytes() == saved
+        recovered = progress.recovered_progress(store, turn)
+        assert recovered and recovered["resume_turn_key"] == failure["resume_turn_key"]
+    index = root / "goals" / actor["goal_id"] / "runs" / "index.jsonl"
+    rows = [r for r in map(json.loads, index.read_text().splitlines()) if r.get("settlement_identity") == facts["identity"]]
+    assert len(rows) == 2 and rows[-1]["classification"] == "quota_slot_spent"

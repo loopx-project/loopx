@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createConnection, createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -586,7 +586,7 @@ test("LoopxControlPlaneMcpBridge serves SQLite authority tools, loopback callbac
 });
 
 test("Antigravity resume can confirm a pin without the model menu", { skip: process.platform === "win32" }, async t => {
-  const cwd = await tempDir(t);
+  const cwd = await realpath(await tempDir(t));
   const executablePath = path.join(cwd, "agy.mjs");
   const resume = "00000000-0000-4000-8000-000000000001";
   const requestLog = path.join(cwd, "requests");
@@ -603,7 +603,7 @@ const sessionId = ${JSON.stringify(resume)}, log = ${JSON.stringify(requestLog)}
 const lists = readFileSync(log, "utf8").split("session/list").length - 1;
 const { first, next, last, directory } = JSON.parse(readFileSync("scenario", "utf8"));
 const attempts = readFileSync(log, "utf8").split("session/resume").length - 1;
-const configOptions = [first, next, last][attempts];
+const configOptions = [first, next, last][attempts] ?? last ?? next;
 for await (const line of createInterface({input: process.stdin})) {
   const {id, method, params} = JSON.parse(line);
   if (id == null) continue;
@@ -617,6 +617,14 @@ for await (const line of createInterface({input: process.stdin})) {
   }
   else if (params.sessionId !== sessionId) process.exit(2);
   else if (method === "session/resume") result = {sessionId, configOptions};
+  else if (method === "session/set_config_option") {
+    const {configId, value} = params;
+    if (value !== (configId === "model" ? "carbon" : "high")) process.exit(4);
+    configOptions.find(o => o.id === configId).currentValue = value;
+    const update = {sessionUpdate:"config_option_update", configOptions};
+    console.log(JSON.stringify({jsonrpc:"2.0", method:"session/update", params:{sessionId, update}}));
+    result = {configOptions};
+  }
   else if (method === "session/prompt") result = {stopReason:"end_turn"};
   else process.exit(3);
   console.log(JSON.stringify({jsonrpc:"2.0", id, result}));
@@ -631,14 +639,26 @@ for await (const line of createInterface({input: process.stdin})) {
     runtimeId: "antigravity", cwd, executablePath, resume, permissionMode: "unrestricted_explicit",
     model: "carbon", effort: "high", sessionKey: "pin",
   });
-  for (const { first, next, last = live, attempts, allowed } of [
-    { first: [], next: live, attempts: 2, allowed: true },
-    { first: [], next: [], attempts: 3, allowed: true },
+  // A recovered catalog can advertise a different default. Both requested
+  // settings must be applied and reported before the only prompt.
+  const restored = [
+    option("model", "other", [{value: "carbon", name: "carbon"}]),
+    option("thought_level", "low", [{value: "high", name: "high"}]),
+  ];
+  for (const { first, next, last, attempts, allowed, configure = false } of [
+    { first: [], next: restored, attempts: 2, allowed: true, configure: true },
+    { first: [], next: [], last: restored, attempts: 3, allowed: true, configure: true },
+    { first: [], next: live, attempts: 3, allowed: true },
+    { first: [], next: [], last: live, attempts: 4, allowed: true },
     { first: [], next: [], last: [], attempts: 3, allowed: false },
     { first: [], next: [], last: [other, effort], attempts: 3, allowed: false },
-    { first: [], next: [model], attempts: 2, allowed: false },
+    { first: [], next: [model], attempts: 3, allowed: false },
     { first: [], next: [other, effort], attempts: 2, allowed: false },
-    { first: [], next: [model, option("thought_level", "low")], attempts: 2, allowed: false },
+    { first: [], next: [model, option("thought_level", "low")], attempts: 3, allowed: false },
+    { first: live, next: [], last: live, attempts: 3, allowed: true },
+    { first: [], next: [option("model", "other", [{value: "other", name: "other"}])], attempts: 2, allowed: false },
+    { first: live, next: [model], attempts: 2, allowed: false },
+    { first: live, next: [model, option("thought_level", "low")], attempts: 2, allowed: false },
     { first: [other], next: live, attempts: 1, allowed: false },
     { first: [option("model", "carbon", [{ value: "other", name: "other" }])], next: live, attempts: 1, allowed: false },
     { first: live, next: live, attempts: 2, allowed: true },
@@ -656,7 +676,8 @@ for await (const line of createInterface({input: process.stdin})) {
       await assert.rejects(hub.openSession(request), { code: "oar_model_confirmation_failed" });
     }
     const calls = (await readFile(requestLog, "utf8")).trim().split("\n").filter(m => m !== "initialize" && m !== "session/list");
-    assert.deepEqual(calls, [...Array(attempts).fill("session/resume"), ...(allowed ? ["session/prompt"] : [])]);
+    assert.deepEqual(calls, [...Array(attempts).fill("session/resume"),
+      ...(configure ? ["session/set_config_option", "session/set_config_option"] : []), ...(allowed ? ["session/prompt"] : [])]);
   }
   const retry = { ...request, model: undefined, effort: undefined };
   for (const directory of ["transient", "unavailable", "other", "absent"]) {

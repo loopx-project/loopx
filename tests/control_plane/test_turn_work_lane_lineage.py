@@ -594,7 +594,7 @@ def test_cli_turn_plan_and_run_once_settle_lark_inbox_work_lane_end_to_end(
     assert len(lane_work_rows) == 1
     assert lane_work_rows[0]["turn_journal_key"] == execution["receipt"]["turn_key"]
 
-    # 4. Also verify `operator_inbox_material_review_due` via CLI `turn plan --host codex-cli`.
+    # 4. Unaddressed material stays visible without taking the Todo or creating a reply obligation.
     inbox_dir = project_dir / ".loopx" / "inbox" / "lark" / "work-lane"
     (inbox_dir / "om_direct_1.json").unlink()
     ingest_lark_event_inbox(
@@ -624,7 +624,18 @@ def test_cli_turn_plan_and_run_once_settle_lark_inbox_work_lane_end_to_end(
     assert mat_code == 0, mat_plan
     assert mat_plan["ok"] is True
     assert mat_plan["route"]["kind"] == "ready_for_host"
-    assert mat_plan["route"]["effective_action"] == "operator_inbox_material_review_due"
+    assert mat_plan["route"]["effective_action"] == "normal_run"
+    assert mat_plan["route"]["selected_todo"]["todo_id"] == base_plan["route"]["selected_todo"]["todo_id"]
     assert mat_plan["route"]["would_invoke_host"] is True
     assert mat_plan["session"]["context_policy"]["binding_scope"] == "agent"
-    assert mat_plan["work_contract"]["interaction_contract"]["cli_channel"]["settlement_plan"]["identity"]["binding_kind"] == "work_lane"
+    work = mat_plan["work_contract"]
+    urgency = work["goal_boundary"]["capabilities"]["lark_event_inbox"]["urgency"]
+    assert urgency["material_review_due"] is True
+    assert urgency["material_review_count"] == 1
+    assert urgency["reply_due"] is False
+    assert work["work_lane_contract"]["lane"] == "advancement_task"
+    assert work["work_lane_contract"].get("priority_preemption") is not True
+    assert work_lane_obligation_id_for_decision(work) is None
+    assert mat_plan["effects"]["host_invoked"] is False
+    assert mat_plan["effects"]["quota_spent"] is False
+    assert mat_plan["effects"]["state_written"] is False

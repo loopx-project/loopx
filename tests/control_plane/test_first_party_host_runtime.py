@@ -157,9 +157,38 @@ def test_launch_rechecks_current_work_without_coupling_unrelated_goals(
         checked.append(path)
         return {"planned_effective_action": "normal_run", "current": current}
 
-    admission = FirstPartyHostGoalAdmission.for_plan(
+    from loopx.authority import register_authority_source
+    from loopx.control_plane.projects import registry_codec
+
+    reads = []
+    read = registry_codec._read_document
+    with monkeypatch.context() as patch:
+        patch.setattr(registry_codec, "_read_document", lambda path: reads.append(path) or read(path))
+        admission = FirstPartyHostGoalAdmission.for_plan(
+            registry_path=registry, goal_id="release", planned_goal_ref=None, agent_id="worker",
+        ).with_launch_decision(recheck)
+    assert reads == ([registry, source] if mirror else [source])
+
+    def propose(name, revision):
+        register_authority_source(
+            registry_path=source, goal_id="release", source_id=name, source_ref=None,
+            source_kind="doc", role="proposal", freshness="current", owner_status="proposed",
+            gate_status="owner_review_pending", boundary="private_redacted", revision=revision,
+            conflict_rule=None, topic="guide", dry_run=False,
+        )
+
+    original = source.read_bytes()
+    registered = json.loads(original)
+    registered["goals"][0]["authority_registry"] = {"goal_direction_requirements": []}
+    source.write_text(json.dumps(registered))
+    declared = FirstPartyHostGoalAdmission.for_plan(
         registry_path=registry, goal_id="release", planned_goal_ref=None, agent_id="worker",
-    ).with_launch_decision(recheck)
+    )
+    propose("draft", "1")
+    with pytest.raises(FirstPartyHostRuntimeRejected, match="stale_goal_authority"):
+        declared.require_running(operation="fixture_direction_dependency")
+    source.write_bytes(original)
+    propose("draft", "1")
     for path in dict.fromkeys((source, registry)):
         with project_registry_transaction(path, operation="fixture_new_goal") as transaction:
             payload = transaction.payload_copy()
@@ -189,6 +218,15 @@ def test_launch_rechecks_current_work_without_coupling_unrelated_goals(
         with pytest.raises(FirstPartyHostRuntimeRejected, match="stale_goal_authority"):
             with admission.launch_lifetime(operation="fixture_changed"):
                 pytest.fail("the original work can no longer start")
+    source.write_bytes(changed)
+    updated = FirstPartyHostGoalAdmission.for_plan(
+        registry_path=registry, goal_id="release", planned_goal_ref=None, agent_id="worker",
+    )
+    for name in ("draft", "replacement"):
+        source.write_bytes(changed)
+        propose(name, "2")
+        with pytest.raises(FirstPartyHostRuntimeRejected, match="stale_goal_authority"):
+            updated.require_running(operation="fixture_replace_material")
 
 
 def test_mirror_uses_the_source_turn_generation(tmp_path: Path) -> None:

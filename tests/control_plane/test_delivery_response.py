@@ -206,3 +206,34 @@ def test_unknown_refreshes_do_not_close_canonical_work_or_mutate_sources():
     assert actual["work_lane_contract"]["must_attempt_work"] is True
     assert actual["work_lane_contract"] == baseline["work_lane_contract"]
     assert payload["attention_queue"] == before["attention_queue"]
+
+
+@pytest.mark.parametrize("owner, reason", [
+    ("agent-b", "canonical_todo_wait"),
+    ("agent-a", "history_supervision"),
+    (None, "history_supervision"),
+])
+@pytest.mark.parametrize("claim", ["agent-a", None])
+def test_blocked_dependency_uses_evaluated_owner_in_one_projection(monkeypatch, owner, reason, claim):
+    from loopx.control_plane import effect_runtime
+
+    todo = {**waiting_todo(), "claimed_by": claim}
+    dependency = {**dependency_todo(), "status": "blocked", "claimed_by": owner}
+    todo["resume_condition"] = evaluate_todo_resume_conditions(
+        [todo], source_items=[dependency], available_capabilities=[], evaluated_at=EVALUATED_AT,
+    )[todo["todo_id"]]
+    summary = quota_todo_summary([todo, dependency], claim_scope_agent_id="agent-a")
+    calls = []
+    project = effect_runtime.effect_runtime_result
+
+    def observe(method, *args, **kwargs):
+        calls.append(method)
+        return project(method, *args, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", observe)
+    assert project_delivery_response(blocked_run(), summary)["reason"] == reason
+    assert calls == ["work_item.delivery_response.project"]
+    # Diagnostic trimming cannot turn an inexact binding into a wait.
+    assert project_delivery_response(
+        {**blocked_run(), "todo_id": " todo_delivery"}, summary,
+    )["reason"] == "history_supervision"

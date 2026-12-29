@@ -839,7 +839,10 @@ def _assert_guarded_vision_writeback(bound: dict, admitted: dict) -> None:
     assert delta["satisfying_outcomes"] == ["fresh_vision_path_outcome"]
 
 
-def test_admitted_vision_review_survives_completing_the_last_advancement() -> None:
+@pytest.mark.parametrize("history_size", [0, 130])
+def test_admitted_vision_review_survives_completing_the_last_advancement(monkeypatch, history_size: int) -> None:
+    from collections import Counter
+    from loopx.control_plane import effect_runtime
     runs = [_open_vision_after_prior_ack()]
     common = {"newest_first_runs": runs, "goal_id": GOAL_ID, "agent_id": AGENT_ID}
     admitted, _ = qualify_replan_writeback(
@@ -865,7 +868,24 @@ def test_admitted_vision_review_survives_completing_the_last_advancement() -> No
         "receipt_bound_guard_recorded_at": "2026-08-13T11:28:00+08:00",
         "receipt_bound_guard_turn_instance_id": "turn-unsettled",
     }
+    # Unrelated prior reviews must not hide the original empty predecessor.
+    # The same writeback checks a wrong digest, missing evidence and valid evidence.
+    for index in range(history_size):
+        row = _prior_periodic_ack()
+        row["autonomous_replan_ack"]["semantic_delta"]["obligation_id"] = f"replan-{index:016x}"
+        runs.append(row)
+    calls = Counter()
+    exchange = effect_runtime.exchange_tcp_frame
+
+    def observe(*args, **kwargs):
+        calls[kwargs["method"]] += 1
+        return exchange(*args, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "exchange_tcp_frame", observe)
     _assert_guarded_vision_writeback(bound, admitted)
+    assert 0 < calls["goal.long_todo_chain.evaluate"] < 30
+    assert 0 < calls["goal.replan_rules.evaluate"] < 50
+
 
 
 def test_admitted_vision_checkpoint_survives_a_new_periodic_review() -> None:

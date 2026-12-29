@@ -754,7 +754,6 @@ def _resolve_quota_should_run_route(
         replan_obligation=prepared.replan_obligation,
         goal_health_ok=prepared.goal_health_ok,
         inbox_reply_due=prepared.inbox_reply_due,
-        inbox_material_review_due=prepared.inbox_material_review_due,
         agent_frontier_id=prepared.agent_frontier_id,
         registered_agent_ids=prepared.registered_agent_ids,
         goal_frontier_projection=prepared.goal_frontier_projection,

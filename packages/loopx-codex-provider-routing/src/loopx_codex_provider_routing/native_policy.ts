@@ -58,8 +58,11 @@ export function conversationSubscriptions({native, now, preferred}: {
   // The observer describes the desktop login. Resolve conversation capacity
   // from each approved slot without treating uncertainty as exhaustion.
   const active = fresh.find(a => a.slot === native.active_slot);
-  if (native.action !== "ready" && !(native.action === "quota_unknown" && active?.availability === "unknown"))
-    return {slots: []};
+  // Only existing pins can continue during desktop process contention.
+  // The owner verifies the original identity and fences pending handoffs.
+  const desktopHeld = preferred && (native.action === "client_changed" || native.action === "waiting_for_idle");
+  if (!desktopHeld && native.action !== "ready"
+      && !(native.action === "quota_unknown" && active?.availability === "unknown")) return {slots: []};
   const available = fresh.filter(a => a.availability === "available").map(a => a.slot);
   const fallback = preferred && native.policy.managed_subscription_failover === true
     && fresh.some(a => a.slot === preferred && a.availability === "exhausted"

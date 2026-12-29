@@ -22,7 +22,7 @@ from .control_plane.quota.accounting_admission import quota_accounting_admission
 from .control_plane.quota.codex_session_usage import (
     book_codex_session_usage as book_codex_session_usage,
 )
-from .control_plane.quota.execution_preparation import guard_first_writeback_execution
+from .control_plane.quota.execution_preparation import check_waiting_execution, guard_first_writeback_execution
 from .control_plane.quota.refresh_external_delivery import (
     finish_external_delivery_refresh,
     persist_external_delivery_pause,
@@ -512,10 +512,24 @@ def refresh_state_run(
         preloaded_runtime if preloaded_runtime is not None
         else resolve_runtime_root(registry, runtime_root_override, registry_path=registry_path)
     )
+
+    def check_wait() -> None:
+        if task_lease_proof and todo_id and turn_instance_id and normalized_agent_id:
+            check_waiting_execution(
+                runtime_root=runtime_root, registry_path=registry_path, goal_id=safe_goal_id,
+                agent_id=normalized_agent_id, todo_id=todo_id, turn_instance_id=turn_instance_id,
+                requested_proof=task_lease_proof,
+                allow_same_generation_lease_renewal=allow_same_generation_lease_renewal,
+            )
+
     with quota_accounting_admission(
         runtime_root=runtime_root, registry_path=registry_path, goal_id=safe_goal_id,
         goal_ref=goal_ref, operation="refresh-state",
         lock_legacy_index=not dry_run, handoff_legacy_index=not dry_run,
+        check_writeback_wait=(
+            check_wait if not dry_run and normalized_agent_id and turn_instance_id
+            and (todo_id or normalized_replan_obligation_id or request_work_id) else None
+        ),
     ) as source_admission, ExitStack() as research_write_guard:
         admission = admit_or_recover_turn_settlement(
             runtime_root=runtime_root, registry_path=registry_path, goal_id=safe_goal_id,

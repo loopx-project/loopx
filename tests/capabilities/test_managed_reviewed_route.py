@@ -108,7 +108,10 @@ def test_segment_requires_the_last_slot_then_a_linked_replan_and_survives_paging
     assert list(index.earlier_choices(store, sid, changed)) == [stop]
     # A later replan cannot grant another segment after a human stop or
     # retroactively qualify a use if the original replan loses its binding.
-    replan(task)
+    later = replan(task)
+    refreshed = managed_history(store, sid, initial)
+    assert refreshed.replans[-1]["id"] == later["turn_id"]
+    assert refreshed.latest_stop_superseder is None
     assert current() == changed
     targets[linked["turn_id"]] = set()
     assert current() == {other: initial[other]}
