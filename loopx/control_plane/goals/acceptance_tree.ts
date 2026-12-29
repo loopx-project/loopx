@@ -2283,12 +2283,11 @@ export function evaluateAcceptanceTree(
   const defaultGateCandidateRef =
     topCandidateRef ??
     (metricBatchCandidateRefs.size === 1 ? [...metricBatchCandidateRefs][0]! : null);
-  const basisDigest = acceptanceBasisDigest({
-    goal_id: current.goal_id,
-    gates: current.gates,
-    metrics: current.metrics,
-  });
+  const basisDigest = acceptanceBasisDigest(current);
 
+  // A reused candidate name alone cannot identify the inputs of a new snapshot.
+  const batchPasses = new Set<string>();
+  const sampleKey = (id: string, ref: string, turn?: unknown) => JSON.stringify([id, ref, turn ?? null]);
   const gateMap = new Map<string, GateNode>(current.gates.map((g) => [g.id, g]));
   // Track per-candidate passed gate sets under `basisDigest` so mixed-candidate evaluation batches
   // never overwrite an earlier candidate's passing gate evidence when a later candidate updates the same gate_id.
@@ -2360,6 +2359,7 @@ export function evaluateAcceptanceTree(
         : effectivePassed
           ? [...new Set([...priorRefs, gateCandidateRef])].slice(-64)
           : priorRefs.filter((ref) => ref !== gateCandidateRef);
+    if (effectivePassed && gateCandidateRef) batchPasses.add(sampleKey(gid, gateCandidateRef));
     gateMap.set(gid, {
       ...gate,
       verdict: effectivePassed ? "passed" : "failed",
@@ -2398,6 +2398,7 @@ export function evaluateAcceptanceTree(
       const nextVerifiedRefs = passed
         ? [...new Set([...priorRefs, attestedCandidateRef])].slice(-64)
         : priorRefs.filter((ref) => ref !== attestedCandidateRef);
+      if (passed) batchPasses.add(sampleKey(gate.id, attestedCandidateRef));
       gateMap.set(gate.id, {
         ...gate,
         verdict: passed ? "passed" : "failed",
@@ -2417,7 +2418,6 @@ export function evaluateAcceptanceTree(
   const metricMap = new Map<string, MetricNode>(current.metrics.map((m) => [m.id, m]));
   // Only this batch can supply components. Historical bests may belong to different candidates.
   const batch = new Map<string, MetricTrajectoryPoint[]>();
-  const sampleKey = (id: string, ref: string, turn: unknown) => JSON.stringify([id, ref, turn ?? null]);
 
   for (const rawReading of metricReadings) {
     const mr = treeObject(rawReading, "MetricEvaluationInput");
@@ -2508,6 +2508,12 @@ export function evaluateAcceptanceTree(
     let pointStatus: MetricPointStatus;
     let nextRatchet = metric.ratchet;
 
+    for (const gid of requiredGateIds) {
+      if (!metric.snapshot_inputs && !gateMap.get(gid)?.snapshot_inputs) continue;
+      if (!batchPasses.has(sampleKey(gid, candidateRef)) && !failingGateIds.includes(gid)) {
+        failingGateIds.push(gid);
+      }
+    }
     for (const child of components) {
       for (const id of child.failing_gate_ids) if (!failingGateIds.includes(id)) failingGateIds.push(id);
     }

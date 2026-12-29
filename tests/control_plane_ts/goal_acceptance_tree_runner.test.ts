@@ -448,3 +448,27 @@ test("a gate and a measurement cannot certify different versions of one candidat
     /Conflicting file versions/);
   assert.equal(switched, true);
 });
+
+test("snapshot promotion needs the same gate and candidate in this batch on either end of the dependency", () => {
+  const files = {validation_files: [{path: "check", sha256: "a".repeat(64)}], snapshot_inputs: ["result"]};
+  const pass = (candidate_ref: string, gate_id = "correct") => ({gate_id, candidate_ref, passed: true});
+  for (const gateSnapshot of [false, true]) for (const metricSnapshot of [false, true]) {
+    const tree = bootstrapAcceptanceTree({goal_id: "reuse", objective: "Check current result",
+      gates: [{id: "correct", title: "Correct", check_argv: ["check"], ...(gateSnapshot ? files : {})},
+        {id: "other", title: "Other"}],
+      metrics: [{id: "speed", metric: "latency", unit: "ms", higher_is_better: false,
+        prerequisite_gate_ids: ["correct"], measure_argv: ["measure"], ...(metricSnapshot ? files : {})}]});
+    const prior = evaluateAcceptanceTree(tree, {gate_results: [pass("A")]});
+    const readings = [{metric_id: "speed", candidate_ref: "A", value: 1}];
+    for (const gate_results of [[], [pass("B")], [pass("A", "other")], [pass("A")]]) {
+      const next = evaluateAcceptanceTree(prior, {gate_results, metric_readings: readings});
+      const samePair = gate_results.some(g => g.gate_id === "correct" && g.candidate_ref === "A");
+      const diagnostic = (gateSnapshot || metricSnapshot) && !samePair;
+      assert.equal(next.metrics[0]!.ratchet.best_value, diagnostic ? null : 1);
+      assert.deepEqual(next.metrics[0]!.history.at(-1)!.failing_gate_ids, diagnostic ? ["correct"] : []);
+    }
+    const revoked = evaluateAcceptanceTree(prior, {
+      gate_results: [pass("A"), {...pass("A"), passed: false}], metric_readings: readings});
+    assert.equal(revoked.metrics[0]!.history.at(-1)!.status, "diagnostic_only");
+  }
+});

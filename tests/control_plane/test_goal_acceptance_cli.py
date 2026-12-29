@@ -946,3 +946,36 @@ def test_run_tree_rechecks_files_on_provider_retry_and_preserves_replay(acceptan
         assert str(project) not in json.dumps(receipt)
     else:
         assert "input_snapshots" not in receipt
+
+
+def test_run_tree_snapshot_metric_needs_current_gate_for_reused_candidate(acceptance_goal):
+    project, document, cli, _ = acceptance_goal
+    output = project / "output"
+    output.write_text("correct 10")
+    script = "from pathlib import Path\nprint(Path('output').read_text().split()[1])\n"
+    (project / "measure.py").write_text(script)
+    check = "from pathlib import Path; assert Path('output').read_text().split()[0] == 'correct'"
+    gate = {"id": "correct", "title": "Check output", "check_argv": [sys.executable, "-c", check]}
+    metric = {"id": "speed", "metric": "latency", "unit": "ms", "higher_is_better": False,
+              "validation_files": [{"path": "measure.py", "sha256": hashlib.sha256(script.encode()).hexdigest()}],
+              "measure_argv": [sys.executable, "measure.py"], "snapshot_inputs": ["output"]}
+
+    def apply(op, **options):
+        document.write_text(json.dumps(options))
+        code, result = cli("bootstrap-tree" if op == "create" else "run-tree",
+            "--document", str(document), "--agent-id", "agent-a", "--operation-id", op,
+            "--expected-provider-revision", cli("inspect")[1]["provider_revision"], "--execute")
+        assert code == 0, result
+        return result["goal_acceptance_contract"]["acceptance_tree"]["metrics"][0]
+
+    apply("create", objective="Keep correct output fast", gates=[gate], metrics=[metric])
+    first = apply("original", candidate_ref="worktree")
+    assert first["ratchet"]["best_value"] == 10
+    output.write_text("wrong 1")
+    stale = apply("filtered", candidate_ref="worktree", gate_ids=[], metric_ids=["speed"])
+    assert stale["ratchet"]["best_value"] == 10
+    assert stale["history"][-1]["status"] == "diagnostic_only"
+    assert stale["history"][-1]["failing_gate_ids"] == ["correct"]
+    output.write_text("correct 2")
+    repaired = apply("fresh", candidate_ref="worktree")
+    assert repaired["ratchet"]["best_value"] == 2

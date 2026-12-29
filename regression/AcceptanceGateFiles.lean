@@ -219,4 +219,39 @@ theorem conflicting_batch_never_admitted (captured : List Snapshot)
   induction attempts with
   | nil => rfl
   | cons a _ ih => simp [blocked, ih]
+
+-- One acceptance basis. Pairs are (gate, candidate). Valid passes include
+-- retained evidence after verdict updates. Batch passes cover this run only.
+abbrev Passes := List (Nat × Nat)
+structure GateEdge where
+  gate : Nat
+  snapshot : Bool
+
+def meetsM1 (metricSnapshot : Bool) (candidate : Nat) (deps : List GateEdge)
+    (valid batch : Passes) : Bool :=
+  deps.all fun e => valid.contains (e.gate, candidate) &&
+    (!(metricSnapshot || e.snapshot) || batch.contains (e.gate, candidate))
+
+theorem m1_iff (metricSnapshot : Bool) (candidate : Nat) (deps : List GateEdge)
+    (valid batch : Passes) :
+    meetsM1 metricSnapshot candidate deps valid batch = true ↔
+      ∀ e ∈ deps, (e.gate, candidate) ∈ valid ∧
+        (metricSnapshot = true ∨ e.snapshot = true → (e.gate, candidate) ∈ batch) := by
+  simp [meetsM1]
+  grind
+
+theorem missing_batch (metricSnapshot : Bool) (candidate : Nat) (deps : List GateEdge)
+    (valid batch : Passes) (e : GateEdge) (h : e ∈ deps)
+    (required : metricSnapshot = true ∨ e.snapshot = true)
+    (missing : (e.gate, candidate) ∉ batch) :
+    meetsM1 metricSnapshot candidate deps valid batch = false := by
+  apply Bool.eq_false_iff.mpr
+  intro passed
+  exact missing (((m1_iff _ _ _ _ _).mp passed e h).2 required)
+
+example : meetsM1 true 2 [⟨1, false⟩] [(1, 2)] [] = false := by decide
+example : meetsM1 false 2 [⟨1, true⟩] [(1, 2)] [(1, 3)] = false := by decide
+example : meetsM1 false 2 [⟨1, false⟩] [(1, 2)] [] = true := by decide
+example : meetsM1 true 2 [⟨1, false⟩] [] [(1, 2)] = false := by decide
+example : meetsM1 true 2 [⟨1, true⟩] [(1, 2)] [(1, 2)] = true := by decide
 end AcceptanceGateFiles
