@@ -14,6 +14,8 @@ import {
 } from '../src/loopx/task-outcomes';
 import { TaskLinkedOutcomesSection } from '../src/components/GoalTodoInspector';
 import { GoalTasks } from '../src/components/GoalTasks';
+import { GoalDetails } from '../src/components/GoalDetails';
+import { GoalAcceptance } from '../src/components/GoalAcceptance';
 import type { Observation } from '../src/loopx/acceptance';
 
 function sampleAcceptancePayload(goalId = 'goal-demo') {
@@ -301,6 +303,7 @@ test('GoalTasks renders linked outcome pill on task cards, displays reverse link
   setLocale('zh');
   const originalFetch = globalThis.fetch;
   const requestedUrls: string[] = [];
+  const token = crypto.randomUUID();
   const openedAcceptance: Array<{ todoId: string; outcomeId?: string }> = [];
 
   globalThis.fetch = async input => {
@@ -318,7 +321,7 @@ test('GoalTasks renders linked outcome pill on task cards, displays reverse link
     // 1. Without acceptanceObservation or onOpenAcceptanceOutcome, no acceptance request is sent.
     let standalone: ReactTestRenderer | undefined;
     await act(async () => {
-      standalone = create(React.createElement(GoalTasks, { token: 'tok', goalId: 'goal-demo' }));
+      standalone = create(React.createElement(GoalTasks, { token, goalId: 'goal-demo' }));
       mounted.push(standalone);
       await new Promise(resolve => setTimeout(resolve, 25));
     });
@@ -331,7 +334,7 @@ test('GoalTasks renders linked outcome pill on task cards, displays reverse link
     await act(async () => {
       wired = create(
         React.createElement(GoalTasks, {
-          token: 'tok',
+          token,
           goalId: 'goal-demo',
           acceptanceObservation: null,
           onOpenAcceptanceOutcome: target => openedAcceptance.push(target),
@@ -363,7 +366,7 @@ test('GoalTasks renders linked outcome pill on task cards, displays reverse link
     };
     const updateCoverage = async (observation: Observation | null, expected: boolean) => {
       await act(async () => {
-        wired!.update(<GoalTasks token="tok" goalId="goal-demo" acceptanceObservation={observation}
+        wired!.update(<GoalTasks token={token} goalId="goal-demo" acceptanceObservation={observation}
           onOpenAcceptanceOutcome={target => openedAcceptance.push(target)} />);
       });
       const warnings = wired!.root.findAllByProps({ 'data-testid': 'todo-outcomes-partial' });
@@ -387,7 +390,7 @@ test('GoalTasks renders linked outcome pill on task cards, displays reverse link
 
     // A new goal cannot inherit the previous links or replace a permission error with a coverage warning.
     await act(async () => {
-      wired!.update(<GoalTasks token="tok" goalId="goal-other" focusTask={{ todoId: 'todo-alpha', role: 'agent' }}
+      wired!.update(<GoalTasks token={token} goalId="goal-other" focusTask={{ todoId: 'todo-alpha', role: 'agent' }}
         acceptanceObservation={{ ...partial, goalId: 'goal-other' }} />);
     });
     assert.equal(wired!.root.findAllByProps({ 'data-testid': 'task-linked-outcomes-pill' }).length, 0);
@@ -461,3 +464,120 @@ test('same Goal: an old response cannot restore prior links after switching view
     globalThis.fetch = original;
   }
 });
+
+test('task evidence stays attached to its requirement and review basis after a handoff', () => {
+  setLocale('zh');
+  const payload = sampleAcceptancePayload();
+  const row = payload.goal_acceptance_contract.outcome_requirements.outcomes[0];
+  Object.assign(row, { owner_agent_id: 'editor', declaration_owner_agent_id: 'planner' });
+  Object.assign(row.requirements[0], { status: 'accepted', agent_review: {
+    basis_current: false, recorded_for_agent_id: 'planner', evidence_refs: ['ref:previous'],
+  } });
+  const view = create(<TaskLinkedOutcomesSection todoId="todo-alpha"
+    outcomeIndex={parseTaskOutcomeIndex('goal-demo', payload)} />);
+  try {
+    const card = view.root.findByProps({ 'data-outcome-id': row.id });
+    const panel = card.findByProps({ 'data-testid': 'outcome-evidence-' + row.id });
+    assert.equal(card.findAllByType('code').length, 0);
+    assert.equal(panel.props['aria-expanded'], false);
+    act(() => panel.props.onClick());
+    const lines = card.findAll(node => Boolean(node.props['data-requirement-id']));
+    assert.equal(lines.length, 2);
+    assert.equal(lines[0].props['data-requirement-id'], 'req-1');
+    assert.equal(lines[0].findByType('code').children.join(''), 'ref:previous');
+    assert.equal(lines[1].findAllByType('code').length, 0);
+    const text = JSON.stringify(view.toJSON());
+    for (const label of ['记录负责人 editor', '原声明人 planner', '自评依据已过期', '独立正式验证', '真实使用已验证',
+      'Separated dimensions render clearly', 'Real usage checked on installed build']) assert.ok(text.includes(label), label);
+    act(() => panel.props.onClick());
+    assert.equal(card.findAllByType('code').length, 0);
+  } finally { view.unmount(); }
+});
+
+test('task attribution never promotes the original declarer or a missing registration', () => {
+  setLocale('zh');
+  const payload = sampleAcceptancePayload();
+  const row = payload.goal_acceptance_contract.outcome_requirements.outcomes[0];
+  Object.assign(row, { declaration_owner_agent_id: 'planner', owner_agent_id: 'writer', owner_registration_missing: true });
+  const render = () => {
+    const view = create(<TaskLinkedOutcomesSection todoId="todo-alpha"
+      outcomeIndex={parseTaskOutcomeIndex('goal-demo', payload)} />);
+    try { return JSON.stringify(view.toJSON()); } finally { view.unmount(); }
+  };
+  assert.match(render(), /负责人已不在册 writer/);
+  Object.assign(row, { owner_agent_id: undefined });
+  assert.match(render(), /负责人未知/);
+  assert.doesNotMatch(render(), /负责人[^"]*planner/);
+});
+
+test('partial readback cannot rule out a link even if no visible outcome matches', () => {
+  setLocale('zh');
+  const payload = sampleAcceptancePayload();
+  const index = parseTaskOutcomeIndex('goal-demo', payload, {
+    goalId: 'goal-demo', coverage: 'partial', truncated: true, missingSources: [],
+    historicalCount: 0, gaps: [], guards: [], nextAction: null, contract: null,
+  });
+  const view = create(<TaskLinkedOutcomesSection todoId="missing" outcomeIndex={index} />);
+  try {
+    assert.match(JSON.stringify(view.toJSON()), /可读范围内未找到关联成果/);
+    assert.doesNotMatch(JSON.stringify(view.toJSON()), /尚未将该任务关联/);
+  } finally { view.unmount(); }
+});
+
+test('an earlier Goal lifetime or an invalid outcome list cannot supply current task links', () => {
+  for (const invalid of [
+    { current_lifetime: false }, { current_lifetime: null }, { outcomes: null }, { outcomes: [{ id: ' ' }] },
+    { outcomes: [{ id: 'same' }, { id: 'same' }] }, { outcomes: [{ id: 'one', todo_ids: 'todo-alpha' }] },
+  ]) {
+    const payload = sampleAcceptancePayload();
+    Object.assign(payload.goal_acceptance_contract.outcome_requirements, invalid);
+    const index = parseTaskOutcomeIndex('goal-demo', payload);
+    assert.equal(index.status, 'unavailable');
+    assert.deepEqual(linkedOutcomesForTodo(index, 'todo-alpha'), []);
+  }
+  assert.equal(parseTaskOutcomeIndex('goal-demo', { ok: true, goal_id: 'goal-demo' }).status, 'unavailable');
+  const empty = sampleAcceptancePayload();
+  empty.goal_acceptance_contract.outcome_requirements.outcomes = [];
+  assert.equal(parseTaskOutcomeIndex('goal-demo', empty).status, 'ready');
+});
+
+test('a live task index must have a nonblank provider revision', async () => {
+  const original = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => Response.json({ ...sampleAcceptancePayload(), provider_revision: ' ' });
+    assert.equal((await fetchTaskOutcomeIndex(undefined, 'goal-demo')).status, 'unavailable');
+  } finally { globalThis.fetch = original; }
+});
+
+for (const directReader of [true, false]) {
+  test(`from task to acceptance, an outcome is never an owner decision (direct reader: ${directReader})`, async () => {
+    setLocale('zh');
+    const original = globalThis.fetch;
+    const goalId = 'goal-demo';
+    let view: ReactTestRenderer | undefined;
+    globalThis.fetch = async input => String(input).includes('/chat/goal-acceptance')
+      ? Response.json(sampleAcceptancePayload()) : taskResponse(String(input), goalId);
+    const step = (action: () => void) => act(async () => {
+      action();
+      await new Promise(resolve => setImmediate(resolve));
+    });
+    try {
+      await step(() => {
+        view = create(<GoalDetails {...{ directReader, goalId }} section="tasks" readOnlySession
+          goal={{ goalId, title: 'Demo', activationState: 'active', registeredAgents: [], agents: [],
+            parentId: null, objective: null, status: 'active', lifecyclePhase: null, updatedAt: null }}
+          threads={[]} onBrowseFiles={() => {}} />);
+      });
+      const root = view!.root;
+      const task = root.findByProps({ 'data-task-id': 'todo-alpha' });
+      await step(() => task.findAllByType('button').find(b => b.children.join('') === '详情')!.props.onClick());
+      await step(() => root.findByProps({ 'data-testid': 'open-outcome-in-acceptance-outcome-self-review' }).props.onClick());
+      const acceptance = root.findByType(GoalAcceptance);
+      assert.equal(acceptance.props.goal.goalId, goalId);
+      assert.equal(acceptance.props.focus?.ownerId, undefined);
+    } finally {
+      act(() => view?.unmount());
+      globalThis.fetch = original;
+    }
+  });
+}

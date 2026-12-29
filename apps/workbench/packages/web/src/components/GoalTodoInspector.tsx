@@ -220,6 +220,31 @@ function outcomeLayerLabel(layer: TaskOutcomeVerificationLayer): string {
   return t(`loopx.tasks.outcomes.layer.${layer}`);
 }
 
+function TaskOutcomeRequirements({ outcome }: { outcome: TaskLinkedOutcome }) {
+  const [expanded, setExpanded] = useState(false);
+  if (!outcome.requirements.length) return null;
+  return <div className="goal-todo-outcome-evidence">
+    <button type="button" aria-expanded={expanded} data-testid={`outcome-evidence-${outcome.id}`}
+      onClick={() => setExpanded(value => !value)}>
+      {t('loopx.tasks.outcomes.requirements', outcome.requirements.length)}
+      <IconChevron size={14} open={expanded} />
+    </button>
+    {expanded && <ul>{outcome.requirements.map((req, index) => (
+      <li key={req.id || index} data-requirement-id={req.id}>
+        <span className="goal-todo-outcome-badge" data-tone={outcomeLayerTone(req.layer)}>
+          {outcomeLayerLabel(req.layer)}
+        </span>{' '}{req.description}
+        {req.evidenceRefs.length > 0 && <div className="goal-todo-review-refs">
+          <span>{req.basisCurrent === false ? t('loopx.tasks.outcomes.staleReview')
+            : req.basisCurrent ? t('loopx.tasks.outcomes.reviewRefs') : t('loopx.tasks.outcomes.unknownReview')}
+            {req.recordedForAgentId && ` · ${req.recordedForAgentId}`}</span>
+          {[...new Set(req.evidenceRefs)].map(ref => <code key={ref}>{ref}</code>)}
+        </div>}
+      </li>
+    ))}</ul>}
+  </div>;
+}
+
 export function TaskLinkedOutcomesSection({
   todoId,
   outcomeIndex,
@@ -280,16 +305,15 @@ export function TaskLinkedOutcomesSection({
 
           {linked.length === 0 ? (
             <p className="goal-todo-outcome-notice" data-testid="todo-no-linked-outcomes">
-              {t('loopx.tasks.outcomes.none')}
+              {outcomeIndex.partial ? t('loopx.tasks.outcomes.noneVisible') : t('loopx.tasks.outcomes.none')}
             </p>
           ) : (
             <div className="goal-todo-outcome-list">
               {linked.map(outcome => {
                 const verifiedCount =
                   outcome.counts.userAccepted + outcome.counts.realUsage + outcome.counts.formalVerified;
-                const allEvidenceRefs = [
-                  ...new Set(outcome.requirements.flatMap(req => req.evidenceRefs)),
-                ];
+                const owner = outcome.ownerAgentId;
+                const origin = outcome.declarationOwnerAgentId;
                 return (
                   <article
                     key={outcome.id}
@@ -308,9 +332,12 @@ export function TaskLinkedOutcomesSection({
                       </span>
                     </div>
                     <div className="goal-todo-outcome-badges">
-                      {outcome.ownerAgentId ? (
-                        <span className="goal-todo-outcome-badge">{outcome.ownerAgentId}</span>
-                      ) : null}
+                      <span className="goal-todo-outcome-owner" data-tone={outcome.ownerRegistrationMissing ? 'warn' : undefined}>
+                        {!owner ? t('loopx.tasks.outcomes.unknownOwner')
+                          : outcome.ownerRegistrationMissing ? t('loopx.tasks.outcomes.missingOwner', owner)
+                          : t('loopx.tasks.outcomes.owner', owner)}
+                        {origin && origin !== owner && <> · {t('loopx.tasks.outcomes.origin', origin)}</>}
+                      </span>
                       {outcome.counts.total > 0 ? (
                         <span className="goal-todo-outcome-badge">
                           {t('loopx.tasks.outcomes.reqSummary', verifiedCount, outcome.counts.total)}
@@ -337,16 +364,7 @@ export function TaskLinkedOutcomesSection({
                         </span>
                       ) : null}
                     </div>
-                    {allEvidenceRefs.length > 0 ? (
-                      <details className="goal-todo-outcome-evidence" data-testid={`outcome-evidence-${outcome.id}`}>
-                        <summary>{t('loopx.tasks.outcomes.evidenceToggle', allEvidenceRefs.length)}</summary>
-                        <ul>
-                          {allEvidenceRefs.map(ref => (
-                            <li key={ref}><code>{ref}</code></li>
-                          ))}
-                        </ul>
-                      </details>
-                    ) : null}
+                    <TaskOutcomeRequirements outcome={outcome} />
                     {onOpenAcceptanceOutcome ? (
                       <div className="goal-todo-outcome-foot">
                         <button

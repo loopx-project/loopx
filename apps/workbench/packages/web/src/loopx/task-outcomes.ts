@@ -43,6 +43,8 @@ export interface TaskLinkedOutcome {
   id: string;
   objective: string;
   ownerAgentId: string | null;
+  ownerRegistrationMissing: boolean;
+  declarationOwnerAgentId: string | null;
   todoIds: string[];
   requirements: TaskOutcomeRequirementView[];
   counts: TaskLinkedOutcomeCounts;
@@ -208,7 +210,13 @@ export function parseTaskOutcomeIndex(
 
   const contract = asRecord(root.goal_acceptance_contract);
   const outcomeReq = asRecord(contract.outcome_requirements);
+  // An explicitly empty contract is valid. A missing projection or a previous
+  // lifetime cannot establish that a task has no links in this Goal.
+  const unavailable: TaskOutcomeIndexState = { status: 'unavailable', goalId, detail: null };
+  if (contract !== root.goal_acceptance_contract || ('current_lifetime' in outcomeReq && outcomeReq.current_lifetime !== true)
+    || ('outcome_requirements' in contract && !Array.isArray(outcomeReq.outcomes))) return unavailable;
   const rawOutcomes = asList(outcomeReq.outcomes);
+  const seen = new Set<string>();
 
   const outcomes: TaskLinkedOutcome[] = [];
   const byTodoId = new Map<string, TaskLinkedOutcome[]>();
@@ -216,7 +224,9 @@ export function parseTaskOutcomeIndex(
   for (const item of rawOutcomes) {
     const rawOutcome = asRecord(item);
     const id = asText(rawOutcome.id);
-    if (!id) continue;
+    if (!id || seen.has(id) || ('todo_ids' in rawOutcome && !Array.isArray(rawOutcome.todo_ids))
+      || ('work' in rawOutcome && !Array.isArray(rawOutcome.work))) return unavailable;
+    seen.add(id);
 
     const todoIdSet = new Set<string>();
     for (const tid of asList(rawOutcome.todo_ids)) {
@@ -274,7 +284,9 @@ export function parseTaskOutcomeIndex(
     const parsed: TaskLinkedOutcome = {
       id,
       objective: asText(rawOutcome.objective) ?? id,
-      ownerAgentId: asText(rawOutcome.owner_agent_id) ?? asText(rawOutcome.declaration_owner_agent_id),
+      ownerAgentId: asText(rawOutcome.owner_agent_id),
+      ownerRegistrationMissing: rawOutcome.owner_registration_missing === true,
+      declarationOwnerAgentId: asText(rawOutcome.declaration_owner_agent_id),
       todoIds: [...todoIdSet],
       requirements,
       counts,
@@ -361,5 +373,9 @@ export async function fetchTaskOutcomeIndex(
     };
   }
 
-  return parseTaskOutcomeIndex(goalId, raw);
+  const index = parseTaskOutcomeIndex(goalId, raw);
+  if (index.status === 'ready' && !asText(asRecord(raw).provider_revision)) {
+    return { status: 'unavailable', goalId, detail: null };
+  }
+  return index;
 }
