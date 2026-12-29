@@ -385,7 +385,7 @@ export function projectSummaryFrontierIndex(value: unknown, source: readonly Jso
   return frontierIndex(indices.map(index => rows[index]));
 }
 
-function classifyAck(observation: LongChainObservation, value: unknown): AckDecision {
+export function classifyLongChainAck(observation: JsonObject, value: unknown): AckDecision {
   const ack = object(value), delta = object(ack.semantic_delta);
   const id = text(delta.obligation_id);
   const rejected = {acknowledged: false, rearmed_after_obligation_id: null};
@@ -441,5 +441,5 @@ export function evaluateLongTodoChain(value: unknown): JsonObject {
   return {observation: {...observation, trigger: {...counts, ...receipt,
     ...(revision.complete ? {obligation_identity_revision:
       revision.frontier_owned_identity ?? revision.frontier_revision} : {})}},
-    decision: classifyAck(observation, request.ack)};
+    decision: classifyLongChainAck(observation, request.ack)};
 }

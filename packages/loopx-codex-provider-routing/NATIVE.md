@@ -168,6 +168,15 @@ From 0.15.13, if only the desktop subscription's quota is unknown, other
 approved subscriptions with fresh, verified availability remain usable.
 Unknown quota never triggers a switch. A login mismatch or an interrupted
 handoff still blocks the entire owner.
+From 0.15.15, desktop process contention does not block saved conversations
+with a verified identity and fresh allowance. When process ownership changes
+exhaust the desktop retry budget, the observer keeps checking allowances
+without retrying shutdown. A pending handoff still blocks admission.
+
+桌面进程被占用或发生变化时，已有会话可凭原身份和最新可用额度继续。
+进程变化耗尽桌面重试次数后，仍会刷新额度，不再自动尝试关闭客户端。
+交接尚未完成时仍暂停派单。
+
 Check the last accepted Turn before retrying. Stop continuation before
 rolling back to an older Chat host that cannot enforce pins.
 

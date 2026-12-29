@@ -257,6 +257,100 @@ def test_stale_skill_backup_is_preserved_for_manual_recovery(
     assert (backup / "SKILL.md").read_text(encoding="utf-8") == "recoverable\n"
 
 
+def test_symlinked_skill_target_update_unlinks_symlink_backup(tmp_path: Path) -> None:
+    # A packaged skill installed as a symlink into a co-managed library must
+    # upgrade in place: the install completes, the new tree lands at the
+    # target, and the symlink backup is dropped without touching the referent.
+    source = tmp_path / "source"
+    referent = tmp_path / "library" / "loopx-project"
+    target = tmp_path / "skills" / "loopx-project"
+    source.mkdir()
+    referent.mkdir(parents=True)
+    target.parent.mkdir()
+    (source / "SKILL.md").write_text("new\n", encoding="utf-8")
+    (referent / "SKILL.md").write_text("linked old\n", encoding="utf-8")
+    (referent / "references").mkdir()
+    (referent / "references" / "extra.md").write_text("referent data\n", encoding="utf-8")
+    target.symlink_to(referent, target_is_directory=True)
+    referent_digest = install_module.hash_skill_tree(referent)
+
+    status = install_module._install_one_skill(source, target)
+
+    assert status == "updated"
+    assert target.is_dir() and not target.is_symlink()
+    assert (target / "SKILL.md").read_text(encoding="utf-8") == "new\n"
+    assert not list(target.parent.glob(f".{target.name}.previous.*"))
+    assert install_module.hash_skill_tree(referent) == referent_digest
+    assert (referent / "SKILL.md").read_text(encoding="utf-8") == "linked old\n"
+    assert (referent / "references" / "extra.md").read_text(encoding="utf-8") == "referent data\n"
+
+
+def test_stale_symlink_skill_backup_is_auto_cleared(tmp_path: Path) -> None:
+    # A leftover pure-symlink backup holds no unique data (its referent stays
+    # untouched), so it must not block the next install with an inspection
+    # error the way a real-directory backup does.
+    source = tmp_path / "source"
+    referent = tmp_path / "library" / "example"
+    target = tmp_path / "skills" / "example"
+    source.mkdir()
+    referent.mkdir(parents=True)
+    target.parent.mkdir()
+    (source / "SKILL.md").write_text("new\n", encoding="utf-8")
+    (referent / "SKILL.md").write_text("recoverable linked\n", encoding="utf-8")
+    backup = target.with_name(f".{target.name}.previous.interrupted")
+    backup.symlink_to(referent, target_is_directory=True)
+    referent_digest = install_module.hash_skill_tree(referent)
+
+    status = install_module._install_one_skill(source, target)
+
+    assert status == "created"
+    assert (target / "SKILL.md").read_text(encoding="utf-8") == "new\n"
+    assert not backup.exists() and not backup.is_symlink()
+    assert install_module.hash_skill_tree(referent) == referent_digest
+    assert (referent / "SKILL.md").read_text(encoding="utf-8") == "recoverable linked\n"
+
+
+def test_real_directory_stale_backup_still_requires_inspection(tmp_path: Path) -> None:
+    # A real-directory backup anywhere in the stale set must keep the
+    # fail-closed inspection behavior, even alongside clearable symlinks.
+    source = tmp_path / "source"
+    referent = tmp_path / "library" / "example"
+    target = tmp_path / "skills" / "example"
+    source.mkdir()
+    referent.mkdir(parents=True)
+    target.parent.mkdir()
+    (source / "SKILL.md").write_text("new\n", encoding="utf-8")
+    (referent / "SKILL.md").write_text("referent data\n", encoding="utf-8")
+    symlink_backup = target.with_name(f".{target.name}.previous.100")
+    symlink_backup.symlink_to(referent, target_is_directory=True)
+    real_backup = target.with_name(f".{target.name}.previous.200")
+    real_backup.mkdir()
+    (real_backup / "SKILL.md").write_text("recoverable\n", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="backup.*requires inspection") as captured:
+        install_module._install_one_skill(source, target)
+
+    assert str(real_backup) in str(captured.value)
+    assert symlink_backup.is_symlink()
+    assert (real_backup / "SKILL.md").read_text(encoding="utf-8") == "recoverable\n"
+    assert (referent / "SKILL.md").read_text(encoding="utf-8") == "referent data\n"
+
+
+def test_real_directory_backup_cleanup_keeps_working(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    target = tmp_path / "skills" / "example"
+    source.mkdir()
+    target.mkdir(parents=True)
+    (source / "SKILL.md").write_text("new\n", encoding="utf-8")
+    (target / "SKILL.md").write_text("old\n", encoding="utf-8")
+
+    status = install_module._install_one_skill(source, target)
+
+    assert status == "updated"
+    assert (target / "SKILL.md").read_text(encoding="utf-8") == "new\n"
+    assert not list(target.parent.glob(f".{target.name}.previous.*"))
+
+
 def test_install_upgrades_legacy_unversioned_skills(tmp_path: Path) -> None:
     skills_dir = tmp_path / "skills"
     installed = workflow_skill_install(skills_dir=skills_dir, execute=True)

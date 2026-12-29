@@ -100,7 +100,7 @@ def test_shipped_seed_golden_cases_catalog_is_valid_and_balanced() -> None:
     summary = normalized["summary"]
     assert isinstance(summary, dict)
     assert summary["anti_cherry_pick_balanced"] is True
-    assert summary["case_count"] == 24
+    assert summary["case_count"] == 25
     assert summary["benchmark_count"] == 8
     assert set(summary["benchmarks"]) == {
         "deepswe",
@@ -131,6 +131,16 @@ def test_shipped_seed_golden_cases_catalog_is_valid_and_balanced() -> None:
     }
     assert dsh_cases["dispatch_routing_plateau_and_yardstick_5todo"]["selection_role"] == "uplift_discriminator"
     assert dsh_cases["image_resampler_kernel_speedup_5todo"]["selection_role"] == "regression_sentinel"
+
+    edgebench_cases = {
+        item["case_id"]: item
+        for item in normalized["cases"]
+        if item["benchmark_id"] == "edgebench"
+    }
+    assert "ad_placement_optimization" in edgebench_cases
+    assert edgebench_cases["ad_placement_optimization"]["domain_axis"] == "combinatorial_optimization"
+    assert edgebench_cases["ad_placement_optimization"]["selection_role"] == "uplift_discriminator"
+    assert edgebench_cases["ad_placement_optimization"]["historical_basis"]["status"] == "seeded"
 
 
 def test_catalog_validation_rejects_duplicates_private_paths_and_unbalanced_cherry_picking() -> None:

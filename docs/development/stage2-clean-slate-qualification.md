@@ -19,6 +19,11 @@ This guide defines the **Stage-2** zero-state validation protocol for Goal-scope
 
 ## 2. Pre-Launch Turn-0 Qualification Checklist
 
+Record the promised behavior and exclusions. For each new or changed critical
+gate, retain the passing sample, the failing control and its expected assertion
+under [Verify Tree §5](../architecture/rfcs/verify-tree-v0.md#qualifying-a-gate).
+The preflight command alone cannot establish gate sensitivity.
+
 Before starting any Stage-2 clean-slate session, run the deterministic preflight audit against the target workspace, model route, and live runtime checkout:
 
 ```bash

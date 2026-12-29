@@ -247,6 +247,14 @@ def _project_hint(
     )
 
 
+def turn_execution_phase(context: Mapping[str, object] | None) -> dict[str, object]:
+    """Project the Turn driver's cadence handoff through the Quota hint owner."""
+    resolved = resolve_scheduler_execution_context(context)
+    if not resolved.ok or resolved.projection() != context:
+        raise ValueError("Turn scheduler context does not match its validated projection")
+    return _project_hint("turn_phase", {"context": context})
+
+
 def _identity_json(payload: Mapping[str, object]) -> dict[str, str]:
     encoded: dict[str, str] = {}
     for path in (*SCHEDULER_IDENTITY_KEYS, *SCHEDULER_FRONTIER_IDENTITY_KEYS):
@@ -397,6 +405,10 @@ def _projection_facts(payload: Mapping[str, object]) -> dict[str, object]:
     }
 
 
+def _optional_mapping(value: object) -> Mapping[str, object] | None:
+    return cast(Mapping[str, object], value) if isinstance(value, Mapping) else None
+
+
 def build_scheduler_hint(
     payload: Mapping[str, object],
     *,
@@ -426,8 +438,7 @@ def build_scheduler_hint(
     if isinstance(vision_deadline, dict):
         deadlines.append(vision_deadline)
     facts = _projection_facts(payload)
-    raw_goal_ref = payload.get("goal_ref")
-    goal_ref = cast(Mapping[str, object], raw_goal_ref) if isinstance(raw_goal_ref, Mapping) else None
+    goal_ref = _optional_mapping(payload.get("goal_ref"))
     params: dict[str, object] = {
         "payload": facts,
         "identity_json": _identity_json(payload),
@@ -452,18 +463,8 @@ def build_scheduler_hint(
 
 
 def _followup(operation: str, kwargs: dict[str, object]) -> dict[str, object]:
-    raw_before = kwargs.pop("scheduler_before", None)
-    before = (
-        cast(Mapping[str, object], raw_before)
-        if isinstance(raw_before, Mapping)
-        else None
-    )
-    raw_goal_ref = kwargs.pop("goal_ref", None)
-    goal_ref = (
-        cast(Mapping[str, object], raw_goal_ref)
-        if isinstance(raw_goal_ref, Mapping)
-        else None
-    )
+    before = _optional_mapping(kwargs.pop("scheduler_before", None))
+    goal_ref = _optional_mapping(kwargs.pop("goal_ref", None))
     if "available_capabilities" in kwargs:
         kwargs["available_capabilities"] = _capability_values(
             kwargs["available_capabilities"]

@@ -13,7 +13,7 @@ import tempfile
 from time import monotonic
 
 import pytest
-from canonical_authority_fixture import read_fixture_todos, initialize_canonical_source_fixture
+from canonical_authority_fixture import initialize_canonical_source_fixture
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 
 from loopx.control_plane.effect_runtime import restart_effect_runtime
@@ -87,6 +87,34 @@ def cli(registry: Path, runtime: Path, *args: str) -> tuple[int, dict]:
         capture_output=True, text=True, check=False, timeout=90,
     )
     return result.returncode, read_cli_policy_payload(result.stdout, returncode=result.returncode)
+
+
+def _local_output(registry: Path, runtime: Path, *args: str) -> tuple[int, str]:
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from loopx import entrypoint
+
+    out = StringIO()
+    with redirect_stdout(out):
+        rc = entrypoint.main(["--format", "json", "--registry", str(registry),
+                              "--runtime-root", str(runtime), *args])
+    return rc, out.getvalue()
+
+
+def _local_cli(registry: Path, runtime: Path, *args: str) -> tuple[int, dict]:
+    """Exercise policy in this worker, leaving receipt replay to a new CLI process."""
+    rc, stdout = _local_output(registry, runtime, *args)
+    return rc, read_cli_policy_payload(stdout, returncode=rc)
+
+
+def _replay_cli(registry: Path, runtime: Path, root: Path, monkeypatch, *args: str) -> tuple[int, dict]:
+    """Read durable state from a fresh CLI and Effect namespace."""
+    replay_root = root / "replay"
+    replay_root.mkdir()
+    with monkeypatch.context() as child:
+        for variable in ("TMPDIR", "TEMP", "TMP"):
+            child.setenv(variable, str(replay_root))
+        return cli(registry, runtime, *args)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -430,19 +458,15 @@ def test_delegation_only_review_settles_original_revision_after_link(tmp_path, i
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_future_vision_wait_is_quiet_without_binding_or_poll(tmp_path, isolated_effect, monkeypatch, provider):
-    from canonical_authority_fixture import initialize_canonical_authority
-    from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
-
+def test_future_vision_wait_is_quiet_without_binding_or_poll(tmp_path, monkeypatch, provider):
     registry, runtime, state = fixture(tmp_path)
     if provider == "sqlite":
         monkeypatch.setenv("NODE_OPTIONS", os.environ.get("NODE_OPTIONS", "") + " --experimental-sqlite")
-    projection = build_todo_runtime_shadow_projection(goal_id=GOAL, handoff_mode="soft_claim", todos=read_fixture_todos(state))
-    initialize_canonical_authority(runtime, GOAL, projection, state_path=state, provider=provider)
+    initialize_canonical_source_fixture(runtime, GOAL, state_path=state, provider=provider)
     original_state = state.read_bytes()
     args = ("quota", "should-run", "--codex-app", "--goal-id", GOAL,
             "--agent-id", AGENT, "--turn-instance-id", "scheduled-before-due")
-    rc, first = cli(registry, runtime, *args)
+    rc, first = _local_cli(registry, runtime, *args)
     assert rc == 0, json.dumps(first)
     assert first["decision"] == "agent_scope_wait"
     assert first["heartbeat_receipt"]["status"] == "committed"
@@ -462,12 +486,14 @@ def test_future_vision_wait_is_quiet_without_binding_or_poll(tmp_path, isolated_
     assert first["vision_wait_state"]["resume_when"] == FUTURE
     assert first["goal_frontier_projection"]["replan_required"] is False
     assert first["heartbeat_receipt"].get("closeout_required") is not True
-    rc, replay = cli(registry, runtime, *args)
+    rc, replay = _replay_cli(registry, runtime, tmp_path, monkeypatch, *args)
     assert rc == 0, replay
     assert replay["heartbeat_receipt"]["status"] == "replayed"
     assert replay["interaction_contract"]["agent_channel"]["must_attempt"] is False
+    assert "settlement_identity" not in replay["heartbeat_receipt"]
+    assert replay["vision_wait_state"]["resume_when"] == FUTURE
     for turn in ("scheduled-next-wake", "scheduled-third-wake"):
-        rc, later = cli(registry, runtime, *args[:-1], turn)
+        rc, later = _local_cli(registry, runtime, *args[:-1], turn)
         assert rc == 0, later
         assert later["effective_action"] == "agent_scope_wait"
         assert later["interaction_contract"]["agent_channel"]["must_attempt"] is False
@@ -486,7 +512,7 @@ def test_future_vision_wait_is_quiet_without_binding_or_poll(tmp_path, isolated_
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("optional_notice", [False, True])
 def test_multiple_future_waits_keep_the_original_unbound_turn_quiet(
-    tmp_path, isolated_effect, monkeypatch, provider, optional_notice,
+    tmp_path, monkeypatch, provider, optional_notice,
 ):
     registry, runtime, state = fixture(tmp_path)
     waiting_ids = [TODO, *(f"todo_scheduled_{index}" for index in range(6))]
@@ -517,9 +543,10 @@ def test_multiple_future_waits_keep_the_original_unbound_turn_quiet(
     original = state.read_bytes()
     args = ("quota", "should-run", "--codex-app", "--goal-id", GOAL,
             "--agent-id", AGENT, "--turn-instance-id", "multiple-scheduled-waits")
-    for _ in range(2):
-        rc, guard = cli(registry, runtime, *args)
+    for invoke, status in ((_local_cli, "committed"), (cli, "replayed")):
+        rc, guard = invoke(registry, runtime, *args)
         assert rc == 0, guard
+        assert guard["heartbeat_receipt"]["status"] == status
         assert guard["effective_action"] == "agent_scope_wait"
         assert guard["vision_wait_state"]["waiting_todo_count"] == len(waiting_ids)
         assert "settlement_identity" not in guard["heartbeat_receipt"]
@@ -538,7 +565,7 @@ def test_multiple_future_waits_keep_the_original_unbound_turn_quiet(
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("scenario", ["before_due", "successor_due", "monitor_due", "unproven"])
 def test_watch_only_monitor_preserves_dated_successor_wait(
-    tmp_path, isolated_effect, monkeypatch, provider, scenario,
+    tmp_path, monkeypatch, provider, scenario,
 ):
     past = "2026-01-01T00:00:00Z"
     monitor = "todo_watch_only"
@@ -573,7 +600,7 @@ def test_watch_only_monitor_preserves_dated_successor_wait(
             "--available-capability", "network", "--available-capability", "external_evidence_poll",
             "--turn-instance-id")
     details = ("--include-detail", "agent-todos") if scenario == "unproven" else ()
-    rc, first = cli(registry, runtime, *args, "watch-first", *details)
+    rc, first = _local_cli(registry, runtime, *args, "watch-first", *details)
     assert rc == 0, first
     if scenario == "successor_due":
         assert first["effective_action"] == "successor_replan_required"
@@ -587,7 +614,7 @@ def test_watch_only_monitor_preserves_dated_successor_wait(
         rc, replay = cli(registry, runtime, *args, "watch-first")
         assert rc == 0, replay
         assert replay["heartbeat_receipt"]["status"] == "replayed"
-        rc, later = cli(registry, runtime, *args, "watch-second")
+        rc, later = _local_cli(registry, runtime, *args, "watch-second")
         assert rc == 0, later
         for guard in (first, replay, later):
             assert guard["effective_action"] == "monitor_quiet_skip"
@@ -616,7 +643,7 @@ def test_watch_only_monitor_preserves_dated_successor_wait(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_heartbeat_observes_blocked_successor_once_per_turn(
-    tmp_path, isolated_effect, monkeypatch, provider,
+    tmp_path, monkeypatch, provider,
 ):
     wait = "capacity_available:external_runner"
     registry, runtime, state = fixture(tmp_path, wait)
@@ -643,7 +670,7 @@ def test_heartbeat_observes_blocked_successor_once_per_turn(
     initialize_canonical_source_fixture(runtime, GOAL, state_path=state, provider=provider)
     args = ("quota", "should-run", "--codex-app", "--goal-id", GOAL, "--agent-id", AGENT,
             "--turn-instance-id")
-    rc, first = cli(registry, runtime, *args, "blocked-wait-first")
+    rc, first = _local_cli(registry, runtime, *args, "blocked-wait-first")
     assert rc == 0, first
     assert first["effective_action"] == "agent_scope_wait"
     assert first["heartbeat_receipt"]["stall_observation"] == "appended"
@@ -660,7 +687,7 @@ def test_heartbeat_observes_blocked_successor_once_per_turn(
 
     peer_args = ("quota", "should-run", "--codex-app", "--goal-id", GOAL, "--agent-id", peer,
                  "--turn-instance-id")
-    rc, independent = cli(registry, runtime, *peer_args, "blocked-wait-first")
+    rc, independent = _local_cli(registry, runtime, *peer_args, "blocked-wait-first")
     assert rc == 0, independent
     assert independent["effective_action"] == "agent_scope_wait"
     assert independent["heartbeat_receipt"]["stall_observation"] == "appended"
@@ -729,8 +756,6 @@ def test_real_cli_worker_keeps_automatic_wait_alive_and_honors_explicit_stop(
     tmp_path, isolated_effect, monkeypatch, provider,
 ):
     from argparse import Namespace
-    from canonical_authority_fixture import initialize_canonical_authority
-    from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from loopx.control_plane.goals.activation_service import set_goal_activation_state
 
     monkeypatch.syspath_prepend(str(REPO / "scripts"))
@@ -739,9 +764,7 @@ def test_real_cli_worker_keeps_automatic_wait_alive_and_honors_explicit_stop(
     registry, runtime, state = fixture(tmp_path)
     if provider == "sqlite":
         monkeypatch.setenv("NODE_OPTIONS", os.environ.get("NODE_OPTIONS", "") + " --experimental-sqlite")
-    initialize_canonical_authority(runtime, GOAL, build_todo_runtime_shadow_projection(
-        goal_id=GOAL, handoff_mode="soft_claim", todos=read_fixture_todos(state),
-    ), state_path=state, provider=provider)
+    initialize_canonical_source_fixture(runtime, GOAL, state_path=state, provider=provider)
     original_state = state.read_bytes()
     packets, sleeps = [], []
 
@@ -807,10 +830,7 @@ def test_real_cli_worker_keeps_automatic_wait_alive_and_honors_explicit_stop(
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_deferred_todo_without_vision_wakes_original_agent_at_deadline(tmp_path, isolated_effect, monkeypatch, provider):
     from argparse import Namespace
-    from contextlib import redirect_stdout
     from datetime import datetime, timedelta, timezone
-    from io import StringIO
-    from loopx import entrypoint
     from loopx.control_plane.runtime import time as runtime_time
 
     monkeypatch.syspath_prepend(str(REPO / "scripts"))
@@ -831,11 +851,8 @@ def test_deferred_todo_without_vision_wakes_original_agent_at_deadline(tmp_path,
     wakes = []
 
     def command(*args):
-        out = StringIO()
-        with redirect_stdout(out):
-            rc = entrypoint.main(["--format", "json", "--registry", str(registry),
-                                  "--runtime-root", str(runtime), *args])
-        data = json.loads(out.getvalue())
+        rc, stdout = _local_output(registry, runtime, *args)
+        data = json.loads(stdout)
         assert rc == 0, data
         return data
 
@@ -909,8 +926,6 @@ def test_independent_work_is_not_silenced_by_scheduled_wait(tmp_path, isolated_e
 
 
 def test_bound_monitor_keeps_exact_turn_and_agent_fences(tmp_path, isolated_effect):
-    from canonical_authority_fixture import initialize_canonical_authority
-    from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 
     registry, runtime, state = fixture(tmp_path)
     with state.open("a", encoding="utf-8") as output:
@@ -918,11 +933,7 @@ def test_bound_monitor_keeps_exact_turn_and_agent_fences(tmp_path, isolated_effe
                      f"  <!-- loopx:todo todo_id=todo_result_monitor status=open claimed_by={AGENT} "
                      "task_class=continuous_monitor action_kind=observe target_key=public-result "
                      "cadence=10m next_due_at=2026-01-01T00:00:00Z -->\n")
-    initialize_canonical_authority(
-        runtime, GOAL,
-        build_todo_runtime_shadow_projection(goal_id=GOAL, todos=read_fixture_todos(state), handoff_mode="soft_claim"),
-        state_path=state,
-    )
+    initialize_canonical_source_fixture(runtime, GOAL, state_path=state)
     rc, guard = cli(registry, runtime, "quota", "should-run", "--codex-app",
                     "--goal-id", GOAL, "--agent-id", AGENT, "--turn-instance-id", "bound-monitor")
     assert rc == 0, guard
@@ -992,14 +1003,13 @@ def test_blocked_replan_closes_without_debit_and_retains_scheduled_work(
         build_todo_runtime_shadow_projection(goal_id=GOAL, handoff_mode="soft_claim", todos=todos),
         state_path=state, provider=provider,
     )
-    rc, before = cli(registry, runtime, "todo", "list", "--goal-id", GOAL)
+    rc, before = _local_cli(registry, runtime, "todo", "list", "--goal-id", GOAL)
     assert rc == 0, before
     if historical_gap:
         assert before["agent_todos"]["completed_without_successor_count"] == 1
+    heartbeat = ("quota", "should-run", "--codex-app", "--goal-id", GOAL, "--agent-id", AGENT, "--turn-instance-id")
     turn = "blocked-source-review"
-    rc, guard = cli(registry, runtime, "quota", "should-run", "--codex-app", "--goal-id", GOAL,
-                    "--agent-id", AGENT, "--turn-instance-id", turn,
-                    "--app-automation-current-rrule", "FREQ=MINUTELY;INTERVAL=59")
+    rc, guard = cli(registry, runtime, *heartbeat, turn, "--app-automation-current-rrule", "FREQ=MINUTELY;INTERVAL=59")
     assert rc == 0, guard
     assert guard["effective_action"] == "autonomous_replan_required"
     assert [row["kind"] for row in guard["autonomous_replan_obligation"]["triggers"]] == [
@@ -1016,7 +1026,7 @@ def test_blocked_replan_closes_without_debit_and_retains_scheduled_work(
         "quota", "should-run", "--codex-app", "--dry-run", "--scheduler-observation",
         "--goal-id", GOAL, "--agent-id", AGENT, "--settled-replan-turn-id", turn,
     )
-    rc, still_open = cli(registry, runtime, *observation_args)
+    rc, still_open = _local_cli(registry, runtime, *observation_args)
     assert rc == 1 and still_open["ok"] is False, still_open
     assert "scheduler_handoff" not in still_open
     failure = followups["failure_hint"]
@@ -1063,10 +1073,15 @@ def test_blocked_replan_closes_without_debit_and_retains_scheduled_work(
         "--agent-vision-json", str(packet),
     )
     unchanged_state = state.read_bytes()
-    for flag, value in (("--turn-instance-id", "unadmitted-turn"), ("--agent-id", "foreign-agent")):
+    other_obligation = obligation[:-1] + ("0" if obligation[-1] != "0" else "1")
+    for flag, value in (
+        ("--turn-instance-id", "unadmitted-turn"),
+        ("--agent-id", "foreign-agent"),
+        ("--replan-obligation-id", other_obligation),
+    ):
         wrong = list(refresh_args)
         wrong[wrong.index(flag) + 1] = value
-        rc, refused = cli(registry, runtime, *wrong)
+        rc, refused = _local_cli(registry, runtime, *wrong)
         assert rc == 1, refused
         assert refused["ok"] is False and not refused.get("appended"), refused
         assert state.read_bytes() == unchanged_state
@@ -1087,12 +1102,12 @@ def test_blocked_replan_closes_without_debit_and_retains_scheduled_work(
     assert handoff["read_only"] and handoff["inside_agent_settlement"] is False
     observe = shlex.split(handoff["command"])
     assert "--turn-instance-id" not in observe
-    rc, quiet = cli(registry, runtime, *observe[observe.index("quota"):])
+    rc, quiet = _local_cli(registry, runtime, *observe[observe.index("quota"):])
     assert rc == 0, quiet
     assert quiet["scheduler_handoff"] == {
         "original_settlement_identity": identity, "read_only": True,
     }
-    rc, unknown_origin = cli(registry, runtime, *observation_args[:-1], "unadmitted-turn")
+    rc, unknown_origin = _local_cli(registry, runtime, *observation_args[:-1], "unadmitted-turn")
     assert rc == 1 and unknown_origin["ok"] is False, unknown_origin
     assert "scheduler_handoff" not in unknown_origin
     assert quiet["interaction_contract"]["agent_channel"]["must_attempt"] is False
@@ -1115,22 +1130,23 @@ def test_blocked_replan_closes_without_debit_and_retains_scheduled_work(
         assert state.read_bytes() == settled_state
     assert {path.relative_to(scheduler_directory): path.read_bytes()
             for path in scheduler_directory.rglob("*.json")} == retained_scheduler
-    rc, replay = cli(registry, runtime, *refresh_args, "--settle-turn", "--settlement-receipt")
+    rc, replay = _replay_cli(
+        registry, runtime, tmp_path, monkeypatch, *refresh_args, "--settle-turn", "--settlement-receipt",
+    )
     assert rc == 0 and replay["appended"] is False, replay
     assert replay["settlement_progress"]["state"] == "settled"
+    assert replay["settlement_identity"] == identity
     assert replay["scheduler_handoff"] == handoff
     rc, spent = cli(registry, runtime, "quota", "spend-slot", "--execute", "--goal-id", GOAL,
                     "--agent-id", AGENT, "--replan-obligation-id", obligation, "--turn-instance-id", turn)
     assert rc == 0 and spent["appended"] is False, spent
-    rc, settled = cli(registry, runtime, "quota", "should-run", "--codex-app", "--goal-id", GOAL,
-                      "--agent-id", AGENT, "--turn-instance-id", turn)
+    rc, settled = cli(registry, runtime, *heartbeat, turn)
     assert rc == 0 and settled["effective_action"] == "heartbeat_settled_skip", settled
-    rc, later = cli(registry, runtime, "quota", "should-run", "--codex-app", "--goal-id", GOAL,
-                    "--agent-id", AGENT, "--turn-instance-id", "after-blocked-review")
+    rc, later = _local_cli(registry, runtime, *heartbeat, "after-blocked-review")
     assert rc == 0, later
     assert (later.get("autonomous_replan_obligation") or {}).get("obligation_id") != obligation
     assert later["interaction_contract"]["agent_channel"]["must_attempt"] is False
-    rc, after = cli(registry, runtime, "todo", "list", "--goal-id", GOAL)
+    rc, after = _local_cli(registry, runtime, "todo", "list", "--goal-id", GOAL)
     assert rc == 0, after
     if historical_gap:
         assert after["agent_todos"]["completed_without_successor_count"] == 1
@@ -1193,21 +1209,28 @@ def test_blocked_replan_closes_without_debit_and_retains_scheduled_work(
                     "--task-class", "advancement_task", "--action-kind", "validate", "--execute")
     assert rc == 0 and added["added"] is True, added
     new_work_rollout = rollout_path.read_bytes()
-    rc, ready = cli(registry, runtime, *observe[observe.index("quota"):])
+    rc, ready = _local_cli(registry, runtime, *observe[observe.index("quota"):])
     assert rc == 0, ready
     assert ready["interaction_contract"]["agent_channel"]["must_attempt"] is True
     assert ready["selected_todo"]["todo_id"] == added["todo_id"]
+    assert ready["scheduler_handoff"] == quiet["scheduler_handoff"]
     assert ready["scheduler_hint"]["app_automation"]["recommended_interval_minutes"] == 3
     rc, superseded_plan = cli(registry, runtime, *ack_args)
     assert rc == 1 and superseded_plan.get("scheduler_state_mutated") is not True, superseded_plan
     assert state_path.read_bytes() == after_ack
     assert rollout_path.read_bytes() == new_work_rollout
-    rc, independent = cli(registry, runtime, "quota", "should-run", "--codex-app", "--goal-id", GOAL,
-                          "--agent-id", AGENT, "--turn-instance-id", "independent-after-review")
+    rc, independent = cli(registry, runtime, *heartbeat, "independent-after-review")
     assert rc == 0, independent
     assert independent["selected_todo"]["todo_id"] == added["todo_id"]
     assert independent["interaction_contract"]["agent_channel"]["must_attempt"] is True
 
+    # New work must not replace the settled Turn's identity or authorize a debit.
+    admitted_rollout = rollout_path.read_bytes()
+    rc, original = cli(registry, runtime, *heartbeat, turn)
+    assert rc == 0 and original["effective_action"] == "heartbeat_settled_skip", original
+    assert original["heartbeat_receipt"]["settlement_identity"] == identity
+    assert original["interaction_contract"]["agent_channel"]["must_attempt"] is False
+    assert rollout_path.read_bytes() == admitted_rollout
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

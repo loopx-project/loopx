@@ -1232,6 +1232,7 @@ def test_private_verify_tree_isolated_execution_and_receipt_validation_matrix(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import hashlib
+    from unittest.mock import patch
 
     from loopx.capabilities.machine_configuration.builtins import (
         build_builtin_machine_configuration_registry,
@@ -1244,6 +1245,7 @@ def test_private_verify_tree_isolated_execution_and_receipt_validation_matrix(
     from loopx.capabilities.machine_configuration.verify_tree_packs import (
         _resolve_manifest_sha256,
     )
+    from loopx.capabilities.pr_review_queue.private_verify_tree import run_private_verify_tree_for_review
 
     monkeypatch.delenv(PRIVATE_VERIFY_TREES_MOUNT_ENV, raising=False)
     runtime_root = tmp_path / "runtime"
@@ -1394,6 +1396,18 @@ def test_private_verify_tree_isolated_execution_and_receipt_validation_matrix(
     assert receipt["attestation"]["pinned_tree_sha"] == vt_head
     assert receipt["attestation"]["manifest_sha256"] == bare_manifest_sha
     assert str(tmp_path) not in run_proc.stdout
+
+    # Observe the actual pack subprocess separately from short Git metadata probes.
+    for options, expected in (({}, None), ({"timeout_seconds": 30.0}, 30)):
+        with patch.object(subprocess, "run", wraps=subprocess.run) as run:
+            result = run_private_verify_tree_for_review(
+                runtime_root=runtime_root, core_repo_root=core_repo,
+                target_repository="loopx-project/loopx", target_exact_head=f"77@{core_head}",
+                **options,
+            )
+        assert result["ok"]
+        assert [call.kwargs["timeout"] for call in run.call_args_list
+                if "--attestation-out" in call.args[0]] == [expected]
 
     # 2. Wrong head fails closed before executing suites.
     wrong_proc = subprocess.run(

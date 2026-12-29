@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -33,7 +34,7 @@ from ..capabilities.native_chat.codex_adapter import (
 from ..capabilities.native_chat.session_queue import notify_steward_lane_waiters
 from ..managed_runtime import require_managed_agent_session
 from ..capabilities.native_chat.turn_release import (
-    QueueClaimGate, TurnReleaseWakeup, guard_control, guard_submission, leased_worker, session_owner,
+    QueueClaimGate, SteeringWrites, TurnReleaseWakeup, guard_control, guard_submission, leased_worker, session_owner,
 )
 from ..control_plane.collaboration import conversation_scope
 from ..control_plane.runtime.effect_client_errors import EffectRuntimeResponseAmbiguous
@@ -318,11 +319,13 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         self.adapters: dict[str, ChatRuntimeAdapter] = {}
         self._managed_continuation_checks: dict[str, dict[str, object]] = {}
         self.compacting_history: set[str] = set()
+        self.pending_interrupts: Counter[tuple[str, str]] = Counter()
         self.cancelled_turns: set[tuple[str, str]] = set()
         self.turn_event_buffers: dict[tuple[str, str], _TurnEventBuffer] = {}
         self.turn_done_events: dict[tuple[str, str], threading.Event] = {}
         self.turn_release_wakeup = TurnReleaseWakeup()
         self.lock = threading.RLock()
+        self.steering_writes = SteeringWrites()
         self.session_open_locks: dict[tuple[str, str, str], threading.Lock] = {}
         self.session_adapter_locks: dict[str, threading.Lock] = {}
         self.queue_claims = QueueClaimGate() if queue_rollover else None
@@ -747,11 +750,12 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         # Snapshot one adapter without taking the controller lock while a
         # binding or queue fence is held. The native call still checks health
         # and binds to the current upstream Turn.
+        from ..capabilities.native_chat.antigravity_adapter import AntigravityAdapter
         from .oar_chat_adapter import OarChatAdapter
 
         adapter = self.adapters.get(session_id)
         if (
-            not isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter))
+            not isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter, AntigravityAdapter))
             or (
                 images
                 and not (
@@ -1519,6 +1523,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                         self.store.append_event(session_id, turn_id, kind="steward.memory", payload=memory_receipt)
                 except Exception:  # noqa: BLE001 - memory writeback must fail open without breaking Turn completion.
                     pass
+            self.steering_writes.wait(session_id, turn_id)
             finalized = self.store.finalize_managed_turn_completion(
                 session_id,
                 turn_id,
@@ -1755,6 +1760,20 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
 
     @guard_control
     def interrupt_turn(self, *, session_id: str, turn_id: str) -> dict[str, Any]:
+        # The durable interrupt may become visible before adapter startup
+        # releases its lock. Count concurrent callers until each returns.
+        key = (session_id, turn_id)
+        with self.lock:
+            self.pending_interrupts[key] += 1
+        try:
+            return self._interrupt_turn(session_id=session_id, turn_id=turn_id)
+        finally:
+            with self.lock:
+                self.pending_interrupts[key] -= 1
+                if not self.pending_interrupts[key]:
+                    del self.pending_interrupts[key]
+
+    def _interrupt_turn(self, *, session_id: str, turn_id: str) -> dict[str, object]:
         # A new adapter can compact history while holding the adapter lock.
         # Publish an atomic stop for a still-queued managed Turn first, so its
         # live restoration guard can abort before the user's work is started.

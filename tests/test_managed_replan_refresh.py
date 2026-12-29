@@ -1,4 +1,4 @@
-"""Re-evaluate an interrupted automatic review only after a real change in Quota evidence."""
+"""Re-evaluate automatic reviews on fresh evidence or a proven retryable host failure."""
 from __future__ import annotations
 
 import json
@@ -147,7 +147,16 @@ def _assert_replan_boundaries(runtime, actor, done, previous, current):
         identity = {"actor": actor, "obligation": obligation, "wait_count": 1}
         return scheduled_turn_followups(snapshot, checks, **{**identity, **changes})
 
-    assert follow(previous, [original]) == [{}]
+    def change(**facts):
+        return original._replace(review_observation={**proof, **facts})
+
+    if failed["validation_stage"] == "host_result_contract":
+        assert follow(previous, [original]) == [{"recheck_after_seconds": 60}]
+        for invalid in (change(journal_host="other"), change(source="other"), change(has_result=True),
+                        change(has_attempted_effect=True), change(settlement_matches=True)):
+            assert follow(previous, [invalid]) == [{}]
+    else:
+        assert follow(previous, [original]) == [{}]
     assert follow(current, [original], obligation="different") == [{}]
     assert not any(follow(current, [original], actor={**actor, "agent_id": "different"}))
     assert follow(current, [original], wait_count=3) == [{"recheck_after_seconds": 240}]
@@ -176,9 +185,6 @@ def _assert_replan_boundaries(runtime, actor, done, previous, current):
         }
     )
     assert follow(current, [hook_mutated]) == [{"recheck_after_seconds": 0}]
-
-    def change(**facts):
-        return original._replace(review_observation={**proof, **facts})
 
     refused = [
         ScheduledTurnCheck(failed), change(automatic=False), change(cited="invented"),
@@ -272,7 +278,8 @@ def _due_review(steward, tmp_path, monkeypatch, provider):
 
 @pytest.mark.parametrize("provider,case", [
     ("file", "repair"), ("sqlite", "repair"), ("sqlite", "switch"),
-    ("sqlite", "inbox_actions"), ("sqlite", "inbox_read"),
+    ("sqlite", "inbox_actions"), ("file", "inbox_read"), ("sqlite", "inbox_read"),
+    ("sqlite", "read_switch"), ("sqlite", "read_actions"),
 ])
 def test_automatic_replan_corrects_only_the_public_result(steward, tmp_path, monkeypatch, provider, case):
     from loopx.capabilities.native_chat import managed_inbox_read
@@ -305,14 +312,18 @@ def test_automatic_replan_corrects_only_the_public_result(steward, tmp_path, mon
             good.update(_decision(context))
             vision = json.loads(good["agent_vision_json"])
             vision["stride_decision"]["explore_review"] = {
-                "revision": "a" * 45, "disposition": "deferred", "considered_refs": [], "reason": "Check later."}
+                "revision": "a" * 62, "disposition": "deferred", "considered_refs": [], "reason": "Check later."}
             result = {**good, "agent_vision_json": json.dumps(vision)}
-            if case in private_fields:
-                result[case] = private_fields[case]
+            if case in ("inbox_read", "read_actions", "read_switch"):
+                result["inbox_read"] = private_fields["inbox_read"]
+            if case in ("inbox_actions", "read_actions"):
+                result["inbox_actions"] = private_fields["inbox_actions"]
         else:
             assert "explore_review" in message
             result = {**good, **private_fields}
-            if case == "switch":
+            if case in ("inbox_read", "read_switch"):
+                result["inbox_read"] = "not-the-original-read"
+            if case in ("switch", "read_switch"):
                 result["result_kind"] = "wait"
         return {**reply, "message": json.dumps(result)}
 
@@ -321,9 +332,10 @@ def test_automatic_replan_corrects_only_the_public_result(steward, tmp_path, mon
     pending = continuation.advance_idle_session(service, actor)
     done = finish(runtime, pending)
     native = done["response"]["native_loopx"]
-    assert not confirmations and "receiver_followthrough" not in native
-    assert calls == ["readOnly"] * (1 if case in private_fields else 2)
-    if case != "repair":
+    assert calls == ["readOnly"] * (1 if case in ("inbox_actions", "read_actions") else 2)
+    assert confirmations == ([True] if case == "inbox_read" else [])
+    assert "receiver_followthrough" not in native
+    if case not in ("repair", "inbox_read"):
         assert native["validation_stage"] == "host_result_contract"
         assert native["quota_slot_spend_count"] == 0
     else:
@@ -340,10 +352,68 @@ def _read_only_review_prompt(capture):
     return starts[-1]["input"][0]["text"]
 
 
-@pytest.mark.parametrize("provider,reject_again", [("file", False), ("sqlite", False), ("file", True), ("sqlite", True)])
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("mode", ["timeout", "invalid", "recover"])
+def test_unchanged_review_exhausts_host_retry_without_new_input(steward, tmp_path, monkeypatch, provider, mode):
+    from loopx.chat.agent_protocol import CodexChatTimeoutError
+
+    store, runtime, *_ = steward
+    service, sid, owner, capture = _due_review(steward, tmp_path, monkeypatch, provider)
+    if mode == "recover":
+        cli(runtime, "todo", "add", "--goal-id", owner["goal_id"], "--role", "agent",
+            "--text", "Verify the retained task.", "--claimed-by", owner["agent_id"], "--action-kind", "validate", "--execute")
+    service.configure_continuation(sid, agent_id=owner["agent_id"], continue_goal=True)
+    actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+    calls = 0
+    finalize = steward_turn_execution._finalize_candidate_and_build_result
+
+    def respond(host, **kwargs):
+        nonlocal calls
+        calls += 1
+        if mode == "timeout":
+            raise CodexChatTimeoutError("Lost the review response", error_code="response_timeout", gate=None)
+
+        prompt = _read_only_review_prompt(capture).split("Steward governance replan context (data):\n", 1)[1]
+        reply = _decision(json.JSONDecoder().raw_decode(prompt)[0])
+        if mode == "invalid" or calls == 1:
+            vision = json.loads(reply["agent_vision_json"])
+            vision["path_delta"]["outcome"] = "continue"
+            reply["agent_vision_json"] = json.dumps(vision)
+        return finalize(host, **{**kwargs, "response": {"message": json.dumps(reply)}})
+
+    monkeypatch.setattr(steward_turn_execution, "_finalize_candidate_and_build_result", respond)
+    first = finish(runtime, continuation.advance_idle_session(service, actor))
+    due = int(parse_timestamp(first["completed_at"]).timestamp() * 1000) + 60_000
+    monkeypatch.setattr(continuation, "time", SimpleNamespace(time_ns=lambda: (due - 1) * 1_000_000))
+    assert continuation.advance_idle_session(service, actor) is None
+    monkeypatch.setattr(continuation, "time", SimpleNamespace(time_ns=lambda: due * 1_000_000))
+    retry = continuation.advance_idle_session(service, actor)
+    assert retry and retry["client_turn_id"] == first["client_turn_id"] + ".review.1"
+    second = finish(runtime, retry)
+    assert store.load_turn(sid, first["turn_id"])["response"] == first["response"]
+    if mode == "recover":
+        settled = second["response"]["native_loopx"]
+        assert settled["status"] == "committed" and settled["quota_slot_spend_count"] == 1 and calls == 2
+    for turn in ([first] if mode == "recover" else [first, second]):
+        result = turn["response"]["native_loopx"]
+        assert result["quota_slot_spend_count"] == 0
+        if mode == "timeout":
+            assert result["host_failure"]["kind"] == "executor_timeout"
+        else:
+            assert result["validation_stage"] == "host_result_contract"
+    if mode == "recover":
+        return
+    monkeypatch.setattr(continuation, "time", SimpleNamespace(time_ns=lambda: (due + 7_200_000) * 1_000_000))
+    assert continuation.advance_idle_session(service, actor) is None
+    assert calls == 2
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("reject_again,timeout", [(False, False), (True, False), (False, True)])
 def test_new_inbox_revision_reopens_rejected_periodic_review_once(
-    steward, tmp_path, monkeypatch, provider, reject_again,
+    steward, tmp_path, monkeypatch, provider, reject_again, timeout,
 ):
+    from loopx.chat.agent_protocol import CodexChatTimeoutError
     from tests.capabilities.test_managed_turn_operator_inbox import _deliver
     from loopx.control_plane.quota.live_decision_turn_reads import pending_delegation_revision, review_delegations
 
@@ -367,6 +437,8 @@ def test_new_inbox_revision_reopens_rejected_periodic_review_once(
         context, _ = json.JSONDecoder().raw_decode(prompt)
         reply = _decision(context)
         calls.append(context["review"]["context_id"])
+        if timeout and len(calls) == 1:
+            raise CodexChatTimeoutError("Lost the first review response", error_code="response_timeout", gate=None)
         if len(calls) == 1 or reject_again:
             vision = json.loads(reply["agent_vision_json"])
             vision["path_delta"]["outcome"] = "continue"
@@ -377,7 +449,11 @@ def test_new_inbox_revision_reopens_rejected_periodic_review_once(
     before = current()
     failed = finish(runtime, continuation.advance_idle_session(service, actor))
     original = failed["response"]["native_loopx"]
-    assert original["validation_stage"] == "host_result_contract" and original["quota_slot_spend_count"] == 0
+    assert original["quota_slot_spend_count"] == 0
+    if timeout:
+        assert original["host_failure"]["kind"] == "executor_timeout"
+    else:
+        assert original["validation_stage"] == "host_result_contract"
     assert continuation.advance_idle_session(service, actor) is None
     incoming = _deliver(runtime, actor)
     fresh = current()
@@ -392,7 +468,8 @@ def test_new_inbox_revision_reopens_rejected_periodic_review_once(
         return scheduled_turn_followups(fresh, [candidate], actor=actor, obligation=packet["obligation_id"], wait_count=1)
 
     assert follow(check) == [{"recheck_after_seconds": 0}]
-    assert follow(check._replace(review_observation={**proof, "pending_delegation": incoming["request_id"] + ":1"})) == [{}]
+    unchanged = check._replace(review_observation={**proof, "pending_delegation": incoming["request_id"] + ":1"})
+    assert follow(unchanged) == [{"recheck_after_seconds": 60}]
     uncertain = {**original, "effects": {**original["effects"], "quota_spent": None}}
     assert follow(check._replace(execution=uncertain)) == [{}]
     assert next_replan_attempt(service, {**actor, "agent_id": "other"}, fresh,
@@ -601,10 +678,11 @@ def test_automatic_review_refreshes_changed_evidence_once(
         finally:
             path.write_bytes(original)
     if defer_change:
-        # A fresh guard alone cannot prove that a rejected attempt is retryable.
-        assert _native_replan_followup(runtime, actor, store.load_session(sid), done, previous) == [{}]
+        # The same basis waits for a bounded retry. Fresh evidence can still wake it now.
+        assert _native_replan_followup(runtime, actor, store.load_session(sid), done, previous) == [
+            {"recheck_after_seconds": 60}]
         assert next_replan_attempt(service, actor, current(), previous["obligation_id"],
-                                   now_ms=end + 7_200_000) == (None, None)
+                                   now_ms=end) == (None, end + 60_000)
         assert continuation.advance_idle_session(service, actor) is None
         assert capture.stat().st_size == before
         change_basis()
@@ -786,6 +864,7 @@ def _resume_index_conflict(service, actor, replanned, root, attempts, monkeypatc
 
 
 @pytest.mark.parametrize("provider,legacy,interrupt", [
+    ("file", False, "lock"), ("sqlite", False, "lock"),
     ("file", False, "native-index"), ("sqlite", False, "native-index"),
     ("file", False, "index"), ("sqlite", False, "index"),
     ("file", True, False), ("sqlite", False, False), ("file", True, True), ("sqlite", False, True),
@@ -907,6 +986,9 @@ def test_managed_progress_follows_only_quota_replan_cadence(
     def lose_reply(method, request, **kwargs):
         if method != "quota.spend.commit" or request.get("execute") is not True:
             return commit(method, request, **kwargs)
+        if interrupt == "lock":
+            from loopx.file_lock import LockAcquireTimeoutError
+            raise LockAcquireTimeoutError(incident={}, incident_recorded=False, incident_channel="test")
         if request.get("operation") == "verify_committed":
             raise OSError("probe unavailable")
         commit(method, request, **kwargs)
@@ -926,7 +1008,7 @@ def test_managed_progress_follows_only_quota_replan_cadence(
             from loopx.control_plane.quota import slot_accounting
             record = slot_accounting.record_quota_slot_spend_from_preview
             patch.setattr(slot_accounting, "record_quota_slot_spend_from_preview", index_conflict)
-        elif interrupt == "lost":
+        elif interrupt in ("lost", "lock"):
             patch.setattr(spend_commit, "effect_runtime_result", lose_reply)
         elif interrupt == "portfolio":
             pass
@@ -935,18 +1017,39 @@ def test_managed_progress_follows_only_quota_replan_cadence(
         else:
             patch.setattr(quota, "build_quota_slot_preview", conflict)
         replanned = finish(runtime, continuation.advance_idle_session(service, actor))
-    if interrupt not in ("lost", "portfolio", "index", "native-index"):
+    if interrupt not in ("lock", "lost", "portfolio", "index", "native-index"):
         assert attempts == [replanned["loopx_request"]["turn_instance_id"]] * 2
     if interrupt and interrupt != "portfolio":
         failure = replanned["response"]["native_loopx"]
-        if interrupt == "lost":
+        if interrupt in ("lost", "lock"):
             assert "receipt" not in failure and failure["journal_observation"]["journal_status"] == "in_progress"
         else:
             assert failure["result_kind"] == ("writeback_failed" if legacy else "quota_spend_failed"), failure
         assert not managed_route._reviewed_work(runtime, actor, replanned)
         saved = capture.read_bytes()
         registry, root = native_goal_source(runtime, actor["goal_id"])
-        if interrupt in ("index", "native-index"):
+        if interrupt == "lock":
+            from loopx.capabilities.native_chat import managed_progress
+            assert failure["error_code"] == "lock_acquire_timeout"
+            req = replanned["loopx_request"]
+            facts = managed_progress._settlement_facts(service, replanned, failure, root)
+            assert facts["writeback_confirmed"] and facts["pending_spend"]
+            for invalid in ({"obligation": "foreign"}, {"pending_spend": False}, {"writeback_confirmed": False},
+                            {"attempt": {**facts["attempt"], "effect_ref": "other#quota_spend"}},
+                            {"failure": {**facts["failure"], "error_code": "runtime_error"}}):
+                assert not service.admit(req, progress_settlement={**facts, **invalid})["resume_progress"]
+            if provider == "sqlite":
+                _native_replan_debit(runtime, actor, facts["identity"])
+            assert managed_progress.settle_idle_progress(service, actor)
+            assert not managed_progress.settle_idle_progress(service, actor)
+            path = managed_progress.turn_journal_path(root, goal_id=actor["goal_id"], turn_key=failure["resume_turn_key"])
+            repaired = managed_progress.load_turn_journal(path)
+            assert repaired["host_attempt_count"] == 1
+            index = root / "goals" / actor["goal_id"] / "runs" / "index.jsonl"
+            rows = [row for row in map(json.loads, index.read_text().splitlines())
+                    if row.get("settlement_identity") == facts["identity"]]
+            assert len(rows) == 2 and rows[-1]["effect_ref"] == facts["attempt"]["effect_ref"]
+        elif interrupt in ("index", "native-index"):
             with monkeypatch.context() as patch:
                 repaired = _resume_index_conflict(
                     service, actor, replanned, root, attempts, patch,

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from importlib import import_module
+import logging
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Protocol
@@ -104,20 +105,32 @@ def _native_configuration(result: Mapping[str, Any]) -> bool:
 def authenticate(session: CodexChatAgentSession, broker: ModelSubscription,
                  config: Mapping[str, Any], model: str | None, effort: str | None) -> Mapping[str, Any]:
     """Use only a new ephemeral process and the native model-only login RPC."""
+    stage = "configuration"
     try:
         if not _native_configuration(config):
             raise ValueError()
+        stage = "account_check"
         if session._request("account/read", {"refreshToken": False}, request_id=40).get("account") is not None:
             raise ValueError()
-        login = session._request("account/login/start", {"type": "chatgptAuthTokens", **broker.read()}, request_id=41)
+        stage = "subscription_read"
+        credentials = broker.read()
+        stage = "login"
+        try:
+            login = session._request("account/login/start", {"type": "chatgptAuthTokens", **credentials}, request_id=41)
+        finally:
+            del credentials
         if login.get("type") != "chatgptAuthTokens":
             raise ValueError()
         session._host_model_auth = broker
+        stage = "account_confirmation"
         observed = session._request("account/read", {"refreshToken": False}, request_id=42)
         if (observed.get("account") or {}).get("type") != "chatgpt":
             raise ValueError()
+        stage = "model_list"
         catalog = session._request("model/list", {"includeHidden": False, "limit": 100}, request_id=43)
     except Exception:
+        # Never log RPC details, provider exceptions or account identifiers.
+        logging.getLogger(__name__).warning("Managed subscription preparation failed stage=%s", stage)
         raise _unavailable() from None
     if model is not None:
         require_available(catalog, model, effort)

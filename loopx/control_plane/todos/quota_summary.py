@@ -9,10 +9,10 @@ from ..runtime.time import now_utc
 from .frontier_deadline import todo_summary_frontier_deadline
 from .quota_selection import (
     _decode_quota_summary_wire, attach_backlog_hygiene_request,
-    collect_quota_authority_checks, decode_wire_backlog_hygiene,
+    decode_wire_backlog_hygiene,
     project_quota_planning, project_quota_wires_with_head_checks,
 )
-from .summary_item import todo_planning_source_items, todo_summary_source_items
+from .summary_item import collect_quota_authority_checks, todo_planning_source_items, todo_summary_source_items
 
 Payload = dict[str, object]
 PayloadView = Mapping[str, object]
@@ -561,8 +561,13 @@ def select_quota_todo_contexts(
         (role, *pair) for role, c, a in (("user", user_canonical, user_asset), ("agent", agent_canonical, agent_asset))
         if (pair := _select_todo_source(c, a)) is not None
     ]
-    values, roles = [source for _, _, source in selected], [role for role, _, _ in selected]
-    authority_checks = collect_quota_authority_checks(values) if reuse_fresh_canonical_snapshot and selected else []
+    values = [source for _, _, source in selected]
+    # Limit inline transport only. Larger snapshots keep their original
+    # references for the typed reader to verify against current authority.
+    inline = reuse_fresh_canonical_snapshot and not any(
+        isinstance(items := source.get("items"), list) and len(items) > 500 for source in values
+    )
+    authority_checks = collect_quota_authority_checks(values) if inline else []
     requests: list[Payload] = []
     for role, kind, source in selected:
         request = _quota_projection_request(
@@ -593,7 +598,7 @@ def select_quota_todo_contexts(
             project_quota_wires_with_head_checks(requests, authority_checks=authority_checks, error=error)
             if authority_checks else _project_quota_wires(requests, error=error)
         )
-        for role, source, wire in zip(roles, values, wires, strict=True):
+        for (role, _, source), wire in zip(selected, wires, strict=True):
             summaries[role] = cast(Payload, _decode_quota_summary_wire(wire, source))
             wire_dict = _as_dict(wire)
             if role == "user":
@@ -620,16 +625,11 @@ def select_quota_todo_contexts(
 
 def _select_todo_source(canonical_value: object, project_asset_value: object) -> tuple[str, Payload] | None:
     """Keep the projection kind selected by precedence, including aliased values."""
-    sources: tuple[tuple[str, object], ...] = (
-        ("user", canonical_value),
-        ("project_asset", project_asset_value),
-    )
-    if not is_canonical_attention_todo_summary(canonical_value):
-        sources = tuple(reversed(sources))
-    return next(
-        ((kind, cast(Payload, source)) for kind, source in sources if isinstance(source, dict)),
-        None,
-    )
+    if isinstance(project_asset_value, dict) and not is_canonical_attention_todo_summary(canonical_value):
+        return "project_asset", project_asset_value
+    if isinstance(canonical_value, dict):
+        return "user", canonical_value
+    return None
 
 
 def select_quota_todo_source_items(canonical_value: object, project_asset_value: object) -> list[Payload]:

@@ -81,7 +81,10 @@ def _process_managed_session(
     clock_utc = now_utc or (lambda: datetime.now(timezone.utc))
     session_id, managed_agent_id = str(session["session_id"]), session.get("managed_agent_id")
     key, deferred = "session." + session_id, "stagger." + session_id
-    if not idle_for_poll(controller, session, _ensure_dict_cache(controller, "_managed_inbox_live_observations")):
+    if not idle_for_poll(
+        controller, session, _ensure_dict_cache(controller, "_managed_inbox_live_observations"),
+        check_queue=False,
+    ):
         cache.pop(deferred, None)
         return
     now_mono = time.monotonic()
@@ -89,6 +92,15 @@ def _process_managed_session(
     goal_fail_key = _failure_key("continuation.session", session_id)
     enrolled = session.get("continue_goal") is True
     resource = launch_resource(controller.store, session) if enrolled and launching else None
+    deadline = cache.get(key, 0)
+    if deadline > now_mono and (
+        not enrolled or resource in launching
+        or cache.get(goal_fail_key, 0) > now_mono or cache.get(deferred) != deadline
+    ):
+        return
+    if controller.store.queued_turns(session_id):
+        cache.pop(deferred, None)
+        return
     continuation_only = poll_continuation_only(
         cache, key, deferred, now_mono, DEFAULT_MANAGED_POLL_INTERVAL_SECONDS, enrolled=enrolled,
         held=resource in launching, retry_at=cache.get(goal_fail_key, 0))

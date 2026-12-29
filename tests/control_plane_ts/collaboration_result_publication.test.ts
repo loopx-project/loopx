@@ -322,3 +322,23 @@ test("a checked output belongs to one adopted peer conclusion and the named comp
     assert.throws(() => planCollaborationResult({...replay, results: [observation("conclusion", {...saved, ...patch})]}));
   }
 });
+
+test("planReceiverActions reports static public-safe diagnostic codes without leaking private text", () => {
+  const rid = request.request_id;
+  const pendingRow = {request_id: rid, inbox_state: "pending", recorded_decision: null};
+  const adoptedRow = {request_id: rid, inbox_state: "awaiting_conclusion", recorded_decision: "adopt"};
+  const secretToken = "PRIVATE_DO_NOT_LEAK_TOKEN";
+
+  const reply = {request_id: rid, phase: "conclusion", reply_text: "ok"};
+  const cases: [JsonObject, JsonObject[], string][] = [
+    [adoptedRow, [{...reply, reply_text: secretToken + "x".repeat(2000)}], "reply_text_exceeds_max_chars"],
+    [pendingRow, [{request_id: rid, decision: "adopt", reason: secretToken + "y".repeat(2000)}], "reason_exceeds_max_chars"],
+    [adoptedRow, [{...reply, decision: "adopt", reason: secretToken}], "unexpected_decision_for_assessed_request"],
+    [adoptedRow, [{...reply, unexpected_key: secretToken}], "unknown_action_field"],
+    [adoptedRow, Array(5).fill(reply), "too_many_actions"],
+    [adoptedRow, [{...reply, remaining_work: {summary: secretToken}}], "invalid_remaining_work"],
+  ];
+  for (const [row, actions, code] of cases) {
+    assert.throws(() => planReceiverActions({delivered: [row], actions}), {code, message: `invalid receiver action: ${code}`});
+  }
+});

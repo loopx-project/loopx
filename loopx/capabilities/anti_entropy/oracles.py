@@ -516,14 +516,6 @@ def _tokenize_ts_code(text: str) -> tuple[str, bool]:
     return "".join(out), len(stack) == 0
 
 
-def _extract_ts_refs(
-    lines: list[str],
-    target_symbols: set[str],
-) -> set[str]:
-    refs, _, _ = _extract_ts_refs_with_syntax_check(lines, target_symbols)
-    return refs
-
-
 def _extract_ts_refs_with_syntax_check(
     lines: list[str],
     target_symbols: set[str],

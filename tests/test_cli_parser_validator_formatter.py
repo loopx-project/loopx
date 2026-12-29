@@ -54,3 +54,17 @@ def test_build_parser_skips_terminal_size_probes_and_preserves_metavar_and_help(
     custom = LoopXArgumentParser(prog="loopx", formatter_class=CustomFormatter)
     custom.add_argument("--flag", help="custom formatter check")
     assert custom_calls >= 1
+
+
+def test_get_formatter_forwards_stdlib_arguments(monkeypatch: pytest.MonkeyPatch) -> None:
+    received: list[object] = []
+
+    # Python 3.15's print_help() calls _get_formatter(file=...); emulate it on any version.
+    def get_formatter(self: argparse.ArgumentParser, file: object = None) -> argparse.HelpFormatter:
+        received.append(file)
+        return self.formatter_class(prog=self.prog)
+
+    monkeypatch.setattr(argparse.ArgumentParser, "_get_formatter", get_formatter)
+    stream = object()
+    LoopXArgumentParser(prog="loopx")._get_formatter(file=stream)
+    assert received == [stream]

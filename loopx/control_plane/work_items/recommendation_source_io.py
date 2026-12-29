@@ -1,7 +1,6 @@
 """Source I/O for the existing TS recommendation owner; no task write authority."""
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -18,7 +17,7 @@ from ..agents.agent_lane_recommendation import build_agent_lane_next_action
 from ..coordination.local_authority import read_canonical_todos_if_promoted
 from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
 from ..runtime.local_state_write_correctness import stable_write_digest
-from ..runtime.run_index_source import RunIndexSourceRevision, run_index_source_revision
+from ..runtime.run_index_source import RunIndexSourceRevision, matches_run_index_source
 from ..runtime.runtime_projection_route import resolve_goal_source_runtime_route
 from ..runtime.time import chronology_key
 from ..todos.contract import normalize_todo_id
@@ -145,16 +144,7 @@ class RecommendationHistory:
     steps: list[dict[str, object]]
 
     def current(self, path: Path) -> bool:
-        if path != self.path or run_index_source_revision(path) != self.revision:
-            return False
-        # Recheck the bytes at the original read point, including same-size
-        # rewrites. A missing journal must still follow the normal empty read.
-        try:
-            with path.open("rb") as stream:
-                digest = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
-            return digest == self.digest and run_index_source_revision(path) == self.revision
-        except FileNotFoundError:
-            return False
+        return path == self.path and matches_run_index_source(path, self.revision, self.digest)
 
 
 def recommendation_runs(

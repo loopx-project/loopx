@@ -11,10 +11,11 @@ import { basename, isAbsolute, join, resolve } from "node:path";
 import type { JsonObject } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { appendJsonLine, withFileMutationLock } from "../effect_runtime_io.ts";
-import { requireJsonObject } from "../runtime_decode.ts";
+import { requireBoolean, requireJsonObject } from "../runtime_decode.ts";
 import { canonicalAuthoritySha256 } from "../coordination/authority_store_codec.ts";
 import { listLocalCoordinationTodos } from "../coordination/local_authority_read.ts";
 import { compactPythonWhitespace, normalizeTodoAgent } from "../coordination/todo_agents.ts";
+import { compactPacketText, redactLocalAbsolutePaths } from "../handoff/project_agent_packet.ts";
 import { legacyTodoPriority } from "../todos/priority.ts";
 import { projectCanonicalTodoFields } from "../todos/read_projection.ts";
 import {
@@ -199,6 +200,7 @@ interface CanonicalWorkItemsResult {
 async function loadCanonicalWorkItems(
   runtimeRoot: string,
   goalId: string,
+  titles?: Map<string, string>,
 ): Promise<CanonicalWorkItemsResult | JsonObject> {
   const canonical = await listLocalCoordinationTodos({
     schema_version: "loopx_local_coordination_todo_list_request_v0",
@@ -249,6 +251,10 @@ async function loadCanonicalWorkItems(
     item.excluded_agents = normalizeExcludedAgents(source.excluded_agents);
     const todoId = typeof item.todo_id === "string" ? item.todo_id : "";
     item.lease = todoId && source.claimed_by ? (leasesByTodoId.get(todoId) ?? null) : null;
+    if (titles && todoId) {
+      const title = source.title ?? source.text;
+      if (typeof title === "string" && title.trim()) titles.set(todoId, title);
+    }
     workItems.push(item);
   }
 
@@ -274,6 +280,7 @@ async function loadSharedGoalSnapshot(params: {
   registryPath: string;
   runtimeRootOverride: string | null;
   missingRuntimeRootMessage: string;
+  titles?: Map<string, string>;
 }): Promise<SharedGoalSnapshot | JsonObject> {
   const registryPayload = await readRegistryObject(params.registryPath);
   const goal = findRegisteredGoal(registryPayload, params.goalId);
@@ -291,7 +298,7 @@ async function loadSharedGoalSnapshot(params: {
     throw new EffectRuntimeRequestError(params.missingRuntimeRootMessage);
   }
 
-  const workResult = await loadCanonicalWorkItems(effectiveRuntimeRoot, params.goalId);
+  const workResult = await loadCanonicalWorkItems(effectiveRuntimeRoot, params.goalId, params.titles);
   if (isCanonicalWorkItemsFailure(workResult)) {
     return workResult;
   }
@@ -404,8 +411,10 @@ export async function readSharedGoalAlignmentRuntime(value: unknown): Promise<Js
     ? input.runtime_root.trim()
     : null;
 
+  const titles = input.include_titles !== undefined && requireBoolean(input.include_titles, "include_titles")
+    ? new Map<string, string>() : undefined;
   const snapshot = await loadSharedGoalSnapshot({
-    goalId,
+    goalId, titles,
     actorAgentId: agentId,
     projectPath,
     registryPath: explicitRegistry,
@@ -428,6 +437,17 @@ export async function readSharedGoalAlignmentRuntime(value: unknown): Promise<Js
     observed_at: snapshot.observedAt,
     open_lane_replan_obligation_required: Boolean(input.open_lane_replan_obligation_required),
   });
+  // Join only after ranking and bounding. Titles never enter the decision,
+  // the amendment basis, the default digest or another transport request.
+  if (titles) {
+    const peers = result.peer_frontiers.map(peer => {
+      const raw = titles.get(peer.todo_id);
+      const title = raw && compactPacketText(redactLocalAbsolutePaths(raw)
+        .replace(/(^|[\s`'"=:(])(?:~?\/|\\\\)[^\s]+/gu, "$1<local-path>"), 80);
+      return {...peer, compact_title: title || null};
+    });
+    return {ok: true, projection: {...result, peer_frontiers: peers}};
+  }
   return { ok: true, projection: result };
 }
 
