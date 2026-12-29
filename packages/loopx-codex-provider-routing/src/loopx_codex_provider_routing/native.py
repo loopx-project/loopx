@@ -139,7 +139,7 @@ class NativeAccounts:
                 "observations": [], "last_switch_at": None, "action": "disabled"}
 
     @contextmanager
-    def _lock(self, *, wait_seconds: float = 0, name: str = "lock"):
+    def _lock(self, *, wait_seconds: float = 0, name: str = "lock", wait_for_observation: bool = False):
         if os.name != "posix":
             raise HostError("platform_unavailable")
         import fcntl
@@ -154,13 +154,25 @@ class NativeAccounts:
             raise HostError("state_untrusted")
         with open(path, "a", opener=lambda p, flags: os.open(p, flags, 0o600)) as stream:
             deadline = time.monotonic() + wait_seconds
+            observation = None
             while True:
                 try:
                     fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
                 except BlockingIOError:
                     if time.monotonic() >= deadline:
-                        raise
+                        if not wait_for_observation:
+                            raise
+                        # Only extend for the same live check. The lock still
+                        # fences all policy, identity and allowance reads.
+                        health = self.observer_health(True)
+                        checked = health.get("checked_at")
+                        if (health["state"] != "healthy" or checked is None
+                                or health.get("next_check_at") is not None
+                                or observation is not None and observation != checked):
+                            raise
+                        observation = checked
+                        deadline = time.monotonic() + wait_seconds
                     time.sleep(0.05)
             yield
 
@@ -647,7 +659,7 @@ class ConversationSubscription:
     def _observe(self, *, login=False, refresh=False, previous=None):
         from .native_host import model_login
 
-        with self.provider._lock(wait_seconds=8):
+        with self.provider._lock(wait_seconds=8, wait_for_observation=self.account_ref is not None):
             state, owner = self.provider._conversation_owner(self.home)
             with owner.manager.lock(enrollment=True):
                 # A saved preference remains bound to its original identity even
