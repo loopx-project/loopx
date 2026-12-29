@@ -1299,7 +1299,7 @@ def _competing_index(steward, tmp_path, monkeypatch, provider, conflicts, checkp
                         "--action-kind", "validate", "--continuation-policy", "same_agent_non_delivery", "--execute")["todo_id"]
             with monkeypatch.context() as patch:
                 patch.setattr(slot_accounting, "record_quota_slot_spend_from_preview", record)
-                _independent_progress(service, runtime, sid, actor, other, patch)
+                later = _independent_progress(service, runtime, sid, actor, other, patch)
             saved = capture.read_bytes()
             messages = store.messages(sid)
 
