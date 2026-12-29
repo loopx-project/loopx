@@ -454,10 +454,9 @@ def writeback_facts(readback: QuotaSettlementReadback, bound: SettlementIdentity
         "run": None if readback.writeback_run is None else _fields(readback.writeback_run, "settlement_identity"),
         "refresh": readback.writeback_event is not None,
         "pending_spend": readback.pending_spend_for(bound),
-        "recorded": any(row is not None for row in (
-            readback.spend_run, readback.spend_event,
-            readback.completion_event, readback.supersede_event,
-        )),
+        "state": (readback.progress or {}).get("state"),
+        "completion": readback.completion_event,
+        "recorded": any(row is not None for row in (readback.spend_run, readback.spend_event, readback.supersede_event)),
     }
     return basis
 
@@ -583,7 +582,7 @@ def _settlement_facts(
     basis.update(
         evidence,
         todo=_fields(row, "todo_id", "status", "claimed_by", "role", "task_class",
-                     "content_revision", "completion_validation_required"),
+                     "content_revision", "completion_validation_required", "completion_turn_key"),
         validation_reason=service._validation_source(request, tid, allow_observation=True)["plan"].get("reason"),
     )
     return basis
@@ -622,7 +621,7 @@ def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry:
         raise ValueError("settlement cannot dispatch the host or launch a validator")
 
     result: dict[str, Any] = {}
-    binding = (facts["lease"], facts.get("lease_key", "")) if "lease" in facts else None
+    binding = (facts["lease"], facts["lease_key"]) if "lease_key" in facts else None
     with (task_execution_lease(service.controller, selected, turn["turn_id"], recovery=True, recovery_binding=binding)
           if binding else nullcontext(None)) as lease:
         handle_turn_command(
@@ -636,7 +635,7 @@ def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry:
             },
             native_completion_lease_resolver=(lambda: {
                 **task_lease_proof(service.controller, selected, lease), "expected_writeback_source": facts["writeback_source"],
-            }) if lease else None,
+            }) if lease else refuse_dispatch,
         )
     kind = facts["journal"]["host_result_kind"]
     matches = (result.get("resume_turn_key") == key
@@ -815,7 +814,7 @@ def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later
             from ...control_plane.turn_driver.loop_controller import ValidatedTurnReceipt
             published = execution_payload(saved["plan"], saved, execute=True, replayed=True, effects=empty_turn_effects())
             ValidatedTurnReceipt.from_execution(published, original_task=_original_task(turn, failure))
-        if "lease" not in facts and (todo := facts["identity"].get("todo_id")):
+        if "lease_key" not in admission and (todo := facts["identity"].get("todo_id")):
             release_settled_holds(service, actor, {todo})
         # An old reply at the tail would mask every newer request in the Chat index.
         if not later:
