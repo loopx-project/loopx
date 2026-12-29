@@ -50,6 +50,7 @@ export interface Outcome {
   todoIds?: string[];
   workItems?: OutcomeWorkLink[];
   incompleteLinks?: boolean;
+  historical?: boolean;
 }
 
 export interface Criterion { id: string; description: string; oracleState: OracleState | null }
@@ -71,6 +72,7 @@ export interface Checks {
 export interface Contract {
   lifecycleState: string | null;
   outcomes: Outcome[];
+  historicalOutcomes?: Outcome[];
   checks: Checks | null;
   acceptanceTree?: AcceptanceTreeView;
 }
@@ -189,24 +191,29 @@ const text = (v: unknown): string | null => (typeof v === 'string' && v.trim() ?
 const STATUSES: AcceptanceStatus[] = ['unverified', 'stale', 'failed', 'partial', 'accepted', 'held'];
 const status = (v: unknown): AcceptanceStatus => STATUSES.includes(v as AcceptanceStatus) ? v as AcceptanceStatus : 'unverified';
 
-function parseOutcomes(raw: unknown): Outcome[] {
+function parseOutcomes(raw: unknown): Pick<Contract, 'outcomes' | 'historicalOutcomes'> {
   const declaration = record(raw);
   // Older observations can carry a recorded owner without a roster. Never infer
   // registration or substitute the original declarer for the assigned owner.
   const current = !('current_lifetime' in declaration) || declaration.current_lifetime === true;
-  return list(declaration.outcomes).map(o => {
+  const outcomes = list(declaration.outcomes).map(o => {
     const outcome = record(o);
     const ownerAgentId = current && text(outcome.owner_agent_id);
     const origin = current && text(outcome.declaration_owner_agent_id);
-    const workItems: OutcomeWorkLink[] = list(outcome.work).map(w => {
+    // A recreated Goal can reuse task IDs. Keep its historical requirements
+    // readable, but never resolve either link source against the new Goal.
+    const work = current ? list(outcome.work) : [];
+    const declaredIds = current ? list(outcome.todo_ids) : [];
+    const workItems: OutcomeWorkLink[] = work.map(w => {
       const wr = record(w);
       const todoId = text(wr.todo_id);
       return todoId ? { todoId, status: text(wr.status) ?? 'unknown' } : null;
     }).filter((w): w is OutcomeWorkLink => w !== null);
-    const ids = list(outcome.todo_ids).map(text).filter((id): id is string => !!id);
+    const ids = declaredIds.map(text).filter((id): id is string => !!id);
     const todoIds = [...new Set([...ids, ...workItems.map(w => w.todoId)])];
     return {
       id: String(outcome.id ?? ''),
+      ...(!current ? { historical: true } : {}),
       objective: text(outcome.objective) ?? '',
       requirements: list(outcome.requirements).map(r => {
         const req = record(r), review = record(req.agent_review);
@@ -214,10 +221,10 @@ function parseOutcomes(raw: unknown): Outcome[] {
         const conclusion: 'met' | 'unmet' | 'uncertain' | null = c === 'met' || c === 'unmet' || c === 'uncertain' ? c : null;
         const evidenceRefs = list(review.evidence_refs).map(text).filter((ref): ref is string => ref !== null);
         const recordedForAgentId = text(review.recorded_for_agent_id);
-        const basisCurrent = typeof review.basis_current === 'boolean' ? review.basis_current : null;
+        const basisCurrent = !current ? false : typeof review.basis_current === 'boolean' ? review.basis_current : null;
         const independentlyVerified = typeof review.independently_verified === 'boolean' ? review.independently_verified : null;
         return {
-          id: String(req.id ?? ''), description: text(req.description) ?? '', status: status(req.status),
+          id: String(req.id ?? ''), description: text(req.description) ?? '', status: status(!current && req.status === 'accepted' ? 'stale' : req.status),
           review: conclusion ? {
             conclusion,
             note: text(review.note) ?? '',
@@ -228,8 +235,8 @@ function parseOutcomes(raw: unknown): Outcome[] {
           } : null,
         };
       }),
-      openWork: list(outcome.work).filter(w => record(w).status !== 'done').length,
-      ...(workItems.length !== list(outcome.work).length || ids.length !== list(outcome.todo_ids).length
+      openWork: work.filter(w => record(w).status !== 'done').length,
+      ...(!current || workItems.length !== work.length || ids.length !== declaredIds.length
         ? { incompleteLinks: true } : {}),
       ...(ownerAgentId ? { ownerAgentId } : {}),
       ...(ownerAgentId && outcome.owner_registration_missing === true ? { ownerRegistrationMissing: true } : {}),
@@ -238,6 +245,8 @@ function parseOutcomes(raw: unknown): Outcome[] {
       ...(workItems.length > 0 ? { workItems } : {}),
     };
   }).filter(o => o.id);
+  // Only the current declaration can contribute to progress, suggestions or fallback gates.
+  return current || !outcomes.length ? { outcomes } : { outcomes: [], historicalOutcomes: outcomes };
 }
 
 // Core already scopes each status to the outcome, requirement and covered work.
@@ -289,6 +298,8 @@ export function outcomeWorkGroup(outcome: Outcome): 'open' | 'waiting' | 'ended'
 }
 
 function outcomePriorityRank(outcome: Outcome): number {
+  // Historical rows keep declaration order, even when a former pass is stale.
+  if (outcome.historical) return 8;
   const rows = outcome.requirements;
   if (rows.some(req => req.status === 'failed')) return 0;
   if (rows.some(req => ['held', 'stale', 'partial'].includes(req.status))) return 1;
@@ -349,6 +360,14 @@ function requirementGateIds(outcomes: readonly Outcome[], checks: Checks | null)
   return ids;
 }
 
+/** Outcome shortcuts support navigation but are not additional technical checks. */
+export function technicalAcceptanceTree(tree: AcceptanceTreeView | null): AcceptanceTreeView | null {
+  if (!tree) return null;
+  const gates = tree.gates.filter((gate: ProjectedGate) => !gate.requirement || gate.addedBy === 'owner');
+  if (gates.length === tree.gates.length) return tree;
+  return gates.length ? { ...tree, gates } : null;
+}
+
 /** Unified AcceptanceTree read model: prefers native `acceptance_tree` and seamlessly projects legacy checks/outcomes into compact `GateNodeView`s so UI renders a single unified model. */
 export function resolveAcceptanceTreeView(contract: Contract | null | undefined): AcceptanceTreeView | null {
   if (!contract) return null;
@@ -407,12 +426,6 @@ function fallbackGate(id: string, title: string, state: AcceptanceStatus, addedB
 export function parseContract(raw: unknown): Contract | null {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
   const c = record(raw);
-  const outcomes = parseOutcomes(c.outcome_requirements);
-  if (record(c.outcome_requirements).current_lifetime === false) {
-    for (const out of outcomes) {
-      for (const req of out.requirements) if (req.status === 'accepted') req.status = 'stale';
-    }
-  }
   const acceptanceTree = parseAcceptanceTree(c.acceptance_tree);
   let checks: Checks | null = null;
   if (Array.isArray(c.criteria)) {
@@ -434,6 +447,7 @@ export function parseContract(raw: unknown): Contract | null {
       } : null,
     };
   }
+  const { outcomes, historicalOutcomes } = parseOutcomes(c.outcome_requirements);
   if (checks?.outcomeId) {
     const states = new Map(criterionStates(checks).map(row => [row.id, row.state]));
     for (const outcome of outcomes) {
@@ -447,6 +461,7 @@ export function parseContract(raw: unknown): Contract | null {
   return {
     lifecycleState: text(c.lifecycle_state),
     outcomes,
+    ...(historicalOutcomes ? { historicalOutcomes } : {}),
     checks,
     ...(acceptanceTree ? { acceptanceTree } : {}),
   };

@@ -5,7 +5,7 @@ import { GoalConversationsList, type GoalConversationActions } from './GoalConve
 import type { GoalSurfaceDataModel } from '../a2ui/goal-surface';
 import type { SinceChangeItem } from '../a2ui/since-last-view';
 import { formatDateTime, formatNumber, t } from '../i18n';
-import { criterionStates, summarizeGateCandidateScope, summarizeOutcomeRequirements, type AcceptanceTreeView } from '../loopx/acceptance';
+import { gateCounts, technicalAcceptanceTree, summarizeGateCandidateScope, summarizeOutcomeRequirements, type AcceptanceTreeView } from '../loopx/acceptance';
 import type { LoopxGoalDetail, LoopxTodoItem } from '../loopx/goal-detail';
 import { isTaskDone } from '../loopx/tasks';
 import { goalHome, goalPulse, type HomeDestination, type HomeTarget } from '../loopx/goal-home';
@@ -313,11 +313,9 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
   const decision = tree?.pendingOwnerGate;
   const tasks = data.executionTasks;
   const activity = executionSummary(tasks, true);
-  const acceptanceGates = tree?.gates.length ? {
-    passed: tree.gates.filter(row => row.verdict === 'passed').length,
-    total: tree.gates.length,
-  } : null;
-  const gateScope = tree?.gates.length ? summarizeGateCandidateScope(tree.gates) : null;
+  const technical = technicalAcceptanceTree(tree);
+  const acceptanceGates = technical?.gates.length ? gateCounts(technical) : null;
+  const gateScope = technical?.gates.length ? summarizeGateCandidateScope(technical.gates) : null;
   const observation = goal.acceptance?.goalId === goal.goalId ? goal.acceptance : null;
   const coverageNotice = observation?.coverage === 'unavailable' ? t('loopx.accept.unavailable')
     : observation?.truncated || observation?.missingSources.length ? t('loopx.home.partialAcceptance') : null;
@@ -328,14 +326,6 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
   const isOngoingGoal = Boolean(
     outcomeSummary && (outcomeSummary.totalOutcomes >= 2 || outcomeSummary.outcomesWithGaps > 0),
   );
-  // A fallback tree includes outcome rows. Only the configured criteria are
-  // technical checks in that view. Native trees keep their candidate metadata.
-  const contract = observation?.contract;
-  const fallback = contract && !contract.acceptanceTree && outcomes.length > 0;
-  const criteria = fallback && contract.checks ? criterionStates(contract.checks) : [];
-  const technical = fallback
-    ? criteria.length ? { passed: criteria.filter(c => c.state === 'accepted').length, total: criteria.length } : null
-    : acceptanceGates;
   const checks = acceptanceGates
     ? t('loopx.accept.tree.gatesSummary', acceptanceGates.passed, acceptanceGates.total) : null;
   const active = !!(activity || data.latestProgress || checks || outcomeSummary);
@@ -362,14 +352,15 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
     else if (actions) actions.discuss(t('loopx.tasks.next', next));
     else onOpen('tasks', { task: step?.task });
   };
-  const statusLine = [
+  const statusLine = [...new Set([
     (finished || stopped || (!active && !isOngoingGoal)) && goalDisplayTitle(data.goal.status || t('loopx.goal.status.unknown')),
     (decision || gate || scene === 'decision') && t('loopx.goalsPage.filterNeedsYou'),
     coverageNotice,
+    observation?.coverage !== 'unavailable' && observation?.contract?.historicalOutcomes && t('loopx.outcomes.outsideLifetime'),
     !isOngoingGoal && checks,
     !isOngoingGoal && activity,
     !isOngoingGoal && !checks && !activity && data.latestProgress && t('loopx.delivery.progress'),
-  ].filter(Boolean).join(' · ');
+  ].filter(Boolean))].join(' · ');
   const last = turns?.readFailed ? undefined : turns?.turns.at(-1);
   return <div className="gs-overview" data-tint={attention ? 'decision' : idle ? 'idle' : 'work'}>
     <header className="gs-hero">
@@ -397,14 +388,14 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
               ].filter(Boolean).join(' · ') || t('loopx.outcomes.summaryLine', outcomeSummary.totalOutcomes, outcomeSummary.totalRequirements)}
             </span>
           </div>
-          {technical && (
-            <div className="gs-dimension" data-dimension="technical" data-mismatch={(!fallback && gateScope?.hasBasisMismatch) || undefined}>
+          {acceptanceGates && (
+            <div className="gs-dimension" data-dimension="technical" data-mismatch={gateScope?.hasBasisMismatch || undefined}>
               <span className="gs-dim-label">{t('loopx.progress.dim.technical')}</span>
-              <strong className="gs-dim-value">{`${technical.passed}/${technical.total}`}</strong>
+              <strong className="gs-dim-value">{`${acceptanceGates.passed}/${acceptanceGates.total}`}</strong>
               <span className="gs-dim-meta">
-                {!fallback && gateScope?.passedCount
+                {gateScope?.passedCount
                   ? `${passedCandidateLabel(gateScope)}${gateScope.hasBasisMismatch ? ` · ${t('loopx.progress.dim.basisMismatch')}` : ` · ${t('loopx.progress.dim.historicalOnly')}`}`
-                  : fallback ? contract.checks?.objective || t('loopx.accept.checks') : checks}
+                  : checks}
               </span>
             </div>
           )}
@@ -465,11 +456,11 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
         outcomes={outcomes}
         compact
         onOpenAcceptance={() => onOpen('acceptance')}
-        onOpenTask={todoId => onOpen('tasks', { task: { todoId } })}
+        onOpenTask={(todoId, outcomeId) => onOpen('tasks', { task: { todoId, outcomeId } })}
       />
     )}
     <GoalDispatchOverview {...reader} goalId={goal.goalId} detail={detail} />
-    <GoalVerification data={data} detail={detail} tree={tree} onOpenAcceptance={() => onOpen('acceptance')} />
+    <GoalVerification data={data} detail={detail} tree={technical} onOpenAcceptance={() => onOpen('acceptance')} />
     {last && (last.status === 'verified' || last.status === 'completed') && !!last.artifacts?.length &&
       <section className="gs-card gs-products">
         <h3 className="gs-title">{goalDisplayTitle(last.evidenceSummary || last.title)}</h3>

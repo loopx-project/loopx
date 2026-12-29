@@ -22,8 +22,8 @@ function gateTarget(gate: ProjectedGate): Pick<HomeTarget, 'acceptance'> {
 }
 
 export interface HomeTarget {
-  task?: { todoId: string; role?: TodoDetail['role'] };
-  acceptance?: RequirementTarget | { gateId: string } | { ownerId: string } | { gap: Gap };
+  task?: { todoId: string; outcomeId?: string; role?: TodoDetail['role'] };
+  acceptance?: RequirementTarget | { gateId: string } | { ownerId: string } | { gap: Gap } | { outcomeId: string; todoId: string };
 }
 
 export interface GoalPulseTurn {
@@ -275,7 +275,7 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
     if (unmetReq && distinct(topUnmetOutcome.objective || unmetReq.description)) {
       add('outcome:' + topUnmetOutcome.id, topUnmetOutcome.objective || unmetReq.description,
         unmetReq.description || t('loopx.home.gap'), 'acceptance', check, unmetReq.description, undefined,
-        { acceptance: { outcomeId: topUnmetOutcome.id, requirementId: unmetReq.id } });
+        unmetReq.id ? { acceptance: { outcomeId: topUnmetOutcome.id, requirementId: unmetReq.id } } : undefined);
     }
   }
   if (!delivery || delivery.secondary) {

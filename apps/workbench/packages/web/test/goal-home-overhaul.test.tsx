@@ -19,6 +19,7 @@ import {
 import { deliveryChecks } from '../../daemon/src/adapters/loopx/goal-progress';
 import { parseGoalDetail } from '../src/loopx/goal-detail';
 import { goalHome } from '../src/loopx/goal-home';
+import { deriveGoalDistance } from '../src/loopx/goal-progress';
 import { executionNext, isStaleExecutionFailure } from '../src/loopx/goal-summary';
 import type { LoopxGoal } from '../src/loopx/status';
 
@@ -510,7 +511,7 @@ test('overview outcome links keep explicit ids without guessing a role or a stat
     assert.equal(build.findByType('span').children.join(''), t('loopx.tasks.state.done'));
     assert.equal(choice.findAllByType('span').length, 0);
     await act(async () => choice.props.onClick());
-    assert.deepEqual(calls, [['tasks', { task: { todoId: 'decision' } }]]);
+    assert.deepEqual(calls, [['tasks', { task: { todoId: 'decision', outcomeId: 'launch' } }]]);
   });
 });
 
@@ -560,6 +561,7 @@ for (const mode of ['user', 'agent', 'missing-goal', 'other-goal', 'other-task',
         const valid = mode === 'agent' || mode === 'user';
         assert.equal(inspector.findAllByProps({ className: 'goal-todo-inspector-body' }).length, Number(valid));
         if (!valid) assert.ok(inspector.findByProps({ role: 'alert' }));
+        assert.equal(inspector.findAllByProps({ 'data-testid': 'return-to-outcome' }).length, Number(valid));
       });
     } finally {
       globalThis.fetch = original;
@@ -569,13 +571,14 @@ for (const mode of ['user', 'agent', 'missing-goal', 'other-goal', 'other-task',
 
 function ownershipSample(current = true) {
   const gap = [{ id: 'check', description: 'Read back', status: 'unverified' }];
-  return parseContract({ outcome_requirements: { current_lifetime: current, outcomes: [
+  const contract = parseContract({ outcome_requirements: { current_lifetime: current, outcomes: [
     { id: 'setup', owner_agent_id: 'reader', declaration_owner_agent_id: 'writer', requirements: gap },
     { id: 'docs', owner_agent_id: 'writer', owner_registration_missing: true, requirements: gap },
     { id: 'archive', declaration_owner_agent_id: 'reader', todo_ids: ['reader'], requirements: gap },
     { id: 'shared', owner_agent_id: 'reader-two', work: [{ todo_id: 'reader', status: 'open' }], requirements: gap },
     { id: 'done', owner_agent_id: 'reader', requirements: [{ ...gap[0], status: 'accepted' }] },
-  ] } })!.outcomes;
+  ] } })!;
+  return current ? contract.outcomes : contract.historicalOutcomes!;
 }
 
 test('declaration history never supplies a missing owner or transfers work across Goal lifetimes', () => {
@@ -655,3 +658,287 @@ for (const sharedId of [true, false]) {
     });
   }
 }
+
+test('historical declarations keep requirements without contributing active work or reverse links', () => {
+  const historical = ownershipSample(false);
+  assert.deepEqual(historical[3].requirements, ownershipSample()[3].requirements);
+  assert.equal(historical[3].openWork, 0);
+  assert.deepEqual(outcomesForTodo(historical, 'reader'), []);
+  assert.deepEqual(prioritizeOutcomes(historical).map(o => o.id), historical.map(o => o.id));
+});
+
+for (const compact of [true, false]) {
+  test(`task navigation follows the Goal lifetime in the ${compact ? 'compact' : 'full'} tree`, async () => {
+    for (const marker of [{ current_lifetime: false }, { current_lifetime: 'false' }, { current_lifetime: true }, {}]) {
+      const current = !('current_lifetime' in marker) || marker.current_lifetime === true;
+      const contract = parseContract({ outcome_requirements: { ...marker, outcomes: [{
+        id: 'export', requirements: [{ id: 'read', description: 'Read back', status: 'unverified' }],
+        todo_ids: ['id-only'], work: [{ todo_id: 'active', status: 'open' }],
+      }] } })!;
+      const outcomes = current ? contract.outcomes : contract.historicalOutcomes!;
+      const opened: string[] = [];
+      await withView(<GoalOutcomesTree compact={compact} outcomes={outcomes} onOpenTask={id => opened.push(id)} />, view => {
+        const chips = view.root.findAllByProps({ className: 'goal-outcome-task-chip' });
+        for (const chip of chips) chip.props.onClick();
+        assert.deepEqual(opened.sort(), current ? ['active', 'id-only'] : []);
+        assert.equal(outcomesForTodo(outcomes, 'id-only').length, current ? 1 : 0);
+        if (!current) {
+          assert.equal(view.root.findByProps({ className: 'goal-outcome-missing-link' }).children.join(''),
+            t('loopx.outcomes.unavailableLinks'));
+        }
+      });
+    }
+  });
+}
+
+const exportOutcome = {
+  id: 'export', objective: 'Export the report',
+  requirements: [{ id: 'read', description: 'Open the exported report', status: 'unverified' }],
+};
+
+test('a declaration outside the current lifetime cannot create a Home action or a synthetic check', async () => {
+  for (const marker of [false, null, 'true']) {
+    const contract = parseContract({ outcome_requirements: { current_lifetime: marker, outcomes: [exportOutcome] } })!;
+    const tree = resolveAcceptanceTreeView(contract);
+    assert.equal(tree, null);
+    const current = observed(contract);
+    const home = goalHome(makeDetail(), current, tree);
+    assert.ok(!home.directions.some(row => row.reason === exportOutcome.requirements[0].description));
+    await withView(overview(current), view => {
+      assert.equal(view.root.findAllByProps({ 'data-testid': 'goal-progress-dimensions' }).length, 0);
+      assert.equal(view.root.findAllByProps({ 'data-testid': 'goal-outcomes-tree' }).length, 0);
+      assert.ok(JSON.stringify(view.toJSON()).includes(t('loopx.outcomes.outsideLifetime')));
+    });
+  }
+});
+
+test('the full tree keeps historical requirements readable without accepting a stale focus', async () => {
+  const raw = { outcome_requirements: { current_lifetime: false, outcomes: [exportOutcome] } };
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => Response.json({ ok: true, goal_id: goal.id, provider_revision: 'v1', goal_acceptance_contract: raw });
+  try {
+    await withView(<GoalAcceptance goal={observed(parseContract(raw)!)} token={undefined} readOnly
+      focus={{ outcomeId: 'export', requirementId: 'read' }} />, view => {
+      const history = view.root.findByProps({ 'data-testid': 'historical-outcomes' });
+      assert.equal(history.type, 'details');
+      assert.equal(history.props.open, undefined);
+      assert.equal(history.findByProps({ className: 'goal-outcome-req-text' }).children.join(''), 'Open the exported report');
+      assert.equal(history.findAllByProps({ tabIndex: -1 }).length, 0);
+    });
+  } finally { globalThis.fetch = original; }
+});
+
+test('the main outcome suggestion opens the exact pending requirement after sorting', async () => {
+  const contract = parseContract({ outcome_requirements: { current_lifetime: true, outcomes: [
+    { ...exportOutcome, id: 'archive', objective: 'Archive', work: [{ todo_id: 'old', status: 'done' }] },
+    { ...exportOutcome, work: [{ todo_id: 'now', status: 'open' }] },
+  ] } })!;
+  const opened: unknown[] = [];
+  const tree = resolveAcceptanceTreeView(contract);
+  await withView(overview(observed(contract), tree, { goal, acceptanceTree: tree }, (...args) => opened.push(args)), view => {
+    view.root.findByProps({ className: 'gs-continue' }).props.onClick();
+    assert.deepEqual(opened, [['acceptance', { acceptance: { outcomeId: 'export', requirementId: 'read' } }]]);
+  });
+});
+
+for (const configured of [false, true]) {
+  test(`outcome shortcuts never inflate the technical check count (configured: ${configured})`, async () => {
+    const contract = parseContract({
+      ...(configured ? { criteria: [{ id: 'build', description: 'Build the package' }] } : {}),
+      outcome_requirements: { outcomes: [exportOutcome, { ...exportOutcome, id: 'archive' }] },
+    })!;
+    const tree = resolveAcceptanceTreeView(contract);
+    const current = observed(contract);
+    await withView(overview(current, tree), view => {
+      const technical = view.root.findAllByProps({ 'data-dimension': 'technical' });
+      assert.equal(technical.length, Number(configured));
+      if (configured) assert.equal(technical[0].findByProps({ className: 'gs-dim-value' }).children.join(''), '0/1');
+      assert.equal(view.root.findAllByProps({ 'data-testid': 'acceptance-tree-card' }).length, Number(configured));
+      assert.ok(JSON.stringify(view.toJSON()).includes(t('loopx.progress.dim.outcomesSummary', 0, 2)));
+    });
+    const distance = deriveGoalDistance({ detail: makeDetail(), goal: current, tree });
+    assert.equal(distance.total, configured ? 1 : 2);
+    assert.equal(distance.basis, configured ? 'acceptance_gates' : 'acceptance_outcomes');
+  });
+}
+
+for (const change of ['same', 'removed', 'duplicate', 'previous', 'blank', 'denied', 'other-goal', 'viewer'] as const) {
+  test(`returning from a task checks its exact outcome against a fresh read: ${change}`, async () => {
+    const original = globalThis.fetch;
+    const goal_id = baseGoal.goalId;
+    let returning = false;
+    let taskReads = 0;
+    const contract = () => {
+      const data = linkedContract();
+      const [row] = data.outcome_requirements.outcomes;
+      // Both outcomes start with the same task and requirement identifiers.
+      data.outcome_requirements.outcomes.unshift({ ...row, id: 'preview' });
+      if (returning) {
+        if (change === 'removed') row.todo_ids = ['build'];
+        if (change === 'duplicate') data.outcome_requirements.outcomes.push(row);
+        if (change === 'previous') Object.assign(data.outcome_requirements, { current_lifetime: false });
+      }
+      return data;
+    };
+    globalThis.fetch = async input => {
+      const url = String(input);
+      if (url.includes('/chat/goal-acceptance')) {
+        if (returning && change === 'denied') return Response.json({}, { status: 403 });
+        return Response.json({ ok: true, goal_id: returning && change === 'other-goal' ? 'other' : goal_id,
+          provider_revision: returning && change === 'blank' ? ' ' : 'v1', goal_acceptance_contract: contract() });
+      }
+      if (url.includes('/todo/detail?')) {
+        taskReads++;
+        return Response.json({ goal_id, todo_id: 'decision', text: 'Review export', role: 'user', status: 'open' });
+      }
+      return Response.json({ goal_filter: goal_id, attention_queue: { items: [{ goal_id,
+        user_todos: { items: [] }, agent_todos: { items: [] } }] } });
+    };
+    const render = (token?: string) => <GoalDetails token={token} goal={observed(parseContract(contract())!)}
+      goalId={goal_id} directReader readOnlySession section="acceptance" threads={[]} onBrowseFiles={() => {}} />;
+    try {
+      await withView(render(), async view => {
+        const row = view.root.findByProps({ 'data-testid': 'goal-outcome-launch' });
+        const chip = row.findAllByProps({ className: 'goal-outcome-task-chip' })
+          .find(node => node.findByType('code').children[0] === 'decision')!;
+        await act(async () => chip.props.onClick());
+        const back = view.root.findByProps({ 'data-testid': 'return-to-outcome' });
+        if (change === 'viewer') {
+          await act(async () => view.update(render('other-reader')));
+          assert.equal(view.root.findAllByProps({ 'data-inspector-todo': 'decision' }).length, 0);
+          assert.equal(taskReads, 1);
+          assert.equal(view.root.findAllByProps({ 'data-testid': 'return-to-outcome' }).length, 0);
+          return;
+        }
+        returning = true;
+        await act(async () => back.props.onClick());
+        const focused = view.root.findAllByProps({ 'data-linked-outcome-focus': true });
+        assert.equal(focused.length, change === 'same' ? 1 : 0);
+        if (change === 'same') {
+          assert.equal(focused[0].parent!.props['data-testid'], 'goal-outcome-launch');
+          assert.equal(focused[0].parent!.props.open, true);
+          await act(async () => view.root.findByProps({ 'data-testid': 'return-to-linked-task' }).props.onClick());
+          assert.equal(taskReads, 2);
+          assert.ok(view.root.findByProps({ 'data-inspector-todo': 'decision' }));
+        } else {
+          assert.equal(view.root.findAllByProps({ 'data-testid': 'return-to-linked-task' }).length, 0);
+          const message = view.root.findByProps({ 'data-testid': 'outcome-link-missing' });
+          assert.equal(message.props.tabIndex, -1);
+          if (change === 'denied' || change === 'other-goal') {
+            assert.equal(message.props.role, 'alert');
+            assert.equal(message.findByType('button').children.join(''), t('common.retry'));
+          } else {
+            assert.equal(message.props.role, 'status');
+            assert.equal(message.findAllByType('button').length, 0);
+          }
+        }
+      });
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+}
+
+for (const recovery of ['restored', 'revoked', 'still-denied', 'no-snapshot'] as const) {
+  test(`A failed outcome lookup offers one read-only retry and rechecks the pair: ${recovery}`, async () => {
+    const original = globalThis.fetch;
+    const goal = recovery === 'no-snapshot' ? baseGoal : observed(parseContract(linkedContract())!);
+    const methods: string[] = [];
+    let reads = 0;
+    globalThis.fetch = async (input, init) => {
+      methods.push(init?.method ?? 'GET');
+      if (!String(input).includes('/chat/goal-acceptance')) return Response.json({});
+      if (++reads === 1 || recovery === 'still-denied') return Response.json({}, { status: 403 });
+      const data = linkedContract();
+      const [selected] = data.outcome_requirements.outcomes;
+      data.outcome_requirements.outcomes.unshift({ ...selected, id: 'alternative' });
+      if (recovery === 'revoked') selected.todo_ids = ['build'];
+      return Response.json({ ok: true, goal_id: goal.goalId, provider_revision: 'new', goal_acceptance_contract: data });
+    };
+    try {
+      await withView(<GoalAcceptance token={undefined} goal={goal} readOnly onOpenTask={() => assert.fail()}
+        focus={{ outcomeId: 'launch', todoId: 'decision' }} />, async view => {
+        const missing = { 'data-testid': 'outcome-link-missing' };
+        const selected = { 'data-linked-outcome-focus': true };
+        const message = view.root.findByProps(missing);
+        assert.equal(view.root.findAllByProps(selected).length, 0);
+        assert.equal(view.root.findAllByProps({ role: 'alert' }).length, 1);
+        const retry = message.findByType('button');
+        assert.equal(view.root.findAllByType('button').filter(b => b.children.join('') === t('common.retry')).length, 1);
+        await act(async () => retry.props.onClick());
+        assert.equal(reads, 2);
+        assert.ok(methods.every(method => method === 'GET'));
+        if (recovery === 'revoked' || recovery === 'still-denied') {
+          assert.equal(view.root.findAllByProps(selected).length, 0);
+          assert.equal(view.root.findByProps(missing).props.role, recovery === 'revoked' ? 'status' : 'alert');
+        } else {
+          assert.equal(view.root.findAllByProps(missing).length, 0);
+          assert.equal(view.root.findByProps(selected).parent!.props['data-testid'], 'goal-outcome-launch');
+        }
+      });
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+}
+
+for (const mode of ['shared', 'distinct', 'checks', 'fallback', 'previous'] as const) {
+  test(`direct overview separates outcome requirements from technical checks: ${mode}`, async () => {
+    const goal_id = baseGoal.goalId;
+    const raw = {
+      ...(mode === 'checks' ? { criteria: [{ id: 'build', description: 'Build the package' }] } : {}),
+      outcome_requirements: { current_lifetime: mode !== 'previous', outcomes: [
+        exportOutcome, { id: 'archive', objective: 'Archive the report', work: [{ todo_id: 'save', status: 'open' }],
+          requirements: [{ id: mode === 'distinct' ? 'restore' : 'read', description: 'Restore the report', status: 'failed' }] },
+      ] },
+    };
+    const original = globalThis.fetch;
+    globalThis.fetch = async url => String(url).includes('/chat/goal-acceptance')
+      ? Response.json({ ok: true, goal_id, provider_revision: 'v1', goal_acceptance_contract: raw })
+      : Response.json({ goal_filter: goal_id, attention_queue: { items: [{ goal_id }] } });
+    try {
+      const current = mode === 'fallback' ? baseGoal : observed(parseContract(raw)!);
+      await withView(<GoalDetails goal={current} goalId={goal_id} directReader readOnlySession
+        token={mode} section="overview" threads={[]} onBrowseFiles={() => {}} />, view => {
+        const rows = (id: string) => view.root.findAllByProps({ 'data-testid': id });
+        assert.equal(rows('acceptance-tree-card').length, Number(mode === 'checks'));
+        if (mode === 'checks') {
+          assert.deepEqual(view.root.findByType(AcceptanceTreeAdaptiveCard).props.tree.gates.map((g: { id: string }) => g.id), ['build']);
+        }
+        assert.equal(rows('goal-outcomes-tree').length, Number(mode !== 'previous'));
+        if (mode === 'previous') return;
+        assert.equal(rows('goal-outcomes-counts')[0].children.join(''), t('loopx.outcomes.summaryLine', 2, 2));
+        assert.equal(rows('goal-outcome-export').length, 1);
+        assert.equal(rows('goal-outcome-archive')[0].findByProps({ className: 'goal-outcome-req' }).props['data-layer'], 'failed');
+      });
+    } finally { globalThis.fetch = original; }
+  });
+}
+
+test('direct overview drops the previous reader’s outcomes before a denied or incomplete read', async () => {
+  const original = globalThis.fetch;
+  const goal_id = baseGoal.goalId;
+  let mode = 'first';
+  globalThis.fetch = async url => {
+    if (!String(url).includes('/chat/goal-acceptance')) {
+      return Response.json({ goal_filter: goal_id, attention_queue: { items: [{ goal_id }] } });
+    }
+    if (mode === 'denied') return Response.json({}, { status: 403 });
+    return Response.json({ ok: true, goal_id, provider_revision: mode === 'empty' ? ' ' : mode,
+      goal_acceptance_contract: { revision: mode === 'first' ? 9 : 1, criteria: [],
+        outcome_requirements: { outcomes: [{ ...exportOutcome, id: mode }] } } });
+  };
+  const render = () => <GoalDetails goal={baseGoal} goalId={goal_id} directReader readOnlySession
+    token={mode} section="overview" threads={[]} onBrowseFiles={() => {}} />;
+  try {
+    await withView(render(), async view => {
+      assert.ok(view.root.findByProps({ 'data-testid': 'goal-outcome-first' }));
+      for (mode of ['denied', 'empty', 'next']) {
+        await act(async () => view.update(render()));
+        const rows = view.root.findAllByProps({ 'data-testid': 'goal-outcomes-tree' });
+        assert.equal(rows.length, Number(mode === 'next'));
+      }
+      assert.ok(view.root.findByProps({ 'data-testid': 'goal-outcome-next' }));
+    });
+  } finally { globalThis.fetch = original; }
+});

@@ -22,7 +22,7 @@ const detail = parseGoalDetail({ goal_filter: goalId, attention_queue: { items: 
 function example({ reverse = false, sameText = true, owner = 'web', revision = 7, status = 'accepted',
   digest = 'current', lifetime = true, covered = true, missing = false, coverage = 'partial', todo = null, oracle = 'current', scoped = true,
 }: { reverse?: boolean; sameText?: boolean; owner?: string; status?: string; revision?: number; missing?: boolean;
-  digest?: string; lifetime?: boolean; covered?: boolean; coverage?: string; todo?: string | null; oracle?: string; scoped?: boolean } = {}) {
+  digest?: string; lifetime?: boolean | string | null; covered?: boolean; coverage?: string; todo?: string | null; oracle?: string; scoped?: boolean } = {}) {
   const outcomes = ['web', 'print'].map(id => ({
     id, owner_agent_id: id + '-editor', objective: 'Review ' + id,
     requirements: [{ id: 'export', description: id === owner || sameText ? 'Open export' : 'Read appendix',
@@ -94,6 +94,22 @@ test('stale, missing and task-only checks cannot upgrade either outcome', () => 
     assert.equal(summarizeOutcomeRequirements(contract.outcomes).accepted, 0);
     assert.doesNotMatch(render('print/export'), /data-layer="accepted"/);
     assert.equal(distance.reached, false);
+  }
+});
+
+test('previous Goal requirements remain readable without steering the current Goal', () => {
+  for (const lifetime of [false, 'false', null]) for (const reverse of [false, true]) {
+    const { contract, home, render, distance, tree, goal } = example({ lifetime, reverse });
+    const rows = contract.historicalOutcomes!;
+    assert.deepEqual(contract.outcomes, []);
+    assert.deepEqual(prioritizeOutcomes(rows).map(row => row.id), reverse ? ['print', 'web'] : ['web', 'print']);
+    assert.equal(rows.find(row => row.id === 'web')?.requirements[0].status, 'stale');
+    assert.equal(summarizeOutcomeRequirements(contract.outcomes).accepted, 0);
+    assert.equal(distance.reached, false);
+    assert.equal(home.directions.some(d => d.acceptance && 'outcomeId' in d.acceptance), false);
+    const native = { ...tree, gates: [{ ...tree.gates[0], id: 'native', verdict: 'failed' as const, requirement: undefined }] };
+    assert.deepEqual(goalHome(detail, goal, native).directions[0].acceptance, { gateId: 'native' });
+    assert.match(render('print/export'), /data-testid="historical-outcomes"/);
   }
 });
 
@@ -202,7 +218,7 @@ test('a check without an outcome stays separate even when its id and text match 
 test('only the task opened from the focused outcome carries its requirement back across a change of owner', async () => {
   const original = globalThis.fetch;
   const { goal } = example();
-  const calls: [string, RequirementTarget?][] = [];
+  const calls: [string, string, RequirementTarget?][] = [];
   const contract = { outcome_requirements: { outcomes: ['web', 'print'].map(id => ({
     id, objective: id, todo_ids: ['prepare-' + id],
     requirements: [{ id: 'export', description: 'Open export', status: 'unverified' }],
@@ -222,10 +238,10 @@ test('only the task opened from the focused outcome carries its requirement back
       assert.equal(link.type, 'button');
       await act(async () => { link.props.onClick(); });
     }
-    assert.deepEqual(calls, [['prepare-print', target], ['prepare-web', undefined]]);
+    assert.deepEqual(calls, [['prepare-print', 'print', target], ['prepare-web', 'web', undefined]]);
     const updated = example({ owner: 'print', reverse: true });
     const html = renderToStaticMarkup(<GoalAcceptance goal={updated.goal} token={undefined} readOnly
-      focus={calls[0][1]} />);
+      focus={calls[0][2]} />);
     assert.match(html, /data-testid="goal-outcome-print"[^>]*open=/);
     assert.doesNotMatch(html, /data-testid="goal-outcome-web"[^>]*open=/);
   } finally {
@@ -273,4 +289,25 @@ test('the home shortcut keeps its requirement through a delayed reassignment, wi
       } finally { await act(async () => view.unmount()); }
     }
   } finally { globalThis.fetch = original; }
+});
+
+test('historical requirements keep both warnings and show a pending decision only once', () => {
+  const { goal } = example({ lifetime: false });
+  const pending = parseGoalDetail({ goal_filter: goalId, attention_queue: { items: [{
+    goal_id: goalId, user_todos: { items: [{ todo_id: 'cover', text: 'Review cover', status: 'open' }] },
+  }] } }, goalId)!;
+  const reader = { goal, tree: null, agents: [], onOpen() {}, onSelectConversation() {}, onNewConversation() {} };
+  const needsYou = t('loopx.goalsPage.filterNeedsYou');
+  for (const status of [needsYou, 'Paused']) {
+    const markup = renderToStaticMarkup(<GoalItemActions.Provider value={null}>
+      <GoalSurfaceOverview reader={reader} detail={pending} data={{ goal: { id: goalId, title: goal.title, status } }}>
+        {null}
+      </GoalSurfaceOverview>
+    </GoalItemActions.Provider>);
+    const header = markup.split('</header>')[0];
+    assert.equal(header.split(needsYou).length - 1, 1);
+    assert.ok(header.includes(status));
+    assert.ok(header.includes(t('loopx.home.partialAcceptance')));
+    assert.ok(header.includes(t('loopx.outcomes.outsideLifetime')));
+  }
 });

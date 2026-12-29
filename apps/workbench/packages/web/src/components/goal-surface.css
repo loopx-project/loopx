@@ -11,7 +11,7 @@
  *
  * Status colours (good, warning, serious) appear with an icon and a word, never on their own.
  */
-.gs, .goal-acceptance .goal-outcomes-tree {
+.gs, .goal-acceptance .goal-outcomes-tree, .goal-detail-overview .goal-outcomes-tree {
   --gs-ink: var(--text);
   --gs-ink-2: var(--muted);
   --gs-faint: var(--faint);
@@ -1165,6 +1165,10 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
 .goal-outcome-summary {
   display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 9px 11px;
   cursor: pointer; list-style: none; font-size: 13px; line-height: 1.45;
+}
+.goal-outcome-summary[data-linked-outcome-focus] { scroll-margin-block-start: 12px; }
+.goal-outcome-summary[data-linked-outcome-focus]:focus {
+  outline: 2px solid var(--gs-note-ink); outline-offset: -2px; border-radius: var(--radius-sm);
 }
 .goal-outcome-summary::-webkit-details-marker { display: none; }
 .goal-outcome-title { flex: 1 1 200px; min-width: 0; font-weight: 550; color: var(--gs-ink); overflow-wrap: anywhere; }

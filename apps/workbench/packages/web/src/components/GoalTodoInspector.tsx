@@ -218,6 +218,7 @@ export function GoalTodoInspector({
   sharedMonitorRun,
   onClose,
   onMutated,
+  onReturnToOutcome,
   navigation,
   onSelectTodo,
 }: {
@@ -235,6 +236,7 @@ export function GoalTodoInspector({
   sharedMonitorRun?: SharedMonitorRunProps;
   onClose: () => void;
   onMutated: () => void;
+  onReturnToOutcome?: () => void;
   navigation?: ReactNode;
   onSelectTodo?: (nextTodoId: string, nextRole?: TaskRole) => void;
 }) {
@@ -564,12 +566,29 @@ export function GoalTodoInspector({
   const showActions = !readOnly || canRunMonitorNow || Boolean(activeRunReceipt) || Boolean(activeSharedRunError);
   const showLoading = !error && (!detail || (refreshing && !pending));
 
+  const inspectorRef = useRef<HTMLElement>(null);
+  const located = useRef<number>();
+  useEffect(() => {
+    // The loading shell may be too short to scroll. Align the populated inspector
+    // once, without moving someone who already left it or rereading on refresh.
+    const node = inspectorRef.current;
+    if (!node || !detail || showLoading || located.current === selectionEpoch) return;
+    located.current = selectionEpoch;
+    if (node.querySelector('.goal-todo-inspector-head button:focus')) {
+      node.scrollIntoView({ block: 'start' });
+    }
+  }, [detail, selectionEpoch, showLoading]);
+
   return (
-    <aside className="goal-todo-inspector" aria-label={t('loopx.tasks.inspector.title')} data-inspector-todo={todoId}>
+    <aside ref={inspectorRef} className="goal-todo-inspector" aria-label={t('loopx.tasks.inspector.title')} data-inspector-todo={todoId}>
       <header className="goal-todo-inspector-head">
         <div className="goal-todo-inspector-title">
           {detail?.state === 'done' ? <h4>{detail.title}</h4> : <strong>{t('loopx.tasks.inspector.title')}</strong>}
         </div>
+        {detail && !error && !showLoading && onReturnToOutcome && (
+          <button type="button" className="goal-task-btn" data-testid="return-to-outcome"
+            onClick={onReturnToOutcome}>{t('loopx.outcomes.returnToOutcome')}</button>
+        )}
         {detail && <DiscussItem task={detail} />}
         <button type="button" className="goal-task-btn" onClick={handleClose}>{t('loopx.tasks.inspector.close')}</button>
       </header>

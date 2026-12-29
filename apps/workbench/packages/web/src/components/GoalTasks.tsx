@@ -901,10 +901,11 @@ const sumHidden = (g: TaskGroup, kind: 'open' | 'done') => (kind === 'open' ? g.
  * The Goal's Tasks surface: grouped list or dependency work map, reviewed todo creation,
  * per-card lifecycle mutations, on-demand canonical detail inspector and paginated completed history search.
  */
-export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly = false, editContext = null, allowMonitorRunNow = false, renderActions, onOpenReport, onOpenTaskSession, onChanged }: {
+export function GoalTasks({ token, goalId, focusTask, onReturnToOutcome, refreshKey = 0, readOnly = false, editContext = null, allowMonitorRunNow = false, renderActions, onOpenReport, onOpenTaskSession, onChanged }: {
   token: string | undefined;
   goalId: string;
-  focusTask?: { todoId: string; role?: TaskRole };
+  focusTask?: { todoId: string; role?: TaskRole; outcomeId?: string };
+  onReturnToOutcome?: (todoId: string, outcomeId: string) => void;
   /** Bump to reload the rows after a write. */
   refreshKey?: number;
   /** Existing writable binding for the explicit description/priority editor. */
@@ -956,6 +957,9 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
   const [expanded, setExpanded] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [inspectionPath, setInspectionPath] = useState<{ todoId: string; role?: TaskRole }[]>([]);
+  // A reader change invalidates the whole drill-down, including any child task.
+  const root = inspectionPath[0];
+  if (root && 'outcomeId' in root && root !== focusTask) setInspectionPath([]);
   const inspected = inspectionPath.at(-1);
   const section = useRef<HTMLElement>(null);
   const [cardMutation, setCardMutation] = useState<CardMutationState | null>(null);
@@ -994,6 +998,7 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
   useEffect(() => {
     if (focusTask) setInspectionPath([focusTask]);
   }, [focusTask]);
+  const origin = inspected === focusTask ? focusTask?.outcomeId : undefined;
   const focusReady = Boolean(data && inspected);
   useEffect(() => {
     if (!focusReady) return;
@@ -1526,6 +1531,7 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
         onClose={() => setInspectionPath([])}
         onMutated={triggerReload}
         onSelectTodo={(nextId, nextRole) => openInspectorById(nextId, nextRole, true)}
+        onReturnToOutcome={origin && onReturnToOutcome ? () => onReturnToOutcome(inspected.todoId, origin) : undefined}
         navigation={inspectionPath.length > 1 && (
           <nav className="goal-task-trail" aria-label={t('loopx.tasks.inspector.trail')}>
             <span>{t('loopx.tasks.inspector.returnTo')}</span>

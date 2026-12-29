@@ -894,9 +894,11 @@ export function UnifiedVerifyTreeExplorer({
   );
 }
 
+type OutcomeLink = Extract<HomeTarget['acceptance'], { todoId: string }>;
+
 /** The write basis and the prepared plan, read together and refreshed while the page is open. */
-function useAcceptance(token: string | undefined, goalId: string) {
-  const [state, setState] = useState<{ source?: Readback; readback: Readback | null; plan: PreparedPlan | null; planFailed?: boolean; failed: boolean }>({ readback: null, plan: null, failed: false });
+function useAcceptance(token: string | undefined, goalId: string, link?: OutcomeLink) {
+  const [state, setState] = useState<{ source?: Readback; link?: OutcomeLink; readback: Readback | null; plan: PreparedPlan | null; planFailed?: boolean; failed: boolean }>({ readback: null, plan: null, failed: false });
   const [nonce, setNonce] = useState(0);
   const arbiterRef = useRef(createAcceptanceTreeReadArbiter());
   const scope = `${token ?? ''}\0${goalId}`;
@@ -939,7 +941,7 @@ function useAcceptance(token: string | undefined, goalId: string) {
       if (readResult.status === 'fulfilled') {
         const incoming = readResult.value;
         setState(prev => ({
-          source: incoming,
+          source: incoming, link,
           readback: mergeAcceptanceReadback(prev.readback, incoming, {
             allowEmptyTree: explicitEmptyClear && arbiter.canClear(attempt),
             discardStaleRead: arbiter.actionChanged(attempt),
@@ -960,11 +962,12 @@ function useAcceptance(token: string | undefined, goalId: string) {
     };
     void once();
     return () => { alive = false; clearTimeout(timer); controller.abort(); };
-  }, [token, goalId, nonce, scope, arbiter]);
+  }, [token, goalId, nonce, scope, arbiter, link]);
   return {
     ...state,
     // Retained history can explain an older check, but cannot supply live navigation.
-    canNavigate: initializedScopeRef.current === scope && !state.failed
+    checkingLink: state.link !== link,
+    canNavigate: initializedScopeRef.current === scope && !state.failed && state.link === link
       && !!state.source?.providerRevision.trim() && state.source === state.readback,
     reload: useCallback((options: { allowEmptyTree?: boolean } = {}) => {
       allowEmptyNextRead.current = options.allowEmptyTree === true;
@@ -986,7 +989,8 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onOpenTas
   onOpenTask?: GoalOutcomesTreeProps['onOpenTask'];
   token: string | undefined; goal: LoopxGoal; readOnly?: boolean; focus?: HomeTarget['acceptance']; onAskSteward?: (draft: string) => void;
 }) {
-  const { canNavigate, readback, plan, planFailed, failed, reload, applyReadback, arbiter, scope, isCurrentScope } = useAcceptance(token, goal.goalId);
+  const link = focus && 'todoId' in focus ? focus : undefined;
+  const { canNavigate, checkingLink, readback, plan, planFailed, failed, reload, applyReadback, arbiter, scope, isCurrentScope } = useAcceptance(token, goal.goalId, link);
   const observation: Observation | null = goal.acceptance?.goalId === goal.goalId ? goal.acceptance : null;
   const contract: Contract | null = readback?.contract ?? (observation?.coverage === 'unavailable' ? null : observation?.contract ?? null);
   const treeView = resolveAcceptanceTreeView(contract);
@@ -1124,14 +1128,19 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onOpenTas
   const showUnconfigured = !treeView && !plan && !checks && outcomeReqs.length === 0
     && !hasObservationContent;
   const region = useRef<HTMLElement>(null);
+  const live = canNavigate && contract === readback?.contract;
+  const matches = link && live ? contract?.outcomes.filter(row => row.id === link.outcomeId) : undefined;
+  const confirmed = link && matches?.length === 1 && matches[0].todoIds?.includes(link.todoId) ? link : undefined;
   const gateId = !contract?.acceptanceTree && focus && 'gateId' in focus ? focus.gateId : null;
   const gapIndex = focus && 'gap' in focus ? gaps.findIndex(gap => JSON.stringify(gap) === JSON.stringify(focus.gap)) : -1;
   useEffect(() => {
     if (!focus) return;
-    const target = region.current?.querySelector<HTMLElement>('[tabindex="-1"]') ?? region.current;
+    if (link && checkingLink && !failed) return;
+    const selector = link ? '[data-linked-outcome-focus], [data-testid="outcome-link-missing"]' : '[tabindex="-1"]';
+    const target = region.current?.querySelector<HTMLElement>(selector) ?? region.current;
     target?.focus({ preventScroll: true });
-    target?.scrollIntoView({ block: 'nearest' });
-  }, [focus, !!readback]);
+    target?.scrollIntoView({ block: link ? 'start' : 'nearest' });
+  }, [focus, !!readback, link, confirmed, checkingLink, failed]);
   const confirmText = pending?.kind === 'clear-checks' ? t('loopx.accept.clearConfirm') : t('loopx.accept.runConfirm');
   return <section ref={region} tabIndex={focus ? -1 : undefined} className="goal-acceptance" aria-label={t('loopx.accept.title')} aria-busy={busy}>
     <div className="goal-acceptance-head">
@@ -1153,13 +1162,18 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onOpenTas
       ? <p className="goal-failure" role="alert">{t('loopx.accept.unavailable')}</p> : null}
     {observation?.coverage === 'partial' && (observation.truncated || observation.missingSources.length > 0)
       ? <p className="goal-acceptance-note">{t('loopx.home.partialAcceptance')}</p> : null}
-    {failed && treeView ? <p className="goal-failure" role="alert">
-      {t('loopx.accept.unavailable')} <button type="button" className="ghost" onClick={() => reload({ allowEmptyTree: true })}>{t('common.retry')}</button>
+    {failed && (link || treeView) ? <p className="goal-failure" role="alert"
+      tabIndex={link ? -1 : undefined} data-testid={link ? 'outcome-link-missing' : undefined}>
+      {link ? t('loopx.outcomes.linkUnavailable') : t('loopx.accept.unavailable')}{' '}
+      <button type="button" className="ghost" onClick={() => reload({ allowEmptyTree: true })}>{t('common.retry')}</button>
     </p> : null}
     {!failed && planFailed ? <p className="goal-failure" role="alert">
       {t('loopx.accept.plan.unavailable')} <button type="button" className="ghost" onClick={() => reload({ allowEmptyTree: true })}>{t('common.retry')}</button>
     </p> : null}
 
+    {link && !checkingLink && !failed && !confirmed && (
+      <p tabIndex={-1} role="status" data-testid="outcome-link-missing" className="goal-acceptance-note">{t('loopx.outcomes.linkMissing')}</p>
+    )}
     {contract?.acceptanceTree ? (
       <AcceptanceTreeAdaptiveCard
         tree={contract.acceptanceTree}
@@ -1182,10 +1196,18 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onOpenTas
       />
     ) : null}
 
+    {contract?.historicalOutcomes && (
+      <details className="goal-acceptance-history" data-testid="historical-outcomes">
+        <summary>{t('loopx.outcomes.outsideLifetime')}</summary>
+        <GoalOutcomesTree outcomes={contract.historicalOutcomes} />
+      </details>
+    )}
+
     {contract && contract.outcomes.length > 0 ? (
-      <GoalOutcomesTree outcomes={contract.outcomes}
+      <GoalOutcomesTree key={confirmed && JSON.stringify([confirmed.outcomeId, confirmed.todoId])}
+        outcomes={contract.outcomes} linkedTask={confirmed}
         focusRequirement={focus && 'requirementId' in focus ? focus : undefined}
-        onOpenTask={canNavigate && contract === readback?.contract ? onOpenTask : undefined} />
+        onOpenTask={live ? onOpenTask : undefined} />
     ) : null}
 
     {plan ? <div className="goal-accept-plan">
@@ -1223,7 +1245,7 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onOpenTas
       {!active ? <p className="goal-acceptance-note">{t('loopx.accept.stopped')}</p> : null}
     </div> : null}
 
-    {failed && !treeView ? <AcceptanceEmptyGuide
+    {failed && !link && !treeView ? <AcceptanceEmptyGuide
       unavailable
       goalTitle={goal.title}
       onRetry={() => reload({ allowEmptyTree: true })}

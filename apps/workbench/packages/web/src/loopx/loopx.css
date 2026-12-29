@@ -197,6 +197,8 @@
 
 /* Goal acceptance card */
 .goal-acceptance { margin-top: 24px; }
+.goal-acceptance-history { margin-block: 12px; }
+.goal-acceptance-history > summary { cursor: pointer; line-height: 1.6; overflow-wrap: anywhere; }
 .goal-acceptance-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .goal-acceptance h3 { margin: 18px 0 6px; font-size: 13px; color: var(--muted); font-weight: 600; }
 .goal-acceptance ul { list-style: none; margin: 6px 0; padding: 0; }
