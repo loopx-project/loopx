@@ -25,6 +25,7 @@ import {validateTodoClosureSource} from "./succession.ts";
 import {extractTriagedBacklogHygieneDigests, isCleanTodoBacklogHygieneProjection,
   projectTodoBacklogHygieneTriage} from "./backlog_hygiene.ts";
 import {reportReviewDigest} from "../presentation/report_review_binding.ts";
+import {notificationGateSignatureForIds} from "../scheduler/state_store.ts";
 
 // Age changes the next offer only. It cannot make a monitor due or executable.
 const OVERDUE_GRACE_SECONDS = 24 * 60 * 60;
@@ -322,14 +323,26 @@ export function projectQuotaSelection(value: unknown, observedAt: number | null 
     const completeCount = claimedAdvancementCountFromIndex(request.frontier_revision_index, agent);
     if (completeCount !== null) claimVisibility.current_agent_claimed_advancement_count = completeCount;
   }
-  return {work_counts: countTodoWork(displayed, countOpen, sourceComplete, agent && !userMode ? agent : null), lanes: {
+  const openGates = open.filter(row => row.gate);
+  const notificationGateSignature = userMode
+    ? notificationGateSignatureForIds(
+        openGates.map(row =>
+          typeof row.payload.todo_id === "string" && row.payload.todo_id.trim()
+            ? row.payload.todo_id
+            : row.payload.gate_id,
+        ),
+      )
+    : null;
+  return {work_counts: countTodoWork(displayed, countOpen, sourceComplete, agent && !userMode ? agent : null),
+    ...(notificationGateSignature ? {notification_gate_signature: notificationGateSignature} : {}),
+    lanes: {
     all_open_items: payloads(source), blocking_open_items: payloads(blocking),
     user_action_open_items: payloads(actions), other_agent_bound_user_action_items: payloads(otherActions),
     user_action_agent_scope_filter: actionFilter, other_agent_scoped_items: payloads(otherGates),
     agent_scope_filter: gateFilter, open_items: payloads(open), claim_scope: scope,
     executable_items: payloads(executable),
     ...(held?.size && !executable.length ? {all_advancement_held: true} : {}),
-    ...(includeGateItems ? {gate_items: payloads(open.filter(row => row.gate))} : {}),
+    ...(includeGateItems ? {gate_items: payloads(openGates)} : {}),
     monitor_items: payloads(monitors), monitor_due_items: payloads(admittedDue),
     ...(observedAt === null ? {} : {monitor_schedule_gap_items: payloads(scheduleGaps)}),
     watch_only_monitor_items: payloads(watchOnlyMonitors),
@@ -903,7 +916,7 @@ export function composeQuotaSummary(request: JsonObject, planning: JsonObject): 
       summary.closure_intent = {...Object.fromEntries(Object.keys(source.closure_intent as JsonObject).map(key => [key, ref(["closure_intent", key])])), ...closure};
     }
   }
-  for (const key of ["frontier_deadline", "blocked_retry_wait"]) if (truth(planning[key])) summary[key] = planning[key];
+  for (const key of ["frontier_deadline", "blocked_retry_wait", "notification_gate_signature"]) if (truth(planning[key])) summary[key] = planning[key];
   const monitor = value.monitor_writeback;
   if (summaryObject(monitor) && monitor.supported === false) {
     const label = pythonFieldText(monitor, "source").trim();

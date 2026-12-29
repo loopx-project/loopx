@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from tests.control_plane.canonical_authority_fixture import (
+    advance_canonical_fixture_authority,
     initialize_canonical_authority,
 )
 from loopx.control_plane.coordination.canonical_snapshot import read_canonical_snapshot
@@ -350,6 +351,188 @@ def test_replacement_gate_uses_committed_heartbeat_not_preview(tmp_path, monkeyp
             assert packet["scheduler_hint"]["app_automation"]["host_action"] == "none_recorded_host_failure"
             assert not packet["should_run"]
             assert not packet["interaction_contract"]["cli_channel"]["spend_allowed_now"]
+        assert load_scheduler_state(fixture["runtime"], **scope) == before
+    finally:
+        restart_effect_runtime(wait_for_exit=True)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_truncated_open_gate_sets_preserve_complete_cooldown_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    fixture = make_scheduler_fixture(tmp_path, provider, "human_gate")
+    registry_payload = json.loads(fixture["registry"].read_text())
+    registry_payload["goals"][0]["coordination"]["registered_agents"] = [AGENT, "other-agent"]
+    fixture["registry"].write_text(json.dumps(registry_payload))
+    codex_home = tmp_path / "codex-home"
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_THREAD_ID", "synthetic-thread")
+    _write_host_rrule(codex_home / "automations" / "fixture" / "automation.toml", 3)
+
+    def _gate_projection(
+        gate_ids: list[str], *, other_gate_id: str = "todo_gate_other_agent",
+    ) -> dict:
+        todos = [
+            {
+                "todo_id": gate_id,
+                "schema_version": "todo_item_v0",
+                "role": "user",
+                "text": f"Approve bounded delivery {gate_id}.",
+                "status": "open",
+                "done": False,
+                "archive_state": "active",
+                "source_section": "User Todo",
+                "index": index + 1,
+                "task_class": "user_gate",
+                "blocks_agent": AGENT,
+                "decision_scope": f"delivery:action:{gate_id}",
+                "priority": "P0-USER",
+            }
+            for index, gate_id in enumerate(gate_ids)
+        ]
+        todos.append({
+            "todo_id": other_gate_id,
+            "schema_version": "todo_item_v0",
+            "role": "user",
+            "text": "Other agent gate should remain excluded from this agent's digest.",
+            "status": "open",
+            "done": False,
+            "archive_state": "active",
+            "source_section": "User Todo",
+            "index": len(gate_ids) + 1,
+            "task_class": "user_gate",
+            "blocks_agent": "other-agent",
+            "decision_scope": "delivery:action:other",
+            "priority": "P0-USER",
+        })
+        todos.append({
+            "todo_id": TODO,
+            "schema_version": "todo_item_v0",
+            "role": "agent",
+            "text": "Validate the bounded source artifact.",
+            "status": "open",
+            "done": False,
+            "archive_state": "active",
+            "source_section": "Agent Todo",
+            "index": 1,
+            "task_class": "advancement_task",
+            "claimed_by": AGENT,
+            "action_kind": "validate",
+            "priority": "P1",
+        })
+        return build_todo_runtime_shadow_projection(
+            goal_id=GOAL, todos=todos, handoff_mode="soft_claim", leases=[],
+        )
+
+    initial_gates = [
+        "todo_gate_a", "todo_gate_b", "todo_gate_c",
+        "todo_gate_d", "todo_gate_e", "todo_gate_f",
+    ]
+    scope = {
+        "goal_id": GOAL,
+        "agent_id": AGENT,
+        "state_key": APP_AUTOMATION_STATEFUL_BACKOFF_STATE_KEY,
+    }
+    host = "FREQ=MINUTELY;INTERVAL=3"
+    failed_at = (datetime.now(timezone.utc) - timedelta(minutes=6)).isoformat()
+    guard = fixture["guard"][:-2]
+    try:
+        advance_canonical_fixture_authority(
+            fixture["runtime"], GOAL, _gate_projection(initial_gates),
+            operation_id="seed-six-open-gates",
+        )
+        initial = call_scheduler_cli(fixture, *guard, "--dry-run")
+        user_summary = initial["user_todo_summary"]
+        assert user_summary["open_count"] == 6
+        assert [row["todo_id"] for row in user_summary["gate_open_items"]] == [
+            "todo_gate_a", "todo_gate_b",
+        ]
+        assert [row["todo_id"] for row in user_summary["first_open_items"]] == [
+            "todo_gate_a", "todo_gate_b", "todo_gate_c",
+        ]
+        initial_signature = user_summary["notification_gate_signature"]
+        assert isinstance(initial_signature, str) and len(initial_signature) == 16
+        assert (
+            initial["scheduler_hint"]["app_automation"]["stateful_backoff"][
+                "notification_gate_signature"
+            ]
+            == initial_signature
+        )
+
+        state = build_scheduler_state(
+            **scope,
+            reset_token="prior",
+            identity_signature="prior",
+            progression_index=0,
+            progression_minutes=[30, 60],
+            last_applied_rrule=host,
+            updated_at=failed_at,
+            host_update_failure={
+                "schema_version": "scheduler_host_update_failure_v0",
+                "target_rrule": "FREQ=MINUTELY;INTERVAL=30",
+                "observed_host_rrule": host,
+                "failure_kind": "timeout",
+                "failure_count": 1,
+                "failed_at": failed_at,
+                "notification_gate_signature": initial_signature,
+            },
+        )
+        write_scheduler_state(fixture["runtime"], state, **scope)
+        before = load_scheduler_state(fixture["runtime"], **scope)
+
+        unchanged = call_scheduler_cli(fixture, *guard, "--turn-instance-id", TURN + "-unchanged")
+        assert unchanged["interaction_contract"]["user_channel"]["notify"] == "DONT_NOTIFY"
+        assert unchanged["scheduler_hint"]["app_automation"]["host_action"] == "none_recorded_host_failure"
+        assert not unchanged["should_run"]
+
+        # Reorder the same 6-gate set (and churn another agent's gate) so the
+        # displayed top-2 change completely without changing this agent's set.
+        advance_canonical_fixture_authority(
+            fixture["runtime"], GOAL,
+            _gate_projection(
+                list(reversed(initial_gates)),
+                other_gate_id="todo_gate_other_agent_v2",
+            ),
+            operation_id="reorder-six-open-gates",
+        )
+        reordered = call_scheduler_cli(fixture, *guard, "--turn-instance-id", TURN + "-reordered")
+        assert reordered["user_todo_summary"]["open_count"] == 6
+        assert [row["todo_id"] for row in reordered["user_todo_summary"]["gate_open_items"]] == [
+            "todo_gate_f", "todo_gate_e",
+        ]
+        assert reordered["user_todo_summary"]["notification_gate_signature"] == initial_signature
+        assert reordered["interaction_contract"]["user_channel"]["notify"] == "DONT_NOTIFY"
+        assert reordered["scheduler_hint"]["app_automation"]["host_action"] == "none_recorded_host_failure"
+        assert not reordered["should_run"]
+
+        # Replace only the 6th gate beyond both the 3-row TS cap and 2-row payload cap.
+        advance_canonical_fixture_authority(
+            fixture["runtime"], GOAL,
+            _gate_projection([
+                "todo_gate_a", "todo_gate_b", "todo_gate_c",
+                "todo_gate_d", "todo_gate_e", "todo_gate_g",
+            ]),
+            operation_id="replace-tail-open-gate",
+        )
+        replaced = call_scheduler_cli(fixture, *guard, "--turn-instance-id", TURN + "-tail-replaced")
+        assert replaced["user_todo_summary"]["open_count"] == 6
+        assert [row["todo_id"] for row in replaced["user_todo_summary"]["gate_open_items"]] == [
+            "todo_gate_a", "todo_gate_b",
+        ]
+        assert [row["todo_id"] for row in replaced["user_todo_summary"]["first_open_items"]] == [
+            "todo_gate_a", "todo_gate_b", "todo_gate_c",
+        ]
+        assert replaced["user_todo_summary"]["notification_gate_signature"] != initial_signature
+        assert replaced["interaction_contract"]["user_channel"]["notify"] == "NOTIFY"
+        assert replaced["scheduler_hint"]["app_automation"]["host_action"] == "none_recorded_host_failure"
+        assert not replaced["should_run"]
+        assert not replaced["interaction_contract"]["cli_channel"]["spend_allowed_now"]
+
+        # The committed NOTIFY heartbeat anchors the replacement gate-set cooldown.
+        later = call_scheduler_cli(fixture, *guard, "--turn-instance-id", TURN + "-tail-later")
+        assert later["interaction_contract"]["user_channel"]["notify"] == "DONT_NOTIFY"
+        assert later["scheduler_hint"]["app_automation"]["host_action"] == "none_recorded_host_failure"
+        assert not later["should_run"]
         assert load_scheduler_state(fixture["runtime"], **scope) == before
     finally:
         restart_effect_runtime(wait_for_exit=True)

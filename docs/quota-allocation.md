@@ -2157,9 +2157,9 @@ the same packet also projects `user_gate_notification_cooldown_v0`. The first
 notice is preserved; short host polls are quiet, one host-sized window opens at
 each target cadence, and a changed gate identity or host RRULE bypasses the old
 cooldown. Each failed update for an identified gate stores a compact
-`notification_gate_signature` derived from the sorted set of open gate IDs.
-Changing the set lets the new request reach the user while the failed host
-update remains suppressed. For a replacement, the first committed heartbeat
+`notification_gate_signature` derived from the complete scoped sorted set of
+open gate IDs before display compaction. Changing the set lets the new request
+reach the user while the failed host update remains suppressed. For a replacement, the first committed heartbeat
 with a `NOTIFY` decision starts its own reminder window. The receipt stores
 an opaque `gate_notice_key` bound to the gate set, surface and failed RRULE
 pair and timestamp. The scheduler reads the latest matching notice among

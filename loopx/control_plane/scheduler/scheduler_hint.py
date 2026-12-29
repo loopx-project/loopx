@@ -365,7 +365,18 @@ def _projection_facts(payload: Mapping[str, object]) -> dict[str, object]:
     )
     contract = _fields(payload.get("interaction_contract"), ("agent_channel",))
     summary = payload.get("agent_todo_summary")
-    user_summary = _fields(payload.get("user_todo_summary"), ("gate_open_items", "first_open_items"))
+    raw_user_summary = payload.get("user_todo_summary")
+    user_summary = _fields(raw_user_summary, ("gate_open_items", "first_open_items"))
+    projected_user_summary: dict[str, object] = {
+        lane: [_fields(item, ("todo_id", "gate_id", "task_class")) for item in rows if isinstance(item, dict)]
+        for lane, rows in user_summary.items() if isinstance(rows, list)
+    }
+    if isinstance(raw_user_summary, dict) and isinstance(
+        raw_user_summary.get("notification_gate_signature"), str
+    ):
+        projected_user_summary["notification_gate_signature"] = raw_user_summary[
+            "notification_gate_signature"
+        ]
     projected_summary = _fields(summary, ("blocked_retry_wait", "frontier_deadline"))
     for lane in ("current_agent_claimed_monitor_items", "monitor_open_items"):
         observations = summary.get(lane) if isinstance(summary, dict) else None
@@ -401,10 +412,7 @@ def _projection_facts(payload: Mapping[str, object]) -> dict[str, object]:
             )
         },
         "agent_todo_summary": projected_summary,
-        "user_todo_summary": {
-            lane: [_fields(item, ("todo_id", "gate_id", "task_class")) for item in rows if isinstance(item, dict)]
-            for lane, rows in user_summary.items() if isinstance(rows, list)
-        },
+        "user_todo_summary": projected_user_summary,
     }
 
 

@@ -155,9 +155,27 @@ export function schedulerRruleIntervalMinutes(value: unknown): number | null {
   return interval !== null && interval > 0 ? interval : null;
 }
 
+export function isNotificationGateSignature(value: unknown): value is string {
+  return typeof value === "string" && /^[a-f0-9]{16}$/u.test(value);
+}
+
+export function notificationGateSignatureForIds(
+  ids: Iterable<unknown>,
+): string | null {
+  const normalized = new Set<string>();
+  for (const id of ids) {
+    if (typeof id === "string" && id.trim()) normalized.add(id.trim());
+  }
+  if (!normalized.size) return null;
+  return createHash("sha256")
+    .update(JSON.stringify([...normalized].sort()))
+    .digest("hex")
+    .slice(0, 16);
+}
+
 export function notificationGateField(value: unknown): {notification_gate_signature?: string} {
   if (value == null) return {};
-  if (typeof value !== "string" || !/^[a-f0-9]{16}$/u.test(value)) {
+  if (!isNotificationGateSignature(value)) {
     throw new EffectRuntimeRequestError("invalid scheduler notification gate signature");
   }
   return {notification_gate_signature: value};

@@ -5,7 +5,8 @@ import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { projectCadenceSchedule } from "../quota/automation_cadence.ts";
 import { EffectiveAction } from "../quota/effective_action.generated.ts";
 import { schedulerQuotaContext, SCHEDULER_QUOTA_IDENTITY_KEYS as BASE_KEYS } from "../quota/turn_envelope.ts";
-import { rruleForMinutes, schedulerRruleIntervalMinutes,
+import { isNotificationGateSignature, notificationGateSignatureForIds,
+  rruleForMinutes, schedulerRruleIntervalMinutes,
   APP_AUTOMATION_STATEFUL_BACKOFF_STATE_KEY } from "./state_store.ts";
 import { evaluateSchedulerStateTransition, SCHEDULER_STATE_TRANSITION_REQUEST_SCHEMA,
   type SchedulerBackoffTransitionResult, type SchedulerSettledReplayResult } from "./state_transition_rules.ts";
@@ -251,20 +252,23 @@ function attachAppFollowups(app: JsonObject, request: JsonObject, facts: JsonObj
 
 function notificationGateSignature(payload: JsonObject): string | null {
   const summary = jsonObject(payload.user_todo_summary);
-  const ids = new Set<string>();
+  if (isNotificationGateSignature(summary?.notification_gate_signature)) {
+    return summary.notification_gate_signature;
+  }
+  const ids: unknown[] = [];
   for (const lane of ["gate_open_items", "first_open_items"]) {
     const rows = summary?.[lane];
     if (!Array.isArray(rows)) continue;
     for (const row of rows) {
       const item = jsonObject(row);
       if (!item || (lane === "first_open_items" && item.task_class !== "user_gate")) continue;
-      const id = item.todo_id || item.gate_id;
-      if (typeof id === "string" && id.trim()) ids.add(id.trim());
+      ids.push(typeof item.todo_id === "string" && item.todo_id.trim() ? item.todo_id : item.gate_id);
     }
   }
-  const fallback = payload.gate_id || payload.operator_gate_id;
-  if (!ids.size && typeof fallback === "string" && fallback.trim()) ids.add(fallback.trim());
-  return ids.size ? digest(JSON.stringify([...ids].sort()), 16) : null;
+  const fallback = typeof payload.gate_id === "string" && payload.gate_id.trim()
+    ? payload.gate_id
+    : payload.operator_gate_id;
+  return notificationGateSignatureForIds(ids) ?? notificationGateSignatureForIds([fallback]);
 }
 
 function notificationProjection(profile: HintProfile, decision: SchedulerBackoffTransitionResult,
