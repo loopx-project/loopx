@@ -15,8 +15,8 @@ Choose one installation owner and keep it authoritative:
 | Use case | Owner | Install or acquire | Upgrade |
 | --- | --- | --- | --- |
 | Normal release | Python package environment | `python3 -m pip install loopx` | `loopx update apply` or the manual pip sequence below |
-| Isolated CLI on an externally managed machine | `pipx` | `pipx install loopx` | `pipx upgrade loopx`, then refresh LoopX host material |
-| Existing uv tool environment | `uv` | `uv tool install loopx` | `uv tool upgrade loopx`, then refresh LoopX host material |
+| Isolated CLI on an externally managed machine | `pipx` | `pipx install loopx` | `pipx upgrade loopx`, then `loopx workflow-skills --install` and `loopx doctor` |
+| Existing uv tool environment | `uv` | `uv tool install loopx` | `uv tool upgrade loopx`, then `loopx workflow-skills --install` and `loopx doctor` |
 | Contributor or source qualification | Git checkout | clone/fetch plus `scripts/install-local.sh` | update the checkout explicitly, rerun the installer, validate `loopx-canary` before promotion |
 | No-clone CLI or main preview | LoopX runtime snapshot | published installer with a prebuilt runtime | `loopx update apply` |
 
@@ -226,7 +226,16 @@ exercise the packaged Effect semantics and native journal checkpoint handler.
 `workflow-skills --install` copies the packaged LoopX workflow skills into the
 user's Codex skill directory and writes a revision readback; it does not change
 project state or grant repository, network, or merge authority. Restart the
-host after first install so it reloads the new skills.
+host after first install so it reloads the new skills. After any `pip`, `pipx`,
+or `uv tool` upgrade, check `loopx --version` against the published PyPI
+release—fixes merged to `main` (including auto-closed GitHub issues) reach
+package-index installs only in the next PyPI version—then rerun
+`loopx workflow-skills --install` and `loopx doctor`. If another tool manages
+the default skill directory through symlinks, pass `--skills-dir <real-dir>` to
+install LoopX skills into a real directory root (on `2.4.9` and earlier,
+upgrading divergent symlink targets directly in `~/.codex/skills` could leave a
+`.previous.<pid>` symlink backup; releases after `2.4.9` unlink symlink backups
+automatically).
 
 If Python packages are externally managed on the machine, use a dedicated tool
 environment instead of modifying the system interpreter:

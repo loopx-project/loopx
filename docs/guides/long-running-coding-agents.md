@@ -215,4 +215,8 @@ For examples rather than setup, explore the
 [public application scenarios](https://loopx-project.github.io/loopx/blog/application-scenarios/)
 and [long-horizon terminal study](https://loopx-project.github.io/loopx/benchmarks/lhtb/).
 Study results have task, model and budget limits; they do not guarantee a gain
-on every project.
+on every project. If you run a loop across multiple hours, days, or an
+interruption recovery and want to share what worked or broke, use the optional
+public [Usage story](https://github.com/loopx-project/loopx/issues/new?template=usage_story.yml)
+form (review before submitting and omit logs, paths, credentials, internal
+project names, and Goal contents).
