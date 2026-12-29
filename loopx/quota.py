@@ -22,14 +22,13 @@ from .control_plane.quota.heartbeat_recommendation import (
     HEARTBEAT_POST_HANDOFF_RUN_COMPACT_FIELDS as POST_HANDOFF_RUN_COMPACT_FIELDS,
 )
 from .control_plane.quota.ledger_readback import (
-    _resolve_runs_dir,
     QUOTA_EVENT_UNREADABLE_EVENT_INVALID,
     QUOTA_EVENT_UNREADABLE_REASONS,
     QUOTA_SLOT_SPENT_CLASSIFICATION,
     QUOTA_SLOT_VOIDED_CLASSIFICATION,
+    collect_goal_quota_ledger_runs,
     net_quota_slot_spend,
     quota_slot_contribution,  # noqa: F401
-    quota_slot_observation, note_unparseable_quota_stamp as _note_unparseable_quota_stamp,
 )
 from .control_plane.quota.monitor_poll import (
     build_quota_monitor_poll_event as build_quota_monitor_poll_event,
@@ -62,7 +61,7 @@ from .control_plane.quota.spend_sources import (
     VISIBLE_GOAL_SLOT_SPEND_SOURCE,
 )
 from .control_plane.quota.states import AutomaticTurnPauseCause, QUOTA_STATE_ORDER
-from .control_plane.runtime.time import now_utc_iso, parse_timestamp as _parse_timestamp
+from .control_plane.runtime.time import now_utc_iso
 from .control_plane.scheduler.execution_context import SchedulerExecutionContextResolution
 from .control_plane.scheduler.state import CODEX_APP_SURFACE
 from .control_plane.status.diagnose_projection import _synthetic_contract_mask
@@ -387,50 +386,19 @@ def goal_quota_with_spend_ledger(
         # representable event. It must not crash the Goal-wide history read.
         window_start = datetime.min.replace(tzinfo=timezone.utc)
 
-    contributions: list[tuple[str, str, int]] = []
-    spend_event_count = void_event_count = unreadable_event_count = 0
-    unreadable_reasons: set[str] = set()
-    resolved_runs_dir = _resolve_runs_dir(runs_dir) if runs_dir is not None else None
-
-    for run in runs:
-        if not isinstance(run, dict) or str(run.get("goal_id") or goal_id) != goal_id:
-            continue
-        raw_goal_ref = run.get("goal_ref")
-        run_goal_ref = raw_goal_ref if isinstance(raw_goal_ref, Mapping) else None
-        if goal_instance_id:
-            if (
-                run_goal_ref is None
-                or run_goal_ref.get("goal_id") != goal_id
-                or run_goal_ref.get("goal_instance_id") != goal_instance_id
-            ):
-                continue
-        elif run_goal_ref is not None:
-            continue
-        generated_at = _parse_timestamp(run.get("generated_at"))
-        unreadable_event_count += _note_unparseable_quota_stamp(run, generated_at, unreadable_reasons, runs_dir=runs_dir, goal_id=goal_id)
-        if generated_at is None or generated_at < window_start:
-            continue
-        contribution, unreadable_reason = quota_slot_observation(
-            run,
-            runs_dir=runs_dir,
-            goal_id=goal_id,
-            runs_real=resolved_runs_dir,
-        )
-        if unreadable_reason is not None:
-            # The index row claims a spend or a void that cannot be read back.
-            # Counting it as no spend would silently hand the Goal fresh quota,
-            # so the event is reported as an integrity failure instead.
-            unreadable_event_count += 1
-            unreadable_reasons.add(unreadable_reason)
-            continue
-        if contribution is None:
-            continue
-        kind, run_key, slots = contribution
-        contributions.append((run_key, kind, slots))
-        if kind == "spent":
-            spend_event_count += 1
-        else:
-            void_event_count += 1
+    (
+        contributions,
+        spend_event_count,
+        void_event_count,
+        unreadable_event_count,
+        unreadable_reasons,
+    ) = collect_goal_quota_ledger_runs(
+        runs,
+        goal_id=goal_id,
+        goal_instance_id=goal_instance_id,
+        window_start=window_start,
+        runs_dir=runs_dir,
+    )
 
     payload["spent_slots"] = sum(net_quota_slot_spend(contributions).values())
     payload["spend_source"] = "runtime_events"

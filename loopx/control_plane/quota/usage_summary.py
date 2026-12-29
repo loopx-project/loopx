@@ -11,7 +11,9 @@ from ..runtime.time import now_utc
 from .ledger_readback import (
     net_quota_slot_spend,
     note_unparseable_quota_stamp,
+    quota_artifact_debit_key,
     quota_slot_observation,
+    remember_quota_artifact_debit,
 )
 from .spend_sources import VISIBLE_GOAL_SLOT_SPEND_SOURCE
 from .usage_collector import UsageRowError, UsageSample, collect_usage_for_run
@@ -197,6 +199,8 @@ def build_usage_summary(
     goal_usage_metrics: dict[str, set[str]] = {}
     slot_contributions_24h: list[SlotContribution] = []
     slot_contributions_7d: list[SlotContribution] = []
+    seen_quota_debits_7d: dict[tuple[str, object, str], int] = {}
+    seen_quota_debits_24h: dict[tuple[str, object, str], int] = {}
     sample_count = 0
 
     for run in history.get("runs") or []:
@@ -242,7 +246,20 @@ def build_usage_summary(
                 goal["unreadable_event_count_7d"] = goal.get("unreadable_event_count_7d", 0) + 1
             elif slot_contribution is not None:
                 kind, run_key, slots = slot_contribution
-                slot_contributions_7d.append(((goal_id, run_key), kind, slots))
+                debit = remember_quota_artifact_debit(
+                    seen_quota_debits_7d,
+                    quota_artifact_debit_key(
+                        run, generated_at=generated_at, kind=kind,
+                        runs_dir=_usage_runs_dir(runtime_root, goal_id),
+                        goal_id=goal_id,
+                    ),
+                    slots,
+                )
+                if debit == "conflict":
+                    totals["unreadable_event_count_7d"] = totals.get("unreadable_event_count_7d", 0) + 1
+                    goal["unreadable_event_count_7d"] = goal.get("unreadable_event_count_7d", 0) + 1
+                elif debit == "new":
+                    slot_contributions_7d.append(((goal_id, run_key), kind, slots))
             if automation_event:
                 totals["automation_run_count_7d"] += 1
                 goal["automation_run_count_7d"] += 1
@@ -260,7 +277,20 @@ def build_usage_summary(
                 goal["unreadable_event_count_24h"] = goal.get("unreadable_event_count_24h", 0) + 1
             elif slot_contribution is not None:
                 kind, run_key, slots = slot_contribution
-                slot_contributions_24h.append(((goal_id, run_key), kind, slots))
+                debit = remember_quota_artifact_debit(
+                    seen_quota_debits_24h,
+                    quota_artifact_debit_key(
+                        run, generated_at=generated_at, kind=kind,
+                        runs_dir=_usage_runs_dir(runtime_root, goal_id),
+                        goal_id=goal_id,
+                    ),
+                    slots,
+                )
+                if debit == "conflict":
+                    totals["unreadable_event_count_24h"] = totals.get("unreadable_event_count_24h", 0) + 1
+                    goal["unreadable_event_count_24h"] = goal.get("unreadable_event_count_24h", 0) + 1
+                elif debit == "new":
+                    slot_contributions_24h.append(((goal_id, run_key), kind, slots))
             if automation_event:
                 totals["automation_run_count_24h"] += 1
                 goal["automation_run_count_24h"] += 1

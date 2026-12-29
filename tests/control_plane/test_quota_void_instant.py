@@ -105,6 +105,40 @@ def test_void_preview_accepts_equivalent_utc_spellings(tmp_path: Path) -> None:
     assert utc_offset["slots"] == 2
 
 
+def test_void_preview_treats_equivalent_index_rows_as_one_debit(tmp_path: Path) -> None:
+    runtime_root = tmp_path / "runtime"
+    _write_spend(runtime_root, STORED_AT)
+    runs_dir = runtime_root / "goals" / GOAL_ID / "runs"
+    index_path = runs_dir / "index.jsonl"
+    first = json.loads(index_path.read_text(encoding="utf-8").splitlines()[0])
+    duplicate = {**first, "generated_at": UTC_Z}
+    index_path.write_text(
+        json.dumps(first) + "\n" + json.dumps(duplicate) + "\n",
+        encoding="utf-8",
+    )
+
+    preview = build_quota_slot_void_preview_for_decision(
+        {"runtime_root": str(runtime_root)},
+        goal_id=GOAL_ID,
+        voided_run_generated_at=UTC_OFFSET,
+        before=_decision(2),
+    )
+    assert preview["ok"] is True, preview
+    assert preview["slots"] == 2
+
+    from loopx.history import load_index_snapshot
+
+    snapshot = load_index_snapshot(index_path, runs_dir=runs_dir, goal_id=GOAL_ID)
+    ledger = goal_quota_with_spend_ledger(
+        {"id": GOAL_ID, "quota": {"compute": 1.0, "window_hours": 24, "slot_minutes": 1}},
+        snapshot.records,
+        runs_dir=runs_dir,
+        now=datetime(2026, 8, 31, 2, 0, tzinfo=timezone.utc),
+    )
+    assert ledger["spent_slots"] == 2
+    assert ledger.get("unreadable_event_count", 0) == 0
+
+
 def test_void_preview_still_rejects_a_different_instant(tmp_path: Path) -> None:
     runtime_root = tmp_path / "runtime"
     _write_spend(runtime_root, STORED_AT)

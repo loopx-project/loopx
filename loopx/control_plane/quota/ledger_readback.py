@@ -761,6 +761,138 @@ def quota_slot_observation(
     return None, QUOTA_EVENT_UNREADABLE_EVENT_INVALID
 
 
+def quota_artifact_debit_key(
+    run: Mapping[str, Any],
+    *,
+    generated_at: datetime,
+    kind: str,
+    runs_dir: Path | None,
+    goal_id: str,
+    runs_real: Any = _RUNS_REAL_UNSET,
+) -> tuple[str, datetime, str] | None:
+    """Identify one external quota artifact at one instant.
+
+    Inline events without a json_path stay distinct even when they share a
+    timestamp. Two index rows that resolve to the same artifact and instant
+    name one debit.
+    """
+
+    raw_json_path = str(run.get("json_path") or "").strip()
+    if not raw_json_path:
+        return None
+    artifact_path = _quota_event_artifact_path(
+        raw_json_path,
+        runs_dir=runs_dir,
+        goal_id=goal_id,
+        runs_real=runs_real,
+    )
+    if not artifact_path:
+        return None
+    return (artifact_path, generated_at, kind)
+
+
+def remember_quota_artifact_debit(
+    seen: dict[tuple[str, datetime, str], int],
+    key: tuple[str, datetime, str] | None,
+    slots: int,
+) -> str:
+    """Return whether this artifact debit is new, a duplicate, or a conflict."""
+
+    if key is None:
+        return "new"
+    previous = seen.get(key)
+    if previous is None:
+        seen[key] = slots
+        return "new"
+    if previous == slots:
+        return "duplicate"
+    return "conflict"
+
+
+def collect_goal_quota_ledger_runs(
+    runs: Iterable[Mapping[str, Any]],
+    *,
+    goal_id: str,
+    goal_instance_id: str,
+    window_start: datetime,
+    runs_dir: Path | None,
+) -> tuple[list[tuple[str, str, int]], int, int, int, set[str]]:
+    """Collect readable quota contributions, counting one artifact debit once."""
+
+    contributions: list[tuple[str, str, int]] = []
+    seen_quota_debits: dict[tuple[str, datetime, str], int] = {}
+    spend_event_count = void_event_count = unreadable_event_count = 0
+    unreadable_reasons: set[str] = set()
+    resolved_runs_dir = _resolve_runs_dir(runs_dir) if runs_dir is not None else None
+
+    for run in runs:
+        if not isinstance(run, dict) or str(run.get("goal_id") or goal_id) != goal_id:
+            continue
+        raw_goal_ref = run.get("goal_ref")
+        run_goal_ref = raw_goal_ref if isinstance(raw_goal_ref, Mapping) else None
+        if goal_instance_id:
+            if (
+                run_goal_ref is None
+                or run_goal_ref.get("goal_id") != goal_id
+                or run_goal_ref.get("goal_instance_id") != goal_instance_id
+            ):
+                continue
+        elif run_goal_ref is not None:
+            continue
+        generated_at = parse_timestamp(run.get("generated_at"))
+        unreadable_event_count += note_unparseable_quota_stamp(
+            run, generated_at, unreadable_reasons, runs_dir=runs_dir, goal_id=goal_id
+        )
+        if generated_at is None or generated_at < window_start:
+            continue
+        contribution, unreadable_reason = quota_slot_observation(
+            run,
+            runs_dir=runs_dir,
+            goal_id=goal_id,
+            runs_real=resolved_runs_dir,
+        )
+        if unreadable_reason is not None:
+            # The index row claims a spend or a void that cannot be read back.
+            # Counting it as no spend would silently hand the Goal fresh quota,
+            # so the event is reported as an integrity failure instead.
+            unreadable_event_count += 1
+            unreadable_reasons.add(unreadable_reason)
+            continue
+        if contribution is None:
+            continue
+        kind, run_key, slots = contribution
+        debit = remember_quota_artifact_debit(
+            seen_quota_debits,
+            quota_artifact_debit_key(
+                run,
+                generated_at=generated_at,
+                kind=kind,
+                runs_dir=runs_dir,
+                goal_id=goal_id,
+                runs_real=resolved_runs_dir,
+            ),
+            slots,
+        )
+        if debit == "conflict":
+            unreadable_event_count += 1
+            unreadable_reasons.add(QUOTA_EVENT_UNREADABLE_EVENT_INVALID)
+            continue
+        if debit == "duplicate":
+            continue
+        contributions.append((run_key, kind, slots))
+        if kind == "spent":
+            spend_event_count += 1
+        else:
+            void_event_count += 1
+    return (
+        contributions,
+        spend_event_count,
+        void_event_count,
+        unreadable_event_count,
+        unreadable_reasons,
+    )
+
+
 def net_quota_slot_spend(
     contributions: Iterable[tuple[Any, str, int]],
 ) -> dict[Any, int]:

@@ -990,6 +990,78 @@ def test_spend_timestamps_one_microsecond_apart_still_conflict(
     assert ledger["unreadable_event_reasons"] == [QUOTA_EVENT_UNREADABLE_EVENT_INVALID]
 
 
+def test_equivalent_index_rows_for_one_artifact_count_the_debit_once(
+    tmp_path: Path,
+) -> None:
+    """Two index spellings of one artifact must not charge the spend twice."""
+
+    from loopx.history import load_index_snapshot
+
+    artifact = tmp_path / "goals" / GOAL_ID / "runs" / "spend.json"
+    _write_spend_record(artifact, generated_at="2026-03-01T11:50:00Z", slots=2)
+    rows = [
+        {
+            "generated_at": "2026-03-01T11:50:00Z",
+            "goal_id": GOAL_ID,
+            "classification": "quota_slot_spent",
+            "json_path": str(artifact),
+        },
+        {
+            "generated_at": "2026-03-01T11:50:00+00:00",
+            "goal_id": GOAL_ID,
+            "classification": "quota_slot_spent",
+            "json_path": str(artifact),
+        },
+    ]
+    index_path = artifact.parent / "index.jsonl"
+    index_path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    snapshot = load_index_snapshot(index_path, runs_dir=artifact.parent, goal_id=GOAL_ID)
+
+    assert len(snapshot.records) == 2
+    goal = _goal(allowed_slots=3)
+    ledger = goal_quota_with_spend_ledger(
+        goal, snapshot.records, runs_dir=artifact.parent, now=NOW
+    )
+
+    assert ledger["spent_slots"] == 2
+    assert ledger["spend_event_count"] == 1
+    assert ledger.get("unreadable_event_count", 0) == 0
+    status = quota_status(
+        {**goal, "quota": {**goal["quota"], **ledger}},
+        waiting_on="codex",
+    )
+    assert status["state"] == "eligible"
+
+
+def test_independent_artifacts_at_one_instant_still_count_separately(
+    tmp_path: Path,
+) -> None:
+    first = tmp_path / "runs" / "first.json"
+    second = tmp_path / "runs" / "second.json"
+    _write_spend_record(first, generated_at="2026-03-01T11:50:00Z", slots=2)
+    _write_spend_record(second, generated_at="2026-03-01T11:50:00+00:00", slots=2)
+    rows = [
+        {
+            "generated_at": "2026-03-01T11:50:00Z",
+            "goal_id": GOAL_ID,
+            "classification": "quota_slot_spent",
+            "json_path": str(first),
+        },
+        {
+            "generated_at": "2026-03-01T11:50:00+00:00",
+            "goal_id": GOAL_ID,
+            "classification": "quota_slot_spent",
+            "json_path": str(second),
+        },
+    ]
+
+    ledger = _ledger(tmp_path, rows)
+
+    assert ledger["spent_slots"] == 4
+    assert ledger["spend_event_count"] == 2
+    assert ledger.get("unreadable_event_count", 0) == 0
+
+
 def test_unparseable_artifact_timestamp_still_conflicts_with_the_index_row(
     tmp_path: Path,
 ) -> None:
