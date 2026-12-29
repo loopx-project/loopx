@@ -1203,7 +1203,9 @@ details[open] > summary > .vt-chevron { transform: rotate(45deg); }
 .goal-task-dispatch-receipt p { margin: 0; color: var(--text); font-size: 13px; line-height: 1.45; }
 .goal-task-dispatch-receipt .goal-task-btn { flex: none; }
 .goal-task-session { display: inline-flex; align-items: center; gap: 5px; margin-inline-end: auto; color: var(--muted); white-space: nowrap; }
-button.goal-task-session { padding-inline: 7px; }
+button.goal-task-session { padding-inline: 7px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.goal-session-choice.goal-task-btn { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; width: 100%; min-height: 40px; height: auto; margin-block: 4px; text-align: start; white-space: normal; overflow-wrap: anywhere; }
+.goal-session-choice time, .goal-session-choice code { color: var(--muted); font-size: 12px; }
 .goal-task-session.is-running { color: var(--loopx-blue); }
 .goal-task-session.is-failed { color: var(--danger); }
 .goal-task-session.is-completed { color: var(--muted); }

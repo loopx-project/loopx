@@ -31,6 +31,7 @@ import {
   TodoApiError,
   type Browse,
   type GateDecisionOutcome,
+  taskSessionTarget,
   type GoalTaskSession,
   type GoalTasks as GoalTasksData,
   type Task,
@@ -559,8 +560,7 @@ interface TaskSessionReadState {
   failed: boolean;
 }
 
-function TaskSessionAction({ goalId, task, session, read, onOpen }: {
-  goalId: string;
+function TaskSessionAction({ task, session, read, onOpen }: {
   task: Task;
   session?: GoalTaskSession | null;
   read: TaskSessionReadState;
@@ -578,16 +578,14 @@ function TaskSessionAction({ goalId, task, session, read, onOpen }: {
   }
   const state = taskSessionState(task, session);
   const label = session.stale ? t('loopx.tasks.session.stale') : t(`loopx.tasks.session.${state}`);
+  const actor = session.agentId === task.owner && task.owner ? '' : (session.agentId ?? t('common.unknown')) + ' · ';
   const visualState = session.stale ? 'paused' : state;
   const dot = <span className={`goal-task-session-dot is-${visualState}`} aria-hidden="true" />;
-  if (!onOpen) return <span className={`goal-task-session is-${visualState}`}>{dot}{label}</span>;
+  if (!onOpen) return <span className={`goal-task-session is-${visualState}`}>{dot}{actor}{label}</span>;
   return <button type="button" className={`goal-task-btn goal-task-session is-${visualState}`}
     data-task-session={task.id} data-session-id={session.sessionId}
     title={t('loopx.tasks.session.channel') + ': ' + taskChannelId(task.id)}
-    onClick={() => onOpen({
-      goalId, todoId: task.id, sessionId: session.sessionId,
-      title: task.title, agentId: task.owner ?? session.agentId,
-    })}>{dot}{label}</button>;
+    onClick={() => onOpen(taskSessionTarget(session, task.title))}>{dot}{actor}{label}</button>;
 }
 
 function TaskCard({
@@ -602,7 +600,7 @@ function TaskCard({
   runReceipt,
   runFailure,
   linkedOutcomes,
-  taskSession,
+  taskSessions = [],
   sessionRead,
   onOpenTaskSession,
   onToggle,
@@ -624,7 +622,7 @@ function TaskCard({
   runReceipt?: string | null;
   runFailure?: string | null;
   linkedOutcomes?: readonly TaskLinkedOutcome[];
-  taskSession?: GoalTaskSession | null;
+  taskSessions?: readonly GoalTaskSession[];
   sessionRead: TaskSessionReadState;
   onOpenTaskSession?: (target: TaskSessionOpenTarget) => void;
   onToggle: () => void;
@@ -642,6 +640,7 @@ function TaskCard({
   const canRunMonitorNow = (!readOnly || allowMonitorRunNow) && isOpenMonitor;
   const isRunningNow = inFlightMutation?.kind === 'run_now';
   const isCardBusy = Boolean(inFlightMutation);
+  const taskSession = task.role === 'agent' && taskSessions.length === 1 ? taskSessions[0] : null;
   const isEditorBusy = Boolean(editingHere?.busy || isCardBusy);
   const showInlineEditor = Boolean(editingHere && !(editingHere.kind === 'run_now' && isRunningNow && Boolean(task.owner)));
 
@@ -685,7 +684,11 @@ function TaskCard({
           {isRunningNow ? t('loopx.stewardMonitors.triggering') : t('loopx.monitors.runNow')}
         </button>
       ) : null}
-      <TaskSessionAction goalId={taskSession?.goalId ?? ''} task={task} session={taskSession} read={sessionRead} onOpen={onOpenTaskSession} />
+      {task.role === 'agent' && taskSessions.length > 1 ? (
+        <button type="button" className="goal-task-btn goal-task-session" data-task-sessions={task.id} onClick={onInspect}>
+          {sessionRead.failed ? t('loopx.tasks.session.stale') : t('loopx.tasks.session.open')} · {taskSessions.length}
+        </button>
+      ) : <TaskSessionAction task={task} session={taskSession} read={sessionRead} onOpen={onOpenTaskSession} />}
       <button type="button" className="goal-task-btn" onClick={onInspect}>{t('loopx.tasks.action.inspect')}</button>
       <DiscussItem task={task} />
       {!readOnly && task.role === 'agent' && task.state !== 'done' ? (
@@ -872,7 +875,7 @@ function Lane({
   runReceipts?: Record<string, SharedMonitorRunReceipt>;
   runFailures?: Record<string, SharedMonitorRunFailure>;
   outcomeIndex?: TaskOutcomeIndexState | null;
-  sessionsByTodo?: ReadonlyMap<string, GoalTaskSession>;
+  sessionsByTodo?: ReadonlyMap<string, readonly GoalTaskSession[]>;
   sessionRead: TaskSessionReadState;
   onOpenTaskSession?: (target: TaskSessionOpenTarget) => void;
   onToggle: (id: string) => void;
@@ -903,7 +906,7 @@ function Lane({
           runReceipt={runReceipts?.[cardKey]?.message}
           runFailure={failure ? formatMonitorRunFailure(failure) : null}
           linkedOutcomes={linkedOutcomesForTodo(outcomeIndex, task.id)}
-          taskSession={sessionsByTodo?.get(task.id)}
+          taskSessions={sessionsByTodo?.get(task.id)}
           sessionRead={sessionRead}
           onOpenTaskSession={onOpenTaskSession}
           onToggle={() => onToggle(task.id)}
@@ -983,7 +986,15 @@ function ViewerTasks({ token, goalId, focusTask, refreshKey = 0, readOnly = fals
   const taskActivity = useGoalTaskActivity({
     token, goalId, enabled: Boolean(onOpenTaskSession), refreshNonce: effectiveRefresh, includeTasks: false,
   });
-  const sessionsByTodo = useMemo(() => new Map(taskActivity.sessions.map(session => [session.todoId, session])), [taskActivity.sessions]);
+  const sessionsByTodo = useMemo(() => {
+    const groups = new Map<string, GoalTaskSession[]>();
+    for (const session of taskActivity.sessions) {
+      const group = groups.get(session.todoId);
+      if (group) group.push(session);
+      else groups.set(session.todoId, [session]);
+    }
+    return groups;
+  }, [taskActivity.sessions]);
   const sessionRead = useMemo<TaskSessionReadState>(() => ({
     enabled: Boolean(onOpenTaskSession),
     loaded: taskActivity.sessionsLoaded,
@@ -1606,6 +1617,9 @@ function ViewerTasks({ token, goalId, focusTask, refreshKey = 0, readOnly = fals
         availableAgents={actorAgents}
         hasExplicitRegisteredAgents={data?.registeredAgents !== undefined}
         knownTaskIds={knownTaskIds}
+        sessions={sessionsByTodo.get(inspected.todoId)}
+        sessionsFailed={sessionRead.failed}
+        onOpenTaskSession={onOpenTaskSession}
         sourceOutcomeId={inspected === focusTask ? focusTask?.outcomeId : undefined}
         outcomeIndex={outcomeIndex}
         onRetryOutcomes={() => setOutcomeReloadNonce(n => n + 1)}

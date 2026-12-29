@@ -22,6 +22,9 @@ import {
   isUserGateTask,
   nextMorningResumeWhen,
   TodoApiError,
+  taskSessionTarget,
+  type GoalTaskSession,
+  type TaskSessionOpenTarget,
   type GateDecisionOutcome,
   type Task,
   type TaskRole,
@@ -409,6 +412,9 @@ export function GoalTodoInspector({
   knownTaskIds,
   sharedMonitorRun,
   sourceOutcomeId,
+  sessions = [],
+  sessionsFailed,
+  onOpenTaskSession,
   outcomeIndex = null,
   onRetryOutcomes,
   onOpenAcceptanceOutcome,
@@ -430,6 +436,9 @@ export function GoalTodoInspector({
   knownTaskIds: string[];
   sharedMonitorRun?: SharedMonitorRunProps;
   sourceOutcomeId?: string;
+  sessions?: readonly GoalTaskSession[];
+  sessionsFailed?: boolean;
+  onOpenTaskSession?: (target: TaskSessionOpenTarget) => void;
   outcomeIndex?: TaskOutcomeIndexState | null;
   onRetryOutcomes?: () => void;
   onOpenAcceptanceOutcome?: (target: { todoId: string; outcomeId?: string }) => void;
@@ -876,6 +885,24 @@ export function GoalTodoInspector({
                   <p><strong>{t('loopx.monitors.targetKey')}:</strong> <code>{detail.targetKey}</code></p>
                 </details>
               ) : null}
+            </section>
+          ) : null}
+
+          {detail.role === 'agent' && onOpenTaskSession && (sessions.length > 0 || sessionsFailed) ? (
+            <section className="goal-todo-inspector-section" data-inspector-section="sessions">
+              <h5>{t('loopx.tasks.session.open')}</h5>
+              {sessionsFailed && <p>{t('loopx.tasks.session.stale')}</p>}
+              {sessions.map(session => (
+                <button key={session.sessionId} type="button" className="goal-task-btn goal-session-choice"
+                  data-session-id={session.sessionId} onClick={() => onOpenTaskSession(taskSessionTarget(session, detail.title))}>
+                  <bdi>{session.agentId ?? t('common.unknown')}</bdi>
+                  {session.updatedAt && Number.isFinite(Date.parse(session.updatedAt)) && (
+                    <time dateTime={session.updatedAt}>{formatDateTime(session.updatedAt)}</time>
+                  )}
+                  {session.activeTurnId && !session.stale && <span>{t('status.running')}</span>}
+                  <code>{session.sessionId}</code>
+                </button>
+              ))}
             </section>
           ) : null}
 
