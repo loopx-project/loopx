@@ -24,6 +24,8 @@ on:
       - "tests/control_plane/test_turn_interruption_recovery.py"
       - "tests/control_plane_ts/quota_spend_commit.test.ts"
       - "tests/control_plane_ts/quota_void_commit.test.ts"
+      - "tests/control_plane/test_canonical_dependency_execution.py"
+      - "loopx/control_plane/todos/resume_condition.ts"
       - "package-lock.json"
   workflow_dispatch:
 permissions:
@@ -60,6 +62,10 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install -e '.[test]'
+      - name: Compare the live wait chain after handoff with Lean
+        env:
+          LOOPX_VERIFY_REPLAN_LEAN: "1"
+        run: python -m pytest -q tests/control_plane/test_canonical_dependency_execution.py -k waiting_chain
       - run: python -m pytest -q tests/control_plane/test_verify_tree_release_invariants.py -k turn_settlement_and_quota_spend_idempotent_replay
       - name: Race CLI recovery and refuse retired Goals on File and SQLite
         run: >-

@@ -2,12 +2,15 @@ import Std
 
 namespace ReplanObligations
 
--- One Goal. Each live todo_done edge is (waiting Todo, prerequisite).
+-- One Goal. Each unresolved todo_done edge is (live waiter, prerequisite).
+-- Model fresh terminal decisions after ownership and successor admission.
+-- A superseded waiter leaves the live projection. Its prerequisite stays open.
 -- Version counts successful publications, not the provider's opaque CAS token.
 abbrev Edge := Nat × Nat
 structure Plan where
   version : Nat
   pending : List Edge
+  deriving DecidableEq
 
 inductive Edit where
   | requireWait (edge : Edge)
@@ -19,6 +22,7 @@ def discharged (op : Edit) (e : Edge) : Bool :=
   match op with
   | .release edge => edge == e
   | .complete target => target == e.2
+  | .supersede waiter => waiter == e.1
   | _ => false
 
 -- Both terminal operations publish status=done. Every incoming edge would
@@ -28,10 +32,12 @@ def revise (s : Plan) (expected : Nat) (op : Edit) : Option Plan := do
   let pending ← match op with
     | .requireWait edge => pure (edge :: s.pending)
     | .release edge => pure (s.pending.filter (· != edge))
-    | .complete target => pure (s.pending.filter (·.2 != target))
+    | .complete target => do
+      guard (!s.pending.any (·.1 == target))
+      pure (s.pending.filter (·.2 != target))
     | .supersede target => do
       guard (!s.pending.any (·.2 == target))
-      pure (s.pending.filter (·.2 != target))
+      pure (s.pending.filter (·.1 != target))
   return ⟨s.version + 1, pending⟩
 
 theorem advances {s t : Plan} {v : Nat} {op : Edit}
@@ -43,26 +49,51 @@ theorem conserved {s t : Plan} {v : Nat} {op : Edit} {e : Edge}
     (h : revise s v op = some t) (live : e ∈ s.pending)
     (owed : discharged op e = false) : e ∈ t.pending := by
   obtain ⟨rfl, _⟩ := advances h
-  cases op with
-  | supersede target =>
-    by_cases same : e.2 = target
-    · have found : s.pending.any (·.2 == target) = true :=
-        List.any_eq_true.mpr ⟨e, live, by simp [same]⟩
-      simp [revise, guard, found, failure] at h
-    · simp [revise, guard] at h
-      split at h
-      · simp at h
-        subst t
-        simp [live, same]
-      · simp [failure] at h
-  | _ =>
-    simp [revise, guard] at h
-    subst t
-    simp_all [discharged, ne_comm]
+  cases op <;> simp [revise, guard] at h
+  all_goals try split at h <;> simp [failure] at h
+  all_goals subst t; simp_all [discharged, ne_comm]
+
+theorem waiterCannotComplete {s : Plan} {waiter target : Nat}
+    (live : (waiter, target) ∈ s.pending) :
+    revise s s.version (.complete waiter) = none := by
+  have blocked : s.pending.any (·.1 == waiter) = true :=
+    List.any_eq_true.mpr ⟨_, live, by simp⟩
+  simp [revise, guard, blocked, failure]
+
+theorem retirement {s : Plan} {waiter : Nat} :
+    revise s s.version (.supersede waiter) =
+      if s.pending.any (·.2 == waiter) then none
+      else some ⟨s.version + 1, s.pending.filter (·.1 != waiter)⟩ := by
+  cases h : s.pending.any (·.2 == waiter) <;> simp [revise, guard, h, failure]
 
 -- Stale retries, denied changes and interruptions before commit stutter.
 def step (s : Plan) (request : Nat × Edit) : Plan :=
   (revise s request.1 request.2).getD s
+
+example : (step ⟨3, [(1, 2)]⟩ (2, .supersede 1)).pending = [(1, 2)] := by decide
+example : (step ⟨3, [(1, 2)]⟩ (3, .supersede 1)).pending = [] := by decide
+example : (revise ⟨3, [(1, 2)]⟩ 3 (.complete 1)).isNone := by decide
+
+-- Failed releases and stale retirements are allowed in the history. A
+-- missing edge must have an accepted discharge at its actual prefix state.
+theorem removed (s : Plan) (requests : List (Nat × Edit)) (e : Edge)
+    (live : e ∈ s.pending) (gone : e ∉ (requests.foldl step s).pending) :
+    ∃ pre r post t, requests = pre ++ r :: post ∧
+      revise (pre.foldl step s) r.1 r.2 = some t ∧ discharged r.2 e = true := by
+  induction requests generalizing s with
+  | nil => exact (gone live).elim
+  | cons r rs ih =>
+    by_cases kept : e ∈ (step s r).pending
+    · obtain ⟨pre, q, post, t, eq, ok, release⟩ := ih (step s r) kept gone
+      exact ⟨r :: pre, q, post, t, by simp [eq], ok, release⟩
+    · unfold step at kept
+      cases h : revise s r.1 r.2 with
+      | none => simp [h, live] at kept
+      | some t =>
+        refine ⟨[], r, rs, t, rfl, h, ?_⟩
+        cases d : discharged r.2 e with
+        | true => rfl
+        | false => exact (kept (by simpa [h] using conserved h live d)).elim
 
 theorem history (s : Plan) (requests : List (Nat × Edit)) (e : Edge)
     (live : e ∈ s.pending) (owed : ∀ r ∈ requests, discharged r.2 e = false) :

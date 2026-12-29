@@ -227,6 +227,75 @@ def test_explore_plans_follow_dependency_through_handoff_and_completion(canonica
     assert _complete(cli, WAITING, "agent-a", "waiting-next", resumed["lease"]["version"])["completed"]
 
 
+def test_replan_waiting_chain_retires_only_the_named_waiter(canonical_dependency):
+    cli = canonical_dependency
+    ids = [PREREQUISITE, WAITING, FALLBACK]
+    leases = {}
+    checks = []
+
+    def snapshot():
+        edges = []
+        for index, todo in enumerate(ids):
+            read = cli(["todo", "list"], todo)
+            row = read["todo"]
+            if row["status"] != "done" and row.get("resume_when"):
+                assert row["resume_ready"] is False
+                target = row["resume_when"].removeprefix("todo_done:")
+                edges.append((index, ids.index(target)))
+        return read["authority_read"]["provider_revision"], edges
+
+    def terminal(command, todo, allowed):
+        revision, edges = snapshot()
+        args = (["--reason", "Explicitly retire obsolete work", "--next-agent-todo", f"Review scope for {todo}"]
+                if command == "supersede" else ["--evidence", "Premature", "--no-follow-up"])
+        result = cli(["todo", command], todo, *leases[todo], *args, expected_exit=0 if allowed else 1)
+        if allowed:
+            assert result["superseded"], result
+        else:
+            assert result["error_code"] == "todo_dependency_pending", result
+        updated, remaining = snapshot()
+        changed = int(updated != revision)
+        assert changed == allowed
+        checks.append(f"example : step ⟨0, {edges}⟩ (0, .{command} {ids.index(todo)}) = "
+                      f"(⟨{changed}, {remaining}⟩ : Plan) := by decide")
+
+    independent = cli(["todo", "add"], None, "--claimed-by", "agent-a", "--role", "agent",
+                      "--task-class", "advancement_task", "--text", "Continue independent review")
+    for todo in ids:
+        owner = "agent-b" if todo == PREREQUISITE else "agent-a"
+        lease = _acquire(cli, todo, owner, todo)["lease"]
+        leases[todo] = ["--agent-id", owner, "--task-lease-idempotency-key", todo,
+                        "--task-lease-expected-version", lease["version"]]
+    for waiter, target in ((WAITING, PREREQUISITE), (FALLBACK, WAITING)):
+        cli(["todo", "update"], waiter, *leases[waiter], "--resume-when", f"todo_done:{target}",
+            "--successor-todo-id", independent["todo_id"])
+    assert snapshot()[1] == [(1, 0), (2, 1)]
+    terminal("complete", WAITING, False)
+    terminal("supersede", WAITING, False)
+    terminal("supersede", FALLBACK, True)
+    transfer = cli(["task-lease", "transfer"], PREREQUISITE, "--owner", "agent-b",
+                   "--idempotency-key", PREREQUISITE, "--expected-version", leases[PREREQUISITE][-1],
+                   "--new-owner", "agent-a", "--new-idempotency-key", "receiver",
+                   "--ttl-seconds", "600", "--transfer-claim")
+    assert transfer["transferred"]
+    leases[PREREQUISITE] = ["--agent-id", "agent-a", "--task-lease-idempotency-key", "receiver",
+                            "--task-lease-expected-version", transfer["lease"]["version"]]
+    context = cli(["explore", "turn-context"], None, "--agent-id", "agent-a", via_subprocess=True)["harness"]
+    waiting = next(row for row in context["rejected_candidates"] if row["todo_id"] == WAITING)
+    assert waiting["resume_ready"] is False and waiting["resume_when"] == f"todo_done:{PREREQUISITE}"
+    assert snapshot()[1] == [(1, 0)]
+    terminal("supersede", PREREQUISITE, False)
+    terminal("supersede", WAITING, True)
+    assert cli(["todo", "list"], PREREQUISITE, via_subprocess=True)["todo"]["status"] == "open"
+    terminal("supersede", PREREQUISITE, True)
+    assert not snapshot()[1]
+    if os.environ.get("LOOPX_VERIFY_REPLAN_LEAN") == "1":
+        model = (REPO / "regression" / "ReplanObligations.lean").read_text()
+        proof = subprocess.run(["lean", "-DwarningAsError=true", "--stdin"], text=True, timeout=60,
+                               input="\n".join([model, "open ReplanObligations", *checks, ""]), capture_output=True)
+        assert proof.returncode == 0, proof.stdout + proof.stderr
+
+
 def test_future_date_wait_fences_fresh_execution(canonical_dependency):
     cli = canonical_dependency
     first = _acquire(cli, WAITING, "agent-a", "timed-original")
