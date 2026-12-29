@@ -489,6 +489,15 @@ replacement of a pinned draft metric require Owner Gate review. Existing
 unpinned leaves stay unpinned. A temporary change restored between reads or an unlisted import is
 outside this check.
 
+Use `run-tree` for pinned gates, pinned metrics and metrics depending on pinned
+gates. Manual observations cannot replace these checks. Bind an external pack
+to a separate gate. For snapshot runs, the execution receipt records the supplied
+name and `snapshot_candidate_ref`. Gate evidence and metric history use this
+opaque reference, derived from the name and the declared input versions covered
+by this batch on each workspace arm. A different filtered input set can produce
+a different reference. Repeating the same inputs under a new tree revision
+preserves the reference, while the execution receipt remains revision-specific.
+
 For a self-contained check, add `"snapshot_inputs": ["result.json"]` alongside
 `validation_files`. The runner copies the pins and up to 16 separate input files
 into a fresh directory per leaf and workspace, marks the copies read-only and
@@ -846,6 +855,11 @@ status 同时在独立的 `run_history.goals[].artifact_lifecycle` 和 Markdown 
 写锁无法阻止外部进程在最后读取和存储写入之间修改文件。
 Agent 变更文件清单或替换已固定的草稿指标需经 Owner Gate 审核。未声明的旧节点不会自动启用。
 两次读取之间短暂修改后又恢复的内容和未声明的依赖不在验证范围内。
+
+固定验证文件的门禁、指标以及依赖此类门禁的指标必须通过 `run-tree` 运行，手工观测无法替代。
+外部验证包请绑定独立门禁。快照执行回执同时记录原候选名和 `snapshot_candidate_ref`。
+门禁证据和指标历史使用后者，它由候选名和本批次各工作区覆盖的声明输入版本共同确定。
+筛选改变输入集合时，引用可能改变。同名候选以相同输入跨修订复测时引用不变，执行回执仍绑定具体修订。
 
 对于可独立执行的检查，可在 `validation_files` 旁添加 `"snapshot_inputs": ["result.json"]`。
 每个检查项在每个工作区单独复制固定文件和最多 16 个额外输入，副本设为只读。命令在临时目录中

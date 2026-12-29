@@ -63,7 +63,7 @@ export async function requireLeafFiles(leaf: Leaf, root: string): Promise<void> 
 
 // One table per verification attempt. Compare every fresh read, including
 // paths pinned by one leaf and used as a candidate input by another.
-export function batchVerifier(tree: Basis, candidate: string) {
+export function batchVerifier(tree: Basis, candidate: string, inputs?: Map<string, string>) {
   const candidates = new Map<string, string>();
   const baselines = new Map<string, string>();
   function record(seen: Map<string, string>, files: Observed["candidate"]) {
@@ -85,6 +85,12 @@ export function batchVerifier(tree: Basis, candidate: string) {
     }
     record(candidates, files.candidate);
     if (files.baseline) record(baselines, files.baseline);
+    // Content identity survives revision changes. The separate receipt fingerprint
+    // above still binds this observation to one exact tree revision.
+    for (const name of leaf.snapshot_inputs ?? []) {
+      inputs?.set(JSON.stringify(["candidate", name]), candidates.get(name)!);
+      if (files.baseline) inputs?.set(JSON.stringify(["baseline", name]), baselines.get(name)!);
+    }
   };
 }
 

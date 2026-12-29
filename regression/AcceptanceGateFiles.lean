@@ -254,4 +254,29 @@ example : meetsM1 false 2 [⟨1, true⟩] [(1, 2)] [(1, 3)] = false := by decide
 example : meetsM1 false 2 [⟨1, false⟩] [(1, 2)] [] = true := by decide
 example : meetsM1 true 2 [⟨1, false⟩] [] [(1, 2)] = false := by decide
 example : meetsM1 true 2 [⟨1, true⟩] [(1, 2)] [(1, 2)] = true := by decide
+-- One fixed acceptance basis. A version numbers the canonical map of
+-- (workspace arm, input path) to content, independently of the tree revision.
+-- Assume injective encoding of the alias and version pair.
+abbrev Candidate := Nat × Nat
+
+def versionKey (alias version : Nat) : Candidate := (alias, version)
+
+def credited (alias version : Nat) (passes : List Candidate) :=
+  passes.contains (versionKey alias version)
+
+theorem peerVersionsCannotRestore (alias version : Nat) (passes : List Candidate)
+    (others : List Nat) (different : ∀ v ∈ others, v ≠ version) :
+    credited alias version (others.map (versionKey alias) ++ passes) =
+      credited alias version passes := by
+  induction others with
+  | nil => rfl
+  | cons v vs ih =>
+    have ne := different v (by simp)
+    have tail := ih (fun w hw => different w (by simp [hw]))
+    simp [credited, versionKey, Ne.symm ne] at tail ⊢
+    exact tail
+
+example : credited 1 10 [versionKey 1 20] = false := by decide
+example : credited 1 10 [versionKey 2 10] = false := by decide
+example : credited 1 10 [versionKey 1 20, versionKey 1 10] = true := by decide
 end AcceptanceGateFiles

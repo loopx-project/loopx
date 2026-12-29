@@ -2384,6 +2384,8 @@ export function evaluateAcceptanceTree(
       matchingGates.length > 0,
       "external_attestations pack_id is not bound to any GateNode",
     );
+    treeRequire(matchingGates.every(g => !g.validation_files),
+      "Use run-tree for pinned gates; bind external attestations separately");
     const passed =
       verified.exit_code === 0 &&
       verified.failed_count === 0 &&

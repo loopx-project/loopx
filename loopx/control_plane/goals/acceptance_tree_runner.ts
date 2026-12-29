@@ -497,7 +497,8 @@ export async function requireRunFiles(
   const byGate = new Map(results.map(r => [r.gate_id, r]));
   if (byGate.size !== results.length) throw new AcceptanceTreeValidationError("Duplicate gate in acceptance run");
   const gates = new Set(byGate.keys());
-  const verify = batchVerifier(tree, candidate);
+  const inputs = new Map<string, string>();
+  const verify = batchVerifier(tree, candidate, inputs);
   const snapshots = [];
   const measured = new Map(tree.metrics.map(m => [m.id, m]));
   for (const sample of input.metric_readings ?? []) {
@@ -520,7 +521,7 @@ export async function requireRunFiles(
     await verify(gate, null, observed?.snapshot_sha256);
     if (observed?.snapshot_sha256) snapshots.push({gate_id: gate.id, sha256: observed.snapshot_sha256});
   }
-  return snapshots;
+  return {snapshots, inputs: Object.fromEntries(inputs)};
 }
 
 async function runSelectedLeaves(options: RunAcceptanceTreeLeavesOptions): Promise<RunAcceptanceTreeLeavesResult> {

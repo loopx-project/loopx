@@ -979,3 +979,48 @@ def test_run_tree_snapshot_metric_needs_current_gate_for_reused_candidate(accept
     output.write_text("correct 2")
     repaired = apply("fresh", candidate_ref="worktree")
     assert repaired["ratchet"]["best_value"] == 2
+
+
+def test_snapshot_checkpoint_identity_follows_content_not_workspace_name(acceptance_goal):
+    project, document, cli, _ = acceptance_goal
+    output = project / "output"
+    script = "from pathlib import Path\nprint(Path('output').read_text())\n"
+    (project / "measure.py").write_text(script)
+    files = {"validation_files": [{"path": "measure.py", "sha256": hashlib.sha256(script.encode()).hexdigest()}],
+             "snapshot_inputs": ["output"]}
+    gate = {"id": "correct", "title": "Correct", **files,
+            "check_argv": [sys.executable, "-c", "from pathlib import Path; assert int(Path('output').read_text()) > 0"]}
+    metric = {"id": "speed", "metric": "latency", "unit": "ms", "higher_is_better": False,
+              **files, "measure_argv": [sys.executable, "measure.py"]}
+
+    def submit(op, verb="run-tree", **options):
+        document.write_text(json.dumps(options))
+        return cli(verb, "--document", str(document), "--agent-id", "agent-a", "--operation-id", op,
+                   "--expected-provider-revision", cli("inspect")[1]["provider_revision"], "--execute")
+
+    def run(op, value):
+        output.write_text(str(value))
+        code, result = submit(op, candidate_ref="worktree")
+        assert code == 0, result
+        tree = result["goal_acceptance_contract"]["acceptance_tree"]
+        receipt = result["tree_execution_receipt"]
+        assert receipt["candidate_ref"] == "worktree"
+        assert receipt["snapshot_candidate_ref"] == tree["metrics"][0]["history"][-1]["candidate_ref"]
+        assert receipt["snapshot_candidate_ref"] in tree["gates"][0]["verified_candidate_refs"]
+        return tree
+
+    assert submit("create", "bootstrap-tree", objective="Keep correct output fast", gates=[gate], metrics=[metric])[0] == 0
+    first = run("first", 10)
+    best = first["metrics"][0]["ratchet"]["best_candidate_ref"]
+    before = cli("inspect")[1]["provider_revision"]
+    passes = {"gate_results": [{"gate_id": "correct", "passed": True}]}
+    score = {"metric_readings": [{"metric_id": "speed", "candidate_ref": "worktree", "value": 1}]}
+    for index, payload in enumerate([passes, score, {**passes, **score}]):
+        code, refused = submit(f"manual-{index}", "evaluate-tree", candidate_ref="worktree", **payload)
+        assert code == 1 and "run-tree" in json.dumps(refused)
+        assert cli("inspect")[1]["provider_revision"] == before
+    slower = run("slower", 20)
+    assert slower["metrics"][0]["ratchet"]["best_value"] == 10
+    assert slower["metrics"][0]["history"][-1]["candidate_ref"] != best
+    restored = run("restored", 10)
+    assert restored["metrics"][0]["history"][-1]["candidate_ref"] == best
