@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 import json
 import math
 import os
@@ -536,14 +537,21 @@ class ActiveClockLedger:
         active_compute_verified = (not open_span_active) and retry_splitting_verified and len(self._records) > 0
         active_budget_met = active_compute_verified and active_s >= float(min_active)
 
+        limit = Fraction(str(max_ratio))
+
         def dimension(part: float | None, total: float | None) -> dict[str, Any]:
-            # Compare before rounding. Missing measurements have no verdict.
-            ratio = part / float(total) if part is not None and total else None
+            # Compare the recorded decimal values. Binary division can put an
+            # exact boundary just below the limit, even for microsecond inputs.
+            denominator = round(total, 6) if total is not None else None
+            ratio = (
+                Fraction(str(part)) / Fraction(str(denominator))
+                if part is not None and denominator else None
+            )
             return {
                 "numerator": part,
-                "denominator": round(total, 6) if total is not None else None,
-                "ratio": round(ratio, 6) if ratio is not None else None,
-                "within_limit": ratio < max_ratio if ratio is not None else None,
+                "denominator": denominator,
+                "ratio": round(float(ratio), 6) if ratio is not None else None,
+                "within_limit": ratio < limit if ratio is not None else None,
             }
 
         def counters(metric: str, part: int | None, total: int | None) -> dict[str, Any]:
