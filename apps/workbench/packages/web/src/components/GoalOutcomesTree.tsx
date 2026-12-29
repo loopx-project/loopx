@@ -186,13 +186,29 @@ export function GoalOutcomesTree({
     setSearch('');
   }
 
-  const summary = useMemo(() => summarizeOutcomeRequirements(outcomes), [outcomes]);
+
   const ordered = useMemo(() => prioritizeOutcomes(outcomes), [outcomes]);
 
-  const query = compact ? '' : search.trim();
-  const filtered = !query ? ordered : byOwner
+  // The current task may have no link to the other outcomes this person owns.
+  const owners = useMemo(() => {
+    const index = new Map<string, { total: number; missing: boolean }>();
+    if (compact && byOwner) {
+      for (const row of ordered) {
+        if (!row.ownerAgentId) continue;
+        const entry = index.get(row.ownerAgentId) ?? { total: 0, missing: false };
+        entry.total++;
+        entry.missing ||= !!row.ownerRegistrationMissing;
+        index.set(row.ownerAgentId, entry);
+      }
+    }
+    return index;
+  }, [compact, byOwner, ordered]);
+  const query = compact ? (owners.has(search) ? search : '') : search.trim();
+  if (compact && search && !query) setSearch('');
+  const filtered = useMemo(() => !query ? ordered : byOwner
     ? ordered.filter(outcome => outcome.ownerAgentId === query)
-    : outcomesForTodo(ordered, query);
+    : outcomesForTodo(ordered, query), [ordered, byOwner, query]);
+  const summary = useMemo(() => summarizeOutcomeRequirements(filtered), [filtered]);
   const ambiguousIds = useMemo(() => {
     const seen = new Set<string>();
     const duplicates = new Set<string>();
@@ -215,7 +231,7 @@ export function GoalOutcomesTree({
   const activeOutcomes = selected?.rows ?? unresolved;
   if (!outcomes.length) return null;
   const verifiedOutcomes = selected ? [] : filtered.filter(outcomeAccepted);
-  const visibleActive = compact && !expandedAll
+  const visibleActive = compact && !query && !expandedAll
     ? activeOutcomes.slice(0, COMPACT_DEFAULT_ROWS)
     : activeOutcomes;
   const hiddenActiveCount = activeOutcomes.length - visibleActive.length;
@@ -239,6 +255,23 @@ export function GoalOutcomesTree({
       </div>
 
       <p className="goal-outcomes-note">{t('loopx.outcomes.verificationDistinction')}</p>
+
+      {compact && ordered.some(row => row.ownerAgentId) && (
+        <div className="goal-work-groups goal-owner-picker">
+          <button type="button" className="ghost" data-testid="overview-owners" aria-expanded={byOwner}
+            onClick={() => { setExpandedAll(false); changeMode(!byOwner); }}>
+            {t('loopx.outcomes.byOwner')} <IconChevron size={13} open={byOwner} />
+          </button>
+          {Array.from(owners, ([id, { total, missing }]) => (
+            <button key={id} type="button" className="ghost" data-outcome-owner={id}
+              aria-pressed={id === query}
+              onClick={() => { setGroup(null); setExpandedAll(false); setSearch(query === id ? '' : id); }}>
+              <span>{missing ? t('loopx.outcomes.missingOwner', id) : id}</span>
+              <span>{t('loopx.outcomes.ownerTotal', total)}</span>
+            </button>
+          ))}
+        </div>
+      )}
 
       {groups.length > 0 && (
         <div className="goal-work-groups" role="group" aria-label={t('loopx.outcomes.workGroups')}>

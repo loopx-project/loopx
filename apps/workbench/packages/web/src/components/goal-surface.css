@@ -1319,3 +1319,10 @@ button.gs-task-count:hover { background: var(--goal-wash); color: var(--text); }
   .gs-dispatched .wb-dispatch-name { flex: 1 1 48px; }
   .gs-dispatched .wb-dispatch-note { order: 1; flex-basis: 100%; padding-inline-start: 11px; }
 }
+
+.goal-owner-picker button.ghost {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-height: 32px;
+  white-space: normal; text-align: start;
+}
+.goal-owner-picker button > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+.goal-owner-picker button > span + span { flex: none; font-variant-numeric: tabular-nums; }

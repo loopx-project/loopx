@@ -940,3 +940,44 @@ test('direct overview drops the previous reader’s outcomes before a denied or 
     });
   } finally { globalThis.fetch = original; }
 });
+
+test('overview offers exact recorded owners without typing or guessing from task links', async () => {
+  const sample = ownershipSample();
+  await withView(<GoalOutcomesTree compact outcomes={sample} />, async view => {
+    const toggle = () => view.root.findByProps({ 'data-testid': 'overview-owners' });
+    const owners = () => view.root.findAll(node => node.type === 'button' && Boolean(node.props['data-outcome-owner']));
+    const rows = () => view.root.findAllByProps({ className: 'goal-outcome-row' })
+      .map(row => row.props['data-testid'].slice('goal-outcome-'.length)).sort();
+    const select = async (id: string) => act(async () => owners().find(node => node.props['data-outcome-owner'] === id)!.props.onClick());
+    assert.equal(owners().length, 0);
+    await act(async () => toggle().props.onClick());
+    assert.deepEqual(owners().map(n => n.props['data-outcome-owner']).sort(), ['reader', 'reader-two', 'writer']);
+    await select('reader');
+    assert.deepEqual(rows(), ['done', 'setup']);
+    assert.equal(view.root.findByProps({ 'data-testid': 'goal-outcomes-counts' }).children.join(''),
+      t('loopx.outcomes.summaryLine', 2, 2));
+    await select('writer');
+    assert.deepEqual(rows(), ['docs']);
+    assert.ok(JSON.stringify(view.toJSON()).includes(t('loopx.outcomes.missingOwner', 'writer')));
+    await act(async () => toggle().props.onClick());
+    assert.equal(owners().length, 0);
+    assert.equal(rows().length, 4);
+  });
+});
+
+test('overview discards an owner selection on handoff, including when the original owner returns', async () => {
+  const sample = ownershipSample().slice(0, 2);
+  const tree = (outcomes: typeof sample) => <GoalOutcomesTree compact outcomes={outcomes} />;
+  await withView(tree(sample), async view => {
+    await act(async () => view.root.findByProps({ 'data-testid': 'overview-owners' }).props.onClick());
+    await act(async () => view.root.findByProps({ 'data-outcome-owner': 'reader' }).props.onClick());
+    const rows = () => view.root.findAllByProps({ className: 'goal-outcome-row' });
+    assert.equal(rows().length, 1);
+    await act(async () => view.update(tree([{ ...sample[0], ownerAgentId: 'next' }, sample[1]])));
+    assert.equal(rows().length, 2);
+    await act(async () => view.update(tree(sample)));
+    assert.equal(rows().length, 2);
+    await act(async () => view.update(tree(ownershipSample(false))));
+    assert.equal(view.root.findAllByProps({ 'data-testid': 'overview-owners' }).length, 0);
+  });
+});
