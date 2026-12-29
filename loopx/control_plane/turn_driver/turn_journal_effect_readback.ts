@@ -71,10 +71,14 @@ export function interruptedInvocation(original: JsonObject): boolean {
          "dry_run", "execution_mode"].some(key => Object.hasOwn(original, key));
 }
 
-export function beforeWriteback(observation: JsonObject): boolean {
+function beforePreparation(observation: JsonObject): boolean {
   const decision = object(observation.recovery_decision);
-  return observation.journal_status === "in_progress" && reachedWriteback(observation)
-    && decision.action === "continue" && decision.can_continue === true && decision.reason === "resume_in_progress"
+  return observation.journal_status === "in_progress" && decision.action === "continue"
+    && decision.can_continue === true && decision.reason === "resume_in_progress";
+}
+
+export function beforeWriteback(observation: JsonObject): boolean {
+  return beforePreparation(observation) && reachedWriteback(observation)
     && object(observation.recorded_effects).state_written === false;
 }
 
@@ -138,6 +142,19 @@ export function reachedSpend(observation: JsonObject): boolean {
     && decision.resume_from === "quota_spend" && recorded.host_invoked === true
     && recorded.state_written === true && recorded.scheduler_acknowledged === false
     && isDeepStrictEqual(observation.completed_phases, ["host_execute", "typed_result", "validation", "durable_writeback"]);
+}
+
+/** A debit with no prepared attempt can still be admitted by the original Turn. */
+export function beforeSpend(observation: JsonObject): boolean {
+  return beforePreparation(observation) && reachedSpend(observation)
+    && object(observation.recorded_effects).quota_spent === false;
+}
+
+export function interruptedTurnSpend(result: JsonObject, observation: JsonObject): boolean {
+  return interruptedInvocation(result) && result.error_code === "goal_authority_unavailable"
+    && observation.scope === "original_turn" && observation.status === "observed" && beforeSpend(observation)
+    && !Object.hasOwn(result, "host_failure") && !Object.hasOwn(result, "scheduler")
+    && isDeepStrictEqual(result.effects, observation.recorded_effects);
 }
 
 export function preparedSpend(observation: JsonObject): boolean {
