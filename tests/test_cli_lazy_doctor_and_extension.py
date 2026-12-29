@@ -60,6 +60,7 @@ def test_importing_extension_cli_defers_heavy_runtime_modules() -> None:
     result = _run_fresh(
         """
 import argparse, json, sys
+baseline = set(sys.modules)
 from loopx.cli_commands.extension import register_extension_commands
 from loopx.extensions.bundled import BUNDLED_EXTENSION_IDS
 
@@ -80,7 +81,7 @@ forbidden = [
 print(json.dumps({
     "bundled": parsed.bundled,
     "bundled_count": len(BUNDLED_EXTENSION_IDS),
-    "loaded_forbidden": [mod for mod in forbidden if mod in sys.modules],
+        "loaded_forbidden": [mod for mod in forbidden if mod in sys.modules and mod not in baseline],
 }))
 """
     )

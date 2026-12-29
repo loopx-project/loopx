@@ -134,7 +134,7 @@ def _start_fake_dispatch_socket(sock_dir: Path, expected_token: str):
             elif method == "steward_supervision_status":
                 self._send(200, {"ok": True, "result": {"enabled": True, "activeAlerts": [], "escalatedReviews": []}})
             elif method == "steward_supervision_tick":
-                self._send(200, {"ok": True, "result": {"checkedAt": "2026-12-01T12:00:00Z", "reviewsRun": 1}})
+                self._send(200, {"ok": True, "result": {"checkedAt": "2026-12-01T12:00:00Z", "reviewsRun": 0}})
             elif method == "steward_task_review":
                 self._send(200, {"ok": True, "result": {"id": "review_1", "taskId": params["task_id"], "verdict": "accepted"}})
             elif method == "steward_task_reviews_list":
@@ -250,7 +250,7 @@ def test_private_owner_steward_dispatches_controls_and_surfaces_409_conflict(mon
         sup_status = inspector.read(STEWARD_SUPERVISION_STATUS_TOOL_NAME, {})
         assert sup_status["ok"] is True and sup_status["enabled"] is True
         sup_tick = inspector.read(STEWARD_SUPERVISION_TICK_TOOL_NAME, {})
-        assert sup_tick["ok"] is True and sup_tick["reviewsRun"] == 1
+        assert sup_tick["ok"] is True and sup_tick["reviewsRun"] == 0
         reviewed = inspector.read(
             STEWARD_TASK_REVIEW_TOOL_NAME,
             {"task_id": "task_1", "expected_last_turn_id": "turn_1", "verdict": "accepted"},

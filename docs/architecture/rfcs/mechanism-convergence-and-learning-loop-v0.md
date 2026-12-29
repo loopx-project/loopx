@@ -319,9 +319,9 @@ needs follow-up. Workbench checks Host grants and acts.** The table tracks curre
 | Shipped responsibility | Boundary to retain or verify |
 | --- | --- |
 | Scope changes, dispatch and startup reconciliation share `applyStandingGrant`. The [web client](../../../apps/workbench/packages/web/src/loopx/supervision.ts) no longer issues bulk grants or infers authority from browser storage. | Keep per-task grants and skip reasons. Re-enabling a scope can restore a grant revoked by disabling that scope. It must respect an individual owner revocation. |
-| [Dispatch](../../../apps/workbench/packages/daemon/src/steward-dispatch.ts) calls `StewardDispatchSupervisionHooks` (`onTaskDispatched`, `isTransientRetryEligible`) for standing-grant binding and transient-retry plan stop-loss protection. Automatic `MainConversationWakeRelay` (`steward-main-wake.ts`) parent wake turns have retired; child task progress stays quiet in SQLite, `StewardInbox`, and `loopx-context main-tasks` (retaining read-only timeline rendering for historical `child-task-report` entries). | Recheck live Host grant and parent Goal instance before an automatic retry or pending evidence write. Idle 30s local supervision ticks short-circuit in O(1) when SQLite state and due retry deadlines are unchanged. |
+| [Dispatch](../../../apps/workbench/packages/daemon/src/steward-dispatch.ts) calls `StewardDispatchSupervisionHooks` (`onTaskDispatched`, `isTransientRetryEligible`) for standing-grant binding and transient-retry plan stop-loss protection. Automatic `MainConversationWakeRelay` (`steward-main-wake.ts`) parent wake turns have retired; child task progress stays quiet in SQLite, `StewardInbox`, and `loopx-context main-tasks` (retaining read-only timeline rendering for historical `child-task-report` entries). | Recheck live Host grant and parent Goal instance before an automatic retry. Idle 30s local supervision ticks short-circuit in O(1) when SQLite state and due retry deadlines are unchanged. |
 | Periodic summaries per parent conversation have retired. Ordinary sessions still use `inspectTurn`, `detectNoProgressLoop` and `parseWorkerCloseout`. | Compare both steward triggers on the same verified delegations against [delegation observation](../../../loopx/control_plane/collaboration/steward_monitor_presets.ts) via `evaluateDelegationObservation`. Measure missed follow-ups, duplicate reminders and extra calls. |
-| Goal-managed threads retain their original driver. For ordinary tasks, ticks and requests without a verdict share `observeReport`. Worker claims, missing items, empty replies and Git status remain evidence pending verification. Existing decisions remain readable in the [inbox](../../../apps/workbench/packages/daemon/src/steward-inbox.ts). | Only an explicit owner or authorized steward decision lets `reviewTask` accept or request rework. Keep the two-round cap and explicit owner override. Rework accounting and its receipt commit with Turn start. Linking ordinary tasks to the original Core delegation remains unverified. |
+| Goal-managed threads retain their original driver. Local recovery ticks never run Git or create reviews. For ordinary tasks, `steward_task_list` reads current reports even with recovery off. Only explicit review requests without a verdict use `observeReport`. Worker claims, missing items, empty replies and Git status remain evidence pending verification. Existing decisions remain readable in the [inbox](../../../apps/workbench/packages/daemon/src/steward-inbox.ts). | Only an explicit owner or authorized steward decision lets `reviewTask` accept or request rework. Keep the two-round cap and explicit owner override. Rework accounting and its receipt commit with Turn start. Use the original request and current revision to read linked work. |
 
 **Cutover boundary.** Keep the steward's observation scope separate from Host
 grants. Enabling a monitor cannot authorize retry or rework. Check the request ID,
@@ -332,8 +332,18 @@ Turn and review round, admit it once. Resolve unknown outcomes from the original
 receipt. Preserve Workbench retry pauses for expired authentication and exhausted
 quota.
 
-**Candidate results before cutover.** These checks exercise separate paths.
-They do not yet trace a Workbench dispatch to the original Core delegation.
+**Original conversation.** For registered receivers, use Core `context_handoff`,
+the receiver Inbox and the original return outbox. The private owner can request
+one separate local support task per revision via `steward_session_handoff`
+with `mode=spawn`, `delegation_goal_id`, `delegation_request_id` and
+`delegation_revision`. Core verifies the source conversation and current receipt.
+Use the same three fields with `steward_task_list` to read the local Turn beside
+Core delivery and return receipts. After a lost response, the bridge reads the
+same task once. An unavailable read leaves the outcome unknown. Only Core can
+record delivery of the receiver's result. Support evidence neither accepts
+the work nor changes the return audience. Unlinked sessions need no Goal.
+
+**Earlier checks of individual paths.**
 
 | Question | Observation | Limit |
 | --- | --- | --- |

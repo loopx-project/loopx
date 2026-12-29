@@ -1792,6 +1792,17 @@ interrupted.wait(5)
 
 
 def test_turn_retires_frozen_writeback_failed_pending_turn(tmp_path, monkeypatch):
+    def settings(project, validator):
+        return worker_env(project) | {
+            "LOOPX_EXECUTION_MODE": "turn", "LOOPX_TASK_ENTRY": "loopx-planned",
+            "LOOPX_ITERATION_CONTEXT": "resume", "LOOPX_TASK_STAGE": "execute",
+            "LOOPX_VALIDATION_COMMAND_JSON": json.dumps(validator),
+        }
+
+    _assert_frozen_writeback_rotation(tmp_path, monkeypatch, settings)
+
+
+def _assert_frozen_writeback_rotation(tmp_path, monkeypatch, settings):
     import runpy
     import subprocess
     from benchmark.runtime.scheduler import worker_command
@@ -1840,13 +1851,10 @@ def test_turn_retires_frozen_writeback_failed_pending_turn(tmp_path, monkeypatch
         ),
     ]
     wake_logs = tmp_path / "logs" / "wakes"
-    env = worker_env(project) | {
+    env = settings(project, validator) | {
         "HOME": str(tmp_path / "isolated-home"), "PYTHONPATH": str(src),
         "LOOPX_CLI": str(cli), "LOOPX_GOAL_ID": goal, "LOOPX_AGENT_ID": agent,
         "LOOPX_REGISTRY": str(registry), "LOOPX_RUNTIME_ROOT": str(runtime),
-        "LOOPX_EXECUTION_MODE": "turn", "LOOPX_TASK_ENTRY": "loopx-planned",
-        "LOOPX_ITERATION_CONTEXT": "resume", "LOOPX_TASK_STAGE": "execute",
-        "LOOPX_VALIDATION_COMMAND_JSON": json.dumps(validator),
         "LOOPX_CODEX_HOME": str(tmp_path / "codex-home"), "LOOPX_SHARED_SKILLS": str(skills),
         "LOOPX_WAKE_LOG_DIR": str(wake_logs), "LOOPX_CODEX_SANDBOX": "workspace-write",
         "CODEX_BIN": str(codex), "LOOPX_USAGE_PING": "0",
@@ -2026,6 +2034,8 @@ def test_turn_predispatch_superseded_rejection_retires_pending_turn(
         "recorded_host_invoked_none",
         "recorded_state_written_none",
         "recorded_quota_spent_missing",
+        "conflicting_writeback",
+        "unknown_host_start",
     ],
 )
 def test_turn_ordinary_or_postdispatch_failure_retains_pending_resume_turn_key(
@@ -2038,6 +2048,8 @@ def test_turn_ordinary_or_postdispatch_failure_retains_pending_resume_turn_key(
         "quota_spent": False,
         "scheduler_acknowledged": False,
     }
+    if case == "conflicting_writeback":
+        recorded_effects["durable_writeback"] = True
     if case == "recorded_quota_spent_missing":
         recorded_effects.pop("quota_spent")
     journal_obs: dict[str, object] | None
@@ -2072,6 +2084,13 @@ def test_turn_ordinary_or_postdispatch_failure_retains_pending_resume_turn_key(
             "scheduler_acknowledged": False,
         },
     }
+    if case == "unknown_host_start":
+        recorded_effects["host_invoked"] = None
+        journal_obs.update(journal_status="in_progress", completed_phases=[], recovery_decision={
+            "action": "blocked", "reason": "host_outcome_unknown", "resume_from": "host_execute",
+            "can_continue": False, "reinvoke_host": False,
+        })
+        payload["host_failure"] = {"kind": "contract_rejected", "attempt": 1}
     if journal_obs is not None:
         payload["journal_observation"] = journal_obs
     if case != "validation_failed":

@@ -274,10 +274,6 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                    if item.get("kind") == "turn.started" and item.get("payload", {}).get("native_input")]
         return events, anchors
 
-    def _source_requests(self, row: dict[str, Any]) -> list[dict[str, Any]]:
-        return [item for item in self.pending()
-                if item.get("binding_id") == row["binding_id"] and item.get("source") == row["source"]]
-
     def _source_request_digests(self, row: dict[str, Any]) -> list[dict[str, Any]]:
         discovery = getattr(self, "_source_request_discovery", None)
         if discovery is None:

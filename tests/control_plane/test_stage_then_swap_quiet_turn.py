@@ -34,8 +34,14 @@ from loopx.control_plane.turn_driver.epoch_prefetch import resolve_or_execute_ep
 from loopx.control_plane.turn_driver.journal_store import turn_journal_path
 from benchmark.runtime.session_observation import collect_context_policy_telemetry
 from loopx.todos import add_goal_todo, complete_goal_todo
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.test_loopx_turn_driver import _write_live_fixture
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "stage-swap-quiet-rt-"):
+        yield
 
 
 def _invoke_cli(route: list[str], args: list[str]) -> tuple[int, dict]:
@@ -110,8 +116,6 @@ def _switch_fixture_to_idle_monitor(registry: Path, runtime: Path) -> None:
 def test_default_off_turn_and_hook_have_zero_behavior_drift(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     seen_log = tmp_path / "host_seen.json"
     runner, validator = _write_generic_host_and_validator(tmp_path, seen_log)
@@ -185,8 +189,6 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
     source_change: str | None, inline: bool, fallback: str | None,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     seen_log = tmp_path / "host_seen.json"
     runner, validator = _write_generic_host_and_validator(tmp_path, seen_log)
@@ -976,8 +978,6 @@ def _quiet_turn_fixture_callbacks(seen_hosts: list[str] | None = None, admit_cou
 def test_quiet_turn_skip_replay_idempotency_and_post_skip_host_guard(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     route = ["--registry", str(registry), "--runtime-root", str(runtime)]
     from loopx.control_plane.turn_driver.executor import run_loopx_turn_once
@@ -1123,8 +1123,6 @@ def test_quiet_turn_skip_replay_idempotency_and_post_skip_host_guard(
 def test_quiet_turn_skip_single_store_crash_healing_and_fail_closed_conflicts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     route = ["--registry", str(registry), "--runtime-root", str(runtime)]
     from loopx.control_plane.turn_driver.executor import run_loopx_turn_once
@@ -1680,8 +1678,6 @@ def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits
         serialize_generic_cli_host_input,
     )
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     # The paired requests have the same work but run in independent lanes.
     # Keep unrelated PR observation timing out of their exact byte comparison.
     monkeypatch.setattr(pr_wait_hook, "time", SimpleNamespace(monotonic_ns=lambda: 0))

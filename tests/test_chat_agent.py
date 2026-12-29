@@ -1520,6 +1520,29 @@ def test_stop_waits_for_native_turn_terminal_before_command_inventory(tmp_path, 
     assert reads == 3 and len(state["terminals"]) == 1
 
 
+@pytest.mark.parametrize("conflict", ["current-command", "unrelated-command"])
+def test_stop_accounts_for_wire_events_arriving_during_terminal_listing(tmp_path, monkeypatch, conflict):
+    session, state = _stop_server(tmp_path, monkeypatch)
+    original = session._write
+
+    def write(packet):
+        if packet["method"] == "thread/backgroundTerminals/list":
+            for turn in ("earlier", "later"):
+                session.messages.put({"method": "item/started", "params": {
+                    "threadId": session.thread_id, "turnId": turn,
+                    "item": {"type": "commandExecution", "id": conflict}}})
+        original(packet)
+
+    monkeypatch.setattr(session, "_write", write)
+    if conflict == "current-command":
+        with pytest.raises(chat_agent.CodexChatAgentError, match="conflicting command ownership"):
+            session.interrupt("current-turn")
+        assert not any(method.endswith("/terminate") for method, _ in state["calls"])
+    else:
+        session.interrupt("current-turn")
+        assert [t["itemId"] for t in state["terminals"]] == ["old-command"]
+
+
 def test_stop_uses_scoped_wire_items_when_native_history_omits_aborted_commands(tmp_path, monkeypatch):
     session, state = _stop_server(tmp_path, monkeypatch)
     original = session._write

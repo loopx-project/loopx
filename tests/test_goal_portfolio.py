@@ -14,6 +14,13 @@ from loopx.control_plane.runtime.run_context_retention import (
     goal_semantic_history_from_runs,
 )
 from loopx.status import compact_run
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="goal-portfolio-rt-"):
+        yield
 
 NOW = datetime(2026, 9, 10, 6, tzinfo=timezone.utc)
 
@@ -523,11 +530,10 @@ def test_portfolio_resolves_code_once_per_read_and_keeps_registration_live(
     tmp_path, monkeypatch, provider,
 ):
     from tests.control_plane.canonical_authority_fixture import (
-        isolate_sqlite_runtime, promoted_create_fixture,
+        promoted_create_fixture,
     )
     from loopx.control_plane import effect_runtime
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     path, _, state = promoted_create_fixture(
         tmp_path, provider=provider, registered_agents=["agent-a", "agent-b"],
     )
@@ -793,10 +799,8 @@ def test_shipped_cli_goal_portfolio_isolates_unmigrated_goal_in_mixed_registry(
 ):
     from tests.control_plane.canonical_authority_fixture import (
         initialize_canonical_source_fixture,
-        isolate_sqlite_runtime,
     )
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime = tmp_path / "runtime"
     runtime.mkdir()
     registry_path = runtime / "registry.global.json"

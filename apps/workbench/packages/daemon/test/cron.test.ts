@@ -84,6 +84,17 @@ test('cron: describes the common shapes in words', () => {
   assert.equal(describeCron(parseCron('5,35 9 1,15 * *')), '');
 });
 
+test('cron: a description never drops the day or month limits', () => {
+  assert.equal(describeCron(parseCron('0 9 1 3 *')), '每年 3 月 1 日 09:00');
+  // Every day in March is not once a year.
+  assert.equal(describeCron(parseCron('0 9 * 3 *')), '');
+  // Weekday-only or March-only runs are not every 10 minutes or every hour.
+  assert.equal(describeCron(parseCron('*/10 * * * 1-5')), '');
+  assert.equal(describeCron(parseCron('15 * * * 1-5')), '');
+  assert.equal(describeCron(parseCron('*/10 * * 3 *')), '');
+  assert.equal(describeCron(parseCron('* * 1 * *')), '');
+});
+
 test('cron: matches by specified timezone (Asia/Shanghai vs UTC differ across day boundary)', () => {
   // 2026-10-13 18:30:00 UTC is 2026-10-14 02:30:00 in Asia/Shanghai (+8h).
   const instant = new Date('2026-10-13T18:30:00.000Z');

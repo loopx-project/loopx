@@ -27,7 +27,6 @@ export interface ManagedAttemptSlot {
   readonly stage: ManagedAttemptStage;
   readonly quota_ordinal: number;
   readonly is_primary: boolean;
-  readonly preliminary_suffix: string | null;
 }
 
 export type ManagedRetryDecision =
@@ -87,7 +86,6 @@ export function parseManagedAttemptSlot(
     stage,
     quota_ordinal: quotaOrdinal,
     is_primary: !options.review && stage === "primary",
-    preliminary_suffix: preliminary?.[2] ?? null,
   };
 }
 

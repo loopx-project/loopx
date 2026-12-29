@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from loopx.control_plane.effect_runtime import EffectRuntimeRejected
 from loopx.control_plane.goals.goal_frontier import (
     GOAL_TERMINAL_SOURCE_COMPLETENESS_SCHEMA_VERSION,
     GOAL_TERMINAL_STATE_SCHEMA_VERSION,
@@ -91,16 +92,22 @@ def test_inbox_reply_prevents_replan_and_precedes_normal_delivery() -> None:
     assert decision.effective_action == "lark_inbox_reply_due"
 
 
-def test_material_review_prevents_replan_without_claiming_reply_due() -> None:
+@pytest.mark.parametrize("invalid", [0, None, "false"])
+def test_legacy_material_flag_still_requires_a_boolean(invalid: object) -> None:
+    with pytest.raises(EffectRuntimeRejected, match="inbox_material_review_due must be a boolean"):
+        _resolve(inbox_material_review_due=invalid)
+
+
+def test_material_review_does_not_preempt_replan() -> None:
     decision = _resolve(
         replan_obligation={"required": True, "agent_id": "agent-a"},
         inbox_material_review_due=True,
     )
 
     assert decision.should_run is True
-    assert decision.normal_delivery_allowed is True
-    assert decision.effective_action == "operator_inbox_material_review_due"
-    assert decision.replan_decision_allowed is False
+    assert decision.normal_delivery_allowed is False
+    assert decision.effective_action == "autonomous_replan_required"
+    assert decision.replan_decision_allowed is True
 
 
 def test_replan_precedes_normal_delivery() -> None:
@@ -217,12 +224,6 @@ def test_goal_route_hint_applies_only_the_typed_owner_patch() -> None:
             False,
             "lark_inbox_reply_due",
             "a direct Lark question, bot mention, or verified reply to the bot is pending reply",
-        ),
-        (
-            False,
-            True,
-            "operator_inbox_material_review_due",
-            "captured unaddressed operator-inbox material is pending bounded review",
         ),
         (
             True,

@@ -5,7 +5,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, TypeVar
 from weakref import WeakValueDictionary
@@ -30,11 +30,12 @@ from ..effect_runtime import (
 from ..projects.registry_codec import (
     SOURCE_SESSION_PROFILE_ID,
     load_project_registry,
-    project_registry_transaction,
+    host_registry_snapshot,
 )
 from ..effect_program import TurnProviderStepKind
+from ..runtime.startup_timing import slow_startup
 from ..todos.contract import normalize_todo_claimed_by
-from .activation import goal_activation_state
+from .activation import goal_activation_state, goal_authority_generation
 from .source_session_registry_state import (
     exact_goal_ref,
     guard_path,
@@ -283,6 +284,16 @@ def _legacy_running_authority(goal: dict[str, Any], agent_id: str | None) -> dic
     if agent_id is None:
         return authority
 
+    # The global mirror contains only derived catalog statistics. Its source
+    # is independently pinned and checked first, including all actual entries.
+    if goal.get("source_registry") and "authority_source_count" in goal and "authority_sources" not in goal:
+        summary = goal.get("authority_registry")
+        if isinstance(summary, dict):
+            authority.pop("authority_source_count")
+            authority["authority_registry"] = {k: v for k, v in summary.items() if k not in {
+                "declared", "read_status", "project_material_count", "topic_authority_count",
+            }}
+
     # Project the admitted peer's membership and grants. Keep the canonical
     # coordination membership explicit so a legacy alias cannot mask revocation.
     authority.pop("registered_agents", None)
@@ -317,7 +328,62 @@ def _legacy_running_authority(goal: dict[str, Any], agent_id: str | None) -> dic
     }
 
 
-def _legacy_goal_authority(registry: Mapping[str, Any], goal_id: str, agent_id: str | None) -> dict[str, Any]:
+def _appended_materials(
+    before: Mapping[str, Any], after: Mapping[str, Any],
+) -> list[dict[str, Any]] | None:
+    """Recognize only a lossless append via the registry's own writer.
+
+    No raw references leave this adapter. A replacement, changed topic or
+    declared direction dependency cannot be proved independent here.
+    """
+    from ...authority import (
+        AUTHORITY_SOURCE_BOUNDARIES, AUTHORITY_SOURCE_ID_RE, AUTHORITY_SOURCE_REGISTRATION_VERSION,
+        _apply_authority_entry, authority_registry_project_material_stats, normalize_project_materials,
+    )
+
+    prior, current = before.get("authority_sources", []), after.get("authority_sources")
+    old = before.get("authority_registry", {})
+    new = after.get("authority_registry")
+    if not (isinstance(prior, list) and isinstance(current, list) and len(current) > len(prior)
+            and isinstance(old, dict) and isinstance(new, dict)
+            and "goal_direction_requirements" not in new and "goal_direction_requirements" not in old):
+        return None
+    topics = new.get("topic_authority", {})
+    existing = old.get("topic_authority", {})
+    materials = old.get("project_materials", {})
+    if not isinstance(existing, dict) or not isinstance(topics, dict) or not isinstance(materials, dict):
+        return None
+    if normalize_project_materials(materials) != materials or current[:len(prior)] != prior:
+        return None
+    expected = {k: v for k, v in after.items() if k not in {"authority_sources", "authority_registry"}}
+    expected.update(before)
+    additions = current[len(prior):]
+    for entry in additions:
+        if not isinstance(entry, dict) or entry.get("schema_version") != AUTHORITY_SOURCE_REGISTRATION_VERSION:
+            return None
+        key = entry.get("id")
+        if (not isinstance(key, str) or not AUTHORITY_SOURCE_ID_RE.fullmatch(key) or key in materials
+                or not isinstance(entry.get("role"), str) or not entry["role"].strip()
+                or not isinstance(entry.get("boundary"), str) or entry["boundary"] not in AUTHORITY_SOURCE_BOUNDARIES):
+            return None
+        _apply_authority_entry(
+            {"goals": [expected]}, goal_id=str(after["id"]), entry=entry,
+            registered_at=str(entry.get("registered_at")),
+            imported_topics={k: key for k, v in topics.items() if v == key and k not in existing},
+        )
+
+    if configuration_payload_revision(expected) != configuration_payload_revision(after):
+        return None
+    return [{
+        **{k: row.get(k) for k in ("source_kind", "owner_status", "gate_status", "freshness")},
+        "current_authority": bool(authority_registry_project_material_stats([row])["project_material_current_authority_count"]),
+    } for row in additions]
+
+
+def _legacy_goal_authority(
+    registry: Mapping[str, Any], goal_id: str, agent_id: str | None,
+    *, planned: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     goals = registry.get("goals")
     if (registry.get("profile_id") == SOURCE_SESSION_PROFILE_ID or not isinstance(goals, list)
             or any(not isinstance(goal, Mapping) for goal in goals)):
@@ -330,19 +396,39 @@ def _legacy_goal_authority(registry: Mapping[str, Any], goal_id: str, agent_id: 
         activation = goal_activation_state(goal).value
         # Routing and defaults apply to every Goal. A sibling's registration
         # and the timestamp of the last registry write do not.
+        work = _legacy_running_authority(dict(goal), agent_id)
         running_authority = {
-            "registry": {k: v for k, v in registry.items() if k not in {"goals", "updated_at"}},
-            "work": _legacy_running_authority(dict(goal), agent_id),
+            "registry": {k: v for k, v in registry.items() if k not in {
+                "goals", "updated_at", "goal_authority_generations",
+            }},
+            "generation": goal_authority_generation(registry, goal_id),
+            "work": work,
         }
     except (TypeError, ValueError):
         return {"kind": "unavailable"}
-    return {
-        "kind": "present",
-        "goal_id": goal_id,
-        "activation_state": activation,
+    facts = {
+        "kind": "present", "goal_id": goal_id, "activation_state": activation,
         "registration_status": goal.get("status", "active"),
         "running_authority_sha256": configuration_payload_revision(running_authority).removeprefix("sha256:"),
     }
+    if not agent_id:
+        return facts
+    # Retain the planned catalog locally. Neither its contents nor its paths
+    # belong in the runtime RPC, logs or the durable journal.
+    if planned is None:
+        facts["catalog"] = {k: goal[k] for k in ("authority_registry", "authority_sources") if k in goal}
+    elif facts["running_authority_sha256"] != planned.get("running_authority_sha256") and "catalog" in planned:
+        prior = planned["catalog"]
+        additions = _appended_materials(prior, goal)
+        if additions:
+            # Recompute only on drift. Every other fact, including concurrent
+            # grant, workspace or generation changes, must still compare equal.
+            for key in ("authority_registry", "authority_sources"):
+                work["goal"].pop(key, None)
+            work["goal"].update(prior)
+            facts["before_append_sha256"] = configuration_payload_revision(running_authority).removeprefix("sha256:")
+            facts["added_materials"] = additions
+    return facts
 
 
 def _legacy_source_registry(
@@ -376,8 +462,29 @@ class FirstPartyHostGoalAdmission:
     legacy_registry_witness: Mapping[str, str] | None = None
     legacy_source_admission: FirstPartyHostGoalAdmission | None = None
     launch_decision_reader: Callable[[Path], Mapping[str, Any]] | None = None
-    legacy_running_authority_sha256: str | None = None
+    legacy_authority: Mapping[str, Any] = field(default_factory=dict, repr=False)
     agent_id: str | None = None
+    legacy_generation: int = 0
+
+    @property
+    def turn_generation(self) -> str:
+        # A mirror and a direct request for the same source share a fence.
+        owner = self.legacy_source_admission or self
+        return configuration_payload_revision({
+            "source": str(owner.registry_path), "goal_id": owner.goal_id,
+            "generation": owner.legacy_generation,
+        })
+
+    def require_turn_recovery(self, journal: Mapping[str, Any]) -> None:
+        """Revalidate under the source lock before any recovery mutation."""
+        with self.launch_lifetime(operation="turn_recovery_lifetime"):
+            recorded = journal.get("goal_authority_generation")
+            if recorded is None and journal.get("status") == "committed":
+                # Historical terminal readback has no new provider attempt.
+                return
+            expected = None if self.source_profile else self.turn_generation
+            if recorded != expected:
+                raise FirstPartyHostRuntimeRejected("stale_goal_authority")
 
     @classmethod
     def for_plan(
@@ -392,59 +499,35 @@ class FirstPartyHostGoalAdmission:
         requested_registry = registry_path.expanduser().resolve()
         require_goal_id(goal_id)
         agent_id = normalize_todo_claimed_by(agent_id)
-        source_profile = planned_goal_ref is not None
-        legacy_registry_witness = None
-        legacy_source_admission = None
-        legacy_running_authority_sha256 = None
-        if not source_profile and requested_registry.is_file():
-            source_profile = (
-                load_project_registry(requested_registry).get("profile_id")
-                == SOURCE_SESSION_PROFILE_ID
-            )
-            if not source_profile and capture_launch_authority:
-                with _local_host_access(requested_registry), project_registry_transaction(
-                    requested_registry, operation="first_party_host_launch_capture",
-                ) as transaction:
-                    registry = transaction.payload_copy()
-                    legacy_registry_witness = transaction.source_read_witness()
-                    legacy_running_authority_sha256 = _legacy_goal_authority(
-                        registry, goal_id, agent_id,
-                    ).get("running_authority_sha256")
-                    source_registry = _legacy_source_registry(
-                        registry, goal_id, requested_registry,
-                    )
-                if source_registry is not None:
-                    try:
-                        with _local_host_access(source_registry), project_registry_transaction(
-                            source_registry, operation="first_party_host_launch_source_capture",
-                        ) as transaction:
-                            registry = transaction.payload_copy()
-                            # The existing source route names its owning project,
-                            # not another mirror. Reject cycles/chains before any
-                            # nested lifetime lock, including a self reference.
-                            if _legacy_source_registry(registry, goal_id, source_registry) is not None:
-                                raise FirstPartyHostRuntimeRejected("goal_authority_unavailable")
-                            legacy_source_admission = cls(
-                                registry_path=source_registry, goal_id=goal_id,
-                                planned_goal_ref=None, source_profile=False,
-                                agent_id=agent_id,
-                                legacy_registry_witness=transaction.source_read_witness(),
-                                legacy_running_authority_sha256=_legacy_goal_authority(
-                                    registry, goal_id, agent_id,
-                                ).get("running_authority_sha256"),
-                            )
-                    except (OSError, TypeError, ValueError) as exc:
-                        raise FirstPartyHostRuntimeRejected("goal_authority_unavailable") from exc
-        return cls(
-            registry_path=requested_registry,
-            goal_id=goal_id,
-            planned_goal_ref=planned_goal_ref,
-            source_profile=source_profile,
-            agent_id=agent_id,
-            legacy_registry_witness=legacy_registry_witness,
-            legacy_source_admission=legacy_source_admission,
-            legacy_running_authority_sha256=legacy_running_authority_sha256,
-        )
+        admission = cls(requested_registry, goal_id, planned_goal_ref, planned_goal_ref is not None, agent_id=agent_id)
+        if admission.source_profile or not requested_registry.is_file():
+            return admission
+        if not capture_launch_authority:
+            profile = load_project_registry(requested_registry).get("profile_id")
+            return replace(admission, source_profile=profile == SOURCE_SESSION_PROFILE_ID)
+
+        def capture(path: Path, operation: str) -> tuple[FirstPartyHostGoalAdmission, Path | None]:
+            with _local_host_access(path), host_registry_snapshot(path, operation=operation) as (registry, witness):
+                if registry.get("profile_id") == SOURCE_SESSION_PROFILE_ID:
+                    return replace(admission, registry_path=path, source_profile=True), None
+                return replace(
+                    admission, registry_path=path, legacy_registry_witness=witness,
+                    legacy_generation=goal_authority_generation(registry, goal_id),
+                    legacy_authority=_legacy_goal_authority(registry, goal_id, agent_id),
+                ), _legacy_source_registry(registry, goal_id, path)
+
+        primary, source = capture(requested_registry, "first_party_host_launch_capture")
+        if source is None:
+            return primary
+        # Release the mirror before reading its source. Chains, cycles and
+        # cross-profile routes must never enter nested lifetime locks.
+        try:
+            owner, nested = capture(source, "first_party_host_launch_source_capture")
+        except (OSError, TypeError, ValueError) as exc:
+            raise FirstPartyHostRuntimeRejected("goal_authority_unavailable") from exc
+        if nested is not None or owner.source_profile:
+            raise FirstPartyHostRuntimeRejected("goal_authority_unavailable")
+        return replace(primary, legacy_source_admission=owner)
 
     @classmethod
     def launch_scope_for_plan(
@@ -513,7 +596,7 @@ class FirstPartyHostGoalAdmission:
                     self.goal_id,
                 ),
                 **({"goal_id": self.goal_id,
-                    "planned_running_authority_sha256": self.legacy_running_authority_sha256}
+                    "planned_running_authority_sha256": self.legacy_authority.get("running_authority_sha256")}
                    if legacy_authority is not None else {}),
                 **({"host_state": host_state} if host_state is not None else {}),
                 **({"launch_decision": dict(launch_decision)} if launch_decision is not None else {}),
@@ -622,28 +705,31 @@ class FirstPartyHostGoalAdmission:
     def _legacy_lifetime(self, *, operation: str, launch: bool) -> Iterator[None]:
         source = self.legacy_source_admission
         owners = (source, self) if source is not None else (self,)
-        with _local_host_access(*(owner.registry_path for owner in owners)), ExitStack() as scope:
+        with ExitStack() as scope:
+            with slow_startup("host_queue"):
+                scope.enter_context(_local_host_access(*(owner.registry_path for owner in owners)))
             # Activation writes source then global projection. Check both in
             # that same order, retaining the source lock through dispatch.
             for owner in owners:
                 owner._check_legacy_registry(scope, operation=operation, launch=launch)
-            yield
+            with slow_startup("host_dispatch") if launch else nullcontext():
+                yield
 
     def _check_legacy_registry(self, scope: ExitStack, *, operation: str, launch: bool) -> None:
         try:
-            transaction = scope.enter_context(project_registry_transaction(
-                self.registry_path, operation=operation,
-            ))
+            with slow_startup("registry_open"):
+                registry, witness = scope.enter_context(host_registry_snapshot(self.registry_path, operation=operation))
         except (OSError, TypeError, ValueError) as exc:
             raise FirstPartyHostRuntimeRejected("goal_authority_unavailable") from exc
-        authority = _legacy_goal_authority(transaction.payload_copy(), self.goal_id, self.agent_id)
+        authority = _legacy_goal_authority(registry, self.goal_id, self.agent_id, planned=self.legacy_authority)
         if launch:
-            self._decision(
-                "launch", legacy_authority=authority,
-                registry_witness=transaction.source_read_witness(),
-                launch_decision=(self.launch_decision_reader(self.registry_path)
-                    if self.launch_decision_reader is not None else None),
-            )
+            with slow_startup("launch_recheck"):
+                self._decision(
+                    "launch", legacy_authority=authority,
+                    registry_witness=witness,
+                    launch_decision=(self.launch_decision_reader(self.registry_path)
+                        if self.launch_decision_reader is not None else None),
+                )
         else:
             self._decision("require_current", legacy_authority=authority)
 

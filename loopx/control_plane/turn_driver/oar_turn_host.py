@@ -47,7 +47,7 @@ from .codex_sessions import (
     codex_cli_session_binding,
 )
 from .execution_profile import OAR_TURN_RUNTIME_CHOICES as OAR_TURN_RUNTIME_CHOICES
-from .host_failure import BuiltInHostError, bind_recovery_native_session
+from .host_failure import BuiltInHostError, bind_recovery_native_session, failure_quota_reset_seconds
 
 _OAR_RUNTIME_ALIASES: dict[str, str] = {
     "codex-cli": "codex",
@@ -134,6 +134,11 @@ def _require_oar_turn_completed(
         raise BuiltInHostError(
             str(outcome.get("reason") or f"OAR runtime '{runtime_id}' turn failed"),
             failure_kind=failure_kind, native_session_id=resume_id,
+            quota_reset_seconds=failure_quota_reset_seconds(
+                raw_failure if isinstance(raw_failure, Mapping) else {},
+                reason=outcome.get("reason"),
+                failure_kind=failure_kind,
+            ),
         )
     if run_kind != "ended" or outcome_kind != "completed":
         raise BuiltInHostError(

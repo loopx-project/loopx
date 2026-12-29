@@ -30,6 +30,14 @@ from pathlib import Path
 
 import pytest
 
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="cli-entrypoint-rt-"):
+        yield
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -1319,10 +1327,8 @@ def test_heartbeat_chain_routes_leave_unselected_capabilities_unloaded(
 ) -> None:
     from tests.control_plane.canonical_authority_fixture import (
         initialize_canonical_source_fixture,
-        isolate_sqlite_runtime,
     )
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime = write_command_fixture(tmp_path)
     state = registry.parent.parent / ".codex/goals/perf-goal/ACTIVE_GOAL_STATE.md"
     initialize_canonical_source_fixture(runtime, "perf-goal", state_path=state, provider="sqlite")
@@ -1745,11 +1751,9 @@ def test_prequota_real_authority_observation_and_zero_quota(
     from loopx.rollout_event_log import load_rollout_events, rollout_event_log_path
     from loopx.todos import add_goal_todo, list_goal_todos
     from tests.control_plane.canonical_authority_fixture import (
-        isolate_sqlite_runtime,
         promoted_create_fixture,
     )
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _ = promoted_create_fixture(tmp_path, provider=provider)
     config = json.loads(registry.read_text(encoding="utf-8"))
     config["goals"][0]["quota"] = {"compute": 0}

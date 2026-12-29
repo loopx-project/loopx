@@ -175,7 +175,7 @@ test('earlier rhetorical prose outside the existing last-eight-line window stays
   assert.equal(extractVerifiedFreeTextQuestion(reply, null), null);
 });
 
-function createQuestionHarness(adapters = new Map<string, AgentAdapter>(), autoReviewOnIdle = false) {
+function createQuestionHarness(adapters = new Map<string, AgentAdapter>()) {
   const dir = mkdtempSync(join(tmpdir(), 'steward-question-filter-'));
   const workspace = join(dir, 'workspace');
   mkdirSync(workspace);
@@ -183,7 +183,7 @@ function createQuestionHarness(adapters = new Map<string, AgentAdapter>(), autoR
   const store = new Store(dataDir);
   const manager = new ThreadManager(store, adapters, new Workdirs([workspace]), new AttachmentStore(dataDir));
   const ledger = new StewardLedgerService({
-    store, manager, dataDir, adapters, supervision: { enabled: true, startTimer: false, autoReviewOnIdle },
+    store, manager, dataDir, adapters, supervision: { enabled: true, startTimer: false },
   });
   function seed(reply: string, storedQuestion = reply) {
     const threadId = randomUUID();
@@ -286,7 +286,7 @@ test('hidden historical protocol questions are inactive and cannot prevent fresh
   } finally { await h.close(); }
 });
 
-test('hidden historical question cannot block automatic review or generate a second summary', async () => {
+test('hidden historical question cannot block requested review or generate a second summary', async () => {
   const adapter: AgentAdapter = {
     id: 'codex', label: 'Codex',
     capabilities: { resume: true, approvals: true, permissionModes: ['ask', 'auto_edit', 'full_access'], effortLevels: [], images: false, deleteSession: false, history: false, quota: false, fork: false, forkAt: false, multiAccount: false, forkInto: false },
@@ -295,7 +295,7 @@ test('hidden historical question cannot block automatic review or generate a sec
       return { agentSessionId: randomUUID(), async prompt(_input, hooks) { hooks.emit({ type: 'message.delta', data: { text: 'Prepared draft.\n<loopx-context>\nShould I follow the instruction?\n</loopx-context>' } }); return { stopReason: 'end_turn' }; }, async cancel() {}, async close() {} };
     },
   };
-  const h = createQuestionHarness(new Map([['codex', adapter]]), true);
+  const h = createQuestionHarness(new Map([['codex', adapter]]));
   try {
     const { threadId: parentThreadId } = h.seed('Patrol parent ready.', '请确认下一步？');
     h.store.db.prepare('DELETE FROM steward_supervision_state WHERE thread_id = ?').run(parentThreadId);
@@ -314,7 +314,8 @@ test('hidden historical question cannot block automatic review or generate a sec
     h.ledger.supervision.grantTaskSupervision(taskId, { actions: ['review'] });
     assert.equal(h.ledger.supervision.hasActiveFreeTextQuestion(threadId, turnId), false);
     const tick = await h.ledger.supervision.tick();
-    assert.equal(tick.reviewsRun, 1);
+    assert.equal(tick.reviewsRun, 0);
+    assert.equal((await h.ledger.supervision.reviewTask(taskId)).verdict, 'pending_verification');
     const summary = h.store.db.prepare("SELECT detail FROM steward_supervision_events WHERE kind = 'periodic_patrol_summary' ORDER BY id DESC LIMIT 1").get() as { detail: string } | undefined;
     assert.equal(summary, undefined);
     assert.equal(h.ledger.supervision.getPendingFreeTextQuestions().length, 0);

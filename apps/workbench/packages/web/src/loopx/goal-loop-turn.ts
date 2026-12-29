@@ -1,10 +1,30 @@
-import { ApiError, type Api, type StewardTaskRecord, type UserQuestion } from '../api';
+import { ApiError, type Api, type StewardTaskRecord } from '../api';
 import type { GoalPermission } from './launch';
 import { t } from '../i18n';
 import { originalConversations, type OriginalConversation } from './original-conversations';
+import type {
+  GateDecision,
+  GoalGateReasonCode,
+  GoalInlineTurnArtifact,
+  GoalInlineTurnGate as DaemonGoalInlineTurnGate,
+  GoalInlineTurnGateKind,
+  GoalInlineTurnItem as DaemonGoalInlineTurnItem,
+  GoalInlineTurnsCoverage,
+  GoalInlineTurnSource,
+  GoalInlineTurnStatus,
+  GoalQuotaBudgetSnapshot,
+} from '../../../daemon/src/adapters/loopx/inline-turns';
 
-export type GoalInlineTurnSource = 'auto_turn' | 'co_create';
-export type GoalInlineTurnStatus = 'running' | 'completed' | 'verified' | 'repair_required' | 'replan_required' | 'needs_user' | 'paused' | 'failed' | 'queued' | 'cancelled' | 'idle' | 'user_intervened';
+export type {
+  GateDecision,
+  GoalGateReasonCode,
+  GoalInlineTurnArtifact,
+  GoalInlineTurnGateKind,
+  GoalInlineTurnsCoverage,
+  GoalInlineTurnSource,
+  GoalInlineTurnStatus,
+  GoalQuotaBudgetSnapshot,
+};
 
 interface GoalPermissions {
   threadId?: string;
@@ -13,70 +33,17 @@ interface GoalPermissions {
   availablePermissions: GoalPermission[];
 }
 
-export interface GoalQuotaBudgetSnapshot {
-  completedTodos: number;
-  totalTodos: number;
-  autoTurnCount: number;
-  coCreateRoundCount: number;
-  tokensUsed: number | null;
-  tokenBudget: number | null;
-  budgetRatio: number | null;
-  stopConditions: string[];
-  quotaAvailable: boolean;
-}
-
-export interface GoalInlineTurnArtifact {
-  label: string;
-  href?: string;
-  kind?: 'pr' | 'file' | 'test' | 'screenshot' | 'link';
-}
-
-export type GoalGateReasonCode = 'owner_step_money' | 'owner_step_outward' | 'owner_step_irreversible'
-  | 'permission_escalation' | 'workspace_boundary' | 'tool_approval' | 'plan_confirmation' | 'user_decision';
-
-export interface GoalInlineTurnGate {
-  reasonCode?: GoalGateReasonCode | null;
-  reasonSummary?: string | null;
-  gateId: string;
-  prompt: string;
+/**
+ * Web-facing gate contract derived from daemon `GoalInlineTurnGate`, retaining
+ * optional `supportedActions` and legacy `'task'` kind only for pre-contract daemon fallback.
+ */
+export interface GoalInlineTurnGate extends Omit<DaemonGoalInlineTurnGate, 'kind' | 'supportedActions'> {
   supportedActions?: GateDecision[];
-  questions?: UserQuestion[];
-  approvalDeferred?: boolean;
-  kind?: string;
+  kind?: GoalInlineTurnGateKind | 'task' | string;
 }
 
-export interface GoalInlineTurnItem {
-  id: string;
-  turnNumber: number;
-  source: GoalInlineTurnSource;
-  title: string;
-  status: GoalInlineTurnStatus;
-  phase?: string | null;
-  startedAt: string;
-  updatedAt: string;
-  elapsedMs: number | null;
-  tokensUsed: number | null;
-  executorLabel?: string | null;
-  objective?: string | null;
-  rationale?: string | null;
-  evidenceSummary?: string | null;
-  progressRecovered?: true;
-  progressRecoveryPhase?: 'durable_writeback' | 'quota_spend' | 'scheduler_apply';
-  artifacts?: GoalInlineTurnArtifact[];
-  verifyNodeLabel?: string | null;
+export interface GoalInlineTurnItem extends Omit<DaemonGoalInlineTurnItem, 'gate'> {
   gate?: GoalInlineTurnGate | null;
-  threadId?: string | null;
-  parentThreadId?: string | null;
-  runId?: string | null;
-}
-
-export interface GoalInlineTurnsCoverage {
-  scope: 'goal' | 'conversation';
-  bounded: boolean;
-  sessionsInspected: number;
-  sessionsTotal: number;
-  turnsReturned: number;
-  truncated: boolean;
 }
 
 export interface GoalInlineTurnsResponse {
@@ -89,7 +56,6 @@ export interface GoalInlineTurnsResponse {
   coverage?: GoalInlineTurnsCoverage;
 }
 
-export type GateDecision = 'approve' | 'defer' | 'reject' | 'answer' | 'cancel';
 export type GateOutcome = 'approved' | 'deferred' | 'rejected' | 'answered' | 'cancelled' | 'applied';
 // A legacy completion has no verification receipt. Never promote it to "verified".
 export type DisplayTurn = Omit<GoalInlineTurnItem, 'status'> & { status: GoalInlineTurnStatus | 'completed' };
