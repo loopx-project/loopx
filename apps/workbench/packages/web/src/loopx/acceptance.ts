@@ -6,6 +6,7 @@
 import {
   parseAcceptanceTree, parseMountedVerifyTree, type AcceptanceTreeView, type GateNodeView, type MountedVerifyTreeView,
 } from '../../../daemon/src/adapters/loopx/acceptance-tree';
+import { linkedOutcomesForTodo, parseTaskOutcomeIndex } from './task-outcomes';
 import { ActionError } from './actions';
 import { loopxApiPath } from './host-url';
 
@@ -151,6 +152,7 @@ export interface Observation {
 }
 
 export interface Readback {
+  confirmedLink?: { todoId: string; outcomeId: string };
   goalId: string;
   providerRevision: string;
   contract: Contract | null;
@@ -350,8 +352,18 @@ function parseReadback(goalId: string, raw: Record<string, unknown>): Readback {
   };
 }
 
-export const readAcceptance = (token: string | undefined, goalId: string, signal?: AbortSignal): Promise<Readback> =>
-  call<Record<string, unknown>>(token, `${ACCEPTANCE}?goal_id=${encodeURIComponent(goalId)}`, { signal }).then(raw => parseReadback(goalId, raw));
+export async function readAcceptance(
+  token: string | undefined, goalId: string, signal?: AbortSignal, link?: Readback['confirmedLink'],
+): Promise<Readback> {
+  const raw = await call<Record<string, unknown>>(token, `${ACCEPTANCE}?goal_id=${encodeURIComponent(goalId)}`, { signal });
+  const result = parseReadback(goalId, raw);
+  // Resolve the exact pair against the same response that supplies the displayed outcomes.
+  if (link && result.providerRevision.trim()
+    && linkedOutcomesForTodo(parseTaskOutcomeIndex(goalId, raw), link.todoId).some(row => row.id === link.outcomeId)) {
+    result.confirmedLink = link;
+  }
+  return result;
+}
 
 export type AcceptanceOperation = 'verify' | 'clear-checks';
 

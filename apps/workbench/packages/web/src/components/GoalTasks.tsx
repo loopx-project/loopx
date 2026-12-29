@@ -933,7 +933,7 @@ const sumHidden = (g: TaskGroup, kind: 'open' | 'done') => (kind === 'open' ? g.
 interface GoalTasksProps {
   token: string | undefined;
   goalId: string;
-  focusTask?: { todoId: string; role: TaskRole };
+  focusTask?: { todoId: string; role?: TaskRole; outcomeId?: string };
   /** Bump to reload the rows after a write. */
   refreshKey?: number;
   /** Existing writable binding for the explicit description/priority editor. */

@@ -484,6 +484,12 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
   const [draft, setDraft] = useState<HomeDraft>();
   const [draftEdits, setDraftEdits] = useState<Record<string, string>>({});
   const [focus, setFocus] = useState<HomeTarget>();
+  const host = getLoopxHostId();
+  const [focusReader, setFocusReader] = useState({ token, host });
+  if (focusReader.token !== token || focusReader.host !== host) {
+    setFocusReader({ token, host });
+    setFocus(undefined);
+  }
   const [sectionOpens, setSectionOpens] = useState<Partial<Record<GoalDetailTabId, number>>>({});
   if (surface.goalId !== goalId || surface.hostId !== hostId) {
     setSurface({ goalId, hostId, on: readSurfaceMode() });
@@ -652,7 +658,8 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
     { id: 'tasks', label: t('loopx.tabTasks'), open: section === 'tasks', body: (
       <GoalTasks key={JSON.stringify([hostId, goalId])} token={token} goalId={goalId} focusTask={focus?.task} refreshKey={snapshot.version} onOpenTaskSession={onOpenTaskSession} readOnly={goalTasksReadOnly(Boolean(bound), directReader, readOnlySession)}
         acceptanceObservation={goal?.acceptance?.goalId === goalId ? goal.acceptance : null}
-        onOpenAcceptanceOutcome={() => openFromHome('acceptance')}
+        onOpenAcceptanceOutcome={({ outcomeId, todoId }) => openFromHome('acceptance',
+          outcomeId ? { acceptance: { outcomeId, todoId } } : undefined)}
         editContext={machineAvailable && bound?.loopx?.goalId === goalId
           && (bound.loopx.permission === 'workspace_auto' || bound.loopx.permission === 'full_access') ? bound.id : null} allowMonitorRunNow={Boolean(token) && !goalStopped} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); selectDirectSection('reports'); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} />
     ) },
@@ -669,7 +676,8 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
       <GoalFiles token={token} goalId={goalId} threads={threads} onBrowse={onBrowseFiles} onOpenConversations={bound ? onOpenConversation : undefined} />
     ) },
     { id: 'acceptance', label: t('loopx.accept.title'), open: section === 'acceptance', body: (
-      goal?.goalId === goalId ? <GoalAcceptance key={goalId} token={token} goal={goal} focus={focus?.acceptance} readOnly={!bound && !localOwnerAuthenticated} onAskSteward={goalStopped ? undefined : onAskSteward} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>
+      goal?.goalId === goalId ? <GoalAcceptance key={JSON.stringify([hostId, goalId])} token={token} goal={goal} focus={focus?.acceptance}
+        onOpenTask={(todoId, outcomeId) => openFromHome('tasks', { task: { todoId, outcomeId } })} readOnly={!bound && !localOwnerAuthenticated} onAskSteward={goalStopped ? undefined : onAskSteward} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>
     ) },
     { id: 'research', label: t('loopx.tabResearch'), open: section === 'research', body: (
       <GoalResearch key={JSON.stringify([hostId, goalId])} machineAvailable={machineAvailable} token={token} goalId={goalId} goal={goal} />

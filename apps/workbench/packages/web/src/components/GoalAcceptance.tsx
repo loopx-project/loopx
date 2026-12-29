@@ -876,8 +876,11 @@ export function UnifiedVerifyTreeExplorer({
 }
 
 /** The write basis and the prepared plan, read together and refreshed while the page is open. */
-function useAcceptance(token: string | undefined, goalId: string) {
-  const [state, setState] = useState<{ readback: Readback | null; plan: PreparedPlan | null; planFailed?: boolean; failed: boolean }>({ readback: null, plan: null, failed: false });
+function useAcceptance(token: string | undefined, goalId: string, link?: Readback['confirmedLink']) {
+  const [state, setState] = useState<{
+    source?: Readback; requested?: Readback['confirmedLink']; readback: Readback | null;
+    plan: PreparedPlan | null; planFailed?: boolean; failed: boolean;
+  }>({ readback: null, plan: null, failed: false });
   const [nonce, setNonce] = useState(0);
   const arbiterRef = useRef(createAcceptanceTreeReadArbiter());
   const scope = `${token ?? ''}\0${goalId}`;
@@ -912,13 +915,14 @@ function useAcceptance(token: string | undefined, goalId: string) {
       const explicitEmptyClear = allowEmptyNextRead.current;
       allowEmptyNextRead.current = false;
       const [readResult, planResult] = await Promise.allSettled([
-        readAcceptance(token, goalId, controller.signal),
+        readAcceptance(token, goalId, controller.signal, link),
         readPreparedPlan(token, goalId, controller.signal),
       ]);
       if (!alive || controller.signal.aborted || scopeRef.current !== scope) return;
       if (readResult.status === 'fulfilled') {
         const incoming = readResult.value;
         setState(prev => ({
+          source: incoming, requested: link,
           readback: mergeAcceptanceReadback(prev.readback, incoming, {
             allowEmptyTree: explicitEmptyClear && arbiter.canClear(attempt),
             discardStaleRead: arbiter.actionChanged(attempt),
@@ -932,14 +936,14 @@ function useAcceptance(token: string | undefined, goalId: string) {
           ...prev,
           plan: null,
           planFailed: planResult.status === 'rejected',
-          failed: true,
+          failed: true, requested: link,
         }));
       }
       timer = setTimeout(() => void once(), REFRESH_MS);
     };
     void once();
     return () => { alive = false; clearTimeout(timer); controller.abort(); };
-  }, [token, goalId, nonce, scope, arbiter]);
+  }, [token, goalId, nonce, scope, arbiter, link]);
   return {
     ...state,
     reload: useCallback((options: { allowEmptyTree?: boolean } = {}) => {
@@ -958,10 +962,17 @@ const statusWord = (status: AcceptanceStatus) => t(`loopx.accept.status.${status
 type Pending = { kind: 'verify' | 'clear-checks' } | { kind: 'adopt' };
 
 /** The Goal's unified AcceptanceTree & owner check surface. */
-export function GoalAcceptance({ token, goal, readOnly = false, focus, onAskSteward }: {
+export function GoalAcceptance({ token, goal, readOnly = false, focus, onOpenTask, onAskSteward }: {
+  onOpenTask?: (todoId: string, outcomeId: string) => void;
   token: string | undefined; goal: LoopxGoal; readOnly?: boolean; focus?: HomeTarget['acceptance']; onAskSteward?: (draft: string) => void;
 }) {
-  const { readback, plan, planFailed, failed, reload, applyReadback, arbiter, scope, isCurrentScope } = useAcceptance(token, goal.goalId);
+  const link = focus && 'todoId' in focus ? focus : undefined;
+  const { source, requested, readback, plan, planFailed, failed, reload, applyReadback, arbiter, scope, isCurrentScope } =
+    useAcceptance(token, goal.goalId, link);
+  // A retained tree, cached observation or late response cannot confirm a new selection.
+  const confirmed = link && requested === link && !failed && source === readback && readback?.confirmedLink === link
+    && readback.contract?.outcomes.filter(row => row.id === link.outcomeId).length === 1 ? link : undefined;
+  const missing = link && requested === link && !confirmed;
   const observation: Observation | null = goal.acceptance?.goalId === goal.goalId ? goal.acceptance : null;
   const contract: Contract | null = readback?.contract ?? observation?.contract ?? null;
   const treeView = resolveAcceptanceTreeView(contract);
@@ -983,8 +994,8 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onAskStew
   useEffect(() => setPending(null), [readback?.providerRevision, plan?.proposalId, writable]);
   const checks = contract?.checks ?? null;
   const outcomeReqs = (contract?.outcomes ?? []).flatMap(o => o.requirements);
+  // Core projects each requirement in its outcome. Criterion IDs alone cannot identify a requirement.
   const ownCriteria = checks ? criterionStates(checks).filter(c => !outcomeReqs.some(r => r.id === c.id && r.description === c.description)) : [];
-  const outcomeStates = new Map(checks ? criterionStates(checks).map(c => [c.id, c.state]) : []);
 
   const beginWrite = () => {
     const writeScope = scope;
@@ -1104,12 +1115,15 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onAskStew
   const gapIndex = focus && 'gap' in focus ? gaps.findIndex(gap => JSON.stringify(gap) === JSON.stringify(focus.gap)) : -1;
   useEffect(() => {
     if (!focus) return;
-    const target = region.current?.querySelector<HTMLElement>('[tabindex="-1"]') ?? region.current;
+    if (link && !confirmed && !missing) return;
+    const target = region.current?.querySelector<HTMLElement>(link
+      ? '[data-linked-outcome-focus], [data-testid="outcome-link-missing"]' : '[tabindex="-1"]') ?? region.current;
     target?.focus({ preventScroll: true });
-    target?.scrollIntoView({ block: 'nearest' });
-  }, [focus, !!readback]);
+    target?.scrollIntoView({ block: link ? 'start' : 'nearest' });
+  }, [focus, !!readback, link, confirmed, missing]);
   const confirmText = pending?.kind === 'clear-checks' ? t('loopx.accept.clearConfirm') : t('loopx.accept.runConfirm');
   return <section ref={region} tabIndex={focus ? -1 : undefined} className="goal-acceptance" aria-label={t('loopx.accept.title')} aria-busy={busy}>
+    {missing && <p role="status" tabIndex={-1} data-testid="outcome-link-missing">{t('loopx.outcomes.linkMissing')}</p>}
     <div className="goal-acceptance-head">
       <h2>{t('loopx.accept.title')}</h2>
       {checks ? <span className={`goal-accept-chip is-${displayStatus(checks)}`}>{statusWord(displayStatus(checks))}</span> : null}
@@ -1154,10 +1168,16 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onAskStew
       />
     ) : null}
 
-    {contract?.outcomes.map(outcome => <div className="goal-accept-outcome" key={outcome.id}>
-      <p className="goal-accept-objective">{outcome.objective}</p>
+    {contract?.outcomes.map((outcome, index) => <div className="goal-accept-outcome" key={index + ':' + outcome.id}
+      data-testid={`goal-outcome-${outcome.id}`}>
+      <p className="goal-accept-objective" tabIndex={confirmed?.outcomeId === outcome.id ? -1 : undefined}
+        data-linked-outcome-focus={confirmed?.outcomeId === outcome.id || undefined}>{outcome.objective}</p>
+      {confirmed?.outcomeId === outcome.id && onOpenTask && (
+        <button type="button" className="goal-task-btn" data-testid="return-to-linked-task"
+          onClick={() => onOpenTask(confirmed.todoId, outcome.id)}>{t('loopx.outcomes.returnToTask')}</button>
+      )}
       <ul>{outcome.requirements.map(req => <li key={req.id} tabIndex={req.id === gateId ? -1 : undefined}>
-        <span className={`goal-accept-chip is-${checks ? (outcomeStates.get(req.id) ?? req.status) : req.status}`}>{statusWord(checks ? (outcomeStates.get(req.id) ?? req.status) : req.status)}</span>
+        <span className={`goal-accept-chip is-${req.status}`}>{statusWord(req.status)}</span>
         <span>{req.description}</span>
         {req.review ? <small>{t(`loopx.accept.review.${req.review.conclusion}`)}{req.review.note ? ` · ${req.review.note}` : ''}</small> : null}
       </li>)}</ul>
