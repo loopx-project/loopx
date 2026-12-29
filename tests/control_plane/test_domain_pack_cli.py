@@ -13,7 +13,9 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def _run_loopx(*args: str, env_override: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+def _run_loopx(
+    *args: str, env_override: dict[str, str] | None = None, cwd: Path = REPO_ROOT
+) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env["PYTHONPATH"] = str(REPO_ROOT)
     if env_override:
@@ -25,7 +27,7 @@ def _run_loopx(*args: str, env_override: dict[str, str] | None = None) -> subpro
             "import sys; from loopx.entrypoint import main; raise SystemExit(main(sys.argv[1:]))",
             *args,
         ],
-        cwd=str(REPO_ROOT),
+        cwd=cwd,
         env=env,
         text=True,
         encoding="utf-8",
@@ -182,34 +184,24 @@ def test_cli_domain_pack_init_validate_qualify_and_refuse_overwrite(
     assert overwrite_payload["ok"] is False
     assert "overwrite" in overwrite_payload["error"].lower()
 
-    # Validate materialized manifest via TypeScript manifest.ts.
-    validated = _run_loopx(
-        "domain-pack",
-        "validate",
-        "--manifest",
-        str(manifest_file),
-        "--format",
-        "json",
-    )
+    # Follow the generated instructions from the pack directory. The caller's
+    # project need not define LoopX's test extra or contain a LoopX checkout.
+    lines = (dest / "README.md").read_text(encoding="utf-8").splitlines()
+    validate = "loopx domain-pack validate --manifest manifest.json --format json"
+    qualify = "loopx domain-pack qualify --manifest manifest.json --offline-preview --format json"
+    assert validate in lines and qualify in lines
+    validated = _run_loopx(*validate.split()[1:], cwd=dest)
     assert validated.returncode == 0, validated.stderr
     val_payload = json.loads(validated.stdout)
     assert val_payload["ok"] is True
     assert val_payload["manifest_digest"] == exec_payload["manifest_digest"]
 
-    # Qualify with explicit --offline-preview labels synthetic observation honestly.
-    preview_qual = _run_loopx(
-        "domain-pack",
-        "qualify",
-        "--manifest",
-        str(manifest_file),
-        "--offline-preview",
-        "--format",
-        "json",
-    )
+    preview_qual = _run_loopx(*qualify.split()[1:], cwd=dest)
     assert preview_qual.returncode == 0, preview_qual.stderr
     qual_payload = json.loads(preview_qual.stdout)
     assert qual_payload["ok"] is True
     assert qual_payload["qualified"] is True
+    assert qual_payload["manifest_digest"] == val_payload["manifest_digest"]
     assert qual_payload["byoc_observation_mode"] == "synthetic_offline_preview"
     assert qual_payload["grants_goal_authority"] is False
     assert qual_payload["grants_merge_authority"] is False

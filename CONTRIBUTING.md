@@ -58,35 +58,44 @@ Small docs typo fixes and obviously safe cleanups can go straight to a PR.
 
 ### 5-Minute Neutral Quickstart (Standard Loop Packs)
 
-You can inspect, scaffold, validate, and run LoopX's three neutral Standard Loop
-Packs directly on the microkernel with zero Lark, chat-bot, or cloud-credential
-setup (requires Python 3.11+, `uv`, and Node.js 24 LTS `>=24.21.0`):
+From the LoopX repository root, use Bash, Git, Python 3.11+, `uv` and Node.js
+24 LTS (`>=24.21.0`). The three examples run locally without a chat account or
+cloud credentials. Allow five minutes after dependency setup.
 
 ```bash
 uv sync --extra test
+(
+  set -e
+  source .venv/bin/activate
+  loopx domain-pack list
+  loopx domain-pack show issue-fix
 
-# 1. List and inspect the three neutral Standard Loop Packs
-uv run --extra test loopx domain-pack list
-uv run --extra test loopx domain-pack show issue-fix
-
-# 2. Preview and scaffold a starter pack (dry-run by default; add --execute to write)
-uv run --extra test loopx domain-pack init issue-fix --destination /tmp/my-issue-pack --execute
-
-# 3. Validate and preview-qualify the manifest via TypeScript manifest.ts
-uv run --extra test loopx domain-pack validate --manifest /tmp/my-issue-pack/manifest.json --format json
-uv run --extra test loopx domain-pack qualify --manifest /tmp/my-issue-pack/manifest.json --offline-preview --format json
-
-# 4. Run each pack's bundled offline verification smoke locally
-uv run --extra test python examples/issue-fix-acceptance-loop-smoke.py
-uv run --extra test python examples/pr-review-command-smoke.py
-uv run --extra test python examples/ml-experiment-domain-pack-smoke.py
+  # Preview first. Only --execute writes the starter files.
+  pack=$(mktemp -d)
+  loopx domain-pack init issue-fix --destination "$pack"
+  loopx domain-pack init issue-fix --destination "$pack" --execute
+  cd "$pack"
+  loopx domain-pack validate --manifest manifest.json --format json
+  loopx domain-pack qualify --manifest manifest.json --offline-preview --format json
+)
 ```
 
-All three standard packs (`issue-fix`, `exact-head-pr-review`, and
-`long-horizon-ablation`) enforce `grants_goal_authority: false` and
-`grants_merge_authority: false`, keep optional private VerifyTree packs
-degradable for external contributors, and never require Lark or external chat
-extensions.
+Look for `manifest.json` and `README.md` in the displayed destination. Check
+that validation and qualification return the same `manifest_digest` and that
+`byoc_observation_mode` is `synthetic_offline_preview`. To try another pack,
+replace `issue-fix` with `exact-head-pr-review` or `long-horizon-ablation`.
+
+The preview checks the manifest without executing a workflow. Run the three
+template checks from the repository root. Each should exit with status zero.
+
+```bash
+PYTHONOPTIMIZE=0 uv run --extra test python examples/issue-fix-acceptance-loop-smoke.py
+PYTHONOPTIMIZE=0 uv run --extra test python examples/pr-review-command-smoke.py
+PYTHONOPTIMIZE=0 uv run --extra test python examples/ml-experiment-domain-pack-smoke.py
+```
+
+The templates grant no Goal or merge authority. Private VerifyTree packs
+are optional for contributors.
 
 ### Check New Semantic Vocabulary While Developing
 
