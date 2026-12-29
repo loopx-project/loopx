@@ -88,7 +88,7 @@ from .replan_rules import (
     FRONTIER_EXHAUSTED_MONITOR_TRIGGER as FRONTIER_EXHAUSTED_MONITOR_TRIGGER,
     TODO_SUCCESSION_GAP_TRIGGER as TODO_SUCCESSION_GAP_TRIGGER,
     _evaluate as _evaluate_frontier,
-    GoalFrontierReplanFacts,
+    GoalFrontierReplanFacts, ReceiptSources,
     build_rule_replan_obligation as build_rule_replan_obligation,
     evaluate_goal_frontier_replan_obligation,
     select_goal_frontier_replan_rule as select_goal_frontier_replan_rule,
@@ -435,7 +435,7 @@ def derive_goal_frontier_replan_obligation_from_summaries(
     acceptance_gaps: list[Payload] | None = None,
     monitor_lane_semantically_valid: bool = True,
     capability_obligation: Payload | None = None,
-    vision_settlement_query: bool = False,
+    receipt_sources: ReceiptSources | None = None,
     vision_acknowledgement: Payload | None = None,
     _frontier_counts: dict[str, int] | None = None,
     _idle_delegation_revision: str | None = None,
@@ -472,7 +472,11 @@ def derive_goal_frontier_replan_obligation_from_summaries(
         gap.get("agent_id") == agent_id and gap.get("frontier_revision") == _idle_delegation_revision
         for gap in delegations
     )
-    if delegations:
+    if receipt_sources is not None:
+        # A successor may have appeared since admission. Only reconstruct the
+        # original decision here, without changing live scheduling.
+        selectable_frontier_advancement = 0
+    elif delegations:
         runnable = todo_scoped_runnable_advancement_count(agent_todo_summary, agent_id=agent_id)
         if runnable is not None:
             selectable_frontier_advancement = runnable
@@ -485,7 +489,7 @@ def derive_goal_frontier_replan_obligation_from_summaries(
     gap_kinds = {gap.get("kind") for gap in compact_acceptance_gaps}
     successor_vision_required = bool(gap_kinds & {VISION_SUCCESSOR_GAP_TRIGGER, VISION_PROFILE_MISSING_TRIGGER})
     succession_gap_items = (
-        [] if vision_settlement_query else todo_succession_gap_items(agent_todo_summary, agent_id=agent_id)
+        [] if receipt_sources is not None else todo_succession_gap_items(agent_todo_summary, agent_id=agent_id)
     )
     long_chain_observation, long_chain_ack_decision = _evaluate_long_chain_with_rearm(
         agent_todo_summary=agent_todo_summary, agent_counts=agent_counts, frontier_counts=frontier_counts,
@@ -513,10 +517,7 @@ def derive_goal_frontier_replan_obligation_from_summaries(
             agent_advancement_count=agent_counts.get("advancement", 0),
             total_frontier_advancement=total_frontier_advancement,
             acceptance_gap_count=len(compact_acceptance_gaps),
-            # An already-admitted vision review may create its successor before
-            # writeback. Reconstruct its source only for exact receipt validation;
-            # this query never replaces the ordinary frontier decision.
-            selectable_frontier_advancement=0 if vision_settlement_query else selectable_frontier_advancement,
+            selectable_frontier_advancement=selectable_frontier_advancement,
             outcome_checkpoint_replan_required="vision_outcome_checkpoint_required" in gap_kinds,
             long_todo_chain_triggered=bool(
                 long_chain_observation is not None and long_chain_ack_decision is not None
@@ -536,6 +537,7 @@ def derive_goal_frontier_replan_obligation_from_summaries(
         agent_counts=agent_counts,
         future_schedule_present=future_schedule_present,
         compact_acceptance_gaps=compact_acceptance_gaps,
+        receipt_sources=receipt_sources,
         succession_gap_items=succession_gap_items,
         long_chain_observation=long_chain_observation,
         long_chain_ack_decision=long_chain_ack_decision,
@@ -645,28 +647,26 @@ def _reconstruct_receipt_bound_candidates(
             and acceptance_gaps and todo_lifecycle_settlement_obligation(live) is not None
         )
     ):
-        for source_ack_candidate in receipt_bound_replan_source_acks(
+        sources = receipt_bound_replan_source_acks(
             status_payload, goal_id=goal_id, agent_id=agent_id, recorded_before=receipt_bound_guard_recorded_at,
-        ):
+        )
+        if sources:
             source = derive_goal_frontier_replan_obligation_from_summaries(
                 user_todo_summary=user_todo_summary, agent_todo_summary=agent_todo_summary,
                 work_lane_contract=work_lane_contract, agent_id=agent_id,
                 existing_replan_obligation=None, agent_todo_source_items=agent_todo_source_items,
-                latest_replan_ack=source_ack_candidate, acceptance_gaps=acceptance_gaps,
-                vision_acknowledgement=_vision_gap_acknowledgement(
-                    acceptance_gaps, source_ack_candidate, unbound_vision_observed_at=unbound_vision_observed_at,
-                ),
-                vision_settlement_query=True, _frontier_counts=frontier_counts,
+                acceptance_gaps=acceptance_gaps, _frontier_counts=frontier_counts,
+                receipt_sources=ReceiptSources(receipt_bound_replan_obligation_id, sources,
+                                               unbound_vision_observed_at, now_utc_iso()),
             )
-            if _as_dict(source).get("obligation_id") == receipt_bound_replan_obligation_id:
-                source_ack = replan_successor_transition_ack(
-                    agent_todo_summary, agent_id=agent_id, replan_obligation=source,
-                    agent_todo_items=agent_todo_source_items,
-                )
+            if source is not None:
                 vision_candidate = {
-                    "obligation": source, "ack": source_ack, "reconstructed_vision_review": True,
+                    "obligation": source, "reconstructed_vision_review": True,
+                    "ack": replan_successor_transition_ack(
+                        agent_todo_summary, agent_id=agent_id, replan_obligation=source,
+                        agent_todo_items=agent_todo_source_items,
+                    ),
                 }
-                break
 
     lifecycle_candidate: Payload | None = None
     if receipt_bound_replan_obligation_id and receipt_bound_guard_recorded_at:

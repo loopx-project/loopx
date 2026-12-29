@@ -3673,3 +3673,55 @@ def test_best_effort_delivery_and_prune_failures_log_debug_diagnostics(
     captured_after = capsys.readouterr()
     assert captured_after.out == ""
     assert captured_after.err == ""
+
+
+@pytest.mark.parametrize("late_reference", [False, True])
+def test_resume_measures_pending_files_first_but_rechecks_prior_witnesses_before_reclaim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, late_reference: bool,
+) -> None:
+    from loopx.cli_commands import context_delivery_retention as retention
+
+    root = tmp_path / "context-delivery"
+    root.mkdir(mode=0o700)
+    now = time.time()
+    target = _make_dir(root, "decision-target", mtime=now - 200_000)
+    files = []
+    for index in range(8):
+        folder = _make_dir(root, f"recovery-{index}", mtime=now)
+        path = folder / "required-context.json"
+        _write_owned_json(path, {"pad": "x" * 400}, mtime=now)
+        files.append(path)
+
+    def sweep() -> None:
+        result = maybe_prune_context_delivery_root(
+            root, runtime_root=tmp_path, now=now, min_sweep_interval_seconds=0,
+            keep_recent_per_prefix=0, max_ref_scan_bytes_per_sweep=1100,
+            protected_names=frozenset({"recovery-0"}),
+        )
+        assert result.swept and not result.failed
+
+    sweep()
+    checkpoint = root / retention.RETENTION_REFSCAN_CHECKPOINT_NAME
+    previous = json.loads(checkpoint.read_bytes())["round_witnesses"]
+    assert set(previous) == {"recovery-0", "recovery-1"}
+    measured = set()
+    original = retention._measure_candidate_dir
+
+    def observe(path: Path, *, uid: int | None):
+        measured.add(path.name)
+        return original(path, uid=uid)
+
+    monkeypatch.setattr(retention, "_measure_candidate_dir", observe)
+    sweep()
+    assert measured.isdisjoint(previous)
+    assert set(previous) < set(json.loads(checkpoint.read_bytes())["round_witnesses"])
+    assert target.exists()
+    if late_reference:
+        _write_owned_json(files[0], {"decision_capture_path": str(target / "decision.json")}, mtime=now + 1)
+    for _ in range(6):
+        sweep()
+        if not checkpoint.exists():
+            break
+    assert not checkpoint.exists()
+    assert "recovery-0" in measured
+    assert target.exists() is late_reference

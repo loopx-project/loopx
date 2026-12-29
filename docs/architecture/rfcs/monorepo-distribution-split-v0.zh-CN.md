@@ -613,6 +613,28 @@ Todo 的内置 Codex 执行超时，尚未写入产物或消耗额度槽。新�
 `tests/test_core_distribution.py::test_installed_core_live_codex_recovery`。
 该用例需要 POSIX、已认证的 Codex 和临时工作区写权限，会消耗真实模型用量。
 
+**已安装 R1 恢复耗时样本。** 上述真实宿主用例在 `d1b3aed33b` 和 `037a4a49ea` 的 Core 2.4.10 上通过。
+下表单独测量本地路径，排除模型执行。两版 wheel 使用 `d1b3aed33b` 的同一个
+`test_installed_core_recovers_confirmed_result_after_process_loss[None-sqlite]` 用例。
+合成宿主结果落盘后强杀 CLI，删除适配器，验证缺少校验器时拒绝执行，再分别围绕
+每次 `_run` 测量按原键成功恢复及重放，包含进程启动、必要校验、存储和标准输出捕获。
+每组都要求仅调用一次宿主、结算一次，重放无副作用。
+
+环境为 Apple M3 Pro、macOS 27.3、Python 3.12.16 和 Node 24.24.0。两个独立安装环境
+交替先后顺序，使用新进程、热文件系统缓存，每次重建任务状态。丢弃一对预热后测量
+30 对，单位为毫秒，列出中位数 / 最近秩 p95。末列为各对差值（候选减基线）的中位数。
+
+| 操作 | fdb6b660f3 | d1b3aed33b | 配对差值 |
+| --- | ---: | ---: | ---: |
+| import | 16.7 / 18.3 | 16.6 / 21.2 | -0.1 |
+| help | 63.6 / 78.9 | 63.6 / 67.8 | -1.1 |
+| turn_help | 92.8 / 103.8 | 94.1 / 104.1 | -0.4 |
+| resume | 657.7 / 765.4 | 648.7 / 762.0 | -2.7 |
+| replay | 268.3 / 319.5 | 271.7 / 305.4 | +2.8 |
+
+前三行分别测量隔离 Python 导入 `loopx`、顶层 `--help` 和 `turn run-once --help`。
+这组无竞争的小状态 SQLite 样本无法证明性能提升、提供商成本、大状态尾延迟或 D6 预算。
+
 | 主张 | 测试或证据 | 要求结果 | 边界 / 排除 |
 | --- | --- | --- | --- |
 | 顶层模块数量不增长 | `tests/architecture/test_top_level_module_budget.py` | `len(loopx/*.py) > max_top_level_modules` 时失败 | 不评判模块质量 |

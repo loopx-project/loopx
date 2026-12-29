@@ -7,7 +7,7 @@ import type {JsonObject} from "../runtime_decode.ts";
 import {jsonObject} from "../runtime_decode.ts";
 import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 import {
-  awaitingScheduler, interruptedSchedulerRead, pendingReviewWrite, recoverableWrite, unpreparedWrite,
+  awaitingScheduler, beforeSpend, interruptedTurnSpend, interruptedSchedulerRead, pendingReviewWrite, recoverableWrite, unpreparedWrite,
   matchesOriginalTask, preparedSpend, preparedWriteback, reachedSpend, reachedWriteback,
 } from "../turn_driver/turn_journal_effect_readback.ts";
 import {BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN} from "../content_digest.ts";
@@ -44,8 +44,10 @@ function spendConflict(code: unknown): boolean {
 /** Chat retains the first failure. Only the latest journal can prove that
  * recovery itself hit a pre-write refusal, rather than a budget or IO failure. */
 function retryableDebit(facts: JsonObject, failure: JsonObject, inspection: JsonObject, ref: string): boolean {
-  if (!spendConflict(failure.error_code) || failure.result_kind !== "quota_spend_failed" || facts.attempt !== null) return false;
+  const fromWrite = failure.result_kind === "writeback_failed" && failure.error_code === "quota_canonical_source_changed";
+  if (facts.attempt !== null || !(fromWrite || failure.result_kind === "quota_spend_failed" && spendConflict(failure.error_code))) return false;
   const last = inspection.last_recovery, refusal = jsonObject(facts.spend_refusal);
+  if (fromWrite && last === null) return false;
   if (last === null && failure.error_code === "index_digest_conflict" && refusal?.error_code === undefined) {
     return true; // Original index conflicts predate journalled refusal details.
   }
@@ -53,7 +55,8 @@ function retryableDebit(facts: JsonObject, failure: JsonObject, inspection: Json
       || refusal.effect_ref !== ref || !spendConflict(refusal.error_code)) return false;
   if (last === null) return refusal.error_code === failure.error_code;
   const planned = jsonObject(jsonObject(last)?.planned), actual = jsonObject(jsonObject(last)?.actual);
-  return planned?.action === "continue" && planned.retry_failed === true && planned.resume_from === "quota_spend"
+  return planned?.action === "continue" && planned.retry_failed === true
+    && (planned.resume_from === "quota_spend" || fromWrite && planned.resume_from === "durable_writeback")
     && planned.reinvoke_host === false && actual?.status === "finished" && actual.journal_status === "failed"
     && actual.host_invoked === false;
 }
@@ -175,40 +178,64 @@ export function recoverableProgress(
   // observations, the bound effect and durable readback must agree below.
   const prepared = interruptedWrite && (lockTimeout || failure.error_code == null
     || failure.error_code === "request_too_large");
-  if (replan && interrupted) {
-    return currentReview && validation.validator_kind === "callback"
-      && journal.result_kind === journal.host_result_kind
-      && pendingReviewWrite(failure, inspection, facts, bound.effect_id) ? {retry_spend: true} : null;
+  const spendInterrupted = observed && preparedSpend(original);
+  // After writeback the original effect owns settlement. A fresh review
+  // preview cannot authorize or replace that debit.
+  const interruptedDebit = replan && lockTimeout && spendInterrupted
+    && journal.result_kind === journal.host_result_kind
+    && (preparedSpend(inspection) || awaitingScheduler(inspection));
+  if (replan && validation.validator_kind !== "callback") return null;
+  if (!replan && (bound?.binding_kind !== "todo" || typeof identity.todo_id !== "string"
+      || !matchesOriginalTask(identity.todo_id, request, failure, prior._automatic_continuation)
+      || selected?.todo_id !== identity.todo_id || selected.agent_id !== actor.agent_id)) return null;
+
+  // With no debit attempt, only the original Turn may reacquire authority.
+  // Never treat a prepared or ambiguous debit as a first attempt.
+  if (original && interruptedTurnSpend(failure, original)) {
+    return prior._automatic_continuation === true && facts.later === undefined
+      && journal.result_kind === (replan ? "replan_required" : "validated_progress")
+      && journal.host_result_kind === journal.result_kind && beforeSpend(inspection)
+      && inspection.last_recovery === null && facts.attempt === null && facts.writeback_confirmed === true
+      && facts.pending_spend === true && isDeepStrictEqual(facts.spend_run, {}) && (!replan || facts.settled === false)
+      ? {retry_spend: true} : null;
   }
-  if (replan) {
+  if (replan && interrupted) {
+    if (!interruptedDebit) {
+      return currentReview && journal.result_kind === journal.host_result_kind
+        && pendingReviewWrite(failure, inspection, facts, bound.effect_id) ? {retry_spend: true} : null;
+    }
+  } else if (replan) {
     const effects = jsonObject(failure.effects), receipt = jsonObject(facts.receipt);
     const source = jsonObject(receipt?.lineage);
-    if (validation.validator_kind !== "callback"
-        || !spendConflict(failure.error_code)
+    if (!spendConflict(failure.error_code)
         || failure.result_kind !== "quota_spend_failed"
         || failure.replayed !== false || failure.quota_slot_spend_count !== 0 || effects?.host_invoked !== true
         || effects.state_written !== true || effects.quota_spent !== false || effects.scheduler_acknowledged !== false
         || receipt?.turn_key !== key || receipt.failed_phase !== "quota_spend"
         || receipt.settlement_effect_id !== bound.effect_id || source?.replan_obligation_id !== bound.replan_obligation_id
         || source.todo_id !== "" || source.goal_id !== actor.goal_id || source.agent_id !== actor.agent_id) return null;
-  } else if (bound?.binding_kind !== "todo" || typeof identity.todo_id !== "string"
-      || !matchesOriginalTask(identity.todo_id, request, failure, prior._automatic_continuation)
-      || selected?.todo_id !== identity.todo_id || selected.agent_id !== actor.agent_id) return null;
+  }
 
-  const spendInterrupted = observed && preparedSpend(original);
   const schedulerRead = interruptedSchedulerRead(failure);
-  // The host succeeded. Match the failed phase in both observations before
-  // rechecking its receipt and, for a write, the original lease generation.
+  // Chat records the original failure. A continuation can finish the write
+  // and then lose the debit race. Validate each phase against its own record.
   const rejected = observed && rejectedSettlement(failure, original);
+  // A completed Todo has left the runnable set. Its recorded work still
+  // owns the rejected debit, never another validation or writeback.
+  const completionDebit = journal.host_result_kind === "validated_completion"
+    && rejected && prior._automatic_continuation === true && failure.result_kind === "quota_spend_failed"
+    && spendConflict(failure.error_code) && jsonObject(journal.completion)?.todo_id === identity.todo_id;
+  const paidCompletion = completionDebit && journal.status === "committed"
+    && journal.result_kind === "validated_completion" && recorded.quota_spent === true;
   const retry = rejected && prior._automatic_continuation === true
-    && journal.result_kind === failure.result_kind && (replan || journal.host_result_kind === "validated_progress")
-    && rejectedSettlement(failure, inspection) && inspection.replay_legal === true;
+    && (replan || journal.host_result_kind === "validated_progress" || completionDebit && journal.result_kind === failure.result_kind)
+    && rejectedSettlement(journal, inspection) && inspection.replay_legal === true;
   const spendRef = bound.effect_id + "#quota_spend";
-  const debitRace = retry && retryableDebit(facts, failure, inspection, spendRef);
+  const debitRace = retry && journal.result_kind === "quota_spend_failed" && retryableDebit(facts, failure, inspection, spendRef);
   const staleWrite = facts.pending_writeback === true && facts.later === undefined && (
     (interrupted && unpreparedWrite(failure, inspection, facts) && prior._automatic_continuation === true && journal.result_kind === "validated_progress"
       && journal.host_result_kind === journal.result_kind)
-    || (retry && inspection.last_recovery === null && failure.error_code === "quota_canonical_source_changed"
+    || (retry && journal.result_kind === "writeback_failed" && inspection.last_recovery === null && failure.error_code === "quota_canonical_source_changed"
       && failure.result_kind === "writeback_failed" && facts.writeback_attempt === null));
   // A repair is a validated request for further work, never a completed task.
   // Expiry alone says nothing about delivery. Require the same original prepared
@@ -220,15 +247,16 @@ export function recoverableProgress(
   // After a successful debit the failure receipt has been superseded.
   // Only the scheduler handoff can still be due on that original identity.
   const paidReview = replan && rejected && journal.result_kind === "replan_required" && awaitingScheduler(inspection);
-  if (replan && !paidReview && !(debitRace && facts.original_receipt === true)) return null;
-  if (!debitRace && !staleWrite && !repair && !paidReview && (journal.result_kind !== "validated_progress"
+  if (replan) {
+    if (!interruptedDebit && !paidReview && !(debitRace && facts.original_receipt === true)) return null;
+  } else if (!debitRace && !staleWrite && !repair && !paidCompletion && (journal.result_kind !== "validated_progress"
       || !(leaseFailure || prepared || schedulerRead || spendInterrupted
         || journal.status === "committed" && rejected && failure.result_kind === "quota_spend_failed"))) return null;
 
   const displaced = facts.later !== undefined;
-  // Only a scheduler acknowledgement may follow an interrupted choice across
-  // other replies. Compare against the verified selection, never the null offer.
-  if (displaced && ((request.advancement_choices !== undefined && !schedulerRead)
+  // A completed choice needs only accounting or publication. Compare
+  // intervening receipts to its verified selection, never the null offer.
+  if (displaced && ((request.advancement_choices !== undefined && !schedulerRead && !completionDebit)
       || !independentReplies(facts.later, prior, actor, request.host, identity.todo_id))) return null;
 
   // A crash between settlement and Chat publication needs no new execution lease.
@@ -256,14 +284,14 @@ export function recoverableProgress(
   if (debitRace || preparedSpend(inspection)) {
     const attempt = jsonObject(facts.attempt);
     if (facts.writeback_confirmed !== true) return null;
-    const pending = !displaced && isDeepStrictEqual(run, {}) && facts.pending_spend === true;
-    if (debitRace) {
-      // A native guard can settle the same replan before the managed wake.
-      // Confirm its debit under the Turn lock without calling the provider.
-      if (replan && facts.settled === true) return paid && facts.pending_spend === false ? {} : null;
-      return pending ? {retry_spend: true} : null;
+    const pending = (!displaced || completionDebit) && isDeepStrictEqual(run, {}) && facts.pending_spend === true;
+    if (!debitRace && (attempt?.status !== "prepared" || attempt.effect_ref !== spendRef)) return null;
+    // A native guard can settle the same replan before the managed wake.
+    // Confirm its debit under the Turn lock without calling the provider.
+    if (replan && (paid || facts.settled !== false)) {
+      return paid && facts.settled === true && facts.pending_spend === false ? {} : null;
     }
-    if (attempt?.status !== "prepared" || attempt.effect_ref !== spendRef) return null;
+    if (debitRace) return pending ? {retry_spend: true} : null;
     if (paid) return {};
     // A lock timeout before the original debit differs from an ambiguous
     // provider reply. Only the journal may resolve the prepared effect again.
