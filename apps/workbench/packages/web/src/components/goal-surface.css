@@ -1166,6 +1166,10 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
   display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 9px 11px;
   cursor: pointer; list-style: none; font-size: 13px; line-height: 1.45;
 }
+.goal-outcome-summary[data-linked-outcome-focus] { scroll-margin-block-start: 12px; }
+.goal-outcome-summary[data-linked-outcome-focus]:focus {
+  outline: 2px solid var(--gs-note-ink); outline-offset: -2px; border-radius: var(--radius-sm);
+}
 .goal-outcome-summary::-webkit-details-marker { display: none; }
 .goal-outcome-title { flex: 1 1 200px; min-width: 0; font-weight: 550; color: var(--gs-ink); overflow-wrap: anywhere; }
 .goal-outcome-badges { min-width: 0; max-width: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-inline-start: auto; }

@@ -24,8 +24,8 @@ function gateTarget(gate: ProjectedGate): Pick<HomeTarget, 'acceptance'> {
 }
 
 export interface HomeTarget {
-  task?: { todoId: string; role?: TodoDetail['role'] };
-  acceptance?: RequirementTarget | { gateId: string } | { ownerId: string } | { gap: Gap };
+  task?: { todoId: string; outcomeId?: string; role?: TodoDetail['role'] };
+  acceptance?: RequirementTarget | { gateId: string } | { ownerId: string } | { gap: Gap } | { outcomeId: string; todoId: string };
 }
 
 export interface GoalPulseTurn {
