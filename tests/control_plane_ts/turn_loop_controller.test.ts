@@ -619,6 +619,23 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
   delete direct.agent_selection;
   const stop = "2026-01-02T03:04:05Z", due = Date.parse(stop) + 180000;
   const observed = {...proof, target: "old", stop, observed_at_ms: due, automatic: true, bound_todo: identity.todo_id};
+  const laterProgress = paidProgress("later-progress");
+  const laterRun = {...laterProgress, ok: true, dry_run: false, replayed: false, execution_mode: "isolated-headless",
+    effects: {...laterProgress.effects, host_invoked: true}};
+  const afterChoice = (patch: JsonObject) => controllerRequest({
+    operation: "direct_progress", actor: identity, todo_id: identity.todo_id, execution: waiting, progress: laterRun,
+    stop_observation: observed, indexed: true, source: "old", target: "old", stop, start: "2026-01-02T03:08:00Z",
+    end: "2026-01-02T03:09:00Z", upper: "2026-01-02T03:10:00Z", ...patch,
+  }).value;
+  assert.deepEqual(afterChoice({}), {eligible: true});
+  for (const invalid of [
+    {progress: {...laterRun, replayed: true}}, {start: stop}, {execution: direct},
+    {progress: {...laterRun, receipt: {...laterRun.receipt, turn_key: receipt.turn_key}}},
+    {progress: {...laterRun, receipt: {...laterRun.receipt, lineage: {...identity, todo_id: "other"}}}},
+    {stop_observation: {...observed, request_instance: "other"}},
+    {stop_observation: {...observed, inspection: {...inspection, owner_matches: false}}},
+    {execution: {...waiting, turn_start_capability_hook_dispatch: {...dispatch, uncertain_local_effects: true}}},
+  ]) assert.deepEqual(afterChoice(invalid), {eligible: false});
   const interruptedFacts = {journal_consistent: true, journal_status: "in_progress", completed_phases: [],
     recorded_effects: {...zero, host_invoked: null}, recovery_decision: {reason: "host_outcome_unknown",
       action: "blocked", reinvoke_host: false, resume_from: "host_execute", can_continue: false}};

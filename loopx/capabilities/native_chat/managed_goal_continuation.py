@@ -563,7 +563,7 @@ def _next_advancement(
         slot = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{slots[i]}" if slots[i] else base
         substituted = reviewed = False
         if choices and controller is not None and (
-            result is None or (max_turns is None and result.get("result_kind") == "repair_required")
+            result is None or (max_turns is None and result.get("result_kind") in ("repair_required", "wait"))
         ):
             later = progress_after_failed_choice(controller, store, actor, choices, slot, turn, following, index=index)
             if later:
