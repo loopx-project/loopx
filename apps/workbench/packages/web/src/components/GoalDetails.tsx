@@ -667,7 +667,8 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
       <GoalFiles token={token} goalId={goalId} threads={threads} onBrowse={onBrowseFiles} onOpenConversations={bound ? onOpenConversation : undefined} />
     ) },
     { id: 'acceptance', label: t('loopx.accept.title'), open: section === 'acceptance', body: (
-      goal?.goalId === goalId ? <GoalAcceptance key={goalId} token={token} goal={goal} focus={focus?.acceptance} readOnly={!bound && !localOwnerAuthenticated} onAskSteward={goalStopped ? undefined : onAskSteward} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>
+      goal?.goalId === goalId ? <GoalAcceptance key={JSON.stringify([hostId, goalId])} token={token} goal={goal} focus={focus?.acceptance}
+        onOpenTask={todoId => openFromHome('tasks', { task: { todoId } })} readOnly={!bound && !localOwnerAuthenticated} onAskSteward={goalStopped ? undefined : onAskSteward} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>
     ) },
     { id: 'research', label: t('loopx.tabResearch'), open: section === 'research', body: (
       <GoalResearch key={JSON.stringify([hostId, goalId])} machineAvailable={machineAvailable} token={token} goalId={goalId} goal={goal} />

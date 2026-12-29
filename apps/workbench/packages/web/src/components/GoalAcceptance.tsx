@@ -896,7 +896,7 @@ export function UnifiedVerifyTreeExplorer({
 
 /** The write basis and the prepared plan, read together and refreshed while the page is open. */
 function useAcceptance(token: string | undefined, goalId: string) {
-  const [state, setState] = useState<{ readback: Readback | null; plan: PreparedPlan | null; planFailed?: boolean; failed: boolean }>({ readback: null, plan: null, failed: false });
+  const [state, setState] = useState<{ source?: Readback; readback: Readback | null; plan: PreparedPlan | null; planFailed?: boolean; failed: boolean }>({ readback: null, plan: null, failed: false });
   const [nonce, setNonce] = useState(0);
   const arbiterRef = useRef(createAcceptanceTreeReadArbiter());
   const scope = `${token ?? ''}\0${goalId}`;
@@ -911,6 +911,7 @@ function useAcceptance(token: string | undefined, goalId: string) {
   const applyReadback = useCallback((incoming: Readback) => {
     setState(prev => ({
       ...prev,
+      source: incoming,
       readback: mergeAcceptanceReadback(prev.readback, incoming),
       failed: false,
     }));
@@ -938,6 +939,7 @@ function useAcceptance(token: string | undefined, goalId: string) {
       if (readResult.status === 'fulfilled') {
         const incoming = readResult.value;
         setState(prev => ({
+          source: incoming,
           readback: mergeAcceptanceReadback(prev.readback, incoming, {
             allowEmptyTree: explicitEmptyClear && arbiter.canClear(attempt),
             discardStaleRead: arbiter.actionChanged(attempt),
@@ -961,6 +963,9 @@ function useAcceptance(token: string | undefined, goalId: string) {
   }, [token, goalId, nonce, scope, arbiter]);
   return {
     ...state,
+    // Retained history can explain an older check, but cannot supply live navigation.
+    canNavigate: initializedScopeRef.current === scope && !state.failed
+      && !!state.source?.providerRevision.trim() && state.source === state.readback,
     reload: useCallback((options: { allowEmptyTree?: boolean } = {}) => {
       allowEmptyNextRead.current = options.allowEmptyTree === true;
       setNonce(n => n + 1);
@@ -977,10 +982,11 @@ const statusWord = (status: AcceptanceStatus) => t(`loopx.accept.status.${status
 type Pending = { kind: 'verify' | 'clear-checks' } | { kind: 'adopt' };
 
 /** The Goal's unified AcceptanceTree & owner check surface. */
-export function GoalAcceptance({ token, goal, readOnly = false, focus, onAskSteward }: {
+export function GoalAcceptance({ token, goal, readOnly = false, focus, onOpenTask, onAskSteward }: {
+  onOpenTask?: (todoId: string) => void;
   token: string | undefined; goal: LoopxGoal; readOnly?: boolean; focus?: HomeTarget['acceptance']; onAskSteward?: (draft: string) => void;
 }) {
-  const { readback, plan, planFailed, failed, reload, applyReadback, arbiter, scope, isCurrentScope } = useAcceptance(token, goal.goalId);
+  const { canNavigate, readback, plan, planFailed, failed, reload, applyReadback, arbiter, scope, isCurrentScope } = useAcceptance(token, goal.goalId);
   const observation: Observation | null = goal.acceptance?.goalId === goal.goalId ? goal.acceptance : null;
   const contract: Contract | null = readback?.contract ?? (observation?.coverage === 'unavailable' ? null : observation?.contract ?? null);
   const treeView = resolveAcceptanceTreeView(contract);
@@ -1173,7 +1179,8 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onAskStew
     ) : null}
 
     {contract && contract.outcomes.length > 0 ? (
-      <GoalOutcomesTree outcomes={contract.outcomes} focusGateId={gateId} />
+      <GoalOutcomesTree outcomes={contract.outcomes} focusGateId={gateId}
+        onOpenTask={canNavigate && contract === readback?.contract ? onOpenTask : undefined} />
     ) : null}
 
     {plan ? <div className="goal-accept-plan">

@@ -344,18 +344,16 @@ export function GoalTodoInspector({
     });
   };
 
-  const detail = detailState
-    && detailState.scopeKey === scopeKey
-    && detailState.selectionEpoch === selectionEpoch
-    && detailState.data.todoId === todoId
-    && (!role || detailState.data.role === role)
-    ? detailState.data
-    : null;
-  const error = errorState
-    && errorState.scopeKey === scopeKey
-    && errorState.selectionEpoch === selectionEpoch
+  const received = detailState?.scopeKey === scopeKey && detailState.selectionEpoch === selectionEpoch
+    ? detailState.data : null;
+  // A link without a role relies on Core to resolve the task in this Goal.
+  const requireGoal = !role || Boolean(received?.goalId);
+  const mismatch = received && (received.todoId !== todoId || (role && received.role !== role)
+    || (requireGoal && received.goalId !== goalId));
+  const detail = mismatch ? null : received;
+  const error = errorState?.scopeKey === scopeKey && errorState.selectionEpoch === selectionEpoch
     ? errorState.message
-    : null;
+    : mismatch ? t('loopx.outcomes.taskMismatch') : null;
   const pending = pendingState
     && pendingState.scopeKey === scopeKey
     && pendingState.selectionEpoch === selectionEpoch

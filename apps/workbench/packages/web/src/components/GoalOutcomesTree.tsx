@@ -10,7 +10,7 @@ import {
   type OutcomeRequirement,
   type VerificationLayer,
 } from '../loopx/acceptance';
-import { IconAlertTriangle, IconCheckCircle, IconChevron, IconSearch } from './icons';
+import { IconAlertTriangle, IconArrowRight, IconCheckCircle, IconChevron, IconSearch } from './icons';
 
 export interface GoalOutcomesTreeProps {
   outcomes: readonly Outcome[];
@@ -134,9 +134,13 @@ function OutcomeRow({ outcome, focusGateId, onOpenTask }:
             <div className="goal-outcome-task-chips">
               {links.map(id => {
                 const status = work.get(id);
-                const label = <><code>{id}</code>{status && <span>{status}</span>}</>;
-                return status && onOpenTask
-                  ? <button key={id} type="button" className="goal-outcome-task-chip" onClick={() => onOpenTask(id)}>{label}</button>
+                const known = status === 'open' || status === 'blocked' || status === 'deferred' || status === 'done';
+                const label = <><code>{id}</code>{known && <span>{t(`loopx.tasks.state.${status}`)}</span>}</>;
+                return onOpenTask
+                  ? <button key={id} type="button" className="goal-outcome-task-chip"
+                      title={t('loopx.dispatch.openTask', id)} onClick={() => onOpenTask(id)}>
+                      {label}<IconArrowRight size={14} />
+                    </button>
                   : <span key={id} className="goal-outcome-task-chip">{label}</span>;
               })}
             </div>

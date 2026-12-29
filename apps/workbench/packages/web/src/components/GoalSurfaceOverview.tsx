@@ -456,7 +456,7 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
         outcomes={outcomes}
         compact
         onOpenAcceptance={() => onOpen('acceptance')}
-        onOpenTask={todoId => onOpen('tasks', { task: { todoId, role: 'agent' } })}
+        onOpenTask={todoId => onOpen('tasks', { task: { todoId } })}
       />
     )}
     <GoalDispatchOverview {...reader} goalId={goal.goalId} detail={detail} />

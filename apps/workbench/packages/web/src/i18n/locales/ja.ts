@@ -6298,6 +6298,7 @@ export const ja: Messages = {
   'loopx.outcomes.verifiedGroup': (count: number) => `検証済みの成果（${count}）`,
   'loopx.outcomes.filterByTodoLabel': 'タスク ID から関連成果を逆引き',
   'loopx.outcomes.filterByTodoPlaceholder': 'タスク ID で逆引き（例: todo_...）',
+  'loopx.outcomes.taskMismatch': 'このタスクが現在の目標に属することを確認できません。再試行してください。',
   'loopx.outcomes.filterEmpty': (query: string) => `タスク「${query}」に紐づく成果はありません。`,
   'a2ui.trend.singlePoint': (value: string) => `単一計測値（${value}）— トレンド図の描画には2点以上の計測が必要です。`,
   'a2ui.metric.technicalDetails': '技術メタデータとハッシュ',
