@@ -38,6 +38,7 @@
   "quota.selected_todo.project",
   "quota.stall_repair.evaluate",
   "turn.controller",
+  "turn_driver.subagent_topology.project",
   "goal.checkpoint_read_context.resolve",
   "goal.checkpoint_read_context.commit",
   "goal.checkpoint_read_context.inspect_replay",
