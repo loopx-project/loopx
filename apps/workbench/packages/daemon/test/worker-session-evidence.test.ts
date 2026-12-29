@@ -40,3 +40,17 @@ test('rejects mixed sessions even when the foreign row would be outside the cap'
   assert.deepEqual(selectEvidence('', []), []);
   assert.throws(() => selectEvidence('', [...noise, { ...row(1, ''), session_ref: 'other' }]), /single authorized/);
 });
+
+for (const [query, match, noise] of [
+  ['quota ledger receipt', 'quota ledger receipt retained', 'unrelated record'],
+  ['配额扣费回执', '配额扣费回执已经留存', '无关记录'],
+]) {
+  test(`keeps a matching early receipt before a recent tail: ${query}`, () => {
+    const first = row(1, match);
+    const tail = Array.from({ length: 5 }, (_, i) => row(i + 2, noise));
+    const selected = selectEvidence(query, [first, ...tail]);
+    assert.equal(selected.length, 5);
+    assert.equal(selected[0], first);
+    assert.deepEqual(selectEvidence(query, [row(1, noise), ...tail]), tail);
+  });
+}

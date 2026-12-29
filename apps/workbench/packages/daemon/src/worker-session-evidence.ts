@@ -8,8 +8,15 @@ const stopWords = new Set([
   'return', 'target', 'choose', 'evidence', 'one',
 ]);
 
-function terms(text: string) {
-  return new Set((text.toLowerCase().match(/[a-z0-9]{3,}/g) ?? []).filter(word => !stopWords.has(word)));
+export function evidenceTerms(text: string, purpose: 'rank' | 'slice' = 'rank') {
+  const words = text.toLowerCase().match(purpose === 'slice' ? /[a-z0-9_]{4,}/g : /[a-z0-9]{3,}/g) ?? [];
+  const terms = new Set(words.filter(word => purpose === 'slice' || !stopWords.has(word)));
+  // Overlapping Han pairs work without an ICU dictionary. Never bridge punctuation.
+  for (const run of text.match(/\p{Script=Han}{2,}/gu) ?? []) {
+    const chars = [...run];
+    for (let i = 1; i < chars.length; i++) terms.add(chars[i - 1] + chars[i]);
+  }
+  return terms;
 }
 
 // Rank only within a caller-authorized page. Text contributes relevance, never authority.
@@ -18,11 +25,11 @@ export function selectEvidence<T extends Row>(question: string, page: readonly T
     throw new Error('Expected a single authorized session');
   }
   const rows = [...page].sort((a, b) => a.turn_index - b.turn_index);
-  const query = terms(question);
+  const query = evidenceTerms(question);
   const occurrences = new Map<string, number[]>();
   const scores = rows.map((row, i) => {
     const text = row.compact_summary;
-    const matches = [...terms(text)].filter(word => query.has(word));
+    const matches = [...evidenceTerms(text)].filter(word => query.has(word));
     if (matches.length >= 2) {
       const key = text.trim();
       const positions = occurrences.get(key) ?? [];

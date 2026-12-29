@@ -2865,9 +2865,10 @@ test('auto_short skips ordinary turns and clears a repeated failure after recove
 test('auto_short expands only relevant clipped bodies, once, with exact references', async () => {
   const { autoShortEvidence } = await import('../src/worker-session-auto-short.js');
   const sessionRef = opaqueSessionRef('prior');
-  const preview = 'checksum ' + 'x'.repeat(171);
+  const preview = 'checksum 配额扣费回执已经留存 ' + 'x'.repeat(155);
   for (const [clipped, question, mismatch, expected] of [
     [false, 'checksum', false, 1], [true, 'unrelated', false, 1],
+    [true, '配额扣费回执', false, 2], [true, '扣，费', false, 1],
     [true, 'checksum', true, 2], [true, 'checksum', false, 2],
   ] as const) {
     let calls = 0;

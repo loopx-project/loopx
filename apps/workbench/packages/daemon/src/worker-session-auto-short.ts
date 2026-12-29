@@ -1,4 +1,4 @@
-import { selectEvidence } from './worker-session-evidence.js';
+import { evidenceTerms, selectEvidence } from './worker-session-evidence.js';
 import { isValidOpaqueSessionRef, type WorkerSessionRetrievalResponse } from './worker-session-retrieval.js';
 
 /** The caller pins one authorized edge and its cutoff for both operations. */
@@ -20,9 +20,9 @@ export function autoShortEvidence(
   if (!chosen.length) return [];
 
   // Receipt-level index/page limits say nothing about an individual excerpt.
-  const terms = new Set(question.toLowerCase().match(/[a-z0-9_]{4,}/g));
+  const terms = evidenceTerms(question, 'slice');
   const anchor = chosen.find(row => row.truncated === true &&
-    (row.compact_summary.toLowerCase().match(/[a-z0-9_]{4,}/g) ?? []).some(term => terms.has(term)));
+    [...evidenceTerms(row.compact_summary, 'slice')].some(term => terms.has(term)));
   let expanded = '';
   if (anchor) {
     const result = retrieve({ ...request, operation: 'read_slice', eventRef: anchor.event_ref, offset: 0, maxChars: 420 });
