@@ -599,7 +599,10 @@ def append_rollout_event_once(
     event_id = str(payload.get("event_id") or "").strip()
     if not event_id:
         raise ValueError("rollout event_id is required")
-    turn_receipt = payload.get("event_kind") in ("quota_spend", "quota_should_run")
+    kind = payload.get("event_kind")
+    turn_receipt = kind in ("quota_spend", "quota_should_run") or (
+        "run_id" in fields and kind in ("refresh_state", "todo_complete")
+    )
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with exclusive_cross_runtime_file_lock(
         log_path, operation="append_rollout_event_once"
