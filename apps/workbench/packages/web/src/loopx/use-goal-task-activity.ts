@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { getLoopxHostId } from './host-url';
-import { fetchGoalTasks, fetchGoalTaskSessions, type GoalTaskSession, type GoalTasks } from './tasks';
+import { fetchGoalTasks, fetchGoalTaskSessions, taskAccessDenied, type GoalTaskSession, type GoalTasks } from './tasks';
 import { buildCoreTaskDispatches, type CoreTaskDispatch } from './goal-dispatch-activity';
 
 const POLL_MS = 8000;
@@ -31,21 +31,22 @@ export function useGoalTaskActivity({
   failurePollMs?: number;
 }) {
   const hostId = getLoopxHostId();
+  // An opaque scope also distinguishes returning to the same viewer after a switch.
+  const key = useMemo(() => ({ hostId, goalId }), [hostId, goalId, token, enabled, includeTasks]);
   const [state, setState] = useState<{
-    key: string;
+    key: typeof key;
     tasks: GoalTasks | null;
     sessions: GoalTaskSession[];
     taskDispatches: CoreTaskDispatch[];
     observedAt: string | null;
     sessionsLoaded: boolean;
     sessionsError: boolean;
-  }>({ key: '', tasks: null, sessions: [], taskDispatches: [], observedAt: null, sessionsLoaded: false, sessionsError: false });
+  }>({ key, tasks: null, sessions: [], taskDispatches: [], observedAt: null, sessionsLoaded: false, sessionsError: false });
   const stateRef = useRef(state);
   stateRef.current = state;
 
   useEffect(() => {
     if (!enabled || !goalId) return;
-    const key = JSON.stringify([hostId, goalId]);
     let alive = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let controller: AbortController | null = null;
@@ -61,7 +62,9 @@ export function useGoalTaskActivity({
         fetchGoalTaskSessions(token, goalId, { signal: current.signal, hostId }),
       ]);
       if (!alive || current.signal.aborted || getLoopxHostId() !== hostId) return;
-      const previous = stateRef.current.key === key ? stateRef.current : null;
+      const denied = [tasksResult, sessionsResult].some(result =>
+        result.status === 'rejected' && taskAccessDenied(result.reason));
+      const previous = !denied && stateRef.current.key === key ? stateRef.current : null;
       const tasks = includeTasks
         ? tasksResult.status === 'fulfilled' ? tasksResult.value : previous?.tasks ?? null
         : null;
@@ -94,8 +97,7 @@ export function useGoalTaskActivity({
       controller?.abort();
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [token, goalId, enabled, refreshNonce, includeTasks, hostId, pollMs, failurePollMs]);
+  }, [key, token, goalId, enabled, refreshNonce, includeTasks, hostId, pollMs, failurePollMs]);
 
-  const key = JSON.stringify([hostId, goalId]);
   return state.key === key ? state : { tasks: null, sessions: [], taskDispatches: [], observedAt: null, sessionsLoaded: false, sessionsError: false };
 }

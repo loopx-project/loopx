@@ -53,3 +53,44 @@ test('continuous session-read 5xx preserves the last observation but marks every
     setLoopxHostId(null);
   }
 });
+
+test('sessions survive a transient failure only within the same viewer and host', async () => {
+  const original = globalThis.fetch;
+  let view: ReactTestRenderer | undefined;
+  let latest!: ReturnType<typeof useGoalTaskActivity>;
+  let status = 200;
+  function Probe({ token, refreshNonce }: { token: string; refreshNonce: number }) {
+    latest = useGoalTaskActivity({ token, refreshNonce, goalId: 'g', enabled: true, includeTasks: false });
+    return null;
+  }
+  globalThis.fetch = async () => Response.json({ ok: true, sessions: [{
+    session_id: 's-1', goal_id: 'g', channel_id: 'task.todo-1', agent_id: 'worker',
+    status: 'ready', active_turn_id: 'observed', updated_at: '2026-12-18T01:00:00Z',
+  }] }, { status });
+  async function show(token: string, refreshNonce: number, code: number) {
+    status = code;
+    const element = React.createElement(Probe, { token, refreshNonce });
+    await act(async () => { if (view) view.update(element); else view = create(element); });
+  }
+  try {
+    await show('first', 0, 200);
+    assert.equal(latest.sessions.length, 1);
+    await show('first', 1, 500);
+    assert.equal(latest.sessions[0].stale, true);
+    await show('second', 1, 500);
+    assert.equal(latest.sessions.length, 0);
+    assert.equal(latest.observedAt, null);
+    await show('second', 2, 200);
+    await show('second', 3, 403);
+    assert.equal(latest.sessions.length, 0);
+    assert.equal(latest.sessionsLoaded, false);
+    await show('first', 3, 200);
+    setLoopxHostId('other');
+    await show('first', 3, 500);
+    assert.equal(latest.sessions.length, 0);
+  } finally {
+    await act(async () => view?.unmount());
+    setLoopxHostId(null);
+    globalThis.fetch = original;
+  }
+});

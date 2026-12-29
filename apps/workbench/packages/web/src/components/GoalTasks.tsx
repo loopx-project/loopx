@@ -26,6 +26,7 @@ import {
   nextMorningResumeWhen,
   owners,
   TASK_FILTERS,
+  taskAccessDenied,
   taskChannelId,
   TodoApiError,
   type Browse,
@@ -42,6 +43,7 @@ import {
   type TodoCreateResult,
   type TodoMutationKind,
 } from '../loopx/tasks';
+import { getLoopxHostId } from '../loopx/host-url';
 import { useGoalTaskActivity } from '../loopx/use-goal-task-activity';
 import { failureLabel, loopxFailureOf, type LoopxStatusFailure } from '../loopx/status';
 import { goalDisplayTitle } from '../loopx/goal-summary';
@@ -102,8 +104,8 @@ function useGoalTasks(token: string | undefined, goalId: string, refreshKey: num
         if (alive) setState({ data, failure: null, loading: false });
       } catch (cause) {
         if (!alive || controller.signal.aborted) return;
-        // A failed refresh keeps the rows already on screen; the failure is shown beside them.
-        setState(prev => ({ data: prev.data, failure: loopxFailureOf(cause), loading: false }));
+        // Only transient failures can keep previously readable rows.
+        setState(prev => ({ data: taskAccessDenied(cause) ? null : prev.data, failure: loopxFailureOf(cause), loading: false }));
       } finally {
         if (alive) timer = setTimeout(() => void once(), REFRESH_MS);
       }
@@ -927,7 +929,7 @@ const sumHidden = (g: TaskGroup, kind: 'open' | 'done') => (kind === 'open' ? g.
  * The Goal's Tasks surface: grouped list or dependency work map, reviewed todo creation,
  * per-card lifecycle mutations, on-demand canonical detail inspector and paginated completed history search.
  */
-export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly = false, editContext = null, allowMonitorRunNow = false, acceptanceObservation, onOpenAcceptanceOutcome, renderActions, onOpenReport, onOpenTaskSession, onChanged }: {
+interface GoalTasksProps {
   token: string | undefined;
   goalId: string;
   focusTask?: { todoId: string; role: TaskRole };
@@ -951,7 +953,20 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
   onOpenTaskSession?: (target: TaskSessionOpenTarget) => void;
   /** Called after any todo creation or mutation succeeds so parent summaries refresh. */
   onChanged?: () => void;
-}) {
+}
+
+// Reset all task, inspector and draft state together on an identity change.
+// The key is local to this component and never contains the credential.
+export function GoalTasks(props: GoalTasksProps) {
+  const host = getLoopxHostId();
+  const [viewer, setViewer] = useState({ host, token: props.token, epoch: 0 });
+  if (viewer.host !== host || viewer.token !== props.token) {
+    setViewer({ host, token: props.token, epoch: viewer.epoch + 1 });
+  }
+  return <ViewerTasks key={viewer.epoch} {...props} />;
+}
+
+function ViewerTasks({ token, goalId, focusTask, refreshKey = 0, readOnly = false, editContext = null, allowMonitorRunNow = false, acceptanceObservation, onOpenAcceptanceOutcome, renderActions, onOpenReport, onOpenTaskSession, onChanged }: GoalTasksProps) {
   const [localRefresh, setLocalRefresh] = useState(0);
   const [outcomeReloadNonce, setOutcomeReloadNonce] = useState(0);
   const effectiveRefresh = refreshKey + localRefresh;

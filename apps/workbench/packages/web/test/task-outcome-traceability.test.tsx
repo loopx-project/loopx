@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import React from 'react';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
+import { setLoopxHostId } from '../src/loopx/host-url';
 import { setLocale } from '../src/i18n';
 import {
   classifyRequirementLayer,
@@ -111,27 +112,13 @@ test('classifyRequirementLayer and parseTaskOutcomeIndex preserve 4 verification
     status: 'accepted', agent_review: { verification_layer: 'user_accepted' },
   }).layer, 'formal_verified');
   assert.equal(classifyRequirementLayer({ status: 'accepted', verification_layer: 'real_usage' }).layer, 'real_usage');
-  assert.equal(
-    classifyRequirementLayer({
-      status: 'unverified',
-      agent_review: { conclusion: 'met', independently_verified: true, basis_current: true },
-    }).layer,
-    'formal_verified',
-  );
-  assert.equal(
-    classifyRequirementLayer({
-      status: 'unverified',
-      agent_review: { conclusion: 'met', independently_verified: false, basis_current: true },
-    }).layer,
-    'agent_self_review',
-  );
-  assert.equal(
-    classifyRequirementLayer({
-      status: 'unverified',
-      agent_review: { conclusion: 'met', independently_verified: true, basis_current: false },
-    }).layer,
-    'stale',
-  );
+  const review = (independent: boolean, current: boolean) => classifyRequirementLayer({
+    status: 'unverified',
+    agent_review: { conclusion: 'met', independently_verified: independent, basis_current: current },
+  }).layer;
+  assert.equal(review(true, true), 'formal_verified');
+  assert.equal(review(false, true), 'agent_self_review');
+  assert.equal(review(true, false), 'stale');
   assert.equal(classifyRequirementLayer({ status: 'failed' }).layer, 'failed');
 
   const index = parseTaskOutcomeIndex('goal-demo', sampleAcceptancePayload('goal-demo'));
@@ -223,21 +210,10 @@ test('parseTaskOutcomeIndex and fetchTaskOutcomeIndex fail closed on goal mismat
 
   const originalFetch = globalThis.fetch;
   try {
-    globalThis.fetch = (async () =>
-      new Response(JSON.stringify({ ok: false, error_code: 'forbidden', error: 'Read denied' }), {
-        status: 403,
-        headers: { 'content-type': 'application/json' },
-      })) as typeof fetch;
-    const forbidden = await fetchTaskOutcomeIndex('tok', 'goal-demo');
-    assert.equal(forbidden.status, 'permission_restricted');
-
-    globalThis.fetch = (async () =>
-      new Response(JSON.stringify({ ok: false, error: 'Daemon offline' }), {
-        status: 503,
-        headers: { 'content-type': 'application/json' },
-      })) as typeof fetch;
-    const outage = await fetchTaskOutcomeIndex('tok', 'goal-demo');
-    assert.equal(outage.status, 'unavailable');
+    globalThis.fetch = async () => Response.json({ ok: false, error_code: 'forbidden', error: 'Read denied' }, { status: 403 });
+    assert.equal((await fetchTaskOutcomeIndex('tok', 'goal-demo')).status, 'permission_restricted');
+    globalThis.fetch = async () => Response.json({ ok: false, error: 'Daemon offline' }, { status: 503 });
+    assert.equal((await fetchTaskOutcomeIndex('tok', 'goal-demo')).status, 'unavailable');
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -260,13 +236,8 @@ test('TaskLinkedOutcomesSection distinguishes linked outcomes, honest missing li
   const jumped: Array<{ todoId: string; outcomeId?: string }> = [];
 
   // 1. Linked outcome + partial coverage + candidate scope + collapsed evidence + jump button
-  const linkedView = create(
-    React.createElement(TaskLinkedOutcomesSection, {
-      todoId: 'todo-alpha',
-      outcomeIndex: readyState,
-      onOpenAcceptanceOutcome: target => jumped.push(target),
-    }),
-  );
+  const linkedView = create(<TaskLinkedOutcomesSection todoId="todo-alpha" outcomeIndex={readyState}
+    onOpenAcceptanceOutcome={target => jumped.push(target)} />);
   assert.ok(linkedView.root.findByProps({ 'data-testid': 'todo-outcomes-partial' }));
   assert.ok(linkedView.root.findByProps({ 'data-testid': 'todo-outcomes-candidate-scope' }));
   assert.ok(linkedView.root.findByProps({ 'data-testid': 'outcome-evidence-outcome-self-review' }));
@@ -280,23 +251,13 @@ test('TaskLinkedOutcomesSection distinguishes linked outcomes, honest missing li
   linkedView.unmount();
 
   // 2. Honest missing link when ready and 0 outcomes match
-  const unlinkedView = create(
-    React.createElement(TaskLinkedOutcomesSection, {
-      todoId: 'todo-unlinked',
-      outcomeIndex: readyState,
-    }),
-  );
+  const unlinkedView = create(<TaskLinkedOutcomesSection todoId="todo-unlinked" outcomeIndex={readyState} />);
   assert.ok(unlinkedView.root.findByProps({ 'data-testid': 'todo-no-linked-outcomes' }));
   unlinkedView.unmount();
 
   // 3. Permission restricted must NOT render "no linked outcomes"
   const restrictedState: TaskOutcomeIndexState = { status: 'permission_restricted', goalId: 'goal-demo', detail: '403' };
-  const restrictedView = create(
-    React.createElement(TaskLinkedOutcomesSection, {
-      todoId: 'todo-alpha',
-      outcomeIndex: restrictedState,
-    }),
-  );
+  const restrictedView = create(<TaskLinkedOutcomesSection todoId="todo-alpha" outcomeIndex={restrictedState} />);
   assert.ok(restrictedView.root.findByProps({ 'data-testid': 'todo-outcomes-permission-restricted' }));
   assert.equal(restrictedView.root.findAllByProps({ 'data-testid': 'todo-no-linked-outcomes' }).length, 0);
   restrictedView.unmount();
@@ -304,13 +265,8 @@ test('TaskLinkedOutcomesSection distinguishes linked outcomes, honest missing li
   // 4. Outage/unreadable must NOT render "no linked outcomes" and exposes Retry
   let retried = 0;
   const unavailableState: TaskOutcomeIndexState = { status: 'unavailable', goalId: 'goal-demo', detail: '503' };
-  const unavailableView = create(
-    React.createElement(TaskLinkedOutcomesSection, {
-      todoId: 'todo-alpha',
-      outcomeIndex: unavailableState,
-      onRetry: () => { retried += 1; },
-    }),
-  );
+  const unavailableView = create(<TaskLinkedOutcomesSection todoId="todo-alpha" outcomeIndex={unavailableState}
+    onRetry={() => { retried += 1; }} />);
   const outageBanner = unavailableView.root.findByProps({ 'data-testid': 'todo-outcomes-unavailable' });
   const retryBtn = outageBanner.findByType('button');
   act(() => {
@@ -321,96 +277,41 @@ test('TaskLinkedOutcomesSection distinguishes linked outcomes, honest missing li
   unavailableView.unmount();
 });
 
+function taskResponse(url: string, goalId: string) {
+  const task = {
+    todo_id: 'todo-alpha', role: 'agent', status: 'open', done: false, priority: 'P1',
+    text: 'Deliver Workbench Goal Home overhaul', claimed_by: 'field-researcher',
+    task_class: 'advancement_task', depends_on: [], blocks: [],
+  };
+  if (!url.includes('/api/loopx/status.json')) {
+    return Response.json({ ...task, ok: true, goal_id: goalId, archive_state: 'active', review_materials: [] });
+  }
+  const items = [task, { ...task, todo_id: 'todo-unlinked', priority: 'P2', text: 'Routine chore without outcome link' }];
+  return Response.json({
+    goal_filter: goalId, served_at: '2026-12-27T00:00:00Z',
+    attention_queue: { items: [{
+      goal_id: goalId, status: 'ok', registered_agents: ['field-researcher'],
+      user_todos: { open_count: 0, done_count: 0, total_count: 0, items: [] },
+      agent_todos: { open_count: items.length, done_count: 0, total_count: items.length, items },
+    }] },
+  });
+}
+
 test('GoalTasks renders linked outcome pill on task cards, displays reverse links in GoalTodoInspector, and skips acceptance fetch when opt-in props are omitted', async () => {
   setLocale('zh');
   const originalFetch = globalThis.fetch;
   const requestedUrls: string[] = [];
   const openedAcceptance: Array<{ todoId: string; outcomeId?: string }> = [];
 
-  const tasksPayload = {
-    goal_filter: 'goal-demo',
-    served_at: '2026-12-27T00:00:00Z',
-    attention_queue: {
-      items: [
-        {
-          goal_id: 'goal-demo',
-          status: 'ok',
-          registered_agents: ['field-researcher'],
-          user_todos: { open_count: 0, done_count: 0, total_count: 0, items: [] },
-          agent_todos: {
-            open_count: 2,
-            done_count: 0,
-            total_count: 2,
-            items: [
-              {
-                todo_id: 'todo-alpha',
-                role: 'agent',
-                status: 'open',
-                done: false,
-                priority: 'P1',
-                text: 'Deliver Workbench Goal Home overhaul',
-                claimed_by: 'field-researcher',
-                task_class: 'advancement_task',
-                depends_on: [],
-                blocks: [],
-              },
-              {
-                todo_id: 'todo-unlinked',
-                role: 'agent',
-                status: 'open',
-                done: false,
-                priority: 'P2',
-                text: 'Routine chore without outcome link',
-                claimed_by: 'field-researcher',
-                task_class: 'advancement_task',
-                depends_on: [],
-                blocks: [],
-              },
-            ],
-          },
-        },
-      ],
-    },
-  };
-
-  const detailPayload = {
-    ok: true,
-    goal_id: 'goal-demo',
-    todo_id: 'todo-alpha',
-    role: 'agent',
-    status: 'open',
-    archive_state: 'active',
-    priority: 'P1',
-    text: 'Deliver Workbench Goal Home overhaul',
-    claimed_by: 'field-researcher',
-    task_class: 'advancement_task',
-    depends_on: [],
-    blocks: [],
-    review_materials: [],
-  };
-
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
+  globalThis.fetch = async input => {
     const url = String(input);
     requestedUrls.push(url);
+    const goalId = url.includes('goal-other') ? 'goal-other' : 'goal-demo';
     if (url.includes('/api/loopx/api/chat/goal-acceptance')) {
-      if (url.includes('goal-other')) return new Response('{}', { status: 403 });
-      return new Response(JSON.stringify(sampleAcceptancePayload('goal-demo')), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
+      return goalId === 'goal-other' ? Response.json({}, { status: 403 }) : Response.json(sampleAcceptancePayload(goalId));
     }
-    if (url.includes('/api/loopx/status.json')) {
-      const tasks = JSON.stringify(tasksPayload);
-      return new Response(url.includes('goal-other') ? tasks.replaceAll('goal-demo', 'goal-other') : tasks, {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
-    }
-    return new Response(JSON.stringify(detailPayload), {
-      status: 200,
-      headers: { 'content-type': 'application/json' },
-    });
-  }) as typeof fetch;
+    return taskResponse(url, goalId);
+  };
 
   const mounted: ReactTestRenderer[] = [];
   try {
@@ -495,5 +396,68 @@ test('GoalTasks renders linked outcome pill on task cards, displays reverse link
   } finally {
     while (mounted.length > 0) mounted.pop()?.unmount();
     globalThis.fetch = originalFetch;
+  }
+});
+
+test('an unscoped acceptance response cannot supply links for a named Goal', () => {
+  const { goal_id, ...unscoped } = sampleAcceptancePayload();
+  assert.equal(parseTaskOutcomeIndex(goal_id, unscoped).status, 'unavailable');
+});
+
+test('same Goal: an old response cannot restore prior links after switching viewers twice', async () => {
+  const original = globalThis.fetch;
+  let view: ReactTestRenderer | undefined;
+  let release!: (value: Response) => void;
+  const delayed = new Promise<Response>(resolve => { release = resolve; });
+  const reads: string[] = [];
+  let denyTasks = false;
+  const goalId = 'goal-demo';
+  const focusTask = { todoId: 'todo-alpha', role: 'agent' as const };
+  const render = (token: string, refreshKey: number) => <GoalTasks {...{ token, goalId, focusTask, refreshKey }}
+    acceptanceObservation={null} onOpenAcceptanceOutcome={() => {}} />;
+  const count = (id: string) => view!.root.findAllByProps({ 'data-testid': id }).length;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const viewer = new Headers(init?.headers).get('Authorization')?.split(' ')[1] ?? '';
+    if (url.includes('goal-acceptance')) {
+      reads.push(viewer);
+      if (reads.length === 2) return delayed; // Deliberately ignore cancellation.
+      if (viewer === 'limited') return Response.json({}, { status: 403 });
+      const payload = sampleAcceptancePayload();
+      if (reads.length > 2) payload.goal_acceptance_contract.outcome_requirements.outcomes[0].id = 'new-link';
+      return Response.json(payload);
+    }
+    if (denyTasks || url.includes('/hosts/other/')) return Response.json({}, { status: 403 });
+    return taskResponse(url, goalId);
+  };
+  try {
+    await act(async () => { view = create(render('initial', 0)); });
+    assert.equal(count('open-outcome-in-acceptance-outcome-self-review'), 1);
+    await act(async () => view!.update(render('initial', 1)));
+    assert.equal(count('task-linked-outcomes-pill'), 1, 'same viewer retains links while refreshing');
+    await act(async () => view!.update(render('limited', 1)));
+    assert.equal(count('task-linked-outcomes-pill'), 0);
+    assert.equal(count('todo-outcomes-permission-restricted'), 1);
+    await act(async () => view!.update(render('initial', 1)));
+    assert.equal(count('open-outcome-in-acceptance-new-link'), 1);
+    await act(async () => release(Response.json(sampleAcceptancePayload())));
+    assert.deepEqual(reads, ['initial', 'initial', 'limited', 'initial']);
+    assert.equal(count('open-outcome-in-acceptance-new-link'), 1);
+    assert.equal(count('open-outcome-in-acceptance-outcome-self-review'), 0);
+    const rows = () => view!.root.findAllByProps({ 'data-task-id': focusTask.todoId }).length;
+    assert.equal(rows(), 1);
+    setLoopxHostId('other');
+    await act(async () => view!.update(render('initial', 1)));
+    assert.equal(rows(), 0, 'another host must not inherit rows');
+    setLoopxHostId(null);
+    await act(async () => view!.update(render('initial', 1)));
+    assert.equal(rows(), 1);
+    denyTasks = true;
+    await act(async () => view!.update(render('initial', 2)));
+    assert.equal(rows(), 0, 'access revoked on refresh');
+  } finally {
+    setLoopxHostId(null);
+    await act(async () => view?.unmount());
+    globalThis.fetch = original;
   }
 });

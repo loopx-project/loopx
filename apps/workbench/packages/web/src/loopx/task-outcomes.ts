@@ -197,7 +197,7 @@ export function parseTaskOutcomeIndex(
   observation?: Observation | null,
 ): TaskOutcomeIndexState {
   const root = asRecord(rawPayload);
-  if (root.ok !== true || (typeof root.goal_id === 'string' && root.goal_id !== goalId)) {
+  if (root.ok !== true || root.goal_id !== goalId) {
     const code = (asText(root.error_code) ?? asText(root.code) ?? '').toLowerCase();
     const message = asText(root.error) ?? asText(root.message);
     if (code === 'forbidden' || code === 'unauthorized' || code === 'permission_denied' || code === 'permission_restricted') {
