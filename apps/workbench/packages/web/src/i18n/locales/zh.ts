@@ -6311,6 +6311,7 @@ export const zh = {
   'loopx.outcomes.ownerEmpty': '可见成果中没有匹配的记录负责人。',
   'loopx.outcomes.returnToOutcome': '返回原成果',
   'loopx.outcomes.returnToTask': '返回原任务',
+  'loopx.outcomes.linkUnavailable': '无法核实任务关联，所示成果可能已过期。',
   'loopx.outcomes.linkMissing': '无法确认原任务与所选成果的关联，请核对当前成果。',
   'loopx.outcomes.taskMismatch': '无法确认所选任务属于当前目标，请重试。',
   'loopx.outcomes.filterEmpty': (query: string) => `未找到关联任务「${query}」的成果方向。`,

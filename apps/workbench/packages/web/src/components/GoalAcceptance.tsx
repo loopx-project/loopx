@@ -1158,8 +1158,10 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onOpenTas
         </button>
       ) : null}
     </div>
-    {failed && treeView ? <p className="goal-failure" role="alert">
-      {t('loopx.accept.unavailable')} <button type="button" className="ghost" onClick={() => reload({ allowEmptyTree: true })}>{t('common.retry')}</button>
+    {failed && (link || treeView) ? <p className="goal-failure" role="alert"
+      tabIndex={link ? -1 : undefined} data-testid={link ? 'outcome-link-missing' : undefined}>
+      {link ? t('loopx.outcomes.linkUnavailable') : t('loopx.accept.unavailable')}{' '}
+      <button type="button" className="ghost" onClick={() => reload({ allowEmptyTree: true })}>{t('common.retry')}</button>
     </p> : null}
     {!failed && planFailed ? <p className="goal-failure" role="alert">
       {t('loopx.accept.plan.unavailable')} <button type="button" className="ghost" onClick={() => reload({ allowEmptyTree: true })}>{t('common.retry')}</button>
@@ -1239,7 +1241,7 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onOpenTas
       {!active ? <p className="goal-acceptance-note">{t('loopx.accept.stopped')}</p> : null}
     </div> : null}
 
-    {failed && !treeView ? <AcceptanceEmptyGuide
+    {failed && !link && !treeView ? <AcceptanceEmptyGuide
       unavailable
       goalTitle={goal.title}
       onRetry={() => reload({ allowEmptyTree: true })}

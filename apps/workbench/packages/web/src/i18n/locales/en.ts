@@ -6319,6 +6319,7 @@ export const en: Messages = {
   'loopx.outcomes.ownerEmpty': 'No visible outcome has this recorded owner.',
   'loopx.outcomes.returnToOutcome': 'Return to outcome',
   'loopx.outcomes.returnToTask': 'Return to task',
+  'loopx.outcomes.linkUnavailable': 'Could not check this task link. Outcome details may be out of date.',
   'loopx.outcomes.linkMissing': 'Could not confirm this task link. Check the current outcomes.',
   'loopx.outcomes.taskMismatch': 'Could not confirm this task belongs to the current goal. Try again.',
   'loopx.outcomes.filterEmpty': (query: string) => `No outcome links task "${query}".`,

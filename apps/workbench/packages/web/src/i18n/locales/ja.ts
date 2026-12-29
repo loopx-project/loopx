@@ -6309,6 +6309,7 @@ export const ja: Messages = {
   'loopx.outcomes.ownerEmpty': '表示中の成果に該当する担当者がいません。',
   'loopx.outcomes.returnToOutcome': '元の成果に戻る',
   'loopx.outcomes.returnToTask': '元のタスクに戻る',
+  'loopx.outcomes.linkUnavailable': 'タスクとの関連を確認できません。成果の情報が古い可能性があります。',
   'loopx.outcomes.linkMissing': 'タスクとの関連を確認できません。現在の成果をご確認ください。',
   'loopx.outcomes.taskMismatch': 'このタスクが現在の目標に属することを確認できません。再試行してください。',
   'loopx.outcomes.filterEmpty': (query: string) => `タスク「${query}」に紐づく成果はありません。`,

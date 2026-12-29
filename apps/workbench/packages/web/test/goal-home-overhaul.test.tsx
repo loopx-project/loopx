@@ -820,9 +820,58 @@ for (const change of ['same', 'removed', 'duplicate', 'previous', 'blank', 'deni
           assert.ok(view.root.findByProps({ 'data-inspector-todo': 'decision' }));
         } else {
           assert.equal(view.root.findAllByProps({ 'data-testid': 'return-to-linked-task' }).length, 0);
-          if (change !== 'denied' && change !== 'other-goal') {
-            assert.ok(view.root.findByProps({ 'data-testid': 'outcome-link-missing' }));
+          const message = view.root.findByProps({ 'data-testid': 'outcome-link-missing' });
+          assert.equal(message.props.tabIndex, -1);
+          if (change === 'denied' || change === 'other-goal') {
+            assert.equal(message.props.role, 'alert');
+            assert.equal(message.findByType('button').children.join(''), t('common.retry'));
+          } else {
+            assert.equal(message.props.role, 'status');
+            assert.equal(message.findAllByType('button').length, 0);
           }
+        }
+      });
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+}
+
+for (const recovery of ['restored', 'revoked', 'still-denied', 'no-snapshot'] as const) {
+  test(`A failed outcome lookup offers one read-only retry and rechecks the pair: ${recovery}`, async () => {
+    const original = globalThis.fetch;
+    const goal = recovery === 'no-snapshot' ? baseGoal : observed(parseContract(linkedContract())!);
+    const methods: string[] = [];
+    let reads = 0;
+    globalThis.fetch = async (input, init) => {
+      methods.push(init?.method ?? 'GET');
+      if (!String(input).includes('/chat/goal-acceptance')) return Response.json({});
+      if (++reads === 1 || recovery === 'still-denied') return Response.json({}, { status: 403 });
+      const data = linkedContract();
+      const [selected] = data.outcome_requirements.outcomes;
+      data.outcome_requirements.outcomes.unshift({ ...selected, id: 'alternative' });
+      if (recovery === 'revoked') selected.todo_ids = ['build'];
+      return Response.json({ ok: true, goal_id: goal.goalId, provider_revision: 'new', goal_acceptance_contract: data });
+    };
+    try {
+      await withView(<GoalAcceptance token={undefined} goal={goal} readOnly onOpenTask={() => assert.fail()}
+        focus={{ outcomeId: 'launch', todoId: 'decision' }} />, async view => {
+        const missing = { 'data-testid': 'outcome-link-missing' };
+        const selected = { 'data-linked-outcome-focus': true };
+        const message = view.root.findByProps(missing);
+        assert.equal(view.root.findAllByProps(selected).length, 0);
+        assert.equal(view.root.findAllByProps({ role: 'alert' }).length, 1);
+        const retry = message.findByType('button');
+        assert.equal(view.root.findAllByType('button').filter(b => b.children.join('') === t('common.retry')).length, 1);
+        await act(async () => retry.props.onClick());
+        assert.equal(reads, 2);
+        assert.ok(methods.every(method => method === 'GET'));
+        if (recovery === 'revoked' || recovery === 'still-denied') {
+          assert.equal(view.root.findAllByProps(selected).length, 0);
+          assert.equal(view.root.findByProps(missing).props.role, recovery === 'revoked' ? 'status' : 'alert');
+        } else {
+          assert.equal(view.root.findAllByProps(missing).length, 0);
+          assert.equal(view.root.findByProps(selected).parent!.props['data-testid'], 'goal-outcome-launch');
         }
       });
     } finally {
