@@ -340,7 +340,6 @@ export function createEffectRuntimeHandlers(
     ["coordination.source.inspect_storage", lazyHandler(() => Promise.all([import("./coordination/cold_source_inspection.ts"), import("./coordination/source_transfer.ts")]), ([{inspectColdCoordinationStorage}, {withCoordinationSourceTransfer}]) => withCoordinationSourceTransfer("coordination.source.inspect_storage", inspectColdCoordinationStorage))],
     ["todo.creation_scope.plan", lazyHandler(() => import("./todos/creation_scope.ts"), ({planTodoCreationScope}) => planTodoCreationScope)],
     ["todo.authoring_scope.plan", lazyHandler(() => import("./todos/authoring_scope.ts"), ({planTodoAuthoringScope}) => planTodoAuthoringScope)],
-    ["todo.contract_diagnostics.evaluate", lazyHandler(() => import("./todos/authoring_scope.ts"), ({evaluateTodoContractDiagnostics}) => evaluateTodoContractDiagnostics)],
     ["todo.terminal.decide", lazyHandler(() => import("./coordination/todo_lifecycle_decision.ts"), ({evaluateCoordinationTodoTerminalDecision}) => evaluateCoordinationTodoTerminalDecision)],
     ["todo.mutation.decide", lazyHandler(() => import("./coordination/todo_lifecycle_decision.ts"), ({evaluateCoordinationTodoMutationDecision}) => evaluateCoordinationTodoMutationDecision)],
     ["todo.ownership_gate.decide", lazyHandler(() => import("./coordination/todo_lifecycle_decision.ts"), ({evaluateTodoOwnershipGate}) => evaluateTodoOwnershipGate)],
@@ -438,6 +437,7 @@ export function createEffectRuntimeHandlers(
     ["goal.acceptance.lifecycle.transition", lazyHandler(() => import("./goals/acceptance_authority.ts"), ({commitLocalGoalAcceptanceLifecycleTransition}) => commitLocalGoalAcceptanceLifecycleTransition)],
     ["goal.acceptance.tree", lazyHandler(() => import("./goals/acceptance_authority.ts"), ({mutateLocalGoalAcceptanceTree}) => mutateLocalGoalAcceptanceTree)],
     ["goal.lifecycle_board.project", lazyHandler(() => import("./goals/lifecycle_board_policy.ts"), ({evaluateGoalLifecycleBoardPolicy}) => evaluateGoalLifecycleBoardPolicy)],
+    ["goal.acceptance_observation.project", lazyHandler(() => import("./goals/acceptance_observation_policy.ts"), ({evaluateGoalAcceptanceObservationPolicy}) => evaluateGoalAcceptanceObservationPolicy)],
     ["goal.orphaned_state.evaluate", lazyHandler(() => import("./goals/orphaned_goal_state_policy.ts"), ({evaluateOrphanedGoalStatePolicy}) => evaluateOrphanedGoalStatePolicy)],
     ["agent.delivery_workspace.evaluate", lazyHandler(() => import("./agents/delivery_workspace.ts"), ({evaluateDeliveryWorkspace}) => evaluateDeliveryWorkspace)],
     [

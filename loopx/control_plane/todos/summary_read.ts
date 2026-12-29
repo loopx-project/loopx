@@ -1,7 +1,9 @@
 import type {JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {requireBoolean, requireJsonObject} from "../runtime_decode.ts";
-import {decodeMonitorSchedule, monitorHasScheduleGap, monitorIsDue, projectLegacyTodoWorkCounts} from "./summary_lanes.ts";
+import {
+  decodeMonitorSchedule, monitorHasScheduleGap, monitorIsActive, monitorIsDue, projectLegacyTodoWorkCounts,
+} from "./summary_lanes.ts";
 
 function isPlainObject(value: unknown): value is JsonObject {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -105,8 +107,10 @@ export function readTodoSummary(input: JsonObject): JsonObject {
   const missing = (row: Row) => monitorHasScheduleGap(row, now);
   const due = sorted(selected("monitor_due_items", raw).filter(dueNow));
   const gaps = sorted(selected("monitor_schedule_gap_items", raw).filter(missing));
-  const watch = selected("watch_only_monitor_due_items", due.filter(row => row.watchOnly));
-  const ordinary = selected("non_watch_only_monitor_due_items", due.filter(row => !row.watchOnly));
+  // The partitions can outlive their selection clock and are capped independently
+  // of the displayed due list. Recheck each candidate without widening either lane.
+  const watch = selected("watch_only_monitor_due_items", due).filter(row => row.watchOnly && dueNow(row));
+  const ordinary = selected("non_watch_only_monitor_due_items", due).filter(row => !row.watchOnly && dueNow(row));
   const scoped = !!input.agent_id;
   const scopedSource = scoped && Array.isArray(lanes.monitor_open_items);
   const dueCount = !enabled ? 0 : isNonNegSafeInt(input.due_count) ? input.due_count :
@@ -129,7 +133,9 @@ export function readTodoSummary(input: JsonObject): JsonObject {
   return {
     next_change: nextChange,
     counts: {...counts, monitor_due: dueCount, monitor_schedule_gap: gapCount},
-    monitors: [...monitors].map(ordinal), due: due.map(ordinal), gaps: gaps.map(ordinal),
+    // Expired open rows still describe the scope but cannot supply an external poll target.
+    monitors: [...monitors].filter(row => monitorIsActive(row, now)).map(ordinal),
+    due: due.map(ordinal), gaps: gaps.map(ordinal),
     watch_due: watch.map(ordinal), ordinary_due: ordinary.map(ordinal),
     first: first ? [first.index] : [], scoped_watch: scopedWatch, future_only: futureOnly,
   };

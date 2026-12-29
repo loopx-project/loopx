@@ -891,6 +891,18 @@ function computeCapabilityProfile(
   };
 }
 
+// Evolution edits the contract. Only evaluation supplies observations.
+function gateEvidence(previous?: GateNode) {
+  return {
+    verdict: previous?.verdict ?? "unverified",
+    counterexample_ref: previous?.counterexample_ref ?? null,
+    verified_candidate_ref: previous?.verified_candidate_ref ?? null,
+    verified_candidate_refs: previous?.verified_candidate_refs ?? [],
+    verified_basis_digest: previous?.verified_basis_digest ?? null,
+    observed_basis_digest: previous?.observed_basis_digest ?? null,
+  };
+}
+
 function isCurrentBasisGateObservation(
   gate: GateNode,
   currentBasisDigest: string,
@@ -1077,12 +1089,7 @@ function buildAcceptanceTreeState(params: {
     }
     return {
       ...g,
-      verdict: "unverified" as const,
-      counterexample_ref: null,
-      verified_candidate_ref: null,
-      verified_candidate_refs: [],
-      verified_basis_digest: null,
-      observed_basis_digest: null,
+      ...gateEvidence(),
     };
   });
   const capabilityProfile = computeCapabilityProfile(
@@ -1394,12 +1401,7 @@ export function evolveAcceptanceTree(
     const normalizedGate = normalizeGateNode(rawGate, origin);
     const gate: GateNode = {
       ...normalizedGate,
-      verdict: "unverified",
-      counterexample_ref: null,
-      verified_candidate_ref: null,
-      verified_candidate_refs: [],
-      verified_basis_digest: null,
-      observed_basis_digest: null,
+      ...gateEvidence(),
     };
     treeRequire(
       !gateMap.has(gate.id),
@@ -1418,7 +1420,7 @@ export function evolveAcceptanceTree(
       {
         ...existing,
         ...incoming,
-        verdict: existing.verdict,
+        ...gateEvidence(existing),
         added_by: existing.added_by,
       },
       origin,
@@ -1430,15 +1432,10 @@ export function evolveAcceptanceTree(
         canonicalAuthoritySha256(mergedRaw.check_argv) ||
       existing.sealed_holdout_ref !== mergedRaw.sealed_holdout_ref ||
       existing.external_pack_id !== mergedRaw.external_pack_id;
-      const merged: GateNode = contractChanged
+    const merged: GateNode = contractChanged
       ? {
           ...mergedRaw,
-          verdict: "unverified",
-          counterexample_ref: null,
-          verified_candidate_ref: null,
-          verified_candidate_refs: [],
-          verified_basis_digest: null,
-          observed_basis_digest: null,
+          ...gateEvidence(),
         }
       : mergedRaw;
     if (!isThresholdTightening(existing.threshold, merged.threshold)) {
@@ -1582,6 +1579,9 @@ export function evolveAcceptanceTree(
       const normalized = normalizeMetricNode(
         {
           ...incomingObj,
+          history: [],
+          ratchet: null,
+          superseded_revisions: [],
           added_by: origin,
           primary:
             incomingObj.primary !== undefined
@@ -1617,10 +1617,8 @@ export function evolveAcceptanceTree(
           ...incomingObj,
           added_by: preservedOrigin,
           history: existing.history,
-          ratchet: incomingObj.ratchet ?? existing.ratchet,
-          ...(existing.superseded_revisions !== undefined
-            ? { superseded_revisions: existing.superseded_revisions }
-            : {}),
+          ratchet: existing.ratchet,
+          superseded_revisions: existing.superseded_revisions ?? [],
         },
         knownGateIds,
         preservedOrigin,
@@ -1665,7 +1663,7 @@ export function evolveAcceptanceTree(
                 incomingObj.runner_strategy ??
                 (priorHadMeasurements ? "single_shot" : existing.runner_strategy),
               history: [],
-              ratchet: incomingObj.ratchet ?? null,
+              ratchet: null,
               superseded_revisions: nextSupersededRevisions,
             },
             knownGateIds,
@@ -1737,23 +1735,6 @@ export function evolveAcceptanceTree(
           code: "holdout_seal_broken",
           subject: mid,
           detail: `Unsealing or replacing frozen holdout '${existing.sealed_holdout_ref}' on MetricNode '${mid}' requires an Owner Gate.`,
-        });
-      }
-      if (
-        !definitionChanged &&
-        existing.ratchet.best_value !== null &&
-        (merged.ratchet.best_value === null ||
-          (!Object.is(merged.ratchet.best_value, existing.ratchet.best_value) &&
-            !isMetricImprovement(
-              existing.higher_is_better,
-              merged.ratchet.best_value,
-              existing.ratchet.best_value,
-            )))
-      ) {
-        violations.push({
-          code: "metric_ratchet_lowered",
-          subject: mid,
-          detail: `Lowering or resetting the verified ratchet best_value on '${mid}' requires an Owner Gate.`,
         });
       }
       metricMap.set(mid, merged);
@@ -1834,12 +1815,7 @@ export function evolveAcceptanceTree(
           }
           return {
             ...g,
-            verdict: "unverified" as const,
-            counterexample_ref: null,
-            verified_candidate_ref: null,
-            verified_candidate_refs: [],
-            verified_basis_digest: null,
-            observed_basis_digest: null,
+            ...gateEvidence(),
           };
         })
       : nextGates;
@@ -2297,35 +2273,11 @@ export function evaluateAcceptanceTree(
   });
 
   const gateMap = new Map<string, GateNode>(current.gates.map((g) => [g.id, g]));
-  // Track per-candidate passed gate sets under `basisDigest` so mixed-candidate evaluation batches
-  // never overwrite an earlier candidate's passing gate evidence when a later candidate updates the same gate_id.
-  const candidatePassedGates = new Map<string, Set<string>>();
-  const recordCandidateGateOutcome = (
-    candRef: string | null,
-    gid: string,
-    passed: boolean,
-  ): void => {
-    if (!candRef) return;
-    let passedSet = candidatePassedGates.get(candRef);
-    if (!passedSet) {
-      passedSet = new Set<string>();
-      candidatePassedGates.set(candRef, passedSet);
-    }
-    if (passed) {
-      passedSet.add(gid);
-    } else {
-      passedSet.delete(gid);
-    }
-  };
-  for (const g of current.gates) {
-    if (g.verified_basis_digest === basisDigest) {
-      for (const candRef of g.verified_candidate_refs ?? []) {
-        recordCandidateGateOutcome(candRef, g.id, true);
-      }
-      if (g.verdict === "passed" && g.verified_candidate_ref !== null) {
-        recordCandidateGateOutcome(g.verified_candidate_ref, g.id, true);
-      }
-    }
+  function retainedRefs(gate: GateNode): string[] {
+    if (gate.verified_basis_digest !== basisDigest) return [];
+    // Older in-memory trees may predate the candidate list.
+    return gate.verified_candidate_refs ??
+      (gate.verdict === "passed" && gate.verified_candidate_ref ? [gate.verified_candidate_ref] : []);
   }
 
   const gateResults = Array.isArray(input.gate_results) ? input.gate_results : [];
@@ -2354,11 +2306,7 @@ export function evaluateAcceptanceTree(
       gateCandidateRef !== null || metricBatchCandidateRefs.size <= 1,
       "Mixed-candidate evaluation batch requires explicit candidate_ref on gate_results entries",
     );
-    recordCandidateGateOutcome(gateCandidateRef, gid, effectivePassed);
-    const priorRefs =
-      gate.verified_basis_digest === basisDigest
-        ? [...(gate.verified_candidate_refs ?? [])]
-        : [];
+    const priorRefs = retainedRefs(gate);
     const nextVerifiedRefs =
       gateCandidateRef === null
         ? effectivePassed
@@ -2397,11 +2345,7 @@ export function evaluateAcceptanceTree(
       verified.passed_count > 0;
     const attestedCandidateRef = defaultGateCandidateRef ?? verified.candidate_core_sha;
     for (const gate of matchingGates) {
-      recordCandidateGateOutcome(attestedCandidateRef, gate.id, passed);
-      const priorRefs =
-        gate.verified_basis_digest === basisDigest
-          ? [...(gate.verified_candidate_refs ?? [])]
-          : [];
+      const priorRefs = retainedRefs(gate);
       const nextVerifiedRefs = passed
         ? [...new Set([...priorRefs, attestedCandidateRef])].slice(-64)
         : priorRefs.filter((ref) => ref !== attestedCandidateRef);
@@ -2502,10 +2446,11 @@ export function evaluateAcceptanceTree(
       metric.prerequisite_gate_ids.length > 0
         ? metric.prerequisite_gate_ids
         : nextGates.map((g) => g.id);
-    const passedForCandidate = candidatePassedGates.get(candidateRef);
-    const failingGateIds = requiredGateIds.filter(
-      (gid) => !passedForCandidate?.has(gid),
-    );
+    // Use the evidence that survives a reload, including the per-gate retention bound.
+    const failingGateIds = requiredGateIds.filter((gid) => {
+      const gate = gateMap.get(gid);
+      return !gate || !retainedRefs(gate).includes(candidateRef);
+    });
 
     const pointRecordedAt =
       typeof mr.recorded_at === "string" && mr.recorded_at.trim()

@@ -369,7 +369,28 @@ def test_exact_managed_open_projects_one_verified_history_and_rechecks_registrat
             assert cursor
             earlier = read(page_path + "&" + urlencode({"message_cursor": cursor}), None)[1]
             assert earlier["messages"] == plain["messages"][-40:-20]
-            # A busy receiver still runs recovery. Its result, not the
+            # Only this controller's exact unfinished worker may skip a recovery probe.
+            # Snapshot and post-read registration still run even while it owns the Turn.
+            with monkeypatch.context() as live:
+                store.update_session(sid, status="busy", active_turn_id="inflight")
+                owner = threading.Event()
+                live.setitem(controller.turn_done_events, (sid, "inflight"), owner)
+                with (patch.object(store, "_tx", wraps=store._tx) as calls,
+                      patch.object(controller, "recover_exited_turn", wraps=controller.recover_exited_turn) as reconcile):
+                    status, busy = read(target, limit="20")
+                assert status == 200 and busy["history"]["messages"] == page["messages"]
+                assert busy["history"]["session"]["active_turn_id"] == "inflight"
+                ops = [call.args[0] for call in calls.call_args_list]
+                assert ops[:ops.index("session.snapshot")].count("session.load") == 1
+                assert "session.load" in ops[ops.index("session.snapshot") + 1:]
+                reconcile.assert_not_called()
+                owner.set()
+                live.setitem(controller.turn_done_events, ("another", "inflight"), threading.Event())
+                live.setitem(controller.turn_done_events, (sid, "another"), threading.Event())
+                with patch.object(controller, "recover_exited_turn") as reconcile:
+                    assert read(target, limit="20")[0] == 200
+                    reconcile.assert_called_once_with(sid)
+            # A busy receiver without a local worker still runs recovery. Its result, not the
             # directory's earlier state, must supply the visible snapshot.
             with monkeypatch.context() as recovery:
                 recovered = []
