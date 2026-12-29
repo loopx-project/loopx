@@ -130,3 +130,63 @@ test('the overview reports a failed session index even without a previous task s
     globalThis.fetch = saved;
   }
 });
+
+for (const scenario of ['viewer change', 'task denial', 'session denial']) {
+  test('pending sibling cannot keep old member controls visible on ' + scenario, async () => {
+    const saved = globalThis.fetch;
+    let view: ReactTestRenderer | undefined;
+    let mode = 'ready';
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    globalThis.fetch = async url => {
+      const sessions = String(url).includes('/sessions?');
+      if (mode === 'waiting') {
+        if (scenario === (sessions ? 'session denial' : 'task denial')) {
+          return Response.json({ ok: false }, { status: sessions ? 401 : 403 });
+        }
+        await pending;
+      }
+      if (sessions) return Response.json({ ok: true, sessions: [{
+        goal_id: goalId, channel_id: 'task.example', agent_id: 'writer',
+        session_id: 'example-session', status: 'ready', active_turn_id: 'turn',
+      }] });
+      return Response.json({ goal_filter: goalId, attention_queue: { items: [{
+        goal_id: goalId, status: 'ok', user_todos: { items: [] }, agent_todos: { items: [{
+          todo_id: 'example', text: 'Draft release notes', claimed_by: 'writer', role: 'agent', status: 'open',
+        }] },
+      }] } });
+    };
+    const show = async (token: string, refreshNonce: number) => {
+      await act(async () => {
+        const element = <GoalDispatchOverview goalId={goalId} token={token} refreshNonce={refreshNonce}
+          onOpenTaskSession={() => {}} />;
+        if (view) view.update(element);
+        else view = create(element);
+      });
+    };
+    const body = () => JSON.stringify(view!.toJSON());
+    try {
+      await show('first', 0);
+      assert.match(body(), /Draft release notes/);
+      mode = 'waiting';
+      if (scenario === 'viewer change') {
+        await show('first', 1);
+        assert.match(body(), /Draft release notes/, 'same-viewer refresh stays quiet');
+        await show('second', 1);
+      } else {
+        await show('first', 1);
+        assert.ok(body().includes(t('loopx.dispatch.unavailable')));
+      }
+      assert.doesNotMatch(body(), /Draft release notes|writer/);
+      assert.equal(view!.root.findAllByType('button').length, 0);
+      mode = 'ready';
+      await show('first', 2);
+      await act(async () => release());
+      assert.match(body(), /Draft release notes/);
+    } finally {
+      release();
+      await act(async () => view?.unmount());
+      globalThis.fetch = saved;
+    }
+  });
+}
