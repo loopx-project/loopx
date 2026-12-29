@@ -78,3 +78,78 @@ def test_large_trace_is_explicitly_incomplete_and_sink_failure_is_inert(monkeypa
     monkeypatch.setattr(logger, "warning", failed_sink)
     with timing.turn_timing():
         clock.now += 5000
+
+
+def _detail(message):
+    return json.loads(message.split("snapshot_requests=", 1)[1])
+
+
+def test_request_cost_includes_cleanup_and_preserves_ambiguous_failure(monkeypatch, caplog):
+    from loopx.control_plane import effect_runtime as runtime
+
+    clock = _clock(monkeypatch)
+    sent = []
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: clock.now / 1000))
+
+    def exchange(info, encoded, **options):
+        sent.append(options["method"])
+        clock.now += 125
+        raise runtime.EffectRuntimeResponseAmbiguous(options["method"], timeout=1)
+
+    cleanup = runtime.tempfile.TemporaryDirectory.cleanup
+
+    def delayed_cleanup(directory):
+        cleanup(directory)
+        clock.now += 200
+
+    monkeypatch.setattr(runtime.tempfile.TemporaryDirectory, "cleanup", delayed_cleanup)
+    monkeypatch.setattr(runtime, "exchange_tcp_frame", exchange)
+    with timing.turn_timing():
+        for method in ("todo.read", "private-method"):
+            with timing.turn_stage("host"), pytest.raises(runtime.EffectRuntimeResponseAmbiguous):
+                runtime._request_with_info(
+                    {"token": "private-token"}, params={"key": "private-argument"},
+                    method=method, request_id="private-request", timeout=1,
+                    large_local_snapshot=method == "todo.read",
+                )
+        clock.now = 5000
+    assert sent == ["todo.read", "private-method"]
+    assert "private" not in caplog.text
+    timeline, detail = caplog.messages
+    assert _rows(timeline)[-1][-2:] == [2, 250]
+    assert _detail(detail) == [
+        [1, "todo.read", 1, 325000, 125000, 325000, 1],
+        [3, "other_rpc", 1, 125000, 125000, 125000, 0],
+    ]
+
+
+def test_details_bound_work_and_ignore_unknown_values(monkeypatch, caplog):
+    clock = _clock(monkeypatch)
+    with timing.turn_timing():
+        timing.observe_turn_event("private-event")
+        timing.observe_turn_event("stale_goal_authority")
+        for _ in range(60):
+            with timing.turn_stage("host"):
+                for _ in range(3):
+                    with timing.turn_cost("kernel_lock_poll"):
+                        clock.now += 1
+    timeline, detail = caplog.messages
+    assert "Observed" in timeline and "capped=True" in timeline
+    assert "private" not in detail and 'events={"unknown":1,"stale_goal_authority":1}' in detail
+    assert "omitted_calls=108" in detail
+    assert len(_detail(detail)) == 24
+    assert _detail(detail)[0] == [1, "kernel_lock_poll", 3, 3000, 0, 1000, 0]
+
+
+def test_timing_sink_cannot_turn_completed_startup_into_failure(monkeypatch):
+    clock = _clock(monkeypatch)
+    attempts = []
+
+    def broken(*args):
+        raise OSError("cannot log")
+
+    monkeypatch.setattr(timing.logging.getLogger(timing.__name__), "warning", broken)
+    with timing.turn_timing(), timing.slow_startup("host_dispatch"), timing.turn_cost("other_rpc"):
+        attempts.append(1)
+        clock.now = 6000
+    assert attempts == [1]
