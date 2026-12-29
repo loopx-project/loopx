@@ -1853,7 +1853,7 @@ for line in sys.stdin:
                     action["remaining_work"] = {"summary": "Check the follow-up.", "resume_when": "At review."}
                 outcome["inbox_actions"] = [action]
         if expected.exists():
-            outcome["inbox_actions"].append({"request_id": received["request_id"], "result_key": "conclusion",
+            outcome["inbox_actions"].append({"request_id": received["request_id"], "result_key": received["result_key"],
                 "read_token": received["read_token"], "disposition": "accepted"})
         response = "<loopx-review-json>" + json.dumps({"schema_version": "loopx_chat_agent_response_v0",
             "message": json.dumps(outcome), "proposals": [], "gate": None}) + "</loopx-review-json>"

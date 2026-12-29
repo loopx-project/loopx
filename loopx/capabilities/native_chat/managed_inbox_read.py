@@ -145,8 +145,8 @@ class ManagedInbox:
             return ""
         guidance = (
             "\nFor a peer result you evaluated against the original request and actual evidence, a private "
-            "inbox_actions entry may contain exactly request_id, result_key (default conclusion), read_token "
-            "from that full result and disposition (accepted, deferred or rejected). Defer or omit if uncertain. "
+            "inbox_actions entry must copy request_id, result_key and read_token from that full result "
+            "and add only disposition (accepted, deferred or rejected). Defer or omit if uncertain. "
             "Only a committed work Turn can acknowledge results. Never copy tokens into messages or evidence. "
             "At most four inbox_actions in total.\n"
             if self.peer_returns else ""
