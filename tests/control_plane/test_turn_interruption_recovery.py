@@ -70,10 +70,11 @@ RETIRED = {
     "retired_receipt": "receipt",
 }
 # Pause a live process, commit revocation through the registry writer and
-# continue the same attempt. Only the already admitted step may finish.
+# continue the same attempt. Writeback rechecks Stop inside the registry
+# fence. A debit already admitted for a committed write can still finish.
 LIVE_REVOKE = {
     "revoked_before_write": ("before_prepare", 0, 0),
-    "revoked_after_write_admission": ("writeback_before_effect", 1, 0),
+    "revoked_after_write_admission": ("writeback_before_effect", 0, 0),
     "revoked_publish_first": ("spend_before_effect", 1, 1),
     "revoked_after_spend_admission": ("spend_before_effect", 1, 1),
 }
@@ -428,8 +429,18 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
                 else:
                     assert running.returncode == 1, reply
                     assert reply["error_code"] == "goal_stopped", json.dumps(reply)
-                assert reply["effects"]["state_written"] is bool(writes)
-                assert reply["effects"]["quota_spent"] is bool(spends)
+                if boundary == "revoked_after_write_admission":
+                    # The prepared journal needs readback. Verify actual zero
+                    # writes and debits independently against both stores below.
+                    assert reply["effects"]["state_written"] is None
+                    assert reply["effects"]["quota_spent"] is None
+                    journal = reply["journal_observation"]
+                    assert journal["recorded_effects"]["quota_spent"] is False
+                    assert journal["recovery_decision"]["resume_from"] == "durable_writeback"
+                    assert journal["recovery_decision"]["reinvoke_host"] is False
+                else:
+                    assert reply["effects"]["state_written"] is bool(writes)
+                    assert reply["effects"]["quota_spent"] is bool(spends)
                 if boundary == "revoked_publish_first":
                     recreate_stopped(registry, f.GOAL_ID, original)
                 assert_export(workspace, downstream, 1)
