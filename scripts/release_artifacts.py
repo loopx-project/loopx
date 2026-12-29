@@ -579,7 +579,7 @@ def require_stable_runtime_publication(dist_dir: Path, identity: ReleaseIdentity
 
 
 def require_release_commit(dist_dir: Path, identity: ReleaseIdentity, repo: str) -> str:
-    commit = gh("api", f"repos/{repo}/commits/{identity.tag}", "--jq", ".sha").decode().strip()
+    commit = gh("api", f"repos/{repo}/commits/refs/tags/{identity.tag}", "--jq", ".sha").decode().strip()
     sources = json.loads((dist_dir / "RELEASE-SOURCES.json").read_text(encoding="utf-8"))
     if sources["product_tag"] != identity.tag or sources["product_commit"] != commit:
         raise ReleaseArtifactError("bundle product identity differs from the release tag")
@@ -619,8 +619,8 @@ def upload_immutable(dist_dir: Path, identity: ReleaseIdentity, repo: str,
                      *, recover: bool = False, dry_run: bool = False) -> None:
     files = publication_files(dist_dir, identity)
     require_stable_runtime_publication(dist_dir, identity)
+    commit = require_release_commit(dist_dir, identity, repo)
     if recover:
-        commit = require_release_commit(dist_dir, identity, repo)
         for path in files:
             gh("attestation", "verify", str(path), "--repo", repo,
                "--signer-workflow", f"{repo}/.github/workflows/release-artifacts.yml",

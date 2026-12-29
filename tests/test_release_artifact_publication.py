@@ -640,7 +640,7 @@ def bundle(tmp_path):
     return tmp_path, identity
 
 
-def transport(files, *, mismatch=False, wrong_case=False, attestation_failure=False):
+def transport(files, *, mismatch=False, wrong_case=False, attestation_failure=False, tag_commit="a" * 40):
     """Fake only the external boundary; inspect actual downloaded bytes."""
     calls = []
     assets = [{"id": i, "name": path.name, "size": path.stat().st_size}
@@ -654,7 +654,10 @@ def transport(files, *, mismatch=False, wrong_case=False, attestation_failure=Fa
             raise subprocess.CalledProcessError(1, "attestation")
         if args[0:2] == ("release", "upload") or args[0] == "attestation":
             return b""
+        if args[1] == "repos/owner/repo/commits/refs/tags/v1.2.3":
+            return tag_commit.encode()
         if "/commits/" in args[1]:
+            # A short ref could identify a branch with the same name.
             return ("a" * 40).encode()
         return json.dumps([assets] if "--paginate" in args else {"id": 42}).encode()
 
@@ -788,6 +791,16 @@ def test_recovery_attestation_failure_cannot_publish(bundle):
         with pytest.raises(subprocess.CalledProcessError):
             owner.upload_immutable(root, identity, "owner/repo", recover=True)
     assert not any(c[:2] == ("release", "upload") for c in calls)
+
+
+@pytest.mark.parametrize("recover", [False, True])
+def test_upload_checks_the_tag_even_when_bundle_and_runtime_agree(bundle, recover):
+    root, identity = bundle
+    calls, gh, download = transport([], tag_commit="b" * 40)
+    with patch.object(owner, "gh", gh), patch.object(owner.subprocess, "run", download):
+        with pytest.raises(owner.ReleaseArtifactError, match="differs from the release tag"):
+            owner.upload_immutable(root, identity, "owner/repo", recover=recover)
+    assert not any(call[0] in ("release", "attestation") for call in calls)
 
 
 def test_recovery_bundle_cannot_substitute_another_product(bundle):
