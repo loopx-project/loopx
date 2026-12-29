@@ -535,18 +535,16 @@ export function GoalTodoInspector({
     });
   };
 
-  const detail = detailState
-    && detailState.scopeKey === scopeKey
-    && detailState.selectionEpoch === selectionEpoch
-    && detailState.data.todoId === todoId
-    && (!role || detailState.data.role === role)
-    ? detailState.data
-    : null;
-  const error = errorState
-    && errorState.scopeKey === scopeKey
-    && errorState.selectionEpoch === selectionEpoch
+  const received = detailState?.scopeKey === scopeKey && detailState.selectionEpoch === selectionEpoch
+    ? detailState.data : null;
+  // A link without a role relies on Core to resolve the task in this Goal.
+  const requireGoal = !role || Boolean(received?.goalId);
+  const mismatch = received && (received.todoId !== todoId || (role && received.role !== role)
+    || (requireGoal && received.goalId !== goalId));
+  const detail = mismatch ? null : received;
+  const error = errorState?.scopeKey === scopeKey && errorState.selectionEpoch === selectionEpoch
     ? errorState.message
-    : null;
+    : mismatch ? t('loopx.outcomes.taskMismatch') : null;
   const pending = pendingState
     && pendingState.scopeKey === scopeKey
     && pendingState.selectionEpoch === selectionEpoch
@@ -757,8 +755,21 @@ export function GoalTodoInspector({
   const showActions = !readOnly || canRunMonitorNow || Boolean(activeRunReceipt) || Boolean(activeSharedRunError);
   const showLoading = !error && (!detail || (refreshing && !pending));
 
+  const inspectorRef = useRef<HTMLElement>(null);
+  const located = useRef<number>();
+  useEffect(() => {
+    // The loading shell may be too short to scroll. Align the populated inspector
+    // once, without moving someone who already left it or rereading on refresh.
+    const node = inspectorRef.current;
+    if (!node || !detail || showLoading || located.current === selectionEpoch) return;
+    located.current = selectionEpoch;
+    if (node.querySelector('.goal-todo-inspector-head button:focus')) {
+      node.scrollIntoView({ block: 'start' });
+    }
+  }, [detail, selectionEpoch, showLoading]);
+
   return (
-    <aside className="goal-todo-inspector" aria-label={t('loopx.tasks.inspector.title')} data-inspector-todo={todoId}>
+    <aside ref={inspectorRef} className="goal-todo-inspector" aria-label={t('loopx.tasks.inspector.title')} data-inspector-todo={todoId}>
       <header className="goal-todo-inspector-head">
         <div className="goal-todo-inspector-title">
           {detail?.state === 'done' ? <h4>{detail.title}</h4> : <strong>{t('loopx.tasks.inspector.title')}</strong>}

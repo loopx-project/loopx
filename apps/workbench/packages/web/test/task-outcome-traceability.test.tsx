@@ -581,3 +581,120 @@ for (const directReader of [true, false]) {
     }
   });
 }
+
+for (const change of ['current', 'stale-lifetime', 'ambiguous', 'other-task', 'reader-change', 'id-only', 'removed', 'denied', 'wrong-goal', 'blank-revision', 'drawer', 'wrong-return', 'missing-return'] as const) {
+  test(`GoalDetails checks the specific task link on arrival in Acceptance: ${change}`, async () => {
+    setLocale('zh');
+    const original = globalThis.fetch;
+    const goalId = 'goal-demo';
+    let navigating = false;
+    const reads: string[] = [];
+    let view: ReactTestRenderer | undefined;
+    globalThis.fetch = async input => {
+      const url = String(input);
+      if (url.includes('/todo/detail?')) {
+        reads.push(url);
+        if (navigating && (change === 'wrong-return' || change === 'missing-return')) {
+          return Response.json({ todo_id: 'todo-alpha', role: 'agent', text: 'Unrelated content',
+            goal_id: change === 'wrong-return' ? 'another-goal' : undefined });
+        }
+      }
+      if (!url.includes('/api/chat/goal-acceptance')) return taskResponse(url, goalId);
+      if (navigating && change === 'denied') return Response.json({}, { status: 403 });
+      const data = sampleAcceptancePayload();
+      const accepted = data.goal_acceptance_contract.outcome_requirements.outcomes[2];
+      if (navigating && change === 'wrong-goal') data.goal_id = 'other';
+      if (navigating && change === 'blank-revision') data.provider_revision = ' ';
+      accepted.todo_ids = change === 'id-only' ? ['todo-alpha'] : [];
+      accepted.work = change === 'id-only' || (navigating && change === 'removed') ? [] : [{ todo_id: 'todo-alpha', status: 'open' }];
+      if (navigating && change === 'stale-lifetime') Object.assign(data.goal_acceptance_contract.outcome_requirements, { current_lifetime: false });
+      if (navigating && change === 'ambiguous') data.goal_acceptance_contract.outcome_requirements.outcomes.push(accepted);
+      if (navigating && change === 'other-task') accepted.work = [{ todo_id: 'todo-alpha-2', status: 'open' }];
+      return Response.json(data);
+    };
+    const step = async (action: () => void) => act(async () => {
+      action();
+      await new Promise(resolve => setImmediate(resolve));
+    });
+    try {
+      const props = {
+        directReader: change !== 'drawer', readOnlySession: true, goalId, section: 'tasks',
+        goal: { goalId, title: 'Demo', activationState: 'active', registeredAgents: [], agents: [],
+          parentId: null, objective: null, status: 'active', lifecyclePhase: null, updatedAt: null },
+        agents: [], threads: [], onBrowseFiles: () => {},
+      } satisfies React.ComponentProps<typeof GoalDetails>;
+      await step(() => { view = create(<GoalDetails {...props} />); });
+      const root = view!.root;
+      const card = root.findByProps({ 'data-task-id': 'todo-alpha' });
+      await step(() => card.findAllByType('button').find(b => b.children.join('') === '详情')!.props.onClick());
+      const open = { 'data-testid': 'open-outcome-in-acceptance-outcome-accepted' };
+      navigating = true;
+      await step(() => root.findByProps(open).props.onClick());
+      const focused = root.findAllByProps({ 'data-linked-outcome-focus': true });
+      if (['stale-lifetime', 'ambiguous', 'other-task', 'removed', 'denied', 'wrong-goal', 'blank-revision'].includes(change)) {
+        assert.equal(focused.length, 0);
+        assert.ok(root.findByProps({ 'data-testid': 'outcome-link-missing' }));
+        if (change === 'ambiguous') {
+          const rows = root.findAllByProps({ 'data-testid': 'goal-outcome-outcome-accepted' });
+          assert.equal(rows.length, 2);
+        }
+        assert.equal(root.findAllByProps({ 'data-testid': 'return-to-linked-task' }).length, 0);
+        return;
+      }
+      assert.equal(focused.length, 1);
+      assert.equal(focused[0].parent!.props['data-testid'], 'goal-outcome-outcome-accepted');
+      if (change === 'reader-change') {
+        await step(() => view!.update(<GoalDetails {...props} token={change} />));
+        assert.equal(root.findAllByProps({ 'data-linked-outcome-focus': true }).length, 0);
+        assert.equal(root.findAllByProps({ 'data-testid': 'return-to-linked-task' }).length, 0);
+        return;
+      }
+      const back = focused[0].parent!.findByProps({ 'data-testid': 'return-to-linked-task' });
+      assert.equal(back.type, 'button');
+      await step(() => back.props.onClick());
+      assert.equal(root.findByType(GoalTasks).props.focusTask.todoId, 'todo-alpha');
+      assert.equal(root.findByType(GoalTasks).props.focusTask.role, undefined);
+      if (change === 'wrong-return' || change === 'missing-return') {
+        const inspector = root.findByProps({ 'data-inspector-todo': 'todo-alpha' });
+        assert.equal(inspector.findAllByProps(open).length, 0);
+        assert.ok(inspector.findByProps({ role: 'alert' }));
+      } else assert.ok(root.findByProps(open));
+      assert.ok(reads.length >= 2);
+      assert.doesNotMatch(reads.at(-1)!, /[?&]role=/);
+    } finally {
+      await act(async () => view?.unmount());
+      globalThis.fetch = original;
+    }
+  });
+}
+
+test('A retained newer tree cannot confirm a link selected on a different read', async () => {
+  const original = globalThis.fetch;
+  const goal = { goalId: 'goal-demo', title: 'Demo', activationState: 'active', registeredAgents: [], agents: [],
+    parentId: null, objective: null, status: 'active', lifecyclePhase: null, updatedAt: null };
+  let view: ReactTestRenderer | undefined;
+  let revision = 7;
+  globalThis.fetch = async input => {
+    if (!String(input).includes('/api/chat/goal-acceptance')) return Response.json({});
+    const data = sampleAcceptancePayload();
+    Object.assign(data.goal_acceptance_contract.acceptance_tree, { schema_version: 'loopx_goal_acceptance_tree_v0', revision });
+    return Response.json(data);
+  };
+  const render = (todoId: string) => <GoalAcceptance goal={goal} token={undefined} readOnly
+    focus={{ outcomeId: 'outcome-self-review', todoId }} onOpenTask={() => {}} />;
+  try {
+    await act(async () => { view = create(render('todo-alpha')); });
+    const back = { 'data-testid': 'return-to-linked-task' };
+    assert.equal(view!.root.findAllByProps(back).length, 1);
+    revision = 6;
+    await act(async () => { view!.update(render('todo-beta')); });
+    assert.equal(view!.root.findAllByProps(back).length, 0);
+    assert.ok(view!.root.findByProps({ 'data-testid': 'outcome-link-missing' }));
+    revision = 8;
+    await act(async () => { view!.update(render('todo-beta')); });
+    assert.equal(view!.root.findAllByProps(back).length, 1);
+  } finally {
+    await act(async () => view?.unmount());
+    globalThis.fetch = original;
+  }
+});
