@@ -9,6 +9,8 @@ from typing import Any
 
 import pytest
 
+from tests.control_plane.canonical_authority_fixture import continuation_inventory
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LEDGER_TS = REPO_ROOT / "loopx" / "control_plane" / "collaboration" / "managed_attempt_ledger.ts"
 
@@ -856,7 +858,7 @@ def test_phase5_user_action_stop_triggers_bypass_replan_and_owner_wake_supersede
         monkeypatch.setattr(continuation, "native_command", lambda *_a, **_kw: {
             "should_run": True, "effective_action": "normal_run", "selected_todo": todo,
         })
-        monkeypatch.setattr(continuation, "native_agent_todos", lambda *_a, **_kw: [todo])
+        monkeypatch.setattr(continuation, "native_agent_inventory", continuation_inventory([todo]))
         monkeypatch.setattr(continuation, "recent_automatic_turns", lambda *_a, **_kw: [])
         monkeypatch.setattr(continuation, "held_choice_ids", lambda *_a, **_kw: set())
         monkeypatch.setattr(

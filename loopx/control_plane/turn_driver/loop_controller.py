@@ -219,36 +219,6 @@ class BoundedTurnBudget:
         return self.max_turns - self.completed_turns
 
 
-def continuation_candidates(
-    rows: Sequence[dict[str, Any]], agent: str, guard: Mapping[str, Any], *,
-    reserved_prefixes: tuple[str, ...] = (),
-) -> dict[str, dict[str, Any]]:
-    """Adapt the full snapshot without transporting Todo text or capability payloads."""
-    from ..work_items.planning_inventory import actionable_advancement
-
-    by_id = {r["todo_id"]: r for r in rows if isinstance(r.get("todo_id"), str)}
-    summary = guard.get("agent_todo_summary")
-    selected = guard.get("selected_todo")
-    facts = []
-    for row in rows:
-        deps = row.get("depends_on")
-        facts.append({
-            **{k: row.get(k) for k in ("todo_id", "status", "claimed_by", "task_class", "resume_ready",
-                                       "action_kind", "priority", "created_at")},
-            "actionable": actionable_advancement(row, agent),
-            "reserved": str(row.get("target_key") or "").startswith(reserved_prefixes),
-            "dependencies": [d.get("todo_id") if isinstance(d, Mapping) else d
-                             for d in deps if isinstance(d, (str, Mapping))] if isinstance(deps, list) else [],
-        })
-    result = _controller_result(
-        "continuation_candidates", agent=agent, rows=facts,
-        selected=selected.get("todo_id") if isinstance(selected, Mapping) else None,
-        summary={lane: [r.get("todo_id") for r in items if isinstance(r, Mapping)]
-                 for lane, items in summary.items() if isinstance(items, list)} if isinstance(summary, Mapping) else {},
-    )
-    return {key: by_id[key] for key in result["ids"]}
-
-
 def selection_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
     """Omit provider output while preserving an invalid or absent choice as such."""
     if "agent_selection" not in execution:
