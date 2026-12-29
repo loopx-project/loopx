@@ -389,6 +389,13 @@ def _record_non_guard_quota_event(
     )
     if args.quota_command == "spend-slot" and spend_turn_instance_id:
         assert context is not None  # A settlement requires a prepared authority context.
+        if payload.get("rollout_event_log_error"):
+            # A visible row is insufficient evidence after a failed write or sync.
+            payload.update(
+                ok=False, receipt_repair_required=True,
+                reason="quota receipt write failed; retry the same Turn settlement",
+            )
+            return
         readback = _export("attach_spend_settlement_result")(
             payload,
             runtime_root=context.runtime_root,

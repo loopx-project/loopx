@@ -1230,6 +1230,7 @@ def _settlement_identity_failure(
 def spend_quota_slot(
     status_payload: dict[str, object],
     *,
+    _publication_binding: object | None = None,
     goal_id: str,
     slots: int = 1,
     execute: bool = False,
@@ -1246,10 +1247,13 @@ def spend_quota_slot(
     registry_path: Path | None = None,
     goal_ref: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
+    from .control_plane.goals.turn_publication import require_publication_binding
+    from .control_plane.quota import spend_commit
     from .control_plane.quota.slot_accounting import record_quota_slot_spend_from_preview
-    from .control_plane.quota.spend_commit import replay_quota_spend_by_effect_ref
     from .control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
+    from .rollout_event_log import confirm_rollout_replay
 
+    require_publication_binding(_publication_binding)
     safe_goal_id = _validate_goal_id_path_segment(str(goal_id or ""))
     normalized_effect_ref = str(effect_ref or "").strip()
     raw_runtime_root = status_payload.get("runtime_root")
@@ -1263,7 +1267,7 @@ def spend_quota_slot(
                 ok=False, execute=execute, goal_id=safe_goal_id, effect_ref=normalized_effect_ref,
                 reason="effect-bound quota spend requires runtime_root",
             )
-        replay = replay_quota_spend_by_effect_ref(
+        replay = spend_commit.replay_quota_spend_by_effect_ref(
             runtime_root, goal_id=safe_goal_id, effect_ref=normalized_effect_ref,
             agent_id=agent_id, read_only=not execute, registry_path=registry_path, goal_ref=goal_ref,
             spend_request={"slots": slots, "source": source, "todo_id": todo_id,
@@ -1339,6 +1343,12 @@ def spend_quota_slot(
             no_spend = progress.get("no_spend") is True or (
                 progress.get("closeout_kind") == "capability_duty_retired_no_spend"
             )
+            if execute and not no_spend and not confirm_rollout_replay(runtime_root, safe_goal_id):
+                return _spend_slot_reply(
+                    ok=False, execute=execute, goal_id=safe_goal_id, goal_ref=goal_ref,
+                    identity=identity, receipt_repair_required=True,
+                    reason="quota receipt sync failed; retry the same Turn settlement",
+                )
             return _spend_slot_reply(
                 ok=True, execute=execute, goal_id=safe_goal_id, goal_ref=goal_ref,
                 identity=identity, settlement_result=spent_result, idempotent_replay=True,
@@ -1382,9 +1392,6 @@ def spend_quota_slot(
             reply["effect_ref"] = normalized_effect_ref
         return reply
     from .control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
-    from .control_plane.quota.spend_commit import (
-        verify_committed_quota_spend_from_preview,
-    )
 
     try:
         return record_quota_slot_spend_from_preview(
@@ -1396,13 +1403,9 @@ def spend_quota_slot(
         if not execute:
             raise
         try:
-            recovered = verify_committed_quota_spend_from_preview(
-                preview,
-                status_payload,
-                goal_id=safe_goal_id,
-                source=source,
-                registry_path=registry_path,
-                goal_ref=goal_ref,
+            recovered = spend_commit.verify_committed_quota_spend_from_preview(
+                preview, status_payload, goal_id=safe_goal_id,
+                source=source, registry_path=registry_path, goal_ref=goal_ref,
             )
         except ValueError:
             raise

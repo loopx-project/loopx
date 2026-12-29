@@ -665,6 +665,91 @@ If a source is unavailable, check access and rerun the command. Pass
 establish that an asset is missing. Always run the required online check again
 before promotion.
 
+### Freeze the version branch before qualification
+
+Select an approved full commit on main with stable ancestry. Use a clean
+checkout of that commit and a full Git history. With branch creation authority,
+run the following once. Repeating the command at the same commit reads back the
+existing branch. It never resets a different tip. Before creating the branch,
+the tool reads the current remote `stable` commit and checks its ancestry.
+If the read fails or history is incomplete, restore access or fetch the
+missing history before retrying.
+
+```bash
+git fetch origin main stable
+git merge-base --is-ancestor origin/stable HEAD
+python scripts/release_artifacts.py freeze-branch --repo loopx-project/loopx --commit "$APPROVED_COMMIT"
+python scripts/release_artifacts.py verify-branch --repo loopx-project/loopx
+```
+
+Keep `codex/release-vX.Y.Z` fixed while main advances. Base release fixes on
+that branch and review each fix through a PR. Never pull main into the release
+checkout. For each repair, open a corresponding PR into main or record the
+existing equivalent there. Retain the PRs and exact commits with the private
+release evidence. Do not apply an equivalent change twice.
+
+When a release fix reaches main through a cherry-pick or squash, the files may
+match while the tagged commit remains outside main's history. Once `stable`
+advances to that tag, the next release must be able to fast-forward from it.
+If the ancestry check fails, reconcile the missing history through a reviewed
+merge PR into main that preserves the release commit as an ancestor. Verify
+the resulting tree and rerun the ancestry check before selecting the next
+candidate. Keep the published branch and tag fixed.
+
+Run `verify-branch` from the selected checkout after each repair and before
+tagging. It reports the candidate and observed main commits. For each commit
+outside main's ancestry, a virtual merge into main must produce the unchanged
+main tree. Inspect any conflict or remaining difference before continuing.
+Missing access blocks verification. This checks content integration and does
+not grant merge rights. If main advances, only the comparison needs refreshing.
+A changed release commit requires all nine source-bound gates again.
+
+After a fix merges, use the reviewed tools from a checkout with the intended
+version. Read the existing tip and check it against the reviewed merge commit
+before creating a separate product worktree. Keep the tooling revision in the
+evidence alongside the product revision.
+
+```bash
+set -e
+repo=loopx-project/loopx
+candidate=$(python scripts/release_artifacts.py select-branch --repo "$repo")
+test "$candidate" = "$REVIEWED_RELEASE_TIP"
+git fetch --no-tags origin "$candidate"
+git worktree add --detach "$PRODUCT" "$candidate"
+python scripts/release_artifacts.py --project-root "$PRODUCT" verify-branch --repo "$repo"
+```
+
+Use a fresh path for `PRODUCT`. For a retry, verify the existing clean worktree
+instead of creating it again. Selection only reads the remote commit. Run
+qualification with `--release-repo` to check the product against that branch
+and main before starting work and before recording a pass. If the tip changes,
+inspect the new fix and select it again after review. Keep the previous
+receipts separate. Omitting the option keeps local offline runs offline.
+
+If the product predates the option, run Lane D from the reviewed tools
+checkout with the prepared product environment. Use the same qualification
+arguments and a dedicated output directory for that commit, for example
+
+```bash
+"$PRODUCT/.venv/bin/python" scripts/qualify_release_commit.py \
+  --repo-root "$PRODUCT" --release-repo "$repo" \
+  --output-dir "$PRODUCT/.local/release-qualification" \
+  --preflight-since "$PREVIOUS_TAG" \
+  --verify-tree-repo "$LOOPX_PRIVATE_VERIFY_TREES_DIR" \
+  --verify-tree-revision "$VERIFY_TREE_REVISION" --resume
+```
+
+Keep the version branch through publication and recovery. Named release creation,
+the release build, artifact upload and Latest promotion check the tag against
+that same tip. The branch check does not replace the qualification manifest.
+
+For a manual build or upload recovery, select the reviewed workflow ref and
+pass the original product tag as `tag`. The workflow checks out its branch
+verifier at the workflow commit and reads the product version and Git history
+from the tagged checkout. This also works when the product predates
+`verify-branch`. Keep both commits in the release evidence. A missing branch,
+tag mismatch or unsynchronized fix blocks recovery before artifact download.
+
 Before paid calls or long suites, scan the clean candidate with a fresh local
 runtime. Stop on errors, including credential-shaped test literals. Keep this
 result for Lane A only while the commit and scanned inputs remain unchanged.
@@ -691,7 +776,7 @@ out four independent qualification lanes in parallel:
    `runtime_activation_qualification`, upgrade from `origin/stable`, and run
    `npm --prefix deprecated/dashboard run smoke:personal-workspace-packaged`.
 4. **Lane D (Private VerifyTree, Single-Wave Sharded Pytest & Release Receipt):**
-   `uv run --extra test python scripts/qualify_release_commit.py --repo-root . --output-dir .local/release-qualification --preflight-since <previous-tag> --verify-tree-repo "$LOOPX_PRIVATE_VERIFY_TREES_DIR" --verify-tree-revision "$VERIFY_TREE_REVISION" --resume`
+   `uv run --extra test python scripts/qualify_release_commit.py --release-repo loopx-project/loopx --repo-root . --output-dir .local/release-qualification --preflight-since <previous-tag> --verify-tree-repo "$LOOPX_PRIVATE_VERIFY_TREES_DIR" --verify-tree-revision "$VERIFY_TREE_REVISION" --resume`
    (using single-wave shard concurrency via `default_pytest_parallelism`), then
    settle with `uv run --extra test loopx canary release-qualification --manifest-json <release-qualification-manifest.json> --repo-root .`.
 
@@ -1465,6 +1550,31 @@ path, and canary route rather than as a user-facing release baseline.
   See the [published release](https://github.com/loopx-project/loopx/releases/tag/v2.4.4)
   and [handoff and recovery guide](releases/v2.4.4.md#agent-handoff).
 
+- `v2.4.5` · [GitHub release](https://github.com/loopx-project/loopx/releases/tag/v2.4.5)
+  published on 2026-12-23 UTC at `d5e3479fa6d6c68a538ff6b02253d6659c5184d7`.
+  Managed Loop members can change models and reasoning effort in place.
+  [Release notes](releases/v2.4.5.md)
+
+- `v2.4.6` · [GitHub release](https://github.com/loopx-project/loopx/releases/tag/v2.4.6)
+  published on 2026-12-26 UTC at `008824497ddee7049b9101564910309f6afaa63d`.
+  Managed turns recover after scheduler contention and restarts.
+  [Release notes](releases/v2.4.6.md)
+
+- `v2.4.7` · [GitHub held preview](https://github.com/loopx-project/loopx/releases/tag/v2.4.7)
+  published on 2026-12-26 UTC at `b53a587c1c82f052b954696144945870478e2e09`.
+  The wheel omitted TypeScript files needed by Chat. Use v2.4.8 or later.
+  [Release notes](releases/v2.4.7.md)
+
+- `v2.4.8` · [GitHub release](https://github.com/loopx-project/loopx/releases/tag/v2.4.8)
+  published on 2026-12-26 UTC at `a6019cebb09f26f6e8179b41c762009e7eaa6332`.
+  This release restored the missing Chat files and superseded the v2.4.7 preview.
+  [Release notes](releases/v2.4.8.md)
+
+- `v2.4.9` · [GitHub release](https://github.com/loopx-project/loopx/releases/tag/v2.4.9)
+  published on 2026-12-26 UTC at `995b8a90f4f01b1dbce4241ba3f9c8eaef102d82`.
+  Workbench separates Steward sessions from regular conversations.
+  [Release notes](releases/v2.4.9.md)
+
 When a new public release is promoted, add it here only after the matching tag,
 release note, stable ref, update path, and focused release canary agree.
 
@@ -1495,6 +1605,7 @@ release checkout before tagging or moving `stable`:
 
 ```bash
 uv run --extra test python scripts/qualify_release_commit.py \
+  --release-repo loopx-project/loopx \
   --repo-root . \
   --output-dir .local/release-qualification \
   --verify-tree-repo "$LOOPX_PRIVATE_VERIFY_TREES_DIR" \
@@ -1583,14 +1694,17 @@ Keep `--durations-path` unchanged across retries and write `--durations-out` to
 a separate file. A missing or mismatched timing cache causes only that
 group to rerun when recording durations.
 
-For multi-shard runs, each worker records a digest of the collected pytest
-node IDs and the positions of completed cases in that sorted list. The combined
-run must cover each position exactly once. Older shards without this evidence
-run again. If a partition fails this check, stabilize collection across workers
-and rerun without `--resume` before using the timings or receipt.
+Preflight checks the tests it selects. Full qualification checks the whole
+collection, even with one worker. Both record pytest item IDs before plugins
+can filter or split the list. Every collected item must finish exactly once
+across the relevant workers. Each worker’s JUnit case names and skip outcomes
+must match its observations. Older cached shards rerun once. If coverage is
+incomplete, check for filters and inconsistent collection across workers,
+then rerun without `--resume` before using the timings or receipt.
 
-多分片运行会核对各进程收集的测试 ID 集合，并按排序后的序号检查每项是否恰好执行一次。
-缺少这份证据的旧分片会重新执行。若发现集合不一致、重复或遗漏，先排查各进程的收集差异，
+预检核对选定的测试，完整认证核对全部测试，单进程也一样。两者都在插件筛选或分片前
+记录 pytest 收集的用例 ID。所有进程合计必须恰好执行每项一次，各进程的 JUnit 用例名和
+跳过状态须与实际观测相符。旧缓存分片会重新执行一次。若覆盖不完整，先检查筛选条件和各进程的收集差异，
 再去掉 `--resume` 重跑，通过后再使用耗时数据和回执。
 
 Use a separate output directory for each concurrent run. The runner rejects

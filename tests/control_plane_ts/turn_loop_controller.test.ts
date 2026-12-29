@@ -6,6 +6,7 @@ import {
   COMPLETE_TURN_HASH_CODEC,
   completeSourceHash,
 } from "../../loopx/control_plane/quota/turn_envelope_codec.ts";
+import { continuationInventory } from "../../loopx/control_plane/work_items/planning_inventory.ts";
 import { controllerRequest } from "../../loopx/control_plane/turn_driver/loop_controller.ts";
 import { historyTurnResult } from "../../loopx/control_plane/turn_driver/turn_result.ts";
 import { TURN_CONTROLLER_CONTRACT } from "../../loopx/control_plane/turn_driver/turn_contract_generated.ts";
@@ -394,6 +395,7 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
       checks: [{execution: {...interruptedReview, ...changed}, review_observation: {...reviewProof, ...patch}}],
     }).value as JsonObject).followups;
   assert.deepEqual(review({}), [{recheck_after_seconds: 60}]);
+  assert.deepEqual(review({admitted_scope: "workspace_write"}), [{recheck_after_seconds: 60}]);
   assert.deepEqual(review({}, {}, 2), [{recheck_after_seconds: 120}]);
   for (const invalid of [{automatic: false}, {admitted_scope: null}, {source: "another"}, {request_instance: "other"},
     {obligation: "other"}, {delivered: "other"}, {attempt: 2}, {has_result: true}, {has_attempted_effect: true},
@@ -840,6 +842,25 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
       host_failure: failure, observed_at_ms: reset, has_result: false, has_attempted_effect: false, attempt: 1,
       completed_phases: [], inspection: {...inspection, journal_status: "failed"}};
     assert.deepEqual(checkWait(observed, run), [{resume_todo_id: identity.todo_id}]);
+    const admission = {admitted: true, reserved: true, resumed: true, pre_model_admission: "managed_turn_only",
+      reason: "resumed_unstarted_reservation", min_interval_minutes: 3, next_eligible_at_ms: Date.parse(stopTime) + 180_000};
+    const cadence = {...choiceSource.automation_cadence_readback, eligibility: {state: "waiting",
+      reason: "minimum_interval_wait", eligible_now: false, next_eligible_at_ms: admission.next_eligible_at_ms}};
+    const reserved = {...run, admission, effects: {...zero, state_written: true}};
+    const witness = {...observed, admission, cadence};
+    assert.deepEqual(checkWait(witness, reserved), [{resume_todo_id: identity.todo_id}]);
+    for (const bad of [{observed_at_ms: reset - 1}, {automatic: false}, {has_attempted_effect: true},
+      {admission: null}, {cadence: null}, {cadence: {...cadence, agent_id: "other"}},
+      {cadence: {...cadence, min_interval_minutes: 4}}, {cadence: {...cadence, eligibility: {
+        ...cadence.eligibility, next_eligible_at_ms: reset + 1}}},
+      {inspection: {...observed.inspection, recorded_effects: {...zero, state_written: true}}}])
+      assert.deepEqual(checkWait({...witness, ...bad}, reserved), [held]);
+    for (const bad of [{resumed: false}, {reserved: false}, {admitted: false}, {reason: "minimum_interval_wait"}]) {
+      const inconsistent = {...admission, ...bad};
+      assert.deepEqual(checkWait({...witness, admission: inconsistent}, {...reserved, admission: inconsistent}), [held]);
+    }
+    for (const bad of [{admission: null}, {effects: zero}, {turn_start_capability_hook_dispatch: dispatch}])
+      assert.deepEqual(checkWait(witness, {...reserved, ...bad}), [held]);
     if (failure === timeout) {
       const after = (elapsed: number) => (controllerRequest({operation: "scheduled_followup", decision: noFloor,
         actor: identity, checks: [{execution: {...run, error_code: "idle_timeout"}, stop_observation: {
@@ -940,22 +961,32 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
 
 test("wake inventory only narrows claims, including blocked summaries, duplicate and dependent rows", () => {
   const row = (todo_id: string, extra: JsonObject = {}) => ({
-    todo_id, claimed_by: "worker", task_class: "advancement_task", status: "open", actionable: true,
+    todo_id, claimed_by: "worker", task_class: "advancement_task", status: "open",
     priority: "P2", created_at: "2026-01-01", ...extra,
   });
   const rows = [
     row("primary"), row("later"), row("next", {priority: "P0"}), row("first", {created_at: "2025-12-01"}),
-    row("blocked"), row("held", {dependencies: ["blocked"]}), row("foreign", {claimed_by: "elsewhere"}),
-    row("completed", {status: "done"}), row("free", {dependencies: ["completed"]}),
-    row("ambiguous"), row("ambiguous", {status: "done"}), row("pending", {dependencies: ["ambiguous"]}),
-    row("reserved", {reserved: true}), row("not-ready", {resume_ready: false}), row("unclaimed", {claimed_by: ""}),
+    row("blocked"), row("held", {depends_on: ["blocked"]}), row("foreign", {claimed_by: "elsewhere"}),
+    row("completed", {status: "done"}), row("free", {depends_on: ["completed"]}),
+    row("ambiguous"), row("ambiguous", {status: "done"}), row("pending", {depends_on: [{todo_id: "ambiguous"}]}),
+    row("reserved", {target_key: "cadence_report"}), row("not-ready", {resume_ready: false}), row("unclaimed", {claimed_by: ""}),
+    row("guarded", {goal_acceptance_guard: {allowed: false}}), row("done", {done: true}),
+    row("conditional", {resume_when: "todo_done:todo_other"}), row("followup", {target_key: "followup_watch"}),
     row("report", {action_kind: "generate_periodic_report"}), row("watch", {task_class: "continuous_monitor"}),
   ];
-  const request = {operation: "continuation_candidates", agent: "worker", selected: "primary", rows,
+  const scope = {selected: "primary", reserved_prefixes: ["cadence_", "followup_"],
     summary: {deferred_resume_candidates: ["blocked"]}};
-  assert.deepEqual(controllerRequest(request).value, {ids: ["primary", "next", "first", "free", "later"]});
-  assert.deepEqual(controllerRequest({...request, selected: "watch"}).value,
-    {ids: ["watch", "next", "first", "free", "later", "primary"]});
+  const initial = continuationInventory(rows, "worker", scope);
+  assert.deepEqual(initial.candidate_ids, ["primary", "next", "first", "free", "later"]);
+  assert.deepEqual(continuationInventory(rows, "worker", {...scope, selected: "watch"}).candidate_ids,
+    ["watch", "next", "first", "free", "later", "primary"]);
+  const history = Array.from({length: 1000}, (_, i) => row("past" + i, {status: "done"}));
+  const longer = continuationInventory([...history, ...rows], "worker", scope);
+  assert.deepEqual(longer.candidate_ids, initial.candidate_ids);
+  assert.deepEqual(longer.todos, initial.todos);
+  assert.notEqual(longer.snapshot, initial.snapshot);
+  assert.deepEqual(continuationInventory([...history, ...rows, row("completed")], "worker", scope).candidate_ids,
+    ["primary", "next", "first", "later"]);
 });
 
 test("only independent same-task progress can supersede a verified unspent host failure", () => {
@@ -1034,4 +1065,28 @@ test("only independent same-task progress can supersede a verified unspent host 
     {stop_observation: {...stop_observation, inspection: {...inspection, recorded_effects: {...zero, quota_spent: true}}}},
     {progress: {...progress, receipt: {...progress.receipt, lineage: {...identity, todo_id: "other"}}}},
   ]) assert.deepEqual(check(bad), {eligible: false});
+});
+
+test("continuation uses the checked Quota route and retains only the reviewed task", () => {
+  const request = input("replan_required");
+  const decision = request.decision as JsonObject;
+  const receipt = {...request.receipt as JsonObject, status: "committed"};
+  const budget = {lineage: identity, max_turns: "2", completed_turns: "1"};
+  const eligible = (patch: JsonObject = {}, change: JsonObject = {}) => {
+    const response = controllerRequest({...request, operation: "progress_continuation", receipt, budget,
+      decision: {...decision, ...patch}, ...change});
+    return (response.value as JsonObject | undefined)?.eligible === true;
+  };
+  assert.equal(eligible(), true);
+  assert.equal(eligible({}, {budget: request.budget}), false);
+  assert.equal(eligible({}, {predecessor_turn_key: "other"}), false);
+  assert.equal(eligible({}, {receipt: {...receipt, status: "stopped"}}), false);
+  assert.equal(eligible({user: {action_required: true}}), false);
+  assert.equal(eligible({action_signature: {matches: false}}), false);
+  assert.equal(eligible({action: {...decision.action as JsonObject,
+    selected_todo: {todo_id: identity.todo_id, claimed_by: "peer"}}}), false);
+  const blocked = {writeback: {turn_binding_required: true}};
+  assert.equal(eligible(blocked), false);
+  assert.equal(eligible(blocked, {preparation: identity}), true);
+  assert.equal(eligible(blocked, {preparation: {...identity, todo_id: "other"}}), false);
 });

@@ -624,7 +624,7 @@ def _read_heartbeat_settlement_payload(
         active = (
             fields.get("infer_turn_instance_id") or fields.get("confirm_spend_ref")
             or fields.get("spend_precheck") or "refresh_retry" in fields
-            or "heartbeat_reentry_guard" in fields
+            or fields.get("pending_closeout") or "heartbeat_reentry_guard" in fields
         )
         lifetime = legacy_lifetime_fields(registry_path, goal_id) if active and goal_ref is None else {}
         try:

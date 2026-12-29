@@ -412,7 +412,8 @@ def execute_steward_turn(
     retention = OpeningRetention()
     # Selection may stop before the work prompt. Flush any unsubmitted captures on exit.
     managed_leases.callback(retention.submit)
-    receivers: dict[str, ManagedInbox] = {}
+    # A key without a proposal still constrains later corrections to a review.
+    receivers: dict[str, ManagedInbox | None] = {}
 
     def apply_receiver_actions(outcome: dict[str, object]) -> None:
         receiver = receivers.pop(str(outcome.get("resume_turn_key")), None)
@@ -437,7 +438,9 @@ def execute_steward_turn(
         if returning and managed_turn is not None:
             managed_turn.admit(request, turn=fresh, selection_recovery=selection_recovery, returning=True)
         else:
-            host._admit(request, turn=fresh, observed=observed, selection_recovery=selection_recovery)
+            checked = host._admit(request, turn=fresh, observed=observed, selection_recovery=selection_recovery)
+            if managed_native and checked["session_permission_mode"] != admitted["session_permission_mode"]:
+                raise ValueError("managed permission changed before launch")
         if getattr(adapter, "upstream_thread_id", None) != original_thread:
             raise ValueError("the original steward native thread changed")
 
@@ -666,23 +669,23 @@ def execute_steward_turn(
             host._task_lease_proof(selected_request, managed_lease)
 
         managed_policy: dict[str, object] | None = None
-        if task_validation is not None:
+        if task_validation is not None or (managed_native and dispatch_governance):
             from ...control_plane.effect_runtime import effect_runtime_result
 
             policy_params: dict[str, object] = {
                 "host": request["host"],
                 "actor": actor,
                 "authority": authority,
-                "validation": validation_basis["plan"],
-                "task_lease": managed_lease,
                 **({"creation_read_only": True} if admitted.get("creation_read_only") is True else {}),
                 **({"registered_watch": request["registered_watch"]} if "registered_watch" in request else {}),
             }
-            if (managed_native and isinstance(adapter, CodexAppServerAdapter)
-                    and "registered_watch" not in request and not admitted.get("creation_read_only")):
-                session_row = host.store.load_session(session_id) or {}
-                policy_params["session_permission_mode"] = session_row.get("managed_permission_mode", "workspace_write")
-                policy_params["host_network_disabled"] = adapter.native_task_network_disabled()
+            if task_validation is not None:
+                policy_params.update(validation=validation_basis["plan"], task_lease=managed_lease)
+            if managed_native:
+                policy_params["session_permission_mode"] = admitted["session_permission_mode"]
+                if (isinstance(adapter, CodexAppServerAdapter) and "registered_watch" not in request
+                        and not admitted.get("creation_read_only")):
+                    policy_params["host_network_disabled"] = adapter.native_task_network_disabled()
             if request["host"] == "oar":
                 policy_params["oar_runtime_id"] = (
                     adapter.runtime_id if isinstance(adapter, OarChatAdapter) else ""
@@ -693,25 +696,23 @@ def execute_steward_turn(
                     policy_params,
                 )
             )
-            task_validation.bind_managed_access(writable=(
-                managed_policy.get("type") in ("workspaceWrite", "dangerFullAccess")
-                or (
-                    managed_policy.get("type") == "unrestricted_explicit"
-                    and managed_policy.get("admittedWriteScope") == "workspace_write"
-                )
-            ))
+            if task_validation is not None:
+                task_validation.bind_managed_access(writable=(
+                    managed_policy.get("type") in ("workspaceWrite", "dangerFullAccess")
+                    or (
+                        managed_policy.get("type") == "unrestricted_explicit"
+                        and managed_policy.get("admittedWriteScope") == "workspace_write"
+                    )
+                ))
         observation_only = bool(task_validation and task_validation.observation_only)
         managed_completion = bool(task_validation and task_validation.allows_completion)
         local_inbox = local_reader and not (
             isinstance(adapter, CodexAppServerAdapter) and adapter.uses_oar_backend)
-        # A read-only review can separate two work Turns on the same thread.
-        # Bind its Inbox to the actual review policy, never the last task grant.
-        delivery_policy = observation_policy() if local_inbox and dispatch_governance else managed_policy
         deliver_model_input = None
         prepare_inbox = None
         progressive = compare = False
         local_session = bool(managed_turn and local_inbox)
-        file_session = (managed_turn and delivery_policy is not None and isinstance(original_thread, str)
+        file_session = (managed_turn and managed_policy is not None and isinstance(original_thread, str)
                         and bool(original_thread)
                         and isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter)))
         if local_session or file_session:
@@ -733,7 +734,7 @@ def execute_steward_turn(
             delivery_scope = dict(
                 root=runtime_root / "context-delivery", host=str(request["host"]),
                 native_session=original_thread, session_id=session_id,
-                identity=as_mapping(authority["_work_identity"]), policy=delivery_policy,
+                identity=as_mapping(authority["_work_identity"]), policy=managed_policy,
                 capture_id=str(native_request["turn_key"]),
                 epoch=adapter.context_generation, goal_instance_id=actor.get("goal_instance_id"),
                 retain_capture=retention.retain,
@@ -832,7 +833,7 @@ def execute_steward_turn(
         full_task = bool(managed_policy and managed_policy.get("type") == "dangerFullAccess")
         network_task = full_task
         if full_task:
-            prompt += ("\nThe local owner selected Full Access for this managed Codex Task. "
+            prompt += ("\nThe local owner selected Full Access for this managed Codex Turn. "
                        "The sandbox permits network and files outside the workspace.")
         if (managed_policy and managed_policy.get("type") == "workspaceWrite"
                 and managed_policy.get("writableRoots") == [str(admitted["workspace_path"])]):
@@ -873,10 +874,6 @@ def execute_steward_turn(
                         else exclusive_file_lock(host.bindings.path, operation="native_steward_launch")
                     )
                     current(observed)
-                    if managed_todo_execution and "session_permission_mode" in policy_params:
-                        fresh = host.store.load_session(session_id)
-                        if not fresh or fresh.get("managed_permission_mode", "workspace_write") != policy_params["session_permission_mode"]:
-                            raise ValueError("managed Codex permission changed before launch")
                     if task_validation and task_validation.observing_undeclared_task:
                         task_validation.recheck_observation()
                 except FirstPartyHostRuntimeRejected as exc:
@@ -919,8 +916,7 @@ def execute_steward_turn(
             if managed_todo_execution or (managed_native and dispatch_governance):
                 from ...control_plane.turn_driver.todo_unit_settlement import NativeFoldRequest
 
-                policy = observation_policy() if dispatch_governance else managed_policy
-                assert policy is not None
+                assert managed_policy is not None
                 # Only an admitted native invocation may claim the launch input.
                 initial = host.store.load_unconsumed_initial_input(session_id) if managed_native else None
                 options: dict[str, Any] = {} if dispatch_governance else dict(usage_callback)
@@ -952,7 +948,7 @@ def execute_steward_turn(
                             return
 
                     options["on_task_completed"] = retain_review
-                response = as_mapping(typed_adapter.start_native_task_turn(prompt, invocation_sink, policy, **options))
+                response = as_mapping(typed_adapter.start_native_task_turn(prompt, invocation_sink, managed_policy, **options))
                 if initial:
                     host.store.mark_initial_input_consumed(session_id, turn_id)
             else:
@@ -1007,9 +1003,9 @@ def execute_steward_turn(
             key = str(built["turn_key"])
             receiver.propose(str(response.get("message") or ""), key)
             receivers[key] = receiver
-            # Keep private decisions and read confirmations bound to the original reply.
+            # A read receipt is independent of a public correction. Actions are not.
             may_correct = (may_correct and dispatch_governance and receiver.kind == "replan_required"
-                           and receiver.actions is None and not receiver.confirmed)
+                           and receiver.actions is None)
         if managed_turn or steward_advancement:
             managed_answer = _managed_answer(built)
         # An OAR transport cannot enforce this sandbox.
@@ -1023,7 +1019,6 @@ def execute_steward_turn(
             last_run_remediation_state.update(
                 {
                     "remaining": MAX_HOST_RESULT_CORRECTIONS,
-                    "inbox_review": built["turn_key"] in receivers,
                     "turn_key": built["turn_key"],
                     "authority": authority,
                     "dispatch_governance": dispatch_governance,
@@ -1118,11 +1113,15 @@ def execute_steward_turn(
             expected_turn_key=str(native_request.get("turn_key") or ""),
             allow_completion=allow_completion,
         )
-        if last_run_remediation_state["inbox_review"]:
-            # No correction can acknowledge delivery or propose Inbox actions.
-            receivers.pop(str(native_request["turn_key"]), None)
+        key = str(native_request["turn_key"])
+        if key in receivers:
             if raw_kind != "replan_required":
                 return None
+            # Only the original response can attest a read. Never parse a new
+            # proposal from a correction, even across multiple repair attempts.
+            original = receivers[key]
+            if original is not None and not original.confirmed:
+                receivers[key] = None
         if raw_kind is None:
             return None
         built, _ = _finalize_candidate_and_build_result(

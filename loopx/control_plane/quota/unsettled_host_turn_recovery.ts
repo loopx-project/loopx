@@ -148,7 +148,7 @@ function decodePreflightRequest(value: unknown): PreflightRequest {
     borrow_source_admission: request.borrow_source_admission === true,
     owner,
     owner_projection: owner.kind === "alias"
-      ? {}
+      ? {goal_lifetime_id: request.goal_lifetime_id}
       : {
         goal_ref: requireJsonObject(request.goal_ref, "goal_ref"),
         source_admission: requireJsonObject(

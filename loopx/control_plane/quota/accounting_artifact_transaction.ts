@@ -237,7 +237,7 @@ async function pathExists(path: string): Promise<boolean> {
   }
 }
 
-export function legacyLifetime(request: JsonObject, kind: QuotaAccountingArtifactKind): string | null {
+export function legacyLifetime(request: JsonObject, kind: QuotaAccountingArtifactKind | "settlement"): string | null {
   const lifetime = request.goal_lifetime_id;
   if (lifetime == null) return null;
   if (typeof lifetime !== "string" || !ENVELOPED_SHA256_PATTERN.test(lifetime)

@@ -32,6 +32,7 @@ import {
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { hasMonitorPollTransaction } from "./monitor_poll_commit.ts";
 import {
+  legacyLifetime,
   readQuotaSpendEventFromRun,
   verifyCommittedQuotaAccountingArtifactTransaction,
 } from "./accounting_artifact_transaction.ts";
@@ -345,7 +346,7 @@ function decodeRequest(
       request.replan_obligation_id,
       "replan_obligation_id",
     ),
-    goal_lifetime_id: optionalRequestString(request.goal_lifetime_id, "goal_lifetime_id"),
+    goal_lifetime_id: legacyLifetime(request, "settlement"),
     infer_turn_instance_id: request.infer_turn_instance_id,
     allow_unbound_binding: request.allow_unbound_binding,
     resolve_original_binding: request.resolve_original_binding === true,
@@ -1603,12 +1604,6 @@ function readQuotaSettlementFromRequest(
     request_subject: executionRequestSubject(identityResult.value.request_subject),
     work_lane_obligation_id: normalizeWorkLaneObligationId(identityResult.value.work_lane_obligation_id),
   });
-  const candidates = indexedRuns(snapshot, identity);
-  if ((request.infer_turn_instance_id || request.goal_lifetime_id) &&
-      candidates.some(run => (run.goal_lifetime_id ?? null) !== (request.goal_lifetime_id ?? null) &&
-        quotaOwnerOwnsProjection(request.owner, run.goal_ref))) {
-    return failedReadback(failedIdentity("Turn belongs to a different Goal lifetime", "identity_mismatch"));
-  }
   const events = indexedEvents(
     snapshot,
     identity.goal_id,
@@ -1617,7 +1612,7 @@ function readQuotaSettlementFromRequest(
   ).filter((event) =>
     quotaOwnerOwnsProjection(request.owner, event.goal_ref)
   );
-  const runs = candidates.filter((run) =>
+  const runs = indexedRuns(snapshot, identity).filter((run) =>
     quotaOwnerOwnsProjection(request.owner, run.goal_ref)
   );
   const heartbeatReceipt = effectiveHeartbeatReceipt(events, identity);
@@ -1651,6 +1646,19 @@ function readQuotaSettlementFromRequest(
   }
   const writebackRun = findWriteback(runs, identity);
   const writebackEvent = findStepEvent(events, identity, "refresh_state");
+  if ((request.infer_turn_instance_id || request.goal_lifetime_id) &&
+      runs.some(run => (run.goal_lifetime_id ?? null) !== (request.goal_lifetime_id ?? null))) {
+    // Ignore a retired obligation only during prior-Turn selection. Require
+    // matching writeback evidence and a single, well-formed foreign lifetime.
+    // An orphan guard or contradictory rows must still block progress.
+    const prior = writebackRun?.goal_lifetime_id;
+    if (priorCloseout && request.goal_lifetime_id && writebackRun && writebackEvent &&
+        (prior === undefined || (typeof prior === "string" && ENVELOPED_SHA256_PATTERN.test(prior))) &&
+        runs.every(run => run.goal_lifetime_id === prior)) {
+      return {schema_version: QUOTA_SETTLEMENT_READBACK_RESULT_SCHEMA, found: false, retired_lifetime: true};
+    }
+    return failedReadback(failedIdentity("Turn belongs to a different Goal lifetime", "identity_mismatch"));
+  }
   const spendRun = findSpend(
     spendCandidateRuns(snapshot, identity, runs).filter((run) =>
       quotaOwnerOwnsProjection(request.owner, run.goal_ref)
@@ -2098,13 +2106,21 @@ export async function readQuotaSettlement(value: unknown): Promise<JsonObject> {
     request.owner,
     async (indexLockHeld) => {
       const matchedSpend: MatchedSpendRecords = {run: null, receipt: null};
-      const result = readQuotaSettlementFromRequest(request,
+      let result = readQuotaSettlementFromRequest(request,
         await readQuotaSettlementSnapshot(
           request.runtime_root,
           request.goal_id,
           undefined,
           request.tolerate_malformed_history,
         ), {matchedSpend});
+      // An empty current-lifetime lookup cannot turn a settlement retry into
+      // a standalone debit. Pure discovery still reports an empty history.
+      if (result.found === false && spendRequest && request.goal_lifetime_id &&
+          request.infer_turn_instance_id && (request.todo_id || request.allow_unbound_binding)) {
+        result = failedReadback(failedIdentity(
+          "matching Turn is missing in the current Goal lifetime", "receipt_missing",
+        ));
+      }
       const identity = jsonObject(jsonObject(jsonObject(result.identity)?.result)?.value);
       const receipt = spendReceiptTerms(matchedSpend.receipt);
       // Only exact readback opens its matched debit artifact. Check its

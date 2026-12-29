@@ -24,7 +24,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if sys.path[0] != str(REPO_ROOT):
@@ -489,34 +489,48 @@ def shard_selection_fingerprint(
             "durations_sha256": hashlib.sha256(seed).hexdigest() if seed is not None else None,
             "extra_pytest_args": list(extra_pytest_args),
             # Invalidate shards run before the current isolation rules.
+            "collection_hook": "pytest_itemcollected",
             "excluded_pytest_env": _PYTEST_EXCLUDED_ENV,
             "plugin_autoload_disabled": bool(os.environ.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD")),
         }
     )
 
 
+class _JUnitReport(NamedTuple):
+    sha256: str
+    counts: dict[str, int]
+    cases_sha256: str
+
+
 def _junit_report(
     path: Path, *, publish_to: Path | None = None,
-) -> tuple[str, dict[str, int]] | None:
+) -> _JUnitReport | None:
     """Hash and count the same pytest report, including skip-only shards."""
     try:
         raw = path.read_bytes()
         root = ET.fromstring(raw)
         suites = [root] if root.tag == "testsuite" else root.findall(".//testsuite")
+        cases: list[tuple[str, str, bool]] = []
         passed = failed = skipped = 0
         for suite in suites:
             tests, failures, errors, skips = (
                 int(suite.attrib[key]) for key in ("tests", "failures", "errors", "skipped")
             )
+            records = suite.findall("testcase")
             # Check pytest's totals against the same case records on fresh runs and resume.
             if (
                 tests < failures + errors + skips
-                or tests != len(suite.findall("testcase"))
+                or tests != len(records)
                 or failures != len(suite.findall("testcase/failure"))
                 or errors != len(suite.findall("testcase/error"))
                 or skips != len(suite.findall("testcase/skipped"))
             ):
                 return None
+            # Keep duplicates and skip outcomes, ignoring report order and timings.
+            cases.extend(
+                (case.get("classname", ""), case.get("name", ""), case.find("skipped") is not None)
+                for case in records
+            )
             passed += tests - failures - errors - skips
             failed += failures + errors
             skipped += skips
@@ -526,8 +540,19 @@ def _junit_report(
         return None
     if publish_to is not None:
         write_bytes_atomic(publish_to, raw)
-    return hashlib.sha256(raw).hexdigest(), {
+    counts = {
         "passed_count": passed, "failed_count": failed, "skipped_count": skipped,
+    }
+    return _JUnitReport(
+        hashlib.sha256(raw).hexdigest(), counts, hashlib.sha256(json.dumps(sorted(cases)).encode()).hexdigest(),
+    )
+
+
+def _with_junit(row: dict[str, Any], report: _JUnitReport | None) -> dict[str, Any]:
+    # Counts and case identities are reconstructed from XML on every resume.
+    return {
+        **row, "counts": report.counts if report else {},
+        "junit_cases_sha256": report.cases_sha256 if report else None,
     }
 
 
@@ -558,23 +583,40 @@ def _reusable_shard(
         if not isinstance(source, dict) or source.get("git_dirty") is not False or source != expected_source:
             return None
     report = _junit_report(xml_path)
-    if not report or report[0] != data.get("junit_sha256") or report[1]["failed_count"]:
+    if not report or report.sha256 != data.get("junit_sha256") or report.counts["failed_count"]:
         return None
-    if groups > 1 and not _valid_partition(data):
-        return None
-    return {**data, "resumed": True, "counts": report[1]}
+    row = _with_junit({**data, "resumed": True}, report)
+    return row if _valid_partition(row) else None
+
+
+def _partition_matches_junit(
+    part: Mapping[str, Any], counts: Mapping[str, int], cases_sha256: str,
+) -> bool:
+    """Each completed item contributes one parent case, even with successful subtests."""
+    if not isinstance(part.get("completed"), list):
+        return False
+    collected, skipped = part.get("collection_skips"), part.get("item_skips")
+    return (
+        part.get("cases_sha256") == cases_sha256
+        and type(collected) is int and collected >= 0
+        and type(skipped) is int and 0 <= skipped <= len(part["completed"])
+        and counts.get("skipped_count") == collected + skipped
+        and counts.get("passed_count") == len(part["completed"]) - skipped
+    )
 
 
 def _valid_partition(row: Mapping[str, Any]) -> bool:
     part = row.get("partition")
-    if not isinstance(part, dict):
+    if not isinstance(part, dict) or not _partition_matches_junit(
+        part, row["counts"], row["junit_cases_sha256"],
+    ):
         return False
-    size, completed = part.get("size"), part.get("completed")
+    size, completed = part.get("size"), part["completed"]
     return (
         type(size) is int and size > 0
         and isinstance(part.get("collection_sha256"), str)
         and re.fullmatch("[0-9a-f]{64}", part["collection_sha256"]) is not None
-        and isinstance(completed, list) and bool(completed)
+        and bool(completed)
         and all(type(i) is int and 0 <= i < size for i in completed)
         and row.get("partition_digest") == _canonical_sha256([row["junit_sha256"], part])
     )
@@ -678,16 +720,25 @@ class _PytestNamespace:
         self.root = Path(tempfile.mkdtemp(prefix=prefix, dir=_shard_temp_base_dir())).resolve()
         self.remove = not keep_failed
 
-    def command(self, python_bin: Path, partition_path: Path | None = None) -> list[str]:
-        entry = ["-m", "pytest"]
-        if partition_path is not None:
-            # Keep the candidate first on PYTHONPATH, never the helper directory.
-            entry = ["-P", str(REPO_ROOT / "scripts/ci/release_pytest.py"), str(partition_path)]
+    def command(self, python_bin: Path) -> list[str]:
+        # Keep the candidate first on PYTHONPATH, never the helper directory.
         return [
-            str(python_bin), *entry, "-q",
+            str(python_bin), "-P", str(REPO_ROOT / "scripts/ci/release_pytest.py"),
+            str(self.root / "partition.json"), "-q",
             "-o", "tmp_path_retention_policy=failed",
             "-o", f"cache_dir={self.root / 'pytest-cache'}",
         ]
+
+    def partition_evidence(self, report: _JUnitReport | None, exit_code: int) -> dict[str, Any]:
+        evidence: dict[str, Any] = {"junit_sha256": report.sha256 if report else None}
+        if exit_code == 0:
+            try:
+                partition = read_release_json(self.root / "partition.json")
+            except (OSError, ValueError):
+                return evidence  # Missing partition fails validation and prevents reuse.
+            evidence["partition"] = partition
+            evidence["partition_digest"] = _canonical_sha256([evidence["junit_sha256"], partition])
+        return evidence
 
     def shutdown(self, runtime_stopper: Any) -> None:
         if runtime_stopper is not None:
@@ -748,12 +799,20 @@ def run_preflight(
             attempt.shutdown(runtime_stopper)
         report = _junit_report(root / "report.xml", publish_to=published)
         exit_code = result.returncode
-        if exit_code == 0 and (report is None or report[1]["failed_count"]):
+        if exit_code == 0 and (report is None or report.counts["failed_count"]):
             reason = "is missing or invalid" if report is None else "contains failures or errors"
             print(f"Release preflight JUnit report {reason}. See preflight.log.", file=sys.stderr)
             exit_code = 1
         if exit_code == 0:
-            attempt.remove = True
+            evidence = attempt.partition_evidence(report, exit_code)
+            if _complete_partition([_with_junit(evidence, report)]):
+                attempt.remove = True
+            else:
+                print(
+                    "Release preflight partition is incomplete or disagrees with JUnit. See preflight.log.",
+                    file=sys.stderr,
+                )
+                exit_code = 1
         receipt["wall_seconds"] = time.perf_counter() - start
         receipt["exit_code"] = exit_code
     summary.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
@@ -806,8 +865,7 @@ def _run_shard(
         root = attempt.root
         env = _isolated_env(root, repo_root=repo_root, tool_path=tool_path)
         timings = root / "durations.json"
-        partition_path = root / "partition.json"
-        cmd = attempt.command(python_bin, partition_path if shards > 1 else None)
+        cmd = attempt.command(python_bin)
         if (repo_root / "scripts" / "ci" / "pytest_timing.py").is_file():
             cmd.extend(["-p", "scripts.ci.pytest_timing", "--ci-stall-after", "120"])
         # A child may outlive its runner. Only the parent holding the output
@@ -851,19 +909,21 @@ def _run_shard(
         finally:
             attempt.shutdown(runtime_stopper)
         report = _junit_report(attempt_xml, publish_to=xml_path)
-        partition = read_release_json(partition_path) if shards > 1 and result.returncode == 0 else None
+        evidence = attempt.partition_evidence(report, result.returncode)
         measured = timings.read_bytes() if result.returncode == 0 and store_durations else None
         if measured is not None:
             write_bytes_atomic(timing_cache, measured)
         # Keep the originals until the shard's evidence has been published.
-        if result.returncode == 0 and report is not None and not report[1]["failed_count"]:
+        if (
+            result.returncode == 0 and report is not None and not report.counts["failed_count"]
+            and _valid_partition(_with_junit(evidence, report))
+        ):
             attempt.remove = True
         cleanup = "removed_after_runtime_shutdown" if attempt.remove else "retained_for_diagnosis"
     receipt: dict[str, Any] = {
         "source": dict(source),
         "current_source": current_source,
         "selection_fingerprint": selection_fingerprint,
-        "junit_sha256": report[0] if report else None,
         "group": group,
         "groups": shards,
         "exit_code": result.returncode,
@@ -874,13 +934,11 @@ def _run_shard(
         "resumed": False,
         "operator_state_used": False,
     }
-    if partition is not None:
-        receipt["partition"] = partition
-        receipt["partition_digest"] = _canonical_sha256([receipt["junit_sha256"], partition])
+    receipt.update(evidence)
     if measured is not None:
         receipt["timings_sha256"] = hashlib.sha256(measured).hexdigest()
     write_bytes_atomic(summary_path, (json.dumps(receipt, indent=2) + "\n").encode())
-    return {**receipt, "counts": report[1] if report else {}}, measured
+    return _with_junit(receipt, report), measured
 
 
 def _load_durations_mapping(raw: bytes) -> dict[str, float]:
@@ -921,6 +979,7 @@ def _parser() -> argparse.ArgumentParser:
         description="Run isolated, single-wave exact-commit pytest release qualification."
     )
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
+    parser.add_argument("--release-repo", help="Verify the frozen branch and main integration on GitHub (OWNER/REPO).")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--python", type=Path, default=Path(sys.executable))
     parser.add_argument(
@@ -1017,6 +1076,20 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
     tool_path = os.pathsep.join(bins)
 
     source = _require_clean_source(repo_root)
+
+    def check_branch() -> None:
+        if args.release_repo is None:
+            return
+        from scripts.release_artifacts import ReleaseArtifactError, load_identity, release_branch
+
+        try:
+            checked = release_branch(repo_root, load_identity(repo_root), args.release_repo)
+        except (ReleaseArtifactError, subprocess.CalledProcessError, OSError) as exc:
+            parser.error(f"release branch verification failed: {exc}")
+        if checked["candidate"] != source["git_commit"]:
+            parser.error("release checkout changed during qualification")
+
+    check_branch()
     if args.ensure_chat_bundle or (full_run and _packages_chat_bundle(repo_root)):
         _ensure_chat_bundle(
             allow_build=args.ensure_chat_bundle,
@@ -1060,6 +1133,7 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
             return 1
+        check_branch()
         evidence = {
             "schema_version": EXACT_RELEASE_CHECK_RECEIPT_SCHEMA_VERSION,
             "source": source, "status": "passed",
@@ -1085,6 +1159,8 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
             keep_failed_namespaces=not args.no_keep_failed_namespaces,
             runtime_stopper=stopper,
         )
+        if args.only_preflight and preflight["exit_code"] == 0:
+            check_branch()
         if preflight["exit_code"] != 0 or args.only_preflight:
             print(json.dumps({"source": source, "preflight": preflight}, indent=2))
             return int(preflight["exit_code"])
@@ -1140,10 +1216,16 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
         raise RuntimeError("candidate source changed during qualification")
 
     counts, all_ok = _reduce_shards(output_dir, results)
-    if all_ok and shards > 1 and not _complete_partition(results):
-        print("Incomplete or overlapping pytest partition. Check collection and rerun without --resume.", file=sys.stderr)
+    if all_ok and not _complete_partition(results):
+        print(
+            "Pytest partition is incomplete, overlaps or disagrees with JUnit cases. "
+            "Check shard reports and rerun without --resume if collection changed.",
+            file=sys.stderr,
+        )
         all_ok = False
     passed = all_ok and counts["passed_count"] > 0
+    if passed:
+        check_branch()
     if passed and store_durations and args.durations_out is not None:
         _merge_shard_durations(measurements, args.durations_out.expanduser().resolve(), seed=seed)
     completed_at = datetime.now(timezone.utc).isoformat()

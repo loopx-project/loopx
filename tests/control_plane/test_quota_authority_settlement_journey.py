@@ -200,12 +200,13 @@ def test_failed_canonical_read_cannot_fall_back_to_markdown(tmp_path):
 
 
 
-def _refresh(project: Path, runtime: Path, registry: Path, *extra: str, outcome: str = "outcome_progress"):
+def _refresh(project: Path, runtime: Path, registry: Path, *extra: str,
+             outcome: str = "outcome_progress", turn_id: str = cli.TURN_ID):
     return cli._run_cli(
         registry, runtime, "refresh-state", "--goal-id", cli.GOAL_ID,
         "--classification", "validated_progress", "--delivery-batch-scale", "implementation",
         "--delivery-outcome", outcome, "--agent-id", cli.AGENT_ID,
-        "--todo-id", cli.TODO_ID, "--turn-instance-id", cli.TURN_ID,
+        "--todo-id", cli.TODO_ID, "--turn-instance-id", turn_id,
         "--no-global-sync", "--suppress-external-sinks", *extra, cwd=project,
     )
 
@@ -217,23 +218,96 @@ def _execute(command: str, project: Path, runtime: Path, registry: Path):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_refresh_retry_cannot_report_an_old_lifetime_as_settled(tmp_path, provider):
+@pytest.mark.parametrize("paid", [False, True])
+def test_refresh_retry_cannot_report_an_old_lifetime_as_settled(tmp_path, provider, paid, settlement_trace_checks):
+    from loopx.control_plane.quota.unsettled_host_turn import owed_host_turn_recovery
     from test_turn_interruption_recovery import cycle_authority
 
     project, runtime, registry = cli._write_fixture(tmp_path)
     cli._initialize_fixture_authority(project, runtime, provider=provider)
     assert _guard(project, runtime, registry)[0] == 0
-    code, refreshed = _refresh(project, runtime, registry, "--delivery-boundary", "in_flight_continuation")
+    boundary = ("--delivery-boundary", "in_flight_continuation")
+    code, refreshed = _refresh(project, runtime, registry, *boundary)
     assert code == 0
     command = refreshed["settlement_owed"]["command"]
-    assert _execute(command, project, runtime, registry)[0] == 0
+    if paid:
+        assert _execute(command, project, runtime, registry)[0] == 0
     cycle_authority(registry, runtime, cli.GOAL_ID, recreate=True)
     log = rollout_event_log_path(runtime, cli.GOAL_ID)
     index = log.parent / "runs" / "index.jsonl"
     before = log.read_bytes(), index.read_bytes()
-    code, retry = _refresh(project, runtime, registry, "--delivery-boundary", "in_flight_continuation")
+    code, retry = _refresh(project, runtime, registry, *boundary)
     assert code != 0, retry.get("settlement_progress")
     assert (log.read_bytes(), index.read_bytes()) == before
+    code, exact = _execute(command, project, runtime, registry)
+    assert code != 0 and exact["settlement_result"]["failure"]["kind"] == "identity_mismatch"
+    assert (log.read_bytes(), index.read_bytes()) == before
+
+    args = ("quota", "spend-slot", "--execute", "--source", "heartbeat", "--slots", "1",
+            "--goal-id", cli.GOAL_ID, "--agent-id", cli.AGENT_ID, "--todo-id", cli.TODO_ID)
+
+    def infer():
+        # Only this binding exists here. Count every debit so a fallback
+        # without an effect ID cannot disappear from the observation.
+        rows = list(map(json.loads, index.read_bytes().splitlines()))
+        writes = [
+            f"({int(bool(r.get('goal_lifetime_id')))}, true)" for r in rows
+            if r["classification"] == "validated_progress" and r["agent_id"] == cli.AGENT_ID
+            and r["todo_id"] == cli.TODO_ID
+        ]
+        prior = cli._spend_run_count(runtime)
+        code, reply = cli._run_cli(registry, runtime, *args, cwd=project)
+        ack = str(reply["ok"]).lower()
+        settlement_trace_checks.append(
+            f"#guard Window.inferred 1 [{', '.join(writes)}] {prior} {cli._spend_run_count(runtime)} {ack}"
+        )
+        return code, reply
+
+    code, missing = infer()
+    assert code != 0 and missing["settlement_result"]["failure"]["kind"] == "receipt_missing"
+    assert (log.read_bytes(), index.read_bytes()) == before
+
+    def owed():
+        return owed_host_turn_recovery(registry_path=registry, runtime_root=runtime,
+                                       goal_id=cli.GOAL_ID, agent_id=cli.AGENT_ID)
+
+    def check_open(turn, *, matched):
+        pending = owed()
+        tags = [int(bool(row.get("goal_lifetime_id"))) for row in map(json.loads, index.read_bytes().splitlines())
+                if row.get("turn_instance_id") == turn]
+        settlement_trace_checks.append(
+            f"#guard Window.retired 1 {str(matched).lower()} {tags} == {str(pending is None).lower()}"
+        )
+        return pending
+
+    if paid:
+        assert owed() is None
+    else:
+        assert check_open(cli.TURN_ID, matched=True) is None
+    fresh = "fresh-after-recreation"
+    code, guard = _guard(project, runtime, registry, turn_id=fresh)
+    assert code == 0 and guard["decision"] == "run"
+    assert check_open(fresh, matched=False)["prior_turn_instance_id"] == fresh
+    code, current = _refresh(project, runtime, registry, *boundary, turn_id=fresh)
+    assert code == 0 and current["settlement_identity"]["turn_instance_id"] == fresh
+    assert check_open(fresh, matched=True)["prior_turn_instance_id"] == fresh
+    for first in (True, False):
+        code, reply = infer()
+        assert code == 0 and reply["appended"] is first
+        assert reply["settlement_identity"] == current["settlement_identity"]
+        assert cli._spend_run_count(runtime) == int(paid) + 1
+    write, debit = list(map(json.loads, index.read_bytes().splitlines()))[-2:]
+    assert write["goal_lifetime_id"] and debit["goal_lifetime_id"] == write["goal_lifetime_id"]
+    assert debit["effect_ref"] == current["settlement_identity"]["effect_id"] + "#quota_spend"
+    assert owed() is None
+    # A contradictory index cannot retire a live obligation. Append only to
+    # this disposable fixture after confirming exact replay.
+    with index.open("a") as stream:
+        stream.write(json.dumps({**write, "goal_lifetime_id": "sha256:" + "f" * 64}) + "\n")
+    assert owed()["prior_turn_instance_id"] == fresh
+    contradictory = log.read_bytes(), index.read_bytes()
+    assert _execute(current["settlement_owed"]["command"], project, runtime, registry)[0] != 0
+    assert (log.read_bytes(), index.read_bytes()) == contradictory
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

@@ -92,6 +92,7 @@ def list_goal_todos(
     include_acceptance: bool = True,
     include_rollout_events: bool = True,
     execution_holds: set[str] | None = None,
+    continuation: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(include_acceptance, bool):
         raise ValueError("Todo include_acceptance must be a boolean")
@@ -148,6 +149,8 @@ def list_goal_todos(
         params["query"]["include_acceptance"] = False
     if execution_holds is not None:
         params["include_execution_holds"] = True
+    if continuation is not None:
+        params["continuation"] = continuation
     result = project_todo_read(params)
     if "payload" not in result:
         raise_todo_read_unavailable(result["canonical"], goal_id=goal_id)

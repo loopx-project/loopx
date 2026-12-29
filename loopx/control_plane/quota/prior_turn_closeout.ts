@@ -240,6 +240,7 @@ export function assessCloseoutReceipts(
   scope: { runtimeRoot: string; goalId: string; agentId: string },
   { confirmResumeJournal = false } = {},
 ): { missingReceipts: string[]; resumeJournalConfirmed: boolean } | null | undefined {
+  if (readback.retired_lifetime === true) return undefined;
   if (readback.found === true && !bundleFailed(readback, "settlement")) {
     return null;
   }

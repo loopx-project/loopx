@@ -132,10 +132,9 @@ def restore_receipt_bound_todo_source(
         if row.get("goal_id") != goal_id:
             continue
         asset = row.get("project_asset") or {}
-        source = select_planning_inventory_source_items(
-            row.get("agent_todos"), asset.get("agent_todos"), include_terminal=True,
-        )
-        if any(item.get("todo_id") == todo_id for item in source):
+        if select_planning_inventory_source_items(
+            row.get("agent_todos"), asset.get("agent_todos"), include_terminal=True, todo_id_filter=todo_id,
+        ):
             return payload
         bound = _bound_todo_item(registry_path=registry_path, runtime_root=runtime_root,
             goal_id=goal_id, todo_id=todo_id)
@@ -176,7 +175,7 @@ def _prior_closeout_preflight(
         goal_ref=goal_ref, operation="prior-host-turn-closeout-preflight", lock_legacy_index=False,
     ) as source_admission:
         return _read_prior_closeout_preflight(
-            runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
+            registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
             current_turn_instance_id=current_turn_instance_id, goal_ref=goal_ref,
             owner_action_id=owner_action_id, inspect_current_execution_loss=inspect_current_execution_loss,
             source_admission=source_admission, progress_todo_id=progress_todo_id,
@@ -211,11 +210,13 @@ def owed_host_turn_recovery(
 
 
 def _read_prior_closeout_preflight(
-    *, runtime_root: Path, goal_id: str, agent_id: str, current_turn_instance_id: str | None,
+    *, registry_path: Path | None, runtime_root: Path, goal_id: str, agent_id: str, current_turn_instance_id: str | None,
     goal_ref: Mapping[str, Any] | None, owner_action_id: str | None,
     source_admission: Mapping[str, Any] | None, borrow_source_admission: bool = False,
     inspect_current_execution_loss: bool = False, progress_todo_id: str | None = None,
 ) -> _CloseoutPreflight | None:
+    from ..goals.first_party_host_admission import legacy_lifetime_fields
+
     try:
         request_runtime_root = runtime_root.expanduser().resolve() if source_admission is not None else runtime_root.expanduser()
         result = effect_runtime_result(
@@ -224,6 +225,7 @@ def _read_prior_closeout_preflight(
                 "schema_version": PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_REQUEST_SCHEMA,
                 "runtime_root": str(request_runtime_root), "goal_id": goal_id, "agent_id": agent_id,
                 "exclude_turn_instance_id": current_turn_instance_id,
+                **(legacy_lifetime_fields(registry_path, goal_id) if goal_ref is None else {}),
                 **({"progress_todo_id": progress_todo_id} if progress_todo_id else {}),
                 "observed_at": now_local_iso(timespec="microseconds"),
                 **({"inspect_current_execution_loss": True} if inspect_current_execution_loss else {}),
@@ -302,7 +304,7 @@ def recovery_admission_append_precondition(
                 if goal is None or goal_is_stopped(goal):
                     raise RolloutAppendPreconditionChanged("The Goal is unavailable or stopped before recovery admission.")
                 current = _read_prior_closeout_preflight(
-                    runtime_root=runtime_root,
+                    registry_path=registry_path, runtime_root=runtime_root,
                     goal_id=goal_id,
                     agent_id=agent_id,
                     current_turn_instance_id=turn_instance_id,
