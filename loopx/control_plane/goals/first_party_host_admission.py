@@ -33,7 +33,7 @@ from ..projects.registry_codec import (
     host_registry_snapshot,
 )
 from ..effect_program import TurnProviderStepKind
-from ..runtime.startup_timing import slow_startup
+from ..runtime.startup_timing import observe_turn_event, slow_startup
 from ..todos.contract import normalize_todo_claimed_by
 from .activation import goal_activation_state, goal_authority_generation
 from .source_session_registry_state import (
@@ -484,6 +484,7 @@ class FirstPartyHostGoalAdmission:
                 return
             expected = None if self.source_profile else self.turn_generation
             if recorded != expected:
+                observe_turn_event("stale_goal_authority")
                 raise FirstPartyHostRuntimeRejected("stale_goal_authority")
 
     @classmethod
@@ -608,6 +609,7 @@ class FirstPartyHostGoalAdmission:
         if not isinstance(decision, dict):
             raise RuntimeError("first-party Host runtime decision must be an object")
         if decision.get("kind") == "reject":
+            observe_turn_event(decision.get("code"))
             raise FirstPartyHostRuntimeRejected(str(decision.get("code") or "invalid"))
         return decision
 

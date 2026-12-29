@@ -25,6 +25,7 @@ from typing import Any, Iterator, TextIO
 from uuid import uuid4
 
 from .control_plane.runtime.file_paths import windows_extended_path
+from .control_plane.runtime.startup_timing import turn_cost
 
 try:  # pragma: no cover - exercised on POSIX hosts in integration smokes.
     fcntl: Any = importlib.import_module("fcntl")
@@ -790,7 +791,8 @@ def exclusive_file_lock(
                     agent_id=agent_id,
                     operation=operation,
                 ) from None
-            time.sleep(min(poll_interval, max(0.0, deadline - now)))
+            with turn_cost("kernel_lock_poll"):
+                time.sleep(min(poll_interval, max(0.0, deadline - now)))
         record = _holder_record(
             path,
             agent_id=agent_id,
@@ -1404,7 +1406,8 @@ def exclusive_mutation_file_lock(
                     agent_id=agent_id,
                     operation=operation,
                 ) from None
-            time.sleep(min(poll_interval, max(0.0, deadline - now)))
+            with turn_cost("mutation_lock_poll"):
+                time.sleep(min(poll_interval, max(0.0, deadline - now)))
             continue
         identity = _effect_file_identity_from_fd(descriptor)
         try:
