@@ -561,6 +561,14 @@ class ManagedSessionTurn:
             "turn_instance_id": "managed-session." + operation_id, "todo_id": todo_id,
             "work_kind": "native_turn", "validation_command": None}
 
+    def read_native_claim_receipt(self, goal_id: str, turn_id: str) -> tuple[str, dict[str, Any]]:
+        from .steward_commands import native_claim_operation, native_command
+
+        claim = native_claim_operation(turn_id)
+        return claim, native_command(self.controller, [
+            "todo", "receipt", "--goal-id", goal_id, "--operation-id", claim,
+        ])
+
     def admit(self, request: dict[str, Any], *, turn: dict[str, Any] | None = None,
               settlement_recovery: dict[str, Any] | None = None,
               selection_recovery: dict[str, Any] | None = None,
