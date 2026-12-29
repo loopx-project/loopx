@@ -856,7 +856,7 @@ def execute_turn_run_once(
             from ..control_plane.effect_program import SettlementBindingKind
 
             if settlement_identity.binding_kind == SettlementBindingKind.TODO:
-                bind_heartbeat_settlement_receipt(host_dispatch_turn_key=transaction["turn_key"])
+                bind_heartbeat_settlement_receipt(host_attempt_turn_key=transaction["turn_key"])
 
         wiring = resolve_turn_execution_wiring(
             args=args,

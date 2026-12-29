@@ -32,6 +32,7 @@ interface JournalEvidence {
   turn_key: string;
   observed_capabilities: string[] | null;
   stopped: boolean;
+  hostOutcomeUnknown: boolean;
 }
 
 function decodeIdentity(value: unknown): BoundSettlementIdentity {
@@ -173,6 +174,7 @@ function evidenceForJournal(
       actual.binding_id !== settlement.binding_id || actual.effect_id !== settlement.effect_id)) return null;
   return {
     turn_key: turnKey,
+    hostOutcomeUnknown: inspection.recovery_decision.reason === "host_outcome_unknown",
     stopped: inspection.replay_legal && inspection.journal_status === "stopped" &&
       inspection.recorded_effects.state_written === false && inspection.recorded_effects.quota_spent === false,
     observed_capabilities: inspection.replay_legal
