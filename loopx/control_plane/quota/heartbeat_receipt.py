@@ -432,6 +432,7 @@ def ensure_turn_heartbeat_settlement_receipt(
     host_dispatch_turn_key: str | None = None,
     progress_writeback_only: bool = False,
     goal_ref: Mapping[str, object] | None = None,
+    registry_path: Path | None = None,
     before_bind: Callable[[], bool] | None = None,
 ) -> dict[str, object] | None:
     """Idempotently bind a Turn-created quota guard to its settlement identity.
@@ -462,6 +463,9 @@ def ensure_turn_heartbeat_settlement_receipt(
 
     if quota_spend_source is not None and quota_spend_source not in TURN_SCOPED_SLOT_SPEND_SOURCES:
         raise ValueError("Turn quota spend source must be heartbeat or visible-goal")
+    from ..goals.first_party_host_admission import legacy_lifetime_fields
+
+    lifetime = legacy_lifetime_fields(registry_path, identity.goal_id) if goal_ref is None else {}
     log_path = rollout_event_log_path(runtime_root, identity.goal_id)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with exclusive_cross_runtime_file_lock(
@@ -550,6 +554,8 @@ def ensure_turn_heartbeat_settlement_receipt(
         if plan.get("unchanged") is True and effective is not None:
             return effective
         details = _apply_receipt_details_patch(effective_details, plan)
+        if effective is None and registry_path is not None and goal_ref is None:
+            details["goal_lifetime_id"] = lifetime.get("goal_lifetime_id")
         source_event_id = (
             str(effective.get("event_id") or "").strip()
             if effective is not None

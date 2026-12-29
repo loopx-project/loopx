@@ -104,6 +104,7 @@ import {
   parseQuotaAccountingOwner,
   quotaGoalRef,
   quotaInferenceRuns,
+  turnLifetime,
   quotaOwnerOwnsProjection,
   withBorrowedQuotaAccountingOwner,
   withQuotaAccountingOwner,
@@ -1610,17 +1611,19 @@ function readQuotaSettlementFromRequest(
   }
   const writebackRun = findWriteback(runs, identity);
   const writebackEvent = findStepEvent(events, identity, "refresh_state");
-  if ((request.infer_turn_instance_id || request.goal_lifetime_id) &&
-      runs.some(run => (run.goal_lifetime_id ?? null) !== (request.goal_lifetime_id ?? null))) {
-    // Ignore a retired obligation only during prior-Turn selection. Require
-    // matching writeback evidence and a single, well-formed foreign lifetime.
-    // An orphan guard or contradictory rows must still block progress.
-    const prior = writebackRun?.goal_lifetime_id;
-    if (priorCloseout && request.goal_lifetime_id && writebackRun && writebackEvent &&
-        (prior === undefined || (typeof prior === "string" && ENVELOPED_SHA256_PATTERN.test(prior))) &&
-        runs.every(run => run.goal_lifetime_id === prior)) {
+  if (request.goal_lifetime_id) {
+    const scope = turnLifetime(request.goal_lifetime_id,
+      entries.map(entry => details(entry.value).goal_lifetime_id), runs, !!writebackRun && !!writebackEvent);
+    if (scope === "retired" && priorCloseout) {
       return {schema_version: QUOTA_SETTLEMENT_READBACK_RESULT_SCHEMA, found: false, retired_lifetime: true};
     }
+    if (scope === "unknown") {
+      return failedReadback(failedIdentity("Turn lifetime is unconfirmed", "receipt_missing"));
+    }
+    if (scope !== "current") {
+      return failedReadback(failedIdentity("Turn lifetime is different or contradictory", "identity_mismatch"));
+    }
+  } else if (request.infer_turn_instance_id && runs.some(run => run.goal_lifetime_id != null)) {
     return failedReadback(failedIdentity("Turn belongs to a different Goal lifetime", "identity_mismatch"));
   }
   const spendRun = findSpend(

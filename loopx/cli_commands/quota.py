@@ -547,8 +547,16 @@ def _execute_quota_command(
     status_payload: Mapping[str, object] | None = None
     reentry: tuple[argparse.Namespace, str | None] | None = None
     should_run_state: ShouldRunExecutionState | None = None
+    guard_lifetime = None
     try:
         capture_directory = prepare_quota_capture(args, capture_directory)
+        # Capture before status collection. A delayed guard must not acquire
+        # the identity of a Goal recreated while its decision was in flight.
+        if (args.quota_command == "should-run" and getattr(args, "goal_id", None)
+                and not getattr(args, "goal_instance_id", None)):
+            from ..control_plane.goals.first_party_host_admission import legacy_lifetime_fields
+
+            guard_lifetime = legacy_lifetime_fields(registry_path, args.goal_id).get("goal_lifetime_id")
         goal_ref, turn_start_hook_dispatch, context = (
             _prepare_quota_command_execution(
                 args,
@@ -772,6 +780,8 @@ def _execute_quota_command(
         if heartbeat_turn_id and args.quota_command == "should-run":
             from .quota_should_run import record_should_run_heartbeat_receipt
 
+            if goal_ref is None:
+                rollout_details["goal_lifetime_id"] = guard_lifetime
             payload, retry_execution = record_should_run_heartbeat_receipt(
                 payload,
                 args,

@@ -838,6 +838,7 @@ def build_turn_settlement_callbacks(
             semantic_replan_obligation_id=replan_obligation_id,
             semantic_replan_capability_guard=capability_guard,
             quota_spend_source=source,
+            registry_path=registry_path,
             goal_ref=goal_ref,
             task_lease_proof=task_lease_proof(),
             task_lease_epoch=task_lease_epoch(),

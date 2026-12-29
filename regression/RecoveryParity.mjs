@@ -1,6 +1,6 @@
 // Run from the repository root with Node 24 and Lean 4.22. The comparison
 // covers these finite input partitions, not the storage or clock decoders.
-import {quotaInferenceRuns} from "../loopx/control_plane/quota/source_admission.ts";
+import {quotaInferenceRuns, turnLifetime} from "../loopx/control_plane/quota/source_admission.ts";
 import assert from "node:assert/strict";
 import {execFileSync} from "node:child_process";
 import {mkdtempSync, readFileSync, rmSync, writeFileSync} from "node:fs";
@@ -82,6 +82,29 @@ for (const fault of ["visibleRuns 0 [0, 1] = [0]", "visibleRuns 2 [1, 2] = [1, 2
     e => e.status === 1 && e.stdout.includes("is false"));
 }
 console.log(`Lean checked ${rows.length} observations and rejected five negative controls.`);
+
+// Compare the TS classification with the protocol on distinct rebuilds.
+// Unmarked guards are historical. An untagged Run names lifetime zero.
+{
+  const cases = [readFileSync("regression/CrashRecovery.lean", "utf8"), "open CrashRecovery.Window"];
+  const ids = [null, "sha256:" + "1".repeat(64), "sha256:" + "2".repeat(64)];
+  const choices = [undefined, 0, 1, 2];
+  for (const current of [1, 2]) for (const first of choices) for (const later of choices) {
+    for (const run of choices) for (const paired of run === undefined ? [false] : [false, true]) {
+      const runs = run === undefined ? [] : [{goal_lifetime_id: ids[run] ?? undefined}];
+      const actual = turnLifetime(ids[current], [ids[first], ids[later]], runs, paired);
+      const tags = [first, later, run].filter(n => n !== undefined);
+      const bound = first !== undefined || paired;
+      cases.push(`#guard scope ${current} ${bound} [${tags}] == .${actual}`);
+    }
+  }
+  for (const invalid of ["", false, 0, {}, "not-a-lifetime"]) {
+    assert.equal(turnLifetime(ids[1], [invalid], [], false), "conflict");
+  }
+  assert.equal(cases.length - 2, 224);
+  execFileSync("lean", ["-DwarningAsError=true", "--stdin"], {input: cases.join("\n") + "\n", encoding: "utf8"});
+  console.log("Lean checked 224 Turn ownership observations.");
+}
 
 // Compare the actual streaming ledger reader with the newest-first model.
 // Cover key reuse, repeated rows, and interleavings of two lifetime tags.

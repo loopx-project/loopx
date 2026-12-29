@@ -52,20 +52,59 @@ theorem noFallback (owner : Nat) (writes : List (Nat × Bool)) (before after : N
 #guard !inferred 1 [(0, true)] 1 1 true
 #guard inferred 1 [(0, true), (1, true)] 1 2 true
 
--- Retirement only removes a prior obligation from the current view.
--- A matched writeback receipt and a unique foreign owner are both needed.
-def retired (current : Nat) (matched : Bool) : List Nat → Bool
-  | [] => false
-  | tag :: rest => matched && tag != current && rest.all (· == tag)
+-- Ownership evidence for one Turn. A binding comes from the original
+-- admission or a paired historical writeback. An unmarked guard alone is
+-- unknown. Zero is an *identified* original lifetime, not a missing field.
+inductive Scope where
+  | unknown | conflict | current | retired
+  deriving DecidableEq
 
-theorem retirementEvidence (current : Nat) (matched : Bool) (tags : List Nat)
-    (h : retired current matched tags = true) :
-    matched = true ∧ tags ≠ [] ∧ ∃ old, old ≠ current ∧ ∀ t ∈ tags, t = old := by
+def scope (current : Nat) (bound : Bool) : List Nat → Scope
+  | [] => .unknown
+  | tag :: rest =>
+    if rest.all (· == tag) then
+      if bound then (if tag = current then .current else .retired) else .unknown
+    else .conflict
+
+-- Only retirement removes an open obligation from the new Goal's view.
+def retired (current : Nat) (bound : Bool) (tags : List Nat) :=
+  decide (scope current bound tags = .retired)
+
+theorem retirementEvidence (current : Nat) (bound : Bool) (tags : List Nat)
+    (h : retired current bound tags = true) :
+    bound = true ∧ tags ≠ [] ∧ ∃ old, old ≠ current ∧ ∀ t ∈ tags, t = old := by
   cases tags with
-  | nil => simp [retired] at h
+  | nil => simp [retired, scope] at h
   | cons tag rest =>
-    simp [retired] at h
-    exact ⟨h.1.1, by simp, tag, h.1.2, by simpa using h.2⟩
+    simp [retired, scope] at h
+    refine ⟨?_, by simp, tag, ?_, ?_⟩ <;> grind
+
+-- The observable lifetime at publication must still be the one admitted.
+-- The implementation can serialize deletion or compare atomically at commit.
+def mayPublish (observed commit : Nat) (bound : Bool) (tags : List Nat) :=
+  scope observed bound tags == .current && observed == commit
+
+theorem publicationIff (observed commit : Nat) (bound : Bool) (tags : List Nat) :
+    mayPublish observed commit bound tags = true ↔
+    observed = commit ∧ bound = true ∧ tags ≠ [] ∧ ∀ t ∈ tags, t = commit := by
+  cases tags with
+  | nil => simp [mayPublish, scope]
+  | cons tag rest =>
+    simp [mayPublish, scope]
+    grind
+
+theorem stalePrefix (observed commit old : Nat) (bound : Bool) (later : List Nat)
+    (foreign : old ≠ commit) :
+    mayPublish observed commit bound (old :: later) = false := by
+  simp only [← Bool.not_eq_true, publicationIff]
+  exact fun h => foreign (h.2.2.2 old (by simp))
+
+#guard !mayPublish 1 2 true [1]
+#guard !mayPublish 1 1 false [1]
+#guard mayPublish 1 1 true [1, 1]
+#guard scope 1 false [0, 1] == .conflict
+#guard scope 1 false [] == .unknown
+#guard retired 1 true [0]
 
 #guard !retired 1 false []
 #guard !retired 1 true []

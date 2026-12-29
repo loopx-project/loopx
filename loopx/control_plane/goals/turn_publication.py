@@ -32,6 +32,27 @@ def deletion_barrier(registry: Path, goal_id: str) -> Iterator[None]:
         yield
 
 
+@contextmanager
+def _publication_pin(registry: Path, goal_id: str) -> Iterator[None]:
+    from .first_party_host_admission import FirstPartyHostRuntimeRejected
+
+    with try_shared_file_lock(_target(registry, goal_id)) as held:
+        if held is None:
+            raise FirstPartyHostRuntimeRejected("goal_authority_unavailable")
+        yield
+
+
+@contextmanager
+def spend_receipt_pin(registry: Path, goal_id: str) -> Iterator[None]:
+    """Exclude deletion only. The debit still needs independent admission."""
+    from .first_party_host_admission import _legacy_source_registry
+
+    path = registry.expanduser().resolve()
+    source = _legacy_source_registry(load_project_registry(path), goal_id, path) or path
+    with _publication_pin(source, goal_id):
+        yield
+
+
 # This binding can only restrict writes. The executor and the synchronous
 # storage adapter share it without adding a caller-supplied permission flag.
 class _Publisher(NamedTuple):
@@ -93,9 +114,7 @@ def turn_publication_scope(
             if closed or owner.goal_id != goal_id:
                 raise FirstPartyHostRuntimeRejected("stale_goal_authority")
             if not pinned:
-                held = stack.enter_context(try_shared_file_lock(_target(registry, goal_id)))
-                if held is None:
-                    raise FirstPartyHostRuntimeRejected("goal_authority_unavailable")
+                stack.enter_context(_publication_pin(registry, goal_id))
                 pinned = True
             # Read after taking the barrier, never from a cached provider preview.
             current = load_project_registry(registry)

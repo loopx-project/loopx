@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 
+import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import type { JsonObject } from "../effect_program.ts";
 import {
   EffectRuntimeConflictError,
@@ -129,6 +130,23 @@ export function quotaInferenceRuns(
   if (owner.kind === "exact_source") return owned;
   if (lifetime == null) return owned.some(run => run.goal_lifetime_id != null) ? [] : owned;
   return owned.filter(run => run.goal_lifetime_id === lifetime);
+}
+
+/** Compare evidence for one exact Turn on a rebuilt legacy Goal.
+ * An explicit null names the original lifetime. An older guard with no
+ * field needs the matching writeback pair to establish its owner. */
+export function turnLifetime(
+  current: string, guardTags: readonly unknown[], runs: readonly JsonObject[], paired: boolean,
+): "current" | "retired" | "unknown" | "conflict" {
+  const tags = guardTags.filter(tag => tag !== undefined);
+  const evidence = [...tags, ...runs.map(run => run.goal_lifetime_id ?? null)];
+  const owner = evidence[0];
+  if (owner === undefined) return "unknown";
+  if ((owner !== null && (typeof owner !== "string" || !ENVELOPED_SHA256_PATTERN.test(owner))) ||
+      evidence.some(tag => tag !== owner)) return "conflict";
+  // A later heartbeat cannot retroactively bind a historical guard.
+  if (guardTags[0] === undefined && !(paired && runs.length)) return "unknown";
+  return owner === current ? "current" : "retired";
 }
 
 function quotaSourceLock(

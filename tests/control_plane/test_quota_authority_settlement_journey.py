@@ -200,13 +200,14 @@ def test_failed_canonical_read_cannot_fall_back_to_markdown(tmp_path):
 
 
 
-def _refresh(project: Path, runtime: Path, registry: Path, *extra: str, outcome: str = "outcome_progress"):
+def _refresh(project: Path, runtime: Path, registry: Path, *extra: str,
+             outcome: str = "outcome_progress", via_subprocess: bool = False):
     return cli._run_cli(
         registry, runtime, "refresh-state", "--goal-id", cli.GOAL_ID,
         "--classification", "validated_progress", "--delivery-batch-scale", "implementation",
         "--delivery-outcome", outcome, "--agent-id", cli.AGENT_ID,
         "--todo-id", cli.TODO_ID, "--turn-instance-id", cli.TURN_ID,
-        "--no-global-sync", "--suppress-external-sinks", *extra, cwd=project,
+        "--no-global-sync", "--suppress-external-sinks", *extra, cwd=project, via_subprocess=via_subprocess,
     )
 
 
@@ -214,6 +215,131 @@ def _execute(command: str, project: Path, runtime: Path, registry: Path):
     # Execute the returned argv unchanged. The fixture supplies only CLI output
     # format and the same registry/runtime, never missing actor/binding arguments.
     return cli._run_cli(registry, runtime, *shlex.split(command)[1:], cwd=project)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("rebuilt", [False, True])
+@pytest.mark.parametrize("recreate", [False, True])
+def test_refresh_retry_cannot_rebind_a_guard_before_first_write(
+    tmp_path, provider, rebuilt, recreate, settlement_trace_checks,
+):
+    from loopx.control_plane.goals.first_party_host_admission import legacy_lifetime_fields
+    from loopx.control_plane.quota.unsettled_host_turn import owed_host_turn_recovery
+    from test_turn_interruption_recovery import cycle_authority
+
+    project, runtime, registry = cli._write_fixture(tmp_path)
+    cli._initialize_fixture_authority(project, runtime, provider=provider)
+    if rebuilt:
+        cycle_authority(registry, runtime, cli.GOAL_ID, recreate=True)
+
+    def owner():
+        return legacy_lifetime_fields(registry, cli.GOAL_ID).get("goal_lifetime_id")
+
+    initial = owner()
+    assert bool(initial) == rebuilt
+    code, guard = _guard(project, runtime, registry)
+    assert code == 0 and guard["decision"] == "run"
+    log = rollout_event_log_path(runtime, cli.GOAL_ID)
+    index = log.parent / "runs" / "index.jsonl"
+    receipt, = [r for r in iter_rollout_events(log) if r["event_kind"] == "quota_should_run"]
+    stamp = receipt["details"]["goal_lifetime_id"]
+    assert stamp == initial
+    cycle_authority(registry, runtime, cli.GOAL_ID, recreate=recreate)
+    current = owner()
+    assert (initial != current) == recreate
+    # Assign equal ordinals only to equal IDs, including two distinct rebuilds.
+    labels = {key: i for i, key in enumerate(dict.fromkeys([None, initial, current]))}
+    before = log.read_bytes(), index.read_bytes() if index.exists() else None
+    pending = owed_host_turn_recovery(registry_path=registry, runtime_root=runtime,
+                                      goal_id=cli.GOAL_ID, agent_id=cli.AGENT_ID)
+    settlement_trace_checks.append(
+        f"#guard Window.retired {labels[current]} true [{labels[stamp]}] == {str(pending is None).lower()}"
+    )
+    code, reply = _refresh(project, runtime, registry, "--delivery-boundary", "in_flight_continuation",
+                           via_subprocess=True)
+    publication = f"Window.mayPublish {labels[current]} {labels[owner()]} true [{labels[stamp]}]"
+    settlement_trace_checks.append(f"#guard {publication} == {str(code == 0).lower()}")
+    if recreate:
+        assert pending is None and code != 0 and not reply["ok"]
+        assert before == (log.read_bytes(), index.read_bytes() if index.exists() else None)
+        assert cli._spend_run_count(runtime) == 0
+        assert _guard(project, runtime, registry, turn_id="next-lifetime")[1]["decision"] == "run"
+    else:
+        assert pending["prior_turn_instance_id"] == cli.TURN_ID and code == 0
+        for first in (True, False):
+            code, result = _execute(reply["settlement_owed"]["command"], project, runtime, registry)
+            assert code == 0 and result["appended"] is first
+            assert cli._spend_run_count(runtime) == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("paired", [False, True])
+def test_refresh_retry_cannot_retire_unmarked_history_without_a_pair(tmp_path, provider, paired):
+    from loopx.control_plane.quota.unsettled_host_turn import owed_host_turn_recovery
+    from test_turn_interruption_recovery import cycle_authority
+
+    project, runtime, registry = cli._write_fixture(tmp_path)
+    cli._initialize_fixture_authority(project, runtime, provider=provider)
+    assert _guard(project, runtime, registry)[0] == 0
+    boundary = ("--delivery-boundary", "in_flight_continuation")
+    if paired:
+        assert _refresh(project, runtime, registry, *boundary)[0] == 0
+    # Shape only the disposable fixture like an older release. A missing
+    # field has a different meaning from an explicit original-lifetime tag.
+    log = rollout_event_log_path(runtime, cli.GOAL_ID)
+    rows = list(map(json.loads, log.read_bytes().splitlines()))
+    guard, = [r for r in rows if r["event_kind"] == "quota_should_run"]
+    del guard["details"]["goal_lifetime_id"]
+    log.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    cycle_authority(registry, runtime, cli.GOAL_ID, recreate=True)
+    before = log.read_bytes()
+    pending = owed_host_turn_recovery(registry_path=registry, runtime_root=runtime,
+                                      goal_id=cli.GOAL_ID, agent_id=cli.AGENT_ID)
+    assert (pending is None) == paired
+    if not paired:
+        assert pending["prior_turn_instance_id"] == cli.TURN_ID
+    assert _refresh(project, runtime, registry, *boundary)[0] != 0
+    assert log.read_bytes() == before and cli._spend_run_count(runtime) == 0
+
+
+def _try_delete_during_refresh(registry, runtime):
+    from test_turn_interruption_recovery import cycle_authority
+
+    with pytest.raises(ValueError, match="settlement is in flight"):
+        cycle_authority(registry, runtime, cli.GOAL_ID, recreate=True)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_refresh_retry_cannot_cross_deletion_after_admission(tmp_path, provider, monkeypatch):
+    from multiprocessing import get_context
+    from loopx import state_refresh
+    from test_turn_interruption_recovery import cycle_authority, recreate_stopped
+
+    project, runtime, registry = cli._write_fixture(tmp_path)
+    cli._initialize_fixture_authority(project, runtime, provider=provider)
+    cycle_authority(registry, runtime, cli.GOAL_ID, recreate=True)
+    original, = json.loads(registry.read_text())["goals"]
+    assert _guard(project, runtime, registry)[0] == 0
+    index = rollout_event_log_path(runtime, cli.GOAL_ID).parent / "runs" / "index.jsonl"
+    admit = state_refresh.admit_or_recover_turn_settlement
+    child = get_context("spawn").Process(target=_try_delete_during_refresh, args=(registry, runtime))
+
+    def interleave(**kwargs):
+        result = admit(**kwargs)
+        child.start()
+        child.join(timeout=25)
+        assert child.exitcode == 0
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(state_refresh, "admit_or_recover_turn_settlement", interleave)
+        code, reply = _refresh(project, runtime, registry, "--delivery-boundary", "in_flight_continuation")
+    assert child.exitcode == 0 and code != 0 and not reply["ok"]
+    assert not index.exists() or not index.read_bytes()
+    # The stop succeeded. The barrier must release even on the failed write.
+    recreate_stopped(registry, cli.GOAL_ID, original)
+    assert _refresh(project, runtime, registry, "--delivery-boundary", "in_flight_continuation")[0] != 0
+    assert not index.exists() or not index.read_bytes()
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

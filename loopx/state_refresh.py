@@ -531,6 +531,13 @@ def refresh_state_run(
             and (todo_id or normalized_replan_obligation_id or request_work_id) else None
         ),
     ) as source_admission, ExitStack() as research_write_guard:
+        if not dry_run and goal_ref is None and (turn_instance_id or todo_id or normalized_replan_obligation_id):
+            from .control_plane.goals.turn_publication import publication_constraints, spend_receipt_pin
+
+            # The driver already pinned its source at index admission. A direct
+            # CLI refresh needs the same deletion barrier through publication.
+            if not publication_constraints():
+                research_write_guard.enter_context(spend_receipt_pin(registry_path, safe_goal_id))
         admission = admit_or_recover_turn_settlement(
             runtime_root=runtime_root, registry_path=registry_path, goal_id=safe_goal_id,
             agent_id=normalized_agent_id, todo_id=todo_id, turn_instance_id=turn_instance_id,

@@ -452,6 +452,7 @@ def builtin_execution_preparation_claim(
             prepared_lease_required=True,
             selected_todo_at_admission=decision.get("selected_todo"),
             agent_lane_at_admission=decision.get("agent_lane_next_action"),
+            registry_path=registry_path,
             goal_ref=goal_ref,
             before_bind=before_bind if admit_start is not None else None,
         )
