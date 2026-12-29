@@ -31,7 +31,7 @@ from ..file_lock import (
     process_is_alive,
 )
 from .content_digest import BARE_SHA256_PATTERN
-from .runtime.startup_timing import observe_exchange
+from .runtime.startup_timing import observe_exchange, turn_cost
 from .runtime.child_reaper import (
     linux_thread_group_is_zombie as _linux_thread_group_is_zombie,
     reap_exited_runtime_child as _reap_exited_runtime_child,
@@ -849,7 +849,9 @@ def _request_with_info(
     }
     if pipe is None and tcp_keepalive_eligible(method=method, connect_fn=socket.create_connection):
         request["keep_alive"] = True
-    with ExitStack() as stack:
+    # Keep arbitrary method strings out of diagnostics, including on rejection.
+    label = method if type(method) is str and (method in LOCAL_SNAPSHOT_METHODS or method in LOCAL_CONTROL_READS) else "other_rpc"
+    with turn_cost(label, snapshot=large_local_snapshot), ExitStack() as stack:
         response_sink: Path | None = None
         if large_local_snapshot:
             if method not in LOCAL_SNAPSHOT_METHODS:
@@ -899,9 +901,10 @@ def _request_with_info(
             elapsed = time.monotonic() - started
             observe_exchange(elapsed)
             if response_timeout is not None and elapsed >= 5.0:
-                logging.getLogger(__name__).warning(
-                    "Slow local Effect read method=%s elapsed_ms=%d", method, elapsed * 1000,
-                )
+                with suppress(Exception):
+                    logging.getLogger(__name__).warning(
+                        "Slow local Effect read method=%s elapsed_ms=%d", label, elapsed * 1000,
+                    )
         timeout = response_timeout or timeout
         try:
             response: object = json.loads(frame.split(b"\n", 1)[0])

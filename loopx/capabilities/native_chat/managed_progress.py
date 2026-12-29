@@ -13,7 +13,7 @@ from ...control_plane.quota.settlement import QuotaSettlementReadback
 from ...control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ...control_plane.turn_driver.journal_store import find_loopx_turn_key_by_instance, load_turn_journal, turn_journal_path
 from ...control_plane.turn_driver.recovery import inspect_loopx_turn_journal
-from ...file_lock import exclusive_file_lock
+from ...file_lock import try_execution_file_lock
 from .steward_commands import native_command, native_goal_source
 from .steward_turn_common import append_native_result, committed_steward_result_matches_request
 
@@ -734,9 +734,11 @@ def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later
     if cold_writer_busy(controller, store.load_session(sid) or {}):
         return False
     tid = previous["turn_id"]
-    with controller._session_adapter_lock(sid), exclusive_file_lock(
-        store.turn_execution_lock_path(sid, tid), timeout_seconds=0, operation="recover_managed_progress",
-    ):
+    with controller._session_adapter_lock(sid), try_execution_file_lock(
+        store.turn_execution_lock_path(sid, tid), preserve_holder=True, operation="recover_managed_progress",
+    ) as ownership:
+        if ownership is None:
+            return True  # Reserve this check. The current worker still owns the Turn.
         session = store.load_session(sid) or {}
         if (session.get("continue_goal") is not True or session.get("active_turn_id")
                 or session.get("status") == "closed" or store.queued_turns(sid)):
