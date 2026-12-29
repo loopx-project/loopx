@@ -648,6 +648,7 @@ def _resolve_arm_coverage_mode(rows: list[dict[str, Any]]) -> str:
 
 def _observed_total(
     rows: list[dict[str, Any]], field: str, *, seconds: bool = False, positive: bool = False,
+    subset_of: str | None = None,
 ) -> int | float | None:
     """Missing or invalid observations cannot contribute a zero to an arm total."""
     total: int | float = 0
@@ -657,6 +658,11 @@ def _observed_total(
             return None
         if not math.isfinite(value) or value < 0 or (positive and value == 0):
             return None
+        if subset_of is not None:
+            # A different slot's denominator must not mask an impossible count.
+            limit = row.get(subset_of)
+            if type(limit) is not int or value > limit:
+                return None
         total += value
     return total
 
@@ -775,12 +781,14 @@ def summarize_ablation_results(
         total_input = cached + uncached if cached is not None and uncached is not None else None
 
         total_tool_steps = _observed_total(rows, "total_tool_steps", positive=True)
-        cp_tool_steps = _observed_total(rows, "control_plane_tool_steps")
+        cp_tool_steps = _observed_total(rows, "control_plane_tool_steps", subset_of="total_tool_steps")
         wasted_tool_steps = _observed_total(rows, "wasted_tool_steps")
         total_positive_gain = sum(max(0.0, d) for d in net_deltas)
         cumulative_token_steps = _observed_total(rows, "cumulative_token_steps", positive=True)
         usage_steps_total = _observed_total(rows, "usage_steps_done")
-        cp_token_steps = _observed_total(rows, "control_plane_token_steps")
+        cp_token_steps = _observed_total(
+            rows, "control_plane_token_steps", subset_of="cumulative_token_steps"
+        )
         oversized_tokens = _observed_total(rows, "oversized_tool_output_tokens")
         oversized_token_steps = _observed_total(rows, "oversized_tool_output_token_steps")
 

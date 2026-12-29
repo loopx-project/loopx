@@ -132,6 +132,33 @@ def test_invalid_measurement_blocks_certification(field, value):
     ]
 
 
+@pytest.mark.parametrize(
+    "part,total",
+    [
+        ("control_plane_tool_steps", "total_tool_steps"),
+        ("control_plane_token_steps", "cumulative_token_steps"),
+    ],
+)
+@pytest.mark.parametrize("index", [1, 2])
+def test_another_slot_cannot_hide_impossible_control_plane_counts(part, total, index):
+    study = _study()
+    rows = study["slot_results"]
+    small, large = rows[index], rows[3 - index]
+    assert small["arm_id"] == large["arm_id"]
+    small[part], small[total] = 1, 1
+    large[part], large[total] = 0, 99
+    key = "all_arms_three_dim_control_plane_verified"
+    assert summarize_ablation_results(**study)[key]
+
+    # The aggregate is still below 5%, but this slot cannot contain 2 out of 1.
+    small[part] = 2
+    summary = summarize_ablation_results(**study)
+    assert not summary[key]
+    assert summary["schedule_complete"]
+    arm = summary["arms"][small["arm_id"]]
+    assert arm["three_dim_overhead_status"] == "incomplete_full_cli_metrics"
+
+
 def test_weakest_coverage_and_incomplete_schedule():
     study = _study()
     rows = study["slot_results"]
