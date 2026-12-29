@@ -269,6 +269,8 @@ export interface WorkerSessionRetrievalReceipt {
   work_binding?: WorkerSessionWorkBinding;
   result_count: number;
   truncated: boolean;
+  index_truncated: boolean;
+  page_truncated: boolean;
   redaction_categories: RedactionCategory[];
   provider_call_count: number;
   latency_ms: number;
@@ -279,6 +281,14 @@ export interface WorkerSessionRetrievalResponse {
   context: WorkerSessionRetrievalContext;
   receipt: WorkerSessionRetrievalReceipt;
 }
+
+// Bound the source scan separately from the number of matches returned.
+// A clipped snippet is reported on its hit, never as a missing row.
+function retrievalLimits(indexTruncated: boolean, pageTruncated: boolean) {
+  return { indexTruncated, pageTruncated, truncated: indexTruncated || pageTruncated };
+}
+
+type RetrievalLimits = ReturnType<typeof retrievalLimits>;
 
 export interface SessionRetrievalProvider {
   readonly providerId: string;
@@ -291,11 +301,10 @@ export interface SessionRetrievalProvider {
   timeline(
     targets: readonly WorkerSessionBindingTarget[],
     opts: { limit: number },
-  ): {
+  ): RetrievalLimits & {
     items: WorkerSessionTimelineItem[];
     sourceClass: SessionSourceClass;
     coverageState: CoverageState;
-    truncated: boolean;
     redactions: RedactionCategory[];
   };
   search(
@@ -305,11 +314,10 @@ export interface SessionRetrievalProvider {
       facets?: WorkerSessionRetrievalRequest['facets'];
       limit: number;
     },
-  ): {
+  ): RetrievalLimits & {
     hits: WorkerSessionSearchHit[];
     sourceClass: SessionSourceClass;
     coverageState: CoverageState;
-    truncated: boolean;
     redactions: RedactionCategory[];
   };
   readSlice(
@@ -321,6 +329,7 @@ export interface SessionRetrievalProvider {
     coverageState: CoverageState;
     redactions: RedactionCategory[];
     reasonCode?: RetrievalReasonCode;
+    indexTruncated?: boolean;
   };
 }
 
@@ -1279,10 +1288,10 @@ export class DisabledSessionRetrievalProvider implements SessionRetrievalProvide
     return { bindings: [], sourceClass: 'local_indexed_history', coverageState: 'provider_unavailable' };
   }
   timeline(): ReturnType<SessionRetrievalProvider['timeline']> {
-    return { items: [], sourceClass: 'local_indexed_history', coverageState: 'provider_unavailable', truncated: false, redactions: [] };
+    return { items: [], sourceClass: 'local_indexed_history', coverageState: 'provider_unavailable', ...retrievalLimits(false, false), redactions: [] };
   }
   search(): ReturnType<SessionRetrievalProvider['search']> {
-    return { hits: [], sourceClass: 'local_indexed_history', coverageState: 'provider_unavailable', truncated: false, redactions: [] };
+    return { hits: [], sourceClass: 'local_indexed_history', coverageState: 'provider_unavailable', ...retrievalLimits(false, false), redactions: [] };
   }
   readSlice(): ReturnType<SessionRetrievalProvider['readSlice']> {
     return {
@@ -1966,13 +1975,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
   timeline(
     targets: readonly WorkerSessionBindingTarget[],
     opts: { limit: number },
-  ): {
-    items: WorkerSessionTimelineItem[];
-    sourceClass: SessionSourceClass;
-    coverageState: CoverageState;
-    truncated: boolean;
-    redactions: RedactionCategory[];
-  } {
+  ): ReturnType<SessionRetrievalProvider['timeline']> {
     const { localTargets, hotTail, hasUnreadable, anyBacklog } = this.syncTargets(targets);
     const merged = new Map<string, ExtractedTurnRecord>();
     let sqlMoreAvailable = false;
@@ -2002,11 +2005,11 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     const items: WorkerSessionTimelineItem[] = [];
     const redactions = new Set<RedactionCategory>();
     let totalChars = 0;
-    let truncated = sqlMoreAvailable || anyBacklog;
+    let pageTruncated = sqlMoreAvailable;
 
     for (const rec of ordered) {
       if (items.length >= opts.limit) {
-        truncated = true;
+        pageTruncated = true;
         break;
       }
       const rawSummary = rec.assistantConclusion || rec.errorSignature || rec.toolIntent || rec.turnInput || '(empty turn)';
@@ -2014,7 +2017,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       for (const r of rec.redactionCategories) redactions.add(r);
       for (const r of safe.redactions) redactions.add(r);
       if (totalChars + safe.text.length > MAX_SEARCH_TOTAL_CHARS && items.length > 0) {
-        truncated = true;
+        pageTruncated = true;
         break;
       }
       totalChars += safe.text.length;
@@ -2043,7 +2046,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       items,
       sourceClass: hotTail.some(rec => rec.isHotTail) ? 'live_host_observation' : 'local_indexed_history',
       coverageState,
-      truncated,
+      ...retrievalLimits(anyBacklog, pageTruncated),
       redactions: [...redactions],
     };
   }
@@ -2055,13 +2058,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       facets?: WorkerSessionRetrievalRequest['facets'];
       limit: number;
     },
-  ): {
-    hits: WorkerSessionSearchHit[];
-    sourceClass: SessionSourceClass;
-    coverageState: CoverageState;
-    truncated: boolean;
-    redactions: RedactionCategory[];
-  } {
+  ): ReturnType<SessionRetrievalProvider['search']> {
     const targetByThread = new Map<string, WorkerSessionBindingTarget>();
     for (const t of targets) {
       if (t.threadId && !t.host) targetByThread.set(t.threadId, t);
@@ -2196,7 +2193,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     const sigMap = new Map<string, number>();
     const redactions = new Set<RedactionCategory>();
     let totalChars = 0;
-    let truncated = candidateCapHit || anyBacklog;
+    let pageTruncated = false;
 
     for (const { score, rec } of scored) {
       const sig = rec.hasError && rec.errorSignature ? `${rec.threadId}:${normalizeRetrySig(rec)}` : null;
@@ -2207,7 +2204,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       }
 
       if (collapsed.length >= opts.limit) {
-        truncated = true;
+        pageTruncated = true;
         break;
       }
 
@@ -2221,7 +2218,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       for (const r of rec.redactionCategories) redactions.add(r);
       for (const r of safe.redactions) redactions.add(r);
       if (totalChars + safe.text.length > MAX_SEARCH_TOTAL_CHARS && collapsed.length > 0) {
-        truncated = true;
+        pageTruncated = true;
         break;
       }
       totalChars += safe.text.length;
@@ -2300,7 +2297,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
         ? 'live_host_observation'
         : 'local_indexed_history',
       coverageState,
-      truncated,
+      ...retrievalLimits(anyBacklog || candidateCapHit, pageTruncated),
       redactions: [...redactions],
     };
   }
@@ -2308,13 +2305,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
   readSlice(
     target: WorkerSessionBindingTarget,
     opts: { eventRef: string; offset: number; maxChars: number },
-  ): {
-    slice: WorkerSessionSliceResult | null;
-    sourceClass: SessionSourceClass;
-    coverageState: CoverageState;
-    redactions: RedactionCategory[];
-    reasonCode?: RetrievalReasonCode;
-  } {
+  ): ReturnType<SessionRetrievalProvider['readSlice']> {
     if (!target.threadId || target.host) {
       return {
         slice: null,
@@ -2545,6 +2536,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       },
       sourceClass: isClosed ? 'local_indexed_history' : 'live_host_observation',
       coverageState: result.partial ? 'partial' : 'complete',
+      indexTruncated: result.partial,
       redactions: [...redactions],
     };
   }
@@ -2570,7 +2562,7 @@ export class WorkerSessionRetrieval {
       sourceClass: SessionSourceClass;
       coverageState: CoverageState;
       redactions: RedactionCategory[];
-      truncated: boolean;
+      limits?: RetrievalLimits;
       providerCallCount: number;
       resultCount: number;
       bindings?: WorkerSessionBindingDescriptor[];
@@ -2648,7 +2640,9 @@ export class WorkerSessionRetrieval {
           },
           ...(workBinding ? { work_binding: workBinding } : {}),
           result_count: params.resultCount,
-          truncated: params.truncated,
+          truncated: params.limits?.truncated ?? false,
+          index_truncated: params.limits?.indexTruncated ?? false,
+          page_truncated: params.limits?.pageTruncated ?? false,
           redaction_categories: params.redactions,
           provider_call_count: params.providerCallCount,
           latency_ms: Math.max(0, Date.now() - startedAt),
@@ -2665,7 +2659,6 @@ export class WorkerSessionRetrieval {
         sourceClass: 'local_indexed_history',
         coverageState: 'unauthorized_source',
         redactions: [],
-        truncated: false,
         providerCallCount: 0,
         resultCount: 0,
       });
@@ -2677,7 +2670,6 @@ export class WorkerSessionRetrieval {
         sourceClass: 'local_indexed_history',
         coverageState: 'unauthorized_source',
         redactions: [],
-        truncated: false,
         providerCallCount: 0,
         resultCount: 0,
       });
@@ -2689,7 +2681,6 @@ export class WorkerSessionRetrieval {
         sourceClass: 'local_indexed_history',
         coverageState: 'unauthorized_source',
         redactions: [],
-        truncated: false,
         providerCallCount: 0,
         resultCount: 0,
       });
@@ -2701,7 +2692,6 @@ export class WorkerSessionRetrieval {
         sourceClass: 'local_indexed_history',
         coverageState: 'unauthorized_source',
         redactions: [],
-        truncated: false,
         providerCallCount: 0,
         resultCount: 0,
       });
@@ -2715,7 +2705,6 @@ export class WorkerSessionRetrieval {
         sourceClass: 'local_indexed_history',
         coverageState: 'provider_unavailable',
         redactions: [],
-        truncated: false,
         providerCallCount: 0,
         resultCount: 0,
       });
@@ -2729,7 +2718,6 @@ export class WorkerSessionRetrieval {
         sourceClass: 'local_indexed_history',
         coverageState: 'complete',
         redactions: [],
-        truncated: false,
         providerCallCount: 0,
         resultCount: 0,
       });
@@ -2742,7 +2730,6 @@ export class WorkerSessionRetrieval {
         sourceClass: 'live_host_observation',
         coverageState: 'complete',
         redactions: [],
-        truncated: false,
         providerCallCount: 0,
         resultCount: 0,
       });
@@ -2763,7 +2750,12 @@ export class WorkerSessionRetrieval {
           sourceClass: res.sourceClass,
           coverageState: resolved.bindingsTruncated ? 'partial' : res.coverageState,
           redactions: [],
-          truncated: Boolean(resolved.bindingsTruncated),
+          limits: {
+            // Legacy locate.truncated reports only omitted bindings.
+            truncated: Boolean(resolved.bindingsTruncated),
+            indexTruncated: res.bindings.some(b => b.uncertainty_reason === 'budget_truncated'),
+            pageTruncated: Boolean(resolved.bindingsTruncated),
+          },
           providerCallCount: 1,
           resultCount: res.bindings.length,
           bindings: res.bindings,
@@ -2793,7 +2785,7 @@ export class WorkerSessionRetrieval {
           sourceClass: res.sourceClass,
           coverageState: res.coverageState,
           redactions: res.redactions,
-          truncated: res.truncated,
+          limits: res,
           providerCallCount: 1,
           resultCount: res.items.length,
           timeline: res.items,
@@ -2810,7 +2802,6 @@ export class WorkerSessionRetrieval {
             sourceClass: 'local_indexed_history',
             coverageState: 'complete',
             redactions: [],
-            truncated: false,
             providerCallCount: 0,
             resultCount: 0,
           });
@@ -2834,7 +2825,7 @@ export class WorkerSessionRetrieval {
           sourceClass: res.sourceClass,
           coverageState: res.coverageState,
           redactions: res.redactions,
-          truncated: res.truncated,
+          limits: res,
           providerCallCount: 1,
           resultCount: res.hits.length,
           hits: res.hits,
@@ -2849,7 +2840,6 @@ export class WorkerSessionRetrieval {
           sourceClass: 'live_host_observation',
           coverageState: 'partial',
           redactions: [],
-          truncated: false,
           providerCallCount: 0,
           resultCount: 0,
         });
@@ -2862,7 +2852,6 @@ export class WorkerSessionRetrieval {
           sourceClass: 'local_indexed_history',
           coverageState: 'complete',
           redactions: [],
-          truncated: false,
           providerCallCount: 0,
           resultCount: 0,
         });
@@ -2877,7 +2866,7 @@ export class WorkerSessionRetrieval {
           sourceClass: res.sourceClass,
           coverageState: res.coverageState,
           redactions: res.redactions,
-          truncated: res.reasonCode === 'budget_truncated',
+          limits: retrievalLimits(res.reasonCode === 'budget_truncated', false),
           providerCallCount: 1,
           resultCount: 0,
         });
@@ -2888,7 +2877,11 @@ export class WorkerSessionRetrieval {
         sourceClass: res.sourceClass,
         coverageState: res.coverageState,
         redactions: res.redactions,
-        truncated: res.slice.truncated,
+        limits: {
+          truncated: res.slice.truncated,
+          indexTruncated: res.indexTruncated === true,
+          pageTruncated: res.slice.next_offset !== null,
+        },
         providerCallCount: 1,
         resultCount: res.slice.entries.length,
         slice: res.slice,
@@ -2901,7 +2894,6 @@ export class WorkerSessionRetrieval {
         sourceClass: 'live_host_observation',
         coverageState: 'provider_unavailable',
         redactions: [],
-        truncated: false,
         providerCallCount: 1,
         resultCount: 0,
       });
