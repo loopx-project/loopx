@@ -64,3 +64,10 @@ test('sizes', () => {
   assert.equal(sizeLabel(50 * 1024), '50 KB');
   assert.equal(sizeLabel(3 * 1024 * 1024), '3.0 MB');
 });
+
+test('a size that rounds up to the next unit is shown in that unit', () => {
+  // Rounding inside the smaller unit left "1024 KB" next to "1.0 MB".
+  assert.equal(sizeLabel(1024 * 1024 - 100), '1.0 MB');
+  assert.equal(sizeLabel(10 * 1024 - 20), '10 KB');
+  assert.equal(sizeLabel(1023 * 1024), '1023 KB');
+});

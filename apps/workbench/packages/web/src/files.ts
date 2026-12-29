@@ -91,10 +91,11 @@ function decodeSafely(href: string): string {
   }
 }
 
-/** File sizes as people read them. */
+/** File sizes as people read them. Rounded before picking the unit, so a carry never leaves "1024 KB" or "10.0 KB". */
 export function sizeLabel(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
+  const kb = bytes < 10 * 1024 ? Math.round(bytes / 102.4) / 10 : Math.round(bytes / 1024);
+  if (kb < 1024) return `${kb < 10 ? kb.toFixed(1) : kb} KB`;
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
