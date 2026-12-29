@@ -501,11 +501,12 @@ def _drain_session_queue_events(controller: Any, *, session_id: str, work_dir: P
                     with controller.lock:
                         attached = controller.adapters.get(session_id)
                         live_worker = controller._has_live_turn_worker(session, active)
+                        stop_in_flight = (session_id, active_turn_id) in controller.pending_interrupts
                     # A terminal claim or a stop before dispatch has no native
                     # work to recover. Never open another executor to release it.
                     stopping = active and active.get("status") == "interrupting"
                     pre_dispatch_stop = bool(
-                        stopping and attached is None and not live_worker
+                        stopping and not stop_in_flight and attached is None and not live_worker
                         and active.get("started_at") is None and active.get("upstream_turn_id") is None
                         and not _turn_cancelled(controller, session_id, active_turn_id)
                     )

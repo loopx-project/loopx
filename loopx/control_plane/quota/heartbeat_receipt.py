@@ -432,8 +432,8 @@ def ensure_turn_heartbeat_settlement_receipt(
     host_dispatch_turn_key: str | None = None,
     progress_writeback_only: bool = False,
     goal_ref: Mapping[str, object] | None = None,
-    before_bind: Callable[[], None] | None = None,
-) -> dict[str, object]:
+    before_bind: Callable[[], bool] | None = None,
+) -> dict[str, object] | None:
     """Idempotently bind a Turn-created quota guard to its settlement identity.
 
     Current Turn envelopes always carry ``replan_action_packet`` even when no
@@ -492,11 +492,10 @@ def ensure_turn_heartbeat_settlement_receipt(
             raise HeartbeatReceiptIdentityConflictError(
                 "Turn heartbeat receipt belongs to another quota spend source"
             )
-        if before_bind is not None:
-            # The existing cross-runtime binding lock serializes the competing
-            # identity before transport-specific start admission. Its owner may
-            # refuse admission without writing a receipt or claiming work.
-            before_bind()
+        # Claim and dispatch reserve the same start only after this lock and
+        # the original receipt identity are secured. A refused start writes nothing.
+        if before_bind is not None and not before_bind():
+            return None
         if task_lease_proof is not None and identity.todo_id is not None:
             from .execution_preparation import prepared_lease_receipt_fields
 

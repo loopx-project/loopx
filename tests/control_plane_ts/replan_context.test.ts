@@ -991,6 +991,17 @@ test("a larger scan with the same findings preserves review identity, including 
   const report = initial.todo_backlog_hygiene as JsonObject;
   assert.notEqual(report.summary_digest, (extra.todo_backlog_hygiene as JsonObject).summary_digest);
   assert.equal(initial.context_id, extra.context_id);
+  const waiting = {todo_id: "todo_other", role: "agent", claimed_by: "agent-b",
+    resume_when: "resume_at:2026-12-10T00:00:00Z", resume_ready: false};
+  for (const status of ["deferred", "blocked"]) {
+    const current = project([...todos, {...waiting, status}]);
+    const updated = current.todo_backlog_hygiene as JsonObject;
+    assert.equal((updated.totals as JsonObject).healthy_waiting_count, 1);
+    assert.notEqual(updated.summary_digest, (extra.todo_backlog_hygiene as JsonObject).summary_digest);
+    assert.equal(current.context_id, extra.context_id, status);
+    const broken = project([...todos, {...waiting, status, resume_when: null}]);
+    assert.notEqual(broken.context_id, current.context_id);
+  }
   const displayed = new Set((report.findings as JsonObject[]).map(row => row.todo_id));
   const hidden = todos.find(row => !displayed.has(row.todo_id))!;
   assert.ok(hidden);

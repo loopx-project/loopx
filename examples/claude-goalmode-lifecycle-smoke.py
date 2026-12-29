@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "loopx" / "hosts" / "claude_goal_mode" / "hooks"))
@@ -159,9 +160,11 @@ def test_mcp_should_run_prefers_profile_and_falls_back_for_old_cli():
             )
         return subprocess.CompletedProcess(command, 0, '{"should_run": true}', "")
 
-    goal_mode_mcp.subprocess.run = capture_run
-
-    assert control.should_run() == '{"should_run": true}'
+    # Mock the MCP CLI call only. Projection also launches Node through subprocess.
+    with patch.object(goal_mode_mcp, "subprocess") as cli:
+        cli.run.side_effect = capture_run
+        output = control.should_run()
+    assert output == '{"should_run": true}'
     assert len(commands) == 2, commands
     assert commands[0][-2:] == ["--runtime-profile", "claude_code"], commands
     assert commands[1][-6:] == [
@@ -181,8 +184,10 @@ def test_mcp_should_run_prefers_profile_and_falls_back_for_old_cli():
             "",
         )
 
-    goal_mode_mcp.subprocess.run = capture_health_failure
-    assert control.should_run().strip() == (
+    with patch.object(goal_mode_mcp, "subprocess") as cli:
+        cli.run.side_effect = capture_health_failure
+        output = control.should_run()
+    assert output.strip() == (
         '{"should_run": false, "status": "quota_collection_failed"}'
     )
     assert len(commands) == 1, commands

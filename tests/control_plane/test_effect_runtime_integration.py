@@ -279,7 +279,7 @@ def test_default_runtime_request_budget_covers_typed_projection_calls(
 
 
 @pytest.mark.parametrize("method", [
-    "runtime.run_context_retention.project", "quota.prior_host_turn_closeout.preflight",
+    "collaboration.inbox.read", "runtime.run_context_retention.project", "quota.prior_host_turn_closeout.preflight",
     "todo.read", "quota.turn_envelope.evaluate", "goal.vision_checkpoint.evaluate",
     "turn_journal.find_instance", "turn_journal.find_instances",
     "turn_journal.find_settlement", "turn_journal.observed_capabilities",
@@ -288,7 +288,7 @@ def test_default_runtime_request_budget_covers_typed_projection_calls(
     "transport",
     ["tcp", pytest.param("stdio", marks=pytest.mark.skipif(os.name == "nt", reason="stdio transport requires POSIX pipes"))],
 )
-def test_local_reads_separate_response_wait_from_dispatch(monkeypatch, method, transport):
+def test_local_observations_separate_response_wait_from_dispatch(monkeypatch, method, transport):
     # Spy at the last common boundary, after both automatic and explicit transport selection.
     seen = []
     monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", transport)
@@ -318,7 +318,10 @@ def test_local_reads_separate_response_wait_from_dispatch(monkeypatch, method, t
         (method, 10, effect_runtime.CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS),
         (method, 2, None), ("turn_journal.write", 10, None),
     ]
-    assert "may have committed" not in str(effect_runtime.EffectRuntimeResponseAmbiguous(method, timeout=2))
+    # The Inbox observation may have recorded deliveries. Sharing its response
+    # window must not inherit the replay advice of a pure read.
+    diagnostic = str(effect_runtime.EffectRuntimeResponseAmbiguous(method, timeout=2))
+    assert ("may have committed" in diagnostic) == (method == "collaboration.inbox.read")
     assert "may have committed" in str(effect_runtime.EffectRuntimeResponseAmbiguous("turn_journal.write", timeout=2))
 
 

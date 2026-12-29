@@ -161,6 +161,16 @@ def _selector_event(native: Mapping[str, Any]) -> bool:
     )
 
 
+def stale_selection(result: Mapping[str, Any]) -> bool:
+    """A read-only proposal, never permission to dispatch or to repeat work."""
+    return (result.get("error_code") == StaleCanonicalQuotaSourceError.code
+            and result.get("ok") is False and result.get("effects_scope") == "current_invocation"
+            and _selector_event(result) and isinstance(result["agent_selection"].get("todo_id"), str)
+            and bool(result["agent_selection"]["todo_id"])
+            and result.get("effects") == dict(host_invoked=True, state_written=False,
+                                               quota_spent=False, scheduler_acknowledged=False))
+
+
 def _unbound_choice(operation: str, turn: Mapping[str, Any]) -> bool:
     if not operation.startswith("advancement.choice.") or turn.get("_automatic_continuation") is not True:
         return False
@@ -584,8 +594,11 @@ def recovery_probe(
                 record_check(service.controller, sid, "scheduled", next_eligible_at_ms=due_ms)
             return False
         cooldown = steward_monitor_turns.ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS
-        if (not timestamp_age_at_least(prior.get("completed_at"), cooldown, now=None)
-                or has_steward_delivery_output(prior) or not prior.get("turn_id")):
+        cooled = timestamp_age_at_least(prior.get("completed_at"), cooldown, now=None)
+        if has_steward_delivery_output(prior) or not prior.get("turn_id"):
+            return False
+        if not cooled and not (choices and stale_selection(completed_native_execution(prior) or {})
+                               and timestamp_age_at_least(prior.get("completed_at"), 0, now=None)):
             return False
         request = service._request(sid, actor["agent_id"], operation, todo_id)
         if watch is not None:
@@ -707,7 +720,20 @@ def recovery_probe(
                 source["inspection"] = inspect_loopx_turn_journal(
                     root, goal_id=actor["goal_id"], agent_id=actor["agent_id"], turn_key=key, retry_failed=True,
                 )
-        result = service.admit(request, continuation_retry={"prior": observed, "cooled": True,
+        # Older Turn errors lost the code between selection and claim. A
+        # missing journal alone cannot rule out an already committed claim.
+        if (selection_only and "error_code" not in native and native["agent_selection"].get("todo_id")
+                and journal == "absent" and not interrupted):
+            try:
+                claim, receipt = service.read_native_claim_receipt(actor["goal_id"], prior["turn_id"])
+            except (ValueError, RuntimeError, OSError):
+                return False
+            observed["claim_missing"] = (
+                receipt.get("status") == "missing" and receipt.get("operation_id") == claim
+                and receipt.get("goal_id") == actor["goal_id"] and receipt.get("decision_read_from_provider") is True
+                and receipt.get("legacy_fallback_used") is False
+            )
+        result = service.admit(request, continuation_retry={"prior": observed, "cooled": cooled,
             **({"selection_source": source} if source else {}),
             **({"selection_quota_recovery": True} if selection_quota_recovery else {}),
             **({"selection_event": projected} if selection_only else {}),
@@ -1329,20 +1355,14 @@ def _journal_observation(
                 completed_phases=journal["completed_phases"],
                 has_result="host_result" in journal, has_attempted_effect="effect_attempts" in journal,
             )
-            if "host_failure" in journal:
-                facts["host_failure"] = journal["host_failure"]
-            if "validation_stage" in journal:
-                facts["validation_stage"] = journal["validation_stage"]
-            if "task_validation" in journal:
-                facts["task_validation"] = journal["task_validation"]
-            if "admission" in journal:
-                facts["admission"] = journal["admission"]
+            for field in ("host_failure", "validation_stage", "task_validation", "admission"):
+                if field in journal:
+                    facts[field] = journal[field]
+        if watch or "admission" in facts:
+            facts["cadence"] = plan.get("work_contract", {}).get("automation_cadence_readback")
         if watch:
             selected = plan["route"]["selected_todo"]
-            facts.update(
-                cadence=plan["work_contract"]["automation_cadence_readback"],
-                selected={k: selected[k] for k in ("todo_id", "claimed_by", "task_class", "next_due_at", "status")},
-            )
+            facts["selected"] = {k: selected[k] for k in ("todo_id", "claimed_by", "task_class", "next_due_at", "status")}
         if review:
             from ...control_plane.quota.live_decision_turn_reads import review_delegations
             from ...control_plane.turn_driver.replan_successor import admitted_replan_obligation_and_packet
