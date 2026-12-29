@@ -1111,10 +1111,11 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
     const binding = automaticReview(actor, review, obligation);
     if (!binding) return {};
     if (result.error_code === "goal_authority_unavailable"
-        && (review.source === "codex-app-server" || (review.source === "oar" && review.admitted_scope === "read_only_advisory"))
+        && (review.source === "codex-app-server" || (review.source === "oar"
+          && (review.admitted_scope === "read_only_advisory" || review.admitted_scope === "workspace_write")))
         && interruptedLaunch(result, review)) return replanFollowup(decision, waitCount, null);
-    // Only an enforced read-only review can be superseded on changed
-    // evidence. OAR's advisory scope cannot establish that guarantee.
+    // A fresh decision on changed evidence never replays the old invocation.
+    // Require the original validated Codex result and uncommitted writeback.
     const validation = object(review.validation);
     if (result.ok !== false || result.schema_version !== "loopx_turn_execution_v0"
         || !text(review.turn_key) || result.resume_turn_key !== review.turn_key || review.receipt !== null
