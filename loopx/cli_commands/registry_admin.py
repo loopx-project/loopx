@@ -19,7 +19,7 @@ from ..control_plane.goals.configure_goal_service import (
 from ..control_plane.projects.registry_codec import project_registry_transaction
 from ..control_plane.runtime.runtime_projection_route import resolve_goal_source_runtime_route
 from ..file_lock import lock_timeout_error_fields
-from ..global_registry import same_source_registry, sync_project_registry_to_global
+from ..global_registry import sync_project_registry_to_global
 from ..history import load_registry
 from ..paths import global_registry_path
 from ..registry import registry_goals
@@ -41,11 +41,17 @@ from .registry_admin_lifecycle import (
     handle_registry_lifecycle_command,
     register_registry_lifecycle_commands,
 )
-from .registry_admin_peer import render_register_agent_markdown
-
+from .registry_admin_peer import (
+    empty_agent_request_payload,
+    fresh_agent_collision_payload,
+    invalid_agent_identity_payload,
+    render_register_agent_markdown,
+)
 
 from .registry_admin_thread_resolution import (
     REGISTRY_THREAD_RESOLUTION_COMMANDS,
+    BindingRouteError,
+    resolve_thread_binding_target,
     handle_registry_thread_resolution_command,
     register_registry_thread_resolution_command,
 )
@@ -90,127 +96,6 @@ def _registry_goal(path: Path, goal_id: str) -> dict[str, object]:
 def _goal_registered_agents(goal: dict[str, object]) -> list[str]:
     coordination = goal.get("coordination") if isinstance(goal.get("coordination"), dict) else {}
     return normalize_registered_agents(coordination.get("registered_agents"))
-
-
-def _fresh_agent_collision_payload(
-    *,
-    execute: bool,
-    goal_id: str,
-    global_path: Path,
-    source_registry_path: Path,
-    existing_agents: list[str],
-    requested_agents: list[str],
-    collisions: list[str],
-) -> dict[str, object]:
-    return {
-        "ok": False,
-        "dry_run": not execute,
-        "execute": execute,
-        "goal_id": goal_id,
-        "global_registry": str(global_path),
-        "source_registry": str(source_registry_path),
-        "existing_agents": existing_agents,
-        "requested_agents": requested_agents,
-        "registered_agents": existing_agents,
-        "changed": False,
-        "written": False,
-        "error_kind": "agent_identity_already_registered",
-        "error": (
-            "fresh agent registration requires an unused agent id; already "
-            f"registered: {', '.join(collisions)}"
-        ),
-        "recommended_action": (
-            "choose a different public-safe agent id and rerun the preview; continue "
-            "only after the execute result reports ok=true, changed=true, and written=true"
-        ),
-    }
-
-
-_AGENT_REGISTRATION_CONTINUATION = (
-    "continue when the execute result reports ok=true and every requested id "
-    "appears in registered_agents; an already-registered id is an idempotent "
-    "success with changed=false and written=false, while a newly added id also "
-    "requires changed=true, written=true and registration_readback.verified=true"
-)
-
-
-def _empty_agent_request_payload(
-    *,
-    execute: bool,
-    goal_id: str,
-    global_path: Path,
-    source_registry_path: Path,
-    existing_agents: list[str],
-) -> dict[str, object]:
-    return {
-        "ok": False,
-        "dry_run": not execute,
-        "execute": execute,
-        "goal_id": goal_id,
-        "global_registry": str(global_path),
-        "source_registry": str(source_registry_path),
-        "existing_agents": existing_agents,
-        "requested_agents": [],
-        "rejected_agents": [],
-        "registered_agents": existing_agents,
-        "changed": False,
-        "written": False,
-        "error_kind": "agent_identity_empty",
-        "error": (
-            "register-agent requires at least one agent id; --agent-id contained "
-            "only empty or delimiter-only values"
-        ),
-        "recommended_action": (
-            "rerun with at least one lowercase public-safe agent id per token "
-            "(letters, digits, dot, underscore, colon, at-sign or hyphen); use "
-            "configure-goal --registered-agent to replace or clear an existing roster; "
-            "drop --require-new when the corrected id is already registered; "
-            f"{_AGENT_REGISTRATION_CONTINUATION}"
-        ),
-    }
-
-
-def _rejected_agent_preview(value: str, limit: int = 80) -> str:
-    """Keep one rejected token readable on one CLI line."""
-    return value[:limit].replace("\r", "\\r").replace("\n", "\\n")
-
-
-def _invalid_agent_identity_payload(
-    *,
-    execute: bool,
-    goal_id: str,
-    global_path: Path,
-    source_registry_path: Path,
-    existing_agents: list[str],
-    requested_agents: list[str],
-    rejected_agents: list[str],
-) -> dict[str, object]:
-    previews = ", ".join(repr(_rejected_agent_preview(value)) for value in rejected_agents)
-    return {
-        "ok": False,
-        "dry_run": not execute,
-        "execute": execute,
-        "goal_id": goal_id,
-        "global_registry": str(global_path),
-        "source_registry": str(source_registry_path),
-        "existing_agents": existing_agents,
-        "requested_agents": requested_agents,
-        "rejected_agents": rejected_agents,
-        "registered_agents": existing_agents,
-        "changed": False,
-        "written": False,
-        "error_kind": "agent_identity_invalid",
-        "error": (
-            "registered agents must be public-safe tokens such as "
-            f"codex-main-control; rejected: {previews}"
-        ),
-        "recommended_action": (
-            "rerun with one lowercase public-safe agent id per token (letters, "
-            "digits, dot, underscore, colon, at-sign or hyphen) and inspect "
-            "rejected_agents; drop --require-new when the corrected id is already "
-            f"registered; {_AGENT_REGISTRATION_CONTINUATION}"
-        ),
-    }
 
 
 def _agent_registration_readback(
@@ -339,7 +224,7 @@ def register_agent_via_source_registry(
     if not requested_agents and not rejected_agents:
         # An empty parsed request would otherwise configure the Goal with an empty
         # roster (and peer_v1) and report written=true from no usable input.
-        return _empty_agent_request_payload(
+        return empty_agent_request_payload(
             execute=execute,
             goal_id=goal_id,
             global_path=global_path,
@@ -347,7 +232,7 @@ def register_agent_via_source_registry(
             existing_agents=existing_agents,
         )
     if rejected_agents:
-        return _invalid_agent_identity_payload(
+        return invalid_agent_identity_payload(
             execute=execute,
             goal_id=goal_id,
             global_path=global_path,
@@ -358,7 +243,7 @@ def register_agent_via_source_registry(
         )
     collisions = [agent_id for agent_id in requested_agents if agent_id in existing_agents]
     if require_new and collisions:
-        return _fresh_agent_collision_payload(
+        return fresh_agent_collision_payload(
             execute=execute,
             goal_id=goal_id,
             global_path=global_path,
@@ -463,7 +348,7 @@ def register_agent_via_source_registry(
                 agent_id for agent_id in requested_agents if agent_id in existing_agents
             ]
             if require_new and collisions:
-                return _fresh_agent_collision_payload(
+                return fresh_agent_collision_payload(
                     execute=True,
                     goal_id=goal_id,
                     global_path=global_path,
@@ -692,109 +577,6 @@ def register_registry_admin_commands(subparsers: argparse._SubParsersAction) -> 
 
     register_registry_lifecycle_commands(subparsers)
     register_registry_authority_commands(subparsers)
-
-
-class _BindingRouteError(ValueError):
-    def __init__(self, error_kind: str, message: str) -> None:
-        super().__init__(message)
-        self.error_kind = error_kind
-
-
-def _registry_goal_fact(path: Path, goal_id: str) -> tuple[bool, dict[str, object] | None, bool]:
-    if not path.exists():
-        return False, None, False
-    payload = load_registry(path)
-    goal = next((item for item in registry_goals(payload) if item.get("id") == goal_id), None)
-    return True, goal, bool(payload.get("common_runtime_root"))
-
-
-def _resolve_thread_binding_target(
-    *,
-    args: argparse.Namespace,
-    registry_path: Path,
-    registry_was_supplied: bool,
-) -> tuple[Path, Path, bool]:
-    """Gather registry facts and delegate target-routing + error classification to TS control plane."""
-    raw_registry = getattr(args, "registry", None)
-    explicit_registry = registry_was_supplied and str(raw_registry or "") != "@host-global"
-    global_path = explicit_global_registry(
-        args.runtime_root,
-        registry_path=registry_path if explicit_registry else None,
-    )
-    global_resolved = global_path.expanduser().resolve()
-    invoked_resolved = registry_path.expanduser().resolve()
-
-    is_explicit_other = explicit_registry and invoked_resolved != global_resolved
-    invoked_exists, invoked_goal, invoked_has_common = (
-        _registry_goal_fact(invoked_resolved, args.goal_id)
-        if is_explicit_other
-        else (False, None, False)
-    )
-    optional_global_probe = (
-        is_explicit_other and not args.runtime_root and not invoked_has_common
-    )
-    try:
-        global_exists, global_goal, _ = _registry_goal_fact(global_resolved, args.goal_id)
-    except (OSError, ValueError):
-        if not optional_global_probe:
-            raise
-        global_exists, global_goal = False, None
-    global_goal_matches_invoked = (
-        isinstance(global_goal, dict)
-        and same_source_registry(
-            global_goal,
-            {"source_registry": str(invoked_resolved)},
-        )
-    )
-    use_global_source = not is_explicit_other
-    raw_source = global_goal.get("source_registry") if use_global_source and isinstance(global_goal, dict) else None
-    raw_repo = global_goal.get("repo") if use_global_source and isinstance(global_goal, dict) else None
-    source_resolved = Path(str(raw_source)).expanduser().resolve() if raw_source else None
-    repo_resolved = Path(str(raw_repo)).expanduser().resolve() if raw_repo else None
-    can_read_source = (
-        source_resolved is not None
-        and source_resolved != global_resolved
-        and repo_resolved is not None
-        and source_resolved.name == "registry.json"
-        and source_resolved.parent.name == ".loopx"
-        and source_resolved.is_relative_to(repo_resolved)
-    )
-    source_exists, source_goal, _ = (
-        _registry_goal_fact(source_resolved, args.goal_id)
-        if can_read_source and source_resolved is not None
-        else (False, None, False)
-    )
-
-    decision = effect_runtime_result(
-        "goal.thread_binding.route.decide",
-        {
-            "goal_id": str(args.goal_id),
-            "explicit_registry": explicit_registry,
-            "has_runtime_root": bool(args.runtime_root),
-            "invoked_registry_path": str(invoked_resolved),
-            "global_registry_path": str(global_resolved),
-            "invoked_registry_exists": invoked_exists,
-            "invoked_has_goal": invoked_goal is not None,
-            "invoked_has_common_runtime_root": invoked_has_common,
-            "global_registry_exists": global_exists,
-            "global_has_goal": global_goal is not None,
-            "global_goal_matches_invoked_registry": global_goal_matches_invoked,
-            "source_registry_path": str(source_resolved) if source_resolved is not None else None,
-            "goal_repo_path": str(repo_resolved) if repo_resolved is not None else None,
-            "source_registry_exists": source_exists,
-            "source_has_goal": source_goal is not None,
-        },
-    )
-    if decision.get("kind") != "route":
-        raise _BindingRouteError(
-            str(decision.get("error_kind") or "bind_failed"),
-            str(decision.get("error") or f"{args.goal_id}: unable to resolve thread binding registry"),
-        )
-    return (
-        Path(str(decision["target_registry"])),
-        global_path,
-        bool(decision.get("sync_to_global")),
-    )
 
 
 def handle_registry_admin_command(
@@ -1044,7 +826,7 @@ def handle_registry_admin_command(
                 raise ValueError(
                     "--with-agy-watchdog requires --host-surface agy or antigravity-app"
                 )
-            source_path, global_path, sync_to_global = _resolve_thread_binding_target(
+            source_path, global_path, sync_to_global = resolve_thread_binding_target(
                 args=args,
                 registry_path=registry_path,
                 registry_was_supplied=registry_was_supplied,
@@ -1156,7 +938,7 @@ def handle_registry_admin_command(
                 "error": str(exc),
                 **lock_timeout_error_fields(exc),
             }
-            if isinstance(exc, (AgentNotRegisteredError, _BindingRouteError)):
+            if isinstance(exc, (AgentNotRegisteredError, BindingRouteError)):
                 payload["error_kind"] = exc.error_kind
         print_payload(payload, args.format, render_register_agent_markdown)
         return 0 if payload.get("ok") else 1
