@@ -826,3 +826,64 @@ test('opening a linked task preserves the Core verdict of each same-ID requireme
     globalThis.fetch = original;
   }
 });
+
+test('an open task follows re-verification without reloading the task or accepting a late outcome read', async () => {
+  const original = globalThis.fetch;
+  const goalId = 'goal-demo';
+  const focusTask = { todoId: 'todo-alpha', role: 'agent' as const };
+  let view: ReactTestRenderer | undefined;
+  let release!: (response: Response) => void;
+  const delayed = new Promise<Response>(resolve => { release = resolve; });
+  let reads = 0, taskReads = 0;
+  const response = (status: string) => Response.json({
+    ok: true, goal_id: goalId, provider_revision: 'sqlite:rev:42', goal_acceptance_contract: { outcome_requirements: {
+      outcomes: ['print', 'web'].map(id => ({
+        id, objective: id, todo_ids: [id === 'print' ? focusTask.todoId : 'todo-unlinked'],
+        requirements: [{ id: 'export', description: 'Export', status: id === 'print' ? status : 'unverified' }],
+      })),
+    } },
+  });
+  const render = (status: 'stale' | 'partial' | 'accepted') => {
+    const observation: Observation = {
+      goalId, coverage: 'partial', truncated: false, missingSources: ['agent_vision'],
+      historicalCount: 0, gaps: [], guards: [], nextAction: null,
+      contract: { lifecycleState: null, checks: null, outcomes: [{
+        id: 'print', objective: 'print', openWork: 0,
+        requirements: [{ id: 'export', description: 'Export', status, review: null }],
+      }] },
+    };
+    return <GoalTasks token="test" goalId={goalId} focusTask={focusTask} acceptanceObservation={observation} />;
+  };
+  const layers = () => view!.root.findAllByProps({ 'data-testid': 'task-linked-outcomes-pill' })
+    .map(node => node.props['data-layer']).sort();
+  globalThis.fetch = async input => {
+    const url = String(input);
+    if (!url.includes('/goal-acceptance')) {
+      taskReads++;
+      return taskResponse(url, goalId);
+    }
+    reads++;
+    if (reads === 2) return delayed;
+    return response(reads === 1 ? 'stale' : 'accepted');
+  };
+  try {
+    await act(async () => { view = create(render('stale')); });
+    const initialReads = taskReads;
+    assert.deepEqual(layers(), ['stale', 'unverified']);
+    await act(async () => view!.update(render('stale')));
+    assert.equal(reads, 1, 'unchanged polling snapshot');
+    await act(async () => view!.update(render('partial')));
+    assert.equal(reads, 2);
+    assert.deepEqual(layers(), ['stale', 'unverified'], 'wait for the full Core read');
+    await act(async () => view!.update(render('accepted')));
+    await act(async () => release(response('partial')));
+    assert.equal(reads, 3);
+    assert.deepEqual(layers(), ['formal_verified', 'unverified']);
+    assert.ok(view!.root.findByProps({ 'data-testid': 'outcome-layer-print' }));
+    assert.ok(view!.root.findByProps({ 'data-testid': 'todo-outcomes-partial' }));
+    assert.equal(taskReads, initialReads, 'do not reset the task or inspector');
+  } finally {
+    await act(async () => view?.unmount());
+    globalThis.fetch = original;
+  }
+});

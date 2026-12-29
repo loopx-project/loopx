@@ -1013,7 +1013,12 @@ function ViewerTasks({ token, goalId, focusTask, refreshKey = 0, readOnly = fals
   const [createOpen, setCreateOpen] = useState(false);
   const [inspectionPath, setInspectionPath] = useState<{ todoId: string; role?: TaskRole }[]>([]);
   const inspected = inspectionPath.at(-1);
-  const outcomeScopeKey = `${goalId}:${effectiveRefresh}:${outcomeReloadNonce}`;
+  // The directory can observe new verdicts without a new tree or task revision.
+  // Use that change only to invalidate the full read, never as a source of task links.
+  const observedContract = acceptanceObservation?.goalId === goalId ? acceptanceObservation.contract : null;
+  const outcomeScopeKey = useMemo(() => JSON.stringify([
+    goalId, effectiveRefresh, outcomeReloadNonce, observedContract?.checks, observedContract?.outcomes,
+  ]), [goalId, effectiveRefresh, outcomeReloadNonce, observedContract]);
   const hasInspected = Boolean(inspected);
   useEffect(() => {
     setOutcomeIndex(null);
@@ -1026,7 +1031,11 @@ function ViewerTasks({ token, goalId, focusTask, refreshKey = 0, readOnly = fals
       return;
     }
     // Keep the Tasks tab strictly list-only until an inspector is opened (or already loaded for this scope).
-    if (!hasInspected && outcomesRequestedKeyRef.current !== outcomeScopeKey) return;
+    if (!hasInspected && outcomesRequestedKeyRef.current !== outcomeScopeKey) {
+      setOutcomeIndex(null);
+      outcomesRequestedKeyRef.current = null;
+      return;
+    }
     if (outcomesRequestedKeyRef.current === outcomeScopeKey) return;
     const controller = new AbortController();
     const requestGoalId = goalId;
