@@ -921,6 +921,7 @@ def _parser() -> argparse.ArgumentParser:
         description="Run isolated, single-wave exact-commit pytest release qualification."
     )
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
+    parser.add_argument("--release-repo", help="Verify the frozen branch and main integration on GitHub (OWNER/REPO).")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--python", type=Path, default=Path(sys.executable))
     parser.add_argument(
@@ -1017,6 +1018,20 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
     tool_path = os.pathsep.join(bins)
 
     source = _require_clean_source(repo_root)
+
+    def check_branch() -> None:
+        if args.release_repo is None:
+            return
+        from scripts.release_artifacts import ReleaseArtifactError, load_identity, release_branch
+
+        try:
+            checked = release_branch(repo_root, load_identity(repo_root), args.release_repo)
+        except (ReleaseArtifactError, subprocess.CalledProcessError, OSError) as exc:
+            parser.error(f"release branch verification failed: {exc}")
+        if checked["candidate"] != source["git_commit"]:
+            parser.error("release checkout changed during qualification")
+
+    check_branch()
     if args.ensure_chat_bundle or (full_run and _packages_chat_bundle(repo_root)):
         _ensure_chat_bundle(
             allow_build=args.ensure_chat_bundle,
@@ -1060,6 +1075,7 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
             return 1
+        check_branch()
         evidence = {
             "schema_version": EXACT_RELEASE_CHECK_RECEIPT_SCHEMA_VERSION,
             "source": source, "status": "passed",
@@ -1085,6 +1101,8 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
             keep_failed_namespaces=not args.no_keep_failed_namespaces,
             runtime_stopper=stopper,
         )
+        if args.only_preflight and preflight["exit_code"] == 0:
+            check_branch()
         if preflight["exit_code"] != 0 or args.only_preflight:
             print(json.dumps({"source": source, "preflight": preflight}, indent=2))
             return int(preflight["exit_code"])
@@ -1144,6 +1162,8 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
         print("Incomplete or overlapping pytest partition. Check collection and rerun without --resume.", file=sys.stderr)
         all_ok = False
     passed = all_ok and counts["passed_count"] > 0
+    if passed:
+        check_branch()
     if passed and store_durations and args.durations_out is not None:
         _merge_shard_durations(measurements, args.durations_out.expanduser().resolve(), seed=seed)
     completed_at = datetime.now(timezone.utc).isoformat()

@@ -437,6 +437,25 @@ def gh(*args: str) -> bytes:
     return subprocess.check_output(["gh", *args])
 
 
+def _release_tip(repo: str, branch: str) -> str | None:
+    try:
+        rows = json.loads(gh("api", f"repos/{repo}/git/matching-refs/{branch}"))
+    except ValueError as exc:
+        raise ReleaseArtifactError("invalid release branch response") from exc
+    if not isinstance(rows, list):
+        raise ReleaseArtifactError("invalid release branch response")
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("ref"), str):
+            raise ReleaseArtifactError("invalid release branch reference")
+        if row["ref"] == f"refs/{branch}":
+            obj = row.get("object")
+            sha = obj.get("sha") if isinstance(obj, dict) else None
+            if not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{40}", sha):
+                raise ReleaseArtifactError("invalid release branch commit")
+            return sha
+    return None
+
+
 def release_branch(root: Path, identity: ReleaseIdentity, repo: str, *,
                    freeze: str | None = None, tagged: bool = False) -> dict[str, object]:
     """Pin once, then check the selected source without advancing any existing ref."""
@@ -447,8 +466,7 @@ def release_branch(root: Path, identity: ReleaseIdentity, repo: str, *,
         return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
 
     def tip() -> str | None:
-        rows = json.loads(gh("api", f"repos/{repo}/git/matching-refs/{branch}"))
-        return next((row["object"]["sha"] for row in rows if row["ref"] == ref), None)
+        return _release_tip(repo, branch)
 
     head = git("rev-parse", "HEAD")
     if freeze is not None and freeze != head:
@@ -468,7 +486,12 @@ def release_branch(root: Path, identity: ReleaseIdentity, repo: str, *,
         gh("api", "--method", "POST", f"repos/{repo}/git/refs", "-f", f"ref={ref}", "-f", f"sha={head}")
         selected = tip()
     if selected != head:
-        raise ReleaseArtifactError(f"{ref} must point to {head}, observed {selected}")
+        if selected is None:
+            raise ReleaseArtifactError(f"{ref} must point to a frozen commit. Check access and initial freeze.")
+        raise ReleaseArtifactError(
+            f"Checkout must point to {ref} at {selected}, observed HEAD {head}. "
+            "Use select-branch and qualify the reviewed tip in a clean checkout. Do not reset the branch."
+        )
     if tagged:
         commit = gh("api", f"repos/{repo}/commits/refs/tags/{identity.tag}", "--jq", ".sha").decode().strip()
         if commit != head:
@@ -671,6 +694,8 @@ def build_parser() -> argparse.ArgumentParser:
     freeze = subparsers.add_parser("freeze-branch", help="create the version branch once at an approved main commit")
     freeze.add_argument("--repo", required=True)
     freeze.add_argument("--commit", required=True)
+    select = subparsers.add_parser("select-branch", help="print the existing release tip for a clean checkout")
+    select.add_argument("--repo", required=True)
     verify = subparsers.add_parser("verify-branch", help="verify candidate and main synchronization without a push")
     verify.add_argument("--repo", required=True)
     verify.add_argument("--tagged", action="store_true")
@@ -735,6 +760,12 @@ def main(argv: list[str] | None = None) -> int:
             release_branch(args.project_root, identity, args.repo, tagged=True)
         if args.command == "expected-tag":
             print(identity.tag)
+        elif args.command == "select-branch":
+            branch = f"heads/codex/release-{identity.tag}"
+            selected = _release_tip(args.repo, branch)
+            if selected is None:
+                raise ReleaseArtifactError(f"Missing refs/{branch}. Check access and initial freeze.")
+            print(selected)
         elif args.command in ("freeze-branch", "verify-branch"):
             print(json.dumps(release_branch(args.project_root, identity, args.repo,
                                             freeze=getattr(args, "commit", None),

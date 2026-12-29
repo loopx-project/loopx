@@ -693,6 +693,41 @@ Missing access blocks verification. This checks content integration and does
 not grant merge rights. If main advances, only the comparison needs refreshing.
 A changed release commit requires all nine source-bound gates again.
 
+After a fix merges, use the reviewed tools from a checkout with the intended
+version. Read the existing tip and check it against the reviewed merge commit
+before creating a separate product worktree. Keep the tooling revision in the
+evidence alongside the product revision.
+
+```bash
+set -e
+repo=loopx-project/loopx
+candidate=$(python scripts/release_artifacts.py select-branch --repo "$repo")
+test "$candidate" = "$REVIEWED_RELEASE_TIP"
+git fetch --no-tags origin "$candidate"
+git worktree add --detach "$PRODUCT" "$candidate"
+python scripts/release_artifacts.py --project-root "$PRODUCT" verify-branch --repo "$repo"
+```
+
+Use a fresh path for `PRODUCT`. For a retry, verify the existing clean worktree
+instead of creating it again. Selection only reads the remote commit. Run
+qualification with `--release-repo` to check the product against that branch
+and main before starting work and before recording a pass. If the tip changes,
+inspect the new fix and select it again after review. Keep the previous
+receipts separate. Omitting the option keeps local offline runs offline.
+
+If the product predates the option, run Lane D from the reviewed tools
+checkout with the prepared product environment. Use the same qualification
+arguments and a dedicated output directory for that commit, for example
+
+```bash
+"$PRODUCT/.venv/bin/python" scripts/qualify_release_commit.py \
+  --repo-root "$PRODUCT" --release-repo "$repo" \
+  --output-dir "$PRODUCT/.local/release-qualification" \
+  --preflight-since "$PREVIOUS_TAG" \
+  --verify-tree-repo "$LOOPX_PRIVATE_VERIFY_TREES_DIR" \
+  --verify-tree-revision "$VERIFY_TREE_REVISION" --resume
+```
+
 Keep the version branch through publication and recovery. Named release creation,
 the release build, artifact upload and Latest promotion check the tag against
 that same tip. The branch check does not replace the qualification manifest.
@@ -730,7 +765,7 @@ out four independent qualification lanes in parallel:
    `runtime_activation_qualification`, upgrade from `origin/stable`, and run
    `npm --prefix deprecated/dashboard run smoke:personal-workspace-packaged`.
 4. **Lane D (Private VerifyTree, Single-Wave Sharded Pytest & Release Receipt):**
-   `uv run --extra test python scripts/qualify_release_commit.py --repo-root . --output-dir .local/release-qualification --preflight-since <previous-tag> --verify-tree-repo "$LOOPX_PRIVATE_VERIFY_TREES_DIR" --verify-tree-revision "$VERIFY_TREE_REVISION" --resume`
+   `uv run --extra test python scripts/qualify_release_commit.py --release-repo loopx-project/loopx --repo-root . --output-dir .local/release-qualification --preflight-since <previous-tag> --verify-tree-repo "$LOOPX_PRIVATE_VERIFY_TREES_DIR" --verify-tree-revision "$VERIFY_TREE_REVISION" --resume`
    (using single-wave shard concurrency via `default_pytest_parallelism`), then
    settle with `uv run --extra test loopx canary release-qualification --manifest-json <release-qualification-manifest.json> --repo-root .`.
 
@@ -1559,6 +1594,7 @@ release checkout before tagging or moving `stable`:
 
 ```bash
 uv run --extra test python scripts/qualify_release_commit.py \
+  --release-repo loopx-project/loopx \
   --repo-root . \
   --output-dir .local/release-qualification \
   --verify-tree-repo "$LOOPX_PRIVATE_VERIFY_TREES_DIR" \
