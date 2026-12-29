@@ -7,7 +7,7 @@ import { GoalSurfaceOverview } from '../src/components/GoalSurfaceOverview';
 import { GoalItemActions } from '../src/components/GoalItemActions';
 import { t } from '../src/i18n';
 import {
-  mergeAcceptanceReadback, parseObservation, prioritizeOutcomes, resolveAcceptanceTreeView, summarizeOutcomeRequirements,
+  createAcceptanceTreeReadArbiter, mergeAcceptanceReadback, parseObservation, prioritizeOutcomes, resolveAcceptanceTreeView, summarizeOutcomeRequirements,
 } from '../src/loopx/acceptance';
 import { parseGoalDetail } from '../src/loopx/goal-detail';
 import { goalHome } from '../src/loopx/goal-home';
@@ -151,6 +151,38 @@ test('a read started before reassignment cannot restore the previous outcome aft
   const old = read('web'), current = read('print');
   assert.equal(mergeAcceptanceReadback(current, old, { discardStaleRead: true }), current);
   assert.equal(mergeAcceptanceReadback(old, current), current);
+});
+
+test('a late read cannot undo reassignment or a return to the same owner with equal totals', async () => {
+  const read = (owner: string, providerRevision: string) => ({
+    goalId, providerRevision, contract: example({ owner, sameText: true }).contract,
+  });
+  for (const back of [false, true]) {
+    const arbiter = createAcceptanceTreeReadArbiter();
+    const old = read('web', 'initial');
+    let current: ReturnType<typeof mergeAcceptanceReadback> = old;
+    const attempt = arbiter.beginRead();
+    let release!: () => void;
+    const late = new Promise<void>(resolve => { release = resolve; }).then(() => {
+      current = mergeAcceptanceReadback(current, old, { discardStaleRead: arbiter.actionChanged(attempt) });
+    });
+    for (const owner of back ? ['print', 'web'] : ['print']) {
+      arbiter.beginAction();
+      current = mergeAcceptanceReadback(current, read(owner, owner + '-new'));
+      arbiter.endAction();
+    }
+    release();
+    await late;
+    const expected = back ? 'web' : 'print';
+    assert.equal(current.providerRevision, expected + '-new');
+    assert.equal(current.contract?.checks?.outcomeId, expected);
+    const gates = resolveAcceptanceTreeView(current.contract)!.gates;
+    assert.deepEqual(gates.filter(g => g.verdict === 'unverified').map(g => g.id),
+      [(back ? 'print' : 'web') + '/export']);
+    const fresh = arbiter.beginRead();
+    const next = read('print', 'refresh');
+    assert.equal(mergeAcceptanceReadback(current, next, { discardStaleRead: arbiter.actionChanged(fresh) }), next);
+  }
 });
 
 test('a check without an outcome stays separate even when its id and text match both requirements', () => {

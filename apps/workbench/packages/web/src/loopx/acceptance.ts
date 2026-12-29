@@ -18,7 +18,7 @@ export {
 
 export type AcceptanceStatus = 'unverified' | 'stale' | 'failed' | 'partial' | 'accepted' | 'held';
 export type OracleState = 'unverified' | 'recorded' | 'current' | 'stale' | 'failed' | 'unavailable';
-export type VerificationLayer = 'accepted' | 'agent_self_review' | 'failed' | 'stale' | 'held' | 'partial' | 'unverified';
+export type VerificationLayer = AcceptanceStatus | 'agent_self_review';
 
 export interface OutcomeWorkLink {
   todoId: string;
@@ -196,15 +196,8 @@ function parseOutcomes(raw: unknown): Outcome[] {
       const todoId = text(wr.todo_id);
       return todoId ? { todoId, status: text(wr.status) ?? 'unknown' } : null;
     }).filter((w): w is OutcomeWorkLink => w !== null);
-    const todoIds: string[] = [];
-    const seenTodos = new Set<string>();
-    for (const rawId of [...list(outcome.todo_ids), ...workItems.map(w => w.todoId)]) {
-      const id = text(rawId);
-      if (id && !seenTodos.has(id)) {
-        seenTodos.add(id);
-        todoIds.push(id);
-      }
-    }
+    const ids = list(outcome.todo_ids).map(text).filter((id): id is string => !!id);
+    const todoIds = [...new Set([...ids, ...workItems.map(w => w.todoId)])];
     return {
       id: String(outcome.id ?? ''),
       objective: text(outcome.objective) ?? '',
@@ -229,7 +222,7 @@ function parseOutcomes(raw: unknown): Outcome[] {
         };
       }),
       openWork: list(outcome.work).filter(w => record(w).status !== 'done').length,
-      ...(workItems.length !== list(outcome.work).length || list(outcome.todo_ids).some(id => !text(id))
+      ...(workItems.length !== list(outcome.work).length || ids.length !== list(outcome.todo_ids).length
         ? { incompleteLinks: true } : {}),
       ...(ownerAgentId ? { ownerAgentId } : {}),
       ...(todoIds.length > 0 ? { todoIds } : {}),
@@ -238,31 +231,10 @@ function parseOutcomes(raw: unknown): Outcome[] {
   }).filter(o => o.id);
 }
 
-export interface OutcomeRequirementsSummary {
-  totalOutcomes: number;
-  totalRequirements: number;
-  accepted: number;
-  failed: number;
-  held: number;
-  stale: number;
-  partial: number;
-  unverified: number;
-  agentSelfReportedMet: number;
-  historicalMet: number;
-  unknownBasisMet: number;
-  outcomesWithGaps: number;
-  outcomesAllAccepted: number;
-}
-
 // Core already scopes each status to the outcome, requirement and covered work.
 // A check ID alone can match requirements in several unrelated outcomes.
 export function requirementVerificationLayer(req: OutcomeRequirement): VerificationLayer {
-  const effective = req.status;
-  if (effective === 'accepted') return 'accepted';
-  if (effective === 'failed') return 'failed';
-  if (effective === 'held') return 'held';
-  if (effective === 'stale') return 'stale';
-  if (effective === 'partial') return 'partial';
+  if (req.status !== 'unverified') return req.status;
   if (req.review?.conclusion === 'met') {
     if (req.review.basisCurrent === false) return 'stale';
     if (req.review.basisCurrent === true) return 'agent_self_review';
@@ -270,64 +242,31 @@ export function requirementVerificationLayer(req: OutcomeRequirement): Verificat
   return 'unverified';
 }
 
-export function summarizeOutcomeRequirements(
-  outcomes: readonly Outcome[],
-): OutcomeRequirementsSummary {
-  let totalRequirements = 0;
-  let accepted = 0;
-  let failed = 0;
-  let held = 0;
-  let stale = 0;
-  let partial = 0;
-  let unverified = 0;
-  let agentSelfReportedMet = 0;
-  let historicalMet = 0;
-  let unknownBasisMet = 0;
-  let outcomesWithGaps = 0;
-  let outcomesAllAccepted = 0;
-  for (const outcome of outcomes) {
-    let outcomeHasGap = false;
-    let outcomeAllOk = outcome.requirements.length > 0;
-    for (const req of outcome.requirements) {
-      totalRequirements += 1;
-      const effective = req.status;
-      if (effective === 'accepted') {
-        accepted += 1;
-      } else {
-        outcomeAllOk = false;
-        outcomeHasGap = true;
-        if (effective === 'failed') failed += 1;
-        else if (effective === 'held') held += 1;
-        else if (effective === 'stale') stale += 1;
-        else if (effective === 'partial') partial += 1;
-        else {
-          unverified += 1;
-          if (req.review?.conclusion === 'met') {
-            if (req.review.basisCurrent === true) agentSelfReportedMet += 1;
-            else if (req.review.basisCurrent === false) historicalMet += 1;
-            else unknownBasisMet += 1;
-          }
-        }
-      }
-    }
-    if (outcomeHasGap) outcomesWithGaps += 1;
-    if (outcomeAllOk) outcomesAllAccepted += 1;
-  }
-  return {
-    totalOutcomes: outcomes.length,
-    totalRequirements,
-    accepted,
-    failed,
-    held,
-    stale,
-    partial,
-    unverified,
-    agentSelfReportedMet,
-    historicalMet,
-    unknownBasisMet,
-    outcomesWithGaps,
-    outcomesAllAccepted,
+export function outcomeAccepted({ requirements }: Outcome): boolean {
+  return requirements.length > 0 && requirements.every(req => req.status === 'accepted');
+}
+
+export function summarizeOutcomeRequirements(outcomes: readonly Outcome[]) {
+  const counts = {
+    totalOutcomes: outcomes.length, totalRequirements: 0, outcomesWithGaps: 0, outcomesAllAccepted: 0,
+    accepted: 0, failed: 0, held: 0, stale: 0, partial: 0, unverified: 0,
+    agentSelfReportedMet: 0, historicalMet: 0, unknownBasisMet: 0,
   };
+  for (const outcome of outcomes) {
+    const { requirements } = outcome;
+    if (!requirements.length) continue;
+    if (outcomeAccepted(outcome)) counts.outcomesAllAccepted++;
+    else counts.outcomesWithGaps++;
+    counts.totalRequirements += requirements.length;
+    for (const { status, review } of requirements) {
+      counts[status]++;
+      if (status !== 'unverified' || review?.conclusion !== 'met') continue;
+      if (review.basisCurrent === true) counts.agentSelfReportedMet++;
+      else if (review.basisCurrent === false) counts.historicalMet++;
+      else counts.unknownBasisMet++;
+    }
+  }
+  return counts;
 }
 
 // Work availability is independent of acceptance. Only complete links can prove a negative.
@@ -341,27 +280,13 @@ export function outcomeWorkGroup(outcome: Outcome): 'open' | 'waiting' | 'ended'
 }
 
 function outcomePriorityRank(outcome: Outcome): number {
-  let hasFailed = false;
-  let hasHeldOrStale = false;
-  let hasUnmetReview = false;
-  let hasUnverified = false;
-  for (const req of outcome.requirements) {
-    const effective = req.status;
-    if (effective === 'failed') hasFailed = true;
-    else if (effective === 'held' || effective === 'stale' || effective === 'partial') hasHeldOrStale = true;
-    else if (effective !== 'accepted') {
-      hasUnverified = true;
-      // Historical feedback stays readable but cannot promote an old gap above active work.
-      const review = req.review;
-      if (review && review.basisCurrent === true && (review.conclusion === 'unmet' || review.conclusion === 'uncertain')) {
-        hasUnmetReview = true;
-      }
-    }
-  }
-  if (hasFailed) return 0;
-  if (hasHeldOrStale) return 1;
-  if (hasUnmetReview) return 2;
-  if (!hasUnverified) return 7;
+  const rows = outcome.requirements;
+  if (rows.some(req => req.status === 'failed')) return 0;
+  if (rows.some(req => ['held', 'stale', 'partial'].includes(req.status))) return 1;
+  // Historical feedback stays readable but cannot promote an old gap above active work.
+  if (rows.some(req => req.status === 'unverified' && req.review?.basisCurrent === true
+    && req.review.conclusion !== 'met')) return 2;
+  if (!rows.some(req => req.status === 'unverified')) return 7;
   return { open: 3, waiting: 4, unknown: 5, ended: 6 }[outcomeWorkGroup(outcome)];
 }
 
