@@ -7,7 +7,7 @@ objects; transaction and admission authority stays with its typed owners.
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import json
 import math
@@ -791,93 +791,43 @@ def quota_artifact_debit_key(
     return (artifact_path, generated_at, kind)
 
 
-def remember_quota_artifact_debit(
-    seen: dict[tuple[str, datetime, str], int],
-    key: tuple[str, datetime, str] | None,
-    slots: int,
-) -> str:
-    """Return whether this artifact debit is new, a duplicate, or a conflict."""
+class QuotaSlotWindow:
+    """Collect one Goal's debits and resolve voids only after seeing the whole window."""
 
-    if key is None:
+    def __init__(self) -> None:
+        self._seen: dict[tuple[str, datetime, str], int] = {}
+        self._aliases: dict[str, str | None] = {}
+        self._instants: dict[str, datetime | None] = {}
+        self._rows: list[tuple[str, str, int]] = []
+
+    def add(
+        self,
+        contribution: tuple[str, str, int],
+        generated_at: datetime,
+        debit_key: tuple[str, datetime, str] | None,
+    ) -> Literal["new", "duplicate", "conflict"]:
+        kind, run_key, slots = contribution
+        bucket = run_key
+        duplicate = debit_key is not None and debit_key in self._seen
+        if debit_key is not None:
+            if self._seen.setdefault(debit_key, slots) != slots:
+                return "conflict"
+            if kind == "spent":
+                bucket = debit_key[0]
+                # A duplicate still contributes a possible spelling for a void.
+                if run_key != bucket and self._aliases.setdefault(run_key, bucket) != bucket:
+                    self._aliases[run_key] = None
+        if kind == "spent" and self._instants.setdefault(bucket, generated_at) != generated_at:
+            self._instants[bucket] = None
+        if duplicate:
+            return "duplicate"
+        self._rows.append((bucket, kind, slots))
         return "new"
-    previous = seen.get(key)
-    if previous is None:
-        seen[key] = slots
-        return "new"
-    if previous == slots:
-        return "duplicate"
-    return "conflict"
 
-
-def bind_quota_run_key_alias(
-    aliases: dict[str, str | None],
-    alias_key: str,
-    canonical_key: str,
-) -> None:
-    """Record another index spelling that still names the same debit."""
-
-    if not alias_key or alias_key == canonical_key:
-        return
-    if alias_key not in aliases:
-        aliases[alias_key] = canonical_key
-        return
-    if aliases[alias_key] != canonical_key:
-        aliases[alias_key] = None
-
-
-def canonical_quota_void_key(
-    aliases: dict[str, str | None],
-    void_key: str,
-    spend_keys: set[str],
-) -> str:
-    """Map a void onto the kept spend key when that alias is unique."""
-
-    if void_key in spend_keys:
-        return void_key
-    mapped = aliases.get(void_key, void_key)
-    return void_key if mapped is None else mapped
-
-
-def remember_quota_spend_instant(
-    instants: dict[str, datetime | None],
-    bucket: str,
-    instant: datetime | None,
-) -> None:
-    """Record the instant named by one spend bucket."""
-
-    if not bucket or instant is None:
-        return
-    if bucket not in instants:
-        instants[bucket] = instant
-        return
-    if instants[bucket] != instant:
-        instants[bucket] = None
-
-
-def resolve_quota_void_bucket(
-    aliases: dict[str, str | None],
-    void_key: str,
-    spend_keys: set[str],
-    spend_records: dict[str, int],
-    spend_instants: dict[str, datetime | None],
-) -> str:
-    """Locate one spend bucket for a void without guessing among candidates."""
-
-    mapped = canonical_quota_void_key(aliases, void_key, spend_keys)
-    if mapped in spend_keys:
-        return mapped
-    instant = parse_timestamp(mapped)
-    if instant is None:
-        return mapped
-    matches = [
-        bucket
-        for bucket in spend_keys
-        if (spend_instants.get(bucket) or parse_timestamp(bucket)) == instant
-    ]
-    records = sum(spend_records.get(bucket, 0) for bucket in matches)
-    if len(matches) == 1 and records == 1:
-        return matches[0]
-    return mapped
+    def spent_slots(self) -> int:
+        return sum(net_quota_slot_spend(
+            self._rows, aliases=self._aliases, instants=self._instants,
+        ).values())
 
 
 def collect_goal_quota_ledger_runs(
@@ -887,13 +837,10 @@ def collect_goal_quota_ledger_runs(
     goal_instance_id: str,
     window_start: datetime,
     runs_dir: Path | None,
-) -> tuple[list[tuple[str, str, int]], int, int, int, set[str]]:
+) -> tuple[int, int, int, int, set[str]]:
     """Collect readable quota contributions, counting one artifact debit once."""
 
-    contributions: list[tuple[str, str, int]] = []
-    seen_quota_debits: dict[tuple[str, datetime, str], int] = {}
-    run_key_aliases: dict[str, str | None] = {}
-    spend_instants: dict[str, datetime | None] = {}
+    window = QuotaSlotWindow()
     spend_event_count = void_event_count = unreadable_event_count = 0
     unreadable_reasons: set[str] = set()
     resolved_runs_dir = _resolve_runs_dir(runs_dir) if runs_dir is not None else None
@@ -933,7 +880,7 @@ def collect_goal_quota_ledger_runs(
             continue
         if contribution is None:
             continue
-        kind, run_key, slots = contribution
+        kind = contribution[0]
         debit_key = quota_artifact_debit_key(
             run,
             generated_at=generated_at,
@@ -942,47 +889,19 @@ def collect_goal_quota_ledger_runs(
             goal_id=goal_id,
             runs_real=resolved_runs_dir,
         )
-        debit = remember_quota_artifact_debit(seen_quota_debits, debit_key, slots)
+        debit = window.add(contribution, generated_at, debit_key)
         if debit == "conflict":
             unreadable_event_count += 1
             unreadable_reasons.add(QUOTA_EVENT_UNREADABLE_EVENT_INVALID)
             continue
-        bucket = run_key
-        if debit_key is not None and kind == "spent":
-            bucket = debit_key[0]
-            bind_quota_run_key_alias(run_key_aliases, run_key, bucket)
-        if kind == "spent":
-            remember_quota_spend_instant(spend_instants, bucket, generated_at)
         if debit == "duplicate":
             continue
-        contributions.append((bucket, kind, slots))
         if kind == "spent":
             spend_event_count += 1
         else:
             void_event_count += 1
-    spend_keys = {run_key for run_key, kind, _slots in contributions if kind == "spent"}
-    spend_records: dict[str, int] = {}
-    for run_key, kind, _slots in contributions:
-        if kind == "spent":
-            spend_records[run_key] = spend_records.get(run_key, 0) + 1
-    contributions = [
-        (
-            resolve_quota_void_bucket(
-                run_key_aliases,
-                run_key,
-                spend_keys,
-                spend_records,
-                spend_instants,
-            )
-            if kind == "voided"
-            else run_key,
-            kind,
-            slots,
-        )
-        for run_key, kind, slots in contributions
-    ]
     return (
-        contributions,
+        window.spent_slots(),
         spend_event_count,
         void_event_count,
         unreadable_event_count,
@@ -992,6 +911,9 @@ def collect_goal_quota_ledger_runs(
 
 def net_quota_slot_spend(
     contributions: Iterable[tuple[Any, str, int]],
+    *,
+    aliases: Mapping[str, str | None] | None = None,
+    instants: Mapping[str, datetime | None] | None = None,
 ) -> dict[Any, int]:
     """Clamp each spend bucket against the voids that target it.
 
@@ -1009,7 +931,9 @@ def net_quota_slot_spend(
             spend_records[bucket] = spend_records.get(bucket, 0) + 1
         else:
             voided[bucket] = voided.get(bucket, 0) + slots
-    resolved_voided = _voids_against_spend_instants(spent, voided, spend_records)
+    resolved_voided = _voids_against_spend_instants(
+        spent, voided, spend_records, aliases or {}, instants or {},
+    )
     return {
         bucket: max(0, slots - resolved_voided.get(bucket, 0))
         for bucket, slots in spent.items()
@@ -1060,6 +984,8 @@ def _voids_against_spend_instants(
     spent: dict[Any, int],
     voided: dict[Any, int],
     spend_records: dict[Any, int],
+    aliases: Mapping[str, str | None],
+    instants: Mapping[str, datetime | None],
 ) -> dict[Any, int]:
     """Match a void to its spend even when the stored ISO spellings differ.
 
@@ -1073,14 +999,16 @@ def _voids_against_spend_instants(
     spends_by_instant: dict[datetime, list[Any]] = {}
     records_by_instant: dict[datetime, int] = {}
     for bucket in spent:
-        instant = _spend_instant(bucket)
+        # Resolve once across both inline timestamp keys and artifact paths.
+        # A second timestamp-only pass would miss competing artifact debits.
+        instant = instants.get(bucket) or _spend_instant(bucket)
         if instant is not None:
             spends_by_instant.setdefault(instant, []).append(bucket)
             records_by_instant[instant] = (
                 records_by_instant.get(instant, 0) + spend_records.get(bucket, 0)
             )
     for bucket, slots in voided.items():
-        key = bucket
+        key = bucket if bucket in spent else aliases.get(bucket) or bucket
         if key not in spent:
             instant = _spend_instant(bucket)
             matches = spends_by_instant.get(instant, []) if instant is not None else []

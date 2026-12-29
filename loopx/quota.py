@@ -27,7 +27,6 @@ from .control_plane.quota.ledger_readback import (
     QUOTA_SLOT_SPENT_CLASSIFICATION,
     QUOTA_SLOT_VOIDED_CLASSIFICATION,
     collect_goal_quota_ledger_runs,
-    net_quota_slot_spend,
     quota_slot_contribution,  # noqa: F401
 )
 from .control_plane.quota.monitor_poll import (
@@ -387,7 +386,7 @@ def goal_quota_with_spend_ledger(
         window_start = datetime.min.replace(tzinfo=timezone.utc)
 
     (
-        contributions,
+        spent_slots,
         spend_event_count,
         void_event_count,
         unreadable_event_count,
@@ -400,7 +399,7 @@ def goal_quota_with_spend_ledger(
         runs_dir=runs_dir,
     )
 
-    payload["spent_slots"] = sum(net_quota_slot_spend(contributions).values())
+    payload["spent_slots"] = spent_slots
     payload["spend_source"] = "runtime_events"
     payload["spend_event_count"] = spend_event_count
     if unreadable_event_count:

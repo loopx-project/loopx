@@ -558,3 +558,27 @@ def test_nonexact_void_keeps_two_spends_that_share_one_stored_timestamp(
     assert summary["totals"]["quota_spend_slots_7d"] == 4
     assert summary["goals"][0]["quota_spend_slots_24h"] == 4
     assert summary["goals"][0]["quota_spend_slots_7d"] == 4
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_nonexact_void_cannot_choose_between_inline_and_artifact_spends(
+    tmp_path: Path, reverse: bool,
+) -> None:
+    _write_spend(tmp_path, STORED_AT)
+    runs_dir = tmp_path / "goals" / GOAL_ID / "runs"
+    runs = [
+        json.loads((runs_dir / "index.jsonl").read_text()),
+        _quota_run(GOAL_ID, UTC_OFFSET, "quota_slot_spent", slots=3),
+        _quota_run(GOAL_ID, OTHER_AT, "quota_slot_voided", voided_run_generated_at=UTC_Z),
+    ]
+    if reverse:
+        runs.reverse()
+    now = datetime(2026, 8, 31, 3, tzinfo=timezone.utc)
+    goal = {"id": GOAL_ID, "quota": {"compute": 1.0, "window_hours": 24, "slot_minutes": 1}}
+    ledger = goal_quota_with_spend_ledger(goal, runs, now=now, runs_dir=runs_dir)
+    summary = build_usage_summary(
+        {"runs": runs}, parse_timestamp=parse_timestamp, now=now, runtime_root=tmp_path,
+    )
+    assert ledger["spent_slots"] == 5
+    assert summary["totals"]["quota_spend_slots_24h"] == 5
+    assert summary["totals"]["quota_spend_slots_7d"] == 5
