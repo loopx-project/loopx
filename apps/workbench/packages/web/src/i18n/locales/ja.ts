@@ -3807,6 +3807,7 @@ export const ja: Messages = {
   'loopx.tasks.inspector.ruleChange': 'ルールの版',
   'loopx.tasks.inspector.ruleEditedBy': (agent: string) => `変更者 ${agent}`,
   'loopx.tasks.inspector.actions': '操作',
+  'loopx.tasks.outcomes.source': '移動元の成果',
   'loopx.tasks.outcomes.title': '関連成果と受け入れ',
   'loopx.tasks.outcomes.pill': (n: number, layer: string) => `成果 ${n} 件 · ${layer}`,
   'loopx.tasks.outcomes.layer.user_accepted': 'ユーザー承認済み',

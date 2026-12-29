@@ -1616,6 +1616,7 @@ function ViewerTasks({ token, goalId, focusTask, refreshKey = 0, readOnly = fals
         availableAgents={actorAgents}
         hasExplicitRegisteredAgents={data?.registeredAgents !== undefined}
         knownTaskIds={knownTaskIds}
+        sourceOutcomeId={inspected === focusTask ? focusTask?.outcomeId : undefined}
         outcomeIndex={outcomeIndex}
         onRetryOutcomes={() => setOutcomeReloadNonce(n => n + 1)}
         onOpenAcceptanceOutcome={onOpenAcceptanceOutcome}
