@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import React from 'react';
 import { act, create, type ReactTestInstance } from 'react-test-renderer';
-import { GoalSuggestionCards } from '../src/components/GoalSuggestionCards';
+import { GoalSuggestionCards, makeOperationId } from '../src/components/GoalSuggestionCards';
 import { isSafeInlineSvg, parseGoalSuggestionsPayload, svgToDataUrl } from '../src/loopx/goal-suggestions';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -283,4 +283,100 @@ test('GoalSuggestionCards auto-refetches provider_revision after suggestion_revi
   });
   assert.deepEqual(sentRevisions, ['sqlite:rev:1', 'sqlite:rev:2']);
   assert.equal(ui.root.findAllByProps({ 'data-testid': 'sug-adopt-sug_rev' }).length, 0);
+});
+
+test('GoalSuggestionCards keeps operation_id distinct for 111+ char proposal_ids sharing a 110-char prefix while preserving pendingOps retry reuse', async (ctx: TestContext) => {
+  const sharedPrefix = `sug_${'a'.repeat(106)}`;
+  assert.equal(sharedPrefix.length, 110);
+  const longIdA = `${sharedPrefix}1`;
+  const longIdB = `${sharedPrefix}2`;
+  assert.equal(longIdA.length, 111);
+  assert.equal(longIdB.length, 111);
+  assert.notEqual(makeOperationId(longIdA, 'adopt'), makeOperationId(longIdB, 'adopt'));
+  assert.ok(makeOperationId(longIdA, 'adopt').length <= 120);
+
+  const sugA = makeProposal(longIdA);
+  const sugB = makeProposal(longIdB);
+  const committedOps = new Map<string, string>();
+  const posted: Array<{ proposal_id: string; operation_id: string }> = [];
+  const adopted = new Set<string>();
+  let failFirstPostForA = true;
+  let rev = 1;
+
+  ctx.mock.method(globalThis, 'fetch', async (_url: string | URL, init?: RequestInit) => {
+    if ((init?.method ?? 'GET') === 'POST') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { proposal_id: string; operation_id: string };
+      posted.push({ proposal_id: body.proposal_id, operation_id: body.operation_id });
+      if (body.proposal_id === longIdA && failFirstPostForA) {
+        failFirstPostForA = false;
+        throw new TypeError('Transient network error');
+      }
+      const priorProposal = committedOps.get(body.operation_id);
+      if (priorProposal !== undefined && priorProposal !== body.proposal_id) {
+        return Response.json(
+          { ok: false, reason_code: 'coordination_operation_identity_mismatch', error: 'operation_id collision across distinct proposals' },
+          { status: 409 },
+        );
+      }
+      committedOps.set(body.operation_id, body.proposal_id);
+      adopted.add(body.proposal_id);
+      rev += 1;
+      return Response.json({
+        ok: true,
+        proposal_status: 'adopted',
+        adopted_todo_id: body.proposal_id === longIdA ? 'todo_long_a' : 'todo_long_b',
+      });
+    }
+    const items = [sugA, sugB].map(item =>
+      adopted.has(item.proposal_id)
+        ? { ...item, status: 'adopted', adopted_todo_id: item.proposal_id === longIdA ? 'todo_long_a' : 'todo_long_b' }
+        : item,
+    );
+    return Response.json({
+      ok: true,
+      provider_revision: `sqlite:rev:${rev}`,
+      active_proposals: items.filter(item => item.status === 'open'),
+      proposals: items,
+    });
+  });
+
+  const adoptedTodos: Array<string | null> = [];
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(
+      React.createElement(GoalSuggestionCards, {
+        goalId: 'goal-1',
+        token: 'tok',
+        writable: true,
+        onAdopted: id => adoptedTodos.push(id),
+      }),
+    );
+    await flush();
+  });
+  ctx.after(() => act(() => ui.unmount()));
+
+  // First click on longIdA fails before confirmation; retry MUST reuse identical operation_id and succeed.
+  await act(async () => {
+    ui.root.findByProps({ 'data-testid': `sug-adopt-${longIdA}` }).props.onClick();
+    await flush(8);
+  });
+  assert.equal(adoptedTodos.length, 0);
+
+  await act(async () => {
+    ui.root.findByProps({ 'data-testid': `sug-adopt-${longIdA}` }).props.onClick();
+    await flush(8);
+  });
+  assert.deepEqual(adoptedTodos, ['todo_long_a']);
+  assert.equal(posted[0]!.operation_id, posted[1]!.operation_id, 'unconfirmed retry reuses identical operation_id');
+
+  // Adopting longIdB (sharing the 110-char prefix) MUST use a distinct operation_id and succeed cleanly.
+  await act(async () => {
+    ui.root.findByProps({ 'data-testid': `sug-adopt-${longIdB}` }).props.onClick();
+    await flush(8);
+  });
+  assert.equal(posted.length, 3);
+  assert.notEqual(posted[2]!.operation_id, posted[0]!.operation_id, 'distinct long-prefix proposals use distinct operation_ids');
+  assert.deepEqual(adoptedTodos, ['todo_long_a', 'todo_long_b']);
+  assert.equal(ui.root.findAllByProps({ 'data-testid': 'goal-suggestions-grid' }).length, 0);
+  assert.equal(ui.root.findByProps({ 'data-testid': 'goal-suggestions-action-notice' }).props.role, 'status');
 });

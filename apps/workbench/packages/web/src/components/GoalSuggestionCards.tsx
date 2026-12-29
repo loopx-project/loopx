@@ -32,11 +32,22 @@ const LAYER_LABELS: Record<SuggestionTargetLayer, MessageKey> = {
   lesson_or_rule: 'a2ui.suggestions.layer.lesson_or_rule',
 };
 
-function makeOperationId(proposalId: string, decision: SuggestionCardDecision): string {
+function hashProposalTag(value: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (code + i), 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(36)}_${h2.toString(36)}`;
+}
+
+export function makeOperationId(proposalId: string, decision: SuggestionCardDecision): string {
   const rand = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-    ? crypto.randomUUID()
-    : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-  return `sug_${decision}_${proposalId}_${rand}`.slice(0, 120);
+    ? crypto.randomUUID().replace(/-/g, '')
+    : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}_${Math.random().toString(36).slice(2, 12)}`;
+  return `sug_${decision}_${rand}_${hashProposalTag(proposalId)}`.slice(0, 120);
 }
 
 function DraftVisualCanvas({ item }: { item: SuggestionProposal }) {
