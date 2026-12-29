@@ -566,3 +566,62 @@ for (const mode of ['user', 'agent', 'missing-goal', 'other-goal', 'other-task',
     }
   });
 }
+
+function ownershipSample(current = true) {
+  const gap = [{ id: 'check', description: 'Read back', status: 'unverified' }];
+  return parseContract({ outcome_requirements: { current_lifetime: current, outcomes: [
+    { id: 'setup', owner_agent_id: 'reader', declaration_owner_agent_id: 'writer', requirements: gap },
+    { id: 'docs', owner_agent_id: 'writer', owner_registration_missing: true, requirements: gap },
+    { id: 'archive', declaration_owner_agent_id: 'reader', todo_ids: ['reader'], requirements: gap },
+    { id: 'shared', owner_agent_id: 'reader-two', work: [{ todo_id: 'reader', status: 'open' }], requirements: gap },
+    { id: 'done', owner_agent_id: 'reader', requirements: [{ ...gap[0], status: 'accepted' }] },
+  ] } })!.outcomes;
+}
+
+test('declaration history never supplies a missing owner or transfers work across Goal lifetimes', () => {
+  const sample = ownershipSample();
+  assert.equal(sample[2].ownerAgentId, undefined);
+  assert.equal(sample[2].declarationOwnerAgentId, 'reader');
+  assert.equal(sample[1].ownerRegistrationMissing, true);
+  assert.equal(sample[0].ownerAgentId, 'reader');
+  assert.equal(ownershipSample(false).some(o => o.ownerAgentId || o.declarationOwnerAgentId), false);
+});
+
+test('compact and full outcome rows distinguish current records from handoff origins and missing registrations', async () => {
+  for (const compact of [true, false]) {
+    await withView(<GoalOutcomesTree compact={compact} outcomes={ownershipSample().slice(0, 3)} />, view => {
+      const row = (id: string) => view.root.findByProps({ 'data-testid': 'goal-outcome-' + id });
+      const label = (id: string) => row(id).findByProps({ className: 'goal-outcome-owner' }).children.join('');
+      assert.equal(label('archive'), t('loopx.outcomes.noOwner'));
+      assert.equal(label('setup'), t('loopx.outcomes.owner', 'reader'));
+      assert.equal(label('docs'), t('loopx.outcomes.missingOwner', 'writer'));
+      assert.equal(row('setup').findByProps({ className: 'goal-outcome-origin' }).children.join(''),
+        t('loopx.outcomes.origin', 'writer'));
+      assert.equal(row('docs').findAllByProps({ className: 'goal-outcome-origin' }).length, 0);
+    });
+  }
+});
+
+test('exact recorded owner lookup separates names, task links and origin, and retains accepted rows', async () => {
+  const sample = ownershipSample();
+  await withView(<GoalOutcomesTree outcomes={sample} />, async view => {
+    const find = (id: string) => view.root.findByProps({ 'data-testid': 'goal-outcomes-' + id });
+    const rows = () => view.root.findAllByProps({ className: 'goal-outcome-row' })
+      .map(row => row.props['data-testid'].slice('goal-outcome-'.length)).sort();
+    const search = async (value: string) => act(async () => find('todo-filter').props.onChange({ target: { value } }));
+    await search('reader');
+    assert.deepEqual(rows(), ['archive', 'shared']);
+    await act(async () => find('owner-mode').props.onClick());
+    assert.equal(find('todo-filter').props.value, '');
+    await search(' reader ');
+    assert.deepEqual(rows(), ['done', 'setup']);
+    await search('writer');
+    assert.deepEqual(rows(), ['docs']);
+    await search('Reader');
+    assert.deepEqual(rows(), []);
+    await act(async () => view.update(<GoalOutcomesTree outcomes={[sample[0]]} />));
+    assert.equal(find('todo-filter').props.value, 'Reader');
+    await search('');
+    assert.deepEqual(rows(), ['setup']);
+  });
+});

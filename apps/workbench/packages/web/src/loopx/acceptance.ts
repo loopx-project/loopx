@@ -45,6 +45,8 @@ export interface Outcome {
   requirements: OutcomeRequirement[];
   openWork: number;
   ownerAgentId?: string | null;
+  declarationOwnerAgentId?: string;
+  ownerRegistrationMissing?: boolean;
   todoIds?: string[];
   workItems?: OutcomeWorkLink[];
   incompleteLinks?: boolean;
@@ -187,9 +189,14 @@ const STATUSES: AcceptanceStatus[] = ['unverified', 'stale', 'failed', 'partial'
 const status = (v: unknown): AcceptanceStatus => STATUSES.includes(v as AcceptanceStatus) ? v as AcceptanceStatus : 'unverified';
 
 function parseOutcomes(raw: unknown): Outcome[] {
-  return list(record(raw).outcomes).map(o => {
+  const declaration = record(raw);
+  // Older observations can carry a recorded owner without a roster. Never infer
+  // registration or substitute the original declarer for the assigned owner.
+  const current = !('current_lifetime' in declaration) || declaration.current_lifetime === true;
+  return list(declaration.outcomes).map(o => {
     const outcome = record(o);
-    const ownerAgentId = text(outcome.owner_agent_id) ?? text(outcome.declaration_owner_agent_id);
+    const ownerAgentId = current && text(outcome.owner_agent_id);
+    const origin = current && text(outcome.declaration_owner_agent_id);
     const workItems: OutcomeWorkLink[] = list(outcome.work).map(w => {
       const wr = record(w);
       const todoId = text(wr.todo_id);
@@ -224,6 +231,8 @@ function parseOutcomes(raw: unknown): Outcome[] {
       ...(workItems.length !== list(outcome.work).length || ids.length !== list(outcome.todo_ids).length
         ? { incompleteLinks: true } : {}),
       ...(ownerAgentId ? { ownerAgentId } : {}),
+      ...(ownerAgentId && outcome.owner_registration_missing === true ? { ownerRegistrationMissing: true } : {}),
+      ...(origin && origin !== ownerAgentId ? { declarationOwnerAgentId: origin } : {}),
       ...(todoIds.length > 0 ? { todoIds } : {}),
       ...(workItems.length > 0 ? { workItems } : {}),
     };
