@@ -10,6 +10,8 @@ on:
       - "tests/control_plane/test_settlement_receipt_race.py"
       - "regression/*Parity.mjs"
       - "regression/*.lean"
+      - "loopx/control_plane/goals/acceptance_tree.ts"
+      - "tests/control_plane_ts/goal_acceptance_tree.test.ts"
       - "loopx/control_plane/quota/**"
       - "loopx/control_plane/effect_runtime_io.ts"
       - "loopx/control_plane/coordination/**"
@@ -69,6 +71,8 @@ jobs:
           node regression/SettlementParity.mjs
           node regression/MutationWaitParity.mjs
           node regression/LifetimeParity.mjs
+          node regression/AcceptanceParity.mjs
+          node --test --test-name-pattern="retained gate evidence" tests/control_plane_ts/goal_acceptance_tree.test.ts
           lean -DwarningAsError=true regression/CrashRecovery.lean
       - name: Exercise native quota recovery across interrupted appends
         env:
