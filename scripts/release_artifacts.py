@@ -579,7 +579,7 @@ def require_stable_runtime_publication(dist_dir: Path, identity: ReleaseIdentity
 
 
 def require_release_commit(dist_dir: Path, identity: ReleaseIdentity, repo: str) -> str:
-    commit = gh("api", f"repos/{repo}/commits/{identity.tag}", "--jq", ".sha").decode().strip()
+    commit = gh("api", f"repos/{repo}/commits/refs/tags/{identity.tag}", "--jq", ".sha").decode().strip()
     sources = json.loads((dist_dir / "RELEASE-SOURCES.json").read_text(encoding="utf-8"))
     if sources["product_tag"] != identity.tag or sources["product_commit"] != commit:
         raise ReleaseArtifactError("bundle product identity differs from the release tag")
@@ -619,8 +619,8 @@ def upload_immutable(dist_dir: Path, identity: ReleaseIdentity, repo: str,
                      *, recover: bool = False, dry_run: bool = False) -> None:
     files = publication_files(dist_dir, identity)
     require_stable_runtime_publication(dist_dir, identity)
+    commit = require_release_commit(dist_dir, identity, repo)
     if recover:
-        commit = require_release_commit(dist_dir, identity, repo)
         for path in files:
             gh("attestation", "verify", str(path), "--repo", repo,
                "--signer-workflow", f"{repo}/.github/workflows/release-artifacts.yml",
@@ -730,6 +730,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         identity = load_identity(args.project_root.resolve())
+        # A workflow preflight can go stale while the bundle is downloading.
+        if args.command in ("create-named-release", "upload-immutable", "promote-latest"):
+            release_branch(args.project_root, identity, args.repo, tagged=True)
         if args.command == "expected-tag":
             print(identity.tag)
         elif args.command in ("freeze-branch", "verify-branch"):
@@ -760,10 +763,8 @@ def main(argv: list[str] | None = None) -> int:
             upload_immutable(args.dist_dir, identity, args.repo,
                              recover=args.recover, dry_run=args.dry_run)
         elif args.command == "create-named-release":
-            release_branch(args.project_root, identity, args.repo, tagged=True)
             create_named_release(identity, args.repo, args.notes_file, args.title)
         elif args.command == "promote-latest":
-            release_branch(args.project_root, identity, args.repo, tagged=True)
             promote_latest(args.dist_dir, identity, args.repo, execute=args.execute)
         else:
             parser.error(f"unsupported command: {args.command}")

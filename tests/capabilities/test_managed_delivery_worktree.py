@@ -10,6 +10,7 @@ import pytest
 from loopx.capabilities.native_chat import managed_goal_continuation as continuation
 from loopx.capabilities.native_chat.managed_worktree import observed_worktree
 from loopx.repository_identity import workspace_git_environment
+from tests.control_plane.canonical_authority_fixture import continuation_inventory
 from tests.test_native_steward_private import finish, steward as steward
 from tests.test_native_steward_turn_host import cli, managed_fixture
 
@@ -160,6 +161,14 @@ def test_inspection_repository_is_not_the_sessions_delivery_checkout(steward, tm
     actor = service._request(sid, agent, "preview")["actor"]
     rows = continuation.native_agent_todos(runtime, actor, holds)
     assert {write, todo}.issubset({r["todo_id"] for r in rows}) and holds == {write}
+    current_holds = set()
+    inventory = continuation._inventory(runtime, actor, {
+        "selected_todo": {"todo_id": todo},
+        "agent_todo_summary": {"resume_blocked_items": [{"todo_id": write}]},
+    }, current_holds)
+    assert current_holds == holds
+    assert inventory["todos"] == [r for r in rows if r["status"] == "open"]
+    assert inventory["candidate_ids"][0] == todo and write not in inventory["candidate_ids"]
     # A newly incompatible explicit binding must also stop before task execution.
     attempt, created = service.submit(sid, agent_id=agent, operation_id="edit", todo_id=write, _automatic=True)
     assert created
@@ -639,7 +648,7 @@ def test_wait_receipt_is_distinct_from_an_empty_queue_and_never_requests_replay(
     actor = {"schema_version": "loopx_managed_session_actor_v0", "agent_id": "worker",
              "goal_id": "example", "session_id": "original"}
     task = {"todo_id": "todo_a", "claimed_by": "worker", "task_class": "advancement_task", "status": "open"}
-    monkeypatch.setattr(continuation, "native_agent_todos", lambda *_: [task, {**task, "todo_id": "todo_b"}])
+    monkeypatch.setattr(continuation, "native_agent_inventory", continuation_inventory([task, {**task, "todo_id": "todo_b"}]))
     guard = {"should_run": True, "effective_action": "normal_run", "selected_todo": task,
              "action_portfolio": {"selection_policy": {"requires_explicit_turn_binding": True}}}
     monkeypatch.setattr(continuation, "_should_run_guard", lambda *_a, **_kw: guard)

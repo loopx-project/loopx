@@ -13,11 +13,10 @@ import { requireAgentCadenceReadback } from "../quota/automation_cadence.ts";
 import { EffectiveAction } from "../quota/effective_action.generated.ts";
 import { stripPythonWhitespace } from "../coordination/todo_agents.ts";
 import { pythonFieldText } from "../todos/read_codec.ts";
-import { continuationCandidates } from "../work_items/planning_inventory.ts";
 import { reviewedPathTodos } from "../work_items/replan_context.ts";
 import { interpretTurnJournal } from "./turn_journal.ts";
 import {
-  interruptedInvocation, interruptedTurnWrite, interruptedSchedulerRead, matchesOriginalTask,
+  interruptedInvocation, interruptedTurnSpend, interruptedTurnWrite, interruptedSchedulerRead, matchesOriginalTask,
   pendingReviewWrite, preparedSpend, preparedWriteback, selectedOriginalTask, unresolvedHostStart,
 } from "./turn_journal_effect_readback.ts";
 import {
@@ -458,7 +457,7 @@ function repairedInvocation(run: JsonObject, original: JsonObject, actor: JsonOb
       && isDeepStrictEqual(failure.lineage, receipt.lineage);
   }
   const observed = object(original.journal_observation);
-  if (interruptedTurnWrite(original, observed)) {
+  if (interruptedTurnWrite(original, observed) || interruptedTurnSpend(original, observed)) {
     const lineage = object(receipt.lineage);
     return run.result_kind === "validated_progress" ? !!text(lineage.todo_id)
       : run.result_kind === "replan_required" && !!text(lineage.replan_obligation_id);
@@ -1256,7 +1255,6 @@ export function controllerRequest(params: JsonObject): JsonObject {
     switch (params.operation) {
       case "pending_after_failure": return {ok: true, value: pendingAfterFailure(params)};
       case "direct_progress": return {ok: true, value: {eligible: directProgress(params)}};
-      case "continuation_candidates": return {ok: true, value: continuationCandidates(params)};
       case "receipt": {
         const value = qualifyExecution(params.execution, object(params.integer_facts), params.request_identity);
         if (has(params, "original_task")) {

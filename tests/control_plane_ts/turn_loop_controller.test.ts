@@ -6,6 +6,7 @@ import {
   COMPLETE_TURN_HASH_CODEC,
   completeSourceHash,
 } from "../../loopx/control_plane/quota/turn_envelope_codec.ts";
+import { continuationInventory } from "../../loopx/control_plane/work_items/planning_inventory.ts";
 import { controllerRequest } from "../../loopx/control_plane/turn_driver/loop_controller.ts";
 import { historyTurnResult } from "../../loopx/control_plane/turn_driver/turn_result.ts";
 import { TURN_CONTROLLER_CONTRACT } from "../../loopx/control_plane/turn_driver/turn_contract_generated.ts";
@@ -959,22 +960,32 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
 
 test("wake inventory only narrows claims, including blocked summaries, duplicate and dependent rows", () => {
   const row = (todo_id: string, extra: JsonObject = {}) => ({
-    todo_id, claimed_by: "worker", task_class: "advancement_task", status: "open", actionable: true,
+    todo_id, claimed_by: "worker", task_class: "advancement_task", status: "open",
     priority: "P2", created_at: "2026-01-01", ...extra,
   });
   const rows = [
     row("primary"), row("later"), row("next", {priority: "P0"}), row("first", {created_at: "2025-12-01"}),
-    row("blocked"), row("held", {dependencies: ["blocked"]}), row("foreign", {claimed_by: "elsewhere"}),
-    row("completed", {status: "done"}), row("free", {dependencies: ["completed"]}),
-    row("ambiguous"), row("ambiguous", {status: "done"}), row("pending", {dependencies: ["ambiguous"]}),
-    row("reserved", {reserved: true}), row("not-ready", {resume_ready: false}), row("unclaimed", {claimed_by: ""}),
+    row("blocked"), row("held", {depends_on: ["blocked"]}), row("foreign", {claimed_by: "elsewhere"}),
+    row("completed", {status: "done"}), row("free", {depends_on: ["completed"]}),
+    row("ambiguous"), row("ambiguous", {status: "done"}), row("pending", {depends_on: [{todo_id: "ambiguous"}]}),
+    row("reserved", {target_key: "cadence_report"}), row("not-ready", {resume_ready: false}), row("unclaimed", {claimed_by: ""}),
+    row("guarded", {goal_acceptance_guard: {allowed: false}}), row("done", {done: true}),
+    row("conditional", {resume_when: "todo_done:todo_other"}), row("followup", {target_key: "followup_watch"}),
     row("report", {action_kind: "generate_periodic_report"}), row("watch", {task_class: "continuous_monitor"}),
   ];
-  const request = {operation: "continuation_candidates", agent: "worker", selected: "primary", rows,
+  const scope = {selected: "primary", reserved_prefixes: ["cadence_", "followup_"],
     summary: {deferred_resume_candidates: ["blocked"]}};
-  assert.deepEqual(controllerRequest(request).value, {ids: ["primary", "next", "first", "free", "later"]});
-  assert.deepEqual(controllerRequest({...request, selected: "watch"}).value,
-    {ids: ["watch", "next", "first", "free", "later", "primary"]});
+  const initial = continuationInventory(rows, "worker", scope);
+  assert.deepEqual(initial.candidate_ids, ["primary", "next", "first", "free", "later"]);
+  assert.deepEqual(continuationInventory(rows, "worker", {...scope, selected: "watch"}).candidate_ids,
+    ["watch", "next", "first", "free", "later", "primary"]);
+  const history = Array.from({length: 1000}, (_, i) => row("past" + i, {status: "done"}));
+  const longer = continuationInventory([...history, ...rows], "worker", scope);
+  assert.deepEqual(longer.candidate_ids, initial.candidate_ids);
+  assert.deepEqual(longer.todos, initial.todos);
+  assert.notEqual(longer.snapshot, initial.snapshot);
+  assert.deepEqual(continuationInventory([...history, ...rows, row("completed")], "worker", scope).candidate_ids,
+    ["primary", "next", "first", "later"]);
 });
 
 test("only independent same-task progress can supersede a verified unspent host failure", () => {

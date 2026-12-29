@@ -18,6 +18,7 @@ import {canonicalAuthoritySha256, canonicalAuthorityJson, requireAuthorityStoreI
 import {indexCoordinationProjection} from "../coordination/coordination_projection.ts";
 import {decodeTodoReadSource} from "./read_codec.ts";
 import {projectTodoQuotaPlanning} from "./quota_selection.ts";
+import {continuationInventory} from "../work_items/planning_inventory.ts";
 import {executionHolds} from "../work_items/execution_preparation.ts";
 import {matchesObservedLeaseWorkspace, observeLeaseWorktree} from "../work_items/task_lease_workspace.ts";
 import {authorityStoreSourceAuthority as sourceAuthorityFor, readAuthoritySnapshot} from "../coordination/authority_store.ts";
@@ -133,11 +134,14 @@ export async function readCanonicalTodoProjection(input: JsonObject, dependencie
         ...replay, field_digests: digests, quota_basis: quotaBasis}} : {})};
   }
   const result = await todoListPayload(input, originalRecords(canonical.todos), projected, canonical);
-  if (!observeHolds || !result.payload) return result;
+  if (!result.payload || (!observeHolds && input.continuation === undefined)) return result;
   const offered = originalRecords(requireJsonObject(result.payload, "Todo list").todos);
   const agent = requireNonEmptyString(query.agent_id, "agent_id");
   const at = new Date(requireNonEmptyString(input.read_observed_at, "read_observed_at"));
-  return {...result, execution_holds: executionHolds({...canonical, goal_id: source.goal_id}, offered, agent, at)};
+  const holds = observeHolds ? {execution_holds: executionHolds({...canonical, goal_id: source.goal_id}, offered, agent, at)} : {};
+  if (input.continuation === undefined) return {...result, ...holds};
+  const scope = requireJsonObject(input.continuation, "continuation");
+  return {...result, ...holds, payload: continuationInventory(offered, agent, scope)};
 }
 
 function changedSource(): never {
@@ -578,6 +582,13 @@ async function todoListPayload(input: JsonObject, original: JsonObject[], fields
     }
   }
   let todos = projection.todos as JsonObject[];
+  if (input.continuation !== undefined) {
+    if (query.role !== "agent" || query.status != null || query.todo_id != null || query.limit != null ||
+        query.thin || summary || query.json_references || includeArchived || fullText) {
+      throw new EffectRuntimeRequestError("Continuation requires a complete agent Todo read");
+    }
+    return {schema_version: TODO_READ_RESULT, payload: {todos}};
+  }
   // Restore only already-selected bodies. Scope, status, archive and limits
   // remain the existing owner's decisions; all bodies share this source head.
   if (fullText) {
