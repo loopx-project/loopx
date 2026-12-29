@@ -1,0 +1,132 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import * as React from 'react';
+import { act, create, type ReactTestRenderer } from 'react-test-renderer';
+import { GoalDispatchOverview, GoalDispatchedAgentsStrip } from '../src/components/GoalDispatchedAgentsStrip';
+import { buildCoreTaskDispatches, deriveGoalDispatchedAgents } from '../src/loopx/goal-dispatch-activity';
+import { t } from '../src/i18n';
+import type { Task, TaskSessionOpenTarget } from '../src/loopx/tasks';
+
+Object.assign(globalThis, { React });
+const goalId = 'guide';
+const ago = (minutes: number) => new Date(Date.now() - minutes * 60000).toISOString();
+
+function task(id: string, owner: string | null, state: Task['state'], completedAt: string | null = null) {
+  return { id, title: 'Work ' + id, owner, state, completedAt, updatedAt: ago(2),
+    blockedReason: 'Awaiting fixture', evidence: 'Record ' + id } as Task;
+}
+
+function mount(tasks: Task[], stale: string[] = []) {
+  const sessions = tasks.map(({ id, owner, state }) => ({
+    sessionId: 's-' + id, todoId: id, goalId, agentId: owner ?? 'former-member', stale: stale.includes(id),
+    status: 'ready', activeTurnId: state === 'open' ? 'turn-' + id : null, updatedAt: ago(2), channelId: 'task.' + id,
+  }));
+  const summary = deriveGoalDispatchedAgents({ goalId, taskDispatches: buildCoreTaskDispatches(tasks, sessions) });
+  const opened: TaskSessionOpenTarget[] = [];
+  let view!: ReactTestRenderer;
+  act(() => { view = create(<GoalDispatchedAgentsStrip goalId={goalId} summary={summary}
+    onOpenTaskSession={target => opened.push(target)} />); });
+  const body = () => JSON.stringify(view.toJSON());
+  return { view, opened, body };
+}
+
+test('a fresh update, future date or failed refresh cannot turn a completion into recent work', () => {
+  const { body, view } = mount([
+    task('future', 'a', 'done', ago(-2)), task('missing', 'b', 'done'),
+    task('old', 'c', 'done', ago(31)), task('cached', 'd', 'done', ago(1)),
+    task('live', 'e', 'open'),
+  ], ['cached', 'live']);
+  assert.ok(!body().includes(t('loopx.dispatch.justFinished')));
+  assert.ok(!body().includes(t('loopx.dispatch.runningCount', 1)));
+  assert.ok(body().includes(t('loopx.dispatch.staleShort')));
+  act(() => view.unmount());
+});
+
+test('current work, a blocker and a dated return stay attributable with direct session navigation', () => {
+  const { view, opened, body } = mount([task('a', 'author', 'open'), task('b', 'author', 'open'),
+    task('c', 'checker', 'blocked'), task('d', 'editor', 'done', ago(5)), task('e', 'former', 'done', ago(42))]);
+  assert.match(body(), /author/);
+  assert.match(body(), /Awaiting fixture/);
+  assert.match(body(), /Record d/);
+  assert.doesNotMatch(body(), /Record e/);
+  const rows = view.root.findAllByProps({ 'data-member-task': true });
+  assert.equal(rows.length, 3);
+  for (const row of rows) act(() => row.props.onClick());
+  assert.deepEqual(opened.map(x => [x.goalId, x.agentId, x.todoId, x.sessionId]), [
+    [goalId, 'author', 'a', 's-a'], [goalId, 'checker', 'c', 's-c'], [goalId, 'editor', 'd', 's-d'],
+  ]);
+  act(() => view.root.findByProps({ 'aria-expanded': false }).props.onClick());
+  assert.equal(view.root.findAllByProps({ 'data-dispatch-source': 'core_task' }).length, 5);
+  act(() => view.unmount());
+});
+
+test('an unclaimed task is not credited to a former session agent', () => {
+  const { body, view } = mount([task('handoff', null, 'done', ago(1))]);
+  assert.doesNotMatch(body(), /former-member|Record handoff/);
+  act(() => view.root.findByProps({ 'aria-expanded': false }).props.onClick());
+  assert.match(body(), new RegExp(t('loopx.tasks.unassigned')));
+  act(() => view.unmount());
+});
+
+test('multiple sessions count once and a different Goal cannot supply a same-id task', () => {
+  const work = task('shared', 'owner', 'open');
+  const sessions = ['idle', 'live', 'elsewhere'].map(id => ({
+    sessionId: id, todoId: work.id, goalId: id === 'elsewhere' ? 'another' : goalId,
+    agentId: 'owner', status: 'ready', activeTurnId: id === 'idle' ? null : 'turn-' + id,
+    updatedAt: ago(1), channelId: 'task.shared',
+  }));
+  const summary = deriveGoalDispatchedAgents({ goalId, taskDispatches: buildCoreTaskDispatches([work], sessions) });
+  assert.equal(summary.entries.length, 2);
+  assert.equal(new Set(summary.entries.map(row => row.id)).size, 2);
+  const opened: TaskSessionOpenTarget[] = [];
+  let view!: ReactTestRenderer;
+  act(() => { view = create(<GoalDispatchedAgentsStrip goalId={goalId} summary={summary}
+    onOpenTaskSession={target => opened.push(target)} />); });
+  assert.ok(!JSON.stringify(view.toJSON()).includes(t('loopx.dispatch.waitingCount', 1)));
+  act(() => view.root.findByProps({ 'data-member-task': true }).props.onClick());
+  assert.equal(opened[0]?.sessionId, 'live');
+  act(() => view.unmount());
+});
+
+test('a prior session does not credit a transferred task to its new owner', () => {
+  const work = task('transfer', 'receiver', 'done', ago(1));
+  const summary = deriveGoalDispatchedAgents({ goalId, taskDispatches: buildCoreTaskDispatches([work], [{
+    sessionId: 'former', todoId: work.id, goalId, agentId: 'sender', status: 'ready',
+    activeTurnId: null, updatedAt: ago(1), channelId: 'task.transfer',
+  }]) });
+  let view!: ReactTestRenderer;
+  act(() => { view = create(<GoalDispatchedAgentsStrip goalId={goalId} summary={summary} onOpenTaskSession={() => {}} />); });
+  assert.equal(view.root.findAllByProps({ 'data-member-task': true }).length, 0);
+  act(() => view.unmount());
+});
+
+test('a failed read does not expose cached task titles, summaries or session controls', () => {
+  const summary = deriveGoalDispatchedAgents({ goalId, taskDispatches: buildCoreTaskDispatches([
+    task('private', 'author', 'done', ago(1)),
+  ], [{ sessionId: 'previous', todoId: 'private', goalId, agentId: 'author', status: 'ready',
+    activeTurnId: null, updatedAt: ago(1), channelId: 'task.private' }]) });
+  let view!: ReactTestRenderer;
+  act(() => { view = create(<GoalDispatchedAgentsStrip goalId={goalId} summary={summary}
+    coreFailure="denied" onOpenTaskSession={() => {}} />); });
+  assert.ok(JSON.stringify(view.toJSON()).includes(t('loopx.dispatch.unavailable')));
+  assert.doesNotMatch(JSON.stringify(view.toJSON()), /private|author/);
+  assert.equal(view.root.findAllByType('button').length, 0);
+  act(() => view.unmount());
+});
+
+test('the overview reports a failed session index even without a previous task snapshot', async () => {
+  const saved = globalThis.fetch;
+  let view: ReactTestRenderer | undefined;
+  try {
+    globalThis.fetch = async () => Response.json({ ok: false }, { status: 403 });
+    await act(async () => {
+      view = create(<GoalDispatchOverview goalId={goalId} token="viewer" onOpenTaskSession={() => {}} />);
+      await new Promise<void>(resolve => setImmediate(resolve));
+    });
+    assert.ok(JSON.stringify(view!.toJSON()).includes(t('loopx.dispatch.unavailable')));
+    assert.equal(view!.root.findAllByType('button').length, 0);
+  } finally {
+    await act(async () => view?.unmount());
+    globalThis.fetch = saved;
+  }
+});

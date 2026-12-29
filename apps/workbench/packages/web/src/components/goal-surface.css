@@ -1153,7 +1153,7 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
 
 .gs-dispatched.gs-task-dispatched { padding: 0; border: 0; border-radius: 0; margin: 2px 0 10px; }
 .gs-task-line { display: flex; align-items: center; gap: 6px; min-height: 32px; min-width: 0; }
-.gs-task-counts { display: flex; align-items: center; flex: none; gap: 2px; }
+.gs-task-counts { display: flex; align-items: center; flex: 1; min-width: 0; flex-wrap: wrap; gap: 2px; }
 .gs-task-count { display: inline-flex; align-items: center; gap: 5px; padding: 4px 6px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font-size: 12px; line-height: 16px; white-space: nowrap; cursor: default; }
 button.gs-task-count { cursor: pointer; }
 button.gs-task-count:hover { background: var(--goal-wash); color: var(--text); }
@@ -1162,11 +1162,20 @@ button.gs-task-count:hover { background: var(--goal-wash); color: var(--text); }
 .gs-task-count.is-failed { color: var(--danger); }
 .gs-task-count.is-completed { color: var(--muted); }
 .gs-task-stale { flex: none; color: var(--muted); font-size: 11px; line-height: 16px; white-space: nowrap; }
-.gs-task-peek { display: flex; align-items: center; gap: 6px; flex: 1 1 auto; min-width: 0; padding: 4px 6px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font-size: 12px; text-align: start; cursor: pointer; }
-.gs-task-peek:hover { background: var(--goal-wash); color: var(--text); }
-.gs-task-peek > span { flex: none; color: var(--muted); }
-.gs-task-peek > strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; color: var(--text); }
-.gs-task-peek.is-return > span { color: var(--positive); }
+.gs-task-counts > strong { font-size: 14px; margin-inline-end: 6px; }
+.gs-member-task {
+  display: grid; grid-template-columns: minmax(0, 22%) minmax(0, 1fr) auto;
+  align-items: baseline; gap: 2px 12px; width: 100%; min-height: 40px;
+  padding: 8px 6px; border: 0; border-radius: 6px; text-align: start;
+  background: transparent; color: var(--text); font: inherit; font-size: 14px; cursor: pointer;
+}
+.gs-member-task:hover, .gs-member-task:focus-visible { background: var(--goal-wash); }
+.gs-member-task > strong, .gs-member-work, .gs-member-work > span {
+  overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+}
+.gs-member-work > span, .gs-member-state time { display: block; }
+.gs-member-work > span, .gs-member-state { color: var(--muted); font-size: 13px; }
+.gs-member-state { text-align: end; }
 .gs-task-expand { display: grid; place-items: center; flex: none; width: 26px; height: 26px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--muted); cursor: pointer; }
 .gs-task-expand:hover { background: var(--goal-wash); color: var(--text); }
 .gs-task-expanded { padding-top: 4px; border-top: 1px solid var(--goal-line); }
@@ -1179,7 +1188,12 @@ button.gs-task-count:hover { background: var(--goal-wash); color: var(--text); }
 .gs-task-expanded .wb-dispatch-note { flex: 1 1 120px; }
 .gs-task-other { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--goal-line); }
 @container dispatch (max-width: 560px) {
-  .gs-task-peek { display: none; }
+  .gs-task-counts > strong { flex-basis: 100%; }
+  .gs-member-task { grid-template-columns: minmax(0, 1fr) auto; }
+  .gs-member-state { grid-area: 1 / 2; }
+  .gs-member-state time { display: inline; margin-inline-start: 6px; }
+  .gs-member-work { grid-column: 1 / -1; }
+  .gs-task-expand { width: 36px; height: 36px; }
 }
 @container dispatch (max-width: 380px) {
   .gs-dispatched .wb-dispatch-row { flex-wrap: wrap; gap: 2px 5px; padding-block: 4px; }

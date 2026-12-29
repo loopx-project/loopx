@@ -41,6 +41,8 @@ export interface DispatchedAgentEntry {
   requestId: string | null;
   stale?: boolean;
   /** Core task rows carry their title and Todo state separately from agent identity. */
+  taskOwner?: string | null;
+  taskOwnerConflict?: boolean;
   taskTitle?: string | null;
   todoState?: Task['state'] | null;
   completedAt?: string | null;
@@ -51,6 +53,9 @@ export interface DispatchedAgentEntry {
 }
 
 export interface CoreTaskDispatch {
+  goalId: string;
+  taskOwner: string | null;
+  taskOwnerConflict: boolean;
   todoId: string;
   title: string;
   agentId: string;
@@ -347,6 +352,9 @@ export function buildCoreTaskDispatches(
               : 'delivered';
     const result = task?.state === 'done' ? task.evidence || task.note : null;
     return {
+      goalId: session.goalId,
+      taskOwner: task?.owner ?? null,
+      taskOwnerConflict: Boolean(task?.owner && session.agentId && task.owner !== session.agentId),
       todoId: session.todoId,
       title: task?.title ?? session.todoId,
       agentId: task?.owner ?? session.agentId ?? 'Agent',
@@ -450,8 +458,11 @@ export function deriveGoalDispatchedAgents({ goalId, goal, detail, agents, deleg
     }
   }
   for (const task of taskDispatches) {
+    if (task.goalId !== goalId) continue;
     entries.push({
-      ...entry('core_task', task.todoId, task.agentId, task.state),
+      ...entry('core_task', JSON.stringify([task.todoId, task.sessionId]), task.agentId, task.state),
+      taskOwnerConflict: task.taskOwnerConflict,
+      taskOwner: task.taskOwner,
       taskTitle: task.title,
       todoState: task.todoState,
       completedAt: task.completedAt,

@@ -36,6 +36,7 @@ export function useGoalTaskActivity({
     tasks: GoalTasks | null;
     sessions: GoalTaskSession[];
     taskDispatches: CoreTaskDispatch[];
+    tasksError?: boolean;
     observedAt: string | null;
     sessionsLoaded: boolean;
     sessionsError: boolean;
@@ -76,7 +77,7 @@ export function useGoalTaskActivity({
         : previous?.taskDispatches ?? [];
       const observedAt = failed ? previous?.observedAt ?? null : new Date().toISOString();
       const sessionsLoaded = sessionsResult.status === 'fulfilled' || previous?.sessionsLoaded === true;
-      setState({ key, tasks, sessions, taskDispatches, observedAt, sessionsLoaded, sessionsError: sessionsFailed });
+      setState({ key, tasks, sessions, taskDispatches, observedAt, sessionsLoaded, sessionsError: sessionsFailed, tasksError: tasksFailed });
       timer = setTimeout(() => {
         timer = undefined;
         if (pageVisible()) void once();

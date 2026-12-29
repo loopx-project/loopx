@@ -73,7 +73,7 @@ function openTask(entry: DispatchedAgentEntry, props: GoalDispatchProps) {
     todoId: entry.target.todoId,
     sessionId: entry.target.sessionId,
     title: entry.taskTitle ?? entry.target.todoId,
-    agentId: entry.agentId,
+    agentId: entry.taskOwnerConflict ? null : entry.taskOwner ?? null,
   });
 }
 
@@ -96,7 +96,8 @@ export function DispatchedAgentList(props: StripProps & { dock?: boolean; entrie
           {icon && <AgentMark path={icon} size={13} />}
           {task ? <>
             <span className="wb-dispatch-task-title">{goalDisplayTitle(entry.taskTitle ?? '')}</span>
-            <span className="wb-dispatch-task-agent">{entry.displayName}</span>
+            <span className="wb-dispatch-task-agent">{entry.taskOwnerConflict || !entry.todoState
+              ? t('loopx.dispatch.unknown') : entry.taskOwner ? entry.displayName : t('loopx.tasks.unassigned')}</span>
           </> : <span className="wb-dispatch-name">{entry.displayName}</span>}
           {!task && <span className="wb-dispatch-source" data-testid="wb-dispatch-source-badge">{t(host ? 'loopx.dispatch.host' : 'loopx.dispatch.core')}</span>}
           {note && <span className="wb-dispatch-note">{note}</span>}
@@ -127,6 +128,25 @@ export function DispatchedAgentList(props: StripProps & { dock?: boolean; entrie
 
 const isWaitingTask = (entry: DispatchedAgentEntry) => entry.state === 'delivered' || entry.state === 'paused';
 
+// The source already puts live work first. Keep one current task per owner
+// and reserve space for a recent return when another member has one.
+function memberHighlights(entries: readonly DispatchedAgentEntry[], now: number) {
+  const selected = new Map<string, DispatchedAgentEntry>();
+  let recent: DispatchedAgentEntry | undefined;
+  for (const entry of entries) {
+    if (entry.taskOwnerConflict || !entry.taskOwner || !entry.taskTitle || entry.target.kind !== 'task' || !entry.target.sessionId) continue;
+    if (entry.state === 'completed') {
+      const at = Date.parse(entry.completedAt ?? '');
+      if (at <= now && now - at <= 30 * 60_000 && !selected.has(entry.taskOwner)
+        && (!recent || at > Date.parse(recent.completedAt!))) recent = entry;
+    } else if ((entry.live || isWaitingTask(entry)) && !selected.has(entry.taskOwner)) {
+      selected.set(entry.taskOwner, entry);
+    }
+  }
+  const rows = Array.from(selected.values());
+  return recent && !selected.has(recent.agentId) ? [...rows.slice(0, 2), recent] : rows.slice(0, 3);
+}
+
 function taskCounts(entries: readonly DispatchedAgentEntry[]) {
   const failed = entries.filter(entry => entry.state === 'failed').length;
   const completed = entries.filter(entry => entry.state === 'completed').length;
@@ -149,6 +169,9 @@ export function GoalDispatchedAgentsStrip(props: StripProps) {
   const otherActive = summary.activeEntries.filter(entry => entry.source !== 'core_task');
   useEffect(() => setExpanded(false), [props.goalId]);
 
+  if (props.coreFailure) return <section className="gs-dispatched">
+    <DispatchedAgentList {...props} entries={otherActive} />
+  </section>;
   if (!taskEntries.length) {
     if (!summary.activeEntries.length) return null;
     return <section className="gs-dispatched" data-testid="goal-dispatched-agents-strip">
@@ -157,21 +180,24 @@ export function GoalDispatchedAgentsStrip(props: StripProps) {
     </section>;
   }
 
-  const counts = taskCounts(taskEntries);
+  // Several sessions can refer to one Todo. Keep all of them in the
+  // expanded list, but only count a fresh Todo once, preferring live work.
+  const byTodo = new Map<string, DispatchedAgentEntry>();
+  for (const row of taskEntries) {
+    if (row.taskOwnerConflict || row.stale || row.target.kind !== 'task' || byTodo.has(row.target.todoId)) continue;
+    byTodo.set(row.target.todoId, row);
+  }
+  const current = Array.from(byTodo.values());
+  const counts = taskCounts(current);
   const stale = taskEntries.some(entry => entry.stale);
   const observedTitle = props.observedAt
     ? t('loopx.dispatch.lastObserved', formatDateTime(props.observedAt))
     : undefined;
-  const latest = firstFor(taskEntries, 'running') ?? firstFor(taskEntries, 'waiting');
-  const recentDone = taskEntries
-    .filter(entry => entry.state === 'completed')
-    .sort((a, b) => (Date.parse(b.completedAt ?? b.updatedAt ?? '') || 0) - (Date.parse(a.completedAt ?? a.updatedAt ?? '') || 0))[0];
-  const recentDoneAt = Date.parse(recentDone?.completedAt ?? recentDone?.updatedAt ?? '');
-  const justDone = recentDone && Number.isFinite(recentDoneAt) && Date.now() - recentDoneAt <= 30 * 60_000 ? recentDone : null;
-  const peekEntry = justDone ?? latest;
+  const partial = summary.corePartial || taskEntries.some(row => row.taskOwnerConflict || !row.todoState);
+  const highlights = memberHighlights(current, Date.now());
   const countButton = (kind: 'running' | 'waiting' | 'failed' | 'completed', count: number, label: string, className: string) => {
     if (!count) return null;
-    const entry = firstFor(taskEntries, kind);
+    const entry = firstFor(current, kind);
     const content = <><span className={`gs-task-count-dot ${className}`} aria-hidden="true" />{label}</>;
     return entry && props.onOpenTaskSession && entry.target.kind === 'task'
       ? <button type="button" className={`gs-task-count ${className}`} onClick={() => openTask(entry, props)}
@@ -181,22 +207,35 @@ export function GoalDispatchedAgentsStrip(props: StripProps) {
 
   return <section className="gs-dispatched gs-task-dispatched" data-testid="goal-dispatched-agents-strip">
     <div className="gs-task-line">
-      <div className="gs-task-counts" aria-label={t('loopx.dispatch.taskProgress')}>
+      <div className="gs-task-counts">
+        <strong>{t('loopx.dispatch.taskProgress')}</strong>
         {countButton('running', counts.running, t('loopx.dispatch.runningCount', counts.running), 'is-running')}
         {countButton('waiting', counts.waiting, t('loopx.dispatch.waitingCount', counts.waiting), 'is-waiting')}
         {countButton('failed', counts.failed, t('loopx.dispatch.failedCount', counts.failed), 'is-failed')}
         {countButton('completed', counts.completed, t('loopx.dispatch.completedCount', counts.completed), 'is-completed')}
       </div>
       {stale ? <span className="gs-task-stale" role="status" title={observedTitle}>{t('loopx.dispatch.staleShort')}</span> : null}
-      {!expanded && peekEntry && <button type="button" className={`gs-task-peek${justDone ? ' is-return' : ''}`} onClick={() => openTask(peekEntry, props)}
-        title={goalDisplayTitle(peekEntry.taskTitle ?? peekEntry.displayName)}>
-        <span>{justDone ? t('loopx.dispatch.justFinished') : peekEntry.displayName}</span>
-        <strong>{justDone?.summary || goalDisplayTitle(peekEntry.taskTitle ?? '')}</strong>
-      </button>}
       <button type="button" className="gs-task-expand" aria-expanded={expanded}
         aria-label={t(expanded ? 'loopx.dispatch.hideTasks' : 'loopx.dispatch.showTasks')}
         onClick={() => setExpanded(value => !value)}><IconChevron size={14} open={expanded} /></button>
     </div>
+    {!expanded && partial && <div className="wb-dispatch-issue" role="status">{t('loopx.dispatch.partial')}</div>}
+    {!expanded && props.onOpenTaskSession && highlights.map(entry => {
+      const done = entry.state === 'completed';
+      const label = done ? t('loopx.dispatch.justFinished')
+        : entry.todoState === 'blocked' ? t('loopx.tasks.state.blocked')
+          : entry.todoState === 'deferred' ? t('loopx.tasks.state.deferred') : dispatchLabel(entry.state);
+      return <button key={entry.id} type="button" className="gs-member-task" data-member-task={true}
+        onClick={() => openTask(entry, props)}>
+        <strong>{entry.displayName}</strong>
+        <span className="gs-member-work">{goalDisplayTitle(entry.taskTitle!)}
+          {entry.summary && <span>{entry.summary}</span>}
+        </span>
+        <span className="gs-member-state">{label}
+          {done && entry.completedAt && <time dateTime={entry.completedAt}>{formatDateTime(entry.completedAt)}</time>}
+        </span>
+      </button>;
+    })}
     {expanded && <div className="gs-task-expanded">
       <DispatchedAgentList {...props} entries={taskEntries} />
       {otherActive.length ? <div className="gs-task-other"><DispatchedAgentList {...props} entries={otherActive} /></div> : null}
@@ -216,5 +255,7 @@ export function GoalDispatchOverview({ goalId, goal, detail, threads, token, ref
   const summary = deriveGoalDispatchedAgents({ goalId, goal, detail, localThreads: threads, agents: props.agents,
     delegations: props.delegations, threadEvents: props.threadEvents, hostSubagents: props.hostSubagents,
     taskDispatches: activity.taskDispatches });
-  return <GoalDispatchedAgentsStrip {...props} goalId={goalId} observedAt={activity.observedAt} token={token} refreshNonce={refreshNonce} summary={summary} />;
+  return <GoalDispatchedAgentsStrip {...props} goalId={goalId}
+    coreFailure={activity.sessionsError || ('tasksError' in activity && activity.tasksError) ? t('loopx.dispatch.unavailable') : null}
+    observedAt={activity.observedAt} token={token} refreshNonce={refreshNonce} summary={summary} />;
 }
