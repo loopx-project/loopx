@@ -1225,6 +1225,7 @@ button.goal-task-session { padding-inline: 7px; max-width: 100%; white-space: no
 .goal-task-dialog-heading { min-width: 0; display: grid; gap: 5px; }
 .goal-task-dialog-heading h2 { margin: 0; color: var(--text); font-size: 16.5px; line-height: 1.45; font-weight: 600; letter-spacing: -0.01em; overflow-wrap: anywhere; }
 .goal-task-dialog-state { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 11.5px; line-height: 16px; }
+.goal-task-dialog-state bdi { min-width: 0; overflow-wrap: anywhere; }
 .goal-task-state-separator { color: var(--faint); }
 .goal-task-dialog-state .sidebar-ws-dot { width: 5px; height: 5px; }
 .goal-task-dialog-head .icon-btn { flex: none; width: 32px; height: 32px; margin-top: -3px; margin-right: -7px; color: var(--muted); }
@@ -1243,6 +1244,9 @@ button.goal-task-session { padding-inline: 7px; max-width: 100%; white-space: no
 .goal-task-message-meta time { color: var(--faint); font-size: 11.5px; font-variant-numeric: tabular-nums; }
 .goal-task-running { display: flex; align-items: center; gap: 8px; margin: -4px 0 0 2px; color: var(--muted); font-size: 12px; line-height: 18px; }
 .goal-task-running-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); animation: pulse 1.8s ease-in-out infinite; }
+.goal-task-read-error { display: grid; justify-items: center; gap: 12px; text-align: center; }
+.goal-task-read-error p { margin: 0; color: var(--text); font-size: 15px; }
+.goal-task-read-error .goal-task-btn { min-height: 40px; padding-inline: 16px; }
 .goal-task-dialog-error { margin: 0; padding: 8px var(--task-gutter) 0; font-size: 12.5px; }
 .goal-task-dialog-composer { flex: none; padding: 10px var(--task-gutter) 18px; }
 .goal-task-dialog-queue { display: block; margin: 0 0 7px 8px; color: var(--muted); font-size: 11.5px; line-height: 1.5; }
