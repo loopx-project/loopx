@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from ..control_plane.runtime.startup_timing import turn_stage
 from ..control_plane.quota.heartbeat_receipt import heartbeat_receipt_view
 from ..control_plane.quota.live_decision import build_live_quota_should_run_decision, read_live_quota_snapshot
 from ..control_plane.capability_hooks import TurnStartContextProjector
@@ -214,6 +215,7 @@ class TurnQuotaDecisionError(ValueError):
         super().__init__(message)
 
 
+@turn_stage("status")
 def collect_turn_status_payload(
     args: argparse.Namespace,
     *,
@@ -413,6 +415,7 @@ class FreshTurnDecisionOwner:
             return decision
 
 
+@turn_stage("decision")
 def resolve_turn_read(
     read_owner: Callable[[], FreshTurnDecisionOwner],
 ) -> tuple[FreshTurnDecisionOwner, dict[str, Any]]:
@@ -503,6 +506,7 @@ def build_fresh_turn_decision_owner(
         )
 
 
+@turn_stage("launch_quota")
 def _launch_quota_decision(
     args: argparse.Namespace, *, registry_path: Path, runtime_root: Path,
     goal_id: str, agent_id: str, **binding: Any,

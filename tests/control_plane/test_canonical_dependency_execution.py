@@ -325,3 +325,35 @@ def test_owner_can_pause_and_reopen_released_future_date_wait(canonical_dependen
                    blocked["authority_read"]["provider_revision"])
     assert reopened["status"] == "applied"
     assert _acquire(cli, WAITING, "agent-a", "timed-after-reopen", version=1)["acquired"]
+
+
+@pytest.mark.parametrize("route", [("--successor-todo-id", FALLBACK),
+                                   ("--next-agent-todo", "Execute replacement work")])
+def test_replan_cannot_silently_discharge_wait(canonical_dependency, route):
+    cli = canonical_dependency
+    first = _acquire(cli, WAITING, "agent-a", "waiting-original")
+    _arm_wait(cli, first["lease"]["version"])
+    cli(["task-lease", "release"], WAITING, "--owner", "agent-a", "--idempotency-key", "waiting-original",
+        "--expected-version", "1")
+    lease = _acquire(cli, PREREQUISITE, "agent-b", "replan")["lease"]
+    before = cli(["todo", "list"], WAITING)
+    args = ("--agent-id", "agent-b", "--reason", "Replace the plan with existing work.",
+            *route, "--task-lease-idempotency-key", "replan",
+            "--task-lease-expected-version", lease["version"])
+    for mode in (["--dry-run"], []):
+        refused = cli(["todo", "supersede"], PREREQUISITE, *args, *mode, expected_exit=1)
+        assert refused["error_code"] == "todo_dependency_pending", refused
+        retained = cli(["todo", "list"], WAITING)
+        assert retained["authority_read"]["provider_revision"] == before["authority_read"]["provider_revision"]
+        assert retained["todo"]["resume_ready"] is False
+        assert cli(["task-lease", "inspect"], PREREQUISITE)["lease"] == lease
+    assert not _acquire(cli, WAITING, "agent-a", "premature", version=1, expected_exit=1)["ok"]
+
+    # The waiting owner explicitly retires the dependency without granting execution.
+    paused = cli(["todo", "update"], WAITING, "--agent-id", "agent-a", "--status", "blocked",
+                 "--clear-resume-when", "--reason", "Owner retired this prerequisite",
+                 "--update-operation-id", "retire-wait", "--update-expected-provider-revision",
+                 before["authority_read"]["provider_revision"])
+    assert paused["status"] == "applied"
+    assert cli(["todo", "supersede"], PREREQUISITE, *args)["superseded"]
+    assert cli(["todo", "list"], WAITING)["todo"]["status"] == "blocked"

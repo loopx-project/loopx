@@ -1448,15 +1448,14 @@ export function evolveAcceptanceTree(
         detail: `GateNode '${gid}' threshold changed in a non-tightening direction.`,
       });
     }
-    if (
-      existing.check_argv !== null &&
-      canonicalAuthoritySha256(existing.check_argv) !==
-        canonicalAuthoritySha256(merged.check_argv)
-    ) {
+    // Either deadline change rebases measurements. Extending it may turn a timeout into a pass.
+    const rewritten = existing.check_argv !== null &&
+      canonicalAuthoritySha256(existing.check_argv) !== canonicalAuthoritySha256(merged.check_argv);
+    if (rewritten || existing.timeout_seconds !== merged.timeout_seconds) {
       violations.push({
         code: "gate_check_rewritten",
         subject: gid,
-        detail: `Rewriting existing executable check_argv on GateNode '${gid}' requires an Owner Gate.`,
+        detail: `Changing check_argv or timeout_seconds on GateNode '${gid}' requires an Owner Gate.`,
       });
     }
     if (
@@ -1697,15 +1696,15 @@ export function evolveAcceptanceTree(
       }
       if (
         (!definitionChanged || isUnpinnedTurnZeroDraftMetric(existing)) &&
-        existing.measure_argv !== undefined &&
-        existing.measure_argv !== null &&
-        canonicalAuthoritySha256(existing.measure_argv) !==
-          canonicalAuthoritySha256(merged.measure_argv ?? null)
+        existing.measure_argv != null &&
+        (existing.timeout_seconds !== merged.timeout_seconds ||
+          canonicalAuthoritySha256(existing.measure_argv) !==
+            canonicalAuthoritySha256(merged.measure_argv ?? null))
       ) {
         violations.push({
           code: "metric_measure_rewritten",
           subject: mid,
-          detail: `Rewriting or clearing executable measure_argv on MetricNode '${mid}' requires an Owner Gate.`,
+          detail: `Changing measure_argv or timeout_seconds on MetricNode '${mid}' requires an Owner Gate.`,
         });
       }
       if (
