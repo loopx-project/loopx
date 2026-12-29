@@ -2437,3 +2437,52 @@ test('verifying an attached Goal after an outage rediscovers its current managed
   await act(async () => ui.update(render(2)));
   assert.equal(reads, 3, 'one failed index, one recovered index and its member check');
 });
+
+test('a replacement attachment never inherits a cached original while its directory loads', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { useManagedSidebar } = await import('../src/loopx/use-managed-sidebar');
+  const { goals } = parseLoopxStatus({ run_history: { goals: [
+    { id: 'goal', coordination: { registered_agents: ['writer'] } },
+  ] } });
+  let instance = 'lifetime';
+  let release!: () => void;
+  const ready = new Promise<void>(resolve => { release = resolve; });
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (instance === 'next' && url.includes('managed_agent_id')) await ready;
+    return Response.json({ ...directory, goal_instance_id: instance, sessions: [
+      { ...session, goal_instance_id: instance, continue_goal: instance === 'lifetime' },
+    ] });
+  });
+  type Threads = Parameters<typeof useManagedSidebar>[2];
+  const link = (goalInstanceId: string, goalMissing = false) => ({
+    loopx: { goalId: 'goal', goalInstanceId, goalMissing },
+  }) as Threads[number];
+  const frames: [string | null, boolean | undefined][][] = [];
+  function List({ threads }: { threads: Threads }) {
+    const { originals } = useManagedSidebar('owner', goals, threads);
+    frames.push(originals?.get('goal')?.map(row => [row.instance, row.continueGoal]) ?? []);
+    return null;
+  }
+  const render = (...threads: Threads) => React.createElement(List, { threads });
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(render(link('lifetime'))); });
+  ctx.after(() => act(() => ui.unmount()));
+  assert.deepEqual(frames.at(-1), [['lifetime', true]]);
+  frames.length = 0;
+  instance = 'next';
+  await act(async () => ui.update(render(link('lifetime', true), link('next', true))));
+  assert.ok(frames.length && frames.every(rows => rows.length === 0), 'a retired row cannot create a third group');
+  frames.length = 0;
+  await act(async () => ui.update(render(link('lifetime', true), link('next'))));
+  assert.ok(frames.length && frames.every(rows => rows.length === 0), 'no old activity even on the first render');
+  await act(async () => release());
+  assert.deepEqual(frames.at(-1), [['next', undefined]]);
+
+  for (const links of [[link('lifetime'), link('next')], [link('next'), link('lifetime')]]) {
+    await act(async () => ui.update(render(...links)));
+    assert.deepEqual(frames.at(-1), [], 'conflicting active instances cannot identify a group');
+  }
+  await act(async () => ui.update(render(link('next'), link('lifetime', true))));
+  assert.deepEqual(frames.at(-1), [['next', undefined]]);
+});

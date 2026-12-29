@@ -163,10 +163,23 @@ export function useManagedSidebar(token: string | undefined, goals: readonly Loo
     // An isolated link only reserves its own lifetime. Keep the session-wide
     // reservation for active links and when either lifetime is unknown.
     const bound = new Map<string, Set<string | null>>();
+    const attached = new Map<string, string | null>();
+    const missing = new Map<string, Set<string>>();
     for (const thread of threads) {
       const binding = thread.loopx;
       if (!binding) continue;
-      const instance = isIsolatedGoalLink(thread) ? binding.goalInstanceId || null : null;
+      const isolated = isIsolatedGoalLink(thread);
+      if (binding.goalInstanceId && (binding.goalMissing || thread.loopxInfo?.missing)) {
+        const instances = missing.get(binding.goalId) ?? new Set<string>();
+        instances.add(binding.goalInstanceId);
+        missing.set(binding.goalId, instances);
+      } else if (!isolated && binding.goalInstanceId) {
+        const { goalId, goalInstanceId } = binding;
+        const previous = attached.get(goalId);
+        // Conflicting pins leave the group ambiguous regardless of thread order.
+        attached.set(goalId, previous === undefined || previous === goalInstanceId ? goalInstanceId : null);
+      }
+      const instance = isolated ? binding.goalInstanceId || null : null;
       for (const id of [binding.handoff?.sessionId, binding.managedLaunch?.sessionId]) {
         if (!id) continue;
         const instances = bound.get(id) ?? new Set<string | null>();
@@ -179,13 +192,22 @@ export function useManagedSidebar(token: string | undefined, goals: readonly Loo
     const current = new Map(goals?.map(goal => [goal.goalId, goal.registeredAgents]));
     const originals: Directory = new Map();
     for (const [id, rows] of snapshot.rows) {
+      // Unbound originals share a group by Goal ID. A cached row must not
+      // follow a replacement into that group, even before the effect runs.
+      const active = attached.get(id);
       const visible: SidebarOriginal[] = [];
       for (const row of rows) {
         if (goals && !current.get(id)?.includes(row.agentId)) continue;
         const instances = bound.get(row.sessionId);
         if (instances && (!row.instance || instances.has(null) || instances.has(row.instance))) {
           managedSessions.set(row.sessionId, row);
-        } else if (goals !== null) visible.push(row);
+          continue;
+        }
+        // Between two binding updates there may be no current attachment.
+        // Do not create a separate live group from a known missing instance.
+        if (active === undefined ? row.instance && missing.get(id)?.has(row.instance)
+          : active === null || row.instance !== active) continue;
+        if (goals !== null) visible.push(row);
       }
       if (visible.length) originals.set(id, visible);
     }
