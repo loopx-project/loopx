@@ -280,6 +280,18 @@ accepted submission counters and remaining cooldown. Keep inherited and new
 results separate in the maintained comparison view. A credential preparation
 receipt alone does not qualify session recovery or subsequent useful work.
 
+For a single-factor stride comparison, supply `--restore-stride-from-turns 6`
+with `--replan-after-turns 2` on the treatment and `--replan-after-turns 6` on
+the control when the sealed profile specifies six effective Turns. Both values
+must be integers from 1 through 6. Omit the source option to keep ordinary
+read-only cadence verification. Each attempt needs its own isolated receiver.
+The worker binds its native session before applying a change, records the
+source and resulting registry digests in the private checkpoint context, and
+reads back the requested cadence before model entry. Recover a lost response
+on that same receiver. Preserve mismatched receipts for investigation. This
+option excludes a model transition, fresh replan and phase extension. A
+configuration receipt alone cannot establish active time or a score.
+
 The native checkpoint controller preserves captured remaining phase duration;
 it does **not** by itself retain the source's absolute wall-clock deadline.
 When that original deadline remains binding, the run owner must enforce an

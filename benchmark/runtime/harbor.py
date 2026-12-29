@@ -641,7 +641,8 @@ class BenchmarkCodex(CodexOffline):
 
         await self._verify_phase_configuration(environment, cwd=cwd)
 
-    async def _verify_phase_configuration(self, environment: BaseEnvironment, *, cwd: str) -> None:
+    async def _verify_phase_configuration(self, environment: BaseEnvironment, *, cwd: str,
+                                          source_turns: int | None = None) -> None:
         """Read the treatment without reconfiguring a restored Goal or its queue."""
         key, _, expected = self._replan_configuration()
         cadence = await self._loopx(
@@ -650,7 +651,11 @@ class BenchmarkCodex(CodexOffline):
         configured_state = cadence.get("after") or cadence.get("before") or {}
         self._verify_native_child_configuration(configured_state)
         configured = configured_state.get("execution_profile", {}).get(key)
-        if configured != expected:
+        # Before a stride fork, a retry may already have its target cadence.
+        # The receiver checks the seal or its exact receipt before model entry.
+        source_matches = (source_turns is not None and key == "replan_after_effective_turns"
+                          and configured == source_turns)
+        if type(configured) is not int or (configured != expected and not source_matches):
             raise RuntimeError(
                 f"replan cadence readback mismatch for {key}: expected {expected}, got {configured!r}"
             )

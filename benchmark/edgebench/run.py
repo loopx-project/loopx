@@ -198,6 +198,9 @@ def main(argv=None):
     parser.add_argument("--restore-source-todo")
     parser.add_argument("--restore-research-component", action="append", default=[],
                         help="Opt-in captured file component ID to restore at its original research path; repeat per component")
+    parser.add_argument("--restore-stride-from-turns", type=int, choices=range(1, 7),
+                        help="Require this sealed effective-Turn stride and apply --replan-after-turns "
+                             "only after isolated native binding. Omit for read-only cadence verification.")
     parser.add_argument("--restore-fresh-replan", action="store_true",
                         help="Start a fresh conversation before the retained pending replan while preserving full Goal state")
     parser.add_argument("--restore-phase-extension-seconds", type=int, default=0,
@@ -324,6 +327,11 @@ def main(argv=None):
         parser.error("A non-negative phase cap requires an explicit warm checkpoint continuation")
     if args.restore_research_component and not args.restore_checkpoint:
         parser.error("Research component restoration requires an explicit warm checkpoint continuation")
+    if args.restore_stride_from_turns is not None and (
+            not args.restore_checkpoint or args.replan_after_turns is None or args.restore_fresh_replan
+            or args.restore_model_config is not None or args.restore_phase_extension_seconds):
+        parser.error("Stride comparison requires a warm checkpoint and explicit --replan-after-turns "
+                     "without a model change, fresh replan or phase extension")
     if args.restore_fresh_replan and not args.restore_checkpoint:
         parser.error("Fresh context requires an explicit warm checkpoint continuation")
     if args.restore_model_config is not None and not args.restore_checkpoint:
@@ -454,6 +462,7 @@ def main(argv=None):
             args.restore_goal, args.restore_agent, args.restore_source_todo,
             int(time.time()) + args.timeout, args.replan_after_turns or 6,
             tuple(args.restore_research_component), args.restore_fresh_replan,
+            stride_from_turns=args.restore_stride_from_turns,
             destination_config=args.restore_model_config, research_sidecar=research_sidecar,
             native_child_limit=args.native_child_limit)
         metadata = candidate.verify(task.cwd)
@@ -578,6 +587,8 @@ def main(argv=None):
            if args.restore_phase_extension_seconds else {}),
         **({"restore_phase_remaining_cap_seconds": args.restore_phase_remaining_cap_seconds}
            if args.restore_phase_remaining_cap_seconds is not None else {}),
+        **({"restore_stride_from_turns": args.restore_stride_from_turns}
+           if args.restore_stride_from_turns is not None else {}),
         **({"restore_fresh_replan": True} if args.restore_fresh_replan else {}),
         **({"restored_checkpoint_sha256": warm_start.sha256,
             "original_deadline_epoch": warm_start.deadline_epoch,
