@@ -5405,28 +5405,46 @@
 .bound-goal-canvas { display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0; }
 .bound-goal-canvas .topbar { justify-content: flex-start; gap: 12px; }
 .bound-goal-body {
-  flex: 1; width: min(100%, 720px); margin-inline: auto; padding: 24px 20px;
-  display: flex; flex-direction: column; align-items: center; gap: 18px; overflow: auto;
+  flex: 1; width: min(100%, 640px); margin-inline: auto; padding: 32px 24px 20px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; overflow: auto;
 }
-.bound-goal-body dl { margin: auto 0 0; min-width: 0; max-width: 100%; text-align: center; }
-.bound-goal-body dt, .bound-goal-body legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-.bound-goal-body dd { margin: 4px 0; overflow-wrap: anywhere; color: var(--muted); }
-.bound-goal-body dd:first-of-type { font-size: 22px; font-weight: 620; color: var(--text); }
+.bound-goal-hero {
+  display: flex; flex-direction: column; align-items: center; gap: 8px;
+  max-width: min(100%, 520px); text-align: center;
+}
+.bound-goal-title {
+  margin: 0; font-size: 22px; font-weight: 600; line-height: 1.35; color: var(--text);
+  overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.bound-goal-meta {
+  margin: 0; display: inline-flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 6px;
+  font-size: 13px; color: var(--muted); line-height: 1.4;
+}
+.bound-goal-meta-sep { opacity: 0.55; }
+.bound-goal-status { font-size: 13px; color: var(--muted); }
 .bound-goal-body .join-agents {
-  display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; min-width: 0; padding: 0; margin: 0; border: 0;
+  display: inline-flex; flex-wrap: wrap; justify-content: center; gap: 6px;
+  min-width: 0; max-width: 100%;
 }
 .bound-goal-body .join-agents button {
-  display: inline-flex; align-items: center; max-width: 100%; min-height: 38px; padding: 6px 10px;
-  gap: 6px; border: 1px solid var(--border); border-radius: 20px; font-size: 13px;
+  display: inline-flex; align-items: center; max-width: 100%; min-height: 34px; padding: 5px 12px;
+  gap: 6px; border: 1px solid transparent; border-radius: 999px;
+  background: var(--surface-2, var(--hover)); color: var(--muted); font-size: 13px; font-weight: 500;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
 }
 .bound-goal-body .join-agents span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.bound-goal-body .join-agents button:hover, .bound-goal-body .join-agents [aria-pressed=true] { background: var(--hover); border-color: var(--muted); }
-.bound-goal-body .join-agents small { color: var(--muted); }
-.bound-goal-body [role=alert] { overflow-wrap: anywhere; }
-.bound-goal-body::after { content: ''; margin-bottom: auto; }
+.bound-goal-body .join-agents button:hover { color: var(--text); background: var(--hover); }
+.bound-goal-body .join-agents [aria-pressed=true] {
+  background: var(--surface, var(--bg)); color: var(--text);
+  border-color: var(--border-strong, var(--border));
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+.bound-goal-body [role=alert] { margin: 0; font-size: 13px; text-align: center; overflow-wrap: anywhere; }
 @media (max-width: 700px) {
-  .bound-goal-body { padding: 12px; gap: 12px; }
-  .bound-goal-body .join-agents button { min-height: 40px; }
+  .bound-goal-body { padding: 20px 16px 12px; gap: 14px; }
+  .bound-goal-title { font-size: 19px; }
+  .bound-goal-body .join-agents button { min-height: 36px; padding: 6px 12px; }
 }
 
 /* Goal activity reuses the existing status dots and the conversation's inline panel. */

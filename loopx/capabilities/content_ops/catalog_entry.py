@@ -2,6 +2,75 @@ from __future__ import annotations
 
 from typing import Any
 
+from ...python_install_owner import (
+    CONTENT_OPS_DISTRIBUTION,
+    inspect_builtin_capability_distribution,
+)
+
+
+CONTENT_OPS_INSTALL_HINT = (
+    "Install the matching loopx-capability-content-ops wheel into this Core environment "
+    "for content-ops, media composition, reference catalog, and value-connectors workflows."
+)
+CONTENT_OPS_MODULES = (
+    "loopx.capabilities.content_ops.cli",
+    "loopx.capabilities.content_ops.generation",
+    "loopx.capabilities.content_ops.images",
+    "loopx.capabilities.content_ops.item_lifecycle",
+    "loopx.capabilities.content_ops.layout",
+    "loopx.capabilities.content_ops.media",
+    "loopx.capabilities.content_ops.media_cli",
+    "loopx.capabilities.content_ops.queue_inventory",
+    "loopx.capabilities.content_ops.reference",
+    "loopx.capabilities.value_connectors.cli",
+    "loopx.capabilities.value_connectors.finance_extension_migration",
+    "loopx.capabilities.value_connectors.install_check",
+    "loopx.capabilities.value_connectors.planner",
+    "loopx.capabilities.value_connectors.source_map",
+)
+CONTENT_OPS_RESOURCES = (
+    "loopx/capabilities/content_ops/templates/layout-catalog-v0.json",
+    "loopx/control_plane/capabilities/content_media.ts",
+    "loopx/control_plane/capabilities/content_media_generation.ts",
+    "loopx/control_plane/capabilities/content_media_image.ts",
+    "loopx/control_plane/capabilities/content_reference.ts",
+)
+VALUE_CONNECTORS_DOCS = (
+    "loopx/capabilities/value_connectors/docs/agent-reach-ops-source-map.md",
+    "loopx/capabilities/value_connectors/docs/finance-market-snapshot-probe.md",
+)
+
+
+def inspect_content_ops_distribution(
+    *, builtin_cli_present: bool | None = None,
+) -> dict[str, Any]:
+    return inspect_builtin_capability_distribution(
+        CONTENT_OPS_DISTRIBUTION,
+        CONTENT_OPS_MODULES,
+        builtin_cli_present=builtin_cli_present,
+        resources=CONTENT_OPS_RESOURCES,
+    )
+
+
+def content_ops_installed(*, builtin_cli_present: bool | None = None) -> bool:
+    return bool(
+        inspect_content_ops_distribution(builtin_cli_present=builtin_cli_present)["ready"]
+    )
+
+
+def reference_configuration_descriptor() -> dict[str, Any]:
+    """Discover a native operation in the existing workbench, without a switch."""
+    return {
+        "feature_id": "content_ops",
+        "display_name": "Content production",
+        "availability": "local_artifact_preview",
+        "effect": (
+            "Prepare attributed outlines and source-bound local videos. "
+            "Video rendering requires the optional local extension; source catalog writes and publishing remain separate."
+        ),
+        "documentation": {"path": "loopx/capabilities/content_ops/README.md"},
+    }
+
 
 CONTENT_OPS_CATALOG_ENTRY: dict[str, Any] = {
     "id": "content-ops",

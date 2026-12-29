@@ -339,26 +339,31 @@ def _session_has_prior_native_work(store: Any, session: Mapping[str, Any]) -> bo
     return False
 
 
-def prepare_core_executor_cutover(
-    controller: Any, *, source: Mapping[str, Any], receiver: Mapping[str, Any],
-    from_executor: str, to_executor: str, auto_rotation: bool = False,
-) -> AbstractContextManager[Any]:
-    from ...control_plane.turn_driver.session_recovery import prepare_executor_cutover
+def _handoff_root(controller: Any, goal_id: str) -> Path:
     from .project_context import native_goal_source
-    from .steward_managed_mode import managed_session_host_for_session
 
-    goal_id, agent_id, sid = str(receiver.get("goal_id") or ""), str(receiver.get("managed_agent_id") or ""), str(receiver.get("session_id") or "")
-    if not (goal_id and agent_id and sid):
-        raise ManagedHandoffConflict("Missing managed executor identity or runtime.")
     try:
         _, runtime_root = native_goal_source(controller, goal_id)
     except (AttributeError, KeyError, OSError, TypeError, ValueError):
         runtime_root = getattr(controller, "coordination_runtime_root", None) or getattr(getattr(controller, "store", None), "root", Path(".")).parent
     if not isinstance(runtime_root, Path):
         raise ManagedHandoffConflict("Missing managed executor identity or runtime.")
+    return runtime_root
+
+
+def prepare_core_executor_cutover(
+    controller: Any, *, source: Mapping[str, Any], receiver: Mapping[str, Any],
+    from_executor: str, to_executor: str, auto_rotation: bool = False,
+) -> AbstractContextManager[Any]:
+    from ...control_plane.turn_driver.session_recovery import prepare_executor_cutover
+    from .steward_managed_mode import managed_session_host_for_session
+
+    goal_id, agent_id, sid = str(receiver.get("goal_id") or ""), str(receiver.get("managed_agent_id") or ""), str(receiver.get("session_id") or "")
+    if not (goal_id and agent_id and sid):
+        raise ManagedHandoffConflict("Missing managed executor identity or runtime.")
     transcript = controller.store._session_dir(sid) / "messages.jsonl"
     return prepare_executor_cutover(
-        runtime_root, goal_id=goal_id, agent_id=agent_id, from_executor=from_executor, to_executor=to_executor,
+        _handoff_root(controller, goal_id), goal_id=goal_id, agent_id=agent_id, from_executor=from_executor, to_executor=to_executor,
         host=managed_session_host_for_session(receiver), native_session_id=str(receiver.get("upstream_thread_id") or "") or None,
         prior_transcript_path=transcript if transcript.is_file() and not transcript.is_symlink() else None,
         has_prior_work=_session_has_prior_native_work(controller.store, source),
@@ -367,7 +372,7 @@ def prepare_core_executor_cutover(
 
 
 def previous_context(
-    store: Any, session: dict[str, Any], adapter: Any, message: str, *,
+    controller: Any, session: dict[str, Any], adapter: Any, message: str, *,
     lane: str = "chat", runtime_root: Path | None = None,
 ) -> str:
     """Delegate post-handoff orientation to Core `turn_driver`, retaining interactive chat lane separation."""
@@ -377,16 +382,15 @@ def previous_context(
     if not session.get("managed_agent_id") or not isinstance(thread, str) or not thread or session.get("upstream_thread_id") != thread:
         return message
     gen, received = (thread, getattr(adapter, "context_generation", None)), getattr(adapter, "_handoff_received_lanes", None)
-    if (isinstance(received, dict) and received.get(lane) == gen) or (lane == "chat" and getattr(adapter, "_handoff_received", None) == gen):
+    if isinstance(received, dict) and received.get(lane) == gen:
         return message
-    sid = session["session_id"]
+    store, sid = controller.store, session["session_id"]
     _resolve("require_regular_session_paths")(store, sid)
     path = store._session_dir(sid) / "messages.jsonl"
+    goal_id = str(session.get("goal_id") or "")
     orientation = render_executor_handoff_orientation(
-        runtime_root if isinstance(runtime_root, Path) else store.root.parent,
-        goal_id=str(session.get("goal_id") or ""), agent_id=str(session.get("managed_agent_id") or ""),
-        transcript_fallback_path=path if not path.is_symlink() and path.is_file() else None,
-        legacy_history=bool(session.get("upstream_context_history")),
+        runtime_root or _handoff_root(controller, goal_id),
+        goal_id=goal_id, agent_id=session["managed_agent_id"], transcript_fallback_path=path,
     )
     return f"{orientation}\n\n{message}" if orientation else message
 
@@ -399,4 +403,3 @@ def delivered_context(adapter: Any, *, lane: str = "chat") -> None:
     received[lane] = gen
     if lane == "native_loopx":
         received["chat"] = gen
-    adapter._handoff_received = gen

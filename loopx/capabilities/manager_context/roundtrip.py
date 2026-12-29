@@ -35,6 +35,7 @@ from ...control_plane.collaboration.goal_instance_scope import (
     collaboration_goal_scope,
     decide_collaboration_lifecycle,
 )
+from ...control_plane.collaboration.source_grant_observation import registered_context_recipients
 from ...control_plane.collaboration.source_policy_fence import source_policy_fence
 from ...control_plane.projects.registry_codec import (
     SOURCE_SESSION_PROFILE_ID,
@@ -812,6 +813,12 @@ def _return_source(host, path, frozen_route, original_grant=None, *, original_tu
             route = _route(root, row, scope=scope)
             if route != frozen_route:
                 raise ValueError("context return route changed during admission")
+            # Legacy routes may require an exhaustive archive search. A missing
+            # recipient already precludes delivery under the current Goal fence.
+            # Presence alone never authorizes a send.
+            target = scope.target(reply["agent_id"])
+            if not exact and target not in registered_context_recipients({"goals": [scope.goal]})["available"]:
+                raise ReturnResolutionBlocked("return_authorization_unavailable", "return recipient unavailable")
             session = store.load_session(route["session_id"])
             turn = original_return_turn(store, route, turn_id=original_turn_id) if session else None
             grant = original_grant
@@ -819,7 +826,6 @@ def _return_source(host, path, frozen_route, original_grant=None, *, original_tu
                 grant = (target_authority(root, session=session, turn=turn,
                     target={key: row[key] for key in ("goal_id", "agent_id")})
                     if exact else authority(root, registry, session, turn))
-            target = scope.target(reply["agent_id"])
             facts = {
                 "entry": row,
                 "entry_path": str(_root(root) / "entries" / _hash(target) / (reply["request_id"] + ".json")),

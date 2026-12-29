@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import gc
-import inspect
 import json
 from pathlib import Path
 import threading
@@ -569,3 +568,84 @@ def test_http_pending_reader_recovers_terminal_despite_later_diagnostics(tmp_pat
         serving.join(timeout=5)
         server.server_close()
         runtime.close()
+
+
+def test_compaction_acknowledges_pages_across_sessions_before_advancing(tmp_path, monkeypatch):
+    from loopx.chat import event_cache
+
+    turn, events = _write_completed_turn(tmp_path)
+    for sid in ("aaa", "zzz"):
+        folder = turn.parents[2] / sid / "turns"
+        folder.mkdir(parents=True)
+        (folder / turn.name).write_text(turn.read_text().replace('"session"', f'"{sid}"'))
+        (folder / events.name).write_bytes(events.read_bytes())
+    store = ChatSessionStore(tmp_path, startup_maintenance=False, compact_on_init=False)
+    original = event_cache.chat_store_transact
+    pages = []
+
+    def small(root, op, params, **kwargs):
+        assert op == "event.compact_completed"
+        if pages:
+            assert pages[-1]["next_after"] == params["after"]
+        page = original(root, op, {**params, "page_size": 1}, **kwargs)
+        pages.append(page)
+        return page
+
+    monkeypatch.setattr(event_cache, "chat_store_transact", small)
+    assert store.compact_completed_events() == 3
+    assert [key[0] for page in pages for key in page["dropped_keys"]] == ["aaa", "session", "zzz"]
+    assert "next_after" not in pages[-1]
+    pages.clear()
+    assert store.compact_completed_events() == 0
+    assert not any(page["dropped_keys"] for page in pages)
+    monkeypatch.setattr(event_cache, "chat_store_transact", lambda *a, **kw: pages[0])
+    with pytest.raises(ValueError, match="did not advance"):
+        store.compact_completed_events()
+
+
+def test_quiet_stream_observes_replacement_without_loading_each_tick(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from loopx.chat import server as server_module
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+
+    path, _ = _write_completed_turn(tmp_path, with_events=False)
+    done = path.read_bytes()
+    path.write_text(json.dumps(dict(json.loads(done), status="running")))
+    store = ChatSessionStore(tmp_path, startup_maintenance=False, compact_on_init=False)
+    runtime = ChatRuntimeController(store=store, codex_bin="unused")
+    monkeypatch.setattr(runtime, "recover_exited_turn", lambda *_: None)
+    original, loads, ticks = store.load_turn, [], []
+
+    def load(*args):
+        turn = original(*args)
+        loads.append(turn["status"])
+        return turn
+
+    def events(*args, **kwargs):
+        ticks.append(kwargs["terminal_kind"])
+        if len(ticks) == 5:
+            replacement = path.with_suffix(".new")
+            replacement.write_bytes(done)
+            replacement.replace(path)
+        return []
+
+    clock = SimpleNamespace(monotonic=lambda: len(ticks) * 0.05, sleep=lambda _: None)
+    monkeypatch.setattr(server_module, "time", clock)
+    monkeypatch.setattr(store, "load_turn", load)
+    monkeypatch.setattr(store, "events_after", events)
+    with ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler) as server:
+        server.chat_store, server.runtime_controller, server.verbose = store, runtime, False
+        server.runtime_root, server.registry_path = tmp_path, None
+        serving = threading.Thread(target=server.serve_forever, daemon=True)
+        serving.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/api/chat/sessions/session/turns/turn/events"
+            with urlopen(url, timeout=5) as response:
+                assert response.read() == b""
+            assert loads == ["running", "completed"]
+            assert ticks == [None] * 5 + ["turn.completed"] * 2
+        finally:
+            server.shutdown()
+            serving.join(timeout=5)
+            runtime.close()

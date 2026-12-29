@@ -451,16 +451,30 @@ for (const provider of ["file", "sqlite"] as const) {
     };
 
     const origReadFile = fsPromises.readFile.bind(fsPromises);
-    const origStat = fsPromises.stat.bind(fsPromises);
+    const origStat = fsPromises.lstat.bind(fsPromises);
+    const origOpen = fsPromises.open.bind(fsPromises);
+    const logHandles = new WeakSet<object>();
+    t.mock.method(fsPromises, "open", async (...args: Parameters<typeof origOpen>) => {
+      const handle = await origOpen(...args);
+      if (args[0] === logPath) logHandles.add(handle);
+      return handle;
+    });
+    t.after(() => {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    });
 
     // 1) Missing log (ENOENT) created with pr_merge before post-projection stat check -> refuse reuse.
     {
       let injected = false;
-      const readHook = t.mock.method(fsPromises, "readFile", async (pathArg: unknown, ...rest: unknown[]) => {
+      // Projection and snapshot prechecks precede the exclusive reader's
+      // missing-path observation. Publish just after that observation.
+      let missing = 0;
+      const readHook = t.mock.method(fsPromises, "lstat", async (pathArg: unknown, ...rest: unknown[]) => {
         try {
-          return await (origReadFile as (...args: unknown[]) => Promise<unknown>)(pathArg, ...rest);
+          return await (origStat as (...args: unknown[]) => Promise<unknown>)(pathArg, ...rest);
         } catch (error) {
-          if (!injected && pathArg === logPath && (error as NodeJS.ErrnoException)?.code === "ENOENT") {
+          if (pathArg === logPath && (error as NodeJS.ErrnoException).code === "ENOENT" && ++missing === 3) {
             injected = true;
             writeFileSync(logPath, mergeEvent, "utf8");
           }
@@ -484,7 +498,7 @@ for (const provider of ["file", "sqlite"] as const) {
       let injected = false;
       const readHook = t.mock.method(fsPromises, "readFile", async (pathArg: unknown, ...rest: unknown[]) => {
         const bytes = await (origReadFile as (...args: unknown[]) => Promise<unknown>)(pathArg, ...rest);
-        if (!injected && pathArg === logPath) {
+        if (!injected && logHandles.has(pathArg as object)) {
           injected = true;
           appendFileSync(logPath, mergeEvent, "utf8");
         }
@@ -508,10 +522,10 @@ for (const provider of ["file", "sqlite"] as const) {
       let injected = false;
       const readHook = t.mock.method(fsPromises, "readFile", async (pathArg: unknown, ...rest: unknown[]) => {
         const bytes = await (origReadFile as (...args: unknown[]) => Promise<unknown>)(pathArg, ...rest);
-        if (pathArg === logPath) sawRead = true;
+        if (logHandles.has(pathArg as object)) sawRead = true;
         return bytes;
       });
-      const statHook = t.mock.method(fsPromises, "stat", async (pathArg: unknown, ...rest: unknown[]) => {
+      const statHook = t.mock.method(fsPromises, "lstat", async (pathArg: unknown, ...rest: unknown[]) => {
         const info = await (origStat as (...args: unknown[]) => Promise<unknown>)(pathArg, ...rest);
         if (sawRead && !injected && pathArg === logPath) {
           injected = true;
@@ -807,14 +821,17 @@ for (const provider of ["file", "sqlite"] as const) {
   });
 }
 
-test("readTodoRuntime compresses >1 MiB canonical_fields responses cleanly", async t => {
+test("readTodoRuntime compresses large status without acceptance", t => checkLargeRead(t, false));
+test("readTodoRuntime compresses large canonical_fields with acceptance", t => checkLargeRead(t, true));
+
+async function checkLargeRead(t: import("node:test").TestContext, withAcceptance: boolean) {
   const root = await mkdtemp(join(tmpdir(), "loopx-todo-large-gzip-"));
   t.after(() => rm(root, {recursive: true, force: true}));
   const state = join(root, "state.md"), goal = "goal-large-canonical";
   await writeFile(state, "# Large Synthetic Goal\n");
   const store = await openLocalAuthorityStore(root, goal);
   const longText = "Preserve exact canonical fields across >1 MiB read compression. ".repeat(30);
-  const todos = Array.from({length: 600}, (_, index) =>
+  const todos = Array.from({length: withAcceptance ? 600 : 1000}, (_, index) =>
     row(`todo_large_${String(index).padStart(4, "0")}`, {index: index + 1, text: `${index}:${longText}`}),
   );
   const document = normalizeGoalAcceptanceDocument({
@@ -838,7 +855,7 @@ test("readTodoRuntime compresses >1 MiB canonical_fields responses cleanly", asy
       confirmed_by: "owner",
     }],
   };
-  const projection = authorityProjectionFixture(goal, todos, [], "native", {goal_acceptance: acceptance});
+  const projection = authorityProjectionFixture(goal, todos, [], "native", withAcceptance ? {goal_acceptance: acceptance} : {});
   const committed = await store.commitAuthority({
     expected_provider_revision: null,
     operation_id: "seed-large-gzip",
@@ -868,6 +885,7 @@ test("readTodoRuntime compresses >1 MiB canonical_fields responses cleanly", asy
   const request = {
     schema_version: TODO_READ_REQUEST,
     kind: "canonical_fields",
+    ...(!withAcceptance ? {canonical_contract_fields: ["todo_id", "status", "archive_state"]} : {}),
     source: {runtime_root: root, goal_id: goal},
     observed_at: Date.parse(now) / 1000,
     evaluated_at: now,
@@ -883,7 +901,7 @@ test("readTodoRuntime compresses >1 MiB canonical_fields responses cleanly", asy
   assert.ok(Number(piece.byte_count) < 256 * 1024, `expected compact gzip piece, got ${piece.byte_count}`);
   const decoded = JSON.parse(gunzipSync(Buffer.from(String(piece.data), "base64")).toString("utf8"));
   assert.deepEqual(decoded, plain);
-});
+}
 
 test("single-role todo.read query preserves cross-role lineage, full text, empty roles, and invalid role errors", async t => {
   const todos: JsonObject[] = [

@@ -7,14 +7,14 @@ import sys
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
-
 from loopx import release_manifest
 from loopx.cli import main as cli_main
 from loopx.control_plane.testing.canary_harness import run_json_cli_result
 from loopx.control_plane.turn_driver.journal_store import turn_journal_path
 from tests.test_loopx_turn_codex_cli import _fake_codex
 from tests.test_loopx_turn_driver import _write_live_fixture
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

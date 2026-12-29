@@ -44,7 +44,7 @@ from .goal_subagent_api import (
 from .result_files_api import ChatResultFilesRequestMixin
 from ..capabilities.native_chat.model_settings_api import ChatModelSettingsRequestMixin, handle_managed_handoff
 from ..capabilities.native_chat.queue_api import ChatQueueRequestMixin
-from .status_api import ChatStatusRequestMixin
+from .status_api import ChatStatusRequestMixin, WorkspaceStatusReader
 from .todo_source import review_todo_create
 from .runtime import (
     STEERING_NOT_DELIVERED_CODES,
@@ -268,6 +268,7 @@ class ChatHTTPServer(background_api.BackgroundServicesServerMixin, DisconnectSaf
     scan_roots: list[Path]
     limit: int
     selected_goal_id: str | None
+    workspace_status_reader: WorkspaceStatusReader | None = None
     codex_bin: str
     assets_dir: Path
     verbose: bool
@@ -297,6 +298,8 @@ class ChatHTTPServer(background_api.BackgroundServicesServerMixin, DisconnectSaf
         self.private_media_history = PrivateUnsupportedMediaHistory()
 
     def server_close(self) -> None:
+        if self.workspace_status_reader is not None:
+            self.workspace_status_reader.close()
         background_api.close_chat_background_services(self)
         if hasattr(self, "lark_app_setup_manager"):
             self.lark_app_setup_manager.close()
@@ -743,7 +746,7 @@ class ChatRequestHandler(
     def _project_queue_reply_history(self, store: object, session: dict[str, object], rows: list[dict[str, object]]) -> list[dict[str, object]]:
         return project_private_reply_history(store, session, rows)
 
-    def _render_history(self, session_id, session, selection, bindings):
+    def _render_history(self, session_id, session, selection, bindings, *, managed_open=False):
         store = self.server.chat_store
         media = self.server.private_media_history
         scoped = selection["turn_id"] is not None or selection["report_message_id"] is not None
@@ -753,7 +756,8 @@ class ChatRequestHandler(
             registry=self.server.registry_path, selection=selection,
             project_history_messages=(lambda messages: media.insert(messages, markers)) if markers else None,
             project_page=lambda rows, source: project_native_turn_feedback(
-                rows, session_id, store=store, controller=self.server.runtime_controller, source=source),
+                rows, session_id, store=store, controller=self.server.runtime_controller, source=source,
+                session=session if managed_open else None),
             project_provider=lambda rows: self._link_history_images(
                 session_id, session, selection, project_private_reply_history(store, session, rows)))
         if "session" in payload:
@@ -795,7 +799,7 @@ class ChatRequestHandler(
                 return self._send_json({"ok": True, "session_id": session_id, "unchanged_manager_tail": marker.digest})
             if known and not marker and directory is None and session.get("steward_context"):
                 return self._send_error("Manager conversation changed.", status=409)
-            payload = self._render_history(session_id, session, selection, bindings)
+            payload = self._render_history(session_id, session, selection, bindings, managed_open=managed_open is not None)
             if receipts:
                 if (session.get("session_mode") != "managed_runtime" or not session.get("managed_agent_id")
                         or any(session.get(k) != payload["session"].get(k) for k in
@@ -909,11 +913,15 @@ class ChatRequestHandler(
             }
         )
 
+    @effect_runtime_request_scope()
     def _turn_events(self, session_id: str, turn_id: str) -> None:
         from ..presentation.codex_activity import public_activity_event
 
         self.server.runtime_controller.recover_exited_turn(session_id, turn_id)
-        initial_turn = self.server.chat_store.load_turn(session_id, turn_id)
+        store = self.server.chat_store
+        path = store._turn_path(session_id, turn_id)
+        revision = store._event_revision(path)
+        initial_turn = store.load_turn(session_id, turn_id)
         if initial_turn is None:
             self._send_error("chat turn was not found", status=404)
             return
@@ -938,7 +946,7 @@ class ChatRequestHandler(
         if not send_http_response(self):
             return
         cursor = str(last_event_id or "0")
-        heartbeat_at = time.monotonic()
+        heartbeat_at = checked_at = time.monotonic()
         turn = initial_turn
         recovered_terminal = initial_turn.get("status") in TERMINAL_EVENT_BY_TURN_STATE
         try:
@@ -970,10 +978,16 @@ class ChatRequestHandler(
                 if terminal_kind and not events:
                     self.close_connection = True
                     break
-                turn = self.server.chat_store.load_turn(session_id, turn_id)
-                if turn is None:
-                    self.close_connection = True
-                    break
+                # Tail events every tick. A quiet stream need not fetch the whole
+                # Turn 20 times per second. Bound reuse even on coarse filesystems.
+                current = store._event_revision(path)
+                if (current is None or current != revision or time.monotonic() - checked_at >= 1
+                        or any(event["kind"] in TERMINAL_EVENT_KINDS for event in events)):
+                    revision, checked_at = current, time.monotonic()
+                    turn = store.load_turn(session_id, turn_id)
+                    if turn is None:
+                        self.close_connection = True
+                        break
                 if time.monotonic() - heartbeat_at >= 15.0:
                     heartbeat = json.dumps({"kind": "heartbeat", "created_at": time.time()})
                     self.wfile.write(f"event: heartbeat\ndata: {heartbeat}\n\n".encode("utf-8"))
@@ -1718,6 +1732,8 @@ def serve_chat(
     server.scan_roots = resolved_scan_roots
     server.limit = limit
     server.selected_goal_id = goal_id
+    if goal_id is None:
+        server.workspace_status_reader = WorkspaceStatusReader()
     server.codex_bin = codex_bin
     server.assets_dir = resolved_assets
     server.verbose = verbose

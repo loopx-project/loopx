@@ -24,15 +24,17 @@ import { ModelConfirmationError, type McpServer, type Session, type SessionFork,
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { isStrippedOarSecretKey } from "./runtime_loader.ts";
 
-// OAR rejects a model setter when ACP returns no selectors, even if the
-// original thread can report its current settings. Only this pre-prompt
-// failure permits readback without setters on the same thread.
-export function resumeReadbackOptions(runtimeId: string, options: SessionOptions, error: unknown): SessionOptions {
+// A missing catalog can recover with a different default. Keep the original
+// selectors until ACP reports the requested model. Only then can a menu-less
+// session use readback alone, still subject to live model and effort checks.
+export function resumeSelectionOptions(
+  runtimeId: string, options: SessionOptions, error: unknown, retries: number,
+): SessionOptions {
   if (runtimeId !== "antigravity" || !options.resume || options.fork || !options.model ||
       !(error instanceof ModelConfirmationError) || error.requested !== options.model ||
-      error.catalogSelectorIds?.length !== 0 || (error.reported !== null && error.reported !== options.model)) {
-    throw error;
-  }
+      error.catalogSelectorIds?.length !== 0) throw error;
+  if (error.reported === null && retries < 2) return options;
+  if (error.reported !== options.model) throw error;
   const { model: _model, effort: _effort, ...resume } = options;
   return resume;
 }

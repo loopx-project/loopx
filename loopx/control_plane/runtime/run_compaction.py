@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from enum import Enum
 from pathlib import Path
@@ -152,11 +153,73 @@ def compact_replan_ack_feedback(run: dict[str, Any]) -> dict[str, Any] | None:
     return _call_policy("compact_replan_ack_feedback", {"run": _wire_value(run)})
 
 
+def _needs_projection(run: dict[str, Any]) -> bool:
+    return run.get("classification") == "quota_monitor_poll" or any(
+        isinstance(run.get(key), dict)
+        for key in (
+            "vision_checkpoint", "autonomous_replan_noop", "human_reward", "operator_gate",
+            "operator_gate_resume_contract", "controller_readiness",
+        )
+    )
+
+
+_MAX_BATCH_ROWS = 8
+_MAX_BATCH_BYTES = 64 * 1024
+
+
+def project_run_fields(
+    runs: list[dict[str, Any]], priority: tuple[str, ...],
+) -> list[dict[str, Any] | None]:
+    """Batch only the runs already crossing the boundary. Preserve sparse positions."""
+    projected: list[dict[str, Any] | None] = [None] * len(runs)
+    pending: list[tuple[int, dict[str, Any]]] = []
+
+    def flush() -> None:
+        if len(pending) == 1:
+            index, row = pending[0]
+            projected[index] = _call_policy("compact_run_fields", {"run": row, "lifecycle_priority": priority})
+        else:
+            result = _call_policy("compact_run_batch", {
+                "runs": [row for _, row in pending], "lifecycle_priority": priority,
+            })
+            items = result.get("items") if result else None
+            if not isinstance(items, list) or len(items) != len(pending):
+                raise RuntimeError("Incomplete compact run batch")
+            for (index, _), fields in zip(pending, items, strict=True):
+                projected[index] = fields
+        for index, _ in pending:
+            item = projected[index]
+            if not isinstance(item, dict) or not isinstance(item.get("lifecycle_flags"), list) or not isinstance(
+                item.get("lifecycle_phase"), str
+            ):
+                raise RuntimeError("Invalid compact run fields")
+        pending.clear()
+
+    size = 0
+    for index, run in enumerate(runs):
+        if not _needs_projection(run):
+            continue
+        row = _wire_value(run)
+        # Limit work per dispatch. An individually large run still uses the
+        # existing single-record snapshot transport, without combining it.
+        length = 0
+        if len(runs) > 1:
+            length = len(json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        if pending and (len(pending) == _MAX_BATCH_ROWS or size + length > _MAX_BATCH_BYTES):
+            flush()
+            size = 0
+        pending.append((index, row))
+        size += length
+    if pending:
+        flush()
+    return projected
+
+
 def compact_run_base(
     run: dict[str, Any],
     *,
     run_compact_fields: tuple[str, ...],
-    lifecycle_priority: tuple[str, ...],
+    fields: dict[str, Any] | None,
     run_lifecycle_flags: LifecycleFlags,
     primary_lifecycle_phase: PrimaryLifecyclePhase,
     compact_autonomous_replan_ack: RunProjection,
@@ -165,20 +228,7 @@ def compact_run_base(
     max_subagent_activity_items: int,
 ) -> dict[str, Any]:
     compact = {field: run[field] for field in run_compact_fields if field in run}
-    # Keep sparse records local. When the run already crosses the boundary,
-    # the TypeScript owner projects its Vision together with the other fields.
-    if run.get("classification") == "quota_monitor_poll" or any(
-        isinstance(run.get(key), dict)
-        for key in (
-            "vision_checkpoint", "autonomous_replan_noop", "human_reward", "operator_gate",
-            "operator_gate_resume_contract", "controller_readiness",
-        )
-    ):
-        fields = _call_policy("compact_run_fields", {"run": _wire_value(run), "lifecycle_priority": lifecycle_priority})
-        if fields is None or not isinstance(fields.get("lifecycle_flags"), list) or not isinstance(
-            fields.get("lifecycle_phase"), str
-        ):
-            raise RuntimeError("Invalid compact run fields")
+    if fields is not None:
         # Recorded lifecycle values take precedence independently, including null.
         for key, value in fields.items():
             compact.setdefault(key, value)

@@ -28,6 +28,18 @@ export function approvalReason(kind: unknown, fallback: GoalGateReasonCode = 'to
 }
 
 export type GateDecision = 'approve' | 'defer' | 'reject' | 'answer' | 'cancel';
+export type GoalInlineTurnSource = 'co_create' | 'auto_turn';
+export type GoalInlineTurnStatus =
+  | 'running' | 'queued' | 'completed' | 'verified' | 'repair_required' | 'replan_required'
+  | 'needs_user' | 'paused' | 'idle' | 'user_intervened' | 'cancelled' | 'failed';
+export type GoalInlineTurnGateKind = 'task_plan' | 'tool_approval' | 'input_request' | 'core_proposal';
+
+export interface GoalInlineTurnArtifact {
+  label: string;
+  href?: string;
+  kind?: 'pr' | 'file' | 'link' | 'test' | 'screenshot';
+}
+
 export interface GoalInlineTurnsCoverage {
   scope: 'goal' | 'conversation';
   bounded: boolean;
@@ -40,7 +52,7 @@ export interface GoalInlineTurnsCoverage {
 export interface GoalInlineTurnGate {
   gateId: string;
   prompt: string;
-  kind: 'task_plan' | 'tool_approval' | 'input_request' | 'core_proposal';
+  kind: GoalInlineTurnGateKind;
   supportedActions: GateDecision[];
   questions?: UserQuestion[];
   approvalDeferred?: boolean;
@@ -51,9 +63,9 @@ export interface GoalInlineTurnGate {
 export interface GoalInlineTurnItem {
   id: string;
   turnNumber: number;
-  source: 'co_create' | 'auto_turn';
+  source: GoalInlineTurnSource;
   title: string;
-  status: 'running' | 'queued' | 'completed' | 'verified' | 'repair_required' | 'replan_required' | 'needs_user' | 'paused' | 'idle' | 'user_intervened' | 'cancelled' | 'failed';
+  status: GoalInlineTurnStatus;
   startedAt: string;
   updatedAt: string;
   elapsedMs: number | null;
@@ -65,7 +77,7 @@ export interface GoalInlineTurnItem {
   evidenceSummary?: string | null;
   progressRecovered?: true;
   progressRecoveryPhase?: 'durable_writeback' | 'quota_spend' | 'scheduler_apply';
-  artifacts?: { label: string; href?: string; kind?: 'pr' | 'file' | 'link' | 'test' | 'screenshot' }[];
+  artifacts?: GoalInlineTurnArtifact[];
   verifyNodeLabel?: string | null;
   gate?: GoalInlineTurnGate | null;
   threadId?: string | null;

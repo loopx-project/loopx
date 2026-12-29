@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 import errno
+import json
 import select
 import socket
 import subprocess
 import threading
+import zlib
 from collections.abc import Callable
+from functools import lru_cache
+from multiprocessing import get_context
+from multiprocessing.connection import Connection
+from multiprocessing.process import BaseProcess
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from ..capabilities.native_chat.project_context import goal_runtime_root_override
-from ..chat import redact_local_paths
+from ..presentation.local_path_redaction import local_path_redactor, redact_local_paths
 from .goal_subagent_api import goal_subagent_configuration_enabled
 from .workspace_directory import workspace_goal_directory
 from ..codex_app_thread_activity import (
@@ -124,23 +130,23 @@ def _discovery_registry(registry_path: Path) -> dict[str, Any]:
 
 def _redact_json_value(value: Any, *, protected_paths: list[Path]) -> Any:
     """Redact local paths per string/key without corrupting JSON escapes."""
-    if isinstance(value, str):
-        return redact_local_paths(value, protected_paths=protected_paths)
-    if isinstance(value, (list, tuple)):
-        return [
-            _redact_json_value(item, protected_paths=protected_paths)
-            for item in value
-        ]
-    if isinstance(value, dict):
-        return {
-            (
-                redact_local_paths(key, protected_paths=protected_paths)
-                if isinstance(key, str)
-                else key
-            ): _redact_json_value(item, protected_paths=protected_paths)
-            for key, item in value.items()
-        }
-    return value
+    # Keys repeat across thousands of rows. Never share their values across
+    # requests or protection scopes.
+    redact = lru_cache(maxsize=512)(local_path_redactor(protected_paths))
+
+    def visit(item: Any) -> Any:
+        if isinstance(item, str):
+            return redact(item)
+        if isinstance(item, (list, tuple)):
+            return [visit(child) for child in item]
+        if isinstance(item, dict):
+            return {
+                (redact(key) if isinstance(key, str) else key): visit(child)
+                for key, child in item.items()
+            }
+        return item
+
+    return visit(value)
 
 
 def _discovery_contract(registry_path: Path) -> dict[str, Any]:
@@ -162,6 +168,111 @@ def _discovery_contract(registry_path: Path) -> dict[str, Any]:
         "warnings": warnings,
         "checks": [],
     }
+
+
+def _workspace_projection(options: dict[str, Any]) -> tuple[str | bytes | None, bool]:
+    # Exceptions from providers may require keyword-only constructors or
+    # contain local state. Pass only the refusal distinguished by this route.
+    try:
+        text = json.dumps(collect_status(**options), ensure_ascii=False, separators=(",", ":"))
+        # Large pipe replies yield the interpreter lock on each partial read.
+        # Compress in the isolated worker so a busy Chat process needs fewer
+        # wakeups. The HTTP response and the typed refusal stay unchanged.
+        if len(text) >= 64 * 1024:
+            packed = zlib.compress(text.encode("utf-8", "surrogatepass"), level=1)
+            if len(packed) < len(text):
+                return packed, False
+        return text, False
+    except LocalCoordinationAuthorityUnavailable as exc:
+        return None, exc.code == "canonical_authority_required"
+    except Exception:
+        return None, False
+
+
+def _serve_workspace(pipe: Connection) -> None:
+    from ..control_plane.runtime.run_index_source import workspace_history_sources
+
+    workspace_history_sources.set({})
+    with pipe:
+        while True:
+            try:
+                options = pipe.recv()
+            except EOFError:
+                return
+            pipe.send(_workspace_projection(options))
+
+
+class WorkspaceStatusReader:
+    """Keep history decoding off the Chat interpreter without caching results."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._workers: dict[Connection, BaseProcess] = {}
+        self._idle: list[Connection] = []
+        self._closed = False
+
+    def _acquire(self) -> Connection:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Workspace reader closed")
+            if self._idle:
+                return self._idle.pop()
+            # Permit a second fresh read after a stalled producer. Never
+            # queue more history scans behind two blocked sources.
+            if len(self._workers) >= 2:
+                raise RuntimeError("Workspace readers busy")
+            context = get_context("spawn")
+            pipe, child = context.Pipe()
+            process = context.Process(target=_serve_workspace, args=(child,), daemon=True)
+            try:
+                process.start()
+            except BaseException:
+                pipe.close()
+                raise
+            finally:
+                child.close()
+            self._workers[pipe] = process
+            return pipe
+
+    def __call__(self, **options: Any) -> dict[str, Any]:
+        pipe = self._acquire()
+        try:
+            pipe.send(options)
+            result, upgrade = pipe.recv()
+        except BaseException:
+            with self._lock:
+                process = self._workers.pop(pipe, None)
+            if process is not None:
+                self._stop(pipe, process)
+            raise
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Workspace reader closed")
+            self._idle.append(pipe)
+        if upgrade:
+            raise LocalCoordinationAuthorityUnavailable(
+                "Storage upgrade required", code="canonical_authority_required", payload={},
+            )
+        if result is None:
+            raise RuntimeError("Workspace projection failed")
+        if isinstance(result, bytes):
+            result = zlib.decompress(result).decode("utf-8", "surrogatepass")
+        return json.loads(result)
+
+    @staticmethod
+    def _stop(pipe: Connection, process: BaseProcess) -> None:
+        if process.is_alive():
+            process.terminate()
+        process.join()
+        pipe.close()
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            workers, self._workers = self._workers, {}
+            self._idle.clear()
+        for pipe, process in workers.items():
+            self._stop(pipe, process)
 
 
 _STATUS_SLOTS_LOCK = threading.Lock()
@@ -458,7 +569,8 @@ class ChatStatusRequestMixin(StatusSurfaceRequestMixin):
 
             def produce() -> tuple[int, dict[str, Any]]:
                 status_runtime_root = goal_read_runtime_root(self.server) if workspace else scoped_root
-                projection = linked if linked is not None else collect_status(
+                collect = getattr(self.server, "workspace_status_reader", None) if workspace else None
+                projection = linked if linked is not None else (collect or collect_status)(
                     registry_path=self.server.registry_path,
                     # The Chat service already starts on an absent registry as an
                     # empty workspace (serve_chat); its status reports the same

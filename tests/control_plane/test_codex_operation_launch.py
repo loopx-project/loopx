@@ -13,8 +13,6 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
-
 from loopx.chat.agent import CodexChatAgentSession
 from loopx.cli import main as cli_main
 from loopx.control_plane.effect_runtime import EffectRuntimeStartupError
@@ -26,6 +24,8 @@ from loopx.global_registry import sync_project_registry_to_global
 from tests.test_codex_operation_host import FAKE_SERVER
 from tests.test_loopx_turn_codex_cli import _fake_codex, _request, _session_files
 from tests.test_loopx_turn_driver import _write_live_fixture
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def _fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str):
@@ -357,7 +357,7 @@ def test_running_operation_stop_waits_for_owned_native_terminal(
     ("operation", "peer-remove"), ("ordinary", "peer-remove"),
     ("operation", "mirror-peer-add"),
     ("operation", "title"), ("ordinary", "title"), ("operation", "mirror-title"),
-    ("ordinary", "display_name"),
+    ("ordinary", "display_name"), ("ordinary", "draft"), ("operation", "mirror-draft"),
 ])
 def test_running_codex_turn_survives_non_authority_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, transport: str, change: str,
@@ -437,6 +437,15 @@ def test_running_codex_turn_survives_non_authority_change(
                                         "--registered-agent", "other-agent")
             elif change == "peer-remove":
                 _configure_fixture_goal(registry, runtime, "--registered-agent", "codex-fixture")
+            elif change.endswith("draft"):
+                from loopx.authority import register_authority_source
+
+                register_authority_source(
+                    registry_path=registry, goal_id="loopx-turn-fixture", source_id="draft", source_ref=None,
+                    source_kind="doc", role="proposal", freshness="current", owner_status="proposed",
+                    gate_status="owner_review_pending", boundary="private_redacted", revision="1",
+                    conflict_rule="Await owner review.", topic="notes", dry_run=False,
+                )
             elif edits_presentation:
                 with project_registry_transaction(registry, operation="fixture_rename_goal") as transaction:
                     changed = transaction.payload_copy()

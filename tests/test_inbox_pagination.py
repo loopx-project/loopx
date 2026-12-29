@@ -12,7 +12,6 @@ import sys
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
@@ -22,6 +21,8 @@ from loopx.control_plane.collaboration.peers import read_inbox, request
 from loopx.control_plane.content_digest import BARE_SHA256_PATTERN
 from loopx.control_plane.goals.activation import GoalActivationState, build_goal_activation
 from scripts.convert_peer_mailbox import convert
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.fixture

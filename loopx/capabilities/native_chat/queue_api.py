@@ -60,7 +60,10 @@ class ChatQueueRequestMixin:
                 ):
                     result = service.configure_continuation(session_id, **body)
                 else:
-                    if "if_session_updated_at" in body:
+                    if "owner_wake" in body:
+                        if set(body) != {"agent_id", "operation_id", "owner_wake"} or body["owner_wake"] is not True:
+                            raise ValueError("invalid managed recheck")
+                    elif "if_session_updated_at" in body:
                         if (set(body) != {"agent_id", "operation_id", "if_session_updated_at"}
                                 or not isinstance(body["if_session_updated_at"], str)
                                 or not body["if_session_updated_at"].strip()):
@@ -69,7 +72,7 @@ class ChatQueueRequestMixin:
                         raise ValueError("unsupported managed Turn arguments")
                     if "todo_id" in body and body["todo_id"] is None:
                         del body["todo_id"]
-                    submit = service.advance if set(body) == {"agent_id", "operation_id"} else service.submit
+                    submit = service.advance if set(body) - {"owner_wake"} == {"agent_id", "operation_id"} else service.submit
                     turn, created = submit(session_id, **body)
                     self._send_json({"ok": True, "session_id": session_id,
                         "turn": public_chat_turn(turn), "created": created}, status=202)

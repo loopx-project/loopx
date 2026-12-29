@@ -119,7 +119,7 @@ async function makeControllerHarness(dir = mkdtempSync(join(tmpdir(), 'wsr-ctrl-
       );
   };
 
-  const runMainCli = async (mainThreadId: string, args: string[], extraEnv: Record<string, string> = {}) => {
+  const runMainCli = async <T = WorkerSessionRetrievalResponse>(mainThreadId: string, args: string[], extraEnv: Record<string, string> = {}) => {
     const mainEnv = ledger.mainConversationEnvironment(mainThreadId);
     assert.ok(mainEnv, `expected main conversation env for ${mainThreadId}`);
     const env = {
@@ -129,7 +129,7 @@ async function makeControllerHarness(dir = mkdtempSync(join(tmpdir(), 'wsr-ctrl-
       LOOPX_NODE_BIN: process.execPath,
     };
     const { stdout } = await execFileAsync(cliBin, args, { env, encoding: 'utf8' });
-    return JSON.parse(stdout) as WorkerSessionRetrievalResponse;
+    return JSON.parse(stdout) as T;
   };
 
   const runHandoverCli = async (ownerThreadId: string, args: string[], extraEnv: Record<string, string> = {}) => {
@@ -351,6 +351,20 @@ test('Controller -> Worker retrieval enforces preview-first, Goal scope isolatio
     ]);
     assert.equal(searched.receipt.status, 'completed');
     assert.equal(searched.context.hits?.[0]?.turn_id, 'turn-a1');
+
+    const miss = await h.runMainCli('goal-a-main', [
+      'session', 'search', '--session-ref', sessRef!, '--query', 'lease_epoch absent_literal_987', '--execute',
+    ]);
+    const compactMiss = await h.runMainCli('goal-a-main', [
+      'session', 'search', '--session-ref', sessRef!, '--query', 'lease_epoch absent_literal_987', '--execute', '--compact',
+    ]);
+    assert.equal(compactMiss.receipt.reason_code, 'no_matches');
+    assert.equal(compactMiss.receipt.coverage_state, 'partial');
+    assert.equal(miss.receipt.status, 'empty');
+    assert.equal(miss.receipt.reason_code, 'no_matches');
+    assert.equal(miss.receipt.coverage_state, 'partial');
+    assert.equal(miss.context.coverage_state, 'partial');
+    assert.equal(miss.receipt.result_count, 0);
 
     const timeline = await h.runMainCli('goal-a-main', ['session', 'timeline', '--session-ref', sessRef!, '--limit', '5', '--execute']);
     assert.equal(timeline.context.timeline?.length, 1);
@@ -824,6 +838,17 @@ test('default-off preserves baseline Workbench SQLite schema and Goal main promp
 
     const enabledExec = await h.runMainCli('goal-off-main', ['session', 'search', 'alpha', '--query', 'ERR_DEFAULT_OFF_PROBE', '--execute']);
     assert.equal(enabledExec.receipt.status, 'completed');
+    const args = ['session', 'search', 'alpha', '--query', 'ERR_DEFAULT_OFF_PROBE'];
+    await assert.rejects(h.runMainCli('goal-off-main', [...args, '--compact']), /requires worker or peer/);
+    await assert.rejects(h.runMainCli('goal-off-main', [...args, '--execute', '--compact', '--compact']), /once/);
+    const compact = await h.runMainCli<Pick<WorkerSessionRetrievalResponse['context'], 'advisory_only' | 'grants_new_action_authority' | 'hits'>>(
+      'goal-off-main', [...args, '--execute', '--compact'],
+    );
+    assert.equal(compact.advisory_only, true);
+    assert.equal(compact.grants_new_action_authority, false);
+    assert.equal(compact.hits?.[0]?.event_ref, enabledExec.context.hits?.[0]?.event_ref);
+    assert.equal(compact.hits?.[0]?.snippet, enabledExec.context.hits?.[0]?.snippet);
+    assert.ok(JSON.stringify(compact).length < JSON.stringify(enabledExec).length);
     assert.equal(enabledExec.context.hits?.[0]?.turn_id, 'turn-1');
     assert.deepEqual(retrievalTables(), [
       'worker_session_retrieval_turns',
@@ -1551,6 +1576,38 @@ test('long streamed message.delta + message.replace indexes authoritative text a
   } finally {
     await stack.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('timeline keeps a pytest comparison on its own log read without inferring a failed command', async () => {
+  const h = await makeControllerHarness();
+  try {
+    h.bindGoalMain('main', 'g', 'Goal');
+    createThreadRow(h.store, 'worker', h.cwd, 'worker');
+    h.registerWorkerTask({ taskId: 'job', goalId: 'g', parentThreadId: 'main', workerThreadId: 'worker', title: 'job' });
+    const log = (id: string, output: string, isTier3Dump = false) =>
+      appendTurnEvents(h.store, 'worker', id, {
+        ask: 'Inspect test logs',
+        tools: [{ name: 'shell', command: 'cat report', exitCode: 0, output, isTier3Dump }],
+      });
+    const header = 'Preparing the example project for testing';
+    const source = '>   assert total == expected';
+    const comparison = 'E   assert 17 == 23';
+    log('detail', [header, 'fixtures', 'setup', source, comparison].join('\n'));
+    log('summary', 'FAILED tests/test_total.py::test_sum');
+    log('source', [header, source].join('\n'));
+    log('unrelated', [header, comparison].join('\n'));
+    log('dump', [header, source, comparison].join('\n'), true);
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
+    const result = await h.runMainCli('main', ['session', 'timeline', 'worker', '--execute']);
+    const turns = new Map(result.context.timeline?.map(item => [item.turn_id, item]));
+    assert.equal(turns.get('detail')?.compact_summary, comparison);
+    assert.equal(turns.get('detail')?.has_error, false);
+    assert.equal(turns.get('summary')?.compact_summary, 'FAILED tests/test_total.py::test_sum');
+    for (const id of ['source', 'unrelated']) assert.equal(turns.get(id)?.compact_summary, header);
+    assert.doesNotMatch(turns.get('dump')!.compact_summary, /17 == 23/);
+  } finally {
+    await h.close();
   }
 });
 
@@ -2485,6 +2542,10 @@ test('promptMode decouples off, gated, and passive Goal prompt hints from backen
     process.env.LOOPX_WORKBENCH_SESSION_RETRIEVAL_PROMPT = 'passive';
     const passiveText = await h.loopx.context('goal-retry');
     assert.match(passiveText, /loopx-context session locate/);
+    assert.doesNotMatch(passiveText, /--scope peers/);
+    assert.match(await h.loopx.context('goal-main'), /--scope peers --execute/);
+    assert.match(passiveText, /--binding-ref/);
+    assert.doesNotMatch(passiveText, /--scope handover/);
     process.env.LOOPX_WORKBENCH_SESSION_RETRIEVAL_PROMPT = 'invalid_mode';
     assert.equal(h.manager.references.sessionRetrievalPromptMode(), 'off');
     assert.ok(!(await h.loopx.context('goal-main')).includes('loopx-context session'));

@@ -622,7 +622,7 @@ def test_codex_chat_abandoned_open_releases_only_its_allocated_session(tmp_path,
 
         def open_session(self, params, **kwargs):
             assert params["cancelOpenOnDisconnect"] is True
-            assert kwargs["timeout"] >= 30.0
+            assert kwargs["timeout"] is None
             assert kwargs["client_environment"] is not None
             self.opened_key = params["sessionKey"]
             self.live.add(self.opened_key)

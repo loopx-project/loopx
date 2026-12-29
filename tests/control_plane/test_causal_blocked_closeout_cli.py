@@ -7,8 +7,6 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
-
 from canonical_authority_fixture import initialize_canonical_authority, read_fixture_todos
 from loopx.cli import main as cli_main
 from test_quota_settlement_cli import (
@@ -18,6 +16,8 @@ from test_quota_settlement_cli import (
 )
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 MONITOR_ID = "todo_causal_monitor"
 

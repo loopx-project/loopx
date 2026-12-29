@@ -5,10 +5,14 @@ import {join} from "node:path";
 import test from "node:test";
 
 import {
+  decodeTaskLeaseAuthority,
   executeTaskLeaseAcquire,
+  normalizeAgent,
+  normalizeOwner,
   normalizeTtl,
   TASK_LEASE_ACQUIRE_REQUEST_SCHEMA_VERSION,
 } from "../../loopx/control_plane/work_items/task_lease_acquire.ts";
+import {normalizeTodoAgent} from "../../loopx/control_plane/coordination/todo_agents.ts";
 import {TASK_LEASE_CANONICAL_ACQUIRE_REQUEST_SCHEMA} from "../../loopx/control_plane/coordination/coordination_state_contract.generated.ts";
 
 test("omitted task lease TTL is three hours while explicit bounds remain unchanged", () => {
@@ -16,6 +20,49 @@ test("omitted task lease TTL is three hours while explicit bounds remain unchang
   assert.equal(normalizeTtl(null), 10800);
   for (const seconds of [1, 600, 2700, 86400]) assert.equal(normalizeTtl(seconds), seconds);
   for (const seconds of [0, -1, 86401]) assert.throws(() => normalizeTtl(seconds));
+});
+
+test("lease agent identity folds Python whitespace the same way as Todo claim", () => {
+  const variants = [
+    "Agent A",
+    "Agent\tA",
+    "Agent\u0085A",
+    "Agent\u001cA",
+    "Agent\u001dA",
+    "Agent\u001eA",
+    "Agent\u001fA",
+    "Agent\u00a0A",
+    "\u0085 Agent \t A \u001c ",
+  ];
+  for (const variant of variants) {
+    assert.equal(normalizeTodoAgent(variant, "claimed_by"), "agent-a");
+    assert.equal(normalizeAgent(variant), "agent-a");
+    assert.equal(normalizeOwner(variant), "agent-a");
+  }
+  assert.equal(normalizeAgent("\ufeffAgent A"), null);
+  assert.throws(() => normalizeOwner("\ufeffAgent A"));
+});
+
+test("lease authority keeps a registered agent whose id used Python whitespace", () => {
+  const authority = decodeTaskLeaseAuthority({
+    source_receipts: [{
+      source_id: "registry",
+      path: "registry.json",
+      state: "file",
+      sha256: "a".repeat(64),
+    }],
+    handoff_mode: "hard_lease",
+    registered_agent_candidates: [["Agent\u0085A"]],
+    todos: [{
+      todo_id: "todo_target",
+      status: "open",
+      claimed_by: "Agent\u0085A",
+      excluded_agents: ["Agent\u001cB"],
+    }],
+  });
+  assert.deepEqual(authority.registered_agents, ["agent-a"]);
+  assert.equal(authority.todos.get("todo_target")?.claimed_by, "agent-a");
+  assert.deepEqual(authority.todos.get("todo_target")?.excluded_agents, ["agent-b"]);
 });
 
 function request(runtimeRoot: string, schemaVersion: string) {

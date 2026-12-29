@@ -1556,10 +1556,17 @@ the diff, and matching `risk_notes` entries prefixed
 `fast_lane` rows stay byte-for-byte unchanged even when the option is enabled.
 The checklist never changes lane thresholds or routing and adds no blocking
 gate. `loopx/control_plane/capabilities/pr_review_approval_closeout.ts` owns
-the checklist text; `loopx/capabilities/pr_review_queue/approval_closeout.py`
-requires the exact four distinct canonical ids, exact `id`/`label`/`instruction`
-fields, and non-empty strings before `loopx/pr_review.py` maps items into
-`risk_notes`.
+the checklist text and risk-lane routing: hard redlines (`exceeds_fast_lane_*`,
+`touches_redline_surface`, `architecture_bloat_pure_additive`) and verified
+current-head `Review-Escalation: gpt|maintainer` markers route to `slow_lane`,
+while module overlaps (`in_flight_module_collision`) remain advisory signals
+(`advisory_reasons`, `in_flight_overlaps`, `[P1 In-Flight Overlap]`) with
+explicit `overlap_observation_status` (`observed`, `incomplete_queue`, or
+`unobserved_target_query`) so primary lane ownership stays invariant across
+full-queue, paginated, and exact-target queries.
+`loopx/capabilities/pr_review_queue/approval_closeout.py` requires the exact
+four distinct canonical ids, exact `id`/`label`/`instruction` fields, and
+non-empty strings before `loopx/pr_review.py` maps items into `risk_notes`.
 
 ## Configure CI waiting / 配置是否等待 CI
 

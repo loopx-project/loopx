@@ -23,16 +23,8 @@ const PICTURE = /\.(png|jpe?g|gif|webp|svg)$/i;
  */
 export function relativePicture(markdownPath: string, src: string | undefined): string | null {
   if (!src) return null;
-  const path = resolveRelative(parentDir(markdownPath), decodeSafely(src));
+  const path = resolveRelative(parentDir(markdownPath), src);
   return path && PICTURE.test(path) ? path : null;
-}
-
-function decodeSafely(src: string): string {
-  try {
-    return decodeURI(src);
-  } catch {
-    return src;
-  }
 }
 
 /** The hash on disk now, when a save was refused because the file changed under it. */

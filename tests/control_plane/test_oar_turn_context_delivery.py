@@ -21,7 +21,6 @@ from typing import Any
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
 from tests.control_plane.canonical_authority_fixture import (
@@ -42,6 +41,8 @@ from loopx.control_plane.turn_driver.oar_turn_host import (
     oar_turn_session_file, run_oar_turn_host,
 )
 from loopx.hosts.oar_client import OarHostError
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 CANDIDATE = {

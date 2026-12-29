@@ -134,13 +134,56 @@ test('one explicit full access selection submits once and closes before readback
   act(() => ui.unmount());
 });
 
-test('a running turn shows the wait hint and disables every switching row', async () => {
-  const busy = { ...source, status: 'busy', activeTurnId: 'turn-1' };
-  const ui = create(shield(busy));
-  await openShield(ui);
-  assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.switch.waitAccess')));
-  for (const row of ui.root.findAllByProps({ role: 'menuitemradio' })) assert.equal(row.props.disabled, true);
-  act(() => ui.unmount());
+for (const [index, mode] of [[0, 'read_only'], [2, 'unrestricted_explicit']] as const) {
+  test('running permission draft survives closing, then requires idle confirmation: ' + mode, async ctx => {
+    const post = ctx.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true, session: receipt(mode) }));
+    const onRead = ctx.mock.fn();
+    const busy = { ...source, status: 'busy', activeTurnId: 'turn-1' };
+    const ui = create(shield(busy, onRead));
+    const trigger = await openShield(ui);
+    const rows = () => ui.root.findAllByProps({ role: 'menuitemradio' });
+    const save = () => ui.root.findByProps({ 'data-testid': 'confirm-permission' });
+    assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.switch.waitAccess')));
+    assert.ok(!rows()[index].props.disabled);
+    act(() => rows()[index].props.onClick());
+    assert.equal(rows()[index].props['aria-checked'], true);
+    assert.equal(save().props.disabled, true);
+    act(() => save().props.onClick());
+    act(() => ui.update(shield({ ...busy, updatedAt: '2025-03-04T13:21:30Z' }, onRead)));
+    act(() => trigger.props.onClick());
+    const idle = { ...source, updatedAt: '2025-03-04T13:21:54Z' };
+    act(() => ui.update(shield(idle, onRead)));
+    await openShield(ui);
+    assert.equal(rows()[index].props['aria-checked'], true);
+    assert.equal(save().props.disabled, false);
+    assert.equal(post.mock.callCount(), 0);
+    await act(async () => { save().props.onClick(); await tick(); });
+    assert.equal(post.mock.callCount(), 1);
+    const init = (post.mock.calls[0].arguments as unknown as [string, RequestInit])[1];
+    const body = JSON.parse(String(init.body));
+    assert.equal(body.if_session_updated_at, idle.updatedAt);
+    assert.equal(body.if_permission_mode, mode);
+    assert.equal(body.confirm_unrestricted, index === 2);
+    assert.equal(onRead.mock.callCount(), 1);
+    act(() => ui.unmount());
+  });
+}
+
+test('a busy draft cannot follow another binding or a second idle revision', async ctx => {
+  const post = ctx.mock.method(globalThis, 'fetch');
+  for (const drift of [{ updatedAt: '2025-03-04T13:23:00Z' }, { subscriptionSlot: 'other' },
+    { agentId: 'other' }, { instance: 'second' }, { requiredMode: 'read_only' as const }]) {
+    const ui = create(shield({ ...source, status: 'busy' }));
+    await openShield(ui);
+    const rows = () => ui.root.findAllByProps({ role: 'menuitemradio' });
+    act(() => rows()[2].props.onClick());
+    act(() => ui.update(shield(source)));
+    act(() => ui.update(shield({ ...source, ...drift })));
+    assert.ok(rows().every(r => r.props.disabled));
+    assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.switch.changed')));
+    act(() => ui.unmount());
+  }
+  assert.equal(post.mock.callCount(), 0);
 });
 
 test('an external revision change while open shows the changed alert and blocks switching', async () => {

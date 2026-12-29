@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -44,8 +45,8 @@ from loopx.file_lock import LockAcquireTimeoutError, exclusive_file_lock, write_
 
 PYTEST_SUMMARY_SCHEMA_VERSION = EXPECTED_RESULT_SCHEMA_BY_QUALIFICATION["pytest"]
 _STRIPPED_ENV_PREFIXES = ("CODEX_", "LOOPX_", "ANTIGRAVITY_")
-# Local options and plugins can silently deselect tests in both preflight and shards.
-_PYTEST_SELECTION_ENV = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")
+# Local options can deselect tests or strip assertions from imported helpers.
+_PYTEST_EXCLUDED_ENV = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONOPTIMIZE")
 _MAX_DEFAULT_SHARDS = 12
 _MAX_DARWIN_DEFAULT_SHARDS = 8
 _MAX_SHARD_TEMP_BASE_DIR_LEN = 32
@@ -205,6 +206,7 @@ def select_preflight_tests(
             add("tests/test_registry_git_probe.py")
         if rel in {
             "scripts/qualify_release_commit.py",
+            "scripts/ci/release_pytest.py",
             "scripts/qualify-doubao-model-behavior-live.py",
             "loopx/control_plane/testing/release_commit_qualification.py",
             "loopx/control_plane/testing/release_evaluation_gate.py",
@@ -349,8 +351,7 @@ def _isolated_env(
     root: Path,
     *,
     repo_root: Path,
-    python_bin: Path,
-    extra_bin_dirs: Sequence[Path],
+    tool_path: str,
 ) -> dict[str, str]:
     home = root / "home"
     tmp = root / "tmp"
@@ -376,15 +377,12 @@ def _isolated_env(
         key: value
         for key, value in os.environ.items()
         if key != "PYTHONHOME"
-        and key not in _PYTEST_SELECTION_ENV
+        and key not in _PYTEST_EXCLUDED_ENV
         and not key.startswith(_STRIPPED_ENV_PREFIXES)
     }
-    path_parts = [str(python_bin.parent), *(str(item) for item in extra_bin_dirs)]
-    if env.get("PATH"):
-        path_parts.append(env["PATH"])
     env.update(
         {
-            "PATH": os.pathsep.join(path_parts),
+            "PATH": tool_path,
             "PYTHONPATH": str(repo_root),
             "HOME": str(home),
             "USERPROFILE": str(home),
@@ -426,6 +424,38 @@ def _isolated_env(
     return env
 
 
+_SIG_DFL_EXEC_TRAMPOLINE = (
+    "import os, signal, sys; "
+    "signal.signal(signal.SIGINT, signal.SIG_DFL); "
+    "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])"
+)
+
+
+def _command_with_default_sigint(
+    cmd: Sequence[str],
+    *,
+    sigint_handler: Any | None = None,
+    os_name: str | None = None,
+) -> list[str]:
+    """Restore SIGINT=SIG_DFL in POSIX Python children when launched under SIG_IGN.
+
+    Background shells commonly ignore SIGINT, which child processes inherit across
+    exec and which causes SIGINT-sensitive tests to hang until timeout. Using an
+    inline exec trampoline avoids preexec_fn inside ThreadPoolExecutor and leaves
+    interactive runs completely unchanged.
+    """
+    argv = [str(part) for part in cmd]
+    if not argv:
+        return argv
+    effective_os = os.name if os_name is None else os_name
+    if effective_os != "posix":
+        return argv
+    handler = signal.getsignal(signal.SIGINT) if sigint_handler is None else sigint_handler
+    if handler != signal.SIG_IGN:
+        return argv
+    return [argv[0], "-c", _SIG_DFL_EXEC_TRAMPOLINE, *argv[1:]]
+
+
 def _split_inputs(
     repo_root: Path, durations_path: Path | None, *, store_durations: bool,
 ) -> tuple[str, bytes | None]:
@@ -441,20 +471,25 @@ def _split_inputs(
 
 def shard_selection_fingerprint(
     *,
+    python_bin: Path,
+    tool_path: str,
     shards: int,
     split_algorithm: str | None,
     seed: bytes | None,
     extra_pytest_args: Sequence[str],
 ) -> str:
-    """Bind resume to the algorithm and bytes actually supplied to every worker."""
+    """Bind resume to the worker command, search path and frozen partition inputs."""
     return _canonical_sha256(
         {
+            # Keep the launch path: different virtualenvs can symlink the same interpreter.
+            "python": str(python_bin),
+            "path": tool_path,
             "shards": shards,
             "split_algorithm": split_algorithm,
             "durations_sha256": hashlib.sha256(seed).hexdigest() if seed is not None else None,
             "extra_pytest_args": list(extra_pytest_args),
-            # Earlier shards could have run with unrecorded operator filters.
-            "excluded_pytest_env": _PYTEST_SELECTION_ENV,
+            # Invalidate shards run before the current isolation rules.
+            "excluded_pytest_env": _PYTEST_EXCLUDED_ENV,
             "plugin_autoload_disabled": bool(os.environ.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD")),
         }
     )
@@ -525,7 +560,36 @@ def _reusable_shard(
     report = _junit_report(xml_path)
     if not report or report[0] != data.get("junit_sha256") or report[1]["failed_count"]:
         return None
+    if groups > 1 and not _valid_partition(data):
+        return None
     return {**data, "resumed": True, "counts": report[1]}
+
+
+def _valid_partition(row: Mapping[str, Any]) -> bool:
+    part = row.get("partition")
+    if not isinstance(part, dict):
+        return False
+    size, completed = part.get("size"), part.get("completed")
+    return (
+        type(size) is int and size > 0
+        and isinstance(part.get("collection_sha256"), str)
+        and re.fullmatch("[0-9a-f]{64}", part["collection_sha256"]) is not None
+        and isinstance(completed, list) and bool(completed)
+        and all(type(i) is int and 0 <= i < size for i in completed)
+        and row.get("partition_digest") == _canonical_sha256([row["junit_sha256"], part])
+    )
+
+
+def _complete_partition(results: list[dict[str, Any]]) -> bool:
+    # Matching totals alone can hide a duplicate in place of a missing test.
+    if not all(_valid_partition(row) for row in results):
+        return False
+    parts = [row["partition"] for row in results]
+    if len({(part["collection_sha256"], part["size"]) for part in parts}) != 1:
+        return False
+    completed = [i for part in parts for i in part["completed"]]
+    size: int = parts[0]["size"]
+    return len(completed) == len(set(completed)) == size
 
 
 def _reduce_shards(output_dir: Path, results: list[dict[str, Any]]) -> tuple[dict[str, int], bool]:
@@ -569,17 +633,14 @@ def _ensure_chat_bundle(
     repo_root: Path,
     python_bin: Path,
     allow_build: bool,
-    extra_bin_dirs: Sequence[Path] = (),
+    tool_path: str,
 ) -> None:
     """Check source assets before the wave. Only explicit repair may install dependencies."""
     script_path = repo_root / "scripts" / "chat_bundle.py"
     if not script_path.is_file():
         raise RuntimeError(f"chat bundle script not found: {script_path}")
     env = dict(os.environ)
-    prefix_bins = [str(python_bin.parent), *(str(item) for item in extra_bin_dirs)]
-    if env.get("PATH"):
-        prefix_bins.append(env["PATH"])
-    env["PATH"] = os.pathsep.join(prefix_bins)
+    env["PATH"] = tool_path
 
     def run(*args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -617,9 +678,13 @@ class _PytestNamespace:
         self.root = Path(tempfile.mkdtemp(prefix=prefix, dir=_shard_temp_base_dir())).resolve()
         self.remove = not keep_failed
 
-    def command(self, python_bin: Path) -> list[str]:
+    def command(self, python_bin: Path, partition_path: Path | None = None) -> list[str]:
+        entry = ["-m", "pytest"]
+        if partition_path is not None:
+            # Keep the candidate first on PYTHONPATH, never the helper directory.
+            entry = ["-P", str(REPO_ROOT / "scripts/ci/release_pytest.py"), str(partition_path)]
         return [
-            str(python_bin), "-m", "pytest", "-q",
+            str(python_bin), *entry, "-q",
             "-o", "tmp_path_retention_policy=failed",
             "-o", f"cache_dir={self.root / 'pytest-cache'}",
         ]
@@ -646,7 +711,7 @@ def run_preflight(
     repo_root: Path,
     output_dir: Path,
     python_bin: Path,
-    extra_bin_dirs: Sequence[Path],
+    tool_path: str,
     git_ref: str,
     runtime_stopper: Any,
     keep_failed_namespaces: bool = True,
@@ -669,14 +734,15 @@ def run_preflight(
         return receipt
     with _PytestNamespace("lxq-preflight-", keep_failed=keep_failed_namespaces) as attempt:
         root = attempt.root
-        env = _isolated_env(root, repo_root=repo_root, python_bin=python_bin, extra_bin_dirs=extra_bin_dirs)
+        env = _isolated_env(root, repo_root=repo_root, tool_path=tool_path)
         cmd = attempt.command(python_bin)
         cmd.extend(["--junitxml=" + str(root / "report.xml"), *selected])
         start = time.perf_counter()
         try:
             with (output_dir / "preflight.log").open("w", encoding="utf-8") as stream:
                 result = subprocess.run(
-                    cmd, cwd=repo_root, env=env, stdout=stream, stderr=subprocess.STDOUT, check=False
+                    _command_with_default_sigint(cmd),
+                    cwd=repo_root, env=env, stdout=stream, stderr=subprocess.STDOUT, check=False
                 )
         finally:
             attempt.shutdown(runtime_stopper)
@@ -701,7 +767,7 @@ def _run_shard(
     repo_root: Path,
     output_dir: Path,
     python_bin: Path,
-    extra_bin_dirs: Sequence[Path],
+    tool_path: str,
     source: Mapping[str, Any],
     selection_fingerprint: str,
     split_algorithm: str | None,
@@ -738,9 +804,10 @@ def _run_shard(
     xml_path.unlink(missing_ok=True)
     with _PytestNamespace(f"lxq-{group}-", keep_failed=keep_failed_namespaces) as attempt:
         root = attempt.root
-        env = _isolated_env(root, repo_root=repo_root, python_bin=python_bin, extra_bin_dirs=extra_bin_dirs)
+        env = _isolated_env(root, repo_root=repo_root, tool_path=tool_path)
         timings = root / "durations.json"
-        cmd = attempt.command(python_bin)
+        partition_path = root / "partition.json"
+        cmd = attempt.command(python_bin, partition_path if shards > 1 else None)
         if (repo_root / "scripts" / "ci" / "pytest_timing.py").is_file():
             cmd.extend(["-p", "scripts.ci.pytest_timing", "--ci-stall-after", "120"])
         # A child may outlive its runner. Only the parent holding the output
@@ -773,7 +840,8 @@ def _run_shard(
         try:
             with (output_dir / f"{name}.log").open("w", encoding="utf-8") as stream:
                 result = subprocess.run(
-                    cmd, cwd=repo_root, env=env, stdout=stream, stderr=subprocess.STDOUT, check=False
+                    _command_with_default_sigint(cmd),
+                    cwd=repo_root, env=env, stdout=stream, stderr=subprocess.STDOUT, check=False
                 )
             wall_seconds = time.perf_counter() - start
             completed_at_unix = time.time()
@@ -783,6 +851,7 @@ def _run_shard(
         finally:
             attempt.shutdown(runtime_stopper)
         report = _junit_report(attempt_xml, publish_to=xml_path)
+        partition = read_release_json(partition_path) if shards > 1 and result.returncode == 0 else None
         measured = timings.read_bytes() if result.returncode == 0 and store_durations else None
         if measured is not None:
             write_bytes_atomic(timing_cache, measured)
@@ -805,6 +874,9 @@ def _run_shard(
         "resumed": False,
         "operator_state_used": False,
     }
+    if partition is not None:
+        receipt["partition"] = partition
+        receipt["partition_digest"] = _canonical_sha256([receipt["junit_sha256"], partition])
     if measured is not None:
         receipt["timings_sha256"] = hashlib.sha256(measured).hexdigest()
     write_bytes_atomic(summary_path, (json.dumps(receipt, indent=2) + "\n").encode())
@@ -938,7 +1010,11 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
     shards, workers = _pytest_layout(args.shards, args.max_workers)
     repo_root = args.repo_root.expanduser().resolve()
     python_bin = Path(os.path.abspath(os.fspath(args.python.expanduser())))
-    extra_bins = [path.expanduser().resolve() for path in args.extra_bin_dir]
+    # Freeze the same search order for Chat, preflight and every pytest worker.
+    bins = [str(python_bin.parent), *(str(path.expanduser().resolve()) for path in args.extra_bin_dir)]
+    if inherited := os.environ.get("PATH"):
+        bins.append(inherited)
+    tool_path = os.pathsep.join(bins)
 
     source = _require_clean_source(repo_root)
     if args.ensure_chat_bundle or (full_run and _packages_chat_bundle(repo_root)):
@@ -946,7 +1022,7 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
             allow_build=args.ensure_chat_bundle,
             repo_root=repo_root,
             python_bin=python_bin,
-            extra_bin_dirs=extra_bins,
+            tool_path=tool_path,
         )
         post_bundle_source = _require_clean_source(repo_root)
         if post_bundle_source != source:
@@ -1004,7 +1080,7 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
             repo_root=repo_root,
             output_dir=output_dir,
             python_bin=python_bin,
-            extra_bin_dirs=extra_bins,
+            tool_path=tool_path,
             git_ref=args.preflight_since,
             keep_failed_namespaces=not args.no_keep_failed_namespaces,
             runtime_stopper=stopper,
@@ -1024,6 +1100,8 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
             store_durations=store_durations,
         )
     selection_fp = shard_selection_fingerprint(
+        python_bin=python_bin,
+        tool_path=tool_path,
         shards=shards,
         split_algorithm=split_algorithm,
         seed=seed,
@@ -1038,7 +1116,7 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
                 repo_root=repo_root,
                 output_dir=output_dir,
                 python_bin=python_bin,
-                extra_bin_dirs=extra_bins,
+                tool_path=tool_path,
                 source=source,
                 selection_fingerprint=selection_fp,
                 split_algorithm=split_algorithm,
@@ -1062,6 +1140,9 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
         raise RuntimeError("candidate source changed during qualification")
 
     counts, all_ok = _reduce_shards(output_dir, results)
+    if all_ok and shards > 1 and not _complete_partition(results):
+        print("Incomplete or overlapping pytest partition. Check collection and rerun without --resume.", file=sys.stderr)
+        all_ok = False
     passed = all_ok and counts["passed_count"] > 0
     if passed and store_durations and args.durations_out is not None:
         _merge_shard_durations(measurements, args.durations_out.expanduser().resolve(), seed=seed)

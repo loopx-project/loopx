@@ -10,7 +10,6 @@ import time
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 from canonical_authority_fixture import advance_canonical_fixture_authority
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
@@ -25,6 +24,8 @@ from loopx.control_plane.projects.registry_codec import (
 from tests.control_plane.test_checkpoint_read_context import _missing
 from tests.control_plane.test_quota_settlement_cli import GOAL_ID, AGENT_ID, TODO_ID, TURN_ID, _run_cli, _spend_run_count
 from tests.control_plane.checkpoint_process import REPO, start_probe, wait_for, refresh
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 INSTANCE_A = "ginst_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"

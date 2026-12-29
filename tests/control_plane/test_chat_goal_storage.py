@@ -6,8 +6,6 @@ import threading
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
-
 from test_chat_cold_source_import import cold_api, source_modules_present  # noqa: F401 - shared real-server fixtures
 
 from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
@@ -22,6 +20,8 @@ from loopx.todos import add_goal_todo
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
 )
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.fixture(params=["file", "sqlite"])

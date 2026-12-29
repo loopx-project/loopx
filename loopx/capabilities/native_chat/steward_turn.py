@@ -41,11 +41,8 @@ from .steward_turn_common import (
     StewardControllerProtocol,
     StewardManagedProtocol,
     StewardStoreProtocol,
-    _FILE_LOCK_TIMEOUT_ERROR_RE as _FILE_LOCK_TIMEOUT_ERROR_RE,
-    _POST_CONTEXT_WATCH_ERRORS as _POST_CONTEXT_WATCH_ERRORS,
     _REPORT_VALIDATOR_PREFIX as _REPORT_VALIDATOR_PREFIX,
     _USER_ACTION_DEDUPE_KEY as _USER_ACTION_DEDUPE_KEY,
-    _WORKER_EXITED_ERROR as _WORKER_EXITED_ERROR,
     as_dict,
     as_dict_list,
     as_mapping,
@@ -85,6 +82,10 @@ from .steward_turn_recovery import (
     settle_stopped_report_candidate,
     stopped_report_candidate_recovery,
 )
+
+
+_NATIVE_MESSAGE = "Advance the currently admitted native LoopX work."
+_WATCH_DISPLAY = "检查授权工作状态。"
 
 
 class StewardTurnHost:
@@ -727,6 +728,52 @@ class StewardTurnHost:
         }
 
     @guard_submission
+    def resume_queued_watch(
+        self, binding: Mapping[str, object], session: Mapping[str, object],
+    ) -> dict[str, object] | None:
+        """Recover lost dispatch only. Execution still needs fresh native admission."""
+        from .steward_monitor import StewardObservationAdapter
+        from .steward_monitor_scope import monitor_turn_id
+
+        sid = self.background_session_id(str(binding["binding_id"]))
+        tid = str(session["active_turn_id"])
+        turn = self.store.load_turn(sid, tid)
+        if self.controller.closed.is_set() or not turn or turn.get("status") != "queued":
+            return None
+        request = as_dict(turn.get("loopx_request"))
+        if (request.get("actor") != binding["managed_actor"] or request.get("work_kind") != "monitor"
+                or not request.get("todo_id") or not request.get("monitor_deadline")
+                or request.get("turn_instance_id") != monitor_turn_id({
+                    "todo_id": request["todo_id"], "next_due_at": request["monitor_deadline"],
+                })):
+            return None
+        # Resolve the original client (including any recovery chain) from the
+        # same binding and deadline as a fresh submission.
+        original = self._prepare_submission(
+            dict(binding), turn_instance_id=str(request["turn_instance_id"]), todo_id=str(request["todo_id"]),
+            work_kind="monitor", monitor_deadline=str(request["monitor_deadline"]), validation_command=None,
+            report_window=None,
+        )
+        if original.get("turn") != turn:
+            return None
+        # The store proves a unique, settled acceptance with no execution
+        # evidence under its lock. Never issue a replacement client identity.
+        with session_owner(self.controller, sid):
+            accepted = self.store.accept_managed_turn(
+                sid, client_turn_id=str(turn["client_turn_id"]),
+                message=_NATIVE_MESSAGE,
+                display_message=_WATCH_DISPLAY, origin="native_loopx", loopx_execution=True,
+                loopx_request=request, expected_updated_at=str(session["updated_at"]), resume_queued_turn_id=tid,
+            )
+            if accepted.dispatch_required and self.controller._start_accepted_turn_worker(
+                session_id=sid, turn_id=tid, message=str(accepted.turn["message"]), attachments=[],
+                adapter=cast("ChatRuntimeAdapter", StewardObservationAdapter(as_optional_str(session.get("upstream_thread_id")))),
+                loopx_execution=True,
+            ):
+                return accepted.turn
+        return None
+
+    @guard_submission
     def submit(
         self,
         binding_id: str,
@@ -826,9 +873,9 @@ class StewardTurnHost:
             accepted = self.store.accept_managed_turn(
                 target_session_id,
                 client_turn_id=client_id,
-                message="Advance the currently admitted native LoopX work.",
+                message=_NATIVE_MESSAGE,
                 display_message=(
-                    "检查授权工作状态。" if work_kind == "monitor"
+                    _WATCH_DISPLAY if work_kind == "monitor"
                     else "生成本期授权项目日报。" if work_kind == "report"
                     else "推进管家的 LoopX 任务。"
                 ),

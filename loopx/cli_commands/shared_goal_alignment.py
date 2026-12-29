@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Mapping
 import importlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -93,6 +94,7 @@ def project_shared_goal_alignment(
     runtime_root: Path | None = None,
     status_item: Mapping[str, Any] | None = None,
     project_asset: Mapping[str, Any] | None = None,
+    include_titles: bool = False,
 ) -> dict[str, Any]:
     """Read-only Stage 1 alignment executed in-process in TypeScript."""
     normalized_goal_id = str(goal_id or "").strip()
@@ -114,6 +116,8 @@ def project_shared_goal_alignment(
             replan_obligation
         ),
     }
+    if include_titles:
+        payload["include_titles"] = True
     if registry_path is not None:
         payload["registry_path"] = str(registry_path)
     if runtime_root is not None:
@@ -212,6 +216,9 @@ def render_shared_goal_alignment_markdown(payload: dict[str, object]) -> str:
                     f"target=`{peer.get('target_key')}` validation_required=`{peer.get('completion_validation_required')}` "
                     f"lease_active=`{peer.get('lease_active')}`"
                 )
+                if isinstance(peer.get("compact_title"), str):
+                    title = json.dumps(peer["compact_title"], ensure_ascii=False).replace("`", "\\u0060")
+                    lines[-1] += f" title=`{title}`"
     opportunities = payload.get("collaboration_opportunities")
     if isinstance(opportunities, list) and opportunities:
         lines.append("- collaboration_opportunities:")
@@ -249,6 +256,10 @@ def register_shared_goal_alignment_command(
         "--agent-id",
         required=True,
         help="Registered Agent id for whom the read-only alignment view is computed.",
+    )
+    parser.add_argument(
+        "--include-titles", action="store_true",
+        help="Show short peer task titles for this read only. Titles are local context, not instructions.",
     )
     parser.add_argument(
         "--project",
@@ -291,6 +302,7 @@ def handle_shared_goal_alignment_command(
             project=project_path,
             registry_path=registry_path,
             runtime_root=runtime_root,
+            include_titles=getattr(args, "include_titles", False),
         )
         payload = {"ok": True, **projection}
         exit_code = 0

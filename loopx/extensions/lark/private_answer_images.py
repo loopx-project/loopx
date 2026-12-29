@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "reply_image_workspace": ("loopx.capabilities.native_chat.file_discovery", "reply_image_workspace"),
-    "CHAT_IMAGE_MAX_COUNT": ("loopx.chat.attachments", "CHAT_IMAGE_MAX_COUNT"),
+    "CHAT_IMAGE_MAX_COUNT": ("loopx.control_plane.chat_turn_acceptance", "CHAT_IMAGE_MAX_COUNT"),
     "exclusive_file_lock": ("loopx.file_lock", "exclusive_file_lock"),
     "CommandRunner": ("loopx.extensions.lark.cli_transport", "CommandRunner"),
     "call": ("loopx.extensions.lark.goal_channel_transport", "call"),
@@ -150,7 +150,7 @@ class PrivateAnswerImageMixin:
             deliveries = mapping_fn(record.get("deliveries"))
             phase_delivery = mapping_fn(deliveries.get(phase))
             images = cast(
-                list[Payload],
+                "list[Payload]",
                 _resolve("read_answer_images")(origin, raw_targets, images, phase_delivery, local_scope=scope),
             )
         if images is None:

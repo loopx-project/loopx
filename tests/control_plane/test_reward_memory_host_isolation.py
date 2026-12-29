@@ -11,8 +11,6 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
-
 from loopx.control_plane.turn_driver import build_loopx_turn_host_request, build_loopx_turn_plan
 from loopx.control_plane.turn_driver.codex_cli import _prompt, codex_cli_result_schema
 from loopx.control_plane.turn_driver.executor import validate_loopx_turn_host_result
@@ -21,6 +19,8 @@ from loopx.control_plane.turn_driver.host_candidate import (
     _canonical_hash, build_result, extract_turn_authority, render_prompt,
 )
 from test_loopx_turn_driver import _envelope
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def _plan(*, recall: bool = True, ingest: bool = True) -> dict:

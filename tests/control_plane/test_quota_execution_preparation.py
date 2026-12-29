@@ -580,6 +580,16 @@ def test_projected_claim_prepares_the_same_todo_for_a_fresh_guard(
     )
     assert claim_code == 0, json.dumps(claim, ensure_ascii=False, indent=2)
 
+    # A real preparatory claim is still transferable to a new wake.
+    code, observation = run_json_cli_result(
+        "quota", "should-run", "--goal-id", GOAL, "--agent-id", AGENT,
+        "--runtime-profile", "generic_cli", "--scheduler-observation",
+        registry_path=tmp_path / "registry.json", runtime_root=tmp_path / "runtime",
+    )
+    assert code == 0 and observation["should_run"] is True
+    assert observation["interaction_contract"]["agent_channel"]["must_attempt"] is True
+    assert observation["selected_todo"] == {"todo_id": TODO}
+
     guard_code, after = run_json_cli_result(
         "quota", "should-run", "--goal-id", GOAL, "--agent-id", AGENT,
         "--context-delivery", "off",

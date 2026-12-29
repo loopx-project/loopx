@@ -4,11 +4,12 @@ import json
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 from monitor_poll_canonical_fixture import AGENT, GOAL, _cli, _fixture, _ok, _poll_events
 
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.testing.canary_harness import read_run_index, run_json_cli
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

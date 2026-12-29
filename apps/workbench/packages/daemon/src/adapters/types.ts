@@ -1,3 +1,4 @@
+import { delimiter, isAbsolute, resolve } from 'node:path';
 import type { MemoryDocument, MemoryIndex } from '@calli/extension-api';
 import type { ImageInput } from '../attachments.js';
 import type { EmittedEvent, StoredEvent } from '../events.js';
@@ -657,8 +658,20 @@ export interface LoginSession {
 export function sessionEnvironment(base: Record<string, string>, context?: Record<string, string>): NodeJS.ProcessEnv {
   // A daemon launched from another agent must never lend that agent's scoped credentials
   // to a new session. Undefined also masks inherited keys in adapters that merge env again.
+  const inherited: NodeJS.ProcessEnv = { ...process.env };
+  const root = inherited.LOOPX_RELEASE_ROOT;
+  if (root && isAbsolute(root)) {
+    // Mask release bootstrap even in adapters that merge process.env again.
+    // Account and per-session values are layered on top below.
+    inherited.LOOPX_RELEASE_ROOT = inherited.LOOPX_PYTHON = undefined;
+    const paths = inherited.PYTHONPATH?.split(delimiter);
+    if (paths) {
+      const kept = paths.filter(entry => !isAbsolute(entry) || resolve(entry) !== resolve(root));
+      inherited.PYTHONPATH = kept.length ? kept.join(delimiter) : undefined;
+    }
+  }
   const env: NodeJS.ProcessEnv = {
-    ...process.env, ...base,
+    ...inherited, ...base,
     LOOPX_WORKBENCH_TEAM_SOCKET: undefined, LOOPX_WORKBENCH_TEAM_KEY: undefined, LOOPX_WORKBENCH_BIN_DIR: undefined,
     LOOPX_WORKBENCH_HANDOVER_SOCKET: undefined, LOOPX_WORKBENCH_HANDOVER_KEY: undefined,
     LOOPX_WORKBENCH_TODO_SOCKET: undefined, LOOPX_WORKBENCH_TODO_KEY: undefined,

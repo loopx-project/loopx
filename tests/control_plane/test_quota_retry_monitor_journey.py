@@ -9,7 +9,6 @@ from urllib.parse import quote
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 import test_quota_settlement_cli as cli
 from canonical_authority_fixture import (
     initialize_canonical_authority,
@@ -19,6 +18,8 @@ from canonical_authority_fixture import (
 from loopx.control_plane.coordination.runtime_shadow import (
     build_todo_runtime_shadow_projection,
 )
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

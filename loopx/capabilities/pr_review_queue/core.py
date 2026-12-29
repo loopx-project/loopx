@@ -247,11 +247,24 @@ def _previous_repositories(observation: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(str(item).strip() for item in raw if str(item).strip())
 
 
+def _previous_risk_lane(observation: Mapping[str, Any]) -> str | None:
+    raw = str(observation.get("risk_lane") or "").strip().lower()
+    return raw if raw in {"fast_lane", "slow_lane"} else None
+
+
+def _risk_lanes_match_scope(
+    previous_observation: Mapping[str, Any],
+    current_risk_lane: str | None,
+) -> bool:
+    return _previous_risk_lane(previous_observation) == current_risk_lane
+
+
 def _previous_handled_exact_heads(
     value: Any,
     *,
     repository: str,
     repositories: Sequence[str] = (),
+    risk_lane: str | None = None,
 ) -> list[str]:
     observation = _previous_observation(value)
     if not repositories_match_scope(
@@ -259,7 +272,7 @@ def _previous_handled_exact_heads(
         repository,
         previous_repositories=_previous_repositories(observation),
         current_repositories=repositories,
-    ):
+    ) or not _risk_lanes_match_scope(observation, risk_lane):
         return []
     return _normalize_exact_heads(
         observation.get("handled_exact_heads"), label="handled exact head"
@@ -271,6 +284,7 @@ def _previous_candidate_exact_head(
     *,
     repository: str,
     repositories: Sequence[str] = (),
+    risk_lane: str | None = None,
 ) -> str | None:
     observation = _previous_observation(value)
     if not repositories_match_scope(
@@ -278,7 +292,7 @@ def _previous_candidate_exact_head(
         repository,
         previous_repositories=_previous_repositories(observation),
         current_repositories=repositories,
-    ):
+    ) or not _risk_lanes_match_scope(observation, risk_lane):
         return None
     candidate = observation.get("candidate")
     if isinstance(candidate, Mapping):
@@ -297,6 +311,7 @@ def _previous_projected_exact_heads(
     *,
     repository: str,
     repositories: Sequence[str] = (),
+    risk_lane: str | None = None,
 ) -> list[str]:
     observation = _previous_observation(value)
     if not repositories_match_scope(
@@ -304,7 +319,7 @@ def _previous_projected_exact_heads(
         repository,
         previous_repositories=_previous_repositories(observation),
         current_repositories=repositories,
-    ):
+    ) or not _risk_lanes_match_scope(observation, risk_lane):
         return []
     if (
         observation.get("schema_version") != OBSERVATION_SCHEMA_VERSION
@@ -435,6 +450,7 @@ def build_pull_request_review_queue_observation(
     authenticated_developer_login: str | None = None,
     review_priority: object = DEFAULT_REVIEW_PRIORITY,
     review_order: str | None = None,
+    risk_lane: str | None = None,
     owner_logins: Sequence[str] = (),
     repositories: Sequence[str] = (),
 ) -> dict[str, Any]:
@@ -448,12 +464,17 @@ def build_pull_request_review_queue_observation(
             if str(repo).strip()
         )
     )
+    raw_risk_lane = str(risk_lane or "").strip().lower()
+    normalized_risk_lane = (
+        raw_risk_lane if raw_risk_lane in {"fast_lane", "slow_lane"} else None
+    )
     normalized_priority = normalize_review_priority(review_priority)
     previous = _previous_observation(previous_observation)
     previous_handled = _previous_handled_exact_heads(
         previous_observation,
         repository=normalized_repository,
         repositories=normalized_repositories,
+        risk_lane=normalized_risk_lane,
     )
     supplied_handled = _normalize_exact_heads(
         handled_exact_heads, label="handled exact head"
@@ -466,12 +487,14 @@ def build_pull_request_review_queue_observation(
         previous_observation,
         repository=normalized_repository,
         repositories=normalized_repositories,
+        risk_lane=normalized_risk_lane,
     )
     previous_projected = set(
         _previous_projected_exact_heads(
             previous_observation,
             repository=normalized_repository,
             repositories=normalized_repositories,
+            risk_lane=normalized_risk_lane,
         )
     )
     projected_set = set(previous_projected)
@@ -508,6 +531,15 @@ def build_pull_request_review_queue_observation(
         projected_set,
         key=lambda item: (int(item.split("@", 1)[0]), item),
     )
+    scope_matches_previous = (
+        repositories_match_scope(
+            str(previous.get("repository") or "").strip(),
+            normalized_repository,
+            previous_repositories=_previous_repositories(previous),
+            current_repositories=normalized_repositories,
+        )
+        and _risk_lanes_match_scope(previous, normalized_risk_lane)
+    )
     previous_fingerprint = (
         str(
             previous.get("queue_fingerprint")
@@ -515,19 +547,39 @@ def build_pull_request_review_queue_observation(
             or ""
         )
         or None
+        if scope_matches_previous
+        else None
     )
-    previous_items = list(_previous_items(previous_observation).values())
+    previous_items = (
+        list(_previous_items(previous_observation).values())
+        if scope_matches_previous
+        else []
+    )
     if result_completeness.get("complete") is not True:
         pending_candidate_exact_head = (
             previous_candidate
             if previous_candidate and previous_candidate not in handled_set
             else None
         )
+        recommended_limit = result_completeness.get("recommended_limit")
+        raw_rerun_args = result_completeness.get("rerun_cli_args")
+        rerun_cli_args = (
+            [str(arg) for arg in raw_rerun_args if str(arg).strip()]
+            if isinstance(raw_rerun_args, Sequence) and not isinstance(raw_rerun_args, (str, bytes))
+            else []
+        )
         return {
             "schema_version": OBSERVATION_SCHEMA_VERSION,
             "repository": normalized_repository or None,
+            **({"risk_lane": normalized_risk_lane} if normalized_risk_lane is not None else {}),
             "observation_state": "not_observed",
             "reason": "complete_open_queue_required",
+            **(
+                {"recommended_limit": int(recommended_limit)}
+                if isinstance(recommended_limit, int) and recommended_limit > 0
+                else {}
+            ),
+            **({"rerun_cli_args": rerun_cli_args} if rerun_cli_args else {}),
             "queue_fingerprint": None,
             "previous_queue_fingerprint": previous_fingerprint,
             "baseline_preserved": previous_fingerprint is not None,
@@ -632,6 +684,7 @@ def build_pull_request_review_queue_observation(
             "repository": normalized_repository,
             "review_priority": normalized_priority.value,
             **({"review_order": review_order} if review_order is not None else {}),
+            **({"risk_lane": normalized_risk_lane} if normalized_risk_lane is not None else {}),
             **(
                 {"repositories": normalized_repositories}
                 if len(normalized_repositories) > 1
@@ -640,15 +693,9 @@ def build_pull_request_review_queue_observation(
             "items": queue_items,
         }
     )
-    previous_repository = str(previous.get("repository") or "").strip()
     prior_items = (
         _previous_items(previous_observation)
-        if repositories_match_scope(
-            previous_repository,
-            normalized_repository,
-            previous_repositories=_previous_repositories(previous),
-            current_repositories=normalized_repositories,
-        )
+        if scope_matches_previous
         else {}
     )
     changed = [
@@ -753,6 +800,7 @@ def build_pull_request_review_queue_observation(
     return {
         "schema_version": OBSERVATION_SCHEMA_VERSION,
         "repository": normalized_repository or None,
+        **({"risk_lane": normalized_risk_lane} if normalized_risk_lane is not None else {}),
         "observation_state": observation_state,
         "reason": (
             "queue_fingerprint_unchanged"

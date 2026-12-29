@@ -8,8 +8,6 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
-
 from canonical_authority_fixture import initialize_canonical_authority, read_fixture_todos
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 from loopx.cli import main as cli_main
@@ -17,6 +15,8 @@ from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_s
 from test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, TODO_ID, _classification_count, _spend_run_count, _write_fixture,
 )
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 MONITOR_ID = "todo_unavailable_monitor"
 OBSERVATION_FIELDS = (

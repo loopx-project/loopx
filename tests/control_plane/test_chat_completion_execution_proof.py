@@ -8,8 +8,6 @@ import sys
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
-
 from canonical_authority_fixture import promoted_create_fixture
 from loopx.control_plane.collaboration.action_store import ChatActionStore
 from loopx.chat.actions import ChatActionService
@@ -17,6 +15,8 @@ from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
 from loopx.control_plane.todos import provider_terminal_lifecycle
 from loopx.control_plane.work_items.task_lease import acquire_task_lease, inspect_task_lease, release_task_lease
 from loopx.todos import add_goal_todo, list_goal_todos
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, *,

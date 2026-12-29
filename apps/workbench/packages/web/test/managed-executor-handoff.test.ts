@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import * as React from 'react';
 import { act, create } from 'react-test-renderer';
-import { HandoffChoice, LoopPermission } from '../src/components/HandoffPicker';
+import { HandoffChoice } from '../src/components/HandoffPicker';
 import { AgentHandoffDialog } from '../src/components/AgentHandoffDialog';
 import type { Thread } from '../src/api';
 import { Dialog } from '../src/components/Dialog';
-import { ManagedExecutorHandoff, ManagedHandoffOwner, ManagedHandoffReview, ManagedPermissionButton, PermissionReview } from '../src/components/ManagedExecutorHandoff';
+import { ManagedExecutorHandoff, ManagedHandoffOwner, ManagedHandoffReview } from '../src/components/ManagedExecutorHandoff';
 import { setLoopxHostId } from '../src/loopx/host-url';
 import {
   changeManagedPermission, handoffManagedSession, managedHandoffDestinations, managedHandoffSource,
@@ -593,48 +593,42 @@ test('Codex task access requires an idle local revision and a matching receipt f
   }
 });
 
-test('running access opens for the owner and a draft needs confirmation against the first idle revision', async ctx => {
-  const mock = ctx.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true, session: {
-    ...session, agent_id: 'codex', executor_endpoint_id: 'codex',
-    managed_permission: { required_mode: 'unrestricted_explicit', adapter_mode: null },
-  } }));
-  const row = { ...source, requiredMode: 'workspace_write' } as const;
-  const active = { ...row, status: 'busy', activeTurnId: 'turn' };
-  let saved = false;
-  const props = { source: active, token: 'test', blocked: false, onPending() {}, onRead() { saved = true; } };
-  const trigger = (value: boolean) => React.createElement(ManagedHandoffOwner.Provider, { value },
-    React.createElement(ManagedPermissionButton, props));
-  const ui = create(trigger(false));
-  assert.equal(ui.toJSON(), null);
-  act(() => ui.update(trigger(true)));
-  assert.ok(!ui.root.findByType('button').props.disabled);
-  const view = (current: OriginalConversation) => React.createElement(PermissionReview,
-    { ...props, source: current, initial: row.requiredMode, close() {} });
-  act(() => ui.update(view(active)));
-  const dialog = () => ui.root.findByType(Dialog).props;
-  const picker = () => ui.root.findByType(LoopPermission).props;
-  assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.switch.waitAccess')));
-  assert.equal(picker().locked, false);
-  act(() => picker().onChange('unrestricted_explicit'));
-  act(() => ui.update(view({ ...active, updatedAt: '2025-03-04T13:21:30Z' })));
-  assert.equal(dialog().confirmDisabled, true);
-  await act(async () => dialog().onConfirm());
-  assert.equal(mock.mock.callCount(), 0);
-  const idle = { ...row, updatedAt: '2025-03-04T13:21:54Z' };
-  act(() => ui.update(view(idle)));
-  assert.equal(picker().value, 'unrestricted_explicit');
-  assert.equal(dialog().confirmDisabled, false);
-  assert.equal(mock.mock.callCount(), 0);
-  await act(async () => dialog().onConfirm());
-  assert.equal(saved, true);
-  const init = (mock.mock.calls[0].arguments as unknown as [string, RequestInit])[1];
-  assert.equal(JSON.parse(String(init.body)).if_session_updated_at, idle.updatedAt);
-  act(() => ui.update(view({ ...idle, updatedAt: session.updated_at })));
-  assert.equal(dialog().confirmDisabled, true);
-  act(() => ui.update(view({ ...idle, executorId: 'agy-cli' })));
-  assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.switch.fixedAccess')));
-  assert.equal(ui.root.findAllByType(LoopPermission).length, 0);
-  act(() => ui.unmount());
+test('full access follows the managed source to a capable Codex and still requires confirmation', async ctx => {
+  const capable = { ...codex, managed_handoff_permission: 'read_only',
+    managed_handoff_permissions: ['read_only', 'workspace_write', 'unrestricted_explicit'] };
+  const bodies: Record<string, unknown>[] = [];
+  let adapters = [capable, adapter];
+  ctx.mock.method(globalThis, 'fetch', async (_url: string, init?: RequestInit) => {
+    if (!init?.body) return Response.json({ ok: true, adapters });
+    const body = JSON.parse(String(init.body));
+    bodies.push(body);
+    return Response.json({ ok: true, session: { ...session, agent_id: 'codex', executor_endpoint_id: 'codex',
+      managed_permission: { required_mode: body.if_permission_mode, adapter_mode: null } } });
+  });
+  for (const from of ['agy-cli', 'codex']) {
+    const current = { ...source, executorId: from, requiredMode: 'unrestricted_explicit' as const };
+    const list = await managedHandoffDestinations(from, 'test', signal, current.requiredMode);
+    const target = list.find(d => d.id === 'codex')!;
+    assert.equal(target.permissionMode, current.requiredMode);
+    assert.equal(target.unrestricted, true);
+    assert.equal(target.available, true);
+    assert.equal(target.reviewed, false);
+    assert.equal(target.lowersPermission, false);
+    assert.equal(bodies.length, 0);
+    await assert.rejects(handoffManagedSession(current, { ...target, unrestricted: false }, option, 'test', signal));
+    const saved = await handoffManagedSession(current, target, option, 'test', signal);
+    assert.equal(saved.requiredMode, current.requiredMode);
+    assert.equal(bodies.length, 1);
+    assert.equal(bodies[0].confirm_unrestricted, true);
+    assert.equal(bodies.pop()!.if_permission_mode, current.requiredMode);
+  }
+  const fromAgy = () => managedHandoffDestinations('agy-cli', 'test', signal);
+  assert.equal((await fromAgy())[0].permissionMode, 'unrestricted_explicit');
+  adapters = [{ ...capable, available: false }, adapter];
+  assert.equal((await fromAgy())[0].available, false);
+  adapters = [codex, adapter];
+  assert.equal((await fromAgy())[0].permissionMode, 'workspace_write');
+  assert.equal((await fromAgy())[0].lowersPermission, true);
 });
 
 for (const scenario of ['idle', 'changed', 'denied']) {

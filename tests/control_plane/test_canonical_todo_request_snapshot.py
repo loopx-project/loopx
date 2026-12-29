@@ -45,7 +45,8 @@ def test_empty_canonical_observations_are_not_cache_misses(tmp_path, monkeypatch
     assert len(calls) == 1
 
 
-def test_failed_snapshot_cannot_recover_inside_the_same_request(tmp_path, monkeypatch):
+@pytest.mark.parametrize("prefetch", [False, True])
+def test_failed_snapshot_cannot_recover_inside_the_same_request(tmp_path, monkeypatch, prefetch):
     def fail(**kwargs):
         raise authority.LocalCoordinationAuthorityUnavailable(
             'provider unavailable', code='unavailable', payload={'detail': ['first']},
@@ -53,6 +54,9 @@ def test_failed_snapshot_cannot_recover_inside_the_same_request(tmp_path, monkey
     monkeypatch.setattr(authority, 'read_canonical_todos_if_promoted', fail)
     snapshot = authority.CanonicalTodoSnapshot()
     args = dict(runtime_root=tmp_path, goal_id='goal-a')
+    if prefetch:
+        snapshot.prefetch(tmp_path, ['goal-a'])
+        monkeypatch.setattr(authority, 'read_canonical_todos_if_promoted', lambda **kwargs: {'todos': []})
     with pytest.raises(authority.LocalCoordinationAuthorityUnavailable) as first:
         snapshot.read(**args)
     first.value.payload['detail'].append('mutated')

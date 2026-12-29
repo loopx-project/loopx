@@ -122,14 +122,33 @@ _SEMANTIC_FIELDS = {
 }
 
 
+# Settlement proof is consumed only for a replan obligation or blocked retry.
+# Keep those inputs intact (including malformed candidates). The ordinary
+# selector needs just slot evidence and the identity used for retry ordering.
+_SLOT_FIELDS = {
+    **dict.fromkeys(("agent_id", "classification", "todo_id", "delivery_outcome")),
+    **{key: _SEMANTIC_FIELDS[key] for key in (
+        "human_reward", "replan_ack_feedback", "agent_vision", "recommended_action_resolution",
+    )},
+    "vision_checkpoint": {
+        **dict.fromkeys(("agent_id", "decision", "satisfied")),
+        "triggers": {"kind": None},
+    },
+    "autonomous_replan_ack": _ACK_FIELDS,
+    "progress_observation": dict.fromkeys(("schema_version", "result_class", "work_item_id", "evidence_ids")),
+}
+
+
 def _wire_value(value: Any, fields: Mapping[str, Any] | None = None) -> Any:
+    if type(value) is str:
+        return value
     if value is None or isinstance(value, (bool, int, float)):
         return value
     if isinstance(value, Enum):
         return _wire_value(value.value, fields)
     if isinstance(value, str):
         return value
-    if isinstance(value, Mapping):
+    if type(value) is dict or isinstance(value, Mapping):
         if fields is not None:
             return {key: _wire_value(value[key], nested) for key, nested in fields.items() if key in value}
         return {str(k): _wire_value(v) for k, v in value.items()}
@@ -174,9 +193,17 @@ def _semantic_indexes(
         ).active_turn_retries
         return {**saved, "active_blocked_retry_indexes": [candidates[i] for i in sorted(active)]}
 
+    wire_runs = [
+        _wire_value(
+            run,
+            _SLOT_FIELDS if run.get("replan_obligation_id") is None and "blocked_retry" not in run
+            else _SEMANTIC_FIELDS,
+        )
+        for run in runs
+    ]
     result = _evaluate(
         "select_semantic_history",
-        {"runs": _wire_runs(runs, _SEMANTIC_FIELDS), "observed_at": observed_at},
+        {"runs": wire_runs, "observed_at": observed_at},
     )
     if saved is not None:
         indexes = result.get("retry_candidate_indexes")

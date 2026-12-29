@@ -330,6 +330,7 @@ def test_replacement_session_drops_stale_context_usage() -> None:
         "session_mode": CHAT_SESSION_MODE_MANAGED,
         "managed_agent_id": "writer",
         "agent_id": "codex",
+        "status": "ready",
         "upstream_thread_id": "thread-old",
         "agent_model_id": "gpt-1m",
         "latest_context_usage": _stale_reading(),

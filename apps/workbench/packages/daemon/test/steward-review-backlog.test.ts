@@ -62,7 +62,7 @@ async function harness(legacy = false) {
   const adapter = new FakeAdapter(); const adapters = new Map<string, AgentAdapter>([['codex', adapter]]);
   const manager = new ThreadManager(store, adapters, new Workdirs([cwd]), new AttachmentStore(dataDir));
   const options = { store, manager, adapters, dataDir,
-    supervision: { enabled: true, startTimer: false, autoReviewOnIdle: false, now: () => now } };
+    supervision: { enabled: true, startTimer: false, now: () => now } };
   const ledger = new StewardLedgerService(options);
   const server = createHttpServer({ manager, trusted: true, version: 'test', stewardLedger: ledger });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -171,10 +171,10 @@ test('dismiss preserves prior review evidence, reviews and memory and cannot be 
     assert.deepEqual((await h.post({ taskIds: [item.id], action: 'dismiss' })).body, result('dismiss', [item.id]));
     for (const field of ['last_summary', 'last_findings_json', 'last_reviewed_turn_id', 'rework_count', 'escalated_at']) assert.deepEqual(h.row(item.id)?.[field], before[field]);
     assert.equal(h.row(item.id)?.dismiss_reason, null);
-    // A newer turn defeats last-reviewed-turn deduplication: dismissal itself must fence auto-review.
+    // A newer turn and a restart cannot undo the owner dismissal.
     await h.manager.startTurn(item.threadId!, { text: 'New worker evidence' });
     await waitFor(() => h.store.getThread(item.threadId!)?.status === 'idle');
-    const auto = new StewardLedgerService({ ...h.options, supervision: { ...h.options.supervision, autoReviewOnIdle: true } });
+    const auto = new StewardLedgerService(h.options);
     try { assert.equal((await auto.supervision.tick(h.now)).reviewsRun, 0); } finally { auto.dispose(); }
     const dismissed = h.row(item.id);
     await assert.rejects(h.ledger.supervision.reviewTask(item.id, { verdict: 'accepted' }), /task_review_dismissed/);
@@ -196,20 +196,21 @@ test('owner dismissal during evidence collection prevents a stale observation fr
   const h = await harness();
   let entered = false; let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
-  const auto = new StewardLedgerService({ ...h.options, supervision: { ...h.options.supervision, autoReviewOnIdle: true } });
+  const auto = new StewardLedgerService(h.options);
   const reader = auto.supervision as unknown as { collectReadonlyGitEvidence(): Promise<string | null> };
   reader.collectReadonlyGitEvidence = async () => { entered = true; await gate; return null; };
-  let ticking: ReturnType<typeof auto.supervision.tick> | undefined;
+  let observation: Promise<void> | undefined;
   try {
     const item = await h.task(); h.ledger.supervision.grantTaskSupervision(item.id, { actions: ['review'] });
-    ticking = auto.supervision.tick(h.now); await waitFor(() => entered);
+    observation = assert.rejects(auto.supervision.reviewTask(item.id), /task_review_dismissed/);
+    await waitFor(() => entered);
     assert.deepEqual((await h.post({ taskIds: [item.id], action: 'dismiss', reason: 'Retire review' })).body, result('dismiss', [item.id]));
-    const dismissed = h.row(item.id); release(); await ticking;
+    const dismissed = h.row(item.id); release(); await observation;
     assert.deepEqual(h.row(item.id), dismissed); assert.equal(h.ledger.dispatch.getTask(item.id)?.status, 'idle');
     assert.equal(h.ledger.supervision.listTaskReviews(item.id).length, 0);
     assert.equal(h.ledger.supervision.memory.list({ projectRoot: h.cwd }).length, 0);
     assert.equal((await h.surface()).stewardReviewing.length, 0);
-  } finally { release(); await ticking; auto.dispose(); await h.cleanup(); }
+  } finally { release(); await observation; auto.dispose(); await h.cleanup(); }
 });
 test('a plain reply stays unverified and read-only tasks cannot be sent for rework', async () => {
   const h = await harness();

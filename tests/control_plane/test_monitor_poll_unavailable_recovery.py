@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.testing.canary_harness import read_run_index
 from loopx.todos import update_goal_todo
@@ -21,6 +20,8 @@ from monitor_poll_canonical_fixture import (
     _poll_events,
     _quota_receipt,
 )
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 _ACTOR_POLL_WRAPPER = """
 import os, runpy, sys

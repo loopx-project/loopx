@@ -829,3 +829,26 @@ def test_redact_local_paths_preserves_bare_root_examples():
             assert stream.feed(sample[:12]) + stream.feed(sample[12:]) + stream.finish() == sample
     assert redact_local_paths(r"Real path C:\Users\alice\repo") == "Real path [local-path]"
     assert redact_local_paths("Real path /Users/alice/repo") == "Real path [local-path]"
+
+
+def test_status_reuses_only_the_current_responses_roots(monkeypatch):
+    from loopx.chat.status_api import _redact_json_value
+    from loopx.presentation import local_path_redaction as paths
+
+    calls = []
+    prepare = paths._protected_path_replacements
+
+    def observe(roots):
+        calls.append(tuple(roots))
+        return prepare(roots)
+
+    monkeypatch.setattr(paths, "_protected_path_replacements", observe)
+    first, second = Path("/custom-a"), Path("/custom-b")
+    data = [{"/custom-a/file": ("/custom-b/name", None, 4)}] * 100
+    assert _redact_json_value(data, protected_paths=[first]) == [
+        {"[project]": ["/custom-b/name", None, 4]}
+    ] * 100
+    assert _redact_json_value(data, protected_paths=[second]) == [
+        {"/custom-a/file": ["[project]", None, 4]}
+    ] * 100
+    assert calls == [(first,), (second,)]

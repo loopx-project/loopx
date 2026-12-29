@@ -41,6 +41,9 @@ class Host:
 
     def request(self, method, params):
         self.calls.append((method, params.copy()))
+        if method == "turn/steer":
+            assert params["expectedTurnId"] == self.session.current_turn_id
+            return {"turnId": self.session.current_turn_id}
         if method == "thread/goal/set":
             if self.goal is None:
                 self.goal = native_goal("active")
@@ -807,3 +810,17 @@ def test_stop_with_unbounded_default_exits_quiet_real_queue_after_pause_and_inte
     assert interrupted == ["turn-live"]
     assert "Codex Goal: paused" in result["response"]["message"]
     assert not closed
+
+
+def test_long_collaboration_context_reaches_first_turn_without_overflow(tmp_path, monkeypatch):
+    host = Host(tmp_path, monkeypatch, events=[begin("one"), end("one"), begin("two"), end("two"), complete])
+    context = "Fresh scoped evidence:" + "界" * 4200 + " End of evidence"
+    received = []
+    monkeypatch.setattr(host.session, "steer", lambda text, **kw: received.append((text, kw)))
+    objective = "工作" * 1500
+    host.driver.run(parse_native_goal_command("/goal start --tokens 50000 " + objective),
+                    lambda *args: None, execution_context=context)
+    activation = next(p for m, p in host.calls if m == "thread/goal/set")
+    assert len(activation["objective"]) <= 4000
+    assert activation["objective"].endswith(objective)
+    assert received == [(context, {"expected_turn_id": "one"})]

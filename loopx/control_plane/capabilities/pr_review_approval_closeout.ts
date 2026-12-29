@@ -535,12 +535,25 @@ function isRedlineReviewPath(rawPath: string): boolean {
   return REDLINE_PATH_SUBSTRINGS.some(token => norm.includes(token));
 }
 
+function stripQuotedAndCodeEscalationRegions(raw: string): string {
+  const withoutFences = raw
+    .replace(/```[\s\S]*?```/g, "\n")
+    .replace(/~~~[\s\S]*?~~~/g, "\n");
+  return withoutFences
+    .split(/\r?\n/)
+    .filter(line => !/^\s*>/.test(line))
+    .map(line => line.replace(/`[^`]*`/g, ""))
+    .join("\n");
+}
+
 export function parseReviewEscalationMarker(texts: readonly unknown[]): "gpt" | "maintainer" | null {
-  const pattern = /(?:^|\n)\s*(?:[-*>#]\s*)?(?:\*\*)?Review-Escalation(?:\*\*)?\s*:\s*(gpt|openai|maintainer|human)\b/i;
+  const pattern = /(?:^|\n)\s*(?:[-*#]\s*)?(?:\*\*)?Review-Escalation(?:\*\*)?\s*:\s*(gpt|openai|maintainer|human)(?![A-Za-z0-9_-])/i;
   let found: "gpt" | "maintainer" | null = null;
   for (const item of texts) {
     if (typeof item !== "string" || !item.trim()) continue;
-    const match = pattern.exec(item);
+    const cleaned = stripQuotedAndCodeEscalationRegions(item);
+    if (!cleaned.trim()) continue;
+    const match = pattern.exec(cleaned);
     if (!match) continue;
     const target = match[1].toLowerCase();
     if (target === "maintainer" || target === "human") return "maintainer";
@@ -601,6 +614,13 @@ export function antiEntropySemanticReviewChecklist(
   return SLOW_LANE_ANTI_ENTROPY_REVIEW_CHECKLIST.map(item => ({...item}));
 }
 
+type OverlapObservationStatus = "observed" | "incomplete_queue" | "unobserved_target_query";
+const OVERLAP_OBSERVATION_STATUSES = new Set<OverlapObservationStatus>([
+  "observed",
+  "incomplete_queue",
+  "unobserved_target_query",
+]);
+
 /** Single TypeScript authority for PR review fast-lane vs redline slow-lane routing. */
 export function classifyPrReviewRiskLane(value: unknown): JsonObject {
   const request = requireJsonObject(value, "PR review risk-lane request");
@@ -616,7 +636,16 @@ export function classifyPrReviewRiskLane(value: unknown): JsonObject {
   const paths = Array.isArray(request.paths)
     ? request.paths.filter((p): p is string => typeof p === "string" && p.trim() !== "")
     : [];
+  const previousPaths = Array.isArray(request.previous_paths)
+    ? request.previous_paths.filter((p): p is string => typeof p === "string" && p.trim() !== "")
+    : [];
+  const allPaths = Array.from(new Set([...paths, ...previousPaths]));
   const overlaps = Array.isArray(request.in_flight_overlaps) ? request.in_flight_overlaps : [];
+  const rawOverlapStatus = request.overlap_observation_status;
+  const overlapObservationStatus: OverlapObservationStatus =
+    typeof rawOverlapStatus === "string" && OVERLAP_OBSERVATION_STATUSES.has(rawOverlapStatus as OverlapObservationStatus)
+      ? (rawOverlapStatus as OverlapObservationStatus)
+      : "observed";
   const escalationTexts = Array.isArray(request.escalation_texts) ? request.escalation_texts : [];
   const antiEntropyReview = request.anti_entropy_review === true;
 
@@ -624,7 +653,7 @@ export function classifyPrReviewRiskLane(value: unknown): JsonObject {
   const delAddRatio = additions > 0 ? Number((deletions / additions).toFixed(4)) : 1;
   const architectureBloat = additions > ARCHITECTURE_BLOAT_MIN_ADDITIONS
     && delAddRatio < ARCHITECTURE_BLOAT_MAX_DEL_ADD_RATIO;
-  const redlinePaths = paths.filter(isRedlineReviewPath);
+  const redlinePaths = allPaths.filter(isRedlineReviewPath);
   const explicitEscalation = parseReviewEscalationMarker(escalationTexts);
   const inFlightCollision = overlaps.length > 0;
 
@@ -634,8 +663,10 @@ export function classifyPrReviewRiskLane(value: unknown): JsonObject {
   if (deletions > FAST_LANE_MAX_DELETIONS) reasons.push("exceeds_fast_lane_deletions");
   if (redlinePaths.length > 0) reasons.push("touches_redline_surface");
   if (architectureBloat) reasons.push("architecture_bloat_pure_additive");
-  if (inFlightCollision) reasons.push("in_flight_module_collision");
   if (explicitEscalation !== null) reasons.push(`explicit_review_escalation_${explicitEscalation}`);
+
+  const advisoryReasons: string[] = [];
+  if (inFlightCollision) advisoryReasons.push("in_flight_module_collision");
 
   const fastLaneEligible = reasons.length === 0;
   const riskLane = fastLaneEligible ? "fast_lane" : "slow_lane";
@@ -655,12 +686,14 @@ export function classifyPrReviewRiskLane(value: unknown): JsonObject {
     redline_paths: redlinePaths.slice(0, 10),
     architecture_bloat: architectureBloat,
     in_flight_collision: inFlightCollision,
+    overlap_observation_status: overlapObservationStatus,
     changed_files: changedFiles,
     additions,
     deletions,
     net_additions: netAdditions,
     del_add_ratio: delAddRatio,
     reasons,
+    advisory_reasons: advisoryReasons,
     ...(antiEntropyReview && riskLane === "slow_lane"
       ? { anti_entropy_review_checklist: antiEntropySemanticReviewChecklist(riskLane, true) }
       : {}),

@@ -12,8 +12,6 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
-
 from loopx.control_plane.turn_driver.codex_cli import (
     load_codex_cli_session,
     run_codex_cli_host,
@@ -27,6 +25,8 @@ from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostR
 from loopx.control_plane.turn_driver.executor import validate_loopx_turn_host_result
 from test_loopx_turn_codex_cli import _request
 from test_loopx_turn_driver import _write_live_fixture
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 FAKE_SERVER = """#!/usr/bin/env python3
