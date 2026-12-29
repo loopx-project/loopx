@@ -946,7 +946,8 @@ R3/R4 可选。仅为真实调用方增加 provider、字段或框架，每个 P
    各平台校验清单，仅以固定版本的 Core extra 为请求根离线安装，对照已验证的
    wheel 检查 pip 报告，实测 Node 架构并通过深度 Doctor 探测 SQLite。
    卸载伴包后，原显式路径必须报告缺失。Ubuntu 旅程还检查原有命令保持不变。
-   PR 上从源码归档构建的验证覆盖另一条路径。D1 仍需带标签的候选流程成功运行
+   PR 构建一份未打标签的候选制品，供六个平台共用。手动运行原生工作流仍验证
+   从源码归档构建的路径。D1 仍需带标签的候选流程成功运行
    并通过公开发布资格验收。
 
 2. **D2 — 哪些 capability 留在 core。** 负责人：内核 + capability maintainers。在目标版本上重新核对第 2 节的 import 清单。建议：只保留 Turn driver、quota 或 heartbeat prompt 在运行时需要的 capability，其余全部成包。偶然的 eager import 应经 registry 解耦，不能把其存在直接当作 core 必需性的证据。记录 minimal/standard 的精确安装/加载/激活闭包。截止：所选装配在 R1/M3 前，全量盘点在 M4 前。

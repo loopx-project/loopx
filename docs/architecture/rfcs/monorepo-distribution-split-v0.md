@@ -1307,8 +1307,9 @@ diaries in this RFC.
    the pip report against the verified wheels, and probes the actual Node
    architecture and SQLite through deep Doctor. Removing the companion must
    leave the explicit path missing. The Ubuntu journey also preserves a
-   pre-existing command. PR builds from a source archive exercise a different
-   path. D1 still needs a successful tagged run and public release qualification.
+   pre-existing command. PRs build one untagged candidate for all six runners. Manual native
+   runs still exercise builds from the source archive. D1 still needs a successful
+   tagged run and public release qualification.
 
 2. **D2 — Which capabilities remain in core.** Owner: kernel + capability
    maintainers. Refresh the Section 2 import inventory on the target revision. Recommendation: keep
