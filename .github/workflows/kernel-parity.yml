@@ -7,6 +7,13 @@ on:
       - "regression/*.lean"
       - "loopx/control_plane/quota/**"
       - "loopx/control_plane/coordination/**"
+      - "loopx/control_plane/todos/**"
+      - "loopx/control_plane/goals/acceptance_*.ts"
+      - "tests/control_plane_ts/authority_projection_fixture.ts"
+      - "tests/control_plane_ts/acceptance_deadlines.test.ts"
+      - "tests/control_plane_ts/replan_dependency_race.test.ts"
+      - "tests/control_plane/test_goal_acceptance_cli.py"
+      - "tests/control_plane/test_canonical_dependency_execution.py"
       - "loopx/control_plane/work_items/**"
       - "loopx/control_plane/turn_driver/**"
       - "loopx/control_plane/goals/first_party_host_admission.py"
@@ -52,6 +59,16 @@ jobs:
           node regression/RecoveryParity.mjs
           node regression/SettlementParity.mjs
           lean -DwarningAsError=true regression/CrashRecovery.lean
+      - name: Compare plan replacement and candidate edits with Lean
+        run: |
+          node regression/PlanParity.mjs
+          node --test tests/control_plane_ts/acceptance_deadlines.test.ts
+      - name: Exercise competing revisions when the race fixture is present
+        if: hashFiles('tests/control_plane_ts/replan_dependency_race.test.ts') != ''
+        run: node --test tests/control_plane_ts/replan_dependency_race.test.ts
+      - name: Verify declared gate files when the model is present
+        if: hashFiles('regression/AcceptanceGateFiles.lean') != ''
+        run: lean -DwarningAsError=true regression/AcceptanceGateFiles.lean
       - name: Exercise native quota recovery across interrupted appends
         run: >-
           node --test tests/control_plane_ts/quota_spend_commit.test.ts
@@ -61,6 +78,11 @@ jobs:
           python-version: "3.12"
       - run: python -m pip install -e '.[test]'
       - run: python -m pytest -q tests/control_plane/test_verify_tree_release_invariants.py -k turn_settlement_and_quota_spend_idempotent_replay
+      - name: Check CLI dependency admission and release on both stores
+        run: >-
+          python -m pytest -q tests/control_plane/test_canonical_dependency_execution.py
+          tests/control_plane/test_goal_acceptance_cli.py
+          -k 'canonical_dependency_execution or run_tree'
       - name: Race CLI recovery and refuse retired Goals on File and SQLite
         run: >-
           python -m pytest -q tests/control_plane/test_turn_interruption_recovery.py
