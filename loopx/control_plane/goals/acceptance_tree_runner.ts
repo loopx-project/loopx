@@ -41,7 +41,7 @@ import {
   type MetricRunnerStrategy,
 } from "./acceptance_tree.ts";
 
-import {requireLeafFiles, verifySnapshot, withLeafSnapshot} from "./acceptance_snapshot.ts";
+import {batchVerifier, requireLeafFiles, withLeafSnapshot} from "./acceptance_snapshot.ts";
 
 const MAX_CAPTURE_BYTES = 65_536;
 
@@ -493,7 +493,11 @@ export async function requireRunFiles(
   if (typeof candidate !== "string" || !path.isAbsolute(candidate)) {
     throw new AcceptanceTreeValidationError("Missing candidate workspace for baseline verification");
   }
-  const gates = new Set(input.gate_results?.map(r => r.gate_id));
+  const results = input.gate_results ?? [];
+  const byGate = new Map(results.map(r => [r.gate_id, r]));
+  if (byGate.size !== results.length) throw new AcceptanceTreeValidationError("Duplicate gate in acceptance run");
+  const gates = new Set(byGate.keys());
+  const verify = batchVerifier(tree, candidate);
   const snapshots = [];
   const measured = new Map(tree.metrics.map(m => [m.id, m]));
   for (const sample of input.metric_readings ?? []) {
@@ -507,13 +511,13 @@ export async function requireRunFiles(
       }
       paired = resolveDistinctBaselineWorkspaceRoot(candidate, baseline);
     }
-    await verifySnapshot(tree, metric, candidate, paired, sample.snapshot_sha256);
+    await verify(metric, paired, sample.snapshot_sha256);
     if (sample.snapshot_sha256) snapshots.push({metric_id: metric.id, sha256: sample.snapshot_sha256});
   }
   for (const gate of tree.gates) {
     if (!gates.has(gate.id)) continue;
-    const observed = input.gate_results?.find(r => r.gate_id === gate.id);
-    await verifySnapshot(tree, gate, candidate, null, observed?.snapshot_sha256);
+    const observed = byGate.get(gate.id);
+    await verify(gate, null, observed?.snapshot_sha256);
     if (observed?.snapshot_sha256) snapshots.push({gate_id: gate.id, sha256: observed.snapshot_sha256});
   }
   return snapshots;

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { ReadStream, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -391,6 +392,7 @@ test("snapshot checks observe captured bytes even across a workspace edit and re
   const batch = await run(isolated);
   const captured = batch.gate_results[0]!;
   assert.equal(captured.passed, true);
+  await assert.rejects(requireRunFiles(isolated, {gate_results: [captured, captured]}, root, null), /Duplicate gate/);
   const peer = evaluateAcceptanceTree(isolated, {gate_results: [
     {gate_id: "check", candidate_ref: "A", passed: false, counterexample_ref: "peer"}]});
   assert.equal(peer.digest, isolated.digest);
@@ -410,4 +412,39 @@ test("snapshot checks observe captured bytes even across a workspace edit and re
     workspaceRoot: root, candidateRef: "A"}), /Include snapshot prerequisite/);
   const edit = evolveAcceptanceTree(isolated, {update_gates: [{id: gate.id, snapshot_inputs: []}]}, "agent");
   assert.equal(edit.status, "owner_gate_required");
+});
+
+test("a gate and a measurement cannot certify different versions of one candidate file", async t => {
+  const root = await mkdtemp(join(tmpdir(), "shared-input-"));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const shared = join(root, "output");
+  await writeFile(shared, "slow-correct");
+  await writeFile(join(root, "policy"), "strict");
+  const sha256 = (await import("node:crypto")).createHash("sha256").update("strict").digest("hex");
+  const files = {validation_files: [{path: "policy", sha256}], snapshot_inputs: ["output"]};
+  const gate = `
+    const fs = require('node:fs');
+    if (fs.readFileSync('output','utf8') !== 'slow-correct') process.exit(1);
+    fs.writeFileSync(process.argv[1], 'fast-wrong');
+  `;
+  const measure = "console.log(require('node:fs').readFileSync('output','utf8')==='fast-wrong'?1:100)";
+  const tree = bootstrapAcceptanceTree({goal_id: "batch", objective: "Measure correct output",
+    gates: [{...files, id: "correct", title: "Correct", check_argv: [process.execPath, "-e", gate, shared]}],
+    metrics: [{...files, id: "time", metric: "latency", unit: "ms", higher_is_better: false,
+      prerequisite_gate_ids: ["correct"], measure_argv: [process.execPath, "-e", measure]}]});
+
+  // Schedule a real rewrite between the metric and gate rereads. Never replace
+  // the bytes returned to the runner or its hashing and decision functions.
+  let switched = false;
+  const emit = ReadStream.prototype.emit;
+  t.mock.method(ReadStream.prototype, "emit", function(this: ReadStream, event: string, ...args: unknown[]) {
+    if (!switched && event === "close" && this.path === shared) {
+      switched = true;
+      writeFileSync(shared, "slow-correct");
+    }
+    return emit.call(this, event, ...args);
+  });
+  await assert.rejects(runAcceptanceTreeLeaves({tree, workspaceRoot: root, candidateRef: "A"}),
+    /Conflicting file versions/);
+  assert.equal(switched, true);
 });

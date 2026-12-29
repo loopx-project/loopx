@@ -493,7 +493,9 @@ For a self-contained check, add `"snapshot_inputs": ["result.json"]` alongside
 `validation_files`. The runner copies the pins and up to 16 separate input files
 into a fresh directory per leaf and workspace, marks the copies read-only and
 runs the command there. Use relative paths. Paired samples reuse their arm's
-copy. A filtered run must include any snapshot prerequisite gate. Removing or
+copy. If two leaves use the same declared path in one workspace, their file
+digests must agree. Candidate and baseline versions may differ for the same
+input path. A filtered run must include any snapshot prerequisite gate. Removing or
 changing the input list requires owner review. The receipt retains the source
 tree revision and digest plus a content digest per leaf covering both arms.
 Input bytes and local roots are omitted. Temporary copies are removed after
@@ -842,7 +844,8 @@ Agent 变更文件清单或替换已固定的草稿指标需经 Owner Gate 审�
 
 对于可独立执行的检查，可在 `validation_files` 旁添加 `"snapshot_inputs": ["result.json"]`。
 每个检查项在每个工作区单独复制固定文件和最多 16 个额外输入，副本设为只读。命令在临时目录中
-使用相对路径运行，配对测量的各轮复用对应副本，结束后清理。筛选指标时须同时运行其依赖的快照门禁。
+使用相对路径运行，配对测量的各轮复用对应副本，结束后清理。同一工作区内多个检查项引用同一路径时，文件摘要必须一致。
+候选与基线的同名输入允许不同。筛选指标时须同时运行其依赖的快照门禁。
 移除或修改输入清单需经所有者审核。回执记录源树版本、摘要和各检查项覆盖两侧输入的内容摘要，
 不保存输入内容或本地根路径。这里假定命令可信，隔离原文件的普通变更。绝对路径、外部导入和外部
 状态不受隔离，多个文件的读取也不保证发生在同一时刻。

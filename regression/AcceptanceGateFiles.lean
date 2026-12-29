@@ -165,4 +165,58 @@ example : commit (capture ⟨1, 2, fixed.pins, none⟩ 3) []
     ⟨some (versions ⟨1, 2, [], none⟩), true⟩ = [] := by decide
 example : commit (capture ⟨1, 2, fixed.pins, none⟩ 3) []
     ⟨some (versions ⟨1, 3, fixed.pins, none⟩), true⟩ = [] := by decide
+
+inductive Side where
+  | candidate
+  | baseline
+
+def observed (side : Side) (s : Snapshot) : Pins :=
+  match side with
+  | .candidate => s.candidate
+  | .baseline => s.baseline.getD []
+
+-- First observation fixes each (side, path) binding for the whole batch.
+def table (batch : List Snapshot) (side : Side) (path : Nat) : Option Nat :=
+  (batch.flatMap (observed side)).lookup path
+
+def coherent (batch : List Snapshot) : Bool :=
+  [Side.candidate, Side.baseline].all fun side =>
+    batch.all fun s => (observed side s).all fun pin =>
+      table batch side pin.1 == some pin.2
+
+theorem batch_unique (batch : List Snapshot) (ok : coherent batch = true)
+    (side : Side) (s t : Snapshot) (hs : s ∈ batch) (ht : t ∈ batch)
+    (path x y : Nat) (hx : (path, x) ∈ observed side s)
+    (hy : (path, y) ∈ observed side t) : x = y := by
+  simp only [coherent, List.all_eq_true, beq_iff_eq] at ok
+  have entries := ok side (by cases side <;> simp)
+  exact Option.some.inj ((entries s hs (path, x) hx).symm.trans (entries t ht (path, y) hy))
+
+example : coherent [⟨1, 0, [(0, 10)], none⟩, ⟨2, 0, [(0, 11)], none⟩] = false := by decide
+example : coherent [⟨1, 0, [], some [(0, 10)]⟩, ⟨2, 0, [], some [(0, 11)]⟩] = false := by decide
+
+theorem separate_sides (path x y : Nat) :
+    coherent [⟨1, 0, [(path, x)], none⟩, ⟨2, 0, [(path, x)], some [(path, y)]⟩] = true := by
+  simp [coherent, table, observed]
+-- An attempt compares its new observations with the captured versions and
+-- checks those same observations for agreement. Batch order is canonical.
+def recheck (captured fresh : List Snapshot) : Bool :=
+  decide (captured = fresh) && coherent fresh
+
+theorem conflicting_batch_never_admitted (captured : List Snapshot)
+    (side : Side) (s t : Snapshot) (hs : s ∈ captured) (ht : t ∈ captured)
+    (path x y : Nat) (hx : (path, x) ∈ observed side s)
+    (hy : (path, y) ∈ observed side t) (different : x ≠ y)
+    (attempts : List (List Snapshot)) :
+    attempts.any (recheck captured) = false := by
+  have blocked (fresh : List Snapshot) : recheck captured fresh = false := by
+    by_cases h : captured = fresh
+    · subst fresh
+      have bad : coherent captured ≠ true := fun ok =>
+        different (batch_unique captured ok side s t hs ht path x y hx hy)
+      simp [recheck, bad]
+    · simp [recheck, h]
+  induction attempts with
+  | nil => rfl
+  | cons a _ ih => simp [blocked, ih]
 end AcceptanceGateFiles

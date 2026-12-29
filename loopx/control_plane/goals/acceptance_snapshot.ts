@@ -41,12 +41,19 @@ async function versions(leaf: Leaf, root: string, copy?: string) {
   return observed;
 }
 
-async function fingerprint(tree: Basis, leaf: Leaf, candidate: string, baseline: string | null, copy?: string) {
+async function observe(leaf: Leaf, candidate: string, baseline: string | null, copy?: string) {
   const arm = (root: string, name: string) => versions(leaf, root, copy && path.join(copy, name));
-  return canonicalAuthoritySha256({
-    revision: tree.revision, tree: tree.digest, leaf: [leaf.kind, leaf.id],
+  return {
     candidate: await arm(candidate, "candidate"),
     baseline: baseline ? await arm(baseline, "baseline") : null,
+  };
+}
+
+type Observed = Awaited<ReturnType<typeof observe>>;
+
+function fingerprint(tree: Basis, leaf: Leaf, files: Observed) {
+  return canonicalAuthoritySha256({
+    revision: tree.revision, tree: tree.digest, leaf: [leaf.kind, leaf.id], ...files,
   });
 }
 
@@ -54,16 +61,31 @@ export async function requireLeafFiles(leaf: Leaf, root: string): Promise<void> 
   if (leaf.validation_files) await versions(leaf, root);
 }
 
-export async function verifySnapshot(
-  tree: Basis, leaf: Leaf, candidate: string, baseline: string | null, expected?: string,
-): Promise<void> {
-  if (!leaf.snapshot_inputs?.length) {
-    if (expected !== undefined) throw new AcceptanceTreeValidationError("Unexpected snapshot digest");
-    await requireLeafFiles(leaf, candidate);
-    if (baseline) await requireLeafFiles(leaf, baseline);
-  } else if (expected !== await fingerprint(tree, leaf, candidate, baseline)) {
-    throw new AcceptanceTreeValidationError(`Leaf '${leaf.id}' snapshot differs from the declared baseline or captured inputs`);
+// One table per verification attempt. Compare every fresh read, including
+// paths pinned by one leaf and used as a candidate input by another.
+export function batchVerifier(tree: Basis, candidate: string) {
+  const candidates = new Map<string, string>();
+  const baselines = new Map<string, string>();
+  function record(seen: Map<string, string>, files: Observed["candidate"]) {
+    for (const {path, sha256} of files) {
+      if (seen.has(path) && seen.get(path) !== sha256) {
+        throw new AcceptanceTreeValidationError("Conflicting file versions in one acceptance run");
+      }
+      seen.set(path, sha256);
+    }
   }
+  return async (leaf: Leaf, baseline: string | null, expected?: string) => {
+    if (!leaf.snapshot_inputs?.length && expected !== undefined) {
+      throw new AcceptanceTreeValidationError("Unexpected snapshot digest");
+    }
+    if (!leaf.validation_files) return;
+    const files = await observe(leaf, candidate, baseline);
+    if (leaf.snapshot_inputs?.length && expected !== fingerprint(tree, leaf, files)) {
+      throw new AcceptanceTreeValidationError(`Leaf '${leaf.id}' snapshot differs from the declared baseline or captured inputs`);
+    }
+    record(candidates, files.candidate);
+    if (files.baseline) record(baselines, files.baseline);
+  };
 }
 
 export async function withLeafSnapshot<T extends object>(
@@ -73,11 +95,11 @@ export async function withLeafSnapshot<T extends object>(
   if (!leaf.snapshot_inputs?.length) return run(candidate, baseline);
   const dir = await mkdtemp(path.join(tmpdir(), "loopx-leaf-"));
   try {
-    const digest = await fingerprint(tree, leaf, candidate, baseline, dir);
+    const digest = fingerprint(tree, leaf, await observe(leaf, candidate, baseline, dir));
     const root = path.join(dir, "candidate");
     const paired = baseline ? path.join(dir, "baseline") : null;
     const result = await run(root, paired);
-    await verifySnapshot(tree, leaf, root, paired, digest);
+    await batchVerifier(tree, root)(leaf, paired, digest);
     return result && {...result, snapshot_sha256: digest};
   } finally {
     await rm(dir, {recursive: true, force: true});

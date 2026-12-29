@@ -884,8 +884,9 @@ def test_run_tree_rechecks_files_on_provider_retry_and_preserves_replay(acceptan
     metric = {"id": "time", "metric": "time", "higher_is_better": False, "unit": "ms",
               "validation_files": pins, "measure_argv": argv}
     if paired:
-        for root in (project, baseline):
-            (root / "output").write_text("1")
+        # Same relative path, deliberately distinct candidate and baseline versions.
+        (project / "output").write_text("1")
+        (baseline / "output").write_text("3")
         gate["snapshot_inputs"] = metric["snapshot_inputs"] = ["output"]
     document.write_text(json.dumps({"objective": "Check the policy.", "gates": [gate],
                                     "metrics": [metric] if paired else []}))
@@ -923,12 +924,12 @@ def test_run_tree_rechecks_files_on_provider_retry_and_preserves_replay(acceptan
     assert current["goal_acceptance_contract"]["acceptance_tree"] == boot["goal_acceptance_contract"]["acceptance_tree"]
     policy.write_text("strict")
     if paired:
-        for root in (project, baseline):
+        for root, original in ((project, "1"), (baseline, "3")):
             (root / "output").write_text("2")
             with pytest.raises(acceptance.GoalAcceptanceRejected) as changed:
                 commit(**attempts[1])
             assert "snapshot" in changed.value.payload["error_detail"]
-            (root / "output").write_text("1")
+            (root / "output").write_text(original)
     applied = commit(**attempts[1])
     policy.write_text("later")
     replay = commit(**attempts[1])
