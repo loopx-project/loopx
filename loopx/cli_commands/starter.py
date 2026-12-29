@@ -5,51 +5,21 @@ from importlib import import_module
 from collections.abc import Callable
 from typing import Any
 
+_REVIEW = "..control_plane.handoff.cross_runtime_impl_review"
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
-    "DEFAULT_IMPL_REVIEW_GOAL_ID": (
-        "..control_plane.handoff.cross_runtime_impl_review",
-        "DEFAULT_GOAL_ID",
-    ),
-    "DEFAULT_IMPLEMENTER_AGENT_ID": (
-        "..control_plane.handoff.cross_runtime_impl_review",
-        "DEFAULT_IMPLEMENTER_AGENT_ID",
-    ),
-    "DEFAULT_REQUIREMENT": (
-        "..control_plane.handoff.cross_runtime_impl_review",
-        "DEFAULT_REQUIREMENT",
-    ),
-    "DEFAULT_REVIEWER_AGENT_ID": (
-        "..control_plane.handoff.cross_runtime_impl_review",
-        "DEFAULT_REVIEWER_AGENT_ID",
-    ),
-    "DEFAULT_VERIFIER": (
-        "..control_plane.handoff.cross_runtime_impl_review",
-        "DEFAULT_VERIFIER",
-    ),
-    "build_cross_runtime_impl_review_demo_packet": (
-        "..control_plane.handoff.cross_runtime_impl_review",
-        "build_cross_runtime_impl_review_demo_packet",
-    ),
-    "render_cross_runtime_impl_review_demo_markdown": (
-        "..control_plane.handoff.cross_runtime_impl_review",
+    "DEFAULT_IMPL_REVIEW_GOAL_ID": (_REVIEW, "DEFAULT_GOAL_ID"),
+    **{name: (_REVIEW, name) for name in (
+        "DEFAULT_IMPLEMENTER_AGENT_ID", "DEFAULT_REQUIREMENT", "DEFAULT_REVIEWER_AGENT_ID",
+        "DEFAULT_VERIFIER", "build_cross_runtime_impl_review_demo_packet",
         "render_cross_runtime_impl_review_demo_markdown",
-    ),
-    "DEFAULT_DEMO_AGENT_TODO": ("..demo", "DEFAULT_DEMO_AGENT_TODO"),
-    "DEFAULT_DEMO_GOAL_ID": ("..demo", "DEFAULT_DEMO_GOAL_ID"),
-    "DEFAULT_DEMO_OBJECTIVE": ("..demo", "DEFAULT_DEMO_OBJECTIVE"),
-    "DEFAULT_DEMO_PROJECT": ("..demo", "DEFAULT_DEMO_PROJECT"),
-    "DEFAULT_DEMO_USER_TODO": ("..demo", "DEFAULT_DEMO_USER_TODO"),
-    "render_demo_markdown": ("..demo", "render_demo_markdown"),
-    "run_demo": ("..demo", "run_demo"),
-    "validate_demo_directory_target": ("..demo", "validate_demo_directory_target"),
-    "handle_starter_bootstrap_command": (
-        ".starter_bootstrap",
-        "handle_starter_bootstrap_command",
-    ),
-    "register_starter_bootstrap_commands": (
-        ".starter_bootstrap_registration",
-        "register_starter_bootstrap_commands",
-    ),
+    )},
+    **{name: ("..demo", name) for name in (
+        "DEFAULT_DEMO_AGENT_TODO", "DEFAULT_DEMO_GOAL_ID", "DEFAULT_DEMO_OBJECTIVE",
+        "DEFAULT_DEMO_PROJECT", "DEFAULT_DEMO_USER_TODO", "render_demo_markdown",
+        "run_demo", "validate_demo_directory_target",
+    )},
+    "handle_starter_bootstrap_command": (".starter_bootstrap", "handle_starter_bootstrap_command"),
+    "register_starter_bootstrap_commands": (".starter_bootstrap_registration", "register_starter_bootstrap_commands"),
 }
 
 
