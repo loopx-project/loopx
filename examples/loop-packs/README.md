@@ -9,9 +9,10 @@ without Lark, chat bots, or cloud credentials:
 | `exact-head-pr-review` | Exact-head PR review packet, diff audit, and verdict contract (`wait_for_ci=false`) | `exact-head-pr-review/manifest.json` | `examples/pr-review-command-smoke.py` |
 | `long-horizon-ablation` | Hypothesis ledger, dataset window guards, and paired ablation replanning | `long-horizon-ablation/manifest.json` | `examples/ml-experiment-domain-pack-smoke.py` |
 
-## Run All Three Packs in Under 1 Minute
+## Run All Three Packs
 
-From a fresh checkout (after `uv sync --extra test`):
+With Git, Python 3.11+, Node.js 24.21+ and `uv`, allow five minutes after
+`uv sync --extra test`. Run from the repository root.
 
 ```bash
 uv run --extra test python examples/loop-packs/run-standard-packs.py
@@ -22,20 +23,28 @@ Run a single pack, validate a custom manifest file, or emit machine-readable JSO
 ```bash
 uv run --extra test python examples/loop-packs/run-standard-packs.py --pack exact-head-pr-review --format json
 uv run --extra test python examples/loop-packs/run-standard-packs.py --validate-only --format json
-uv run --extra test python examples/loop-packs/run-standard-packs.py --manifest path/to/manifest.json --format json
-uv run --extra test python examples/loop-packs/run-standard-packs.py --validate-only --live-byoc --format json
+uv run --extra test python examples/loop-packs/run-standard-packs.py --manifest examples/loop-packs/issue-fix/manifest.json --format json
 ```
 
-Every run:
+On success, the default command prints three `[PASS]` lines with elapsed times. Each pack goes through two steps.
 
-1. Reads each `manifest.json` fail-closed (rejecting symlinks, FIFOs, oversized
+1. The runner reads each `manifest.json` fail-closed (rejecting symlinks, FIFOs, oversized
    files, and malformed JSON), validates it through the TypeScript single owner
    (`loopx/control_plane/domain_pack/manifest.ts`), and verifies non-escalating
    authority (`grants_goal_authority: false`, `grants_merge_authority: false`)
    plus clearly labeled synthetic offline BYOC preview qualification (or live
    host BYOC probing when `--live-byoc` is passed).
-2. Executes each pack's verification smoke inside an isolated temporary `HOME`
-   and `LOOPX_RUNTIME_ROOT` so your personal LoopX state is never touched.
+2. The verification script runs with a temporary `HOME` and `LOOPX_RUNTIME_ROOT`.
+   The script keeps assertions enabled even if the parent sets `PYTHONOPTIMIZE`.
+
+Both `--validate-only` and `--manifest` skip step 2. Check `smoke_executed`
+alongside `ok` before counting a workflow as passed.
+
+Optional host check for a loopback-only environment with `LOOPX_BYOC_ZERO_EGRESS=1` already set.
+
+```bash
+uv run --extra test python examples/loop-packs/run-standard-packs.py --validate-only --live-byoc --format json
+```
 
 ## Next Steps
 

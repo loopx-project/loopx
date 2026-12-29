@@ -16,7 +16,7 @@ LoopX 保持微内核领域中立：Core 只负责 Goal、Todo、Turn、租约�
 
 ## 环境要求
 
-- Python 3.11+ 与 `uv`
+- Git、Python 3.11+ 与 `uv`
 - Node.js 24 LTS（`>=24.21.0`，TypeScript 控制面 manifest 单一权威使用）
 - 干净的 LoopX 仓库克隆并同步测试依赖：
 
@@ -30,8 +30,11 @@ uv sync --extra test
 uv run --extra test python examples/loop-packs/run-standard-packs.py
 ```
 
-每个标准包都在隔离的临时 `HOME` 与 `LOOPX_RUNTIME_ROOT` 下运行，不会读取或修改本机已有的
-`~/.loopx` 状态。
+同步依赖后，预计五分钟内可跑完三项检查。成功时会看到三行带耗时的 `[PASS]`，退出码为零。
+如果出现 `[FAIL]`，先看失败阶段，再用下方对应命令单独重跑该包。
+
+每项检查使用临时主目录和 LoopX 运行时目录。运行器保留可执行文件搜索路径和 BYOC 零外发设置，
+过滤父进程的 `PYTHONOPTIMIZE`、`GIT_DIR` 等变量，确保断言生效且 Git 在预期仓库内运行。
 
 按单个包运行，或输出可机读的 JSON（含规范 `manifest_digest` 与 qualification 回执摘要）：
 
@@ -41,12 +44,13 @@ uv run --extra test python examples/loop-packs/run-standard-packs.py --pack exac
 uv run --extra test python examples/loop-packs/run-standard-packs.py --pack long-horizon-ablation --format json
 ```
 
-仅校验 manifest schema 与离线 BYOC 零外发预览资格，或校验你自己的自定义 `manifest.json`：
+完整运行时，请确认 `ok` 和每个包的 `smoke_executed` 都为 true。
+`--validate-only` 和 `--manifest` 均会跳过工作流检查。校验成功时会返回
+`validate_only: true` 和 `smoke_executed: false`。可先用随包清单试跑，再换成自己的路径。
 
 ```bash
 uv run --extra test python examples/loop-packs/run-standard-packs.py --validate-only --format json
-uv run --extra test python examples/loop-packs/run-standard-packs.py --manifest path/to/manifest.json --format json
-uv run --extra test python examples/loop-packs/run-standard-packs.py --validate-only --live-byoc --format json
+uv run --extra test python examples/loop-packs/run-standard-packs.py --manifest examples/loop-packs/issue-fix/manifest.json --format json
 ```
 
 > **验证边界说明：** 样板运行器默认使用明确标注的离线合成 BYOC 预览守卫
@@ -54,6 +58,12 @@ uv run --extra test python examples/loop-packs/run-standard-packs.py --validate-
 > 如需真实宿主 BYOC 零外发强制校验，请在隔离的 loopback-only 环境中设置
 > `LOOPX_BYOC_ZERO_EGRESS=1` 并显式传入 `--live-byoc`
 > （`byoc_observation_mode: "live_host_probe"`，宿主隔离未就绪时将 fail-closed 拒绝）。
+
+仅在已隔离到本机回环网络并设置 `LOOPX_BYOC_ZERO_EGRESS=1` 的环境中运行以下可选检查。
+
+```bash
+uv run --extra test python examples/loop-packs/run-standard-packs.py --validate-only --live-byoc --format json
+```
 
 ## 标准包结构
 

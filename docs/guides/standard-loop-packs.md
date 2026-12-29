@@ -20,7 +20,7 @@ external chat integrations:
 
 ## Prerequisites
 
-- Python 3.11+ and `uv`
+- Git, Python 3.11+ and `uv`
 - Node.js 24 LTS (`>=24.21.0`, used by the TypeScript control-plane manifest owner)
 - A clean clone of LoopX with test dependencies synced:
 
@@ -34,8 +34,14 @@ uv sync --extra test
 uv run --extra test python examples/loop-packs/run-standard-packs.py
 ```
 
-Each pack runs in an isolated temporary `HOME` and `LOOPX_RUNTIME_ROOT`, so
-running this command never reads or mutates an existing `~/.loopx` setup.
+After setup, allow five minutes for the three checks. Look for three `[PASS]`
+lines with elapsed times and an exit code of zero. If you see `[FAIL]`, use the
+reported stage and rerun that pack with the matching command below.
+
+Each check runs with a temporary home and LoopX runtime root. The runner keeps
+the executable search path and the BYOC zero-egress setting, while dropping
+parent overrides such as `PYTHONOPTIMIZE` and `GIT_DIR` so assertions stay
+active and Git uses the intended repository.
 
 To run one pack or inspect canonical manifest and qualification digests as JSON:
 
@@ -45,14 +51,14 @@ uv run --extra test python examples/loop-packs/run-standard-packs.py --pack exac
 uv run --extra test python examples/loop-packs/run-standard-packs.py --pack long-horizon-ablation --format json
 ```
 
-To verify manifest schemas and synthetic offline BYOC zero-egress preview
-qualification without running subprocesses, or to validate your own custom
-`manifest.json` file:
+For a full run, check that `ok` and each pack's `smoke_executed` are true.
+Both `--validate-only` and `--manifest` skip the workflow checks. A successful
+validation reports `validate_only: true` and `smoke_executed: false`.
+Try the bundled manifest first, then substitute your own path.
 
 ```bash
 uv run --extra test python examples/loop-packs/run-standard-packs.py --validate-only --format json
-uv run --extra test python examples/loop-packs/run-standard-packs.py --manifest path/to/manifest.json --format json
-uv run --extra test python examples/loop-packs/run-standard-packs.py --validate-only --live-byoc --format json
+uv run --extra test python examples/loop-packs/run-standard-packs.py --manifest examples/loop-packs/issue-fix/manifest.json --format json
 ```
 
 > **Qualification boundary:** By default, the starter runner evaluates manifests
@@ -63,6 +69,12 @@ uv run --extra test python examples/loop-packs/run-standard-packs.py --validate-
 > `LOOPX_BYOC_ZERO_EGRESS=1` to run the live host probe
 > (`byoc_observation_mode: "live_host_probe"`), which fails closed when OS-level
 > zero-egress isolation is not ready.
+
+Optional host check for a loopback-only environment with `LOOPX_BYOC_ZERO_EGRESS=1` already set.
+
+```bash
+uv run --extra test python examples/loop-packs/run-standard-packs.py --validate-only --live-byoc --format json
+```
 
 ## Anatomy of a Standard Pack
 

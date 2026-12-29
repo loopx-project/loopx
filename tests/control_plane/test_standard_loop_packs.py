@@ -440,3 +440,39 @@ def test_standard_loop_pack_runner_forwards_capability_registry_observations_whe
     assert res["ok"] is True
     assert observed_kwargs
     assert observed_kwargs[-1]["registered_capabilities"] == sample_obs
+
+
+def test_starter_checks_survive_parent_environment(
+    runner: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Use the actual runner and a deliberately failing check in a disposable pack.
+    spec = runner.STANDARD_PACK_BY_SLUG["long-horizon-ablation"]
+    manifest = tmp_path / spec.manifest_relpath
+    manifest.parent.mkdir(parents=True)
+    manifest.write_bytes((REPO_ROOT / spec.manifest_relpath).read_bytes())
+    for cap in json.loads(manifest.read_bytes())["capabilities"]:
+        path = tmp_path / cap["entrypoint"]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    (tmp_path / spec.smoke_relpath).write_text(
+        "import json, os, pathlib\n"
+        "home = pathlib.Path.home()\n"
+        "observed = [os.environ.get('LOOPX_BYOC_ZERO_EGRESS'), "
+        "os.environ.get('LOOPX_USAGE_PING'), 'GIT_DIR' in os.environ, "
+        "'LOOPX_TEST_SECRET_TOKEN' in os.environ, "
+        "pathlib.Path(os.environ['LOOPX_RUNTIME_ROOT']) == home / '.loopx']\n"
+        "pathlib.Path('observed.json').write_text(json.dumps(observed))\n"
+        "assert False, 'negative control'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(runner, "REPO_ROOT", tmp_path)
+    monkeypatch.setenv("PYTHONOPTIMIZE", "1")
+    monkeypatch.setenv("GIT_DIR", "unrelated-repository")
+    monkeypatch.setenv("LOOPX_TEST_SECRET_TOKEN", "synthetic")
+    monkeypatch.setenv("LOOPX_BYOC_ZERO_EGRESS", "1")
+    monkeypatch.setenv("LOOPX_USAGE_PING", "1")
+    result = runner.verify_standard_pack(spec)
+    assert result["smoke_executed"] and not result["ok"]
+    assert result["stage"] == "smoke_execution" and result["returncode"] == 1
+    assert "negative control" in result["stderr_tail"]
+    assert json.loads((tmp_path / "observed.json").read_bytes()) == ["1", "0", False, False, True]

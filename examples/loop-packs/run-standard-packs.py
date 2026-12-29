@@ -75,10 +75,20 @@ STANDARD_PACK_BY_SLUG: dict[str, StandardPackSpec] = {
 
 
 def _isolated_smoke_env(temp_home: Path) -> dict[str, str]:
-    env = dict(os.environ)
-    env["HOME"] = str(temp_home)
-    env["LOOPX_RUNTIME_ROOT"] = str(temp_home / ".loopx")
-    env.pop("LOOPX_REGISTRY", None)
+    # All three smokes rely on assertions. Inheriting PYTHONOPTIMIZE can turn
+    # a failed check into a successful exit, including in nested CLI processes.
+    env = {
+        "HOME": str(temp_home),
+        "USERPROFILE": str(temp_home),
+        "LOOPX_RUNTIME_ROOT": str(temp_home / ".loopx"),
+        "LOOPX_USAGE_PING": "0",
+        "PATH": os.environ.get("PATH", os.defpath),
+        "PYTHONNOUSERSITE": "1",
+        "PYTHONUTF8": "1",
+    }
+    for key in ("SYSTEMROOT", "PATHEXT", "TMPDIR", "TMP", "TEMP", "LOOPX_BYOC_ZERO_EGRESS"):
+        if key in os.environ:
+            env[key] = os.environ[key]
     return env
 
 
