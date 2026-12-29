@@ -395,6 +395,7 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
       checks: [{execution: {...interruptedReview, ...changed}, review_observation: {...reviewProof, ...patch}}],
     }).value as JsonObject).followups;
   assert.deepEqual(review({}), [{recheck_after_seconds: 60}]);
+  assert.deepEqual(review({admitted_scope: "workspace_write"}), [{recheck_after_seconds: 60}]);
   assert.deepEqual(review({}, {}, 2), [{recheck_after_seconds: 120}]);
   for (const invalid of [{automatic: false}, {admitted_scope: null}, {source: "another"}, {request_instance: "other"},
     {obligation: "other"}, {delivered: "other"}, {attempt: 2}, {has_result: true}, {has_attempted_effect: true},

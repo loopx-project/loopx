@@ -217,6 +217,10 @@ def test_parked_worktree_does_not_strand_independent_review(steward, tmp_path, m
     (checkout / original.name).write_text("unfinished")
     parked = checkout.with_name("parked")
     git(repo, "worktree", "move", str(checkout), str(parked))
+    # Re-enabling automatic checks must not execute or relocate the pending edit.
+    service.configure_continuation(sid, agent_id=agent, continue_goal=False)
+    assert service.configure_continuation(sid, agent_id=agent, continue_goal=True)["continue_goal"]
+    assert not checkout.exists() and store.load_session(sid)["managed_worktree"] == str(checkout)
     review = add("P0", "pr_review", "--task-repository", "git:example.invalid/team/other", "--task-domain", "validation",
                  "--required-capability", "filesystem_read", "--required-capability", "shell")
     with pytest.raises(ValueError, match="worktree"):
@@ -775,6 +779,16 @@ def test_restore_only_the_original_branch_without_adopting_an_occupied_path(
         assert fallback.is_symlink() and store.load_session(sid) == enrolled
         fallback.unlink()
 
+    # Simulate a slow but healthy checkout without actually sleeping. Timing
+    # out the parent here strands a child populating the index under a Git lock.
+    run = subprocess.run
+
+    def slow_checkout(command, *args, **kwargs):
+        if command[3:5] == ["worktree", "add"] and kwargs.get("timeout") is not None:
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        return run(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", slow_checkout)
     # Restore as part of the production tick. Keep model scheduling under its usual owner.
     def check_only(owner, actor, **_):
         continuation.check_continuation(owner, actor, (), session=store.load_session(sid))

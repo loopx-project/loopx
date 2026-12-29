@@ -11,6 +11,7 @@ from typing import Any
 from ...paths import validate_goal_id_path_segment
 from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
 from ..todos.text import normalize_todo_claimed_by
+from ..turn_driver.host_candidate import stopped_result_reason
 
 PEER_SUPERVISOR_SCHEMA_VERSION = "peer_supervisor_v0"
 SUPERVISOR_CONTRACT_SCHEMA_VERSION = "peer_supervisor_contract_v0"
@@ -19,6 +20,10 @@ SUPERVISOR_OBSERVATION_SCHEMA_VERSION = "supervisor_observation_v0"
 SUPERVISED_PEER_ALERTS_SCHEMA_VERSION = "supervised_peer_alerts_v0"
 MAX_SUPERVISED_PEER_ALERTS = 3
 _JOURNALS_PER_PEER = 12
+_DEGRADED_STOPPED_WAIT_CLASSIFICATIONS = frozenset({
+    "report_replan_not_admitted",
+    "manager_context_unreadable",
+})
 
 
 class SupervisorDecisionKind(str, Enum):
@@ -125,6 +130,14 @@ def build_supervisor_observation_packet(
     )
 
 
+def _is_healthy_stopped_wait(doc: Mapping[str, Any], receipt: Mapping[str, Any]) -> bool:
+    if receipt.get("ok") is not True or stopped_result_reason(doc, receipt) != "wait":
+        return False
+    host = doc.get("host_result")
+    classification = host.get("classification") if isinstance(host, Mapping) else None
+    return classification not in _DEGRADED_STOPPED_WAIT_CLASSIFICATIONS
+
+
 def _recent_peer_turn_journal_runs(root: Path, goal_id: str, peers: list[str]) -> list[dict[str, Any]]:
     """Read each supervised identity's own window before the policy merges durable outcomes."""
     turns = root / "goals" / validate_goal_id_path_segment(goal_id) / "turns"
@@ -144,11 +157,14 @@ def _recent_peer_turn_journal_runs(root: Path, goal_id: str, peers: list[str]) -
             doc = json.loads(path.read_bytes())
         except (OSError, ValueError):
             continue
-        if not isinstance(doc, dict) or doc.get("status") not in ("failed", "committed", "scheduler_action_required"):
+        if not isinstance(doc, dict):
             continue
         receipt = doc.get("receipt")
         lineage = receipt.get("lineage") if isinstance(receipt, dict) else None
         if not isinstance(lineage, dict) or lineage.get("goal_id") != goal_id:
+            continue
+        status = doc.get("status")
+        if status not in ("failed", "committed", "scheduler_action_required") and not _is_healthy_stopped_wait(doc, receipt):
             continue
         peer = normalize_todo_claimed_by(lineage.get("agent_id"))
         if not peer or peer not in remaining:
