@@ -101,18 +101,29 @@ export function preparedWriteback(observation: JsonObject): boolean {
     && object(observation.recorded_effects).state_written === null;
 }
 
-export function recoverableWrite(facts: JsonObject, effectId: string, {unprepared = false, allowReceipt = false} = {}): boolean {
+export function recoverableWrite(
+  facts: JsonObject, effectId: string, {unprepared = false, allowReceipt = false, completed = false} = {},
+): boolean {
   // A prepared write can lose its acknowledgement on either side of the
   // refresh event. Only Quota can confirm delivery with the original debit due.
   const receiptOnly = allowReceipt && facts.pending_writeback === false;
-  const delivered = receiptOnly && object(facts.observed_effects).pending_spend === true;
+  const effects = object(facts.observed_effects);
+  const delivered = receiptOnly && effects.state === "spend_required";
+  // Quota matched the event to this Goal, Agent, Turn and effect. Only a
+  // completed Todo can owe refresh before there is a corresponding Run.
+  const completion = object(effects.completion);
+  if (completed && (!receiptOnly || completion.event_kind !== "todo_complete" || completion.status !== "completed"
+      || completion.todo_id !== object(facts.identity).todo_id
+      || object(completion.details).settlement_effect_id !== effectId)) return false;
+  const needsRun = receiptOnly && !(completed && effects.state === "writeback_required");
   const attempt = object(facts.writeback_attempt);
   return (unprepared || (attempt?.status === "prepared" && attempt.effect_ref === effectId + "#durable_writeback"))
     && isDeepStrictEqual(facts.observed_effects, {
+      state: delivered ? "spend_required" : needsRun ? "writeback_receipt_required" : "writeback_required",
       writeback: delivered ? null : "writeback_missing", spend: "receipt_missing", recorded: false,
-      refresh: delivered, pending_spend: delivered,
+      completion: completed ? completion : null, refresh: delivered, pending_spend: delivered,
       phase: receiptOnly ? "settlement_pending" : "open",
-      run: receiptOnly ? {settlement_identity: facts.identity} : null,
+      run: needsRun ? {settlement_identity: facts.identity} : null,
     });
 }
 
