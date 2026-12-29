@@ -2398,3 +2398,42 @@ test('cold start verifies confirmed links before status without scanning goals o
   assert.equal(state.managedSessions?.size, 0);
   assert.equal(reads.length, 1);
 });
+
+test('verifying an attached Goal after an outage rediscovers its current managed sibling', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { useManagedSidebar } = await import('../src/loopx/use-managed-sidebar');
+  const { goals } = parseLoopxStatus({ run_history: { goals: [
+    { id: 'goal', coordination: { registered_agents: ['writer'] } },
+  ] } });
+  let reads = 0;
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (++reads === 1) return new Response(null, { status: 503 });
+    return Response.json({ ...directory, sessions: [
+      { ...session, continue_goal: url.includes('managed_agent_id=writer') },
+    ] });
+  });
+  let state!: ReturnType<typeof useManagedSidebar>;
+  function List({ step }: { step: number }) {
+    const threads = [
+      { loopx: { goalId: 'goal', goalInstanceId: 'old', goalMissing: true, managedAgentId: 'writer',
+        managedLaunch: { sessionId: 'second', confirmed: true } } },
+      { loopx: { goalId: 'goal', goalInstanceId: 'lifetime' },
+        loopxInfo: { instanceUnverified: step === 0 }, updatedAt: String(step) },
+    ];
+    if (step === 2) threads.reverse();
+    state = useManagedSidebar('owner', goals, threads as unknown as Parameters<typeof useManagedSidebar>[2]);
+    return null;
+  }
+  const render = (step: number) => React.createElement(List, { step });
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(render(0)); });
+  ctx.after(() => act(() => ui.unmount()));
+  assert.equal(state.originals?.size, 0);
+  assert.equal(reads, 1);
+  await act(async () => ui.update(render(1)));
+  assert.deepEqual(state.originals?.get('goal')?.map(row => [row.instance, row.continueGoal]), [['lifetime', true]]);
+  assert.equal(state.managedSessions?.size, 0);
+  await act(async () => ui.update(render(2)));
+  assert.equal(reads, 3, 'one failed index, one recovered index and its member check');
+});

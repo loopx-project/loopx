@@ -59,11 +59,20 @@ function withActivity(row: SidebarOriginal, update?: Activity) {
  * null means initial status pending (links only), undefined allows discovery
  * through the fallback registry after status failed. */
 export function useManagedSidebar(token: string | undefined, goals: readonly LoopxGoal[] | null | undefined, threads: readonly Thread[]) {
-  // Thread order and timestamps change often. Only changed links need a new read.
-  const links = useMemo(() => [...new Set(threads.flatMap(thread => {
-    const hint = sidebarReceiver(thread);
-    return hint ? [JSON.stringify(hint)] : [];
-  }))].sort().join('\n'), [threads]);
+  // A verified attachment can recover without a direct session link or a
+  // roster change. Recheck the directory once per distinct active lifetime.
+  const { links, attachments } = useMemo(() => {
+    const receivers = new Set<string>();
+    const pinned = new Set<string>();
+    for (const thread of threads) {
+      const hint = sidebarReceiver(thread);
+      if (hint) receivers.add(JSON.stringify(hint));
+      else if (thread.loopx?.goalInstanceId && !isIsolatedGoalLink(thread)) {
+        pinned.add(JSON.stringify([thread.loopx.goalId, thread.loopx.goalInstanceId]));
+      }
+    }
+    return { links: [...receivers].sort().join('\n'), attachments: [...pinned].sort().join('\n') };
+  }, [threads]);
   const [snapshot, setSnapshot] = useState<{ token: string; rows: Directory }>();
   // Preserve only observations made during this directory read. A late page
   // must not restore a setting the owner just disabled or a turn that ended.
@@ -148,7 +157,7 @@ export function useManagedSidebar(token: string | undefined, goals: readonly Loo
       if (!signal.aborted) pendingReads.current = null;
     })();
     return () => { controller.abort(); pendingReads.current = null; };
-  }, [token, goals, links]);
+  }, [token, goals, links, attachments]);
   return useMemo(() => {
     if (!token || snapshot?.token !== token) return { observe: token ? observe : undefined };
     // An isolated link only reserves its own lifetime. Keep the session-wide
