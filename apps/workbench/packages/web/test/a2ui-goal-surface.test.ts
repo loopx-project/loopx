@@ -28,7 +28,7 @@ import { IconSparkle } from '../src/components/icons';
 import { DemoApi, DemoError } from '../src/demo/DemoApi';
 import { demoData } from '../src/demo/data';
 import { setLocale, t } from '../src/i18n';
-import type { AcceptanceTreeView } from '../src/loopx/acceptance';
+import type { AcceptanceTreeView, ProjectedGate } from '../src/loopx/acceptance';
 import type { LoopxGoalDetail } from '../src/loopx/goal-detail';
 import type { LoopxGoal } from '../src/loopx/status';
 
@@ -2094,6 +2094,33 @@ test('briefing takes precedence over exploration, rebinds live counts and only d
   assert.equal(says(canvas().findByProps({ className: 'gs-metric-num' })), '9');
   assert.equal(canvas().findAllByProps({ className: 'gs-track-discuss' }).length, 0);
   assert.doesNotMatch(says(canvas()), /Discuss rollout/);
+});
+
+test('since-last-view compares technical checks without counting outcome navigation rows', () => {
+  const data: GoalSurfaceDocument['dataModel'] = {
+    goal: { id: 'g', title: 'T', stage: 'explore', status: 'active' },
+    evidence: [], solutions: [], selectedSolutionId: null, pr: null, loop: null,
+  };
+  const gate = (outcomeId: string, addedBy: 'owner' | 'cold_start', verdict: ProjectedGate['verdict']): ProjectedGate => ({
+    id: addedBy === 'owner' ? 'export' : outcomeId + '/export', title: 'Offline export',
+    tier: 'owner_gated', verdict, addedBy, thresholdLabel: null, counterexampleRef: null,
+    sealedHoldout: false, externalPackId: null, requirement: { outcomeId, requirementId: 'export' },
+  });
+  const tree = (...gates: ProjectedGate[]): AcceptanceTreeView => ({
+    revision: 1, objective: 'Publish both editions', firstScreenMode: 'compact_gates', activeTier: 'default_on',
+    pairedAbbaActive: false, outOfTreeSealActive: false, l4BranchingActive: false, milestoneStatus: 'active',
+    gates, metrics: [], pendingOwnerGate: null,
+  });
+  const before = buildGoalViewCheckpoint(data, undefined, tree(gate('print', 'owner', 'unverified'), gate('web', 'cold_start', 'passed')));
+  const passed = buildGoalViewCheckpoint(data, undefined, tree(gate('web', 'cold_start', 'failed'), gate('print', 'owner', 'passed')));
+  assert.deepEqual([before.acceptancePassed, before.acceptanceTotal, passed.acceptanceFailed], [0, 1, 0]);
+  assert.deepEqual(diffSinceLastView(before, passed).map(item => item.text), [t('a2ui.since.acceptancePassed', 0, 1, 1)]);
+  assert.deepEqual(diffSinceLastView({ ...before, acceptanceTotal: 2 }, passed), [], 'ignore older mixed totals');
+  const failed = buildGoalViewCheckpoint(data, undefined, tree(gate('print', 'owner', 'failed')));
+  assert.deepEqual(diffSinceLastView(before, failed).map(item => item.kind), ['acceptance_failed']);
+  const onlyOutcomes = buildGoalViewCheckpoint(data, undefined, tree(gate('web', 'cold_start', 'passed')));
+  assert.equal(onlyOutcomes.acceptanceTotal, null);
+  assert.equal(onlyOutcomes.acceptanceTreeAvailable, true);
 });
 
 test('since-last-view stays quiet on first visit or unchanged state, surfaces concrete diffs, and recedes on mark-read', async context => {
