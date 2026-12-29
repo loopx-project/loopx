@@ -1153,7 +1153,7 @@ def test_missed_report_keeps_failed_turn_and_returns_only_the_latest_window(
         steward, tmp_path, monkeypatch, provider, local_session, native_status):
     from loopx.capabilities.native_chat.steward_turn import StewardTurnHost
     from loopx.capabilities.periodic_report.private_generation import freeze_private_report
-    from loopx.file_lock import exclusive_file_lock
+    from loopx.file_lock import exclusive_file_lock, exclusive_mutation_file_lock
 
     store, runtime, bot, transport, _, capture, _ = steward
     ctx = _setup_missed_report_failure(steward, tmp_path, monkeypatch, provider, local_session, native_status)
@@ -1198,6 +1198,8 @@ def test_missed_report_keeps_failed_turn_and_returns_only_the_latest_window(
     host = StewardTurnHost(runtime)
     native_proof = host.report_failure_observation(original)
     assert bool(native_proof) is (native_status == "failed"), native_proof
+    with exclusive_mutation_file_lock(store.turn_execution_lock_path(sid, original["turn_id"]), timeout_seconds=0):
+        assert not reports._failed_without_generation(actor, old)
     assert reports._failed_without_generation(actor, old) is (native_status == "failed")
     if native_status == "failed":
         retained_bytes = failure_proof.read_bytes()
@@ -1705,7 +1707,9 @@ def test_pre_dispatch_runtime_crash_report_window_is_cancellable_and_replaced_on
 ):
     from loopx.capabilities.native_chat.steward_reports import session_report_configuration_guard
 
-    _, runtime, bot, _, _, capture, _ = steward
+    from loopx.file_lock import exclusive_mutation_file_lock
+
+    store, runtime, bot, _, _, capture, _ = steward
     session, reports, crashed, window = _failed_local_report(steward, tmp_path, monkeypatch)
     sid = session["session_id"]
     calls, writes = capture.read_bytes(), list(bot.writes)
@@ -1713,6 +1717,8 @@ def test_pre_dispatch_runtime_crash_report_window_is_cancellable_and_replaced_on
     assert reports._cancellable_failed_window(actor, window) == {
         "turn_id": crashed["turn_id"], "todo_id": crashed["loopx_request"]["todo_id"],
     }
+    with exclusive_mutation_file_lock(store.turn_execution_lock_path(sid, crashed["turn_id"]), timeout_seconds=0):
+        assert not reports._failed_without_generation(actor, window, require_recovery_exhausted=True)
     assert reports._failed_without_generation(actor, window, require_recovery_exhausted=True)
     with session_report_configuration_guard(runtime, session["goal_id"], None) as cancel:
         assert cancel is not None

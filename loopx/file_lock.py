@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -1432,6 +1432,27 @@ def exclusive_mutation_file_lock(
             released = _release_effect_mutation_lock(effect_lock_path, token, suppress_errors=True)
             if not released:
                 _publish_effect_mutation_abandonment(effect_lock_path, token, identity)
+
+
+@contextmanager
+def try_execution_file_lock(
+    path: Path, *, preserve_holder: bool = False, agent_id: str | None = None, operation: str | None = None,
+) -> Iterator[Path | None]:
+    """Take the TS execution marker before the kernel lock. Recovery preserves the executor record."""
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(exclusive_mutation_file_lock(
+                path, policy=LockAcquisitionPolicy.SINGLE_FLIGHT, timeout_seconds=0,
+                agent_id=agent_id, operation=operation,
+            ))
+            ownership = stack.enter_context(try_exclusive_file_lock(
+                path, preserve_holder=preserve_holder, agent_id=agent_id, operation=operation,
+            ))
+        except LockAcquireTimeoutError:
+            ownership = None
+        if ownership is None:
+            stack.close()
+        yield ownership
 
 
 @contextmanager
