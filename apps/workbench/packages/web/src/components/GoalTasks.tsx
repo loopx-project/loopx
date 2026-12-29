@@ -53,6 +53,7 @@ import {
   formatMonitorRunFailure,
   formatMonitorRunReceipt,
   GoalTodoInspector,
+  outcomeLayerLabel,
   TaskResult,
   localizeTodoMutationError,
   type SharedMonitorRunFailure,
@@ -665,7 +666,7 @@ function TaskCard({
               data-testid="task-linked-outcomes-pill"
               data-layer={priorityLayer}
             >
-              {t('loopx.tasks.outcomes.pill', linkedOutcomes.length, t(`loopx.tasks.outcomes.layer.${priorityLayer}`))}
+              {t('loopx.tasks.outcomes.pill', linkedOutcomes.length, outcomeLayerLabel(priorityLayer))}
             </span>
           );
         })() : null}

@@ -211,12 +211,13 @@ export function TaskResult({ task }: { task: TaskSummary }) {
 
 function outcomeLayerTone(layer: TaskOutcomeVerificationLayer): 'positive' | 'warn' | 'failed' | 'neutral' {
   if (layer === 'failed') return 'failed';
-  if (layer === 'stale' || layer === 'agent_self_review') return 'warn';
+  if (layer === 'stale' || layer === 'agent_self_review' || layer === 'held' || layer === 'partial') return 'warn';
   if (layer === 'user_accepted' || layer === 'real_usage' || layer === 'formal_verified') return 'positive';
   return 'neutral';
 }
 
-function outcomeLayerLabel(layer: TaskOutcomeVerificationLayer): string {
+export function outcomeLayerLabel(layer: TaskOutcomeVerificationLayer): string {
+  if (layer === 'partial' || layer === 'held') return t(`loopx.accept.status.${layer}`);
   return t(`loopx.tasks.outcomes.layer.${layer}`);
 }
 
@@ -358,6 +359,11 @@ export function TaskLinkedOutcomesSection({
                           {t('loopx.tasks.outcomes.failedCount', outcome.counts.failed)}
                         </span>
                       ) : null}
+                      {(['held', 'partial'] as const).map(state => outcome.counts[state] > 0 ? (
+                        <span key={state} className="goal-todo-outcome-badge" data-tone="warn">
+                          {outcomeLayerLabel(state)} ({outcome.counts[state]})
+                        </span>
+                      ) : null)}
                       {outcome.counts.unverified > 0 ? (
                         <span className="goal-todo-outcome-badge">
                           {t('loopx.tasks.outcomes.unverifiedCount', outcome.counts.unverified)}

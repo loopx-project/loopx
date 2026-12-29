@@ -22,6 +22,8 @@
   color: var(--danger);
 }
 
+.goal-task-outcome-pill[data-layer='held'],
+.goal-task-outcome-pill[data-layer='partial'],
 .goal-task-outcome-pill[data-layer='stale'],
 .goal-task-outcome-pill[data-layer='agent_self_review'] {
   border-color: color-mix(in srgb, var(--warn) 42%, var(--border));
@@ -88,6 +90,8 @@
   border-color: color-mix(in srgb, var(--danger) 40%, var(--border));
 }
 
+.goal-todo-outcome-card[data-layer='partial'],
+.goal-todo-outcome-card[data-layer='held'],
 .goal-todo-outcome-card[data-layer='stale'] {
   border-color: color-mix(in srgb, var(--warn) 40%, var(--border));
 }

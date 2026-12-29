@@ -581,3 +581,32 @@ for (const directReader of [true, false]) {
     }
   });
 }
+
+test('task details keep Core partial and held requirements separate from missing and verified evidence', () => {
+  setLocale('zh');
+  for (const [status, label] of [['partial', '部分通过'], ['held', '已搁置']] as const) {
+    const requirements = [
+      { id: 'check', description: 'Check', status, agent_review: { basis_current: true, independently_verified: true } },
+      { id: 'signoff', status: 'accepted', verification_layer: 'user_accepted' },
+    ];
+    const outcomes = [{ id: 'guide', todo_ids: ['todo-guide'], requirements }];
+    const index = parseTaskOutcomeIndex('demo', {
+      ok: true, goal_id: 'demo', goal_acceptance_contract: { outcome_requirements: { outcomes } },
+    });
+    const [guide] = linkedOutcomesForTodo(index, 'todo-guide');
+    assert.equal(guide.primaryLayer, status);
+    assert.equal(guide.counts[status], 1);
+    assert.equal(guide.counts.unverified + guide.counts.formalVerified, 0);
+    assert.equal(guide.counts.userAccepted, 1);
+    const view = create(<TaskLinkedOutcomesSection todoId="todo-guide" outcomeIndex={index} />);
+    try {
+      assert.equal(view.root.findByProps({ 'data-testid': 'outcome-layer-guide' }).children.join(''), label);
+      act(() => view.root.findByProps({ 'data-testid': 'outcome-evidence-guide' }).props.onClick());
+      const row = view.root.findByProps({ 'data-requirement-id': 'check' });
+      assert.equal(row.findByType('span').children.join(''), label);
+    } finally { view.unmount(); }
+  }
+  assert.equal(taskOutcomeLayer(['partial', 'failed']), 'failed');
+  assert.equal(taskOutcomeLayer(['held', 'stale']), 'stale');
+  assert.equal(taskOutcomeLayer(['user_accepted', 'unverified']), 'unverified');
+});
