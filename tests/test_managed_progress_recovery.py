@@ -617,7 +617,7 @@ def test_managed_run_lost_refresh_ack_finishes_original_turn(steward, tmp_path, 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_prepared_spend_lock_timeout_resumes_original_effect_once(steward, tmp_path, monkeypatch, provider):
-    from loopx.file_lock import LockAcquireTimeoutError
+    from loopx.file_lock import LockAcquireTimeoutError, exclusive_mutation_file_lock, lock_holder_liveness
 
     service, sid, actor, tid, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
     store, runtime, *_ = steward
@@ -650,9 +650,17 @@ def test_prepared_spend_lock_timeout_resumes_original_effect_once(steward, tmp_p
         assert not service.admit(req, progress_settlement=altered)["resume_progress"], (group, field)
     for altered in ({"writeback_confirmed": False}, {"pending_spend": False}, {"later": []}):
         assert not service.admit(req, progress_settlement={**facts, **altered})["resume_progress"]
+    path = store.turn_execution_lock_path(sid, turn["turn_id"])
+    original = lock_holder_liveness(path)
+    assert original[1]["operation"] == "execute_chat_turn"
+    with exclusive_mutation_file_lock(path, timeout_seconds=0):
+        assert progress.settle_idle_progress(service, req["actor"])  # reserve this check without dispatch
+        assert not progress.recovered_progress(store, turn, controller=runtime)
+        assert not progress._settlement_facts(service, turn, failed, root)["spend_run"]
     assert progress.settle_idle_progress(service, req["actor"])
     assert not progress.settle_idle_progress(service, req["actor"])
     assert progress.recovered_progress(store, turn, controller=runtime)
+    assert lock_holder_liveness(path) == original
     journal = progress.load_turn_journal(progress.turn_journal_path(
         root, goal_id=actor["goal_id"], turn_key=failed["resume_turn_key"]))
     assert journal["status"] == "committed" and journal["host_attempt_count"] == 1
