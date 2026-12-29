@@ -1422,6 +1422,7 @@ class CodexChatAgentSession:
                 reply_documents=reply_documents,
                 workspace_instructions_loaded=self.workspace_instructions_loaded and not self.read_only_review,
                 session_primed=is_primed,
+                managed_member=self._managed_goal_read_default,
             )
         turn_input = native_user_inputs(text, attachments)
         from ..control_plane.turn_driver.codex_resume_usage import CodexAppAttemptUsage

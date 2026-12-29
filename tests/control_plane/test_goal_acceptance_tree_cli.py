@@ -1111,6 +1111,41 @@ def test_cli_run_tree_auto_bootstrap_executable_leaves_mounted_pack_attestation_
     assert any(g["kind"] == "acceptance_tree_owner_gate" for g in obs_guarded["guards"])
 
 
+def test_run_tree_missing_sealed_sample_keeps_authority_unchanged(tmp_path: Path) -> None:
+    repo = Path(__file__).resolve().parents[2]
+    home, project = tmp_path / "home", tmp_path / "project"
+    home.mkdir()
+    project.mkdir()
+    opts = ("--registry", str(project / ".loopx" / "registry.json"), "--runtime-root", str(home / ".loopx"))
+    goal = ("--goal-id", "fixed-sample")
+    code, boot = _run_cli(repo, home, *opts, "bootstrap", *goal, "--project", str(project),
+                          "--objective", "Measure a fixed sample")
+    assert code == 0, boot
+    code, registered = _run_cli(repo, home, *opts, "register-agent", *goal, "--agent-id", "solver", "--execute")
+    assert code == 0, registered
+    command = (*opts, "goal-acceptance")
+    code, basis = _run_cli(repo, home, *command, "inspect", *goal)
+    assert code == 0, basis
+    doc = tmp_path / "tree.json"
+    doc.write_text(json.dumps({"gates": [{
+        "id": "gate.fixed", "title": "Fixed sample", "sealed_holdout_ref": "sha256:" + "a" * 64,
+        "check_argv": [sys.executable, "-c", "print(1)"],
+    }]}), encoding="utf-8")
+    code, tree = _run_cli(repo, home, *command, "bootstrap-tree", *goal, "--document", str(doc),
+                          "--expected-provider-revision", str(basis["provider_revision"]),
+                          "--operation-id", "sample-plan", "--execute")
+    assert code == 0, tree
+    code, rejected = _run_cli(repo, home, *command, "run-tree", *goal, "--agent-id", "solver",
+                              "--expected-provider-revision", str(tree["provider_revision"]),
+                              "--operation-id", "sample-run", "--candidate-ref", "candidate", "--execute")
+    assert code == 1, rejected
+    assert "Missing sealed holdout manifest for gate.fixed" in str(rejected["error"])
+    code, after = _run_cli(repo, home, *command, "inspect", *goal)
+    assert code == 0, after
+    assert after["provider_revision"] == tree["provider_revision"]
+    assert after["goal_acceptance_contract"] == tree["goal_acceptance_contract"]
+
+
 def test_cli_run_tree_high_jitter_baseline_preconditions_and_two_arm_abba(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[2]
     home = tmp_path / "home"
