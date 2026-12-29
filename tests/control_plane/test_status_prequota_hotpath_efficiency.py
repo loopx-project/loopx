@@ -469,14 +469,15 @@ def build_summary_with_notes(agent_todos: dict[str, Any]) -> dict[str, Any] | No
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("change", ["claim", "rollout", "revision"])
+@pytest.mark.parametrize("deferred_count", [2, 501])
 def test_explicit_turn_selection_refreshes_only_changed_inputs(
-    tmp_path: Path, provider: str, change: str, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, provider: str, change: str, deferred_count: int, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from loopx.cli_commands.turn_decision import FreshTurnDecisionOwner, build_fresh_turn_decision_owner
     from loopx.control_plane.quota.live_decision_turn_reads import read_live_quota_snapshot
 
     registry, runtime, _ = _write_goal_fixture(
-        tmp_path / "selection", provider=provider, deferred_count=2, capability_granted=True,
+        tmp_path / "selection", provider=provider, deferred_count=deferred_count, capability_granted=True,
     )
     args = argparse.Namespace(
         goal_id=GOAL_ID, agent_id=AGENT_ID, available_capabilities=["shell"], limit=8,
@@ -504,8 +505,17 @@ def test_explicit_turn_selection_refreshes_only_changed_inputs(
         original_rows = full_read()[2]["summary"]
         calls = _capture_rpc_calls(monkeypatch)
         before = select(first)
-        assert sum(method == "todo.quota_planning.project" for method, _ in calls) == 1
-        assert not any(method == "todo.read" and params["kind"] == "quota_projection" for method, params in calls)
+        # Explicit selection must stay tied to the original status on both
+        # transports. A fresh full query could silently replace only its Todos.
+        reads = [params for method, params in calls if method == "todo.read"]
+        assert not any(r["kind"] == "query" and not r["query"].get("role") for r in reads)
+        if deferred_count > 500:
+            wire, = [r for r in reads if r["kind"] == "quota_projection"]
+            assert len(wire["requests"]) == 2
+            assert all("source_reference" in q["summary_request"] for q in wire["requests"])
+        else:
+            assert sum(method == "todo.quota_planning.project" for method, _ in calls) == 1
+            assert not any(r["kind"] == "quota_projection" for r in reads)
         assert before["effective_action"] == "quota_skip" and "delivery_not_allowed" in before["reason"]
         if change == "claim":
             claim_canonical_todo_if_promoted(

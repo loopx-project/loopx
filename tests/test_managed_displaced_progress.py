@@ -879,6 +879,54 @@ def test_retained_wait_competes_after_an_intake_replan(steward, tmp_path, monkey
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_periodic_review_of_sibling_preserves_wait_backoff(steward, tmp_path, monkeypatch, provider):
+    import time
+    from types import SimpleNamespace
+    from loopx.capabilities.native_chat import managed_retry
+    from loopx.configure_goal import configure_goal
+    from test_managed_progress_recovery import _managed_progress
+    from test_native_steward_private import finish
+
+    service, sid, owner, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider, checkpoint=True)
+    runtime = steward[1]
+    assert configure_goal(registry_path=runtime.registry_path, goal_id=owner["goal_id"],
+                          execution_replan_after_turns=2, execute=True)["ok"]
+    actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+
+    def step():
+        return finish(runtime, continuation.advance_idle_session(service, actor))["response"]["native_loopx"]
+
+    assert step()["result_kind"] == "validated_progress"
+    with monkeypatch.context() as patch:
+        _wait_then_review(patch, capture, [])
+        for _ in range(2):
+            stopped = step()
+            assert stopped["result_kind"] == "wait" and stopped["quota_slot_spend_count"] == 0
+            stopped_at = time.time_ns()
+            clock = SimpleNamespace(time_ns=lambda now=stopped_at: now + 65_000_000_000)
+            monkeypatch.setattr(managed_retry, "time", clock)
+
+    sibling = _add_sibling(runtime, actor, priority="P1")
+    assert step()["receipt"]["lineage"]["todo_id"] == sibling
+    with monkeypatch.context() as patch:
+        _wait_then_review(patch, capture, [task, sibling])
+        assert step()["result_kind"] == "replan_required"
+
+    # At 65 seconds the second wait is still cooling down. A selector
+    # preferring the waiting task must not even be offered that choice.
+    calls = _select_task(monkeypatch, task)
+    result = step()
+    assert calls == ["workspaceWrite"]
+    assert result["receipt"]["lineage"]["todo_id"] == sibling
+    assert result["result_kind"] == "validated_progress" and result["quota_slot_spend_count"] == 1
+
+    # Once the existing window has elapsed, normal selection can choose the task again.
+    monkeypatch.setattr(managed_retry, "time", SimpleNamespace(time_ns=lambda: stopped_at + 125_000_000_000))
+    assert step()["receipt"]["lineage"]["todo_id"] == task
+    assert calls == ["workspaceWrite", "readOnly", "workspaceWrite"]
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("changes", [1, 2])
 def test_choice_refreshes_only_the_stale_read(steward, tmp_path, monkeypatch, provider, changes):
     from loopx.control_plane.todos import quota_summary

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import argparse
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from datetime import timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -80,6 +80,13 @@ def native_fast_path_triage(
 def native_agent_todos(
     controller: GoalSourceController, actor: Mapping[str, object], execution_holds: set[str] | None = None,
 ) -> list[dict[str, object]]:
+    return native_agent_inventory(controller, actor, execution_holds, None)["todos"]
+
+
+def native_agent_inventory(
+    controller: GoalSourceController, actor: Mapping[str, object], execution_holds: set[str] | None,
+    continuation: dict[str, Any] | None,
+) -> dict[str, Any]:
     """Read the agent's existing Todo view from its declared Goal source."""
     goal_id = str(actor["goal_id"])
     registry_path, root = native_goal_source(controller, goal_id)
@@ -88,12 +95,11 @@ def native_agent_todos(
         runtime_root_arg=str(root),
         goal_id=goal_id,
         agent_id=str(actor["agent_id"]),
-        role="agent", execution_holds=execution_holds,
+        role="agent", execution_holds=execution_holds, continuation=continuation,
     )
-    raw_todos = result["todos"]
-    if not isinstance(raw_todos, Sequence) or isinstance(raw_todos, (str, bytes)):
-        raise TypeError("todos payload must be a sequence")
-    rows = [{str(k): v for k, v in row.items()} for row in raw_todos if isinstance(row, Mapping)]
+    rows = result["todos"]
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise TypeError("expected a list of Todo records")
     workspace = actor.get("workspace_path")
     if execution_holds is not None and isinstance(workspace, str) and workspace:
         from ...control_plane.agents.workspace_guard import repository_execution_holds
@@ -106,7 +112,7 @@ def native_agent_todos(
             if goal is None:
                 raise ValueError("the managed Goal is unavailable")
             execution_holds.update(repository_execution_holds(goal, str(actor["agent_id"]), targets, Path(workspace)))
-    return rows
+    return result
 
 
 def native_goal_periodic_report_config(controller: GoalSourceController, goal_id: str) -> Mapping[str, object]:

@@ -496,7 +496,7 @@ def test_startup_recovery_does_not_replay_gate_fresh_or_started_requests(
     assert len([row for row in requests if row["method"] == "turn/start"]) == (1 if mode == "turn_timeout" else 0)
 
 
-def test_stop_during_silent_resume_without_startup_limit(codex_startup, tmp_path):
+def test_stop_during_silent_resume_without_startup_limit(codex_startup, tmp_path, monkeypatch):
     start, capture, attempts, _, _ = codex_startup
     store, sid, runtime = start("always", timeout=None)
     turn, _ = runtime.enqueue_turn(session_id=sid, client_turn_id="stop", message="Research",
@@ -505,7 +505,26 @@ def test_stop_during_silent_resume_without_startup_limit(codex_startup, tmp_path
     while not capture.exists() or "thread/resume" not in capture.read_text():
         assert time.monotonic() < limit
         time.sleep(0.02)
-    assert runtime.interrupt_turn(session_id=sid, turn_id=turn["turn_id"])["status"] == "interrupted"
+    # Let the queue re-read the persisted stop before the caller returns from the store.
+    begin = store.begin_turn_interrupt
+    check = runtime._has_live_turn_worker
+    observed = threading.Event()
+
+    def observe(session, active):
+        live = check(session, active)
+        if active and active["status"] == "interrupting" and not live:
+            observed.set()
+        return live
+
+    def pause_after_stop(*args, **kwargs):
+        result = begin(*args, **kwargs)
+        assert observed.wait(5)
+        return result
+
+    monkeypatch.setattr(runtime, "_has_live_turn_worker", observe)
+    monkeypatch.setattr(store, "begin_turn_interrupt", pause_after_stop)
+    stopped = runtime.interrupt_turn(session_id=sid, turn_id=turn["turn_id"])
+    assert stopped["status"] == "interrupted", stopped.get("error_code")
     drain(runtime, sid, tmp_path)
     assert store.load_turn(sid, turn["turn_id"])["status"] == "interrupted"
     assert len(json.loads(attempts.read_text())) == 1

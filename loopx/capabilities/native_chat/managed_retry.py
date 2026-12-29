@@ -724,13 +724,8 @@ def recovery_probe(
         # missing journal alone cannot rule out an already committed claim.
         if (selection_only and "error_code" not in native and native["agent_selection"].get("todo_id")
                 and journal == "absent" and not interrupted):
-            from .steward_commands import native_claim_operation, native_command
-
-            claim = native_claim_operation(prior["turn_id"])
             try:
-                receipt = native_command(service.controller, [
-                    "todo", "receipt", "--goal-id", actor["goal_id"], "--operation-id", claim,
-                ])
+                claim, receipt = service.read_native_claim_receipt(actor["goal_id"], prior["turn_id"])
             except (ValueError, RuntimeError, OSError):
                 return False
             observed["claim_missing"] = (
@@ -1360,20 +1355,14 @@ def _journal_observation(
                 completed_phases=journal["completed_phases"],
                 has_result="host_result" in journal, has_attempted_effect="effect_attempts" in journal,
             )
-            if "host_failure" in journal:
-                facts["host_failure"] = journal["host_failure"]
-            if "validation_stage" in journal:
-                facts["validation_stage"] = journal["validation_stage"]
-            if "task_validation" in journal:
-                facts["task_validation"] = journal["task_validation"]
-            if "admission" in journal:
-                facts["admission"] = journal["admission"]
+            for field in ("host_failure", "validation_stage", "task_validation", "admission"):
+                if field in journal:
+                    facts[field] = journal[field]
+        if watch or "admission" in facts:
+            facts["cadence"] = plan.get("work_contract", {}).get("automation_cadence_readback")
         if watch:
             selected = plan["route"]["selected_todo"]
-            facts.update(
-                cadence=plan["work_contract"]["automation_cadence_readback"],
-                selected={k: selected[k] for k in ("todo_id", "claimed_by", "task_class", "next_due_at", "status")},
-            )
+            facts["selected"] = {k: selected[k] for k in ("todo_id", "claimed_by", "task_class", "next_due_at", "status")}
         if review:
             from ...control_plane.quota.live_decision_turn_reads import review_delegations
             from ...control_plane.turn_driver.replan_successor import admitted_replan_obligation_and_packet

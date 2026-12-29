@@ -18,7 +18,7 @@ from ...control_plane.quota.effective_action import EffectiveAction
 from ...control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ...control_plane.todos.todo_semantics import advancement_snapshot_digest
 from ...control_plane.turn_driver.loop_controller import (
-    ScheduledTurnCheck, ValidatedTurnReceipt, continuation_candidates, continuation_decision, scheduled_turn_followups,
+    ScheduledTurnCheck, ValidatedTurnReceipt, continuation_decision, scheduled_turn_followups,
     progress_identity, resolve_validated_progress_continuation_step,
 )
 from ...control_plane.work_items.action_selection_contract import action_portfolio_requires_explicit_selection
@@ -49,6 +49,7 @@ from .managed_retry import (
 from ...control_plane.runtime.startup_timing import slow_startup
 from .steward_commands import (
     NativeStewardCommandError,
+    native_agent_inventory,
     native_agent_todos,
     native_command,
     native_goal_source,
@@ -88,7 +89,22 @@ def _scoped_inbox_projector(
     )
 
 
-_candidates = partial(continuation_candidates, reserved_prefixes=("cadence_", FOLLOWUP_TARGET_PREFIX))
+def _inventory(controller: Any, actor: Mapping[str, Any], guard: Mapping[str, Any],
+               holds: set[str] | None = None) -> dict[str, Any]:
+    summary, selected = guard.get("agent_todo_summary"), guard.get("selected_todo")
+    return native_agent_inventory(controller, actor, holds, {
+        "reserved_prefixes": ["cadence_", FOLLOWUP_TARGET_PREFIX],
+        "selected": selected.get("todo_id") if isinstance(selected, Mapping) else None,
+        "summary": {lane: [r.get("todo_id") for r in items if isinstance(r, Mapping)]
+                    for lane, items in summary.items() if isinstance(items, list)} if isinstance(summary, Mapping) else {},
+    })
+
+
+def _candidates(inventory: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    by_id = {row["todo_id"]: row for row in inventory["todos"] if row.get("todo_id")}
+    return {key: by_id[key] for key in inventory["candidate_ids"]}
+
+
 _IDLE_MATERIAL_REVIEW_ACTIONS = frozenset({"terminal_no_followup", "monitor_quiet_skip"})
 
 
@@ -740,7 +756,7 @@ def current_advancement_choice(
     if todo_id not in revisions:
         return False
     execution_holds: set[str] = set()
-    current = _candidates(native_agent_todos(controller, actor, execution_holds), actor["agent_id"], decision)
+    current = _candidates(_inventory(controller, actor, decision, execution_holds))
     row = current.get(todo_id)
     if todo_id in execution_holds or not row or row["task_class"] != "advancement_task":
         return False
@@ -831,8 +847,7 @@ def workspace_repair_decision(
         return None
 
     def resolve(snapshots: _BoundDecisionSnapshotCache) -> Mapping[str, Any] | None:
-        rows = native_agent_todos(service.controller, actor)
-        for candidate in _candidates(rows, actor["agent_id"], guard).values():
+        for candidate in _candidates(_inventory(service.controller, actor, guard)).values():
             if candidate["todo_id"] == selected.get("todo_id") or not peer_candidate_requires_worktree(candidate):
                 continue
             tid = str(candidate["todo_id"])
@@ -963,18 +978,18 @@ def advance_idle_session(
         # Quota may have removed a settled task before ranking the remaining
         # offers. Rebuild the offer once after retirement, never bypass admission.
         execution_holds: set[str] = set()
-        all_todos = None
+        inventory = None
         if action in ("normal_run", "monitor_due") or (guard.get("agent_todo_summary") or {}).get("all_advancement_held"):
             from .managed_progress import release_settled_holds
 
-            all_todos = native_agent_todos(service.controller, actor, execution_holds)
+            inventory = _inventory(service.controller, actor, guard, execution_holds)
             if execution_holds and release_settled_holds(service, actor, execution_holds):
                 actor, guard = check_continuation(service, actor, effective_reply_routes, session=session_row)
                 action = guard.get("effective_action")
                 cadence = guard.get("automation_cadence_readback") or {}
                 if (cadence.get("eligibility") or {}).get("eligible_now") is False:
                     return None
-                all_todos = None
+                inventory = None
         if guard.get("should_run") is not True:
             if action in _IDLE_MATERIAL_REVIEW_ACTIONS:
                 return material_review(guard)
@@ -1032,10 +1047,10 @@ def advance_idle_session(
     # Filter out non-executable/blocked rows surfaced by quota's summary or
     # unsatisfied dependencies; explicit submission then verifies full quota
     # admission with turn identity before any model runs.
-    if all_todos is None:
+    if inventory is None:
         execution_holds.clear()
-        all_todos = native_agent_todos(service.controller, actor, execution_holds)
-    candidates = _candidates(all_todos, agent, guard)
+        inventory = _inventory(service.controller, actor, guard, execution_holds)
+    candidates = _candidates(inventory)
     if selected.get("task_class") == "continuous_monitor":
         from .managed_watch import observation_window, watch_source
 
@@ -1133,7 +1148,7 @@ def advance_idle_session(
             return None
     # A previous choice stays stopped even when the remaining portfolio
     # no longer requires an explicit selection, unless superseded by an
-    # explicit owner wake or newer owner/replan turn.
+    # explicit owner wake or newer owner input.
     had_open_rows = bool(rows)
     resumed_choices: set[str] = set()
     user_action_held: set[str] = set()
@@ -1172,7 +1187,7 @@ def advance_idle_session(
                 guard.get("user_todo_summary"), guard.get("agent_todo_summary"), agent_id=agent,
             ) is False:
                 return None
-        digest = advancement_snapshot_digest(all_todos, agent)
+        digest = advancement_snapshot_digest(inventory["todos"], agent)
         if not digest:
             return None
         intake = latest_intake(history, digest, revision) if held else None
@@ -1194,7 +1209,7 @@ def advance_idle_session(
         # Don't mix newly assigned work or leases with this wake's history.
         nonlocal has_wait, has_frontier_hold
         holds: set[str] = set()
-        if cancelled() or native_agent_todos(service.controller, actor, holds) != all_todos or holds != execution_holds:
+        if cancelled() or _inventory(service.controller, actor, guard, holds) != inventory or holds != execution_holds:
             raise StaleCanonicalQuotaSourceError("managed candidate set changed")
         has_wait, has_frontier_hold = bool(held), bool(user_action_held)
         return {}
