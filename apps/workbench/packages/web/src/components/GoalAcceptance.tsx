@@ -13,7 +13,6 @@ import {
   bootstrapGoalAcceptanceTree,
   createAcceptanceTreeReadArbiter,
   criterionStates,
-  requirementGateIds,
   gateCounts,
   displayStatus,
   mergeAcceptanceReadback,
@@ -1125,13 +1124,7 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onOpenTas
   const showUnconfigured = !treeView && !plan && !checks && outcomeReqs.length === 0
     && !hasObservationContent;
   const region = useRef<HTMLElement>(null);
-  const requirement = focus && 'outcomeId' in focus
-    ? contract?.outcomes.find(out => out.id === focus.outcomeId)?.requirements.find(req => req.id === focus.requirementId)
-    : null;
-  const ids = requirementGateIds(contract?.outcomes ?? [], checks);
   const gateId = !contract?.acceptanceTree && focus && 'gateId' in focus ? focus.gateId : null;
-  const outcomeFocus = requirement ? ids.get(requirement) : gateId;
-  const checkFocus = gateId && !Array.from(ids.values()).includes(gateId) ? gateId : null;
   const gapIndex = focus && 'gap' in focus ? gaps.findIndex(gap => JSON.stringify(gap) === JSON.stringify(focus.gap)) : -1;
   useEffect(() => {
     if (!focus) return;
@@ -1190,7 +1183,8 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onOpenTas
     ) : null}
 
     {contract && contract.outcomes.length > 0 ? (
-      <GoalOutcomesTree outcomes={contract.outcomes} focusGateId={outcomeFocus} gateIds={ids}
+      <GoalOutcomesTree outcomes={contract.outcomes}
+        focusRequirement={focus && 'requirementId' in focus ? focus : undefined}
         onOpenTask={canNavigate && contract === readback?.contract ? onOpenTask : undefined} />
     ) : null}
 
@@ -1209,7 +1203,7 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onOpenTas
     {checks ? <div className="goal-accept-checks">
       <h3>{t('loopx.accept.checks')}</h3>
       {ownCriteria.length ? <><p>{checks.objective}</p>
-      <ul>{ownCriteria.map(c => <li key={c.id} tabIndex={c.id === checkFocus ? -1 : undefined}>
+      <ul>{ownCriteria.map(c => <li key={c.id} tabIndex={c.id === gateId ? -1 : undefined}>
         <span className={`goal-accept-chip is-${c.state}`}>{statusWord(c.state)}</span><span>{c.description}</span>
       </li>)}</ul></> : null}
       <details><summary>{t('loopx.accept.receipt')}</summary>

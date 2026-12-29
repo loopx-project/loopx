@@ -8,10 +8,10 @@ import { GoalSurfaceOverview } from '../src/components/GoalSurfaceOverview';
 import { GoalItemActions } from '../src/components/GoalItemActions';
 import { t } from '../src/i18n';
 import {
-  createAcceptanceTreeReadArbiter, mergeAcceptanceReadback, parseObservation, prioritizeOutcomes, resolveAcceptanceTreeView, summarizeOutcomeRequirements,
+  type ProjectedGate, createAcceptanceTreeReadArbiter, mergeAcceptanceReadback, parseObservation, prioritizeOutcomes, resolveAcceptanceTreeView, summarizeOutcomeRequirements,
 } from '../src/loopx/acceptance';
 import { parseGoalDetail } from '../src/loopx/goal-detail';
-import { goalHome, type RequirementFocus } from '../src/loopx/goal-home';
+import { goalHome, type RequirementTarget } from '../src/loopx/goal-home';
 import { deriveGoalDistance } from '../src/loopx/goal-progress';
 import type { LoopxGoal } from '../src/loopx/status';
 
@@ -52,10 +52,11 @@ function example({ reverse = false, sameText = true, owner = 'web', revision = 7
   );
   const contract = acceptance.contract!;
   const tree = resolveAcceptanceTreeView(contract)!;
+  const gates: ProjectedGate[] = tree?.gates ?? [];
   const home = goalHome(detail, goal, tree);
   const distance = deriveGoalDistance({ detail, goal, tree });
   const render = (gateId: string) => renderToStaticMarkup(
-    <GoalAcceptance token={undefined} goal={goal} readOnly focus={{ gateId }} />,
+    <GoalAcceptance token={undefined} goal={goal} readOnly focus={gates.find(g => g.id === gateId)?.requirement ?? { gateId }} />,
   );
   return { goal, home, distance, tree, contract, render, overview };
 }
@@ -201,7 +202,7 @@ test('a check without an outcome stays separate even when its id and text match 
 test('only the task opened from the focused outcome carries its requirement back across a change of owner', async () => {
   const original = globalThis.fetch;
   const { goal } = example();
-  const calls: [string, RequirementFocus?][] = [];
+  const calls: [string, RequirementTarget?][] = [];
   const contract = { outcome_requirements: { outcomes: ['web', 'print'].map(id => ({
     id, objective: id, todo_ids: ['prepare-' + id],
     requirements: [{ id: 'export', description: 'Open export', status: 'unverified' }],
@@ -231,4 +232,45 @@ test('only the task opened from the focused outcome carries its requirement back
     globalThis.fetch = original;
     await act(async () => view?.unmount());
   }
+});
+
+test('the home shortcut keeps its requirement through a delayed reassignment, without guessing a replacement', async () => {
+  const original = globalThis.fetch;
+  const focusedRows = (view: ReactTestRenderer) => view.root.findAllByProps({ className: 'goal-outcome-row' })
+    .filter(row => row.findAllByProps({ className: 'goal-outcome-req', tabIndex: -1 }).length)
+    .map(row => row.props['data-testid']);
+  try {
+    for (const oracle of ['failed', 'stale']) for (const owner of ['print', 'web', null]) {
+      const { home, goal } = example({ owner: 'web', oracle });
+      const title = t(oracle === 'failed' ? 'loopx.home.failed' : 'loopx.home.verify');
+      const target = home.directions.find(d => d.title === title)?.acceptance;
+      assert.deepEqual(target, { outcomeId: 'web', requirementId: 'export' });
+      const next = { outcome_id: owner ?? 'print', revision: 8, digest: 'new', status: 'failed',
+        criteria: [{ id: 'export', description: 'Open export' }],
+        verification: { operation_id: 'new', contract_revision: 8, contract_digest: 'new',
+          results: [{ criterion_id: 'export', passed: false }] },
+        outcome_requirements: { outcomes: (owner ? ['web', 'print'] : ['print']).map(id => ({
+          id, objective: id, requirements: [{ id: 'export', description: 'Open export',
+            status: id === (owner ?? 'print') ? 'failed' : 'unverified' }],
+        })) } };
+      let release!: (response: Response) => void;
+      const pending = new Promise<Response>(resolve => { release = resolve; });
+      globalThis.fetch = () => pending;
+      let view!: ReactTestRenderer;
+      try {
+        await act(async () => {
+          view = create(<GoalAcceptance token={undefined} goal={goal} readOnly focus={target} />);
+        });
+        assert.deepEqual(focusedRows(view), ['goal-outcome-web']);
+        await act(async () => {
+          release(Response.json({ ok: true, goal_id: goalId, provider_revision: 'new', goal_acceptance_contract: next }));
+        });
+        assert.deepEqual(focusedRows(view), owner ? ['goal-outcome-web'] : []);
+        if (owner) {
+          const row = view.root.findByProps({ className: 'goal-outcome-req', tabIndex: -1 });
+          assert.equal(row.props['data-layer'], owner === 'web' ? 'failed' : 'unverified');
+        }
+      } finally { await act(async () => view.unmount()); }
+    }
+  } finally { globalThis.fetch = original; }
 });

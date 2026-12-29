@@ -5,7 +5,7 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import {
   A2UI_CATALOG_ID, A2UI_VERSION, bind, type A2UISurfaceSpec, type GoalSurfaceDataModel,
 } from '../src/a2ui/goal-surface';
-import { AcceptanceTreeAdaptiveCard } from '../src/components/GoalAcceptance';
+import { AcceptanceTreeAdaptiveCard, GoalAcceptance } from '../src/components/GoalAcceptance';
 import { GoalOutcomesTree } from '../src/components/GoalOutcomesTree';
 import { GoalDetails } from '../src/components/GoalDetails';
 import { GoalSurfaceCanvas } from '../src/components/GoalSurfaceCatalog';
@@ -13,7 +13,7 @@ import { GoalSurfaceOverview, type GoalSurfaceReader } from '../src/components/G
 import { GoalItemActions } from '../src/components/GoalItemActions';
 import { t } from '../src/i18n';
 import {
-  type Contract, criterionStates, outcomesForTodo, parseContract, parseObservation, prioritizeOutcomes,
+  type Contract, resolveAcceptanceTreeView, criterionStates, outcomesForTodo, parseContract, parseObservation, prioritizeOutcomes,
   requirementVerificationLayer, summarizeGateCandidateScope, summarizeOutcomeRequirements,
 } from '../src/loopx/acceptance';
 import { deliveryChecks } from '../../daemon/src/adapters/loopx/goal-progress';
@@ -625,3 +625,33 @@ test('exact recorded owner lookup separates names, task links and origin, and re
     assert.deepEqual(rows(), ['setup']);
   });
 });
+
+for (const sharedId of [true, false]) {
+  for (const status of ['unverified', 'failed']) {
+    test(`Home focuses its original requirement after work sorting (${status}, shared ID: ${sharedId})`, async () => {
+      const outcomes = ['A', 'B'].map((id, i) => ({
+        id, objective: 'Outcome ' + id,
+        requirements: [{ id: sharedId || !i ? 'check' : 'other', description: 'Requirement ' + id, status }],
+        work: [{ todo_id: 'task-' + id, status: i ? 'open' : 'done' }],
+      }));
+      const contract = parseContract({ outcome_requirements: { outcomes } })!;
+      const current = observed(contract);
+      const tree = resolveAcceptanceTreeView(contract);
+      const reason = sharedId ? 'A · Requirement A' : 'Requirement A';
+      const direction = goalHome(makeDetail(), current, tree).directions.find(row => row.reason === reason);
+      assert.ok(direction?.acceptance);
+      assert.deepEqual(direction.acceptance, { outcomeId: 'A', requirementId: 'check' });
+      const original = globalThis.fetch;
+      globalThis.fetch = async () => Response.json({ ok: true, goal_id: goal.id, provider_revision: 'v1',
+        goal_acceptance_contract: { outcome_requirements: { outcomes } } });
+      try {
+        await withView(<GoalAcceptance goal={current} token={undefined} focus={direction.acceptance} readOnly />, async view => {
+          const rows = view.root.findAllByProps({ className: 'goal-outcome-req' });
+          const label = (row: typeof rows[number]) => row.findByProps({ className: 'goal-outcome-req-text' }).children.join('');
+          assert.deepEqual(rows.map(label), status === 'failed' ? ['Requirement A', 'Requirement B'] : ['Requirement B', 'Requirement A']);
+          assert.deepEqual(rows.filter(row => row.props.tabIndex === -1).map(label), ['Requirement A']);
+        });
+      } finally { globalThis.fetch = original; }
+    });
+  }
+}

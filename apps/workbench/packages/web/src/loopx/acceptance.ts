@@ -325,9 +325,12 @@ function boundCriterion(outcome: Outcome, req: OutcomeRequirement, checks: Check
     : undefined;
 }
 
-/** Share fallback IDs between the overview gates and the detail focus target.
+// The displayed gate ID can be scoped or reassigned. Navigation retains the original pair.
+export type ProjectedGate = GateNodeView & { requirement?: { outcomeId: string; requirementId: string } };
+
+/** Distinguish fallback gate IDs for requirements with the same local ID.
  * Native IDs exclude '/', so scoped display IDs cannot shadow an owner gate. */
-export function requirementGateIds(outcomes: readonly Outcome[], checks: Checks | null) {
+function requirementGateIds(outcomes: readonly Outcome[], checks: Checks | null) {
   const seen = new Set(checks?.criteria.map(c => c.id));
   const repeated = new Set<string>();
   for (const out of outcomes) {
@@ -361,13 +364,15 @@ export function resolveAcceptanceTreeView(contract: Contract | null | undefined)
     for (const req of out.requirements) {
       const id = ids.get(req)!;
       const gate = byId.get(id);
+      const requirement = { outcomeId: out.id, requirementId: req.id };
       const label = req.description || req.id;
       if (gate) {
+        gate.requirement = requirement;
         if (gate.verdict === 'passed') gate.verdict = gateVerdict(req.status);
         if (shared.has(req.id)) gate.title = out.id + ' · ' + label;
         continue;
       }
-      gates.push(fallbackGate(id, id === req.id ? label : out.id + ' · ' + label, req.status, 'cold_start'));
+      gates.push({ ...fallbackGate(id, id === req.id ? label : out.id + ' · ' + label, req.status, 'cold_start'), requirement });
     }
   }
   if (gates.length === 0) return null;
@@ -390,7 +395,7 @@ function gateVerdict(state: AcceptanceStatus): GateNodeView['verdict'] {
   return state === 'accepted' ? 'passed' : state === 'failed' ? 'failed' : 'unverified';
 }
 
-function fallbackGate(id: string, title: string, state: AcceptanceStatus, addedBy: GateNodeView['addedBy']): GateNodeView {
+function fallbackGate(id: string, title: string, state: AcceptanceStatus, addedBy: GateNodeView['addedBy']): ProjectedGate {
   return {
     id, title, addedBy, tier: 'default_on',
     verdict: gateVerdict(state),
