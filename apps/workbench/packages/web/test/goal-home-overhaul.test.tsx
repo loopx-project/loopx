@@ -7,6 +7,7 @@ import {
 } from '../src/a2ui/goal-surface';
 import { AcceptanceTreeAdaptiveCard } from '../src/components/GoalAcceptance';
 import { GoalOutcomesTree } from '../src/components/GoalOutcomesTree';
+import { GoalDetails } from '../src/components/GoalDetails';
 import { GoalSurfaceCanvas } from '../src/components/GoalSurfaceCatalog';
 import { GoalSurfaceOverview, type GoalSurfaceReader } from '../src/components/GoalSurfaceOverview';
 import { GoalItemActions } from '../src/components/GoalItemActions';
@@ -487,3 +488,81 @@ test('Work filters partition unresolved outcomes without treating absent links o
     }
   });
 });
+
+function linkedContract() {
+  return { outcome_requirements: { outcomes: [{
+    id: 'launch', objective: 'Confirm release readiness',
+    requirements: [{ id: 'approve', status: 'unverified', description: 'Review installation' }],
+    todo_ids: ['decision', 'build'], work: [{ todo_id: 'build', status: 'done' }],
+  }] } };
+}
+
+test('overview outcome links keep explicit ids without guessing a role or a status', async () => {
+  const calls: unknown[] = [];
+  await withView(overview(observed(parseContract(linkedContract())!), null, { goal },
+    (...args) => calls.push(args)), async view => {
+    const chips = view.root.findAllByProps({ className: 'goal-outcome-task-chip' });
+    assert.equal(chips.length, 2);
+    const choice = chips.find(item => item.findByType('code').children[0] === 'decision')!;
+    assert.equal(choice.type, 'button');
+    assert.equal(choice.props.title, t('loopx.dispatch.openTask', 'decision'));
+    const build = chips.find(item => item.findByType('code').children[0] === 'build')!;
+    assert.equal(build.findByType('span').children.join(''), t('loopx.tasks.state.done'));
+    assert.equal(choice.findAllByType('span').length, 0);
+    await act(async () => choice.props.onClick());
+    assert.deepEqual(calls, [['tasks', { task: { todoId: 'decision' } }]]);
+  });
+});
+
+for (const mode of ['user', 'agent', 'missing-goal', 'other-goal', 'other-task', 'denied', 'blank-revision'] as const) {
+  test(`return from acceptance checks the selected Goal and task: ${mode}`, async () => {
+    const original = globalThis.fetch;
+    const reads: URLSearchParams[] = [];
+    const goal_id = baseGoal.goalId;
+    const goal = observed(parseContract(linkedContract())!);
+    const todo_id = mode === 'agent' ? 'build' : 'decision';
+    globalThis.fetch = async input => {
+      const url = String(input);
+      if (url.includes('/chat/goal-acceptance')) {
+        if (mode === 'denied') return Response.json({}, { status: 403 });
+        return Response.json({ ok: true, goal_id, provider_revision: mode === 'blank-revision' ? ' ' : 'v1',
+          goal_acceptance_contract: linkedContract() });
+      }
+      if (url.includes('/todo/detail?')) {
+        reads.push(new URLSearchParams(url.split('?')[1]));
+        return Response.json({
+          goal_id: mode === 'other-goal' ? 'unrelated' : mode === 'missing-goal' ? undefined : goal_id,
+          todo_id: mode === 'other-task' ? 'other' : todo_id, text: 'Selected detail',
+          role: mode === 'agent' ? 'agent' : 'user', status: 'open',
+        });
+      }
+      return Response.json({ goal_filter: goal_id, attention_queue: { items: [{ goal_id,
+        user_todos: { items: [] }, agent_todos: { items: [] } }] } });
+    };
+    try {
+      await withView(<GoalDetails goal={goal} goalId={goal_id} directReader readOnlySession
+        section="acceptance" threads={[]} onBrowseFiles={() => {}} />, async view => {
+        const chips = view.root.findAllByProps({ className: 'goal-outcome-task-chip' });
+        assert.equal(chips.length, 2);
+        if (mode === 'denied' || mode === 'blank-revision') {
+          assert.ok(chips.every(node => node.type === 'span'));
+          assert.equal(reads.length, 0);
+          return;
+        }
+        const selected = chips.find(node => node.findByType('code').children[0] === todo_id)!;
+        assert.equal(selected.type, 'button');
+        await act(async () => selected.props.onClick());
+        assert.equal(reads.length, 1);
+        assert.equal(reads[0].get('goal_id'), goal_id);
+        assert.equal(reads[0].get('todo_id'), todo_id);
+        assert.equal(reads[0].has('role'), false);
+        const inspector = view.root.findByProps({ 'data-inspector-todo': todo_id });
+        const valid = mode === 'agent' || mode === 'user';
+        assert.equal(inspector.findAllByProps({ className: 'goal-todo-inspector-body' }).length, Number(valid));
+        if (!valid) assert.ok(inspector.findByProps({ role: 'alert' }));
+      });
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+}

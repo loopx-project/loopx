@@ -15,9 +15,11 @@ export type HomeDestination = Extract<GoalSection, 'acceptance' | 'tasks' | 'fil
 // Presentation only. This describes the illustration, never lifecycle or worker activity.
 export type HomeScene = 'start' | 'decision' | 'work' | 'observation' | 'review' | 'unavailable';
 
+export interface RequirementFocus { outcomeId: string; requirementId: string }
+
 export interface HomeTarget {
-  task?: Pick<TodoDetail, 'todoId' | 'role'>;
-  acceptance?: { outcomeId: string; requirementId: string } | { gateId: string } | { ownerId: string } | { gap: Gap };
+  task?: { todoId: string; role?: TodoDetail['role'] };
+  acceptance?: RequirementFocus | { gateId: string } | { ownerId: string } | { gap: Gap };
 }
 
 export interface GoalPulseTurn {
@@ -132,6 +134,7 @@ export function goalPulse(
 }
 
 export interface Direction extends HomeTarget {
+  task?: Pick<TodoDetail, 'todoId' | 'role'>;
   id: string;
   title: string;
   reason: string;
@@ -178,7 +181,7 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
   const gate = tree?.pendingOwnerGate;
   // Changing the underlying task, decision or supporting text invalidates a preview or pick.
   const add = (key: string, title: string, reason: string, destination: Direction['destination'], source: string, evidence: string,
-    basis?: Omit<GoalSurfaceDataModel, 'goal'>, link?: HomeTarget) => {
+    basis?: Omit<GoalSurfaceDataModel, 'goal'>, link?: Pick<Direction, 'task' | 'acceptance'>) => {
     const id = JSON.stringify([key, link, gate?.gateId, gate?.reason, objective, title, reason, evidence, destination, basis]);
     const direction: Direction = { id, title, reason, source, evidence, destination, ...link, objective,
       basis: basis && { goal: { id: detail.goalId, title: detail.title }, ...basis } };

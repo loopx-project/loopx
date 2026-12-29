@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import { t } from '../i18n';
+import type { RequirementFocus } from '../loopx/goal-home';
 import {
   outcomeAccepted, outcomesForTodo,
   outcomeWorkGroup,
@@ -10,7 +11,7 @@ import {
   type OutcomeRequirement,
   type VerificationLayer,
 } from '../loopx/acceptance';
-import { IconAlertTriangle, IconCheckCircle, IconChevron, IconSearch } from './icons';
+import { IconAlertTriangle, IconArrowRight, IconCheckCircle, IconChevron, IconSearch } from './icons';
 
 export interface GoalOutcomesTreeProps {
   outcomes: readonly Outcome[];
@@ -19,7 +20,7 @@ export interface GoalOutcomesTreeProps {
   /** Compact overview mode shows at most 3 prioritized open outcomes and collapses the rest. */
   compact?: boolean;
   onOpenAcceptance?: () => void;
-  onOpenTask?: (todoId: string) => void;
+  onOpenTask?: (todoId: string, returnTo?: RequirementFocus) => void;
 }
 
 const COMPACT_DEFAULT_ROWS = 3;
@@ -72,7 +73,7 @@ function CountChips({ counts, aggregate = false }:
 function OutcomeRow({ outcome, gateIds, focusGateId, onOpenTask }:
   Pick<GoalOutcomesTreeProps, 'gateIds' | 'focusGateId' | 'onOpenTask'> & { outcome: Outcome }) {
   const counts = useMemo(() => summarizeOutcomeRequirements([outcome]), [outcome]);
-  const hasFocus = Boolean(focusGateId && outcome.requirements.some(req => (gateIds?.get(req) ?? req.id) === focusGateId));
+  const focused = focusGateId ? outcome.requirements.find(req => (gateIds?.get(req) ?? req.id) === focusGateId) : undefined;
   const work = new Map(outcome.workItems?.map(item => [item.todoId, item.status]));
   const links = [...new Set([...work.keys(), ...(outcome.todoIds ?? [])])];
 
@@ -86,7 +87,7 @@ function OutcomeRow({ outcome, gateIds, focusGateId, onOpenTask }:
         key={req.id}
         className="goal-outcome-req"
         data-layer={layer}
-        tabIndex={(gateIds?.get(req) ?? req.id) === focusGateId ? -1 : undefined}
+        tabIndex={req === focused ? -1 : undefined}
       >
         <div className="goal-outcome-req-head">
           <span className={`goal-accept-chip is-${chipTone}`} data-verification-layer={layer}>
@@ -127,7 +128,7 @@ function OutcomeRow({ outcome, gateIds, focusGateId, onOpenTask }:
       className="goal-outcome-row"
       data-testid={`goal-outcome-${outcome.id}`}
       data-has-failed={counts.failed > 0 || undefined}
-      open={hasFocus || undefined}
+      open={focused ? true : undefined}
     >
       <summary className="goal-outcome-summary">
         <IconChevron size={13} />
@@ -148,9 +149,14 @@ function OutcomeRow({ outcome, gateIds, focusGateId, onOpenTask }:
             <div className="goal-outcome-task-chips">
               {links.map(id => {
                 const status = work.get(id);
-                const label = <><code>{id}</code>{status && <span>{status}</span>}</>;
-                return status && onOpenTask
-                  ? <button key={id} type="button" className="goal-outcome-task-chip" onClick={() => onOpenTask(id)}>{label}</button>
+                const known = status === 'open' || status === 'blocked' || status === 'deferred' || status === 'done';
+                const label = <><code>{id}</code>{known && <span>{t(`loopx.tasks.state.${status}`)}</span>}</>;
+                return onOpenTask
+                  ? <button key={id} type="button" className="goal-outcome-task-chip"
+                      title={t('loopx.dispatch.openTask', id)} onClick={() => onOpenTask(id,
+                        focused ? { outcomeId: outcome.id, requirementId: focused.id } : undefined)}>
+                      {label}<IconArrowRight size={14} />
+                    </button>
                   : <span key={id} className="goal-outcome-task-chip">{label}</span>;
               })}
             </div>

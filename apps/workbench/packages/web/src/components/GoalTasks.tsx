@@ -904,7 +904,7 @@ const sumHidden = (g: TaskGroup, kind: 'open' | 'done') => (kind === 'open' ? g.
 export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly = false, editContext = null, allowMonitorRunNow = false, renderActions, onOpenReport, onOpenTaskSession, onChanged }: {
   token: string | undefined;
   goalId: string;
-  focusTask?: { todoId: string; role: TaskRole };
+  focusTask?: { todoId: string; role?: TaskRole };
   /** Bump to reload the rows after a write. */
   refreshKey?: number;
   /** Existing writable binding for the explicit description/priority editor. */

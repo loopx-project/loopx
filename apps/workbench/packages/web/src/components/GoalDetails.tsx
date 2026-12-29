@@ -587,7 +587,9 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
     onChanged?.();
   };
   const selectDirectSection = (id: GoalDetailTabId, target?: HomeTarget) => {
-    setFocus(target);
+    // Restore only the requirement that led to this task. Explicit destinations win.
+    const returning = activeSection === 'tasks' && id === 'acceptance' && focus?.task && focus.acceptance;
+    setFocus(target ?? (returning ? { acceptance: returning } : undefined));
     setSurface({ goalId, hostId, on: false });
     userSelectedRef.current = true;
     if (id === 'conversations') setConversationsMounted(true);
@@ -667,7 +669,8 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
       <GoalFiles token={token} goalId={goalId} threads={threads} onBrowse={onBrowseFiles} onOpenConversations={bound ? onOpenConversation : undefined} />
     ) },
     { id: 'acceptance', label: t('loopx.accept.title'), open: section === 'acceptance', body: (
-      goal?.goalId === goalId ? <GoalAcceptance key={goalId} token={token} goal={goal} focus={focus?.acceptance} readOnly={!bound && !localOwnerAuthenticated} onAskSteward={goalStopped ? undefined : onAskSteward} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>
+      goal?.goalId === goalId ? <GoalAcceptance key={JSON.stringify([hostId, goalId])} token={token} goal={goal} focus={focus?.acceptance}
+        onOpenTask={(todoId, acceptance) => openFromHome('tasks', { task: { todoId }, acceptance })} readOnly={!bound && !localOwnerAuthenticated} onAskSteward={goalStopped ? undefined : onAskSteward} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>
     ) },
     { id: 'research', label: t('loopx.tabResearch'), open: section === 'research', body: (
       <GoalResearch key={JSON.stringify([hostId, goalId])} machineAvailable={machineAvailable} token={token} goalId={goalId} goal={goal} />

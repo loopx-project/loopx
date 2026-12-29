@@ -6300,6 +6300,7 @@ export const zh = {
   'loopx.outcomes.verifiedGroup': (count: number) => `全部要求已核验的成果（${count}）`,
   'loopx.outcomes.filterByTodoLabel': '按任务 ID 反查关联成果',
   'loopx.outcomes.filterByTodoPlaceholder': '输入任务 ID 反查成果（如 todo_...）',
+  'loopx.outcomes.taskMismatch': '无法确认所选任务属于当前目标，请重试。',
   'loopx.outcomes.filterEmpty': (query: string) => `未找到关联任务「${query}」的成果方向。`,
   'a2ui.trend.singlePoint': (value: string) => `当前仅有单点观测值（${value}），至少需要 2 个采样点才绘制趋势图。`,
   'a2ui.metric.technicalDetails': '技术字段与哈希',

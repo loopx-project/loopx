@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import * as React from 'react';
+import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { GoalAcceptance } from '../src/components/GoalAcceptance';
 import { GoalSurfaceOverview } from '../src/components/GoalSurfaceOverview';
@@ -10,7 +11,7 @@ import {
   createAcceptanceTreeReadArbiter, mergeAcceptanceReadback, parseObservation, prioritizeOutcomes, resolveAcceptanceTreeView, summarizeOutcomeRequirements,
 } from '../src/loopx/acceptance';
 import { parseGoalDetail } from '../src/loopx/goal-detail';
-import { goalHome } from '../src/loopx/goal-home';
+import { goalHome, type RequirementFocus } from '../src/loopx/goal-home';
 import { deriveGoalDistance } from '../src/loopx/goal-progress';
 import type { LoopxGoal } from '../src/loopx/status';
 
@@ -194,5 +195,40 @@ test('a check without an outcome stays separate even when its id and text match 
     assert.ok(overview().includes(t('loopx.progress.dim.outcomesSummary', 0, 2)));
     assert.doesNotMatch(render('export'), /data-testid="goal-outcome-(?:web|print)"[^>]*open=/);
     assert.match(render('print/export'), /data-testid="goal-outcome-print"[^>]*open=/);
+  }
+});
+
+test('only the task opened from the focused outcome carries its requirement back across a change of owner', async () => {
+  const original = globalThis.fetch;
+  const { goal } = example();
+  const calls: [string, RequirementFocus?][] = [];
+  const contract = { outcome_requirements: { outcomes: ['web', 'print'].map(id => ({
+    id, objective: id, todo_ids: ['prepare-' + id],
+    requirements: [{ id: 'export', description: 'Open export', status: 'unverified' }],
+  })) } };
+  globalThis.fetch = async () => Response.json({ ok: true, goal_id: goalId,
+    provider_revision: 'current', goal_acceptance_contract: contract });
+  let view!: ReactTestRenderer;
+  const target = { outcomeId: 'print', requirementId: 'export' };
+  try {
+    await act(async () => {
+      view = create(<GoalAcceptance goal={goal} token={undefined} readOnly focus={target}
+        onOpenTask={(...args) => calls.push(args)} />);
+    });
+    for (const id of ['print', 'web']) {
+      const row = view.root.findByProps({ 'data-testid': 'goal-outcome-' + id });
+      const link = row.findByProps({ className: 'goal-outcome-task-chip' });
+      assert.equal(link.type, 'button');
+      await act(async () => { link.props.onClick(); });
+    }
+    assert.deepEqual(calls, [['prepare-print', target], ['prepare-web', undefined]]);
+    const updated = example({ owner: 'print', reverse: true });
+    const html = renderToStaticMarkup(<GoalAcceptance goal={updated.goal} token={undefined} readOnly
+      focus={calls[0][1]} />);
+    assert.match(html, /data-testid="goal-outcome-print"[^>]*open=/);
+    assert.doesNotMatch(html, /data-testid="goal-outcome-web"[^>]*open=/);
+  } finally {
+    globalThis.fetch = original;
+    await act(async () => view?.unmount());
   }
 });

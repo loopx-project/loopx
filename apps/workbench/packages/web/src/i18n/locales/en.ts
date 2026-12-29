@@ -6308,6 +6308,7 @@ export const en: Messages = {
   'loopx.outcomes.verifiedGroup': (count: number) => `Verified outcomes (${count})`,
   'loopx.outcomes.filterByTodoLabel': 'Find outcomes linked to a task ID',
   'loopx.outcomes.filterByTodoPlaceholder': 'Reverse-lookup by task ID (e.g. todo_...)',
+  'loopx.outcomes.taskMismatch': 'Could not confirm this task belongs to the current goal. Try again.',
   'loopx.outcomes.filterEmpty': (query: string) => `No outcome links task "${query}".`,
   'a2ui.trend.singlePoint': (value: string) => `Single recorded measurement (${value}) — at least 2 points are required before drawing a trend chart.`,
   'a2ui.metric.technicalDetails': 'Technical metadata',

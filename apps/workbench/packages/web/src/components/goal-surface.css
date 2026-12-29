@@ -11,7 +11,7 @@
  *
  * Status colours (good, warning, serious) appear with an icon and a word, never on their own.
  */
-.gs {
+.gs, .goal-acceptance .goal-outcomes-tree {
   --gs-ink: var(--text);
   --gs-ink-2: var(--muted);
   --gs-faint: var(--faint);
@@ -24,6 +24,8 @@
   --gs-warn-ink: color-mix(in srgb, var(--warn) 78%, var(--text));
   --gs-serious-ink: color-mix(in srgb, var(--danger) 84%, var(--text));
   --gs-note-ink: color-mix(in srgb, var(--chart-1) 78%, var(--text));
+}
+.gs {
   container: gs / inline-size;
   display: flex;
   flex-direction: column;
@@ -1187,13 +1189,17 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
   padding-top: 8px; border-top: 1px solid var(--gs-line); font-size: 12px;
 }
 .goal-outcome-trace-label { font-weight: 600; color: var(--gs-ink-2); }
-.goal-outcome-task-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.goal-outcome-task-chips { min-width: 0; display: flex; flex-wrap: wrap; gap: 6px; }
 .goal-outcome-task-chip {
   display: inline-flex; align-items: center; gap: 5px; padding: 2px 7px;
   border: 1px solid var(--gs-line); border-radius: var(--radius-xs); background: var(--gs-well);
-  color: var(--gs-ink); font-size: 11.5px; cursor: pointer;
+  max-width: 100%; flex-wrap: wrap; overflow-wrap: anywhere; color: var(--gs-ink); font-size: 11.5px;
 }
-.goal-outcome-task-chip code { font-family: var(--mono); font-size: 11px; }
+button.goal-outcome-task-chip {
+  min-height: 36px; border-color: var(--gs-line-2); background: var(--gs-panel); cursor: pointer;
+}
+button.goal-outcome-task-chip:is(:hover, :focus-visible) { border-color: currentColor; }
+.goal-outcome-task-chip code { min-width: 0; font-family: var(--mono); font-size: 11px; }
 .goal-outcome-missing-link { color: var(--gs-ink-2); font-style: italic; }
 .goal-outcomes-footer { display: flex; flex-wrap: wrap; gap: 8px; }
 .goal-outcomes-verified > summary {
