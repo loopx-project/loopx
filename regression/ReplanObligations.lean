@@ -82,4 +82,69 @@ theorem history (s : Plan) (requests : List (Nat × Edit)) (e : Edge)
 
 example : (revise ⟨3, [(1, 2)]⟩ 3 (.supersede 2)).isNone := by decide
 example : (revise ⟨3, [(1, 2)]⟩ 3 (.supersede 4)).isSome := by decide
+
+-- String IDs are injectively numbered. The resume parser supplies dependency.
+structure Row where
+  id : Nat
+  done : Bool
+  active : Bool
+  dependency : Option Nat
+
+def blocks (target : Nat) (row : Row) : Bool :=
+  row.id != target && !row.done && row.active && row.dependency == some target
+
+-- Live obligations are between distinct Todos, independent of the proposed edit.
+def outgoing (r : Row) : List Edge :=
+  match r.dependency with
+  | none => []
+  | some dst => if r.active && !r.done && r.id != dst then [(r.id, dst)] else []
+
+theorem one (target : Nat) (r : Row) :
+    blocks target r = (outgoing r).any (·.2 == target) := by
+  rcases r with ⟨id, done, active, _ | dst⟩
+  · simp [blocks, outgoing]
+  · by_cases h : dst = target
+    · subst dst
+      by_cases hi : id = target <;> cases done <;> cases active <;> simp_all [blocks, outgoing]
+    · simp [blocks, outgoing]
+      split <;> simp [h]
+
+def firstBlocker (target : Nat) (rows : List Row) :=
+  (rows.find? (blocks target)).map Row.id
+
+theorem witness (target : Nat) (rows : List Row) :
+    firstBlocker target rows =
+      ((rows.flatMap outgoing).find? (·.2 == target)).map Prod.fst := by
+  unfold firstBlocker
+  induction rows with
+  | nil => rfl
+  | cons r rs ih =>
+    simp only [List.find?_cons, List.flatMap_cons, one]
+    have shape : outgoing r = [] ∨ ∃ d, outgoing r = [(r.id, d)] := by
+      unfold outgoing
+      cases r.dependency
+      · exact Or.inl rfl
+      simp only
+      split
+      · exact Or.inr ⟨_, rfl⟩
+      · exact Or.inl rfl
+    rcases shape with h | ⟨d, h⟩
+    · simpa [h] using ih
+    · cases hd : (d == target) <;> simp [h, hd, ih]
+
+theorem scan (target : Nat) (rows : List Row) :
+    (rows.find? (blocks target)).isSome =
+      (rows.flatMap outgoing).any (·.2 == target) := by
+  induction rows with
+  | nil => rfl
+  | cons r rs ih =>
+    simp only [List.find?_cons, List.flatMap_cons, List.any_append, ← one, ← ih]
+    cases blocks target r <;> simp
+
+theorem fresh (target v : Nat) (rows : List Row) :
+    (revise ⟨v, rows.flatMap outgoing⟩ v (.supersede target)).isSome =
+      !(rows.find? (blocks target)).isSome := by
+  rw [scan]
+  cases h : (rows.flatMap outgoing).any (·.2 == target) <;>
+    simp [revise, guard, h, failure]
 end ReplanObligations
