@@ -341,7 +341,8 @@ def resolve_quota_run_decision(
         "vision_initialization_context": vision_initialization_context,
         "goal_health_ok": goal_health_ok,
         "inbox_reply_due": inbox_reply_due,
-        "inbox_material_review_due": inbox_material_review_due,
+        # Keep legacy inputs subject to the TypeScript decoder, including malformed falsey values.
+        **({"inbox_material_review_due": inbox_material_review_due} if inbox_material_review_due is not False else {}),
         "terminal_no_followup": goal_frontier_is_terminal_no_followup(
             projection=goal_frontier_projection),
         "task_orchestration_lane_count": task_orchestration_lane_count,

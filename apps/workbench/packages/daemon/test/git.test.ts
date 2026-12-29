@@ -400,3 +400,19 @@ test('outside-checkout linked worktree resolves by unique basename and rejects a
     h.cleanup();
   }
 });
+
+test('a worktree counts a staged rename as one changed file', async () => {
+  const h = setup();
+  try {
+    writeFileSync(join(h.repo, 'base.txt'), 'base\n');
+    commit(h.repo, 'initial');
+    const wtDir = join(h.repo, '.worktrees', 'slice-b');
+    run(h.repo, 'worktree', 'add', '-b', 'codex/slice-b', wtDir, 'main');
+    run(wtDir, 'mv', 'base.txt', 'renamed.txt');
+    const slice = (await h.service.worktrees('t1')).find(w => w.branch === 'codex/slice-b');
+    assert.ok(slice);
+    assert.equal(slice.dirtyCount, 1);
+  } finally {
+    h.cleanup();
+  }
+});

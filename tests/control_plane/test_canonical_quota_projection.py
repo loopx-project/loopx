@@ -7,7 +7,7 @@ from loopx.control_plane.effect_runtime import effect_runtime_request_scope
 from loopx.control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable, read_canonical_todos_if_promoted
 from loopx.control_plane.todos.goal_todo_projection import project_todo_read, todo_summaries_from_fields
 from loopx.control_plane.todos.quota_selection import project_quota_planning
-from loopx.control_plane.todos.quota_summary import select_quota_todo_contexts, select_quota_todo_summaries, select_quota_todo_summary, select_quota_todo_summaries_with_terminal, select_planning_inventory_source_items
+from loopx.control_plane.todos.quota_summary import select_quota_todo_contexts, select_quota_todo_summary, select_quota_todo_summaries_with_terminal, select_planning_inventory_source_items
 from loopx.control_plane.todos.summary_item import canonical_todo_source_reference
 from loopx.control_plane.todos.list_readback import list_goal_todos
 from tests.control_plane import test_quota_settlement_cli as fixture
@@ -40,7 +40,8 @@ def test_replan_transaction_retains_complete_terminal_rows_and_source_fences(tmp
             goal_id=fixture.GOAL_ID, include_summary=True)
         fields = before["_todo_fields"]
         user, agent = fields["user_todos"], fields["agent_todos"]
-        expected = (*select_quota_todo_summaries(user, agent, agent_identity=identity),
+        expected = (select_quota_todo_summary(user, None, agent_identity=identity, filter_user_gate_blocks_agent=True),
+            select_quota_todo_summary(agent, None, agent_identity=identity),
             select_planning_inventory_source_items(agent, None, include_terminal=True))
         replies.clear()
         actual = select_quota_todo_summaries_with_terminal(user, agent, agent_identity=identity)
@@ -232,7 +233,7 @@ def test_supplied_tuple_source_retains_the_legacy_list_requirement():
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_refresh_summary_pair_preserves_independent_inputs_and_freshness(tmp_path, monkeypatch, provider):
+def test_replan_summary_pair_preserves_independent_inputs_and_freshness(tmp_path, monkeypatch, provider):
     from loopx.control_plane import effect_runtime as runtime_owner
 
     project, runtime, _ = fixture._write_fixture(tmp_path, claimed=False)
@@ -256,12 +257,12 @@ def test_refresh_summary_pair_preserves_independent_inputs_and_freshness(tmp_pat
                     select_quota_todo_summary(agent, None, agent_identity=identity))
         assert len(requests) == 2
         requests.clear()
-        actual = select_quota_todo_summaries(user, agent, agent_identity=identity)
+        actual = select_quota_todo_summaries_with_terminal(user, agent, agent_identity=identity)[:2]
         assert actual == expected
         assert actual[1]["vision_wait_states"][0] is proof
         assert len(requests) == 1 and len(requests[0]["requests"]) == 2
         assert all("source_reference" in row["summary_request"] for row in requests[0]["requests"])
-        assert all(not row["summary_request"]["consume_display_views"] for row in requests[0]["requests"])
+        assert [row["summary_request"]["consume_display_views"] for row in requests[0]["requests"]] == [False, True]
         # Each role must match its own freshly read full field, even when both
         # requests share one provider read. A rejected pair cannot poison reuse.
         invalid = deepcopy(requests[0])
@@ -270,11 +271,19 @@ def test_refresh_summary_pair_preserves_independent_inputs_and_freshness(tmp_pat
         references[1]["field_sha256"] = references[0]["field_sha256"]
         with pytest.raises(ValueError, match="original complete read"):
             project_todo_read(invalid)
-        assert select_quota_todo_summaries(user, agent, agent_identity=identity) == expected
+        assert select_quota_todo_summaries_with_terminal(user, agent, agent_identity=identity)[:2] == expected
+        # A single-role read must also reject an unexpected second result.
+        def duplicate(request):
+            reply = project_todo_read(request)
+            return {**reply, "quota_wires": reply["quota_wires"] * 2}
+        with monkeypatch.context() as patch:
+            patch.setattr("loopx.control_plane.todos.goal_todo_projection.project_todo_read", duplicate)
+            with pytest.raises(RuntimeError, match="invalid complete quota projection"):
+                select_quota_todo_summary(agent, None, agent_identity=identity)
         stale = deepcopy(agent)
         stale.expected = {**stale.expected, "cursor": "foreign"}
         with pytest.raises(ValueError, match="canonical source changed"):
-            select_quota_todo_summaries(user, stale, agent_identity=identity)
+            select_quota_todo_summaries_with_terminal(user, stale, agent_identity=identity)
         directory = runtime / "authority" / f"{provider}-v0"
         retained = directory.with_name(directory.name + "-retained")
         directory.rename(retained)
@@ -282,14 +291,14 @@ def test_refresh_summary_pair_preserves_independent_inputs_and_freshness(tmp_pat
             with pytest.raises(LocalCoordinationAuthorityUnavailable) as original:
                 read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=fixture.GOAL_ID)
             with pytest.raises(LocalCoordinationAuthorityUnavailable) as paired:
-                select_quota_todo_summaries(user, agent, agent_identity=identity)
+                select_quota_todo_summaries_with_terminal(user, agent, agent_identity=identity)
             assert paired.value.code == original.value.code
             assert paired.value.payload == original.value.payload
         finally:
             retained.rename(directory)
     expected = (select_quota_todo_summary(user, None, agent_identity=identity, filter_user_gate_blocks_agent=True),
                 select_quota_todo_summary(agent, None, agent_identity=identity))
-    assert select_quota_todo_summaries(user, agent, agent_identity=identity) == expected
+    assert select_quota_todo_summaries_with_terminal(user, agent, agent_identity=identity)[:2] == expected
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -318,18 +327,19 @@ def test_quota_source_outage_preserves_the_canonical_read_diagnostics(tmp_path, 
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_large_native_quota_reply_preserves_complete_views_without_snapshot_write(tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("count", [2, 984, 7999])
+def test_large_native_quota_reply_preserves_complete_views_without_snapshot_write(tmp_path, monkeypatch, provider, count):
     from loopx.control_plane import effect_runtime as runtime_owner
     from loopx.control_plane.todos.summary_item import todo_planning_source_items, todo_summary_source_items
 
     project, runtime, _ = fixture._write_fixture(tmp_path, claimed=False)
     state = project / f".codex/goals/{fixture.GOAL_ID}/ACTIVE_GOAL_STATE.md"
     with state.open("a") as file:
-        for index in range(7999):
+        for index in range(count):
             file.write(f"\n- [ ] [P1] Build synthetic work {index}\n"
                 f"  <!-- loopx:todo todo_id=todo_native_{index:05d} status=open task_class=advancement_task -->\n")
     fixture._initialize_fixture_authority(project, runtime, provider=provider)
-    snapshots, requests = [], []
+    snapshots, requests, responses = [], [], []
     read = runtime_owner._read_local_snapshot_response
     dispatch = runtime_owner.effect_runtime_request
     def observed(envelope, sink, **kwargs):
@@ -338,6 +348,9 @@ def test_large_native_quota_reply_preserves_complete_views_without_snapshot_writ
     def requested(method, params, **kwargs):
         if method == "todo.read" and params.get("kind") == "quota_projection":
             requests.append(params)
+            reply = dispatch(method, params, **kwargs)
+            responses.append(reply["result"])
+            return reply
         return dispatch(method, params, **kwargs)
     monkeypatch.setattr(runtime_owner, "_read_local_snapshot_response", observed)
     monkeypatch.setattr(runtime_owner, "effect_runtime_request", requested)
@@ -350,11 +363,17 @@ def test_large_native_quota_reply_preserves_complete_views_without_snapshot_writ
         snapshots.clear()
         _, agent, views, _ = select_quota_todo_contexts(fields["user_todos"], None, source, None,
             agent_identity={"agent_id": fixture.AGENT_ID}, available_capabilities=["shell", "filesystem_write", "network"])
-        assert agent is not None and all(len(rows) == 8000 for rows in views.values())
+        assert agent is not None and all(len(rows) == count + 1 for rows in views.values())
         assert views == expected
         assert len(requests) == 1
         assert all("source_reference" in item["summary_request"] for item in requests[0]["requests"])
         assert "todo.read" not in snapshots
+        if count == 2:
+            assert "quota_wires" in responses[0]
+        else:
+            piece = responses[0]["result_piece"]
+            assert piece["content_encoding"] == "gzip" and piece["next"] is None
+            assert len(piece["data"]) < piece["decoded_byte_count"] // 2
     after = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=fixture.GOAL_ID)
     assert after["provider_revision"] == before["provider_revision"]
     assert after["todos"] == before["todos"]

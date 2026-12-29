@@ -1579,6 +1579,38 @@ test('long streamed message.delta + message.replace indexes authoritative text a
   }
 });
 
+test('timeline keeps a pytest comparison on its own log read without inferring a failed command', async () => {
+  const h = await makeControllerHarness();
+  try {
+    h.bindGoalMain('main', 'g', 'Goal');
+    createThreadRow(h.store, 'worker', h.cwd, 'worker');
+    h.registerWorkerTask({ taskId: 'job', goalId: 'g', parentThreadId: 'main', workerThreadId: 'worker', title: 'job' });
+    const log = (id: string, output: string, isTier3Dump = false) =>
+      appendTurnEvents(h.store, 'worker', id, {
+        ask: 'Inspect test logs',
+        tools: [{ name: 'shell', command: 'cat report', exitCode: 0, output, isTier3Dump }],
+      });
+    const header = 'Preparing the example project for testing';
+    const source = '>   assert total == expected';
+    const comparison = 'E   assert 17 == 23';
+    log('detail', [header, 'fixtures', 'setup', source, comparison].join('\n'));
+    log('summary', 'FAILED tests/test_total.py::test_sum');
+    log('source', [header, source].join('\n'));
+    log('unrelated', [header, comparison].join('\n'));
+    log('dump', [header, source, comparison].join('\n'), true);
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
+    const result = await h.runMainCli('main', ['session', 'timeline', 'worker', '--execute']);
+    const turns = new Map(result.context.timeline?.map(item => [item.turn_id, item]));
+    assert.equal(turns.get('detail')?.compact_summary, comparison);
+    assert.equal(turns.get('detail')?.has_error, false);
+    assert.equal(turns.get('summary')?.compact_summary, 'FAILED tests/test_total.py::test_sum');
+    for (const id of ['source', 'unrelated']) assert.equal(turns.get(id)?.compact_summary, header);
+    assert.doesNotMatch(turns.get('dump')!.compact_summary, /17 == 23/);
+  } finally {
+    await h.close();
+  }
+});
+
 test('long tool outputs preserve tail-only failure status and diagnostics in CLI timeline and search while excluding clean Tier-3 logs', async () => {
   const h = await makeControllerHarness();
   try {

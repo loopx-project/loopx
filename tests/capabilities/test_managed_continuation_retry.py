@@ -10,6 +10,8 @@ from uuid import UUID
 
 import pytest
 
+from tests.control_plane.canonical_authority_fixture import continuation_inventory
+
 from loopx import codex_app_thread_activity
 from loopx.capabilities.native_chat import managed_goal_continuation as continuation, managed_retry
 from loopx.managed_runtime.session_poll import launching_resources
@@ -530,7 +532,7 @@ def test_cold_codex_writer_wait_preserves_first_operation_and_rechecks_quota(tmp
     service.store.turn_for_client.return_value = None
     service.submit.return_value = ({"turn_id": "one"}, True)
     monkeypatch.setattr(continuation, "_should_run_guard", lambda *_a, **_k: guard)
-    monkeypatch.setattr(continuation, "native_agent_todos", lambda *_: [todo])
+    monkeypatch.setattr(continuation, "native_agent_inventory", continuation_inventory([todo]))
     path = tmp_path / "thread-writer-locks" / (thread + ".lock")
     path.parent.mkdir()
     with path.open("xb") as owner:

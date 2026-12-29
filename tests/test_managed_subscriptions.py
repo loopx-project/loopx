@@ -267,12 +267,19 @@ def test_subscription_reaches_first_message_and_cold_managed_turn(steward, tmp_p
         assert original.submit(sid, **automatic) == (rejected, False)
         automatic["operation_id"] = "available-again"
         restored = len(capture.read_bytes())
+        if selection == "explicit":
+            source = source.replace('    elif method == "account/read":', """    elif method == "account/read" and signed and request_id == 42:
+        print(json.dumps({"id": request_id, "error": {
+            "code": -32603, "message": "workspace routing discovery failed"}}), flush=True)
+        continue
+    elif method == "account/read":""")
         fake.write_text(source)
         turn, created = original.submit(sid, **automatic)
         completed = finish(controller, turn)
         assert created and completed["status"] == "completed", completed.get("error_code")
         assert completed["response"]["native_loopx"]["status"] == "committed"
         assert ("approved", reference) in calls
+        assert methods(restored).count("account/read") == (3 if selection == "explicit" else 2)
         observed = initial + methods(restored)
         assert observed.count("model/list") == 2
         assert observed.count("account/login/start") == 2
@@ -318,3 +325,49 @@ def test_subscription_rejects_inherited_routes_and_unsupported_models_before_thr
         assert "sensitive provider detail" not in caplog.text
     elif fault not in ("missing", "effort"):
         assert "account/login/start" not in seen
+
+
+@pytest.mark.parametrize("fault", ["failed", "timed out", "persistent", "wrong_type", "login",
+                                   "before_login", "other_code", "suffix", "compact", "missing"])
+def test_only_read_back_a_transient_subscription_route(fault, monkeypatch, caplog):
+    from queue import Queue
+
+    from loopx.chat.agent import CodexChatAgentSession
+
+    session = CodexChatAgentSession(None, Queue(), "", Path.cwd())
+    calls, ids = [], set()
+    diagnostic = "workspace routing discovery " + ("timed out" if fault == "timed out" else "failed")
+    if fault == "suffix":
+        diagnostic += " private-provider-detail"
+    if fault == "compact":
+        diagnostic = "Error running remote compact task: " + diagnostic
+
+    def respond(packet):
+        method, number = packet["method"], packet["id"]
+        assert number not in ids
+        ids.add(number)
+        calls.append(method)
+        if method == "account/read":
+            assert packet["params"] == {"refreshToken": False}
+        index = {"before_login": 1, "login": 2}.get(fault, 3)
+        if len(calls) == index or (fault == "persistent" and len(calls) == 4):
+            if fault != "missing":
+                session.messages.put({"id": number, "error": {
+                    "code": -32600 if fault == "other_code" else -32603, "message": diagnostic}})
+                return
+        account = None if len(calls) <= 3 else {"type": "apiKey" if fault == "wrong_type" else "chatgpt"}
+        session.messages.put({"id": number, "result": {"account": account, "type": "chatgptAuthTokens"}})
+
+    monkeypatch.setattr(session, "_write", respond)
+    config = {"config": {"model_provider": "openai", "cli_auth_credentials_store": "ephemeral"}, "layers": []}
+    args = (session, SimpleNamespace(read=lambda: {}), config, None, None)
+    if fault in ("failed", "timed out"):
+        pins.authenticate(*args)
+        assert calls == ["account/read", "account/login/start", "account/read", "account/read", "model/list"]
+    else:
+        with pytest.raises(CodexChatAgentError) as failure:
+            pins.authenticate(*args)
+        assert failure.value.error_code == "model_auth_unavailable"
+        assert "model/list" not in calls
+        assert len(calls) == {"before_login": 1, "login": 2, "persistent": 4, "wrong_type": 4}.get(fault, 3)
+    assert "private-provider-detail" not in caplog.text

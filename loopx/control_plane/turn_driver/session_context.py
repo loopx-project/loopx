@@ -10,10 +10,12 @@ from pathlib import Path
 from tempfile import mkdtemp
 from typing import Any
 
+from ..runtime.startup_timing import turn_stage
 from ..goals.goal_ref_validation import GOAL_INSTANCE_ID
 from .codex_context import NativeContextPreparation, captured_file_context_directory, prepare_codex_context
 
 
+@turn_stage("session_context")
 def prepare_session_file_context(
     payload: dict[str, Any], *, root: Path, host: str, session_scope: str,
     native_session: str, identity: Mapping[str, Any], surface: str, capture_id: str,
