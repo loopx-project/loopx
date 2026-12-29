@@ -694,8 +694,11 @@ def test_managed_goal_continuation_rejects_early_fold_before_host_dispatch(stewa
     assert store.load_session(sid)["upstream_thread_id"] == session["upstream_thread_id"]
 
 
-@pytest.mark.parametrize("explicit", [False, True], ids=["automatic", "selected"])
-def test_managed_native_replans_without_a_todo_validator(steward, tmp_path, monkeypatch, explicit):
+@pytest.mark.parametrize("explicit,mode,sandbox", [
+    (False, "workspace_write", "workspaceWrite"), (True, "workspace_write", "workspaceWrite"),
+    (False, "read_only", "readOnly"), (False, "unrestricted_explicit", "dangerFullAccess"),
+])
+def test_managed_native_replans_without_a_todo_validator(steward, tmp_path, monkeypatch, explicit, mode, sandbox):
     from loopx.configure_goal import configure_goal
 
     service, session, actor, first_todo, _, capture = managed_fixture(steward, tmp_path, monkeypatch, "sqlite")
@@ -717,8 +720,18 @@ def test_managed_native_replans_without_a_todo_validator(steward, tmp_path, monk
         atomic_write=_atomic_write_json, now_iso=session["created_at"],
     )
 
+    if mode != "workspace_write":
+        store.handoff_managed_session(store.load_session(sid), {"managed_permission_mode": mode}, before_publish=lambda: None)
+    if mode == "unrestricted_explicit":
+        from loopx.capabilities.native_chat import codex_adapter
+        monkeypatch.setattr(codex_adapter, "host_network_sandbox_disabled", lambda: False)
+        fake = Path(runtime.codex_bin)
+        fake.write_text(fake.read_text().replace('    elif method == "turn/start":',
+            '    elif method == "config/read":\n        result = {"config": {}}\n    elif method == "turn/start":'))
+        runtime.adapters.pop(sid).close_session()
+
     # The model tries to complete work while only a replan is admitted.
-    # Its completion must be rejected after a read-only invocation.
+    # Filesystem access grants no authority to complete that Todo.
     before = capture.stat().st_size
     turn, _ = service.submit(sid, agent_id=actor["agent_id"], operation_id="pending-review",
                              todo_id=next_todo if explicit else None)
@@ -732,8 +745,10 @@ def test_managed_native_replans_without_a_todo_validator(steward, tmp_path, monk
     calls = [json.loads(line) for line in capture.read_bytes()[before:].splitlines()]
     invocations = [call["params"] for call in calls if call["method"] == "turn/start"]
     assert len(invocations) == 1
-    assert invocations[0]["sandboxPolicy"]["type"] == "readOnly"
+    assert invocations[0]["sandboxPolicy"]["type"] == sandbox
+    assert store.load_session(sid)["upstream_thread_id"] == session["upstream_thread_id"]
     text = invocations[0]["input"][0]["text"]
+    assert "Do not repeat a submission" in text
     assert "Steward governance replan context" in text
     assert text.count("original launch context") == 1
     assert store.load_unconsumed_initial_input(sid) is None
@@ -759,6 +774,34 @@ def _review_due(steward, tmp_path, monkeypatch, provider):
     return service, owner, capture, actor
 
 
+def test_review_rechecks_member_permission_before_host_write(steward, tmp_path, monkeypatch):
+    from loopx.capabilities.native_chat import managed_goal_continuation as continuation
+    from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+
+    store, runtime, *_ = steward
+    service, _, capture, actor = _review_due(steward, tmp_path, monkeypatch, "sqlite")
+    start = CodexAppServerAdapter.start_native_task_turn
+    load = store.load_session
+    observed = []
+
+    def revoke(adapter, prompt, sink, policy, **kwargs):
+        observed.append(policy["type"])
+
+        def latest(sid, *args, **options):
+            row = load(sid, *args, **options)
+            return {**row, "managed_permission_mode": "read_only"} if sid == actor["session_id"] else row
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "load_session", latest)
+            return start(adapter, prompt, sink, policy, **kwargs)
+
+    before = capture.stat().st_size
+    monkeypatch.setattr(CodexAppServerAdapter, "start_native_task_turn", revoke)
+    finish(runtime, continuation.advance_idle_session(service, actor))
+    assert observed == ["workspaceWrite"]
+    assert not any(json.loads(line)["method"] == "turn/start" for line in capture.read_bytes()[before:].splitlines())
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_replan_starts_a_fresh_review_after_authority_loss(steward, tmp_path, monkeypatch, provider):
     from types import SimpleNamespace
@@ -772,7 +815,7 @@ def test_replan_starts_a_fresh_review_after_authority_loss(steward, tmp_path, mo
     launch = CodexAppServerAdapter.start_native_task_turn
 
     def interrupt(adapter, prompt, sink, policy, **kwargs):
-        assert policy["type"] == "readOnly"
+        assert policy["type"] == "workspaceWrite"
         launch(adapter, prompt, sink, policy, **kwargs)
         raise FirstPartyHostRuntimeRejected("goal_authority_unavailable")
 

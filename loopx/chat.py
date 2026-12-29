@@ -1323,6 +1323,7 @@ def _turn_prompt(
     reply_documents: bool = False,
     workspace_instructions_loaded: bool = False,
     session_primed: bool = False,
+    managed_member: bool = False,
 ) -> str:
     direct_work = runtime_profile == "trusted_owner" and not execution_mode and not project_work
     try:
@@ -1350,10 +1351,14 @@ def _turn_prompt(
         "Keep captions and order, and explain if an image could not be captured. "
         if reply_image_directory is not None else ""
     )
+    # A member can alternate ordinary chat, owner instructions and governed work
+    # on one thread. Priming may reuse the format, never the previous role.
+    reply_scope = "You remain the same managed member. This chat reply is read-only. "
     if session_primed:
         return (
-            "Continue under the active LoopX Chat contract and authority boundaries established earlier in this session. "
-            "Answer the current operator message directly in Markdown (Chinese unless another language is requested), "
+            (reply_scope if managed_member else
+             "Continue under the active LoopX Chat contract and authority boundaries established earlier in this session. ")
+            + "Answer the current operator message directly in Markdown (Chinese unless another language is requested), "
             "and append the hidden protocol envelope with message=\"\". "
             + documents_guidance
             + public_source_read_context
@@ -1368,6 +1373,7 @@ def _turn_prompt(
             + CHAT_RESPONSE_EXAMPLE_SUFFIX
         )
     role = (
+        reply_scope if managed_member else
         "You are the execution agent for a confirmed LoopX Task. Work only from the project root. "
         "Execute the operator task now. Inspect the repository, edit files, and run focused validation as needed. "
         "Use the existing branch and worktree. Commit or push only when the operator task explicitly requests it. "

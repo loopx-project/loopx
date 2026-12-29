@@ -1,7 +1,7 @@
 /** Source-bound Managed LoopX Session identity, turn admission, retry, and host sandbox policy.
  *
  * Identity preparation grants no execution. Host policy maps only the original
- * already-admitted Task and existing approval. Goal bootstrap, registration,
+ * already-admitted Turn and existing approval. Goal bootstrap, registration,
  * scheduling and execution retain their owners; a prepared identity never
  * advertises a running monitor or enabled host.
  */
@@ -754,14 +754,20 @@ function isValidManagedActor(
     && typeof actor.session_id === "string" && HEX_ID_32_RE.test(actor.session_id);
 }
 
+function managedPermission(session: JsonObject, host: string) {
+  if (host === "oar") return "unrestricted_explicit";
+  const mode = session.managed_permission_mode === undefined ? "workspace_write" : session.managed_permission_mode;
+  if (!codexTaskPermission(mode)) throw new EffectRuntimeRequestError("unknown managed permission");
+  return mode;
+}
+
 function validateManagedOwnerInstructionRequest(
   session: JsonObject,
   request: JsonObject,
   expectedHost: string,
   delivery: unknown,
 ): {mode: string; instance: string; delivery: string} | null {
-  const mode = expectedHost === "oar" ? "unrestricted_explicit" :
-    session.managed_permission_mode === undefined ? "workspace_write" : session.managed_permission_mode;
+  const mode = managedPermission(session, expectedHost);
   const instance = request.turn_instance_id;
   const paths = typeof delivery === "string" && posix.isAbsolute(delivery) ? posix : win32;
   if (request.operation !== "native_turn" || request.work_kind !== "owner_instruction"
@@ -904,7 +910,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     const {mode, delivery: normalizedDelivery} = validated;
     const policy = expectedHost === "oar" ? {type: mode, permissionMode: mode, workspacePath: normalizedDelivery,
       sandboxEnforced: false, readOnlyEnforced: false} : codexWritePolicy(normalizedDelivery, mode === "unrestricted_explicit", false);
-    // The exact owner input is dispatched directly, without manager framing.
+    // The owner request stays bound to the active member, outside Task selection.
     return {actor, workspace_path: normalizedDelivery, instruction_policy: policy, defer_manager_status: true};
   }
   const observationOnly = request.work_kind === "monitor";
@@ -1122,6 +1128,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     // Managed work consumes the checked Core envelope. Other work kinds
     // retain their existing evidence contracts, including observation.
     defer_manager_status: request.work_kind === "native_turn",
+    ...(request.work_kind === "native_turn" ? {session_permission_mode: managedPermission(session, expectedHost)} : {}),
     ...(jsonObject(request.creation_request)?.permission === "read_only" ? {creation_read_only: true} : {})};
 }
 
@@ -1148,23 +1155,35 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
   if (!codexTaskPermission(mode)) throw new EffectRuntimeRequestError("unknown managed permission");
   const actor = requireJsonObject(params.actor, "original native Task actor");
   const authority = requireJsonObject(params.authority, "admitted Task authority");
-  const validation = requireJsonObject(params.validation, "current Task validation plan");
   const identity = requireJsonObject(authority._work_identity, "checked original work identity");
-  const preparation = requireJsonObject(authority.execution_preparation, "original Task execution preparation");
-  const undeclaredTask = validation.state === "unbound" && validation.reason === "no_declaration"
-    && validation.source === null && validation.canonical_done === false
-    && Array.isArray(validation.effects) && validation.effects.length === 0;
-  const hostSupported =
-    params.host === "codex-app-server"
-    || params.host === "oar";
-  if (!(hostSupported && actor.schema_version === "loopx_managed_session_actor_v0"
-    && typeof actor.workspace_path === "string" && actor.workspace_path.length > 0
-    && identity.goal_id === actor.goal_id && identity.agent_id === actor.agent_id
-    && identity.todo_id === validation.todo_id && preparation.todo_id === validation.todo_id
-    && preparation.agent_id === actor.agent_id && preparation.state === "ready"
-    && preparation.delivery_allowed === true && authority.should_run === true
-    && authority.normal_delivery_allowed === true && (validation.state === "ready" || undeclaredTask))) {
-    throw new EffectRuntimeRequestError("native host policy requires the original admitted Task, validation and execution lease");
+  if ((params.host !== "codex-app-server" && params.host !== "oar")
+      || actor.schema_version !== "loopx_managed_session_actor_v0"
+      || typeof actor.workspace_path !== "string" || !actor.workspace_path
+      || identity.goal_id !== actor.goal_id || identity.agent_id !== actor.agent_id || authority.should_run !== true) {
+    throw new EffectRuntimeRequestError("native host policy requires the original admitted member");
+  }
+  // A review has its own Turn authority. It cannot borrow or complete a Task.
+  const review = identity.todo_id === "";
+  if (review) {
+    const packet = requireJsonObject(authority.replan_action_packet, "admitted review");
+    if (packet.schema_version !== "replan_action_packet_v0" || packet.decision !== "replan_required"
+        || ![actor.goal_id, actor.agent_id, packet.obligation_id].every(id => typeof id === "string" && id.trim())
+        || authority.normal_delivery_allowed !== false || authority.execution_preparation != null
+        || params.validation !== undefined || params.task_lease !== undefined || params.registered_watch !== undefined
+        || params.session_permission_mode === undefined) {
+      throw new EffectRuntimeRequestError("native review requires its own admitted obligation and current permission");
+    }
+  } else {
+    const validation = requireJsonObject(params.validation, "current Task validation plan");
+    const preparation = requireJsonObject(authority.execution_preparation, "original Task execution preparation");
+    const undeclaredTask = validation.state === "unbound" && validation.reason === "no_declaration"
+      && validation.source === null && validation.canonical_done === false
+      && Array.isArray(validation.effects) && validation.effects.length === 0;
+    if (identity.todo_id !== validation.todo_id || preparation.todo_id !== validation.todo_id
+        || preparation.agent_id !== actor.agent_id || preparation.state !== "ready" || preparation.delivery_allowed !== true
+        || authority.normal_delivery_allowed !== true || (validation.state !== "ready" && !undeclaredTask)) {
+      throw new EffectRuntimeRequestError("native host policy requires the original admitted Task, validation and execution lease");
+    }
   }
   const readonly = {type: "readOnly", networkAccess: false};
   const codex = params.host === "codex-app-server";
@@ -1183,12 +1202,14 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
 
   if (codex && (params.creation_read_only === true || mode === "read_only")) return readonly;
 
-  const lease = requireJsonObject(params.task_lease, "current original Task write lease");
-  if (lease.schema_version !== "task_lease_v0" || lease.status !== "active"
-      || lease.goal_id !== actor.goal_id || lease.todo_id !== validation.todo_id || lease.owner !== actor.agent_id
-      || !Number.isSafeInteger(lease.version) || Number(lease.version) < 1
-      || !Array.isArray(lease.write_scopes)) {
-    throw new EffectRuntimeRequestError("native Task writes require the same current execution lease");
+  if (!review) {
+    const lease = requireJsonObject(params.task_lease, "current original Task write lease");
+    if (lease.schema_version !== "task_lease_v0" || lease.status !== "active"
+        || lease.goal_id !== actor.goal_id || lease.todo_id !== identity.todo_id || lease.owner !== actor.agent_id
+        || !Number.isSafeInteger(lease.version) || Number(lease.version) < 1
+        || !Array.isArray(lease.write_scopes)) {
+      throw new EffectRuntimeRequestError("native Task writes require the same current execution lease");
+    }
   }
   const paths = actor.workspace_path.startsWith("/") ? posix : win32;
   if (!paths.isAbsolute(actor.workspace_path)) {
@@ -1196,6 +1217,9 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
   }
   const workspace = paths.resolve(actor.workspace_path);
   if (!codex) {
+    if (review && (mode !== "unrestricted_explicit" || params.creation_read_only === true)) {
+      throw new EffectRuntimeRequestError("OAR cannot enforce a restricted review");
+    }
     return {type: "unrestricted_explicit", permissionMode: "unrestricted_explicit",
       oarRuntimeId: params.oar_runtime_id, sandboxEnforced: false, readOnlyEnforced: false,
       workspacePath: workspace, admittedWriteScope: "workspace_write"};
@@ -1207,12 +1231,13 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
   // transports. Never derive permissions from the prompt or remembered capabilities.
   const selected = jsonObject(authority.selected_todo);
   const networkAccess = params.host_network_disabled === false
-    && [actor.goal_id, actor.agent_id, identity.todo_id].every(id => typeof id === "string" && id.trim().length > 0)
-    && selected?.task_class === "advancement_task" && selected.todo_id === identity.todo_id
-    && selected.agent_id === actor.agent_id && selected.claimed_by === actor.agent_id;
+    && (review ? mode === "unrestricted_explicit" :
+      [actor.goal_id, actor.agent_id, identity.todo_id].every(id => typeof id === "string" && id.trim().length > 0)
+      && selected?.task_class === "advancement_task" && selected.todo_id === identity.todo_id
+      && selected.agent_id === actor.agent_id && selected.claimed_by === actor.agent_id);
   if (mode === "unrestricted_explicit") {
-    // Full Access also grants network. Keep the same live task and claim checks.
-    if (!networkAccess) throw new EffectRuntimeRequestError("full access requires an owned network-eligible task");
+    // Full Access also grants network. Require a live host observation on both paths.
+    if (!networkAccess) throw new EffectRuntimeRequestError("full access requires a network-eligible Turn");
   }
   return codexWritePolicy(workspace, mode === "unrestricted_explicit", networkAccess);
 }
