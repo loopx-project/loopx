@@ -680,7 +680,7 @@ export async function mutateGoalAcceptanceTree(
   acceptanceKeys(
     request,
     [...REQUEST_FIELDS, "tree_operation", "document"],
-    [...LOCAL_FIELDS, "goal_ref", "source_objective"],
+    [...LOCAL_FIELDS, "goal_ref", "source_objective", "run_workspaces"],
   );
   for (const key of ["goal_id", "operation_id", "expected_provider_revision"]) {
     requireAuthorityStoreId(request[key], key);
@@ -716,7 +716,8 @@ export async function mutateGoalAcceptanceTree(
     "dry_run must be boolean",
   );
 
-  const { source_objective: _sourceObj, ...intent } = request;
+  // Local workspace locations are transport context, never receipt content.
+  const { source_objective: _sourceObj, run_workspaces, ...intent } = request;
   const command = receiptFor(intent, "tree");
   const replay = await command.receipt.read(store);
   const goalId = String(request.goal_id);
@@ -949,6 +950,15 @@ export async function mutateGoalAcceptanceTree(
       provider_revision: head.provider_revision,
       ...result,
     });
+  }
+
+  // Re-read inside the canonical writer on every fresh attempt. Receipt
+  // replay above must remain independent of today's workspace contents.
+  if (treeOp === "run_commit" && existingTree &&
+      (existingTree.gates.some(g => g.validation_files) || existingTree.metrics.some(m => m.validation_files))) {
+    const roots = canonicalAuthorityObject(run_workspaces, "run workspaces");
+    const {requireRunFiles} = await import("./acceptance_tree_runner.ts");
+    await requireRunFiles(existingTree, doc as AcceptanceTreeEvaluationInput, roots.candidate, roots.baseline);
   }
 
   const committed = await command.receipt.commit(store, {

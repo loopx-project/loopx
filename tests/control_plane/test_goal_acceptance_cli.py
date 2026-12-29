@@ -864,3 +864,61 @@ def test_run_tree_requires_same_measurement_files_in_both_arms(acceptance_goal):
     metric = accepted["goal_acceptance_contract"]["acceptance_tree"]["metrics"][0]
     assert metric["validation_files"] == pins
     assert metric["history"][-1]["candidate_ref"] == "unchanged"
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_run_tree_rechecks_files_on_provider_retry_and_preserves_replay(acceptance_goal, monkeypatch, paired):
+    from loopx.capabilities.machine_configuration.verify_tree_packs import run_goal_acceptance_tree
+    from loopx.control_plane.goals import acceptance
+
+    project, document, cli, run = acceptance_goal
+    baseline = project.parent / "baseline"
+    baseline.mkdir()
+    for root in (project, baseline):
+        (root / "policy").write_text("strict")
+    policy = (baseline if paired else project) / "policy"
+    pins = [{"path": "policy", "sha256": hashlib.sha256(b"strict").hexdigest()}]
+    argv = [sys.executable, "-c", "from pathlib import Path; assert Path('policy').read_text() == 'strict'; print(1)"]
+    gate = {"id": "check", "title": "Check", "validation_files": pins, "check_argv": argv}
+    metric = {"id": "time", "metric": "time", "higher_is_better": False, "unit": "ms",
+              "validation_files": pins, "measure_argv": argv}
+    document.write_text(json.dumps({"objective": "Check the policy.", "gates": [gate],
+                                    "metrics": [metric] if paired else []}))
+    code, boot = cli("bootstrap-tree", "--document", str(document), "--agent-id", "agent-a",
+                     "--expected-provider-revision", cli("inspect")[1]["provider_revision"],
+                     "--operation-id", "start", "--execute")
+    assert code == 0, boot
+    commit = acceptance.mutate_goal_acceptance_tree
+    attempts = []
+
+    def interleave(**kwargs):
+        assert kwargs["tree_operation"] == "run_commit"
+        assert kwargs["document"]["gate_results"][0]["passed"] is True
+        if paired:
+            assert kwargs["document"]["metric_readings"][0]["runner_strategy"] == "paired_abba"
+        attempts.append(kwargs)
+        if len(attempts) == 1:
+            code, peer = run("todo", "add", "--goal-id", "goal-acceptance", "--role", "agent",
+                             "--text", "Unrelated revision")
+            assert code == 0, peer
+        elif len(attempts) == 2:
+            policy.write_text("changed")
+        return commit(**kwargs)
+
+    monkeypatch.setattr(acceptance, "mutate_goal_acceptance_tree", interleave)
+    with pytest.raises(acceptance.GoalAcceptanceRejected) as rejected:
+        run_goal_acceptance_tree(registry_path=project.parent / "registry.json",
+            runtime_root=project.parent / "runtime", goal_id="goal-acceptance", agent_id="agent-a",
+            options={"baseline_workspace_root": str(baseline)} if paired else {},
+            operation_id="sample", expected_provider_revision=boot["provider_revision"])
+    assert "declared baseline" in rejected.value.payload["error_detail"]
+    assert len(attempts) == 2
+    current = cli("inspect")[1]
+    assert current["provider_revision"] == attempts[1]["expected_provider_revision"]
+    assert current["goal_acceptance_contract"]["acceptance_tree"] == boot["goal_acceptance_contract"]["acceptance_tree"]
+    policy.write_text("strict")
+    applied = commit(**attempts[1])
+    policy.write_text("later")
+    replay = commit(**attempts[1])
+    assert replay["status"] == "replayed"
+    assert cli("inspect")[1]["provider_revision"] == applied["provider_revision"]

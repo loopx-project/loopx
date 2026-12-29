@@ -75,4 +75,47 @@ theorem publish_iff (p : Pins) (c : Arm) (b : Option Arm) :
 example (p : Pins) : canPublish p ⟨[(p, p)], p⟩ none = true := by simp [publish_iff, Stable]
 example : canPublish fixed.pins ⟨[(fixed.pins, fixed.pins)], fixed.pins⟩
     (some ⟨[(fixed.pins, []), (fixed.pins, fixed.pins)], fixed.pins⟩) = false := by decide
+
+-- One operation and its already validated observation. Each list position
+-- denotes one required leaf/workspace. A failed read supplies none.
+-- CAS outcomes are inputs. This models neither physical storage nor an
+-- atomic snapshot spanning workspace reads and the subsequent write.
+structure Observation where
+  declared : List Pins
+  result : Nat
+
+structure Attempt where
+  fresh : Option (List Pins)
+  cas : Bool
+
+-- The log counts writes for this operation. Replay needs no fresh read.
+def commit (o : Observation) (log : List Nat) (a : Attempt) : List Nat :=
+  if !log.isEmpty then log
+  else if a.fresh == some o.declared && a.cas then o.result :: log else log
+
+theorem replay (o : Observation) (xs : List Attempt) :
+    xs.foldl (commit o) [o.result] = [o.result] := by
+  induction xs with
+  | nil => rfl
+  | cons a xs ih => exact ih
+
+open Classical in
+theorem exactly_once (o : Observation) (xs : List Attempt) :
+    xs.foldl (commit o) [] =
+      if ∃ a ∈ xs, a.fresh = some o.declared ∧ a.cas = true then [o.result] else [] := by
+  induction xs with
+  | nil => simp
+  | cons a xs ih =>
+    by_cases h : a.fresh = some o.declared ∧ a.cas = true
+    · have hit : commit o [] a = [o.result] := by simp [commit, h.1, h.2]
+      rw [List.foldl_cons, hit, replay]
+      simp [h]
+    · have miss : commit o [] a = [] := by simp [commit, h]
+      rw [List.foldl_cons, miss, ih]
+      simp [h]
+
+example : [⟨some [fixed.pins], false⟩, ⟨some [[]], true⟩].foldl
+    (commit ⟨[fixed.pins], 1⟩) [] = [] := by decide
+example : [⟨some [fixed.pins], true⟩, ⟨none, false⟩, ⟨some [fixed.pins], true⟩].foldl
+    (commit ⟨[fixed.pins], 1⟩) [] = [1] := by decide
 end AcceptanceGateFiles

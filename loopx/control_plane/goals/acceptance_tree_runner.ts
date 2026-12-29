@@ -35,6 +35,8 @@ import {
   PAIRED_ABBA_VARIANCE_THRESHOLD,
   repeatedBlockedMetrics,
   type AcceptanceTreeState,
+  type AcceptanceTreeEvaluationInput,
+  AcceptanceTreeValidationError,
   type GateNode,
   type MetricNode,
   type MetricRunnerStrategy,
@@ -67,7 +69,7 @@ async function requireLeafFiles(leaf: GateNode | MetricNode, workspace: string):
     } catch {
       // File errors can contain absolute machine paths. Keep the diagnostic scoped to the leaf.
     }
-    throw new Error(`Leaf '${leaf.id}' validation files do not match the declared baseline`);
+    throw new AcceptanceTreeValidationError(`Leaf '${leaf.id}' validation files do not match the declared baseline`);
   }
 }
 
@@ -489,12 +491,41 @@ export async function runAcceptanceTreeLeaves(
     }
   }
   const receipts = await runSelectedLeaves(options);
-  for (const id of receipts.executed_gate_ids) used.add(id);
-  for (const id of used) {
-    const gate = pinned.get(id);
-    if (gate) await requireLeafFiles(gate, options.workspaceRoot);
+  if (pinned.size || options.tree.metrics.some(m => m.validation_files)) {
+    await requireRunFiles(options.tree, receipts, path.resolve(options.workspaceRoot),
+      options.baselineWorkspaceRoot ? path.resolve(options.baselineWorkspaceRoot) : null);
   }
   return receipts;
+}
+
+// Derive the covered leaves from the actual observations, not the caller's
+// execution summary. Filtered measurements can reuse a gate from a prior run.
+export async function requireRunFiles(
+  tree: AcceptanceTreeState, input: AcceptanceTreeEvaluationInput, candidate: unknown, baseline: unknown,
+): Promise<void> {
+  if (typeof candidate !== "string" || !path.isAbsolute(candidate)) {
+    throw new AcceptanceTreeValidationError("Missing candidate workspace for baseline verification");
+  }
+  const gates = new Set(input.gate_results?.map(r => r.gate_id));
+  const measured = new Map(tree.metrics.map(m => [m.id, m]));
+  const checked = new Set<string>();
+  for (const sample of input.metric_readings ?? []) {
+    const metric = measured.get(sample.metric_id);
+    if (!metric) continue;
+    for (const id of metric.prerequisite_gate_ids) gates.add(id);
+    if (!metric.validation_files) continue;
+    if (!checked.has(metric.id)) await requireLeafFiles(metric, candidate);
+    checked.add(metric.id);
+    if (sample.runner_strategy === "paired_abba") {
+      if (typeof baseline !== "string" || !path.isAbsolute(baseline)) {
+        throw new AcceptanceTreeValidationError("Missing paired baseline workspace");
+      }
+      await requireLeafFiles(metric, resolveDistinctBaselineWorkspaceRoot(candidate, baseline)!);
+    }
+  }
+  for (const gate of tree.gates) {
+    if (gates.has(gate.id) && gate.validation_files) await requireLeafFiles(gate, candidate);
+  }
 }
 
 async function runSelectedLeaves(options: RunAcceptanceTreeLeavesOptions): Promise<RunAcceptanceTreeLeavesResult> {
@@ -542,13 +573,6 @@ async function runSelectedLeaves(options: RunAcceptanceTreeLeavesOptions): Promi
     }
   }
 
-  // A later measurement can change a previous metric's files on either arm.
-  const measured = new Set(executedMetricIds);
-  for (const metric of options.tree.metrics) {
-    if (!metric.validation_files || !measured.has(metric.id)) continue;
-    await requireLeafFiles(metric, options.workspaceRoot);
-    if (distinctBaselineCwd) await requireLeafFiles(metric, distinctBaselineCwd);
-  }
   return {
     candidate_ref: options.candidateRef,
     gate_results: gateResults,

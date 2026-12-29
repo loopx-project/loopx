@@ -480,7 +480,11 @@ code and outputs out of the array. `run-tree` compares those bytes before and
 after the check and again before returning the batch, including prerequisites of
 filtered metrics. A mismatch aborts the run without publishing its results.
 For paired measurements, the same metric files must match in both workspaces
-before and after each respective sample and at batch return. Pin edits and
+before and after each respective sample and at batch return. Under the Goal
+writer lock, each new commit attempt rechecks the files used by the results,
+including after a provider conflict. Replaying an existing receipt does not
+repeat the check. The lock does not freeze external files between the final
+read and the storage write. Pin edits and
 replacement of a pinned draft metric require Owner Gate review. Existing
 unpinned leaves stay unpinned. A temporary change restored between reads or an unlisted import is
 outside this check.
@@ -819,6 +823,8 @@ status 同时在独立的 `run_history.goals[].artifact_lifecycle` 和 Markdown 
 逐一列出需固定的检查脚本和策略文件，保留候选代码和产物的可变性。`run-tree` 在检查前后
 及批次返回前核对文件，也覆盖筛选后执行的指标所依赖的门禁。文件不一致时终止本次运行并
 保留原结果。双工作区测量使用同一份指标文件清单，每次采样前后核对对应工作区，批次返回前复核两边。
+每次新提交都会在 Goal 写锁内复核结果所依赖的文件，版本冲突后重试也一样。已提交回执的重放不再读取文件。
+写锁无法阻止外部进程在最后读取和存储写入之间修改文件。
 Agent 变更文件清单或替换已固定的草稿指标需经 Owner Gate 审核。未声明的旧节点不会自动启用。
 两次读取之间短暂修改后又恢复的内容和未声明的依赖不在验证范围内。
 
