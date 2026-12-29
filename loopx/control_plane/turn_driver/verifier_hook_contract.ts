@@ -511,7 +511,7 @@ function resolveEvidenceFilePath(ref: string, baseDir?: string | null): string |
 function isReadableEvidenceFile(filePath: string): boolean {
   let fd: number | undefined;
   try {
-    fd = openSync(filePath, constants.O_RDONLY);
+    fd = openSync(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
     return fstatSync(fd).isFile();
   } catch {
     return false;

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 from contextlib import closing
+import errno
 import json
 import os
 from pathlib import Path
@@ -32,8 +33,11 @@ from loopx.upgrade import (
     codex_home, infer_agent_id_from_prompt, infer_goal_id_from_prompt,
     infer_available_capabilities_from_prompt,
 )
+from ..quota.quota_regular_file_io import read_regular_file_text
 
 SCHEMA = "loopx_automation_prompt_upgrade_v0"
+_MAX_AUTOMATION_MANIFEST_BYTES = 256_000
+_MAX_AUTOMATION_JOURNAL_BYTES = 1 * 1024 * 1024
 BOOTSTRAP = HEARTBEAT_BOOTSTRAP
 _LEGACY_BOOTSTRAP = "LoopX managed heartbeat bootstrap v1"
 _LEGACY_INSTRUCTION = (
@@ -157,15 +161,29 @@ def _connect(path: Path, *, writable: bool = False) -> sqlite3.Connection:
     return connection
 
 
+def _read_manifest_text(path: Path) -> str:
+    if path.is_symlink() or path.parent.is_symlink():
+        raise ValueError("symlink automation stores are not supported")
+    try:
+        return read_regular_file_text(
+            path,
+            max_bytes=_MAX_AUTOMATION_MANIFEST_BYTES,
+            label="automation manifest",
+            allow_hard_links=False,
+        )
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError("symlink automation stores are not supported") from exc
+        if exc.errno == errno.EFBIG:
+            raise ValueError("automation manifest exceeds the supported offline size") from exc
+        raise
+
+
 def _read(home: Path, automation_id: str, connection: sqlite3.Connection) -> tuple[str, dict, dict]:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,159}", automation_id):
         raise ValueError("invalid automation id")
     path = home / "automations" / automation_id / "automation.toml"
-    if path.is_symlink() or path.parent.is_symlink():
-        raise ValueError("symlink automation stores are not supported")
-    source = path.read_text(encoding="utf-8")
-    if len(source.encode("utf-8")) > 256_000:
-        raise ValueError("automation manifest exceeds the supported offline size")
+    source = _read_manifest_text(path)
     item = tomllib.loads(source)
     row = connection.execute("SELECT * FROM automations WHERE id=?", (automation_id,)).fetchone()
     if row is None or item.get("id") != automation_id:
@@ -271,14 +289,14 @@ def apply_offline(*, home: Path, automation_id: str, expected_prompt_sha256: str
         # Entire originals stay private for recovery; no raw prompts in receipts.
         _atomic(journal, json.dumps({"schema_version": SCHEMA, "automation_id": automation_id,
             "database_name": database.name, "before": source, "after": replacement, "row": row}, ensure_ascii=False))
-        if path.read_text(encoding="utf-8") != source:
+        if _read_manifest_text(path) != source:
             raise ValueError("automation manifest changed during migration; journal retained")
         changed = connection.execute("UPDATE automations SET prompt=? WHERE id=? AND prompt=?",
                                      (desired_prompt, automation_id, item["prompt"]))
         if changed.rowcount != 1:
             raise ValueError("automation prompt compare-and-swap failed")
         _atomic(path, replacement)
-        if path.read_text(encoding="utf-8") != replacement:
+        if _read_manifest_text(path) != replacement:
             raise ValueError("automation manifest changed during readback; journal retained")
         _read(home, automation_id, connection)
         connection.commit()
@@ -297,7 +315,18 @@ def recover_offline(*, home: Path, automation_id: str, rollback: bool = False) -
     journal = home / "loopx-automation-backups" / (automation_id + ".json")
     if journal.is_symlink() or journal.parent.is_symlink():
         raise ValueError("symlink backup stores are not supported")
-    saved = json.loads(journal.read_text(encoding="utf-8"))
+    try:
+        journal_raw = read_regular_file_text(
+            journal,
+            max_bytes=_MAX_AUTOMATION_JOURNAL_BYTES,
+            label="automation migration journal",
+            allow_hard_links=False,
+        )
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError("symlink backup stores are not supported") from exc
+        raise
+    saved = json.loads(journal_raw)
     if saved.get("schema_version") != SCHEMA or saved.get("automation_id") != automation_id:
         raise ValueError("invalid migration journal")
     before, after = saved["before"], saved["after"]
@@ -311,7 +340,7 @@ def recover_offline(*, home: Path, automation_id: str, rollback: bool = False) -
     with closing(_connect(database, writable=True)) as connection:
         connection.execute("BEGIN IMMEDIATE")
         row = connection.execute("SELECT * FROM automations WHERE id=?", (automation_id,)).fetchone()
-        if row is None or row["prompt"] not in prompts or path.read_text(encoding="utf-8") not in (before, after):
+        if row is None or row["prompt"] not in prompts or _read_manifest_text(path) not in (before, after):
             raise ValueError("automation changed since migration; recovery refuses to overwrite it")
         original = saved["row"]
         if any(row[key] != value for key, value in original.items() if key != "prompt"):

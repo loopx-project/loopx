@@ -30,6 +30,10 @@ from ..todos.contract import (
 from ..todos.todo_semantics import todo_item_task_class
 from .decision_summary import quota_decision_agent_id
 from .error_codes import QuotaCommandValidationError
+from .quota_regular_file_io import (
+    hash_regular_file_sha256,
+    read_regular_file_text,
+)
 
 Payload = dict[str, object]
 PayloadView = Mapping[str, object]
@@ -38,6 +42,8 @@ QUOTA_MONITOR_POLL_CLASSIFICATION = "quota_monitor_poll"
 QUOTA_MONITOR_POLL_COMMIT_REQUEST_SCHEMA = (
     "loopx_quota_monitor_poll_commit_request_v0"
 )
+_MAX_MONITOR_POLL_INDEX_BYTES = 64 * 1024 * 1024
+_MAX_MONITOR_POLL_RECEIPT_BYTES = 4 * 1024 * 1024
 
 
 def _mapping(value: object) -> Payload:
@@ -89,11 +95,13 @@ def _monitor_poll_receipt_path(runtime_root: Path, goal_id: str, effect_id: str)
 
 
 def _index_digest(index_path: Path) -> str | None:
-    try:
-        with index_path.open("rb") as handle:
-            return f"sha256:{hashlib.file_digest(handle, 'sha256').hexdigest()}"
-    except FileNotFoundError:
-        return None
+    digest = hash_regular_file_sha256(
+        index_path,
+        label="monitor poll run index",
+        allow_hard_links=False,
+        missing_ok=True,
+    )
+    return None if digest is None else f"sha256:{digest}"
 
 
 def _find_monitor_poll_turn(
@@ -110,9 +118,18 @@ def _find_monitor_poll_turn(
     normalized_target_key = _clean_text(target_key)
     expected_goal_ref = _mapping(goal_ref) if goal_ref is not None else None
     try:
-        lines = index_path.read_text(encoding="utf-8").split("\n")
-    except OSError:
+        raw = read_regular_file_text(
+            index_path,
+            max_bytes=_MAX_MONITOR_POLL_INDEX_BYTES,
+            label="monitor poll run index",
+            allow_hard_links=False,
+            missing_ok=True,
+        )
+    except (OSError, UnicodeDecodeError):
         return None
+    if raw is None:
+        return None
+    lines = raw.split("\n")
     for line in reversed(lines):
         try:
             row = json.loads(line)
@@ -568,9 +585,16 @@ def _receipt_proof(
 ) -> tuple[bool, tuple[str, int] | None]:
     transaction = _monitor_poll_receipt_path(runtime_root, goal_id, effect_id)
     try:
-        receipt = json.loads(transaction.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return False, None
+        raw = read_regular_file_text(
+            transaction,
+            max_bytes=_MAX_MONITOR_POLL_RECEIPT_BYTES,
+            label="monitor-poll transaction receipt",
+            allow_hard_links=False,
+            missing_ok=True,
+        )
+        if raw is None:
+            return False, None
+        receipt = json.loads(raw)
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise QuotaCommandValidationError(
             "prior monitor-poll transaction receipt cannot be read for lease-proof replay"

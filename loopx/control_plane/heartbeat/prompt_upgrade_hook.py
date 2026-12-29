@@ -20,10 +20,12 @@ from ..capability_hooks import (
     TurnStartHookRegistration,
     dispatch_turn_start_hooks,
 )
+from ..quota.quota_regular_file_io import read_regular_file_text
 from .automation_upgrade import _atomic, _connect, _read, digest
 
 _SCHEMA = "loopx_deferred_prompt_upgrade_v0"
 _HOOK = "heartbeat.prompt_upgrade"
+_MAX_DEFERRED_UPGRADE_RECEIPT_BYTES = 1 * 1024 * 1024
 
 
 def receipt_path(runtime_root: Path, registry: Path, home: Path) -> Path:
@@ -32,9 +34,16 @@ def receipt_path(runtime_root: Path, registry: Path, home: Path) -> Path:
 
 
 def _read_receipts(path: Path) -> dict[str, Any]:
-    if not path.exists():
+    raw = read_regular_file_text(
+        path,
+        max_bytes=_MAX_DEFERRED_UPGRADE_RECEIPT_BYTES,
+        label="deferred prompt upgrade receipt",
+        allow_hard_links=False,
+        missing_ok=True,
+    )
+    if raw is None:
         return {}
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload = json.loads(raw)
     if (not isinstance(payload, dict) or payload.get("schema_version") != _SCHEMA
             or not isinstance(payload.get("entries"), dict)):
         raise ValueError("invalid deferred prompt upgrade receipt")
@@ -45,7 +54,7 @@ def record_deferred_upgrades(*, registry: Path, home: Path, runtime_root: str | 
                              cli_bin: str, entries: dict[str, Any], results: list[dict[str, Any]]) -> None:
     root = resolve_runtime_root(load_registry(registry), runtime_root, registry_path=registry)
     path = receipt_path(root, registry, home)
-    if not path.exists() and not any(result["status"] == "deferred" for result in results):
+    if not path.is_symlink() and not path.exists() and not any(result["status"] == "deferred" for result in results):
         return
     # Independent sync-installed subsets cannot erase each other's reminders.
     with exclusive_file_lock(path):

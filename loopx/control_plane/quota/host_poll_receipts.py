@@ -23,9 +23,11 @@ from ...file_lock import exclusive_file_lock, write_json_atomic
 from ..goals.goal_frontier import goal_frontier_is_terminal_no_followup
 from ..todos.contract import normalize_todo_claimed_by
 from .effective_action import EffectiveAction
+from .quota_regular_file_io import read_regular_file_text
 
 HOST_POLL_RECEIPT_SCHEMA_VERSION = "loopx_host_poll_receipt_v0"
 HOST_POLL_RECEIPT_DIRNAME = ".loopx-host-poll-receipts"
+_MAX_HOST_POLL_RECEIPT_BYTES = 1 * 1024 * 1024
 _UNCHANGED_WORKER_OBSERVATION = object()
 
 
@@ -229,9 +231,16 @@ def read_host_poll_receipt_observation(
     if path is None:
         return {"read_status": "missing", "receipt": None}
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {"read_status": "missing", "receipt": None}
+        raw = read_regular_file_text(
+            path,
+            max_bytes=_MAX_HOST_POLL_RECEIPT_BYTES,
+            label="host poll receipt",
+            allow_hard_links=False,
+            missing_ok=True,
+        )
+        if raw is None:
+            return {"read_status": "missing", "receipt": None}
+        payload = json.loads(raw)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return {"read_status": "unreadable", "receipt": None}
     if not isinstance(payload, dict):

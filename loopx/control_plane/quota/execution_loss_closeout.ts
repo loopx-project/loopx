@@ -1,7 +1,7 @@
 /** Explicit administrative closeout. The immutable Run is its durable intent;
  * original admission and the current provider head stay fenced through append. */
 import {createHash, randomUUID} from "node:crypto";
-import {closeSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, renameSync, unlinkSync, writeFileSync} from "node:fs";
+import {closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, renameSync, type Stats, unlinkSync, writeFileSync} from "node:fs";
 import {dirname, join, resolve} from "node:path";
 import {StringDecoder} from "node:string_decoder";
 import {isDeepStrictEqual} from "node:util";
@@ -204,16 +204,132 @@ function reject(message: string, code = "refresh_task_lease_unavailable"): never
   throw new EffectRuntimeRequestError(`execution-loss closeout ${message}`, code);
 }
 const STREAM_CHUNK_BYTES = 256 * 1024;
+const MAX_CLOSEOUT_ARTIFACT_BYTES = 16 * 1024 * 1024;
 const EMPTY_SHA256 = createHash("sha256").digest("hex");
 const digest = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
-function optionalBytes(path: string): Buffer | null {
-  try {return readFileSync(path);}
-  catch (error) {if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error;}
+
+function rejectRegularFileStat(
+  stats: Stats,
+  label: string,
+  options: {allowHardLinks: boolean; maxBytes?: number; code: string},
+): void {
+  if (stats.isSymbolicLink()) reject(`${label} must not be a symbolic link`, options.code);
+  if (!stats.isFile()) reject(`${label} is not a regular file`, options.code);
+  if (!options.allowHardLinks && process.platform !== "win32" && stats.nlink > 1) {
+    reject(`${label} must not be a hard link`, options.code);
+  }
+  if (options.maxBytes !== undefined && stats.size > options.maxBytes) {
+    reject(`${label} exceeds maximum byte budget`, options.code);
+  }
 }
-export function streamHistoryDigestSync(path: string): string {
+
+function sameInode(left: Stats, right: Stats): boolean {
+  if ((left.dev === 0 && left.ino === 0) || (right.dev === 0 && right.ino === 0)) {
+    return true;
+  }
+  return left.dev === right.dev && left.ino === right.ino;
+}
+
+function openRegularFileSync(
+  path: string,
+  label: string,
+  options: {allowHardLinks: boolean; maxBytes?: number; missingOk: boolean; code: string},
+): {fd: number; stats: Stats} | null {
+  let linked: Stats;
+  try {
+    linked = lstatSync(path);
+  } catch (error) {
+    if (options.missingOk && (error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  rejectRegularFileStat(linked, label, options);
+  const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
   let fd: number;
-  try {fd = openSync(path, "r");}
-  catch (error) {if ((error as NodeJS.ErrnoException).code === "ENOENT") return EMPTY_SHA256; throw error;}
+  try {
+    fd = openSync(path, flags);
+  } catch (error) {
+    const errCode = (error as NodeJS.ErrnoException).code;
+    if (options.missingOk && errCode === "ENOENT") return null;
+    if (errCode === "ELOOP" || errCode === "EMLINK") {
+      reject(`${label} must not be a symbolic link`, options.code);
+    }
+    throw error;
+  }
+  try {
+    const opened = fstatSync(fd);
+    rejectRegularFileStat(opened, label, options);
+    if (!sameInode(linked, opened)) {
+      reject(`${label} changed before it was read`, options.code);
+    }
+    return {fd, stats: opened};
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
+
+function readRegularFileBytesSync(
+  path: string,
+  label: string,
+  options: {allowHardLinks: boolean; maxBytes: number; missingOk: boolean; code: string},
+): Buffer | null {
+  const opened = openRegularFileSync(path, label, options);
+  if (opened === null) return null;
+  const {fd, stats: before} = opened;
+  const chunks: Buffer[] = [];
+  let total = 0;
+  const limit = options.maxBytes + 1;
+  try {
+    while (total < limit) {
+      const toRead = Math.min(STREAM_CHUNK_BYTES, limit - total);
+      const chunk = Buffer.allocUnsafe(toRead);
+      const read = readSync(fd, chunk, 0, toRead, null);
+      if (read <= 0) break;
+      chunks.push(read === toRead ? chunk : chunk.subarray(0, read));
+      total += read;
+    }
+    if (total > options.maxBytes) {
+      reject(`${label} exceeds maximum byte budget`, options.code);
+    }
+    const after = fstatSync(fd);
+    rejectRegularFileStat(after, label, options);
+    if (!sameInode(before, after)) {
+      reject(`${label} changed while it was read`, options.code);
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return Buffer.concat(chunks, total);
+}
+
+function optionalBytes(path: string): Buffer | null {
+  return readRegularFileBytesSync(path, "immutable artifact", {
+    allowHardLinks: false,
+    maxBytes: MAX_CLOSEOUT_ARTIFACT_BYTES,
+    missingOk: true,
+    code: "execution_loss_commit_unknown",
+  });
+}
+
+function readSourceRegistryBytes(path: string, label: string): Buffer {
+  const bytes = readRegularFileBytesSync(path, label, {
+    allowHardLinks: true,
+    maxBytes: MAX_CLOSEOUT_ARTIFACT_BYTES,
+    missingOk: false,
+    code: "refresh_task_lease_unavailable",
+  });
+  if (bytes === null) reject(`${label} is unavailable`);
+  return bytes;
+}
+
+export function streamHistoryDigestSync(path: string): string {
+  const opened = openRegularFileSync(path, "closeout history", {
+    allowHardLinks: false,
+    missingOk: true,
+    code: "execution_loss_commit_unknown",
+  });
+  if (opened === null) return EMPTY_SHA256;
+  const {fd, stats: before} = opened;
   const hash = createHash("sha256");
   const buffer = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
   try {
@@ -222,6 +338,14 @@ export function streamHistoryDigestSync(path: string): string {
       if (read <= 0) break;
       hash.update(read === STREAM_CHUNK_BYTES ? buffer : buffer.subarray(0, read));
     }
+    const after = fstatSync(fd);
+    rejectRegularFileStat(after, "closeout history", {
+      allowHardLinks: false,
+      code: "execution_loss_commit_unknown",
+    });
+    if (!sameInode(before, after)) {
+      reject("closeout history changed while it was read", "execution_loss_commit_unknown");
+    }
   } finally {closeSync(fd);}
   return hash.digest("hex");
 }
@@ -229,9 +353,13 @@ export function scanHistoryJsonlSync(
   path: string,
   predicate?: (row: JsonObject) => boolean,
 ): {digest: string; matches: JsonObject[]} {
-  let fd: number;
-  try {fd = openSync(path, "r");}
-  catch (error) {if ((error as NodeJS.ErrnoException).code === "ENOENT") return {digest: EMPTY_SHA256, matches: []}; throw error;}
+  const opened = openRegularFileSync(path, "closeout history", {
+    allowHardLinks: false,
+    missingOk: true,
+    code: "execution_loss_commit_unknown",
+  });
+  if (opened === null) return {digest: EMPTY_SHA256, matches: []};
+  const {fd, stats: before} = opened;
   const hash = createHash("sha256");
   const decoder = new StringDecoder("utf8");
   const buffer = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
@@ -246,7 +374,7 @@ export function scanHistoryJsonlSync(
     if (predicate?.(parsed)) matches.push(parsed);
   };
   try {
-    const size = fstatSync(fd).size;
+    const size = before.size;
     if (size > 0) {
       const tailByte = Buffer.allocUnsafe(1);
       if (readSync(fd, tailByte, 0, 1, size - 1) !== 1 || tailByte[0] !== 10)
@@ -271,6 +399,14 @@ export function scanHistoryJsonlSync(
     }
     const tail = carry + decoder.end();
     if (tail) inspectLine(tail);
+    const after = fstatSync(fd);
+    rejectRegularFileStat(after, "closeout history", {
+      allowHardLinks: false,
+      code: "execution_loss_commit_unknown",
+    });
+    if (!sameInode(before, after)) {
+      reject("closeout history changed while it was read", "execution_loss_commit_unknown");
+    }
   } finally {closeSync(fd);}
   return {digest: hash.digest("hex"), matches};
 }
@@ -397,7 +533,7 @@ export async function runAdministrativeCloseoutTransaction(spec: AdministrativeC
       if (current?.token !== token || current.pid !== witness.pid) reject("writer lock owner changed");
     }
     return await withBorrowedQuotaAccountingOwner(owner, async () => {
-      const registryBytes = readFileSync(registryPath);
+      const registryBytes = readSourceRegistryBytes(registryPath, "current registry");
       const registrySha256 = digest(registryBytes);
       if (registrySha256 !== registrySource.sha256) reject("current registry changed");
       // The existing registry codec validated this transport observation. Bind
@@ -428,7 +564,7 @@ export async function runAdministrativeCloseoutTransaction(spec: AdministrativeC
             : upstream.length !== 1 || resolve(String(upstream[0].path)) !== expectedUpstream))
         reject("current legacy source route differs from its lifetime admission");
       for (const source of upstream) {
-        const sourceBytes = readFileSync(String(source.path));
+        const sourceBytes = readSourceRegistryBytes(String(source.path), "legacy source registry");
         const sourcePayload = requireJsonObject(source.payload, "legacy source registry");
         const raw = JSON.parse(sourceBytes.toString("utf8"));
         if (digest(sourceBytes) !== source.sha256 || !isDeepStrictEqual(sourcePayload, Array.isArray(raw) ? raw[1] : raw)
@@ -474,11 +610,11 @@ export async function runAdministrativeCloseoutTransaction(spec: AdministrativeC
       const prepared = await spec.prepare({
         snapshot, readback, existing, prior, jsonPath, markdownPath, registrySha256, registry,
         reverifySources: () => {
-          if (digest(readFileSync(registryPath)) !== registrySource.sha256
+          if (digest(readSourceRegistryBytes(registryPath, "current registry")) !== registrySource.sha256
               || streamHistoryDigestSync(indexPath) !== indexDigest
               || streamHistoryDigestSync(eventPath) !== eventDigest)
             reject("sources changed before administrative commit");
-          if (upstream.some(source => digest(readFileSync(String(source.path))) !== source.sha256))
+          if (upstream.some(source => digest(readSourceRegistryBytes(String(source.path), "legacy source registry")) !== source.sha256))
             reject("legacy source changed before administrative commit");
           requireCurrentQuotaAccountingOwner(owner);
         },
