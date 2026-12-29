@@ -1780,6 +1780,13 @@ def test_installed_core_recovers_confirmed_result_after_process_loss(
             process.wait(timeout=10)
         pause.unlink(missing_ok=True)
         process.communicate(timeout=10)
+    if lease_change is None:
+        # A durable result awaiting validation still belongs to the original Turn.
+        fresh = json.loads(_run(core_python, [*arguments, "--turn-instance-id", "replacement"],
+                                workspace, expected=1).stdout)
+        assert fresh["resume_turn_instance_id"] == journal["plan"]["transaction"]["turn_instance_id"]
+        assert not any(fresh["effects"].values())
+        assert (workspace / "host-invocations").read_text().splitlines() == ["called"]
     adapter.unlink()
     assert not journal.get("quota_spend")
     assert _spends(runtime) == 0

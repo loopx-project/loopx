@@ -215,7 +215,7 @@ export function archivalDispatchConflict(
       return new EffectRuntimeRequestError("side-effect-free Turn archival cannot verify the original dispatch journal",
         "side_effect_free_turn_archival_unavailable");
     }
-    if (!journal.stopped && (!attempt || journal.hostOutcomeUnknown)) {
+    if (!journal.stopped && (!attempt || journal.requiresOriginalTurn)) {
       return new EffectRuntimeRequestError("side-effect-free Turn archival cannot archive a Turn with an active unstopped dispatch journal",
         "active_dispatch_journal_present");
     }
@@ -273,7 +273,7 @@ export function assessCloseoutReceipts(
       if (couldBeTypedStop && journal?.stopped) return undefined;
       // A confirmed failure may be corrected. Never infer that from
       // a missing journal, or discard an outstanding settlement receipt.
-      if (couldBeTypedStop && check.dispatchJournal.attemptOnly && journal && !journal.hostOutcomeUnknown) {
+      if (couldBeTypedStop && check.dispatchJournal.attemptOnly && journal && !journal.requiresOriginalTurn) {
         return undefined;
       }
       resumeJournalConfirmed = journal !== null && !journal.stopped;
