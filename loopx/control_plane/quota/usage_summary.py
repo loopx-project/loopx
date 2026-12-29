@@ -12,10 +12,11 @@ from .ledger_readback import (
     net_quota_slot_spend,
     note_unparseable_quota_stamp,
     bind_quota_run_key_alias,
-    canonical_quota_void_key,
     quota_artifact_debit_key,
     quota_slot_observation,
     remember_quota_artifact_debit,
+    remember_quota_spend_instant,
+    resolve_quota_void_bucket,
 )
 from .spend_sources import VISIBLE_GOAL_SLOT_SPEND_SOURCE
 from .usage_collector import UsageRowError, UsageSample, collect_usage_for_run
@@ -39,18 +40,24 @@ USAGE_METRIC_NAMES = (
 def _canonicalize_usage_void_keys(
     contributions: list[SlotContribution],
     aliases_by_goal: dict[str, dict[str, str | None]],
+    instants_by_goal: dict[str, dict[str, Any]],
 ) -> list[SlotContribution]:
     spend_keys: dict[str, set[str]] = {}
+    spend_records: dict[str, dict[str, int]] = {}
     for (goal_id, run_key), kind, _slots in contributions:
         if kind == "spent":
             spend_keys.setdefault(goal_id, set()).add(run_key)
+            goal_records = spend_records.setdefault(goal_id, {})
+            goal_records[run_key] = goal_records.get(run_key, 0) + 1
     rewritten: list[SlotContribution] = []
     for (goal_id, run_key), kind, slots in contributions:
         if kind == "voided":
-            run_key = canonical_quota_void_key(
+            run_key = resolve_quota_void_bucket(
                 aliases_by_goal.get(goal_id, {}),
                 run_key,
                 spend_keys.get(goal_id, set()),
+                spend_records.get(goal_id, {}),
+                instants_by_goal.get(goal_id, {}),
             )
         rewritten.append(((goal_id, run_key), kind, slots))
     return rewritten
@@ -225,6 +232,8 @@ def build_usage_summary(
     seen_quota_debits_24h: dict[tuple[str, object, str], int] = {}
     run_key_aliases_7d: dict[str, dict[str, str | None]] = {}
     run_key_aliases_24h: dict[str, dict[str, str | None]] = {}
+    spend_instants_7d: dict[str, dict[str, Any]] = {}
+    spend_instants_24h: dict[str, dict[str, Any]] = {}
     sample_count = 0
 
     for run in history.get("runs") or []:
@@ -288,6 +297,12 @@ def build_usage_summary(
                             run_key,
                             bucket,
                         )
+                    if kind == "spent":
+                        remember_quota_spend_instant(
+                            spend_instants_7d.setdefault(goal_id, {}),
+                            bucket,
+                            generated_at,
+                        )
                     if debit == "new":
                         slot_contributions_7d.append(((goal_id, bucket), kind, slots))
             if automation_event:
@@ -325,6 +340,12 @@ def build_usage_summary(
                             run_key,
                             bucket,
                         )
+                    if kind == "spent":
+                        remember_quota_spend_instant(
+                            spend_instants_24h.setdefault(goal_id, {}),
+                            bucket,
+                            generated_at,
+                        )
                     if debit == "new":
                         slot_contributions_24h.append(((goal_id, bucket), kind, slots))
             if automation_event:
@@ -338,10 +359,10 @@ def build_usage_summary(
                 _accumulate_usage(goal, usage_sample, "24h", goal_metrics)
 
     slot_contributions_24h = _canonicalize_usage_void_keys(
-        slot_contributions_24h, run_key_aliases_24h
+        slot_contributions_24h, run_key_aliases_24h, spend_instants_24h
     )
     slot_contributions_7d = _canonicalize_usage_void_keys(
-        slot_contributions_7d, run_key_aliases_7d
+        slot_contributions_7d, run_key_aliases_7d, spend_instants_7d
     )
     goal_slots_24h, total_slots_24h = _goal_quota_spend_slots(slot_contributions_24h)
     goal_slots_7d, total_slots_7d = _goal_quota_spend_slots(slot_contributions_7d)

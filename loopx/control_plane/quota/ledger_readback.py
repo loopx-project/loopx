@@ -838,6 +838,48 @@ def canonical_quota_void_key(
     return void_key if mapped is None else mapped
 
 
+def remember_quota_spend_instant(
+    instants: dict[str, datetime | None],
+    bucket: str,
+    instant: datetime | None,
+) -> None:
+    """Record the instant named by one spend bucket."""
+
+    if not bucket or instant is None:
+        return
+    if bucket not in instants:
+        instants[bucket] = instant
+        return
+    if instants[bucket] != instant:
+        instants[bucket] = None
+
+
+def resolve_quota_void_bucket(
+    aliases: dict[str, str | None],
+    void_key: str,
+    spend_keys: set[str],
+    spend_records: dict[str, int],
+    spend_instants: dict[str, datetime | None],
+) -> str:
+    """Locate one spend bucket for a void without guessing among candidates."""
+
+    mapped = canonical_quota_void_key(aliases, void_key, spend_keys)
+    if mapped in spend_keys:
+        return mapped
+    instant = parse_timestamp(mapped)
+    if instant is None:
+        return mapped
+    matches = [
+        bucket
+        for bucket in spend_keys
+        if (spend_instants.get(bucket) or parse_timestamp(bucket)) == instant
+    ]
+    records = sum(spend_records.get(bucket, 0) for bucket in matches)
+    if len(matches) == 1 and records == 1:
+        return matches[0]
+    return mapped
+
+
 def collect_goal_quota_ledger_runs(
     runs: Iterable[Mapping[str, Any]],
     *,
@@ -851,6 +893,7 @@ def collect_goal_quota_ledger_runs(
     contributions: list[tuple[str, str, int]] = []
     seen_quota_debits: dict[tuple[str, datetime, str], int] = {}
     run_key_aliases: dict[str, str | None] = {}
+    spend_instants: dict[str, datetime | None] = {}
     spend_event_count = void_event_count = unreadable_event_count = 0
     unreadable_reasons: set[str] = set()
     resolved_runs_dir = _resolve_runs_dir(runs_dir) if runs_dir is not None else None
@@ -908,6 +951,8 @@ def collect_goal_quota_ledger_runs(
         if debit_key is not None and kind == "spent":
             bucket = debit_key[0]
             bind_quota_run_key_alias(run_key_aliases, run_key, bucket)
+        if kind == "spent":
+            remember_quota_spend_instant(spend_instants, bucket, generated_at)
         if debit == "duplicate":
             continue
         contributions.append((bucket, kind, slots))
@@ -916,9 +961,19 @@ def collect_goal_quota_ledger_runs(
         else:
             void_event_count += 1
     spend_keys = {run_key for run_key, kind, _slots in contributions if kind == "spent"}
+    spend_records: dict[str, int] = {}
+    for run_key, kind, _slots in contributions:
+        if kind == "spent":
+            spend_records[run_key] = spend_records.get(run_key, 0) + 1
     contributions = [
         (
-            canonical_quota_void_key(run_key_aliases, run_key, spend_keys)
+            resolve_quota_void_bucket(
+                run_key_aliases,
+                run_key,
+                spend_keys,
+                spend_records,
+                spend_instants,
+            )
             if kind == "voided"
             else run_key,
             kind,

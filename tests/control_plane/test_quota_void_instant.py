@@ -244,6 +244,62 @@ def test_repeated_void_of_one_spend_keeps_the_other_debit(
     assert summary["goals"][0]["quota_spend_slots_7d"] == 3
 
 
+@pytest.mark.parametrize("rewritten_at", [UTC_OFFSET, UTC_Z])
+def test_voided_spend_stays_cancelled_after_index_timestamp_rewrite(
+    tmp_path: Path, rewritten_at: str,
+) -> None:
+    runtime_root = tmp_path / "runtime"
+    _write_spend(runtime_root, STORED_AT, slots=2, name="first")
+    committed = commit_quota_slot_void(
+        {"runtime_root": str(runtime_root)},
+        goal_id=GOAL_ID,
+        voided_run_generated_at=STORED_AT,
+        before=_decision(2),
+        execute=True,
+        source="heartbeat",
+        reason_summary="void the only debit before rewriting its index stamp",
+    )
+    assert committed["ok"] is True, committed
+    assert committed["appended"] is True
+
+    from loopx.history import load_index_snapshot
+
+    runs_dir = runtime_root / "goals" / GOAL_ID / "runs"
+    index_path = runs_dir / "index.jsonl"
+    snapshot = load_index_snapshot(index_path, runs_dir=runs_dir, goal_id=GOAL_ID)
+    goal = {"id": GOAL_ID, "quota": {"compute": 1.0, "window_hours": 24, "slot_minutes": 1}}
+    now = datetime(2026, 8, 31, 2, 0, tzinfo=timezone.utc)
+    ledger = goal_quota_with_spend_ledger(
+        goal, snapshot.records, runs_dir=runs_dir, now=now,
+    )
+    assert ledger["spent_slots"] == 0
+
+    rows = [json.loads(line) for line in index_path.read_text(encoding="utf-8").splitlines()]
+    rewritten = 0
+    for row in rows:
+        if row.get("classification") == "quota_slot_spent" and row.get("generated_at") == STORED_AT:
+            row["generated_at"] = rewritten_at
+            rewritten += 1
+    assert rewritten == 1
+    index_path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+    snapshot = load_index_snapshot(index_path, runs_dir=runs_dir, goal_id=GOAL_ID)
+    ledger = goal_quota_with_spend_ledger(
+        goal, snapshot.records, runs_dir=runs_dir, now=now,
+    )
+    assert ledger["spent_slots"] == 0
+    assert ledger.get("unreadable_event_count", 0) == 0
+
+    summary = build_usage_summary(
+        {"runs": snapshot.records},
+        parse_timestamp=parse_timestamp,
+        now=now,
+        runtime_root=runtime_root,
+    )
+    assert summary["goals"][0]["quota_spend_slots_24h"] == 0
+    assert summary["goals"][0]["quota_spend_slots_7d"] == 0
+
+
 def test_void_preview_still_rejects_a_different_instant(tmp_path: Path) -> None:
     runtime_root = tmp_path / "runtime"
     _write_spend(runtime_root, STORED_AT)
