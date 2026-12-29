@@ -150,6 +150,12 @@ def _wait_feedback(
     return {"wait_reason": reason, "text": _WAIT_REASONS[reason]}
 
 
+def _review_request(turn: Mapping[str, object]) -> bool:
+    request = turn.get("loopx_request")
+    return (turn.get("_automatic_continuation") is True and isinstance(request, Mapping)
+            and request.get("todo_id") is None and request.get("advancement_choices") is None)
+
+
 def _recovered(
     turn: Mapping[str, object], store: ChatSessionStore, controller: ChatRuntimeController | None,
     session: Mapping[str, object] | None,
@@ -159,7 +165,7 @@ def _recovered(
     if not same_managed_session(turn, store, session=session):
         return None
     try:
-        return recovered_progress_readback(store, turn, controller=controller)
+        return recovered_progress_readback(store, turn, controller=controller, history=True)
     except (KeyError, OSError, RuntimeError, TypeError, ValueError):
         # A missing or temporarily unavailable proof leaves the old answer visible.
         return None
@@ -258,7 +264,11 @@ def project_native_turn_feedback(
             pass
     for index, turn_id, text, original in candidates:
         try:
-            turn = turns[turn_id] if turn_id in turns else load_turn(session_id, turn_id)
+            turn = turns.get(turn_id)
+            # Compact history omits client identity and steward delivery outputs.
+            # Recheck the original before qualifying an automatic review.
+            if turn is None or (controller is not None and _review_request(turn)):
+                turn = load_turn(session_id, turn_id)
         except (OSError, ValueError):
             continue
         if not turn or turn.get("session_id") != session_id or turn.get("turn_id") != turn_id:

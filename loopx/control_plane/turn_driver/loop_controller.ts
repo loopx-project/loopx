@@ -485,9 +485,10 @@ function reviewedWork(params: JsonObject): JsonObject {
       origin.replan_obligation_id !== binding.replan_obligation_id ||
       binding.binding_kind !== "autonomous_replan" || binding.turn_instance_id !== params.turn_instance_id ||
       row.goal_id !== origin.goal_id || row.agent_id !== origin.agent_id ||
-      binding.effect_id !== receipt.settlement_effect_id) return {todo_ids: []};
+      binding.effect_id !== receipt.settlement_effect_id) return {settled: false, todo_ids: []};
   materialEffect(run, text(binding.effect_id), text);
-  return {todo_ids: reviewedPathTodos(row, text(params.context))};
+  // A settled decision need not renew a single scheduling target.
+  return {settled: true, todo_ids: reviewedPathTodos(row, text(params.context))};
 }
 
 function originalScheduledExecution(result: JsonObject, actor: JsonObject, expectedOk = true): boolean {

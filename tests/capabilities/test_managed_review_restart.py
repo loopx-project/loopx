@@ -164,6 +164,18 @@ def test_interrupted_review_finishes_original_write_once(steward, tmp_path, monk
     packet = guard["replan_action_packet"]
     facts = progress._settlement_facts(service, turn, failure, root, review=packet)
     assert (facts["writeback_attempt"] is None) == (error == "stale_goal_authority")
+    from loopx.capabilities.native_chat.turn_feedback import project_native_turn_feedback
+
+    def recovered(original=None):
+        # The second answer triggers the compact page reader.
+        message, = [m for m in store.messages(sid) if m["message_id"] == f"managed.{turn['turn_id']}.completed"]
+        projected = project_native_turn_feedback(
+            [message, dict(message)], sid, (lambda *_: original) if original else None,
+            store=store, controller=runtime,
+        )
+        return projected[0].get("progress_recovered")
+
+    assert not recovered()
     if changed:
         assert facts["current_context"] != facts["context"] and facts["current_obligation"] == facts["obligation"]
         assert not service.admit(turn["loopx_request"], progress_settlement=facts)["resume_progress"]
@@ -184,6 +196,7 @@ def test_interrupted_review_finishes_original_write_once(steward, tmp_path, monk
         assert answer["ok"] and updated["client_turn_id"] == turn["client_turn_id"] + ".review.1"
         assert calls == ["readOnly", "readOnly"] and load_turn_journal(path) == original
         assert due in _reviewed_work(runtime, actor, updated)
+        assert not recovered()
         rows = [r for r in map(json.loads, index.read_text().splitlines())
                 if (r.get("settlement_identity") or {}).get("replan_obligation_id") == facts["obligation"]]
         assert len(rows) == 2 and rows[-1]["classification"] == "quota_slot_spent"
@@ -213,6 +226,13 @@ def test_interrupted_review_finishes_original_write_once(steward, tmp_path, monk
     assert len(rows) == 2 and rows[-1]["classification"] == "quota_slot_spent"
     retained, = saved["host_result"]["agent_vision"]["todo_delta"]
     assert _reviewed_work(runtime, actor, turn) == {retained.removeprefix("retain:")}
+    from test_managed_progress_recovery import _check_recovered_view
+
+    assert progress.recovered_progress(store, turn, controller=runtime) is None
+    assert recovered() is True
+    assert not recovered({**turn, "client_turn_id": "other"})
+    assert not recovered({**turn, "response": {**turn["response"], "context_handoff": True}})
+    _check_recovered_view(store, runtime, turn, answer=saved["host_result"]["summary"])
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

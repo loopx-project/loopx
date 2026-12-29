@@ -254,7 +254,7 @@ def test_expired_validated_writeback_resumes_once_in_original_turn(steward, tmp_
     assert capture.read_bytes() == saved
 
 
-def _check_recovered_view(store, runtime, turn, *, independent=False):
+def _check_recovered_view(store, runtime, turn, *, independent=False, answer="Verified the original readiness signal."):
     """The original turn and receipt stay intact across owner, registered and replay reads."""
     import http.client
     import hashlib
@@ -297,7 +297,6 @@ def _check_recovered_view(store, runtime, turn, *, independent=False):
             old, *later = [row for row in plain["messages"] if row.get("turn_id") == tid and row["role"] == "agent"]
             assert old["message_id"] == f"managed.{tid}.completed" and old["progress_recovered"] is True
             assert "补写" in old["text"] and "失败" not in old["text"]
-            answer = "Verified the original readiness signal."
             if independent:
                 assert later == []
                 assert old["progress_summary"] == answer and old["text"].startswith(answer + "\n\n")
@@ -953,7 +952,7 @@ def test_lost_spend_response_uses_original_quota_run(steward, tmp_path, monkeypa
     assert attempts == verifications == ["quota.spend.commit"] and saved == capture.read_bytes()
 
 
-def _repair_failed_turn(registry, root, req, result, *, resolver=None):
+def _repair_failed_turn(registry, root, req, result, *, resolver=None, expected_code=0):
     from loopx.cli_commands.turn import handle_turn_command
     from loopx.cli_runtime import _build_selected_parser
 
@@ -977,7 +976,7 @@ def _repair_failed_turn(registry, root, req, result, *, resolver=None):
         native_session_binding_resolver=lambda _: {
             "schema_version": "loopx_turn_session_binding_v0", "goal_id": actor["goal_id"], "agent_id": actor["agent_id"],
         },
-    ) == 0
+    ) == expected_code, repaired
     return repaired
 
 
