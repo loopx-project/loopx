@@ -524,6 +524,57 @@ test('partial readback cannot rule out a link even if no visible outcome matches
   } finally { view.unmount(); }
 });
 
+test('unreadable task references preserve known links without ruling out others', () => {
+  for (const broken of [
+    { todo_ids: ['todo-alpha', null] }, { todo_ids: [42, 'todo-alpha'] },
+    { work: [null] }, { work: [{}] }, { work: [{ todo_id: '  ' }] },
+  ]) {
+    const payload = sampleAcceptancePayload();
+    Object.assign(payload.goal_acceptance_contract.outcome_requirements.outcomes[0], broken);
+    const index = parseTaskOutcomeIndex('goal-demo', payload);
+    assert.equal(index.status, 'ready');
+    assert.equal(index.partial, true);
+    assert.deepEqual(linkedOutcomesForTodo(index, 'todo-alpha').map(row => row.id), ['outcome-self-review']);
+    assert.deepEqual(linkedOutcomesForTodo(index, '42'), []);
+  }
+});
+
+test('changing observation coverage cannot clear missing references in the task response', async () => {
+  setLocale('zh');
+  const original = globalThis.fetch;
+  const payload = sampleAcceptancePayload();
+  Object.assign(payload.goal_acceptance_contract.outcome_requirements.outcomes[0], { todo_ids: [null], work: [{}] });
+  let reads = 0;
+  globalThis.fetch = async input => {
+    if (!String(input).includes('/api/chat/goal-acceptance')) return taskResponse(String(input), 'goal-demo');
+    reads++;
+    return Response.json(payload);
+  };
+  const token = crypto.randomUUID();
+  const focusTask = { todoId: 'todo-alpha', role: 'agent' as const };
+  const render = (observation: Observation | null) => (
+    <GoalTasks token={token} goalId="goal-demo" acceptanceObservation={observation} focusTask={focusTask} />
+  );
+  let view: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      view = create(render({
+        goalId: 'goal-demo', coverage: 'partial', truncated: true, missingSources: [],
+        historicalCount: 0, gaps: [], guards: [], nextAction: null, contract: null,
+      }));
+    });
+    await act(async () => { view!.update(render(null)); });
+    assert.equal(reads, 1);
+    const section = view!.root.findByProps({ 'data-testid': 'todo-linked-outcomes' });
+    assert.equal(section.props['data-outcome-state'], 'ready');
+    assert.equal(section.findAllByProps({ 'data-testid': 'todo-outcomes-partial' }).length, 1);
+    assert.match(JSON.stringify(view!.toJSON()), /可读范围内未找到关联成果/);
+  } finally {
+    await act(async () => { view?.unmount(); });
+    globalThis.fetch = original;
+  }
+});
+
 test('an earlier Goal lifetime or an invalid outcome list cannot supply current task links', () => {
   for (const invalid of [
     { current_lifetime: false }, { current_lifetime: null }, { outcomes: null }, { outcomes: [{ id: ' ' }] },
