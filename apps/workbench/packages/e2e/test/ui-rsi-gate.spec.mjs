@@ -226,15 +226,21 @@ test('UI RSI mechanical gate: Send Message composer stays steady across 390/1280
         { expectedLastText: '/rsi-cmd-24' },
       );
 
-      // Real-browser negative control (once on phone-light): hiding the actual final DOM option must fail
-      // the oracle instead of silently falling back to an earlier item.
+      // Real-browser negative control (once on phone-light): hiding the actual final DOM option directly
+      // or via an opaque-0 ancestor container must fail both exported visibility checks instead of passing
+      // or silently falling back to an earlier item.
       if (cell.name === 'phone-light') {
+        await page.evaluate(() => {
+          const el = [...document.querySelectorAll('.command-menu [role="option"], .command-menu [role="menuitem"]')].at(-1);
+          if (el instanceof HTMLElement) el.setAttribute('data-rsi-last-option', 'true');
+        });
         for (const hiddenStyle of [
           { prop: 'display', value: 'none' },
           { prop: 'visibility', value: 'hidden' },
+          { prop: 'opacity', value: '0' },
         ]) {
           await page.evaluate(({ prop, value }) => {
-            const el = [...document.querySelectorAll('.command-menu [role="option"], .command-menu [role="menuitem"]')].at(-1);
+            const el = document.querySelector('[data-rsi-last-option="true"]');
             if (el instanceof HTMLElement) el.style[prop] = value;
           }, hiddenStyle);
           await assert.rejects(
@@ -242,17 +248,70 @@ test('UI RSI mechanical gate: Send Message composer stays steady across 390/1280
               page,
               '.command-menu',
               '[role="option"], [role="menuitem"]',
-              `${cell.name} command-menu-hidden-negative`,
+              `${cell.name} command-menu-hidden-negative-${hiddenStyle.prop}`,
               { expectedLastText: '/rsi-cmd-24' },
             ),
             /hidden by computed style|degenerate/,
           );
+          if (hiddenStyle.prop === 'opacity') {
+            await assert.rejects(
+              () => assertControlsInViewport(
+                page,
+                [{ selector: '[data-rsi-last-option="true"]', label: 'command-menu-last-option' }],
+                `${cell.name} command-menu-last-opacity-negative`,
+              ),
+              /hidden by computed style/,
+            );
+          }
           await page.evaluate(({ prop }) => {
-            const el = [...document.querySelectorAll('.command-menu [role="option"], .command-menu [role="menuitem"]')].at(-1);
+            const el = document.querySelector('[data-rsi-last-option="true"]');
             if (el instanceof HTMLElement) el.style[prop] = '';
           }, hiddenStyle);
         }
-        // Restoring /rsi-cmd-24 passes again cleanly.
+
+        // Ancestor opacity: 0 negative control: keep the button's own opacity at 1 while its container is 0.
+        await page.evaluate(() => {
+          const menu = document.querySelector('.command-menu');
+          const ancestor = menu?.parentElement && menu.parentElement !== document.body && menu.parentElement !== document.documentElement
+            ? menu.parentElement
+            : menu;
+          if (ancestor instanceof HTMLElement) {
+            ancestor.setAttribute('data-rsi-opacity-ancestor', 'true');
+            ancestor.style.opacity = '0';
+          }
+        });
+        await assert.rejects(
+          () => assertControlsInViewport(
+            page,
+            [{ selector: '[data-rsi-last-option="true"]', label: 'command-menu-last-option' }],
+            `${cell.name} command-menu-ancestor-opacity-negative`,
+          ),
+          /hidden by computed style/,
+        );
+        await assert.rejects(
+          () => assertScrollableMenuLastItemVisible(
+            page,
+            '.command-menu',
+            '[role="option"], [role="menuitem"]',
+            `${cell.name} command-menu-ancestor-opacity-last-negative`,
+            { expectedLastText: '/rsi-cmd-24' },
+          ),
+          /hidden by computed style/,
+        );
+        await page.evaluate(() => {
+          const ancestor = document.querySelector('[data-rsi-opacity-ancestor="true"]');
+          if (ancestor instanceof HTMLElement) {
+            ancestor.style.opacity = '';
+            ancestor.removeAttribute('data-rsi-opacity-ancestor');
+          }
+        });
+
+        // Restoring ancestor opacity passes both checks cleanly, while mismatched text is still rejected.
+        await assertControlsInViewport(
+          page,
+          [{ selector: '[data-rsi-last-option="true"]', label: 'command-menu-last-option' }],
+          `${cell.name} command-menu-last-restored`,
+        );
         await assertScrollableMenuLastItemVisible(
           page,
           '.command-menu',
@@ -260,6 +319,19 @@ test('UI RSI mechanical gate: Send Message composer stays steady across 390/1280
           `${cell.name} command-menu-restored`,
           { expectedLastText: '/rsi-cmd-24' },
         );
+        await assert.rejects(
+          () => assertScrollableMenuLastItemVisible(
+            page,
+            '.command-menu',
+            '[role="option"], [role="menuitem"]',
+            `${cell.name} command-menu-text-mismatch-negative`,
+            { expectedLastText: '/rsi-cmd-99' },
+          ),
+          /\/rsi-cmd-99/,
+        );
+        await page.evaluate(() => {
+          document.querySelector('[data-rsi-last-option="true"]')?.removeAttribute('data-rsi-last-option');
+        });
       }
 
       await page.keyboard.press('Escape');

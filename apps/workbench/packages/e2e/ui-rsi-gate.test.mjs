@@ -6,6 +6,7 @@ import {
   findControlOverlaps,
   measureHorizontalJump,
   checkScrollableMenuLastItem,
+  assertControlsInViewport,
   assertScrollableMenuLastItemVisible,
   createRuntimeErrorCollector,
 } from './ui-rsi-gate.mjs';
@@ -218,6 +219,101 @@ test('assertScrollableMenuLastItemVisible pins actual final DOM item even when e
       { expectedLastText: '/rsi-cmd-24' },
     ),
     /hidden by computed style|degenerate/,
+  );
+});
+
+test('assertControlsInViewport and assertScrollableMenuLastItemVisible reject opacity:0 ancestors and pass after restoring', async () => {
+  const outer = {
+    tagName: 'DIV',
+    className: 'drawer-wrapper',
+    parentElement: null,
+    _style: { display: 'block', visibility: 'visible', opacity: '1', overflowX: 'visible', overflowY: 'visible' },
+    getBoundingClientRect: () => ({ left: 10, right: 380, top: 180, bottom: 540 }),
+  };
+  const lastBtn = {
+    tagName: 'BUTTON',
+    className: 'menu-item',
+    parentElement: null,
+    textContent: 'Last',
+    _style: { display: 'flex', visibility: 'visible', opacity: '1', overflowX: 'visible', overflowY: 'visible' },
+    checkVisibility({ opacityProperty } = {}) {
+      if (!opacityProperty) return true;
+      for (let cur = this; cur; cur = cur.parentElement) {
+        if (cur._style.display === 'none' || Number.parseFloat(cur._style.opacity) <= 0) return false;
+      }
+      return true;
+    },
+    getBoundingClientRect: () => ({ left: 20, right: 370, top: 480, bottom: 518, width: 350, height: 38 }),
+  };
+  const menu = {
+    tagName: 'DIV',
+    className: 'command-menu',
+    parentElement: outer,
+    scrollHeight: 240,
+    clientHeight: 80,
+    scrollTop: 0,
+    _style: { display: 'block', visibility: 'visible', opacity: '1', overflowX: 'visible', overflowY: 'auto' },
+    querySelectorAll: () => [lastBtn],
+    getBoundingClientRect: () => ({ left: 16, right: 374, top: 440, bottom: 520, width: 358, height: 80 }),
+  };
+  lastBtn.parentElement = menu;
+
+  const stubPage = {
+    async evaluate(fn, arg) {
+      const prevDocument = globalThis.document;
+      const prevWindow = globalThis.window;
+      const prevGetComputedStyle = globalThis.getComputedStyle;
+      globalThis.document = {
+        documentElement: {},
+        body: {},
+        querySelector: (sel) => (sel === '.command-menu' ? menu : sel === '.last-btn' ? lastBtn : null),
+      };
+      globalThis.window = { innerWidth: 390, innerHeight: 844 };
+      globalThis.getComputedStyle = (el) => el._style;
+      try {
+        return fn(arg);
+      } finally {
+        globalThis.document = prevDocument;
+        globalThis.window = prevWindow;
+        globalThis.getComputedStyle = prevGetComputedStyle;
+      }
+    },
+  };
+
+  // Baseline visible passes both checks.
+  await assertControlsInViewport(stubPage, [{ selector: '.last-btn', label: 'last-btn' }], 'baseline');
+  await assertScrollableMenuLastItemVisible(stubPage, '.command-menu', 'button', 'baseline', { expectedLastText: 'Last' });
+
+  // Outer ancestor opacity: 0 fails both checks even though lastBtn itself still has opacity: 1.
+  outer._style.opacity = '0';
+  await assert.rejects(
+    () => assertControlsInViewport(stubPage, [{ selector: '.last-btn', label: 'last-btn' }], 'ancestor-hidden'),
+    /hidden by computed style/,
+  );
+  await assert.rejects(
+    () => assertScrollableMenuLastItemVisible(stubPage, '.command-menu', 'button', 'ancestor-hidden', { expectedLastText: 'Last' }),
+    /hidden by computed style/,
+  );
+
+  // Restoring outer opacity passes again.
+  outer._style.opacity = '1';
+  await assertControlsInViewport(stubPage, [{ selector: '.last-btn', label: 'last-btn' }], 'ancestor-restored');
+  await assertScrollableMenuLastItemVisible(stubPage, '.command-menu', 'button', 'ancestor-restored', { expectedLastText: 'Last' });
+
+  // Direct button opacity: 0 fails both checks, and text mismatch still fails once restored.
+  lastBtn._style.opacity = '0';
+  await assert.rejects(
+    () => assertControlsInViewport(stubPage, [{ selector: '.last-btn', label: 'last-btn' }], 'self-hidden'),
+    /hidden by computed style/,
+  );
+  await assert.rejects(
+    () => assertScrollableMenuLastItemVisible(stubPage, '.command-menu', 'button', 'self-hidden', { expectedLastText: 'Last' }),
+    /hidden by computed style/,
+  );
+  lastBtn._style.opacity = '1';
+  await assert.rejects(
+    () => assertScrollableMenuLastItemVisible(stubPage, '.command-menu', 'button', 'wrong-text', { expectedLastText: 'Other' }),
+    /Other/,
   );
 });
 

@@ -242,16 +242,34 @@ export async function assertControlsInViewport(
   );
   const { viewport, boxes } = await page.evaluate((items) => {
     const isClipping = (val) => val === 'hidden' || val === 'clip' || val === 'scroll' || val === 'auto';
+    const isElementStyleVisible = (node) => {
+      if (typeof node.checkVisibility === 'function'
+        && !node.checkVisibility({ opacityProperty: true, visibilityProperty: true })) {
+        return false;
+      }
+      const own = getComputedStyle(node);
+      if (
+        own.display === 'none'
+        || own.visibility === 'hidden'
+        || own.visibility === 'collapse'
+        || Number.parseFloat(own.opacity) <= 0
+      ) {
+        return false;
+      }
+      for (let cur = node.parentElement ?? null; cur; cur = cur.parentElement ?? null) {
+        const cs = getComputedStyle(cur);
+        if (cs.display === 'none' || Number.parseFloat(cs.opacity) <= 0) {
+          return false;
+        }
+      }
+      return true;
+    };
     return {
       viewport: { width: window.innerWidth, height: window.innerHeight },
       boxes: items.map(({ selector, label: itemLabel, required }) => {
         const el = document.querySelector(selector);
         if (!el) return { label: itemLabel, required, missing: true };
-        const style = getComputedStyle(el);
-        const styleHidden = style.display === 'none'
-          || style.visibility === 'hidden'
-          || style.visibility === 'collapse'
-          || Number.parseFloat(style.opacity) <= 0;
+        const styleHidden = !isElementStyleVisible(el);
         const r = el.getBoundingClientRect();
         const clipBounds = [];
         let ancestor = el.parentElement;
@@ -368,11 +386,29 @@ export async function assertScrollableMenuLastItemVisible(
         actualLastText: '',
       };
     }
-    const cs = getComputedStyle(last);
-    const styleVisible = cs.display !== 'none'
-      && cs.visibility !== 'hidden'
-      && cs.visibility !== 'collapse'
-      && Number.parseFloat(cs.opacity) > 0;
+    const isElementStyleVisible = (node) => {
+      if (typeof node.checkVisibility === 'function'
+        && !node.checkVisibility({ opacityProperty: true, visibilityProperty: true })) {
+        return false;
+      }
+      const own = getComputedStyle(node);
+      if (
+        own.display === 'none'
+        || own.visibility === 'hidden'
+        || own.visibility === 'collapse'
+        || Number.parseFloat(own.opacity) <= 0
+      ) {
+        return false;
+      }
+      for (let cur = node.parentElement ?? null; cur; cur = cur.parentElement ?? null) {
+        const cs = getComputedStyle(cur);
+        if (cs.display === 'none' || Number.parseFloat(cs.opacity) <= 0) {
+          return false;
+        }
+      }
+      return true;
+    };
+    const styleVisible = isElementStyleVisible(last);
     const l = last.getBoundingClientRect();
     return {
       menuBox: { left: m.left, right: m.right, top: m.top, bottom: m.bottom },
