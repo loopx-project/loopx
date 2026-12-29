@@ -1082,16 +1082,18 @@ async function recordReads(source: InboxSource, params: JsonObject): Promise<Jso
     ...(params.include_context === true ? {context: await turnContext(source, params)} : {})};
 }
 
-function receiverWork(source: InboxSource, items: JsonObject[]): {observations: JsonObject[]; needsProvider: boolean} {
-  let needsProvider = false;
-  const observations = items.map(item => {
-    const links = linksReceipt(source.root, item), tids = (links.value.todo_ids ?? []) as unknown[];
-    // The existing Host reader also resolves the workspace/alias for an empty input list.
-    needsProvider ||= tids.length > 0 || Object.hasOwn(item, "brief");
-    return {kind: item.inbox_state, recorded_decision: item.recorded_decision,
-      linked_todos: [], evidence_refs: links.value.evidence_ids ?? [], evidence_unavailable: links.unavailable};
-  });
-  return {observations, needsProvider};
+function receiverWork(source: InboxSource, items: JsonObject[]): JsonObject[] | null {
+  // The host resolves even empty brief inputs, then supplies fresh link
+  // observations for the whole page. Never use a partial local projection.
+  if (!source.recipient && items.some(item => Object.hasOwn(item, "brief"))) return null;
+  const observations: JsonObject[] = [];
+  for (const item of items) {
+    const links = linksReceipt(source.root, item);
+    if (!source.recipient && (links.value.todo_ids as unknown[] | undefined)?.length) return null;
+    observations.push({kind: item.inbox_state, recorded_decision: item.recorded_decision,
+      linked_todos: [], evidence_refs: links.value.evidence_ids ?? [], evidence_unavailable: links.unavailable});
+  }
+  return observations;
 }
 
 export async function readCollaborationInbox(params: JsonObject): Promise<JsonObject> {
@@ -1347,11 +1349,10 @@ async function readInbox(runtime: string, root: string, params: JsonObject, file
   if (operation === "turn_start") return {result: page, cursor_scope: cursorScope, context: await turnContext(source, params)};
   const continuation = nativeCursor ? {native_child_continuation: true}
     : incomingAttentionContinuation ? {incoming_attention_continuation: true} : {};
-  if (operation === "receiver_read") {
+  if (operation === "receiver_read" && params.defer_recording !== true) {
     const work = receiverWork(source, page.items as JsonObject[]);
-    if (conversation) work.needsProvider = false;
-    if (params.defer_recording !== true && !work.needsProvider) {
-      for (const [index, observation] of work.observations.entries()) {
+    if (work) {
+      for (const [index, observation] of work.entries()) {
         if (observation.evidence_unavailable) {
           const item = (page.items as JsonObject[])[index];
           item.warnings = [...(item.warnings as unknown[] ?? []), "links_unreadable_or_conflicting"];
@@ -1359,7 +1360,7 @@ async function readInbox(runtime: string, root: string, params: JsonObject, file
       }
       const final = await recordReads(source, {...params, items: page.items, deliveries: returns.deliveries,
         native_child_result_ids: nativeResultIds,
-        work_observations: work.observations,
+        work_observations: work,
         include_context: !conversation && !nativeCursor && !incomingAttentionContinuation && params.request_id == null});
       omitUnavailablePeerReads(returns.view, final);
       return {result: page, cursor_scope: cursorScope, completed: true, ...continuation, ...final};
