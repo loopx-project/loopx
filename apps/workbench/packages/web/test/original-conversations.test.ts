@@ -2471,6 +2471,10 @@ test('a replacement attachment never inherits a cached original while its direct
   assert.deepEqual(frames.at(-1), [['lifetime', true]]);
   frames.length = 0;
   instance = 'next';
+  const pending = { ...link('lifetime'), loopxInfo: { goalId: 'goal', instanceUnverified: true } } as Threads[number];
+  await act(async () => ui.update(render(pending, link('next', true))));
+  assert.ok(frames.length && frames.every(rows => rows.length === 0), 'an unverified link must not expose its cached siblings');
+  frames.length = 0;
   await act(async () => ui.update(render(link('lifetime', true), link('next', true))));
   assert.ok(frames.length && frames.every(rows => rows.length === 0), 'a retired row cannot create a third group');
   frames.length = 0;

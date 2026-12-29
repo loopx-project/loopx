@@ -164,16 +164,16 @@ export function useManagedSidebar(token: string | undefined, goals: readonly Loo
     // reservation for active links and when either lifetime is unknown.
     const bound = new Map<string, Set<string | null>>();
     const attached = new Map<string, string | null>();
-    const missing = new Map<string, Set<string>>();
+    const isolatedInstances = new Map<string, Set<string>>();
     for (const thread of threads) {
       const binding = thread.loopx;
       if (!binding) continue;
       const isolated = isIsolatedGoalLink(thread);
-      if (binding.goalInstanceId && (binding.goalMissing || thread.loopxInfo?.missing)) {
-        const instances = missing.get(binding.goalId) ?? new Set<string>();
+      if (binding.goalInstanceId && isolated) {
+        const instances = isolatedInstances.get(binding.goalId) ?? new Set<string>();
         instances.add(binding.goalInstanceId);
-        missing.set(binding.goalId, instances);
-      } else if (!isolated && binding.goalInstanceId) {
+        isolatedInstances.set(binding.goalId, instances);
+      } else if (binding.goalInstanceId) {
         const { goalId, goalInstanceId } = binding;
         const previous = attached.get(goalId);
         // Conflicting pins leave the group ambiguous regardless of thread order.
@@ -203,9 +203,9 @@ export function useManagedSidebar(token: string | undefined, goals: readonly Loo
           managedSessions.set(row.sessionId, row);
           continue;
         }
-        // Between two binding updates there may be no current attachment.
-        // Do not create a separate live group from a known missing instance.
-        if (active === undefined ? row.instance && missing.get(id)?.has(row.instance)
+        // While no attachment is current, cached siblings from a missing or
+        // unverified instance must not create a live group under a reused ID.
+        if (active === undefined ? row.instance && isolatedInstances.get(id)?.has(row.instance)
           : active === null || row.instance !== active) continue;
         if (goals !== null) visible.push(row);
       }
