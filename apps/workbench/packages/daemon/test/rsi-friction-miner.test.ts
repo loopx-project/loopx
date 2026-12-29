@@ -459,6 +459,26 @@ test('evaluateRsiSevenDayReflect reports adoption + coverage side-by-side, treat
     current: { ...priorBad, window_id: 'W52' },
   });
   assert.equal(zeroPrior.halt_automatic_surfacing, false);
+
+  // Duplicated same-week sample (including padded whitespace) and empty window_ids MUST NOT count as two consecutive weeks
+  for (const [curId, priorId] of [
+    ['W51', 'W51'],
+    ['W51', '  W51  '],
+    ['', 'W51'],
+    ['W52', ''],
+    ['W52', '   '],
+  ] as const) {
+    const dupOrEmpty = evaluateRsiSevenDayReflect({
+      goal_id: 'goal-alpha',
+      baseline: { window_id: 'W50', human_turns: 50, compensatory_turns: 20 },
+      prior_week: { ...priorBad, window_id: priorId },
+      current: { ...priorBad, window_id: curId },
+    });
+    assert.equal(dupOrEmpty.status, 'insufficient_data');
+    assert.equal(dupOrEmpty.qualified_window, false);
+    assert.equal(dupOrEmpty.halt_automatic_surfacing, false);
+    assert.deepEqual(dupOrEmpty.halt_reasons, []);
+  }
 });
 
 test('HTTP POST /api/loopx/rsi-mine and /api/loopx/rsi-reflect enforce owner auth, strict validation, and real StewardLedgerService isolation', async (t) => {
@@ -540,4 +560,25 @@ test('HTTP POST /api/loopx/rsi-mine and /api/loopx/rsi-reflect enforce owner aut
   const rRef = await post('/api/loopx/rsi-reflect', { goal_id: 'goal-a', baseline: reflectBase, current: sample });
   assert.equal(rRef.status, 200);
   assert.equal((await rRef.json()).qualified_window, true);
+
+  const badWeek = { window_id: 'W51', human_turns: 10, compensatory_turns: 5, adopted_count: 1, dismissed_count: 4, deferred_count: 0, open_count: 0, subtractive_adopted_count: 1, seven_day_recurrence_count: 1 };
+  const rSameWeek = await post('/api/loopx/rsi-reflect', { goal_id: 'goal-a', baseline: reflectBase, prior_week: badWeek, current: { ...badWeek, window_id: ' W51 ' } });
+  assert.equal(rSameWeek.status, 200);
+  const sameWeekJson = await rSameWeek.json();
+  assert.equal(sameWeekJson.status, 'insufficient_data');
+  assert.equal(sameWeekJson.qualified_window, false);
+  assert.equal(sameWeekJson.halt_automatic_surfacing, false);
+
+  const rEmptyWindow = await post('/api/loopx/rsi-reflect', { goal_id: 'goal-a', baseline: reflectBase, prior_week: { ...badWeek, window_id: '' }, current: { ...badWeek, window_id: 'W52' } });
+  assert.equal(rEmptyWindow.status, 200);
+  const emptyWindowJson = await rEmptyWindow.json();
+  assert.equal(emptyWindowJson.qualified_window, false);
+  assert.equal(emptyWindowJson.halt_automatic_surfacing, false);
+
+  const rTwoDistinctWeeks = await post('/api/loopx/rsi-reflect', { goal_id: 'goal-a', baseline: reflectBase, prior_week: badWeek, current: { ...badWeek, window_id: 'W52' } });
+  assert.equal(rTwoDistinctWeeks.status, 200);
+  const twoWeeksJson = await rTwoDistinctWeeks.json();
+  assert.equal(twoWeeksJson.qualified_window, true);
+  assert.equal(twoWeeksJson.halt_automatic_surfacing, true);
+  assert.deepEqual(twoWeeksJson.halt_reasons, ['two_consecutive_weeks_adoption_below_30pct', 'two_consecutive_weeks_no_compensatory_share_reduction']);
 });

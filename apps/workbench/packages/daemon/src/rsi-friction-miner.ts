@@ -684,8 +684,9 @@ export interface RsiSevenDayReflectReport {
 }
 
 const isNonNegSafeInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
-const isValidWindowBase = (w: { window_days?: number; human_turns: number; compensatory_turns: number } | undefined): boolean =>
-  Boolean(w && isNonNegSafeInt(w.human_turns) && isNonNegSafeInt(w.compensatory_turns) && w.compensatory_turns <= w.human_turns &&
+const hasValidWindowId = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0;
+const isValidWindowBase = (w: { window_id: string; window_days?: number; human_turns: number; compensatory_turns: number } | undefined): boolean =>
+  Boolean(w && hasValidWindowId(w.window_id) && isNonNegSafeInt(w.human_turns) && isNonNegSafeInt(w.compensatory_turns) && w.compensatory_turns <= w.human_turns &&
     (w.window_days === undefined || (isNonNegSafeInt(w.window_days) && w.window_days >= 7)));
 const isValidWindowSample = (w: RsiWeeklyWindowSample | undefined): boolean =>
   Boolean(w && isValidWindowBase(w) &&
@@ -706,7 +707,10 @@ export function evaluateRsiSevenDayReflect(params: {
   const baseValid = isValidWindowBase(baseline);
   const curValid = isValidWindowSample(current);
   const priorValid = prior_week === undefined || isValidWindowSample(prior_week);
-  const insufficient = !baseValid || !curValid || !priorValid;
+  const duplicatePriorWindow = Boolean(
+    curValid && prior_week !== undefined && priorValid && current.window_id.trim() === prior_week.window_id.trim(),
+  );
+  const insufficient = !baseValid || !curValid || !priorValid || duplicatePriorWindow;
   const baseShare = baseValid ? ratioOrNull(baseline.compensatory_turns, baseline.human_turns) : null;
   const curShare = curValid ? ratioOrNull(current.compensatory_turns, current.human_turns) : null;
   const decided = curValid ? current.adopted_count + current.dismissed_count : 0;
