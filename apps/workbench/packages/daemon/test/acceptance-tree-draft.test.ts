@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildRetrievalLatencyGuardrailDraft, validateAcceptanceTreeDraft, type AcceptanceTreeDraft } from '../src/adapters/loopx/acceptance-tree-draft';
+import { bootstrapAcceptanceTree } from '../../../../../loopx/control_plane/goals/acceptance_tree.ts';
 
 const VALID_SEAL = `sha256:${'a'.repeat(64)}`;
 
@@ -76,4 +77,36 @@ test('rejects threshold unit mismatch and unknown prerequisite gates', () => {
   if (validated.ok) return;
   const codes = new Set(validated.issues.map(i => i.code));
   assert.ok(codes.has('unknown_prerequisite_gate') && codes.has('threshold_unit_mismatch'));
+});
+
+test('omitted policy stays absent so Core can apply pack, seal and command defaults', () => {
+  for (const source of [
+    { external_pack_id: 'example' },
+    { sealed_holdout_ref: VALID_SEAL },
+    { check_argv: ['node', 'verify.mjs'] },
+    { external_pack_id: 'example', timeout_seconds: 44 },
+    { check_argv: ['node', 'verify.mjs'], tier: 'auto_escalated', timeout_seconds: 22 },
+  ]) {
+    const gate = { id: 'gate.export', title: 'Check export', ...source };
+    const result = validateAcceptanceTreeDraft({ gates: [gate] });
+    assert.equal(result.ok, true);
+    if (!result.ok) continue;
+    assert.deepEqual(result.document.gates, [gate]);
+    const goal = { goal_id: 'exports', objective: 'Verify export behavior' };
+    assert.deepEqual(
+      bootstrapAcceptanceTree({ ...goal, ...result.document }),
+      bootstrapAcceptanceTree({ ...goal, gates: [gate] }),
+    );
+  }
+});
+
+test('a draft rejects invalid explicit gate policy before dispatch', () => {
+  const checked = validateAcceptanceTreeDraft({ gates: [{
+    id: 'gate.check', title: 'Check export', external_pack_id: 'example',
+    tier: 'unsupported', timeout_seconds: 0,
+  }] });
+  assert.equal(checked.ok, false);
+  if (!checked.ok) {
+    assert.deepEqual(checked.issues.map(issue => issue.path).sort(), ['gates[0].tier', 'gates[0].timeout_seconds']);
+  }
 });

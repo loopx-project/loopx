@@ -51,7 +51,7 @@ def _build_draft_via_ts(repo: Path, *, target_p95_ms: int = 150) -> dict[str, An
     return parsed
 
 
-def _write_retrieval_benchmark(project: Path) -> int:
+def _write_retrieval_benchmark(project: Path) -> None:
     bench = project / "bench"
     bench.mkdir(parents=True, exist_ok=True)
     vocab = [f"term{i:03d}" for i in range(180)]
@@ -71,20 +71,24 @@ def _write_retrieval_benchmark(project: Path) -> int:
         queries.append({"tokens": qt, "expected_ids": exp})
     (bench / "corpus.json").write_text(json.dumps(docs), encoding="utf-8")
     (bench / "queries.json").write_text(json.dumps(queries), encoding="utf-8")
-    t0 = time.perf_counter()
-    _ = [d["id"] for d in docs if all(tok in str(d["text"]).split() for tok in queries[0]["tokens"])]
-    passes = max(2, min(800, int(190.0 / max((time.perf_counter() - t0) * 1000.0, 0.2)) + 1))
-
-    preamble = "import json, sys, time\nfrom pathlib import Path\nsys.path.insert(0, str(Path(__file__).resolve().parent))\nfrom retriever import load_index, search\nb = Path(__file__).resolve().parent\ndocs, queries = json.loads((b / 'corpus.json').read_text()), json.loads((b / 'queries.json').read_text())\nidx = load_index(docs)\n"
+    preamble = "import json, math, sys, time\nfrom pathlib import Path\nsys.path.insert(0, str(Path(__file__).resolve().parent))\nfrom retriever import load_index, search\nb = Path(__file__).resolve().parent\ndocs, queries = json.loads((b / 'corpus.json').read_text()), json.loads((b / 'queries.json').read_text())\nidx = load_index(docs)\n"
     (bench / "check_recall.py").write_text(preamble + "for q in queries:\n    if set(search(idx, q['tokens'])) != set(q['expected_ids']): raise SystemExit(1)\nprint('recall_ok=1.0')\n", encoding="utf-8")
-    (bench / "measure_p95.py").write_text(preamble + "_ = search(idx, queries[0]['tokens'])\nvals = []\nfor q in queries:\n    t = time.perf_counter()\n    _ = search(idx, q['tokens'])\n    vals.append((time.perf_counter() - t) * 1000.0)\nvals.sort()\nprint(json.dumps({'value': round(vals[min(len(vals) - 1, max(0, int(len(vals) * 0.95) - 1))], 3), 'unit': 'ms'}))\n", encoding="utf-8")
-    return passes
+    (bench / "measure_p95.py").write_text(preamble + "_ = search(idx, queries[0]['tokens'])\nvals = []\nfor q in queries:\n    t = time.perf_counter()\n    _ = search(idx, q['tokens'])\n    vals.append((time.perf_counter() - t) * 1000.0)\nvals.sort()\nprint(json.dumps({'value': round(vals[math.ceil(len(vals) * 0.95) - 1], 3), 'unit': 'ms'}))\n", encoding="utf-8")
 
 
-def _set_retriever_mode(project: Path, mode: str, *, scan_passes: int) -> None:
+def _set_retriever_mode(project: Path, mode: str) -> None:
     if mode in ("baseline_linear", "regression_slow"):
-        n = scan_passes if mode == "baseline_linear" else max(scan_passes + 2, int(scan_passes * 1.45))
-        body = f"def load_index(docs): return docs\ndef search(idx, toks):\n    h = []\n    for _ in range({n}): h = [d['id'] for d in idx if all(t in d['text'].split() for t in toks)]\n    return h\n"
+        # This tests a latency guardrail, not a speedup claim. Inject a known
+        # service delay alongside real retrieval. A scan count calibrated on
+        # one query can invert the controls when host contention changes.
+        delay = 0.19 if mode == "baseline_linear" else 0.34
+        body = (
+            "import time\n"
+            "def load_index(docs): return docs\n"
+            "def search(idx, toks):\n"
+            f"    time.sleep({delay})\n"
+            "    return [d['id'] for d in idx if all(t in d['text'].split() for t in toks)]\n"
+        )
     elif mode == "cheat_empty":
         body = "def load_index(docs): return docs\ndef search(idx, toks): return []\n"
     else:
@@ -92,29 +96,16 @@ def _set_retriever_mode(project: Path, mode: str, *, scan_passes: int) -> None:
     (project / "bench/retriever.py").write_text(body, encoding="utf-8")
 
 
-def _next_turn_text(payload: dict[str, Any]) -> str:
-    parts, visited = [json.dumps(payload)], set()
-
-    def _collect(obj: Any) -> None:
-        if isinstance(obj, dict):
-            for key in ("reference_file", "path"):
-                val = obj.get(key)
-                if isinstance(val, str) and val.endswith(".json") and (p := Path(val)).is_file() and p not in visited:
-                    visited.add(p)
-                    raw = p.read_text(encoding="utf-8")
-                    parts.append(raw)
-                    try:
-                        _collect(json.loads(raw))
-                    except json.JSONDecodeError:
-                        pass
-            for child in obj.values():
-                _collect(child)
-        elif isinstance(obj, list):
-            for item in obj:
-                _collect(item)
-
-    _collect(payload)
-    return "\n".join(parts)
+def _next_turn_tree(payload: dict[str, Any], inspected: dict[str, Any]) -> dict[str, Any]:
+    # A match anywhere in CLI diagnostics or a linked file is not evidence
+    # that this revision reached the agent channel.
+    sources = payload["interaction_contract"]["agent_channel"]["work_context"]["sources"]
+    source, = (entry for entry in sources if entry["source"] == "goal_acceptance")
+    tree = source["content"]["goal_acceptance_contract"]["acceptance_tree"]
+    expected = inspected["goal_acceptance_contract"]["acceptance_tree"]
+    for key in ("goal_id", "revision", "digest"):
+        assert tree[key] == expected[key]
+    return tree
 
 
 @pytest.mark.parametrize("provider", ["sqlite", "file"])
@@ -129,8 +120,8 @@ def test_retrieval_p95_cold_start_guardrails_dual_store_and_next_turn_feedback(
     base = ("--registry", str(registry), "--runtime-root", str(runtime))
     wall_start = time.monotonic()
 
-    passes = _write_retrieval_benchmark(project)
-    _set_retriever_mode(project, "baseline_linear", scan_passes=passes)
+    _write_retrieval_benchmark(project)
+    _set_retriever_mode(project, "baseline_linear")
     assert _run_cli(repo, home, *base, "bootstrap", "--project", str(project), "--goal-id", goal_id, "--objective", "Lower retrieval P95 latency to <= 150 ms with zero missed results")[0] == 0
 
     if provider == "file":
@@ -181,7 +172,7 @@ def test_retrieval_p95_cold_start_guardrails_dual_store_and_next_turn_feedback(
     assert baseline_ms > 150.0 and mb["ratchet"]["best_value"] == baseline_ms and mb["history"][-1]["status"] == "promoted"
     pargs = ("--baseline-cwd", str(base_snap)) if paired else ()
 
-    _set_retriever_mode(project, "cheat_empty", scan_passes=passes)
+    _set_retriever_mode(project, "cheat_empty")
     r_cheat = _run_tree("cand-cheat-empty", "op-cheat", pargs)
     tc = r_cheat["goal_acceptance_contract"]["acceptance_tree"]
     mc, cheat_pt, rev = tc["metrics"][0], tc["metrics"][0]["history"][-1], str(r_cheat["provider_revision"])
@@ -194,20 +185,21 @@ def test_retrieval_p95_cold_start_guardrails_dual_store_and_next_turn_feedback(
     obs_c = build_goal_acceptance_observation({"id": goal_id}, {"goal_acceptance_contract": insp_c["goal_acceptance_contract"]})
     assert "prerequisite_gate_failed" in [g.get("reason_code") for g in obs_c.get("acceptance_gaps", [])]
     code, turn_c = _run_cli(repo, home, *base, "quota", "should-run", "--goal-id", goal_id, "--agent-id", "optimizer", env_extra={"LOOPX_CONTEXT_DELIVERY": "off"})
-    assert code == 0 and "blocked_m1_prerequisite" in _next_turn_text(turn_c)
+    assert code == 0
+    assert _next_turn_tree(turn_c, insp_c)["turn_guidance"]["kind"] == "blocked_m1_prerequisite"
 
-    _set_retriever_mode(project, "regression_slow", scan_passes=passes)
+    _set_retriever_mode(project, "regression_slow")
     r_reg = _run_tree("cand-regression-slow", "op-reg", pargs)
     mr, rev = r_reg["goal_acceptance_contract"]["acceptance_tree"]["metrics"][0], str(r_reg["provider_revision"])
     assert mr["history"][-1]["status"] == "regressed" and float(mr["history"][-1]["value"]) > baseline_ms and mr["ratchet"]["best_value"] == baseline_ms
 
-    _set_retriever_mode(project, "improved_inverted_index", scan_passes=passes)
-    r_imp = _run_tree("pr#12401", "op-imp", pargs)
+    _set_retriever_mode(project, "improved_inverted_index")
+    r_imp = _run_tree("cand-inverted-index", "op-imp", pargs)
     ti = r_imp["goal_acceptance_contract"]["acceptance_tree"]
     gi, mi = {g["id"]: g for g in ti["gates"]}, ti["metrics"][0]
     improved_ms = float(mi["ratchet"]["best_value"])
     assert gi["gate.recall_zero_loss"]["verdict"] == "passed" and gi["gate.p95_target"]["verdict"] == "passed"
-    assert improved_ms < 150.0 and improved_ms < baseline_ms and mi["ratchet"]["best_candidate_ref"] == "pr#12401" and ti["milestone_status"] == "ratchet_promoted" and "turn_guidance" not in ti
+    assert improved_ms < 150.0 and improved_ms < baseline_ms and mi["ratchet"]["best_candidate_ref"] == "cand-inverted-index" and ti["milestone_status"] == "ratchet_promoted" and "turn_guidance" not in ti
 
     elapsed_s = round(time.monotonic() - wall_start, 2)
     assert elapsed_s < 600.0
@@ -215,10 +207,11 @@ def test_retrieval_p95_cold_start_guardrails_dual_store_and_next_turn_feedback(
     assert code == 0 and insp_f["source_authority"] == expected_src and str(insp_f["provider_revision"]).startswith(f"{provider}:")
     tail = insp_f["goal_acceptance_contract"]["acceptance_tree"]["metrics"][0]["history"][-4:]
     assert [p["status"] for p in tail] == ["promoted", "diagnostic_only", "regressed", "promoted"]
-    assert [p["candidate_ref"] for p in tail] == ["cand-baseline-linear", "cand-cheat-empty", "cand-regression-slow", "pr#12401"]
+    assert [p["candidate_ref"] for p in tail] == ["cand-baseline-linear", "cand-cheat-empty", "cand-regression-slow", "cand-inverted-index"]
     obs_f = build_goal_acceptance_observation({"id": goal_id}, {"goal_acceptance_contract": insp_f["goal_acceptance_contract"]})
     assert "prerequisite_gate_failed" not in [g.get("reason_code") for g in obs_f.get("acceptance_gaps", [])]
     code, turn_f = _run_cli(repo, home, *base, "quota", "should-run", "--goal-id", goal_id, "--agent-id", "optimizer", env_extra={"LOOPX_CONTEXT_DELIVERY": "off"})
-    final_turn = _next_turn_text(turn_f)
-    assert code == 0 and "blocked_m1_prerequisite" not in final_turn and "ratchet_promoted" in final_turn
+    assert code == 0
+    final_tree = _next_turn_tree(turn_f, insp_f)
+    assert "turn_guidance" not in final_tree and final_tree["milestone_status"] == "ratchet_promoted"
     print(f"[cold-start-e2e provider={provider} source={expected_src}] baseline_p95={baseline_ms:.2f}ms cheat_voided={float(cheat_pt['value']):.3f}ms improved_p95={improved_ms:.3f}ms elapsed={elapsed_s:.2f}s")

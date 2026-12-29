@@ -76,8 +76,12 @@ function checkArgv(raw: unknown, path: string, required: boolean, issues: Accept
   return argv;
 }
 
-const checkTimeout = (raw: unknown, path: string, issues: AcceptanceTreeDraftIssue[]): number =>
-  raw == null ? 30 : (typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 && raw <= 300 ? raw : (issues.push({ code: 'invalid_timeout', path, message: 'timeout_seconds must be an integer in 1..300.' }), 30));
+const checkTimeout = (raw: unknown, path: string, issues: AcceptanceTreeDraftIssue[]): number | undefined => {
+  if (raw == null) return undefined;
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 && raw <= 300) return raw;
+  issues.push({ code: 'invalid_timeout', path, message: 'timeout_seconds must be an integer in 1..300.' });
+  return undefined;
+};
 
 const checkSeal = (raw: unknown, path: string, issues: AcceptanceTreeDraftIssue[]): string | null =>
   raw == null ? null : (typeof raw === 'string' && SHA256_REF_RE.test(raw.trim()) ? raw.trim() : (issues.push({ code: 'invalid_seal_ref', path, message: 'sealed_holdout_ref must be sha256:<64 hex>.' }), null));
@@ -130,12 +134,20 @@ export function validateAcceptanceTreeDraft(rawDraft: unknown): AcceptanceTreeDr
       }
     } else if (id) correctnessGateIds.add(id);
 
-    const tierRaw = g.tier ?? 'default_on';
-    const tier: AcceptanceGateTier = typeof tierRaw === 'string' && GATE_TIERS.has(tierRaw)
-      ? (tierRaw as AcceptanceGateTier)
-      : (issues.push({ code: 'invalid_draft', path: `${p}.tier`, message: 'Invalid GateNode tier.' }), 'default_on');
+    // Core derives policy from the gate source. Preserve omitted fields through validation.
+    if (g.tier != null && (typeof g.tier !== 'string' || !GATE_TIERS.has(g.tier))) {
+      issues.push({ code: 'invalid_draft', path: `${p}.tier`, message: 'Invalid GateNode tier.' });
+    }
     if (id && title) {
-      gates.push({ id, title, tier, ...(argv ? { check_argv: argv, timeout_seconds: timeout } : {}), ...(threshold ? { threshold } : {}), ...(seal ? { sealed_holdout_ref: seal } : {}), ...(extPack ? { external_pack_id: extPack } : {}) });
+      gates.push({
+        id, title,
+        ...(g.tier != null ? { tier: g.tier } : {}),
+        ...(argv ? { check_argv: argv } : {}),
+        ...(timeout !== undefined ? { timeout_seconds: timeout } : {}),
+        ...(threshold ? { threshold } : {}),
+        ...(seal ? { sealed_holdout_ref: seal } : {}),
+        ...(extPack ? { external_pack_id: extPack } : {}),
+      });
     }
   }
   if (rawGates.length > 0 && correctnessGateIds.size === 0) issues.push({ code: 'missing_correctness_gate', path: 'gates', message: 'At least one non-threshold correctness GateNode is required.' });
@@ -188,7 +200,7 @@ export function validateAcceptanceTreeDraft(rawDraft: unknown): AcceptanceTreeDr
       if (unit) primaryUnit = unit;
     }
     if (id && title && metricName && unit && typeof m.higher_is_better === 'boolean' && measureArgv) {
-      metrics.push({ id, title, metric: metricName, unit, higher_is_better: m.higher_is_better, primary, ...(typeof bound === 'number' ? { theoretical_bound: bound } : {}), prerequisite_gate_ids: prereqIds, measure_argv: measureArgv, timeout_seconds: timeout, runner_strategy: strategy, ...(seal ? { sealed_holdout_ref: seal } : {}) });
+      metrics.push({ id, title, metric: metricName, unit, higher_is_better: m.higher_is_better, primary, ...(typeof bound === 'number' ? { theoretical_bound: bound } : {}), prerequisite_gate_ids: prereqIds, measure_argv: measureArgv, ...(timeout !== undefined ? { timeout_seconds: timeout } : {}), runner_strategy: strategy, ...(seal ? { sealed_holdout_ref: seal } : {}) });
     }
   }
 
