@@ -34,6 +34,7 @@ import {
   type RouteDisposition,
   type RouteFeasibilityStatus,
 } from "../capabilities/budgeted_continuation.ts";
+import { validationFiles } from "./acceptance_fields.ts";
 import { isExploreEvidenceRef } from "../capabilities/explore_evidence_ref.ts";
 import type { TrajectoryPlateauEvaluation } from "../capabilities/trajectory_plateau.ts";
 import {
@@ -96,6 +97,7 @@ export interface GateNode extends JsonObject {
   title: string;
   tier: AcceptanceTreeTier;
   check_argv: string[] | null;
+  validation_files?: ReturnType<typeof validationFiles>;
   timeout_seconds: number;
   threshold: GateThreshold | null;
   verdict: GateNodeVerdict;
@@ -366,6 +368,8 @@ export function normalizeGateNode(
   const id = nodeId(raw.id, "GateNode id");
   const title = boundedText(raw.title ?? raw.description, "GateNode title", 512);
   const checkArgv = normalizeCheckArgv(raw.check_argv ?? raw.validation_argv);
+  const files = raw.validation_files === undefined ? [] : validationFiles(raw.validation_files);
+  treeRequire(!files.length || checkArgv !== null, "validation_files require an executable gate");
   const timeoutRaw = raw.timeout_seconds ?? raw.validation_timeout_seconds ?? 15;
   treeRequire(
     typeof timeoutRaw === "number" &&
@@ -452,6 +456,7 @@ export function normalizeGateNode(
     title,
     tier: tierRaw as AcceptanceTreeTier,
     check_argv: checkArgv,
+    ...(files.length ? {validation_files: files} : {}),
     timeout_seconds: timeoutRaw,
     threshold,
     verdict: verdictRaw as GateNodeVerdict,
@@ -946,6 +951,12 @@ function computeMilestoneStatus(
   return "cold_start_ready";
 }
 
+function gateBasis(g: GateNode) {
+  return {id: g.id, check_argv: g.check_argv, timeout_seconds: g.timeout_seconds, threshold: g.threshold,
+    sealed_holdout_ref: g.sealed_holdout_ref, external_pack_id: g.external_pack_id,
+    ...(g.validation_files ? {validation_files: g.validation_files} : {})};
+}
+
 function acceptanceBasisDigest(fields: {
   goal_id: string;
   gates: readonly GateNode[];
@@ -954,14 +965,7 @@ function acceptanceBasisDigest(fields: {
   return canonicalAuthoritySha256({
     schema_version: GOAL_ACCEPTANCE_TREE_SCHEMA,
     goal_id: fields.goal_id,
-    gates: fields.gates.map((g) => ({
-      id: g.id,
-      check_argv: g.check_argv,
-      timeout_seconds: g.timeout_seconds,
-      threshold: g.threshold,
-      sealed_holdout_ref: g.sealed_holdout_ref,
-      external_pack_id: g.external_pack_id,
-    })),
+    gates: fields.gates.map(gateBasis),
     metrics: fields.metrics.map((m) => ({
       id: m.id,
       metric: m.metric,
@@ -997,17 +1001,7 @@ function treeContentDigest(fields: {
     ...(fields.remaining_budget !== undefined && fields.remaining_budget !== null
       ? { remaining_budget: fields.remaining_budget }
       : {}),
-    gates: fields.gates.map((g) => ({
-      id: g.id,
-      title: g.title,
-      tier: g.tier,
-      check_argv: g.check_argv,
-      timeout_seconds: g.timeout_seconds,
-      threshold: g.threshold,
-      sealed_holdout_ref: g.sealed_holdout_ref,
-      external_pack_id: g.external_pack_id,
-      added_by: g.added_by,
-    })),
+    gates: fields.gates.map(g => ({...gateBasis(g), title: g.title, tier: g.tier, added_by: g.added_by})),
     metrics: fields.metrics.map((m) => ({
       id: m.id,
       title: m.title,
@@ -1423,7 +1417,9 @@ export function evolveAcceptanceTree(
       },
       origin,
     );
-    const contractChanged =
+    const pinsChanged = canonicalAuthoritySha256(existing.validation_files ?? []) !==
+      canonicalAuthoritySha256(mergedRaw.validation_files ?? []);
+    const contractChanged = pinsChanged ||
       canonicalAuthoritySha256(existing.threshold) !==
         canonicalAuthoritySha256(mergedRaw.threshold) ||
       canonicalAuthoritySha256(existing.check_argv) !==
@@ -1451,11 +1447,11 @@ export function evolveAcceptanceTree(
     // Either deadline change rebases measurements. Extending it may turn a timeout into a pass.
     const rewritten = existing.check_argv !== null &&
       canonicalAuthoritySha256(existing.check_argv) !== canonicalAuthoritySha256(merged.check_argv);
-    if (rewritten || existing.timeout_seconds !== merged.timeout_seconds) {
+    if (pinsChanged || rewritten || existing.timeout_seconds !== merged.timeout_seconds) {
       violations.push({
         code: "gate_check_rewritten",
         subject: gid,
-        detail: `Changing check_argv or timeout_seconds on GateNode '${gid}' requires an Owner Gate.`,
+        detail: `Changing check_argv, validation_files or timeout_seconds on GateNode '${gid}' requires an Owner Gate.`,
       });
     }
     if (

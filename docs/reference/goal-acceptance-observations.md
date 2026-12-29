@@ -474,6 +474,15 @@ to that criterion, using a delivery-workspace-relative path. The host checks the
 declared file bytes before and after the real run to detect changes. This bounded
 check does not prove all transitive imports or interpreter/external-tool identity.
 
+For a `bootstrap-tree` gate with `check_argv`, put the same `validation_files` array
+on the gate. List each fixed checker and policy file separately. Leave candidate
+code and outputs out of the array. `run-tree` compares those bytes before and
+after the check and again before returning the batch, including prerequisites of
+filtered metrics. A mismatch aborts the run without publishing its results.
+Agent edits to the pins require Owner Gate review. Existing unpinned gates stay
+unpinned. A temporary change restored between reads or an unlisted import is
+outside this check.
+
 Configure without `--agent-id`: registered Agent-role invocations can inspect
 and verify, but cannot configure or remove command checks. **This is a trusted
 local invocation role, not an authentication boundary.** The CLI relies on
@@ -803,6 +812,12 @@ status 同时在独立的 `run_history.goals[].artifact_lifecycle` 和 Markdown 
 `"validation_files": [{"path": "verify.py", "sha256": "<64-hex-digest>"}]`，
 路径相对于交付工作区。host 在真实运行前后检查声明文件的字节以发现变更；
 这项有界检查不证明全部传递导入或解释器/外部工具身份。
+
+在 `bootstrap-tree` 的门禁节点上，将同样的 `validation_files` 数组与 `check_argv` 并列声明。
+逐一列出需固定的检查脚本和策略文件，保留候选代码和产物的可变性。`run-tree` 在检查前后
+及批次返回前核对文件，也覆盖筛选后执行的指标所依赖的门禁。文件不一致时终止本次运行并
+保留原结果。Agent 变更固定文件清单需经 Owner Gate 审核。未声明的旧门禁不会自动启用。
+两次读取之间短暂修改后又恢复的内容和未声明的依赖不在验证范围内。
 
 所有者使用 `goal-acceptance configure --goal-id example-goal --document acceptance.json
 --expected-provider-revision '<provider_revision>'` 预览，再加 `--execute` 保存配置；

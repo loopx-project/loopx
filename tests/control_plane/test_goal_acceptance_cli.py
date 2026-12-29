@@ -768,3 +768,60 @@ def test_run_tree_retries_failed_gate_before_repeating_dependent_measurement(acc
     assert repaired["milestone_status"] == "ratchet_promoted"
     assert promoted["ratchet"]["best_candidate_ref"] == "other"
     assert promoted["ratchet"]["best_value"] == 50
+
+
+@pytest.mark.parametrize("changed", ["check.py", "policy.json", "during"])
+def test_run_tree_keeps_explicit_baseline_gate_inputs_fixed(acceptance_goal, changed):
+    project, document, cli, _ = acceptance_goal
+    script = ("from pathlib import Path\nimport sys, json, runpy\n"
+              "Path('ran').write_text('checked')\n"
+              "minimum = json.loads(Path(sys.argv[2]).read_text())['minimum']\n"
+              "assert runpy.run_path('implementation.py')['score'] >= minimum\n")
+    files = {"check.py": script, "policy.json": '{"minimum": 5}'}
+    for name, value in files.items():
+        (project / name).write_text(value)
+    pins = [{"path": name, "sha256": hashlib.sha256(value.encode()).hexdigest()} for name, value in files.items()]
+    (project / "implementation.py").write_text("score = 1")
+    document.write_text(json.dumps({"objective": "Validate output against a fixed minimum.",
+        "gates": [{"id": "correct", "title": "Check score",
+                   "validation_files": pins, "check_argv": [sys.executable, "check.py", "--config", "policy.json"]}]}))
+    revision = cli("inspect")[1]["provider_revision"]
+    code, boot = cli("bootstrap-tree", "--document", str(document), "--agent-id", "agent-a",
+                     "--expected-provider-revision", revision, "--operation-id", "setup", "--execute")
+    assert code == 0, boot
+
+    def run(op, revision):
+        return cli("run-tree", "--candidate-ref", op,
+                   "--agent-id", "agent-a", "--expected-provider-revision", revision,
+                   "--operation-id", op, "--execute")
+
+    code, rejected = run("original", boot["provider_revision"])
+    assert code == 0, rejected
+    original = rejected["goal_acceptance_contract"]["acceptance_tree"]
+    assert original["gates"][0]["verdict"] == "failed"
+    (project / "ran").unlink()
+    if changed == "during":
+        (project / "implementation.py").write_text("from pathlib import Path\nPath('policy.json').write_text('{}')\nscore = 5")
+    else:
+        (project / changed).write_text("pass\n" if changed == "check.py" else '{"minimum": 0}')
+    code, drift = run("drift", rejected["provider_revision"])
+    assert code == 1, drift
+    assert "baseline" in str(drift)
+    assert (project / "ran").exists() == (changed == "during")
+    current = cli("inspect")[1]
+    assert current["provider_revision"] == rejected["provider_revision"]
+    assert current["goal_acceptance_contract"]["acceptance_tree"] == original
+    for name, value in files.items():
+        (project / name).write_text(value)
+    (project / "implementation.py").write_text("score = 5")
+    code, fixed = run("fixed", current["provider_revision"])
+    assert code == 0, fixed
+    assert fixed["goal_acceptance_contract"]["acceptance_tree"]["gates"][0]["verdict"] == "passed"
+    document.write_text(json.dumps({"update_gates": [{"id": "correct", "validation_files": []}]}))
+    code, attempted = cli("evolve-tree", "--document", str(document), "--agent-id", "agent-a",
+                          "--expected-provider-revision", fixed["provider_revision"], "--operation-id", "unpin", "--execute")
+    assert code == 0, attempted
+    held = cli("inspect")[1]["goal_acceptance_contract"]["acceptance_tree"]
+    assert held["pending_owner_gate"]["violations"][0]["code"] == "gate_check_rewritten"
+    assert held["gates"] == fixed["goal_acceptance_contract"]["acceptance_tree"]["gates"]
+    assert held["gates"][0]["validation_files"] == pins

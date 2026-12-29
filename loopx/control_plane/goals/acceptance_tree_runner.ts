@@ -25,6 +25,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  assertNoSymlinkChain,
   probeMetricVariance,
   runPairedAbbaLeaf,
   verifyOutOfTreeSealedHoldout,
@@ -39,6 +40,10 @@ import {
   type MetricRunnerStrategy,
 } from "./acceptance_tree.ts";
 
+import {createHash as createPinHash} from "node:crypto";
+import {createReadStream as readPinStream} from "node:fs";
+import {validationFiles} from "./acceptance_fields.ts";
+
 const MAX_CAPTURE_BYTES = 65_536;
 
 export interface SpawnedCommandOutcome {
@@ -47,6 +52,22 @@ export interface SpawnedCommandOutcome {
   readonly stdout: string;
   readonly stderr: string;
   readonly spawnError: string | null;
+}
+
+/** Only declared checker inputs are fixed. The candidate and its outputs can change. */
+async function requireGateFiles(gate: GateNode, workspace: string): Promise<void> {
+  for (const pin of validationFiles(gate.validation_files === undefined ? [] : gate.validation_files)) {
+    try {
+      const file = assertNoSymlinkChain(workspace, pin.path);
+      if (!statSync(file).isFile()) throw new Error();
+      const digest = createPinHash("sha256");
+      for await (const chunk of readPinStream(file)) digest.update(chunk);
+      if (digest.digest("hex") === pin.sha256) continue;
+    } catch {
+      // File errors can contain absolute machine paths. Keep the diagnostic scoped to the gate.
+    }
+    throw new Error(`Gate '${gate.id}' validation files do not match the declared baseline`);
+  }
 }
 
 export async function runBoundedArgv(options: {
@@ -243,11 +264,13 @@ async function runSingleGateLeaf(
     return null;
   }
 
+  await requireGateFiles(gate, options.workspaceRoot);
   const outcome = await runBoundedArgv({
     argv: gate.check_argv,
     cwd: options.workspaceRoot,
     timeoutSeconds: gate.timeout_seconds,
   });
+  await requireGateFiles(gate, options.workspaceRoot);
 
   if (outcome.timedOut) {
     return {
@@ -449,6 +472,29 @@ async function runSingleMetricLeaf(
 export async function runAcceptanceTreeLeaves(
   options: RunAcceptanceTreeLeavesOptions,
 ): Promise<RunAcceptanceTreeLeavesResult> {
+  // A later leaf can change an earlier gate's inputs. Recheck before
+  // returning any receipts, including gates reused by a filtered metric.
+  const pinned = new Map(options.tree.gates.filter(g => g.validation_files !== undefined).map(g => [g.id, g]));
+  const used = new Set<string>();
+  for (const metric of options.tree.metrics) {
+    if (!metric.measure_argv || (options.metricIds && !options.metricIds.includes(metric.id))) continue;
+    for (const id of metric.prerequisite_gate_ids) {
+      const gate = pinned.get(id);
+      if (!gate || used.has(id)) continue;
+      used.add(id);
+      if (options.gateIds && !options.gateIds.includes(id)) await requireGateFiles(gate, options.workspaceRoot);
+    }
+  }
+  const receipts = await runSelectedLeaves(options);
+  for (const id of receipts.executed_gate_ids) used.add(id);
+  for (const id of used) {
+    const gate = pinned.get(id);
+    if (gate) await requireGateFiles(gate, options.workspaceRoot);
+  }
+  return receipts;
+}
+
+async function runSelectedLeaves(options: RunAcceptanceTreeLeavesOptions): Promise<RunAcceptanceTreeLeavesResult> {
   const distinctBaselineCwd = resolveDistinctBaselineWorkspaceRoot(
     options.workspaceRoot,
     options.baselineWorkspaceRoot,

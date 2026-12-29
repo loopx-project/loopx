@@ -16,6 +16,34 @@ import {
   runAcceptanceTreeLeaves,
 } from "../../loopx/control_plane/goals/acceptance_tree_runner.ts";
 
+test("gate pins survive filtered metrics and are rechecked after later leaves", async t => {
+  const root = await mkdtemp(join(tmpdir(), "gate-pins-"));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const script = "require('node:fs').writeFileSync('policy', 'changed');console.log(1)";
+  const check = {id: "check", title: "Check", check_argv: [process.execPath, "-e", "process.exit(0)"]};
+  const base = {goal_id: "pins", objective: "Check the original policy", gates: [check]};
+  const unpinned = bootstrapAcceptanceTree(base);
+  assert.equal(bootstrapAcceptanceTree({...base, gates: [{...check, validation_files: []}]}).digest, unpinned.digest);
+  const sha256 = (await import("node:crypto")).createHash("sha256").update("strict").digest("hex");
+  const pinned = {...check, validation_files: [{path: "policy", sha256}]};
+  assert.notEqual(bootstrapAcceptanceTree({...base, gates: [pinned]}).digest, unpinned.digest);
+  const tree = bootstrapAcceptanceTree({...base,
+    gates: [pinned, {id: "other", title: "Other", check_argv: [process.execPath, "-e", script]}],
+    metrics: [{id: "speed", metric: "speed", unit: "ms", higher_is_better: false,
+      prerequisite_gate_ids: ["check"], measure_argv: [process.execPath, "-e", script]}]});
+  const run = (gateIds: string[], metricIds: string[]) => runAcceptanceTreeLeaves({
+    tree, workspaceRoot: root, candidateRef: "candidate", gateIds, metricIds});
+  await writeFile(join(root, "policy"), "strict");
+  await assert.rejects(run(["check", "other"], []), /declared baseline/);
+  assert.equal(await readFile(join(root, "policy"), "utf8"), "changed");
+  await writeFile(join(root, "policy"), "strict");
+  await assert.rejects(run([], ["speed"]), /declared baseline/);
+  assert.equal(await readFile(join(root, "policy"), "utf8"), "changed");
+  await writeFile(join(root, "policy"), "drift");
+  await assert.rejects(run([], ["speed"]), /declared baseline/);
+  assert.equal(await readFile(join(root, "policy"), "utf8"), "drift");
+});
+
 test("MetricNode.measure_argv enforces Asymmetric Autonomous Evolution Law (initial attach auto-applies; rewrite/clear requires Owner Gate)", () => {
   const base = bootstrapAcceptanceTree({
     goal_id: "measure-guard",
