@@ -23,7 +23,6 @@ import time
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-PACKS_DIR = Path(__file__).resolve().parent
 MAX_MANIFEST_BYTES = 262_144
 SMOKE_TIMEOUT_SECONDS = 120
 _OS_ROOT_SYMLINK_ALIASES = frozenset({"/tmp", "/var", "/etc"})
@@ -41,6 +40,7 @@ class StandardPackSpec:
     slug: str
     pack_id: str
     manifest_relpath: str
+    operator_relpath: str
     smoke_relpath: str
     guide_relpath: str
 
@@ -50,6 +50,7 @@ STANDARD_PACKS: tuple[StandardPackSpec, ...] = (
         slug="issue-fix",
         pack_id="standard.issue_fix",
         manifest_relpath="examples/loop-packs/issue-fix/manifest.json",
+        operator_relpath="loopx/domain_packs/issue_fix.py",
         smoke_relpath="examples/issue-fix-acceptance-loop-smoke.py",
         guide_relpath="docs/guides/first-bugfix-loop.md",
     ),
@@ -57,6 +58,7 @@ STANDARD_PACKS: tuple[StandardPackSpec, ...] = (
         slug="exact-head-pr-review",
         pack_id="standard.exact_head_pr_review",
         manifest_relpath="examples/loop-packs/exact-head-pr-review/manifest.json",
+        operator_relpath="loopx/pr_review.py",
         smoke_relpath="examples/pr-review-command-smoke.py",
         guide_relpath="docs/guides/standard-loop-packs.md",
     ),
@@ -64,6 +66,7 @@ STANDARD_PACKS: tuple[StandardPackSpec, ...] = (
         slug="long-horizon-ablation",
         pack_id="standard.long_horizon_ablation",
         manifest_relpath="examples/loop-packs/long-horizon-ablation/manifest.json",
+        operator_relpath="loopx/domain_packs/ml_experiment.py",
         smoke_relpath="examples/ml-experiment-domain-pack-smoke.py",
         guide_relpath="docs/guides/standard-loop-packs.md",
     ),
@@ -189,18 +192,24 @@ def verify_manifest_file(
 
     manifest = validation["manifest"]
     if standard is not None:
-        # Each starter runs exactly one pinned smoke. Check the same validated
-        # snapshot before qualification, including for --validate-only.
-        verifiers = [
-            cap["entrypoint"] for cap in manifest["capabilities"] if cap["kind"] == "verifier"
-        ]
-        if manifest["pack_id"] != standard.pack_id or verifiers != [standard.smoke_relpath]:
+        # The smoke exercises one specific operator. A different existing file
+        # can pass generic manifest validation without being tested by this smoke.
+        bindings = sorted(
+            (cap["kind"], cap["entrypoint"])
+            for cap in manifest["capabilities"]
+            if cap["kind"] in ("operator", "verifier")
+        )
+        expected = [("operator", standard.operator_relpath), ("verifier", standard.smoke_relpath)]
+        if manifest["pack_id"] != standard.pack_id or bindings != expected:
             return {
                 "slug": slug,
                 "ok": False,
                 "stage": "manifest_validation",
                 "byoc_observation_mode": observation_mode,
-                "error": f"expected {standard.pack_id} with sole verifier {standard.smoke_relpath}",
+                "error": (
+                    f"expected {standard.pack_id} with one operator {standard.operator_relpath} "
+                    f"and one verifier {standard.smoke_relpath}"
+                ),
                 "smoke_executed": False,
             }
 

@@ -353,6 +353,9 @@ def test_standard_pack_rejects_misplaced_manifest_before_qualification_or_smoke(
     candidate = replace(issue, manifest_relpath=str(path))
     for invalid in (
         dict(raw, pack_id=review.pack_id),
+        dict(raw, capabilities=[dict(operator, entrypoint="loopx/pr_review.py"), verifier]),
+        dict(raw, capabilities=[verifier]),
+        dict(raw, capabilities=[operator, verifier, dict(operator, capability_id="extra.operator")]),
         dict(raw, capabilities=[operator, other]),
         dict(raw, capabilities=[operator, dict(verifier, kind="adapter")]),
         dict(raw, capabilities=[operator, verifier, dict(other, capability_id="extra.verifier")]),
@@ -372,7 +375,9 @@ def test_standard_loop_pack_runner_does_not_forward_env_secrets_or_self_certify_
 
     def _spy_qualify(*args: object, **kwargs: object) -> dict[str, object]:
         captured.append(dict(kwargs))
-        return original_qualify(*args, **kwargs)
+        receipt = original_qualify(*args, **kwargs)
+        assert isinstance(receipt, dict)
+        return receipt
 
     monkeypatch.setattr(runner, "qualify_domain_pack_execution", _spy_qualify)
     monkeypatch.setenv("LOOPX_TEST_SECRET_TOKEN", "do-not-forward")
