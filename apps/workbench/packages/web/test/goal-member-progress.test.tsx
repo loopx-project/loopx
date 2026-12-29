@@ -118,9 +118,10 @@ test('the overview reports a failed session index even without a previous task s
   const saved = globalThis.fetch;
   let view: ReactTestRenderer | undefined;
   try {
+    const viewerId = 'viewer';
     globalThis.fetch = async () => Response.json({ ok: false }, { status: 403 });
     await act(async () => {
-      view = create(<GoalDispatchOverview goalId={goalId} token="viewer" onOpenTaskSession={() => {}} />);
+      view = create(<GoalDispatchOverview goalId={goalId} token={viewerId} onOpenTaskSession={() => {}} />);
       await new Promise<void>(resolve => setImmediate(resolve));
     });
     assert.ok(JSON.stringify(view!.toJSON()).includes(t('loopx.dispatch.unavailable')));
@@ -198,6 +199,7 @@ test('claimed work without task conversations opens the scoped Todo, never a fab
   const work = (id: string, owner: string, status = 'open') => ({
     todo_id: id, text: 'Assignment ' + id, claimed_by: owner, status, task_class: 'advancement_task',
   });
+  const viewerId = 'local';
   const registered = ['a', 'b', 'c', 'd'];
   const items = [
     work('held', 'a', 'blocked'), work('guide', 'a'), work('charts', 'b', 'blocked'),
@@ -214,7 +216,7 @@ test('claimed work without task conversations opens the scoped Todo, never a fab
         user_todos: { items: [] }, agent_todos: { items, total_count: items.length + 1 } }] } });
   const show = async (refreshNonce: number) => {
     await act(async () => {
-      const element = <GoalDispatchOverview goalId={goalId} token="local" refreshNonce={refreshNonce}
+      const element = <GoalDispatchOverview goalId={goalId} token={viewerId} refreshNonce={refreshNonce}
         onOpenTaskSession={() => assert.fail('no session exists')} onOpenMemberTask={id => opened.push(id)} />;
       if (view) view.update(element);
       else view = create(element);
