@@ -1336,7 +1336,10 @@ button.gs-task-count:hover { background: var(--goal-wash); color: var(--text); }
 .goal-owner-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
 .goal-owner-heading strong { font-size: 14px; color: var(--gs-ink); }
 .goal-owner-count { font-variant-numeric: tabular-nums; }
-.goal-owner-example {
-  font-size: 14px; display: -webkit-box; -webkit-box-orient: vertical;
+.goal-owner-example { font-size: 14px; }
+.goal-owner-gap { font-size: 13px; }
+.goal-owner-gap strong { font-weight: 600; margin-inline-end: 2px; }
+.goal-owner-example, .goal-owner-gap {
+  display: -webkit-box; -webkit-box-orient: vertical;
   -webkit-line-clamp: 2; overflow: hidden;
 }

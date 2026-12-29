@@ -1090,3 +1090,43 @@ test('owner summary does not infer acceptance from self review, missing criteria
     assert.equal(owner().findByProps({ className: 'goal-owner-example' }).children.join(''), 'done');
   });
 });
+
+test('Home targets the requirement that gives the outcome priority, preserving ties', () => {
+  const ordinary = exportOutcome.requirements[0];
+  const current = { ...ordinary, id: 'now', agent_review: { basis_current: true, conclusion: 'unmet' } };
+  const old = { ...ordinary, id: 'old', agent_review: { basis_current: false, conclusion: 'unmet' } };
+  const failed = { ...ordinary, id: 'failure', status: 'failed' };
+  const target = (requirements: unknown[]) => {
+    const contract = parseContract({ outcome_requirements: { current_lifetime: true,
+      outcomes: [{ ...exportOutcome, requirements }] } })!;
+    return goalHome(makeDetail(), observed(contract), null).directions
+      .find(row => row.reason === ordinary.description)?.acceptance;
+  };
+  for (const status of ['held', 'stale', 'partial']) {
+    const blocked = { ...ordinary, id: 'first', status };
+    assert.deepEqual(target([ordinary, current, blocked, { ...blocked, id: 'second' }]),
+      { outcomeId: 'export', requirementId: 'first' });
+    assert.deepEqual(target([blocked, failed]), { outcomeId: 'export', requirementId: 'failure' });
+  }
+  assert.deepEqual(target([old, current]), { outcomeId: 'export', requirementId: 'now' });
+  assert.deepEqual(target([ordinary, old]), { outcomeId: 'export', requirementId: 'read' });
+});
+
+test('owner preview shows the priority requirement and its layer only when a gap exists', async () => {
+  const { outcomes } = parseContract({ outcome_requirements: { current_lifetime: true, outcomes: [
+    { ...exportOutcome, owner_agent_id: 'editor', requirements: [
+      ...exportOutcome.requirements, { id: 'pages', status: 'held', description: 'Verify page numbers' },
+    ] },
+    { id: 'done', owner_agent_id: 'writer', requirements: [{ id: 'save', status: 'accepted', description: 'Save' }] },
+    { id: 'empty', owner_agent_id: 'reader', requirements: [] },
+  ] } })!;
+  await withView(<GoalOutcomesTree compact outcomes={outcomes} />, async view => {
+    await act(async () => view.root.findByProps({ 'data-testid': 'overview-owners' }).props.onClick());
+    const gaps = (id: string) => view.root.findByProps({ 'data-outcome-owner': id })
+      .findAllByProps({ className: 'goal-owner-gap' });
+    assert.equal(gaps('editor').length, 1);
+    assert.equal(gaps('editor')[0].findByType('strong').children.join(''), t('loopx.accept.status.held'));
+    assert.ok(gaps('editor')[0].children.includes('Verify page numbers'));
+    assert.equal(gaps('writer').length + gaps('reader').length, 0);
+  });
+});

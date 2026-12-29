@@ -5,6 +5,7 @@ import {
   outcomeAccepted, outcomesForTodo,
   outcomeWorkGroup,
   prioritizeOutcomes,
+  priorityGap,
   requirementVerificationLayer,
   summarizeOutcomeRequirements,
   type Outcome,
@@ -24,6 +25,15 @@ export interface GoalOutcomesTreeProps {
 }
 
 const COMPACT_DEFAULT_ROWS = 3;
+
+function OwnerGap({ outcome }: { outcome: Outcome }) {
+  const requirement = priorityGap(outcome.requirements)?.requirement;
+  if (!requirement?.description || requirement.description === outcome.objective) return null;
+  const layer = requirementVerificationLayer(requirement);
+  return <span className="goal-owner-gap">
+    <strong>{layerLabel(layer)}</strong>{' '}{requirement.description}
+  </span>;
+}
 
 function layerLabel(layer: VerificationLayer): string {
   if (layer === 'agent_self_review') return t('loopx.outcomes.layer.agentSelfReview');
@@ -277,6 +287,7 @@ export function GoalOutcomesTree({
                   <span className="goal-owner-count">{t('loopx.outcomes.ownerTotal', total, pending)}</span>
                 </span>
                 <span className="goal-owner-example">{example.objective || example.id}</span>
+                <OwnerGap outcome={example} />
               </button>
             ))}
           </div>}

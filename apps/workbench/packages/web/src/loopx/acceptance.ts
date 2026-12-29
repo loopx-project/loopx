@@ -296,13 +296,30 @@ export function outcomeWorkGroup(outcome: Outcome): 'open' | 'waiting' | 'ended'
 
 function outcomePriorityRank(outcome: Outcome): number {
   const rows = outcome.requirements;
-  if (rows.some(req => req.status === 'failed')) return 0;
-  if (rows.some(req => ['held', 'stale', 'partial'].includes(req.status))) return 1;
-  // Historical feedback stays readable but cannot promote an old gap above active work.
-  if (rows.some(req => req.status === 'unverified' && req.review?.basisCurrent === true
-    && req.review.conclusion !== 'met')) return 2;
-  if (!rows.some(req => req.status === 'unverified')) return 7;
+  const gap = priorityGap(rows);
+  if (!gap) return 7;
+  if (gap.rank < 3) return gap.rank;
   return { open: 3, waiting: 4, unknown: 5, ended: 6 }[outcomeWorkGroup(outcome)];
+}
+
+function requirementRank(req: OutcomeRequirement): number {
+  if (req.status === 'failed') return 0;
+  if (req.status === 'held' || req.status === 'stale' || req.status === 'partial') return 1;
+  // Historical feedback stays readable but cannot promote an old gap above active work.
+  if (req.review?.basisCurrent === true && req.review.conclusion !== 'met') return 2;
+  return 3;
+}
+
+/** Keep the first requirement at the highest priority, including for Home navigation. */
+export function priorityGap(rows: readonly OutcomeRequirement[]) {
+  let gap: { requirement: OutcomeRequirement; rank: number } | undefined;
+  for (const requirement of rows) {
+    if (requirement.status === 'accepted') continue;
+    const rank = requirementRank(requirement);
+    if (!gap || rank < gap.rank) gap = { requirement, rank };
+    if (rank === 0) break;
+  }
+  return gap;
 }
 
 /** Order outcomes by failures, held/stale checks, unmet gaps, and active work first; verified outcomes sort last. */
