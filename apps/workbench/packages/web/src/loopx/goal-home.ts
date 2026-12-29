@@ -276,7 +276,8 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
       ?? topUnmetOutcome.requirements.find(req => req.status !== 'accepted');
     if (unmetReq && distinct(topUnmetOutcome.objective || unmetReq.description)) {
       add('outcome:' + topUnmetOutcome.id, topUnmetOutcome.objective || unmetReq.description,
-        unmetReq.description || t('loopx.home.gap'), 'acceptance', check, unmetReq.description);
+        unmetReq.description || t('loopx.home.gap'), 'acceptance', check, unmetReq.description, undefined,
+        unmetReq.id ? { acceptance: { outcomeId: topUnmetOutcome.id, requirementId: unmetReq.id } } : undefined);
     }
   }
   if (!delivery || delivery.secondary) {

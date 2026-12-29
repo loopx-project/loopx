@@ -5,7 +5,7 @@ import { GoalConversationsList, type GoalConversationActions } from './GoalConve
 import type { GoalSurfaceDataModel } from '../a2ui/goal-surface';
 import type { SinceChangeItem } from '../a2ui/since-last-view';
 import { formatDateTime, formatNumber, t } from '../i18n';
-import { summarizeGateCandidateScope, summarizeOutcomeRequirements, type AcceptanceTreeView } from '../loopx/acceptance';
+import { gateCounts, technicalAcceptanceTree, summarizeGateCandidateScope, summarizeOutcomeRequirements, type AcceptanceTreeView } from '../loopx/acceptance';
 import type { LoopxGoalDetail, LoopxTodoItem } from '../loopx/goal-detail';
 import { isTaskDone } from '../loopx/tasks';
 import { goalHome, goalPulse, type HomeDestination, type HomeTarget } from '../loopx/goal-home';
@@ -313,11 +313,9 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
   const decision = tree?.pendingOwnerGate;
   const tasks = data.executionTasks;
   const activity = executionSummary(tasks, true);
-  const acceptanceGates = tree?.gates.length ? {
-    passed: tree.gates.filter(row => row.verdict === 'passed').length,
-    total: tree.gates.length,
-  } : null;
-  const gateScope = tree?.gates.length ? summarizeGateCandidateScope(tree.gates) : null;
+  const technical = technicalAcceptanceTree(tree);
+  const acceptanceGates = technical?.gates.length ? gateCounts(technical) : null;
+  const gateScope = technical?.gates.length ? summarizeGateCandidateScope(technical.gates) : null;
   const observation = goal.acceptance?.goalId === goal.goalId ? goal.acceptance : null;
   const coverageNotice = observation?.coverage === 'unavailable' ? t('loopx.accept.unavailable')
     : observation?.truncated || observation?.missingSources.length ? t('loopx.home.partialAcceptance') : null;
@@ -358,6 +356,7 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
     (finished || stopped || (!active && !isOngoingGoal)) && goalDisplayTitle(data.goal.status || t('loopx.goal.status.unknown')),
     (decision || gate || scene === 'decision') && t('loopx.goalsPage.filterNeedsYou'),
     coverageNotice,
+    observation?.coverage !== 'unavailable' && observation?.contract?.historicalOutcomes && t('loopx.outcomes.outsideLifetime'),
     !isOngoingGoal && checks,
     !isOngoingGoal && activity,
     !isOngoingGoal && !checks && !activity && data.latestProgress && t('loopx.delivery.progress'),
@@ -460,7 +459,7 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
       />
     )}
     <GoalDispatchOverview {...reader} goalId={goal.goalId} detail={detail} />
-    <GoalVerification data={data} detail={detail} tree={tree} onOpenAcceptance={() => onOpen('acceptance')} />
+    <GoalVerification data={data} detail={detail} tree={technical} onOpenAcceptance={() => onOpen('acceptance')} />
     {last && (last.status === 'verified' || last.status === 'completed') && !!last.artifacts?.length &&
       <section className="gs-card gs-products">
         <h3 className="gs-title">{goalDisplayTitle(last.evidenceSummary || last.title)}</h3>

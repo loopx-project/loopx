@@ -6280,6 +6280,7 @@ export const en: Messages = {
   'loopx.progress.dim.basisMismatch': 'Basis changed since last check',
   'loopx.progress.dim.historicalOnly': 'Historical candidate pass does not certify the current build',
   'loopx.progress.dim.execution': 'Execution tasks',
+  'loopx.outcomes.outsideLifetime': 'Outcome records are for reference only. Their link to this Goal is unconfirmed.',
   'loopx.outcomes.title': 'Outcomes & acceptance requirements',
   'loopx.outcomes.summaryLine': (outcomes: number, reqs: number) => `${outcomes} outcomes · ${reqs} requirements`,
   'loopx.outcomes.verificationDistinction': 'Independent verification and owner acceptance are kept separate from Agent self-review.',

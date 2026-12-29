@@ -6270,6 +6270,7 @@ export const ja: Messages = {
   'loopx.progress.dim.basisMismatch': '基準が更新済み・要再検証',
   'loopx.progress.dim.historicalOnly': '過去候補の合格は現行版の合格を意味しません',
   'loopx.progress.dim.execution': '実行タスク記録',
+  'loopx.outcomes.outsideLifetime': '現在の目標との関連を確認できないため、成果記録は参照のみです。',
   'loopx.outcomes.title': '成果方向と受入要件',
   'loopx.outcomes.summaryLine': (outcomes: number, reqs: number) => `${outcomes} 成果方向 · ${reqs} 要件`,
   'loopx.outcomes.verificationDistinction': '独立検証・オーナー受入と Agent 自己評価を明確に区別します。',

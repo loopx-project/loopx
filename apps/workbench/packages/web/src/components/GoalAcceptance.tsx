@@ -1178,6 +1178,13 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onOpenTas
       />
     ) : null}
 
+    {contract?.historicalOutcomes && (
+      <details className="goal-acceptance-history" data-testid="historical-outcomes">
+        <summary>{t('loopx.outcomes.outsideLifetime')}</summary>
+        <GoalOutcomesTree outcomes={contract.historicalOutcomes} />
+      </details>
+    )}
+
     {contract && contract.outcomes.length > 0 ? (
       <GoalOutcomesTree outcomes={contract.outcomes}
         focusRequirement={focus && 'requirementId' in focus ? focus : undefined}

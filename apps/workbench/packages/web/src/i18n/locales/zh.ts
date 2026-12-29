@@ -6272,6 +6272,7 @@ export const zh = {
   'loopx.progress.dim.basisMismatch': '基准已变化，需复验',
   'loopx.progress.dim.historicalOnly': '历史候选通过不代表当前版本已通过',
   'loopx.progress.dim.execution': '执行任务记录',
+  'loopx.outcomes.outsideLifetime': '成果记录无法确认属于当前目标，仅供查阅',
   'loopx.outcomes.title': '成果方向与验收要求',
   'loopx.outcomes.summaryLine': (outcomes: number, reqs: number) => `${outcomes} 个成果方向 · ${reqs} 条要求`,
   'loopx.outcomes.verificationDistinction': '区分独立验证/用户验收与 Agent 自评：自评不等于正式验收通过。',

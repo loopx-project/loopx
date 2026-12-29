@@ -70,6 +70,7 @@ export interface Checks {
 export interface Contract {
   lifecycleState: string | null;
   outcomes: Outcome[];
+  historicalOutcomes?: Outcome[];
   checks: Checks | null;
   acceptanceTree?: AcceptanceTreeView;
 }
@@ -188,12 +189,12 @@ const text = (v: unknown): string | null => (typeof v === 'string' && v.trim() ?
 const STATUSES: AcceptanceStatus[] = ['unverified', 'stale', 'failed', 'partial', 'accepted', 'held'];
 const status = (v: unknown): AcceptanceStatus => STATUSES.includes(v as AcceptanceStatus) ? v as AcceptanceStatus : 'unverified';
 
-function parseOutcomes(raw: unknown): Outcome[] {
+function parseOutcomes(raw: unknown): Pick<Contract, 'outcomes' | 'historicalOutcomes'> {
   const declaration = record(raw);
   // Older observations can carry a recorded owner without a roster. Never infer
   // registration or substitute the original declarer for the assigned owner.
   const current = !('current_lifetime' in declaration) || declaration.current_lifetime === true;
-  return list(declaration.outcomes).map(o => {
+  const outcomes = list(declaration.outcomes).map(o => {
     const outcome = record(o);
     const ownerAgentId = current && text(outcome.owner_agent_id);
     const origin = current && text(outcome.declaration_owner_agent_id);
@@ -241,6 +242,8 @@ function parseOutcomes(raw: unknown): Outcome[] {
       ...(workItems.length > 0 ? { workItems } : {}),
     };
   }).filter(o => o.id);
+  // Only the current declaration can contribute to progress, suggestions or fallback gates.
+  return current || !outcomes.length ? { outcomes } : { outcomes: [], historicalOutcomes: outcomes };
 }
 
 // Core already scopes each status to the outcome, requirement and covered work.
@@ -324,6 +327,13 @@ export function outcomesForTodo(outcomes: readonly Outcome[], todoId: string): O
 // retain their own identities and the Core contract is unchanged.
 export type ProjectedGate = GateNodeView & { requirementOutcomeId?: string };
 
+/** Outcome shortcuts support navigation but are not additional technical checks. */
+export function technicalAcceptanceTree(tree: AcceptanceTreeView | null): AcceptanceTreeView | null {
+  if (!tree || !tree.gates.some(gate => 'requirementOutcomeId' in gate)) return tree;
+  const gates = tree.gates.filter(gate => !('requirementOutcomeId' in gate));
+  return gates.length ? { ...tree, gates } : null;
+}
+
 /** Unified AcceptanceTree read model: prefers native `acceptance_tree` and seamlessly projects legacy checks/outcomes into compact `GateNodeView`s so UI renders a single unified model. */
 export function resolveAcceptanceTreeView(contract: Contract | null | undefined): AcceptanceTreeView | null {
   if (!contract) return null;
@@ -384,7 +394,6 @@ export function resolveAcceptanceTreeView(contract: Contract | null | undefined)
 export function parseContract(raw: unknown): Contract | null {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
   const c = record(raw);
-  const outcomes = parseOutcomes(c.outcome_requirements);
   const acceptanceTree = parseAcceptanceTree(c.acceptance_tree);
   let checks: Checks | null = null;
   if (Array.isArray(c.criteria)) {
@@ -406,7 +415,7 @@ export function parseContract(raw: unknown): Contract | null {
   }
   return {
     lifecycleState: text(c.lifecycle_state),
-    outcomes,
+    ...parseOutcomes(c.outcome_requirements),
     checks,
     ...(acceptanceTree ? { acceptanceTree } : {}),
   };
