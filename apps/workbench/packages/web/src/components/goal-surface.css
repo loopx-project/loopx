@@ -1138,6 +1138,9 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
 .goal-outcomes-counts { font-size: 12px; color: var(--gs-ink-2); font-variant-numeric: tabular-nums; }
 .goal-outcomes-pills { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .goal-outcomes-note { font-size: 12px; line-height: 1.45; color: var(--gs-ink-2); }
+.goal-work-groups { display: flex; flex-wrap: wrap; gap: 4px; }
+.goal-work-groups button.ghost { color: var(--gs-ink-2); padding: 6px 9px; font-size: 12px; }
+.goal-work-groups button[aria-pressed="true"] { color: var(--gs-ink); background: color-mix(in srgb, currentColor 10%, transparent); }
 .goal-outcomes-filter {
   display: flex; align-items: center; gap: 8px; padding: 0 10px; min-height: 36px;
   border: 1px solid var(--gs-line); border-radius: var(--radius-sm); background: var(--gs-well);

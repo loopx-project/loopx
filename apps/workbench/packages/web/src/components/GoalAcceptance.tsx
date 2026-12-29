@@ -982,7 +982,7 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onAskStew
 }) {
   const { readback, plan, planFailed, failed, reload, applyReadback, arbiter, scope, isCurrentScope } = useAcceptance(token, goal.goalId);
   const observation: Observation | null = goal.acceptance?.goalId === goal.goalId ? goal.acceptance : null;
-  const contract: Contract | null = readback?.contract ?? observation?.contract ?? null;
+  const contract: Contract | null = readback?.contract ?? (observation?.coverage === 'unavailable' ? null : observation?.contract ?? null);
   const treeView = resolveAcceptanceTreeView(contract);
   const [pending, setPending] = useState<Pending | null>(null);
   const [busy, setBusy] = useState(false);
@@ -1003,7 +1003,6 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onAskStew
   const checks = contract?.checks ?? null;
   const outcomeReqs = (contract?.outcomes ?? []).flatMap(o => o.requirements);
   const ownCriteria = checks ? criterionStates(checks).filter(c => !outcomeReqs.some(r => r.id === c.id && r.description === c.description)) : [];
-  const outcomeStates = new Map(checks ? criterionStates(checks).map(c => [c.id, c.state]) : []);
 
   const beginWrite = () => {
     const writeScope = scope;
@@ -1174,7 +1173,7 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onAskStew
     ) : null}
 
     {contract && contract.outcomes.length > 0 ? (
-      <GoalOutcomesTree outcomes={contract.outcomes} checks={checks} focusGateId={gateId} />
+      <GoalOutcomesTree outcomes={contract.outcomes} focusGateId={gateId} />
     ) : null}
 
     {plan ? <div className="goal-accept-plan">

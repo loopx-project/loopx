@@ -12,7 +12,7 @@ import { GoalSurfaceOverview } from '../src/components/GoalSurfaceOverview';
 import { GoalItemActions } from '../src/components/GoalItemActions';
 import { t } from '../src/i18n';
 import {
-  outcomesForTodo, parseContract, parseObservation, prioritizeOutcomes,
+  criterionStates, outcomesForTodo, parseContract, parseObservation, prioritizeOutcomes,
   requirementVerificationLayer, summarizeGateCandidateScope, summarizeOutcomeRequirements,
 } from '../src/loopx/acceptance';
 import { deliveryChecks } from '../../daemon/src/adapters/loopx/goal-progress';
@@ -251,8 +251,8 @@ test('AcceptanceTree preserves gate candidate refs and basis mismatch, separatin
   assert.equal(summary.accepted, 1);
   assert.equal(summary.failed, 1);
   assert.equal(summary.unverified, 1);
-  assert.equal(summary.agentSelfReportedMet, 1);
-  assert.equal(requirementVerificationLayer(contract.outcomes[1].requirements[0]), 'agent_self_review');
+  assert.equal(summary.agentSelfReportedMet, 0);
+  assert.equal(requirementVerificationLayer(contract.outcomes[1].requirements[0]), 'stale');
 
   const ordered = prioritizeOutcomes(contract.outcomes);
   assert.deepEqual(ordered.map(o => o.id), ['out-failed', 'out-self-review', 'out-verified']);
@@ -296,10 +296,44 @@ test('AcceptanceTree preserves gate candidate refs and basis mismatch, separatin
     const serialized = JSON.stringify(renderer!.toJSON());
     assert.ok(serialized.includes('ed0cb36a9f78'));
     assert.ok(serialized.includes(t('loopx.progress.dim.basisMismatch')));
-    assert.ok(serialized.includes(t('loopx.progress.dim.outcomesSelfReview', 1)));
+    assert.ok(!serialized.includes(t('loopx.progress.dim.outcomesSelfReview', 1)));
+    assert.ok(serialized.includes(t('loopx.outcomes.historicalBasis')));
+    assert.ok(serialized.includes('Self-checked in isolated tree'));
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'goal-outcomes-self-review-count' }).length, 0);
     assert.ok(renderer!.root.findByProps({ 'data-testid': 'goal-outcomes-tree' }));
   } finally {
     await act(async () => renderer?.unmount());
+  }
+});
+
+test('Only applicable self-reviews inform the Goal summary and gap ranking', () => {
+  const outcome = (id: string, conclusion: string, current: boolean, active = false) => ({
+    id, objective: id, work: active ? [{ todo_id: 'work', status: 'open' }] : [],
+    requirements: [{ id: 'check', description: id, status: 'unverified',
+      agent_review: { conclusion, basis_current: current } }],
+  });
+  const contract = parseContract({
+    revision: 1, digest: 'sample', status: 'unverified',
+    outcome_requirements: { outcomes: [
+      outcome('old-negative', 'unmet', false), outcome('old-question', 'uncertain', false),
+      outcome('old-positive', 'met', false), outcome('active', 'met', true, true),
+      outcome('current-negative', 'unmet', true),
+    ] },
+  });
+  assert.ok(contract);
+  const { outcomes } = contract;
+  const summary = summarizeOutcomeRequirements(outcomes);
+  assert.equal(summary.agentSelfReportedMet, 1);
+  assert.equal(summary.unverified, 5);
+  assert.equal(summary.accepted, 0);
+  assert.equal(summary.stale, 0); // Review freshness does not rewrite Core status.
+  assert.deepEqual(prioritizeOutcomes(outcomes).map(o => o.id),
+    ['current-negative', 'active', 'old-negative', 'old-question', 'old-positive']);
+  const historical = outcomes[2].requirements[0];
+  assert.equal(requirementVerificationLayer(historical), 'stale');
+  assert.equal(requirementVerificationLayer(outcomes[3].requirements[0]), 'agent_self_review');
+  for (const status of ['accepted', 'held', 'partial', 'failed', 'stale'] as const) {
+    assert.equal(requirementVerificationLayer({ ...historical, status }), status);
   }
 });
 
@@ -312,12 +346,18 @@ test('Goal Home qualifies incomplete evidence only for the currently displayed g
       onSelectConversation: () => {}, onNewConversation: () => {} };
     const view = create(<GoalSurfaceOverview reader={reader} detail={makeDetail()} data={data}>{null}</GoalSurfaceOverview>);
     try {
+      if (acceptance?.coverage === 'unavailable') {
+        assert.equal(view.root.findAllByProps({ 'data-testid': 'goal-outcomes-tree' }).length, 0);
+      }
       return view.root.findByProps({ className: 'gs-hero' }).findAllByProps({ role: 'status' }).map(node => node.children.join('')).join('');
     } finally { view.unmount(); }
   };
   assert.ok(attention({ truncated: true }).includes(t('loopx.home.partialAcceptance')));
   assert.ok(attention({ missing_sources: ['checks'] }).includes(t('loopx.home.partialAcceptance')));
-  assert.ok(attention({ coverage: 'unavailable', truncated: true }).includes(t('loopx.accept.unavailable')));
+  assert.ok(attention({ coverage: 'unavailable', truncated: true, goal_acceptance_contract: {
+    revision: 1, digest: 'd', status: 'unverified',
+    outcome_requirements: { outcomes: [{ id: 'restricted', requirements: [{ id: 'a' }] }] },
+  } }).includes(t('loopx.accept.unavailable')));
   assert.ok(!attention({}).includes(t('loopx.home.partialAcceptance')));
   assert.ok(!attention({ goal_id: 'different', truncated: true }).includes(t('loopx.home.partialAcceptance')));
 });
@@ -370,6 +410,56 @@ test('technical pass counts identify a single candidate only when all passes agr
         assert.equal(acceptanceCard.findByProps({ 'data-gate-id': row.id }).findByType('time').props.dateTime, ONE_HOUR_AGO);
       }
     } finally { view.unmount(); }
+  }
+});
+
+test('a scoped check cannot verify or fail a different outcome with the same requirement ID', async () => {
+  const detail = makeDetail();
+  for (const passed of [true, false]) {
+    const status = passed ? 'accepted' : 'failed';
+    const contract = parseContract({
+      revision: 1, digest: 'v1', status, outcome_id: 'desktop', scope: { kind: 'goal' },
+      criteria: [{ id: 'launch', description: 'Application starts' }],
+      verification: {
+        operation_id: 'check', contract_revision: 1, contract_digest: 'v1',
+        results: [{ criterion_id: 'launch', passed }],
+      },
+      outcome_requirements: { outcomes: [
+        { id: 'desktop', objective: 'Desktop launch',
+          requirements: [{ id: 'launch', description: 'Application starts', status }] },
+        { id: 'mobile', objective: 'Mobile launch', work: [{ todo_id: 'touch', status: 'open' }],
+          requirements: [{ id: 'launch', description: 'Application starts', status: 'unverified' }] },
+        { id: 'tablet', objective: 'Tablet layout',
+          requirements: [{ id: 'launch', description: 'Layout fits', status: 'unverified',
+            agent_review: { conclusion: 'met', basis_current: true } }] },
+      ] },
+    })!;
+    assert.ok(contract.checks);
+    assert.equal(criterionStates(contract.checks)[0].state, status);
+    const acceptance = {
+      goalId: baseGoal.goalId, coverage: 'partial' as const, missingSources: [], truncated: false,
+      gaps: [], guards: [], nextAction: null, historicalCount: 0, contract,
+    };
+    const goal = { ...baseGoal, acceptance };
+    let view!: ReactTestRenderer;
+    try {
+      await act(async () => {
+        view = create(<GoalSurfaceOverview
+          reader={{ goal, tree: null, onOpen() {}, agents: [],
+            onSelectConversation() {}, onNewConversation() {} }}
+          detail={detail} data={{ goal: { id: goal.goalId, title: goal.title } }}
+        >{null}</GoalSurfaceOverview>);
+      });
+      const node = (id: string) => view.root.findByProps({ 'data-testid': id });
+      const layer = (id: string) => node('goal-outcome-' + id)
+        .findByProps({ className: 'goal-outcome-req' }).props['data-layer'];
+      assert.deepEqual(['desktop', 'mobile', 'tablet'].map(layer), [status, 'unverified', 'agent_self_review']);
+      assert.equal(node('goal-outcomes-active-list').findAllByType('details')
+        .some(row => row.props['data-testid'] === 'goal-outcome-mobile'), true);
+      assert.ok(JSON.stringify(view.toJSON()).includes(t('loopx.progress.dim.outcomesSummary', passed ? 1 : 0, 3)));
+      assert.equal(goalHome(detail, goal, null, undefined, NOW).directions[0].title,
+        passed ? 'Mobile launch' : 'Desktop launch');
+    } finally { await act(async () => view?.unmount()); }
   }
 });
 
@@ -485,4 +575,41 @@ test('the primary gap action opens its acceptance target even when discussion is
       assert.equal(button.children[0], t('loopx.accept.title'));
     } finally { view.unmount(); }
   }
+});
+
+test('Work filters partition unresolved outcomes without treating absent links or missing bases as proof', async () => {
+  const item = (id: string, statuses: string[], basis?: boolean, ids?: string[]) => ({
+    id, objective: id, todo_ids: ids, work: statuses.map((status, i) => ({ todo_id: id + i, status })),
+    requirements: [{ id: 'check', status: 'unverified', agent_review: { conclusion: 'met', basis_current: basis } }],
+  });
+  const { outcomes } = parseContract({ revision: 1, digest: 'd', status: 'unverified',
+    outcome_requirements: { outcomes: [
+      item('ended', ['done'], false), item('paused', ['blocked', 'done'], true), item('later', ['deferred']),
+      item('possible', ['blocked', 'open']), item('missing', []), item('incomplete', ['done'], true, ['extra']),
+      item('unsupported', ['unknown']), { ...item('invalid', ['done']), work: [{ todo_id: 'a', status: 'done' }, {}] },
+    ] },
+  })!;
+  const summary = summarizeOutcomeRequirements(outcomes);
+  assert.equal(summary.agentSelfReportedMet, 2);
+  assert.equal(summary.historicalMet, 1);
+  assert.equal(summary.unknownBasisMet, 5);
+  assert.equal(requirementVerificationLayer(outcomes[2].requirements[0]), 'unverified');
+  assert.equal(prioritizeOutcomes(outcomes)[0].id, 'possible');
+  let view!: ReactTestRenderer;
+  try {
+    await act(async () => { view = create(<GoalOutcomesTree outcomes={outcomes} />); });
+    const rows = () => view.root.findByProps({ 'data-testid': 'goal-outcomes-active-list' })
+      .findAllByType('details').map(row => row.props['data-testid'].slice('goal-outcome-'.length));
+    for (const [group, expected] of Object.entries({
+      open: ['possible'], waiting: ['paused', 'later'], ended: ['ended'],
+      unknown: ['missing', 'incomplete', 'unsupported', 'invalid'],
+    })) {
+      const button = view.root.findByProps({ 'data-testid': 'goal-work-' + group });
+      await act(async () => button.props.onClick());
+      assert.deepEqual(rows(), expected);
+      assert.equal(button.props['aria-pressed'], true);
+      await act(async () => button.props.onClick());
+      assert.equal(rows().length, 8);
+    }
+  } finally { await act(async () => view?.unmount()); }
 });

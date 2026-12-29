@@ -321,9 +321,9 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
   const observation = goal.acceptance?.goalId === goal.goalId ? goal.acceptance : null;
   const coverageNotice = observation?.coverage === 'unavailable' ? t('loopx.accept.unavailable')
     : observation?.truncated || observation?.missingSources.length ? t('loopx.home.partialAcceptance') : null;
-  const outcomes = observation?.contract?.outcomes ?? [];
+  const outcomes = observation?.coverage === 'unavailable' ? [] : observation?.contract?.outcomes ?? [];
   const outcomeSummary = outcomes.length > 0
-    ? summarizeOutcomeRequirements(outcomes, goal.acceptance?.contract?.checks ?? null)
+    ? summarizeOutcomeRequirements(outcomes)
     : null;
   const isOngoingGoal = Boolean(
     outcomeSummary && (outcomeSummary.totalOutcomes >= 2 || outcomeSummary.outcomesWithGaps > 0),
@@ -382,6 +382,8 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
               {[
                 outcomeSummary.failed > 0 && t('loopx.progress.dim.outcomesFailed', outcomeSummary.failed),
                 outcomeSummary.agentSelfReportedMet > 0 && t('loopx.progress.dim.outcomesSelfReview', outcomeSummary.agentSelfReportedMet),
+                outcomeSummary.historicalMet > 0 && t('loopx.outcomes.historicalMet', outcomeSummary.historicalMet),
+                outcomeSummary.unknownBasisMet > 0 && t('loopx.outcomes.unknownBasisMet', outcomeSummary.unknownBasisMet),
                 outcomeSummary.unverified > 0 && t('loopx.progress.dim.outcomesUnverified', outcomeSummary.unverified),
               ].filter(Boolean).join(' · ') || t('loopx.outcomes.summaryLine', outcomeSummary.totalOutcomes, outcomeSummary.totalRequirements)}
             </span>
@@ -452,7 +454,6 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
     {outcomes.length > 0 && (
       <GoalOutcomesTree
         outcomes={outcomes}
-        checks={goal.acceptance?.contract?.checks ?? null}
         compact
         onOpenAcceptance={() => onOpen('acceptance')}
         onOpenTask={todoId => onOpen('tasks', { task: { todoId, role: 'agent' } })}

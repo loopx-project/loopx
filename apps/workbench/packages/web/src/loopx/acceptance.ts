@@ -47,6 +47,7 @@ export interface Outcome {
   ownerAgentId?: string | null;
   todoIds?: string[];
   workItems?: OutcomeWorkLink[];
+  incompleteLinks?: boolean;
 }
 
 export interface Criterion { id: string; description: string; oracleState: OracleState | null }
@@ -227,6 +228,8 @@ function parseOutcomes(raw: unknown): Outcome[] {
         };
       }),
       openWork: list(outcome.work).filter(w => record(w).status !== 'done').length,
+      ...(workItems.length !== list(outcome.work).length || list(outcome.todo_ids).some(id => !text(id))
+        ? { incompleteLinks: true } : {}),
       ...(ownerAgentId ? { ownerAgentId } : {}),
       ...(todoIds.length > 0 ? { todoIds } : {}),
       ...(workItems.length > 0 ? { workItems } : {}),
@@ -244,30 +247,31 @@ export interface OutcomeRequirementsSummary {
   partial: number;
   unverified: number;
   agentSelfReportedMet: number;
+  historicalMet: number;
+  unknownBasisMet: number;
   outcomesWithGaps: number;
   outcomesAllAccepted: number;
 }
 
-/** Resolve one requirement's effective verification layer; Agent self-review never equals independent acceptance. */
-export function requirementVerificationLayer(
-  req: OutcomeRequirement,
-  overrideStatus?: AcceptanceStatus,
-): VerificationLayer {
-  const effective = overrideStatus ?? req.status;
+// Core already scopes each status to the outcome, requirement and covered work.
+// A check ID alone can match requirements in several unrelated outcomes.
+export function requirementVerificationLayer(req: OutcomeRequirement): VerificationLayer {
+  const effective = req.status;
   if (effective === 'accepted') return 'accepted';
   if (effective === 'failed') return 'failed';
   if (effective === 'held') return 'held';
   if (effective === 'stale') return 'stale';
   if (effective === 'partial') return 'partial';
-  if (req.review?.conclusion === 'met') return 'agent_self_review';
+  if (req.review?.conclusion === 'met') {
+    if (req.review.basisCurrent === false) return 'stale';
+    if (req.review.basisCurrent === true) return 'agent_self_review';
+  }
   return 'unverified';
 }
 
 export function summarizeOutcomeRequirements(
   outcomes: readonly Outcome[],
-  checks?: Checks | null,
 ): OutcomeRequirementsSummary {
-  const checkMap = new Map(checks ? criterionStates(checks).map(c => [c.id, c.state]) : []);
   let totalRequirements = 0;
   let accepted = 0;
   let failed = 0;
@@ -276,6 +280,8 @@ export function summarizeOutcomeRequirements(
   let partial = 0;
   let unverified = 0;
   let agentSelfReportedMet = 0;
+  let historicalMet = 0;
+  let unknownBasisMet = 0;
   let outcomesWithGaps = 0;
   let outcomesAllAccepted = 0;
   for (const outcome of outcomes) {
@@ -283,7 +289,7 @@ export function summarizeOutcomeRequirements(
     let outcomeAllOk = outcome.requirements.length > 0;
     for (const req of outcome.requirements) {
       totalRequirements += 1;
-      const effective = checkMap.get(req.id) ?? req.status;
+      const effective = req.status;
       if (effective === 'accepted') {
         accepted += 1;
       } else {
@@ -295,7 +301,11 @@ export function summarizeOutcomeRequirements(
         else if (effective === 'partial') partial += 1;
         else {
           unverified += 1;
-          if (req.review?.conclusion === 'met') agentSelfReportedMet += 1;
+          if (req.review?.conclusion === 'met') {
+            if (req.review.basisCurrent === true) agentSelfReportedMet += 1;
+            else if (req.review.basisCurrent === false) historicalMet += 1;
+            else unknownBasisMet += 1;
+          }
         }
       }
     }
@@ -312,38 +322,52 @@ export function summarizeOutcomeRequirements(
     partial,
     unverified,
     agentSelfReportedMet,
+    historicalMet,
+    unknownBasisMet,
     outcomesWithGaps,
     outcomesAllAccepted,
   };
 }
 
-function outcomePriorityRank(outcome: Outcome, checkMap: ReadonlyMap<string, AcceptanceStatus>): number {
+// Work availability is independent of acceptance. Only complete links can prove a negative.
+export function outcomeWorkGroup(outcome: Outcome): 'open' | 'waiting' | 'ended' | 'unknown' {
+  const work = outcome.workItems ?? [];
+  if (work.some(item => item.status === 'open')) return 'open';
+  if (!work.length || outcome.incompleteLinks
+    || outcome.todoIds?.some(id => !work.some(item => item.todoId === id))
+    || work.some(item => !['done', 'blocked', 'deferred'].includes(item.status))) return 'unknown';
+  return work.every(item => item.status === 'done') ? 'ended' : 'waiting';
+}
+
+function outcomePriorityRank(outcome: Outcome): number {
   let hasFailed = false;
   let hasHeldOrStale = false;
   let hasUnmetReview = false;
   let hasUnverified = false;
   for (const req of outcome.requirements) {
-    const effective = checkMap.get(req.id) ?? req.status;
+    const effective = req.status;
     if (effective === 'failed') hasFailed = true;
     else if (effective === 'held' || effective === 'stale' || effective === 'partial') hasHeldOrStale = true;
     else if (effective !== 'accepted') {
       hasUnverified = true;
-      if (req.review?.conclusion === 'unmet' || req.review?.conclusion === 'uncertain') hasUnmetReview = true;
+      // Historical feedback stays readable but cannot promote an old gap above active work.
+      const review = req.review;
+      if (review && review.basisCurrent === true && (review.conclusion === 'unmet' || review.conclusion === 'uncertain')) {
+        hasUnmetReview = true;
+      }
     }
   }
   if (hasFailed) return 0;
   if (hasHeldOrStale) return 1;
   if (hasUnmetReview) return 2;
-  if (hasUnverified && outcome.openWork > 0) return 3;
-  if (hasUnverified) return 4;
-  return 5;
+  if (!hasUnverified) return 7;
+  return { open: 3, waiting: 4, unknown: 5, ended: 6 }[outcomeWorkGroup(outcome)];
 }
 
 /** Order outcomes by failures, held/stale checks, unmet gaps, and active work first; verified outcomes sort last. */
-export function prioritizeOutcomes(outcomes: readonly Outcome[], checks?: Checks | null): Outcome[] {
-  const checkMap = new Map(checks ? criterionStates(checks).map(c => [c.id, c.state]) : []);
+export function prioritizeOutcomes(outcomes: readonly Outcome[]): Outcome[] {
   return outcomes
-    .map((outcome, index) => ({ outcome, index, rank: outcomePriorityRank(outcome, checkMap) }))
+    .map((outcome, index) => ({ outcome, index, rank: outcomePriorityRank(outcome) }))
     .sort((a, b) => a.rank - b.rank || a.index - b.index)
     .map(entry => entry.outcome);
 }

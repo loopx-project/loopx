@@ -248,7 +248,7 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
   const gateScope = tree?.gates.length ? summarizeGateCandidateScope(tree.gates) : null;
   const prioritizedOutcomes = acceptance?.coverage === 'unavailable'
     ? []
-    : prioritizeOutcomes(acceptance?.contract?.outcomes ?? [], acceptance?.contract?.checks ?? null);
+    : prioritizeOutcomes(acceptance?.contract?.outcomes ?? []);
   const topUnmetOutcome = prioritizedOutcomes.find(outcome =>
     outcome.id !== 'goal-creation' && outcome.requirements.some(req => req.status !== 'accepted'));
   if (delivery && !delivery.secondary) {
