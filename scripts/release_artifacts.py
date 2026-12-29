@@ -730,6 +730,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         identity = load_identity(args.project_root.resolve())
+        # A workflow preflight can go stale while the bundle is downloading.
+        if args.command in ("create-named-release", "upload-immutable", "promote-latest"):
+            release_branch(args.project_root, identity, args.repo, tagged=True)
         if args.command == "expected-tag":
             print(identity.tag)
         elif args.command in ("freeze-branch", "verify-branch"):
@@ -760,10 +763,8 @@ def main(argv: list[str] | None = None) -> int:
             upload_immutable(args.dist_dir, identity, args.repo,
                              recover=args.recover, dry_run=args.dry_run)
         elif args.command == "create-named-release":
-            release_branch(args.project_root, identity, args.repo, tagged=True)
             create_named_release(identity, args.repo, args.notes_file, args.title)
         elif args.command == "promote-latest":
-            release_branch(args.project_root, identity, args.repo, tagged=True)
             promote_latest(args.dist_dir, identity, args.repo, execute=args.execute)
         else:
             parser.error(f"unsupported command: {args.command}")

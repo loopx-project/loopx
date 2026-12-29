@@ -592,8 +592,7 @@ def test_split_normalization_preserves_inputs_when_one_sdist_is_malformed(split_
     assert {path.name: path.read_bytes() for path in packages.iterdir()} == before
 
 
-def stable_runtime(root, identity, *, current):
-    revision = "a" * 40
+def stable_runtime(root, identity, *, current, revision="a" * 40):
     profile = PUBLIC_DEFAULT_CONTRACT if current else {
         "surface": "quota_packet", "schema_version": None,
         "interaction_schema_version": "loopx_interaction_contract_v0",
@@ -624,6 +623,10 @@ def stable_runtime(root, identity, *, current):
 
 @pytest.fixture
 def bundle(tmp_path):
+    return write_bundle(tmp_path, "a" * 40)
+
+
+def write_bundle(tmp_path, revision):
     identity = owner.ReleaseIdentity("loopx", "1.2.3")
     packages = tmp_path / "packages"
     packages.mkdir()
@@ -632,9 +635,9 @@ def bundle(tmp_path):
         archive.writestr("loopx/cli.py", "pass\n")
     with tarfile.open(packages / "loopx-1.2.3.tar.gz", "w:gz") as archive:
         archive.addfile(tarfile.TarInfo("loopx-1.2.3/loopx/cli.py"))
-    stable_runtime(tmp_path, identity, current=True)
+    stable_runtime(tmp_path, identity, current=True, revision=revision)
     (tmp_path / "RELEASE-SOURCES.json").write_text(json.dumps({
-        "product_tag": identity.tag, "product_commit": "a" * 40,
+        "product_tag": identity.tag, "product_commit": revision,
     }))
     owner.write_manifest(tmp_path / "packages", tmp_path / "SHA256SUMS", identity)
     return tmp_path, identity
@@ -910,3 +913,44 @@ def test_branch_permission_failure_blocks_release_creation(tmp_path):
         assert owner.main(["create-named-release", "--repo", "owner/repo",
                            "--notes-file", str(tmp_path / "body.md"), "--title", "LoopX 1.2.3"]) == 2
         create.assert_not_called()
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+def test_upload_rechecks_frozen_branch_after_download(tmp_path, recovery):
+    product = tmp_path / "product"
+    product.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=product, text=True).strip()
+
+    git("init", "-q", "-b", "main")
+    (product / "loopx").mkdir()
+    (product / "loopx/__init__.py").write_text('__version__ = "1.2.3"\n')
+    (product / "pyproject.toml").write_text('[project]\nname = "loopx"\nversion = "1.2.3"\n')
+    git("add", "pyproject.toml", "loopx")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+        "-c", "commit.gpgsign=false", "commit", "-qm", "product")
+    head = git("rev-parse", "HEAD")
+    root, identity = write_bundle(tmp_path, head)
+    calls, transport_gh, _ = transport([])
+    branch = "heads/codex/release-v1.2.3"
+    tip = head
+
+    def gh(*args):
+        if args[1] == f"repos/owner/repo/git/matching-refs/{branch}":
+            return json.dumps([{"ref": f"refs/{branch}", "object": {"sha": tip}}]).encode()
+        if args[1] == "repos/owner/repo/git/ref/heads/main" or "/commits/" in args[1]:
+            return head.encode()
+        return transport_gh(*args)
+
+    args = ["--project-root", str(product), "upload-immutable", "--repo", "owner/repo", "--dist-dir", str(root)]
+    if recovery:
+        args.append("--recover")
+    with patch.object(owner, "gh", gh):
+        owner.release_branch(product, identity, "owner/repo", tagged=True)
+        tip = "b" * 40
+        assert owner.main(args) == 2
+        assert not calls
+        tip = head
+        assert owner.main(args) == 0
+        assert sum(call[:2] == ("release", "upload") for call in calls) == 1
