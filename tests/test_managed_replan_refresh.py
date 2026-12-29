@@ -332,7 +332,7 @@ def test_automatic_replan_corrects_only_the_public_result(steward, tmp_path, mon
     pending = continuation.advance_idle_session(service, actor)
     done = finish(runtime, pending)
     native = done["response"]["native_loopx"]
-    assert calls == ["readOnly"] * (1 if case in ("inbox_actions", "read_actions") else 2)
+    assert calls == ["workspaceWrite"] + ([] if case in ("inbox_actions", "read_actions") else ["readOnly"])
     assert confirmations == ([True] if case == "inbox_read" else [])
     assert "receiver_followthrough" not in native
     if case not in ("repair", "inbox_read"):
@@ -346,9 +346,9 @@ def test_automatic_replan_corrects_only_the_public_result(steward, tmp_path, mon
         assert guard["effective_action"] == "normal_run"
 
 
-def _read_only_review_prompt(capture):
+def _review_prompt(capture):
     starts = [c["params"] for c in map(json.loads, capture.read_bytes().splitlines()) if c["method"] == "turn/start"]
-    assert starts[-1]["sandboxPolicy"]["type"] == "readOnly"
+    assert starts[-1]["sandboxPolicy"]["type"] == "workspaceWrite"
     return starts[-1]["input"][0]["text"]
 
 
@@ -373,7 +373,7 @@ def test_unchanged_review_exhausts_host_retry_without_new_input(steward, tmp_pat
         if mode == "timeout":
             raise CodexChatTimeoutError("Lost the review response", error_code="response_timeout", gate=None)
 
-        prompt = _read_only_review_prompt(capture).split("Steward governance replan context (data):\n", 1)[1]
+        prompt = _review_prompt(capture).split("Steward governance replan context (data):\n", 1)[1]
         reply = _decision(json.JSONDecoder().raw_decode(prompt)[0])
         if mode == "invalid" or calls == 1:
             vision = json.loads(reply["agent_vision_json"])
@@ -432,7 +432,7 @@ def test_new_inbox_revision_reopens_rejected_periodic_review_once(
     calls = []
 
     def answer(host, **kwargs):
-        text = _read_only_review_prompt(capture)
+        text = _review_prompt(capture)
         prompt = text.split("Steward governance replan context (data):\n", 1)[1]
         context, _ = json.JSONDecoder().raw_decode(prompt)
         reply = _decision(context)
@@ -553,7 +553,7 @@ def test_automatic_review_refreshes_changed_evidence_once(
 
     def answer(host, **kwargs):
         assert kwargs["governance_work"]
-        text = _read_only_review_prompt(capture)
+        text = _review_prompt(capture)
         if not calls:
             # The model must not have to retrieve the complete interaction or
             # replan obligation to discover its required work sources.

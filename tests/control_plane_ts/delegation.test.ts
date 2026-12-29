@@ -698,6 +698,15 @@ test("requester adoption needs accepted downstream use, not reading, revision or
     delegation: {operation_id: "source", ref: artifact.ref, relation: "uses"}};
   const params = {source, consumer, inputs: [input], inputs_current: true};
   assert.equal(recordDelegationAdoption(params).consumer_operation_id, "consumer");
+  // Two absent (or equally malformed) digests cannot establish revision equality.
+  for (const sha256 of [undefined, "", "unknown", "a".repeat(63)]) {
+    assert.throws(() => recordDelegationAdoption({...params,
+      source: {...source, artifacts: [{...artifact, sha256}]}, inputs: [{...input, sha256}],
+    }), /invalid accepted artifact/);
+    assert.throws(() => recordDelegationAdoption({...params,
+      consumer: {...consumer, artifacts: [{...artifact, sha256}]},
+    }), /invalid accepted artifact/);
+  }
   for (const patch of [{inputs_current: false}, {inputs: []}, {consumer: {...consumer, status: "running"}},
     {source: {...source, status: "rejected"}}, {consumer: {...consumer, operation_id: "source"}},
     {inputs: [{...input, sha256: "c".repeat(64)}]},

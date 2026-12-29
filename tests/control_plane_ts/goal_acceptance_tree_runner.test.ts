@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { ReadStream, writeFileSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -471,4 +471,89 @@ test("snapshot promotion needs the same gate and candidate in this batch on eith
       gate_results: [pass("A"), {...pass("A"), passed: false}], metric_readings: readings});
     assert.equal(revoked.metrics[0]!.history.at(-1)!.status, "diagnostic_only");
   }
+});
+
+test("sealed leaf requires its manifest even when a previous gate pass is retained", async t => {
+  const {freezeOutOfTreeSealedHoldout} = await import("../../loopx/control_plane/verify_tree/leaf_runner.ts");
+  const root = await mkdtemp(join(tmpdir(), "loopx-holdout-"));
+  const workspaceRoot = join(root, "candidate");
+  const sourceRoot = join(root, "fixtures");
+  await mkdir(workspaceRoot);
+  await mkdir(sourceRoot);
+  await writeFile(join(sourceRoot, "example"), "sample");
+  const manifest = freezeOutOfTreeSealedHoldout({
+    sealId: "sample", sourceRoot, relativePaths: ["example"],
+    sealDestinationRoot: join(root, "fixed"), solverWritableRoot: workspaceRoot,
+  });
+  t.after(async () => {
+    await chmod(manifest.sealed_root, 0o755);
+    await rm(root, {recursive: true, force: true});
+  });
+  const marker = join(workspaceRoot, "ran");
+  const command = [process.execPath, "-e",
+    "require('node:fs').writeFileSync('ran','1'); console.log(4)"];
+  const tree = bootstrapAcceptanceTree({
+    goal_id: "holdout", objective: "Measure latency on a fixed sample",
+    gates: [{id: "gate.fixed", title: "Fixed sample", sealed_holdout_ref: manifest.seal_digest, check_argv: command}],
+    metrics: [{id: "metric.time", metric: "latency", unit: "ms", higher_is_better: false, measure_argv: command}],
+  });
+  const options = {workspaceRoot, tree, candidateRef: "a"};
+  const run = await runAcceptanceTreeLeaves({...options, sealedHoldoutManifests: {"gate.fixed": manifest}});
+  const prior = evaluateAcceptanceTree(tree, run);
+  assert.equal(prior.metrics[0]!.ratchet.best_value, 4);
+  await rm(marker);
+  for (const gateIds of [undefined, []]) {
+    await assert.rejects(runAcceptanceTreeLeaves({...options, tree: prior, gateIds}), /missing.*gate.fixed/i);
+    await assert.rejects(readFile(marker), {code: "ENOENT"});
+  }
+  const metricOnly = {...options, tree: prior, gateIds: [], metricIds: ["metric.time"]};
+  const fresh = await runAcceptanceTreeLeaves({...metricOnly, sealedHoldoutManifests: {[manifest.seal_digest]: manifest}});
+  assert.equal(fresh.metric_readings.length, 1);
+  await rm(marker);
+  const fixed = {id: "gate.fixed", title: "Fixed sample", sealed_holdout_ref: manifest.seal_digest};
+  for (const threshold of [null, {operator: "<", value: 8, unit: "ms"}]) {
+    const gateOnly = bootstrapAcceptanceTree({goal_id: "holdout", objective: "Separate sample and measurement",
+      gates: [{...fixed, threshold}]});
+    const verified = await runAcceptanceTreeLeaves({...options, tree: gateOnly,
+      sealedHoldoutManifests: {"gate.fixed": manifest}});
+    assert.equal(verified.gate_results[0]?.passed, threshold === null);
+  }
+  // A sealed sample and captured candidate inputs are independent requirements.
+  const sha256 = (await import("node:crypto")).createHash("sha256").update("fixed").digest("hex");
+  await writeFile(join(workspaceRoot, "policy"), "fixed");
+  await writeFile(join(workspaceRoot, "answer"), "candidate");
+  const captured = {validation_files: [{path: "policy", sha256}], snapshot_inputs: ["answer"],
+    sealed_holdout_ref: manifest.seal_digest};
+  const combined = bootstrapAcceptanceTree({goal_id: "holdout", objective: "Measure a captured candidate",
+    gates: [{...fixed, ...captured, check_argv: command}],
+    metrics: [{...captured, id: "metric.time", metric: "latency", unit: "ms", higher_is_better: false,
+      prerequisite_gate_ids: ["gate.fixed"], measure_argv: command}]});
+  const runCaptured = (sealedHoldoutManifests: Record<string, typeof manifest>) =>
+    runAcceptanceTreeLeaves({...options, tree: combined, sealedHoldoutManifests});
+  // Omit metrics here so a prerequisite recheck cannot mask a missing gate check.
+  await assert.rejects(runAcceptanceTreeLeaves({...options, tree: combined, metricIds: []}),
+    /Missing sealed holdout manifest for gate.fixed/);
+  await assert.rejects(runCaptured({"gate.fixed": manifest}), /Missing sealed holdout manifest for metric.time/);
+  const observed = await runCaptured({[manifest.seal_digest]: manifest});
+  assert.equal(observed.gate_results[0]?.passed, true);
+  assert.equal(observed.metric_readings[0]?.value, 4);
+  assert.ok(observed.gate_results[0]?.snapshot_sha256 && observed.metric_readings[0]?.snapshot_sha256);
+  await assert.rejects(readFile(marker), {code: "ENOENT"});
+  await writeFile(join(workspaceRoot, "policy"), "changed");
+  await assert.rejects(runCaptured({[manifest.seal_digest]: manifest}), /declared baseline/);
+
+  const sample = join(manifest.sealed_root, "example");
+  const drift = bootstrapAcceptanceTree({
+    goal_id: "holdout", objective: "Recheck sample after the command",
+    gates: [{id: "gate.fixed", title: "Fixed sample", sealed_holdout_ref: manifest.seal_digest,
+      check_argv: [process.execPath, "-e", "require('node:fs').chmodSync(process.argv[1], 0o644)", sample]}],
+  });
+  await assert.rejects(runAcceptanceTreeLeaves({...options, tree: drift,
+    sealedHoldoutManifests: {"gate.fixed": manifest}}), /changed during acceptance/);
+  const changed = await runAcceptanceTreeLeaves({...options, sealedHoldoutManifests: {"gate.fixed": manifest}});
+  assert.equal(changed.gate_results[0]?.passed, false);
+  assert.deepEqual(changed.metric_readings, []);
+  await assert.rejects(readFile(marker), {code: "ENOENT"});
+  await assert.rejects(runAcceptanceTreeLeaves({...metricOnly,
+    sealedHoldoutManifests: {"gate.fixed": manifest}}), /Invalid sealed holdout/);
 });

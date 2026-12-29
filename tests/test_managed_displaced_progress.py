@@ -813,7 +813,7 @@ def test_bound_same_path_replan(steward, tmp_path, monkeypatch, provider):
 
 def _wait_then_review(patch, capture, retained):
     from loopx.capabilities.native_chat import steward_turn_execution
-    from test_managed_replan_refresh import _decision, _read_only_review_prompt
+    from test_managed_replan_refresh import _decision, _review_prompt
 
     finalize = steward_turn_execution._finalize_candidate_and_build_result
 
@@ -822,7 +822,7 @@ def _wait_then_review(patch, capture, retained):
             reply = {"result_kind": "wait", "classification": "observation",
                      "summary": "Awaiting a receipt.", "next_action": "Check the new receipt."}
         else:
-            prompt = _read_only_review_prompt(capture)
+            prompt = _review_prompt(capture)
             context, _ = json.JSONDecoder().raw_decode(prompt.split("Steward governance replan context (data):\n", 1)[1])
             reply = _decision(context)
             vision = json.loads(reply["agent_vision_json"])
