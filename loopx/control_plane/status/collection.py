@@ -18,7 +18,6 @@ from ...rollout_event_log import RolloutEventSnapshot
 from ..agents.execution_facts import collect_agent_execution_facts
 from ..coordination.local_authority import (
     CanonicalTodoSnapshot,
-    LocalCoordinationAuthorityUnavailable,
 )
 from ..goals.acceptance_observation import attach_goal_acceptance_observations
 from ..goals.artifact_lifecycle import attach_goal_artifact_lifecycle_projections
@@ -39,7 +38,6 @@ from ..runtime.run_index_source import (
 )
 from ..runtime.runtime_projection_route import (
     collect_runtime_projection_route_diagnostics,
-    resolve_goal_source_runtime_route,
 )
 from ..projection_envelope_facts import seal_projection_envelope, source_fact
 from ..quota.blocked_retry import overlay_status_turn_retries
@@ -146,35 +144,6 @@ def _recommendations_for_status_history(
         for row in history.get("goals", [])
         if row["id"] in step_sources
     }
-
-
-def _canonical_runtime_for_goal(
-    current_goal_id: str,
-    *,
-    registry_path: Path,
-    runtime_root_override: str | None,
-    registry: dict[str, Any],
-    source_snapshots: dict[Path, bytes | None],
-) -> Path:
-    try:
-        route = resolve_goal_source_runtime_route(
-            registry_path=registry_path,
-            goal_id=current_goal_id,
-            runtime_root_override=runtime_root_override,
-            registry=registry,
-            source_snapshots=source_snapshots,
-        )
-    except (OSError, ValueError) as error:
-        raise LocalCoordinationAuthorityUnavailable(
-            "Canonical Todo source route is unavailable",
-            code="canonical_todo_contract_diagnostics_unavailable",
-            payload={
-                "goal_id": current_goal_id,
-                "write_admitted": False,
-                "legacy_fallback_used": False,
-            },
-        ) from error
-    return Path(route["source_runtime_root"])
 
 
 @contextmanager
@@ -287,18 +256,11 @@ def collect_status(
 
     source = turn_history_source.get() if replan_agent else None
     observe_index = include_presentation_projections or replan_agent
-    source_snapshots: dict[Path, bytes | None] = {}
+    from ...contract import canonical_todo_contract_source
 
-    def canonical_runtime_for_goal(current_goal_id: str) -> Path:
-        return _canonical_runtime_for_goal(
-            current_goal_id,
-            registry_path=registry_path,
-            runtime_root_override=runtime_root_override,
-            registry=registry,
-            source_snapshots=source_snapshots,
-        )
-
-    todo_snapshot = CanonicalTodoSnapshot(runtime_root_for_goal=canonical_runtime_for_goal)
+    todo_snapshot = CanonicalTodoSnapshot(
+        contract_source=canonical_todo_contract_source(registry_path, runtime_root_override, registry),
+    )
 
     with _workspace_todo_reads(
         todo_snapshot, runtime_root, registry, goal_filter=goal_filter,
