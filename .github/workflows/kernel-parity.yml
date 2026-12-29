@@ -62,7 +62,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install -e '.[test]'
-      - name: Compare the live wait chain after handoff with Lean
+      - name: Check live waits across replan, lease transfer and native compaction with Lean
         env:
           LOOPX_VERIFY_REPLAN_LEAN: "1"
         run: python -m pytest -q tests/control_plane/test_canonical_dependency_execution.py -k waiting_chain

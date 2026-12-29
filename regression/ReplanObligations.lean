@@ -95,6 +95,36 @@ theorem removed (s : Plan) (requests : List (Nat × Edit)) (e : Edge)
         | true => rfl
         | false => exact (kept (by simpa [h] using conserved h live d)).elim
 
+-- A native fold transports historical notes. Only authoritative dependency
+-- edits advance this logical clock. Lease transfers are outside this clock.
+inductive ContextEvent where
+  | edit (request : Nat × Edit)
+  | deliver (notes : List Edge)
+
+abbrev View := Plan × List Edge
+
+def receive (view : View) : ContextEvent → View
+  | .edit request => (step view.1 request, view.2)
+  | .deliver notes => (view.1, notes)
+
+def edits (events : List ContextEvent) := events.filterMap fun
+  | .edit request => some request
+  | .deliver _ => none
+
+theorem eraseDeliveries (view : View) (events : List ContextEvent) :
+    (events.foldl receive view).1 = (edits events).foldl step view.1 := by
+  induction events generalizing view with
+  | nil => rfl
+  | cons event rest ih =>
+    cases event <;> simp [edits, ih, receive]
+
+theorem missingAfterHandoff (view : View) (events : List ContextEvent) (e : Edge)
+    (live : e ∈ view.1.pending) (gone : e ∉ (events.foldl receive view).1.pending) :
+    ∃ pre r post t, edits events = pre ++ r :: post ∧
+      revise (pre.foldl step view.1) r.1 r.2 = some t ∧ discharged r.2 e = true := by
+  rw [eraseDeliveries] at gone
+  exact removed view.1 (edits events) e live gone
+
 theorem history (s : Plan) (requests : List (Nat × Edit)) (e : Edge)
     (live : e ∈ s.pending) (owed : ∀ r ∈ requests, discharged r.2 e = false) :
     s.version ≤ (requests.foldl step s).version ∧ e ∈ (requests.foldl step s).pending := by

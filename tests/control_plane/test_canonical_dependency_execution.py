@@ -227,7 +227,43 @@ def test_explore_plans_follow_dependency_through_handoff_and_completion(canonica
     assert _complete(cli, WAITING, "agent-a", "waiting-next", resumed["lease"]["version"])["completed"]
 
 
-def test_replan_waiting_chain_retires_only_the_named_waiter(canonical_dependency):
+def stage_review_fold(tmp_path, edges, ids):
+    """Complete a synthetic plan review. The reviewed Todos remain live."""
+    import hashlib
+    from loopx.control_plane.turn_driver.codex_context import codex_context_hook
+
+    directory = tmp_path / "context"
+    directory.mkdir(mode=0o700)
+
+    def hook(event, **kwargs):
+        result = codex_context_hook(str(directory), {
+            "session_id": "review", "cwd": str(tmp_path), "hook_event_name": event, **kwargs,
+        })
+        return result.get("hookSpecificOutput", {})
+
+    hook("SessionStart", source="startup")
+    waits = [f"{ids[a]} awaits todo_done:{ids[b]}" for a, b in edges]
+    source = tmp_path / "review.json"
+    source.write_text(json.dumps({"open_obligations": waits}))
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    unit = {"todo_id": "todo_review", "turn_instance_id": "review-1", "prefix_digest": digest}
+    hook("PostToolUse", semantic_unit_anchor={**unit, "anchor_step_index": 2, "anchor_surface_seq": 5})
+    folded = hook("PostToolUse", semantic_unit_fold={
+        **unit, "enabled": True, "now_step_index": 9, "now_surface_seq": 19,
+        "baseline_text": "Compare pending dependencies. " * 600,
+        "completion_receipt": {
+            "todo_id": unit["todo_id"], "completion_receipt_id": "review-receipt",
+            "exit_code": 0, "sha256": digest, "open_obligations": waits,
+            "source_ref": {"path": str(source), "sha256": digest},
+        },
+    })
+    assert folded["semanticUnitFold"]["operator"] == "FoldToReceipt", folded
+    hook("PreCompact")
+    return hook, waits
+
+
+@pytest.mark.parametrize("fold_before_new_wait", [False, True])
+def test_replan_waiting_chain_retires_only_the_named_waiter(canonical_dependency, tmp_path, fold_before_new_wait):
     cli = canonical_dependency
     ids = [PREREQUISITE, WAITING, FALLBACK]
     leases = {}
@@ -245,6 +281,7 @@ def test_replan_waiting_chain_retires_only_the_named_waiter(canonical_dependency
         return read["authority_read"]["provider_revision"], edges
 
     def terminal(command, todo, allowed):
+        nonlocal version
         revision, edges = snapshot()
         args = (["--reason", "Explicitly retire obsolete work", "--next-agent-todo", f"Review scope for {todo}"]
                 if command == "supersede" else ["--evidence", "Premature", "--no-follow-up"])
@@ -256,6 +293,8 @@ def test_replan_waiting_chain_retires_only_the_named_waiter(canonical_dependency
         updated, remaining = snapshot()
         changed = int(updated != revision)
         assert changed == allowed
+        events.append(f".edit ({version}, .{command} {ids.index(todo)})")
+        version += changed
         checks.append(f"example : step ⟨0, {edges}⟩ (0, .{command} {ids.index(todo)}) = "
                       f"(⟨{changed}, {remaining}⟩ : Plan) := by decide")
 
@@ -266,9 +305,23 @@ def test_replan_waiting_chain_retires_only_the_named_waiter(canonical_dependency
         lease = _acquire(cli, todo, owner, todo)["lease"]
         leases[todo] = ["--agent-id", owner, "--task-lease-idempotency-key", todo,
                         "--task-lease-expected-version", lease["version"]]
-    for waiter, target in ((WAITING, PREREQUISITE), (FALLBACK, WAITING)):
+
+    def arm(waiter, target):
         cli(["todo", "update"], waiter, *leases[waiter], "--resume-when", f"todo_done:{target}",
             "--successor-todo-id", independent["todo_id"])
+
+    arm(FALLBACK, WAITING)
+    if not fold_before_new_wait:
+        arm(WAITING, PREREQUISITE)
+    reviewed = snapshot()
+    assert reviewed[1] == ([(2, 1)] if fold_before_new_wait else [(1, 0), (2, 1)])
+    hook, waits = stage_review_fold(tmp_path, reviewed[1], ids)
+    assert snapshot() == reviewed
+    events, version = [], 0
+    if fold_before_new_wait:
+        arm(WAITING, PREREQUISITE)
+        events.append(".edit (0, .requireWait (1, 0))")
+        version += 1
     assert snapshot()[1] == [(1, 0), (2, 1)]
     terminal("complete", WAITING, False)
     terminal("supersede", WAITING, False)
@@ -280,10 +333,30 @@ def test_replan_waiting_chain_retires_only_the_named_waiter(canonical_dependency
     assert transfer["transferred"]
     leases[PREREQUISITE] = ["--agent-id", "agent-a", "--task-lease-idempotency-key", "receiver",
                             "--task-lease-expected-version", transfer["lease"]["version"]]
+    current = snapshot()
+    hook("PostCompact")
+    delivery = hook("SessionStart", source="compact")
+    summary, = delivery["semanticUnitCompactionHandoff"]["folds"]
+    assert summary["preserved_open_obligations"] == waits
+    assert all(wait in delivery["additionalContext"] for wait in waits)
+    assert "semanticUnitCompactionHandoff" not in hook("SessionStart", source="compact")
+    assert snapshot() == current
     context = cli(["explore", "turn-context"], None, "--agent-id", "agent-a", via_subprocess=True)["harness"]
-    waiting = next(row for row in context["rejected_candidates"] if row["todo_id"] == WAITING)
-    assert waiting["resume_ready"] is False and waiting["resume_when"] == f"todo_done:{PREREQUISITE}"
-    assert snapshot()[1] == [(1, 0)]
+    projected = []
+    for row in context["rejected_candidates"]:
+        if row["todo_id"] in ids and row.get("resume_when"):
+            assert row["resume_ready"] is False
+            projected.append((ids.index(row["todo_id"]), ids.index(row["resume_when"].removeprefix("todo_done:"))))
+    assert projected == current[1] == [(1, 0)]
+    # The retained notes are historical. Even a completely disjoint
+    # handoff must leave the live projection at the newer revision.
+    mapping = dict(zip(waits, reviewed[1], strict=True))
+    delivered = [mapping[note] for note in summary["preserved_open_obligations"]]
+    events.append(f".deliver {delivered}")
+    checks.append(f"example : ([{', '.join(events)}] : List ContextEvent).foldl receive "
+                  f"(⟨0, {reviewed[1]}⟩, []) = (⟨{version}, {projected}⟩, {delivered}) := by decide")
+    assert not {WAITING, FALLBACK} & {row["todo_id"] for row in context["selected_branches"]}
+    assert snapshot() == current
     terminal("supersede", PREREQUISITE, False)
     terminal("supersede", WAITING, True)
     assert cli(["todo", "list"], PREREQUISITE, via_subprocess=True)["todo"]["status"] == "open"
