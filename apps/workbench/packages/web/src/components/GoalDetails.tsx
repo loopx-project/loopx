@@ -254,7 +254,6 @@ function GoalOverviewRead({
     void readAcceptance(token, targetGoalId, controller.signal)
       .then(readback => {
         if (!active || controller.signal.aborted) return;
-        if (!readback.providerRevision.trim()) throw new Error('Missing acceptance revision');
         applyOverviewRead(targetGoalId, targetScope, readArbiter, attempt, readback.contract);
       })
       .catch(() => {
@@ -379,7 +378,6 @@ function GoalOverviewRead({
       setGateError('');
       void readAcceptance(token, targetGoalId)
         .then(readback => {
-          if (!readback.providerRevision.trim()) throw new Error('Missing acceptance revision');
           applyOverviewRead(targetGoalId, targetScope, readArbiter, attempt, readback.contract);
         })
         .catch(() => {

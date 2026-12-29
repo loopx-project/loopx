@@ -206,7 +206,7 @@ function OutcomeRow({ outcome, returnId, focusRequirement, onOpenTask, moves }:
 
 export function GoalOutcomesTree({
   outcomes,
-  focusRequirement,
+  focusRequirement: requested,
   linkedTask,
   compact = false,
   onOpenAcceptance,
@@ -260,6 +260,11 @@ export function GoalOutcomesTree({
     }
     return duplicates;
   }, [outcomes]);
+  // A shortcut may outlive the read that produced it. Only focus a unique pair.
+  const target = requested && !ambiguousIds.has(requested.outcomeId)
+    ? outcomes.find(row => row.id === requested.outcomeId) : undefined;
+  const focusRequirement = requested && target?.requirements.filter(req => req.id === requested.requirementId).length === 1
+    ? requested : undefined;
   const moves = useRef<RowMoves>(new Map()).current;
   // An item removed by a filter or a later read must not reclaim focus on return.
   useEffect(() => { moves.clear(); });

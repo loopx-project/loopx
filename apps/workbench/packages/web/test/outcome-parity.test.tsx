@@ -403,3 +403,48 @@ test('a refresh moves the same open outcome and its keyboard focus across the ve
     assert.equal(group.open, false);
   } finally { view.unmount(); }
 });
+
+test('a blank provider revision cannot replace observed outcomes or enable writes, and retry can recover', async () => {
+  const original = globalThis.fetch;
+  const { goal } = example();
+  let reads = 0;
+  let view: ReactTestRenderer | undefined;
+  globalThis.fetch = async (input, init) => {
+    assert.equal(init?.method ?? 'GET', 'GET');
+    if (!String(input).includes('goal-acceptance')) return Response.json({ ok: true, actions: [] });
+    return Response.json({
+      ok: true, goal_id: goalId, provider_revision: ++reads === 1 ? '  ' : 'sqlite:current',
+      goal_acceptance_contract: { outcome_requirements: { outcomes: [
+        { id: 'print', objective: 'Print', requirements: [{ id: 'export', description: 'Open export', status: 'accepted' }] },
+      ] } },
+    });
+  };
+  try {
+    await act(async () => { view = create(<GoalAcceptance token={undefined} goal={goal} />); });
+    const rows = (id: string) => view!.root.findAllByProps({ 'data-testid': id });
+    assert.equal(rows('bootstrap-acceptance-tree-btn').length, 0);
+    assert.equal(rows('goal-outcome-web').length, 1);
+    const alert = view!.root.findByProps({ role: 'alert' });
+    await act(async () => alert.findByType('button').props.onClick());
+    assert.equal(reads, 2);
+    assert.equal(rows('goal-outcome-web').length, 0);
+    assert.equal(rows('goal-outcome-print').length, 1);
+    assert.equal(rows('bootstrap-acceptance-tree-btn').length, 1);
+    assert.equal(view!.root.findAllByProps({ role: 'alert' }).length, 0);
+  } finally {
+    await act(async () => view?.unmount());
+    globalThis.fetch = original;
+  }
+});
+
+test('ambiguous outcome or requirement IDs cannot focus an arbitrary copy', () => {
+  const [web, print] = example().contract.outcomes;
+  const focus = { outcomeId: web.id, requirementId: web.requirements[0].id };
+  const render = (outcomes: typeof web[]) => renderToStaticMarkup(
+    <GoalOutcomesTree outcomes={outcomes} focusRequirement={focus} />,
+  );
+  const marked = /class="goal-outcome-req"[^>]*tabindex="-1"/i;
+  assert.match(render([print, web]), marked);
+  assert.doesNotMatch(render([print, web, { ...web }]), marked);
+  assert.doesNotMatch(render([print, { ...web, requirements: [...web.requirements, { ...web.requirements[0] }] }]), marked);
+});

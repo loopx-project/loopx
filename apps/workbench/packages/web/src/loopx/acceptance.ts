@@ -540,6 +540,7 @@ const ACCEPTANCE = '/api/loopx/api/chat/goal-acceptance';
 
 function parseReadback(goalId: string, raw: Record<string, unknown>): Readback {
   if (raw.ok !== true || typeof raw.provider_revision !== 'string' || raw.goal_id !== goalId) throw new ActionError(502, 'acceptance_source_changed', 'Acceptance answered for another Goal');
+  if (!raw.provider_revision.trim()) throw new ActionError(502, 'acceptance_source_changed', 'Missing acceptance revision');
   const mountedVerifyTree = parseMountedVerifyTree(raw.mounted_verify_tree);
   return {
     goalId,

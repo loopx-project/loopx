@@ -896,9 +896,19 @@ for (const change of ['same', 'removed', 'duplicate', 'previous', 'blank', 'deni
           assert.equal(view.root.findAllByProps({ 'data-testid': 'return-to-linked-task' }).length, 0);
           const message = view.root.findByProps({ 'data-testid': 'outcome-link-missing' });
           assert.equal(message.props.tabIndex, -1);
-          if (change === 'denied' || change === 'other-goal') {
+          // An unversioned response cannot establish that the task link is missing.
+          if (change === 'denied' || change === 'other-goal' || change === 'blank') {
             assert.equal(message.props.role, 'alert');
-            assert.equal(message.findByType('button').children.join(''), t('common.retry'));
+            const retry = message.findByType('button');
+            assert.equal(retry.children.join(''), t('common.retry'));
+            if (change === 'blank') {
+              returning = false;
+              await act(async () => retry.props.onClick());
+              assert.equal(taskReads, 1);
+              assert.equal(view.root.findAllByProps({ 'data-testid': 'outcome-link-missing' }).length, 0);
+              const target = view.root.findByProps({ 'data-linked-outcome-focus': true });
+              assert.equal(target.parent!.props['data-testid'], 'goal-outcome-launch');
+            }
           } else {
             assert.equal(message.props.role, 'status');
             assert.equal(message.findAllByType('button').length, 0);
