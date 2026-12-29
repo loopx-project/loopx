@@ -2911,3 +2911,29 @@ test('auto_short reopens a clipped diagnostic through the real pinned provider o
     assert.doesNotMatch(text, /future/);
   } finally { await h.close(); }
 });
+
+test('the adapter receives the same frozen boundary for both fork anchor and auto_short evidence', async () => {
+  const h = await makeControllerHarness();
+  try {
+    const { store, manager, loopx } = h;
+    h.bindGoalMain('origin', 'goal', 'Build');
+    loopx.bindings.update('origin', { goalInstanceId: 'life' });
+    store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true, promptMode: 'auto_short' });
+    appendTurnEvents(store, 'origin', 'trusted', { ask: 'build', answer: 'known result' });
+    const child = (await manager.forkThread('origin', { lightweight: true, forkKind: 'handoff' })).id;
+    appendTurnEvents(store, 'origin', 'late', { ask: 'future question', answer: 'future answer' });
+    loopx.bindings.set(child, { ...loopx.binding('origin')! });
+    const todos = { items: [], total: 0, open: 0, complete: true };
+    Object.assign(loopx.states, { get: async () => ({ title: 'Example', status: 'active', agentTodos: todos, userTodos: todos }) });
+    let delivered = '';
+    h.adapters.get('pi')!.start = async () => ({
+      agentSessionId: 'example', async cancel() {}, async close() {},
+      async prompt(input) { delivered = input.text; return { stopReason: 'end_turn' }; },
+    });
+    await manager.startTurn(child, { text: 'Check the build', fromUser: true });
+    for (let n = 0; n < 100 && !delivered; n++) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.match(delivered, /trusted:turn/);
+    assert.match(delivered, /kind="fork-anchor"[\s\S]*known result/);
+    assert.doesNotMatch(delivered, /future question|future answer/);
+  } finally { await h.close(); }
+});

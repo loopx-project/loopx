@@ -407,12 +407,9 @@ export class ContextReferences {
         const source = this.manager.loopx?.binding(previous);
         if (!source || source.goalMissing || source.goalId !== goalId || source.goalInstanceId !== goalInstanceId ||
             (source.basis !== 'workbench' && source.basis !== 'core')) return [];
-        const edge = this.store.db.prepare(`SELECT data->>'$.forkedFrom' AS source, data->>'$.sourceUpperSeq' AS ceiling
-          FROM events WHERE thread_id=? AND type='thread.updated' AND turn_id IS NULL
-            AND data->>'$.forkedFrom' IS NOT NULL ORDER BY seq LIMIT 1`).get(owner);
-        if (edge?.source !== previous || typeof edge.ceiling !== 'number' ||
-            !Number.isSafeInteger(edge.ceiling) || edge.ceiling <= 0) return [];
-        maxSeq = edge.ceiling;
+        const ceiling = this.forkCeiling(owner, previous);
+        if (!ceiling) return [];
+        maxSeq = ceiling;
         id = previous;
       } else {
         if (!this.repeatedFailure(owner)) return [];
@@ -430,6 +427,20 @@ export class ContextReferences {
       // Missing optional ledgers or unavailable history must not block a normal turn.
       return [];
     }
+  }
+
+  /** Reuse the same creation boundary for the ordinary fork anchor and the optional evidence. */
+  forkCeiling(owner: string, previous: string): number | undefined {
+    const edge = this.store.db.prepare(`SELECT data->>'$.forkedFrom' AS source, data->>'$.sourceUpperSeq' AS ceiling
+      FROM events WHERE thread_id=? AND type='thread.updated' AND turn_id IS NULL
+        AND data->>'$.forkedFrom' IS NOT NULL ORDER BY seq LIMIT 1`).get(owner);
+    if (edge?.source !== previous || edge.ceiling == null) return undefined;
+    const ceiling = edge.ceiling;
+    if (typeof ceiling !== 'number' || !Number.isSafeInteger(ceiling) || ceiling < 0 ||
+        this.store.history.latest(previous) < ceiling || this.store.db.prepare(
+          "SELECT 1 FROM events WHERE thread_id=? AND seq>? AND type='thread.historyChanged' LIMIT 1"
+        ).get(previous, ceiling)) return 0;
+    return ceiling;
   }
 
   private repeatedFailure(owner: string): boolean {

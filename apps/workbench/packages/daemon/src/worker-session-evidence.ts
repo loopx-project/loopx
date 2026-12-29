@@ -34,7 +34,7 @@ export function selectEvidence<T extends Row>(question: string, page: readonly T
     if (/\b(revert(?:ed)?|rollback|restored|revoked|retry|rerun|backout)\b/i.test(text)) score += 4;
     if (row.has_error || /\b(assert|assertionerror|failed|failure|error)\b/i.test(text)) score += 3;
     if (/^[+-]\s/.test(text)) score += 4;
-    if (/assertionerror:|(?:^|\s)assert\s/i.test(text)) score += 6;
+    if (/assertionerror:|^E\s+assert\s/i.test(text)) score += 6;
     return score;
   });
 

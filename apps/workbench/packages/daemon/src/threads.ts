@@ -3928,10 +3928,11 @@ export class ThreadManager {
       && Boolean(thread.forkedFrom) && !thread.agentSessionId
       && this.store.listEventsOfType(threadId, 'turn.started').length === 0;
     const forkSource = isFreshLightFork ? this.store.getThread(thread.forkedFrom!) : null;
+    const ceiling = forkSource ? this.references.forkCeiling(threadId, forkSource.id) : undefined;
     const anchorBlock = forkSource
       ? buildForkAnchor(
           { id: forkSource.id, title: forkSource.title, cwd: forkSource.cwd, worktree: forkSource.worktree },
-          this.store.listEvents(forkSource.id, 0, -1),
+          this.store.listEvents(forkSource.id, 0, -1, ceiling),
         )
       : null;
     const withAnchor = anchorBlock && gate('fork-anchor', anchorBlock) ? (withForks ? `${withForks}\n\n${anchorBlock}` : anchorBlock) : withForks;
