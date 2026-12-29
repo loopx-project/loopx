@@ -489,11 +489,12 @@ def test_scoped_monitor_handle_excludes_peer_only_fallback() -> None:
 
 def test_summary_reuse_expires_on_time_change_or_new_facts(monkeypatch: pytest.MonkeyPatch) -> None:
     from datetime import datetime, timezone
+    from loopx.control_plane.scheduler.external_evidence_observation import projected_monitor_handle
 
     clock = 10
     monkeypatch.setattr(todo_summary_semantics.monitor_todo, "now_utc", lambda: datetime.fromtimestamp(clock, timezone.utc))
     row = {
-        "task_class": TODO_TASK_CLASS_MONITOR, "status": "open", "text": "Observe",
+        "task_class": TODO_TASK_CLASS_MONITOR, "status": "open", "text": "Observe", "target_key": "github_pr:42",
         "next_due_at": "1970-01-01T00:00:12Z", "expires_at": "1970-01-01T00:00:14Z",
     }
     source = {"monitor_open_items": [row], "open_count": 1}
@@ -506,8 +507,11 @@ def test_summary_reuse_expires_on_time_change_or_new_facts(monkeypatch: pytest.M
     assert second.counts["monitor_due"] == 0 and second.monitors[0] is copy
     clock = 12
     assert read_todo_summary(source).due == [row]
+    handle = projected_monitor_handle(source)
+    assert handle is not None and handle["target_key"] == "github_pr:42"
     clock = 14
     assert not read_todo_summary(source).due
+    assert projected_monitor_handle(source) is None
     clock = 13
     assert read_todo_summary(source).due == [row]
     row["status"] = "blocked"

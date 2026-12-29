@@ -699,6 +699,8 @@ def build_turn_settlement_callbacks(
     Callable[..., None],
 ]:
     """Build spend, scheduler, and heartbeat-receipt callbacks bound to turn_run_once seams."""
+    from ..control_plane.goals.turn_publication import publication_constraints
+
     # A later native Turn may already have settled when this one is repaired.
     # Bind the admission and debit to the original work even on an explicit retry.
     work = settlement_identity
@@ -742,6 +744,7 @@ def build_turn_settlement_callbacks(
                 debit_source = host_source
         spent: dict[str, object] = run_once_module.spend_quota_slot(
             current_status(),
+            **publication_constraints(),
             goal_id=args.goal_id,
             slots=1,
             execute=True,

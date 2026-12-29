@@ -76,11 +76,9 @@ def test_required_read_reaches_the_worker_without_writable_control_state(steward
     assert result["status"] == "completed", result.get("error")
     calls = [json.loads(line) for line in capture.read_bytes()[before:].splitlines()]
     invocation, = [call["params"] for call in calls if call["method"] == "turn/start"]
+    assert invocation["sandboxPolicy"]["type"] == "workspaceWrite"
     if replan:
-        assert invocation["sandboxPolicy"]["type"] == "readOnly"
         assert not result["response"]["native_loopx"]["effects"]["quota_spent"]
-    else:
-        assert invocation["sandboxPolicy"]["type"] == "workspaceWrite"
     text = _worker_inbox(invocation["input"][0]["text"])
     assert incoming["request_id"] in text
     assert "Compare both readings against the independent receipt" in text

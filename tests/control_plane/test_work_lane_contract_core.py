@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import os
 
 import pytest
 
+from loopx.control_plane.scheduler import monitor_todo
+from loopx.control_plane.todos import quota_selection
 from loopx.control_plane.testing.quota_fixtures import quota_status_payload
 from loopx.control_plane.quota.selected_todo_projection import (
     selected_todo_projection,
@@ -164,6 +167,32 @@ def test_future_monitor_cannot_hide_executable_advancement(priority: str) -> Non
     assert channel["delivery_allowed"] is True
     assert channel["quiet_noop_allowed"] is False
     assert guard["scheduler_hint"]["cadence_class"] == "active_work"
+
+
+@pytest.mark.parametrize("watch_only", [False, True])
+def test_monitor_expiring_between_selection_and_lane_read_cannot_route_work(monkeypatch, watch_only):
+    selected_at = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    expires = selected_at + timedelta(seconds=1)
+    monkeypatch.setattr(quota_selection, "now_utc", lambda: selected_at)
+    items = _monitor_and_advancement()
+    items[0].update(todo_id="todo_expiring", watch_only=watch_only, expires_at=expires.isoformat())
+    items[1]["todo_id"] = "todo_delivery"
+
+    def guard(at):
+        monkeypatch.setattr(monitor_todo, "now_utc", lambda: at)
+        return build_quota_should_run(
+            _status(agent_todo_items=items), goal_id=GOAL_ID, turn_instance_id="turn-expiry",
+        )
+
+    before = guard(selected_at)["work_lane_contract"]
+    selected = before["auxiliary_monitor_poll"] if watch_only else before
+    assert selected["selected_todo_id"] == "todo_expiring"
+    expired = guard(expires)
+    lane = expired["work_lane_contract"]
+    assert lane["lane"] == "advancement_task"
+    assert "auxiliary_monitor_poll" not in lane
+    assert "auxiliary_monitor_poll" not in expired["interaction_contract"]["cli_channel"]
+    assert expired["recommended_action"] == items[1]["text"]
 
 
 def test_due_monitor_preempts_lower_priority_advancement() -> None:

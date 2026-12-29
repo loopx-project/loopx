@@ -863,7 +863,16 @@ def test_release_branch_freezes_once_and_checks_each_backport(tmp_path):
         return git("rev-parse", "HEAD")
 
     git("init", "-q", "-b", "main")
+    common = commit("source", "original")
+    git("switch", "-qc", "stable")
+    commit("source", "intermediate")
+    stable = commit("source", "base")
+    git("switch", "-q", "main")
     base = commit("source", "base")
+    # Matching files and a stale tracking ref cannot prove fast-forward ancestry.
+    assert git("rev-parse", "stable^{tree}") == git("rev-parse", "main^{tree}")
+    git("update-ref", "refs/remotes/origin/stable", common)
+    stable_reads = []
     ref = "refs/heads/codex/release-v1.2.3"
     remote = {}
     writes = []
@@ -876,6 +885,9 @@ def test_release_branch_freezes_once_and_checks_each_backport(tmp_path):
             writes.append(base)
             remote[ref] = base
             return b"{}"
+        if args[1] == "repos/owner/repo/git/ref/heads/stable":
+            stable_reads.append(stable)
+            return stable.encode()
         if args[1] == "repos/owner/repo/git/ref/heads/main":
             return git("rev-parse", "main").encode()
         if args[1] == "repos/owner/repo/git/matching-refs/heads/codex/release-v1.2.3":
@@ -891,6 +903,12 @@ def test_release_branch_freezes_once_and_checks_each_backport(tmp_path):
         remote[ref + "-other"] = base
         with pytest.raises(owner.ReleaseArtifactError, match="must point"):
             check()
+        with pytest.raises(owner.ReleaseArtifactError, match="stable"):
+            check(freeze=base)
+        assert not writes and ref not in remote
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+            "-c", "commit.gpgsign=false", "merge", "--no-ff", "-qm", "retain stable history", "stable")
+        base = git("rev-parse", "HEAD")
         assert check(freeze=base)["candidate"] == base
         git("switch", "-qc", "release")
         git("switch", "-q", "main")
@@ -917,6 +935,7 @@ def test_release_branch_freezes_once_and_checks_each_backport(tmp_path):
             check(tagged=True)
         assert git("rev-parse", "HEAD") == fix and git("rev-parse", "main") == main
         assert writes == [base]
+        assert stable_reads == [stable, stable]
 
 
 def test_branch_permission_failure_blocks_release_creation(tmp_path):
