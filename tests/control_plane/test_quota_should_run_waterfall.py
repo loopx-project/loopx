@@ -252,14 +252,11 @@ def test_quota_should_run_recovers_from_stale_canonical_source_mutation(
         registry, runtime = _write_waterfall_goal(tmp_path, provider=provider)
 
         orig_builder = live_decision.build_live_quota_should_run_decision
-        observed_flags: list[bool] = []
-        mutated = False
+        reads: list[dict[str, object]] = []
 
         def wrap_builder(status_payload: dict[str, object], **kwargs: object) -> dict[str, object]:
-            nonlocal mutated
-            observed_flags.append(bool(kwargs.get("reuse_fresh_canonical_snapshot", False)))
-            if not mutated:
-                mutated = True
+            reads.append(status_payload)
+            if len(reads) == 1:
                 claim_canonical_todo_if_promoted(
                     registry_path=registry,
                     runtime_root=runtime,
@@ -272,32 +269,16 @@ def test_quota_should_run_recovers_from_stale_canonical_source_mutation(
                     task_lease_idempotency_key="stale-retry-lease-1",
                     task_lease_expected_version=0,
                 )
-                return orig_builder(status_payload, **kwargs)
             return orig_builder(status_payload, **kwargs)
 
         from loopx.cli_commands import quota as quota_cmd
 
         monkeypatch.setattr(quota_cmd, "build_live_quota_should_run_decision", wrap_builder)
-        capsys.readouterr()
-        code = main(
-            [
-                "--registry",
-                str(registry),
-                "--runtime-root",
-                str(runtime),
-                "--format",
-                "json",
-                "quota",
-                "should-run",
-                "--goal-id",
-                GOAL_ID,
-                "--agent-id",
-                AGENT_ID,
-                "--dry-run",
-            ]
-        )
-        assert code == 0
-        assert observed_flags == [True, False]
+        code, payload, calls = _run_should_run_cli(registry, runtime, capsys, monkeypatch)
+        assert code == 0 and payload["ok"] is True
+        assert len(reads) == 2 and reads[0] is not reads[1]
+        assert calls.count(("todo.quota_planning.project", "todo_quota_planning_batch_v0")) == 2
+        assert ("todo.read", "quota_projection") not in calls
     finally:
         if provider == "sqlite":
             restart_effect_runtime()

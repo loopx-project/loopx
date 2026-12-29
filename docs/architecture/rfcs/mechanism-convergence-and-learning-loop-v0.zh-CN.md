@@ -285,16 +285,24 @@ Complete Turn 来源。已保存的执行尝试和受支持的回滚继续使用
 | 已落地的职责 | 仍需保留或验证的边界 |
 | --- | --- |
 | 范围变更、派发和启动补查共用 `applyStandingGrant`。[Web 端](../../../apps/workbench/packages/web/src/loopx/supervision.ts)不再批量授权，也不从浏览器存储推断权限。 | 保留逐任务授权和跳过原因。再次启用范围可以恢复因范围关闭而撤销的授权，不能覆盖用户对单项任务的撤销。 |
-| [派发](../../../apps/workbench/packages/daemon/src/steward-dispatch.ts)通过 `StewardDispatchSupervisionHooks`（`onTaskDispatched`、`isTransientRetryEligible`）绑定常驻授权与瞬态重试计划止损保护。主会话自动唤醒中继 `MainConversationWakeRelay`（`steward-main-wake.ts`）已彻底退役；子任务进展静默落盘至 SQLite、`StewardInbox` 与 `loopx-context main-tasks`（仅保留前端对历史存量 `child-task-report` 记录的只读时间线渲染兼容）。 | 自动重试和保存待核记录前均重查宿主授权与父会话原 Goal 实例。本机 30 秒督办定时器在 SQLite 状态与到期重试无变化时以 O(1) 静默短路。 |
+| [派发](../../../apps/workbench/packages/daemon/src/steward-dispatch.ts)通过 `StewardDispatchSupervisionHooks`（`onTaskDispatched`、`isTransientRetryEligible`）绑定常驻授权与瞬态重试计划止损保护。主会话自动唤醒中继 `MainConversationWakeRelay`（`steward-main-wake.ts`）已彻底退役；子任务进展静默落盘至 SQLite、`StewardInbox` 与 `loopx-context main-tasks`（仅保留前端对历史存量 `child-task-report` 记录的只读时间线渲染兼容）。 | 自动重试前重查宿主授权与父会话原 Goal 实例。本机 30 秒督办定时器在 SQLite 状态与到期重试无变化时以 O(1) 静默短路。 |
 | 按父会话定时汇总的路径已移除。普通会话仍用 `inspectTurn`、`detectNoProgressLoop` 和 `parseWorkerCloseout` 检查运行状态。 | 两种管家触发方式仍需在同一批已核实委派上对照[委派观察](../../../loopx/control_plane/collaboration/steward_monitor_presets.ts)的 `evaluateDelegationObservation`，核对遗漏、重复提醒和额外调用。 |
-| Goal 接管的线程由原执行链驱动。普通会话的巡检和未指定结论的查询共用 `observeReport`。执行方自述、缺项、空回复和 Git 状态只作为待核证据，已有决定仍可读回。[收件箱](../../../apps/workbench/packages/daemon/src/steward-inbox.ts)展示问题、告警和评审结果。 | 只有用户或获授权的管家显式提交验收或返工决定，`reviewTask` 才执行。保留两轮返工上限与用户明确再次打回的入口。返工轮次和回执随新一轮启动事务一起提交。普通任务与 Core 原委派的关联仍需验证。 |
+| Goal 接管的线程由原执行链驱动。本地恢复巡检不调用 Git，也不创建评审记录。关闭恢复后，`steward_task_list` 仍可读取普通任务本轮报告。只有显式请求评审且未指定结论时才调用 `observeReport`。执行方自述、缺项、空回复和 Git 状态只作为待核证据，已有决定仍可读回。[收件箱](../../../apps/workbench/packages/daemon/src/steward-inbox.ts)展示问题、告警和评审结果。 | 只有用户或获授权的管家显式提交验收或返工决定，`reviewTask` 才执行。保留两轮返工上限与用户明确再次打回的入口。返工轮次和回执随新一轮启动事务一起提交。关联任务按原始委派和当前修订号读取。 |
 
 **切换边界。** 管家的观察范围与宿主的操作授权分开保存。开启 Monitor 不得自动授予重试或返工权限。
 沿原派发记录核对委派 ID、版本、任务、Turn 和回传目标。向管家提供所需的状态和证据引用，
 不复制会话全文。若两个入口同时要求返工，执行方按同一任务、Turn 和评审轮次只受理一次。
 结果未知时先查原回执。Workbench 的临时错误恢复仍遵守认证失效和额度耗尽时的暂停条件。
 
-**切换前的候选验证。** 以下三条路径分别验证，尚未把 Workbench 派发与 Core 的原始委派逐条关联。
+**原会话回传。** 注册执行方统一使用 Core 的 `context_handoff`、接收方收件箱和原回传队列。
+如需另做本地辅助工作，私有管家可在原会话调用 `steward_session_handoff`，
+传入 `mode=spawn`、`delegation_goal_id`、`delegation_request_id` 和
+`delegation_revision`。Core 核对来源会话与当前回执，每个修订只关联一个本地辅助任务。
+用后三个字段调用 `steward_task_list`，可同时查到本地回合、Core 投递和结果回执。
+首次响应丢失时，系统只读回一次原任务。读取不可用时，结果仍未知。
+只有 Core 记录接收方结果是否送达。辅助证据不会触发验收，也不能改变回传对象。普通会话无需创建 Goal。
+
+**各路径的早期验证。**
 
 | 问题 | 观察结果 | 限制 |
 | --- | --- | --- |

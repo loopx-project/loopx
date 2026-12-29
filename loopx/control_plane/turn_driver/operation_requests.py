@@ -10,11 +10,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
-import math
 from pathlib import Path
 from typing import Any, Mapping
 
 from loopx.control_plane.content_digest import BARE_SHA256_PATTERN
+from .strict_json import strict_object
 
 
 def request_reference_instruction(configured: bool) -> str:
@@ -26,26 +26,6 @@ def request_reference_instruction(configured: bool) -> str:
         'Do not copy or rewrite its terms. The locator grants no approval or effect; '
         'inspect the canonical proposal to read its terms. Unknown or expired requests stay refused.'
     )
-
-
-def _object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate frozen request key")
-        result[key] = value
-    return result
-
-
-def _constant(_value: str) -> None:
-    raise ValueError("non-finite frozen request value")
-
-
-def _finite_float(value: str) -> float:
-    number = float(value)
-    if not math.isfinite(number):
-        raise ValueError("non-finite frozen request value")
-    return number
 
 
 @dataclass(frozen=True)
@@ -62,9 +42,8 @@ class OperationRequestSource:
             raise ValueError("frozen operation request is unavailable") from exc
         if len(raw) > 262144 or hashlib.sha256(raw).hexdigest() != self.sha256:
             raise ValueError("frozen operation request content changed")
-        value = json.loads(raw.decode("utf-8"), object_pairs_hook=_object,
-                           parse_constant=_constant, parse_float=_finite_float)
-        if not isinstance(value, dict) or value.get("action_kind") != "operation.execute":
+        value = strict_object(raw.decode("utf-8"))
+        if value.get("action_kind") != "operation.execute":
             raise ValueError("frozen request must describe one typed operation")
         return value
 

@@ -237,6 +237,26 @@ test("session.reserve_outcome_request preserves >53-bit ints and detects conflic
   });
 });
 
+test("interleaved sessions decode an unchanged return journal only once", async (t) => {
+  await withTempRuntime(async (root) => {
+    for (const session_id of ["origin", "other"]) {
+      await createManagedSession(root, { session_id });
+      await transactChatStore({
+        op: "session.append_message", runtime_root: root, session_id, role: "agent", text: session_id,
+      });
+    }
+    const original = (await readFile(messagesPath(chatStorePaths(root), "origin"), "utf8")).trim();
+    const decode = t.mock.method(TextDecoder.prototype, "decode");
+    for (const session_id of ["origin", "other", "origin"]) {
+      const result = await transactChatStore({
+        op: "session.messages", runtime_root: root, session_id, strict: true,
+      });
+      assert.equal((result.messages as JsonObject[])[0]?.text, session_id);
+    }
+    assert.equal(decode.mock.calls.filter(call => call.result === original).length, 1);
+  });
+});
+
 test("messages: append, idempotent replay, >53-bit conflict, read_history_message, cache", async () => {
   await withTempRuntime(async (root) => {
     await createManagedSession(root, { session_id: "sess-msg" });

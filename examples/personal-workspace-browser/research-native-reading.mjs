@@ -11,6 +11,7 @@ import { legacyDashboardPath } from "../legacy-dashboard-paths.mjs";
 // values protect role identity: a highlighted best is never invented retention.
 export const researchNativeReadingScenario = {
   id: "research-native-reading",
+  requiresBackendReadback: true,
   async run({browser, collectCoverage}) {
     const seriesValues = Array.from({length: 25}, (_, i) => i === 5 ? null : 7);
     const cases = [
@@ -99,7 +100,8 @@ export const researchNativeReadingScenario = {
         return a;
       });
       const path = resolve(root, "cases.json");
-      await writeFile(path, JSON.stringify(fixture));
+      const payload = JSON.stringify(fixture);
+      await writeFile(path, payload);
       // Same public synthetic data for reproducible before/after inspection.
       await writeFile(resolve(outputDir, "research-citation-reader-fixture.json"), JSON.stringify({...fixture,
         analyses: fixture.analyses.filter(a => ["command-source", "tool-shell-source"].includes(a.title))}));
@@ -134,8 +136,7 @@ export const researchNativeReadingScenario = {
       await pausedClock.evaluate(element => element.remove());
       await page.setViewportSize({width: 1280, height: 900});
       for (const c of cases) {
-        await selector.selectOption({label: c.id});
-        const selected = await selector.inputValue();
+        const [selected] = await selector.selectOption({label: c.id});
         await page.locator(`.research-progress-scope[data-pack-id="${selected}"]`).waitFor();
         await native.waitFor();
         for (const [index, key] of ["best_valid", "initial", "final_valid", "retained"].entries()) {
@@ -367,8 +368,7 @@ export const researchNativeReadingScenario = {
       await page.getByRole("button", {name: "About native measurements", exact: true}).focus();
       await page.getByRole("tooltip").waitFor({state: "visible"});
       await page.keyboard.press("Escape");
-      await selector.selectOption({label: "tool-pending-source"});
-      const selected = await selector.inputValue();
+      const [selected] = await selector.selectOption({label: "tool-pending-source"});
       await page.locator(`.research-progress-scope[data-pack-id="${selected}"]`).waitFor();
       await page.getByRole("region", {name: "Native measurements", exact: true}).locator('[data-native-point="retained"]').getByRole("button").click();
       const originalPanel = page.getByRole("region", {name: "Cited original", exact: true});
@@ -376,11 +376,15 @@ export const researchNativeReadingScenario = {
       await originalPanel.getByText("No exit code yet", {exact: true}).waitFor();
       await originalPanel.getByText("Complete raw record", {exact: true}).waitFor();
       await originalPanel.press("Escape");
-      const readback = await (await page.request.get(`${owner.base}/fixture/readback`)).json();
+      const response = await page.request.get(`${owner.base}/fixture/readback`);
+      assert.equal(response.status(), 200);
+      const readback = await response.json();
+      assert.equal(readback.ok, true);
+      assert.equal(readback.fixtures[fixture.goal_id], createHash("sha256").update(payload).digest("hex"));
       assert.equal(readback.source_unchanged, true);
       assert.equal(readback.mutation_attempts, 0);
       assert.deepEqual(errors, []);
-      return {coverageEntries: collectCoverage ? await page.coverage.stopJSCoverage() : [],
+      return {backendReadbackVerified: true, coverageEntries: collectCoverage ? await page.coverage.stopJSCoverage() : [],
         note: "real-owner native roles and citations; literal command output, failure/empty/long text, raw preservation, unknown/malformed fallback, exact focus return, desktop/390 and Chinese/English; no mutation"};
     } finally {
       await page?.close();

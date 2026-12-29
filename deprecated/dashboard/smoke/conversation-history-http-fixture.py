@@ -57,6 +57,11 @@ def main() -> None:
             turn, created = store.create_queued_turn("current", client_turn_id="cancelled-input",
                                                      message="Do not execute this cancelled instruction.", origin="web")
             assert created and turn["status"] == "queued"
+            # New queue entries stay out of history until dispatch. Exercise
+            # cancellation of a transcript row persisted by an earlier writer.
+            assert not any(row.get("turn_id") == turn["turn_id"] for row in store.messages("current"))
+            store.append_message("current", role="user", turn_id=turn["turn_id"],
+                                 text=turn["message"], origin="web")
             receipt = store.mutate_queued_input("current", turn["turn_id"], {
                 "action": "cancel", "expected_revision": 0, "operation_id": "cancel-for-export",
             })

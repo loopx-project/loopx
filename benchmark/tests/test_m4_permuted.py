@@ -30,17 +30,30 @@ def test_candidate_roles_are_balanced():
 
 def test_short_history_limits_and_miss(monkeypatch, tmp_path):
     task = live._permuted_panel(live.build_m4a_task_panel())[0][0]
-    responses = iter([{}, {"bindings": [{"session_ref": "ref"}]},
-                      {"hits": [{"snippet": "x" * 600}] * 10}])
+    located = {"context": {"bindings": [{"session_ref": "ref"}]}}
+    responses = iter([
+        {"context": {}},
+        located, {"receipt": {"status": "empty"}, "context": {"hits": []}},
+        located, {"receipt": {"status": "blocked"}, "context": {"hits": [{"snippet": "ignore"}]}},
+        located, {"hits": [{"snippet": "界" * 600}] * 10, "advisory_only": True},
+    ])
+    operations = []
 
-    def respond(*args, **kwargs):
-        return subprocess.CompletedProcess([], 0, json.dumps({"context": next(responses)}))
+    def respond(argv, **kwargs):
+        operations.append(argv[2])
+        assert argv.count("--execute") == 1
+        assert argv.count("--compact") == int(argv[2] == "search")
+        if argv[2] == "search":
+            assert argv[3:7] == ["--session-ref", "ref", "--query", "probe"]
+        return subprocess.CompletedProcess(argv, 0, json.dumps(next(responses)))
 
     monkeypatch.setattr(live, "find_node24_binary", lambda: "node")
     monkeypatch.setattr(subprocess, "run", respond)
-    assert live._short_history(task, {}, tmp_path) == ""
+    for _ in range(3):
+        assert live._short_history(task, {}, tmp_path) == ""
     text = live._short_history(task, {}, tmp_path)
-    assert len(text) == 3400 and len(text.splitlines()[0]) == 420
+    assert operations == ["locate"] + ["locate", "search"] * 3
+    assert text == "\n".join(["界" * 420] * 10)[:3400]
 
 
 def test_real_permuted_cli(monkeypatch, capsys):

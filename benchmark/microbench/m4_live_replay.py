@@ -456,13 +456,14 @@ def _short_history(task: LiveM4DecisionPoint, env: Mapping[str, str], cwd: Path)
             cwd=cwd, env={"PATH": os.environ["PATH"], "LOOPX_NODE_BIN": find_node24_binary(), **env},
             capture_output=True, text=True, timeout=15, check=True,
         )
-        return json.loads(result.stdout)["context"]
+        return json.loads(result.stdout)
 
-    located = session("locate", "--scope", task.scope_kind, "--request-id", task.request_id)
+    located = session("locate", "--scope", task.scope_kind, "--request-id", task.request_id)["context"]
     bindings = located.get("bindings", [])
     if not bindings:
         return ""
-    search = session("search", "--session-ref", bindings[0]["session_ref"], "--query", "probe")
+    search = session("search", "--session-ref", bindings[0]["session_ref"], "--query", "probe", "--compact")
+    # Only completed compact searches expose top-level hits. Never inject diagnostic envelopes.
     return "\n".join(hit["snippet"][:420] for hit in search.get("hits", []))[:3400]
 
 

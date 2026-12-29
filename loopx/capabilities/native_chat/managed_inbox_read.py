@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from functools import partial
-import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -16,6 +15,8 @@ from ...control_plane.collaboration.goal_instance_scope import (
     observe_collaboration_goal,
 )
 from ...control_plane.collaboration.peers import read_inbox
+from ...control_plane.runtime.effect_client_errors import EffectRuntimeRejected
+from ...control_plane.turn_driver.strict_json import strict_decoder
 from ..manager_context.inbox_delivery import InboxOpening, read_pages as _read_pages
 from .steward_turn_common import as_mapping
 
@@ -32,6 +33,30 @@ def _requires_attention_read(authority: Mapping[str, object]) -> bool:
         and item.get("ordering") == "before_work"
         for item in reads
     )
+
+
+def _final_proposal(text: str) -> dict[str, Any] | None:
+    """Accept a whole reply or one final Turn after progress messages, never a repaired fragment."""
+    body = text.strip()
+    decoder = strict_decoder()
+    offset = 0
+    while (start := body.find("{", offset)) >= 0:
+        prefix = body[offset:start]
+        fenced = prefix.endswith("```json\n")
+        prefix = prefix.removesuffix("```json\n").rstrip()
+        if any(mark in prefix for mark in '[]}"`') or prefix.endswith((":", "：", ",")):
+            return None
+        obj, end = decoder.raw_decode(body, start)
+        if not isinstance(obj, dict):
+            return None
+        if fenced:
+            return obj if body[end:].strip() == "```" and "\n" in body[end:] else None
+        if end == len(body):
+            return obj if not start or isinstance(obj.get("result_kind"), str) else None
+        if not start or obj.keys() & {"result_kind", "inbox_actions", "inbox_read"}:
+            return None
+        offset = end
+    return None
 
 
 class ManagedInbox:
@@ -153,25 +178,15 @@ class ManagedInbox:
     def propose(self, raw: str, key: str) -> None:
         # Task recovery may repair a malformed answer. Corrections or quoted
         # examples must never become receiver instructions.
-        def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-            result = dict(pairs)
-            if len(result) != len(pairs):
-                raise ValueError("duplicate fields")
-            return result
-
-        def invalid_number(_: str) -> None:
-            raise ValueError("invalid JSON number")
-
         self.actions = self.turn_key = self.kind = None
         self.confirmed = False
-        body = raw.strip()
-        if body.startswith("```json\n") and body.endswith("\n```"):
-            body = body[8:-4]
+        if not self.has_offers:
+            return
         try:
-            candidate = json.loads(body, object_pairs_hook=unique, parse_constant=invalid_number)
+            candidate = _final_proposal(raw)
         except (ValueError, RecursionError):
             return
-        if isinstance(candidate, dict) and self.has_offers:
+        if candidate is not None:
             self.confirmed = bool(self.read_confirmation and candidate.get("inbox_read") == self.read_confirmation)
             self.turn_key = key
             self.kind = candidate.get("result_kind")
@@ -180,7 +195,7 @@ class ManagedInbox:
     def apply(
         self, result: Mapping[str, object], actor: Mapping[str, object], *,
         registry_path: Path, runtime_root: Path, recheck: Callable[[], None],
-    ) -> dict[str, int] | None:
+    ) -> dict[str, Any] | None:
         """Inbox failure cannot invalidate a committed Task or cause host redispatch."""
         from ...control_plane.effect_runtime import effect_runtime_result
 
@@ -193,6 +208,7 @@ class ManagedInbox:
                 or result.get("replayed") is True or result.get("ok") is not True or result.get("result_kind") != self.kind
                 or as_mapping(result.get("effects")).get("host_invoked") is not True or not (accepted or waiting)):
             return None
+        summary = {"decisions": 0, "linked": 0, "queued": 0, "unconfirmed": 0}
         if self.deferred_supply and self.items:
             from ...control_plane.collaboration.inbox import record_read
 
@@ -207,7 +223,7 @@ class ManagedInbox:
                     for start in range(0, len(rows), 20):
                         record_read(runtime_root, rows[start:start + 20], scope=scope)
             except (KeyError, OSError, RuntimeError, ValueError, TypeError):
-                return {"decisions": 0, "linked": 0, "queued": 0, "unconfirmed": 1}
+                return {**summary, "unconfirmed": 1, "reason": "read_receipt_failed"}
         if self.confirmed and self.confirm_read:
             try:
                 recheck()
@@ -216,7 +232,6 @@ class ManagedInbox:
                 pass  # Return the full rows on the next read.
         if not self.actions:
             return None
-        summary = {"decisions": 0, "linked": 0, "queued": 0, "unconfirmed": 0}
         try:
             plan = effect_runtime_result("collaboration.result.plan_receiver_actions", {
                 "actions": self.actions, "delivered": list(self.items.values()),
@@ -224,8 +239,11 @@ class ManagedInbox:
                 "peer_returns": self.peer_returns if self.work_turn_key == self.turn_key
                 and self.kind in ("validated_progress", "validated_completion") else [],
             })
+        except EffectRuntimeRejected as exc:
+            # Only the planner's typed rejection is public. Never interpret exception text.
+            return {**summary, "unconfirmed": 1, "reason": exc.diagnostic_code}
         except (RuntimeError, ValueError, TypeError, OSError):
-            return {**summary, "unconfirmed": 1}
+            return {**summary, "unconfirmed": 1, "reason": "planning_failed"}
         for action in plan["actions"]:
             try:
                 recheck()
@@ -234,7 +252,7 @@ class ManagedInbox:
                 # An earlier write may already have succeeded. The next read
                 # uses the original receipts, never an automatic blind retry.
                 summary["unconfirmed"] += 1
-        return summary
+        return {**summary, "reason": "record_failed"} if summary["unconfirmed"] else summary
 
     def _record(self, action: dict[str, Any], actor: Mapping[str, object], registry: Path,
                 root: Path, counts: dict[str, int]) -> None:

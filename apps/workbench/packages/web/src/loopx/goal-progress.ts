@@ -188,10 +188,15 @@ export function deriveGoalDistance(input: {
   tree?: AcceptanceTreeView | null;
   observation?: Observation | null;
 }): GoalDistanceSummary {
-  const { detail, goal } = input;
-  const observation = input.observation ?? goal?.acceptance ?? null;
+  const { detail } = input;
+  const goal = input.goal && input.goal.goalId === detail.goalId ? input.goal : undefined;
+  const rawObservation = input.observation ?? goal?.acceptance ?? null;
+  const observation = rawObservation && rawObservation.goalId === detail.goalId ? rawObservation : null;
   const contract = observation?.contract ?? null;
-  const tree = input.tree ?? contract?.acceptanceTree ?? null;
+  const contractTree = contract?.acceptanceTree ?? null;
+  const tree = input.tree && contractTree
+    ? (contractTree.revision > input.tree.revision ? contractTree : input.tree)
+    : (input.tree ?? contractTree);
 
   const { basis, completed, total, failedChecks, unverifiedChecks } = summarizeBasis(
     detail,

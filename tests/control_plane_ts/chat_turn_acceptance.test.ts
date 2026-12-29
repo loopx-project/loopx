@@ -495,6 +495,20 @@ test("explicit recovery dispatches only the original unstarted member input with
   assert.equal(plan.dispatch.kind, "required");
   assert.ok(Object.values(plan.writes).every(value => value === false));
 
+  const native = {origin: "native_loopx", loopx_execution: true, loopx_request_sha256: jsonDigest({work_kind: "monitor"})};
+  const watch = {...queued, request: {...queued.request, ...native}, matching_turn: {...queued.matching_turn, ...native},
+    transcript: {...queued.transcript, origin: native.origin}};
+  const carrier = {...proof, managed_member: false, background_watch: true, last_error_code: "runtime_error"};
+  const resumed = planChatTurnAcceptance({...watch, queued_resume: carrier});
+  assert.equal(resumed.kind, "accepted");
+  if (resumed.kind === "accepted") assert.ok(Object.values(resumed.writes).every(value => value === false));
+  assert.equal(planChatTurnAcceptance({...queued, queued_resume: carrier}).kind, "rejected");
+  assert.equal(planChatTurnAcceptance({...watch, queued_resume: proof}).kind, "rejected");
+  for (const change of [{background_watch: false}, {managed_member: true}, {event_count: 2}, {queued_count: 2},
+    {client_count: 2}, {execution: {...execution, first_event_at: true}}]) {
+    assert.equal(planChatTurnAcceptance({...watch, queued_resume: {...carrier, ...change}}).kind, "rejected");
+  }
+
   for (const other of [
     packet(), preparedPacket(), ...["starting", "running", "completed", "failed"].map(settledPacket),
     {...queued, active_turn: null}, {...queued, prepared_turn: {count: 2}},

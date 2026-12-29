@@ -128,10 +128,3 @@ def _first_text(*values: object, limit: int = 180) -> str | None:
 def _project_asset(status_item: Mapping[str, object]) -> Mapping[str, object]:
     asset = status_item.get("project_asset")
     return asset if isinstance(asset, Mapping) else {}
-
-
-def _interaction_channel(interaction: object, key: str) -> Mapping[str, object]:
-    if not isinstance(interaction, Mapping):
-        return {}
-    channel = interaction.get(key)
-    return channel if isinstance(channel, Mapping) else {}
