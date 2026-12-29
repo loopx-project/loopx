@@ -176,13 +176,15 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
   const [stage, setStage] = useState<GoalSurfaceStage | null>(null);
   const [current, setCurrent] = useState<GoalSurfaceStage>('explore');
   const [revision, setRevision] = useState(0);
-  const [snapshot, setSnapshot] = useState<{ refreshKey: number; actionRefreshKey?: number; load: Load } | null>(null);
+  const viewer = useMemo(() => ({}), [token]);
+  const [snapshot, setSnapshot] = useState<{ viewer: object; refreshKey: number; actionRefreshKey?: number; load: Load } | null>(null);
   const [generation, setGeneration] = useState<GoalSurfaceDocument['generation']>();
   const [agent, setAgent] = useState<string>();
   const generating = generation?.status === 'generating';
   const flight = useRef<AbortController | null>(null);
   const lastEvent = useRef(surfaceEvent);
-  const load = snapshot?.refreshKey === refreshKey || snapshot?.actionRefreshKey === refreshKey || generating ? snapshot?.load : null;
+  const load = snapshot?.viewer === viewer && (snapshot.refreshKey === refreshKey || snapshot.actionRefreshKey === refreshKey || generating)
+    ? snapshot.load : null;
   const [reading, setReading] = useState(false);
   const [more, setMore] = useState(false);
   const [exploring, setExploring] = useState(false);
@@ -244,7 +246,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
         setGeneration(load.kind === 'ready' ? load.document.generation : undefined);
       }
       setSnapshot(before => {
-        const last = before?.load;
+        const last = before?.viewer === viewer ? before.load : undefined;
         // Keep one distinct, validated Explore observation for local inspection only.
         if (load.kind === 'ready' && load.exploration && last?.kind === 'ready' && last.exploration
           && last.hostKey === hostKey && last.goalId === goalId && !last.unobserved && !load.unobserved) {
@@ -256,10 +258,10 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
             const previous = same ? last.previous : {
               goal: from.goal, evidence: from.evidence ?? [], metric: from.metric ?? null, loop: from.loop ?? null,
             };
-            return { refreshKey, load: { ...load, previous } };
+            return { viewer, refreshKey, load: { ...load, previous } };
           }
         }
-        return { refreshKey, load };
+        return { viewer, refreshKey, load };
       });
       setReading(false);
     };

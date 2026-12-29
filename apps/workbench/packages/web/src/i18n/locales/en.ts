@@ -6317,6 +6317,8 @@ export const en: Messages = {
   'loopx.outcomes.taskMode': 'Task',
   'loopx.outcomes.openGap': (owner: string, requirement: string) => `View requirement for ${owner}: ${requirement}`,
   'loopx.outcomes.byOwner': 'View by owner',
+  'loopx.home.memberRecords': 'Member task progress',
+  'loopx.home.recordRefs': (n: number) => `${n} evidence ${n === 1 ? 'reference' : 'references'}`,
   'loopx.outcomes.ownerTotal': (count: number, pending: number) => `${count} ${count === 1 ? 'outcome' : 'outcomes'} · ${pending} awaiting acceptance`,
   'loopx.outcomes.ownerMode': 'Owner',
   'loopx.outcomes.ownerId': 'Exact agent ID',

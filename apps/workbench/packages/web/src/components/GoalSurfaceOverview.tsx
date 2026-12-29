@@ -18,7 +18,7 @@ import {
 import { getLoopxHostId } from '../loopx/host-url';
 import { isWritableCadenceThread } from '../loopx/automation-cadence';
 import type { LoopxGoal } from '../loopx/status';
-import { draftQuestion, GoalSource } from './GoalHome';
+import { draftQuestion, GoalMemberRecords, GoalSource } from './GoalHome';
 import { GoalVerification } from './GoalAcceptance';
 import { GoalOutcomesTree } from './GoalOutcomesTree';
 import { GoalHorizon, IdeaArt } from './GoalHomeArt';
@@ -457,6 +457,7 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
         <IconArrowRight size={17} />
       </button>
     </section>
+    {detail && data.goal.id === goal.goalId && <GoalMemberRecords key={goal.goalId} goal={goal} detail={detail} onOpen={onOpen} />}
     {outcomes.length > 0 && (
       <GoalOutcomesTree
         outcomes={outcomes}

@@ -1298,3 +1298,109 @@ test('member shortcuts require an unambiguous current gap and update on handoff'
     assert.equal(actions().length, 0);
   });
 });
+
+function deliveryFixture() {
+  const goal_id = baseGoal.goalId;
+  const agents = ['editor', 'author', 'reviewer', 'publisher'].map((agent_id, i) => {
+    const todo_id = 'task-' + agent_id;
+    return { agent_id, latest_evidence_delivery_run: {
+      agent_id, goal_id, todo_id, generated_at: new Date(NOW + i * 60000).toISOString(),
+      delivery_outcome: 'outcome_progress', recommended_action: 'unrelated instruction',
+      progress_observation: { schema_version: 'typed_progress_observation_v0', result_class: 'advanced',
+        work_item_id: todo_id, evidence_ids: ['private-ref', 'private-ref', 'another-ref'] },
+    } };
+  });
+  const items = agents.map(({ agent_id, latest_evidence_delivery_run: run }) => ({
+    role: 'agent', todo_id: run.todo_id, claimed_by: agent_id, status: 'open', done: false,
+    text: 'Track ' + agent_id, task_class: 'advancement_task', archive_state: 'active',
+    created_at: ONE_HOUR_AGO, updated_at: new Date(NOW + 900000).toISOString(),
+  }));
+  const history = { id: goal_id, coordination: { registered_agents: agents.map(a => a.agent_id) },
+    semantic_history: { schema_version: 'goal_semantic_history_v0', agents } };
+  const row = { goal_id, agent_todos: { items }, user_todos: { items: [] as typeof items } };
+  const payload = { ok: true, goal_filter: goal_id, attention_queue: { items: [row] },
+    run_history: { available: true, goals: [history] } };
+  return { agents, items, row, history, payload, run: agents[0].latest_evidence_delivery_run };
+}
+
+test('member progress uses the scoped Core evidence slot and the recorded time, never a task update or recommendation', () => {
+  const { payload, agents } = deliveryFixture();
+  const rows = parseGoalDetail(payload, goal.id).memberDeliveries!;
+  assert.deepEqual(rows.map(r => r.agentId), ['publisher', 'reviewer', 'author', 'editor']);
+  assert.deepEqual(rows.at(-1), { agentId: 'editor', todoId: 'task-editor', title: 'Track editor',
+    recordedAt: agents[0].latest_evidence_delivery_run.generated_at, evidenceCount: 2 });
+});
+
+test('handoffs, ambiguous links, invalid evidence and other Goal lifetimes never supply a member record', () => {
+  for (const mutate of [
+    ({ run }) => { run.agent_id = 'author'; }, ({ run }) => { run.goal_id = 'same-title'; },
+    ({ run }) => { run.progress_observation.work_item_id = 'other'; },
+    ({ run }) => { run.delivery_outcome = 'outcome_gap'; },
+    ({ run }) => { run.progress_observation.result_class = 'blocked'; },
+    ({ run }) => { run.progress_observation.evidence_ids = ['  ']; },
+    ({ run }) => { run.generated_at = TWO_WEEKS_AGO; },
+    ({ run }) => { run.generated_at = '2999-01-01T00:00:00Z'; },
+    ({ run }) => { Object.assign(run, { goal_instance_id: 'previous' }); },
+    ({ items }) => { items[0].claimed_by = 'author'; },
+    ({ items }) => { items[0].created_at = ''; },
+    ({ items }) => { items[0].archive_state = 'archived'; },
+    ({ items }) => { items[0].task_class = 'continuous_monitor'; },
+    ({ items, row }) => { row.user_todos.items.push(items[0]); },
+    ({ agents }) => { agents.push(agents[0]); },
+    ({ history }) => { history.coordination.registered_agents.shift(); },
+  ] as ((data: ReturnType<typeof deliveryFixture>) => void)[]) {
+    const fixture = deliveryFixture();
+    mutate(fixture);
+    assert.deepEqual(parseGoalDetail(fixture.payload, goal.id).memberDeliveries?.map(r => r.agentId),
+      ['publisher', 'reviewer', 'author'], String(mutate));
+  }
+});
+
+test('member progress is absent for ambiguous, unavailable or legacy snapshots', () => {
+  for (const mutate of [
+    ({ row }) => { Object.assign(row.agent_todos, { goal_acceptance_contract: { outcome_requirements: { current_lifetime: false } } }); },
+    ({ history }) => { history.semantic_history.schema_version = 'unknown'; },
+    ({ payload }) => { payload.ok = false; },
+    ({ payload }) => { payload.run_history.available = false; },
+    ({ payload, row }) => { payload.attention_queue.items.push(row); },
+    ({ payload, history }) => { payload.run_history.goals.push(history); },
+  ] as ((data: ReturnType<typeof deliveryFixture>) => void)[]) {
+    const data = deliveryFixture();
+    mutate(data);
+    assert.equal(parseGoalDetail(data.payload, goal.id).memberDeliveries, undefined);
+  }
+});
+
+for (const surface of ['direct', 'overview']) {
+  test(surface + ' shows three dated member records and discloses older tasks without quoting private references', async () => {
+    const saved = globalThis.fetch;
+    const { payload, history } = deliveryFixture();
+    globalThis.fetch = async () => Response.json(payload);
+    const current = { ...baseGoal, registeredAgents: history.coordination.registered_agents };
+    const opened: unknown[] = [];
+    const reader = { goal: current, tree: null, agents: [], onOpen: (...args: unknown[]) => opened.push(args),
+      onSelectConversation() {}, onNewConversation() {} };
+    try {
+      await withView(surface === 'direct'
+        ? <GoalDetails goal={current} goalId={goal.id} directReader readOnlySession section="overview"
+            threads={[]} onBrowseFiles={() => {}} />
+        : <GoalSurfaceOverview reader={reader} detail={parseGoalDetail(payload, goal.id)} data={{ goal }}>{null}</GoalSurfaceOverview>,
+      async view => {
+        const list = view.root.findByProps({ className: 'goal-member-records' });
+        const records = () => list.findAllByType('time');
+        assert.equal(records().length, 3);
+        assert.equal(records()[0].props.dateTime, new Date(NOW + 180000).toISOString());
+        assert.doesNotMatch(JSON.stringify(view.toJSON()), /private-ref|unrelated instruction/);
+        await act(async () => list.findByProps({ 'aria-expanded': false }).props.onClick());
+        assert.equal(records().length, 4);
+        if (surface === 'overview') {
+          await act(async () => records()[3].parent!.props.onClick());
+          assert.deepEqual(opened, [['tasks', { task: { todoId: 'task-editor', role: 'agent' } }]]);
+          await act(async () => view.update(<GoalSurfaceOverview reader={reader}
+            detail={{ ...parseGoalDetail(payload, goal.id), goalId: 'foreign' }} data={{ goal }}>{null}</GoalSurfaceOverview>));
+          assert.equal(view.root.findAllByType('time').length, 0);
+        }
+      });
+    } finally { globalThis.fetch = saved; }
+  });
+}

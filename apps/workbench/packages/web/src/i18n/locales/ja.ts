@@ -6307,6 +6307,8 @@ export const ja: Messages = {
   'loopx.outcomes.taskMode': 'タスク',
   'loopx.outcomes.openGap': (owner: string, requirement: string) => `${owner} の検収要件を表示：${requirement}`,
   'loopx.outcomes.byOwner': '担当者別に表示',
+  'loopx.home.memberRecords': 'メンバーのタスク進捗',
+  'loopx.home.recordRefs': (n: number) => `根拠の参照 ${n} 件`,
   'loopx.outcomes.ownerTotal': (count: number, pending: number) => `成果 ${count} 件 · 検収待ち ${pending} 件`,
   'loopx.outcomes.ownerMode': '担当者',
   'loopx.outcomes.ownerId': '完全なエージェント ID',

@@ -6309,6 +6309,8 @@ export const zh = {
   'loopx.outcomes.taskMode': '任务',
   'loopx.outcomes.openGap': (owner: string, requirement: string) => `查看 ${owner} 的验收要求：${requirement}`,
   'loopx.outcomes.byOwner': '按负责人查看',
+  'loopx.home.memberRecords': '成员任务进展',
+  'loopx.home.recordRefs': (n: number) => `引用 ${n} 条证据`,
   'loopx.outcomes.ownerTotal': (count: number, pending: number) => `${count} 项成果 · ${pending} 项待验收`,
   'loopx.outcomes.ownerMode': '负责人',
   'loopx.outcomes.ownerId': '完整 Agent ID',
