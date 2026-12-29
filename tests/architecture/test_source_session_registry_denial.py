@@ -47,6 +47,7 @@ DIRECT_LOADER_ALLOWLIST = {
     "loopx/control_plane/goals/direction_runtime.py",
     "loopx/control_plane/goals/source_session_recreation.py",
     "loopx/control_plane/goals/source_session_turn_effects.py",
+    "loopx/control_plane/goals/turn_publication.py",
     "loopx/control_plane/coordination/authority_source_capture.py",
     "loopx/control_plane/coordination/shadow_goal_scope.py",
     "loopx/control_plane/projects/registry.py",
@@ -232,6 +233,28 @@ def test_generic_registry_decoder_enforces_source_session_denial() -> None:
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
     }
     assert "require_runtime_compatible_project_registry" in calls
+
+
+@pytest.mark.parametrize("recovering", [False, True])
+def test_legacy_publication_rechecks_registry_profile(tmp_path: Path, recovering: bool) -> None:
+    from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
+    from loopx.control_plane.goals.turn_publication import check_turn_publication, turn_publication_scope
+    from loopx.control_plane.projects.registry_codec import (
+        SOURCE_SESSION_PROFILE_ID,
+        ProjectRegistryProtocolError,
+        source_session_registry_transaction,
+    )
+
+    registry = tmp_path / "registry.json"
+    admission = FirstPartyHostGoalAdmission(registry, "fixture", None, source_profile=False)
+    source = {"profile_id": SOURCE_SESSION_PROFILE_ID, "common_runtime_root": str(tmp_path / "runtime"),
+              "goals": [{"id": "fixture"}]}
+    with source_session_registry_transaction(registry, operation="test", create=lambda: source) as tx:
+        tx.commit(source)
+    with pytest.raises(ProjectRegistryProtocolError, match="lifecycle-only"):
+        with turn_publication_scope(admission, recovering=recovering):
+            assert not recovering
+            check_turn_publication("fixture")
 
 
 def test_native_steward_route_does_not_admit_lifecycle_only_todo_write(tmp_path: Path) -> None:

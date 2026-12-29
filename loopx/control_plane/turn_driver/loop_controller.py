@@ -35,7 +35,7 @@ def _controller_result(operation: str, **facts: Any) -> dict[str, Any]:
             facts["historical_route_text"] = _historical_route_text(decision)
     # JSON numbers erase Python's int/float distinction and round large ints.
     # These are exact scalar codec facts, not precomputed admission decisions.
-    source = facts.get({"receipt": "execution", "disposition": "receipt"}.get(operation, "journal"))
+    source = facts.get({"receipt": "execution", "pending_after_failure": "execution", "disposition": "receipt"}.get(operation, "journal"))
     if isinstance(source, Mapping):
         failure = source.get("host_failure")
         scalars = {"host_attempt_count": source.get("host_attempt_count"),
@@ -219,36 +219,6 @@ class BoundedTurnBudget:
         return self.max_turns - self.completed_turns
 
 
-def continuation_candidates(
-    rows: Sequence[dict[str, Any]], agent: str, guard: Mapping[str, Any], *,
-    reserved_prefixes: tuple[str, ...] = (),
-) -> dict[str, dict[str, Any]]:
-    """Adapt the full snapshot without transporting Todo text or capability payloads."""
-    from ..work_items.planning_inventory import actionable_advancement
-
-    by_id = {r["todo_id"]: r for r in rows if isinstance(r.get("todo_id"), str)}
-    summary = guard.get("agent_todo_summary")
-    selected = guard.get("selected_todo")
-    facts = []
-    for row in rows:
-        deps = row.get("depends_on")
-        facts.append({
-            **{k: row.get(k) for k in ("todo_id", "status", "claimed_by", "task_class", "resume_ready",
-                                       "action_kind", "priority", "created_at")},
-            "actionable": actionable_advancement(row, agent),
-            "reserved": str(row.get("target_key") or "").startswith(reserved_prefixes),
-            "dependencies": [d.get("todo_id") if isinstance(d, Mapping) else d
-                             for d in deps if isinstance(d, (str, Mapping))] if isinstance(deps, list) else [],
-        })
-    result = _controller_result(
-        "continuation_candidates", agent=agent, rows=facts,
-        selected=selected.get("todo_id") if isinstance(selected, Mapping) else None,
-        summary={lane: [r.get("todo_id") for r in items if isinstance(r, Mapping)]
-                 for lane, items in summary.items() if isinstance(items, list)} if isinstance(summary, Mapping) else {},
-    )
-    return {key: by_id[key] for key in result["ids"]}
-
-
 def selection_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
     """Omit provider output while preserving an invalid or absent choice as such."""
     if "agent_selection" not in execution:
@@ -274,14 +244,30 @@ def _execution_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
     return facts
 
 
+def pending_after_failure(execution: Mapping[str, Any], *, resuming: bool) -> dict[str, Any]:
+    """Send recovery facts only. Provider output and task text stay local."""
+    facts = {k: execution[k] for k in (
+        "error_code", "effects", "result_kind", "resume_turn_key", "validation_stage",
+        "journal_observation", "recovery_decision", "host_failure",
+    ) if k in execution}
+    for key, field in (("validation", "status"), ("recovery", "planned")):
+        source = execution.get(key)
+        if isinstance(source, Mapping):
+            facts[key] = {field: source.get(field)}
+    return _controller_result("pending_after_failure", execution=facts, resuming=resuming)
+
+
 def _interrupted_facts(failure: Mapping[str, Any] | None) -> dict[str, Any]:
-    if failure is None:
-        return {}
+    return {} if failure is None else {"interrupted": interrupted_execution_facts(failure)}
+
+
+def interrupted_execution_facts(failure: Mapping[str, Any]) -> dict[str, Any]:
+    """Use the same bounded invocation evidence for admission and receipt readback."""
     facts = _execution_facts(failure)
     facts.update((key, failure[key]) for key in (
         "resume_turn_key", "mode", "effects_scope", "journal_observation", "error_code",
     ) if key in failure)
-    return {"interrupted": facts}
+    return facts
 
 
 def reviewed_work(
@@ -349,7 +335,7 @@ class ScheduledTurnCheck(NamedTuple):
     watch_observation: Mapping[str, Any] | None = None
 
     def facts(self) -> dict[str, Any]:
-        result = (_interrupted_facts(self.execution)["interrupted"] if "status" not in self.execution
+        result = (interrupted_execution_facts(self.execution) if "status" not in self.execution
                   else _execution_facts(self.execution))
         check: dict[str, Any] = {"execution": result, "exhausted": self.exhausted}
         if "journal_observation" in self.execution:
@@ -457,7 +443,7 @@ def _progress_facts(
     if observation and execution.get("status") == "failed":
         return ScheduledTurnCheck(execution, stop_observation=observation).facts()["execution"]
     if "status" not in execution:
-        return _interrupted_facts(execution)["interrupted"]
+        return interrupted_execution_facts(execution)
     facts = _execution_facts(execution)
     if "todo_completion" in execution:
         facts["todo_completion"] = execution["todo_completion"]
@@ -559,7 +545,7 @@ def resolve_validated_progress_continuation_step(
         final = receipts[expected_todo]
         if final.status == "stopped" or history.get("exhausted") is True:
             if on_stop is not None:
-                on_stop(final, history.get("incomplete_retry"))
+                on_stop(final, history.get("stop_window"))
             return None
         if history.get("exhausted") is not False:
             return None

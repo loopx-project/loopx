@@ -119,7 +119,7 @@ export interface GeneralSettings {
   autoImportLocal: boolean;
   /** Include non-Goal Workbench threads and local sessions in the Steward read-only open-work ledger. */
   ledgerCapture: boolean;
-  /** Enable automatic Steward supervision (transient retries and automatic review/rework). Defaults to false. */
+  /** Allow scoped transient retries for ordinary delegated tasks. Defaults to false. */
   supervisionEnabled: boolean;
 }
 
@@ -1634,7 +1634,7 @@ export class ThreadManager {
   /** Who set the thread's title; see Store.titleBy. */
   titleBy(id: string) { return this.store.titleBy(id); }
 
-  listThreads(opts: { archived?: boolean } = {}): ThreadView[] {
+  listThreads(opts: { archived?: boolean; ids?: readonly string[] } = {}): ThreadView[] {
     return this.store.listThreads(opts).map((t) => this.view(t));
   }
 

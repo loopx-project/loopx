@@ -48,27 +48,7 @@ export const AUTO_SUPERVISE_ALLOWED_DECISION_SCOPE_KINDS: ReadonlySet<string> = 
  * false positives on unrelated words such as `investigate`, `delegate`,
  * `mitigate`, `aggregate`, `emerge`, `ascend`, `descend`.
  */
-const SUPERVISE_HARD_GATE_ACTION_KIND_RE = new RegExp(
-  "(?:^|[^a-z0-9])(?:" + [
-    "approv(?:al|als|e|ed|es|ing)",
-    "boundar(?:y|ies)",
-    "gat(?:e|ed|es|ing)",
-    "blockers?",
-    "credentials?",
-    "private",
-    "production",
-    "leaderboards?",
-    "submissions?",
-    "public[_-]claim(?:s|ed)?",
-    "merg(?:e|ed|es|ing)",
-    "publish(?:ed|es|ing)?",
-    "releas(?:e|ed|es|ing)",
-    "deploy(?:ed|s|ing|ments?)?",
-    "(?:send(?:s|ing)?|sent)",
-    "delet(?:e|ed|es|ing|ions?)",
-  ].join("|") + ")(?:$|[^a-z0-9])",
-  "u",
-);
+const SUPERVISE_HARD_GATE_ACTION_KIND_RE = /(?:^|[^a-z0-9])(?:approv(?:al|als|e|ed|es|ing)|boundar(?:y|ies)|gat(?:e|ed|es|ing)|blockers?|credentials?|private|production|leaderboards?|submissions?|public[_-]claim(?:s|ed)?|merg(?:e|ed|es|ing)|publish(?:ed|es|ing)?|releas(?:e|ed|es|ing)|deploy(?:ed|s|ing|ments?)?|(?:send(?:s|ing)?|sent)|delet(?:e|ed|es|ing|ions?))(?:$|[^a-z0-9])/u;
 
 export function matchesSuperviseHardGateActionKind(actionKind: string): boolean {
   const normalized = actionKind.trim().toLowerCase();

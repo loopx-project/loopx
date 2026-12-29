@@ -30,7 +30,6 @@ from ...chat.agent import (
 from ...chat.codex_goal import CodexGoalDriver
 from .managed_subscription import ModelSubscription
 from ...control_plane.agents.capability_probe import host_network_sandbox_disabled
-from ...control_plane.content_digest import BARE_SHA256_PATTERN
 from ...hosts.codex_capabilities import (
     CODEX_APP_SERVER_HOST_CAPABILITIES as CODEX_APP_SERVER_HOST_CAPABILITIES,
 )
@@ -228,10 +227,6 @@ def _is_valid_provider(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and 1 <= len(value) <= 128
 
 
-def _is_bare_sha256(value: object) -> TypeGuard[str]:
-    return isinstance(value, str) and bool(BARE_SHA256_PATTERN.fullmatch(value))
-
-
 def _single_dict_entry(value: object) -> tuple[str, JsonDict] | None:
     if not _is_dict(value) or len(value) != 1:
         return None
@@ -248,51 +243,6 @@ def _history_digest(value: object, *, compact: bool = False) -> str:
     encoded = (json.dumps(value, sort_keys=True, separators=(",", ":"))
                if compact else json.dumps(value, sort_keys=True, ensure_ascii=False))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-
-
-def validate_native_working_update(payload: JsonMap, changes: JsonMap, *,
-                                   expected_thread: str | None, active: JsonMap | None) -> None:
-    """Check the adapter-specific checkpoint fields under the Session store lock."""
-    from ...chat.store import CHAT_SESSION_MODE_MANAGED
-
-    def valid_affinity(value: JsonMap) -> bool:
-        return _is_valid_provider(value.get("provider")) and _is_bare_sha256(value.get("affinity_sha256"))
-
-    if "native_working_checkpoint" in changes:
-        checkpoint = changes["native_working_checkpoint"]
-        if (not _is_dict(checkpoint) or set(checkpoint) != _CHECKPOINT_KEYS
-                or not _is_codex_steward_working(payload) or payload.get("session_mode") != CHAT_SESSION_MODE_MANAGED
-                or changes.get("agent_id", "codex") != "codex" or changes.get("upstream_mode", "chat") != "chat"
-                or expected_thread is None or checkpoint["thread_id"] != expected_thread
-                or changes.get("upstream_thread_id", expected_thread) != expected_thread
-                or changes.get("answer_review") is True or not valid_affinity(checkpoint)):
-            raise ValueError("working checkpoint requires the same bound native Codex thread")
-
-    if "parked_native_working" not in changes:
-        return
-    if (expected_thread is None or "answer_review" not in changes
-            or payload.get("steward_context") is None or payload.get("agent_id") != "codex"):
-        raise ValueError("working native history must be bound to a steward review transition")
-    parked = changes["parked_native_working"]
-    if parked is None:
-        return
-    if not _is_dict(parked) or set(parked) != _PARKED_WORKING_KEYS:
-        raise ValueError("invalid parked working history")
-    review_ids = parked["review_turn_ids"]
-    if (changes["answer_review"] is not True or not active or active.get("status") != "queued"
-            or active.get("upstream_turn_id") or changes.get("upstream_thread_id") in {None, expected_thread}
-            or not isinstance(review_ids, list) or not 1 <= len(review_ids) <= 32
-            or any(not isinstance(tid, str) for tid in review_ids) or len(set(review_ids)) != len(review_ids)
-            or review_ids[-1] != active["turn_id"] or not valid_affinity(parked)
-            or not _is_int(parked["prefix_count"]) or parked["prefix_count"] < 0
-            or not _is_bare_sha256(parked["prefix_sha256"])):
-        raise ValueError("invalid parked working history or review Turn")
-    if payload.get("answer_review") is True:
-        prior = payload.get("parked_native_working")
-        if not _is_dict(prior) or {**parked, "review_turn_ids": review_ids[:-1]} != prior:
-            raise ValueError("a later review cannot replace the original working history")
-    elif parked["thread_id"] != expected_thread or review_ids != [active["turn_id"]]:
-        raise ValueError("parked history must name the original working thread")
 
 
 @dataclass(frozen=True)

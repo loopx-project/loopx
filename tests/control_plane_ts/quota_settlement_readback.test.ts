@@ -340,7 +340,7 @@ async function fixture(options: {
   noFollowup?: boolean;
   workspace?: boolean;
   monitor?: boolean;
-  writebackOutcome?: string;
+  writebackOutcome?: string | string[];
   progressObservation?: Record<string, unknown>;
   blockedRetry?: boolean | Record<string, unknown>;
   visionCheckpoint?: Record<string, unknown>;
@@ -952,6 +952,8 @@ test("settlement progress requires both effects and exact receipts", async t => 
     { guard: false, state: "identity_required", next: "validation" },
     { state: "writeback_required", next: "durable_writeback" },
     { writeback: true, remove: "refresh_state", state: "writeback_receipt_required", next: "durable_writeback" },
+    { writeback: true, writebackOutcome: ["outcome_progress"], state: "writeback_required", next: "durable_writeback" },
+    { writeback: true, writebackOutcome: " outcome_progress ", state: "spend_required", next: "quota_spend" },
     { writeback: true, state: "spend_required", next: "quota_spend" },
     { writeback: true, spend: true, remove: "quota_spend", state: "spend_receipt_required", next: "quota_spend" },
     { writeback: true, spend: true, state: "settled", next: null },
@@ -965,6 +967,7 @@ test("settlement progress requires both effects and exact receipts", async t => 
         await writeFile(path, events.filter(event => event.event_kind !== entry.remove).map(event => JSON.stringify(event)).join("\n") + "\n");
       }
       const result = await readQuotaSettlement(request(root));
+      if (entry.state === "writeback_required") assert.equal(result.writeback_run, null);
       assert.deepEqual(result.progress, {
         schema_version: "quota_settlement_progress_v0", state: entry.state,
         next_step: entry.next, quota_spend_source: "heartbeat",

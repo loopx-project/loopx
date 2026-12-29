@@ -769,7 +769,7 @@ def test_original_history_and_turn_pages_freeze_boundaries_and_scope_fences(ordi
     def unreadable(*_, **__):
         raise PermissionError("private journal path")
     with monkeypatch.context() as patch:
-        patch.setattr(store, "_paged_history_messages", unreadable)
+        patch.setattr(store, "session_snapshot", unreadable)
         code, unavailable = request(path + "?message_limit=200")
     assert code == 503 and "private journal path" not in json.dumps(unavailable)
 
@@ -2146,7 +2146,7 @@ def test_bound_history_http_utc_ordering_and_key_reordered_continuation(ordinary
 
 
 def test_http_queue_retry_retains_original_managed_acceptance(ordinary, monkeypatch):  # noqa: F811
-    committed = True
+    import os
     store, runtime, contexts, request, capture, _fake, _workspace = ordinary
     status, session = request("/api/chat/sessions", {
         "context_kind": "project", "project_ref": contexts.available()[0]["project_ref"]})
@@ -2154,20 +2154,18 @@ def test_http_queue_retry_retains_original_managed_acceptance(ordinary, monkeypa
     sid = session["session_id"]
     thread = store.load_session(sid)["upstream_thread_id"]
     body = {"message": "Continue the original request 原文", "client_turn_id": "original-managed-input"}
-    append = store.append_message
-
-    def interrupted(*args, **kwargs):
-        if kwargs.get("role") == "user":
-            if committed:
-                append(*args, **kwargs)
-            raise OSError("managed input publication interrupted")
-        return append(*args, **kwargs)
+    messages_path = store.sessions_root / sid / "messages.jsonl"
+    messages_path.touch(exist_ok=True)
+    hardlink = messages_path.with_name(f"{messages_path.name}.hardlink")
 
     with closing(runtime):
-        with monkeypatch.context() as patch:
-            patch.setattr(store, "append_message", interrupted)
+        os.link(messages_path, hardlink)
+        try:
             status, failed = request(f"/api/chat/sessions/{sid}/turns", body)
             assert status == 503 and failed["error_code"] == "chat_turn_acceptance_unavailable"
+        finally:
+            if hardlink.exists():
+                hardlink.unlink()
         prepared = store.turn_for_client(sid, body["client_turn_id"])
         message_id = prepared["_acceptance"]["message_id"]
         inputs = store.messages(sid)

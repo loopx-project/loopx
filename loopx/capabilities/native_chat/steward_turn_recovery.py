@@ -9,7 +9,7 @@ import time
 from typing import Protocol, cast
 
 from ...control_plane.runtime.time import timestamp_age_at_least
-from ...file_lock import LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, exclusive_file_lock
+from ...file_lock import LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, try_execution_file_lock
 from .steward_monitor import (
     actor_steward_binding_id,
     load_steward_monitor_turn_by_id,
@@ -26,7 +26,6 @@ from .steward_turn_common import (
     as_mapping,
     as_optional_dict,
     as_optional_str,
-    is_post_context_watch_error,
     monitor_store_for,
     native_steward_client_id,
     steward_monitor_for,
@@ -94,11 +93,12 @@ def monitor_restart_basis(
     agent_id = str(actor["agent_id"])
     todo_id = request["todo_id"]
     turn_instance_id = str(request["turn_instance_id"])
-    with exclusive_file_lock(
+    with try_execution_file_lock(
         host.store.turn_execution_lock_path(original_session_id, original_turn_id),
-        timeout_seconds=0,
-        operation="observe_stopped_native_watch",
-    ):
+        preserve_holder=True, operation="observe_stopped_native_watch",
+    ) as ownership:
+        if ownership is None:
+            raise ValueError("the original stopped watch is busy")
         # Strict reads are essential: an unreadable/compacted journal is
         # unknown, never an empty observation or proof that work did not run.
         events = as_dict_list(
@@ -187,13 +187,8 @@ def monitor_restart_request(
     ):
         return None
     if prior.get("monitor_restart_recovery") is not None and error != "server_restarted":
-        msg = original.get("error")
-        post_context_error = is_post_context_watch_error(
-            error,
-            msg,
-            lock_timeout_code=LOCK_ACQUIRE_TIMEOUT_ERROR_CODE,
-        )
-        if not post_context_error or not timestamp_age_at_least(
+        # Limit probes here. Only Core classifies failures against durable evidence.
+        if not timestamp_age_at_least(
             original.get("completed_at"), MONITOR_RECOVERY_RETRY_COOLDOWN_SECONDS, now=now,
         ):
             return None

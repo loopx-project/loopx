@@ -243,6 +243,21 @@ async function holdGlobalAdoption(h: Hub, t: TestContext) {
   return { first, sibling, read, completion: (i = 0) => scans.mock.calls[i].result };
 }
 
+test('saving enabled settings twice keeps the original quota read and its queued sibling', async t => {
+  const h = await setup();
+  try {
+    const { first, sibling, read, completion } = await holdGlobalAdoption(h, t);
+    await globalResume(h, true);
+    await completion(1);
+    assert.equal(h.manager.quotaResume.view(first.id), null);
+    assert.equal(h.manager.quotaResume.view(sibling.id), null);
+    read.release(100, '2099-01-01T00:00:00.000Z');
+    await completion();
+    assert.equal(h.manager.quotaResume.view(first.id)?.resetsAt, '2099-01-01T00:00:00.000Z');
+    assert.equal(h.manager.quotaResume.view(sibling.id)?.origin, 'global');
+  } finally { await h.close(); }
+});
+
 test('a cancelled global lookup cannot replace a newer explicit watch or re-adopt its siblings', async t => {
   const h = await setup();
   try {

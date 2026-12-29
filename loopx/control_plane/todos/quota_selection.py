@@ -243,8 +243,7 @@ def project_quota_planning(
         return request
     try:
         if reference is not None:
-            from .goal_todo_projection import project_todo_read
-            wire = project_todo_read({"kind": "quota_projection", "requests": [request]})["quota_wires"][0]
+            wire = project_quota_wires([request])[0]
         else:
             wire = effect_runtime_result("todo.quota_planning.project", request, large_local_snapshot=True)
     except EffectRuntimeRejected as exc:
@@ -329,25 +328,25 @@ def _decode_quota_summary_wire(wire: Any, source: dict[str, Any]) -> dict[str, A
     return summary
 
 
-def collect_quota_authority_checks(sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Build head-verification checks for small already-loaded canonical snapshots."""
-    from .summary_item import canonical_todo_authority_check, canonical_todo_source_reference
-
-    checks: list[dict[str, Any]] = []
-    for source in sources:
-        items = source.get("items")
-        if isinstance(items, list) and len(items) > 500:
-            return []
-        check = canonical_todo_authority_check(source)
-        if check is None or canonical_todo_source_reference(source) is None:
-            return []
-        checks.append(check)
-    return checks
-
-
-def project_quota_wires_with_head_checks(
-    requests: list[Any], *, authority_checks: list[dict[str, Any]], error: str,
+def project_quota_wires(
+    requests: list[Any], *, authority_checks: list[dict[str, Any]] | None = None,
 ) -> list[object]:
+    """Preserve one result per requested role on both existing TS read paths."""
+    from .goal_todo_projection import project_todo_read
+
+    result = (
+        _project_checked_quota(requests, authority_checks) if authority_checks
+        else project_todo_read({"kind": "quota_projection", "requests": requests})
+    )
+    wires = result.get("quota_wires")
+    if not isinstance(wires, list) or len(wires) != len(requests):
+        raise RuntimeError("invalid complete quota projection response")
+    return cast(list[object], wires)
+
+
+def _project_checked_quota(
+    requests: list[Any], authority_checks: list[dict[str, Any]],
+) -> dict[str, Any]:
     """Batch quota planning over loaded summaries after checking live TS authority/log stat."""
     from ..coordination.local_authority import validate_canonical_todo_read
 
@@ -368,11 +367,8 @@ def project_quota_wires_with_head_checks(
         first_source = cast(dict[str, Any], first_read["source"])
         validate_canonical_todo_read(result["canonical"], goal_id=str(first_source["goal_id"]))
     if not isinstance(result, dict) or result.get("schema_version") != "todo_quota_planning_batch_result_v0":
-        raise RuntimeError(error)
-    wires = result.get("quota_wires")
-    if not isinstance(wires, list) or len(wires) != len(requests):
-        raise RuntimeError(error)
-    return cast(list[object], wires)
+        raise RuntimeError("invalid complete quota projection response")
+    return result
 
 
 def attach_backlog_hygiene_request(

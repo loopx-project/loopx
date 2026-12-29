@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import subprocess
 
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "DEFAULT_DOMAIN": ("..bootstrap", "DEFAULT_DOMAIN"),
@@ -125,6 +126,26 @@ def _first_task_executable_available(program: str, project: Path) -> bool:
     # CreateProcess owns its broader search for relative names.
     return (os.name == "nt" and not Path(program).is_absolute()
             or _first_task_executable(program, project) is not None)
+
+
+def _check_codex_write_profile(binary: str, project: Path) -> None:
+    """Probe the scoped OAR launch flags without starting a session or relaxing isolation."""
+    executable = shutil.which(binary)
+    if not executable:
+        raise ValueError("The Codex CLI executable is unavailable. Put codex on PATH and retry.")
+    try:
+        probe = subprocess.run(
+            [os.path.abspath(executable), "app-server", "--strict-config", "--ignore-rules", "--help"],
+            cwd=project, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=5, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError("Cannot verify Codex --write-dir support. Check the Codex executable and retry.") from exc
+    if probe.returncode:
+        raise ValueError(
+            "Codex --write-dir requires app-server support for --strict-config and --ignore-rules. "
+            "Select a compatible Codex CLI or omit --write-dir for a read-only task."
+        )
 
 
 def _register_first_goal(
@@ -320,6 +341,9 @@ def execute_managed_start(
         turn_args.resume_turn_key = resume
         turn_args.retry_failed_turn = True
     else:
+        # Saved results must remain replayable even if the original CLI is gone.
+        if args.write_dir is not None and registered_goal is None:
+            _check_codex_write_profile(turn_args.codex_bin, project)
         resume = _register_first_goal(
             registry_path=registry_path, runtime_root=runtime_root, project=project,
             goal_id=goal_id, agent_id=agent_id, objective=objective,

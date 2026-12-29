@@ -15,7 +15,7 @@ from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTu
 from loopx.capabilities.native_chat.steward_monitor import StewardMonitor, pump_steward_monitors
 from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat.store import ChatSessionStore
-from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import continuation_inventory, managed_module_sqlite_runtime
 from tests.test_native_steward_managed_mode import original, storage
 from tests.test_native_steward_private import steward, finish  # noqa: F401
 from tests.test_native_steward_turn_host import cli
@@ -230,7 +230,9 @@ def test_stale_foreign_or_dedicated_watch_does_not_start_a_managed_model_turn(mo
     actor = {"session_id": "original", "goal_id": "goal", "agent_id": "worker"}
     selected = {"todo_id": "todo_watch", "claimed_by": "worker", "task_class": "continuous_monitor",
                 "target_key": "example", "status": "open", "next_due_at": "2024-01-01T00:00:00Z"}
-    monkeypatch.setattr(continuation, "native_agent_todos", lambda *_: [{**selected, "cadence": "12h", "watch_only": True, **change}])
+    monkeypatch.setattr(continuation, "native_agent_inventory", continuation_inventory([
+        {**selected, "cadence": "12h", "watch_only": True, **change},
+    ]))
     guard = {"should_run": True, "effective_action": "normal_run", "selected_todo": selected,
              "automation_cadence_readback": {"eligibility": {"state": "eligible", "eligible_now": True}}}
     monkeypatch.setattr(continuation, "_should_run_guard", lambda *a, **kw: guard)

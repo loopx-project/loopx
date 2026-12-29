@@ -54,7 +54,6 @@ export class QuotaResume {
   private checking = false;
   // Only live operations: identity, not the persisted timestamp, distinguishes an off/on cycle.
   private readonly pending = new Map<string, Pick<ResumeWatch, 'origin'>>();
-  private adopting = new Set<string>();
 
   private graceMs = envNumber(['LOOPX_WORKBENCH_RESUME_GRACE_MS', 'LOOCHAT_RESUME_GRACE_MS'], RESUME_GRACE_MS);
 
@@ -76,7 +75,6 @@ export class QuotaResume {
   dispose(): void {
     this.closed = true;
     this.pending.clear();
-    this.adopting.clear();
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
   }
@@ -105,10 +103,8 @@ export class QuotaResume {
 
   /** The person's click on the exhausted turn's card, or a park while the global setting is on. */
   async arm(id: string, origin: ResumeWatch['origin'] = 'user'): Promise<void> {
+    if (origin === 'global' && !this.autoHandover.settings().resume) return;
     const parked = this.parkedCheck(id);
-    this.adopting.delete(id);
-    // A background adoption must not supersede a click that is still reading its reset time.
-    if (origin === 'global' && this.pending.get(id)?.origin === 'user') return;
     const request = { origin };
     this.pending.set(id, request);
     try {
@@ -136,7 +132,6 @@ export class QuotaResume {
   }
 
   drop(id: string): void {
-    this.adopting.delete(id);
     this.pending.delete(id);
     if (this.removeWatch(id)) this.manager.notifyHandover(id);
   }
@@ -149,20 +144,19 @@ export class QuotaResume {
     return true;
   }
 
-  /** Reserve this failure's chance to park before handover consults the provider. */
-  afterExhaustion(id: string): (parked: boolean) => void {
+  /** Reserve before routing or waiting behind another lookup. Drop and explicit clicks supersede it. */
+  afterExhaustion(id: string): (parked: boolean) => Promise<void> | undefined {
     const request = { origin: 'global' } as const;
     this.pending.set(id, request);
     return parked => {
       if (this.pending.get(id) !== request) return;
       this.pending.delete(id);
-      if (parked && this.autoHandover.settings().resume) void this.arm(id, 'global').catch(() => undefined);
+      if (parked) return this.arm(id, 'global').catch(() => undefined);
     };
   }
 
   /** The global switch: off drops everything it armed, on adopts the threads parked right now. */
   async onSettings(resume: boolean): Promise<void> {
-    this.adopting.clear();
     if (!resume) {
       for (const [id, request] of this.pending) if (request.origin === 'global') this.pending.delete(id);
       const watches = this.watches();
@@ -170,13 +164,11 @@ export class QuotaResume {
       if (Object.keys(kept).length !== Object.keys(watches).length) this.save(kept);
       return;
     }
-    // Keep provider reads serial, but let a cancel withdraw a thread waiting behind another read.
-    const parked = this.manager.listThreads().filter(t => !t.archivedAt && t.status !== 'running' && !this.view(t.id));
-    const remaining = this.adopting = new Set(parked.map(t => t.id));
-    for (const id of remaining) {
-      remaining.delete(id);
-      try { await this.arm(id, 'global'); } catch { /* not parked */ }
-    }
+    const watches = this.watches();
+    const parked = this.manager.listThreads()
+      .filter(t => !t.archivedAt && t.status !== 'running' && !watches[t.id] && !this.pending.has(t.id))
+      .map(t => this.afterExhaustion(t.id));
+    for (const finish of parked) await finish(true);
   }
 
   /** Earliest future reset among the instance's windows over threshold; free windows do not bind.

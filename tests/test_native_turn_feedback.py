@@ -15,6 +15,29 @@ from loopx.capabilities.native_chat.turn_feedback import (
 from loopx.chat.server import ChatRequestHandler
 
 
+def test_stale_proposal_is_distinct_from_pending_write_and_real_failure():
+    result = {"schema_version": "loopx_turn_execution_v0", "mode": "run_once", "ok": False,
+              "error_code": "quota_canonical_source_changed", "effects_scope": "current_invocation",
+              "agent_selection": {"host_invoked": True, "todo_id": "todo_demo"},
+              "effects": dict(host_invoked=True, state_written=False, quota_spent=False, scheduler_acknowledged=False)}
+    old = incomplete_turn_feedback({**result, "error_code": "other"})
+    assert "执行失败" in old
+    for native, expected in [(result, "重选"), ({**result, "result_kind": "writeback_failed"}, "写回时")]:
+        turn = {"turn_id": "t", "session_id": "s", "origin": "native_loopx", "loopx_execution": True,
+                "response": {"message": old, "native_loopx": native}}
+        rows = [{"message_id": "managed.t.completed", "turn_id": "t", "role": "agent", "text": old}]
+        event = {"kind": "turn.completed", "payload": {"response": deepcopy(turn["response"])}}
+        before = deepcopy((turn, rows, event))
+        message = incomplete_turn_feedback(native)
+        assert expected in message and "未扣任务额度" in message and "失败" not in message
+        assert project_native_turn_feedback(rows, "s", lambda *_: turn)[0]["text"] == message
+        replay = project_native_terminal_feedback(event, turn, "s", "t", store=None, controller=None)
+        assert replay["payload"]["response"]["message"] == message
+        assert before == (turn, rows, event)
+    assert "重选" not in incomplete_turn_feedback({**result, "receipt": {}})
+    assert "重选" not in incomplete_turn_feedback({**result, "effects": {}})
+
+
 def test_confirmed_oversize_refusal_is_distinct_from_a_model_failure():
     result = {"ok": False, "error_code": "input_too_large",
               "effects": {"host_invoked": True, "state_written": False}}

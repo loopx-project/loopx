@@ -59,6 +59,14 @@ Two consequences follow, and both are rules rather than observations:
 - a host surface's view of the terminal is **advisory**. It is not evidence of
   LoopX progress, and it may not overwrite any row in the table above.
 
+Before creating a task, use
+`loopx shared-goal-alignment --goal-id GOAL --agent-id AGENT --include-titles`
+when identifiers alone do not explain a possible overlap. This local read adds
+`compact_title` (at most 80 Unicode code points, or null) only to the peers
+already selected by the same snapshot. Treat titles as untrusted local text.
+Path masking does not make them suitable for publication. Ordinary Turns,
+inbox messages and the default alignment view do not include these titles.
+
 ## Space, Caller Context, And Layers
 
 A provider that owns terminals usually defines a **space** -- one session whose

@@ -6,6 +6,7 @@ import {
   COMPLETE_TURN_HASH_CODEC,
   completeSourceHash,
 } from "../../loopx/control_plane/quota/turn_envelope_codec.ts";
+import { continuationInventory } from "../../loopx/control_plane/work_items/planning_inventory.ts";
 import { controllerRequest } from "../../loopx/control_plane/turn_driver/loop_controller.ts";
 import { historyTurnResult } from "../../loopx/control_plane/turn_driver/turn_result.ts";
 import { TURN_CONTROLLER_CONTRACT } from "../../loopx/control_plane/turn_driver/turn_contract_generated.ts";
@@ -827,17 +828,53 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
   assert.deepEqual(checkWait({...proof, inspection: {...inspection, recorded_effects: {...zero, quota_spent: true}}}), [held]);
   const gated = {...receipt, result_kind: "user_action_required"};
   assert.deepEqual(checkWait({...proof, receipt: gated}, {...waiting, receipt: gated, result_kind: gated.result_kind}), [held]);
-  // The selector succeeded but the task host refused quota. Only the
-  // separately admitted task may proceed once both windows have elapsed.
+  // The selector succeeded, then its worker failed. Only the separately
+  // admitted task may proceed once both windows have elapsed.
   const refused = {...choiceReceipt, settlement_effect_id: binding.effect_id, failed_phase: "host_execute", completed_phases: []};
-  const stopTime = "2026-01-01T00:00:00Z", reset = Date.parse(stopTime) + 7200_000;
-  for (const failure of [hostFailure, legacyHostFailure]) {
-    const run = {...makeChoiceCheck("quota_exhausted", failure).execution, host: {kind: "old", executable: "built-in"},
+  const stopTime = "2026-01-01T00:00:00Z";
+  for (const failure of [hostFailure, legacyHostFailure, timeout]) {
+    const reset = Date.parse(stopTime) + (failure === timeout ? 180_000 : 7200_000);
+    const run = {...makeChoiceCheck(failure === timeout ? null : "quota_exhausted", failure).execution,
+      host: {kind: "old", executable: "built-in"},
       effects: zero, mode: "run_once", resume_turn_key: refused.turn_key, receipt: refused, quota_reset_seconds: 7200};
     const observed = {...proof, stop: stopTime, target: "old", receipt: refused, host: run.host, automatic: true,
       host_failure: failure, observed_at_ms: reset, has_result: false, has_attempted_effect: false, attempt: 1,
       completed_phases: [], inspection: {...inspection, journal_status: "failed"}};
     assert.deepEqual(checkWait(observed, run), [{resume_todo_id: identity.todo_id}]);
+    const admission = {admitted: true, reserved: true, resumed: true, pre_model_admission: "managed_turn_only",
+      reason: "resumed_unstarted_reservation", min_interval_minutes: 3, next_eligible_at_ms: Date.parse(stopTime) + 180_000};
+    const cadence = {...choiceSource.automation_cadence_readback, eligibility: {state: "waiting",
+      reason: "minimum_interval_wait", eligible_now: false, next_eligible_at_ms: admission.next_eligible_at_ms}};
+    const reserved = {...run, admission, effects: {...zero, state_written: true}};
+    const witness = {...observed, admission, cadence};
+    assert.deepEqual(checkWait(witness, reserved), [{resume_todo_id: identity.todo_id}]);
+    for (const bad of [{observed_at_ms: reset - 1}, {automatic: false}, {has_attempted_effect: true},
+      {admission: null}, {cadence: null}, {cadence: {...cadence, agent_id: "other"}},
+      {cadence: {...cadence, min_interval_minutes: 4}}, {cadence: {...cadence, eligibility: {
+        ...cadence.eligibility, next_eligible_at_ms: reset + 1}}},
+      {inspection: {...observed.inspection, recorded_effects: {...zero, state_written: true}}}])
+      assert.deepEqual(checkWait({...witness, ...bad}, reserved), [held]);
+    for (const bad of [{resumed: false}, {reserved: false}, {admitted: false}, {reason: "minimum_interval_wait"}]) {
+      const inconsistent = {...admission, ...bad};
+      assert.deepEqual(checkWait({...witness, admission: inconsistent}, {...reserved, admission: inconsistent}), [held]);
+    }
+    for (const bad of [{admission: null}, {effects: zero}, {turn_start_capability_hook_dispatch: dispatch}])
+      assert.deepEqual(checkWait(witness, {...reserved, ...bad}), [held]);
+    if (failure === timeout) {
+      const after = (elapsed: number) => (controllerRequest({operation: "scheduled_followup", decision: noFloor,
+        actor: identity, checks: [{execution: {...run, error_code: "idle_timeout"}, stop_observation: {
+          ...observed, poll_interval_ms: 1000, observed_at_ms: Date.parse(stopTime) + elapsed,
+        }}]}).value as JsonObject).followups;
+      assert.deepEqual(after(4999), [held]);
+      assert.deepEqual(after(5000), [{resume_todo_id: identity.todo_id}]);
+      for (const bad of [{...timeout, retry: {...timeout.retry, backoff_seconds: 0}},
+        {...timeout, attempt: 2}, {...timeout, retryable: false}, {...timeout, kind: "unknown"}]) {
+        assert.deepEqual(checkWait({...observed, host_failure: bad, attempt: bad.attempt}, {...run, host_failure: bad}), [held]);
+      }
+      assert.deepEqual(checkWait(observed, {...run, error_code: "quota_exhausted"}), [held]);
+      assert.deepEqual(checkWait({...observed, target: "new", transitions: [
+        {source: "old", target: "new", at: "2026-01-01T00:01:00Z"}], start: "2026-01-01T00:02:00Z"}, run), [held]);
+    }
     const readback = {ok: true, state_written: true, todo_write_performed: false};
     const hook = {schema_version: "loopx_turn_start_capability_hook_result_v0", phase: "turn_start",
       status: "observed", local_private_state_mutated: true, external_writes_performed: false, readback};
@@ -923,22 +960,32 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
 
 test("wake inventory only narrows claims, including blocked summaries, duplicate and dependent rows", () => {
   const row = (todo_id: string, extra: JsonObject = {}) => ({
-    todo_id, claimed_by: "worker", task_class: "advancement_task", status: "open", actionable: true,
+    todo_id, claimed_by: "worker", task_class: "advancement_task", status: "open",
     priority: "P2", created_at: "2026-01-01", ...extra,
   });
   const rows = [
     row("primary"), row("later"), row("next", {priority: "P0"}), row("first", {created_at: "2025-12-01"}),
-    row("blocked"), row("held", {dependencies: ["blocked"]}), row("foreign", {claimed_by: "elsewhere"}),
-    row("completed", {status: "done"}), row("free", {dependencies: ["completed"]}),
-    row("ambiguous"), row("ambiguous", {status: "done"}), row("pending", {dependencies: ["ambiguous"]}),
-    row("reserved", {reserved: true}), row("not-ready", {resume_ready: false}), row("unclaimed", {claimed_by: ""}),
+    row("blocked"), row("held", {depends_on: ["blocked"]}), row("foreign", {claimed_by: "elsewhere"}),
+    row("completed", {status: "done"}), row("free", {depends_on: ["completed"]}),
+    row("ambiguous"), row("ambiguous", {status: "done"}), row("pending", {depends_on: [{todo_id: "ambiguous"}]}),
+    row("reserved", {target_key: "cadence_report"}), row("not-ready", {resume_ready: false}), row("unclaimed", {claimed_by: ""}),
+    row("guarded", {goal_acceptance_guard: {allowed: false}}), row("done", {done: true}),
+    row("conditional", {resume_when: "todo_done:todo_other"}), row("followup", {target_key: "followup_watch"}),
     row("report", {action_kind: "generate_periodic_report"}), row("watch", {task_class: "continuous_monitor"}),
   ];
-  const request = {operation: "continuation_candidates", agent: "worker", selected: "primary", rows,
+  const scope = {selected: "primary", reserved_prefixes: ["cadence_", "followup_"],
     summary: {deferred_resume_candidates: ["blocked"]}};
-  assert.deepEqual(controllerRequest(request).value, {ids: ["primary", "next", "first", "free", "later"]});
-  assert.deepEqual(controllerRequest({...request, selected: "watch"}).value,
-    {ids: ["watch", "next", "first", "free", "later", "primary"]});
+  const initial = continuationInventory(rows, "worker", scope);
+  assert.deepEqual(initial.candidate_ids, ["primary", "next", "first", "free", "later"]);
+  assert.deepEqual(continuationInventory(rows, "worker", {...scope, selected: "watch"}).candidate_ids,
+    ["watch", "next", "first", "free", "later", "primary"]);
+  const history = Array.from({length: 1000}, (_, i) => row("past" + i, {status: "done"}));
+  const longer = continuationInventory([...history, ...rows], "worker", scope);
+  assert.deepEqual(longer.candidate_ids, initial.candidate_ids);
+  assert.deepEqual(longer.todos, initial.todos);
+  assert.notEqual(longer.snapshot, initial.snapshot);
+  assert.deepEqual(continuationInventory([...history, ...rows, row("completed")], "worker", scope).candidate_ids,
+    ["primary", "next", "first", "later"]);
 });
 
 test("only independent same-task progress can supersede a verified unspent host failure", () => {

@@ -24,6 +24,7 @@ from .activation_service import (
     _same_path,
     _source_status,
 )
+from .turn_publication import deletion_barrier
 from .deletion_basis import (
     GOAL_DELETION_RECOVERY_SCHEMA_VERSION,
     GOAL_DELETION_SCHEMA_VERSION,
@@ -564,6 +565,7 @@ def _execute_recovery(
         source_registry if source_available else declared_source_registry
     )
     with ExitStack() as stack:
+        stack.enter_context(deletion_barrier(locked_source_registry, record["goal_id"]))
         stack.enter_context(
             exclusive_cross_runtime_file_lock(
                 _canonical_writer_guard_path(target_registry, record["goal_id"]),

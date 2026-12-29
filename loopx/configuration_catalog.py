@@ -5,7 +5,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .capabilities.configuration_ui import build_capability_configuration_catalog
-from .capabilities.content_ops.reference import reference_configuration_descriptor
+from .capabilities.content_ops.catalog_entry import reference_configuration_descriptor
 from .capabilities.decision_context.catalog_entry import decision_context_configuration_descriptor
 from .control_plane.agent_context import agent_context_descriptor
 from .explore_graph import explore_configuration

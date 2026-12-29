@@ -1054,7 +1054,12 @@ function flushPendingToolIntoAccumulator(acc: FoldedTurnAccumulator, state: Pend
   } else if (!state.isTier3DumpFlag && state.outputHasErrorHint && state.diagnosticLines.length > 0 && acc.errorSigs.length < 24) {
     acc.errorSigs.push(state.diagnosticLines.join(' | ').slice(0, 360));
   } else if (!isTier3Dump && state.headLines.length > 0 && acc.errorSigs.length < 24) {
-    acc.errorSigs.push(state.headLines[0]!.slice(0, 180));
+    // A successful log reader can show a pytest failure. Prefer its evaluated assertion
+    // to setup noise, without changing the reader's outcome or borrowing another turn.
+    const assertion = state.diagnosticLines.find((line, i, lines) =>
+      i > 0 && /^>\s+assert\s+\S/.test(lines[i - 1]!) && /^E\s+assert\s+\S/.test(line),
+    );
+    acc.errorSigs.push((assertion ?? state.headLines[0]!).slice(0, 180));
   }
 }
 
@@ -2577,7 +2582,9 @@ export class WorkerSessionRetrieval {
       const unverifiedLineage = params.providerCallCount > 0 && resolved.authorizedTargets.some(t => !t.binding) &&
         (params.coverageState === 'complete' || params.coverageState === 'partial');
       const coverageState = unverifiedLineage ? 'partial' : params.coverageState;
-      const reasonCode = unverifiedLineage && (params.reasonCode === 'ok' || params.reasonCode === 'no_matches')
+      // Missing lineage limits coverage, but an empty search still describes the readable subset.
+      const reasonCode = unverifiedLineage && (params.reasonCode === 'ok' ||
+        (operation !== 'search' && params.reasonCode === 'no_matches'))
         ? 'target_unreadable'
         : params.reasonCode;
       const target = resolved.authorizedTargets.length === 1 ? resolved.authorizedTargets[0] : undefined;

@@ -18,6 +18,7 @@ from ..control_plane.capability_hooks import (
     dispatch_turn_start_hooks,
 )
 from ..control_plane.runtime.goal_project_route import resolve_goal_project_route
+from ..control_plane.runtime.startup_timing import turn_stage
 from ..extensions.lark import (
     LARK_COLLECTOR_PERMISSION,
     LARK_EXTENSION_ID,
@@ -437,6 +438,7 @@ def build_lark_turn_start_inbox_hook(
     )
 
 
+@turn_stage("inbox")
 def dispatch_goal_lark_turn_start_hooks(
     *,
     registry_path: Path,

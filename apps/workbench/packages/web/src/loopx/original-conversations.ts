@@ -1216,8 +1216,9 @@ export async function runManagedTurn(
   token: string | undefined,
   signal: AbortSignal,
   operationId: string,
-  initialStamp?: string,
+  guard?: { initialStamp: string } | { ownerWake: true },
 ): Promise<{ turnId: string; status: string; eventsPath: string }> {
+  const initialStamp = guard && 'initialStamp' in guard ? guard.initialStamp : undefined;
   if (initialStamp !== undefined && (!initialStamp.trim() || initialStamp !== target.updatedAt)) {
     throw new ManagedDirectoryChanged();
   }
@@ -1232,6 +1233,7 @@ export async function runManagedTurn(
     },
     body: JSON.stringify({
       agent_id: target.agentId, operation_id: operationId, if_session_updated_at: initialStamp,
+      owner_wake: guard && 'ownerWake' in guard ? guard.ownerWake : undefined,
     }),
   });
   let res: Response | undefined;
