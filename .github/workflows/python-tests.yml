@@ -232,9 +232,10 @@ jobs:
     if: needs.changes.outputs.frontend_tests == 'true' && !cancelled() && needs.chat-bundle.result == 'success'
     # Pin to Ubuntu 24.04 until Playwright supports Ubuntu 26.04 (resolute) apt font packages.
     runs-on: ubuntu-24.04
-    # The packaged scenario catalog outgrew one 15-minute runner, so the
-    # catalog is partitioned like dashboard-browser and the companion smokes
-    # are spread across the shards. The aggregate needs every shard to pass.
+    # The required Dashboard shards already exercise this same bundle for
+    # journeys that serve their own pages. All other journeys run in both jobs.
+    env:
+      LOOPX_PERSONAL_WORKSPACE_PAIRED_BUNDLE: "1"
     timeout-minutes: 20
     strategy:
       fail-fast: false
