@@ -35,7 +35,6 @@ if TYPE_CHECKING:
     from ..control_plane.scheduler.execution_context import (
         SchedulerExecutionContextResolution,
     )
-    from .quota_action_selection import RequestedQuotaActionSelection
     from .quota_context import QuotaCommandContext
     from .quota_should_run import ShouldRunExecutionState
 
@@ -529,15 +528,8 @@ def _execute_quota_command(
 ) -> int:
     usage_quota_started = time.time_ns() // 1_000_000
     heartbeat_turn_id: str | None = None
-    heartbeat_receipt_existing: dict[str, object] | None = None
-    heartbeat_receipt_existing_status = "replayed"
-    heartbeat_receipt_existing_appended = False
-    heartbeat_receipt_ready = False
-    upgrade_recovery_wait = False
     action_selection_preflight_failed = False
     closeout_query_unavailable = False
-    action_selection: RequestedQuotaActionSelection | None = None
-    heartbeat_stall_observation = "not_evaluated"
     detail_sections: frozenset[str] = frozenset()
     context: QuotaCommandContext | None = None
     scheduler_context: (
@@ -728,21 +720,10 @@ def _execute_quota_command(
             error=exc,
         )
     if should_run_state is not None:
-        action_selection = should_run_state.action_selection
         action_selection_preflight_failed = (
             action_selection_preflight_failed
             or should_run_state.action_selection_preflight_failed
         )
-        heartbeat_receipt_existing = should_run_state.heartbeat_receipt_existing
-        heartbeat_receipt_existing_status = (
-            should_run_state.heartbeat_receipt_existing_status
-        )
-        heartbeat_receipt_existing_appended = (
-            should_run_state.heartbeat_receipt_existing_appended
-        )
-        heartbeat_stall_observation = should_run_state.heartbeat_stall_observation
-        heartbeat_receipt_ready = should_run_state.heartbeat_receipt_ready
-        upgrade_recovery_wait = should_run_state.upgrade_recovery_wait
         reentry = should_run_state.reentry
     if reentry is not None:
         # The next evaluation owns its collection and publication failures.
@@ -778,7 +759,11 @@ def _execute_quota_command(
             status_payload=status_payload,
         )
         if heartbeat_turn_id and args.quota_command == "should-run":
-            from .quota_should_run import record_should_run_heartbeat_receipt
+            from .quota_should_run import ShouldRunExecutionState, record_should_run_heartbeat_receipt
+
+            # Reuse the evaluated state, including partial progress on a failed
+            # preflight. Before evaluation the default state cannot append.
+            receipt = should_run_state or ShouldRunExecutionState()
 
             if goal_ref is None:
                 rollout_details["goal_lifetime_id"] = guard_lifetime
@@ -795,15 +780,15 @@ def _execute_quota_command(
                 rollout_todo_id=rollout_todo_id,
                 rollout_replan_obligation_id=rollout_replan_obligation_id,
                 rollout_details=rollout_details,
-                action_selection=action_selection,
+                action_selection=receipt.action_selection,
                 action_selection_preflight_failed=action_selection_preflight_failed,
                 closeout_query_unavailable=closeout_query_unavailable,
-                heartbeat_receipt_existing=heartbeat_receipt_existing,
-                heartbeat_receipt_existing_status=heartbeat_receipt_existing_status,
-                heartbeat_receipt_existing_appended=heartbeat_receipt_existing_appended,
-                heartbeat_stall_observation=heartbeat_stall_observation,
-                heartbeat_receipt_ready=heartbeat_receipt_ready,
-                upgrade_recovery_wait=upgrade_recovery_wait,
+                heartbeat_receipt_existing=receipt.heartbeat_receipt_existing,
+                heartbeat_receipt_existing_status=receipt.heartbeat_receipt_existing_status,
+                heartbeat_receipt_existing_appended=receipt.heartbeat_receipt_existing_appended,
+                heartbeat_stall_observation=receipt.heartbeat_stall_observation,
+                heartbeat_receipt_ready=receipt.heartbeat_receipt_ready,
+                upgrade_recovery_wait=receipt.upgrade_recovery_wait,
                 recovery_refreshes_remaining=recovery_refreshes_remaining,
             )
             if retry_execution:
