@@ -4718,7 +4718,7 @@ export const zh = {
   'loopx.accept.unknown': '未说明',
   'loopx.accept.partial': '观察不完整：有些来源缺失或记录被截断，缺口和限制可能不全。',
   'loopx.accept.observationUnavailable': '核心暂时没有给出验收观察。',
-  'loopx.accept.tree.gatesSummary': (passed: number, total: number) => `验收 ${passed}/${total} 已通过`,
+  'loopx.accept.tree.gatesSummary': (passed: number, total: number) => `检查通过 ${passed}/${total}`,
   'loopx.accept.tree.baseline': '基线',
   'loopx.accept.tree.best': '保优最优值',
   'loopx.accept.tree.historicalBest': '历史旧口径最优',

@@ -72,6 +72,9 @@ test('same local id never transfers a receipt, including identical text and reor
     assert.deepEqual(link, { outcomeId: other, requirementId: 'export' });
     const screen = overview();
     assert.ok(screen.includes(t('loopx.progress.dim.outcomesSummary', 1, 2)));
+    // A passing gate is not acceptance of both editions, including in the details card.
+    assert.ok(screen.includes('检查通过 1/1'), 'show the gate count as checks');
+    assert.ok(!screen.includes('验收 1/1 已通过'));
     assert.match(screen, /data-dimension="technical"[^>]*>.*?<strong[^>]*>1\/1<\/strong>/);
     assert.ok(screen.includes(t('loopx.home.partialAcceptance')));
     assert.equal(distance.reached, false);
