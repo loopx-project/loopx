@@ -939,12 +939,12 @@ def test_choice_refreshes_only_the_stale_read(steward, tmp_path, monkeypatch, pr
     actor = service._request(sid, actor["agent_id"], "preview")["actor"]
     _add_sibling(runtime, actor, priority="P0")
     calls = _select_task(monkeypatch, task)
-    project = quota_summary.project_quota_wires_with_head_checks
+    project = quota_summary.project_quota_wires
     conflicts = []
 
     def concurrent_update(requests, **kwargs):
         # Between snapshot and authority check inside the selector's launch guard.
-        if calls != ["readOnly"] or len(conflicts) >= changes:
+        if not kwargs.get("authority_checks") or calls != ["readOnly"] or len(conflicts) >= changes:
             return project(requests, **kwargs)
         added = cli(runtime, "todo", "add", "--goal-id", actor["goal_id"], "--role", "agent",
                     "--text", f"Check independent source {len(conflicts)}.", "--claimed-by", actor["agent_id"],
@@ -955,7 +955,7 @@ def test_choice_refreshes_only_the_stale_read(steward, tmp_path, monkeypatch, pr
             conflicts.append(added["todo_id"])
             raise
 
-    monkeypatch.setattr(quota_summary, "project_quota_wires_with_head_checks", concurrent_update)
+    monkeypatch.setattr(quota_summary, "project_quota_wires", concurrent_update)
     turn = finish(runtime, continuation.advance_idle_session(service, actor))
     result = turn["response"]["native_loopx"]
     assert len(set(conflicts)) == changes

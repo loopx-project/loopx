@@ -31,6 +31,7 @@ from ..work_items.action_selection_contract import (
     action_portfolio_requires_explicit_selection,
 )
 from ..work_items.task_lease import lease_is_active
+from .states import AutomaticTurnPauseCause
 
 if TYPE_CHECKING:
     from .settlement import QuotaSettlementReadback, SettlementIdentity
@@ -884,7 +885,9 @@ def guard_first_writeback_execution(
                 if current_source != source or goal is None:
                     raise RefreshTaskLeaseUnavailable("The Goal source changed before this writeback committed.")
             if goal_is_stopped(goal):
-                raise RefreshTaskLeaseUnavailable("The Goal was stopped before this writeback committed.")
+                error = RefreshTaskLeaseUnavailable("The Goal was stopped before this writeback committed.")
+                error.code = AutomaticTurnPauseCause.GOAL_STOPPED.value
+                raise error
             yield
 
 
