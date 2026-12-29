@@ -212,6 +212,18 @@
 <tr><td>Flash</td><td>23</td><td>5</td><td>42</td><td>3</td><td>0</td></tr>
 </tbody></table></div>
 <p>GPT passes 3/3 pairs with every prompt including the baseline. Both other models pass 0/3 with every prompt. These ceiling and floor effects allow rejection of individual patches while obscuring differences between prompts. They do not establish equivalence.</p>
+<h3 id="replay">4.1　Can retrieval reproduce the inputs to the patch experiment?</h3>
+<p>The two histories in Table 8 require retries at different steps. If search returns identical results, a deterministic rule that sees only those results can choose correctly on at most one side. This gives us a necessary check before generating a patch. <strong>When the required action changes, does the evidence visible to the model change?</strong></p>
+<p>We replayed the queries from Section 2 against both histories of each engineering task. Three models and seven prompts gave 21 plans per task. Each plan allowed three queries with up to five hits each. We retained 14 malformed plans in the denominator of 63. For all 49 valid plans, the two histories returned identical record numbers, ordering and snippets. None exposed the changed report.</p>
+<p>We then held the first two queries fixed and replaced the third with the task topic plus the test log marker <code>] FAILED</code>. Table 9a applies progressively stricter criteria. Each column requires success on both sides. A report counts only when its full text is visible at its original address.</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table 9a. Paired coverage after replacing the third query, 21 plans per row"><table>
+<caption>Table 9a. Paired coverage after replacing the third query, 21 plans per row</caption><thead><tr><th>Task</th><th>Changed report</th><th>All five citations</th><th>All reports in the original input</th></tr></thead><tbody>
+<tr><td>Handoff</td><td>17</td><td>0</td><td>0</td></tr>
+<tr><td>Inbox</td><td>15</td><td>11</td><td>0</td></tr>
+<tr><td>Ledger recovery</td><td>17</td><td>7</td><td>0</td></tr>
+</tbody></table></div>
+<p>Eleven inbox plans recovered all five citations. Each exposed seven of the 13 reports originally supplied on each side. All seven qualifying ledger plans recovered nine of 15. Grouping these 18 plans by task and ordered query text left only five distinct plans, just one for the ledger. <strong>Five citations satisfied the scoring rule. The model saw additional reports when it wrote the patch.</strong></p>
+<p>The intervention exploited a known log format. Removing the closing bracket made all 49 plans miss the changed report again. The sample still comprises only three source tasks. Omitting six reports might even reduce distraction. Estimating that effect requires generating fresh patches from the retrieved results and running the same fault injections. The delivery scores in Table 9 apply only to the original inputs.</p>
 <h2 id="cost">5　Mechanism checks and workflow costs</h2>
 <h3>5.1　Context delivery and state integrity</h3>
 <p>M1 compares full and incremental context delivery. A single read consumes 18,576 tokens. Three incremental reads consume 905, 6,613 and 7,911 tokens. Peak input falls 57%, cumulative input only 17%. The first determines whether a request fits. The second measures the reading burden of the turn.</p>
