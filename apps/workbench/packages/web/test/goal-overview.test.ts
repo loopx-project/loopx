@@ -9,6 +9,8 @@ import { GoalDetailPanel } from '../src/components/GoalDetailPanel.js';
 import { LoopxGoalGroup } from '../src/components/LoopxGoalGroup.js';
 import { StewardOverview } from '../src/components/StewardOverview.js';
 import { Api, type Thread } from '../src/api.js';
+import { isWritableCadenceThread } from '../src/loopx/automation-cadence.js';
+import { useGoalThreadView } from '../src/loopx/use-managed-sidebar.js';
 import type { GoalSection } from '../src/loopx/goal-navigation.js';
 import type { LoopxAttention, LoopxGoal } from '../src/loopx/status.js';
 import { t } from '../src/i18n/index.js';
@@ -51,6 +53,39 @@ test('a bound Goal has compact progress and its real lifecycle, while a missing 
     await act(async () => renderer!.update(createElement(LoopxGoalGroup, { ...p, thread: { ...thread, loopxInfo: { ...thread.loopxInfo!, missing: true } } })));
     assert.equal(renderer!.root.findAllByType(GoalLifecycle).length, 0);
     assert.equal(renderer!.root.findAllByType('button').length, 0);
+  } finally { await act(async () => renderer?.unmount()); }
+});
+
+test('a directory refresh isolates the selected conversation before the next thread scan', async () => {
+  const binding: NonNullable<Thread['loopx']> = { goalAgentId: 'codex', managedAgentId: 'writer', workspace: 'field', goalId: 'river', goalTitle: 'Saved', goalInstanceId: 'old', basis: 'workbench', permission: 'workspace_auto' };
+  const cached = { id: 'chat', status: 'idle', loopx: binding, loopxInfo: { goalId: 'river', goalTitle: 'Saved', basis: 'workbench', source: 'test' } } as Thread;
+  const source = [cached];
+  function Overview({ current }: { current: LoopxGoal }) {
+    const { threads, selected } = useGoalThreadView(source, [current], cached.id);
+    assert.equal(selected, threads[0]);
+    assert.equal(isWritableCadenceThread(selected!, 'river'), current.goalInstanceId === 'old');
+    return createElement(LoopxGoalGroup, {
+      thread: selected!, goal: current, attention: attention('river', 1), token: undefined, onChanged() {},
+    });
+  }
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    for (const [instance, title] of [['old', 'Renamed'], ['new', 'Renamed'], ['new', 'Replacement'], ['old', 'Restored']] as const) {
+      const card = createElement(Overview, { current: { ...goal('river'), goalInstanceId: instance, title } });
+      await act(async () => {
+        if (renderer) renderer.update(card);
+        else renderer = create(card);
+        await tick();
+      });
+      const output = JSON.stringify(renderer!.toJSON());
+      assert.ok(output.includes(instance === 'old' ? title : 'Saved'));
+      assert.equal(renderer!.root.findAllByType(GoalLifecycle).length, instance === 'old' ? 1 : 0);
+      if (instance === 'new') {
+        assert.ok(!output.includes(title));
+        assert.equal(renderer!.root.findAllByType('button').length, 0);
+      }
+      assert.equal(cached.loopxInfo?.instanceUnverified, undefined);
+    }
   } finally { await act(async () => renderer?.unmount()); }
 });
 

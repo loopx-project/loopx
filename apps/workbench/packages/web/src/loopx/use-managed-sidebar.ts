@@ -47,6 +47,12 @@ export function alignSidebarThreads(threads: Thread[], goals?: readonly LoopxGoa
   });
 }
 
+export function useGoalThreadView(source: Thread[], goals: readonly LoopxGoal[] | undefined, selectedId: string | null) {
+  const threads = useMemo(() => alignSidebarThreads(source, goals), [source, goals]);
+  const selected = threads.find(thread => thread.id === selectedId) ?? null;
+  return { threads, selected };
+}
+
 /** Identity key covering only the fields that affect sidebar session discovery. */
 export function sidebarGoalsKey(goals: readonly LoopxGoal[]): string {
   return goals
