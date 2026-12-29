@@ -806,43 +806,45 @@ def parse_model_json(text: str) -> dict[str, Any] | None:
 
     # Tier 2: prose wrapping a Turn result JSON object (raw or fenced).
     decoder = json.JSONDecoder()
-    matches: list[dict[str, Any]] = []
-    idx = 0
-    n = len(value)
-    while idx < n:
-        pos = value.find("{", idx)
-        if pos == -1:
-            break
-        # Skip inline backtick-quoted examples inside technical prose.
-        if pos > 0 and value[pos - 1] == "`":
-            idx = pos + 1
+    candidate = None
+    # A later partial object can supersede a draft emitted before a tool call.
+    # Never recover an earlier answer across that boundary, even from a fence.
+    broken = -1
+    end = 0
+    # Skip inline examples and openings inside an already decoded object.
+    for opening in re.finditer(r'(?<!`)\{(?=\s*(?:"|$))', value):
+        pos = opening.start()
+        if pos < end:
             continue
         try:
-            parsed, end_pos = decoder.raw_decode(value, pos)
+            parsed, end = decoder.raw_decode(value, pos)
         except json.JSONDecodeError:
-            idx = pos + 1
-            continue
-        # Reject trailing stray closers (e.g. "}}}") so malformed JSON fails closed.
-        if end_pos < n and value[end_pos] in "}]":
-            idx = end_pos + 1
-            continue
-        if isinstance(parsed, dict) and _looks_like_turn_result(parsed):
-            matches.append(parsed)
-        idx = end_pos
-    if matches:
-        return matches[-1]
+            pass
+        else:
+            if end == len(value) or value[end] not in "}]":
+                if isinstance(parsed, dict) and _looks_like_turn_result(parsed):
+                    candidate = parsed
+                continue
+        # Malformed JSON or a stray closing delimiter after a complete object.
+        if candidate is not None:
+            return None
+        broken = pos
+    if candidate is not None:
+        return candidate
 
     # Fallback: minor delimiter repair on the last fenced block or outermost
     # object, still requiring Turn-result shape so prose snippets stay prose.
-    for block in reversed(re.findall(r"```[^\n]*\n(.*?)```", value, flags=re.DOTALL)):
-        body = block.strip()
+    for block in reversed(list(re.finditer(r"```[^\n]*\n(.*?)```", value, flags=re.DOTALL))):
+        if block.end(1) <= broken:
+            break
+        body = block.group(1).strip()
         if body.startswith("{"):
             parsed = _try_parse_json_object(body)
             if parsed is not None and _looks_like_turn_result(parsed):
                 return parsed
     start = value.find("{")
     end = value.rfind("}")
-    if start != -1 and end > start and not (start > 0 and value[start - 1] == "`"):
+    if start != -1 and end > max(start, broken) and not (start > 0 and value[start - 1] == "`"):
         parsed = _try_parse_json_object(value[start : end + 1])
         if parsed is not None and _looks_like_turn_result(parsed):
             return parsed
