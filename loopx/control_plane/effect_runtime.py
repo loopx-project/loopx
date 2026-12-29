@@ -141,9 +141,6 @@ DEFAULT_REQUEST_TIMEOUT_SECONDS = 10.0
 # turns an in-flight write into an avoidable ambiguous response.
 CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS = 45.0
 CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS = 15.0
-# A local read may queue behind a canonical writer on the same runtime.
-# Bound the complete response after dispatch, independently of connect/send.
-LOCAL_READ_RESPONSE_SECONDS = CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS
 
 _RUNTIME_SOURCE_SUFFIXES = frozenset({".json", ".ts"})
 _RUNTIME_SOURCE_PATHS = frozenset({"runtime/private_permissions.py", "measure-worker.cjs"})
@@ -1782,11 +1779,14 @@ def effect_runtime_request(
     large_local_snapshot: bool = False,
 ) -> dict[str, object]:
     """Call the managed TS runtime, retrying only idempotent typed effects."""
-    response_timeout = LOCAL_READ_RESPONSE_SECONDS if (
-        timeout is None and method in LOCAL_CONTROL_READS
-    ) else None
+    response_timeout = None
     if timeout is None:
         timeout = DEFAULT_REQUEST_TIMEOUT_SECONDS
+        # Inbox can record deliveries under the Goal lock. Wait for the
+        # original reply like other local observers queued behind a writer,
+        # without classifying the transaction as a side-effect-free read.
+        if method in LOCAL_CONTROL_READS or method == "collaboration.inbox.read":
+            response_timeout = CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS
     use_stdio = _uses_stdio_runtime()
     fingerprint = _runtime_fingerprint_for_request()
     request_id = str(uuid.uuid4())
