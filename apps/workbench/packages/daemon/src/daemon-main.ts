@@ -209,6 +209,8 @@ async function main(): Promise<void> {
   });
   const stewardSocketServer = stewardServer(stewardLedger);
   if (!await listenPrivate(stewardSocketServer, stewardLedger.socketPath)) throw new Error('Steward socket is already in use');
+  manager.references.workerSessionReader = (threadId, goalId, input) =>
+    stewardLedger.retrieveSession({ role: 'main_conversation', threadId, goalId }, input);
   manager.mainConversationEnv = (threadId) => stewardLedger.mainConversationEnvironment(threadId);
   // Queue and reconcile any human queries interrupted by the daemon restart so every query receives a closing reply.
   stewardLedger.replyRecovery.enqueueInterrupted(interruptedTurns);

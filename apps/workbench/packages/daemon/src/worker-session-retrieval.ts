@@ -13,7 +13,7 @@ export const WORKER_SESSION_PROVIDER_ID = 'workbench-session-store' as const;
 export const WORKER_SESSION_DISABLED_PROVIDER_ID = 'disabled' as const;
 export const WORKER_SESSION_RETRIEVAL_SETTING_KEY = 'workerSessionRetrieval' as const;
 
-export const SESSION_RETRIEVAL_PROMPT_MODES = ['off', 'gated', 'passive'] as const;
+export const SESSION_RETRIEVAL_PROMPT_MODES = ['off', 'gated', 'passive', 'auto_short'] as const;
 export type SessionRetrievalPromptMode = (typeof SESSION_RETRIEVAL_PROMPT_MODES)[number];
 
 export interface WorkerSessionRetrievalSettings {
@@ -190,6 +190,7 @@ export interface WorkerSessionTimelineItem extends EvidenceSource {
   status: string;
   source_class: SessionSourceClass;
   compact_summary: string;
+  truncated?: boolean;
   touched_files: string[];
   has_error: boolean;
 }
@@ -382,6 +383,7 @@ interface ExtractedTurnRecord {
   assistantConclusion: string;
   toolIntent: string;
   errorSignature: string;
+  diagnosticClipped?: boolean;
   touchedFiles: string[];
   toolNames: string[];
   maxExitCode: number;
@@ -628,6 +630,7 @@ interface FoldedTurnAccumulator {
   lastFailureRef?: string;
   toolIntents: string[];
   errorSigs: string[];
+  diagnosticClipped?: boolean;
   touchedFiles: string[];
   toolNames: string[];
   maxExitCode: number;
@@ -1059,7 +1062,9 @@ function flushPendingToolIntoAccumulator(acc: FoldedTurnAccumulator, state: Pend
     const assertion = state.diagnosticLines.find((line, i, lines) =>
       i > 0 && /^>\s+assert\s+\S/.test(lines[i - 1]!) && /^E\s+assert\s+\S/.test(line),
     );
-    acc.errorSigs.push((assertion ?? state.headLines[0]!).slice(0, 180));
+    const preview = assertion ?? state.headLines[0]!;
+    if (preview.length > 180) acc.diagnosticClipped = true;
+    acc.errorSigs.push(preview.slice(0, 180));
   }
 }
 
@@ -1227,6 +1232,7 @@ function finalizeTurnAccumulator(
     assistantConclusion: redactedAssistant,
     toolIntent: redactedTools,
     errorSignature: redactedErrors,
+    diagnosticClipped: acc.diagnosticClipped,
     touchedFiles: redactedFiles,
     exitCodes: [...acc.exitCodes],
     exitRefs: acc.exitRefs,
@@ -1322,7 +1328,7 @@ function rowToExtractedRecord(r: StoredTurnRow): ExtractedTurnRecord {
   } catch {
     parsedRedactions = [];
   }
-  const observations: Pick<ExtractedTurnRecord, 'exitCodes' | 'exitRefs' | 'failedCommands' | 'successfulCommands'> =
+  const observations: Pick<ExtractedTurnRecord, 'diagnosticClipped' | 'exitCodes' | 'exitRefs' | 'failedCommands' | 'successfulCommands'> =
     JSON.parse(r.observations);
   return {
     threadId: r.thread_id,
@@ -1334,6 +1340,7 @@ function rowToExtractedRecord(r: StoredTurnRow): ExtractedTurnRecord {
     assistantConclusion: r.assistant_conclusion,
     toolIntent: r.tool_intent,
     errorSignature: r.error_signature,
+    diagnosticClipped: observations.diagnosticClipped,
     touchedFiles: r.touched_files ? r.touched_files.split(' ').filter(Boolean) : [],
     toolNames: r.tool_names ? r.tool_names.split(' ').filter(Boolean) : [],
     maxExitCode: r.max_exit_code,
@@ -1661,7 +1668,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
             rec.touchedFiles.join(' '),
             rec.toolNames.join(' '),
             rec.maxExitCode,
-            JSON.stringify({ exitCodes: rec.exitCodes, exitRefs: rec.exitRefs, failedCommands: rec.failedCommands, successfulCommands: rec.successfulCommands }),
+            JSON.stringify({ diagnosticClipped: rec.diagnosticClipped, exitCodes: rec.exitCodes, exitRefs: rec.exitRefs, failedCommands: rec.failedCommands, successfulCommands: rec.successfulCommands }),
             rec.hasError ? 1 : 0,
             rec.lastEventRef,
             JSON.stringify(rec.redactionCategories),
@@ -2027,6 +2034,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
         status: rec.isHotTail ? 'running' : rec.hasError ? 'error' : 'completed',
         source_class: rec.sourceClass,
         compact_summary: safe.text,
+        ...(safe.truncated || (!rec.assistantConclusion && rec.diagnosticClipped) ? { truncated: true } : {}),
         touched_files: rec.touchedFiles.slice(0, 6),
         has_error: rec.hasError,
       });
@@ -2930,7 +2938,7 @@ function normalizePromptMode(value: unknown): SessionRetrievalPromptMode | undef
 }
 
 /**
- * Decouples prompt injection (`off | gated | passive`) from backend provider readiness.
+ * Decouples prompt injection (`off | gated | passive | auto_short`) from backend provider readiness.
  * Defaults to `'off'` (manual/CLI-only, preserving baseline KV-cache prefix parity) unless
  * `LOOPX_WORKBENCH_SESSION_RETRIEVAL_PROMPT` or `workerSessionRetrieval.promptMode` opts in.
  */
