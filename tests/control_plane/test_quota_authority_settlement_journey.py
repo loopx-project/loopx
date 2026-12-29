@@ -200,13 +200,12 @@ def test_failed_canonical_read_cannot_fall_back_to_markdown(tmp_path):
 
 
 
-def _refresh(project: Path, runtime: Path, registry: Path, *extra: str,
-             outcome: str = "outcome_progress", turn_id: str = cli.TURN_ID):
+def _refresh(project: Path, runtime: Path, registry: Path, *extra: str, outcome: str = "outcome_progress"):
     return cli._run_cli(
         registry, runtime, "refresh-state", "--goal-id", cli.GOAL_ID,
         "--classification", "validated_progress", "--delivery-batch-scale", "implementation",
         "--delivery-outcome", outcome, "--agent-id", cli.AGENT_ID,
-        "--todo-id", cli.TODO_ID, "--turn-instance-id", turn_id,
+        "--todo-id", cli.TODO_ID, "--turn-instance-id", cli.TURN_ID,
         "--no-global-sync", "--suppress-external-sinks", *extra, cwd=project,
     )
 
@@ -219,7 +218,9 @@ def _execute(command: str, project: Path, runtime: Path, registry: Path):
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("paid", [False, True])
-def test_refresh_retry_cannot_report_an_old_lifetime_as_settled(tmp_path, provider, paid, settlement_trace_checks):
+def test_refresh_retry_cannot_report_an_old_lifetime_as_settled(
+    tmp_path, monkeypatch, provider, paid, settlement_trace_checks,
+):
     from loopx.control_plane.quota.unsettled_host_turn import owed_host_turn_recovery
     from test_turn_interruption_recovery import cycle_authority
 
@@ -288,7 +289,9 @@ def test_refresh_retry_cannot_report_an_old_lifetime_as_settled(tmp_path, provid
     code, guard = _guard(project, runtime, registry, turn_id=fresh)
     assert code == 0 and guard["decision"] == "run"
     assert check_open(fresh, matched=False)["prior_turn_instance_id"] == fresh
-    code, current = _refresh(project, runtime, registry, *boundary, turn_id=fresh)
+    with monkeypatch.context() as patch:
+        patch.setattr(cli, "TURN_ID", fresh)
+        code, current = _refresh(project, runtime, registry, *boundary)
     assert code == 0 and current["settlement_identity"]["turn_instance_id"] == fresh
     assert check_open(fresh, matched=True)["prior_turn_instance_id"] == fresh
     for first in (True, False):
