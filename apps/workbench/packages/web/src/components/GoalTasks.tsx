@@ -976,7 +976,7 @@ function ViewerTasks({ token, goalId, focusTask, refreshKey = 0, readOnly = fals
   const outcomeIndex = useMemo(() => {
     if (!showOutcomeLinks || cachedIndex?.goalId !== goalId) return null;
     return cachedIndex.status === 'ready'
-      ? { ...cachedIndex, ...taskOutcomeCoverage(goalId, acceptanceObservation) }
+      ? { ...cachedIndex, ...taskOutcomeCoverage(goalId, acceptanceObservation, cachedIndex.partial) }
       : cachedIndex;
   }, [showOutcomeLinks, cachedIndex, goalId, acceptanceObservation]);
   const outcomesRequestedKeyRef = useRef<string | null>(null);

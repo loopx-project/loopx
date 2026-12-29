@@ -219,6 +219,7 @@ export function parseTaskOutcomeIndex(
   const seen = new Set<string>();
 
   const outcomes: TaskLinkedOutcome[] = [];
+  let incompleteLinks = false;
   const byTodoId = new Map<string, TaskLinkedOutcome[]>();
 
   for (const item of rawOutcomes) {
@@ -229,15 +230,13 @@ export function parseTaskOutcomeIndex(
     seen.add(id);
 
     const todoIdSet = new Set<string>();
-    for (const tid of asList(rawOutcome.todo_ids)) {
-      const t = asText(tid);
-      if (t) todoIdSet.add(t);
-    }
-    for (const workItem of asList(rawOutcome.work)) {
-      const w = asRecord(workItem);
-      const t = asText(w.todo_id);
-      if (t) todoIdSet.add(t);
-    }
+    const addLink = (value: unknown) => {
+      const todoId = asText(value);
+      if (todoId) todoIdSet.add(todoId);
+      else incompleteLinks = true;
+    };
+    for (const tid of asList(rawOutcome.todo_ids)) addLink(tid);
+    for (const item of asList(rawOutcome.work)) addLink(asRecord(item).todo_id);
 
     const counts: TaskLinkedOutcomeCounts = {
       total: 0,
@@ -309,17 +308,17 @@ export function parseTaskOutcomeIndex(
     outcomes,
     byTodoId,
     gateScope,
-    ...taskOutcomeCoverage(goalId, observation),
+    ...taskOutcomeCoverage(goalId, observation, incompleteLinks),
   };
 }
 
 // Scope live coverage separately from the cached Core links.
-export function taskOutcomeCoverage(goalId: string, observation?: Observation | null) {
+export function taskOutcomeCoverage(goalId: string, observation?: Observation | null, incompleteLinks = false) {
   const current = observation?.goalId === goalId ? observation : null;
   const missingSources = current?.missingSources ?? [];
   const truncated = current?.truncated === true;
   return {
-    partial: truncated || missingSources.length > 0 || current?.coverage === 'unavailable',
+    partial: incompleteLinks || truncated || missingSources.length > 0 || current?.coverage === 'unavailable',
     truncated,
     missingSources,
   };
