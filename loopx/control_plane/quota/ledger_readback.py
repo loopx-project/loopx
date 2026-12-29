@@ -905,12 +905,14 @@ def collect_goal_quota_ledger_runs(
             unreadable_event_count += 1
             unreadable_reasons.add(QUOTA_EVENT_UNREADABLE_EVENT_INVALID)
             continue
+        bucket = run_key
         if debit_key is not None and kind == "spent":
-            canonical_key = debit_keys.setdefault(debit_key, run_key)
-            bind_quota_run_key_alias(run_key_aliases, run_key, canonical_key)
+            bucket = debit_key[0]
+            debit_keys.setdefault(debit_key, bucket)
+            bind_quota_run_key_alias(run_key_aliases, run_key, bucket)
         if debit == "duplicate":
             continue
-        contributions.append((run_key, kind, slots))
+        contributions.append((bucket, kind, slots))
         if kind == "spent":
             spend_event_count += 1
         else:

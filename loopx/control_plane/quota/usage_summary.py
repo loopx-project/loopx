@@ -282,15 +282,17 @@ def build_usage_summary(
                     totals["unreadable_event_count_7d"] = totals.get("unreadable_event_count_7d", 0) + 1
                     goal["unreadable_event_count_7d"] = goal.get("unreadable_event_count_7d", 0) + 1
                 else:
+                    bucket = run_key
                     if debit_key is not None and kind == "spent":
-                        canonical_key = debit_keys_7d.setdefault(debit_key, run_key)
+                        bucket = debit_key[0]
+                        debit_keys_7d.setdefault(debit_key, bucket)
                         bind_quota_run_key_alias(
                             run_key_aliases_7d.setdefault(goal_id, {}),
                             run_key,
-                            canonical_key,
+                            bucket,
                         )
                     if debit == "new":
-                        slot_contributions_7d.append(((goal_id, run_key), kind, slots))
+                        slot_contributions_7d.append(((goal_id, bucket), kind, slots))
             if automation_event:
                 totals["automation_run_count_7d"] += 1
                 goal["automation_run_count_7d"] += 1
@@ -318,15 +320,17 @@ def build_usage_summary(
                     totals["unreadable_event_count_24h"] = totals.get("unreadable_event_count_24h", 0) + 1
                     goal["unreadable_event_count_24h"] = goal.get("unreadable_event_count_24h", 0) + 1
                 else:
+                    bucket = run_key
                     if debit_key is not None and kind == "spent":
-                        canonical_key = debit_keys_24h.setdefault(debit_key, run_key)
+                        bucket = debit_key[0]
+                        debit_keys_24h.setdefault(debit_key, bucket)
                         bind_quota_run_key_alias(
                             run_key_aliases_24h.setdefault(goal_id, {}),
                             run_key,
-                            canonical_key,
+                            bucket,
                         )
                     if debit == "new":
-                        slot_contributions_24h.append(((goal_id, run_key), kind, slots))
+                        slot_contributions_24h.append(((goal_id, bucket), kind, slots))
             if automation_event:
                 totals["automation_run_count_24h"] += 1
                 goal["automation_run_count_24h"] += 1
