@@ -981,3 +981,40 @@ test('overview discards an owner selection on handoff, including when the origin
     assert.equal(view.root.findAllByProps({ 'data-testid': 'overview-owners' }).length, 0);
   });
 });
+
+test('owner picker leads with the highest priority gap and counts outcomes, not tasks or requirements', async () => {
+  const sample = ownershipSample();
+  const failed = { ...sample[0], id: 'mobile', objective: 'Export on mobile',
+    requirements: ['labels', 'units'].map(id => ({ id, description: id, status: 'failed' as const, review: null })) };
+  const rows = [sample[4], sample[0], sample[1], failed];
+  await withView(<GoalOutcomesTree compact outcomes={rows} />, async view => {
+    await act(async () => view.root.findByProps({ 'data-testid': 'overview-owners' }).props.onClick());
+    const owner = () => view.root.findByProps({ 'data-outcome-owner': 'reader' });
+    assert.equal(owner().findByProps({ className: 'goal-owner-example' }).children.join(''), 'Export on mobile');
+    assert.equal(owner().findByProps({ className: 'goal-owner-count' }).children.join(''), t('loopx.outcomes.ownerTotal', 3, 2));
+    await act(async () => owner().props.onClick());
+    assert.equal(view.root.findByProps({ 'data-testid': 'goal-outcomes-counts' }).children.join(''),
+      t('loopx.outcomes.summaryLine', 3, 4));
+    assert.equal(view.root.findAllByProps({ 'data-testid': 'goal-outcome-docs' }).length, 0);
+  });
+});
+
+test('owner summary does not infer acceptance from self review, missing criteria or a handoff', async () => {
+  const sample = ownershipSample();
+  const empty = { ...sample[0], requirements: [], objective: 'No checks yet' };
+  const self = { ...sample[3], ownerAgentId: 'reader', objective: 'Preview', requirements: [
+    { ...sample[3].requirements[0], review: { basisCurrent: true, conclusion: 'met' as const, note: 'ok' } },
+  ] };
+  await withView(<GoalOutcomesTree compact outcomes={[sample[4], empty, self]} />, async view => {
+    await act(async () => view.root.findByProps({ 'data-testid': 'overview-owners' }).props.onClick());
+    const owner = () => view.root.findByProps({ 'data-outcome-owner': 'reader' });
+    const count = () => owner().findByProps({ className: 'goal-owner-count' }).children.join('');
+    assert.equal(count(), t('loopx.outcomes.ownerTotal', 3, 2));
+    await act(async () => view.update(<GoalOutcomesTree compact outcomes={[sample[4], empty, sample[3]]} />));
+    assert.equal(count(), t('loopx.outcomes.ownerTotal', 2, 1));
+    assert.equal(owner().findByProps({ className: 'goal-owner-example' }).children.join(''), 'No checks yet');
+    await act(async () => view.update(<GoalOutcomesTree compact outcomes={[sample[4]]} />));
+    assert.equal(count(), t('loopx.outcomes.ownerTotal', 1, 0));
+    assert.equal(owner().findByProps({ className: 'goal-owner-example' }).children.join(''), 'done');
+  });
+});

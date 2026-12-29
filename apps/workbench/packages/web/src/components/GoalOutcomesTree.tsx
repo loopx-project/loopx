@@ -191,12 +191,17 @@ export function GoalOutcomesTree({
 
   // The current task may have no link to the other outcomes this person owns.
   const owners = useMemo(() => {
-    const index = new Map<string, { total: number; missing: boolean }>();
+    const index = new Map<string, { total: number; pending: number; missing: boolean; example: Outcome }>();
     if (compact && byOwner) {
       for (const row of ordered) {
         if (!row.ownerAgentId) continue;
-        const entry = index.get(row.ownerAgentId) ?? { total: 0, missing: false };
+        const entry = index.get(row.ownerAgentId) ?? { total: 0, pending: 0, missing: false, example: row };
         entry.total++;
+        // The list is already prioritized. Empty criteria can tie with a verified row.
+        if (!outcomeAccepted(row)) {
+          if (!entry.pending) entry.example = row;
+          entry.pending++;
+        }
         entry.missing ||= !!row.ownerRegistrationMissing;
         index.set(row.ownerAgentId, entry);
       }
@@ -262,14 +267,19 @@ export function GoalOutcomesTree({
             onClick={() => { setExpandedAll(false); changeMode(!byOwner); }}>
             {t('loopx.outcomes.byOwner')} <IconChevron size={13} open={byOwner} />
           </button>
-          {Array.from(owners, ([id, { total, missing }]) => (
-            <button key={id} type="button" className="ghost" data-outcome-owner={id}
-              aria-pressed={id === query}
-              onClick={() => { setGroup(null); setExpandedAll(false); setSearch(query === id ? '' : id); }}>
-              <span>{missing ? t('loopx.outcomes.missingOwner', id) : id}</span>
-              <span>{t('loopx.outcomes.ownerTotal', total)}</span>
-            </button>
-          ))}
+          {byOwner && <div className="goal-owner-list">
+            {Array.from(owners, ([id, { total, pending, missing, example }]) => (
+              <button key={id} type="button" className="ghost" data-outcome-owner={id}
+                aria-pressed={id === query}
+                onClick={() => { setGroup(null); setExpandedAll(false); setSearch(query === id ? '' : id); }}>
+                <span className="goal-owner-heading">
+                  <strong>{missing ? t('loopx.outcomes.missingOwner', id) : id}</strong>
+                  <span className="goal-owner-count">{t('loopx.outcomes.ownerTotal', total, pending)}</span>
+                </span>
+                <span className="goal-owner-example">{example.objective || example.id}</span>
+              </button>
+            ))}
+          </div>}
         </div>
       )}
 

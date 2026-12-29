@@ -6306,7 +6306,7 @@ export const zh = {
   'loopx.outcomes.missingOwner': (id: string) => `负责人已不在册 ${id}`,
   'loopx.outcomes.taskMode': '任务',
   'loopx.outcomes.byOwner': '按负责人查看',
-  'loopx.outcomes.ownerTotal': (count: number) => `${count} 项成果`,
+  'loopx.outcomes.ownerTotal': (count: number, pending: number) => `${count} 项成果 · ${pending} 项待验收`,
   'loopx.outcomes.ownerMode': '负责人',
   'loopx.outcomes.ownerId': '完整 Agent ID',
   'loopx.outcomes.taskId': '任务 ID',
