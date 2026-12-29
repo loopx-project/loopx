@@ -276,6 +276,22 @@ export function compactSelectedHorizon(decision: JsonObject, value: unknown, sel
   return bytes(summary) <= limit ? summary : null;
 }
 
+// A tree digest identifies the checks. Their verdicts can change under
+// the same digest. Leave evidence and histories in the captured source.
+export function acceptanceTreeDecisionPaths(content: JsonObject | null | undefined): Path[] {
+  if (content?.status !== "loaded" || content.ok === false || content.read_complete === false) return [];
+  const tree = jsonObject(jsonObject(content.goal_acceptance_contract)?.acceptance_tree);
+  if (!tree) return [];
+  const paths: Path[] = [];
+  for (const field of ["revision", "milestone_status"]) {
+    if (Object.hasOwn(tree, field)) paths.push(["acceptance_tree", field]);
+  }
+  if (typeof jsonObject(tree.turn_guidance)?.recommended_action === "string") {
+    paths.push(["acceptance_tree", "turn_guidance", "recommended_action"]);
+  }
+  return paths;
+}
+
 /** Keep intent readable without the baseline. Only verified task navigation
  * can select an outcome. Its evidence and peer history stay reusable. */
 function intentPaths(context: JsonObject, surface: Surface): Path[] {
@@ -307,6 +323,7 @@ function intentPaths(context: JsonObject, surface: Surface): Path[] {
     const contract = jsonObject(content?.goal_acceptance_contract);
     const base = [...prefix, ...work, "sources", index, "content", "goal_acceptance_contract"];
     pin([...base, "goal_objective"], contract?.goal_objective, ["objective", "revision", "digest"]);
+    for (const path of acceptanceTreeDecisionPaths(content)) paths.push([...base, ...path]);
     const rows = jsonObject(contract?.outcome_requirements)?.outcomes;
     const selected = capturedOutcomeSelection(task, source);
     if (!Array.isArray(rows) || !selected?.expanded) return;
