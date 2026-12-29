@@ -316,11 +316,15 @@ export function outcomesForTodo(outcomes: readonly Outcome[], todoId: string): O
   );
 }
 
+// Only the local fallback projection needs the originating outcome. Native gates
+// retain their own identities and the Core contract is unchanged.
+export type ProjectedGate = GateNodeView & { requirementOutcomeId?: string };
+
 /** Unified AcceptanceTree read model: prefers native `acceptance_tree` and seamlessly projects legacy checks/outcomes into compact `GateNodeView`s so UI renders a single unified model. */
 export function resolveAcceptanceTreeView(contract: Contract | null | undefined): AcceptanceTreeView | null {
   if (!contract) return null;
   if (contract.acceptanceTree) return contract.acceptanceTree;
-  const gates: GateNodeView[] = [];
+  const gates: ProjectedGate[] = [];
   const seen = new Set<string>();
   if (contract.checks) {
     for (const c of criterionStates(contract.checks)) {
@@ -344,6 +348,7 @@ export function resolveAcceptanceTreeView(contract: Contract | null | undefined)
       seen.add(req.id);
       gates.push({
         id: req.id,
+        requirementOutcomeId: out.id,
         title: req.description || req.id,
         tier: 'default_on',
         verdict: req.status === 'accepted' ? 'passed' : req.status === 'failed' ? 'failed' : 'unverified',

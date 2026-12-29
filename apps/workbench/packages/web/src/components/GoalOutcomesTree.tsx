@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import { t } from '../i18n';
+import type { RequirementTarget } from '../loopx/goal-home';
 import {
   outcomeAccepted, outcomesForTodo,
   outcomeWorkGroup,
@@ -14,7 +15,7 @@ import { IconAlertTriangle, IconArrowRight, IconCheckCircle, IconChevron, IconSe
 
 export interface GoalOutcomesTreeProps {
   outcomes: readonly Outcome[];
-  focusGateId?: string | null;
+  focusRequirement?: RequirementTarget;
   /** Compact overview mode shows at most 3 prioritized open outcomes and collapses the rest. */
   compact?: boolean;
   onOpenAcceptance?: () => void;
@@ -55,10 +56,11 @@ function CountChips({ counts, aggregate = false }:
   </>;
 }
 
-function OutcomeRow({ outcome, focusGateId, onOpenTask }:
-  Pick<GoalOutcomesTreeProps, 'focusGateId' | 'onOpenTask'> & { outcome: Outcome }) {
+function OutcomeRow({ outcome, focusRequirement, onOpenTask }:
+  Pick<GoalOutcomesTreeProps, 'focusRequirement' | 'onOpenTask'> & { outcome: Outcome }) {
+  const focusId = focusRequirement?.outcomeId === outcome.id ? focusRequirement.requirementId : undefined;
   const counts = useMemo(() => summarizeOutcomeRequirements([outcome]), [outcome]);
-  const hasFocus = Boolean(focusGateId && outcome.requirements.some(req => req.id === focusGateId));
+  const hasFocus = Boolean(focusId && outcome.requirements.some(req => req.id === focusId));
   const work = new Map(outcome.workItems?.map(item => [item.todoId, item.status]));
   const links = [...new Set([...work.keys(), ...(outcome.todoIds ?? [])])];
 
@@ -72,7 +74,7 @@ function OutcomeRow({ outcome, focusGateId, onOpenTask }:
         key={req.id}
         className="goal-outcome-req"
         data-layer={layer}
-        tabIndex={req.id === focusGateId ? -1 : undefined}
+        tabIndex={req.id === focusId ? -1 : undefined}
       >
         <div className="goal-outcome-req-head">
           <span className={`goal-accept-chip is-${chipTone}`} data-verification-layer={layer}>
@@ -162,7 +164,7 @@ function OutcomeRow({ outcome, focusGateId, onOpenTask }:
 
 export function GoalOutcomesTree({
   outcomes,
-  focusGateId = null,
+  focusRequirement,
   compact = false,
   onOpenAcceptance,
   onOpenTask,
@@ -186,7 +188,7 @@ export function GoalOutcomesTree({
     ? ordered.filter(outcome => outcome.ownerAgentId === query)
     : outcomesForTodo(ordered, query);
   const renderRow = (outcome: Outcome) => (
-    <OutcomeRow key={outcome.id} outcome={outcome} focusGateId={focusGateId} onOpenTask={onOpenTask} />
+    <OutcomeRow key={outcome.id} outcome={outcome} focusRequirement={focusRequirement} onOpenTask={onOpenTask} />
   );
   const unresolved = filtered.filter(o => !outcomeAccepted(o));
   const groups = (['open', 'waiting', 'ended', 'unknown'] as const).map(key => ({
@@ -289,7 +291,8 @@ export function GoalOutcomesTree({
           )}
 
           {verifiedOutcomes.length > 0 && (
-            <details className="goal-outcomes-verified" data-testid="goal-outcomes-verified-group">
+            <details className="goal-outcomes-verified" data-testid="goal-outcomes-verified-group"
+              open={verifiedOutcomes.some(row => row.id === focusRequirement?.outcomeId) || undefined}>
               <summary>
                 <IconChevron size={13} />
                 <span>{t('loopx.outcomes.verifiedGroup', verifiedOutcomes.length)}</span>

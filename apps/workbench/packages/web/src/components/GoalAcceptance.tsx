@@ -1179,7 +1179,8 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onOpenTas
     ) : null}
 
     {contract && contract.outcomes.length > 0 ? (
-      <GoalOutcomesTree outcomes={contract.outcomes} focusGateId={gateId}
+      <GoalOutcomesTree outcomes={contract.outcomes}
+        focusRequirement={focus && 'requirementId' in focus ? focus : undefined}
         onOpenTask={canNavigate && contract === readback?.contract ? onOpenTask : undefined} />
     ) : null}
 

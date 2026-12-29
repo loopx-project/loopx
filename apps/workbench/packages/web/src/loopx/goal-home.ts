@@ -3,7 +3,7 @@ import {
   type A2UIComponent, type A2UISurfaceSpec, type GoalSurfaceDataModel,
 } from '../a2ui/goal-surface';
 import { t } from '../i18n';
-import { prioritizeOutcomes, summarizeGateCandidateScope, type AcceptanceTreeView, type Gap } from './acceptance';
+import { prioritizeOutcomes, summarizeGateCandidateScope, type AcceptanceTreeView, type ProjectedGate, type Gap } from './acceptance';
 import type { LoopxGoalDetail, LoopxTodoItem } from './goal-detail';
 import type { GoalSection } from './goal-navigation';
 import { executionNext, isPlaceholderGoalText, isRedundantGoalSummary, passedCandidateLabel, repeatsCompletion } from './goal-summary';
@@ -15,9 +15,17 @@ export type HomeDestination = Extract<GoalSection, 'acceptance' | 'tasks' | 'fil
 // Presentation only. This describes the illustration, never lifecycle or worker activity.
 export type HomeScene = 'start' | 'decision' | 'work' | 'observation' | 'review' | 'unavailable';
 
+export interface RequirementTarget { outcomeId: string; requirementId: string }
+
+function gateTarget(gate: ProjectedGate): Pick<HomeTarget, 'acceptance'> {
+  return { acceptance: gate.requirementOutcomeId
+    ? { outcomeId: gate.requirementOutcomeId, requirementId: gate.id }
+    : { gateId: gate.id } };
+}
+
 export interface HomeTarget {
   task?: { todoId: string; role?: TodoDetail['role'] };
-  acceptance?: { gateId: string } | { ownerId: string } | { gap: Gap };
+  acceptance?: RequirementTarget | { gateId: string } | { ownerId: string } | { gap: Gap };
 }
 
 export interface GoalPulseTurn {
@@ -238,7 +246,7 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
     add(key, label, reason, 'tasks', source, item.text, basis, { task: { todoId: item.id, role } });
   };
   if (gate) add(`owner:${gate.gateId}`, t('loopx.home.owner'), gate.reason, 'acceptance', check, gate.reason, undefined, { acceptance: { ownerId: gate.gateId } });
-  if (failed) add(`failed:${failed.id}`, t('loopx.home.failed'), failed.title, 'acceptance', check, failed.title, { table }, { acceptance: { gateId: failed.id } });
+  if (failed) add(`failed:${failed.id}`, t('loopx.home.failed'), failed.title, 'acceptance', check, failed.title, { table }, gateTarget(failed));
   if (user) addTask('user', user, 'user');
   else if (detail.userTodos.open > 0) add('user', t('loopx.distance.blocker.userTodos', detail.userTodos.open),
     t('loopx.home.userReason'), 'tasks', taskLabel, t('loopx.distance.blocker.userTodos', detail.userTodos.open));
@@ -287,7 +295,7 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
   if (next && !isRedundantGoalSummary(agent?.text, next)) add('core', next, t('loopx.home.coreReason'), 'draft', t('loopx.home.core'), next);
   if (agent && !(initial(agent) && (tasks || progress || detail.agentTodos.done))) addTask('agent', agent, 'agent');
   if (unverified) add(`verify:${unverified.id}`, t('loopx.home.verify'), repeated && objective?.includes(completion) ? t('loopx.home.finishReason') : unverified.title,
-    'acceptance', check, unverified.title, { table }, { acceptance: { gateId: unverified.id } });
+    'acceptance', check, unverified.title, { table }, gateTarget(unverified));
   if (delivery?.secondary) {
     const { item } = delivery;
     add('dispatch-secondary:' + item.id, delivery.title,
