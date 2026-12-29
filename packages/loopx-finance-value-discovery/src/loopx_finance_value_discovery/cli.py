@@ -21,6 +21,7 @@ from .contract_liquidity import (
     FINANCE_CONTRACT_LIQUIDITY_INPUT_SCHEMA_VERSION,
     evaluate_finance_contract_liquidity,
 )
+from .data_room import ROOM_INPUT, assess_data_room
 from .metric_packs import (
     FINANCE_METRIC_PACK_INPUT_SCHEMA_VERSION,
     build_finance_metric_pack_evaluation,
@@ -260,6 +261,8 @@ def run(argv: Sequence[str] | None = None) -> int:
                 packet = assess_period_comparison(payload)
             elif schema_version in {POSITION_GUARD_INPUT_SCHEMA, POSITION_GUARD_PARTIAL_INPUT_SCHEMA}:
                 packet = evaluate_finance_position_guard(payload)
+            elif schema_version == ROOM_INPUT:
+                packet = assess_data_room(payload)
             elif schema_version == FINANCE_CASE_INPUT_SCHEMA_VERSION:
                 packet = build_finance_case_evaluation(payload)
             elif schema_version == FINANCE_BETA_ATTRIBUTION_INPUT_SCHEMA_VERSION:
