@@ -157,6 +157,9 @@ test("Quota distinguishes new replan evidence from quiet waits and repeated reje
     {deliveredContext: "other"}, {obligation: "other"}, {deliveredObligation: "other"}]) {
     assert.deepEqual(replanFollowup(decision, 1, {...rejected, ...patch}), {});
   }
+
+
+
   const id = "a".repeat(64), pendingDelegation = id + ":2";
   const same = {...rejected, context: "new", deliveredContext: "new", pendingDelegation};
   for (const priorDelegation of [null, id + ":1", "b".repeat(64) + ":2"]) {
@@ -200,4 +203,19 @@ test("quotaCooldownSeconds honors clamped explicit reset seconds and exponential
   assert.equal(quotaCooldownSeconds({}, 3), 2400);
   assert.equal(quotaCooldownSeconds({}, 4), 3600);
   assert.equal(quotaCooldownSeconds({}, 9), 3600);
+});
+
+  test("a stride validation mismatch earns one bounded self-correction retry", () => {
+  const decision = {
+    effective_action: "autonomous_replan_required", should_run: true, scheduler_hint: {action: "run_now"},
+    autonomous_replan_obligation: {obligation_id: "o", replan_context: {context_id: "old"}},
+    replan_action_packet: {obligation_id: "o", stride_control: {
+      reference_context_id: "old", reference_obligation_id: "o",
+    }},
+  };
+  const rejected = {obligation: "o", deliveredObligation: "o", context: "old", deliveredContext: "old",
+    strideValidationFailed: true};
+  assert.deepEqual(replanFollowup(decision, 1, rejected), {recheck_after_seconds: 0});
+  assert.deepEqual(replanFollowup(decision, 2, rejected), {});
+  assert.deepEqual(replanFollowup(decision, 1, {...rejected, strideValidationFailed: false}), {});
 });

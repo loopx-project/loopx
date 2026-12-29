@@ -415,13 +415,19 @@ function reviewFollowthrough(context: JsonObject, continuingTodo?: unknown): Rev
     retainedTodoIds.add(continuingTodo);
   }
   const todoIdsByRef = new Map<string, Set<string>>();
+  const unlinkedDeliveredRefs = new Set<string>();
   for (const row of rows) {
-    if (typeof row.evidence_ref !== "string" || typeof row.todo_id !== "string") continue;
+    if (typeof row.evidence_ref !== "string") continue;
+    if (typeof row.todo_id !== "string") {
+      // A Todo-less work-lane observation is delivered control-plane history.
+      unlinkedDeliveredRefs.add(row.evidence_ref);
+      continue;
+    }
     const ids = todoIdsByRef.get(row.evidence_ref) ?? new Set<string>();
     ids.add(row.todo_id);
     todoIdsByRef.set(row.evidence_ref, ids);
   }
-  return {rows, retainedTodoIds, observedTodoIds, todoIdsByRef};
+  return {rows, retainedTodoIds, observedTodoIds, todoIdsByRef, unlinkedDeliveredRefs};
 }
 
 /** Context binding checks shape and declared provenance, never truth of Agent claims. */
@@ -435,7 +441,8 @@ export function strideReviewMismatch(decision: JsonObject, context: JsonObject, 
   if (previous && review) {
     const rows = (value: unknown): JsonObject[] => Array.isArray(value) ? value as JsonObject[] : [];
     const followthrough = reviewFollowthrough(context, continuingTodo);
-    const {retainedTodoIds, observedTodoIds, todoIdsByRef: followthroughTodoIds} = followthrough;
+    const {retainedTodoIds, observedTodoIds, todoIdsByRef: followthroughTodoIds,
+      unlinkedDeliveredRefs} = followthrough;
     const relevantFollowthrough = (row: JsonObject): boolean => retainedTodoIds.size === 0 ||
       typeof row.todo_id === "string" && retainedTodoIds.has(row.todo_id);
     const hasRelevantSubsequentWork = followthrough.rows.some(relevantFollowthrough) ||
@@ -472,6 +479,7 @@ export function strideReviewMismatch(decision: JsonObject, context: JsonObject, 
         if (row.subsequent) subsequent.add(row.evidence_ref);
         if (row.declared_work) linked.add(row.evidence_ref);
         followthroughTodoIds.set(row.evidence_ref, new Set(row.linked_todo_ids));
+        if (!row.linked_todo_ids.length) unlinkedDeliveredRefs.add(row.evidence_ref);
       }
     }
     if (cited.some(ref => !allowed.has(ref))) return "Previous-decision claims cite an undelivered or unavailable evidence reference.";
@@ -479,7 +487,8 @@ export function strideReviewMismatch(decision: JsonObject, context: JsonObject, 
     const replanned = jsonObject(previous.path_delta)?.outcome === "replan";
     const citesRelevantSubsequent = cited.some(ref => subsequent.has(ref) &&
       (retainedTodoIds.size === 0 || (replanned && linked.has(ref)) ||
-        [...(followthroughTodoIds.get(ref) ?? [])].some(todo => retainedTodoIds.has(todo))));
+        [...(followthroughTodoIds.get(ref) ?? [])].some(todo => retainedTodoIds.has(todo)) ||
+        unlinkedDeliveredRefs.has(ref)));
     if (cited.length > 0 && retainedTodoIds.size > 0 && !citesRelevantSubsequent) {
       return "Previous-decision review evidence must resolve to subsequent work on the bound Todo; omit evidence_refs when no such history exists, or cite its canonical decision_followthrough evidence_ref.";
     }
