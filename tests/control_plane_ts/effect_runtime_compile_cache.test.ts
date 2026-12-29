@@ -94,6 +94,7 @@ test("batch root respects opt-out and rejects a linked directory", t => {
   const link = join(root, "link");
   symlinkSync(batch, link, "junction");
   assert.equal(run({ LOOPX_EFFECT_RUNTIME_CACHE_ROOT: link }).enabled, false);
+  assert.equal(run({ LOOPX_EFFECT_RUNTIME_CACHE_ROOT: link + "/" }).enabled, false);
   assert.deepEqual(readdirSync(batch), []);
 });
 
