@@ -17,7 +17,7 @@ import { continuationCandidates } from "../work_items/planning_inventory.ts";
 import { reviewedPathTodos } from "../work_items/replan_context.ts";
 import { interpretTurnJournal } from "./turn_journal.ts";
 import {
-  interruptedInvocation, interruptedTurnWrite, interruptedSchedulerRead, matchesOriginalTask,
+  interruptedInvocation, interruptedTurnSpend, interruptedTurnWrite, interruptedSchedulerRead, matchesOriginalTask,
   pendingReviewWrite, preparedSpend, preparedWriteback, selectedOriginalTask, unresolvedHostStart,
 } from "./turn_journal_effect_readback.ts";
 import {
@@ -458,7 +458,7 @@ function repairedInvocation(run: JsonObject, original: JsonObject, actor: JsonOb
       && isDeepStrictEqual(failure.lineage, receipt.lineage);
   }
   const observed = object(original.journal_observation);
-  if (interruptedTurnWrite(original, observed)) {
+  if (interruptedTurnWrite(original, observed) || interruptedTurnSpend(original, observed)) {
     const lineage = object(receipt.lineage);
     return run.result_kind === "validated_progress" ? !!text(lineage.todo_id)
       : run.result_kind === "replan_required" && !!text(lineage.replan_obligation_id);
