@@ -9,6 +9,7 @@ PR_REVIEW_INSTALL_HINT = f"Install the matching {PR_REVIEW_DISTRIBUTION} wheel i
 # RECORD alone cannot detect a missing module when its row is missing too.
 PR_REVIEW_MODULES = (
     "loopx.cli_commands.pr_review",
+    "loopx.cli_commands.pr_review_registration",
     "loopx.pr_review",
     "loopx.pr_review_merge_readiness",
     f"{__package__}.approval_closeout",

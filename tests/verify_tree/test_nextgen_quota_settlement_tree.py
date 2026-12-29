@@ -1441,8 +1441,16 @@ def test_vt_quota_settle_06_execution_loss_closeout_and_clean_next_admission(
     tmp_path: Path,
 ) -> None:
     """VT-QUOTA-SETTLE-06: peer lease replacement triggers zero-spend execution-loss closeout and clears next admission."""
-    # Exercise a non-repository project even when the test runs inside a checkout.
-    subprocess.run(["git", "init", "--quiet"], cwd=tmp_path, check=True)
+    # Git discovery stops at the fixture ceiling, but the workspace guard also
+    # checks ancestor markers. Exercise both sides with independent registries.
+    nested = tmp_path / "checkout"
+    nested.mkdir()
+    subprocess.run(["git", "init", "--quiet"], cwd=nested, check=True)
+    _exercise_execution_loss(nested, ancestor_checkout=True)
+    _exercise_execution_loss(tmp_path, ancestor_checkout=False)
+
+
+def _exercise_execution_loss(tmp_path: Path, *, ancestor_checkout: bool) -> None:
     goal_id = "vt-quota-loss-06"
     owner_a = "vt-owner-a"
     peer_b = "vt-peer-b"
@@ -1482,6 +1490,11 @@ def test_vt_quota_settle_06_execution_loss_closeout_and_clean_next_admission(
         cwd=project_dir,
         home_dir=home_dir,
     )
+    if ancestor_checkout:
+        assert rc_adm == 0 and admitted["normal_delivery_allowed"] is False, (admitted, p_adm.stderr)
+        assert admitted["effective_action"] == "agent_workspace_repair", admitted
+        assert not _spend_run_rows(runtime_root, goal_id)
+        return
     assert rc_adm == 0 and admitted["normal_delivery_allowed"] is True, (admitted, p_adm.stderr)
     time.sleep(1.1)
 

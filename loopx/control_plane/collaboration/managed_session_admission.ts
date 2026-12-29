@@ -239,7 +239,8 @@ function sameWorkAfterHandoff(session: JsonObject, request: JsonObject, prior: J
     && (receiverStart === undefined || cutover <= receiverStart);
 }
 
-function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObject, moved: boolean): boolean {
+function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObject, moved: boolean,
+                          unclaimed = false): boolean {
   const event = jsonObject(basis.selection_event), choice = jsonObject(event?.agent_selection);
   const completed = prior.status === "completed" && isDeepStrictEqual(jsonObject(prior.response)?.native_loopx, event);
   const interrupted = moved && prior.status === "interrupted" && prior.response === null;
@@ -249,7 +250,8 @@ function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObj
     && isManagedUnboundSelectionRejection(event, choice.todo_id);
   // A read-only proposal can outlive its quota snapshot. Re-enter selection
   // from the original offer only with an exact trace and no worker effects.
-  const staleChoice = completed && !moved && event?.error_code === "quota_canonical_source_changed"
+  const staleChoice = completed && !moved && !!event
+    && (event.error_code === "quota_canonical_source_changed" || (unclaimed && event.error_code === undefined))
     && event.selection_rejection === undefined && effects?.state_written === false
     && prior.delta_count === 0 && prior.upstream_turn_id === null
     && choice?.host_invoked === true && typeof choice.todo_id === "string"
@@ -258,7 +260,7 @@ function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObj
   const cadenceReservedSelection = completed && choice?.host_invoked === true
     && basis.selection_quota_recovery !== true
     && (event?.error_code === "action_selection_required"
-      || (unselected && event?.error_code === undefined)
+      || (unselected && event?.error_code === undefined && choice.todo_id === null)
       || rejectedChoice);
   if (!event || !(completed || interrupted) || prior.has_error !== false || prior.error_code !== null
       || typeof prior.started_at !== "string"
@@ -407,7 +409,7 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
       || !prior || prior.session_id !== session.session_id || prior.client_turn_id !== "managed." + operation
       || prior.origin !== "native_loopx" || prior.loopx_execution !== true
       || prior.delta_count !== 0 || (prior.upstream_turn_id != null && !oarInputRefusal)
-      || basis.cooled !== true || basis.before_start !== true
+      || basis.before_start !== true
       || !matchesReplanAttempt(prior.automatic_advancement, request, attempt, basis.obligation)) return false;
   const codex = request.host === "codex-app-server";
   const sameRequest = isDeepStrictEqual(prior.loopx_request, request);
@@ -419,13 +421,23 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
   const moved = automatic && sameWorkAfterHandoff(session, request, prior);
   if (basis.selection_event !== undefined) {
     const receiver = operation.endsWith(".precommit-retry");
-    return automatic && (sameRequest || moved) && request.advancement_choices !== undefined
+    // An older untyped failure with a verified missing claim can use
+    // only the primary precommit slot, never a handoff or a quota retry.
+    const unclaimed = !receiver && sameRequest && prior.claim_missing === true;
+    // Only a first, read-only choice invalidated by its source can be
+    // reconsidered immediately. unboundSelection still verifies the trace.
+    const reconsider = basis.cooled === false && !receiver && sameRequest
+      && result?.error_code === "quota_canonical_source_changed"
+      && typeof jsonObject(result.agent_selection)?.todo_id === "string";
+    return (basis.cooled === true || reconsider) && automatic && (sameRequest || moved)
+      && request.advancement_choices !== undefined
       && /^advancement\.choice\.[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?(?:\.precommit-retry)?$/u.test(operation)
       && (receiver
         ? selectionRetry(session, request, prior, basis, sameRequest)
         : basis.selection_source === undefined && basis.selection_quota_recovery === undefined)
-      && unboundSelection(prior, request, basis, moved);
+      && unboundSelection(prior, request, basis, moved, unclaimed);
   }
+  if (basis.cooled !== true) return false;
   if (!sameRequest && !moved) {
     // The current checkout and Goal lifetime have already been admitted.
     // An automatic attempt that never started may predate checkout isolation.

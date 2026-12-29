@@ -665,6 +665,45 @@ If a source is unavailable, check access and rerun the command. Pass
 establish that an asset is missing. Always run the required online check again
 before promotion.
 
+### Freeze the version branch before qualification
+
+Select an approved full commit on main with stable ancestry. Use a clean
+checkout of that commit and a full Git history. With branch creation authority,
+run the following once. Repeating the command at the same commit reads back the
+existing branch. It never resets a different tip.
+
+```bash
+git fetch origin main stable
+git merge-base --is-ancestor origin/stable HEAD
+python scripts/release_artifacts.py freeze-branch --repo loopx-project/loopx --commit "$APPROVED_COMMIT"
+python scripts/release_artifacts.py verify-branch --repo loopx-project/loopx
+```
+
+Keep `codex/release-vX.Y.Z` fixed while main advances. Base release fixes on
+that branch and review each fix through a PR. Never pull main into the release
+checkout. For each repair, open a corresponding PR into main or record the
+existing equivalent there. Retain the PRs and exact commits with the private
+release evidence. Do not apply an equivalent change twice.
+
+Run `verify-branch` from the selected checkout after each repair and before
+tagging. It reports the candidate and observed main commits. For each commit
+outside main's ancestry, a virtual merge into main must produce the unchanged
+main tree. Inspect any conflict or remaining difference before continuing.
+Missing access blocks verification. This checks content integration and does
+not grant merge rights. If main advances, only the comparison needs refreshing.
+A changed release commit requires all nine source-bound gates again.
+
+Keep the version branch through publication and recovery. Named release creation,
+the release build, artifact upload and Latest promotion check the tag against
+that same tip. The branch check does not replace the qualification manifest.
+
+For a manual build or upload recovery, select the reviewed workflow ref and
+pass the original product tag as `tag`. The workflow checks out its branch
+verifier at the workflow commit and reads the product version and Git history
+from the tagged checkout. This also works when the product predates
+`verify-branch`. Keep both commits in the release evidence. A missing branch,
+tag mismatch or unsynchronized fix blocks recovery before artifact download.
+
 Before paid calls or long suites, scan the clean candidate with a fresh local
 runtime. Stop on errors, including credential-shaped test literals. Keep this
 result for Lane A only while the commit and scanned inputs remain unchanged.
@@ -1464,6 +1503,31 @@ path, and canary route rather than as a user-facing release baseline.
   assets, a fresh installation and an upgrade from `v2.4.3`.
   See the [published release](https://github.com/loopx-project/loopx/releases/tag/v2.4.4)
   and [handoff and recovery guide](releases/v2.4.4.md#agent-handoff).
+
+- `v2.4.5` · [GitHub release](https://github.com/loopx-project/loopx/releases/tag/v2.4.5)
+  published on 2026-12-23 UTC at `d5e3479fa6d6c68a538ff6b02253d6659c5184d7`.
+  Managed Loop members can change models and reasoning effort in place.
+  [Release notes](releases/v2.4.5.md)
+
+- `v2.4.6` · [GitHub release](https://github.com/loopx-project/loopx/releases/tag/v2.4.6)
+  published on 2026-12-26 UTC at `008824497ddee7049b9101564910309f6afaa63d`.
+  Managed turns recover after scheduler contention and restarts.
+  [Release notes](releases/v2.4.6.md)
+
+- `v2.4.7` · [GitHub held preview](https://github.com/loopx-project/loopx/releases/tag/v2.4.7)
+  published on 2026-12-26 UTC at `b53a587c1c82f052b954696144945870478e2e09`.
+  The wheel omitted TypeScript files needed by Chat. Use v2.4.8 or later.
+  [Release notes](releases/v2.4.7.md)
+
+- `v2.4.8` · [GitHub release](https://github.com/loopx-project/loopx/releases/tag/v2.4.8)
+  published on 2026-12-26 UTC at `a6019cebb09f26f6e8179b41c762009e7eaa6332`.
+  This release restored the missing Chat files and superseded the v2.4.7 preview.
+  [Release notes](releases/v2.4.8.md)
+
+- `v2.4.9` · [GitHub release](https://github.com/loopx-project/loopx/releases/tag/v2.4.9)
+  published on 2026-12-26 UTC at `995b8a90f4f01b1dbce4241ba3f9c8eaef102d82`.
+  Workbench separates Steward sessions from regular conversations.
+  [Release notes](releases/v2.4.9.md)
 
 When a new public release is promoted, add it here only after the matching tag,
 release note, stable ref, update path, and focused release canary agree.

@@ -21,6 +21,7 @@ from loopx.control_plane.turn_driver.decision_capture import prepare_turn_decisi
 from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_request
 from loopx.control_plane.turn_driver.host_candidate import extract_turn_authority, render_prompt
 from tests.control_plane.canonical_authority_fixture import (
+    continuation_inventory,
     initialize_canonical_authority,
 )
 from tests.control_plane.host_process_fixture import (
@@ -864,7 +865,7 @@ def test_advance_idle_session_wakes_for_pending_delegation_when_multi_choice_exh
     monkeypatch.setattr(mp, "settle_displaced_progress", lambda *_a, **_kw: False)
     monkeypatch.setattr(mgc, "check_continuation", lambda _svc, act, *_a, **_kw: (act, guard))
     monkeypatch.setattr(mgc, "cold_writer_busy", lambda *_a, **_kw: False)
-    monkeypatch.setattr(mgc, "native_agent_todos", lambda *_a, **_kw: list(todos))
+    monkeypatch.setattr(mgc, "native_agent_inventory", continuation_inventory(list(todos)))
     monkeypatch.setattr(mgc, "recent_automatic_turns", lambda *_a, **_kw: [])
     monkeypatch.setattr(
         mh,

@@ -1005,7 +1005,7 @@ def test_turn_start_read_preserves_selected_work_and_notifies_for_fresh_provider
     assert packet["interaction_contract"]["agent_channel"]["required_reads"]
 
 
-def test_unsettled_inbox_material_preempts_on_following_turn(
+def test_unsettled_inbox_material_keeps_advancement_on_following_turn(
     tmp_path: Path,
     monkeypatch,
 ) -> None:

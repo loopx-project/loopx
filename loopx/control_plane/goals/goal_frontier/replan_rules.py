@@ -302,6 +302,14 @@ def build_rule_replan_obligation(
     return cast(Payload | None, response.get("obligation"))
 
 
+@dataclass(frozen=True)
+class ReceiptSources:
+    obligation_id: str
+    candidates: Sequence[PayloadView | None]
+    unbound_vision_observed_at: str | None
+    now: str
+
+
 def evaluate_goal_frontier_replan_obligation(
     facts: GoalFrontierReplanFacts,
     *,
@@ -316,23 +324,39 @@ def evaluate_goal_frontier_replan_obligation(
     capability_obligation: Payload | None,
     latest_replan_ack: PayloadView | None,
     prior_rearm_ack: PayloadView | None,
+    receipt_sources: ReceiptSources | None = None,
 ) -> Payload | None:
-    """Select the frontier rule and derive its obligation in a single TS crossing."""
-    response = _evaluate(
-        "evaluate",
-        facts=asdict(facts),
-        **_wire_obligation_inputs(
-            agent_id=agent_id,
-            agent_counts=agent_counts,
-            future_schedule_present=future_schedule_present,
-            compact_acceptance_gaps=compact_acceptance_gaps,
-            succession_gap_items=succession_gap_items,
-            long_chain_observation=long_chain_observation,
-            long_chain_ack_decision=long_chain_ack_decision,
-            monitor_no_change_trigger=monitor_no_change_trigger,
-            capability_obligation=capability_obligation,
-            latest_replan_ack=latest_replan_ack,
-            prior_rearm_ack=prior_rearm_ack,
-        ),
+    """Send invariant facts once per batch. Only the TS policy selects a match."""
+    inputs = _wire_obligation_inputs(
+        agent_id=agent_id,
+        agent_counts=agent_counts,
+        future_schedule_present=future_schedule_present,
+        compact_acceptance_gaps=compact_acceptance_gaps,
+        succession_gap_items=succession_gap_items,
+        long_chain_observation=long_chain_observation,
+        long_chain_ack_decision=long_chain_ack_decision,
+        monitor_no_change_trigger=monitor_no_change_trigger,
+        capability_obligation=capability_obligation,
+        latest_replan_ack=latest_replan_ack,
+        prior_rearm_ack=prior_rearm_ack,
     )
-    return cast(Payload | None, response.get("obligation"))
+    inputs["facts"] = asdict(facts)
+    if receipt_sources is None:
+        return cast(Payload | None, _evaluate("evaluate", **inputs).get("obligation"))
+
+    # Preserve order, including the empty predecessor. Bound each frame, not
+    # the history searched. All batches observe the same evidence and clock.
+    if long_chain_observation is not None:
+        inputs["long_chain_observation"] = asdict(long_chain_observation)
+    candidates = receipt_sources.candidates
+    for offset in range(0, len(candidates), 64):
+        match = _evaluate(
+            "match_receipt", **inputs, obligation_id=receipt_sources.obligation_id,
+            source_acks=candidates[offset:offset + 64], now=receipt_sources.now,
+            unbound_vision_observed_at=receipt_sources.unbound_vision_observed_at,
+        ).get("obligation")
+        if match is not None:
+            if not isinstance(match, dict) or match.get("obligation_id") != receipt_sources.obligation_id:
+                raise RuntimeError("receipt reconstruction returned a different obligation")
+            return match
+    return None

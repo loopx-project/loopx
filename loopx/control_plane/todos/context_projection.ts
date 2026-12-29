@@ -295,6 +295,10 @@ function compactSummaryRecord(item: JsonObject, body: unknown): JsonObject {
 export function projectTodoSummaryDisplay(input: JsonObject, onSource?: (key: string, index: number) => void): JsonObject[] {
   const planning = input.include_terminal !== undefined, terminal = input.include_terminal === true;
   const source = input.source === undefined ? null : decodeTodoReadSource(requireJsonObject(input.source, "summary source"));
+  const target = input.todo_id_filter;
+  if (target !== undefined && (!terminal || !source || typeof target !== "string" || !target)) {
+    throw new EffectRuntimeRequestError("exact Todo reads require a terminal planning source and an id");
+  }
   const ready = new Set((Array.isArray(input.handoff_gates) ? input.handoff_gates : []).flatMap(value => {
     const gate = object(value);
     return gate.gate_state === "cleared_with_successor" && Array.isArray(gate.successor_todo_ids) ? gate.successor_todo_ids.map(id).filter(Boolean) : [];
@@ -303,7 +307,7 @@ export function projectTodoSummaryDisplay(input: JsonObject, onSource?: (key: st
   const rawIds = new Set<unknown>();
   const coordinates = new Map<unknown, {all: Set<string>; anonymous?: Set<string>}>();
   if (source) {
-    for (const key of planning ? PLANNING_SOURCES : SUMMARY_SOURCES) {
+    lanes: for (const key of planning ? PLANNING_SOURCES : SUMMARY_SOURCES) {
       for (const [index, value] of (Array.isArray(source[key]) ? source[key] as unknown[] : []).entries()) {
         if (!value || typeof value !== "object" || Array.isArray(value)) continue;
         const item = value as JsonObject, body = stripPythonWhitespace(pythonFieldText(item, "text"));
@@ -325,8 +329,12 @@ export function projectTodoSummaryDisplay(input: JsonObject, onSource?: (key: st
           }
         }
         if (todo) seen.add(todo);
+        // Preserve the first eligible row for each normalized id. Compare its
+        // original spelling, as a lookup in the complete terminal view would.
+        if (target !== undefined && item.todo_id !== target) continue;
         selected.push({item, text: body});
         onSource?.(key, index);
+        if (target !== undefined) break lanes;
       }
     }
   } else {

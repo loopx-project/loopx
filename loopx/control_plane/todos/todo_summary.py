@@ -579,15 +579,6 @@ def active_next_action_todo_ids(value: object) -> set[str]:
     return todo_ids
 
 
-def todo_successor_todo_ids(item: PayloadView, *, items: Sequence[Payload]) -> list[str]:
-    """Compatibility call site for repair-delta; the typed graph owns links."""
-    from .succession_warning import evaluate_succession
-
-    selected = dict(item)
-    evaluation = evaluate_succession([selected], list(items))[0]
-    return list(evaluation["successor_todo_ids"])
-
-
 def _structured_todo_group_items(
     items: Sequence[Payload], *, source_section: str | None, role: str | None,
     text_limit: int | None, include_content_revision: bool,
