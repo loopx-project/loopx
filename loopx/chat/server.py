@@ -783,10 +783,14 @@ class ChatRequestHandler(
                 raise ValueError("turn receipts require a bounded history page")
             selection = parse_chat_history_selection(query, store=store, session_id=session_id)
             # An exact managed open already read the receiver in this request.
-            # Only idle receivers have no Turn to reconcile. Always read the
-            # journal and recheck live membership and binding before returning.
-            if (admitted is not None and admitted.get("session_id") == session_id
-                    and admitted.get("status") == "ready" and admitted.get("active_turn_id") is None):
+            # An exact local worker owns its own terminalization. A busy flag alone
+            # cannot rule out a crash. Always read the snapshot and recheck binding.
+            active = admitted.get("active_turn_id") if admitted else None
+            if (admitted is not None and admitted.get("session_id") == session_id and (
+                (admitted.get("status") == "ready" and active is None)
+                or (admitted.get("status") == "busy" and isinstance(active, str) and active
+                    and self.server.runtime_controller.owns_turn_worker(session_id, active))
+            )):
                 session = admitted
             else:
                 session = prepare_chat_history_session(store, session_id, selection,
