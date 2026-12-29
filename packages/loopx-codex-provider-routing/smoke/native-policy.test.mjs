@@ -196,3 +196,22 @@ test("downgraded free plans are plan_ineligible and never trap rotation or outra
   assert.equal(decide(input({ policy: trimmedPolicy, active: "c",
     observations: [sample("c", 0, { plan_type: "pro" }), paidExhausted, paidNearFull] })).target, "d");
 });
+
+test("automatic handoff evidence expires at the first relevant quota reset", () => {
+  const spent = (slot, reset_at) => sample(slot, 100, {
+    rate_limit: {primary_window: {used_percent: 100, reset_at}},
+  });
+  const result = decide(input({observations: [spent("a", now + 8), sample("b")]}));
+  assert.equal(result.target, "b");
+  assert.equal(result.valid_until, now + 8);
+  // A reset on an unrelated slot does not invalidate this pair's proof.
+  assert.equal(decide(input({observations: [spent("a", now + 8), sample("b"), spent("c", now + 1)]})).valid_until,
+    now + 8);
+  const api = {slot: "openai-api", ready: true};
+  const policy = {...input({}).policy, api_fallback: true};
+  const observations = [spent("a", now + 20), spent("b", now + 4), spent("c", now + 10)];
+  const fallback = decide(input({policy, api, observations}));
+  assert.equal(fallback.target, api.slot);
+  assert.equal(fallback.valid_until, now + 4);
+  assert.equal(decide(input({policy, api, observations, now: now + 4})).target, null);
+});
