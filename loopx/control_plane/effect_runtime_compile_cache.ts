@@ -137,8 +137,13 @@ function enableRuntimeCompileCache(): void {
   try {
     // The launcher owns this private namespace. Never repair permissions on an
     // existing cache, follow a cache symlink, or create a second runtime root.
-    const root = dirname(info);
-    if (!privateDirectory(lstatSync(root))) return;
+    const runtime = dirname(info);
+    if (!privateDirectory(lstatSync(runtime))) return;
+    // A batch owner may supply an existing private directory shared by its
+    // isolated runtimes. Only compiled code moves. The owner removes the
+    // directory after all children retire, never an individual server.
+    const root = process.env.LOOPX_EFFECT_RUNTIME_CACHE_ROOT ?? runtime;
+    if (root !== runtime && (!isAbsolute(root) || !privateDirectory(lstatSync(root)))) return;
     const cache = join(root, "compile-cache");
     mkdirSync(cache, { recursive: true, mode: 0o700 });
     if (!privateDirectory(lstatSync(cache))) return;
