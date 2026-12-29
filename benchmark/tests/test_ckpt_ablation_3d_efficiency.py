@@ -3,6 +3,7 @@
 import pytest
 
 from benchmark.runtime.ckpt_ablation import (
+    CKPT_ABLATION_SLOT_SUMMARY_SCHEMA,
     SlotBudgetPolicy,
     build_abba_schedule,
     render_ablation_markdown,
@@ -10,16 +11,18 @@ from benchmark.runtime.ckpt_ablation import (
 )
 
 
-def _study(limit=None):
+def _study(limit=None, *, direction="lower_is_better"):
     plan = build_abba_schedule(
         checkpoint_sha256="a" * 64,
         arm_ids=("arm0_baseline", "arm1_auto_fold"),
         slot_budget=SlotBudgetPolicy(),
         max_overhead_ratio=limit,
+        score_direction=direction if limit is not None else "higher_is_better",
     )
     slots = [
         dict(
             slot,
+            **({"plan_sha256": plan["plan_sha256"]} if limit is not None else {}),
             driver_kind="local_subscription_driver",
             driver_name="test_driver",
             peak_score=score,
@@ -44,7 +47,7 @@ def _study(limit=None):
         checkpoint_info=dict(task_id="synthetic", stage="mid_plateau", score=1108),
         slot_results=slots,
         evidence_tier="long_horizon_real_subscription",
-        score_direction="lower_is_better",
+        score_direction=direction,
     )
 
 
@@ -348,7 +351,8 @@ def test_configured_limit_uses_each_slot_and_preserves_pairs(index, field, bound
     row[field] = boundary
     legacy = summarize_ablation_results(**study)
     for limit, passed in ((0.099, False), (0.1, True), (0.101, True)):
-        study["plan"] = _study(limit)["plan"]
+        study = _study(limit)
+        study["slot_results"][index][field] = boundary
         result = summarize_ablation_results(**study)
         assert result["max_overhead_ratio"] == limit
         assert result["overhead_comparison"] == "<="
@@ -364,8 +368,8 @@ def test_configured_limit_uses_each_slot_and_preserves_pairs(index, field, bound
             assert f"{axis} at slots {index + 1}" in report
 
     # A weighted arm ratio below the limit cannot clear a single breach.
-    study["plan"] = _study(0.1)["plan"]
-    row[field] += 1
+    study = _study(0.1)
+    study["slot_results"][index][field] = boundary + 1
     arm = summarize_ablation_results(**study)["arms"][row["arm_id"]]
     assert arm["over_limit_slots"] == {axis: [index + 1]}
     assert arm["three_dim_overhead_status"] == "fail"
@@ -434,6 +438,55 @@ def test_reject_policy_or_slot_from_another_plan():
         summarize_ablation_results(**study)
     study["plan"] = _study(0.101)["plan"]
     study["slot_results"][0]["plan_sha256"] = _study(0.1)["plan"]["plan_sha256"]
+    with pytest.raises(ValueError, match="slot plan_sha256"):
+        summarize_ablation_results(**study)
+
+
+@pytest.mark.parametrize("missing", [(0,), (3,), (0, 1, 2, 3)])
+@pytest.mark.parametrize("change", ["none", "limit", "direction"])
+def test_explicit_policy_never_infers_missing_slot_plan(missing, change):
+    study = _study(0.10)
+    if change == "limit":
+        study["plan"] = _study(0.09)["plan"]
+    if change == "direction":
+        study["plan"] = _study(0.10, direction="higher_is_better")["plan"]
+        study["score_direction"] = "higher_is_better"
+    for i in missing:
+        del study["slot_results"][i]["plan_sha256"]
+    with pytest.raises(ValueError, match="slot plan_sha256"):
+        summarize_ablation_results(**study)
+
+
+def test_default_direction_is_binding_for_explicit_policy():
+    study = _study(0.10, direction="higher_is_better")
+    assert "score_direction" not in study["plan"]
+    assert summarize_ablation_results(**study)["abba_pairs"][0]["abba_paired_net_gain"] == -23.5
+    study["score_direction"] = "lower_is_better"
+    with pytest.raises(ValueError, match="score_direction"):
+        summarize_ablation_results(**study)
+
+
+def test_removing_policy_cannot_disable_plan_validation():
+    study = _study(0.10)
+    del study["plan"]["max_overhead_ratio"], study["plan"]["overhead_comparison"]
+    with pytest.raises(ValueError, match="plan digest"):
+        summarize_ablation_results(**study)
+
+
+def test_unbound_legacy_rows_cannot_mix_with_saved_slots():
+    study = _study()
+    assert summarize_ablation_results(**study)["schedule_complete"]
+    study["slot_results"][0]["plan_sha256"] = study["plan"]["plan_sha256"]
+    study["score_direction"] = "higher_is_better"
+    with pytest.raises(ValueError, match="slot plan_sha256"):
+        summarize_ablation_results(**study)
+
+
+def test_saved_slots_still_require_their_plan_when_no_limit_is_set():
+    study = _study()
+    study["score_direction"] = "higher_is_better"
+    for row in study["slot_results"]:
+        row["schema_version"] = CKPT_ABLATION_SLOT_SUMMARY_SCHEMA
     with pytest.raises(ValueError, match="slot plan_sha256"):
         summarize_ablation_results(**study)
 

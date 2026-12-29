@@ -244,6 +244,12 @@ Changing or dropping it requires a separate plan. Omission (Python `None`)
 preserves legacy plan identity, strict <5% comparisons and `*_under_5pct`
 fields for compatibility. Keep frozen receipts unchanged.
 
+When calling `summarize_ablation_results` directly, pass the original plan and
+each saved slot's `plan_sha256`. Explicit limits require that digest on every
+slot. An omitted plan direction means `higher_is_better` for these runs.
+Only legacy measurements without a limit, slot schema or plan references
+can still use a caller-supplied direction when the plan omits it.
+
 For explicit limits, inspect `max_overhead_ratio`, `overhead_comparison` and
 `slots` in `ablation-summary.json`. Each slot must meet the limit separately
 for control seconds over active seconds, control tool steps over all tool

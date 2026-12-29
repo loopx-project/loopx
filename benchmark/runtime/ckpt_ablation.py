@@ -768,16 +768,22 @@ def summarize_ablation_results(
         raise ValueError(f"evidence_tier must be one of {EVIDENCE_TIERS}")
     if score_direction not in SCORE_DIRECTIONS:
         raise ValueError(f"score_direction must be one of {SCORE_DIRECTIONS}")
-    if plan.get("score_direction", score_direction) != score_direction:
-        raise ValueError("score_direction conflicts with the ablation plan")
     configured = "max_overhead_ratio" in plan
     if plan.get("overhead_comparison") != ("<=" if configured else None):
         raise ValueError("overhead_comparison conflicts with the ablation plan")
     limit = validate_overhead_ratio(plan["max_overhead_ratio"]) if configured else None
-    if configured and plan["plan_sha256"] != _plan_digest(plan):
-        raise ValueError("overhead policy does not match the recorded plan digest")
-    if any(row.get("plan_sha256", plan["plan_sha256"]) != plan["plan_sha256"] for row in slot_results):
-        raise ValueError("slot plan_sha256 conflicts with the ablation plan")
+    if plan.get("plan_sha256") != _plan_digest(plan):
+        raise ValueError("ablation policy does not match the recorded plan digest")
+    # Legacy measurements may carry a clock schema without being saved slot receipts.
+    bound = configured or any(
+        "plan_sha256" in row or row.get("schema_version") == CKPT_ABLATION_SLOT_SUMMARY_SCHEMA
+        for row in slot_results
+    )
+    if bound and any(row.get("plan_sha256") != plan["plan_sha256"] for row in slot_results):
+        raise ValueError("slot plan_sha256 missing or inconsistent with the ablation plan")
+    default_direction = "higher_is_better" if bound else score_direction
+    if plan.get("score_direction", default_direction) != score_direction:
+        raise ValueError("score_direction conflicts with the ablation plan")
     verdict = "within_limit" if configured else "under_5pct"
     slot_driver_kinds = {
         str(r["driver_kind"]) for r in slot_results if isinstance(r.get("driver_kind"), str) and r["driver_kind"]
