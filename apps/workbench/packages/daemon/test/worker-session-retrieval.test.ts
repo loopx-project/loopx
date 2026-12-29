@@ -1163,6 +1163,27 @@ test('CLI distinguishes clipped search snippets from omitted rows in full and co
     ]);
     assert.equal(budget.context.hits?.length, 8);
     assertLimits(budget.receipt, false, true);
+
+    // All ten distinct failures fit. Repeat labels must not displace evidence.
+    for (let i = 0; i < 10; i++) {
+      const turnError = ('retry' + i).padEnd(i === 9 ? 195 : 149, 'x');
+      for (const id of ['a' + i + 'a', 'b' + i + 'b']) {
+        appendTurnEvents(h.store, 'worker', id, { ask: 'check', turnError });
+      }
+    }
+    const retries = ['session', 'search', 'worker', '--query', 'retry', '--limit', '10', '--execute'];
+    const repeated = await h.runMainCli('main', retries);
+    const hits = repeated.context.hits!;
+    assertLimits(repeated.receipt, false, false);
+    assert.deepEqual(hits.map(hit => hit.turn_id), Array.from({ length: 10 }, (_, i) => 'b' + (9 - i) + 'b'));
+    assert.ok(hits.every(hit => hit.repeat_count === 2 && !hit.truncated && hit.snippet.length <= 420));
+    assert.ok(hits.reduce((sum, hit) => sum + hit.snippet.length, 0) <= 3400);
+    assert.ok(hits[0]!.snippet.endsWith('retry9'.padEnd(195, 'x')));
+    assert.ok(hits.some(hit => hit.snippet.endsWith('(collapsed x2)')));
+    const short = await h.runMainCli<Limits & { hits: unknown[] }>('main', [...retries, '--compact']);
+    assertLimits(short, false, false);
+    assert.deepEqual(short.hits, hits.map(({ session_ref, event_ref, snippet, truncated }) =>
+      ({ session_ref, event_ref, snippet, truncated })));
   } finally {
     await h.close();
   }

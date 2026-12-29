@@ -2242,13 +2242,10 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       collapsed.push({ hit, resolutionRec, threadId: rec.threadId });
     }
 
-    // Annotate collapsed repeat counts and surface linked resolution turns within remaining budget.
+    // Give linked resolution turns priority over optional repeat labels.
     const existingKeys = new Set(collapsed.map((c) => `${c.threadId}:${c.hit.turn_id}`));
     const companions: WorkerSessionSearchHit[] = [];
     for (const item of collapsed) {
-      if ((item.hit.repeat_count ?? 1) > 1) {
-        item.hit.snippet = redactRetrievalText(`${item.hit.snippet} (collapsed x${item.hit.repeat_count})`, MAX_HIT_CHARS).text;
-      }
       if (item.resolutionRec && collapsed.length + companions.length < opts.limit) {
         const fixRec = item.resolutionRec;
         const fixKey = `${item.threadId}:${fixRec.turnId}`;
@@ -2278,6 +2275,15 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
           }
         }
       }
+    }
+
+    // Keep the structured count even when the label would clip or displace evidence.
+    for (const { hit } of collapsed) {
+      if (!hit.repeat_count) continue;
+      const label = ` (collapsed x${hit.repeat_count})`;
+      if (hit.snippet.length + label.length > MAX_HIT_CHARS || totalChars + label.length > MAX_SEARCH_TOTAL_CHARS) continue;
+      hit.snippet += label;
+      totalChars += label.length;
     }
 
     const finalHits = companions.length
