@@ -80,6 +80,18 @@ def write_fixture(root: Path) -> tuple[Path, Path, Path]:
     return registry_path, runtime, project
 
 
+def _run_loopx_cli(
+    argv: list[str], *, cwd: Path, check: bool
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-m", "loopx.cli", *argv],
+        cwd=cwd,
+        check=check,
+        text=True,
+        capture_output=True,
+    )
+
+
 def run_cli(
     registry_path: Path,
     runtime: Path,
@@ -94,9 +106,6 @@ def run_cli(
     autonomous_replan_recorded: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     command = [
-        sys.executable,
-        "-m",
-        "loopx.cli",
         "--registry",
         str(registry_path),
         "--runtime-root",
@@ -128,21 +137,12 @@ def run_cli(
         command.extend(extra_args)
     if dry_run:
         command.append("--dry-run")
-    return subprocess.run(
-        command,
-        cwd=REPO_ROOT,
-        check=check,
-        text=True,
-        capture_output=True,
-    )
+    return _run_loopx_cli(command, cwd=REPO_ROOT, check=check)
 
 
 def run_status(registry_path: Path, runtime: Path) -> dict:
-    result = subprocess.run(
+    result = _run_loopx_cli(
         [
-            sys.executable,
-            "-m",
-            "loopx.cli",
             "--registry",
             str(registry_path),
             "--runtime-root",
@@ -155,18 +155,13 @@ def run_status(registry_path: Path, runtime: Path) -> dict:
         ],
         cwd=REPO_ROOT,
         check=True,
-        text=True,
-        capture_output=True,
     )
     return payload(result)
 
 
 def run_quota(registry_path: Path, runtime: Path) -> dict:
-    result = subprocess.run(
+    result = _run_loopx_cli(
         [
-            sys.executable,
-            "-m",
-            "loopx.cli",
             "--registry",
             str(registry_path),
             "--runtime-root",
@@ -184,8 +179,6 @@ def run_quota(registry_path: Path, runtime: Path) -> dict:
         ],
         cwd=REPO_ROOT,
         check=True,
-        text=True,
-        capture_output=True,
     )
     return payload(result)
 
