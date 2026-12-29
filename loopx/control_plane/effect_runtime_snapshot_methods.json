@@ -29,6 +29,7 @@
   "work_item.task_graph.status",
   "work_item.replan_semantics.project",
   "work_item.autonomous_replan_ack_history.project",
+  "work_item.attention_routing.evaluate",
   "quota.heartbeat_receipt.plan",
   "todo.summary.read",
   "quota.settlement.read",
