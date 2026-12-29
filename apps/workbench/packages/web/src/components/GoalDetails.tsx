@@ -602,6 +602,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
     selectDirectSection(id, target);
   };
   const dispatch = {
+    onOpenMemberTask: (todoId: string) => openFromHome('tasks', { task: { todoId, role: 'agent' } }),
     agents, delegations, threadEvents, hostSubagents, onOpenThread, onOpenSubagent, onOpenSteward, onOpenTaskSession,
     token, refreshNonce: snapshot.version, onOpenConversation: bound ? onOpenConversation : undefined,
     threads: threads.filter(th => (th.loopx?.goalId ?? th.loopxInfo?.goalId) === goalId),

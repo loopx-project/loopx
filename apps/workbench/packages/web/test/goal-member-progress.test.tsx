@@ -190,3 +190,54 @@ for (const scenario of ['viewer change', 'task denial', 'session denial']) {
     }
   });
 }
+
+test('claimed work without task conversations opens the scoped Todo, never a fabricated session', async () => {
+  const saved = globalThis.fetch;
+  const opened: string[] = [];
+  let view: ReactTestRenderer | undefined;
+  const work = (id: string, owner: string, status = 'open') => ({
+    todo_id: id, text: 'Assignment ' + id, claimed_by: owner, status, task_class: 'advancement_task',
+  });
+  const registered = ['a', 'b', 'c', 'd'];
+  const items = [
+    work('held', 'a', 'blocked'), work('guide', 'a'), work('charts', 'b', 'blocked'),
+    work('later', 'c', 'deferred'), work('files', 'd'), work('unregistered', 'old'),
+    work('closed', 'a', 'done'), work('invalid', 'b', 'cancelled'), work('ownerless', ''), work('duplicate', 'a'), work('duplicate', 'b'),
+    { ...work('old', 'a'), archive_state: 'archived' },
+    { ...work('monitor', 'b'), task_class: 'continuous_monitor' },
+  ];
+  let mode = 'ready';
+  globalThis.fetch = async url => String(url).includes('/sessions?')
+    ? Response.json({ ok: true, sessions: [] }, { status: mode === 'denied' ? 403 : 200 })
+    : Response.json({ goal_filter: mode === 'other' ? 'other' : goalId,
+      attention_queue: { items: [{ goal_id: goalId, registered_agents: mode === 'missing' ? [] : registered,
+        user_todos: { items: [] }, agent_todos: { items, total_count: items.length + 1 } }] } });
+  const show = async (refreshNonce: number) => {
+    await act(async () => {
+      const element = <GoalDispatchOverview goalId={goalId} token="local" refreshNonce={refreshNonce}
+        onOpenTaskSession={() => assert.fail('no session exists')} onOpenMemberTask={id => opened.push(id)} />;
+      if (view) view.update(element);
+      else view = create(element);
+    });
+  };
+  try {
+    await show(1);
+    const rows = () => view!.root.findAllByProps({ 'data-member-assignment': true });
+    assert.equal(rows().length, 3);
+    assert.match(JSON.stringify(view!.toJSON()), /Assignment guide/);
+    assert.ok(JSON.stringify(view!.toJSON()).includes(t('loopx.dispatch.partial')));
+    act(() => view!.root.findByProps({ 'aria-expanded': false }).props.onClick());
+    assert.equal(rows().length, 4);
+    for (const row of rows()) row.props.onClick();
+    assert.deepEqual(opened.sort(), ['charts', 'files', 'guide', 'later']);
+    for (const [index, state] of ['denied', 'other', 'missing'].entries()) {
+      mode = state;
+      await show(index + 2);
+      assert.equal(rows().length, 0);
+      assert.doesNotMatch(JSON.stringify(view!.toJSON()), /Assignment/);
+    }
+  } finally {
+    act(() => view?.unmount());
+    globalThis.fetch = saved;
+  }
+});

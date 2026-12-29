@@ -4,7 +4,7 @@ import type { ObservedHostSubagent, StewardTaskRecord, Thread } from '../api';
 import type { AgentMarkInfo } from '../thread-cache';
 import type { StoredEvent } from '../timeline';
 import type { LoopxGoalDetail } from './goal-detail';
-import type { GoalTaskSession, Task } from './tasks';
+import type { GoalTaskSession, GoalTasks, Task } from './tasks';
 import type { ManagerDelegation } from './manager';
 import { redactRawPathsInText } from './scope-paths';
 import { hasLinkedReceiver } from './launch';
@@ -323,6 +323,33 @@ export function extractHostSubagentsFromEvents(events: readonly StoredEvent[], g
 }
 
 type GoalFields = 'goalId' | 'hostTurns' | 'subagentActivity' | 'hostWorkerObservations';
+
+/** A claim is a link to work, never a running session or an accepted outcome. */
+export function memberAssignments(tasks: GoalTasks) {
+  const members = new Set(tasks.registeredAgents);
+  const byOwner = new Map<string, Task>();
+  const seen = new Set<string>();
+  const ambiguous = new Set<string>();
+  for (const task of [...tasks.agent.tasks, ...tasks.user.tasks]) {
+    if (seen.has(task.id)) ambiguous.add(task.id);
+    seen.add(task.id);
+  }
+  const order = { open: 0, blocked: 1, deferred: 2, done: 3 };
+  const compare = (a: Task, b: Task) => order[a.state] - order[b.state]
+    || (a.priority ?? 'Z').localeCompare(b.priority ?? 'Z')
+    || (Date.parse(b.updatedAt ?? '') || 0) - (Date.parse(a.updatedAt ?? '') || 0);
+  for (const task of tasks.agent.tasks) {
+    if (task.role !== 'agent' || !task.owner || !members.has(task.owner) || task.archived || task.supersededBy
+      || task.taskClass !== 'advancement_task' || task.state === 'done' || task.status !== task.state
+      || ambiguous.has(task.id) || !safe(task.title)) continue;
+    const previous = byOwner.get(task.owner);
+    if (!previous || compare(task, previous) < 0) byOwner.set(task.owner, task);
+  }
+  return Array.from(byOwner.values()).sort(compare).map(task => ({
+    id: task.id, owner: task.owner!, title: safe(task.title)!, state: task.state,
+    reason: task.state === 'blocked' ? safe(task.blockedReason) : null,
+  }));
+}
 
 /**
  * Join Core's exact task channels to the scoped Todo rows. A session without an

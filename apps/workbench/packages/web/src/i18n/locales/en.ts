@@ -3193,6 +3193,7 @@ export const en: Messages = {
   'loopx.dispatch.active': (n: number) => `${n} active ${n === 1 ? 'item' : 'items'}`,
   'loopx.dispatch.records': (n: number) => `${n} agent ${n === 1 ? 'record' : 'records'}`,
   'loopx.dispatch.followUp': 'Follow up',
+  'loopx.dispatch.assignments': 'Member assignments',
   'loopx.dispatch.taskProgress': 'Independent task progress',
   'loopx.dispatch.runningCount': (n: number) => `Running ${n}`,
   'loopx.dispatch.waitingCount': (n: number) => `Follow up ${n}`,

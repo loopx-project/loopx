@@ -2,11 +2,11 @@ import { useEffect, useState } from 'react';
 import type { Thread } from '../api';
 import { t, formatDateTime } from '../i18n';
 import { goalDisplayTitle } from '../loopx/goal-summary';
-import { deriveGoalDispatchedAgents, type DispatchedAgentEntry, type DispatchedAgentState, type GoalDispatchedActivitySummary } from '../loopx/goal-dispatch-activity';
+import { deriveGoalDispatchedAgents, memberAssignments, type DispatchedAgentEntry, type DispatchedAgentState, type GoalDispatchedActivitySummary } from '../loopx/goal-dispatch-activity';
 import type { LoopxGoalDetail } from '../loopx/goal-detail';
 import type { ManagerDelegation } from '../loopx/manager';
 import type { LoopxGoal } from '../loopx/status';
-import type { TaskSessionOpenTarget } from '../loopx/tasks';
+import type { GoalTasks, TaskSessionOpenTarget } from '../loopx/tasks';
 import { useGoalTaskActivity } from '../loopx/use-goal-task-activity';
 import type { AgentMarkInfo } from '../thread-cache';
 import type { StoredEvent } from '../timeline';
@@ -24,12 +24,14 @@ export interface GoalDispatchProps {
   onOpenSteward?: () => void;
   onOpenConversation?: () => void;
   onOpenExternalRuns?: () => void;
+  onOpenMemberTask?: (todoId: string) => void;
   onOpenTaskSession?: (target: TaskSessionOpenTarget) => void;
 }
 
 interface StripProps extends GoalDispatchProps {
   goalId?: string;
   observedAt?: string | null;
+  assignments?: GoalTasks | null;
   summary: GoalDispatchedActivitySummary;
   coreFailure?: string | null;
 }
@@ -173,10 +175,34 @@ export function GoalDispatchedAgentsStrip(props: StripProps) {
     <DispatchedAgentList {...props} entries={otherActive} />
   </section>;
   if (!taskEntries.length) {
-    if (!summary.activeEntries.length) return null;
+    const { assignments, onOpenMemberTask } = props;
+    const work = assignments && assignments.goalId === props.goalId && onOpenMemberTask
+      ? memberAssignments(assignments) : [];
+    if (!summary.activeEntries.length && !work.length) return null;
     return <section className="gs-dispatched" data-testid="goal-dispatched-agents-strip">
-      <h3>{t('loopx.dispatch.title')} <span>{summary.activeCount}</span></h3>
-      <DispatchedAgentList {...props} />
+      {work.length > 0 && assignments && onOpenMemberTask && <>
+        <div className="gs-task-line">
+          <strong>{t('loopx.dispatch.assignments')}</strong>
+          {work.length > 3 && <button type="button" className="gs-task-expand" aria-expanded={expanded}
+            aria-label={t(expanded ? 'loopx.dispatch.hideTasks' : 'loopx.dispatch.showTasks')}
+            onClick={() => setExpanded(value => !value)}><IconChevron size={14} open={expanded} /></button>}
+        </div>
+        {assignments.agent.total > assignments.agent.tasks.length &&
+          <div className="wb-dispatch-issue" role="status">{t('loopx.dispatch.partial')}</div>}
+        {(expanded ? work : work.slice(0, 3)).map(row =>
+          <button key={row.id} type="button" className="gs-member-task" data-member-assignment={true}
+            onClick={() => onOpenMemberTask(row.id)}>
+            <strong>{row.owner}</strong>
+            <span className="gs-member-work">{goalDisplayTitle(row.title)}
+              {row.reason && <span>{row.reason}</span>}
+            </span>
+            <span className="gs-member-state">{t(`loopx.tasks.state.${row.state}`)}</span>
+          </button>)}
+      </>}
+      {summary.activeEntries.length > 0 && <>
+        <h3>{t('loopx.dispatch.title')} <span>{summary.activeCount}</span></h3>
+        <DispatchedAgentList {...props} />
+      </>}
     </section>;
   }
 
@@ -256,6 +282,7 @@ export function GoalDispatchOverview({ goalId, goal, detail, threads, token, ref
     delegations: props.delegations, threadEvents: props.threadEvents, hostSubagents: props.hostSubagents,
     taskDispatches: activity.taskDispatches });
   return <GoalDispatchedAgentsStrip {...props} goalId={goalId}
+    assignments={activity.sessionsLoaded ? activity.tasks : null}
     coreFailure={activity.sessionsError || ('tasksError' in activity && activity.tasksError) ? t('loopx.dispatch.unavailable') : null}
     observedAt={activity.observedAt} token={token} refreshNonce={refreshNonce} summary={summary} />;
 }
