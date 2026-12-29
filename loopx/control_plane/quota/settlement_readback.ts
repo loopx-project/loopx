@@ -784,45 +784,27 @@ function findStepEvent(
   ) ?? null;
 }
 
-/**
- * Resolve the Turn's effective receipt, or null when it persisted no guard.
- *
- * The identity rule lives in one module, so the readback resolves the effective
- * receipt through the same reduction the closeout selector uses.
- */
+// Build the same scoped facts once for the original and effective receipts.
+function turnHeartbeatEntries(
+  events: readonly JsonObject[],
+  identity: Pick<SettlementIdentity, "goal_id" | "agent_id" | "turn_instance_id">,
+) {
+  const entries: { fact: HeartbeatReceiptFact; value: JsonObject }[] = [];
+  for (const event of events) {
+    if (event.event_kind !== "quota_should_run") continue;
+    if (optionalString(event.goal_id) !== identity.goal_id) continue;
+    if (optionalString(event.agent_id) !== identity.agent_id) continue;
+    if (optionalString(event.run_id) !== identity.turn_instance_id) continue;
+    entries.push({ fact: heartbeatReceiptFactFromEvent(event), value: event });
+  }
+  return entries;
+}
+
 function effectiveHeartbeatReceipt(
   events: readonly JsonObject[],
   identity: Pick<SettlementIdentity, "goal_id" | "agent_id" | "turn_instance_id">,
 ): JsonObject | null {
-  const entries: { fact: HeartbeatReceiptFact; value: JsonObject }[] = [];
-  for (const event of events) {
-    if (event.event_kind !== "quota_should_run") continue;
-    if (optionalString(event.goal_id) !== identity.goal_id) continue;
-    if (optionalString(event.agent_id) !== identity.agent_id) continue;
-    if (optionalString(event.run_id) !== identity.turn_instance_id) continue;
-    entries.push({ fact: heartbeatReceiptFactFromEvent(event), value: event });
-  }
-  return entries.length === 0
-    ? null
-    : selectEffectiveHeartbeatReceipt(identity.goal_id, identity.agent_id, entries);
-}
-
-/** First bound receipt in the same already filtered Turn list. */
-function admissionHeartbeatReceipt(
-  events: readonly JsonObject[],
-  identity: Pick<SettlementIdentity, "goal_id" | "agent_id" | "turn_instance_id">,
-): JsonObject | null {
-  const entries: { fact: HeartbeatReceiptFact; value: JsonObject }[] = [];
-  for (const event of events) {
-    if (event.event_kind !== "quota_should_run") continue;
-    if (optionalString(event.goal_id) !== identity.goal_id) continue;
-    if (optionalString(event.agent_id) !== identity.agent_id) continue;
-    if (optionalString(event.run_id) !== identity.turn_instance_id) continue;
-    entries.push({ fact: heartbeatReceiptFactFromEvent(event), value: event });
-  }
-  return entries.length === 0
-    ? null
-    : selectAdmissionHeartbeatReceipt(identity.goal_id, identity.agent_id, entries);
+  return selectEffectiveHeartbeatReceipt(identity.goal_id, identity.agent_id, turnHeartbeatEntries(events, identity));
 }
 
 type AdmittedClaimLeaseEpoch = {
@@ -885,44 +867,25 @@ function heartbeatValidationEvent(
   return null;
 }
 
-function writebackResult(
+function stepReceiptResult(
   identity: SettlementIdentity,
+  step: "durable_writeback" | "quota_spend",
   run: JsonObject | null,
   event: JsonObject | null,
 ): SettlementResult<JsonObject> {
   if (!run || !event) {
+    const writeback = step === "durable_writeback";
     return settlementFailed<JsonObject>({
-      kind: "writeback_missing",
-      step_kind: "durable_writeback",
-      reason:
-        "matching accountable refresh-state receipt is missing for the original settlement identity",
+      kind: writeback ? "writeback_missing" : "receipt_missing",
+      step_kind: step,
+      reason: writeback
+        ? "matching accountable refresh-state receipt is missing for the original settlement identity"
+        : "matching quota spend receipt is missing",
     });
   }
   const eventId = optionalString(event.event_id);
   return settlementPure(run, [settlementReceipt(
-    identity,
-    "durable_writeback",
-    eventId ? `rollout_event:${eventId}` : null,
-  )]);
-}
-
-function spendResult(
-  identity: SettlementIdentity,
-  run: JsonObject | null,
-  event: JsonObject | null,
-): SettlementResult<JsonObject> {
-  if (!run || !event) {
-    return settlementFailed<JsonObject>({
-      kind: "receipt_missing",
-      step_kind: "quota_spend",
-      reason: "matching quota spend receipt is missing",
-    });
-  }
-  const eventId = optionalString(event.event_id);
-  return settlementPure(run, [settlementReceipt(
-    identity,
-    "quota_spend",
-    eventId ? `rollout_event:${eventId}` : null,
+    identity, step, eventId ? `rollout_event:${eventId}` : null,
   )]);
 }
 
@@ -1615,8 +1578,9 @@ function readQuotaSettlementFromRequest(
   const runs = indexedRuns(snapshot, identity).filter((run) =>
     quotaOwnerOwnsProjection(request.owner, run.goal_ref)
   );
-  const heartbeatReceipt = effectiveHeartbeatReceipt(events, identity);
-  const admissionReceipt = admissionHeartbeatReceipt(events, identity);
+  const entries = turnHeartbeatEntries(events, identity);
+  const heartbeatReceipt = selectEffectiveHeartbeatReceipt(identity.goal_id, identity.agent_id, entries);
+  const admissionReceipt = selectAdmissionHeartbeatReceipt(identity.goal_id, identity.agent_id, entries);
   if (heartbeatReceipt === null) {
     return failedReadback(
       failedIdentity(
@@ -1782,8 +1746,8 @@ function readQuotaSettlementFromRequest(
     .some((receipt) => receipt !== null);
   const closeoutStarted = accountingStarted || completionEvent !== null;
 
-  const writeback = writebackResult(identity, writebackRun, writebackEvent);
-  const spend = spendResult(identity, spendRun, spendEvent);
+  const writeback = stepReceiptResult(identity, "durable_writeback", writebackRun, writebackEvent);
+  const spend = stepReceiptResult(identity, "quota_spend", spendRun, spendEvent);
   const semanticReplanGuard = projectSemanticReplanGuard(receiptDetails);
   const missingBlockedReplanQualification = writeback.failure === null && spendRun === null && spendEvent === null &&
     semanticReplanGuard.selected_obligation_id === identity.replan_obligation_id &&
