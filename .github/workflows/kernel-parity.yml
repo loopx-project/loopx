@@ -34,6 +34,9 @@ on:
       - "loopx/quota.py"
       - "loopx/cli_commands/turn_run_once_host_wiring.py"
       - "loopx/cli_commands/turn_todo_writeback.py"
+      - "loopx/cli_commands/quota_should_run.py"
+      - "loopx/cli_commands/turn_settlement_probes.py"
+      - "tests/control_plane/test_quota_rollout_sync.py"
       - "loopx/control_plane/projects/registry_codec.py"
       - "tests/control_plane/turn_interruption_driver.py"
       - "tests/control_plane/test_verify_tree_release_invariants.py"
@@ -100,6 +103,10 @@ jobs:
         run: |
           python -m pytest -q tests/control_plane/test_settlement_receipt_race.py
           python -m pytest -q tests/control_plane/test_quota_authority_settlement_journey.py -k spend_index_conflict
+      - name: Check rollout sync on Turn retries against Lean
+        env:
+          LOOPX_TEST_NATIVE_LEAN: "1"
+        run: python -m pytest -q tests/control_plane/test_quota_rollout_sync.py
       - name: Race CLI recovery and refuse retired Goals on File and SQLite
         env:
           LOOPX_TEST_NATIVE_LEAN: "1"
