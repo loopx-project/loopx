@@ -724,7 +724,11 @@ class ManagedSessionTurn:
         owner = adapter.session if codex else adapter
         prior = owner._launch_guard
         # Direct owner input shares interactive context, not governed work acknowledgement.
-        message = previous_context(self.controller, session, adapter, turn["message"])
+        message = previous_context(
+            self.controller, session, adapter,
+            "Continue as the same managed member under current permissions. Earlier chat and review "
+            "formats apply only to those turns. Owner request:\n" + turn["message"],
+        )
 
         @contextmanager
         def launch() -> Iterator[None]:

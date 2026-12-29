@@ -169,7 +169,9 @@ function progressHistory(params: JsonObject): JsonObject {
   requireThat(latest.size === ids.length && finalTodo === bounds.lineage.todo_id,
     "progress history must cover every Todo and end on the requested lineage");
   const exhausted = latest.get(finalTodo)?.status === "committed" && bounds.completed_turns === bounds.max_turns;
-  return {latest: [...latest.values()], exhausted, ...(stopWindow && {stop_window: stopWindow})};
+  const requires_decision = [...latest].filter(([, r]) => r.result_kind === "replan_required").map(([id]) => id);
+  return {latest: [...latest.values()], exhausted, ...(requires_decision.length && {requires_decision}),
+    ...(stopWindow && {stop_window: stopWindow})};
 }
 
 interface Rule {id: string; when: Record<string, readonly (string | boolean)[]>;
@@ -301,6 +303,26 @@ export function decideLoopDisposition(params: JsonObject): JsonObject {
     if (!Object.entries(rule.when).every(([name, values]) => values.includes(fact(name)))) continue;
     if (rule.check) { check(rule.check); continue; }
     const disposition = rule.disposition === "project_route" ? projectRoute() : rule.disposition;
+    if (params.operation === "progress_continuation") {
+      // The receipt and its fresh Quota decision have passed the same ordered
+      // checks as a normal Turn. A settled review must retain this exact task.
+      if (receipt?.status !== "committed") return {eligible: false};
+      const source = object(params.decision);
+      const selected = object(source.selected_todo ?? object(source.action).selected_todo);
+      const prep = object(params.preparation);
+      let next = disposition;
+      if (kind === "replan_required") {
+        const bounds = budget(params.budget);
+        if (!bounds || bounds.completed_turns >= bounds.max_turns || !isDeepStrictEqual(bounds.lineage, receiptLineage)
+            || next !== "replan" || selected.todo_id !== receiptLineage.todo_id
+            || (selected.claimed_by != null && selected.claimed_by !== receiptLineage.agent_id)
+            || chosen.todo_id !== receiptLineage.todo_id) return {eligible: false};
+        next = projectRoute();
+      } else if (kind !== "validated_progress") return {eligible: false};
+      return {eligible: next === "run_now" || (next === "wait" && source.effective_action === EffectiveAction.NORMAL_RUN
+        && (source.should_run === true || source.decision === "run") && prep.goal_id === receiptLineage.goal_id
+        && prep.agent_id === receiptLineage.agent_id && prep.todo_id === receiptLineage.todo_id)};
+    }
     const reasons = rule.reason;
     const reason = typeof reasons === "string" ? reasons : reasons?.[String(disposition)] ?? reasons?.default;
     requireThat(typeof reason === "string", `controller rule ${rule.id} has no reason for ${disposition}`);
@@ -1089,10 +1111,11 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
     const binding = automaticReview(actor, review, obligation);
     if (!binding) return {};
     if (result.error_code === "goal_authority_unavailable"
-        && (review.source === "codex-app-server" || (review.source === "oar" && review.admitted_scope === "read_only_advisory"))
+        && (review.source === "codex-app-server" || (review.source === "oar"
+          && (review.admitted_scope === "read_only_advisory" || review.admitted_scope === "workspace_write")))
         && interruptedLaunch(result, review)) return replanFollowup(decision, waitCount, null);
-    // Only an enforced read-only review can be superseded on changed
-    // evidence. OAR's advisory scope cannot establish that guarantee.
+    // A fresh decision on changed evidence never replays the old invocation.
+    // Require the original validated Codex result and uncommitted writeback.
     const validation = object(review.validation);
     if (result.ok !== false || result.schema_version !== "loopx_turn_execution_v0"
         || !text(review.turn_key) || result.resume_turn_key !== review.turn_key || review.receipt !== null
@@ -1285,6 +1308,7 @@ export function controllerRequest(params: JsonObject): JsonObject {
       }
       case "route": return {ok: true, value: {route: typedTurnRoute(object(params.decision),
         jsonObject(params.historical_route_text) ?? undefined)}};
+      case "progress_continuation":
       case "disposition": return {ok: true, value: decideLoopDisposition(params)};
       case "progress_history": return {ok: true, value: progressHistory(params)};
       case "reviewed_work": return {ok: true, value: reviewedWork(params)};

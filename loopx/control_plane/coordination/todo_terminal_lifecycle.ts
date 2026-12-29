@@ -70,6 +70,7 @@ import {
 } from "../work_items/task_lease_acquire.ts";
 import {prepareCoordinationTodoTerminalSuccessors} from "./todo_successor_derivation.ts";
 import { BARE_SHA256_PATTERN } from "../content_digest.ts";
+import {todoDoneResumeTargetId} from "../todos/resume_condition.ts";
 import {todoExecutionDependencyRejection} from "./todo_execution_dependency.ts";
 import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 import {
@@ -1418,6 +1419,18 @@ export async function executeCoordinationTodoTerminalLifecycle(
       "completion_policy_registry_mismatch",
       "completion policy registered_agents must match terminal authority facts",
     );
+  }
+  // Supersession stores status=done. Do not let it satisfy an outstanding
+  // completion dependency. Check the same provider revision as the terminal CAS.
+  if (input.command === "supersede") {
+    for (const [id, dependent] of projection.todos) {
+      if (id !== input.todo_id && dependent.status !== "done" && dependent.archive_state === "active" &&
+          todoDoneResumeTargetId(dependent.resume_when) === input.todo_id) {
+        return terminalFailure("todo_dependency_pending",
+          "Another Todo awaits this prerequisite. Complete it or explicitly revise the dependent's wait first.",
+          {dependent_todo_id: id}, "decision_rejection");
+      }
+    }
   }
   const successorPrep = prepareCoordinationTodoTerminalSuccessors({
     command: input.command,

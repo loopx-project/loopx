@@ -340,6 +340,7 @@ with exclusive_run_index_lock(Path(sys.argv[1]), operation="peer"):
             rc, result = _run_generated_cli(command, registry_path=registry, cwd=project)
         if case.endswith("_stop"):
             assert rc != 0 and result["appended"] is False and _spend_run_count(runtime) == 0
+            assert result["error_code"] == "goal_stopped"
             assert "stopped" in result["error"].lower(), result
             assert attempts[:2] == [target, "released"]
             return
@@ -832,6 +833,7 @@ def test_stopped_goal_refuses_first_soft_claim_write_even_on_retry(tmp_path, pro
             "--no-global-sync", "--suppress-external-sinks", cwd=project,
         )
         assert rc != 0 and not result["appended"] and "stopped" in result["error"].lower()
+        assert result["error_code"] == "goal_stopped"
         assert _spend_run_count(runtime) == 0
 
 
