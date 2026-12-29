@@ -5,7 +5,7 @@
 - **Delivery maturity:** Proposal
 - **Authors / owners:** LoopX maintainers and contributors
 - **Created:** 2026-12-21
-- **Last normative revision:** 2026-12-28
+- **Last normative revision:** 2026-12-30
 - **Implementation baseline:** `4acb0d2ddbd94c3d5a29b0bd1fd2359347cb4bbd`
 - **Related contracts:** [Vision and replan](../../reference/protocols/goal-vision-replan-contract-v0.md), [Goal contract evolution](goal-contract-evolution-v0.md), [Verify Tree](verify-tree-v0.md), [measurement](long-horizon-harness-benchmark-research-program-v0.md)
 - **Language mirror:** [中文版](goal-frontier-evidence-and-vision-v0.zh-CN.md) (semantic mirror)
@@ -108,6 +108,34 @@ request only the missing check. After restart, a current check that passes
 can close that gap through its existing evaluator. A current failure with a
 correct payload challenges the serializer-only strategy. Inspect the client
 with its owner and reconsider the route. Neither branch repeats the write.
+
+### Did the acceptance tree change delivery?
+
+Consider a migration across languages. Three patches pass regression tests,
+yet two callers still decide independently whether to retry. The tests tell
+us whether today's examples work. How many rules must change when the retry
+limit changes tomorrow? Every gate could pass while that question stays open.
+
+1. **Establish the criterion.** At cold start or when requirements change,
+   the model checks whether linked outcomes distinguish those results. Reuse
+   existing requirements and checks first. For a gap, propose a minimal
+   executable counterexample within authority. Change one limit and require
+   both callers to follow it while still rejecting foreign receipts. Use the
+   existing Core operations and read back the revision and work binding.
+   Distinguish a proposal, pending owner action and adoption. Add a metric
+   only with known units, direction, prerequisites and measurement scope.
+   Keep planning estimates advisory and unrelated work eligible.
+2. **Deliver it to the relevant Turn.** Use existing task and outcome links.
+   Deliver only the gap, applicable revision and evidence reference that
+   affect this choice. Preserve unknown links and fetch detail on demand.
+   Reuse deltas against evidence the receiver actually received. Refresh
+   affected facts when the candidate, criterion or owner changes, or retention
+   after handoff is unknown. Avoid broadcasting global failures to every member.
+3. **Test the action.** Fix code, permissions and budget. Inspect actual edits
+   and preserved behavior. Independently check the counterexample, behavior
+   and remaining decision owners on the same candidate. Keep the gap open if
+   a passing patch leaves both rules. The former owner must stop writing on
+   transfer. Neither a Goal recital nor a forced replan is required.
 
 ### When feedback changes the agreement
 
@@ -364,6 +392,17 @@ selection, failure recovery and settlement. A stated intention earns no credit.
 Keep public examples reproducible. Put deep interactions across state machines, withheld pairs
 and adversarial scoring in optional private VerifyTree packs, outside solver
 write scope. Pin pack revision and report coverage without disclosing cases.
+
+**Localize the first failure.** Run the same case from a bare Goal,
+with an adopted criterion through normal delivery, then with the same
+current evidence supplied directly. Check the stored revision, delivered
+input and executed patch separately. A proposal alone fails the adoption
+check. A missing input leaves adherence untested. Count direct supply as
+a diagnostic control only. Compare a current pass, current failure, old
+pass and absent observation under a rule requiring current proof.
+Cross history length with active task count, including equal-length histories.
+Report paired outcomes, unnecessary edits, bytes read and verification cost.
+Group variants by source event. A short replay cannot establish long-run gain.
 
 **Long runs.** Compare A (baseline), B (equivalent consolidation), C (B plus
 tree feedback) and D (C plus strategy updates on material evidence changes).
