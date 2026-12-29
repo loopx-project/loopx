@@ -878,10 +878,15 @@ def test_run_tree_rechecks_files_on_provider_retry_and_preserves_replay(acceptan
         (root / "policy").write_text("strict")
     policy = (baseline if paired else project) / "policy"
     pins = [{"path": "policy", "sha256": hashlib.sha256(b"strict").hexdigest()}]
-    argv = [sys.executable, "-c", "from pathlib import Path; assert Path('policy').read_text() == 'strict'; print(1)"]
+    value = "Path('output').read_text()" if paired else "1"
+    argv = [sys.executable, "-c", f"from pathlib import Path; assert Path('policy').read_text() == 'strict'; print({value})"]
     gate = {"id": "check", "title": "Check", "validation_files": pins, "check_argv": argv}
     metric = {"id": "time", "metric": "time", "higher_is_better": False, "unit": "ms",
               "validation_files": pins, "measure_argv": argv}
+    if paired:
+        for root in (project, baseline):
+            (root / "output").write_text("1")
+        gate["snapshot_inputs"] = metric["snapshot_inputs"] = ["output"]
     document.write_text(json.dumps({"objective": "Check the policy.", "gates": [gate],
                                     "metrics": [metric] if paired else []}))
     code, boot = cli("bootstrap-tree", "--document", str(document), "--agent-id", "agent-a",
@@ -917,8 +922,26 @@ def test_run_tree_rechecks_files_on_provider_retry_and_preserves_replay(acceptan
     assert current["provider_revision"] == attempts[1]["expected_provider_revision"]
     assert current["goal_acceptance_contract"]["acceptance_tree"] == boot["goal_acceptance_contract"]["acceptance_tree"]
     policy.write_text("strict")
+    if paired:
+        for root in (project, baseline):
+            (root / "output").write_text("2")
+            with pytest.raises(acceptance.GoalAcceptanceRejected) as changed:
+                commit(**attempts[1])
+            assert "snapshot" in changed.value.payload["error_detail"]
+            (root / "output").write_text("1")
     applied = commit(**attempts[1])
     policy.write_text("later")
     replay = commit(**attempts[1])
     assert replay["status"] == "replayed"
     assert cli("inspect")[1]["provider_revision"] == applied["provider_revision"]
+    receipt = replay["tree_execution_receipt"]
+    assert receipt == applied["tree_execution_receipt"]
+    if paired:
+        tree = boot["goal_acceptance_contract"]["acceptance_tree"]
+        assert (receipt["source_tree_digest"], receipt["source_tree_revision"]) == (tree["digest"], tree["revision"])
+        assert receipt["input_snapshots"] == [
+            {"metric_id": "time", "sha256": attempts[1]["document"]["metric_readings"][0]["snapshot_sha256"]},
+            {"gate_id": "check", "sha256": attempts[1]["document"]["gate_results"][0]["snapshot_sha256"]}]
+        assert str(project) not in json.dumps(receipt)
+    else:
+        assert "input_snapshots" not in receipt

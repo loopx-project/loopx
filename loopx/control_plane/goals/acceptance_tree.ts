@@ -34,7 +34,7 @@ import {
   type RouteDisposition,
   type RouteFeasibilityStatus,
 } from "../capabilities/budgeted_continuation.ts";
-import { validationFiles } from "./acceptance_fields.ts";
+import { leafFiles, type LeafFiles } from "./acceptance_fields.ts";
 import { isExploreEvidenceRef } from "../capabilities/explore_evidence_ref.ts";
 import type { TrajectoryPlateauEvaluation } from "../capabilities/trajectory_plateau.ts";
 import {
@@ -91,13 +91,12 @@ export interface GateThreshold extends JsonObject {
   unit: string;
 }
 
-export interface GateNode extends JsonObject {
+export interface GateNode extends LeafFiles {
   id: string;
   kind: "gate";
   title: string;
   tier: AcceptanceTreeTier;
   check_argv: string[] | null;
-  validation_files?: ReturnType<typeof validationFiles>;
   timeout_seconds: number;
   threshold: GateThreshold | null;
   verdict: GateNodeVerdict;
@@ -181,7 +180,7 @@ export interface SupersededMetricRevision extends JsonObject {
   history: MetricTrajectoryPoint[];
 }
 
-export interface MetricNode extends JsonObject {
+export interface MetricNode extends LeafFiles {
   composition?: MetricComposition;
   id: string;
   kind: "metric";
@@ -194,7 +193,6 @@ export interface MetricNode extends JsonObject {
   prerequisite_gate_ids: string[];
   runner_strategy: MetricRunnerStrategy;
   measure_argv?: string[] | null;
-  validation_files?: ReturnType<typeof validationFiles>;
   timeout_seconds?: number;
   sealed_holdout_ref: string | null;
   added_by?: GateNodeOrigin;
@@ -369,8 +367,8 @@ export function normalizeGateNode(
   const id = nodeId(raw.id, "GateNode id");
   const title = boundedText(raw.title ?? raw.description, "GateNode title", 512);
   const checkArgv = normalizeCheckArgv(raw.check_argv ?? raw.validation_argv);
-  const files = raw.validation_files === undefined ? [] : validationFiles(raw.validation_files);
-  treeRequire(!files.length || checkArgv !== null, "validation_files require an executable gate");
+  const files = leafFiles(raw);
+  treeRequire(!files.validation_files || checkArgv !== null, "validation_files require an executable gate");
   const timeoutRaw = raw.timeout_seconds ?? raw.validation_timeout_seconds ?? 15;
   treeRequire(
     typeof timeoutRaw === "number" &&
@@ -457,7 +455,7 @@ export function normalizeGateNode(
     title,
     tier: tierRaw as AcceptanceTreeTier,
     check_argv: checkArgv,
-    ...(files.length ? {validation_files: files} : {}),
+    ...files,
     timeout_seconds: timeoutRaw,
     threshold,
     verdict: verdictRaw as GateNodeVerdict,
@@ -810,8 +808,8 @@ export function normalizeMetricNode(
     "invalid MetricNode runner_strategy",
   );
   const measureArgv = normalizeCheckArgv(raw.measure_argv);
-  const files = raw.validation_files === undefined ? [] : validationFiles(raw.validation_files);
-  treeRequire(!files.length || measureArgv !== null, "validation_files require an executable metric");
+  const files = leafFiles(raw);
+  treeRequire(!files.validation_files || measureArgv !== null, "validation_files require an executable metric");
   const timeoutRaw = raw.timeout_seconds ?? 30;
   treeRequire(
     typeof timeoutRaw === "number" &&
@@ -858,7 +856,7 @@ export function normalizeMetricNode(
     primary: raw.primary !== false,
     prerequisite_gate_ids: prereqSet,
     runner_strategy: strategy as MetricRunnerStrategy,
-    ...(files.length ? {validation_files: files} : {}),
+    ...files,
     ...(measureArgv !== null
       ? { measure_argv: measureArgv, timeout_seconds: timeoutRaw }
       : {}),
@@ -969,14 +967,14 @@ function metricBasis(m: MetricNode) {
       ? { added_by: m.added_by }
       : {}),
     ...(m.measure_argv ? {measure_argv: m.measure_argv, timeout_seconds: m.timeout_seconds ?? 30} : {}),
-    ...(m.validation_files ? {validation_files: m.validation_files} : {}),
+    ...leafFiles(m),
   };
 }
 
 function gateBasis(g: GateNode) {
   return {id: g.id, check_argv: g.check_argv, timeout_seconds: g.timeout_seconds, threshold: g.threshold,
     sealed_holdout_ref: g.sealed_holdout_ref, external_pack_id: g.external_pack_id,
-    ...(g.validation_files ? {validation_files: g.validation_files} : {})};
+    ...leafFiles(g)};
 }
 
 function acceptanceBasisDigest(fields: {
@@ -1411,8 +1409,8 @@ export function evolveAcceptanceTree(
       },
       origin,
     );
-    const pinsChanged = canonicalAuthoritySha256(existing.validation_files ?? []) !==
-      canonicalAuthoritySha256(mergedRaw.validation_files ?? []);
+    const pinsChanged = canonicalAuthoritySha256(leafFiles(existing)) !==
+      canonicalAuthoritySha256(leafFiles(mergedRaw));
     const contractChanged = pinsChanged ||
       canonicalAuthoritySha256(existing.threshold) !==
         canonicalAuthoritySha256(mergedRaw.threshold) ||
@@ -1445,7 +1443,7 @@ export function evolveAcceptanceTree(
       violations.push({
         code: "gate_check_rewritten",
         subject: gid,
-        detail: `Changing check_argv, validation_files or timeout_seconds on GateNode '${gid}' requires an Owner Gate.`,
+        detail: `Changing check_argv, declared files or timeout_seconds on GateNode '${gid}' requires an Owner Gate.`,
       });
     }
     if (
@@ -1615,8 +1613,8 @@ export function evolveAcceptanceTree(
         knownGateIds,
         preservedOrigin,
       );
-      const pinsChanged = canonicalAuthoritySha256(existing.validation_files ?? []) !==
-        canonicalAuthoritySha256(probeMerged.validation_files ?? []);
+      const pinsChanged = canonicalAuthoritySha256(leafFiles(existing)) !==
+        canonicalAuthoritySha256(leafFiles(probeMerged));
       const definitionChanged =
         pinsChanged ||
         JSON.stringify(probeMerged.composition) !== JSON.stringify(existing.composition) ||
@@ -1697,7 +1695,7 @@ export function evolveAcceptanceTree(
         violations.push({
           code: "metric_measure_rewritten",
           subject: mid,
-          detail: `Changing measure_argv, validation_files or timeout_seconds on MetricNode '${mid}' requires an Owner Gate.`,
+          detail: `Changing measure_argv, declared files or timeout_seconds on MetricNode '${mid}' requires an Owner Gate.`,
         });
       }
       if (
@@ -1920,6 +1918,7 @@ export function resolveAcceptanceTreeOwnerGate(
 }
 
 export interface GateEvaluationInput {
+  readonly snapshot_sha256?: string;
   readonly gate_id: string;
   readonly passed: boolean;
   readonly observed_value?: number | null;
@@ -1962,6 +1961,7 @@ export function repeatedBlockedMetrics(
 }
 
 export interface MetricEvaluationInput {
+  readonly snapshot_sha256?: string;
   readonly metric_id: string;
   /** Omit for a derived arithmetic parent. */
   readonly value?: number;

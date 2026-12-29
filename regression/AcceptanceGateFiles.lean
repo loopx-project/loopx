@@ -80,27 +80,27 @@ example : canPublish fixed.pins ⟨[(fixed.pins, fixed.pins)], fixed.pins⟩
 -- denotes one required leaf/workspace. A failed read supplies none.
 -- CAS outcomes are inputs. This models neither physical storage nor an
 -- atomic snapshot spanning workspace reads and the subsequent write.
-structure Observation where
+structure Observation (α : Type) where
   declared : List Pins
-  result : Nat
+  result : α
 
 structure Attempt where
   fresh : Option (List Pins)
   cas : Bool
 
 -- The log counts writes for this operation. Replay needs no fresh read.
-def commit (o : Observation) (log : List Nat) (a : Attempt) : List Nat :=
+def commit {α : Type} (o : Observation α) (log : List α) (a : Attempt) : List α :=
   if !log.isEmpty then log
   else if a.fresh == some o.declared && a.cas then o.result :: log else log
 
-theorem replay (o : Observation) (xs : List Attempt) :
+theorem replay {α : Type} (o : Observation α) (xs : List Attempt) :
     xs.foldl (commit o) [o.result] = [o.result] := by
   induction xs with
   | nil => rfl
   | cons a xs ih => exact ih
 
 open Classical in
-theorem exactly_once (o : Observation) (xs : List Attempt) :
+theorem exactly_once {α : Type} (o : Observation α) (xs : List Attempt) :
     xs.foldl (commit o) [] =
       if ∃ a ∈ xs, a.fresh = some o.declared ∧ a.cas = true then [o.result] else [] := by
   induction xs with
@@ -118,4 +118,51 @@ example : [⟨some [fixed.pins], false⟩, ⟨some [[]], true⟩].foldl
     (commit ⟨[fixed.pins], 1⟩) [] = [] := by decide
 example : [⟨some [fixed.pins], true⟩, ⟨none, false⟩, ⟨some [fixed.pins], true⟩].foldl
     (commit ⟨[fixed.pins], 1⟩) [] = [1] := by decide
+
+-- Abstract content identities only. Trust complete reads and CAS outcomes,
+-- without assuming that workspace reads and storage writes are atomic.
+structure Snapshot where
+  -- Injectively number the tree contract and leaf together.
+  subject : Nat
+  revision : Nat
+  candidate : Pins
+  baseline : Option Pins
+  deriving DecidableEq
+
+def versions (s : Snapshot) : List Pins :=
+  [(s.subject, s.revision)] :: s.candidate :: s.baseline.toList
+
+def capture (s : Snapshot) (value : Nat) : Observation (Snapshot × Nat) :=
+  ⟨versions s, (s, value)⟩
+
+theorem other_version (s t : Snapshot) (value : Nat) (cas : Bool) (h : s ≠ t) :
+    commit (capture s value) [] ⟨some (versions t), cas⟩ = [] := by
+  have distinct : versions t ≠ versions s := by
+    rcases s with ⟨i, r, c, _ | b⟩ <;> rcases t with ⟨j, q, d, _ | e⟩ <;>
+      simp_all [versions] <;> grind
+  simp [commit, capture, distinct]
+
+-- Any prefix, then a matching successful CAS, then arbitrary rereads or
+-- missing files. The log keeps the captured labels and value exactly once.
+theorem original_receipt (s : Snapshot) (value : Nat) (before after : List Attempt) :
+    (before ++ ⟨some (versions s), true⟩ :: after).foldl (commit (capture s value)) [] =
+      [(s, value)] := by
+  rw [exactly_once, if_pos]
+  · rfl
+  · exact ⟨⟨some (versions s), true⟩, by simp, rfl, rfl⟩
+
+-- Even a retry presenting a different capture cannot relabel a stored result.
+theorem no_relabel (s : Snapshot) (value : Nat)
+    (retries : List (Observation (Snapshot × Nat) × Attempt)) :
+    retries.foldl (fun log r => commit r.1 log r.2) [(s, value)] = [(s, value)] := by
+  induction retries with
+  | nil => rfl
+  | cons r rs ih => exact ih
+
+example : commit (capture ⟨1, 2, fixed.pins, some fixed.pins⟩ 3) []
+    ⟨some (versions ⟨1, 2, fixed.pins, some []⟩), true⟩ = [] := by decide
+example : commit (capture ⟨1, 2, fixed.pins, none⟩ 3) []
+    ⟨some (versions ⟨1, 2, [], none⟩), true⟩ = [] := by decide
+example : commit (capture ⟨1, 2, fixed.pins, none⟩ 3) []
+    ⟨some (versions ⟨1, 3, fixed.pins, none⟩), true⟩ = [] := by decide
 end AcceptanceGateFiles

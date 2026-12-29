@@ -25,7 +25,6 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  assertNoSymlinkChain,
   probeMetricVariance,
   runPairedAbbaLeaf,
   verifyOutOfTreeSealedHoldout,
@@ -42,9 +41,7 @@ import {
   type MetricRunnerStrategy,
 } from "./acceptance_tree.ts";
 
-import {createHash as createPinHash} from "node:crypto";
-import {createReadStream as readPinStream} from "node:fs";
-import {validationFiles} from "./acceptance_fields.ts";
+import {requireLeafFiles, verifySnapshot, withLeafSnapshot} from "./acceptance_snapshot.ts";
 
 const MAX_CAPTURE_BYTES = 65_536;
 
@@ -54,23 +51,6 @@ export interface SpawnedCommandOutcome {
   readonly stdout: string;
   readonly stderr: string;
   readonly spawnError: string | null;
-}
-
-/** Only declared checker inputs are fixed. The candidate and its outputs can change. */
-async function requireLeafFiles(leaf: GateNode | MetricNode, workspace: string): Promise<void> {
-  if (leaf.validation_files === undefined) return;
-  for (const pin of validationFiles(leaf.validation_files)) {
-    try {
-      const file = assertNoSymlinkChain(workspace, pin.path);
-      if (!statSync(file).isFile()) throw new Error();
-      const digest = createPinHash("sha256");
-      for await (const chunk of readPinStream(file)) digest.update(chunk);
-      if (digest.digest("hex") === pin.sha256) continue;
-    } catch {
-      // File errors can contain absolute machine paths. Keep the diagnostic scoped to the leaf.
-    }
-    throw new AcceptanceTreeValidationError(`Leaf '${leaf.id}' validation files do not match the declared baseline`);
-  }
 }
 
 export async function runBoundedArgv(options: {
@@ -209,6 +189,7 @@ export interface RunAcceptanceTreeLeavesOptions {
 }
 
 export interface ExecutedGateReceipt {
+  readonly snapshot_sha256?: string;
   readonly gate_id: string;
   readonly passed: boolean;
   readonly candidate_ref: string;
@@ -217,6 +198,7 @@ export interface ExecutedGateReceipt {
 }
 
 export interface ExecutedMetricReceipt {
+  readonly snapshot_sha256?: string;
   readonly metric_id: string;
   readonly candidate_ref: string;
   readonly value: number;
@@ -487,7 +469,12 @@ export async function runAcceptanceTreeLeaves(
       const gate = pinned.get(id);
       if (!gate || used.has(id)) continue;
       used.add(id);
-      if (options.gateIds && !options.gateIds.includes(id)) await requireLeafFiles(gate, options.workspaceRoot);
+      if (options.gateIds && !options.gateIds.includes(id)) {
+        if (gate.snapshot_inputs?.length) {
+          throw new AcceptanceTreeValidationError(`Include snapshot prerequisite '${id}' in this run`);
+        }
+        await requireLeafFiles(gate, options.workspaceRoot);
+      }
     }
   }
   const receipts = await runSelectedLeaves(options);
@@ -502,30 +489,34 @@ export async function runAcceptanceTreeLeaves(
 // execution summary. Filtered measurements can reuse a gate from a prior run.
 export async function requireRunFiles(
   tree: AcceptanceTreeState, input: AcceptanceTreeEvaluationInput, candidate: unknown, baseline: unknown,
-): Promise<void> {
+) {
   if (typeof candidate !== "string" || !path.isAbsolute(candidate)) {
     throw new AcceptanceTreeValidationError("Missing candidate workspace for baseline verification");
   }
   const gates = new Set(input.gate_results?.map(r => r.gate_id));
+  const snapshots = [];
   const measured = new Map(tree.metrics.map(m => [m.id, m]));
-  const checked = new Set<string>();
   for (const sample of input.metric_readings ?? []) {
     const metric = measured.get(sample.metric_id);
     if (!metric) continue;
     for (const id of metric.prerequisite_gate_ids) gates.add(id);
-    if (!metric.validation_files) continue;
-    if (!checked.has(metric.id)) await requireLeafFiles(metric, candidate);
-    checked.add(metric.id);
-    if (sample.runner_strategy === "paired_abba") {
+    let paired = null;
+    if (sample.runner_strategy === "paired_abba" && metric.validation_files) {
       if (typeof baseline !== "string" || !path.isAbsolute(baseline)) {
         throw new AcceptanceTreeValidationError("Missing paired baseline workspace");
       }
-      await requireLeafFiles(metric, resolveDistinctBaselineWorkspaceRoot(candidate, baseline)!);
+      paired = resolveDistinctBaselineWorkspaceRoot(candidate, baseline);
     }
+    await verifySnapshot(tree, metric, candidate, paired, sample.snapshot_sha256);
+    if (sample.snapshot_sha256) snapshots.push({metric_id: metric.id, sha256: sample.snapshot_sha256});
   }
   for (const gate of tree.gates) {
-    if (gates.has(gate.id) && gate.validation_files) await requireLeafFiles(gate, candidate);
+    if (!gates.has(gate.id)) continue;
+    const observed = input.gate_results?.find(r => r.gate_id === gate.id);
+    await verifySnapshot(tree, gate, candidate, null, observed?.snapshot_sha256);
+    if (observed?.snapshot_sha256) snapshots.push({gate_id: gate.id, sha256: observed.snapshot_sha256});
   }
+  return snapshots;
 }
 
 async function runSelectedLeaves(options: RunAcceptanceTreeLeavesOptions): Promise<RunAcceptanceTreeLeavesResult> {
@@ -545,7 +536,8 @@ async function runSelectedLeaves(options: RunAcceptanceTreeLeavesOptions): Promi
       skippedGateIds.push(gate.id);
       continue;
     }
-    const receipt = await runSingleGateLeaf(gate, options);
+    const receipt = await withLeafSnapshot(options.tree, gate, options.workspaceRoot, null,
+      workspaceRoot => runSingleGateLeaf(gate, {...options, workspaceRoot}));
     if (receipt === null) {
       skippedGateIds.push(gate.id);
     } else {
@@ -564,7 +556,8 @@ async function runSelectedLeaves(options: RunAcceptanceTreeLeavesOptions): Promi
       skippedMetricIds.push(metric.id);
       continue;
     }
-    const receipt = await runSingleMetricLeaf(metric, options, distinctBaselineCwd);
+    const receipt = await withLeafSnapshot(options.tree, metric, options.workspaceRoot, distinctBaselineCwd,
+      (workspaceRoot, baseline) => runSingleMetricLeaf(metric, {...options, workspaceRoot}, baseline));
     if (receipt === null) {
       skippedMetricIds.push(metric.id);
     } else {

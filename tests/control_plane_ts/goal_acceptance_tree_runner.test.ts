@@ -13,6 +13,7 @@ import {
 } from "../../loopx/control_plane/goals/acceptance_tree.ts";
 import {
   parseNumericStdoutValue,
+  requireRunFiles,
   runAcceptanceTreeLeaves,
 } from "../../loopx/control_plane/goals/acceptance_tree_runner.ts";
 
@@ -357,4 +358,56 @@ test("a pinned yardstick survives draft replacement, each sample and later measu
     await assert.rejects(runAcceptanceTreeLeaves({...options,
       tree: bootstrapAcceptanceTree({...base, metrics})}), /declared baseline/);
   }
+});
+
+test("snapshot checks observe captured bytes even across a workspace edit and restoration", async t => {
+  const root = await mkdtemp(join(tmpdir(), "captured-"));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const script = `
+    const fs = require("node:fs");
+    const original = process.argv[2];
+    const prior = fs.readFileSync(original);
+    fs.writeFileSync(original, "temporary");
+    const value = fs.readFileSync("result", "utf8");
+    fs.writeFileSync(original, prior);
+    if (value !== "original") process.exit(7);
+    if (fs.existsSync("undeclared")) process.exit(8);
+  `;
+  const input = join(root, "result");
+  await writeFile(input, "original");
+  await writeFile(join(root, "undeclared"), "not an input");
+  await writeFile(join(root, "check.cjs"), script);
+  const sha256 = (await import("node:crypto")).createHash("sha256").update(script).digest("hex");
+  const gate = {id: "check", title: "Captured", check_argv: [process.execPath, "check.cjs", input],
+    validation_files: [{path: "check.cjs", sha256}]};
+  const build = (snapshot_inputs: string[]) => bootstrapAcceptanceTree({
+    goal_id: "captured", objective: "Check result", gates: [{...gate, snapshot_inputs}]});
+  const run = (tree: ReturnType<typeof build>) =>
+    runAcceptanceTreeLeaves({tree, workspaceRoot: root, candidateRef: "A"});
+  const live = build([]);
+  const isolated = build(["result"]);
+  assert.notEqual(live.digest, isolated.digest);
+  assert.equal((await run(live)).gate_results[0]!.counterexample_ref, "exit_7:check");
+  const batch = await run(isolated);
+  const captured = batch.gate_results[0]!;
+  assert.equal(captured.passed, true);
+  const peer = evaluateAcceptanceTree(isolated, {gate_results: [
+    {gate_id: "check", candidate_ref: "A", passed: false, counterexample_ref: "peer"}]});
+  assert.equal(peer.digest, isolated.digest);
+  assert.ok(peer.revision > isolated.revision);
+  await assert.rejects(requireRunFiles(peer, batch, root, null), /snapshot differs/);
+  assert.match(captured.snapshot_sha256!, /^[a-f0-9]{64}$/);
+  assert.equal(await readFile(input, "utf8"), "original");
+  assert.throws(() => build(["check.cjs"]));
+  assert.throws(() => build(["../result"]));
+  await writeFile(input, "another");
+  const changed = (await run(isolated)).gate_results[0]!;
+  assert.notEqual(changed.snapshot_sha256, captured.snapshot_sha256);
+  const dependent = bootstrapAcceptanceTree({goal_id: "captured", objective: "Reuse",
+    gates: isolated.gates, metrics: [{id: "metric", metric: "time", unit: "ms", higher_is_better: false,
+      prerequisite_gate_ids: ["check"], measure_argv: [process.execPath, "-e", "console.log(1)"]}]});
+  await assert.rejects(runAcceptanceTreeLeaves({tree: dependent, gateIds: [],
+    workspaceRoot: root, candidateRef: "A"}), /Include snapshot prerequisite/);
+  const edit = evolveAcceptanceTree(isolated, {update_gates: [{id: gate.id, snapshot_inputs: []}]}, "agent");
+  assert.equal(edit.status, "owner_gate_required");
 });

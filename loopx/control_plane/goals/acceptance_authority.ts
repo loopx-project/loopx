@@ -958,7 +958,12 @@ export async function mutateGoalAcceptanceTree(
       (existingTree.gates.some(g => g.validation_files) || existingTree.metrics.some(m => m.validation_files))) {
     const roots = canonicalAuthorityObject(run_workspaces, "run workspaces");
     const {requireRunFiles} = await import("./acceptance_tree_runner.ts");
-    await requireRunFiles(existingTree, doc as AcceptanceTreeEvaluationInput, roots.candidate, roots.baseline);
+    const snapshots = await requireRunFiles(existingTree, doc as AcceptanceTreeEvaluationInput, roots.candidate, roots.baseline);
+    if (executionReceipt && snapshots.length) {
+      executionReceipt.input_snapshots = snapshots;
+      executionReceipt.source_tree_digest = existingTree.digest;
+      executionReceipt.source_tree_revision = existingTree.revision;
+    }
   }
 
   const committed = await command.receipt.commit(store, {

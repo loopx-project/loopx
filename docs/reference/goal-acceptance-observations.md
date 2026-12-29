@@ -489,6 +489,18 @@ replacement of a pinned draft metric require Owner Gate review. Existing
 unpinned leaves stay unpinned. A temporary change restored between reads or an unlisted import is
 outside this check.
 
+For a self-contained check, add `"snapshot_inputs": ["result.json"]` alongside
+`validation_files`. The runner copies the pins and up to 16 separate input files
+into a fresh directory per leaf and workspace, marks the copies read-only and
+runs the command there. Use relative paths. Paired samples reuse their arm's
+copy. A filtered run must include any snapshot prerequisite gate. Removing or
+changing the input list requires owner review. The receipt retains the source
+tree revision and digest plus a content digest per leaf covering both arms.
+Input bytes and local roots are omitted. Temporary copies are removed after
+execution. This isolates ordinary edits to the original files, assuming trusted
+commands. It does not isolate absolute paths, imports or external state, or
+make independent file reads a simultaneous filesystem snapshot.
+
 Configure without `--agent-id`: registered Agent-role invocations can inspect
 and verify, but cannot configure or remove command checks. **This is a trusted
 local invocation role, not an authentication boundary.** The CLI relies on
@@ -827,6 +839,13 @@ status 同时在独立的 `run_history.goals[].artifact_lifecycle` 和 Markdown 
 写锁无法阻止外部进程在最后读取和存储写入之间修改文件。
 Agent 变更文件清单或替换已固定的草稿指标需经 Owner Gate 审核。未声明的旧节点不会自动启用。
 两次读取之间短暂修改后又恢复的内容和未声明的依赖不在验证范围内。
+
+对于可独立执行的检查，可在 `validation_files` 旁添加 `"snapshot_inputs": ["result.json"]`。
+每个检查项在每个工作区单独复制固定文件和最多 16 个额外输入，副本设为只读。命令在临时目录中
+使用相对路径运行，配对测量的各轮复用对应副本，结束后清理。筛选指标时须同时运行其依赖的快照门禁。
+移除或修改输入清单需经所有者审核。回执记录源树版本、摘要和各检查项覆盖两侧输入的内容摘要，
+不保存输入内容或本地根路径。这里假定命令可信，隔离原文件的普通变更。绝对路径、外部导入和外部
+状态不受隔离，多个文件的读取也不保证发生在同一时刻。
 
 所有者使用 `goal-acceptance configure --goal-id example-goal --document acceptance.json
 --expected-provider-revision '<provider_revision>'` 预览，再加 `--execute` 保存配置；
