@@ -86,8 +86,10 @@ def steward(tmp_path):
     runtime.manager_scope_resolver = transport.bindings.steward_scope
     transport.core.actions = ChatActionService(store=ChatActionStore(store.root / "actions"),
         registry_path=runtime.registry_path, chat_store=store, runtime_controller=runtime, workspace_roots=[workspace])
-    yield store, runtime, provider, transport, binding, capture, workspace
-    runtime.close()
+    try:
+        yield store, runtime, provider, transport, binding, capture, workspace
+    finally:
+        runtime.close()
 
 
 def finish(runtime, row):
