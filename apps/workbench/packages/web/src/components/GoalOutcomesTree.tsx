@@ -1,12 +1,11 @@
 import { useMemo, useState } from 'react';
 import { t } from '../i18n';
 import {
-  outcomesForTodo,
+  outcomeAccepted, outcomesForTodo,
   outcomeWorkGroup,
   prioritizeOutcomes,
   requirementVerificationLayer,
   summarizeOutcomeRequirements,
-  type AcceptanceStatus,
   type Outcome,
   type OutcomeRequirement,
   type VerificationLayer,
@@ -24,52 +23,48 @@ export interface GoalOutcomesTreeProps {
 
 const COMPACT_DEFAULT_ROWS = 3;
 
-function layerChipTone(layer: VerificationLayer): AcceptanceStatus {
-  if (layer === 'accepted') return 'accepted';
-  if (layer === 'failed') return 'failed';
-  if (layer === 'held') return 'held';
-  if (layer === 'stale') return 'stale';
-  if (layer === 'partial') return 'partial';
-  return 'unverified';
-}
-
 function layerLabel(layer: VerificationLayer): string {
-  switch (layer) {
-    case 'accepted':
-      return t('loopx.outcomes.layer.accepted');
-    case 'agent_self_review':
-      return t('loopx.outcomes.layer.agentSelfReview');
-    case 'failed':
-      return t('loopx.accept.status.failed');
-    case 'held':
-      return t('loopx.accept.status.held');
-    case 'stale':
-      return t('loopx.accept.status.stale');
-    case 'partial':
-      return t('loopx.accept.status.partial');
-    case 'unverified':
-      return t('loopx.outcomes.layer.unverified');
-  }
+  if (layer === 'agent_self_review') return t('loopx.outcomes.layer.agentSelfReview');
+  if (layer === 'accepted' || layer === 'unverified') return t(`loopx.outcomes.layer.${layer}`);
+  return t(`loopx.accept.status.${layer}`);
 }
 
-function OutcomeRow({
-  outcome,
-  focusGateId,
-  onOpenTask,
-}: {
-  outcome: Outcome;
-  focusGateId?: string | null;
-  onOpenTask?: (todoId: string) => void;
-}) {
+function CountChips({ counts, aggregate = false }:
+  { counts: ReturnType<typeof summarizeOutcomeRequirements>; aggregate?: boolean }) {
+  const { failed, accepted, totalRequirements, agentSelfReportedMet, historicalMet, unknownBasisMet } = counts;
+  const pending = aggregate ? counts.unverified : totalRequirements - failed - accepted;
+  const pendingChip = pending > 0 && (
+    <span className="goal-accept-chip is-unverified">{t('loopx.outcomes.countUnverified', pending)}</span>
+  );
+  return <>
+    {failed > 0 && <span className="goal-accept-chip is-failed">
+      {aggregate && <IconAlertTriangle size={12} />}{t('loopx.outcomes.countFailed', failed)}
+    </span>}
+    {aggregate && pendingChip}
+    {agentSelfReportedMet > 0 && (
+      <span className="goal-outcome-tag" data-testid={aggregate ? 'goal-outcomes-self-review-count' : undefined}>
+        {t('loopx.outcomes.countSelfReview', agentSelfReportedMet)}
+      </span>
+    )}
+    {!aggregate && pendingChip}
+    {aggregate && historicalMet > 0 && <span className="goal-outcome-tag">{t('loopx.outcomes.historicalMet', historicalMet)}</span>}
+    {aggregate && unknownBasisMet > 0 && <span className="goal-outcome-tag">{t('loopx.outcomes.unknownBasisMet', unknownBasisMet)}</span>}
+    {accepted > 0 && <span className="goal-accept-chip is-accepted">
+      {aggregate && <IconCheckCircle size={12} />}{t('loopx.outcomes.countAccepted', accepted, totalRequirements)}
+    </span>}
+  </>;
+}
+
+function OutcomeRow({ outcome, focusGateId, onOpenTask }:
+  Pick<GoalOutcomesTreeProps, 'focusGateId' | 'onOpenTask'> & { outcome: Outcome }) {
   const counts = useMemo(() => summarizeOutcomeRequirements([outcome]), [outcome]);
-  const pending = counts.totalRequirements - counts.failed - counts.accepted;
   const hasFocus = Boolean(focusGateId && outcome.requirements.some(req => req.id === focusGateId));
-  const workItems = outcome.workItems ?? [];
-  const linkedTodoIds = outcome.todoIds ?? [];
+  const work = new Map(outcome.workItems?.map(item => [item.todoId, item.status]));
+  const links = [...new Set([...work.keys(), ...(outcome.todoIds ?? [])])];
 
   const renderRequirement = (req: OutcomeRequirement) => {
     const layer = requirementVerificationLayer(req);
-    const chipTone = layerChipTone(layer);
+    const chipTone = layer === 'agent_self_review' ? 'unverified' : layer;
     const refs = req.review?.evidenceRefs ?? [];
     const staleBasis = req.review?.basisCurrent === false;
     return (
@@ -103,9 +98,7 @@ function OutcomeRow({
               <details className="acceptance-tree-tech goal-outcome-refs">
                 <summary>{t('loopx.outcomes.evidenceRefs', refs.length)}</summary>
                 <div className="acceptance-tree-tech-body">
-                  {refs.map(ref => (
-                    <code key={ref}>{ref}</code>
-                  ))}
+                  {refs.map(ref => <code key={ref}>{ref}</code>)}
                 </div>
               </details>
             )}
@@ -126,58 +119,26 @@ function OutcomeRow({
         <IconChevron size={13} />
         <span className="goal-outcome-title">{outcome.objective || outcome.id}</span>
         <span className="goal-outcome-badges">
-          {(pending > 0 || counts.failed > 0) && (
+          {counts.outcomesWithGaps > 0 && (
             <span className="goal-outcome-tag">{t(`loopx.outcomes.work.${outcomeWorkGroup(outcome)}`)}</span>
           )}
           <span className="goal-outcome-owner">{outcome.ownerAgentId || t('loopx.outcomes.noOwner')}</span>
-          {counts.failed > 0 && (
-            <span className="goal-accept-chip is-failed">{t('loopx.outcomes.countFailed', counts.failed)}</span>
-          )}
-          {counts.agentSelfReportedMet > 0 && (
-            <span className="goal-outcome-tag">{t('loopx.outcomes.countSelfReview', counts.agentSelfReportedMet)}</span>
-          )}
-          {pending > 0 && (
-            <span className="goal-accept-chip is-unverified">{t('loopx.outcomes.countUnverified', pending)}</span>
-          )}
-          {counts.accepted > 0 && (
-            <span className="goal-accept-chip is-accepted">
-              {t('loopx.outcomes.countAccepted', counts.accepted, counts.totalRequirements)}
-            </span>
-          )}
+          <CountChips counts={counts} />
         </span>
       </summary>
       <div className="goal-outcome-body">
         <ul className="goal-outcome-req-list">{outcome.requirements.map(renderRequirement)}</ul>
         <div className="goal-outcome-trace">
           <span className="goal-outcome-trace-label">{t('loopx.outcomes.linkedTasks')}</span>
-          {workItems.length > 0 ? (
+          {links.length ? (
             <div className="goal-outcome-task-chips">
-              {workItems.map(work => (
-                onOpenTask ? (
-                  <button
-                    key={work.todoId}
-                    type="button"
-                    className="goal-outcome-task-chip"
-                    onClick={() => onOpenTask(work.todoId)}
-                  >
-                    <code>{work.todoId}</code>
-                    <span>{work.status}</span>
-                  </button>
-                ) : (
-                  <span key={work.todoId} className="goal-outcome-task-chip">
-                    <code>{work.todoId}</code>
-                    <span>{work.status}</span>
-                  </span>
-                )
-              ))}
-            </div>
-          ) : linkedTodoIds.length > 0 ? (
-            <div className="goal-outcome-task-chips">
-              {linkedTodoIds.map(id => (
-                <span key={id} className="goal-outcome-task-chip">
-                  <code>{id}</code>
-                </span>
-              ))}
+              {links.map(id => {
+                const status = work.get(id);
+                const label = <><code>{id}</code>{status && <span>{status}</span>}</>;
+                return status && onOpenTask
+                  ? <button key={id} type="button" className="goal-outcome-task-chip" onClick={() => onOpenTask(id)}>{label}</button>
+                  : <span key={id} className="goal-outcome-task-chip">{label}</span>;
+              })}
             </div>
           ) : (
             <span className="goal-outcome-missing-link">{t('loopx.outcomes.noLinkedTask')}</span>
@@ -188,14 +149,6 @@ function OutcomeRow({
   );
 }
 
-/**
- * Outcome-centric AcceptanceTree view:
- * - Shows requirement-state counts once at section level, explicitly separating independent
- *   acceptance from Agent self-review.
- * - Prioritizes failed, held, stale, and unverified outcomes first; verified outcomes fold by default.
- * - Each whole outcome body starts collapsed; expanding reveals requirements, evidence refs, owner,
- *   and linked Todos (or an honest missing-link state).
- */
 export function GoalOutcomesTree({
   outcomes,
   focusGateId = null,
@@ -210,23 +163,19 @@ export function GoalOutcomesTree({
   const summary = useMemo(() => summarizeOutcomeRequirements(outcomes), [outcomes]);
   const ordered = useMemo(() => prioritizeOutcomes(outcomes), [outcomes]);
 
-  const filtered = useMemo(() => {
-    const q = todoQuery.trim();
-    return q ? outcomesForTodo(ordered, q) : ordered;
-  }, [ordered, todoQuery]);
-
-  const isAllAccepted = (outcome: Outcome) =>
-    outcome.requirements.length > 0
-    && outcome.requirements.every(req => req.status === 'accepted');
-
-  const unresolved = filtered.filter(o => !isAllAccepted(o));
+  const query = todoQuery.trim();
+  const filtered = query ? outcomesForTodo(ordered, query) : ordered;
+  const renderRow = (outcome: Outcome) => (
+    <OutcomeRow key={outcome.id} outcome={outcome} focusGateId={focusGateId} onOpenTask={onOpenTask} />
+  );
+  const unresolved = filtered.filter(o => !outcomeAccepted(o));
   const groups = (['open', 'waiting', 'ended', 'unknown'] as const).map(key => ({
     key, rows: unresolved.filter(o => outcomeWorkGroup(o) === key),
   })).filter(item => item.rows.length);
   const selected = groups.find(item => item.key === group);
   const activeOutcomes = selected?.rows ?? unresolved;
   if (!outcomes.length) return null;
-  const verifiedOutcomes = selected ? [] : filtered.filter(isAllAccepted);
+  const verifiedOutcomes = selected ? [] : filtered.filter(outcomeAccepted);
   const visibleActive = compact && !expandedAll
     ? activeOutcomes.slice(0, COMPACT_DEFAULT_ROWS)
     : activeOutcomes;
@@ -246,30 +195,7 @@ export function GoalOutcomesTree({
           </span>
         </div>
         <div className="goal-outcomes-pills">
-          {summary.failed > 0 && (
-            <span className="goal-accept-chip is-failed">
-              <IconAlertTriangle size={12} />
-              {t('loopx.outcomes.countFailed', summary.failed)}
-            </span>
-          )}
-          {summary.unverified > 0 && (
-            <span className="goal-accept-chip is-unverified">
-              {t('loopx.outcomes.countUnverified', summary.unverified)}
-            </span>
-          )}
-          {summary.agentSelfReportedMet > 0 && (
-            <span className="goal-outcome-tag" data-testid="goal-outcomes-self-review-count">
-              {t('loopx.outcomes.countSelfReview', summary.agentSelfReportedMet)}
-            </span>
-          )}
-          {summary.historicalMet > 0 && <span className="goal-outcome-tag">{t('loopx.outcomes.historicalMet', summary.historicalMet)}</span>}
-          {summary.unknownBasisMet > 0 && <span className="goal-outcome-tag">{t('loopx.outcomes.unknownBasisMet', summary.unknownBasisMet)}</span>}
-          {summary.accepted > 0 && (
-            <span className="goal-accept-chip is-accepted">
-              <IconCheckCircle size={12} />
-              {t('loopx.outcomes.countAccepted', summary.accepted, summary.totalRequirements)}
-            </span>
-          )}
+          <CountChips counts={summary} aggregate />
         </div>
       </div>
 
@@ -305,22 +231,15 @@ export function GoalOutcomesTree({
         </div>
       )}
 
-      {todoQuery.trim() && filtered.length === 0 ? (
+      {query && filtered.length === 0 ? (
         <p className="goal-outcomes-empty" data-testid="goal-outcomes-filter-empty">
-          {t('loopx.outcomes.filterEmpty', todoQuery.trim())}
+          {t('loopx.outcomes.filterEmpty', query)}
         </p>
       ) : (
         <>
           {visibleActive.length > 0 && (
             <div className="goal-outcomes-list" data-testid="goal-outcomes-active-list">
-              {visibleActive.map(outcome => (
-                <OutcomeRow
-                  key={outcome.id}
-                  outcome={outcome}
-                  focusGateId={focusGateId}
-                  onOpenTask={onOpenTask}
-                />
-              ))}
+              {visibleActive.map(renderRow)}
             </div>
           )}
 
@@ -349,14 +268,7 @@ export function GoalOutcomesTree({
                 <span>{t('loopx.outcomes.verifiedGroup', verifiedOutcomes.length)}</span>
               </summary>
               <div className="goal-outcomes-list">
-                {verifiedOutcomes.map(outcome => (
-                  <OutcomeRow
-                    key={outcome.id}
-                    outcome={outcome}
-                    focusGateId={focusGateId}
-                    onOpenTask={onOpenTask}
-                  />
-                ))}
+                {verifiedOutcomes.map(renderRow)}
               </div>
             </details>
           )}
