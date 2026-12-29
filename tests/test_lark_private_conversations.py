@@ -1370,6 +1370,75 @@ def test_app_projection_refuses_a_replaced_provider_identity(ordinary):  # noqa:
         assert len(store.list_sessions()) == 1
 
 
+@pytest.mark.parametrize("group", [False, True])
+def test_redelivery_preserves_verified_receipt_and_counts_once(fast_ordinary, monkeypatch, group):
+    _, runtime, provider, transport = (connect_group if group else connect)(fast_ordinary)
+    event = (provider.topic("redelivery", "Read public notes") if group else
+             provider.event("notes-app", "redelivery", "Read public notes"))
+    profile = "notes-app"
+    # Lose the transport acknowledgement after Core has accepted the input.
+    admit = transport.core.admit
+
+    def lose_ack(**kwargs):
+        admit(**kwargs)
+        raise OSError("lost admission acknowledgement")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(transport.core, "admit", lose_ack)
+        with pytest.raises(OSError, match="lost admission"):
+            transport.admit(profile, event)
+    row, = transport.core.pending()
+    path = transport.root / f"{row['request_ref']}.json"
+    assert json.loads(path.read_text())["status"] == "captured"
+    for _ in range(2):
+        assert transport.admit(profile, event)["status"] == "durably_accepted"
+        assert json.loads(path.read_text())["status"] == "accepted"
+    assert runtime.wait_for_turn(session_id=row["session_id"], turn_id=row["turn_id"], timeout_sec=12)["status"] == "completed"
+    assert transport.reconcile() == 1
+    receipt = path.read_bytes()
+    assert json.loads(receipt)["status"] == "delivered"
+    assert json.loads(receipt)["deliveries"]["terminal"]["verified"] is True
+
+    for replay in (event, {**event, "event_id": "another-envelope"}):
+        assert transport.admit(profile, replay)["status"] == "durably_accepted"
+        assert path.read_bytes() == receipt
+        assert transport.reconcile() == transport.reconcile_request(path) == 0
+
+    assert transport.admit(profile, {**event, "content": "changed"})["status"] == "source_conflict"
+    message = provider.messages[event["message_id"]]
+    with monkeypatch.context() as patch:
+        patch.setitem(message, "deleted", True)
+        assert transport.admit(profile, event)["status"] == "source_verification_failed"
+
+    native = transport.core.root / path.name
+    saved = native.rename(native.with_suffix(".saved"))
+    try:
+        assert transport.admit(profile, event)["status"] == "source_verification_failed"
+        assert not native.exists()
+    finally:
+        saved.rename(native)
+
+    # The binding can change after the provider read, before Core rechecks it.
+    original_source = transport._source_message
+
+    def revoke_after_read(*args, **kwargs):
+        source = original_source(*args, **kwargs)
+        transport.bindings.disconnect(row["binding_id"], expected_revision=transport.bindings.read()["revision"])
+        return source
+
+    with monkeypatch.context() as patch:
+        patch.setattr(transport, "_source_message", revoke_after_read)
+        assert transport.admit(profile, event)["status"] == "command_rejected"
+    assert transport.admit(profile, event)["status"] == "audience_rejected"
+    assert path.read_bytes() == receipt
+    assert transport.reconcile() == 0
+    packets = [json.loads(line) for line in fast_ordinary[4].read_text().splitlines()]
+    assert sum(packet.get("method") == "turn/start" for packet in packets) == 1
+    sends = [args for args in provider.calls if "--dry-run" not in args
+             and ("+messages-send" in args or "+messages-reply" in args)]
+    assert len(sends) == len(provider.writes) == 1
+
+
 def finish_group_turn(runtime, transport, *, message):
     row = next(row for row in transport.core.pending() if row["message"] == message
                or row["message"].endswith(f"\n\nCurrent user message:\n{message}"))
