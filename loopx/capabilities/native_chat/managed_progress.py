@@ -463,7 +463,7 @@ def writeback_facts(readback: QuotaSettlementReadback, bound: SettlementIdentity
 
 def _settlement_facts(
     service: Any, turn: dict[str, Any], failure: dict[str, Any], root: Path,
-    *, later: list[dict[str, Any]] | None = None,
+    *, later: list[dict[str, Any]] | None = None, revisions: Mapping[str, str] | None = None,
     review: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     from ...control_plane.turn_driver.loop_controller import interrupted_execution_facts, selection_facts
@@ -476,6 +476,18 @@ def _settlement_facts(
     journal = load_turn_journal(turn_journal_path(root, goal_id=goal, turn_key=key))
     if not journal:
         raise ValueError("managed progress journal unavailable")
+    # A completed task has retired its runnable revision. Like a rejected
+    # debit it can only resume on the evidence of the original effect.
+    if (revisions is not None and failure.get("result_kind") != "quota_spend_failed"
+            and journal.get("result_kind") != "validated_completion"):
+        from .managed_retry import advancement_operation, selected_choice_attempt
+
+        if "advancement_choices" in request:
+            if not selected_choice_attempt(turn, failure, revisions):
+                return None
+        elif (not isinstance(todo := request.get("todo_id"), str) or not (base := revisions.get(todo))
+              or not advancement_operation(turn.get("client_turn_id"), base)):
+            return None
     plan = journal["plan"]
     identity = plan["transaction"]["settlement_plan"]["identity"]
     obligation = identity.get("replan_obligation_id")
@@ -687,8 +699,7 @@ def _intervening(store: Any, turn: dict[str, Any], actor: dict[str, Any]) -> dic
 def settle_displaced_progress(
     service: Any, actor: dict[str, Any], revisions: Mapping[str, str], history: list[dict[str, Any]],
 ) -> bool:
-    """Only consider interrupted automatic steps on this runnable revision or a refused debit, newest first."""
-    from .managed_retry import advancement_operation, selected_choice_attempt
+    """Recover interrupted automatic work across independent replies, newest first."""
     from .steward_followup_reconcile import has_steward_delivery_output
 
     for i, turn in enumerate(history):
@@ -696,18 +707,7 @@ def settle_displaced_progress(
             break
         if not i or not (failure := _failure(turn)):
             continue
-        # A debit is bound to a durable result, not to today's runnable set.
-        if failure.get("result_kind") != "quota_spend_failed":
-            request = turn["loopx_request"]
-            todo = request.get("todo_id")
-            if "advancement_choices" in request:
-                if not selected_choice_attempt(turn, failure, revisions):
-                    continue
-            elif not isinstance(todo, str) or not (base := revisions.get(todo)) or not advancement_operation(
-                turn.get("client_turn_id"), base,
-            ):
-                continue
-        if _settle(service, actor, turn, history[:i]):
+        if _settle(service, actor, turn, history[:i], revisions=revisions):
             return True
     return False
 
@@ -732,7 +732,7 @@ def settle_interrupted_review(service: Any, actor: dict[str, Any], packet: dict[
 
 
 def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later: list[dict[str, Any]],
-            *, review: Mapping[str, Any] | None = None) -> bool:
+            *, review: Mapping[str, Any] | None = None, revisions: Mapping[str, str] | None = None) -> bool:
     from .codex_context import cold_writer_busy
 
     store, controller = service.store, service.controller
@@ -774,7 +774,7 @@ def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later
                 return False
         registry, root = native_goal_source(controller, actor["goal_id"])
         try:
-            facts = _settlement_facts(service, turn, failure, root, later=later or None, review=review)
+            facts = _settlement_facts(service, turn, failure, root, later=later or None, review=review, revisions=revisions)
             if facts is None:
                 return False
             admission = service.admit(turn["loopx_request"], progress_settlement=facts)
