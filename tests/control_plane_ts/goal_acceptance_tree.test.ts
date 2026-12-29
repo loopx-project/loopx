@@ -1640,3 +1640,27 @@ for (const provider of ["file", "sqlite"] as const) {
     }
   });
 }
+
+test("gate-only milestones require the latest passes to agree on the candidate", () => {
+  const base = bootstrapAcceptanceTree({
+    goal_id: "rollout", objective: "Preserve restart and follow future policy changes",
+    gates: [{ id: "gate.restart", title: "Restart" }, { id: "gate.policy", title: "Policy" }],
+  });
+  const restart = { gate_id: "gate.restart", passed: true };
+  const policy = { gate_id: "gate.policy", passed: true };
+  const first = evaluateAcceptanceTree(base, { candidate_ref: "a", gate_results: [restart] });
+  const split = evaluateAcceptanceTree(first, { candidate_ref: "b", gate_results: [policy] });
+  assert.deepEqual(split.gates.map(g => g.verdict), ["passed", "passed"]);
+  assert.equal(split.milestone_status, "cold_start_ready");
+  const same = evaluateAcceptanceTree(split, { candidate_ref: "b", gate_results: [restart] });
+  assert.equal(same.milestone_status, "gates_verified");
+  // A historical pass for B remains useful to metrics but is not the latest result.
+  const changed = evaluateAcceptanceTree(same, { candidate_ref: "c", gate_results: [policy] });
+  assert.equal(changed.milestone_status, "cold_start_ready");
+  const mixed = evaluateAcceptanceTree(base, {
+    gate_results: [{ ...policy, candidate_ref: "b" }, { ...restart, candidate_ref: "a" }],
+  });
+  assert.equal(mixed.milestone_status, "cold_start_ready");
+  assert.equal(evaluateAcceptanceTree(first, { gate_results: [policy] }).milestone_status, "cold_start_ready");
+  assert.equal(evaluateAcceptanceTree(base, { gate_results: [restart, policy] }).milestone_status, "gates_verified");
+});
