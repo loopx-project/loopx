@@ -174,10 +174,20 @@ export function GoalDispatchedAgentsStrip(props: StripProps) {
   if (props.coreFailure) return <section className="gs-dispatched">
     <DispatchedAgentList {...props} entries={otherActive} />
   </section>;
+  const { assignments, onOpenMemberTask } = props;
+  const work = assignments && assignments.goalId === props.goalId && onOpenMemberTask
+    ? memberAssignments(assignments, taskEntries) : [];
+  const incomplete = !!assignments && work.length > 0 && assignments.agent.total > assignments.agent.tasks.length;
+  const assignmentRows = (rows: typeof work) => onOpenMemberTask && rows.map(row =>
+    <button key={row.id} type="button" className="gs-member-task" data-member-assignment={true}
+      onClick={() => onOpenMemberTask(row.id)}>
+      <strong>{row.owner}</strong>
+      <span className="gs-member-work">{goalDisplayTitle(row.title)}
+        {row.reason && <span>{row.reason}</span>}
+      </span>
+      <span className="gs-member-state">{t(`loopx.tasks.state.${row.state}`)}</span>
+    </button>);
   if (!taskEntries.length) {
-    const { assignments, onOpenMemberTask } = props;
-    const work = assignments && assignments.goalId === props.goalId && onOpenMemberTask
-      ? memberAssignments(assignments) : [];
     if (!summary.activeEntries.length && !work.length) return null;
     return <section className="gs-dispatched" data-testid="goal-dispatched-agents-strip">
       {work.length > 0 && assignments && onOpenMemberTask && <>
@@ -187,17 +197,9 @@ export function GoalDispatchedAgentsStrip(props: StripProps) {
             aria-label={t(expanded ? 'loopx.dispatch.hideTasks' : 'loopx.dispatch.showTasks')}
             onClick={() => setExpanded(value => !value)}><IconChevron size={14} open={expanded} /></button>}
         </div>
-        {assignments.agent.total > assignments.agent.tasks.length &&
+        {incomplete &&
           <div className="wb-dispatch-issue" role="status">{t('loopx.dispatch.partial')}</div>}
-        {(expanded ? work : work.slice(0, 3)).map(row =>
-          <button key={row.id} type="button" className="gs-member-task" data-member-assignment={true}
-            onClick={() => onOpenMemberTask(row.id)}>
-            <strong>{row.owner}</strong>
-            <span className="gs-member-work">{goalDisplayTitle(row.title)}
-              {row.reason && <span>{row.reason}</span>}
-            </span>
-            <span className="gs-member-state">{t(`loopx.tasks.state.${row.state}`)}</span>
-          </button>)}
+        {assignmentRows(expanded ? work : work.slice(0, 3))}
       </>}
       {summary.activeEntries.length > 0 && <>
         <h3>{t('loopx.dispatch.title')} <span>{summary.activeCount}</span></h3>
@@ -219,8 +221,12 @@ export function GoalDispatchedAgentsStrip(props: StripProps) {
   const observedTitle = props.observedAt
     ? t('loopx.dispatch.lastObserved', formatDateTime(props.observedAt))
     : undefined;
-  const partial = summary.corePartial || taskEntries.some(row => row.taskOwnerConflict || !row.todoState);
-  const highlights = memberHighlights(current, Date.now());
+  // The expanded list reports Core coverage itself.
+  const partial = expanded ? incomplete && !summary.corePartial
+    : incomplete || summary.corePartial || taskEntries.some(row => row.taskOwnerConflict || !row.todoState);
+  const highlights = props.onOpenTaskSession ? memberHighlights(current, Date.now()) : [];
+  const shown = new Set(highlights.map(row => row.taskOwner));
+  const extra = expanded ? work : work.filter(row => !shown.has(row.owner)).slice(0, 3 - highlights.length);
   const countButton = (kind: 'running' | 'waiting' | 'failed' | 'completed', count: number, label: string, className: string) => {
     if (!count) return null;
     const entry = firstFor(current, kind);
@@ -245,8 +251,8 @@ export function GoalDispatchedAgentsStrip(props: StripProps) {
         aria-label={t(expanded ? 'loopx.dispatch.hideTasks' : 'loopx.dispatch.showTasks')}
         onClick={() => setExpanded(value => !value)}><IconChevron size={14} open={expanded} /></button>
     </div>
-    {!expanded && partial && <div className="wb-dispatch-issue" role="status">{t('loopx.dispatch.partial')}</div>}
-    {!expanded && props.onOpenTaskSession && highlights.map(entry => {
+    {partial && <div className="wb-dispatch-issue" role="status">{t('loopx.dispatch.partial')}</div>}
+    {!expanded && highlights.map(entry => {
       const done = entry.state === 'completed';
       const label = done ? t('loopx.dispatch.justFinished')
         : entry.todoState === 'blocked' ? t('loopx.tasks.state.blocked')
@@ -266,6 +272,10 @@ export function GoalDispatchedAgentsStrip(props: StripProps) {
       <DispatchedAgentList {...props} entries={taskEntries} />
       {otherActive.length ? <div className="gs-task-other"><DispatchedAgentList {...props} entries={otherActive} /></div> : null}
     </div>}
+    {extra.length > 0 && <>
+      <div className="gs-task-line"><strong>{t('loopx.dispatch.assignments')}</strong></div>
+      {assignmentRows(extra)}
+    </>}
   </section>;
 }
 

@@ -325,7 +325,18 @@ export function extractHostSubagentsFromEvents(events: readonly StoredEvent[], g
 type GoalFields = 'goalId' | 'hostTurns' | 'subagentActivity' | 'hostWorkerObservations';
 
 /** A claim is a link to work, never a running session or an accepted outcome. */
-export function memberAssignments(tasks: GoalTasks) {
+export function memberAssignments(tasks: GoalTasks, sessions: readonly DispatchedAgentEntry[] = []) {
+  const covered = new Set<string>();
+  const activeOwners = new Set<string>();
+  for (const row of sessions) {
+    if (row.target.kind !== 'task' || row.target.goalId !== tasks.goalId) continue;
+    covered.add(row.target.todoId);
+    // A previous session does not represent the new owner's current work.
+    if (!row.stale && !row.taskOwnerConflict && row.taskOwner && row.todoState
+      && (row.live || row.state === 'delivered' || row.state === 'paused')) {
+      activeOwners.add(row.taskOwner);
+    }
+  }
   const members = new Set(tasks.registeredAgents);
   const byOwner = new Map<string, Task>();
   const seen = new Set<string>();
@@ -341,7 +352,7 @@ export function memberAssignments(tasks: GoalTasks) {
   for (const task of tasks.agent.tasks) {
     if (task.role !== 'agent' || !task.owner || !members.has(task.owner) || task.archived || task.supersededBy
       || task.taskClass !== 'advancement_task' || task.state === 'done' || task.status !== task.state
-      || ambiguous.has(task.id) || !safe(task.title)) continue;
+      || covered.has(task.id) || activeOwners.has(task.owner) || ambiguous.has(task.id) || !safe(task.title)) continue;
     const previous = byOwner.get(task.owner);
     if (!previous || compare(task, previous) < 0) byOwner.set(task.owner, task);
   }

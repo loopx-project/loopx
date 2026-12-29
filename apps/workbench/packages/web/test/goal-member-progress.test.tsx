@@ -9,7 +9,8 @@ import type { Task, TaskSessionOpenTarget } from '../src/loopx/tasks';
 
 Object.assign(globalThis, { React });
 const goalId = 'guide';
-const ago = (minutes: number) => new Date(Date.now() - minutes * 60000).toISOString();
+const referenceTime = Date.now();
+const ago = (minutes: number) => new Date(referenceTime - minutes * 60000).toISOString();
 
 function task(id: string, owner: string | null, state: Task['state'], completedAt: string | null = null) {
   return { id, title: 'Work ' + id, owner, state, completedAt, updatedAt: ago(2),
@@ -243,3 +244,66 @@ test('claimed work without task conversations opens the scoped Todo, never a fab
     globalThis.fetch = saved;
   }
 });
+
+for (const mode of ['live', 'historical', 'failed', 'full', 'transfer', 'denied']) {
+  test('task conversations preserve other members’ assignments: ' + mode, async () => {
+    const saved = globalThis.fetch;
+    const opened: string[] = [];
+    const sessions: string[] = [];
+    const work = (id: string, owner: string, status = 'open') => ({
+      todo_id: id, text: 'Work ' + id, claimed_by: owner, status, role: 'agent', task_class: 'advancement_task',
+    });
+    const tasks = [
+      work('guide', 'author', mode === 'historical' ? 'done' : 'open'),
+      work('review', 'editor', 'blocked'), work('layout', 'designer'), work('notes', 'writer'),
+      work('translate', 'translator'), work('extra', 'author'), work('foreign', 'former'),
+    ];
+    const channels = tasks.slice(0, mode === 'full' ? 3 : 1).map(row => ({
+      goal_id: goalId, channel_id: 'task.' + row.todo_id,
+      agent_id: mode === 'transfer' ? 'former' : row.claimed_by, session_id: 'session-' + row.todo_id,
+      status: mode === 'failed' ? 'failed' : 'ready', active_turn_id: mode === 'historical' || mode === 'failed' ? null : 'turn',
+    }));
+    globalThis.fetch = async url => String(url).includes('/sessions?')
+      ? Response.json({ ok: true, sessions: channels })
+      : Response.json({ goal_filter: goalId, attention_queue: { items: [{ goal_id: goalId,
+        registered_agents: ['author', 'editor', 'designer', 'writer', 'translator'],
+        user_todos: { items: [] }, agent_todos: { items: tasks },
+      }] } }, { status: mode === 'denied' ? 403 : 200 });
+    let view: ReactTestRenderer | undefined;
+    try {
+      await act(async () => {
+        view = create(<GoalDispatchOverview goalId={goalId}
+          onOpenTaskSession={target => sessions.push(target.sessionId)}
+          onOpenMemberTask={id => opened.push(id)} />);
+      });
+      const root = view!.root;
+      const assignments = () => root.findAllByProps({ 'data-member-assignment': true });
+      const previews = root.findAllByProps({ 'data-member-task': true });
+      if (mode === 'denied') {
+        assert.equal(assignments().length + previews.length, 0);
+        assert.doesNotMatch(JSON.stringify(view!.toJSON()), /Work /);
+        return;
+      }
+      assert.equal(assignments().length + previews.length, 3);
+      if (mode === 'live') {
+        assert.equal(previews.length, 1);
+        previews[0].props.onClick();
+        assert.deepEqual(sessions, ['session-guide']);
+        assert.ok(JSON.stringify(view!.toJSON()).includes(t('loopx.dispatch.runningCount', 1)));
+      }
+      if (mode === 'historical' || mode === 'transfer' || mode === 'failed') assert.equal(previews.length, 0);
+      const members = [...previews, ...assignments()].map(row => row.findByType('strong').children[0]);
+      assert.equal(new Set(members).size, 3);
+      act(() => root.findByProps({ 'aria-expanded': false }).props.onClick());
+      assert.equal(root.findAllByProps({ 'data-dispatch-source': 'core_task' }).length, channels.length);
+      for (const row of assignments()) row.props.onClick();
+      const expected = mode === 'full' ? ['notes', 'translate'] : ['layout', 'notes', 'review', 'translate'];
+      if (mode === 'historical' || mode === 'transfer' || mode === 'failed') expected.push('extra');
+      assert.deepEqual(opened.sort(), expected.sort());
+      assert.equal(sessions.length, mode === 'live' ? 1 : 0);
+    } finally {
+      await act(async () => view?.unmount());
+      globalThis.fetch = saved;
+    }
+  });
+}
