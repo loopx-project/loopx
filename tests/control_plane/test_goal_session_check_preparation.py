@@ -1054,7 +1054,13 @@ def test_verified_managed_session_construction_binds_direct_read_default_without
     wire = _capture_native_dispatch(
         SimpleNamespace(native=adapter.session), monkeypatch
     )
-    adapter.session.send("Read the original source.")
+    for message in ("Read the original source.", "What changed?"):
+        adapter.session.send(message)
+        frame = wire[-1]["params"]
+        prompt = frame["input"][0]["text"]
+        assert "same managed member" in prompt and "This chat reply is read-only" in prompt
+        assert "planning agent" not in prompt and "established earlier" not in prompt
+        assert message in prompt and frame["sandboxPolicy"]["type"] == "readOnly"
     assert wire[-1]["params"]["sandboxPolicy"] == {
         "type": "readOnly",
         "networkAccess": False,

@@ -67,7 +67,7 @@ def test_new_intake_preserves_the_previous_automatic_wait(steward, waiting_membe
     assert result["result_kind"] == "wait", result
     assert not result["effects"]["quota_spent"] and not result["effects"]["state_written"]
     turn, = launches()
-    assert turn["sandboxPolicy"]["type"] == "readOnly"
+    assert turn["sandboxPolicy"]["type"] == "workspaceWrite"
     prompt = turn["input"][0]["text"]
     assert "Steward governance replan context" in prompt
     assert incoming in _worker_inbox(prompt)
