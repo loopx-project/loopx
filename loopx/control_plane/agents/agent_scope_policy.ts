@@ -306,7 +306,7 @@ function todoItemTaskClass(item: JsonObject): string {
   return taskClass({...item, text: parts.join(" ")});
 }
 
-function todoItemIsActionableOpen(item: JsonObject): boolean {
+export function todoItemIsActionableOpen(item: JsonObject): boolean {
   const guard = item.goal_acceptance_guard;
   if (isPlainObject(guard) && guard.allowed === false) {
     return false;
