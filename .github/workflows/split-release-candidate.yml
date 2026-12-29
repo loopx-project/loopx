@@ -16,6 +16,8 @@ jobs:
     if: github.repository == 'loopx-project/loopx'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      source_commit: ${{ steps.candidate.outputs.source_commit }}
     steps:
       - name: Check out the tagged source
         uses: actions/checkout@v7
@@ -45,6 +47,7 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag }}
         run: python scripts/chat_bundle.py release-build --tag "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY"
       - name: Build and verify matching wheels and source distributions
+        id: candidate
         shell: bash
         env:
           PYTHONHASHSEED: "0"
@@ -79,6 +82,7 @@ jobs:
           python scripts/release_artifacts.py verify-checksums --split --dist-dir "$release_dir/packages" \
             --checksum-file "$release_dir/SHA256SUMS"
           git rev-parse HEAD > "$release_dir/SOURCE_COMMIT"
+          echo "source_commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Validate publishable metadata
         run: |
           python -m pip install --disable-pip-version-check twine==6.2.0
@@ -217,10 +221,17 @@ jobs:
           "$install_dir/bin/python" -I -c 'import json, sys; result = json.load(open(sys.argv[1]))["typescript_control_plane"]; assert result["ready"] is False and result["status"] == "missing" and result["semantic_probe"] == "not_run"' "$RUNNER_TEMP/removed-runtime.json"
           "$install_dir/bin/loopx" --help > /dev/null
           "$install_dir/bin/loopx" --version > /dev/null
-      - name: Save the verified split candidate for review
+      - name: Stage the checksum-verified candidate for native qualification
         uses: actions/upload-artifact@v7
         with:
           name: loopx-${{ inputs.tag }}-split-python-candidate
           path: dist/split-release-candidate
           if-no-files-found: error
           retention-days: 30
+
+  native-runtime:
+    needs: python
+    uses: ./.github/workflows/native-node-runtime.yml
+    with:
+      source_commit: ${{ needs.python.outputs.source_commit }}
+      candidate: loopx-${{ inputs.tag }}-split-python-candidate

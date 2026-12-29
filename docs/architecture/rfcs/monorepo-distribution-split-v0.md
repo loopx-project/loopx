@@ -1299,16 +1299,16 @@ diaries in this RFC.
    retain their existing default dependencies. Core's `runtime` extra now pins
    the same-release companion. The candidate workflow builds its source archive
    and all six platform wheels from the Desktop target inventory before the
-   existing checksum gate. It stages the host-compatible wheel for offline
-   installation, checks that bare Core and Meta omit it, and verifies the Core
-   extra's pip report against the same artifact inventory. That report requires
-   Core and the runtime, rejects unrelated LoopX packages, and leaves dependency
-   resolution to pip. Explicit selection, deep Doctor and removal preserve a
-   pre-existing command; a removed explicit path must report missing Node.
-   Local macOS arm64 replay of the checked-in installation steps passes over
-   real candidate packages. This is not a GitHub workflow run or native execution
-   of the cross-built targets. Other native platforms and public release
-   qualification remain open; D1 is not closed.
+   existing checksum gate. Bare Core and Meta must omit the companion.
+   The [native matrix](../../../.github/workflows/native-node-runtime.yml)
+   checks out the recorded source commit and reuses the same candidate on
+   Linux, macOS and Windows (x64 and arm64). Each runner verifies the inventory,
+   installs only the pinned Core extra as the requested root offline, checks
+   the pip report against the verified wheels, and probes the actual Node
+   architecture and SQLite through deep Doctor. Removing the companion must
+   leave the explicit path missing. The Ubuntu journey also preserves a
+   pre-existing command. PR builds from a source archive exercise a different
+   path. D1 still needs a successful tagged run and public release qualification.
 
 2. **D2 — Which capabilities remain in core.** Owner: kernel + capability
    maintainers. Refresh the Section 2 import inventory on the target revision. Recommendation: keep

@@ -1,6 +1,14 @@
 name: Native Node runtime
 
 on:
+  workflow_call:
+    inputs:
+      source_commit:
+        required: true
+        type: string
+      candidate:
+        required: true
+        type: string
   workflow_dispatch:
   pull_request:
     paths:
@@ -17,6 +25,7 @@ permissions:
 
 jobs:
   source:
+    if: ${{ !inputs.candidate }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -45,6 +54,7 @@ jobs:
 
   native:
     needs: source
+    if: ${{ !cancelled() && (needs.source.result == 'success' || inputs.candidate != '') }}
     strategy:
       fail-fast: false
       matrix:
@@ -58,12 +68,22 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
+      - uses: actions/checkout@v7
+        if: inputs.candidate
+        with:
+          ref: ${{ inputs.source_commit }}
+          persist-credentials: false
       - uses: actions/download-artifact@v7
         with:
-          name: native-inputs
+          name: ${{ inputs.candidate || 'native-inputs' }}
+          path: ${{ inputs.candidate && 'candidate' || '.' }}
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
           architecture: ${{ matrix.arch }}
+      - name: Qualify the shared candidate without rebuilding any LoopX wheel
+        if: inputs.candidate
+        run: python -I examples/native-node-runtime-smoke.py --candidate candidate/packages ${{ matrix.arch }}
       - name: Build, install, probe and remove the native runtime
+        if: ${{ !inputs.candidate }}
         run: python -I examples/native-node-runtime-smoke.py dist ${{ matrix.arch }}
