@@ -16,7 +16,7 @@ from typing import Any, cast
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from canonical_authority_fixture import advance_canonical_fixture_authority, initialize_canonical_authority, isolate_sqlite_runtime
 from loopx.capabilities.issue_fix import pr_lifecycle, pr_wait_reconcile
 from loopx.capabilities.issue_fix.pr_gate_reconcile import (
     reconcile_acknowledged_issue_fix_pr_reviews,
@@ -468,6 +468,73 @@ def build_summary_with_notes(agent_todos: dict[str, Any]) -> dict[str, Any] | No
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("change", ["claim", "rollout", "revision"])
+def test_explicit_turn_selection_refreshes_only_changed_inputs(
+    tmp_path: Path, provider: str, change: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.cli_commands.turn_decision import FreshTurnDecisionOwner, build_fresh_turn_decision_owner
+    from loopx.control_plane.quota.live_decision_turn_reads import read_live_quota_snapshot
+
+    registry, runtime, _ = _write_goal_fixture(
+        tmp_path / "selection", provider=provider, deferred_count=2, capability_granted=True,
+    )
+    args = argparse.Namespace(
+        goal_id=GOAL_ID, agent_id=AGENT_ID, available_capabilities=["shell"], limit=8,
+        host="codex-cli", execution_mode=None, scheduler_owner=None,
+    )
+
+    def read() -> FreshTurnDecisionOwner:
+        return build_fresh_turn_decision_owner(
+            args, registry_path=registry, runtime_root=runtime, runtime_root_arg=str(runtime),
+        )
+
+    def select(owner: FreshTurnDecisionOwner) -> dict[str, Any]:
+        return owner.build_turn_decision(requested_action_todo_id="todo_adv_primary")
+
+    with effect_runtime_request_scope():
+        first = read()
+        item, = first.status_payload["attention_queue"]["items"]
+
+        def full_read():
+            return select_quota_todo_contexts(
+                item["user_todos"], None, item["agent_todos"], None,
+                agent_identity={"agent_id": AGENT_ID}, available_capabilities=["shell"],
+            )
+
+        original_rows = full_read()[2]["summary"]
+        calls = _capture_rpc_calls(monkeypatch)
+        before = select(first)
+        assert sum(method == "todo.quota_planning.project" for method, _ in calls) == 1
+        assert not any(method == "todo.read" and params["kind"] == "quota_projection" for method, params in calls)
+        assert before["effective_action"] == "quota_skip" and "delivery_not_allowed" in before["reason"]
+        if change == "claim":
+            claim_canonical_todo_if_promoted(
+                registry_path=registry, runtime_root=runtime, goal_id=GOAL_ID,
+                todo_id="todo_adv_unclaimed", role="agent", claimed_by=AGENT_ID, actor_agent_id=AGENT_ID,
+                dry_run=False, task_lease_idempotency_key="selection-lease", task_lease_expected_version=0,
+            )
+        elif change == "revision":
+            original = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL_ID)
+            projection = build_todo_runtime_shadow_projection(goal_id=GOAL_ID, todos=original["todos"])
+            advanced = advance_canonical_fixture_authority(runtime, GOAL_ID, projection, operation_id="same-content")
+            assert advanced["provider_revision"] != original["provider_revision"]
+        else:
+            _append_unrelated_rollout_events(runtime, 1)
+        if change == "claim":
+            with pytest.raises(ValueError, match="quota canonical source changed"):
+                full_read()
+        else:
+            assert full_read()[2]["summary"] == original_rows
+        fresh, after = read_live_quota_snapshot(first, select, read)
+        assert (fresh is first) == (change != "claim")
+        assert after["effective_action"] == "quota_skip" and "delivery_not_allowed" in after["reason"]
+
+        # The same selection must remain gated under repeated unrelated appends.
+        _append_unrelated_rollout_events(runtime, 2)
+        assert select(fresh)["effective_action"] == "quota_skip"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_status_reused_quota_projection_rejects_stale_and_unavailable_authority(
     tmp_path: Path, provider: str
 ) -> None:
@@ -545,8 +612,15 @@ def test_status_reused_quota_projection_rejects_stale_and_unavailable_authority(
             hidden.rename(authority_dir)
 
 
+def _merge_event(number: int) -> dict[str, Any]:
+    return build_rollout_event(
+        goal_id=GOAL_ID, event_kind="pr_merge", agent_id=AGENT_ID, pr_ref=f"{REPO_SLUG}#{number}",
+        status="merged", summary=f"PR {number} merged.", recorded_at=f"2026-11-24T10:{number}:00Z",
+    )
+
+
 def _write_pr_wait_status_fixture(
-    tmp_path: Path, *, provider: str, seed_rollout_log: bool
+    tmp_path: Path, *, provider: str, seed_rollout_log: bool, two_waits: bool = False
 ) -> tuple[Path, Path, Path]:
     project = tmp_path / "project"
     runtime = tmp_path / "runtime"
@@ -587,6 +661,9 @@ def _write_pr_wait_status_fixture(
             "source_section": "Agent Todo",
         },
     ]
+    if two_waits:
+        records.append({**records[-1], "index": 3, "todo_id": "todo_wait_pr_42",
+                        "text": "[P1] Wait for PR 42", "resume_when": "pr_merged:#42"})
     goal_entry: dict[str, Any] = {
         "id": GOAL_ID,
         "status": "active",
@@ -651,41 +728,42 @@ def _install_rollout_toctou_preload(
         f"const flagPath = {json.dumps(str(flag_path))};\n"
         f"const mergeLine = {json.dumps(merge_line)};\n"
         f"const mode = {json.dumps(mode)};\n"
-        "let sawRead = false;\n"
-        "let injected = false;\n"
-        "const isTarget = (arg) => typeof arg === 'string' && resolve(arg) === targetLog;\n"
-        "const origReadFile = fsPromises.readFile.bind(fsPromises);\n"
-        "const origStat = fsPromises.stat.bind(fsPromises);\n"
-        "fsPromises.readFile = async function (pathArg, ...rest) {\n"
-        "  try {\n"
-        "    const data = await origReadFile(pathArg, ...rest);\n"
-        "    if (isTarget(pathArg)) {\n"
-        "      sawRead = true;\n"
-        "      if (mode === 'after_read_before_post_stat' && !injected) {\n"
-        "        injected = true;\n"
-        "        appendFileSync(targetLog, mergeLine, 'utf8');\n"
-        "        writeFileSync(flagPath, '1', 'utf8');\n"
-        "      }\n"
-        "    }\n"
-        "    return data;\n"
-        "  } catch (error) {\n"
-        "    if (mode === 'created_after_enoent' && !injected && isTarget(pathArg) && error?.code === 'ENOENT') {\n"
-        "      injected = true;\n"
-        "      writeFileSync(targetLog, mergeLine, 'utf8');\n"
-        "      writeFileSync(flagPath, '1', 'utf8');\n"
-        "    }\n"
-        "    throw error;\n"
-        "  }\n"
-        "};\n"
-        "fsPromises.stat = async function (pathArg, ...rest) {\n"
-        "  const info = await origStat(pathArg, ...rest);\n"
-        "  if (mode === 'after_snapshot_before_line86' && sawRead && !injected && isTarget(pathArg)) {\n"
-        "    injected = true;\n"
-        "    appendFileSync(targetLog, mergeLine, 'utf8');\n"
-        "    writeFileSync(flagPath, '1', 'utf8');\n"
-        "  }\n"
-        "  return info;\n"
-        "};\n"
+        """
+const handles = new WeakSet();
+const { open, readFile, lstat } = fsPromises;
+let sawRead = false;
+let injected = false;
+const isTarget = path => typeof path === 'string' && resolve(path) === targetLog;
+function inject(window) {
+  if (injected || mode !== window) return;
+  injected = true;
+  appendFileSync(targetLog, mergeLine, 'utf8');
+  writeFileSync(flagPath, '1', 'utf8');
+}
+fsPromises.open = async (path, ...rest) => {
+  const handle = await open(path, ...rest);
+  if (isTarget(path)) handles.add(handle);
+  return handle;
+};
+fsPromises.readFile = async (handle, ...rest) => {
+  const data = await readFile(handle, ...rest);
+  if (handles.has(handle)) {
+    sawRead = true;
+    inject('after_read_before_post_stat');
+  }
+  return data;
+};
+fsPromises.lstat = async (path, ...rest) => {
+  try {
+    const info = await lstat(path, ...rest);
+    if (sawRead && isTarget(path)) inject('after_post_stat');
+    return info;
+  } catch (error) {
+    if (isTarget(path) && error?.code === 'ENOENT') inject('created_after_enoent');
+    throw error;
+  }
+};
+"""
         "syncBuiltinESMExports();\n",
         encoding="utf-8",
     )
@@ -703,7 +781,7 @@ def _install_rollout_toctou_preload(
     ("mode", "seed_rollout_log"),
     [
         ("after_read_before_post_stat", True),
-        ("after_snapshot_before_line86", True),
+        ("after_post_stat", True),
         ("created_after_enoent", False),
     ],
 )
@@ -790,7 +868,7 @@ def test_status_agent_lane_fails_closed_after_exhausted_canonical_source_retries
     import loopx.cli_commands.status as status_cli_module
 
     registry, runtime, log_path = _write_pr_wait_status_fixture(
-        tmp_path, provider=provider, seed_rollout_log=True
+        tmp_path, provider=provider, seed_rollout_log=True, two_waits=True
     )
     original_attach = status_cli_module.attach_agent_lane_next_actions
     propagate_flags: list[bool] = []
@@ -798,27 +876,8 @@ def test_status_agent_lane_fails_closed_after_exhausted_canonical_source_retries
     def append_twice_before_attach(payload: dict[str, object], **kwargs: Any) -> dict[str, object]:
         attempt_idx = len(propagate_flags)
         propagate_flags.append(bool(kwargs.get("propagate_stale_canonical_source", True)))
-        if attempt_idx == 0:
-            append_rollout_event(
-                log_path,
-                _evidence_read_event(
-                    summary="First concurrent log event before quota batch.",
-                    recorded_at="2026-11-24T10:04:00Z",
-                ),
-            )
-        elif attempt_idx == 1:
-            append_rollout_event(
-                log_path,
-                build_rollout_event(
-                    goal_id=GOAL_ID,
-                    event_kind="pr_merge",
-                    agent_id=AGENT_ID,
-                    pr_ref=f"{REPO_SLUG}#41",
-                    status="merged",
-                    summary="Second concurrent log event (PR 41 merged) during retry.",
-                    recorded_at="2026-11-24T10:05:00Z",
-                ),
-            )
+        if attempt_idx < 2:
+            append_rollout_event(log_path, _merge_event(41 + attempt_idx))
         return original_attach(payload, **kwargs)
 
     monkeypatch.setattr(status_cli_module, "attach_agent_lane_next_actions", append_twice_before_attach)
@@ -856,7 +915,7 @@ def test_review_packet_fails_closed_after_exhausted_canonical_source_retries(
     import loopx.cli_commands.status as status_cli_module
 
     registry, runtime, log_path = _write_pr_wait_status_fixture(
-        tmp_path, provider=provider, seed_rollout_log=True
+        tmp_path, provider=provider, seed_rollout_log=True, two_waits=True
     )
     original_attach = status_cli_module.attach_agent_lane_next_actions
     calls = 0
@@ -865,17 +924,7 @@ def test_review_packet_fails_closed_after_exhausted_canonical_source_retries(
         nonlocal calls
         calls += 1
         if calls <= 2:
-            append_rollout_event(
-                log_path,
-                build_rollout_event(
-                    goal_id=GOAL_ID,
-                    event_kind="evidence_log_read",
-                    agent_id=AGENT_ID,
-                    status="completed",
-                    summary=f"Concurrent log event #{calls} during review packet.",
-                    recorded_at=f"2026-11-24T10:0{calls}:00Z",
-                ),
-            )
+            append_rollout_event(log_path, _merge_event(40 + calls))
         return original_attach(payload, **kwargs)
 
     monkeypatch.setattr(status_cli_module, "attach_agent_lane_next_actions", append_twice_before_attach)
@@ -1269,7 +1318,7 @@ def test_turn_rechecks_todo_heads_at_selection_and_launch(
 ) -> None:
     from loopx.cli_commands import turn_decision
 
-    registry, runtime, _ = _write_goal_fixture(tmp_path / "turn", provider=provider, deferred_count=2)
+    registry, runtime, _ = _write_goal_fixture(tmp_path / "turn", provider=provider, deferred_count=2, include_pr_wait=True)
     args = argparse.Namespace(
         goal_id=GOAL_ID, agent_id=AGENT_ID, available_capabilities=["shell"], limit=8,
         host="codex-cli", execution_mode=None, scheduler_owner=None,
@@ -1283,10 +1332,9 @@ def test_turn_rechecks_todo_heads_at_selection_and_launch(
         assert planned["selected_todo"]["todo_id"] == "todo_adv_primary"
         assert planned["normal_delivery_allowed"] is False
 
-        # A stale planning object must not silently mix in a later receipt.
+        # An unrelated append does not invalidate the denying decision.
         _append_unrelated_rollout_events(runtime, 1)
-        with pytest.raises(ValueError, match="quota canonical source changed"):
-            owner.resolve()
+        assert owner.resolve()["normal_delivery_allowed"] is False
 
         # A second receipt during launch must refresh once, keeping the same task and gate.
         original_status = turn_decision.collect_turn_status_payload
@@ -1297,7 +1345,7 @@ def test_turn_rechecks_todo_heads_at_selection_and_launch(
             status = original_status(*args, **kwargs)
             reads += 1
             if reads == 1:
-                _append_unrelated_rollout_events(runtime, 2)
+                append_rollout_event(rollout_event_log_path(runtime, GOAL_ID), _merge_event(41))
             return status
 
         monkeypatch.setattr(turn_decision, "collect_turn_status_payload", racing_status)

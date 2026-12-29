@@ -813,6 +813,36 @@ def test_verify_tree_turn_settlement_and_quota_spend_idempotent_replay(
     assert spend_replay["effect_ref"] == spend_effect_ref
     assert sum(e["event_kind"] == "quota_spend" for e in load_rollout_events(events_path)) == 1
 
+    index = runtime / "goals" / "loopx-turn-fixture" / "runs" / "index.jsonl"
+    original = index.read_bytes()
+    [debit] = [row for row in map(json.loads, original.splitlines()) if row.get("quota_spend_commit")]
+    artifact = Path(debit["json_path"])
+    raw = artifact.read_bytes()
+    event = json.loads(raw)["quota_event"]
+    assert (event["slots"], event["source"]) == (1, "adapter")
+
+    def retry(**changes):
+        return spend_quota_slot(
+            status_payload, goal_id="loopx-turn-fixture", execute=True,
+            agent_id="codex-fixture", effect_ref=spend_effect_ref,
+            registry_path=registry, **changes,
+        )
+
+    assert retry(slots=1, source="adapter")["idempotent_replay"] is True
+    for changes in ({"slots": 2}, {"source": "visible-goal"}, {"todo_id": "todo_other"},
+                    {"replan_obligation_id": "other"}):
+        denied = retry(**changes)
+        assert not denied["ok"] and not denied["appended"]
+        assert not denied.get("idempotent_replay")
+    artifact.unlink()
+    try:
+        assert not retry(slots=1, source="adapter")["ok"]
+    finally:
+        artifact.write_bytes(raw)
+    assert retry(slots=1, source="adapter")["idempotent_replay"]
+    assert index.read_bytes() == original
+    assert len(invocations.read_text().splitlines()) == 1
+
     # Mismatched actor identity on the same effect_ref fails closed without spending.
     mismatch_replay = spend_quota_slot(
         status_payload,

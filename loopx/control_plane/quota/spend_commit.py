@@ -139,6 +139,7 @@ def replay_quota_spend_by_effect_ref(
     effect_ref: str,
     agent_id: str | None,
     read_only: bool = False,
+    spend_request: Mapping[str, object] | None = None,
     registry_path: Path | None = None,
     goal_ref: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -166,6 +167,7 @@ def replay_quota_spend_by_effect_ref(
         request: dict[str, Any] = {
             "schema_version": QUOTA_SPEND_COMMIT_REQUEST_SCHEMA,
             "operation": "replay",
+            "spend_request": spend_request,
             "runtime_root": str(runtime_root.expanduser()),
             "goal_id": safe_goal_id,
             "effect_id": normalized_effect_ref,

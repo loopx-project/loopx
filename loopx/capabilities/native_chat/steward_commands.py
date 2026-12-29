@@ -401,6 +401,10 @@ def _bind_native_claim_lease(
     })
 
 
+def native_claim_operation(turn_id: str) -> str:
+    return f"todo-claim:native-turn:{turn_id}"
+
+
 def _acquire_claim_args_lease(
     controller: Any,
     request: Mapping[str, Any],
@@ -437,12 +441,21 @@ def _acquire_claim_args_lease(
     revision = observed.get("provider_revision")
     if observed.get("active") is not False or not isinstance(revision, str) or not revision:
         raise ValueError("native task preparation requires a versioned lease inspection")
-    operation_id = f"todo-claim:native-turn:{turn_id}"
-    claim = native_command(
-        controller, [*claim_args, "--claim-operation-id", operation_id],
-        claim_expected_provider_revision=revision,
-        claim_expected_registry_sha256=str(registry["sha256"]),
-    )
+    operation_id = native_claim_operation(turn_id)
+    try:
+        claim = native_command(
+            controller, [*claim_args, "--claim-operation-id", operation_id],
+            claim_expected_provider_revision=revision,
+            claim_expected_registry_sha256=str(registry["sha256"]),
+        )
+    except NativeStewardCommandError as exc:
+        # Only a refused compare-and-set proves we never acquired the lease.
+        # Receipt and transfer errors below may follow a committed claim.
+        if exc.payload.get("error_code") != "provider_revision_mismatch":
+            raise
+        from ...control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
+
+        raise StaleCanonicalQuotaSourceError("The task snapshot changed before claim. Recheck admission.") from exc
     if claim.get("claim_operation_id") != operation_id:
         raise ValueError("native task preparation did not return its original claim")
     receipts = native_command(controller, ["todo", "receipt", *goal_args, "--operation-id", operation_id])["receipts"]

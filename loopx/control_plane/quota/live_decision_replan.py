@@ -403,35 +403,42 @@ def attach_goal_todos_to_attention_queue(
     registry_path: Path,
     runtime_root: Path,
     goal_id: str,
+    reuse_fresh_canonical_snapshot: bool = False,
 ) -> None:
-    """Hydrate complete Goal Todos into the matching attention-queue item."""
-
+    """Keep a complete status read intact for the same TS freshness check as automatic selection."""
     from ..todos.list_readback import list_goal_todos
+    from ..todos.quota_selection import collect_quota_authority_checks
 
-    source = list_goal_todos(
-        registry_path=registry_path,
-        runtime_root_arg=str(runtime_root),
-        goal_id=goal_id,
-    )
-    todo_fields: dict[str, object] = {
-        key: source[key] for key in ("user_todos", "agent_todos")
-    }
     raw_queue = decision_status_payload.get("attention_queue")
     queue = require_mapping(raw_queue, label="attention_queue") if raw_queue else {}
     items = queue.get("items") or []
     if not isinstance(items, list):
-        raise TypeError(
-            f"Expected list for attention_queue.items, got {type(items).__name__}"
-        )
-    updated_items: list[object] = []
-    for item in items:
-        item_map = require_mapping(item, label="attention_queue.item")
-        updated_items.append(
-            {**item_map, **todo_fields} if item_map.get("goal_id") == goal_id else item
-        )
+        raise TypeError(f"Expected list for attention_queue.items, got {type(items).__name__}")
+    rows = [require_mapping(item, label="attention_queue.item") for item in items]
+    fields = ("user_todos", "agent_todos")
+    matches = [row for row in rows if row.get("goal_id") == goal_id]
+    if reuse_fresh_canonical_snapshot and len(matches) == 1:
+        sources = [
+            value for field in fields
+            if isinstance(value := matches[0].get(field), dict) and getattr(value, "field", None) == field
+        ]
+        checks = collect_quota_authority_checks(sources)
+        if len(checks) == 2 and checks[0] == checks[1]:
+            read = checks[0]["read"]
+            origin = read.get("source") or {}
+            if (
+                read.get("kind") == "canonical_fields"
+                and not read.get("read_pipeline")
+                and origin.get("goal_id") == goal_id
+                and origin.get("runtime_root") == str(runtime_root.resolve())
+            ):
+                return
+
+    source = list_goal_todos(registry_path=registry_path, runtime_root_arg=str(runtime_root), goal_id=goal_id)
+    todo_fields = {key: source[key] for key in fields}
     decision_status_payload["attention_queue"] = {
         **queue,
-        "items": updated_items,
+        "items": [{**row, **todo_fields} if row.get("goal_id") == goal_id else row for row in rows],
     }
 
 
@@ -444,6 +451,7 @@ def prepare_live_decision_status_payload(
     registered_goal: dict[str, object] | None,
     registry_path: Path,
     runtime_root: Path,
+    reuse_fresh_canonical_snapshot: bool = False,
     guard_kwargs: ReceiptBoundGuardKwargs,
     admission_event_id: str | None,
     receipt_bound_replay_phase: ReceiptBoundReplayPhase | None,
@@ -491,7 +499,7 @@ def prepare_live_decision_status_payload(
         requested_action_todo_id or retained_action_selection_todo_id
     ) and not receipt_bound_todo_id:
         attach_goal_todos_to_attention_queue(
-            decision_status_payload,
+            decision_status_payload, reuse_fresh_canonical_snapshot=reuse_fresh_canonical_snapshot,
             registry_path=registry_path,
             runtime_root=runtime_root,
             goal_id=goal_id,

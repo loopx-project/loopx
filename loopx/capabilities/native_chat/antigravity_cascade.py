@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import datetime
 import hashlib
 import json
@@ -83,6 +84,83 @@ _CONTINUATION_BOUNDARY_SYSTEM_STEPS = frozenset({
     "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
     "CORTEX_STEP_TYPE_CHECKPOINT",
 })
+
+
+@dataclass
+class CascadePollWindow:
+    """Per-turn deadlines and transport recovery for cascade reads only."""
+
+    deadline: float | None
+    hard_timeout: float | None
+    idle_timeout: float | None
+    event_sink: EventSink | None
+    monotonic: Callable[[], float]
+    native_errors: set[int] = field(default_factory=set)
+    reconnected_at: float | None = None
+    _transport_error_since: float | None = None
+
+    _read_limit = 10.0
+
+    @property
+    def idle_grace(self) -> float:
+        return self.idle_timeout if self.idle_timeout is not None else ANTIGRAVITY_IDLE_TIMEOUT_SEC
+
+    def timeout(self, kind: str) -> None:
+        limit = self.hard_timeout if kind == "hard" else self.idle_grace
+        detail: JsonDict = {
+            "kind": kind,
+            "limit_seconds": limit,
+            "native_error_count": len(self.native_errors),
+        }
+        if self.event_sink is not None:
+            self.event_sink("agent.phase", {
+                "method": "native/timeout", "timeout": detail,
+                "label": "原生助手达到执行时限" if kind == "hard" else "等待原生助手进展超时",
+            })
+        error = CodexChatAgentError(
+            f"Antigravity did not finish before the turn deadline ({kind} timeout).",
+            gate=None, error_code="response_timeout",
+        )
+        error.native_error_info = {"timeout": detail}
+        raise error
+
+    def check_deadline(self, now: float) -> None:
+        if self.deadline is not None and now >= self.deadline:
+            self.timeout("hard")
+
+    def idle_due(self, now: float, progress: float, idle_since: float | None) -> bool:
+        return (self.idle_timeout is not None and now - progress >= self.idle_timeout) or (
+            idle_since is not None and now - idle_since >= self.idle_grace
+        )
+
+    def final_deadline(self, now: float) -> float:
+        end = now + self._read_limit
+        return end if self.deadline is None else min(end, self.deadline)
+
+    def budget(self, final_deadline: float | None) -> float:
+        now = self.monotonic()
+        self.check_deadline(now)
+        budget = self._read_limit if self.deadline is None else min(self._read_limit, self.deadline - now)
+        if final_deadline is not None:
+            budget = min(budget, final_deadline - now)
+            if budget <= 0:
+                self.timeout("idle")
+        return budget
+
+    def recovered(self, *, refreshed: bool = False) -> None:
+        if refreshed or self._transport_error_since is not None:
+            self.reconnected_at = self.monotonic()
+        self._transport_error_since = None
+        if self.deadline is not None:
+            self.check_deadline(self.monotonic())
+
+    def retry_delay(self, failure: CodexChatAgentError) -> float:
+        now = self.monotonic()
+        if self._transport_error_since is None:
+            self._transport_error_since = now
+        elif now - self._transport_error_since >= (self.idle_timeout if self.idle_timeout is not None else 60.0):
+            raise failure
+        return 1.0 if self.deadline is None else min(1.0, max(0.0, self.deadline - now))
 
 
 class CascadeReader(Protocol):

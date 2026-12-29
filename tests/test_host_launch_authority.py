@@ -362,17 +362,19 @@ def test_first_normal_turn_with_declared_state_needs_no_global_registry(
 
 
 @pytest.mark.parametrize(
-    ("provider", "operation_tools", "late_material"),
+    ("provider", "operation_tools", "late_material", "reply_due"),
     [
-        ("file", False, False),
-        ("sqlite", False, True),
-        ("file", True, True),
-        ("sqlite", True, False),
+        ("file", False, False, False),
+        ("sqlite", False, True, False),
+        ("file", True, True, False),
+        ("sqlite", True, False, False),
+        ("file", False, True, True),
+        ("sqlite", True, True, True),
     ],
 )
 def test_actual_launch_preserves_same_turn_inbox_read_scope(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, operation_tools: bool,
-    late_material: bool,
+    late_material: bool, reply_due: bool,
 ):
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     state = project / f".codex/goals/{GOAL}/ACTIVE_GOAL_STATE.md"
@@ -390,7 +392,7 @@ def test_actual_launch_preserves_same_turn_inbox_read_scope(
     pending_count = 1
 
     def urgency(**_kwargs):
-        return _material_review_urgency(pending_count=pending_count)
+        return _material_review_urgency(pending_count=pending_count, reply_due=reply_due and pending_count > 1)
 
     monkeypatch.setattr(turn_decision, "build_lark_operator_inbox_urgency_projector",
                         lambda **_kwargs: urgency)
@@ -417,7 +419,8 @@ def test_actual_launch_preserves_same_turn_inbox_read_scope(
         monkeypatch.setattr(owner, "prepare_codex_cli_input", changed_inbox_prepare_input)
     code, payload = _run(registry, runtime, project, host_arguments)
     assert len(dispatches) == 1
-    if late_material:
+    # Only an addressed reply can preempt the selected Todo at launch.
+    if reply_due:
         assert code == 1 and "goal_launch_not_allowed" in json.dumps(payload), payload
         assert native_start.exists() is operation_tools
         assert not turn_start.exists(), payload

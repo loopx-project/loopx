@@ -695,9 +695,9 @@ out four independent qualification lanes in parallel:
    (using single-wave shard concurrency via `default_pytest_parallelism`), then
    settle with `uv run --extra test loopx canary release-qualification --manifest-json <release-qualification-manifest.json> --repo-root .`.
 
-   Prepare the Chat bundle before parallel lanes start. A full run checks
-   packaged Chat assets against the candidate source before any tests, even
-   with `--resume`. See [the retry instructions](#release-chat-assets).
+   Prepare the root Node dependencies and Chat bundle before starting the lanes.
+   A full run checks packaged Chat assets against the candidate source before
+   any tests, even with `--resume`. See [setup and retries](#release-chat-assets).
 
    On hosts with spare capacity, run the same pinned pack command with
    `--only-verify-tree` in a separate output directory alongside pytest. Omit
@@ -1465,6 +1465,31 @@ path, and canary route rather than as a user-facing release baseline.
   See the [published release](https://github.com/loopx-project/loopx/releases/tag/v2.4.4)
   and [handoff and recovery guide](releases/v2.4.4.md#agent-handoff).
 
+- `v2.4.5` · [GitHub release](https://github.com/loopx-project/loopx/releases/tag/v2.4.5)
+  published on 2026-12-23 UTC at `d5e3479fa6d6c68a538ff6b02253d6659c5184d7`.
+  Managed Loop members can change models and reasoning effort in place.
+  [Release notes](releases/v2.4.5.md)
+
+- `v2.4.6` · [GitHub release](https://github.com/loopx-project/loopx/releases/tag/v2.4.6)
+  published on 2026-12-26 UTC at `008824497ddee7049b9101564910309f6afaa63d`.
+  Managed turns recover after scheduler contention and restarts.
+  [Release notes](releases/v2.4.6.md)
+
+- `v2.4.7` · [GitHub held preview](https://github.com/loopx-project/loopx/releases/tag/v2.4.7)
+  published on 2026-12-26 UTC at `b53a587c1c82f052b954696144945870478e2e09`.
+  The wheel omitted TypeScript files needed by Chat. Use v2.4.8 or later.
+  [Release notes](releases/v2.4.7.md)
+
+- `v2.4.8` · [GitHub release](https://github.com/loopx-project/loopx/releases/tag/v2.4.8)
+  published on 2026-12-26 UTC at `a6019cebb09f26f6e8179b41c762009e7eaa6332`.
+  This release restored the missing Chat files and superseded the v2.4.7 preview.
+  [Release notes](releases/v2.4.8.md)
+
+- `v2.4.9` · [GitHub release](https://github.com/loopx-project/loopx/releases/tag/v2.4.9)
+  published on 2026-12-26 UTC at `995b8a90f4f01b1dbce4241ba3f9c8eaef102d82`.
+  Workbench separates Steward sessions from regular conversations.
+  [Release notes](releases/v2.4.9.md)
+
 When a new public release is promoted, add it here only after the matching tag,
 release note, stable ref, update path, and focused release canary agree.
 
@@ -1508,6 +1533,20 @@ loopx canary release-qualification \
 ```
 
 <a id="release-chat-assets"></a>
+
+**Source checkout.** Before running the full pytest suite, install the locked
+Node dependencies at the repository root with `npm ci --ignore-scripts`.
+The Turn tests start the OAR adapter even with a simulated Codex host.
+If they report `codex_cli_oar_host_unavailable`, check
+`npm ls --depth=0 @botiverse/oar` in that checkout. Building Chat assets
+only prepares the dashboard dependencies. After replacing dependencies,
+use a fresh output directory and rerun without `--resume`.
+
+**源码检出目录。** 跑全量 pytest 前，在仓库根目录执行 `npm ci --ignore-scripts`。
+即使用模拟 Codex 宿主，Turn 测试也会启动 OAR 适配器。如果出现
+`codex_cli_oar_host_unavailable`，在同一目录执行 `npm ls --depth=0 @botiverse/oar`
+核对版本。构建 Chat 资源只准备仪表盘依赖。更换依赖后，换用新输出目录并去掉
+`--resume` 重跑。
 
 **Chat assets.** When the candidate packages `web/chat/`, the full command
 runs `scripts/chat_bundle.py verify --source` before offline packs, preflight
