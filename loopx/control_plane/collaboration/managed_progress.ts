@@ -178,16 +178,22 @@ export function recoverableProgress(
   // observations, the bound effect and durable readback must agree below.
   const prepared = interruptedWrite && (lockTimeout || failure.error_code == null
     || failure.error_code === "request_too_large");
+  const spendInterrupted = observed && preparedSpend(original);
+  // After writeback the original effect owns settlement. A fresh review
+  // preview cannot authorize or replace that debit.
+  const interruptedDebit = replan && lockTimeout && spendInterrupted
+    && journal.result_kind === journal.host_result_kind
+    && (preparedSpend(inspection) || awaitingScheduler(inspection));
+  if (replan && validation.validator_kind !== "callback") return null;
   if (replan && interrupted) {
-    return currentReview && validation.validator_kind === "callback"
-      && journal.result_kind === journal.host_result_kind
-      && pendingReviewWrite(failure, inspection, facts, bound.effect_id) ? {retry_spend: true} : null;
-  }
-  if (replan) {
+    if (!interruptedDebit) {
+      return currentReview && journal.result_kind === journal.host_result_kind
+        && pendingReviewWrite(failure, inspection, facts, bound.effect_id) ? {retry_spend: true} : null;
+    }
+  } else if (replan) {
     const effects = jsonObject(failure.effects), receipt = jsonObject(facts.receipt);
     const source = jsonObject(receipt?.lineage);
-    if (validation.validator_kind !== "callback"
-        || !spendConflict(failure.error_code)
+    if (!spendConflict(failure.error_code)
         || failure.result_kind !== "quota_spend_failed"
         || failure.replayed !== false || failure.quota_slot_spend_count !== 0 || effects?.host_invoked !== true
         || effects.state_written !== true || effects.quota_spent !== false || effects.scheduler_acknowledged !== false
@@ -198,7 +204,6 @@ export function recoverableProgress(
       || !matchesOriginalTask(identity.todo_id, request, failure, prior._automatic_continuation)
       || selected?.todo_id !== identity.todo_id || selected.agent_id !== actor.agent_id) return null;
 
-  const spendInterrupted = observed && preparedSpend(original);
   const schedulerRead = interruptedSchedulerRead(failure);
   // Chat records the original failure. A continuation can finish the write
   // and then lose the debit race. Validate each phase against its own record.
@@ -223,8 +228,9 @@ export function recoverableProgress(
   // After a successful debit the failure receipt has been superseded.
   // Only the scheduler handoff can still be due on that original identity.
   const paidReview = replan && rejected && journal.result_kind === "replan_required" && awaitingScheduler(inspection);
-  if (replan && !paidReview && !(debitRace && facts.original_receipt === true)) return null;
-  if (!debitRace && !staleWrite && !repair && !paidReview && (journal.result_kind !== "validated_progress"
+  if (replan) {
+    if (!interruptedDebit && !paidReview && !(debitRace && facts.original_receipt === true)) return null;
+  } else if (!debitRace && !staleWrite && !repair && (journal.result_kind !== "validated_progress"
       || !(leaseFailure || prepared || schedulerRead || spendInterrupted
         || journal.status === "committed" && rejected && failure.result_kind === "quota_spend_failed"))) return null;
 
@@ -260,13 +266,13 @@ export function recoverableProgress(
     const attempt = jsonObject(facts.attempt);
     if (facts.writeback_confirmed !== true) return null;
     const pending = !displaced && isDeepStrictEqual(run, {}) && facts.pending_spend === true;
-    if (debitRace) {
-      // A native guard can settle the same replan before the managed wake.
-      // Confirm its debit under the Turn lock without calling the provider.
-      if (replan && facts.settled === true) return paid && facts.pending_spend === false ? {} : null;
-      return pending ? {retry_spend: true} : null;
+    if (!debitRace && (attempt?.status !== "prepared" || attempt.effect_ref !== spendRef)) return null;
+    // A native guard can settle the same replan before the managed wake.
+    // Confirm its debit under the Turn lock without calling the provider.
+    if (replan && (paid || facts.settled !== false)) {
+      return paid && facts.settled === true && facts.pending_spend === false ? {} : null;
     }
-    if (attempt?.status !== "prepared" || attempt.effect_ref !== spendRef) return null;
+    if (debitRace) return pending ? {retry_spend: true} : null;
     if (paid) return {};
     // A lock timeout before the original debit differs from an ambiguous
     // provider reply. Only the journal may resolve the prepared effect again.
