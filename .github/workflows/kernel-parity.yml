@@ -23,6 +23,7 @@ on:
       - "tests/control_plane/test_verify_tree_release_invariants.py"
       - "tests/control_plane/test_turn_interruption_recovery.py"
       - "tests/control_plane_ts/quota_spend_commit.test.ts"
+      - "tests/control_plane_ts/terminal_source_conformance.ts"
       - "tests/control_plane_ts/quota_void_commit.test.ts"
       - "package-lock.json"
   workflow_dispatch:
@@ -51,6 +52,7 @@ jobs:
         run: |
           node regression/RecoveryParity.mjs
           node regression/SettlementParity.mjs
+          node regression/ReplanParity.mjs
           lean -DwarningAsError=true regression/CrashRecovery.lean
       - name: Exercise native quota recovery across interrupted appends
         run: >-
@@ -61,6 +63,11 @@ jobs:
           python-version: "3.12"
       - run: python -m pip install -e '.[test]'
       - run: python -m pytest -q tests/control_plane/test_verify_tree_release_invariants.py -k turn_settlement_and_quota_spend_idempotent_replay
+      - name: Verify link rejection and replay on both stores
+        run: >-
+          node --test --test-name-pattern="supersede links existing work|completion resolves linked work|terminal review and validation"
+          tests/control_plane_ts/authority_store.test.ts
+          tests/control_plane_ts/sqlite_authority_store.test.ts
       - name: Race CLI recovery and refuse retired Goals on File and SQLite
         run: >-
           python -m pytest -q tests/control_plane/test_turn_interruption_recovery.py

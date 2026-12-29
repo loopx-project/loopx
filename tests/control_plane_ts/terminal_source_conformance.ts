@@ -225,7 +225,8 @@ export function registerTerminalSourceConformance(provider: string, factory: Aut
         const target = todos.find(todo => todo.todo_id === fixture.completion_todo_id)!;
         delete target.completion_validation_required;
         delete target.completion_validation_sha256;
-        const candidates = todos.filter(todo => todo.todo_id !== target.todo_id && todo.role === "agent");
+        // Use independent records here. The first completed agent already points at target.
+        const candidates = todos.filter(todo => todo.todo_id !== target.todo_id && todo.role === "agent" && todo.status === "open");
         const source = role === "user" ? todos.find(todo => todo.role === "user")! : candidates[0];
         const successor: JsonObject = {...source, role, status, done: status === "done"};
         const other: JsonObject = {...candidates[1], role: "agent", status: "open", done: false};
@@ -255,6 +256,12 @@ export function registerTerminalSourceConformance(provider: string, factory: Aut
           dry_run: false, now: new Date(String(fixture.semantic_cases.terminal_source!.observed_at)),
         };
         const before = await loaded(store);
+        const prior = todos.find(todo => Array.isArray(todo.successor_todo_ids) &&
+          todo.successor_todo_ids.includes(request.todo_id));
+        assert.ok(prior);
+        const cyclic = await execute(store, {...request, linked_successor_todo_ids: [String(prior.todo_id)]});
+        assert.equal(cyclic.reason_code, "todo_successor_cycle");
+        assert.deepEqual(await loaded(store), before);
         const ordered = await execute(store, {...request, dry_run: true,
           linked_successor_todo_ids: [String(other.todo_id), String(successor.todo_id)]});
         assert.equal(ordered.status, "planned", JSON.stringify(ordered));
@@ -312,7 +319,12 @@ export function registerTerminalSourceConformance(provider: string, factory: Aut
       await foreign.store.commitAuthority({operation_id: "seed-foreign", expected_provider_revision: null,
         next_projection: foreignFixture.projection, events: [], receipts: []});
       const foreignBefore = await loaded(foreign.store);
+      const prior = todos.find(todo => Array.isArray(todo.successor_todo_ids) &&
+        todo.successor_todo_ids.includes(request.todo_id));
+      assert.ok(prior);
       for (const [changes, reason] of [
+        [{linked_successor_todo_ids: [String(prior.todo_id)]}, "todo_successor_cycle"],
+        [{linked_successor_todo_ids: [String(successor.todo_id), String(prior.todo_id)]}, "todo_successor_cycle"],
         [{linked_successor_todo_ids: [request.todo_id]}, "todo_successor_cycle"],
         [{linked_successor_todo_ids: ["todo_missing_successor"]}, "todo_successor_not_found"],
         [{linked_successor_todo_ids: ["todo_foreign_successor"]}, "todo_successor_not_found"],
