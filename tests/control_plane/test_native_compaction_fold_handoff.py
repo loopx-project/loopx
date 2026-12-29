@@ -185,6 +185,38 @@ def test_real_host_compaction_delivers_standalone_fold_handoff_without_recovery(
     assert repeat_out == {}
 
 
+def test_missing_terminal_cursor_does_not_erase_staged_handoff(tmp_path: Path) -> None:
+    from loopx.control_plane.turn_driver.decision_capture import write_decision_capture
+
+    ctx = _seed_session_with_verified_fold(tmp_path, with_candidate=False)
+    event = {"session_id": "sess-real-compact", "cwd": str(tmp_path)}
+    codex_context.codex_context_hook(str(ctx), dict(event, hook_event_name="PreCompact"))
+    state = codex_context._state(ctx)
+    assert state["compaction_fold_handoff"]["delivered"] is False
+    path = ctx / "projection.json"
+    digest = write_decision_capture(path, {"todo_id": "todo_1"})
+    content = path.read_bytes()
+    state["recovery"] = {
+        "target": {"context_epoch": state["context_epoch"]},
+        "path": str(path), "sha256": digest, "total_bytes": len(content),
+    }
+    codex_context._save(ctx, state)
+    page = {
+        "schema_version": "context_capture_page_v1", "ok": True, "sha256": digest,
+        "offset": 0, "total_bytes": len(content), "content": content.decode(), "eof": True,
+    }
+    codex_context.codex_context_hook(str(ctx), dict(event, hook_event_name="PostToolUse", tool_response=page))
+    after = codex_context._state(ctx)
+    assert "candidate" not in after
+    start = dict(event, hook_event_name="SessionStart", source="compact")
+    delivered = codex_context.codex_context_hook(str(ctx), start)
+    assert "Verified Todo 1" in delivered["hookSpecificOutput"]["additionalContext"]
+    codex_context.codex_context_hook(str(ctx), dict(event, hook_event_name="PostToolUse", tool_response=page))
+    replay = codex_context.codex_context_hook(str(ctx), start)
+    assert "semanticUnitCompactionHandoff" not in replay.get("hookSpecificOutput", {})
+    assert after.get("compaction_fold_handoff") == state["compaction_fold_handoff"]
+
+
 def test_default_off_session_without_folds_emits_no_compaction_handoff(tmp_path: Path) -> None:
     ctx_dir = tmp_path / "ctx-empty"
     ctx_dir.mkdir(parents=True, exist_ok=True)

@@ -554,6 +554,16 @@ def read_context_capture_file(
     return path, raw, payload
 
 
+def capture_cursor_matches(page: PayloadView, *, end: int, total: int) -> bool:
+    """Require the reader's explicit terminal null or the next UTF-8 byte offset."""
+    if type(page.get("total_bytes")) is not int or page["total_bytes"] != total:
+        return False
+    if end == total:
+        return page.get("eof") is True and "next_offset" in page and page["next_offset"] is None
+    cursor = page.get("next_offset")
+    return end < total and page.get("eof") is False and type(cursor) is int and cursor == end
+
+
 def capture_page_range(page: PayloadView, *, raw: bytes, digest: str) -> tuple[int, int] | None:
     """Verify reported page bytes, independently of a host's retention claim."""
     if ("selection_sha256" in page or "selected_pointers" in page
@@ -564,9 +574,7 @@ def capture_page_range(page: PayloadView, *, raw: bytes, digest: str) -> tuple[i
         return None
     data = content.encode("utf-8")
     end = start + len(data)
-    if (page.get("total_bytes") != len(raw) or end > len(raw) or not data
-            or page.get("eof") is not (end == len(raw))
-            or page.get("next_offset") != (None if end == len(raw) else end) or raw[start:end] != data):
+    if not data or not capture_cursor_matches(page, end=end, total=len(raw)) or raw[start:end] != data:
         # Valid page JSON and a correct cursor can still carry the wrong body.
         return None
     return start, end

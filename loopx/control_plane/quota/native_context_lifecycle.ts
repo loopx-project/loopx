@@ -339,18 +339,13 @@ export function updateNativeContextLifecycle(request: JsonObject): JsonObject {
       // source. This is observed tool delivery, never a full-input baseline.
       if (request.pages_verified !== true || page.ok !== true
           || page.source_sha256 !== jsonObject(state.source_recovery)?.sha256) continue;
-      const offset = page.offset, total = page.total_bytes, end = page.eof === true ? total : page.next_offset;
-      if (!Number.isSafeInteger(total) || Number(total) <= 0 || !Number.isSafeInteger(offset)
-          || !Number.isSafeInteger(end) || Number(offset) < 0 || Number(end) <= Number(offset)
-          || Number(end) > Number(total) || typeof page.content !== "string"
-          || Buffer.byteLength(page.content) !== Number(end) - Number(offset)
-          || (page.eof === true && page.next_offset !== null)
-          || (page.eof === false && Number(end) >= Number(total)) || typeof page.sha256 !== "string") continue;
+      const range = pageRange(page);
+      if (!range || typeof page.sha256 !== "string") continue;
       const reads = jsonObject(state.section_reads) ?? {};
       const previous = jsonObject(reads[page.sha256]);
-      const ranges = mergedRanges(previous?.ranges, Number(offset), Number(end));
+      const ranges = mergedRanges(previous?.ranges, ...range);
       reads[page.sha256] = {ranges};
-      if (ranges.length === 1 && ranges[0][0] === 0 && ranges[0][1] === total) {
+      if (ranges.length === 1 && ranges[0][0] === 0 && ranges[0][1] === page.total_bytes) {
         if (jsonObject(state.source_recovery)?.selection_preview === true) {
           // Only a complete, verified preview selection may accompany the
           // next binding. Invalidation or a new capture retires pending.
@@ -384,22 +379,15 @@ export function updateNativeContextLifecycle(request: JsonObject): JsonObject {
     const wire = pending && page.sha256 === pending.sha256;
     if (!original && !wire) continue; // late page for another immutable capture
     const total = original ? recovery.total_bytes : pending?.total_bytes;
-    const offset = page.offset, end = page.eof === true ? total : page.next_offset;
-    if (!Number.isSafeInteger(total) || Number(total) <= 0 || page.total_bytes !== total
-        || typeof page.eof !== "boolean"
-        || !Number.isSafeInteger(offset) || Number(offset) < 0 || !Number.isSafeInteger(end)
-        || Number(end) <= Number(offset) || Number(end) > Number(total)
-        || typeof page.content !== "string"
-        || Buffer.byteLength(page.content, "utf8") !== Number(end) - Number(offset)
-        || (page.eof === true && page.next_offset !== null)
-        || (page.eof === false && Number(end) >= Number(total))) {
+    const range = pageRange(page);
+    if (!range || page.total_bytes !== total) {
       invalidate();
       return state;
     }
     const reads = jsonObject(state.pending) ?? {target: recovery.target};
     const all = jsonObject(reads.ranges) ?? {};
     const key = String(page.sha256);
-    const ranges = mergedRanges(all[key], Number(offset), Number(end));
+    const ranges = mergedRanges(all[key], ...range);
     all[key] = ranges;
     reads.ranges = all;
     state.pending = reads;
@@ -416,4 +404,17 @@ export function updateNativeContextLifecycle(request: JsonObject): JsonObject {
     delete state.pending;
   }
   return state;
+}
+
+// Only byte-verified bodies reach this reducer. Full and selected readers
+// share the wire cursor, but publish different continuity evidence.
+function pageRange(page: JsonObject): [number, number] | null {
+  const {offset, total_bytes: total, content} = page;
+  if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0
+      || typeof total !== "number" || !Number.isSafeInteger(total)
+      || typeof content !== "string" || !content) return null;
+  const end = offset + Buffer.byteLength(content);
+  if (end > total || page.eof !== (end === total)
+      || page.next_offset !== (end === total ? null : end)) return null;
+  return [offset, end];
 }
