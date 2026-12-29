@@ -79,6 +79,9 @@ def quota_accounting_admission(
             else exclusive_file_lock
         )
         with lock(index_path, operation=operation):
+            from ..goals.turn_publication import check_turn_publication
+
+            check_turn_publication(goal_id)
             yield None
         return
     if planned is None or registry is None:

@@ -11,6 +11,7 @@ from typing import TypedDict
 from .effect_runtime import effect_runtime_result
 
 
+CHAT_IMAGE_MAX_COUNT = 20
 CHAT_TURN_ACCEPTANCE_REQUEST_SCHEMA = "loopx_chat_turn_acceptance_request_v0"
 CHAT_TURN_ACCEPTANCE_RESULT_SCHEMA = "loopx_chat_turn_acceptance_result_v0"
 CHAT_TURN_ACCEPTANCE_CAPSULE_SCHEMA = "loopx_chat_turn_acceptance_v0"

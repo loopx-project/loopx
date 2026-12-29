@@ -119,15 +119,10 @@ def _status_goal_scope(
     return goal_filter, activation_filter
 
 
-def _step_goals_for_status(
-    registry: dict[str, Any],
-    *,
-    include_task_graph: bool,
-    include_presentation_projections: bool,
-    agent_lane_id: str | None,
-) -> set[str]:
-    if not include_presentation_projections or agent_lane_id:
-        return set()
+def _step_goals_for_status(registry: dict[str, Any], *, include_task_graph: bool) -> set[str]:
+    # Default directory reads only need recommendations for single-agent
+    # Goals. The registry is a cost hint here. The source roster still
+    # decides whether to read, with a strict fallback if it has changed.
     return {
         str(goal.get("id") or "")
         for goal in registry_goals(registry)
@@ -266,15 +261,7 @@ def collect_status(
     include_runtime_goals = bool(global_registry.get("current_registry_is_global"))
     scoped_index: ScopedReplanIndex | None = None
     replan_agent = agent_lane_id if goal_filter and not include_presentation_projections else None
-    # Default directory reads only need recommendations for single-agent
-    # Goals. The registry is a cost hint here. The source roster still
-    # decides whether to read, with a strict fallback if it has changed.
-    step_goals = _step_goals_for_status(
-        registry,
-        include_task_graph=include_task_graph,
-        include_presentation_projections=include_presentation_projections,
-        agent_lane_id=agent_lane_id,
-    )
+    step_goals = _step_goals_for_status(registry, include_task_graph=include_task_graph)
     step_sources: dict[str, tuple[Path, RunIndexSourceRevision, str]] = {}
     legacy_observations: dict[Path, ReadinessObservation] = {}
 

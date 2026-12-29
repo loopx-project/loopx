@@ -874,15 +874,15 @@ def test_advance_idle_session_wakes_for_pending_delegation_when_multi_choice_exh
     monkeypatch.setattr(mr, "persisted_revisions", lambda _s, _c, _a, revs, **_kw: dict(revs))
     monkeypatch.setattr(mgc, "held_choice_ids", lambda *_a, **_kw: {todo_ids[2]})
     monkeypatch.setattr(mgc, "action_portfolio_requires_explicit_selection", lambda _g: True)
-    monkeypatch.setattr(mgc, "_resolve_managed_advancement_operation_id", lambda *_a, **_kw: "advancement.ok")
-    monkeypatch.setattr(mgc, "_next_advancement", lambda *_a, **_kw: None)
+    monkeypatch.setattr(mgc, "_next_advancement",
+                        lambda *_a, choices=None, **_kw: None if choices else "advancement.ok")
 
     submitted: list[dict[str, object]] = []
     monkeypatch.setattr(
         mgc,
         "_submit_idle_replan",
-        lambda _svc, _act, *, observed=None, evidence=None: submitted.append(
-            {"observed": observed, "evidence": evidence}
+        lambda _svc, _act, *, observed, review, intake, cancelled: submitted.append(
+            {"observed": observed, "evidence": review}
         )
         or {"turn_id": "t_replan"},
     )

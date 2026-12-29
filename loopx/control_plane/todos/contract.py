@@ -23,6 +23,12 @@ from .resume_condition import (
     normalize_todo_resume_when as normalize_todo_resume_when,
     require_supported_todo_resume_when as require_supported_todo_resume_when,
 )
+from .supervise_metadata import (
+    TODO_SUPERVISE_RECOMMENDATION_SCHEMA_VERSION as TODO_SUPERVISE_RECOMMENDATION_SCHEMA_VERSION,
+    _normalize_optional_supervise_recommendation_for_write,
+    normalize_todo_supervise_recommendation as normalize_todo_supervise_recommendation,
+    supervise_recommendation_metadata_value as supervise_recommendation_metadata_value,
+)
 from .text import (
     NEXT_ACTION_ADVANCEMENT_HINT_PATTERNS as NEXT_ACTION_ADVANCEMENT_HINT_PATTERNS,
     NEXT_ACTION_HARD_MONITOR_PATTERNS as NEXT_ACTION_HARD_MONITOR_PATTERNS,
@@ -411,60 +417,6 @@ def _metadata_csv(value: object) -> str:
 
 def _normalize_optional_decision_scope_for_write(value: object) -> dict[str, str] | None:
     return None if value is None else require_todo_decision_scope(value)
-
-
-TODO_SUPERVISE_RECOMMENDATION_SCHEMA_VERSION = "todo_supervise_recommendation_v0"
-_SUPERVISE_REC_FIELDS = frozenset({"schema_version", "action", "summary", "reversible", "note"})
-
-
-_PRIVATE_SUPERVISE_PATH = re.compile(r"(?:^|[\s\"'`])(?:/(?:Users|home|data\d+|root|private/var)/|[A-Za-z]:\\|\\\\[A-Za-z0-9._-]+\\)")
-
-
-def normalize_todo_supervise_recommendation(value: object) -> dict[str, object] | None:
-    """Validate transport fields only. TypeScript decides supervision eligibility."""
-    if isinstance(value, str):
-        try:
-            value = json.loads(value.strip())
-        except json.JSONDecodeError:
-            return None
-    if not isinstance(value, dict) or value.keys() - _SUPERVISE_REC_FIELDS:
-        return None
-    version = TODO_SUPERVISE_RECOMMENDATION_SCHEMA_VERSION
-    if value.get("schema_version", version) != version:
-        return None
-    action = str(value.get("action") or "").strip().lower()
-    reversible = value.get("reversible")
-    if action not in ("complete", "delegate") or not isinstance(reversible, bool):
-        return None
-    out: dict[str, object] = {"schema_version": version, "action": action}
-    for key, limit in (("summary", 240), ("note", 400)):
-        raw = value.get(key)
-        if raw is None and key == "note":
-            continue
-        if not isinstance(raw, str):
-            return None
-        text = " ".join(raw.split())
-        if len(text) > limit or _PRIVATE_SUPERVISE_PATH.search(text):
-            return None
-        if text:
-            out[key] = text
-        if key == "summary":
-            if not text:
-                return None
-            out["reversible"] = reversible
-    return out
-
-
-def _normalize_optional_supervise_recommendation_for_write(value: object) -> dict[str, object] | None:
-    normalized = normalize_todo_supervise_recommendation(value)
-    if value is not None and normalized is None:
-        raise ValueError("supervise_recommendation must be a valid todo_supervise_recommendation_v0 object")
-    return normalized
-
-
-def supervise_recommendation_metadata_value(value: object) -> str | None:
-    normalized = _normalize_optional_supervise_recommendation_for_write(value)
-    return None if normalized is None else json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
 
 
 def _normalize_optional_required_decision_scopes_for_write(

@@ -77,8 +77,8 @@ def test_health_requires_a_live_lock_and_does_not_reuse_a_stale_success(service)
     assert provider.observer_health(True)["state"] == "healthy"
     marker = provider.root / "observer.json"
     assert marker.stat().st_mode & 0o777 == 0o600
-    original = marker.read_bytes()
     owner.close()
+    original = marker.read_bytes()
     assert provider.observer_health(True)["state"] == "stopped"
     assert marker.read_bytes() == original, "A health read must not refresh its own heartbeat"
     with provider._lock(name="observer.lock"):

@@ -6,13 +6,15 @@ and pagination are production code; execution state is never restored and
 model dispatch is never called. Explicit fixture paths support regressions.
 """
 import argparse
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 import hashlib
 import json
+import os
 from pathlib import Path
 import signal
 import sys
 import tempfile
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from legacy_dashboard_paths import legacy_dashboard_dir
@@ -79,7 +81,13 @@ def main():
     goal_id = captures[0]["goal_id"]
     source_digests = {capture["goal_id"]: hashlib.sha256(original[source]).hexdigest()
         for source, capture in zip(sources, captures)}
-    with tempfile.TemporaryDirectory(prefix="loopx-research-display-") as directory:
+    with tempfile.TemporaryDirectory(prefix="loopx-research-display-") as directory, ExitStack() as cleanup:
+        # The TCP locator follows the temp directory, not the Goal runtime.
+        # Keep both the cached Python root and child processes private until
+        # teardown finishes, including when setup fails before serving.
+        cleanup.enter_context(patch("tempfile.tempdir", directory))
+        cleanup.enter_context(patch.dict(os.environ, {key: directory for key in ("TMPDIR", "TEMP", "TMP")}))
+        cleanup.callback(restart_effect_runtime, wait_for_exit=True)
         root = Path(directory)
         runtime = root / "runtime"
         goals = []
@@ -236,7 +244,6 @@ def main():
         finally:
             server.server_close()
             server.runtime_controller.close()
-            restart_effect_runtime()
 
 
 if __name__ == "__main__":

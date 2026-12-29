@@ -281,12 +281,22 @@ def test_default_runtime_request_budget_covers_typed_projection_calls(
 @pytest.mark.parametrize("method", [
     "runtime.run_context_retention.project", "quota.prior_host_turn_closeout.preflight",
     "todo.read", "quota.turn_envelope.evaluate", "goal.vision_checkpoint.evaluate",
+    "turn_journal.find_instance", "turn_journal.find_instances",
+    "turn_journal.find_settlement", "turn_journal.observed_capabilities",
 ])
-@pytest.mark.parametrize("transport", ["tcp", "stdio"])
+@pytest.mark.parametrize(
+    "transport",
+    ["tcp", pytest.param("stdio", marks=pytest.mark.skipif(os.name == "nt", reason="stdio transport requires POSIX pipes"))],
+)
 def test_local_reads_separate_response_wait_from_dispatch(monkeypatch, method, transport):
     # Spy at the last common boundary, after both automatic and explicit transport selection.
     seen = []
     monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", transport)
+    if transport == "stdio" and os.name != "posix":
+        with pytest.raises(effect_runtime.EffectRuntimeStartupError) as failure:
+            effect_runtime.effect_runtime_result(method, {})
+        assert failure.value.diagnostic_code == "unsupported_runtime_transport"
+        return
     fixture_id = "fixture"
     monkeypatch.setattr(effect_runtime, "_runtime_fingerprint_for_request", lambda: fixture_id)
     monkeypatch.setattr(effect_runtime, "_runtime_info_for_request", lambda *_a, **_kw: {"token": fixture_id})

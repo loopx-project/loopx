@@ -269,13 +269,17 @@ export function planChatSteeringReadback(input: JsonObject): JsonObject {
       input.session_thread_id !== native.thread_id || input.adapter_thread_id !== native.thread_id) {
     return {action: "unresolved"};
   }
-  if (input.session_adapter_kind === "oar_runtime" || native.adapter_kind === "oar_runtime") {
+  // Both adapters persist the exact delivery acknowledgement. Matching text
+  // in a trajectory alone cannot identify a particular steering operation.
+  const agy = input.session_adapter_kind === "antigravity_ls" || native.adapter_kind === "antigravity_ls";
+  if (agy || input.session_adapter_kind === "oar_runtime" || native.adapter_kind === "oar_runtime") {
+    const kind = agy ? "antigravity_ls" : "oar_runtime";
     const expectedDeliveryMode =
       native.landed === "steered" ? "mid_turn_steer" :
       native.landed === "queued" ? "queued_next_turn" : null;
     if (
-      input.session_adapter_kind !== "oar_runtime" ||
-      native.adapter_kind !== "oar_runtime" ||
+      input.session_adapter_kind !== kind || native.adapter_kind !== kind ||
+      (agy && native.landed !== "steered") ||
       typeof input.session_id !== "string" || !input.session_id ||
       native.session_id !== input.session_id ||
       typeof receipt.client_ingress_id !== "string" || !receipt.client_ingress_id ||
