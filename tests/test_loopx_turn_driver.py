@@ -985,7 +985,7 @@ def test_turn_plan_rejects_contradictory_scheduler_owner() -> None:
 
 
 def test_controller_replan_cannot_replace_an_original_todo_receipt(tmp_path: Path) -> None:
-    from loopx.cli_commands.turn_decision import _attach_original_replan_settlement
+    from loopx.cli_commands.turn_decision import _TurnSettlement
 
     decision = {
         "should_run": True, "effective_action": "autonomous_replan_required",
@@ -996,11 +996,11 @@ def test_controller_replan_cannot_replace_an_original_todo_receipt(tmp_path: Pat
         },
     }
     with pytest.raises(ValueError, match="does not match the original replan receipt"):
-        _attach_original_replan_settlement(
-            decision, registry_path=tmp_path / "registry.json", runtime_root=tmp_path,
-            goal_id="fixture-goal", agent_id="fixture-agent", turn_instance_id="original-turn",
-            receipt_bound_todo_id="todo_original", goal_ref=None,
-        )
+        _TurnSettlement(
+            registry_path=tmp_path / "registry.json", runtime_root=tmp_path, goal_id="fixture-goal",
+            agent_id="fixture-agent", turn_instance_id="original-turn", goal_ref=None,
+            request_subject=None, receipt_todo="todo_original", receipt_replan=None,
+        ).attach(decision)
     assert decision["selected_todo"] == {"todo_id": "todo_new_candidate"}
     assert decision["interaction_contract"]["cli_channel"] == {}
 

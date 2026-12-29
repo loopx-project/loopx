@@ -1,7 +1,6 @@
 """Wake original opted-in conversations using the existing Core admission and worker."""
 from __future__ import annotations
 
-import copy
 import time
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
@@ -65,6 +64,7 @@ from .steward_monitor_turns import (
 )
 
 if TYPE_CHECKING:
+    from ...cli_commands.turn_decision import TurnSnapshots
     from .managed_history import ManagedHistory
     from .steward_managed_mode import ManagedSessionTurn
 
@@ -276,15 +276,12 @@ def should_wake_managed_continuation(
     return turn.get("_automatic_continuation") is True or not automatic_advancement(turn)
 
 
-_BoundDecisionSnapshotCache = dict[tuple[Path, Path, str, str], tuple[dict[str, Any], Mapping[str, Any]]]
-
-
 _Resolution = TypeVar("_Resolution")
 
 
 def _read_bound_decisions(
-    resolve: Callable[[_BoundDecisionSnapshotCache], _Resolution],
-    reload: Callable[[], _BoundDecisionSnapshotCache],
+    resolve: Callable[[TurnSnapshots], _Resolution],
+    reload: Callable[[], TurnSnapshots],
 ) -> _Resolution:
     """Keep provider provenance alive across all candidates, never across dispatch."""
     from ...control_plane.effect_runtime import effect_runtime_request_scope
@@ -304,17 +301,14 @@ def _bound_continuation_decision(
     allowed_reply_routes: Sequence[str],
     include_goal_ref: bool = False,
     host_override: str | None = None,
-    snapshot_cache: _BoundDecisionSnapshotCache | None = None,
+    snapshot_cache: TurnSnapshots | None = None,
 ) -> Mapping[str, Any] | None:
     """Build a read-only Turn-scoped native admission decision for the candidate next step."""
     if getattr(controller, "registry_path", None) is None:
         return None
-    from ...cli_commands.quota_context import live_admission_inputs
-    from ...cli_commands.turn_decision import TURN_DECISION_ROUTE_SOURCE
+    from ...cli_commands.turn_decision import TURN_DECISION_ROUTE_SOURCE, live_turn_quota
     from ...control_plane.goals.first_party_host_admission import capture_first_party_host_goal_ref
-    from ...control_plane.quota.live_decision import build_live_quota_should_run_decision
     from ...control_plane.scheduler.execution_context import scheduler_execution_context_for_turn
-    from ...status import AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK, collect_status
     from .steward_managed_mode import managed_session_host_for_session
 
     goal_id = str(actor.get("goal_id") or "")
@@ -328,32 +322,8 @@ def _bound_continuation_decision(
         if isinstance(raw_workspace, (str, Path)) and str(raw_workspace).strip()
         else None
     )
-    cache_key = (registry_path, runtime_root, goal_id, agent_id)
-    cached = snapshot_cache.get(cache_key) if snapshot_cache is not None else None
-    if cached is not None:
-        status = copy.deepcopy(cached[0])
-        admission_inputs = dict(cached[1])
-    else:
-        status = collect_status(
-            registry_path=registry_path,
-            runtime_root_override=str(runtime_root),
-            limit=AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK,
-            goal_id=goal_id,
-            agent_lane_id=agent_id,
-            available_capabilities=None,
-            include_presentation_projections=False,
-        )
-        admission_inputs = live_admission_inputs(
-            registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
-        )
-        if snapshot_cache is not None:
-            snapshot_cache[cache_key] = (copy.deepcopy(status), dict(admission_inputs))
-    return build_live_quota_should_run_decision(
-        status,
-        inline_goal_source=not include_goal_ref,
-        available_capabilities=None,
-        include_scheduler_detail=False,
-        codex_app_current_rrule=None,
+    return live_turn_quota(
+        registry_path, runtime_root, goal_id, agent_id, snapshots=snapshot_cache, inline_goal_source=not include_goal_ref,
         **({} if include_goal_ref else {
             "route_source": TURN_DECISION_ROUTE_SOURCE,
             "operator_inbox_urgency_projector": _scoped_inbox_projector(
@@ -369,8 +339,6 @@ def _bound_continuation_decision(
         scheduler_execution_context=scheduler_execution_context_for_turn(
             host=host_override or managed_session_host_for_session(session), execution_mode="isolated-headless"
         ),
-        **admission_inputs,
-        reuse_fresh_canonical_snapshot=True,
     )
 
 
@@ -846,7 +814,7 @@ def workspace_repair_decision(
     if not has_git_marker(Path(actor["workspace_path"])):
         return None
 
-    def resolve(snapshots: _BoundDecisionSnapshotCache) -> Mapping[str, Any] | None:
+    def resolve(snapshots: TurnSnapshots) -> Mapping[str, Any] | None:
         for candidate in _candidates(_inventory(service.controller, actor, guard)).values():
             if candidate["todo_id"] == selected.get("todo_id") or not peer_candidate_requires_worktree(candidate):
                 continue
@@ -1205,7 +1173,7 @@ def advance_idle_session(
         )
         return accepted if created else None
 
-    def reload() -> _BoundDecisionSnapshotCache:
+    def reload() -> TurnSnapshots:
         # Don't mix newly assigned work or leases with this wake's history.
         nonlocal has_wait, has_frontier_hold
         holds: set[str] = set()
@@ -1214,7 +1182,7 @@ def advance_idle_session(
         has_wait, has_frontier_hold = bool(held), bool(user_action_held)
         return {}
 
-    def resolve(decision_snapshots: _BoundDecisionSnapshotCache) -> Callable[[], dict[str, Any] | None] | None:
+    def resolve(decision_snapshots: TurnSnapshots) -> Callable[[], dict[str, Any] | None] | None:
         def decision_for(todo_id: str, turn_id: str) -> Mapping[str, Any] | None:
             return _bound_continuation_decision(
                 service.controller, actor=actor, session=session_row,

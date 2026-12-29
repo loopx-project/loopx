@@ -27,6 +27,31 @@ test("the same clock drives due, expired, gap and both partitions", () => {
   assert.equal(readTodoSummary({...summary, now: 99, source_open_count: 2}).future_only, false);
 });
 
+test("explicit due partitions recheck both the schedule and watch-only role at read time", () => {
+  const rows = [
+    {...monitor, expires_at: 100},
+    {...monitor, identity: "watch", watch_only: true},
+    {...monitor, identity: "future", due_at: 101},
+    {...monitor, identity: "ordinary"},
+    {...monitor, identity: "expired-watch", watch_only: true, expires_at: 100},
+    {...monitor, identity: "unscheduled", watch_only: true, due_at: null},
+  ];
+  // The two partitions are independently capped. A valid ordinary candidate
+  // need not appear in the single displayed due slot.
+  const lanes = {
+    monitor_open_items: [0, 1, 2, 3, 4, 5], monitor_due_items: [1],
+    watch_only_monitor_due_items: [4, 3, 1, 5], non_watch_only_monitor_due_items: [0, 1, 2, 3],
+  };
+  const result = readTodoSummary({...summary, source_open_count: rows.length, rows, lanes});
+  assert.deepEqual(result.due, [1]);
+  assert.deepEqual(result.watch_due, [1]);
+  assert.deepEqual(result.ordinary_due, [3]);
+  assert.deepEqual(result.monitors, [1, 2, 3, 5]);
+  assert.equal(result.next_change, 101);
+  const empty = readTodoSummary({...summary, rows, lanes: {...lanes, watch_only_monitor_due_items: []}});
+  assert.deepEqual(empty.watch_due, []);
+});
+
 test("scope applies to every fallback and the first executable item", () => {
   const job = {...monitor, task_class: "advancement_task"};
   const result = readTodoSummary({...summary, rows: [

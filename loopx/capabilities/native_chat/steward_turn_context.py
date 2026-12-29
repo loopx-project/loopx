@@ -587,7 +587,7 @@ def build_steward_turn_prompt(
                 deliver_model_input=deliver_model_input if single_goal_managed else None,
             )
         )
-        if single_goal_managed and not governance_work and (request.get("todo_id") or request.get("advancement_choices")):
+        if single_goal_managed and (governance_work or request.get("todo_id") or request.get("advancement_choices")):
             prompt += ("\nBefore continuing, check the original task and any external effects. "
                        "A rejected reply does not undo work. Do not repeat a submission or publish "
                        "while its outcome is unknown.\n")

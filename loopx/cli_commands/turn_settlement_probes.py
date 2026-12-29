@@ -331,6 +331,8 @@ def build_turn_settlement_resolvers(
             return {"kind": "unknown", "reason": "writeback readback failed"}
 
     def spend_resolver(effect_ref: str) -> dict[str, object]:
+        from ..rollout_event_log import confirm_rollout_replay
+
         try:
             require_effect_ref(effect_ref, _resolve("SettlementStepKind").QUOTA_SPEND)
             readback = original_settlement(confirm_spend_ref=effect_ref if spend_confirmation_only else None)
@@ -352,6 +354,8 @@ def build_turn_settlement_resolvers(
                     status="receipt_repaired",
                     details={"command": "turn recovery probe"},
                 )
+            elif not confirm_rollout_replay(runtime_root, goal_id):
+                return {"kind": "unknown", "reason": "quota receipt sync failed"}
             return {
                 "kind": "committed",
                 "payload": {

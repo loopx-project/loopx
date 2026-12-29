@@ -142,3 +142,27 @@ test("OAR reports its own host policy regardless of directory hints", () => {
     assert.throws(() => canonicalNativeTaskSandboxPolicy(invalid));
   }
 });
+
+test("an admitted review inherits the member's sandbox without borrowing a Task claim", () => {
+  const {host, actor, task_lease, validation} = policyInput();
+  const packet = {schema_version: "replan_action_packet_v0", decision: "replan_required", obligation_id: "review"};
+  const authority = {_work_identity: {goal_id: "goal", agent_id: "agent", todo_id: ""},
+    replan_action_packet: packet, should_run: true, normal_delivery_allowed: false};
+  const review = {host, actor, authority, session_permission_mode: "workspace_write", host_network_disabled: false};
+  const full = {...review, session_permission_mode: "unrestricted_explicit"};
+  assert.deepEqual(canonicalNativeTaskSandboxPolicy(review), workspace);
+  assert.deepEqual(canonicalNativeTaskSandboxPolicy(full), {type: "dangerFullAccess"});
+  for (const restricted of [{session_permission_mode: "read_only"}, {creation_read_only: true}]) {
+    assert.deepEqual(canonicalNativeTaskSandboxPolicy({...full, ...restricted}), {type: "readOnly", networkAccess: false});
+  }
+  for (const invalid of [{task_lease}, {validation}, {registered_watch: {}}, {host_network_disabled: true},
+    {session_permission_mode: undefined}, {actor: {...actor, agent_id: "other"}},
+    {authority: {...authority, should_run: false}}, {authority: {...authority, normal_delivery_allowed: true}},
+    {authority: {...authority, replan_action_packet: {...packet, obligation_id: ""}}},
+    {authority: {...authority, _work_identity: {...authority._work_identity, todo_id: "original"}}}]) {
+    assert.throws(() => canonicalNativeTaskSandboxPolicy({...full, ...invalid}));
+  }
+  const oar = {...full, host: "oar", oar_runtime_id: "antigravity"};
+  assert.equal(canonicalNativeTaskSandboxPolicy(oar).admittedWriteScope, "workspace_write");
+  assert.throws(() => canonicalNativeTaskSandboxPolicy({...oar, session_permission_mode: "read_only"}));
+});
