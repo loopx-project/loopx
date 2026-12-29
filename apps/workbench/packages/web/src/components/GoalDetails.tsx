@@ -191,7 +191,8 @@ function GoalOverviewRead({
     goalIdRef.current === targetGoalId && scopeRef.current === targetScope;
   const stillWritable = (targetScope: string) => inScope(goalId, targetScope)
     && canWrite.current === refreshKey && host === getLoopxHostId();
-  const parentContract = goal?.acceptance?.goalId === goalId ? goal.acceptance.contract : null;
+  const parentAcceptance = goal?.goalId === goalId && goal.acceptance?.goalId === goalId ? goal.acceptance : null;
+  const parentContract = parentAcceptance?.contract ?? null;
   const parentNativeRevision = parentContract?.acceptanceTree?.revision ?? null;
   const parentNativeRevisionRef = useRef<number | null>(parentNativeRevision);
   parentNativeRevisionRef.current = parentNativeRevision;
@@ -268,7 +269,8 @@ function GoalOverviewRead({
   const overviewTree = reconcileOverviewAcceptanceTree(goalId, parentTree, parentNativeRevision, liveTree);
   // Navigation shortcuts can share requirement IDs. Render the outcomes from the
   // same read as the selected tree, never count the shortcuts as checks.
-  const outcomes = overviewTree === parentTree ? parentContract?.outcomes : liveTree?.outcomes;
+  const outcomes = overviewTree !== parentTree ? liveTree?.outcomes
+    : parentAcceptance?.coverage === 'unavailable' ? undefined : parentContract?.outcomes;
   const technical = technicalAcceptanceTree(overviewTree);
   const { detail = null, error } = read?.refreshKey === refreshKey ? read : {};
   const home = (detail || goal?.goalId === goalId) && <GoalHome token={token} goalId={goalId} detail={detail} refreshKey={refreshKey}
@@ -392,6 +394,8 @@ function GoalOverviewRead({
     {home}
     {agentsStrip}
     {outcomes && <GoalOutcomesTree outcomes={outcomes} compact onOpenAcceptance={onOpenAcceptance}
+      registeredAgents={goal?.goalId === goalId && !gateError && parentAcceptance?.coverage !== 'unavailable'
+        ? goal.registeredAgents : undefined}
       onOpenTask={(todoId, outcomeId) => onOpen('tasks', { task: { todoId, outcomeId } })} />}
     {technical && (
       <AcceptanceTreeAdaptiveCard

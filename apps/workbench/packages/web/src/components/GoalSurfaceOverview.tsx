@@ -460,6 +460,7 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
     {outcomes.length > 0 && (
       <GoalOutcomesTree
         outcomes={outcomes}
+        registeredAgents={goal.registeredAgents}
         compact
         onOpenAcceptance={() => onOpen('acceptance')}
         onOpenTask={(todoId, outcomeId) => onOpen('tasks', { task: { todoId, outcomeId } })}

@@ -1130,3 +1130,71 @@ test('owner preview shows the priority requirement and its layer only when a gap
     assert.equal(gaps('writer').length + gaps('reader').length, 0);
   });
 });
+
+for (const surface of ['direct', 'surface']) {
+  test('overview previews recorded members and filters by current ownership: ' + surface, async () => {
+    const saved = globalThis.fetch;
+    const goal_id = baseGoal.goalId;
+    globalThis.fetch = async () => Response.json({ goal_filter: goal_id, attention_queue: { items: [{ goal_id }] } });
+    function render(mode = 'current') {
+      const current = observed(parseContract({ outcome_requirements: { current_lifetime: mode !== 'old', outcomes: [
+        { ...exportOutcome, owner_agent_id: mode === 'swap' ? 'author-two' : 'author',
+          requirements: [...exportOutcome.requirements, { id: 'layout', status: 'held', description: 'Verify page numbers' }] },
+        { ...exportOutcome, id: 'share', objective: 'Invite a reader', declaration_owner_agent_id: 'author',
+          owner_agent_id: mode === 'swap' ? 'author' : 'author-two' },
+        { ...exportOutcome, id: 'lost', owner_agent_id: 'former', owner_registration_missing: true },
+        { ...exportOutcome, id: 'unknown', owner_agent_id: 'author-three' },
+      ] } })!);
+      if (mode !== 'no-roster') current.registeredAgents = ['author', 'author-two', 'former'];
+      if (mode === 'foreign') current.acceptance.goalId = 'another';
+      if (mode === 'denied') current.acceptance.coverage = 'unavailable';
+      return surface === 'direct'
+        ? <GoalDetails goal={current} goalId={goal_id} directReader readOnlySession section="overview"
+            threads={[]} onBrowseFiles={() => {}} />
+        : overview(current);
+    }
+    try {
+      await withView(render(), async view => {
+        const buttons = () => view.root.findAll(node => node.type === 'button' && !!node.props['data-outcome-owner']);
+        const button = (owner: string) => buttons().find(n => n.props['data-outcome-owner'] === owner)!;
+        const toggle = () => view.root.findByProps({ 'data-testid': 'overview-owners' });
+        for (const swapped of [false, true]) {
+          if (swapped) await act(async () => view.update(render('swap')));
+          assert.equal(toggle().props['aria-expanded'], false);
+          assert.deepEqual(buttons().map(n => n.props['data-outcome-owner']).sort(), ['author', 'author-two']);
+          const owner = swapped ? 'author-two' : 'author';
+          const link = button(owner);
+          assert.equal(link.findByProps({ className: 'goal-owner-example' }).children.join(''), 'Export the report');
+          assert.ok(link.findByProps({ className: 'goal-owner-gap' }).children.includes('Verify page numbers'));
+          await act(async () => link.props.onClick());
+          assert.equal(button(owner).props['aria-pressed'], true);
+          assert.deepEqual(view.root.findAllByProps({ className: 'goal-outcome-row' }).map(n => n.props['data-testid']),
+            ['goal-outcome-export']);
+          assert.ok(button('former'));
+          await act(async () => toggle().props.onClick());
+        }
+        for (const mode of ['no-roster', 'old', 'foreign', 'denied']) {
+          await act(async () => view.update(render(mode)));
+          assert.equal(buttons().length, 0, mode);
+        }
+      });
+    } finally { globalThis.fetch = saved; }
+  });
+}
+
+test('member previews stop at three pending owners without limiting the full picker', async () => {
+  const roster = ['done', 'one', 'two', 'three', 'four'];
+  const { outcomes } = parseContract({ outcome_requirements: { current_lifetime: true,
+    outcomes: roster.map(id => ({
+      ...exportOutcome, id, owner_agent_id: id,
+      requirements: id === 'done' ? [{ id: 'save', status: 'accepted', description: 'Saved' }] : exportOutcome.requirements,
+    })),
+  } })!;
+  await withView(<GoalOutcomesTree compact outcomes={outcomes} registeredAgents={roster} />, async view => {
+    const ids = () => view.root.findAll(n => n.type === 'button' && !!n.props['data-outcome-owner'])
+      .map(n => n.props['data-outcome-owner']);
+    assert.deepEqual(ids(), ['one', 'two', 'three']);
+    await act(async () => view.root.findByProps({ 'data-testid': 'overview-owners' }).props.onClick());
+    assert.deepEqual(ids().sort(), [...roster].sort());
+  });
+});

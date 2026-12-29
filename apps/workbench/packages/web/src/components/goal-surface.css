@@ -1333,6 +1333,12 @@ button.gs-task-count:hover { background: var(--goal-wash); color: var(--text); }
   min-width: 0; gap: 3px; padding: 8px 10px; line-height: 1.4; overflow-wrap: anywhere;
   border-radius: var(--radius-sm); font-weight: 400;
 }
+.goal-owner-list[data-preview] button.ghost {
+  border-inline-start: 2px solid var(--goal-line);
+  border-radius: 0;
+}
+.goal-owner-list[data-preview] .goal-owner-example { font-weight: 500; color: var(--gs-ink); }
+.goal-owner-list[data-preview] .goal-owner-gap { -webkit-line-clamp: 1; }
 .goal-owner-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
 .goal-owner-heading strong { font-size: 14px; color: var(--gs-ink); }
 .goal-owner-count { font-variant-numeric: tabular-nums; }

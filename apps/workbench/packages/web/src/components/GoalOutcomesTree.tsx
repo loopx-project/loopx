@@ -20,6 +20,7 @@ export interface GoalOutcomesTreeProps {
   linkedTask?: { outcomeId: string; todoId: string };
   /** Compact overview mode shows at most 3 prioritized open outcomes and collapses the rest. */
   compact?: boolean;
+  registeredAgents?: readonly string[];
   onOpenAcceptance?: () => void;
   onOpenTask?: (todoId: string, outcomeId: string) => void;
 }
@@ -182,6 +183,7 @@ export function GoalOutcomesTree({
   focusRequirement,
   linkedTask,
   compact = false,
+  registeredAgents,
   onOpenAcceptance,
   onOpenTask,
 }: GoalOutcomesTreeProps) {
@@ -196,13 +198,12 @@ export function GoalOutcomesTree({
     setSearch('');
   }
 
-
   const ordered = useMemo(() => prioritizeOutcomes(outcomes), [outcomes]);
 
   // The current task may have no link to the other outcomes this person owns.
   const owners = useMemo(() => {
     const index = new Map<string, { total: number; pending: number; missing: boolean; example: Outcome }>();
-    if (compact && byOwner) {
+    if (compact) {
       for (const row of ordered) {
         if (!row.ownerAgentId) continue;
         const entry = index.get(row.ownerAgentId) ?? { total: 0, pending: 0, missing: false, example: row };
@@ -217,7 +218,16 @@ export function GoalOutcomesTree({
       }
     }
     return index;
-  }, [compact, byOwner, ordered]);
+  }, [compact, ordered]);
+  // The roster can confirm a recorded owner, never assign one. Keep every
+  // recorded owner (including former members) in the expanded picker.
+  const members = useMemo(() => {
+    if (!registeredAgents?.length || owners.size < 2) return [];
+    const roster = new Set(registeredAgents);
+    return Array.from(owners)
+      .filter(([id, row]) => roster.has(id) && !row.missing && row.pending)
+      .slice(0, COMPACT_DEFAULT_ROWS);
+  }, [owners, registeredAgents]);
   const query = compact ? (owners.has(search) ? search : '') : search.trim();
   if (compact && search && !query) setSearch('');
   const filtered = useMemo(() => !query ? ordered : byOwner
@@ -271,17 +281,22 @@ export function GoalOutcomesTree({
 
       <p className="goal-outcomes-note">{t('loopx.outcomes.verificationDistinction')}</p>
 
-      {compact && ordered.some(row => row.ownerAgentId) && (
+      {compact && owners.size > 0 && (
         <div className="goal-work-groups goal-owner-picker">
           <button type="button" className="ghost" data-testid="overview-owners" aria-expanded={byOwner}
             onClick={() => { setExpandedAll(false); changeMode(!byOwner); }}>
             {t('loopx.outcomes.byOwner')} <IconChevron size={13} open={byOwner} />
           </button>
-          {byOwner && <div className="goal-owner-list">
-            {Array.from(owners, ([id, { total, pending, missing, example }]) => (
+          {(byOwner || members.length > 0) && <div className="goal-owner-list" data-preview={!byOwner || undefined}>
+            {(byOwner ? Array.from(owners) : members).map(([id, { total, pending, missing, example }]) => (
               <button key={id} type="button" className="ghost" data-outcome-owner={id}
                 aria-pressed={id === query}
-                onClick={() => { setGroup(null); setExpandedAll(false); setSearch(query === id ? '' : id); }}>
+                onClick={() => {
+                  setByOwner(true);
+                  setGroup(null);
+                  setExpandedAll(false);
+                  setSearch(query === id ? '' : id);
+                }}>
                 <span className="goal-owner-heading">
                   <strong>{missing ? t('loopx.outcomes.missingOwner', id) : id}</strong>
                   <span className="goal-owner-count">{t('loopx.outcomes.ownerTotal', total, pending)}</span>
