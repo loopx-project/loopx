@@ -82,12 +82,13 @@ export function beforeWriteback(observation: JsonObject): boolean {
     && object(observation.recorded_effects).state_written === false;
 }
 
-/** A registry change stopped a validated Turn before its first effect.
+/** A Goal authority check stopped a validated Turn before its first effect.
  * Quota and the original Goal lifetime still have to admit the write. */
 export function interruptedTurnWrite(result: JsonObject, observation: JsonObject): boolean {
   const effects = object(result.effects);
   return interruptedInvocation(result)
-    && result.error_code === "stale_goal_authority" && beforeWriteback(observation)
+    && (result.error_code === "stale_goal_authority" || result.error_code === "goal_authority_unavailable")
+    && beforeWriteback(observation)
     && observation.scope === "original_turn" && observation.status === "observed" && effects.host_invoked === true
     && effects.quota_spent === false && effects.scheduler_acknowledged === false
     && typeof effects.state_written === "boolean" && effects.state_written === turnStartHookMutation(result, true);

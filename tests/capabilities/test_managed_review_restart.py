@@ -41,23 +41,29 @@ def _automatic_review(steward, tmp_path, monkeypatch, provider):
     return service, sid, actor, calls
 
 
-def _change_registry_before_write(patch, runtime, goal, *, pending=False):
+def _interrupt_settlement(patch, runtime, goal, error, *, prepare=1):
     from loopx.authority import register_authority_source
     from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
 
     lifetime = FirstPartyHostGoalAdmission.running_lifetime
 
-    def publish_material(admission, *, operation):
+    def check(admission, *, operation):
+        nonlocal prepare
         if operation == "turn_settlement_prepare":
+            prepare -= 1
+        if prepare == 0 and operation == "turn_settlement_prepare":
+            if error == "goal_authority_unavailable":
+                from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
+                raise FirstPartyHostRuntimeRejected("goal_authority_unavailable")
             register_authority_source(
                 registry_path=runtime.registry_path, goal_id=goal, source_id="candidate", source_ref=None,
                 source_kind="doc", role="proposed_design", freshness="current", owner_status="proposed",
-                gate_status="owner_review_pending" if pending else "registered", boundary="private_redacted", revision="1",
+                gate_status="owner_review_pending" if error is None else "registered", boundary="private_redacted", revision="1",
                 conflict_rule=None, topic="draft", dry_run=False,
             )
         return lifetime(admission, operation=operation)
 
-    patch.setattr(FirstPartyHostGoalAdmission, "running_lifetime", publish_material)
+    patch.setattr(FirstPartyHostGoalAdmission, "running_lifetime", check)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -66,15 +72,15 @@ def test_new_pending_document_does_not_interrupt_review(steward, tmp_path, monke
 
     _, runtime, *_ = steward
     service, sid, actor, calls = _automatic_review(steward, tmp_path, monkeypatch, provider)
-    _change_registry_before_write(monkeypatch, runtime, actor["goal_id"], pending=True)
+    _interrupt_settlement(monkeypatch, runtime, actor["goal_id"], None)
     result = finish(runtime, continuation.advance_idle_session(service, actor))["response"]["native_loopx"]
     assert '"candidate"' in runtime.registry_path.read_text()
     assert calls == ["workspaceWrite"] and result["status"] == "committed" and result["quota_slot_spend_count"] == 1
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("pending", [True, False])
-def test_registry_change_after_selection_preserves_original_answer(steward, tmp_path, monkeypatch, provider, pending):
+@pytest.mark.parametrize("error", [None, "stale_goal_authority", "goal_authority_unavailable"])
+def test_registry_change_after_selection_preserves_original_answer(steward, tmp_path, monkeypatch, provider, error):
     from loopx.capabilities.native_chat import managed_progress as progress
     from loopx.capabilities.native_chat.managed_retry import choice_operation
     from test_managed_displaced_progress import _active, _add_sibling, _select_task
@@ -88,21 +94,21 @@ def test_registry_change_after_selection_preserves_original_answer(steward, tmp_
     choices = _active(service, actor)
     calls = _select_task(monkeypatch, tid)
     with monkeypatch.context() as patch:
-        _change_registry_before_write(patch, runtime, goal, pending=pending)
+        _interrupt_settlement(patch, runtime, goal, error)
         accepted, created = service.submit(sid, agent_id=actor["agent_id"], operation_id=choice_operation(choices),
                                            _automatic=True, _advancement_choices=choices)
         assert created
         turn = finish(runtime, accepted)
     outcome, request = turn["response"]["native_loopx"], turn["loopx_request"]
     assert outcome["agent_selection"]["todo_id"] == tid
-    if pending:
+    if error is None:
         assert '"candidate"' in runtime.registry_path.read_text()
         assert calls == ["readOnly", "workspaceWrite"]
         assert outcome["status"] == "committed" and outcome["quota_slot_spend_count"] == 1
         assert not progress.settle_idle_progress(service, request["actor"])
         return
     failure = outcome
-    assert failure["error_code"] == "stale_goal_authority"
+    assert failure["error_code"] == error
     facts = progress._settlement_facts(service, turn, failure, root)
     assert facts["lease"]["status"] == "released" and facts["writeback_attempt"] is None
     for key, patch in (("failure", {"agent_selection": {"host_invoked": True, "todo_id": sibling}}),
@@ -124,7 +130,7 @@ def test_registry_change_after_selection_preserves_original_answer(steward, tmp_
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("error", ["lock_acquire_timeout", "stale_goal_authority"])
+@pytest.mark.parametrize("error", ["lock_acquire_timeout", "stale_goal_authority", "goal_authority_unavailable"])
 @pytest.mark.parametrize("changed", [False, True])
 def test_interrupted_review_finishes_original_write_once(steward, tmp_path, monkeypatch, provider, error, changed):
     from loopx.capabilities.native_chat.managed_route import _reviewed_work
@@ -149,7 +155,7 @@ def test_interrupted_review_finishes_original_write_once(steward, tmp_path, monk
         if error == "lock_acquire_timeout":
             patch.setattr(turn_run_once, "refresh_turn_candidate", contend)
         else:
-            _change_registry_before_write(patch, runtime, goal)
+            _interrupt_settlement(patch, runtime, goal, error)
         turn = finish(runtime, continuation.advance_idle_session(service, actor))
     failure = turn["response"]["native_loopx"]
     assert failure["error_code"] == error
@@ -163,7 +169,7 @@ def test_interrupted_review_finishes_original_write_once(steward, tmp_path, monk
     guard = continuation.check_continuation(service, actor, (), session=store.load_session(sid))[1]
     packet = guard["replan_action_packet"]
     facts = progress._settlement_facts(service, turn, failure, root, review=packet)
-    assert (facts["writeback_attempt"] is None) == (error == "stale_goal_authority")
+    assert (facts["writeback_attempt"] is None) == (error != "lock_acquire_timeout")
     if changed:
         assert facts["current_context"] != facts["context"] and facts["current_obligation"] == facts["obligation"]
         assert not service.admit(turn["loopx_request"], progress_settlement=facts)["resume_progress"]
@@ -190,7 +196,7 @@ def test_interrupted_review_finishes_original_write_once(steward, tmp_path, monk
         assert all(r["settlement_identity"] != facts["identity"] for r in rows)
         return
     assert not _reviewed_work(runtime, actor, turn)
-    if error == "stale_goal_authority":
+    if error != "lock_acquire_timeout":
         for change in ({"effects": {**failure["effects"], "quota_spent": True}}, {"replayed": False},
                        {"turn_start_capability_hook_dispatch": None}, {"agent_selection": {}}):
             altered = {**facts, "failure": {**facts["failure"], **change}}
@@ -322,9 +328,6 @@ def test_lost_ack_requires_one_matching_committed_result():
 @pytest.mark.parametrize("review", [False, True])
 def test_automatic_settlement_before_debit_prepare(steward, tmp_path, monkeypatch, provider, review):
     from loopx.capabilities.native_chat import managed_progress as progress, steward_commands as commands
-    from loopx.control_plane.goals.first_party_host_admission import (
-        FirstPartyHostGoalAdmission, FirstPartyHostRuntimeRejected,
-    )
     from test_managed_progress_recovery import _managed_progress
     from test_native_steward_private import finish
 
@@ -333,18 +336,8 @@ def test_automatic_settlement_before_debit_prepare(steward, tmp_path, monkeypatc
         service, sid, actor, calls = _automatic_review(steward, tmp_path, monkeypatch, provider)
     else:
         service, sid, actor, tid, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
-    lifetime = FirstPartyHostGoalAdmission.running_lifetime
-    prepares = []
-
-    def unavailable(admission, *, operation):
-        if operation == "turn_settlement_prepare":
-            prepares.append(operation)
-            if len(prepares) == 2:
-                raise FirstPartyHostRuntimeRejected("goal_authority_unavailable")
-        return lifetime(admission, operation=operation)
-
     with monkeypatch.context() as patch:
-        patch.setattr(FirstPartyHostGoalAdmission, "running_lifetime", unavailable)
+        _interrupt_settlement(patch, runtime, actor["goal_id"], "goal_authority_unavailable", prepare=2)
         accepted = continuation.advance_idle_session(service, actor) if review else service.submit(
             sid, agent_id=actor["agent_id"], operation_id="pre-debit", todo_id=tid, _automatic=True,
         )[0]
