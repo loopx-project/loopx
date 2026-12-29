@@ -108,7 +108,6 @@ export function classifyRequirementLayer(rawReq: Record<string, unknown>): {
   const explicitLayer = (
     asText(rawReq.verification_layer)
     ?? asText(rawReq.acceptance_layer)
-    ?? asText(review.verification_layer)
   )?.toLowerCase();
 
   let layer: TaskOutcomeVerificationLayer;
@@ -117,13 +116,16 @@ export function classifyRequirementLayer(rawReq: Record<string, unknown>): {
   } else if (status === 'accepted') {
     if (explicitLayer === 'real_usage' || explicitLayer === 'real_world_usage') {
       layer = 'real_usage';
-    } else if (explicitLayer === 'formal_verification' || explicitLayer === 'formal_verified') {
-      layer = 'formal_verified';
-    } else {
+    } else if (explicitLayer === 'user_accepted') {
       layer = 'user_accepted';
+    } else {
+      // Core can return accepted from a scoped check alone, without a user decision.
+      layer = 'formal_verified';
     }
   } else if (status === 'stale') {
     layer = 'stale';
+  } else if (basisCurrent == null) {
+    layer = 'unverified';
   } else if (independentlyVerified) {
     layer = basisCurrent === false ? 'stale' : 'formal_verified';
   } else if (conclusion === 'met') {
@@ -135,17 +137,15 @@ export function classifyRequirementLayer(rawReq: Record<string, unknown>): {
   return { layer, basisCurrent, independentlyVerified, evidenceRefs, recordedForAgentId, note };
 }
 
-function primaryLayerOf(counts: TaskLinkedOutcomeCounts): TaskOutcomeVerificationLayer {
-  if (counts.failed > 0) return 'failed';
-  if (counts.stale > 0) return 'stale';
-  if (counts.unverified > 0) return 'unverified';
-  if (counts.agentSelfReview > 0) return 'agent_self_review';
-  if (counts.formalVerified > 0 && counts.userAccepted === 0 && counts.realUsage === 0) return 'formal_verified';
-  if (counts.realUsage > 0 && counts.userAccepted === 0) return 'real_usage';
-  if (counts.total > 0 && counts.userAccepted + counts.realUsage + counts.formalVerified === counts.total) {
-    return counts.userAccepted > 0 ? 'user_accepted' : counts.realUsage > 0 ? 'real_usage' : 'formal_verified';
-  }
-  return 'unverified';
+/** Keep the least substantiated result visible regardless of the order of linked work. */
+export function taskOutcomeLayer(layers: readonly TaskOutcomeVerificationLayer[]): TaskOutcomeVerificationLayer {
+  if (layers.includes('failed')) return 'failed';
+  if (layers.includes('stale')) return 'stale';
+  if (!layers.length || layers.includes('unverified')) return 'unverified';
+  if (layers.includes('agent_self_review')) return 'agent_self_review';
+  if (layers.includes('formal_verified')) return 'formal_verified';
+  if (layers.includes('real_usage')) return 'real_usage';
+  return layers.every(layer => layer === 'user_accepted') ? 'user_accepted' : 'unverified';
 }
 
 function parseGateScope(rawTree: unknown): TaskGateScopeSummary | null {
@@ -269,6 +269,8 @@ export function parseTaskOutcomeIndex(
       })
       .filter(req => req.id || req.description);
 
+    const layers = requirements.map(req => req.layer);
+    if (requirements.length < counts.total) layers.push('unverified');
     const parsed: TaskLinkedOutcome = {
       id,
       objective: asText(rawOutcome.objective) ?? id,
@@ -276,7 +278,7 @@ export function parseTaskOutcomeIndex(
       todoIds: [...todoIdSet],
       requirements,
       counts,
-      primaryLayer: primaryLayerOf(counts),
+      primaryLayer: taskOutcomeLayer(layers),
       hasStaleBasis,
     };
     outcomes.push(parsed);

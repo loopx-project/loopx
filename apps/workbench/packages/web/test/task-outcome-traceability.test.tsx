@@ -5,6 +5,7 @@ import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'rea
 import { setLocale } from '../src/i18n';
 import {
   classifyRequirementLayer,
+  taskOutcomeLayer,
   fetchTaskOutcomeIndex,
   linkedOutcomesForTodo,
   parseTaskOutcomeIndex,
@@ -91,7 +92,7 @@ function sampleAcceptancePayload(goalId = 'goal-demo') {
             requirements: [
               {
                 id: 'req-done',
-                description: 'Owner confirmed journey completion',
+                description: 'Installed launch check',
                 status: 'accepted',
               },
             ],
@@ -103,7 +104,12 @@ function sampleAcceptancePayload(goalId = 'goal-demo') {
 }
 
 test('classifyRequirementLayer and parseTaskOutcomeIndex preserve 4 verification layers, exact todo links, and gate candidate metadata', () => {
-  assert.equal(classifyRequirementLayer({ status: 'accepted' }).layer, 'user_accepted');
+  assert.equal(classifyRequirementLayer({ status: 'unverified', agent_review: { conclusion: 'met' } }).layer, 'unverified');
+  assert.equal(classifyRequirementLayer({ status: 'accepted' }).layer, 'formal_verified');
+  assert.equal(classifyRequirementLayer({ status: 'accepted', verification_layer: 'user_accepted' }).layer, 'user_accepted');
+  assert.equal(classifyRequirementLayer({
+    status: 'accepted', agent_review: { verification_layer: 'user_accepted' },
+  }).layer, 'formal_verified');
   assert.equal(classifyRequirementLayer({ status: 'accepted', verification_layer: 'real_usage' }).layer, 'real_usage');
   assert.equal(
     classifyRequirementLayer({
@@ -151,13 +157,41 @@ test('classifyRequirementLayer and parseTaskOutcomeIndex preserve 4 verification
   assert.equal(staleLinks[0].hasStaleBasis, true);
 
   const doneLinks = linkedOutcomesForTodo(index, 'todo-done');
-  assert.equal(doneLinks[0].primaryLayer, 'user_accepted');
+  assert.equal(doneLinks[0].primaryLayer, 'formal_verified');
 
   // Gate candidate ref, verified date, and basis mismatch preserved.
   assert.ok(index.gateScope);
   assert.deepEqual(index.gateScope.candidateRefs, ['ed0cb36a9f783']);
   assert.deepEqual(index.gateScope.verifiedDates, ['2026-12-11']);
   assert.equal(index.gateScope.hasBasisMismatch, true);
+});
+
+test('task details reserve user acceptance for explicit evidence across all linked requirements', () => {
+  setLocale('zh');
+  const checked = { id: 'build', status: 'accepted', description: 'Check passed' };
+  const signed = { id: 'signoff', status: 'accepted', verification_layer: 'user_accepted' };
+  const used = { id: 'installed', status: 'accepted', verification_layer: 'real_usage' };
+  const badge = (requirements: object[]) => {
+    const outcomes = [{ id: 'rollout', todo_ids: ['todo-done'], requirements }];
+    const index = parseTaskOutcomeIndex('demo', {
+      ok: true, goal_id: 'demo', goal_acceptance_contract: { outcome_requirements: { outcomes } },
+    });
+    const view = create(<TaskLinkedOutcomesSection todoId="todo-done" outcomeIndex={index} />);
+    try {
+      return view.root.findByProps({ 'data-testid': 'outcome-layer-rollout' }).children.join('');
+    } finally { view.unmount(); }
+  };
+  assert.equal(taskOutcomeLayer([]), 'unverified');
+  assert.equal(taskOutcomeLayer(['user_accepted', 'formal_verified']), 'formal_verified');
+  assert.equal(taskOutcomeLayer(['formal_verified', 'user_accepted']), 'formal_verified');
+  assert.equal(taskOutcomeLayer(['user_accepted', 'failed']), 'failed');
+  assert.equal(badge([checked]), '独立正式验证');
+  assert.equal(badge([signed]), '用户已验收');
+  assert.equal(badge([used]), '真实使用已验证');
+  assert.equal(badge([signed, checked]), '独立正式验证');
+  assert.equal(badge([checked, signed]), '独立正式验证');
+  assert.equal(badge([signed, {}]), '未核验');
+  assert.equal(badge([signed, used]), '真实使用已验证');
 });
 
 test('the task inspector never pairs a first candidate or date with unrelated passes', () => {

@@ -6,7 +6,7 @@ import {
   linkedOutcomesForTodo,
   type TaskLinkedOutcome,
   type TaskOutcomeIndexState,
-  type TaskOutcomeVerificationLayer,
+  taskOutcomeLayer,
 } from '../loopx/task-outcomes';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { formatDateTime, t } from '../i18n';
@@ -656,12 +656,7 @@ function TaskCard({
         {task.dependsOn.length > 0 ? <span className="goal-task-dep-pill">{t('loopx.tasks.dependsCount', task.dependsOn.length)}</span> : null}
         {task.blocks.length > 0 ? <span className="goal-task-dep-pill">{t('loopx.tasks.blocksCount', task.blocks.length)}</span> : null}
         {linkedOutcomes && linkedOutcomes.length > 0 ? (() => {
-          const priorityLayer: TaskOutcomeVerificationLayer =
-            linkedOutcomes.some(o => o.primaryLayer === 'failed') ? 'failed'
-              : linkedOutcomes.some(o => o.primaryLayer === 'stale') ? 'stale'
-                : linkedOutcomes.some(o => o.primaryLayer === 'unverified') ? 'unverified'
-                  : linkedOutcomes.some(o => o.primaryLayer === 'agent_self_review') ? 'agent_self_review'
-                    : linkedOutcomes[0].primaryLayer;
+          const priorityLayer = taskOutcomeLayer(linkedOutcomes.map(outcome => outcome.primaryLayer));
           return (
             <span
               className="goal-task-outcome-pill"
