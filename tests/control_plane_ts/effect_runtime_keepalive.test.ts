@@ -190,7 +190,9 @@ for (const keepAlive of [false, true]) {
     try {
       const info = await waitForLocator(infoPath);
       const requestId = "r".repeat(6 * 1024 * 1024);
-      slow = createConnection({ host: info.host, port: info.port });
+      // A pooled client can read the whole frame and keep its write side open.
+      // Shutdown must retire the server without waiting for that client's FIN.
+      slow = createConnection({ host: info.host, port: info.port, allowHalfOpen: keepAlive });
       // No data listener: leave the response queued beyond the TCP send buffer.
       const firstBytes = once(slow, "readable");
       slow.write(`${JSON.stringify({

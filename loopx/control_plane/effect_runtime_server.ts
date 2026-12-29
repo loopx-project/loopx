@@ -178,7 +178,9 @@ async function dispatchSocketRequest(
     // Stop accepting new work immediately on shutdown, but drain every
     // already accepted handler, including those whose caller disconnected.
     if (shutdownRequested) {
-      if (persist && !socket.destroyed) socket.end();
+      // A pooled client may keep its write side open after reading the reply.
+      // Finish our queued response without making server.close() wait for its FIN.
+      if (!socket.destroyed) socket.destroySoon();
       persist = false;
       if (server.listening) server.close();
       for (const idleSocket of sockets) {
