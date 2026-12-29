@@ -102,9 +102,13 @@ the compact result cannot carry the evidence.
 ## Verify The Integration
 
 The repository ships a disposable qualification that keeps raw prompts,
-transcripts, credentials, and temporary workspaces out of LoopX state:
+transcripts, credentials, and temporary workspaces out of LoopX state. Unlike
+published wheels (which bundle OAR's locked JavaScript bridge dependencies), a
+fresh source checkout must install locked Node dependencies once at the
+repository root with Node.js 24.21.0 or later before running the qualification:
 
 ```bash
+npm ci --ignore-scripts
 python3 examples/loopx-turn-codex-cli-e2e-smoke.py
 python3 examples/loopx-turn-codex-cli-e2e-smoke.py \
   --real-codex-cli \
@@ -113,9 +117,13 @@ python3 examples/loopx-turn-codex-cli-e2e-smoke.py \
   --real-codex-cli --turn-count 3 --codex-model <qualified-model>
 ```
 
-The first command is deterministic and model-free. The second makes one real
-Codex CLI call and must report `status=committed`, `validation_status=passed`,
-one quota spend, and a replay with no side effects. A compact
+The first smoke command is deterministic and model-free, but still starts the
+OAR adapter against the simulated Codex fixture; if a fresh checkout reports
+`reason=codex_cli_oar_host_unavailable` (`result_kind=host_failure`, zero state
+writes, zero quota spend), verify `npm ls --depth=0 @botiverse/oar` at the
+repository root and rerun. The second command makes one real Codex CLI call and
+must report `status=committed`, `validation_status=passed`, one quota spend,
+and a replay with no side effects. A compact
 `codex_cli_model_requires_newer_codex` result is a host compatibility failure,
 not task progress; it must show zero state writes and zero quota spend.
 

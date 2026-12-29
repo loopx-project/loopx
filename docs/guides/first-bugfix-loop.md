@@ -70,7 +70,11 @@ loopx doctor
 
 Resolve missing Python, Node.js, or CLI readiness reported by `doctor` before
 starting. Reuse the same installation owner for upgrades; do not install
-several competing copies to work around a setup error.
+several competing copies to work around a setup error. If `doctor` inside this
+unconnected folder reports `local_state_route: conflict` because the machine
+retains both `~/.loopx` and legacy `~/.codex/loopx` from an earlier install,
+run `loopx --runtime-root ~/.loopx doctor` to check CLI and Node.js readiness
+for the active runtime root (and inspect both roots before migrating older state).
 
 - **Codex App:** open the copied project as the working folder. Send the
   `$loopx` task below in its project thread. The App uses a heartbeat automation.
@@ -140,6 +144,7 @@ If you get stuck:
 
 | What you see | What to check next |
 | --- | --- |
+| `doctor` reports `local_state_route: conflict` | Both `~/.loopx` and legacy `~/.codex/loopx` exist while this folder has no `.loopx/registry.json` yet; check readiness with `loopx --runtime-root ~/.loopx doctor` and inspect both roots before migrating |
 | `$loopx` is unavailable | Refresh the skill with `loopx workflow-skills --install` in the installation used by this host; then reopen the host if needed |
 | A setup packet, but no repair | Complete activation in the same host as above; then ask it to resume this task, without creating another Goal |
 | Python/import errors | Repair the local Python environment before diagnosing the cart logic |
