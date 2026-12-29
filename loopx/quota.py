@@ -1304,48 +1304,37 @@ def spend_quota_slot(
     recover_unbound_visible_goal = (
         source == VISIBLE_GOAL_SLOT_SPEND_SOURCE and not todo_id and not replan_obligation_id
     )
+    infer_turn = not turn_instance_id and (
+        source == DEFAULT_SLOT_SPEND_SOURCE or recover_unbound_visible_goal
+    )
+    identity = None
     settlement_readback = None
     spend_request: dict[str, object] = {"slots": slots, "source": source}
-    if (
-        not turn_instance_id
-        and runtime_root is not None
-        and (source == DEFAULT_SLOT_SPEND_SOURCE or recover_unbound_visible_goal)
-    ):
+    if runtime_root is not None and (turn_instance_id or infer_turn):
         settlement_readback = read_quota_spend_precheck(
             runtime_root, goal_id=safe_goal_id, agent_id=agent_id, todo_id=todo_id,
-            turn_instance_id=None, infer_turn_instance_id=True,
-            allow_unbound_binding=recover_unbound_visible_goal,
+            turn_instance_id=None if infer_turn else turn_instance_id,
+            replan_obligation_id=None if infer_turn else replan_obligation_id,
+            infer_turn_instance_id=infer_turn,
+            allow_unbound_binding=infer_turn and recover_unbound_visible_goal,
             registry_path=registry_path, goal_ref=goal_ref, spend_request=spend_request,
         )
-        inferred_result = settlement_readback.identity if settlement_readback is not None else None
-        if inferred_result is not None:
-            if failure_reply := _settlement_identity_failure(
-                inferred_result, execute=execute, goal_id=safe_goal_id,
-                fallback_reason="persisted heartbeat settlement has no identity",
-            ):
-                return failure_reply
-            identity = inferred_result.value
-            assert identity is not None
-            turn_instance_id = identity.turn_instance_id
-            if recover_unbound_visible_goal:
-                todo_id = identity.todo_id
-                replan_obligation_id = identity.replan_obligation_id
-    if turn_instance_id and runtime_root is not None:
-        if settlement_readback is None:
-            settlement_readback = read_quota_spend_precheck(
-                runtime_root, goal_id=safe_goal_id, agent_id=agent_id, todo_id=todo_id,
-                turn_instance_id=turn_instance_id, replan_obligation_id=replan_obligation_id,
-                registry_path=registry_path, goal_ref=goal_ref, spend_request=spend_request,
-            )
-        if settlement_readback is None:
+        if not infer_turn and settlement_readback is None:
             raise RuntimeError("exact settlement readback unexpectedly returned not-found")
+    if settlement_readback is not None:
         if failure_reply := _settlement_identity_failure(
             settlement_readback.identity, execute=execute, goal_id=safe_goal_id,
-            fallback_reason="turn-scoped spend has no settlement identity",
+            fallback_reason=("persisted heartbeat settlement has no identity" if infer_turn
+                             else "turn-scoped spend has no settlement identity"),
         ):
             return failure_reply
         identity = settlement_readback.identity.value
         assert identity is not None
+        if infer_turn:
+            turn_instance_id = identity.turn_instance_id
+            if recover_unbound_visible_goal:
+                todo_id = identity.todo_id
+                replan_obligation_id = identity.replan_obligation_id
         if (refusal := settlement_readback.spend_request_rejection) is not None:
             return _spend_slot_reply(
                 ok=False, execute=execute, goal_id=safe_goal_id,
@@ -1383,7 +1372,6 @@ def spend_quota_slot(
                 receipt_repair_required=bool(execute), **spend_request,
                 reason="quota spend run exists; repair its missing settlement receipt",
             )
-    identity = settlement_readback.identity.value if settlement_readback else None
     try:
         preview = build_quota_slot_preview(
             status_payload, goal_id=safe_goal_id, slots=slots, agent_id=agent_id,
@@ -1406,6 +1394,15 @@ def spend_quota_slot(
         if normalized_effect_ref:
             reply["effect_ref"] = normalized_effect_ref
         return reply
+    # A different writer can leave a visible writeback before syncing it.
+    # Confirm the matched Turn log before publishing a new debit.
+    if execute and preview.get("ok") and preview.get("settlement_identity") is not None:
+        if runtime_root is None or not confirm_rollout_replay(runtime_root, safe_goal_id):
+            return _spend_slot_reply(
+                ok=False, execute=execute, goal_id=safe_goal_id, goal_ref=goal_ref,
+                identity=identity, receipt_repair_required=True,
+                reason="writeback receipt sync failed; retry the same Turn settlement",
+            )
     from .control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
 
     try:

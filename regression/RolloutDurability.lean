@@ -48,7 +48,9 @@ theorem everyAck (before after : List Attempt) (a : Attempt)
 
 example : valid ⟨false, false, true, 1, 1⟩ = false := by decide
 
--- A composed writeback may encounter an old debit or publish a new one.
+-- A writeback and its spend may use the same command or separate processes.
+-- For a new charge, the two sync observations stop at debit publication.
+-- Syncing a later spend receipt cannot justify an earlier debit.
 -- A child can lose its reply after publishing. Charge growth therefore
 -- needs durable evidence even when the outer command did not acknowledge.
 def writebacks (prior : Nat) : List Attempt → Bool
@@ -65,6 +67,27 @@ theorem writebackStep (prior : Nat) (a : Attempt) (rest : List Attempt)
   simp [writebacks, confirmed] at h
   unfold survive
   split <;> grind
+
+-- Changing callers cannot turn any number of unconfirmed retries into
+-- payment authority. The next caller still starts from the original balance.
+theorem pendingPrefix (prior : Nat) (pending rest : List Attempt)
+    (h : writebacks prior (pending ++ rest))
+    (missing : ∀ a ∈ pending, a.fileSynced = false ∨ a.entrySynced = false) :
+    (∀ a ∈ pending, a.debits = prior ∧ a.acknowledged = false) ∧
+    writebacks prior rest := by
+  induction pending with
+  | nil => simpa using h
+  | cons a tail ih =>
+    rw [List.cons_append] at h
+    obtain ⟨lo, _, next, safe⟩ := writebackStep prior a _ h false false
+    have lost : survive a false false = 0 := by
+      rcases missing a (by simp) with ha | ha <;> simp [survive, ha]
+    rw [lost] at safe
+    simp at safe
+    have hold := And.intro (Nat.le_antisymm safe.2 lo) safe.1
+    rw [hold.1] at next
+    obtain ⟨held, suffix⟩ := ih next (fun b hb => missing b (List.mem_cons_of_mem _ hb))
+    exact ⟨List.forall_mem_cons.mpr ⟨hold, held⟩, suffix⟩
 
 -- Once one debit exists, no sequence of later confirmations or failed
 -- retries may undo it or debit again, even transiently.
@@ -84,5 +107,10 @@ example : writebacks 0 [⟨false, false, false, 0, 1⟩, ⟨true, true, true, 1,
     ⟨false, false, false, 1, 1⟩] := by decide
 example : writebacks 0 [⟨true, false, false, 1, 1⟩] = false := by decide
 example : writebacks 0 [⟨false, true, true, 0, 1⟩] = false := by decide
+
+-- A failed writeback followed by an independent debit and a later
+-- successful sync would have the right final count but an unsafe prefix.
+example : writebacks 0 [⟨false, false, false, 0, 1⟩, ⟨false, false, false, 1, 1⟩,
+    ⟨true, true, true, 1, 1⟩] = false := by decide
 
 end RolloutSync

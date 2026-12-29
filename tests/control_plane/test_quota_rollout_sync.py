@@ -171,7 +171,7 @@ def _resolvers(registry, runtime, identity, receipt, confirmation=False, *, repa
     )
 
 
-def _receipt_attempt(monkeypatch, log, kind, fault, operation):
+def _receipt_attempt(monkeypatch, log, kind, fault, operation, *, before_debit=None):
     """Observe only syncs of the Turn receipt, after its line is visible."""
     original = os.fsync
     synced = []
@@ -179,7 +179,8 @@ def _receipt_attempt(monkeypatch, log, kind, fault, operation):
 
     def observe(fd):
         nonlocal injected
-        if log.exists():
+        # A later quota receipt sync cannot justify a debit already published.
+        if log.exists() and (before_debit is None or not cli._spend_run_count(before_debit)):
             stat = os.fstat(fd)
             for path in (log, log.parent):
                 if os.path.samestat(stat, path.stat()) and _matching(log, kind):
@@ -253,6 +254,75 @@ def test_writeback_failure_holds_composed_spend(tmp_path, monkeypatch, provider,
             assert paid["effect_ref"] == reply["settlement_identity"]["effect_id"] + "#quota_spend"
             assert paid["slots"] == 1
     _check_attempts(attempts, writeback=True)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="directory sync is POSIX-only")
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("directory", [False, True])
+def test_separate_spend_confirms_writeback_before_debit(tmp_path, monkeypatch, provider, directory):
+    project, runtime, registry = cli._write_fixture(tmp_path)
+    cli._initialize_fixture_authority(project, runtime, provider=provider)
+    assert _guard(project, runtime, registry)[0] == 0
+    log = rollout_event_log_path(runtime, cli.GOAL_ID)
+    index = log.parent / "runs" / "index.jsonl"
+    fault = log.parent if directory else log
+    attempts = []
+
+    def attempt(operation, failed):
+        (code, reply), synced = _receipt_attempt(
+            monkeypatch, log, "refresh_state", fault if failed else None, operation,
+            before_debit=runtime,
+        )
+        ack = reply["ok"]
+        rows = _matching(log, "refresh_state")
+        debits = cli._spend_run_count(runtime)
+        attempts.append(
+            f"⟨{log in synced}, {log.parent in synced}, {ack}, {debits}, {len(rows)}⟩".lower()
+        )
+        assert ack is (not failed) and (code == 0) == ack
+        assert debits == len(_matching(log, "quota_spend")) == int(ack)
+        assert len(rows) == 1
+        assert rows[0]["details"]["settlement_effect_id"] == reply["settlement_identity"]["effect_id"]
+        if failed:
+            assert reply["receipt_repair_required"]
+            if len(attempts) == 1:
+                # Only the original business writeback was appended.
+                assert reply["appended"] is True
+                [writeback] = map(json.loads, index.read_bytes().splitlines())
+                assert writeback["classification"] == "validated_progress"
+            else:
+                assert reply["appended"] is False
+                assert not reply.get("settlement_progress") and not reply.get("settlement_owed")
+        else:
+            assert log in synced and log.parent in synced
+        return reply["settlement_identity"]
+
+    original = attempt(partial(
+        _refresh, project, runtime, registry, "--delivery-boundary", "in_flight_continuation",
+    ), True)
+    retained = index.read_bytes(), log.read_bytes()
+    spend = partial(
+        cli._run_cli, registry, runtime, "quota", "spend-slot", "--goal-id", cli.GOAL_ID,
+        "--agent-id", cli.AGENT_ID, "--todo-id", cli.TODO_ID, "--source", "heartbeat",
+        "--slots", "1", cwd=project,
+    )
+    explicit = partial(spend, "--turn-instance-id", cli.TURN_ID)
+    (code, _), synced = _receipt_attempt(monkeypatch, log, "refresh_state", None, explicit)
+    assert code == 0 and not synced  # Read-only preview needs no durability acknowledgement.
+    for command in (explicit, spend):
+        assert attempt(partial(command, "--execute"), True) == original
+        assert retained == (index.read_bytes(), log.read_bytes())
+    assert attempt(partial(explicit, "--execute"), False) == original
+    _check_attempts(attempts, writeback=True)
+    paid = index.read_bytes(), log.read_bytes()
+    code, replay = explicit("--execute", via_subprocess=True)
+    assert code == 0 and replay["idempotent_replay"] and replay["settlement_identity"] == original
+    assert paid == (index.read_bytes(), log.read_bytes())
+    [receipt] = _matching(log, "quota_spend")
+    assert receipt["details"]["settlement_effect_id"] == original["effect_id"]
+    record = json.loads(paid[0].splitlines()[-1])
+    event = json.loads(Path(record["json_path"]).read_bytes())["quota_event"]
+    assert event["effect_ref"] == original["effect_id"] + "#quota_spend" and event["slots"] == 1
 
 
 @pytest.mark.skipif(os.name != "posix", reason="directory sync is POSIX-only")
