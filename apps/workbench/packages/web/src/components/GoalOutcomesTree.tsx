@@ -76,6 +76,7 @@ function OutcomeRow({ outcome, returnId, focusRequirement, onOpenTask }:
   const work = new Map(outcome.workItems?.map(item => [item.todoId, item.status]));
   const links = [...new Set([...work.keys(), ...(outcome.todoIds ?? [])])];
 
+  const group = outcomeWorkGroup(outcome);
   const renderRequirement = (req: OutcomeRequirement) => {
     const layer = requirementVerificationLayer(req);
     const chipTone = layer === 'agent_self_review' ? 'unverified' : layer;
@@ -134,7 +135,9 @@ function OutcomeRow({ outcome, returnId, focusRequirement, onOpenTask }:
         <span className="goal-outcome-title">{outcome.objective || outcome.id}</span>
         <span className="goal-outcome-badges">
           {counts.outcomesWithGaps > 0 && (
-            <span className="goal-outcome-tag">{t(`loopx.outcomes.work.${outcomeWorkGroup(outcome)}`)}</span>
+            <span className="goal-outcome-tag">
+              {group === 'unknown' && links.length > 0 ? t('loopx.outcomes.taskStatusUnknown') : t(`loopx.outcomes.work.${group}`)}
+            </span>
           )}
           <span className="goal-outcome-owner" data-missing={outcome.ownerRegistrationMissing}>
             {!outcome.ownerAgentId ? t('loopx.outcomes.noOwner')
@@ -156,7 +159,9 @@ function OutcomeRow({ outcome, returnId, focusRequirement, onOpenTask }:
               {links.map(id => {
                 const status = work.get(id);
                 const known = status === 'open' || status === 'blocked' || status === 'deferred' || status === 'done';
-                const label = <><code>{id}</code>{known && <span>{t(`loopx.tasks.state.${status}`)}</span>}</>;
+                const label = <><code>{id}</code>{status && <span>
+                  {known ? t(`loopx.tasks.state.${status}`) : t('loopx.outcomes.taskStatusUnknown')}
+                </span>}</>;
                 return onOpenTask
                   ? <button key={id} type="button" className="goal-outcome-task-chip"
                       data-testid={returnId === id ? 'return-to-linked-task' : undefined}
@@ -166,6 +171,9 @@ function OutcomeRow({ outcome, returnId, focusRequirement, onOpenTask }:
                     </button>
                   : <span key={id} className="goal-outcome-task-chip">{label}</span>;
               })}
+              {outcome.incompleteLinks && <span className="goal-outcome-missing-link">
+                {t('loopx.outcomes.partialLinks')}
+              </span>}
             </div>
           ) : (
             <span className="goal-outcome-missing-link">

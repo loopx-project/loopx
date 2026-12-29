@@ -6281,6 +6281,8 @@ export const ja: Messages = {
   'loopx.outcomes.notIndependentlyVerified': '独立検証未実施',
   'loopx.outcomes.evidenceRefs': (count: number) => `根拠参照（${count} 件）`,
   'loopx.outcomes.linkedTasks': '関連タスク',
+  'loopx.outcomes.taskStatusUnknown': '状態未確認',
+  'loopx.outcomes.partialLinks': '一部のタスクの関連を読み取れません',
   'loopx.outcomes.unavailableLinks': '現在の目標に関連するタスクを確認できません',
   'loopx.outcomes.noLinkedTask': '関連タスク未記録',
   'loopx.outcomes.countFailed': (count: number) => `失敗 ${count}`,

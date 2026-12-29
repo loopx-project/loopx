@@ -1198,3 +1198,51 @@ test('member previews stop at three pending owners without limiting the full pic
     assert.deepEqual(ids().sort(), [...roster].sort());
   });
 });
+
+test('a task cannot be both open in a group and done in its detail, in either record order', async () => {
+  const first = { todo_id: 'report', status: 'open' };
+  const last = { ...first, status: 'done' };
+  for (const work of [[first, last], [last, first], [first, last, first]]) {
+    const { outcomes } = parseContract({ outcome_requirements: { outcomes: [{ ...exportOutcome, work }] } })!;
+    assert.deepEqual(outcomes[0].workItems, [{ todoId: 'report', status: 'unknown' }]);
+    for (const compact of [true, false]) {
+      const opened: string[][] = [];
+      await withView(<GoalOutcomesTree compact={compact} outcomes={outcomes}
+        onOpenTask={(task, outcome) => opened.push([task, outcome])} />, view => {
+        const row = view.root.findByProps({ 'data-testid': 'goal-outcome-export' });
+        assert.equal(row.findByProps({ className: 'goal-outcome-tag' }).children.join(''), t('loopx.outcomes.taskStatusUnknown'));
+        const chip = row.findByProps({ className: 'goal-outcome-task-chip' });
+        assert.equal(chip.findByType('span').children.join(''), t('loopx.outcomes.taskStatusUnknown'));
+        chip.props.onClick();
+        assert.deepEqual(opened, [['report', 'export']]);
+      });
+    }
+  }
+});
+
+test('identical observations count once and a separate open task survives partial links', async () => {
+  const item = { todo_id: 'draft', status: 'open' };
+  const work = [item, item, { todo_id: ' draft ', status: 'done' }, { todo_id: 'report', status: 'blocked' },
+    { todo_id: 'report', status: 'done' }];
+  const { outcomes } = parseContract({ outcome_requirements: { outcomes: [
+    { ...exportOutcome, todo_ids: ['draft', ' invalid '], work },
+  ] } })!;
+  assert.deepEqual(outcomes[0].todoIds, ['draft', 'report']);
+  assert.equal(outcomes[0].openWork, 1);
+  await withView(<GoalOutcomesTree compact outcomes={outcomes} />, view => {
+    const row = view.root.findByProps({ 'data-testid': 'goal-outcome-export' });
+    assert.equal(row.findByProps({ className: 'goal-outcome-tag' }).children.join(''), t('loopx.outcomes.work.open'));
+    assert.equal(row.findByProps({ className: 'goal-outcome-missing-link' }).children.join(''), t('loopx.outcomes.partialLinks'));
+    assert.deepEqual(row.findAllByType('code').map(n => n.children.join('')), ['draft', 'report']);
+  });
+});
+
+test('malformed collections never turn into a claim that there are no linked tasks', async () => {
+  for (const links of [{ todo_ids: 'report' }, { work: {} }, { work: null }, { todo_ids: [' report'] }]) {
+    const { outcomes } = parseContract({ outcome_requirements: { outcomes: [{ ...exportOutcome, ...links }] } })!;
+    await withView(<GoalOutcomesTree outcomes={outcomes} />, view => {
+      assert.equal(view.root.findByProps({ className: 'goal-outcome-missing-link' }).children.join(''),
+        t('loopx.outcomes.unavailableLinks'));
+    });
+  }
+});
