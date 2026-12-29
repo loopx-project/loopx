@@ -45,6 +45,7 @@ on:
       - "tests/control_plane_ts/quota_spend_commit.test.ts"
       - "tests/control_plane_ts/quota_void_commit.test.ts"
       - "tests/control_plane_ts/leased_continuation.test.ts"
+      - "tests/control_plane_ts/terminal_source_conformance.ts"
       - "package-lock.json"
   workflow_dispatch:
 permissions:
@@ -76,6 +77,7 @@ jobs:
           node regression/LifetimeParity.mjs
           node regression/AcceptanceParity.mjs
           node --test --test-name-pattern="retained gate evidence" tests/control_plane_ts/goal_acceptance_tree.test.ts
+          node regression/ReplanParity.mjs
           lean -DwarningAsError=true regression/CrashRecovery.lean
       - name: Exercise native quota recovery across interrupted appends
         env:
@@ -107,6 +109,11 @@ jobs:
         env:
           LOOPX_TEST_NATIVE_LEAN: "1"
         run: python -m pytest -q tests/control_plane/test_quota_rollout_sync.py
+      - name: Verify link rejection and replay on both stores
+        run: >-
+          node --test --test-name-pattern="supersede links existing work|completion resolves linked work|terminal review and validation|successor triangle"
+          tests/control_plane_ts/authority_store.test.ts
+          tests/control_plane_ts/sqlite_authority_store.test.ts
       - name: Race CLI recovery and refuse retired Goals on File and SQLite
         env:
           LOOPX_TEST_NATIVE_LEAN: "1"
