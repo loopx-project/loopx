@@ -1245,6 +1245,7 @@ def _settlement_identity_failure(
 def spend_quota_slot(
     status_payload: dict[str, object],
     *,
+    _publication_binding: object | None = None,
     goal_id: str,
     slots: int = 1,
     execute: bool = False,
@@ -1261,10 +1262,12 @@ def spend_quota_slot(
     registry_path: Path | None = None,
     goal_ref: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
+    from .control_plane.goals.turn_publication import require_publication_binding
     from .control_plane.quota.slot_accounting import record_quota_slot_spend_from_preview
     from .control_plane.quota.spend_commit import replay_quota_spend_by_effect_ref
     from .control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 
+    require_publication_binding(_publication_binding)
     safe_goal_id = _validate_goal_id_path_segment(str(goal_id or ""))
     normalized_effect_ref = str(effect_ref or "").strip()
     raw_runtime_root = status_payload.get("runtime_root")
