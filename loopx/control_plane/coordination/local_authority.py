@@ -523,6 +523,23 @@ class CanonicalTodoSnapshot:
         return clone_json_mapping(self._read_cached(runtime_root=None, goal_id=goal_id)["todo_contract_diagnostics"])
 
 
+def _valid_contract_projection(payload: Mapping[str, Any], rows: list[Mapping[str, Any]], count: Any) -> bool:
+    """The diagnostic population covers all Todos. Only successor locators may accompany it."""
+    result = payload.get("todo_contract_diagnostics")
+    return (
+        "todos" not in payload and "todo_ids" not in payload
+        and isinstance(result, Mapping) and result.get("schema_version") == "todo_contract_diagnostics_result_v0"
+        and type(count) is int and count >= len(rows)
+        and type(result.get("population")) is int and result["population"] == count
+        and type(result.get("checked")) is int and 0 <= result["checked"] <= count
+        and isinstance(result.get("diagnostics"), list)
+        and all(isinstance(item, Mapping) and "todo_id" in item and isinstance(item.get("code"), str)
+                and isinstance(item.get("detail"), str) and item.get("severity") in ("error", "warning")
+                for item in result["diagnostics"])
+        and all(row.get("todo_id") and row.get("replan_obligation_id") is not None for row in rows)
+    )
+
+
 def validate_canonical_todo_read(
     result: Any, *, goal_id: str, include_leases: bool = False,
     projection_readback: Mapping[str, Any] | None = None,
@@ -547,7 +564,6 @@ def validate_canonical_todo_read(
             goal_id=goal_id, operation="todo_read", payload=payload,
         )
     rows_key = "todo_contract_rows" if contract_read else "todos"
-    diagnostics = payload.get("todo_contract_diagnostics")
     todos = payload.get(rows_key)
     todo_read_model = payload.get("todo_read_model")
     confirmation = payload.get("projection_readback")
@@ -561,29 +577,16 @@ def validate_canonical_todo_read(
         or payload.get("legacy_fallback_used") is not False
         or not isinstance(todos, list)
         or any(not isinstance(item, Mapping) for item in todos)
-        or (
-            contract_read and (
-                "todos" in payload or "todo_ids" in payload or not isinstance(diagnostics, Mapping)
-                or diagnostics.get("schema_version") != "todo_contract_diagnostics_result_v0"
-                or type(diagnostics.get("population")) is not int or diagnostics["population"] < len(todos)
-                or type(diagnostics.get("checked")) is not int or not 0 <= diagnostics["checked"] <= diagnostics["population"]
-                or not isinstance(diagnostics.get("diagnostics"), list)
-                or any(not isinstance(item, Mapping) or "todo_id" not in item
-                       or not isinstance(item.get("code"), str) or not isinstance(item.get("detail"), str)
-                       or item.get("severity") not in ("error", "warning") for item in diagnostics["diagnostics"])
-                or any(not row.get("todo_id") or row.get("replan_obligation_id") is None for row in todos)
-            )
-        )
         or not isinstance(todo_read_model, Mapping)
         or todo_read_model.get("schema_version")
         not in {
             TODO_CANONICAL_READ_RECORD_SCHEMA_VERSION,
             TODO_DOMAIN_READ_RECORD_SCHEMA_VERSION,
         }
-        or ((omitted or contract_read) and (type(todo_read_model.get("todo_count")) is not int
+        or (omitted and (type(todo_read_model.get("todo_count")) is not int
                          or todo_read_model["todo_count"] < 0))
-        or (bool(todos) if lease_only or omitted else todo_read_model.get("todo_count") != (
-            diagnostics["population"] if contract_read else len(todos)))
+        or (not _valid_contract_projection(payload, todos, todo_read_model.get("todo_count")) if contract_read
+            else bool(todos) if lease_only or omitted else todo_read_model.get("todo_count") != len(todos))
     ):
         raise LocalCoordinationAuthorityUnavailable(
             str(payload.get("reason") or "canonical Todo authority is unavailable"),
