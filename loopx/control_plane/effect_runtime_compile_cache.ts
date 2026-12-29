@@ -1,7 +1,7 @@
 import { lstatSync, mkdirSync, type Stats } from "node:fs";
 import { readFile, rm } from "node:fs/promises";
 import { enableCompileCache, flushCompileCache, getCompileCacheDir } from "node:module";
-import { dirname, isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
 
 // Local synchronization states, not a persisted or caller-facing protocol.
@@ -137,10 +137,22 @@ function enableRuntimeCompileCache(): void {
   try {
     // The launcher owns this private namespace. Never repair permissions on an
     // existing cache, follow a cache symlink, or create a second runtime root.
-    const root = dirname(info);
-    if (!privateDirectory(lstatSync(root))) return;
+    const runtime = dirname(info);
+    if (!privateDirectory(lstatSync(runtime))) return;
+    // A batch owner may supply an existing private directory shared by its
+    // isolated runtimes. Only compiled code moves. The owner removes the
+    // directory after all children retire, never an individual server.
+    const batch = process.env.LOOPX_EFFECT_RUNTIME_CACHE_ROOT;
+    if (batch !== undefined && !isAbsolute(batch)) return;
+    // Check the same normalized path that join will use, even with a trailing slash.
+    const root = batch === undefined ? runtime : resolve(batch);
+    if (root !== runtime && !privateDirectory(lstatSync(root))) return;
     const cache = join(root, "compile-cache");
-    mkdirSync(cache, { recursive: true, mode: 0o700 });
+    try {
+      mkdirSync(cache, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") return;
+    }
     if (!privateDirectory(lstatSync(cache))) return;
     enableCompileCache(cache);
   } catch {
