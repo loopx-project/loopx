@@ -3,9 +3,15 @@ on:
   pull_request:
     paths:
       - ".github/workflows/kernel-parity.yml"
+      - "loopx/cli_commands/quota.py"
+      - "loopx/cli_commands/quota_failure_report.py"
+      - "loopx/cli_rollout.py"
+      - "loopx/rollout_event_log.py"
+      - "tests/control_plane/test_settlement_receipt_race.py"
       - "regression/*Parity.mjs"
       - "regression/*.lean"
       - "loopx/control_plane/quota/**"
+      - "loopx/control_plane/effect_runtime_io.ts"
       - "loopx/control_plane/coordination/**"
       - "loopx/control_plane/work_items/**"
       - "loopx/control_plane/turn_driver/**"
@@ -18,14 +24,20 @@ on:
       - "loopx/control_plane/goals/deletion_recovery.py"
       - "loopx/control_plane/goals/turn_publication.py"
       - "loopx/file_lock.py"
+      - "loopx/state_refresh.py"
+      - "loopx/quota.py"
+      - "loopx/cli_commands/turn_run_once_host_wiring.py"
+      - "loopx/cli_commands/turn_todo_writeback.py"
       - "loopx/control_plane/projects/registry_codec.py"
+      - "tests/control_plane/test_native_compaction_fold_handoff.py"
       - "tests/control_plane/turn_interruption_driver.py"
       - "tests/control_plane/test_verify_tree_release_invariants.py"
       - "tests/control_plane/test_turn_interruption_recovery.py"
+      - "tests/control_plane/test_quota_authority_settlement_journey.py"
       - "tests/control_plane_ts/quota_spend_commit.test.ts"
       - "tests/control_plane_ts/quota_void_commit.test.ts"
-      - "tests/control_plane/test_native_compaction_fold_handoff.py"
       - "tests/control_plane_ts/native_compaction_fold_handoff.test.ts"
+      - "tests/control_plane_ts/leased_continuation.test.ts"
       - "package-lock.json"
   workflow_dispatch:
 permissions:
@@ -57,6 +69,8 @@ jobs:
         run: |
           node regression/RecoveryParity.mjs
           node regression/SettlementParity.mjs
+          node regression/MutationWaitParity.mjs
+          node regression/LifetimeParity.mjs
           lean -DwarningAsError=true regression/CrashRecovery.lean
       - name: Exercise native quota recovery across interrupted appends
         env:
@@ -69,8 +83,20 @@ jobs:
           python-version: "3.12"
       - run: python -m pip install -e '.[test]'
       - run: python -m pytest -q tests/control_plane/test_native_compaction_fold_handoff.py
+      - name: Compare leased handoff decisions and receipt readback with Lean
+        env:
+          LOOPX_TEST_NATIVE_LEAN: "1"
+        run: node --test --test-name-pattern="revision-bound adoption" tests/control_plane_ts/leased_continuation.test.ts
       - run: python -m pytest -q tests/control_plane/test_verify_tree_release_invariants.py -k turn_settlement_and_quota_spend_idempotent_replay
+      - name: Verify settlement after competing index updates
+        env:
+          LOOPX_TEST_NATIVE_LEAN: "1"
+        run: |
+          python -m pytest -q tests/control_plane/test_settlement_receipt_race.py
+          python -m pytest -q tests/control_plane/test_quota_authority_settlement_journey.py -k spend_index_conflict
       - name: Race CLI recovery and refuse retired Goals on File and SQLite
+        env:
+          LOOPX_TEST_NATIVE_LEAN: "1"
         run: >-
           python -m pytest -q tests/control_plane/test_turn_interruption_recovery.py
           -k 'before_effect or spend_run_only or retired or revoked or normal_export'
