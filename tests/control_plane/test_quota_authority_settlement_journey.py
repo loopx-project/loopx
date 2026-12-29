@@ -217,6 +217,72 @@ def _execute(command: str, project: Path, runtime: Path, registry: Path):
     return cli._run_cli(registry, runtime, *shlex.split(command)[1:], cwd=project)
 
 
+def _change_before_grant(registry, runtime, change):
+    from test_turn_interruption_recovery import cycle_authority, project_registry_transaction, set_goal_activation_state
+
+    if change == "sibling":
+        with project_registry_transaction(registry, operation="test_sibling") as tx:
+            data = tx.payload_copy()
+            data["goals"].append(dict(data["goals"][0], id="other-goal"))
+            assert tx.commit(data)
+    elif change == "stop":
+        result = set_goal_activation_state(
+            registry_path=registry, runtime_root_override=str(runtime), goal_id=cli.GOAL_ID,
+            state="stopped", actor_kind="owner", reason="Interrupt first grant", execute=True,
+        )
+        assert result["readback"]["verified"]
+    else:
+        cycle_authority(registry, runtime, cli.GOAL_ID, recreate=change == "recreate")
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("change", ["stop", "resume", "recreate", "sibling"])
+def test_refresh_retry_cannot_publish_a_stale_grant(tmp_path, monkeypatch, provider, change, settlement_trace_checks):
+    from multiprocessing import get_context
+    from loopx.cli_commands import quota_should_run
+    from loopx.control_plane.goals.activation import goal_authority_generation, goal_is_stopped, goal_lifetime
+
+    project, runtime, registry = cli._write_fixture(tmp_path, provider=provider)
+    before = json.loads(registry.read_text())
+    ticket = goal_authority_generation(before, cli.GOAL_ID)
+    owner = goal_lifetime(before, cli.GOAL_ID)
+    child = get_context("spawn").Process(target=_change_before_grant, args=(registry, runtime, change))
+    append = quota_should_run._append_quota_heartbeat_receipt
+
+    def interleave(payload, *args, **kwargs):
+        assert payload["should_run"]
+        child.start()
+        child.join(timeout=25)
+        assert child.exitcode == 0
+        return append(payload, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(quota_should_run, "_append_quota_heartbeat_receipt", interleave)
+        code, reply = _guard(project, runtime, registry)
+    assert child.exitcode == 0
+    after = json.loads(registry.read_text())
+    goal = next(g for g in after["goals"] if g["id"] == cli.GOAL_ID)
+    status = "stopped" if goal_is_stopped(goal) else "active"
+    generation = goal_authority_generation(after, cli.GOAL_ID)
+    count = cli._heartbeat_receipt_count(runtime, cli.TURN_ID)
+    assert count == int(change == "sibling") and cli._spend_run_count(runtime) == 0
+    assert (code == 0) == reply["should_run"] == bool(count)
+    observed = "none"
+    if count:
+        log = rollout_event_log_path(runtime, cli.GOAL_ID)
+        event, = [r for r in iter_rollout_events(log) if r["event_kind"] == "quota_should_run"]
+        assert event["details"]["goal_lifetime_id"] is None and owner == 0
+        observed = "some 0"
+    settlement_trace_checks.append(
+        f"#guard GoalLifetime.grant ⟨.{status}, {generation}⟩ {ticket} {owner} == {observed}"
+    )
+    if not count:
+        assert not reply.get("selected_todo") and not reply.get("normal_delivery_allowed")
+        assert not reply.get("settlement_owed") and reply["heartbeat_receipt"]["status"] == "write_failed"
+        if change != "stop":
+            assert _guard(project, runtime, registry)[1]["should_run"]
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("rebuilt", [False, True])
 @pytest.mark.parametrize("recreate", [False, True])

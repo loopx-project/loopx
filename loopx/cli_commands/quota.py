@@ -32,6 +32,7 @@ from .quota_registration import (
 from .quota_reward_memory import attach_reward_memory_ingest_after_spend
 
 if TYPE_CHECKING:
+    from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
     from ..control_plane.scheduler.execution_context import (
         SchedulerExecutionContextResolution,
     )
@@ -243,12 +244,23 @@ def _prepare_quota_command_execution(
     dict[str, str] | None,
     dict[str, object] | None,
     QuotaCommandContext,
+    FirstPartyHostGoalAdmission | None,
 ]:
     goal_ref = _quota_goal_ref(args, registry_path=registry_path)
     turn_start_hook_dispatch: dict[str, object] | None = None
+    guard_admission: FirstPartyHostGoalAdmission | None = None
 
     def observe_turn_start(turn_instance_id: str | None) -> bool:
-        nonlocal turn_start_hook_dispatch
+        nonlocal turn_start_hook_dispatch, guard_admission
+        if (args.quota_command == "should-run" and turn_instance_id and goal_ref is None
+                and not getattr(args, "dry_run", False)):
+            from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
+
+            # Capture once before status. Never bind a delayed decision to a later Goal.
+            guard_admission = FirstPartyHostGoalAdmission.for_plan(
+                registry_path=registry_path, goal_id=args.goal_id,
+                agent_id=args.agent_id, planned_goal_ref=None,
+            )
         turn_start_hook_dispatch, mutated = _dispatch_quota_turn_start_hooks(
             args,
             registry_path=registry_path,
@@ -269,7 +281,7 @@ def _prepare_quota_command_execution(
         ),
         before_status_collection=observe_turn_start,
     )
-    return goal_ref, turn_start_hook_dispatch, context
+    return goal_ref, turn_start_hook_dispatch, context, guard_admission
 
 
 def _turn_peer_digest_delivery_callback(
@@ -539,17 +551,10 @@ def _execute_quota_command(
     status_payload: Mapping[str, object] | None = None
     reentry: tuple[argparse.Namespace, str | None] | None = None
     should_run_state: ShouldRunExecutionState | None = None
-    guard_lifetime = None
+    guard_admission = None
     try:
         capture_directory = prepare_quota_capture(args, capture_directory)
-        # Capture before status collection. A delayed guard must not acquire
-        # the identity of a Goal recreated while its decision was in flight.
-        if (args.quota_command == "should-run" and getattr(args, "goal_id", None)
-                and not getattr(args, "goal_instance_id", None)):
-            from ..control_plane.goals.first_party_host_admission import legacy_lifetime_fields
-
-            guard_lifetime = legacy_lifetime_fields(registry_path, args.goal_id).get("goal_lifetime_id")
-        goal_ref, turn_start_hook_dispatch, context = (
+        goal_ref, turn_start_hook_dispatch, context, guard_admission = (
             _prepare_quota_command_execution(
                 args,
                 registry_path=registry_path,
@@ -765,8 +770,6 @@ def _execute_quota_command(
             # preflight. Before evaluation the default state cannot append.
             receipt = should_run_state or ShouldRunExecutionState()
 
-            if goal_ref is None:
-                rollout_details["goal_lifetime_id"] = guard_lifetime
             payload, retry_execution = record_should_run_heartbeat_receipt(
                 payload,
                 args,
@@ -777,6 +780,7 @@ def _execute_quota_command(
                 goal_ref=goal_ref,
                 append_cli_rollout_event=append_cli_rollout_event,
                 heartbeat_turn_id=heartbeat_turn_id,
+                guard_admission=guard_admission,
                 rollout_todo_id=rollout_todo_id,
                 rollout_replan_obligation_id=rollout_replan_obligation_id,
                 rollout_details=rollout_details,

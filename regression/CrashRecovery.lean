@@ -352,6 +352,25 @@ example : let r := [Change.stop, .delete, .create].foldl applyChange {}
 example : let r := [Change.stop, .resume].foldl applyChange {}
           admits r 0 = false ∧ admits r 1 = true := by decide
 
+-- A decision becomes a grant only at durable publication. A later stop
+-- fences new work, but settlement of this grant follows lifetime evidence.
+def grant (commit : Registry) (ticket owner : Nat) : Option Nat :=
+  if admits commit ticket then some owner else none
+
+theorem noLateGrant (r : Registry) (ticket owner : Nat) (h : admits r ticket = true)
+    (suffix : List Change) :
+    grant ((Change.stop :: suffix).foldl applyChange r) ticket owner = none := by
+  rw [grant, noResurrection r ticket h suffix]
+  rfl
+
+theorem publishedDebt (r : Registry) (ticket owner current : Nat) (h : admits r ticket = true) :
+    Window.mayPublish current current true (grant r ticket owner).toList = true ↔
+      owner = current := by
+  simp [Window.publicationIff, grant, h]
+
+#guard grant ([Change.stop, .resume].foldl applyChange {}) 0 0 == none
+#guard grant {} 0 0 == some 0
+
 end GoalLifetime
 
 -- Track retries with one fixed observation until the prepared receipt

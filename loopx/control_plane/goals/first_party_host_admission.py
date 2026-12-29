@@ -463,12 +463,17 @@ def legacy_lifetime_fields(
     if source is not None:
         path = source
         payload = load_project_registry(path)
+    tag = _lifetime_id(path, payload, goal_id)
+    return {"goal_lifetime_id": tag} if tag else {}
+
+
+def _lifetime_id(path: Path, payload: Mapping[str, Any], goal_id: str) -> str | None:
     lifetime = goal_lifetime(payload, goal_id)
     if not lifetime:
-        return {}
-    return {"goal_lifetime_id": configuration_payload_revision({
+        return None
+    return configuration_payload_revision({
         "source": str(path), "goal_id": goal_id, "lifetime": lifetime,
-    })}
+    })
 
 
 @dataclass(frozen=True, slots=True)
@@ -485,6 +490,7 @@ class FirstPartyHostGoalAdmission:
     legacy_authority: Mapping[str, Any] = field(default_factory=dict, repr=False)
     agent_id: str | None = None
     legacy_generation: int = 0
+    legacy_lifetime_id: str | None = None
 
     @property
     def turn_generation(self) -> str:
@@ -531,11 +537,13 @@ class FirstPartyHostGoalAdmission:
             with _local_host_access(path), host_registry_snapshot(path, operation=operation) as (registry, witness):
                 if registry.get("profile_id") == SOURCE_SESSION_PROFILE_ID:
                     return replace(admission, registry_path=path, source_profile=True), None
+                source = _legacy_source_registry(registry, goal_id, path)
                 return replace(
                     admission, registry_path=path, legacy_registry_witness=witness,
+                    legacy_lifetime_id=None if source else _lifetime_id(path, registry, goal_id),
                     legacy_generation=goal_authority_generation(registry, goal_id),
                     legacy_authority=_legacy_goal_authority(registry, goal_id, agent_id),
-                ), _legacy_source_registry(registry, goal_id, path)
+                ), source
 
         primary, source = capture(requested_registry, "first_party_host_launch_capture")
         if source is None:
@@ -548,7 +556,7 @@ class FirstPartyHostGoalAdmission:
             raise FirstPartyHostRuntimeRejected("goal_authority_unavailable") from exc
         if nested is not None or owner.source_profile:
             raise FirstPartyHostRuntimeRejected("goal_authority_unavailable")
-        return replace(primary, legacy_source_admission=owner)
+        return replace(primary, legacy_source_admission=owner, legacy_lifetime_id=owner.legacy_lifetime_id)
 
     @classmethod
     def launch_scope_for_plan(

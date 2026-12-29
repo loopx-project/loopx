@@ -42,6 +42,7 @@ from ..rollout_event_log import (
 )
 
 if TYPE_CHECKING:
+    from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
     from .quota_action_selection import RequestedQuotaActionSelection
     from .quota_context import QuotaCommandContext
 
@@ -258,6 +259,7 @@ def _append_quota_heartbeat_receipt(
     runtime_root_arg: str | None,
     runtime_root: Path,
     goal_ref: dict[str, str] | None,
+    guard_admission: FirstPartyHostGoalAdmission | None,
     append_cli_rollout_event: RolloutEventAppender,
     turn_instance_id: str,
     stall_observation: str,
@@ -267,6 +269,7 @@ def _append_quota_heartbeat_receipt(
     upgrade_recovery_wait: bool,
     requested_todo_id: str | None,
 ) -> dict[str, object]:
+    from ..control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
     from ..control_plane.quota.unsettled_host_turn import (
         recovery_admission_append_precondition,
     )
@@ -315,6 +318,14 @@ def _append_quota_heartbeat_receipt(
                 runtime_root=runtime_root, goal_id=args.goal_id, todo_id=rollout_todo_id,
                 agent_id=args.agent_id, receipt_details=rollout_details,
             ))
+            if goal_ref is None:
+                if guard_admission is None or guard_admission.source_profile:
+                    raise FirstPartyHostRuntimeRejected("goal_authority_unavailable")
+                rollout_details["goal_lifetime_id"] = guard_admission.legacy_lifetime_id
+                # A new grant needs current authority through publication. A retry
+                # of an already recorded grant never enters this append path.
+                if payload.get("should_run") is True:
+                    guards.enter_context(guard_admission.running_lifetime(operation="quota_heartbeat_admission"))
             recovery_precondition = guards.enter_context(recovery_admission_append_precondition(
                 payload,
                 registry_path=registry_path,
@@ -379,7 +390,7 @@ def _append_quota_heartbeat_receipt(
         )
     except RefreshTaskLeaseUnavailable as exc:
         raise RolloutAppendPreconditionChanged(str(exc)) from exc
-    except LockAcquireTimeoutError as exc:
+    except (LockAcquireTimeoutError, FirstPartyHostRuntimeRejected) as exc:
         failure = quota_module._export("quota_failure_payload")(
             args,
             registry_path=registry_path,
@@ -390,7 +401,8 @@ def _append_quota_heartbeat_receipt(
             failure,
             turn_instance_id=turn_instance_id,
             stall_observation=stall_observation,
-            reason="heartbeat receipt append could not acquire the authority lock",
+            reason=(str(exc) if isinstance(exc, FirstPartyHostRuntimeRejected)
+                    else "heartbeat receipt append could not acquire the authority lock"),
         )
         return failure
     if receipt is None:
@@ -662,6 +674,7 @@ def record_should_run_heartbeat_receipt(
     runtime_root_arg: str | None,
     runtime_root: Path,
     goal_ref: dict[str, str] | None,
+    guard_admission: FirstPartyHostGoalAdmission | None,
     append_cli_rollout_event: RolloutEventAppender,
     heartbeat_turn_id: str,
     rollout_todo_id: str | None,
@@ -740,6 +753,7 @@ def record_should_run_heartbeat_receipt(
             runtime_root_arg=runtime_root_arg,
             runtime_root=runtime_root,
             goal_ref=goal_ref,
+            guard_admission=guard_admission,
             append_cli_rollout_event=append_cli_rollout_event,
             turn_instance_id=heartbeat_turn_id,
             stall_observation=heartbeat_stall_observation,
