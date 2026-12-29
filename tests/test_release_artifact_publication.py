@@ -833,3 +833,80 @@ def test_symlink_cannot_add_publication_input(bundle, tmp_path):
     (root / "runtime/link").symlink_to(root / "SHA256SUMS")
     with pytest.raises(owner.ReleaseArtifactError, match="regular files"):
         owner.publication_files(root, identity)
+
+
+def test_release_branch_freezes_once_and_checks_each_backport(tmp_path):
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
+
+    def commit(name, content):
+        (tmp_path / name).write_text(content)
+        git("add", name)
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "-qm", name)
+        return git("rev-parse", "HEAD")
+
+    git("init", "-q", "-b", "main")
+    base = commit("source", "base")
+    ref = "refs/heads/codex/release-v1.2.3"
+    remote = {}
+    writes = []
+    identity = owner.ReleaseIdentity("loopx", "1.2.3")
+
+    def gh(*args):
+        if args[:3] == ("api", "--method", "POST"):
+            assert args[3:] == ("repos/owner/repo/git/refs", "-f", f"ref={ref}", "-f", f"sha={base}")
+            assert ref not in remote
+            writes.append(base)
+            remote[ref] = base
+            return b"{}"
+        if args[1] == "repos/owner/repo/git/ref/heads/main":
+            return git("rev-parse", "main").encode()
+        if args[1] == "repos/owner/repo/git/matching-refs/heads/codex/release-v1.2.3":
+            return json.dumps([{"ref": key, "object": {"sha": sha}} for key, sha in remote.items()]).encode()
+        if args[1] == "repos/owner/repo/commits/refs/tags/v1.2.3":
+            return base.encode()
+        raise AssertionError(args)
+
+    def check(**kwargs):
+        return owner.release_branch(tmp_path, identity, "owner/repo", **kwargs)
+
+    with patch.object(owner, "gh", gh):
+        remote[ref + "-other"] = base
+        with pytest.raises(owner.ReleaseArtifactError, match="must point"):
+            check()
+        assert check(freeze=base)["candidate"] == base
+        git("switch", "-qc", "release")
+        git("switch", "-q", "main")
+        commit("other", "independent change")
+        git("switch", "-q", "release")
+        assert check(freeze=base)["candidate"] == base
+        assert not (tmp_path / "other").exists()
+        fix = commit("source", "fixed")
+        with pytest.raises(owner.ReleaseArtifactError, match="must point"):
+            check(freeze=fix)
+        remote[ref] = fix
+        with pytest.raises(owner.ReleaseArtifactError, match="missing or conflicting"):
+            check()
+        git("switch", "-q", "main")
+        commit("source", "divergent change")
+        git("switch", "-q", "release")
+        with pytest.raises(owner.ReleaseArtifactError, match="missing or conflicting"):
+            check()
+        git("switch", "-q", "main")
+        main = commit("source", "fixed")
+        git("switch", "-q", "release")
+        assert check() == {"ref": ref, "candidate": fix, "main": main, "equivalent_fixes": [fix]}
+        with pytest.raises(owner.ReleaseArtifactError, match="branch differ"):
+            check(tagged=True)
+        assert git("rev-parse", "HEAD") == fix and git("rev-parse", "main") == main
+        assert writes == [base]
+
+
+def test_branch_permission_failure_blocks_release_creation(tmp_path):
+    with patch.object(owner, "load_identity", return_value=owner.ReleaseIdentity("loopx", "1.2.3")), \
+            patch.object(owner, "gh", side_effect=subprocess.CalledProcessError(1, "gh")), \
+            patch.object(owner, "create_named_release") as create:
+        assert owner.main(["create-named-release", "--repo", "owner/repo",
+                           "--notes-file", str(tmp_path / "body.md"), "--title", "LoopX 1.2.3"]) == 2
+        create.assert_not_called()
