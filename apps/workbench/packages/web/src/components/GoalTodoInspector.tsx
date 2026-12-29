@@ -247,16 +247,21 @@ function TaskOutcomeRequirements({ outcome }: { outcome: TaskLinkedOutcome }) {
 
 export function TaskLinkedOutcomesSection({
   todoId,
+  sourceOutcomeId,
   outcomeIndex,
   onRetry,
   onOpenAcceptanceOutcome,
 }: {
   todoId: string;
+  sourceOutcomeId?: string;
   outcomeIndex: TaskOutcomeIndexState;
   onRetry?: () => void;
   onOpenAcceptanceOutcome?: (target: { todoId: string; outcomeId?: string }) => void;
 }) {
   const linked: TaskLinkedOutcome[] = linkedOutcomesForTodo(outcomeIndex, todoId);
+  // Only move a card already linked to this task. Never reorder the shared index.
+  const source = linked.length > 1 ? linked.find(row => row.id === sourceOutcomeId) : undefined;
+  const cards = source ? [source, ...linked.filter(row => row !== source)] : linked;
   const gateScope = outcomeIndex.status === 'ready' ? outcomeIndex.gateScope : null;
 
   return (
@@ -309,7 +314,7 @@ export function TaskLinkedOutcomesSection({
             </p>
           ) : (
             <div className="goal-todo-outcome-list">
-              {linked.map(outcome => {
+              {cards.map(outcome => {
                 const verifiedCount =
                   outcome.counts.userAccepted + outcome.counts.realUsage + outcome.counts.formalVerified;
                 const owner = outcome.ownerAgentId;
@@ -318,6 +323,7 @@ export function TaskLinkedOutcomesSection({
                   <article
                     key={outcome.id}
                     className="goal-todo-outcome-card"
+                    aria-current={outcome === source ? 'location' : undefined}
                     data-outcome-id={outcome.id}
                     data-layer={outcome.primaryLayer}
                   >
@@ -332,6 +338,7 @@ export function TaskLinkedOutcomesSection({
                       </span>
                     </div>
                     <div className="goal-todo-outcome-badges">
+                      {outcome === source && <span className="goal-todo-outcome-badge">{t('loopx.tasks.outcomes.source')}</span>}
                       <span className="goal-todo-outcome-owner" data-tone={outcome.ownerRegistrationMissing ? 'warn' : undefined}>
                         {!owner ? t('loopx.tasks.outcomes.unknownOwner')
                           : outcome.ownerRegistrationMissing ? t('loopx.tasks.outcomes.missingOwner', owner)
@@ -401,6 +408,7 @@ export function GoalTodoInspector({
   hasExplicitRegisteredAgents = false,
   knownTaskIds,
   sharedMonitorRun,
+  sourceOutcomeId,
   outcomeIndex = null,
   onRetryOutcomes,
   onOpenAcceptanceOutcome,
@@ -421,6 +429,7 @@ export function GoalTodoInspector({
   hasExplicitRegisteredAgents?: boolean;
   knownTaskIds: string[];
   sharedMonitorRun?: SharedMonitorRunProps;
+  sourceOutcomeId?: string;
   outcomeIndex?: TaskOutcomeIndexState | null;
   onRetryOutcomes?: () => void;
   onOpenAcceptanceOutcome?: (target: { todoId: string; outcomeId?: string }) => void;
@@ -873,6 +882,7 @@ export function GoalTodoInspector({
           {outcomeIndex ? (
             <TaskLinkedOutcomesSection
               todoId={todoId}
+              sourceOutcomeId={sourceOutcomeId}
               outcomeIndex={outcomeIndex}
               onRetry={onRetryOutcomes}
               onOpenAcceptanceOutcome={onOpenAcceptanceOutcome}

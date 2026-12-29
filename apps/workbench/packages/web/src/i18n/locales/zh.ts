@@ -3809,6 +3809,7 @@ export const zh = {
   'loopx.tasks.inspector.ruleChange': '规则版本',
   'loopx.tasks.inspector.ruleEditedBy': (agent: string) => `由 ${agent} 修订`,
   'loopx.tasks.inspector.actions': '状态操作',
+  'loopx.tasks.outcomes.source': '来源成果',
   'loopx.tasks.outcomes.title': '关联成果与验收',
   'loopx.tasks.outcomes.pill': (n: number, layer: string) => `${n} 项成果 · ${layer}`,
   'loopx.tasks.outcomes.layer.user_accepted': '用户已验收',

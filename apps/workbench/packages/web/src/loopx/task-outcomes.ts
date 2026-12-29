@@ -225,14 +225,15 @@ export function parseTaskOutcomeIndex(
   for (const item of rawOutcomes) {
     const rawOutcome = asRecord(item);
     const id = asText(rawOutcome.id);
-    if (!id || seen.has(id) || ('todo_ids' in rawOutcome && !Array.isArray(rawOutcome.todo_ids))
+    // Identifiers are opaque. Trimming one can attach evidence to a different record.
+    if (!id || id !== rawOutcome.id || seen.has(id) || ('todo_ids' in rawOutcome && !Array.isArray(rawOutcome.todo_ids))
       || ('work' in rawOutcome && !Array.isArray(rawOutcome.work))) return unavailable;
     seen.add(id);
 
     const todoIdSet = new Set<string>();
     const addLink = (value: unknown) => {
       const todoId = asText(value);
-      if (todoId) todoIdSet.add(todoId);
+      if (todoId && todoId === value) todoIdSet.add(todoId);
       else incompleteLinks = true;
     };
     for (const tid of asList(rawOutcome.todo_ids)) addLink(tid);

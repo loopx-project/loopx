@@ -633,7 +633,46 @@ for (const directReader of [true, false]) {
   });
 }
 
-for (const change of ['current', 'stale-lifetime', 'ambiguous', 'other-task', 'reader-change', 'id-only', 'removed', 'denied', 'wrong-goal', 'blank-revision', 'drawer', 'wrong-return', 'missing-return'] as const) {
+test('task source is navigation context only and never mutates or extends the current links', () => {
+  const payload = sampleAcceptancePayload();
+  payload.goal_acceptance_contract.outcome_requirements.outcomes[2].todo_ids = ['todo-alpha'];
+  const index = parseTaskOutcomeIndex('goal-demo', payload);
+  const render = (todoId: string, sourceOutcomeId?: string) =>
+    <TaskLinkedOutcomesSection {...{ todoId, sourceOutcomeId }} outcomeIndex={index} />;
+  const view = create(render('todo-alpha', 'outcome-accepted'));
+  const cards = () => view.root.findAllByProps({ className: 'goal-todo-outcome-card' })
+    .map(node => [node.props['data-outcome-id'], node.props['aria-current']]);
+  try {
+    assert.deepEqual(cards(), [['outcome-accepted', 'location'], ['outcome-self-review', undefined]]);
+    for (const id of ['outcome-stale', undefined]) {
+      act(() => view.update(render('todo-alpha', id)));
+      assert.deepEqual(cards(), [['outcome-self-review', undefined], ['outcome-accepted', undefined]]);
+    }
+    act(() => view.update(render('todo-beta', 'outcome-accepted')));
+    assert.deepEqual(cards(), [['outcome-self-review', undefined]]);
+    act(() => view.update(render('unknown', 'outcome-accepted')));
+    assert.deepEqual(cards(), []);
+  } finally {
+    view.unmount();
+  }
+});
+
+test('padded identifiers cannot claim another task or outcome', () => {
+  const payload = sampleAcceptancePayload();
+  const rows = payload.goal_acceptance_contract.outcome_requirements.outcomes;
+  rows[0].todo_ids = [' todo-alpha ', 'visible'];
+  rows[0].work = [{ todo_id: 'todo-beta ', status: 'open' }];
+  const index = parseTaskOutcomeIndex('goal-demo', payload);
+  assert.equal(index.status, 'ready');
+  assert.equal(index.partial, true);
+  assert.deepEqual(linkedOutcomesForTodo(index, 'todo-alpha'), []);
+  assert.deepEqual(linkedOutcomesForTodo(index, 'todo-beta'), []);
+  assert.equal(linkedOutcomesForTodo(index, 'visible').length, 1);
+  rows[0].id = ' outcome-self-review ';
+  assert.equal(parseTaskOutcomeIndex('goal-demo', payload).status, 'unavailable');
+});
+
+for (const change of ['current', 'padded-link', 'stale-lifetime', 'ambiguous', 'other-task', 'reader-change', 'id-only', 'removed', 'denied', 'wrong-goal', 'blank-revision', 'drawer', 'wrong-return', 'missing-return'] as const) {
   test(`GoalDetails checks the specific task link on arrival in Acceptance: ${change}`, async () => {
     setLocale('zh');
     const original = globalThis.fetch;
@@ -660,6 +699,7 @@ for (const change of ['current', 'stale-lifetime', 'ambiguous', 'other-task', 'r
       accepted.work = change === 'id-only' || (navigating && change === 'removed') ? [] : [{ todo_id: 'todo-alpha', status: 'open' }];
       if (navigating && change === 'stale-lifetime') Object.assign(data.goal_acceptance_contract.outcome_requirements, { current_lifetime: false });
       if (navigating && change === 'ambiguous') data.goal_acceptance_contract.outcome_requirements.outcomes.push(accepted);
+      if (navigating && change === 'padded-link') accepted.work = [{ todo_id: ' todo-alpha ', status: 'open' }];
       if (navigating && change === 'other-task') accepted.work = [{ todo_id: 'todo-alpha-2', status: 'open' }];
       return Response.json(data);
     };
@@ -679,10 +719,13 @@ for (const change of ['current', 'stale-lifetime', 'ambiguous', 'other-task', 'r
       const card = root.findByProps({ 'data-task-id': 'todo-alpha' });
       await step(() => card.findAllByType('button').find(b => b.children.join('') === '详情')!.props.onClick());
       const open = { 'data-testid': 'open-outcome-in-acceptance-outcome-accepted' };
+      const cards = () => root.findAllByProps({ className: 'goal-todo-outcome-card' })
+        .map(node => [node.props['data-outcome-id'], node.props['aria-current']]);
+      assert.deepEqual(cards(), [['outcome-self-review', undefined], ['outcome-accepted', undefined]]);
       navigating = true;
       await step(() => root.findByProps(open).props.onClick());
       const focused = root.findAllByProps({ 'data-linked-outcome-focus': true });
-      if (['stale-lifetime', 'ambiguous', 'other-task', 'removed', 'denied', 'wrong-goal', 'blank-revision'].includes(change)) {
+      if (['padded-link', 'stale-lifetime', 'ambiguous', 'other-task', 'removed', 'denied', 'wrong-goal', 'blank-revision'].includes(change)) {
         assert.equal(focused.length, 0);
         assert.ok(root.findByProps({ 'data-testid': 'outcome-link-missing' }));
         if (change === 'ambiguous') {
@@ -709,7 +752,10 @@ for (const change of ['current', 'stale-lifetime', 'ambiguous', 'other-task', 'r
         const inspector = root.findByProps({ 'data-inspector-todo': 'todo-alpha' });
         assert.equal(inspector.findAllByProps(open).length, 0);
         assert.ok(inspector.findByProps({ role: 'alert' }));
-      } else assert.ok(root.findByProps(open));
+      } else {
+        assert.ok(root.findByProps(open));
+        assert.deepEqual(cards(), [['outcome-accepted', 'location'], ['outcome-self-review', undefined]]);
+      }
       assert.ok(reads.length >= 2);
       assert.doesNotMatch(reads.at(-1)!, /[?&]role=/);
     } finally {

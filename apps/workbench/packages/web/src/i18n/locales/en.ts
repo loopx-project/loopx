@@ -3811,6 +3811,7 @@ export const en: Messages = {
   'loopx.tasks.inspector.ruleChange': 'Rule version',
   'loopx.tasks.inspector.ruleEditedBy': (agent: string) => `Edited by ${agent}`,
   'loopx.tasks.inspector.actions': 'Actions',
+  'loopx.tasks.outcomes.source': 'Opened from here',
   'loopx.tasks.outcomes.title': 'Linked outcomes & acceptance',
   'loopx.tasks.outcomes.pill': (n: number, layer: string) => `${n} ${n === 1 ? 'outcome' : 'outcomes'} · ${layer}`,
   'loopx.tasks.outcomes.layer.user_accepted': 'User accepted',
