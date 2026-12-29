@@ -51,7 +51,7 @@ jobs:
           echo "$PWD/lean-4.22.0-linux/bin" >> "$GITHUB_PATH"
       - name: Check compaction budget and native delivery
         run: |
-          lean -DwarningAsError=true regression/HandoffBudget.lean
+          node regression/HandoffBudgetParity.mjs
           node --test tests/control_plane_ts/native_compaction_fold_handoff.test.ts
       - name: Check extracted guards and executable observations
         run: |

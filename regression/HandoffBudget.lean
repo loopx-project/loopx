@@ -63,4 +63,36 @@ theorem complete (title : Nat) (rows : List Row) (h : title ≤ 600)
 -- A global prefix cut can leave the last receipt entirely invisible.
 example : 4096 < 3 * 1800 ∧ (render 3980 [(2,1800),(3,1800),(4,1800),(5,1800)]).map Prod.snd =
     [995,995,995,995] := by decide
+-- Trimming and surrogate boundaries can shorten rows. Compare observed
+-- lengths to allocations, preserving position, identity and nonemptiness.
+def within : List Row → List Row → Bool
+  | [], [] => true
+  | a :: as, b :: bs => a.1 == b.1 && 0 < b.2 && b.2 ≤ a.2 && within as bs
+  | _, _ => false
+
+def accepts (available : Nat) (input observed : List Row) : Bool :=
+  let allocation := render available input
+  within allocation observed && ((input.zip allocation).zip observed).all fun ((src, cap), actual) =>
+    src.2 != cap.2 || actual.2 == src.2
+
+private theorem refinement (alloc observed : List Row) (h : within alloc observed = true) :
+    observed.map Prod.fst = alloc.map Prod.fst ∧
+    (observed.map Prod.snd).sum ≤ (alloc.map Prod.snd).sum := by
+  induction alloc generalizing observed with
+  | nil => cases observed <;> simp_all [within]
+  | cons a rest ih =>
+    cases observed with
+    | nil => simp [within] at h
+    | cons b bs =>
+      simp [within] at h
+      obtain ⟨⟨⟨id, _⟩, le⟩, tail⟩ := h
+      obtain ⟨ids, bound⟩ := ih bs tail
+      simp [id, ids, Nat.add_le_add le bound]
+
+theorem accepted (available : Nat) (input observed : List Row)
+    (h : accepts available input observed = true) :
+    observed.map Prod.fst = input.map Prod.fst ∧ (observed.map Prod.snd).sum ≤ available := by
+  obtain ⟨ids, bound⟩ := refinement (render available input) observed (Bool.and_eq_true_iff.mp h).1
+  exact ⟨ids.trans (identities available input), Nat.le_trans bound (budget available input)⟩
+
 end HandoffBudget

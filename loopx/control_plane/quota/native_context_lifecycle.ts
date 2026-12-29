@@ -104,8 +104,12 @@ function buildCompactionFoldHandoff(
   const title = omitted ? `${heading} [${omitted} earlier receipts omitted]` : heading;
   const budget = MAX_COMPACTION_HANDOFF_TOTAL_CHARS - title.length - 2 * retained.length;
   const fits = retained.reduce((n, row) => n + row.replacement_text.length, 0) <= budget;
-  const parts = fits ? retained.map(row => row.replacement_text) : selected.map(({rawText, fold}) =>
-    boundedReceipt(rawText, Math.floor(budget / retained.length), fold));
+  const share = Math.floor(budget / retained.length);
+  const parts = retained.map(({replacement_text}, i) => {
+    if (fits || replacement_text.length <= share) return replacement_text;
+    const {rawText, fold} = selected[i];
+    return boundedReceipt(rawText, share, fold);
+  });
   const combined = [title, ...parts].join("\n\n");
   return {
     schema_version: COMPACTION_FOLD_HANDOFF_SCHEMA,
