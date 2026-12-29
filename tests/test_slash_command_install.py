@@ -62,6 +62,9 @@ def test_host_materialization_installs_generated_loopx_entry_skill(
     assert "verified active LoopX Goal/Agent binding" in skill_text
     assert "Do not call `start-goal` for an ordinary phase" in skill_text
     assert "typed Todo/writeback path for the bound agent" in skill_text
+    assert "new or continued" in skill_text
+    assert "--check-codex-heartbeat" in skill_text
+    assert "repeat the check after creation" in skill_text
     assert "explicit new-Goal request" in skill_text
     assert "`ordered_steps` and `goal_start_contract` as authoritative" in skill_text
     assert "surface the exact pasteable gate" in skill_text

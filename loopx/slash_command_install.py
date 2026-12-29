@@ -207,7 +207,15 @@ def _command_prompt_specs(
     host_surface: str | None = None,
 ) -> list[CommandFacadeSpec]:
     codex_heartbeat_instruction = (
-        "For a Codex App heartbeat, run the returned activation command, require ok=true, and save its `LoopX managed heartbeat bootstrap v2` task_body through automation_update. The saved loader fetches the current thin contract on every wake; do not persist a raw thin/compact/full execution body. Preserve the current goal, registered agent, task binding and existing schedule; read back the automation through the same App."
+        "For every explicit Codex App task (new or continued), after binding and planning, before work, "
+        f"run `{cli_bin} --format json automation-cadence --goal-id <goal> --agent-id <agent> --check-codex-heartbeat` "
+        "in the same registry/runtime. Follow codex_heartbeat.action. Only on create, with host activation allowed "
+        "and no stop or pause, run the activation command (on continuation: "
+        f"`{cli_bin} --format json heartbeat-prompt --bootstrap --thin --codex-app --goal-id <goal> --agent-id <agent>`), "
+        "require ok=true, and save its `LoopX managed heartbeat bootstrap v2` task_body through automation_update "
+        "for this thread at interval_minutes. Never persist a raw thin/compact/full execution body. "
+        "Preserve existing schedules and bindings. View through the same App and repeat the check after creation. "
+        "On hold, failed readback or unavailable checks, report the gap without changing automation or claiming readiness."
         if host_surface in {None, "codex", "codex-cli", "codex-ide-plugin", "codex-app", "codex-app-ssh"}
         else None
     )
