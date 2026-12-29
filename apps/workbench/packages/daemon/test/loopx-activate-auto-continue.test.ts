@@ -37,6 +37,7 @@ interface CoreState {
   oarGuardLaunch: boolean;
   failEnable: boolean;
   failFirstRead?: boolean;
+  directoryOffline?: boolean;
   oarPausedAfter: boolean;
   opens: number;
   enables: number;
@@ -132,6 +133,7 @@ before(async () => {
       const managed_agent_id = parsed.searchParams.get('managed_agent_id') ?? 'codex';
       const sid = parsed.searchParams.get('session_id');
       coreState.onLookup?.(sid);
+      if (coreState.directoryOffline) return send(503, { ok: false });
       const executor = String(coreState.lastCreateBody?.agent_id ?? (managed_agent_id === 'codex' ? 'codex' : managed_agent_id));
       const model = (coreState.lastCreateBody?.agent_model_id as string | undefined) ?? 'default-model';
       const effort = (coreState.lastCreateBody?.agent_reasoning_effort as string | undefined) ?? null;
@@ -451,6 +453,58 @@ test('a lost launch receipt cannot claim a replacement instance or block recover
   assert.equal(recovered.sessionId, SESSION_ID);
   assert.equal(recovered.delivery, undefined);
   assert.deepEqual(service.bindings.get('t1')?.managedLaunch, { sessionId: SESSION_ID, confirmed: true });
+  assert.equal(coreState.opens, 0);
+  assert.equal(coreState.enables, 0);
+});
+
+test('a saved launch id requires a current receiver even when delivery is uncertain', async () => {
+  for (const confirmed of [false, true]) {
+    coreState = { ...defaultCoreState(), enabled: true };
+    const { service } = makeHarness({ threads: [{ id: 't1', agent: 'codex', cwd: workspace, status: 'idle' }] });
+    const retry = () => service.activateManagedLaunch('t1', {}, true);
+    const saved = (sessionId: string) => workbenchBinding({ managedAgentId: 'codex', managedLaunch: { sessionId, confirmed } });
+    const stale = saved('b'.repeat(32));
+    service.bindings.set('t1', stale);
+    const wrong = await retry();
+    assert.equal(wrong.sessionId, undefined);
+    assert.equal(wrong.delivery, 'uncertain');
+    assert.deepEqual(service.bindings.get('t1'), stale);
+
+    const valid = saved(SESSION_ID);
+    service.bindings.set('t1', valid);
+    coreState.listGoalInstanceId = 'replacement';
+    const replaced = await retry();
+    assert.equal(replaced.sessionId, undefined);
+    assert.equal(replaced.delivery, 'uncertain');
+    coreState.listGoalInstanceId = 'inst-1';
+    coreState.rowInstanceId = 'replacement';
+    assert.equal((await retry()).sessionId, undefined);
+    delete coreState.rowInstanceId;
+    coreState.directoryOffline = true;
+    const offline = await retry();
+    assert.equal(offline.sessionId, undefined);
+    assert.equal(offline.delivery, 'uncertain');
+    coreState.directoryOffline = false;
+    const restored = await retry();
+    assert.equal(restored.sessionId, SESSION_ID);
+    assert.equal(restored.delivery, confirmed ? undefined : 'uncertain');
+    assert.deepEqual(service.bindings.get('t1'), valid);
+    assert.equal(coreState.opens, 0);
+    assert.equal(coreState.enables, 0);
+  }
+});
+
+test('a saved receiver reply cannot escape a conversation rebound during retry', async () => {
+  const { service } = makeHarness({ threads: [{ id: 't1', agent: 'codex', cwd: workspace, status: 'idle' }] });
+  const replacement = workbenchBinding({ goalInstanceId: 'other' });
+  service.bindings.set('t1', workbenchBinding({
+    managedAgentId: 'codex', managedLaunch: { sessionId: SESSION_ID, confirmed: true },
+  }));
+  coreState = { ...defaultCoreState(), enabled: true, onLookup: () => service.bindings.set('t1', replacement) };
+  const retry = await service.activateManagedLaunch('t1', {}, true);
+  assert.equal(retry.sessionId, undefined);
+  assert.equal(retry.delivery, 'uncertain');
+  assert.deepEqual(service.bindings.get('t1'), replacement);
   assert.equal(coreState.opens, 0);
   assert.equal(coreState.enables, 0);
 });

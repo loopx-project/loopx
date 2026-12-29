@@ -949,18 +949,21 @@ export class LoopxService implements LoopxHooks {
     return { asked, adapter, selected };
   }
 
-  private async confirmLaunch(
-    binding: LoopxBinding, input: Record<string, unknown>, unrestrictedExecutor?: string,
+  private async checkSavedLaunch(
+    threadId: string, binding: LoopxBinding, input: Record<string, unknown>, unrestrictedExecutor?: string,
     continueGoal = true, subscriptionSlot?: string,
   ) {
     const { managedAgentId, managedLaunch } = binding;
-    if (!managedLaunch?.confirmed || !managedLaunch.sessionId || !managedAgentId) return false;
-    // A saved acknowledgment cannot confirm current permissions or undo a pause.
-    return this.sessions.matchesLaunch({
+    if (!managedLaunch?.sessionId || !managedAgentId) return;
+    // A valid but paused receiver is distinct from an unverifiable saved id.
+    // A directory lookup alone cannot confirm a lost activation receipt.
+    const matches = await this.sessions.matchesLaunch({
       source: { goalId: binding.goalId, agentId: managedAgentId, goalInstanceId: binding.goalInstanceId },
       sessionId: managedLaunch.sessionId, unrestrictedExecutor, continueGoal, subscriptionSlot,
       permissionMode: managedPermissionMode(binding.permission), ...launchSelection(input),
-    }).catch(() => false);
+    }).catch(() => undefined);
+    if (matches === undefined || this.bindings.get(threadId) !== binding) return;
+    return { sessionId: managedLaunch.sessionId, confirmed: managedLaunch.confirmed === true && matches };
   }
 
   /**
@@ -1115,14 +1118,14 @@ export class LoopxService implements LoopxHooks {
           reused: true,
         };
       }
-      const confirmed = await this.confirmLaunch(binding, input, unrestrictedExecutor);
+      const saved = await this.checkSavedLaunch(threadId, binding, input, unrestrictedExecutor);
       return {
         threadId,
         goalId: binding.goalId,
         ...(binding.managedAgentId ? { managedAgentId: binding.managedAgentId } : {}),
-        sessionId: existingSessionId,
+        ...(saved && { sessionId: saved.sessionId }),
         reused: true as const,
-        ...(confirmed ? {} : { delivery: 'uncertain' as const }),
+        ...(saved?.confirmed ? {} : { delivery: 'uncertain' as const }),
       };
     }
 
@@ -1360,14 +1363,16 @@ export class LoopxService implements LoopxHooks {
         return { threadId: known, goalId: bound.goalId, reused: true, delivery: 'uncertain' as const };
       }
       this.releaseUploads(this.parseStagedUploads(input.stagedUploads));
-      const confirmed = await this.confirmLaunch(bound, input, boundReviewedAgent ? bound.goalAgentId : undefined,
-        input.continueGoal !== false, input.subscriptionSlot);
+      const saved = bound.managedLaunch.confirmed
+        ? await this.checkSavedLaunch(known, bound, input, boundReviewedAgent ? bound.goalAgentId : undefined,
+          input.continueGoal !== false, input.subscriptionSlot)
+        : undefined;
       return {
         threadId: known,
         goalId: bound.goalId,
         reused: true,
         ...(input.managedAgentId && { managedAgentId: bound.managedAgentId }),
-        ...(!confirmed ? { delivery: 'uncertain' as const } : {}),
+        ...(!saved?.confirmed ? { delivery: 'uncertain' as const } : {}),
       };
     }
     const { asked, adapter, selected } = await this.launchSettings(proposalId, input);
