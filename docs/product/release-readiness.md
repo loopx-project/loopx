@@ -665,6 +665,45 @@ If a source is unavailable, check access and rerun the command. Pass
 establish that an asset is missing. Always run the required online check again
 before promotion.
 
+### Freeze the version branch before qualification
+
+Select an approved full commit on main with stable ancestry. Use a clean
+checkout of that commit and a full Git history. With branch creation authority,
+run the following once. Repeating the command at the same commit reads back the
+existing branch. It never resets a different tip.
+
+```bash
+git fetch origin main stable
+git merge-base --is-ancestor origin/stable HEAD
+python scripts/release_artifacts.py freeze-branch --repo loopx-project/loopx --commit "$APPROVED_COMMIT"
+python scripts/release_artifacts.py verify-branch --repo loopx-project/loopx
+```
+
+Keep `codex/release-vX.Y.Z` fixed while main advances. Base release fixes on
+that branch and review each fix through a PR. Never pull main into the release
+checkout. For each repair, open a corresponding PR into main or record the
+existing equivalent there. Retain the PRs and exact commits with the private
+release evidence. Do not apply an equivalent change twice.
+
+Run `verify-branch` from the selected checkout after each repair and before
+tagging. It reports the candidate and observed main commits. For each commit
+outside main's ancestry, a virtual merge into main must produce the unchanged
+main tree. Inspect any conflict or remaining difference before continuing.
+Missing access blocks verification. This checks content integration and does
+not grant merge rights. If main advances, only the comparison needs refreshing.
+A changed release commit requires all nine source-bound gates again.
+
+Keep the version branch through publication and recovery. Named release creation,
+the release build, artifact upload and Latest promotion check the tag against
+that same tip. The branch check does not replace the qualification manifest.
+
+For a manual build or upload recovery, select the reviewed workflow ref and
+pass the original product tag as `tag`. The workflow checks out its branch
+verifier at the workflow commit and reads the product version and Git history
+from the tagged checkout. This also works when the product predates
+`verify-branch`. Keep both commits in the release evidence. A missing branch,
+tag mismatch or unsynchronized fix blocks recovery before artifact download.
+
 Before paid calls or long suites, scan the clean candidate with a fresh local
 runtime. Stop on errors, including credential-shaped test literals. Keep this
 result for Lane A only while the commit and scanned inputs remain unchanged.
