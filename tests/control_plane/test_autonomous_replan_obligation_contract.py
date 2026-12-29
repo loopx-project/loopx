@@ -218,8 +218,8 @@ def test_immutable_mappings_and_single_pass_scans(monkeypatch: pytest.MonkeyPatc
     )
     assert built is not None
     assert built["agent_id"] == "agent-a"
-    # 1 read in summarize_trigger_evidence + 1 read in _extract_trigger_identities = 2 total (vs 8+ on baseline).
-    assert [item.kind_reads for item in counting_evidence] == [2, 2, 2]
+    # Single TS RPC serializes each trigger once (down from 2 separate Python/TS reads, vs 8+ on baseline).
+    assert [item.kind_reads for item in counting_evidence] == [1, 1, 1]
 
     agent_id_calls = 0
     real_run_history_agent_id = head_obligation.run_history_agent_id
@@ -245,8 +245,8 @@ def test_immutable_mappings_and_single_pass_scans(monkeypatch: pytest.MonkeyPatc
         {"agent_id": "agent-a"},
         {},
     ]
-    # 1 call for first non-neutral attributable run + 1 filter call per run = 5 (vs 6 on baseline).
-    assert agent_id_calls == 5
+    # Single pass compact wire projection resolves each run owner once = 4 (down from 5, vs 6 on baseline).
+    assert agent_id_calls == 4
 
     acked = head_obligation.run_history_monitor_wait_already_acknowledged(
         (
