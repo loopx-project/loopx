@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..runtime.startup_timing import observe_turn_event, turn_stage
 from ...file_lock import write_bytes_atomic
 from ..content_digest import BARE_SHA256_PATTERN
 from ..quota.turn_envelope import COMPLETE_TURN_PLAN_SCHEMA_VERSION
@@ -292,6 +293,7 @@ def _accept_codex_completion(
     return True
 
 
+@turn_stage("host_recovery")
 def assess_host_recovery(
     journal: dict[str, Any], plan: Mapping[str, Any], request: Mapping[str, Any], *,
     journal_path: Path, project: Path, goal_id: str, agent_id: str, turn_key: str,
@@ -399,4 +401,9 @@ def assess_host_recovery(
         )
         if assessment.decision.get("action") == "continue":
             journal.update(reconciled)
+    observe_turn_event("recovery_checked")
+    if original_result_recovered:
+        observe_turn_event("original_result_recovered")
+    if assessment.decision.get("action") == "return_existing":
+        observe_turn_event("return_existing")
     return assessment, original_result_recovered
