@@ -6307,6 +6307,7 @@ export const zh = {
   'loopx.outcomes.origin': (id: string) => `原声明人 ${id}`,
   'loopx.outcomes.missingOwner': (id: string) => `负责人已不在册 ${id}`,
   'loopx.outcomes.taskMode': '任务',
+  'loopx.outcomes.openGap': (owner: string, requirement: string) => `查看 ${owner} 的验收要求：${requirement}`,
   'loopx.outcomes.byOwner': '按负责人查看',
   'loopx.outcomes.ownerTotal': (count: number, pending: number) => `${count} 项成果 · ${pending} 项待验收`,
   'loopx.outcomes.ownerMode': '负责人',

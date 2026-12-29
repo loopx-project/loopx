@@ -463,6 +463,7 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
         registeredAgents={goal.registeredAgents}
         compact
         onOpenAcceptance={() => onOpen('acceptance')}
+        onOpenRequirement={acceptance => onOpen('acceptance', { acceptance })}
         onOpenTask={(todoId, outcomeId) => onOpen('tasks', { task: { todoId, outcomeId } })}
       />
     )}

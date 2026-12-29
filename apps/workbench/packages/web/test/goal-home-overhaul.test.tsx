@@ -1246,3 +1246,55 @@ test('malformed collections never turn into a claim that there are no linked tas
     });
   }
 });
+
+test('a member shortcut opens the previewed requirement, independently of filtering and the global suggestion', async () => {
+  const opened: unknown[] = [];
+  const contract = parseContract({ outcome_requirements: { current_lifetime: true, outcomes: [
+    { ...exportOutcome, id: 'archive', owner_agent_id: 'author-two', objective: 'Archive',
+      requirements: [{ id: 'layout', status: 'failed', description: 'Recover an archive' }] },
+    { ...exportOutcome, owner_agent_id: 'author',
+      requirements: [...exportOutcome.requirements, { id: 'layout', status: 'held', description: 'Check page numbers' }] },
+  ] } })!;
+  const current = { ...observed(contract), registeredAgents: ['author', 'author-two'] };
+  await withView(overview(current, null, undefined, (...args) => opened.push(args)), async view => {
+    const shortcut = () => view.root.findByProps({ 'data-owner-requirement': 'author' });
+    const filter = () => view.root.findByProps({ 'data-outcome-owner': 'author' });
+    assert.ok(shortcut().props['aria-label'].includes('Check page numbers'));
+    await act(async () => shortcut().props.onClick());
+    assert.deepEqual(opened, [['acceptance', { acceptance: { outcomeId: 'export', requirementId: 'layout' } }]]);
+    assert.equal(filter().props['aria-pressed'], false);
+    await act(async () => filter().props.onClick());
+    assert.equal(filter().props['aria-pressed'], true);
+    assert.equal(opened.length, 1);
+  });
+});
+
+test('member shortcuts require an unambiguous current gap and update on handoff', async () => {
+  const sample = { ...exportOutcome, owner_agent_id: 'author' };
+  const opened: unknown[] = [];
+  const render = (rows: unknown[], current = true) => overview({ ...observed(parseContract({
+    outcome_requirements: { current_lifetime: current, outcomes: rows },
+  })!), registeredAgents: ['author', 'reader'] }, null, undefined, (...args) => opened.push(args));
+  const other = { ...sample, id: 'share', owner_agent_id: 'reader' };
+  const req = sample.requirements[0];
+  await withView(render([sample, other]), async view => {
+    const actions = () => view.root.findAll(node => !!node.props['data-owner-requirement']);
+    assert.equal(actions().length, 2);
+    for (const rows of [
+      [sample, { ...other, id: sample.id }], [{ ...sample, requirements: [req, req] }],
+      [{ ...sample, requirements: [{ ...req, id: ' read ' }] }], [{ ...sample, requirements: [] }],
+      [{ ...sample, requirements: [{ ...req, status: 'accepted' }] }],
+    ]) {
+      await act(async () => view.update(render(rows)));
+      await act(async () => view.root.findByProps({ 'data-testid': 'overview-owners' }).props.onClick());
+      assert.equal(actions().length, 0);
+      await act(async () => view.root.findByProps({ 'data-testid': 'overview-owners' }).props.onClick());
+    }
+    await act(async () => view.update(render([{ ...sample, owner_agent_id: 'reader' }, { ...other, owner_agent_id: 'author' }])));
+    assert.equal(actions().length, 2);
+    await act(async () => view.root.findByProps({ 'data-owner-requirement': 'author' }).props.onClick());
+    assert.deepEqual(opened, [['acceptance', { acceptance: { outcomeId: 'share', requirementId: 'read' } }]]);
+    await act(async () => view.update(render([sample, other], false)));
+    assert.equal(actions().length, 0);
+  });
+});

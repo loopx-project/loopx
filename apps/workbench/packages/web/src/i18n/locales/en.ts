@@ -6315,6 +6315,7 @@ export const en: Messages = {
   'loopx.outcomes.origin': (id: string) => `Originally declared by ${id}`,
   'loopx.outcomes.missingOwner': (id: string) => `Owner no longer registered (${id})`,
   'loopx.outcomes.taskMode': 'Task',
+  'loopx.outcomes.openGap': (owner: string, requirement: string) => `View requirement for ${owner}: ${requirement}`,
   'loopx.outcomes.byOwner': 'View by owner',
   'loopx.outcomes.ownerTotal': (count: number, pending: number) => `${count} ${count === 1 ? 'outcome' : 'outcomes'} · ${pending} awaiting acceptance`,
   'loopx.outcomes.ownerMode': 'Owner',

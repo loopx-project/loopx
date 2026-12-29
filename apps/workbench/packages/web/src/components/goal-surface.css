@@ -1328,12 +1328,17 @@ button.gs-task-count:hover { background: var(--goal-wash); color: var(--text); }
   flex: 1 0 100%; min-width: 0; display: grid; gap: 4px 8px;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
 }
-.goal-owner-list button.ghost {
+.goal-owner-entry { display: flex; align-items: stretch; gap: 6px; min-width: 0; }
+.goal-owner-entry button.goal-owner-requirement {
+  flex: none; justify-content: center; align-self: center; width: 40px; height: 40px;
+}
+.goal-owner-entry button.ghost[data-outcome-owner] {
+  flex: 1;
   display: grid; grid-template-columns: minmax(0, 1fr); align-content: start;
   min-width: 0; gap: 3px; padding: 8px 10px; line-height: 1.4; overflow-wrap: anywhere;
   border-radius: var(--radius-sm); font-weight: 400;
 }
-.goal-owner-list[data-preview] button.ghost {
+.goal-owner-list[data-preview] button.ghost[data-outcome-owner] {
   border-inline-start: 2px solid var(--goal-line);
   border-radius: 0;
 }

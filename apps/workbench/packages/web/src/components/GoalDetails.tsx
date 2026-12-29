@@ -396,6 +396,7 @@ function GoalOverviewRead({
     {outcomes && <GoalOutcomesTree outcomes={outcomes} compact onOpenAcceptance={onOpenAcceptance}
       registeredAgents={goal?.goalId === goalId && !gateError && parentAcceptance?.coverage !== 'unavailable'
         ? goal.registeredAgents : undefined}
+      onOpenRequirement={acceptance => onOpen('acceptance', { acceptance })}
       onOpenTask={(todoId, outcomeId) => onOpen('tasks', { task: { todoId, outcomeId } })} />}
     {technical && (
       <AcceptanceTreeAdaptiveCard

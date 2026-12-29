@@ -21,15 +21,14 @@ export interface GoalOutcomesTreeProps {
   /** Compact overview mode shows at most 3 prioritized open outcomes and collapses the rest. */
   compact?: boolean;
   registeredAgents?: readonly string[];
+  onOpenRequirement?: (target: RequirementTarget) => void;
   onOpenAcceptance?: () => void;
   onOpenTask?: (todoId: string, outcomeId: string) => void;
 }
 
 const COMPACT_DEFAULT_ROWS = 3;
 
-function OwnerGap({ outcome }: { outcome: Outcome }) {
-  const requirement = priorityGap(outcome.requirements)?.requirement;
-  if (!requirement?.description || requirement.description === outcome.objective) return null;
+function OwnerGap({ requirement }: { requirement: OutcomeRequirement }) {
   const layer = requirementVerificationLayer(requirement);
   return <span className="goal-owner-gap">
     <strong>{layerLabel(layer)}</strong>{' '}{requirement.description}
@@ -192,6 +191,7 @@ export function GoalOutcomesTree({
   linkedTask,
   compact = false,
   registeredAgents,
+  onOpenRequirement,
   onOpenAcceptance,
   onOpenTask,
 }: GoalOutcomesTreeProps) {
@@ -296,23 +296,40 @@ export function GoalOutcomesTree({
             {t('loopx.outcomes.byOwner')} <IconChevron size={13} open={byOwner} />
           </button>
           {(byOwner || members.length > 0) && <div className="goal-owner-list" data-preview={!byOwner || undefined}>
-            {(byOwner ? Array.from(owners) : members).map(([id, { total, pending, missing, example }]) => (
-              <button key={id} type="button" className="ghost" data-outcome-owner={id}
-                aria-pressed={id === query}
-                onClick={() => {
-                  setByOwner(true);
-                  setGroup(null);
-                  setExpandedAll(false);
-                  setSearch(query === id ? '' : id);
-                }}>
-                <span className="goal-owner-heading">
-                  <strong>{missing ? t('loopx.outcomes.missingOwner', id) : id}</strong>
-                  <span className="goal-owner-count">{t('loopx.outcomes.ownerTotal', total, pending)}</span>
-                </span>
-                <span className="goal-owner-example">{example.objective || example.id}</span>
-                <OwnerGap outcome={example} />
-              </button>
-            ))}
+            {(byOwner ? Array.from(owners) : members).map(([id, { total, pending, missing, example }]) => {
+              const requirement = priorityGap(example.requirements)?.requirement;
+              const showGap = requirement?.description && requirement.description !== example.objective;
+              const canOpen = showGap && onOpenRequirement && !ambiguousIds.has(example.id)
+                && example.id && example.id.trim() === example.id
+                && requirement.id && requirement.id.trim() === requirement.id
+                && example.requirements.filter(row => row.id === requirement.id).length === 1;
+              const label = canOpen ? t('loopx.outcomes.openGap', id, requirement.description) : undefined;
+              return (
+                <div className="goal-owner-entry" key={id}>
+                  <button type="button" className="ghost" data-outcome-owner={id}
+                    aria-pressed={id === query}
+                    onClick={() => {
+                      setByOwner(true);
+                      setGroup(null);
+                      setExpandedAll(false);
+                      setSearch(query === id ? '' : id);
+                    }}>
+                    <span className="goal-owner-heading">
+                      <strong>{missing ? t('loopx.outcomes.missingOwner', id) : id}</strong>
+                      <span className="goal-owner-count">{t('loopx.outcomes.ownerTotal', total, pending)}</span>
+                    </span>
+                    <span className="goal-owner-example">{example.objective || example.id}</span>
+                    {showGap && <OwnerGap requirement={requirement} />}
+                  </button>
+                  {canOpen && <button type="button" className="ghost goal-owner-requirement"
+                    data-owner-requirement={id}
+                    title={label} aria-label={label}
+                    onClick={() => onOpenRequirement({ outcomeId: example.id, requirementId: requirement.id })}>
+                    <IconArrowRight size={16} />
+                  </button>}
+                </div>
+              );
+            })}
           </div>}
         </div>
       )}
