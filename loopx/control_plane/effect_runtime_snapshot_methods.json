@@ -60,6 +60,7 @@
   "goal.orphaned_state.evaluate",
   "goal.vision_packet.compact",
   "handoff.fragments.evaluate",
+  "handoff.cross_runtime_impl_review.project",
   "heartbeat.task_body.evaluate",
   "agents.scope.evaluate",
   "status.diagnose_projection.project",

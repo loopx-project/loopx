@@ -1035,6 +1035,10 @@ export function createEffectRuntimeHandlers(
       lazyHandler(() => import("./handoff/handoff_fragments_policy.ts"), ({evaluateHandoffFragments}) => evaluateHandoffFragments),
     ],
     [
+      "handoff.cross_runtime_impl_review.project",
+      lazyHandler(() => import("./handoff/cross_runtime_impl_review_policy.ts"), ({evaluateCrossRuntimeImplReviewPolicy}) => evaluateCrossRuntimeImplReviewPolicy),
+    ],
+    [
       "heartbeat.task_body.evaluate",
       lazyHandler(() => import("./heartbeat/task_body_policy.ts"), ({evaluateHeartbeatTaskBody}) => evaluateHeartbeatTaskBody),
     ],
