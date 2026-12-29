@@ -144,6 +144,46 @@ def test_settled_managed_replay_skips_later_unverified_history(tmp_path):
     assert set(damaged_path.parent.glob("*.json")) == {damaged_path}
 
 
+def test_subscription_observation_is_private_and_bound_to_the_started_invocation(tmp_path: Path) -> None:
+    store, sid = _dedup_store(tmp_path)
+    tid = store.accept_managed_turn(
+        sid, client_turn_id="observation", message="Start", origin="native_loopx",
+        loopx_execution=True, loopx_request={"operation": "native_turn"},
+    ).turn["turn_id"]
+    start = {"upstream_turn_id": "invocation", "_managed_subscription_slot": "alternative"}
+    store.update_turn(sid, tid, status="starting")
+    for invalid in ({"_managed_subscription_slot": "a"}, {**start, "_managed_subscription_slot": "openai-api"},
+                    {**start, "_managed_subscription_slot": "invalid/label"}, {**start, "upstream_turn_id": " "}):
+        with pytest.raises(ValueError, match="subscription start"):
+            store.update_turn(sid, tid, **invalid)
+    store.update_turn(sid, tid, **start)
+    store.update_turn(sid, tid, **start)
+    store.checkpoint_turn_progress(sid, tid, {
+        "upstream_turn_id": "invocation", "last_activity_at": chat_store.utc_now(), "delta_count": 0,
+    }, force=True)
+    with pytest.raises(ValueError, match="subscription start"):
+        store.update_turn(sid, tid, upstream_turn_id="invocation", _managed_subscription_slot="different")
+    private = store.load_turn(sid, tid)
+    assert private["_managed_subscription_slot"] == "alternative"
+    snapshot = store.session_snapshot(sid)
+    assert snapshot["active_turn"]["upstream_turn_id"] == "invocation"
+    assert "alternative" not in json.dumps(snapshot)
+    assert "alternative" not in json.dumps(chat_store.public_chat_turn(private))
+    store.update_turn(sid, tid, upstream_turn_id="next")
+    assert "_managed_subscription_slot" not in store.load_turn(sid, tid)
+    store.update_turn(sid, tid, status="completed")
+    with pytest.raises(ValueError, match="subscription start"):
+        store.update_turn(sid, tid, **start)
+
+
+def test_web_turn_cannot_record_a_managed_subscription(tmp_path: Path) -> None:
+    store, sid = _dedup_store(tmp_path)
+    turn, _ = store.create_turn(sid, client_turn_id="web-input", message="hello")
+    store.update_turn(sid, turn["turn_id"], status="running")
+    with pytest.raises(ValueError, match="subscription start"):
+        store.update_turn(sid, turn["turn_id"], upstream_turn_id="web", _managed_subscription_slot="alternative")
+
+
 def test_public_chat_turn_redacts_only_reserved_scheduled_task_response() -> None:
     normal = {
         "turn_id": "t-normal",

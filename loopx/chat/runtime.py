@@ -1100,12 +1100,18 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         def event_sink(kind: str, payload: dict[str, Any]) -> None:
             nonlocal turn_context_usage
             if kind == "turn.started" and payload.get("upstream_turn_id"):
+                observation = {}
+                if current_turn.get("origin") == "native_loopx" and isinstance(adapter, CodexAppServerAdapter):
+                    from ..capabilities.native_chat.managed_subscription import started_slot
+                    observation = started_slot(
+                        adapter.session, session.get("managed_subscription"), payload["upstream_turn_id"],
+                    )
                 # Bind even if stop won the starting race. This is identity
                 # evidence only: it must not revive an interrupting Core Turn.
                 self.store.update_turn(
                     session_id, turn_id,
                     expected_statuses={"starting", "running", "interrupting"},
-                    upstream_turn_id=payload["upstream_turn_id"],
+                    upstream_turn_id=payload["upstream_turn_id"], **observation,
                 )
                 event_buffer.steering_wakeup.set()
             if kind == "agent.model_config":

@@ -149,6 +149,16 @@ retains renewal authority and supplies model access to a fresh ephemeral
 app-server over its private stdio channel. Chat stores only a local label and
 a private identity check. Readback returns the label.
 
+The session label remains the saved preference. When the provider exposes
+`effective_slot`, a managed native Turn records the process label privately
+as `_managed_subscription_slot` alongside its upstream Turn ID at start.
+This identifies dispatch only. A missing label means unknown. Public Turn
+snapshots and events omit it.
+
+会话标签保留用户偏好。提供器支持 `effective_slot` 时，托管原生任务在上游
+确认启动后，将进程实际使用的槽位与上游任务 ID 一起写入本地私有记录。
+缺少标签时，实际槽位未知。该记录仅证明派发，公开快照与事件均不展示该标签。
+
 ### Continuing on another subscription
 
 With provider 0.15.12, set `managed_subscription_failover: true` in the

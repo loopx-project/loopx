@@ -98,6 +98,7 @@ def test_conversation_pins_keep_identity_and_refresh_under_the_owner(tmp_path, m
         secondary.read()
     fallback = resume()
     assert fallback.slot == "second" and fallback.account_ref == secondary.account_ref
+    assert fallback.effective_slot == primary.effective_slot == "first"
     assert fallback.epoch == primary.epoch
     assert fallback.read()["chatgptAccountId"] == "first"
     accounts["first"] = "replaced"
@@ -110,6 +111,7 @@ def test_conversation_pins_keep_identity_and_refresh_under_the_owner(tmp_path, m
     accounts["second"] = "second"
     state["accounts"][1]["availability"] = "available"
     atomic(owner.path, state)
+    assert resume().effective_slot == "second"
     assert resume().read()["chatgptAccountId"] == "second"
     atomic(owner.path, json.loads(before))
     accounts["second"] = "replacement"

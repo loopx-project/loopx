@@ -10,6 +10,7 @@ import pytest
 
 from loopx.capabilities.native_chat import codex_auth, managed_subscription as pins
 from loopx.chat.agent import CodexChatAgentError
+from loopx.chat.store import public_chat_turn
 from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from test_native_steward_turn_host import managed_fixture, finish, steward  # noqa: F401
 
@@ -24,6 +25,21 @@ def test_subscription_reference_is_an_exact_lowercase_bare_digest():
                     reference + "\n", "sha256:" + reference, None):
         with pytest.raises(ValueError, match="Invalid managed subscription binding"):
             pins.binding({**pin, "account_ref": invalid})
+
+
+def test_start_observation_never_guesses_from_a_preference_or_epoch():
+    saved = {"slot": "preferred", "account_ref": "a" * 64}
+    for attrs in ({}, {"effective_slot": "openai-api"}, {"effective_slot": "bad/label"},
+                  {"effective_slot": "alternate", "account_ref": "b" * 64},
+                  {"effective_slot": "alternate", "slot": "other"}):
+        broker = SimpleNamespace(epoch=("alternate", "private"), **{**saved, **attrs})
+        process = SimpleNamespace(_host_model_auth=broker, current_turn_id="current")
+        assert pins.started_slot(process, saved, "current") == {}
+
+    broker = SimpleNamespace(**saved, effective_slot="alternate")
+    process = SimpleNamespace(_host_model_auth=broker, current_turn_id="current")
+    assert pins.started_slot(process, saved, "other") == {}
+    assert pins.started_slot(process, saved, "current") == {"_managed_subscription_slot": "alternate"}
 
 
 def _subscription_host(controller, capture, monkeypatch, selection):
@@ -74,7 +90,8 @@ def _subscription_host(controller, capture, monkeypatch, selection):
             calls.append((slot, account_ref))
             if slot != "approved" or not active[0]:
                 raise RuntimeError("synthetic-private-detail")
-            return SimpleNamespace(slot=slot, account_ref=active[0], epoch=("approved", "one"),
+            effective = "standby" if selection == "explicit" and account_ref else slot
+            return SimpleNamespace(slot=slot, account_ref=active[0], epoch=(effective, "one"), effective_slot=effective,
                 read=lambda: {"accessToken": "synthetic-proof", "chatgptAccountId": "synthetic"})
 
     monkeypatch.setattr(pins, "import_module", lambda _: SimpleNamespace(NativeAccounts=Owner))
@@ -265,6 +282,7 @@ def test_subscription_reaches_first_message_and_cold_managed_turn(steward, tmp_p
         rejected = store.turn_for_client(sid, "managed.automatic")
         assert rejected["status"] == "failed" and store.load_session(sid)["active_turn_id"] is None
         assert original.submit(sid, **automatic) == (rejected, False)
+        assert "_managed_subscription_slot" not in store.load_turn(sid, rejected["turn_id"])
         automatic["operation_id"] = "available-again"
         restored = len(capture.read_bytes())
         if selection == "explicit":
@@ -278,6 +296,16 @@ def test_subscription_reaches_first_message_and_cold_managed_turn(steward, tmp_p
         completed = finish(controller, turn)
         assert created and completed["status"] == "completed", completed.get("error_code")
         assert completed["response"]["native_loopx"]["status"] == "committed"
+        record = store.load_turn(sid, turn["turn_id"])
+        assert record["upstream_turn_id"]
+        assert record["_managed_subscription_slot"] == ("standby" if selection == "explicit" else "approved")
+        assert store.load_session(sid)["managed_subscription"] == saved["managed_subscription"]
+        assert "_managed_subscription_slot" not in public_chat_turn(record)
+        assert "synthetic-proof" not in json.dumps(record)
+        events = store.events_after(sid, turn["turn_id"], None)
+        assert any(event["kind"] == "turn.started" for event in events)
+        assert "_managed_subscription_slot" not in json.dumps(events)
+        assert "standby" not in json.dumps(events)
         assert ("approved", reference) in calls
         assert methods(restored).count("account/read") == (3 if selection == "explicit" else 2)
         observed = initial + methods(restored)

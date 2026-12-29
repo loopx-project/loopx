@@ -36,6 +36,23 @@ def binding(value: object) -> dict[str, str]:
     return {"slot": value["slot"], "account_ref": value["account_ref"]}
 
 
+def started_slot(session: CodexChatAgentSession, saved: object, upstream_id: str) -> dict[str, str]:
+    """Private dispatch evidence from the authenticated process, without a route lookup."""
+    if saved is None or getattr(session, "current_turn_id", None) != upstream_id:
+        return {}
+    try:
+        pin = binding(saved)
+        broker = session._host_model_auth
+        if broker.slot != pin["slot"] or broker.account_ref != pin["account_ref"]:
+            return {}
+        # Older providers expose only an opaque epoch. Never infer a label from it.
+        slot = getattr(broker, "effective_slot", None)
+        return {"_managed_subscription_slot": slot} if valid_slot(slot) else {}
+    except Exception:
+        # Missing provider metadata cannot invalidate an accepted upstream start.
+        return {}
+
+
 def available_slots(controller: Any) -> list[str]:
     """Missing optional packages and an offline owner do not disable ordinary Chat."""
     from .machine_defaults import codex_profile_home, load_codex_chat_defaults

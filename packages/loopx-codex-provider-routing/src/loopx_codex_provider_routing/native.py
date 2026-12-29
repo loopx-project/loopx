@@ -700,8 +700,13 @@ class ConversationSubscription:
                     return result
 
     @property
+    def effective_slot(self) -> str:
+        """Label bound to this process, independent of the saved preference."""
+        return self._effective[0]
+
+    @property
     def epoch(self) -> tuple[str, str]:
-        return self._effective[0], self._revision
+        return self.effective_slot, self._revision
 
     def read(self, *, refresh: bool = False, previous_account_id: str | None = None) -> dict[str, str]:
         try:
