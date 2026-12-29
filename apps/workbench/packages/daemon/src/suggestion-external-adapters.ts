@@ -553,14 +553,20 @@ function buildDraft(raw: Record<string, unknown>, defaultKind: SuggestionDraftKi
   return { kind, ...(visual_preview ? { visual_preview } : {}), affected_artifacts, verification_plan, falsification_criterion };
 }
 
-function resolveIds(raw: Record<string, unknown>, prefix: string, fingerprintSeed: string): { proposalId: string; fingerprint: string } {
+function resolveIds(
+  raw: Record<string, unknown>,
+  prefix: string,
+  fingerprintSeed: string,
+  proposalSeed: unknown,
+): { proposalId: string; fingerprint: string } {
   const fpHash = sha16(`${prefix}:${fingerprintSeed}`);
   const fingerprint = raw.fingerprint !== undefined
     ? (typeof raw.fingerprint === 'string' && isSafeCoreId(raw.fingerprint) ? raw.fingerprint : fail('invalid_schema', 'fingerprint must be a safe Core identifier'))
     : `fp_${prefix}_${fpHash}`;
+  const propHash = sha16(`${fingerprint}:${JSON.stringify(proposalSeed)}`);
   const proposalId = raw.proposal_id !== undefined
     ? (typeof raw.proposal_id === 'string' && isSafeCoreId(raw.proposal_id) ? raw.proposal_id : fail('invalid_schema', 'proposal_id must be a safe Core identifier'))
-    : `sug_${prefix}_${fpHash}`;
+    : `sug_${prefix}_${propHash}`;
   return { proposalId, fingerprint };
 }
 
@@ -591,7 +597,6 @@ export function normalizeOssTeardownDigest(
   const proposedSolution = requiredCleanText(raw, 'proposed_solution', 500);
   const targetLayer = raw.target_layer !== undefined ? literalOf(raw.target_layer, SUGGESTION_TARGET_LAYERS, 'target_layer') : 'product_capability';
   const evidenceLevel: SuggestionEvidenceLevel = raw.verified_against_repo === true ? 'verified' : 'teardown';
-  const { proposalId, fingerprint } = resolveIds(raw, 'oss', `${canonicalSeedKey(referenceId)}:${canonicalSeedKey(mechanismKey)}`);
   const fallbackPreview: SuggestionVisualPreview = {
     format: 'before_after_spec',
     title: `${referenceId} mechanism comparison`,
@@ -599,11 +604,18 @@ export function normalizeOssTeardownDigest(
   };
   const draft = buildDraft(raw, 'hybrid', fallbackPreview);
   const inspectedUnits = optionalPositiveInt(raw.inspected_artifacts_count, 'inspected_artifacts_count') ?? draft.affected_artifacts.length;
+  const redactedEvidence = buildEvidenceList(raw.evidence, problemSummary);
+  const { proposalId, fingerprint } = resolveIds(
+    raw,
+    'oss',
+    `${canonicalSeedKey(referenceId)}:${canonicalSeedKey(mechanismKey)}`,
+    { observedWindow, evidenceLevel, inspectedUnits, title, problemSummary, rootCause, proposedSolution, targetLayer, draft, redactedEvidence },
+  );
   return {
     observation: {
       source_kind: 'oss_teardown', fingerprint, observed_window: observedWindow,
       sample_denominator: { sample_size: inspectedUnits, sample_unit: 'inspected_artifacts' },
-      redacted_evidence: buildEvidenceList(raw.evidence, problemSummary),
+      redacted_evidence: redactedEvidence,
     },
     candidate: {
       proposal_id: proposalId, goal_id: goalId, fingerprint, source_kind: 'oss_teardown', evidence_level: evidenceLevel,
@@ -637,13 +649,22 @@ export function normalizeCommunityFeedbackDigest(
   const proposedSolution = requiredCleanText(raw, 'proposed_solution', 500);
   const targetLayer = raw.target_layer !== undefined ? literalOf(raw.target_layer, SUGGESTION_TARGET_LAYERS, 'target_layer') : 'root_cause_fix';
   const evidenceLevel: SuggestionEvidenceLevel = raw.reproduced_locally === true ? 'observed' : 'community';
-  const { proposalId, fingerprint } = resolveIds(raw, 'community', canonicalSeedKey(topicKey));
   const draft = buildDraft(raw, 'artifact_draft');
+  const redactedEvidence = buildEvidenceList(raw.evidence, problemSummary);
+  const { proposalId, fingerprint } = resolveIds(
+    raw,
+    'community',
+    canonicalSeedKey(topicKey),
+    {
+      observedWindow, evidenceLevel, frequencyCount, totalItems,
+      sampleHumanTurns: sampleHumanTurns ?? null, title, problemSummary, rootCause, proposedSolution, targetLayer, draft, redactedEvidence,
+    },
+  );
   return {
     observation: {
       source_kind: 'community', fingerprint, observed_window: observedWindow,
       sample_denominator: { sample_size: totalItems, sample_unit: 'feedback_items', ...(sampleHumanTurns !== undefined ? { sample_human_turns: sampleHumanTurns } : {}) },
-      redacted_evidence: buildEvidenceList(raw.evidence, problemSummary),
+      redacted_evidence: redactedEvidence,
     },
     candidate: {
       proposal_id: proposalId, goal_id: goalId, fingerprint, source_kind: 'community', evidence_level: evidenceLevel,
@@ -694,18 +715,28 @@ export function normalizeMetricAnomalyDigest(
   );
   const proposedSolution = requiredCleanText(raw, 'proposed_solution', 500);
   const targetLayer = raw.target_layer !== undefined ? literalOf(raw.target_layer, SUGGESTION_TARGET_LAYERS, 'target_layer') : 'root_cause_fix';
-  const { proposalId, fingerprint } = resolveIds(raw, 'metric', canonicalSeedKey(metricKey));
   const fallbackPreview: SuggestionVisualPreview = {
     format: 'before_after_spec',
     title: `${metricKey} regression delta`,
     payload: sanitizeExternalEvidenceText(`Baseline: ${baseline}${unit} | Observed: ${observed}${unit} (${direction}, n=${sampleCount}) -> Target fix: ${proposedSolution}`, 1200),
   };
   const draft = buildDraft(raw, 'hybrid', fallbackPreview);
+  const redactedEvidence = buildEvidenceList(raw.evidence, problemSummary);
+  const { proposalId, fingerprint } = resolveIds(
+    raw,
+    'metric',
+    canonicalSeedKey(metricKey),
+    {
+      observedWindow, baseline, observed, direction, unit, sampleCount,
+      frequencyCount: frequencyCount ?? null, sampleHumanTurns: sampleHumanTurns ?? null,
+      title, problemSummary, rootCause, proposedSolution, targetLayer, draft, redactedEvidence,
+    },
+  );
   return {
     observation: {
       source_kind: 'metric', fingerprint, observed_window: observedWindow,
       sample_denominator: { sample_size: sampleCount, sample_unit: 'metric_samples', ...(sampleHumanTurns !== undefined ? { sample_human_turns: sampleHumanTurns } : {}) },
-      redacted_evidence: buildEvidenceList(raw.evidence, problemSummary),
+      redacted_evidence: redactedEvidence,
     },
     candidate: {
       proposal_id: proposalId, goal_id: goalId, fingerprint, source_kind: 'metric', evidence_level: 'verified',
@@ -739,13 +770,19 @@ export function normalizeDocRegistryGapDigest(
   const resolvedLayer: SuggestionTargetLayer = raw.target_layer !== undefined
     ? literalOf(raw.target_layer, SUGGESTION_TARGET_LAYERS, 'target_layer')
     : (sourceKind === 'acceptance' ? 'automated_check' : 'lesson_or_rule');
-  const { proposalId, fingerprint } = resolveIds(raw, sourceKind === 'acceptance' ? 'accept' : 'doc', `${canonicalSeedKey(docId)}:${canonicalSeedKey(clauseId)}`);
   const draft = buildDraft(raw, 'artifact_draft');
+  const redactedEvidence = buildEvidenceList(raw.evidence, problemSummary);
+  const { proposalId, fingerprint } = resolveIds(
+    raw,
+    sourceKind === 'acceptance' ? 'accept' : 'doc',
+    `${canonicalSeedKey(docId)}:${canonicalSeedKey(clauseId)}`,
+    { sourceKind, observedWindow, checkedClauses, title, problemSummary, rootCause, proposedSolution, targetLayer: resolvedLayer, draft, redactedEvidence },
+  );
   return {
     observation: {
       source_kind: sourceKind, fingerprint, observed_window: observedWindow,
       sample_denominator: { sample_size: checkedClauses, sample_unit: 'checked_clauses' },
-      redacted_evidence: buildEvidenceList(raw.evidence, problemSummary),
+      redacted_evidence: redactedEvidence,
     },
     candidate: {
       proposal_id: proposalId, goal_id: goalId, fingerprint, source_kind: sourceKind, evidence_level: 'verified',
