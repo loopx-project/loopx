@@ -852,6 +852,12 @@ def execute_turn_run_once(
                     prior_launch_decision = current
             return launch
 
+        def bind_todo_dispatch() -> None:
+            from ..control_plane.effect_program import SettlementBindingKind
+
+            if settlement_identity.binding_kind == SettlementBindingKind.TODO:
+                bind_heartbeat_settlement_receipt(host_dispatch_turn_key=transaction["turn_key"])
+
         wiring = resolve_turn_execution_wiring(
             args=args,
             payload=payload,
@@ -934,6 +940,7 @@ def execute_turn_run_once(
             ) if args.execute else None),
             admit_start=wiring.admit_managed_start if args.execute else None,
             confirm_start=wiring.confirm_managed_start if args.execute else None,
+            bind_dispatch=bind_todo_dispatch if args.host in {"generic-cli", "codex-cli"} else None,
             goal_admission=goal_admission,
             host_launch_guard=(partial(
                 goal_admission.with_launch_decision(current_launch_decision).launch_lifetime,
