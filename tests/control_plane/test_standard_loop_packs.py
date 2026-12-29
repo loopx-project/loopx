@@ -181,19 +181,26 @@ def test_standard_loop_pack_runner_rejects_unknown_pack() -> None:
     assert rejected.returncode != 0
 
 
-def test_standard_loop_pack_runner_rejects_conflicting_flags_and_authority_escalation(
-    tmp_path: Path,
-) -> None:
-    valid_manifest = PACKS_ROOT / "issue-fix" / "manifest.json"
+def test_empty_manifest_does_not_select_the_default_workflows() -> None:
+    result = subprocess.run(
+        [sys.executable, str(RUNNER), "--manifest", "", "--format", "json"],
+        cwd=REPO_ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is False and payload["validate_only"] is True
+    (record,) = payload["packs"]
+    assert record["slug"] == "custom" and record["stage"] == "manifest_read"
+    assert not record.get("smoke_executed") and "receipt_digest" not in record
+
+
+@pytest.mark.parametrize("manifest", ["", str(PACKS_ROOT / "issue-fix" / "manifest.json")])
+def test_manifest_conflicts_with_explicit_pack(manifest: str) -> None:
     conflict_proc = subprocess.run(
-        [
-            sys.executable,
-            str(RUNNER),
-            "--manifest",
-            str(valid_manifest),
-            "--pack",
-            "issue-fix",
-        ],
+        [sys.executable, str(RUNNER), "--manifest", manifest, "--pack", "issue-fix"],
         cwd=REPO_ROOT,
         text=True,
         capture_output=True,
@@ -202,6 +209,9 @@ def test_standard_loop_pack_runner_rejects_conflicting_flags_and_authority_escal
     assert conflict_proc.returncode == 2
     assert "--manifest cannot be combined with --pack" in conflict_proc.stderr
 
+
+def test_standard_loop_pack_runner_rejects_authority_escalation(tmp_path: Path) -> None:
+    valid_manifest = PACKS_ROOT / "issue-fix" / "manifest.json"
     escalating = json.loads(valid_manifest.read_text(encoding="utf-8"))
     escalating["authority_policy"]["grants_merge_authority"] = True
     escalating_path = tmp_path / "escalating.json"

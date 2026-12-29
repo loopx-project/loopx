@@ -372,7 +372,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Output format (default: text).",
     )
     args = parser.parse_args(argv)
-    if args.manifest and args.pack is not None:
+    if args.manifest is not None and args.pack is not None:
         parser.error("--manifest cannot be combined with --pack")
     if args.pack is None:
         args.pack = "all"
@@ -385,7 +385,7 @@ def main(argv: list[str] | None = None) -> int:
     observation_mode = (
         "live_host_probe" if live_byoc else "synthetic_offline_preview"
     )
-    if args.manifest:
+    if args.manifest is not None:
         results = [
             verify_manifest_file(
                 Path(args.manifest).expanduser(),
