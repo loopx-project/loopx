@@ -450,12 +450,16 @@ def release_branch(root: Path, identity: ReleaseIdentity, repo: str, *,
         rows = json.loads(gh("api", f"repos/{repo}/git/matching-refs/{branch}"))
         return next((row["object"]["sha"] for row in rows if row["ref"] == ref), None)
 
+    def remote_commit(name: str) -> str:
+        sha = gh("api", f"repos/{repo}/git/ref/heads/{name}", "--jq", ".object.sha").decode().strip()
+        if not re.fullmatch("[0-9a-f]{40}", sha):
+            raise ReleaseArtifactError(f"missing {name} commit")
+        return sha
+
     head = git("rev-parse", "HEAD")
     if freeze is not None and freeze != head:
         raise ReleaseArtifactError("freeze requires the full checked-out commit")
-    main = gh("api", f"repos/{repo}/git/ref/heads/main", "--jq", ".object.sha").decode().strip()
-    if not re.fullmatch("[0-9a-f]{40}", main):
-        raise ReleaseArtifactError("missing main commit")
+    main = remote_commit("main")
     # Main can advance after checkout. Fetch only its observed object, never pull it.
     if subprocess.run(["git", "cat-file", "-e", main + "^{commit}"], cwd=root,
                       stderr=subprocess.DEVNULL).returncode:
@@ -464,6 +468,9 @@ def release_branch(root: Path, identity: ReleaseIdentity, repo: str, *,
     if selected is None and freeze is not None:
         if git("merge-base", head, main) != head or git("status", "--porcelain"):
             raise ReleaseArtifactError("freeze requires a clean commit already on main")
+        stable = remote_commit("stable")
+        if subprocess.run(["git", "merge-base", "--is-ancestor", stable, head], cwd=root).returncode:
+            raise ReleaseArtifactError(f"freeze requires stable {stable} in the history of {head}")
         # Create only. A concurrent creator wins. Read back before retrying a failed push.
         gh("api", "--method", "POST", f"repos/{repo}/git/refs", "-f", f"ref={ref}", "-f", f"sha={head}")
         selected = tip()
