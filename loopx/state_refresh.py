@@ -370,6 +370,7 @@ def _build_state_refresh_output_projections(
 @effect_runtime_request_scope()
 def refresh_state_run(
     *,
+    _publication_binding: object | None = None,
     registry_path: Path,
     runtime_root_override: str | None,
     goal_id: str,
@@ -415,6 +416,9 @@ def refresh_state_run(
     staged_replan_successor_spec: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Validate, qualify, and persist (or preview) one ``refresh-state`` run."""
+    from .control_plane.goals.turn_publication import require_publication_binding
+
+    require_publication_binding(_publication_binding)
     safe_goal_id = validate_goal_id_path_segment(goal_id)
     if goal_acceptance_preview is not None and not dry_run:
         raise ValueError("prospective acceptance facts are valid only for dry-run planning")

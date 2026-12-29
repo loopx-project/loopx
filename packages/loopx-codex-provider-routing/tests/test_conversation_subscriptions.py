@@ -191,3 +191,49 @@ def test_saved_pin_waits_only_for_one_active_observation(tmp_path, monkeypatch, 
             with pytest.raises(native_host.HostError if outcome == "revoked" else BlockingIOError):
                 resume()
             assert not reads
+
+
+@pytest.mark.parametrize("case", ["busy", "timeout", "persistent", "replaced", "revoked", "refresh"])
+def test_pinned_login_rechecks_only_transient_reads(tmp_path, monkeypatch, case):
+    import subprocess
+
+    from loopx_codex_provider_routing import native
+
+    home = tmp_path / "native"
+    owner = NativeAccounts(tmp_path / "state", clock=lambda: 100)
+    owner.root.mkdir(parents=True, mode=0o700)
+    state = owner._load()
+    state.update(policy={"enabled": True, "slots": ["first"]}, adapter={"profile": {"home": str(home)}},
+                 action="ready", accounts=[{"slot": "first", "availability": "available", "observed_at": 90}])
+    atomic(owner.path, state)
+    account = SimpleNamespace(read_private=lambda _: b"synthetic", identity=lambda _: "a" * 64,
+                              auth_kind=lambda _: "subscription")
+    manager = SimpleNamespace(lock=lambda **kw: contextlib.nullcontext(), auth="active", slot=lambda name: name)
+    host = SimpleNamespace(manager=manager, accounts=account)
+    monkeypatch.setattr(native_host, "NativeHost", lambda *args, **kwargs: host)
+    monkeypatch.setattr(native_host, "model_login", lambda _: {"chatgptAccountId": "first"})
+    calls = []
+
+    def route(*args):
+        calls.append(len(calls))
+        if len(calls) == 2:
+            if case == "revoked":
+                raise native_host.HostError("subscription_unavailable")
+            if case == "replaced":
+                account.identity = lambda _: "b" * 64
+            if case == "timeout":
+                raise subprocess.TimeoutExpired("policy", 10)
+            raise BlockingIOError()
+        if case == "persistent" and len(calls) > 2:
+            raise BlockingIOError()
+        return {"slots": ["first"]}, "first"
+
+    monkeypatch.setattr(owner, "_conversation_slots", route)
+    pin = owner.conversation_subscription(codex_home=home, slot="first", account_ref="a" * 64)
+    if case in ("busy", "timeout"):
+        assert pin.read()["chatgptAccountId"] == "first"
+    else:
+        expected = native_host.HostError if case in ("replaced", "revoked") else BlockingIOError
+        with pytest.raises(expected):
+            pin.read(refresh=case == "refresh")
+    assert len(calls) == (2 if case in ("revoked", "refresh") else 3)
