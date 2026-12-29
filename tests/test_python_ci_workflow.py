@@ -338,7 +338,7 @@ def test_presentation_exemption_retains_real_frontend_checks_and_force_full() ->
     assert "workflow_dispatch:" in WORKFLOW
     assert "--force-full" in WORKFLOW
     assert "impact-shadow" not in WORKFLOW
-    assert "matrix:\n        shard: [1, 2, 3, 4, 5, 6]" in WORKFLOW
+    assert "matrix:\n        shard: [1, 2, 3, 4, 5, 6, 7, 8]" in WORKFLOW
 
 
 def test_windows_lane_rebuilds_the_frontend_without_a_usable_python3() -> None:
@@ -478,7 +478,7 @@ def test_six_shards_execute_each_test_once_and_merge_portable_coverage(
     )
     (foreign_package / "foreign_only.py").write_text("value = 3\n", encoding="utf-8")
     seen: list[set[str]] = []
-    for shard in (1, 2, 3, 4, 5, 6):
+    for shard in range(1, 9):
         root = tmp_path / f"checkout-{shard}"
         package = root / "loopx"
         package.mkdir(parents=True)
@@ -504,7 +504,9 @@ def test_six_shards_execute_each_test_once_and_merge_portable_coverage(
             "def test_second_one():\n    assert second() == 2\n"
             "def test_second_two():\n    assert second() == 2\n"
             "def test_first_three():\n    assert first() == 1\n"
-            "def test_second_three():\n    assert second() == 2\n",
+            "def test_second_three():\n    assert second() == 2\n"
+            "def test_first_four():\n    assert first() == 1\n"
+            "def test_second_four():\n    assert second() == 2\n",
             encoding="utf-8",
         )
         (root / "pyproject.toml").write_text(
@@ -537,8 +539,8 @@ def test_six_shards_execute_each_test_once_and_merge_portable_coverage(
         (root / ".coverage").rename(destination / ".coverage")
 
     assert all(seen)
-    assert sum(map(len, seen)) == len(set.union(*seen)) == 6
-    assert set.union(*seen) == {"test_first_one", "test_first_two", "test_second_one", "test_second_two", "test_first_three", "test_second_three"}
+    assert sum(map(len, seen)) == len(set.union(*seen)) == 8
+    assert set.union(*seen) == {"test_first_one", "test_first_two", "test_second_one", "test_second_two", "test_first_three", "test_second_three", "test_first_four", "test_second_four"}
     foreign_checkout.rename(tmp_path / "unmounted-checkout")
     # Reuse the real aggregate shell commands, with a 100% synthetic oracle.
     step = WORKFLOW.split("name: Combine complete coverage", 1)[1]
@@ -547,7 +549,7 @@ def test_six_shards_execute_each_test_once_and_merge_portable_coverage(
     script = script.replace("--fail-under=19.6", "--fail-under=100")
     root = tmp_path / "checkout-1"
     (tmp_path / "coverage-shards").rename(root / "coverage-shards")
-    for shard in (1, 2, 3, 4, 5, 6):
+    for shard in range(1, 9):
         data = root / "coverage-shards" / f"python-coverage-{shard}" / ".coverage"
         held = data.with_name("held")
         data.rename(held)
@@ -577,7 +579,7 @@ def test_six_shards_execute_each_test_once_and_merge_portable_coverage(
         capture_output=True, check=False,
     )
     assert missing.returncode != 0
-    assert re.search(r"shard: \[1, 2, 3, 4, 5, 6\]", WORKFLOW)
+    assert re.search(r"shard: \[1, 2, 3, 4, 5, 6, 7, 8\]", WORKFLOW)
     assert "include-hidden-files: true" in WORKFLOW
     assert "--cov-fail-under" not in template
 
@@ -594,12 +596,12 @@ def test_shard_names_failed_cases_before_the_remaining_tests_finish(tmp_path: Pa
     (tmp_path / "test_subject.py").write_text(
         "from pathlib import Path\nimport time\nimport pytest\n"
         "from ci_subject import value\n"
-        "@pytest.mark.parametrize('case', range(8))\n"
+        "@pytest.mark.parametrize('case', range(16))\n"
         "def test_outcome(case):\n"
-        "    if case < 4:\n        assert value(case) < 0, 'synthetic failure'\n"
+        "    if case == 0:\n        assert value(case) < 0, 'synthetic failure'\n"
         "    Path('waiting').touch()\n"
         "    while not Path('release').exists():\n        time.sleep(0.01)\n"
-        "    assert value(case) >= 4\n",
+        "    assert value(case) >= 1\n",
     )
     env = {
         key: value for key, value in os.environ.items()
@@ -662,7 +664,7 @@ def test_python_shards_use_three_workers_and_preserve_deadline_diagnostics() -> 
     assert pytest_args[pytest_args.index("-p") + 1] == "scripts.ci.pytest_timing"
     assert pytest_args[pytest_args.index("--ci-stall-after") + 1] == "120"
     assert pytest_args[pytest_args.index("--ci-diagnostics-file") + 1] == "ci-shard-diagnostics.json"
-    assert pytest_args[pytest_args.index("--splits") + 1] == "6"
+    assert pytest_args[pytest_args.index("--splits") + 1] == "8"
     group_idx = pytest_args.index("--group")
     assert pytest_args[group_idx + 1 : group_idx + 4] == ["${{", "matrix.shard", "}}"]
     assert "--junitxml=junit.xml" in pytest_args

@@ -174,9 +174,13 @@ function poll(existing: JsonObject, observation: JsonObject, reactivate: boolean
   }
   const target = requestedTarget || existingTarget;
   const cadence = text(observation.cadence || existing.cadence);
-  const due = planMonitorSchedule(generatedAt, cadence, observation.next_due_at).next_due_at;
-  if (!material && !due) throw new EffectRuntimeRequestError(
+  const scheduledDue = planMonitorSchedule(generatedAt, cadence, observation.next_due_at).next_due_at;
+  if (!material && !scheduledDue) throw new EffectRuntimeRequestError(
     "unchanged monitor todo writeback requires --next-due-at or a parseable cadence such as 30m/2h/1d");
+  // An early material poll keeps the one-time wakeup. Its receipt and retry
+  // must see the retained deadline even though the patch omits that field.
+  const previousDue = !scheduledDue && !cadence ? timestampOrNull(existing.next_due_at) : null;
+  const effectiveDue = previousDue !== null && previousDue > observedAt ? text(existing.next_due_at) : scheduledDue;
   const effectId = text(observation.monitor_effect_id);
   const previousEffect = text(existing.monitor_effect_id);
   const previousGeneration = counter(existing.material_change_generation);
@@ -185,7 +189,7 @@ function poll(existing: JsonObject, observation: JsonObject, reactivate: boolean
   if (replay) {
     const facts = {result_hash: resultHash, material_change: String(material),
       material_change_scope: scope ?? "", last_checked_at: generatedAt,
-      target_key: target, cadence, next_due_at: due || ""};
+      target_key: target, cadence, next_due_at: effectiveDue ?? ""};
     const conflicts = Object.entries(facts).filter(([key, expected]) => text(existing[key]) !== expected).map(([key]) => key);
     if (conflicts.length) throw new EffectRuntimeRequestError(
       `monitor effect identity is already bound to different observation fields: ${conflicts.join(", ")}`);
@@ -231,13 +235,8 @@ function poll(existing: JsonObject, observation: JsonObject, reactivate: boolean
     if (effectId) metadata.monitor_effect_id = effectId;
     if (target) metadata.target_key = target;
     if (cadence) metadata.cadence = cadence;
-    if (due) metadata.next_due_at = due;
-    else if (!cadence) {
-      // A material result can consume a one-time wakeup. Omission in the
-      // metadata patch would leave the old deadline due on every later Turn.
-      const previousDue = timestampOrNull(existing.next_due_at);
-      if (previousDue !== null && previousDue <= observedAt) metadata.next_due_at = null;
-    }
+    if (scheduledDue) metadata.next_due_at = scheduledDue;
+    else if (previousDue !== null && previousDue <= observedAt) metadata.next_due_at = null;
   }
   return {metadata, transition: {monitor_effect_id: effectId || null, provider_replayed: replay,
     result_hash: resultHash, material_change: material, material_change_applied: advances,
@@ -246,7 +245,7 @@ function poll(existing: JsonObject, observation: JsonObject, reactivate: boolean
       material_change_scope: scope,
       scoped_material_change_generation: scoped.scope_generation,
     }),
-    target_key: target || null, cadence: cadence || null, next_due_at: due}};
+    target_key: target || null, cadence: cadence || null, next_due_at: effectiveDue}};
 }
 
 export interface MonitorMetadataPlan extends JsonObject {

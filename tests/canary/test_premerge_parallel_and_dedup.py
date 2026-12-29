@@ -725,6 +725,21 @@ def test_premerge_parallel_and_serial_preserve_tracked_write_block_alongside_inh
         assert payload["validation_summary"]["advisory_failure_count"] == 2
 
 
+def test_full_public_preserves_smoke_assertions_under_ambient_optimization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PYTHONOPTIMIZE", "1")
+    examples = tmp_path / "examples"
+    examples.mkdir()
+    (examples / "offline-smoke.py").write_text("assert False, 'missing receipt'\n", encoding="utf-8")
+
+    result = build_canary_smoke_suite_run(suite="full-public", repo_root=tmp_path)
+    assert result["ok"] is False
+    check, = result["selected_checks"]
+    assert check["status"] == "failed"
+    assert "AssertionError: missing receipt" in check["stderr_tail"]
+
+
 def test_full_public_isolates_timed_checks_and_keeps_receipts_in_inventory_order(tmp_path: Path) -> None:
     timed = {
         "benchmark-dual-model-microbench-smoke.py",

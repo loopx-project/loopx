@@ -14,8 +14,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # Suppress collection before imports and in inherited test subprocesses.
 # Telemetry transport tests explicitly opt in against disposable collectors.
 os.environ["LOOPX_USAGE_PING"] = "0"
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+# The checkout can already occur after a managed release in PYTHONPATH.
+sys.path[:] = [str(REPO_ROOT), *(entry for entry in sys.path if entry != str(REPO_ROOT))]
 
 import pytest  # noqa: E402
 from _pytest.junitxml import xml_key  # noqa: E402
@@ -130,6 +130,14 @@ def pytest_configure(config):
     config.stash[_TEMP_RETENTION] = config.getini(_TEMP_RETENTION_INI) if explicit_policy else "failed"
     config.stash[_CASE_SEQUENCE] = {}
     config.stash[_CLEANUP_FAILURES] = []
+
+
+@pytest.fixture(scope="session")
+def staged_core(tmp_path_factory):
+    """Read-only source shared by package boundary checks in this pytest run."""
+    from tests.test_core_distribution import _prepare_module
+
+    return _prepare_module().prepare_core_source(tmp_path_factory.mktemp("core") / "source")
 
 
 @pytest.fixture

@@ -2357,7 +2357,7 @@ def test_codex_cli_reaps_descendants_after_result_or_timeout(
         monkeypatch.setenv("FAKE_CODEX_SLEEP", "30")
     try:
         kwargs = dict(runtime_root=tmp_path / "runtime", project=tmp_path,
-                      codex_bin=str(executable), timeout_seconds=1 if timeout else 5)
+                      codex_bin=str(executable), timeout_seconds=3 if timeout else 5)
         if timeout:
             with pytest.raises(BuiltInHostError, match="codex_cli_timeout"):
                 run_codex_cli_host(_request(), **kwargs)

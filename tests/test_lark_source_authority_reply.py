@@ -137,10 +137,9 @@ def test_successful_preflight_cannot_authorize_a_send_after_authority_changes(
     assert not record["deliveries"]["admission"].get("started")
 
 
-@pytest.mark.parametrize("change", ["app", "bot", "owner", "revoke", "root", "sender", "chat", "parent", "thread",
-    "recall", "recall-root"])
-def test_current_source_denial_never_becomes_a_send_or_receipt_intent(completed_group_stop, change):  # noqa: F811
-    _, provider, transport, root, event, record = completed_group_stop
+@pytest.mark.parametrize("change", ["app", "bot", "owner", "revoke"])
+def test_current_source_denial_checks_current_app_grant(completed_group_stop, change):  # noqa: F811
+    _, provider, transport, _, _, record = completed_group_stop
     transport._inbox(record)
     if change == "app":
         provider.profile_apps["notes-app"] = "cli_other"
@@ -151,25 +150,50 @@ def test_current_source_denial_never_becomes_a_send_or_receipt_intent(completed_
         provider.owner_ready = False
         assert _deliver(transport, record)
         return
-    elif change == "revoke":
-        transport.bindings.disconnect(record["binding_id"], expected_revision=transport.bindings.read()["revision"])
-    elif change == "root":
-        provider.messages[root["message_id"]]["mentions"] = []
-    elif change in {"recall", "recall-root"}:
-        recalled = root if change == "recall-root" else event
-        provider.messages[recalled["message_id"]]["deleted"] = True
     else:
-        field, value = {"sender": ("sender", {"id": "ou_other", "sender_type": "user"}),
-            "chat": ("chat_id", "oc_other"), "parent": ("parent_id", "om_other"),
-            "thread": ("thread_id", "omt_other")}[change]
-        provider.messages[event["message_id"]][field] = value
+        transport.bindings.disconnect(record["binding_id"], expected_revision=transport.bindings.read()["revision"])
     assert not _deliver(transport, record)
     assert not provider.writes and not provider.reaction_creates
     assert not record["deliveries"]["admission"].get("started")
-    if change in {"root", "sender", "chat", "parent", "thread", "recall", "recall-root"}:
-        # A verified App with a changed source is not an App-name mismatch.
-        # Keeping that distinction also avoids an unrelated metadata refresh.
-        assert record["deliveries"]["admission"]["blocker"] == "lark_inbox_reply_sender_not_in_configured_chat"
+
+
+def test_current_source_denial_never_becomes_a_send_or_receipt_intent(
+    completed_group_stop, monkeypatch, subtests,  # noqa: F811
+):
+    _, provider, transport, root, event, record = completed_group_stop
+    transport._inbox(record)
+    path = transport.root / f"{record['request_ref']}.json"
+    # Reuse only the completed stop. Each denial writes its own blocker, so
+    # start each probe with the same pristine outbox on disk and in memory.
+    pristine = path.read_bytes()
+    for source, field, value in (
+        (root, "mentions", []),
+        (root, "deleted", True),
+        (event, "deleted", True),
+        (event, "sender", {"id": "ou_other", "sender_type": "user"}),
+        (event, "chat_id", "oc_other"),
+        (event, "parent_id", "om_other"),
+        (event, "thread_id", "omt_other"),
+        (event, "root_id", "om_other"),
+        (event, "msg_type", "image"),
+        (root, "sender", {"id": "ou_other", "sender_type": "app"}),
+        (root, "parent_id", "om_other"),
+        (root, "chat_id", "oc_other"),
+    ):
+        with subtests.test(message=source["message_id"], field=field), monkeypatch.context() as patch:
+            path.write_bytes(pristine)
+            candidate = json.loads(pristine)
+            assert transport._source_verified(candidate)
+            patch.setitem(provider.messages[source["message_id"]], field, value)
+            assert not _deliver(transport, candidate)
+            phase = json.loads(path.read_bytes())["deliveries"]["admission"]
+            assert phase == candidate["deliveries"]["admission"]
+            assert not phase.get("started") and not phase.get("attempt") and not phase["verified"]
+            # Changed evidence must not masquerade as an App-name mismatch.
+            assert phase["blocker"] == "lark_inbox_reply_sender_not_in_configured_chat"
+        # An unexpected effect contaminates the shared provider. Stop here
+        # rather than reporting the same write against subsequent fields.
+        assert not provider.writes and not provider.reaction_creates, (source["message_id"], field)
 
 
 def test_ordinary_source_read_must_join_before_late_revocation_can_authorize_a_send(fast_ordinary, monkeypatch):  # noqa: F811
@@ -207,14 +231,17 @@ def test_ordinary_source_read_must_join_before_late_revocation_can_authorize_a_s
         runtime.close()
 
 
-@pytest.mark.parametrize("field", ["profile", "chat", "message"])
-def test_a_foreign_inbox_route_cannot_borrow_the_original_source_proof(completed_group_stop, field):  # noqa: F811
+def test_a_foreign_inbox_route_cannot_borrow_the_original_source_proof(completed_group_stop, subtests):  # noqa: F811
     _, provider, transport, _, event, record = completed_group_stop
-    args = ["notes-app", event["chat_id"], event["message_id"]]
-    args[["profile", "chat", "message"].index(field)] = "foreign"
-    provider.calls.clear()
-    assert transport._source_authority(record, *args) == (None, False)
-    assert not provider.calls and not provider.writes
+    route = ["notes-app", event["chat_id"], event["message_id"]]
+    for index, field in enumerate(("profile", "chat", "message")):
+        with subtests.test(field=field):
+            args = route.copy()
+            args[index] = "foreign"
+            provider.calls.clear()
+            assert transport._source_authority(record, *args) == (None, False)
+            assert not provider.calls and not provider.writes
+    assert transport._source_authority(record, *route)[1] is True
 
 
 def test_legacy_membership_callback_keeps_its_own_sender_identity_gate(completed_group_stop):  # noqa: F811

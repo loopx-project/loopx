@@ -448,6 +448,7 @@ class NativeAccounts:
                 native = self.transport(state["adapter"], "status")
                 state.update(native=native, policy={**state["policy"], "slots": native["slots"]},
                              revision=state["revision"] + 1)
+            observe_only = False
             try:
                 native = self.transport(state["adapter"], "status")
                 if expected_selection is not None and expected_selection != native["selection_revision"]:
@@ -493,18 +494,15 @@ class NativeAccounts:
                     return self._projection(state)
                 if native["current_login_matches"] is not True:
                     raise HostError("selection_changed")
-                # A paused effect must still notice the native owner's later
-                # selection. Otherwise a manual change leaves the observer
-                # permanently attached to the account that failed shutdown.
-                # Only status/readback runs while paused; unchanged selection
-                # must not retry usage refresh, client shutdown or switching.
+                # A changed desktop process fences shutdown, not the account
+                # owner's usage observations. Never retry the switch while held.
                 if state.get("failure_count", 0) >= 3 and not refresh and not manual_slot:
-                    if state.get("code") != "other_clients_busy":
+                    if state.get("code") == "other_clients_busy":
+                        state["failure_count"] = 0  # Legacy busy pause. The host now preflights owners.
+                    elif state.get("code") == "client_changed" and not state.get("intent"):
+                        observe_only = True
+                    else:
                         return self._projection(state)
-                    # Legacy busy pauses are safe to recheck: the native host
-                    # now resolves remaining owners BEFORE any client quit.
-                    # A released blocker must not require a manual account swap.
-                    state["failure_count"] = 0
                 # Inspect the active account even when it is not an authorized
                 # destination. Candidates stay strictly inside the allowlist.
                 slots = list(dict.fromkeys([native["active_slot"], *state["policy"]["slots"]]))
@@ -517,7 +515,7 @@ class NativeAccounts:
                 observed = self.transport(state["adapter"], "observe", slots=slots,
                                           expected_revision=native["selection_revision"], auth_failures=failures)
                 api = None
-                if state["policy"].get("api_fallback") or native.get("api_slot"):
+                if not observe_only and (state["policy"].get("api_fallback") or native.get("api_slot")):
                     # External observation can outlive a key's eligibility.
                     # Sample candidates afterwards, before the typed decision.
                     ready = bool(state["policy"].get("api_fallback") and native.get("api_fallback_supported")
@@ -531,7 +529,12 @@ class NativeAccounts:
                                    **({"api": api} if api else {}),
                                    **({"manual_slot": manual_slot} if manual_slot else {})})
                 state.update(observations=observed["observations"], accounts=decision["accounts"],
-                             last_checked_at=self.clock(), action=decision["action"], target=decision["target"],
+                             last_checked_at=self.clock())
+                if observe_only:
+                    state["retry_at"] = self.clock() + 60
+                    atomic(self.path, state)
+                    return self._projection(state)
+                state.update(action=decision["action"], target=decision["target"],
                              retry_at=decision["retry_at"] or self.clock() + 60, code=None)
                 if decision["action"] == "switch":
                     if not manual_slot and not self.switch_allowed():
@@ -572,6 +575,9 @@ class NativeAccounts:
                 if decision["action"] == "api_active" and api and api["ready"]:
                     self._prepare_api(state, native)
             except (HostError, OSError, ValueError, subprocess.SubprocessError) as error:
+                if observe_only:
+                    # No change to the suspended effect or observation timestamps.
+                    raise
                 code = error.code if isinstance(error, HostError) else "native_unavailable"
                 # Unrelated/remaining owners still require a safe-boundary wait.
                 # Other repeated failures stop automatic attempts until Refresh.

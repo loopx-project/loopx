@@ -125,6 +125,19 @@ test("a running legacy Turn requires its original authority and still sees Stop"
   const running = {profile_id: null, operation: "require_current", goal_id: "release",
     planned_running_authority_sha256: entry, authority};
   assert.deepEqual(decideFirstPartyHostRuntime(running), {kind: "legacy"});
+  const draft = {source_kind: "doc", freshness: "current", current_authority: false,
+    owner_status: "proposed", gate_status: "owner_review_pending"};
+  const appended = {...authority, running_authority_sha256: "b".repeat(64),
+    before_append_sha256: entry, added_materials: [draft]};
+  const check = (delta: object) => decideFirstPartyHostRuntime({...running, authority: {...appended, ...delta}});
+  assert.deepEqual(check({}), {kind: "legacy"});
+  assert.deepEqual(check({activation_state: "stopped"}), {kind: "reject", code: "goal_stopped"});
+  for (const delta of [{before_append_sha256: "f".repeat(64)}, {added_materials: null}, {added_materials: []},
+    ...[null, {}, {...draft, current_authority: true}, {...draft, freshness: "stale"},
+      {...draft, source_kind: "repo"}, {...draft, gate_status: "registered"}, {...draft, owner_status: "approved"}]
+      .map(row => ({added_materials: [draft, row]}))]) {
+    assert.deepEqual(check(delta), {kind: "reject", code: "stale_goal_authority"});
+  }
   assert.deepEqual(decideFirstPartyHostRuntime({
     ...running, authority: {...authority, running_authority_sha256: "b".repeat(64)},
   }), {kind: "reject", code: "stale_goal_authority"});

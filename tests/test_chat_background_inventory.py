@@ -99,3 +99,44 @@ def test_empty_frozen_candidate_set_does_not_query_native_thread(tmp_path, monke
     started = time.monotonic()
     assert session.background_turn_ids([]) == []
     assert calls == [] and time.monotonic() - started < .5
+
+
+def test_frozen_stop_rejects_wire_conflict_even_outside_candidates(tmp_path, monkeypatch):
+    session, turns, calls = inventory(tmp_path, monkeypatch, fault="wire-conflict")
+    with pytest.raises(CodexChatAgentError, match="conflicting command ownership"):
+        session.background_turn_ids(turns[:1])
+    assert not any(method.endswith("/terminate") for method, _ in calls)
+
+
+def test_only_process_exits_retire_wire_ownership_on_a_later_turn(tmp_path, monkeypatch):
+    session = CodexChatAgentSession(process=SimpleNamespace(poll=lambda: None),
+        messages=queue.Queue(), thread_id="original", work_dir=tmp_path)
+    starts = []
+
+    def write(packet):
+        assert packet["method"] == "turn/start"  # no startup inventory RPC
+        turn = f"turn-{len(starts)}"
+        starts.append(turn)
+        session.messages.put({"id": packet["id"], "result": {"turn": {"id": turn}}})
+        session.messages.put({"method": "item/completed", "params": {"threadId": "original",
+            "turnId": turn, "item": {"type": "agentMessage", "text": "Done."}}})
+        session.messages.put({"method": "turn/completed", "params": {"threadId": "original",
+            "turn": {"id": turn, "status": "completed"}}})
+
+    def complete(turn, command, exit_code):
+        session.messages.put({"method": "item/completed", "params": {"threadId": "original",
+            "turnId": turn, "item": {"type": "commandExecution", "id": command,
+                "status": "completed", "exitCode": exit_code, "completedAtMs": 100}}})
+
+    monkeypatch.setattr(session, "_write", write)
+    complete("turn-0", "running", None)
+    complete("turn-0", "unknown", False)
+    for i in range(24):
+        # Even an early exit observed during turn/start must block transport replay.
+        complete(f"turn-{i}", f"exited-{i}", 0)
+        session.send("Continue")
+        assert f"exited-{i}" in session._command_items[starts[-1]]
+        assert sum(map(len, session._command_items.values())) == 3
+    complete("turn-0", "running", 1)
+    session.send("Next")
+    assert session._command_items == {"turn-0": {"unknown"}}

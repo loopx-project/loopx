@@ -768,3 +768,98 @@ test('compactLive sets inner.inert when a live turn transitions from 0 steps to 
   await press(trigger());
   assert.equal(innerMock.inert, true);
 });
+
+test('readManagerWork and StoredTurnWork split pre/post steps around turn.steered without note bleed', async t => {
+  setLocale('zh');
+  localSession(t);
+  const events: ManagerEvent[] = [
+    { id: '1', kind: 'turn.started', payload: {} },
+    delta('Pre progress'),
+    work('pre-1', 'running'),
+    delta('Unattached pre-steer prose'),
+    { id: '2', kind: 'turn.steered', payload: { client_ingress_id: 'ing-1', message_id: 'steer-1' } },
+    work('post-1', 'completed'),
+    work('pre-1', 'completed'),
+    delta('Final answer'),
+  ];
+  t.mock.method(globalThis, 'fetch', async () => new Response(events.map(e => frame(e)).join('') + terminal()));
+  const replay = await readManagerWork(undefined, 'sess', 't-steer', new AbortController().signal);
+  assert.equal(replay.segments?.length, 2);
+  assert.deepEqual(replay.segments?.[0]?.steps.map(s => [s.id, s.note, s.state]), [
+    ['pre-1', 'Pre progress', 'completed'],
+  ]);
+  assert.deepEqual(replay.segments?.[1]?.steps.map(s => [s.id, s.note, s.state]), [
+    ['post-1', undefined, 'completed'],
+  ]);
+  assert.equal(replay.count, 2);
+
+  const history = [
+    { id: 'u1', role: 'user' as const, turnId: 't-steer', createdAt: null, text: 'Initial task' },
+    { id: 'steer-1', role: 'user' as const, turnId: 't-steer', createdAt: null, text: 'Also check mobile' },
+    { id: 'a1', role: 'agent' as const, turnId: 't-steer', createdAt: null, text: 'Final answer' },
+  ];
+  let ui!: ReactTestRenderer;
+  await act(async () => {
+    ui = create(storedTurnWork(history, 'tok', 'sess')(history[2]!)!);
+  });
+  t.after(() => act(async () => ui.unmount()));
+  await press(ui.root.findByProps({ 'data-stored-turn-work': 't-steer' }));
+  const serialized = JSON.stringify(ui.toJSON());
+  assert.match(serialized, /Pre progress.*已插入本轮.*Also check mobile.*已运行 1 条命令/);
+  assert.doesNotMatch(serialized, /Unattached pre-steer prose/);
+});
+
+test('readManagerWork preserves segment ownership for legacy phase-only history across turn.steered', async t => {
+  localSession(t);
+  const events: ManagerEvent[] = [
+    { id: '1', kind: 'turn.started', payload: {} },
+    { id: '2', kind: 'agent.phase', payload: { label: 'Before tool' } },
+    { id: '3', kind: 'turn.steered', payload: { client_ingress_id: 'ing-1', message_id: 'steer-1' } },
+    { id: '4', kind: 'agent.phase', payload: { label: 'After tool' } },
+    { id: '5', kind: 'manager.evidence_read', payload: { view: 'goal_status' } },
+  ];
+  t.mock.method(globalThis, 'fetch', async () => new Response(events.map(e => frame(e)).join('') + terminal()));
+  const replay = await readManagerWork(undefined, 'sess', 't-legacy-steer', new AbortController().signal);
+  assert.equal(replay.segments?.length, 2);
+  assert.deepEqual(replay.segments?.map(seg => seg.steps.length), [1, 2]);
+  assert.deepEqual(replay.segments?.[0]?.steps.map(s => [s.id, s.title]), [['phase-1', 'Before tool']]);
+  assert.deepEqual(replay.segments?.[1]?.steps.map(s => [s.id, s.title]), [
+    ['phase-2', 'After tool'],
+    ['phase-3', 'goal_status'],
+  ]);
+  assert.equal(replay.steps.length, 3);
+  assert.equal(replay.count, 3);
+});
+
+test('readManagerWork does not merge identically named legacy phases across a turn.steered boundary', async t => {
+  localSession(t);
+  const events: ManagerEvent[] = [
+    { id: '1', kind: 'turn.started', payload: {} },
+    { id: '2', kind: 'agent.phase', payload: { label: 'Working on task' } },
+    { id: '3', kind: 'agent.phase', payload: { label: 'Working on task' } },
+    { id: '4', kind: 'turn.steered', payload: { client_ingress_id: 'ing-1', message_id: 'steer-1' } },
+    { id: '5', kind: 'agent.phase', payload: { label: 'Working on task' } },
+    { id: '6', kind: 'agent.phase', payload: { label: 'Working on task' } },
+  ];
+  const flatEvents: ManagerEvent[] = [
+    { id: '1', kind: 'turn.started', payload: {} },
+    { id: '2', kind: 'agent.phase', payload: { label: 'Working on task' } },
+    { id: '3', kind: 'agent.phase', payload: { label: 'Working on task' } },
+  ];
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
+    const body = String(input).includes('t-legacy-flat') ? flatEvents : events;
+    return new Response(body.map(e => frame(e)).join('') + terminal());
+  });
+  const replay = await readManagerWork(undefined, 'sess', 't-legacy-same-label', new AbortController().signal);
+  assert.equal(replay.segments?.length, 2);
+  assert.deepEqual(replay.segments?.map(seg => seg.steps.length), [1, 1]);
+  assert.deepEqual(replay.segments?.[0]?.steps.map(s => [s.id, s.title, s.count]), [['phase-1', 'Working on task', 2]]);
+  assert.deepEqual(replay.segments?.[1]?.steps.map(s => [s.id, s.title, s.count]), [['phase-2', 'Working on task', 2]]);
+  assert.equal(replay.steps.length, 2);
+  assert.equal(replay.count, 2);
+
+  // Without turn.steered, adjacent same-label legacy phases keep collapsing into one flat unsegmented step.
+  const flat = await readManagerWork(undefined, 'sess', 't-legacy-flat', new AbortController().signal);
+  assert.equal(flat.segments, undefined);
+  assert.deepEqual(flat.steps.map(s => [s.id, s.title, s.count]), [['phase-1', 'Working on task', 2]]);
+});

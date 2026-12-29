@@ -541,6 +541,117 @@ def test_opening_retention_keeps_new_captures_and_their_sources(tmp_path, monkey
     assert json.loads(Path(offered["path"]).read_bytes()) == value
 
 
+def test_creator_honors_throttle_when_concurrent_opener_sweeps_first(tmp_path: Path) -> None:
+    """If another process sweeps and stamps the newly created marker before the creator acquires flock, the creator throttles."""
+    import os
+    import subprocess
+    import sys
+
+    if sys.platform == "win32":
+        pytest.skip("POSIX flock interleaving test")
+
+    root = tmp_path / "context-delivery"
+    root.mkdir(mode=0o700)
+    old = time.time() - 200_000.0
+    for idx in range(7):
+        _make_small_settled_capture(root, f"recovery-race-{idx:02d}", mtime=old + idx)
+
+    created_flag = tmp_path / "created.flag"
+    b_done_flag = tmp_path / "b_done.flag"
+    base_now = time.time() - 5.0
+    creator_now = base_now + 6.0
+
+    # Process A creates the marker exclusively at T1=base_now+1.0, pauses before flock until B finishes sweeping at T0=base_now.
+    script_a = f"""
+import time
+from pathlib import Path
+from loopx.cli_commands import context_delivery_retention as cdr
+
+orig_open = cdr._open_marker_fd
+def paused_open(path):
+    res = orig_open(path)
+    Path({str(created_flag)!r}).write_text("1")
+    deadline = time.monotonic() + 10.0
+    while not Path({str(b_done_flag)!r}).exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return res
+
+cdr._open_marker_fd = paused_open
+r = cdr.maybe_prune_context_delivery_root(
+    Path({str(root)!r}),
+    now={creator_now!r},
+    min_age_seconds=0.0,
+    keep_recent_per_prefix=1,
+    max_delete_per_sweep=1,
+    min_sweep_interval_seconds=300.0,
+)
+print(f"{{r.swept}}|{{r.skipped_reason}}|{{r.deleted}}")
+"""
+    proc_a = subprocess.Popen(
+        [sys.executable, "-c", script_a],
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2])},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    deadline = time.monotonic() + 10.0
+    while not created_flag.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert created_flag.exists(), proc_a.communicate(timeout=5)
+
+    # Process B sweeps at T0=base_now (earlier than marker creation mtime -> negative elapsed -> sweeps once & stamps T0).
+    res_b = maybe_prune_context_delivery_root(
+        root,
+        now=base_now,
+        min_age_seconds=0.0,
+        keep_recent_per_prefix=1,
+        max_delete_per_sweep=1,
+        min_sweep_interval_seconds=300.0,
+    )
+    b_done_flag.write_text("1")
+    out_a, err_a = proc_a.communicate(timeout=15)
+    assert proc_a.returncode == 0, err_a
+    assert res_b.swept is True and res_b.deleted == 1
+    assert out_a.strip() == "False|throttled|0", (out_a, err_a)
+    remaining = sorted(p.name for p in root.iterdir() if p.name.startswith("recovery-race-"))
+    assert len(remaining) == 6, remaining
+
+
+def test_readonly_empty_marker_refreshes_mtime_and_throttles_next_sweep(tmp_path: Path) -> None:
+    """An owned 0400 zero-byte legacy marker still updates mtime so the next call throttles."""
+    import os
+    import sys
+
+    if sys.platform == "win32":
+        pytest.skip("POSIX 0400 marker mode test")
+
+    root = tmp_path / "context-delivery"
+    root.mkdir(mode=0o700)
+    sweep_now = time.time()
+    stale_mtime = sweep_now - 3600.0
+    marker = root / ".retention-sweep"
+    marker.write_bytes(b"")
+    os.utime(marker, (stale_mtime, stale_mtime))
+    os.chmod(marker, 0o400)
+    try:
+        first = maybe_prune_context_delivery_root(
+            root,
+            now=sweep_now,
+            min_sweep_interval_seconds=300.0,
+        )
+        assert first.swept is True and not first.failed
+        assert abs(marker.stat().st_mtime - sweep_now) < 1.0
+
+        second = maybe_prune_context_delivery_root(
+            root,
+            now=sweep_now + 1.0,
+            min_sweep_interval_seconds=300.0,
+        )
+        assert second.swept is False and second.skipped_reason == "throttled"
+    finally:
+        os.chmod(marker, 0o600)
+
+
 def test_session_level_hol_starvation_cured_via_witness_cache(tmp_path: Path) -> None:
     """Session-scoped `.retention-protected.json` entries prevent unsettled session children from starving later sessions."""
     runtime_root = tmp_path / "runtime"

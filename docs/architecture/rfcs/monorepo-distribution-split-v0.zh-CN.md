@@ -762,6 +762,18 @@ R3/R4 可选。仅为真实调用方增加 provider、字段或框架，每个 P
 - 检查点已移至执行台账：[Core 发现入口检查点（2026-11-19）](ledger/monorepo-distribution-split-v0/2026-11-19-core-discovery-checkpoint.zh-CN.md)。
 - [Core Goal 来源安装检查点（2026-12-20）](ledger/monorepo-distribution-split-v0/2026-12-20-core-goal-source-pages.zh-CN.md).
 
+### 构建和测试范围（2026-12-27）
+
+- M3/R1/R2：Core 构建保持独立，仅由 Workspace 构建器选择 Chat 源码目录。
+  移除旧 Dashboard 前须复现安装后的 Chat 产物与浏览器旅程。移除内置词表前，
+  须在干净安装中验证离线计量一致性。分别比较 wheel 字节数和冷构建时间。
+  本地检查不能代替预发布验收。
+- M4/M5：重验 Material Lifecycle 和 Content Ops 的独立安装、组合激活及卸载
+  （#12516）。清理过时写入路径时单独验证历史读取（#12580）。
+- V2/V4：每种文件结尾只建一份日志，遍历读取上限。继续替换样例前，按各自契约
+  复验断尾追加、不同地区设置下的租约与扣费摘要、扣费引用缺失、恢复条件与交付结果
+  规范化。保留故障检出能力与安装后的恢复覆盖。
+
 <a id="subtraction-gate"></a>
 
 ### 减法门禁与反上下文重力规则
