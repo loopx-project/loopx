@@ -95,6 +95,13 @@ test('cron: a description never drops the day or month limits', () => {
   assert.equal(describeCron(parseCron('* * 1 * *')), '');
 });
 
+test('cron: "every N minutes" means the steps run through the whole hour', () => {
+  // These stop partway through the hour, so the next run is not N minutes after the last one.
+  assert.equal(describeCron(parseCron('0,20 * * * *')), '每小时 0、20 分');
+  assert.equal(describeCron(parseCron('0-30/10 * * * *')), '每小时 0、10、20、30 分');
+  assert.equal(describeCron(parseCron('0,15,30,45 * * * *')), '每 15 分钟');
+});
+
 test('cron: matches by specified timezone (Asia/Shanghai vs UTC differ across day boundary)', () => {
   // 2026-10-13 18:30:00 UTC is 2026-10-14 02:30:00 in Asia/Shanghai (+8h).
   const instant = new Date('2026-10-13T18:30:00.000Z');
