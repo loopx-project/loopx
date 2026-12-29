@@ -9,10 +9,10 @@ from ..runtime.time import now_utc
 from .frontier_deadline import todo_summary_frontier_deadline
 from .quota_selection import (
     _decode_quota_summary_wire, attach_backlog_hygiene_request,
-    collect_quota_authority_checks, decode_wire_backlog_hygiene,
+    decode_wire_backlog_hygiene,
     project_quota_planning, project_quota_wires_with_head_checks,
 )
-from .summary_item import todo_planning_source_items, todo_summary_source_items
+from .summary_item import collect_quota_authority_checks, todo_planning_source_items, todo_summary_source_items
 
 Payload = dict[str, object]
 PayloadView = Mapping[str, object]
@@ -562,7 +562,12 @@ def select_quota_todo_contexts(
         if (pair := _select_todo_source(c, a)) is not None
     ]
     values, roles = [source for _, _, source in selected], [role for role, _, _ in selected]
-    authority_checks = collect_quota_authority_checks(values) if reuse_fresh_canonical_snapshot and selected else []
+    # Limit inline transport only. Larger snapshots keep their original
+    # references for the typed reader to verify against current authority.
+    inline = reuse_fresh_canonical_snapshot and not any(
+        isinstance(items := source.get("items"), list) and len(items) > 500 for source in values
+    )
+    authority_checks = collect_quota_authority_checks(values) if inline else []
     requests: list[Payload] = []
     for role, kind, source in selected:
         request = _quota_projection_request(
