@@ -397,9 +397,12 @@ def _legacy_goal_authority(
         # Routing and defaults apply to every Goal. A sibling's registration
         # and the timestamp of the last registry write do not.
         work = _legacy_running_authority(dict(goal), agent_id)
+        epoch = registry.get("goal_agent_generations", {}).get(goal_id, {}).get(agent_id, 0)
+        if epoch:
+            work["agent_generation"] = epoch
         running_authority = {
             "registry": {k: v for k, v in registry.items() if k not in {
-                "goals", "updated_at", "goal_authority_generations",
+                "goals", "updated_at", "goal_authority_generations", "goal_agent_generations",
             }},
             "generation": goal_authority_generation(registry, goal_id),
             "work": work,

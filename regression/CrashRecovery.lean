@@ -366,4 +366,53 @@ example : ([Op.enter 0, .stop, .enter 0, .leave 0, .delete].foldl run {}).pins =
 example : ([Op.stop, .enter 0, .leave 0, .delete, .create, .enter 1].foldl run {}).pins = [1] := by decide
 
 end Publication
+
+namespace AgentGeneration
+
+-- A registry commit records the set of removed agents. Rejoins, quota
+-- changes, and crashes without publication contribute no removals.
+abbrev Epochs := Nat → Nat
+
+def publish (old : Epochs) (removed : List Nat) : Epochs :=
+  fun a => if a ∈ removed then old a + 1 else old a
+
+def history (old : Epochs) (changes : List (List Nat)) : Epochs :=
+  changes.foldl publish old
+
+theorem monotone (e : Epochs) (a : Nat) (xs : List (List Nat)) :
+    e a ≤ history e xs a := by
+  induction xs generalizing e with
+  | nil => exact Nat.le_refl _
+  | cons x xs ih =>
+    apply Nat.le_trans _ (ih (publish e x))
+    unfold publish
+    split <;> omega
+
+theorem peer (e : Epochs) (a : Nat) (xs : List (List Nat))
+    (h : ∀ x ∈ xs, a ∉ x) : history e xs a = e a := by
+  induction xs generalizing e with
+  | nil => rfl
+  | cons x xs ih =>
+    change history (publish e x) xs a = _
+    rw [ih _ (fun y hy => h y (by simp [hy]))]
+    simp [publish, h x (by simp)]
+
+-- Index check, epoch check and append share one critical section.
+-- Already indexed work can repair its receipt without a second append.
+def debit (ticket current indexed : Nat) : Nat :=
+  if indexed = 0 ∧ ticket = current then indexed + 1 else indexed
+
+theorem stale_after_removal (e : Epochs) (a : Nat) (removed : List Nat)
+    (h : a ∈ removed) (later : List (List Nat)) :
+    debit (e a) (history (publish e removed) later a) 0 = 0 := by
+  have bound := monotone (publish e removed) a later
+  have changed : publish e removed a = e a + 1 := by simp [publish, h]
+  rw [changed] at bound
+  have stale : e a ≠ history (publish e removed) later a := by omega
+  simp [debit, stale]
+
+theorem retry_once (t c : Nat) : debit t c 1 = 1 := by simp [debit]
+theorem fresh (c : Nat) : debit c c 0 = 1 := by simp [debit]
+
+end AgentGeneration
 end CrashRecovery
