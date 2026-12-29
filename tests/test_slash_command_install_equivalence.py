@@ -269,7 +269,7 @@ def test_host_command_and_entry_skill_rendering_equivalence(tmp_path: Path) -> N
     assert baseline_out == head_out
 
 
-def test_default_surfaces_lifecycle_and_markdown_equivalence(
+def test_static_surfaces_lifecycle_and_markdown_equivalence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def run_lifecycle(mod: ModuleType, idx: int) -> object:
@@ -318,7 +318,8 @@ def test_default_surfaces_lifecycle_and_markdown_equivalence(
                 mod.install_slash_commands(
                     execute=execute,
                     uninstall=uninstall,
-                    surfaces=["codex", "claude-code", "opencode"],
+                    # Compare the static Codex facade. The App also installs context hooks.
+                    surfaces=["codex-cli", "claude-code", "opencode"],
                     codex_home=str(codex),
                     claude_home=str(claude),
                     opencode_home=str(opencode),
@@ -496,7 +497,7 @@ def test_opencode_bridge_jsonc_and_pi_atomic_install_equivalence(
 
         # 1. Blocked bridge without opencode surface.
         no_opencode = mod.install_slash_commands(
-            execute=False, surfaces=["codex"], with_goal_bridge=True, codex_home=str(root / "codex")
+            execute=False, surfaces=["codex-cli"], with_goal_bridge=True, codex_home=str(root / "codex")
         )
 
         # 2. Commented-out JSONC should NOT conflict, trailing comma + string '//' intact.

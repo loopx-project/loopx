@@ -563,7 +563,12 @@ def _runtime_environment(token: str) -> dict[str, str]:
 
 
 def _uses_stdio_runtime() -> bool:
-    transport = os.environ.get("LOOPX_EFFECT_RUNTIME_TRANSPORT", "tcp")
+    # Network-disabled Codex tools can deny even loopback. Keep the existing
+    # explicit transport override and avoid a failed dispatch before using pipes.
+    transport = os.environ.get("LOOPX_EFFECT_RUNTIME_TRANSPORT")
+    if transport is None:
+        return (os.name == "posix" and bool(os.environ.get("CODEX_THREAD_ID"))
+                and os.environ.get("CODEX_SANDBOX_NETWORK_DISABLED") == "1")
     if transport == "tcp":
         return False
     if transport != "stdio":
