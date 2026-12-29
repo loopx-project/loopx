@@ -1,6 +1,7 @@
 import type { JsonObject } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { requireJsonObject } from "../runtime_decode.ts";
+import { projectTodoSummaryDisplay } from "../todos/context_projection.ts";
 import { resumeConditionHasKnownPendingTarget } from "../todos/resume_condition.ts";
 import { DELIVERY_OUTCOMES, diagnoseDeliveryClaim, isTurnScopedSettlementOutcome, type DeliveryOutcome } from "./delivery_outcome.ts";
 
@@ -112,6 +113,17 @@ function prefixLength<T>(items: readonly T[], matches: (item: T) => boolean): nu
   return boundary < 0 ? items.length : boundary;
 }
 
+/** Keep the typed wait evidence inside Core, including the dependency owner. */
+export function projectDeliveryResponseFromSource(value: unknown): JsonObject {
+  const input = requireJsonObject(value, "delivery response");
+  const run = requireJsonObject(input.run, "delivery run");
+  const todo = input.source === null || !run.todo_id ? null : projectTodoSummaryDisplay({
+    source: requireJsonObject(input.source, "planning source"),
+    include_terminal: true, todo_id_filter: run.todo_id,
+  })[0] ?? null;
+  return projectDeliveryResponse({...input, todo});
+}
+
 /** Historical supervision may defer to a positively established current wait,
  * never to a prose blocker, missing source row, or another actor's work.
  * This read decision does not settle work or choose an alternative Todo. */
@@ -138,7 +150,7 @@ export function projectDeliveryResponse(value: unknown): JsonObject {
     && Boolean(agentId) && agentId === runAgent && (!owner || owner === agentId) && !excluded.includes(agentId)
     && condition?.schema_version === "todo_resume_condition_v0"
     && condition.satisfied === false && todo.resume_ready !== true
-    && resumeConditionHasKnownPendingTarget(condition, todo);
+    && resumeConditionHasKnownPendingTarget(condition, todo, agentId);
   return {
     schema_version: "delivery_response_v0",
     outcome_floor_applicable: !canonicalWait,
