@@ -1133,7 +1133,7 @@ def advance_idle_session(
             return None
     # A previous choice stays stopped even when the remaining portfolio
     # no longer requires an explicit selection, unless superseded by an
-    # explicit owner wake or newer owner/replan turn.
+    # explicit owner wake or newer owner input.
     had_open_rows = bool(rows)
     resumed_choices: set[str] = set()
     user_action_held: set[str] = set()
