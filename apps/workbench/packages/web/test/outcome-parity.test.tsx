@@ -4,6 +4,7 @@ import * as React from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { GoalAcceptance } from '../src/components/GoalAcceptance';
+import { GoalOutcomesTree } from '../src/components/GoalOutcomesTree';
 import { GoalSurfaceOverview } from '../src/components/GoalSurfaceOverview';
 import { GoalItemActions } from '../src/components/GoalItemActions';
 import { t } from '../src/i18n';
@@ -309,5 +310,51 @@ test('historical requirements keep both warnings and show a pending decision onl
     assert.ok(header.includes(status));
     assert.ok(header.includes(t('loopx.home.partialAcceptance')));
     assert.ok(header.includes(t('loopx.outcomes.outsideLifetime')));
+  }
+});
+
+test('owner filters follow the recorded outcome when same-name checks change hands', async () => {
+  for (const compact of [true, false]) {
+    const surface = (owner: string) => {
+      const { contract } = example({ owner, status: 'partial', reverse: owner === 'print' });
+      const outcomes = contract.outcomes.map(row => ({
+        ...row,
+        requirements: row.requirements.map(req => ({
+          ...req, review: { conclusion: 'met' as const, note: '', basisCurrent: true, evidenceRefs: ['proof:' + row.id] },
+        })),
+      }));
+      return <GoalOutcomesTree compact={compact} outcomes={outcomes} />;
+    };
+    let view!: ReactTestRenderer;
+    const byId = (id: string) => view.root.findByProps({ 'data-testid': id });
+    const select = (id: string) => act(async () => {
+      if (compact) view.root.findByProps({ 'data-outcome-owner': id + '-editor' }).props.onClick();
+      else byId('goal-outcomes-todo-filter').props.onChange({ target: { value: id ? id + '-editor' : '' } });
+    });
+    const refs = () => view.root.findAllByProps({ className: 'goal-outcome-review' })
+      .flatMap(review => review.findAllByType('code').map(node => node.children.join('')));
+    function check(id: string, partial: boolean) {
+      const pills = view.root.findByProps({ className: 'goal-outcomes-pills' });
+      assert.equal(byId('goal-outcomes-counts').children.join(''), t('loopx.outcomes.summaryLine', 1, 1));
+      assert.equal(pills.findAllByProps({ className: 'goal-accept-chip is-partial' }).length, Number(partial));
+      assert.equal(pills.findAllByProps({ 'data-testid': 'goal-outcomes-self-review-count' }).length, Number(!partial));
+      assert.deepEqual(refs(), ['proof:' + id]);
+      assert.equal(byId('goal-outcome-' + id).findByProps({ className: 'goal-outcome-req' }).props['data-layer'], partial ? 'partial' : 'agent_self_review');
+    }
+    try {
+      await act(async () => { view = create(surface('web')); });
+      await act(async () => { byId(compact ? 'overview-owners' : 'goal-outcomes-owner-mode').props.onClick(); });
+      await select('web');
+      check('web', true);
+      await select('print');
+      check('print', false);
+      await act(async () => { view.update(surface('print')); });
+      check('print', true);
+      await select('web');
+      check('web', false);
+      await select(compact ? 'web' : '');
+      assert.equal(byId('goal-outcomes-counts').children.join(''), t('loopx.outcomes.summaryLine', 2, 2));
+      assert.equal(refs().length, 2);
+    } finally { await act(async () => view?.unmount()); }
   }
 });

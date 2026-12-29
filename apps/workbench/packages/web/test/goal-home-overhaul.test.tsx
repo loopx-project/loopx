@@ -135,6 +135,78 @@ test('a grouped Core blocker is not a failed run, and cannot replace an acceptan
   }
 });
 
+test('an open user decision precedes a failed check without hiding its target or an owner gate', () => {
+  const tree = (owner: boolean) => parseContract({ acceptance_tree: {
+    pending_owner_gate: owner ? { gate_id: 'relax', reason: 'Change the target' } : null,
+    schema_version: 'loopx_goal_acceptance_tree_v0', revision: 1,
+    gates: [{ id: 'export', title: 'Test export', verdict: 'failed' }],
+  } })!.acceptanceTree!;
+  const decision = { todo_id: 'share', text: 'Choose the report audience', status: 'open' };
+  const home = (status: string, owner = false) => goalHome(
+    makeDetail({ user_todos: { items: [{ ...decision, status }] } }), baseGoal,
+    tree(owner),
+  ).directions;
+  assert.deepEqual(home('open')[0].task, { todoId: 'share', role: 'user' });
+  assert.deepEqual(home('open')[1].acceptance, { gateId: 'export' });
+  assert.deepEqual(home('open', true)[0].acceptance, { ownerId: 'relax' });
+  for (const status of ['done', 'deferred', 'cancelled']) {
+    assert.deepEqual(home(status)[0].acceptance, { gateId: 'export' });
+  }
+});
+
+test('the overview opens the named user decision even with a competing suggestion and chat enabled', async () => {
+  const detail = makeDetail({ user_todos: { items: [
+    { todo_id: 'share', text: 'Choose the report audience', status: 'open' },
+  ] } });
+  const data = { goal: { ...goal, recommendedAction: 'Archive the draft' } };
+  for (const withDiscussion of [true, false]) {
+    const calls: unknown[] = [];
+    const reader: GoalSurfaceReader = { goal: baseGoal, tree: null, agents: [],
+      onOpen: (...args) => calls.push(args), onSelectConversation() {}, onNewConversation() {} };
+    const actions = withDiscussion ? { discuss: () => assert.fail('unexpected draft') } : null;
+    await withView(<GoalItemActions.Provider value={actions}>
+      <GoalSurfaceOverview reader={reader} detail={detail} data={data}>{null}</GoalSurfaceOverview>
+    </GoalItemActions.Provider>, view => {
+      const focus = view.root.findByProps({ className: 'gs-focus' });
+      assert.equal(focus.findByType('h2').children.join(''), 'Choose the report audience');
+      const button = focus.findByProps({ className: 'gs-continue' });
+      assert.equal(button.children[0], t('entity.openTask'));
+      button.props.onClick();
+      assert.deepEqual(calls, [['tasks', { task: { todoId: 'share', role: 'user' } }]]);
+    });
+  }
+});
+
+test('the single decision stays visible once, and additional user work keeps the list', async () => {
+  const first = { todo_id: 'audience', text: 'Choose the audience', status: 'open' };
+  const other = { todo_id: 'schedule', text: 'Choose the date', status: 'open' };
+  const reader: GoalSurfaceReader = { goal: baseGoal, tree: null, agents: [],
+    onOpen() {}, onSelectConversation() {}, onNewConversation() {} };
+  for (const items of [[first], [first, other]]) {
+    const detail = makeDetail({ user_todos: { items } });
+    await withView(<GoalSurfaceOverview reader={reader} detail={detail} data={{ goal }}>{null}</GoalSurfaceOverview>, view => {
+      assert.equal(view.root.findAllByProps({ 'data-testid': 'goal-surface-user-todos' }).length, items.length - 1);
+      if (items.length > 1) assert.equal(view.root.findByProps({ 'data-testid': 'goal-surface-user-todo-schedule' }).type, 'button');
+    });
+  }
+});
+
+test('a decision count without a visible task leads to the task list without starting a discussion', async () => {
+  const calls: unknown[] = [];
+  const reader: GoalSurfaceReader = { goal: baseGoal, tree: null, agents: [],
+    onOpen: (...args) => calls.push(args), onSelectConversation() {}, onNewConversation() {} };
+  const detail = makeDetail({ user_todos: { open_count: 2, total_count: 2, items: [] } });
+  await withView(<GoalItemActions.Provider value={{ discuss: () => assert.fail('unexpected draft') }}>
+    <GoalSurfaceOverview reader={reader} detail={detail} data={{ goal }}>{null}</GoalSurfaceOverview>
+  </GoalItemActions.Provider>, view => {
+    const button = view.root.findByProps({ className: 'gs-continue' });
+    assert.equal(button.children[0], t('loopx.tabTasks'));
+    button.props.onClick();
+    assert.deepEqual(calls, [['tasks', { task: undefined }]]);
+    assert.equal(view.root.findByProps({ 'data-testid': 'goal-surface-user-todos-open' }).type, 'button');
+  });
+});
+
 test('Goal Home preserves priority for active user actions, handles no-user-action cleanly, and honors unavailable coverage', () => {
   // 1. Active user action wins over both gaps and execution tasks.
   const withUser = makeDetail({
@@ -941,4 +1013,82 @@ test('direct overview drops the previous reader’s outcomes before a denied or 
       assert.ok(view.root.findByProps({ 'data-testid': 'goal-outcome-next' }));
     });
   } finally { globalThis.fetch = original; }
+});
+
+test('overview offers exact recorded owners without typing or guessing from task links', async () => {
+  const sample = ownershipSample();
+  await withView(<GoalOutcomesTree compact outcomes={sample} />, async view => {
+    const toggle = () => view.root.findByProps({ 'data-testid': 'overview-owners' });
+    const owners = () => view.root.findAll(node => node.type === 'button' && Boolean(node.props['data-outcome-owner']));
+    const rows = () => view.root.findAllByProps({ className: 'goal-outcome-row' })
+      .map(row => row.props['data-testid'].slice('goal-outcome-'.length)).sort();
+    const select = async (id: string) => act(async () => owners().find(node => node.props['data-outcome-owner'] === id)!.props.onClick());
+    assert.equal(owners().length, 0);
+    await act(async () => toggle().props.onClick());
+    assert.deepEqual(owners().map(n => n.props['data-outcome-owner']).sort(), ['reader', 'reader-two', 'writer']);
+    await select('reader');
+    assert.deepEqual(rows(), ['done', 'setup']);
+    assert.equal(view.root.findByProps({ 'data-testid': 'goal-outcomes-counts' }).children.join(''),
+      t('loopx.outcomes.summaryLine', 2, 2));
+    await select('writer');
+    assert.deepEqual(rows(), ['docs']);
+    assert.ok(JSON.stringify(view.toJSON()).includes(t('loopx.outcomes.missingOwner', 'writer')));
+    await act(async () => toggle().props.onClick());
+    assert.equal(owners().length, 0);
+    assert.equal(rows().length, 4);
+  });
+});
+
+test('overview discards an owner selection on handoff, including when the original owner returns', async () => {
+  const sample = ownershipSample().slice(0, 2);
+  const tree = (outcomes: typeof sample) => <GoalOutcomesTree compact outcomes={outcomes} />;
+  await withView(tree(sample), async view => {
+    await act(async () => view.root.findByProps({ 'data-testid': 'overview-owners' }).props.onClick());
+    await act(async () => view.root.findByProps({ 'data-outcome-owner': 'reader' }).props.onClick());
+    const rows = () => view.root.findAllByProps({ className: 'goal-outcome-row' });
+    assert.equal(rows().length, 1);
+    await act(async () => view.update(tree([{ ...sample[0], ownerAgentId: 'next' }, sample[1]])));
+    assert.equal(rows().length, 2);
+    await act(async () => view.update(tree(sample)));
+    assert.equal(rows().length, 2);
+    await act(async () => view.update(tree(ownershipSample(false))));
+    assert.equal(view.root.findAllByProps({ 'data-testid': 'overview-owners' }).length, 0);
+  });
+});
+
+test('owner picker leads with the highest priority gap and counts outcomes, not tasks or requirements', async () => {
+  const sample = ownershipSample();
+  const failed = { ...sample[0], id: 'mobile', objective: 'Export on mobile',
+    requirements: ['labels', 'units'].map(id => ({ id, description: id, status: 'failed' as const, review: null })) };
+  const rows = [sample[4], sample[0], sample[1], failed];
+  await withView(<GoalOutcomesTree compact outcomes={rows} />, async view => {
+    await act(async () => view.root.findByProps({ 'data-testid': 'overview-owners' }).props.onClick());
+    const owner = () => view.root.findByProps({ 'data-outcome-owner': 'reader' });
+    assert.equal(owner().findByProps({ className: 'goal-owner-example' }).children.join(''), 'Export on mobile');
+    assert.equal(owner().findByProps({ className: 'goal-owner-count' }).children.join(''), t('loopx.outcomes.ownerTotal', 3, 2));
+    await act(async () => owner().props.onClick());
+    assert.equal(view.root.findByProps({ 'data-testid': 'goal-outcomes-counts' }).children.join(''),
+      t('loopx.outcomes.summaryLine', 3, 4));
+    assert.equal(view.root.findAllByProps({ 'data-testid': 'goal-outcome-docs' }).length, 0);
+  });
+});
+
+test('owner summary does not infer acceptance from self review, missing criteria or a handoff', async () => {
+  const sample = ownershipSample();
+  const empty = { ...sample[0], requirements: [], objective: 'No checks yet' };
+  const self = { ...sample[3], ownerAgentId: 'reader', objective: 'Preview', requirements: [
+    { ...sample[3].requirements[0], review: { basisCurrent: true, conclusion: 'met' as const, note: 'ok' } },
+  ] };
+  await withView(<GoalOutcomesTree compact outcomes={[sample[4], empty, self]} />, async view => {
+    await act(async () => view.root.findByProps({ 'data-testid': 'overview-owners' }).props.onClick());
+    const owner = () => view.root.findByProps({ 'data-outcome-owner': 'reader' });
+    const count = () => owner().findByProps({ className: 'goal-owner-count' }).children.join('');
+    assert.equal(count(), t('loopx.outcomes.ownerTotal', 3, 2));
+    await act(async () => view.update(<GoalOutcomesTree compact outcomes={[sample[4], empty, sample[3]]} />));
+    assert.equal(count(), t('loopx.outcomes.ownerTotal', 2, 1));
+    assert.equal(owner().findByProps({ className: 'goal-owner-example' }).children.join(''), 'No checks yet');
+    await act(async () => view.update(<GoalOutcomesTree compact outcomes={[sample[4]]} />));
+    assert.equal(count(), t('loopx.outcomes.ownerTotal', 1, 0));
+    assert.equal(owner().findByProps({ className: 'goal-owner-example' }).children.join(''), 'done');
+  });
 });

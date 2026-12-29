@@ -1319,3 +1319,24 @@ button.gs-task-count:hover { background: var(--goal-wash); color: var(--text); }
   .gs-dispatched .wb-dispatch-name { flex: 1 1 48px; }
   .gs-dispatched .wb-dispatch-note { order: 1; flex-basis: 100%; padding-inline-start: 11px; }
 }
+
+.goal-owner-picker button.ghost {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-height: 32px;
+  white-space: normal; text-align: start;
+}
+.goal-owner-list {
+  flex: 1 0 100%; min-width: 0; display: grid; gap: 4px 8px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+}
+.goal-owner-list button.ghost {
+  display: grid; grid-template-columns: minmax(0, 1fr); align-content: start;
+  min-width: 0; gap: 3px; padding: 8px 10px; line-height: 1.4; overflow-wrap: anywhere;
+  border-radius: var(--radius-sm); font-weight: 400;
+}
+.goal-owner-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
+.goal-owner-heading strong { font-size: 14px; color: var(--gs-ink); }
+.goal-owner-count { font-variant-numeric: tabular-nums; }
+.goal-owner-example {
+  font-size: 14px; display: -webkit-box; -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2; overflow: hidden;
+}

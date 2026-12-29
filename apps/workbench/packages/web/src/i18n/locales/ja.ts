@@ -6303,6 +6303,8 @@ export const ja: Messages = {
   'loopx.outcomes.origin': (id: string) => `当初の申告者 ${id}`,
   'loopx.outcomes.missingOwner': (id: string) => `担当者は登録されていません（${id}）`,
   'loopx.outcomes.taskMode': 'タスク',
+  'loopx.outcomes.byOwner': '担当者別に表示',
+  'loopx.outcomes.ownerTotal': (count: number, pending: number) => `成果 ${count} 件 · 検収待ち ${pending} 件`,
   'loopx.outcomes.ownerMode': '担当者',
   'loopx.outcomes.ownerId': '完全なエージェント ID',
   'loopx.outcomes.taskId': 'タスク ID',
