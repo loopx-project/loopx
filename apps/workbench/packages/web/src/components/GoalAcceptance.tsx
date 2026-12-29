@@ -1199,12 +1199,12 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onOpenTas
     {contract?.historicalOutcomes && (
       <details className="goal-acceptance-history" data-testid="historical-outcomes">
         <summary>{t('loopx.outcomes.outsideLifetime')}</summary>
-        <GoalOutcomesTree outcomes={contract.historicalOutcomes} />
+        <GoalOutcomesTree key={goal.goalId} outcomes={contract.historicalOutcomes} />
       </details>
     )}
 
     {contract && contract.outcomes.length > 0 ? (
-      <GoalOutcomesTree key={confirmed && JSON.stringify([confirmed.outcomeId, confirmed.todoId])}
+      <GoalOutcomesTree key={JSON.stringify([goal.goalId, confirmed?.outcomeId, confirmed?.todoId])}
         outcomes={contract.outcomes} linkedTask={confirmed}
         focusRequirement={focus && 'requirementId' in focus ? focus : undefined}
         onOpenTask={live ? onOpenTask : undefined} />

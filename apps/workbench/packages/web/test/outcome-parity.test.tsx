@@ -358,3 +358,48 @@ test('owner filters follow the recorded outcome when same-name checks change han
     } finally { await act(async () => view?.unmount()); }
   }
 });
+
+test('a refresh moves the same open outcome and its keyboard focus across the verified boundary', () => {
+  const model = (owner: string) => example({ owner }).contract.outcomes;
+  const panel = (owner: string) => <GoalOutcomesTree outcomes={model(owner)} compact />;
+  const doc = { activeElement: null as unknown };
+  const group = { open: false };
+  const rows = new Map<string, { open: boolean; summary: object }>();
+  let verified = 'print';
+  const view = create(panel(verified), {
+    createNodeMock({ props }) {
+      if (props.className !== 'goal-outcome-row') return null;
+      const id = props['data-testid'].slice('goal-outcome-'.length);
+      const summary = { focus() { doc.activeElement = summary; } };
+      const parent = id === verified ? group : null;
+      const row = {
+        open: false, ownerDocument: doc, summary,
+        contains: (node: unknown) => node === summary,
+        closest: () => parent, querySelector: () => summary,
+      };
+      rows.set(id, row);
+      return row;
+    },
+  });
+  try {
+    const web = rows.get('web') ?? view.root.findByProps({ 'data-testid': 'goal-outcome-web' }).instance;
+    web.open = true;
+    doc.activeElement = web.summary;
+    view.update(panel(verified = 'web'));
+    assert.equal(group.open, true);
+    assert.notEqual(rows.get('web'), web);
+    assert.equal(rows.get('web')!.open, true);
+    assert.equal(doc.activeElement, rows.get('web')!.summary);
+    assert.equal(rows.get('print')!.open, false);
+    const outside = {};
+    doc.activeElement = outside;
+    view.update(panel(verified = 'print'));
+    assert.equal(rows.get('web')!.open, true);
+    assert.equal(doc.activeElement, outside);
+    view.update(<GoalOutcomesTree outcomes={[]} compact />);
+    group.open = false;
+    view.update(panel(verified = 'web'));
+    assert.equal(rows.get('web')!.open, false);
+    assert.equal(group.open, false);
+  } finally { view.unmount(); }
+});

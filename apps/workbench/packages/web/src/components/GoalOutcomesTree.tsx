@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { RequirementTarget } from '../loopx/goal-home';
 import { t } from '../i18n';
 import {
@@ -70,8 +70,31 @@ function CountChips({ counts, aggregate = false }:
   </>;
 }
 
-function OutcomeRow({ outcome, returnId, focusRequirement, onOpenTask }:
-  Pick<GoalOutcomesTreeProps, 'focusRequirement' | 'onOpenTask'> & { outcome: Outcome; returnId?: string }) {
+// React remounts a row when it crosses the verified group. Transfer only the
+// native disclosure and focus of a visible, uniquely identified row in this commit.
+type RowMoves = Map<string, { open: boolean; focused: boolean }>;
+
+function rowRef(id: string, moves: RowMoves) {
+  let previous: HTMLDetailsElement | null = null;
+  return (node: HTMLDetailsElement | null) => {
+    if (!node && previous && previous.closest<HTMLDetailsElement>('.goal-outcomes-verified')?.open !== false) {
+      const focused = previous.contains(previous.ownerDocument.activeElement);
+      if (previous.open || focused) moves.set(id, { open: previous.open, focused });
+    }
+    previous = node;
+    const reading = node && moves.get(id);
+    if (!node || !reading) return;
+    moves.delete(id);
+    const group = node.closest<HTMLDetailsElement>('.goal-outcomes-verified');
+    if (group) group.open = true;
+    if (reading.open) node.open = true;
+    if (reading.focused) node.querySelector('summary')?.focus();
+  };
+}
+
+function OutcomeRow({ outcome, returnId, focusRequirement, onOpenTask, moves }:
+  Pick<GoalOutcomesTreeProps, 'focusRequirement' | 'onOpenTask'> & { outcome: Outcome; returnId?: string; moves?: RowMoves }) {
+  const ref = useMemo(() => moves && rowRef(outcome.id, moves), [moves, outcome.id]);
   const counts = useMemo(() => summarizeOutcomeRequirements([outcome]), [outcome]);
   const focused = focusRequirement?.outcomeId === outcome.id
     ? outcome.requirements.find(req => req.id === focusRequirement.requirementId) : undefined;
@@ -126,6 +149,7 @@ function OutcomeRow({ outcome, returnId, focusRequirement, onOpenTask }:
 
   return (
     <details
+      ref={ref}
       className="goal-outcome-row"
       data-testid={`goal-outcome-${outcome.id}`}
       data-has-failed={counts.failed > 0 || undefined}
@@ -236,8 +260,12 @@ export function GoalOutcomesTree({
     }
     return duplicates;
   }, [outcomes]);
+  const moves = useRef<RowMoves>(new Map()).current;
+  // An item removed by a filter or a later read must not reclaim focus on return.
+  useEffect(() => { moves.clear(); });
   const renderRow = (outcome: Outcome) => (
     <OutcomeRow key={JSON.stringify([outcome.id, ambiguousIds.has(outcome.id) ? outcomes.indexOf(outcome) : null])}
+      moves={outcome.id.trim() && !ambiguousIds.has(outcome.id) ? moves : undefined}
       outcome={outcome} focusRequirement={focusRequirement} onOpenTask={!outcome.id.trim() || ambiguousIds.has(outcome.id) ? undefined : onOpenTask}
       returnId={linkedTask?.outcomeId === outcome.id ? linkedTask.todoId : undefined} />
   );

@@ -459,7 +459,7 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
       </button>
     </section>
     {outcomes.length > 0 && (
-      <GoalOutcomesTree
+      <GoalOutcomesTree key={goal.goalId}
         outcomes={outcomes}
         compact
         onOpenAcceptance={() => onOpen('acceptance')}
