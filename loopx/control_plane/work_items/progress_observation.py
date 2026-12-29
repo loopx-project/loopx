@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from typing import cast
 
@@ -111,6 +112,27 @@ def _digest(value: PayloadView) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
 
 
+def _execution_delta(value: object) -> dict[str, object] | None:
+    """Optional host evidence. Incomplete diagnostics must never reject a writeback."""
+    if not isinstance(value, Mapping) or value.get("activity") != "execution":
+        return None
+    revision = value.get("todo_revision")
+    count = value.get("unblocked_count")
+    if not isinstance(revision, str) or not normalize_progress_identifier(revision):
+        return None
+    if type(count) is not int or not 0 <= count <= 2**53 - 1:
+        return None
+    delta: dict[str, object] = {
+        "activity": "execution", "todo_revision": revision.strip(), "unblocked_count": count,
+    }
+    for key in ("artifact_before", "artifact_after", "validation_before", "validation_after"):
+        digest = value.get(key)
+        if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
+            return None
+        delta[key] = digest
+    return delta
+
+
 def normalize_progress_observation(
     value: PayloadView,
     *,
@@ -173,6 +195,9 @@ def normalize_progress_observation(
             "or evidence identifier"
         )
     observation["fingerprint"] = _digest(identity_fields)
+    # Keep diagnostics outside the fingerprint and the review baseline.
+    if (delta := _execution_delta(value.get("execution_delta"))) is not None:
+        observation["execution_delta"] = delta
     return observation
 
 
