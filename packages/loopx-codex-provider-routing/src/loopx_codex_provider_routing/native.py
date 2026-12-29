@@ -704,7 +704,15 @@ class ConversationSubscription:
         return self._effective[0], self._revision
 
     def read(self, *, refresh: bool = False, previous_account_id: str | None = None) -> dict[str, str]:
-        return self._observe(login=True, refresh=refresh, previous=previous_account_id)
+        try:
+            return self._observe(login=True, refresh=refresh, previous=previous_account_id)
+        except (BlockingIOError, subprocess.TimeoutExpired):
+            # No login has been sent. Reacquire both locks and revalidate the
+            # same pin once. In-flight renewal belongs to the account owner.
+            if refresh or previous_account_id is not None:
+                raise
+            time.sleep(0.05)
+            return self._observe(login=True)
 
 
 class Watcher:
