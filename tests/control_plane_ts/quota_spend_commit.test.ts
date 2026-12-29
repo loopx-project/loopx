@@ -1026,6 +1026,19 @@ for (const prefix of ["", '{"label":"原"}']) {
     }
 
     await reject("sha256:" + "a".repeat(64));
+    if (prefix) {
+      // A fresh preview cannot authorize replacing even one retained character.
+      const replaced = prefix.replace("原", "新") + "\n";
+      await writeFile(index, replaced);
+      const fresh = await quotaSpendIndexDigest(index);
+      await assert.rejects(
+        () => evaluateQuotaSpendCommit({ ...params, expected_index_digest: fresh }),
+        /quota spend run index no longer retains its transaction prefix/,
+      );
+      assert.equal(await readFile(index, "utf8"), replaced);
+      assert.equal(await readFile(path, "utf8"), prepared);
+      await writeFile(index, prefix + "\n");
+    }
     const winner = await evaluateQuotaSpendCommit(request(root, {
       effect_id: "quota-spend-other",
       generated_at: "2026-08-25T12:01:00+08:00",
