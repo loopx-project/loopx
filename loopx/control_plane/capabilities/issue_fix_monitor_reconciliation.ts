@@ -12,7 +12,7 @@ import {evaluateSchedulerStateTransition, SCHEDULER_STATE_TRANSITION_REQUEST_SCH
 export const ISSUE_FIX_MONITOR_PLAN_REQUEST = "loopx_issue_fix_monitor_plan_request_v0";
 export const ISSUE_FIX_MONITOR_PLAN_RESULT = "loopx_issue_fix_monitor_plan_result_v0";
 type Group = {target_key: string; action_kind: string; state_bucket: string; repository: string; members: Set<string>};
-type ExistingStep = {target_key: string; todo_id: string};
+type ExistingStep = {target_key: string; action_kind: string; todo_id: string};
 export type MonitorReconciliationStep =
   | {operation: "add"; target_key: string; text: string; action_kind: string; metadata: JsonObject}
   | (ExistingStep & {operation: "observe" | "reactivate"; write_scopes: string[]; reason: string; observation: JsonObject})
@@ -101,9 +101,9 @@ export function planIssueFixMonitorReconciliation(value: unknown): JsonObject {
       continue;
     }
     if (text(previous.action_kind) !== group.action_kind) fail(`Monitor action identity changed for ${target}`);
-    const todoId = String(previous.todo_id);
+    const identity = {target_key: target, action_kind: group.action_kind, todo_id: String(previous.todo_id)};
     if (!reopening && !material && text(previous.cadence) === cadence && text(previous.next_due_at)) {
-      steps.push({operation: "unchanged", target_key: target, todo_id: todoId});
+      steps.push({operation: "unchanged", ...identity});
     } else {
       if (text(previous.last_checked_at) && observedAt < timestamp(previous.last_checked_at, "last_checked_at")) {
         fail(`Monitor observation is older than persisted state for ${target}`);
@@ -111,7 +111,7 @@ export function planIssueFixMonitorReconciliation(value: unknown): JsonObject {
       if (reopening && observedAt <= timestamp(previous.completed_at, "completed_at")) {
         fail(`Monitor reactivation must follow completion for ${target}`);
       }
-      steps.push({operation: reopening ? "reactivate" : "observe", target_key: target, todo_id: todoId,
+      steps.push({operation: reopening ? "reactivate" : "observe", ...identity,
         write_scopes: normalizeWriteScopes(previous.required_write_scopes),
         reason: `Issue-fix PR lifecycle bucket ${group.state_bucket} contains ${group.members.size} active member(s).`,
         observation: {generated_at: generatedAt, result_hash: resultHash, material_change: material,
@@ -124,7 +124,8 @@ export function planIssueFixMonitorReconciliation(value: unknown): JsonObject {
     if (text(previous.last_checked_at) && observedAt < timestamp(previous.last_checked_at, "last_checked_at")) {
       fail(`empty Monitor observation is older than persisted state for ${target}`);
     }
-    steps.push({operation: "complete", target_key: target, todo_id: String(previous.todo_id),
+    steps.push({operation: "complete", target_key: target, action_kind: text(previous.action_kind),
+      todo_id: String(previous.todo_id),
       write_scopes: normalizeWriteScopes(previous.required_write_scopes),
       evidence: `Issue-fix PR lifecycle bucket ${target} is empty.`});
   }

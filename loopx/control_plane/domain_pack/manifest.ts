@@ -11,9 +11,6 @@
  */
 
 import crypto from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 
 export const DOMAIN_PACK_MANIFEST_SCHEMA_VERSION =
@@ -206,7 +203,7 @@ function sha256Hex(text: string): string {
   return crypto.createHash("sha256").update(text, "utf8").digest("hex");
 }
 
-function findForbiddenLocalPathKey(
+export function findForbiddenLocalPathKey(
   value: unknown,
   prefix: string,
   depth = 0,
@@ -236,7 +233,7 @@ function findForbiddenLocalPathKey(
   return null;
 }
 
-function isSafeRelativeEntrypoint(value: string): boolean {
+export function isSafeRelativeEntrypoint(value: string): boolean {
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > 256) return false;
   if (REMOTE_URL_RE.test(trimmed)) return false;
@@ -1031,58 +1028,4 @@ export function qualifyDomainPackExecution(
     verify_tree_status: verifyTreeStatus,
     violations,
   });
-}
-
-function runCli(argv: readonly string[]): number {
-  let action = "";
-  for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === "--action" && i + 1 < argv.length) {
-      action = argv[i + 1];
-      i += 1;
-    }
-  }
-  if (action !== "validate" && action !== "qualify") {
-    process.stderr.write(
-      JSON.stringify({
-        ok: false,
-        error: "expected --action validate|qualify",
-      }) + "\n",
-    );
-    return 2;
-  }
-
-  const stdinText = fs.readFileSync(0, "utf8");
-  let payload: unknown;
-  try {
-    payload = JSON.parse(stdinText);
-  } catch (error) {
-    process.stderr.write(
-      JSON.stringify({
-        ok: false,
-        error: `invalid JSON input: ${error instanceof Error ? error.message : String(error)}`,
-      }) + "\n",
-    );
-    return 2;
-  }
-
-  if (action === "validate") {
-    const result = validateDomainPackManifest(payload);
-    process.stdout.write(JSON.stringify(result) + "\n");
-    return 0;
-  }
-
-  const input = isPlainRecord(payload)
-    ? (payload as unknown as DomainPackQualificationInput)
-    : ({ manifest: payload } as DomainPackQualificationInput);
-  const receipt = qualifyDomainPackExecution(input);
-  process.stdout.write(JSON.stringify(receipt) + "\n");
-  return 0;
-}
-
-const isMainModule =
-  process.argv[1] !== undefined &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
-
-if (isMainModule) {
-  process.exitCode = runCli(process.argv.slice(2));
 }

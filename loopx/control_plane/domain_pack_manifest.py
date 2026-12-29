@@ -1,84 +1,58 @@
-"""Thin Python transport adapter for the TypeScript DomainPackManifest owner.
+"""Thin Python transport adapter for the TypeScript DomainPack & DomainCapability owners.
 
 All manifest validation, canonical digesting, authority-ceiling enforcement,
-VerifyTree binding verification, and BYOC zero-egress qualification rules live
-exclusively in ``loopx/control_plane/domain_pack/manifest.ts``. This module
-only bridges Python callers and the local OS ``inspect_byoc_zero_egress()``
-probe over JSON stdin/stdout.
+VerifyTree binding verification, BYOC zero-egress qualification, and built-in
+DomainCapability catalog rules live exclusively in
+``loopx/control_plane/domain_pack/``. This module routes Python callers through
+the persistent ``effect_runtime`` bridge rather than cold-spawning ``node``
+subprocesses.
 """
 
 from __future__ import annotations
 
-import json
 import os
-import shutil
-import subprocess
 import threading
 from collections.abc import Mapping, Sequence
-from pathlib import Path
 from typing import Any
 
+from loopx.control_plane.effect_runtime import effect_runtime_result
 from loopx.control_plane.runtime.byoc_zero_egress import (
     ByocZeroEgressStatus,
     inspect_byoc_zero_egress,
 )
+from loopx.control_plane.runtime.effect_client_errors import (
+    EffectRuntimeHostPermissionError,
+    EffectRuntimeRemoteError,
+    EffectRuntimeStartupError,
+)
 
-_TS_MANIFEST_MODULE = Path(__file__).resolve().parent / "domain_pack" / "manifest.ts"
 _UNSET = object()
 _ENV_LOCK = threading.Lock()
 
 
 class DomainPackManifestTransportError(RuntimeError):
-    """Raised when the TypeScript DomainPackManifest runtime bridge fails."""
+    """Raised when the TypeScript DomainPack runtime bridge fails."""
 
 
-def _resolve_node_binary() -> str:
-    node_bin = shutil.which("node")
-    if not node_bin:
-        raise DomainPackManifestTransportError(
-            "node executable is required to invoke loopx/control_plane/domain_pack/manifest.ts"
-        )
-    return node_bin
-
-
-def _invoke_ts_manifest(action: str, payload: Any) -> dict[str, Any]:
-    node_bin = _resolve_node_binary()
-    proc = subprocess.run(
-        [
-            node_bin,
-            "--no-warnings",
-            "--experimental-strip-types",
-            str(_TS_MANIFEST_MODULE),
-            "--action",
-            action,
-        ],
-        input=json.dumps(payload, separators=(",", ":")),
-        text=True,
-        encoding="utf-8",
-        capture_output=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit={proc.returncode}"
-        raise DomainPackManifestTransportError(
-            f"DomainPackManifest TS bridge failed ({action}): {detail}"
-        )
+def _invoke_domain_pack_runtime(method: str, params: Mapping[str, object]) -> dict[str, Any]:
     try:
-        parsed = json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
+        result = effect_runtime_result(method, params)
+    except EffectRuntimeHostPermissionError:
+        raise
+    except (EffectRuntimeRemoteError, EffectRuntimeStartupError) as exc:
         raise DomainPackManifestTransportError(
-            f"DomainPackManifest TS bridge returned invalid JSON ({action}): {exc}"
+            f"DomainPack TS runtime bridge failed ({method}): {exc}"
         ) from exc
-    if not isinstance(parsed, dict):
+    if not isinstance(result, dict):
         raise DomainPackManifestTransportError(
-            f"DomainPackManifest TS bridge returned non-object JSON ({action})"
+            f"DomainPack TS runtime bridge returned non-object payload ({method})"
         )
-    return parsed
+    return result
 
 
 def validate_domain_pack_manifest(raw_manifest: Mapping[str, Any] | Any) -> dict[str, Any]:
     """Validate and canonicalize a ``loopx_domain_pack_manifest_v0`` payload."""
-    return _invoke_ts_manifest("validate", raw_manifest)
+    return _invoke_domain_pack_runtime("domain_pack.manifest.validate", {"manifest": raw_manifest})
 
 
 def qualify_domain_pack_execution(
@@ -89,12 +63,7 @@ def qualify_domain_pack_execution(
     mounted_verify_tree_packs: Sequence[Mapping[str, Any]] | None = None,
     available_capabilities: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Qualify a DomainPack manifest against BYOC zero-egress and VerifyTree bindings.
-
-    When ``byoc_guard`` is omitted, this adapter reads the live process
-    isolation status from ``inspect_byoc_zero_egress()`` (respecting ``env`` if
-    provided) and forwards the observation to the TypeScript policy owner.
-    """
+    """Qualify a DomainPack manifest against BYOC zero-egress and VerifyTree bindings."""
     effective_env: dict[str, str] = (
         dict(env)
         if env is not None
@@ -128,7 +97,7 @@ def qualify_domain_pack_execution(
     else:
         resolved_guard = byoc_guard  # type: ignore[assignment]
 
-    request_payload: dict[str, Any] = {
+    request_payload: dict[str, object] = {
         "manifest": manifest,
         "env": effective_env,
         "byoc_guard": resolved_guard,
@@ -138,4 +107,12 @@ def qualify_domain_pack_execution(
     if available_capabilities is not None:
         request_payload["available_capabilities"] = list(available_capabilities)
 
-    return _invoke_ts_manifest("qualify", request_payload)
+    return _invoke_domain_pack_runtime("domain_pack.manifest.qualify", request_payload)
+
+
+def read_domain_capability_catalog(*, pack_id: str | None = None) -> dict[str, Any]:
+    """Return the canonical built-in TypeScript ``DomainCapability`` catalog."""
+    params: dict[str, object] = {}
+    if pack_id is not None:
+        params["pack_id"] = pack_id
+    return _invoke_domain_pack_runtime("domain_capability.catalog", params)

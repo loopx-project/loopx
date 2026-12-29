@@ -19,7 +19,7 @@ test("one typed plan covers create, unchanged, membership change, complete and r
   assert.equal(created.text.startsWith("[P"), false, "priority belongs to its explicit argument");
   assert.equal(created.metadata.watch_only, "true");
   const current = todo(created.metadata);
-  assert.deepEqual(steps({todos: [current]}), [{operation: "unchanged", target_key: target, todo_id: "todo_monitor"}]);
+  assert.deepEqual(steps({todos: [current]}), [{operation: "unchanged", target_key: target, action_kind: action, todo_id: "todo_monitor"}]);
   const changed = steps({todos: [current], ledger_rows: [ledger(), ledger("example/repo#2")]})[0];
   assert.equal(changed.operation, "observe");
   assert.equal(changed.observation.material_change, true);
