@@ -35,9 +35,13 @@ def normalize_goal_activation_state(value: Any) -> GoalActivationState:
         raise ValueError("goal activation state must be active or stopped") from exc
 
 
+def requires_activation_upgrade(goal: Mapping[str, Any]) -> bool:
+    return "activation_state" in goal or goal.get("status") in ("paused", "stopped")
+
+
 def require_current_registry_goal_activation(goal: Mapping[str, Any]) -> None:
     """Reject retired storage fields, without interpreting them as live authority."""
-    if "activation_state" in goal or goal.get("status") in ("paused", "stopped"):
+    if requires_activation_upgrade(goal):
         raise ValueError(
             "Goal activation metadata requires upgrade; run "
             "loopx authority-archive upgrade --all-known --execute "

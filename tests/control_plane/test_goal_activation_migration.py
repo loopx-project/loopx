@@ -155,6 +155,20 @@ def test_null_activation_retains_the_existing_active_default(tmp_path, stored_al
         assert upgraded["results"][0]["status"] == "current" and path.read_bytes() == before
 
 
+def test_upgrade_serializes_retired_activation_with_publication(tmp_path):
+    from loopx.control_plane.goals.turn_publication import deletion_barrier
+
+    path = tmp_path / "registry.json"
+    path.write_text(json.dumps({"goals": [{"id": "example", "activation_state": None}]}), encoding="utf-8")
+    before = path.read_bytes()
+    with deletion_barrier(path, "example"):
+        with pytest.raises(ValueError, match="settlement is in flight"):
+            upgrade_goal_activation_registries([path], execute=True)
+        assert path.read_bytes() == before
+    upgrade_goal_activation_registries([path], execute=True)
+    assert load_registry(path)["goals"][0]["activation"]["state"] == "active"
+
+
 def test_failed_shared_commit_can_resume_without_losing_the_source_pause(tmp_path, monkeypatch):
     from loopx.control_plane.projects.registry_codec import ProjectRegistryTransaction
     source, shared = tmp_path / "registry.json", tmp_path / "registry.global.json"
