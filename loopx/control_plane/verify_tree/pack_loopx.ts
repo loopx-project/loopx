@@ -431,6 +431,8 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
           { ...pytest(["test_context_read_reference.py"], "capture_cursor or missing_terminal_cursor"),
             whenPresent: "regression/CaptureCursorParity.py" },
         ]),
+        proof("HandoffReset"),
+        adapter("HandoffResetParity.mjs", "production_parity", "HandoffReset"),
         proof("HandoffParity"),
         adapter("HandoffBudgetParity.mjs", "production_parity", "HandoffBudget"),
         RELEASE_INVARIANTS_LEAF,
