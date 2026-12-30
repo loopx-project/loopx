@@ -7,6 +7,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+import pytest
+
 
 def _run_cli(repo_root: Path, home_dir: Path, *args: str) -> tuple[int, dict[str, object]]:
     env = {**os.environ, "HOME": str(home_dir)}
@@ -1333,8 +1335,9 @@ def test_cli_run_tree_high_jitter_baseline_preconditions_and_two_arm_abba(tmp_pa
 
 
 
+@pytest.mark.parametrize("peer_operation", ["evolve-tree", "evaluate-tree"])
 def test_run_tree_tolerates_unrelated_goal_journal_writes_while_failing_closed_on_concurrent_tree_mutation(
-    tmp_path: Path,
+    tmp_path: Path, peer_operation: str,
 ) -> None:
     repo_root = Path(__file__).resolve().parents[2]
     home = tmp_path / "home"
@@ -1424,7 +1427,7 @@ def test_run_tree_tolerates_unrelated_goal_journal_writes_while_failing_closed_o
     assert res1["ok"] is True
     assert res1["goal_acceptance_contract"]["acceptance_tree"]["gates"][0]["verdict"] == "passed"
 
-    # 2. Concurrent AcceptanceTree mutation (`evolve-tree`) shifts tree digest mid-run; run-tree MUST fail closed!
+    # Both a new contract and newer evidence under the same contract invalidate the slow result.
     marker.unlink()
     unblock.unlink()
     code, insp2 = _run_cli(repo_root, home, *base_opts, "goal-acceptance", "inspect", "--goal-id", "concurrent-sqlite-goal")
@@ -1442,19 +1445,26 @@ def test_run_tree_tolerates_unrelated_goal_journal_writes_while_failing_closed_o
     while not marker.exists() and time.time() < deadline:
         time.sleep(0.05)
     assert marker.exists()
-    evolve_doc = tmp_path / "evolve_conc.json"
-    evolve_doc.write_text(
-        json.dumps({"append_gates": [{"id": "gate.concurrent_extra", "title": "Concurrent gate"}]}),
-        encoding="utf-8",
+    peer_doc = tmp_path / "peer.json"
+    document = (
+        {"append_gates": [{"id": "gate.concurrent_extra", "title": "Concurrent gate"}]}
+        if peer_operation == "evolve-tree"
+        else {"gate_results": [{"gate_id": "gate.slow_leaf", "candidate_ref": "cand-conc-2",
+                                "passed": False, "counterexample_ref": "peer-failure"}]}
     )
-    code, evolved_conc = _run_cli(
-        repo_root, home, *base_opts, "goal-acceptance", "evolve-tree",
+    peer_doc.write_text(json.dumps(document), encoding="utf-8")
+    code, peer = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", peer_operation,
         "--goal-id", "concurrent-sqlite-goal", "--agent-id", "solver",
-        "--document", str(evolve_doc),
+        "--document", str(peer_doc),
         "--expected-provider-revision", str(insp2["provider_revision"]),
-        "--operation-id", "op-conc-evolve", "--execute",
+        "--operation-id", "op-conc-peer", "--execute",
     )
-    assert code == 0, evolved_conc
+    assert code == 0, peer
+    peer_tree = peer["goal_acceptance_contract"]["acceptance_tree"]
+    if peer_operation == "evaluate-tree":
+        assert peer_tree["digest"] == insp2["goal_acceptance_contract"]["acceptance_tree"]["digest"]
+        assert peer_tree["gates"][0]["verdict"] == "failed"
     unblock.write_text("1", encoding="utf-8")
     out2, err2 = run_proc2.communicate(timeout=30)
     assert run_proc2.returncode != 0, f"{out2}\n{err2}"
@@ -1462,6 +1472,9 @@ def test_run_tree_tolerates_unrelated_goal_journal_writes_while_failing_closed_o
     assert res2["ok"] is False
     assert res2.get("error_code") == "goal_acceptance_provider_revision_mismatch"
     assert "goal_acceptance_provider_revision_mismatch" in str(res2["error"])
+    code, latest = _run_cli(repo_root, home, *base_opts, "goal-acceptance", "inspect", "--goal-id", "concurrent-sqlite-goal")
+    assert code == 0, latest
+    assert latest["goal_acceptance_contract"]["acceptance_tree"] == peer_tree
 
 
 def test_v2_suite_discovery_preserves_distinct_relative_paths_on_short_id_collision(tmp_path: Path) -> None:

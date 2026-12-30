@@ -674,6 +674,18 @@ export async function inspectGoalAcceptance(
     goal_acceptance_contract: contract});
 }
 
+export function matchesTreeRunPlan(
+  document: JsonObject,
+  tree: Pick<AcceptanceTreeState, "digest" | "revision">,
+  cold: boolean,
+  goalInstanceId: string | null,
+): boolean {
+  return document.expected_goal_instance_id === goalInstanceId &&
+    document.auto_bootstrap === cold &&
+    document.expected_tree_digest === tree.digest &&
+    document.expected_tree_revision === tree.revision;
+}
+
 export async function mutateGoalAcceptanceTree(
   store: AuthorityStore,
   value: JsonObject,
@@ -884,11 +896,10 @@ export async function mutateGoalAcceptanceTree(
         owner_goal_ref: goalRef,
       });
       autoBootstrapped = true;
-    } else if (
-      typeof doc.expected_tree_digest === "string" &&
-      doc.expected_tree_digest.length > 0 &&
-      baseTree.digest !== doc.expected_tree_digest
-    ) {
+    }
+    // The digest describes the contract. A peer verdict advances only the
+    // revision, and a cold plan must never attach to a peer-created tree.
+    if (!matchesTreeRunPlan(doc, baseTree, existingTree === null, goalRef?.goal_instance_id ?? null)) {
       return source(
         store,
         failure(
