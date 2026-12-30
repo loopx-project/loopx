@@ -97,9 +97,9 @@ example : ([Event.rotate, .crash, .write 0 true 0].foldl step {}).writes = 0 := 
 example : ([Event.write 0 true 0, .spend true true 0, .loseReceipt,
     .crash, .spend true true 0, .repair true].foldl step {}).debits = 1 := by decide
 
--- One journal lane. The registry transaction orders stop against admission.
--- The provider publishes later, outside the lock. A pending value represents
--- the current invocation's permission, never a durable retry credential.
+-- One Turn. Preparation is not a committed write. Stop freezes the written
+-- result, but a debit already authorized against that result can still finish.
+-- A pending effect belongs to this invocation and cannot survive a crash.
 structure Lane where
   durable : State := {}
   pending : Option State := none
@@ -120,7 +120,9 @@ def reserve (l : Lane) (e : Event) : Lane :=
 def run (l : Lane) : Action → Lane
   | .prepareWrite ticket same => reserve l (.write ticket same 0)
   | .prepareSpend same terms => reserve l (.spend same terms 0)
-  | .stop => ⟨step l.durable .retire, l.pending.map (step · .retire)⟩
+  | .stop =>
+    let retained := l.pending.filter (·.writes == l.durable.writes)
+    ⟨step l.durable .retire, retained.map (step · .retire)⟩
   | .publish => ⟨l.pending.getD l.durable, none⟩
   | .crashBeforeCommit => {l with pending := none}
 
@@ -138,7 +140,7 @@ theorem admittedPayload (l : Lane) (h : Valid l) (e : Event) (p : State)
 
 theorem validStep (l : Lane) (a : Action) (h : Valid l) : Valid (run l a) := by
   rcases l with ⟨s, _ | p⟩ <;> cases a <;>
-    simp [Valid, run, reserve, step, Safe] at * <;> grind
+    simp [Valid, run, reserve, step, Safe, Option.filter] at * <;> grind
 
 theorem validSchedule (as : List Action) (l : Lane) (h : Valid l) :
     Valid (as.foldl run l) := by
@@ -146,8 +148,7 @@ theorem validSchedule (as : List Action) (l : Lane) (h : Valid l) :
   | nil => exact h
   | cons a rest ih => exact ih _ (validStep l a h)
 
--- Whichever step won admission may finish once. Stop then absorbs every
--- subsequent attempt, including a retry after losing the original process.
+-- Once idle, a stopped Turn cannot start another effect.
 theorem stoppedIdle (s : State) (h : s.live = false) (as : List Action) :
     as.foldl run ⟨s, none⟩ = ⟨s, none⟩ := by
   induction as with
@@ -157,10 +158,29 @@ theorem stoppedIdle (s : State) (h : s.live = false) (as : List Action) :
       cases s <;> cases a <;> simp [run, reserve, step] at h ⊢ <;> simp [h]
     simpa only [List.foldl_cons, idle] using ih
 
-theorem admittedFirst (s p : State) (rest : List Action) :
-    (Action.stop :: .publish :: rest).foldl run ⟨s, some p⟩ =
-      ⟨step p .retire, none⟩ :=
-  stoppedIdle (step p .retire) rfl rest
+theorem stopFreezesWrites (l : Lane) (rest : List Action) :
+    ((Action.stop :: rest).foldl run l).durable.writes = l.durable.writes := by
+  suffices keep : ∀ (as : List Action) (s : Lane), s.durable.live = false →
+      (∀ p, s.pending = some p → p.live = false ∧ p.writes = s.durable.writes) →
+      (as.foldl run s).durable.writes = s.durable.writes by
+    apply keep rest (run l .stop) rfl
+    cases l.pending <;> simp [run, step, Option.filter] <;> grind
+  intro as
+  induction as with
+  | nil => intros; rfl
+  | cons a rest ih =>
+    intro s stopped pending
+    rw [List.foldl_cons, ih]
+    all_goals
+      rcases s with ⟨d, _ | p⟩ <;> cases a <;>
+        simp [run, reserve, step, Option.filter] at * <;> grind
+
+theorem admittedDebit (s : State) (live : s.live = true) (written : s.writes = 1)
+    (unpaid : s.debits = 0) (rest : List Action) :
+    (Action.prepareSpend true true :: .stop :: .publish :: rest).foldl run ⟨s, none⟩ =
+      ⟨{s with live := false, debits := 1}, none⟩ := by
+  simpa [run, reserve, step, Option.filter, live, written, unpaid] using
+    stoppedIdle {s with live := false, debits := 1} rfl rest
 
 theorem crashLosesGrant (s p : State) (rest : List Action) :
     (Action.stop :: .crashBeforeCommit :: rest).foldl run ⟨s, some p⟩ =
@@ -171,7 +191,7 @@ theorem crashLosesGrant (s p : State) (rest : List Action) :
 -- refuse an admitted operation, modeled as no durable commit.
 example : ([Action.stop, .prepareWrite 0 true, .publish].foldl run {}).durable.writes = 0 := by decide
 example : ([Action.prepareWrite 0 true, .stop, .publish, .prepareSpend true true,
-    .publish].foldl run {}).durable = {live := false, writes := 1} := by decide
+    .publish].foldl run {}).durable = {live := false} := by decide
 example : ([Action.prepareWrite 0 true, .publish, .prepareSpend true true, .stop,
     .publish, .publish].foldl run {}).durable.debits = 1 := by decide
 example : ([Action.prepareWrite 0 true, .crashBeforeCommit, .stop,
@@ -179,8 +199,8 @@ example : ([Action.prepareWrite 0 true, .crashBeforeCommit, .stop,
 
 -- Legacy Goal authority is independent of the lease epoch above. The registry
 -- survives removal of the row. Both initial dispatch and a journal retry use
--- the ticket from the original Turn. Publication of an already admitted step
--- follows admittedFirst above and is not a new admission.
+-- the ticket from the original Turn. Finishing an admitted debit is not
+-- a new admission.
 namespace GoalLifetime
 
 inductive Status where
