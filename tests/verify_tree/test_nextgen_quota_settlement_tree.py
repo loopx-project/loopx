@@ -933,7 +933,6 @@ def test_vt_quota_settle_04_replan_obligation_stride_v2_vision_budget_and_next_a
         str(lease["version"]),
         "--evidence",
         "Initial milestone verified",
-        "--execute",
         cwd=project_dir,
         home_dir=home_dir,
     )
@@ -1055,7 +1054,6 @@ def test_vt_quota_settle_04_replan_obligation_stride_v2_vision_budget_and_next_a
         "--agent-id",
         agent_id,
         "--no-follow-up",
-        "--execute",
         cwd=project_dir,
         home_dir=home_dir,
     )
