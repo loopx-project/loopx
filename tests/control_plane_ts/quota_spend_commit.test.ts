@@ -1276,6 +1276,16 @@ test("prepared transactions keep artifact paths reserved across later spends", a
   assert.equal(repaired.payload.transaction_repaired, true);
 });
 
+for (const first of ["file", "directory", "receipt"]) {
+  test(`spend retry must sync a visible index after ${first} sync fails`, { skip: process.platform === "win32" }, async t => {
+    const params = request(await tempRuntime(t));
+    const worker = join(import.meta.dirname, "quota_sync_fault.mjs");
+    execFileSync(process.execPath, [worker, "spend"], {
+      input: JSON.stringify({ params, first }), timeout: 15000,
+    });
+  });
+}
+
 test("prepared transaction repairs its own truncated final index row", async (t) => {
   const runtimeRoot = await tempRuntime(t);
   const firstParams = request(runtimeRoot);
@@ -2035,14 +2045,16 @@ test("verify_committed fails closed on absent, prepared-only, incomplete, or con
 
   // The marker alone cannot confirm transport success. The independently
   // indexed debit can still prove its exact terms without promoting it.
-  const replay = (slots = 1, source = "heartbeat") => evaluateQuotaSpendCommit({
+  const replay = (slots = 1, source = "heartbeat", read_only = true) => evaluateQuotaSpendCommit({
     ...replayRequest(runtimeRoot, receiptObj.effect_id),
-    read_only: true,
+    read_only,
     spend_request: { slots, source },
   });
   assert.equal((await replay()).status, "replayed");
   assert.equal((await replay(2)).status, "conflict");
   assert.equal((await replay(1, "adapter")).status, "conflict");
+  assert.equal((await replay(2, "heartbeat", false)).status, "conflict");
+  assert.equal((await replay(1, "heartbeat", false)).status, "replayed");
   assert.equal(await readFile(receiptPath, "utf8"), JSON.stringify(receiptObj));
   assert.deepEqual((await readFile(indexPath, "utf8")).trim().split("\n"), beforeLines);
   await unlink(mdPath);

@@ -769,6 +769,7 @@ async function evaluateQuotaSpendReplay(
     let event = row.quota_spend_commit === undefined ? jsonObject(row.quota_event) : null;
     if (typeof commit?.request_digest === "string") {
       const verified = await verifyQuotaAccountingArtifacts({ indexedRow: row }, {
+        acknowledge: !request.read_only,
         kind: "spend", runsDir: join(request.runtime_root, "goals", request.goal_id, "runs"),
         effectId: request.effect_id, requestDigest: commit.request_digest,
         goalRef: goalRef ?? undefined, indexLockHeld,
@@ -1011,6 +1012,7 @@ async function evaluateQuotaSpendVerifyCommitted(
   const outcome = await withQuotaAccountingOwner(
     request.owner,
     async (indexLockHeld) => await verifyQuotaAccountingArtifacts("committed", {
+      acknowledge: request.execute,
       kind: "spend",
       runsDir,
       effectId: request.effect_id,
