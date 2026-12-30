@@ -1473,9 +1473,9 @@ async function finalizeIndexedReceipt(
 
 export async function confirmIndexedQuotaSpend(
   scope: QuotaAccountingArtifactScope, indexLockHeld: boolean,
-  ref: unknown, run: JsonObject | null, allowLegacy = false,
+  ref: unknown, run: JsonObject | null, {acknowledge, allowLegacy}: {acknowledge: boolean; allowLegacy?: boolean},
 ): Promise<void> {
-  if (allowLegacy && run && run.quota_spend_commit === undefined) {
+  if (acknowledge && allowLegacy && run && run.quota_spend_commit === undefined) {
     await publishIndexRow(join(scope.runsDir, "index.jsonl"), null);
     return;
   }
@@ -1486,8 +1486,8 @@ export async function confirmIndexedQuotaSpend(
   }
   const verified = await verifyIndexedTransaction({
     ...scope, kind: "spend", indexLockHeld,
-    effectId: ref, requestDigest: metadata.request_digest, acknowledge: true,
-  }, { indexedRow: run }, true);
+    effectId: ref, requestDigest: metadata.request_digest, acknowledge,
+  }, { indexedRow: run, requireCommitted: !acknowledge }, acknowledge);
   if (verified.status !== "verified") {
     throw new EffectRuntimeRequestError(verified.reason, "malformed_settlement_state");
   }
@@ -1526,7 +1526,7 @@ export type QuotaAccountingArtifactVerifyOutcome =
     indexDigest: string | null;
   };
 
-type VerificationEvidence = "committed" | { indexedRow: JsonObject };
+type VerificationEvidence = "committed" | { indexedRow: JsonObject; requireCommitted?: boolean };
 
 export function verifyQuotaAccountingArtifacts(
   evidence: VerificationEvidence,
@@ -1553,7 +1553,7 @@ async function verifyIndexedTransaction(
     const receiptPath = transactionPath(contract, request.runsDir, request.effectId);
     const existingReceipt = await readReceipt(contract, receiptPath, request.runsDir);
     if (!existingReceipt || existingReceipt.status !== "committed") {
-      if (evidence === "committed") {
+      if (evidence === "committed" || evidence.requireCommitted) {
         return {
           status: "not_found",
           reason: `${contract.label} committed transaction receipt not found`,

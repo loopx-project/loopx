@@ -2070,9 +2070,12 @@ export async function readQuotaSettlement(value: unknown): Promise<JsonObject> {
   if (spendRequest?.execute !== undefined && typeof spendRequest.execute !== "boolean") {
     throw new EffectRuntimeRequestError("spend_request.execute must be a boolean");
   }
-  if ((input.confirm_spend_ref !== undefined || input.allow_absent_spend !== undefined) &&
+  const acknowledgeSpend = input.acknowledge_spend;
+  if ((input.confirm_spend_ref !== undefined || input.allow_absent_spend !== undefined || acknowledgeSpend !== undefined) &&
       (typeof input.confirm_spend_ref !== "string" || spendPrecheck || !request.include_record_bodies ||
-       (input.allow_absent_spend !== undefined && typeof input.allow_absent_spend !== "boolean"))) {
+       (acknowledgeSpend !== undefined && typeof acknowledgeSpend !== "boolean") ||
+       (input.allow_absent_spend !== undefined && typeof input.allow_absent_spend !== "boolean") ||
+       (input.allow_absent_spend === true && acknowledgeSpend !== true))) {
     throw new EffectRuntimeRequestError("spend confirmation requires a complete probe without precheck");
   }
   const cliReplay = input.confirm_cli_replay;
@@ -2084,7 +2087,7 @@ export async function readQuotaSettlement(value: unknown): Promise<JsonObject> {
   }
   if (spendPrecheck) request.include_record_bodies = true;
   const withOwner = request.borrow_source_admission ? withBorrowedQuotaAccountingOwner : withQuotaAccountingOwner;
-  const acknowledge = cliReplay === true || spendRequest?.execute === true || input.confirm_spend_ref !== undefined;
+  const lockIndex = cliReplay === true || spendRequest?.execute === true || input.confirm_spend_ref !== undefined;
   return await withOwner(request.owner, async held => {
     const read = async (indexLockHeld: boolean) => {
       const matchedSpend: MatchedSpendRecords = {run: null, receipt: null};
@@ -2120,7 +2123,8 @@ export async function readQuotaSettlement(value: unknown): Promise<JsonObject> {
         if (input.allow_absent_spend === true && matchedSpend.run === null && matchedSpend.receipt === null &&
             identity?.effect_id && input.confirm_spend_ref === `${identity.effect_id}#quota_spend`) return result;
         await confirmIndexedQuotaSpend(scope, indexLockHeld, input.confirm_spend_ref,
-          ledger.slots === ORIGINAL_TURN_SPEND_SLOTS ? matchedSpend.run : null);
+          ledger.slots === ORIGINAL_TURN_SPEND_SLOTS ? matchedSpend.run : null,
+          {acknowledge: acknowledgeSpend === true});
       }
       if (identity && request.refresh_retry &&
           jsonObject(result.refresh_recovery)?.decision !== "reject" &&
@@ -2142,7 +2146,7 @@ export async function readQuotaSettlement(value: unknown): Promise<JsonObject> {
       const paidReplay = progress && progress.state === "settled" && !progress.closeout_kind;
       if (paidReplay || (spendRequest?.execute && rejection === null && matchedSpend.run)) {
         await confirmIndexedQuotaSpend(scope, indexLockHeld,
-          identity && `${identity.effect_id}#quota_spend`, matchedSpend.run, true);
+          identity && `${identity.effect_id}#quota_spend`, matchedSpend.run, {acknowledge: true, allowLegacy: true});
       }
       if (!spendPrecheck) return result;
       // Preview still needs a fresh full read. The earlier replay check needs
@@ -2161,7 +2165,7 @@ export async function readQuotaSettlement(value: unknown): Promise<JsonObject> {
     };
     // A source handoff already carries the lock. Legacy aliases need it
     // across snapshot selection and acknowledgement, never just at sync.
-    return acknowledge && !held
+    return lockIndex && !held
       ? await withFileMutationLock(join(scope.runsDir, "index.jsonl"), () => read(true))
       : await read(held);
   });

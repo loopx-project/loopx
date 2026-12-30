@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -162,6 +163,27 @@ def test_lost_chat_reply_advances_only_from_original_settlement(
         changed[-2].update(kind=kind, payload={})
         conflict.setattr(store, "recovery_events", lambda *a, **k: changed)
         assert recover() is None
+    # Keep both the indexed debit and its event. Neither alone establishes
+    # that the original transaction finished with its artifacts intact.
+    _, root = managed_progress.native_goal_source(runtime, actor["goal_id"])
+    runs = root / "goals" / actor["goal_id"] / "runs"
+    transaction, = (runs / ".transactions" / "quota-spend").glob("*.json")
+    committed = transaction.read_bytes()
+    record = json.loads(committed)
+    assert record["status"] == "committed"
+    markdown = Path(record["markdown_path"])
+    for path, damaged in (
+        (transaction, json.dumps({**record, "status": "prepared"}).encode()),
+        (markdown, b"changed"),
+    ):
+        retained = path.read_bytes()
+        path.write_bytes(damaged)
+        try:
+            assert recover() is None
+            assert continuation.advance_idle_session(service, actor) is None
+            assert path.read_bytes() == damaged
+        finally:
+            path.write_bytes(retained)
     with monkeypatch.context() as missing_spend:
         from dataclasses import replace
         from loopx.cli_commands import turn_settlement_probes as probes

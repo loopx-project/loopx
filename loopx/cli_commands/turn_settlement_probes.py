@@ -174,13 +174,14 @@ def read_original_settlement(
     settlement_identity: SettlementIdentity,
     confirm_spend_ref: str | None = None,
     allow_absent_spend: bool = False,
+    acknowledge_spend: bool = False,
 ) -> QuotaSettlementReadback:
     readback = _resolve("read_heartbeat_settlement")(
         runtime_root, goal_id=settlement_identity.goal_id, agent_id=settlement_identity.agent_id,
         todo_id=settlement_identity.todo_id, turn_instance_id=settlement_identity.turn_instance_id,
         replan_obligation_id=settlement_identity.replan_obligation_id,
         registry_path=registry_path, goal_ref=goal_ref, confirm_spend_ref=confirm_spend_ref,
-        allow_absent_spend=allow_absent_spend,
+        allow_absent_spend=allow_absent_spend, acknowledge_spend=acknowledge_spend,
     )
     if readback is None:
         raise RuntimeError(EXACT_SETTLEMENT_READBACK_NOT_FOUND)
@@ -279,6 +280,7 @@ def build_turn_settlement_resolvers(
         return read_original_settlement(
             runtime_root=runtime_root, registry_path=registry_path, goal_ref=goal_ref,
             settlement_identity=settlement_identity, confirm_spend_ref=confirm_spend_ref,
+            acknowledge_spend=confirm_spend_ref is not None,
             allow_absent_spend=confirm_spend_ref is not None and not spend_confirmation_only,
         )
 

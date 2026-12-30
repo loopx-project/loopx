@@ -117,6 +117,13 @@ syncBuiltinESMExports();
     resolver_marker = tmp_path / "resolver-sync"
     args = [sys.executable, __file__, str(runtime), str(registry),
             json.dumps(refresh["settlement_identity"]), json.dumps(receipt.get("goal_ref"))]
+    # Reading the receipt must never sync an index or promote a transaction.
+    observation = subprocess.run(
+        [*args, "observe"], cwd=project, capture_output=True, check=True, timeout=60,
+        env={**env, "TEST_SYNC_OBSERVED": str(resolver_marker)},
+    )
+    assert json.loads(observation.stdout) is True
+    assert not resolver_marker.exists() and log.read_bytes() == retained
     # A separate process gives each attempt a dedicated stdio runtime.
     trace = []
     stages = ["file", "directory", "receipt"]
@@ -167,13 +174,19 @@ syncBuiltinESMExports();
         )
 
 
-def _probe(runtime, registry, identity, goal_ref, *, strict=False):
+def _probe(runtime, registry, identity, goal_ref, *, strict=False, observe=False):
     bound = probes.resolve_turn_settlement_identity(
         {"settlement_plan": {"identity": identity}}, goal_id=cli.GOAL_ID,
         agent_id=cli.AGENT_ID, selected_todo={"todo_id": cli.TODO_ID},
     )
     scope = dict(goal_id=cli.GOAL_ID, registry_path=registry, runtime_root=runtime,
                  goal_ref=goal_ref, settlement_identity=bound)
+    effect = bound.effect_id + "#quota_spend"
+    if observe:
+        return probes.read_original_settlement(
+            runtime_root=runtime, registry_path=registry, goal_ref=goal_ref,
+            settlement_identity=bound, confirm_spend_ref=effect,
+        ).spend_run is not None
     resolve = probes.build_turn_settlement_resolvers(
         **scope, selected_todo={"todo_id": cli.TODO_ID},
         require_effect_ref=partial(probes.require_settlement_effect_ref, settlement_identity=bound),
@@ -183,7 +196,6 @@ def _probe(runtime, registry, identity, goal_ref, *, strict=False):
         ),
         finish_explore_delivery=lambda result: result, spend_confirmation_only=strict,
     )[2]
-    effect = bound.effect_id + "#quota_spend"
     with patch.object(settlement, "effect_runtime_result", wraps=settlement.effect_runtime_result) as calls:
         outcome = resolve(effect)
     reads = [c for c in calls.call_args_list if c.args[0] == "quota.settlement.read"]
@@ -242,6 +254,13 @@ syncBuiltinESMExports();
     assert subprocess.run(argv, cwd=project, capture_output=True, timeout=60, env=env).returncode != 0
     assert index.read_bytes() == before and json.loads(tx.read_bytes()) == prepared and count() == 0
 
+    # A lost Chat reply may observe this exact transaction. Only active
+    # recovery may finish it, even if the index already contains the debit.
+    snapshot = tx.read_bytes(), before, log.read_bytes()
+    with pytest.raises(settlement.MalformedSettlementStateError):
+        _probe(runtime, registry, refresh["settlement_identity"], refresh.get("goal_ref"), observe=True)
+    assert (tx.read_bytes(), index.read_bytes(), log.read_bytes()) == snapshot
+
     def recover():
         if route == "command":
             return _execute(command, project, runtime, registry)[0] == 0
@@ -271,4 +290,5 @@ syncBuiltinESMExports();
 
 
 if __name__ == "__main__":
-    print(json.dumps(_probe(Path(sys.argv[1]), Path(sys.argv[2]), json.loads(sys.argv[3]), json.loads(sys.argv[4]))))
+    print(json.dumps(_probe(Path(sys.argv[1]), Path(sys.argv[2]), json.loads(sys.argv[3]), json.loads(sys.argv[4]),
+                            observe=sys.argv[5:] == ["observe"])))
