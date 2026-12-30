@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ...control_plane.effect_program import ReceiptBoundReplayPhase, SettlementIdentity
+from ...control_plane.effect_program import ReceiptBoundReplayPhase, SettlementFailureKind, SettlementIdentity
 from ...control_plane.quota.error_codes import QuotaRunIndexConflict
 from ...control_plane.quota.settlement import QuotaSettlementReadback
 from ...control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
@@ -586,6 +586,13 @@ def _settlement_facts(
                 basis["attempt"] = attempts.get("quota_spend")
                 basis["writeback_confirmed"] = readback.delivery.failure is None
                 basis["pending_spend"] = readback.pending_spend_for(bound)
+                if obligation and readback.spend_run is not None:
+                    basis["spend_receipt_missing"] = (
+                        readback.spend_event is None and readback.spend.failure is not None
+                        and readback.spend.failure.kind is SettlementFailureKind.RECEIPT_MISSING
+                        and readback.spend_run.get("settlement_identity") == identity
+                        and readback.replay_phase is ReceiptBoundReplayPhase.SETTLEMENT_PENDING
+                    )
             basis["spend_run"] = _fields(readback.spend_run or {}, "goal_id", "agent_id", "classification", "effect_ref")
             return basis
         basis.update(writeback_facts(readback, bound, attempts))

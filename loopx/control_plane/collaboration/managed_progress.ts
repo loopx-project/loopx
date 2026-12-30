@@ -197,7 +197,7 @@ export function recoverableProgress(
     && !("agent_selection" in failure || "host_failure" in failure || "scheduler" in failure)
     && isDeepStrictEqual(facts.receipt, {});
   const interruptedSettlement = replan && lockTimeout && journal.result_kind === journal.host_result_kind
-    && (spendInterrupted && preparedSpend(inspection) || (spendInterrupted || reviewWrite) && awaitingScheduler(inspection));
+    && (spendInterrupted || reviewWrite) && (preparedSpend(inspection) || awaitingScheduler(inspection));
   if (replan && validation.validator_kind !== "callback") return null;
   if (!replan && (bound?.binding_kind !== "todo" || typeof identity.todo_id !== "string"
       || !matchesOriginalTask(identity.todo_id, request, failure, prior._automatic_continuation)
@@ -335,7 +335,10 @@ export function recoverableProgress(
     // A native guard can settle the same replan before the managed wake.
     // Confirm its debit under the Turn lock without calling the provider.
     if (replan && (paid || facts.settled !== false)) {
-      return paid && facts.settled === true && facts.pending_spend === false ? {} : null;
+      // A resumed write can lose the debit reply. A matching run permits
+      // locked confirmation only. The original write timeout cannot authorize another debit.
+      const missingReceipt = reviewWrite && !debitRace && facts.settled === false && facts.spend_receipt_missing === true;
+      return paid && (facts.settled === true || missingReceipt) && facts.pending_spend === false ? {} : null;
     }
     if (debitRace) return pending ? {retry_spend: true} : null;
     if (paid) return {};

@@ -221,9 +221,35 @@ def test_interrupted_review_finishes_original_write_once(steward, tmp_path, monk
     assert _reviewed_work(runtime, actor, turn) == {retained.removeprefix("retain:")}
 
 
+def _lose_review_debit_reply(service, actor, monkeypatch, *, committed):
+    from loopx.capabilities.native_chat import managed_progress as progress
+    from loopx.control_plane.quota import spend_commit
+
+    commit = spend_commit.effect_runtime_result
+    attempts = []
+
+    def lose_reply(method, request, **kwargs):
+        if method != "quota.spend.commit" or request.get("execute") is not True:
+            return commit(method, request, **kwargs)
+        if request.get("operation") == "verify_committed":
+            raise OSError("readback temporarily unavailable")
+        attempts.append(method)
+        if committed:
+            commit(method, request, **kwargs)
+        raise EffectRuntimeResponseAmbiguous(method, timeout=10)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(spend_commit, "effect_runtime_result", lose_reply)
+        with pytest.raises(ValueError, match="no confirmed receipt"):
+            progress.settle_idle_progress(service, actor)
+    assert attempts == ["quota.spend.commit"]
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("interrupt_scheduler", [False, True])
-def test_review_write_lock_then_debit_conflict_preserves_both_failures(steward, tmp_path, monkeypatch, provider, interrupt_scheduler):
+@pytest.mark.parametrize("interruption", [None, "scheduler", "lost-receipt", "unconfirmed"])
+def test_review_write_lock_then_debit_conflict_preserves_both_failures(
+    steward, tmp_path, monkeypatch, provider, interruption,
+):
     from loopx.capabilities.native_chat import managed_progress as progress
     from loopx.capabilities.native_chat.managed_route import _reviewed_work
     from loopx.cli_commands import turn_run_once
@@ -269,28 +295,64 @@ def test_review_write_lock_then_debit_conflict_preserves_both_failures(steward, 
             assert not service.admit(turn["loopx_request"], progress_settlement={**facts, **change})["resume_progress"]
         assert progress.settle_idle_progress(service, actor)
         assert load_turn_journal(path)["status"] == "failed"
-    if interrupt_scheduler:
+    if interruption == "scheduler":
         from test_managed_progress_recovery import _interrupt_scheduler
 
         _interrupt_scheduler(service, actor, monkeypatch)
+    elif interruption:
+        _lose_review_debit_reply(service, actor, monkeypatch, committed=interruption == "lost-receipt")
+        if interruption == "unconfirmed":
+            assert not progress.settle_idle_progress(service, actor)
+            pending = progress._settlement_facts(service, turn, original, root)
+            assert pending["pending_spend"] and not pending["spend_run"] and calls == ["workspaceWrite"]
+            return
+    if interruption:
         paid = progress._settlement_facts(service, turn, original, root)
-        assert paid["inspection"]["recovery_decision"]["resume_from"] == "scheduler_apply"
+        if interruption == "scheduler":
+            assert paid["inspection"]["recovery_decision"]["resume_from"] == "scheduler_apply"
+            invalid = [{"settled": False}, {"journal": {**paid["journal"], "effect_attempts": {}}}]
+        else:
+            assert paid["spend_receipt_missing"] and not paid["settled"]
+            invalid = [{"spend_receipt_missing": False}, {"pending_spend": True}, {"attempt": None},
+                       {"attempt": {**paid["attempt"], "effect_ref": "other#quota_spend"}}]
         admission = service.admit(turn["loopx_request"], progress_settlement=paid)
         assert admission["resume_progress"] and not admission.get("retry_spend")
         for change in (
-            {"settled": False}, {"spend_run": {}}, {"later": []},
+            *invalid, {"spend_run": {}}, {"later": []},
             {"spend_run": {**paid["spend_run"], "effect_ref": "other#quota_spend"}},
-            {"journal": {**paid["journal"], "effect_attempts": {}}},
             {"failure": {**paid["failure"], "error_code": "unknown"}},
             {"inspection": {**paid["inspection"], "recorded_effects": {}}},
         ):
             assert not service.admit(turn["loopx_request"], progress_settlement={**paid, **change})["resume_progress"]
 
         def forbid_repeat(*args, **kwargs):
-            pytest.fail("scheduler handoff must not write or spend again")
+            pytest.fail("confirmation must not write or spend again")
 
         monkeypatch.setattr(turn_run_once, "refresh_turn_candidate", forbid_repeat)
         monkeypatch.setattr(turn_run_once, "spend_quota_slot", forbid_repeat)
+        if interruption == "lost-receipt":
+            from loopx.cli_commands import turn_settlement_probes as probes
+            from loopx.file_lock import exclusive_mutation_file_lock
+
+            before = path.read_bytes()
+            with exclusive_mutation_file_lock(store.turn_execution_lock_path(sid, turn["turn_id"]), timeout_seconds=0):
+                assert progress.settle_idle_progress(service, actor)
+            assert path.read_bytes() == before
+
+            # The ledger can become unavailable after admission. Confirmation
+            # must recheck its artifacts under the Turn lock without charging.
+            probe = probes.read_original_settlement
+
+            def unavailable(**kwargs):
+                if kwargs.get("confirm_spend_ref") == paid["attempt"]["effect_ref"]:
+                    raise OSError("debit artifacts unavailable")
+                return probe(**kwargs)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(probes, "read_original_settlement", unavailable)
+                with pytest.raises(ValueError, match="no confirmed receipt"):
+                    progress.settle_idle_progress(service, actor)
+            assert load_turn_journal(path)["status"] == "in_progress"
     assert progress.settle_idle_progress(service, actor)
     assert not progress.settle_idle_progress(service, actor)
     saved = load_turn_journal(path)
