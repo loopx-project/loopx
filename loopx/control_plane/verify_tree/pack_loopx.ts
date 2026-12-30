@@ -350,6 +350,8 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
           pytest(["test_quota_rollout_sync.py"], undefined, nativeLean),
           { ...pytest(["test_quota_sync_replay.py"], undefined, nativeLean), whenPresent: py + "test_quota_sync_replay.py" },
         ]),
+        proof("DebitClaims"),
+        adapter("DebitParity.mjs", "production_parity", "DebitClaims"),
         proof("CrashRecovery", [
           pytest(["test_turn_interruption_recovery.py"],
             "before_effect or spend_native or spend_run_only or retired or revoked or normal_export or spend_preview_rejects_recreation",
