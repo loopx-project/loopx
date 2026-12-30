@@ -235,6 +235,13 @@ def test_expiry_cannot_redirect_a_poll_to_a_future_monitor(monkeypatch, watch_on
     assert expired["effective_action"] == "monitor_quiet_skip"
     assert guard(due, due)["external_evidence_observation"]["monitor_handle"]["target_key"] == "job:later"
 
+    # The expired row still occupies the selected due slot. Of the two
+    # remaining targets, only the third is due at this read.
+    items.append(dict(monitor, index=3, todo_id="todo_ready", target_key="job:ready",
+                      next_due_at=(start + timedelta(seconds=10)).isoformat()))
+    current = guard(start, start + timedelta(seconds=10))
+    assert current["external_evidence_observation"]["monitor_handle"]["target_key"] == "job:ready"
+
 
 @pytest.mark.parametrize("boundary", [
     {"action_kind": "private_monitor"},

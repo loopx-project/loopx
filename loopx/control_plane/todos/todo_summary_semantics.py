@@ -68,6 +68,7 @@ def todo_summary_open_count(summary: TodoMapping | None) -> int:
 class TodoSummaryRead:
     counts: dict[str, int]
     monitors: list[TodoObject]
+    poll_candidates: list[TodoObject]
     due: list[TodoObject]
     watch_due: list[TodoObject]
     ordinary_due: list[TodoObject]
@@ -92,11 +93,15 @@ def _project(facts: TodoObject) -> TodoObject:
     if prior is not None:
         digest, observed, deadline, payload = prior
         if key == digest and observed <= now and (deadline is None or now < deadline):
-            return json.loads(payload)
-    result = effect_runtime_projection_result(
+            cached: TodoObject = json.loads(payload)
+            return cached
+    result: TodoObject = effect_runtime_projection_result(
         "todo.summary.read", {**facts, "now": now}
     )
-    _last_read.set((key, now, result["next_change"], json.dumps(result)))
+    next_change = result["next_change"]
+    if next_change is not None and (isinstance(next_change, bool) or not isinstance(next_change, (int, float))):
+        raise ValueError("invalid Todo summary deadline")
+    _last_read.set((key, now, next_change, json.dumps(result)))
     return result
 
 
@@ -188,14 +193,18 @@ def read_todo_summary(summary: TodoMapping | None) -> TodoSummaryRead:
         return [originals[i] for i in selected]
 
     first = attach("first")
+    counts, future_only, scoped_watch = result["counts"], result["future_only"], result["scoped_watch"]
+    if not isinstance(counts, dict) or not isinstance(future_only, bool) or not isinstance(scoped_watch, bool):
+        raise ValueError("invalid Todo summary flags or counts")
     return TodoSummaryRead(
-        result["counts"],
-        attach("monitors"),
-        attach("due"),
-        attach("watch_due"),
-        attach("ordinary_due"),
-        attach("gaps"),
-        first[0] if first else None,
-        result["future_only"],
-        result["scoped_watch"],
+        counts=counts,
+        monitors=attach("monitors"),
+        poll_candidates=attach("poll_candidates"),
+        due=attach("due"),
+        watch_due=attach("watch_due"),
+        ordinary_due=attach("ordinary_due"),
+        gaps=attach("gaps"),
+        first_executable=first[0] if first else None,
+        future_only=future_only,
+        scoped_watch=scoped_watch,
     )

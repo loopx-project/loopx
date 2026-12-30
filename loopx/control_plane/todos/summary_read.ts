@@ -122,8 +122,11 @@ export function readTodoSummary(input: JsonObject): JsonObject {
   // Counts precede display caps and can outlive the selected monitor. They
   // cannot make a different, still-future target eligible for an implicit poll.
   const activeMonitors = [...monitors].filter(row => monitorIsActive(row, now));
-  const hasDueTarget = dueCount > 0 && activeMonitors.some(dueNow);
-  const futureOnly = scopedWatch && !hasDueTarget && !gapCount && !input.claimed_advancement &&
+  // An expired row can still occupy the capped due lane. Keep that lane
+  // intact, but bind the implicit poll to a target eligible at this read.
+  const pollCandidates = activeMonitors.filter(row =>
+    (dueCount > 0 && dueNow(row)) || (gapCount > 0 && missing(row)));
+  const futureOnly = scopedWatch && !pollCandidates.length && !input.claimed_advancement &&
     !["current_agent_claimed_advancement_items", "unclaimed_priority_open_items",
       "first_executable_items", "executable_backlog_items"].some(key => lane(key).some(advancement));
   // All temporal predicates use the captured clock and inclusive due / exclusive expiry.
@@ -138,7 +141,7 @@ export function readTodoSummary(input: JsonObject): JsonObject {
     next_change: nextChange,
     counts: {...counts, monitor_due: dueCount, monitor_schedule_gap: gapCount},
     // Expired open rows still describe the scope but cannot supply an external poll target.
-    monitors: activeMonitors.map(ordinal),
+    monitors: activeMonitors.map(ordinal), poll_candidates: pollCandidates.map(ordinal),
     due: due.map(ordinal), gaps: gaps.map(ordinal),
     watch_due: watch.map(ordinal), ordinary_due: ordinary.map(ordinal),
     first: first ? [first.index] : [], scoped_watch: scopedWatch, future_only: futureOnly,

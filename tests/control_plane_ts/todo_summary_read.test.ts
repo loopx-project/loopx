@@ -63,7 +63,10 @@ test("a stale due count does not open the next monitor's poll window", () => {
   assert.equal((expired.counts as Record<string, unknown>).monitor_due, 1);
   assert.equal(expired.future_only, true);
   assert.equal(expired.next_change, 200);
-  assert.equal(readTodoSummary({...input, now: 200}).future_only, false);
+  const ready = readTodoSummary({...input, now: 200});
+  assert.equal(ready.future_only, false);
+  assert.deepEqual(ready.due, []); // never widen the selected display lane
+  assert.deepEqual(ready.poll_candidates, [1]);
 });
 
 test("scope applies to every fallback and the first executable item", () => {
