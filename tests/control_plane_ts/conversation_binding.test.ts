@@ -1172,6 +1172,28 @@ test("unfinished completed work requires typed intent and pinned settled native/
       observed_at: "2026-01-01T00:10:00Z", steering_observed: false, stop_observed: false, attachments_present: false,
       queued_input_present: false, later_equivalent_input_present: false,
       source_verified: true, native_observation: native}};
+  const steward = {...row, context_kind: "steward", grant: "portfolio_read", goal_ids: [], executor_endpoint_id: "codex"};
+  const saved = resolveBoundConversation({current: planConversationBinding({...request, binding: steward}).state,
+    binding_id: row.binding_id, observation, available_projects: [project], ...source}).context;
+  const owner = {...session, project_context: null, goal_id: "loopx-manager", steward_context: saved,
+    channel_id: `manager.external.native.${row.binding_id}.${source.source_ref}`,
+    manager_runtime_profile: "trusted_owner", manager_runtime_status: "ready", manager_context_version: 21};
+  const partial = {...completed, client_turn_id: `external-${packet.request.request_ref}`, message: packet.request.message};
+  const evidence = {...packet.context_recovery, failed_turn: partial, live_work_owner: true, later_source_input_present: false};
+  const bound = {...packet, binding: steward, current_session: owner, context_recovery: evidence};
+  const resumed = planBoundConversationRequest(bound);
+  assert.equal(resumed.recovery_eligible, true);
+  assert.equal(resumed.work_attempt, 1);
+  for (const change of [{live_work_owner: false}, {later_source_input_present: true}, {stop_observed: true},
+    {source_verified: false}, {native_observation: {...native, all_effects_settled: false}},
+    {failed_turn: {...partial, message: "Another request"}},
+    {failed_turn: {...partial, response: {...partial.response, gate: {kind: "confirmation_required"}}}}]) {
+    assert.equal(planBoundConversationRequest({...bound, context_recovery: {...evidence, ...change}}).recovery_eligible, false);
+  }
+  for (const change of [{manager_runtime_profile: "restricted"}, {manager_runtime_status: "unavailable"},
+    {manager_context_version: 20}]) {
+    assert.equal(planBoundConversationRequest({...bound, current_session: {...owner, ...change}}).recovery_candidate, false);
+  }
   const plan = planBoundConversationRequest(packet);
   assert.equal(plan.recovery_eligible, true);
   assert.equal(plan.work_attempt, 1);

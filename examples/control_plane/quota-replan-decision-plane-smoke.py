@@ -1340,9 +1340,10 @@ def assert_non_watch_replan_ack_does_not_suppress_open_agent_vision() -> None:
 
 
 def assert_open_agent_vision_with_runnable_frontier_uses_neutral_gap_trigger() -> None:
+    task = side_agent_claimed_advancement()
     guard = build_quota_should_run(
         status_payload(
-            [monitor_item(), side_agent_claimed_advancement()],
+            [monitor_item(), task],
             replan_obligation=None,
             latest_runs=[agent_vision_acceptance_only_run()],
         ),
@@ -1359,9 +1360,14 @@ def assert_open_agent_vision_with_runnable_frontier_uses_neutral_gap_trigger() -
     assert "acceptance evidence still required" in trigger, guard
     assert "without a runnable advancement frontier" not in trigger, guard
     assert guard["vision_continuation_audit"]["required"] is True, guard
-    assert guard["interaction_contract"]["agent_channel"]["primary_action"].startswith(
-        "todo_side_canary_refactor:"
-    ), guard
+    selected = guard["selected_todo"]
+    action = guard["agent_lane_next_action"]
+    assert selected["todo_id"] == action["todo_id"] == task["todo_id"], selected
+    assert selected["claimed_by"] == action["claimed_by"] == SIDE_AGENT, selected
+    assert selected["priority"] == action["priority"] == task["priority"], selected
+    channel = guard["interaction_contract"]["agent_channel"]
+    guidance, _, suggestion = channel["primary_action"].partition("\n")
+    assert guidance and suggestion == f"Suggestion: {task['todo_id']}: {task['text']}", channel
 
 
 def assert_missing_vision_checkpoint_derives_agent_scoped_replan() -> None:

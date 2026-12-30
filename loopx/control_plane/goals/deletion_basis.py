@@ -21,6 +21,7 @@ from ...public_safe_text import OPAQUE_ID_PATTERN
 from ...registry_writability import probe_registry_write_path
 from ..coordination.shadow_management import shadow_maintenance_lock_target
 from ..runtime.time import now_local_iso
+from ..effect_runtime import effect_runtime_result
 from .activation_service import (
     GoalActivationAuthorityRouteMode,
     _goal_activation_source_identity,
@@ -375,19 +376,20 @@ def _remove_goal(
     goals = payload.get("goals")
     if not isinstance(goals, list):
         raise ValueError("registry goals must be a list")
-    retained: list[object] = [
-        goal
-        for goal in goals
-        if not (isinstance(goal, dict) and str(goal.get("id") or "") == goal_id)
-    ]
-    changed = len(retained) != len(goals)
-    updated = dict(payload)
-    updated["goals"] = retained
-    if changed:
-        updated["updated_at"] = (
-            now_local_iso_fn() if updated_at is None else updated_at
-        )
-    return updated, changed
+    goal = _goal_or_none(payload, goal_id)
+    if goal is None:
+        return dict(payload), False
+    watermarks = payload.get("goal_lifetimes", {})
+    if not isinstance(watermarks, dict):
+        raise ValueError("invalid Goal lifetimes")
+    transition = effect_runtime_result("goal.registry.lifetime", {
+        "operation": "retire", "goal_id": goal_id,
+        "current": {"watermark": watermarks.get(goal_id, 0),
+                    **{k: goal[k] for k in ("goal_instance_id", "lifetime", "provenance") if k in goal}},
+    })
+    return {**payload, "goals": [row for row in goals if row is not goal],
+            "goal_lifetimes": {**watermarks, goal_id: transition["watermark"]},
+            "updated_at": now_local_iso_fn() if updated_at is None else updated_at}, True
 
 
 def _recovery_receipt_path(registry_path: Path, goal_id: str) -> Path:

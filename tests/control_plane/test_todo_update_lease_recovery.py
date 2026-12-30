@@ -477,6 +477,21 @@ def test_actorless_hard_lease_cli_recovery_across_update_complete_and_supersede(
     assert "recovery" not in stale_complete
     assert snapshot() == before
 
+    if registered_agents:
+        claim = cli("todo", "claim", "--agent-id", "agent-a", "--claimed-by", "agent-a")
+        claimed = snapshot()
+        for args in (("complete",), ("supersede", "--reason", "Replaced")):
+            refused = cli("todo", *args, ok=False)
+            assert refused["error_code"] == "actor_required"
+            assert refused["changed"] is False
+            assert refused["recovery"]["execution_authority_granted"] is False
+            assert "--agent-id" in refused["recovery"]["reason"]
+            assert snapshot() == claimed
+        completed = cli("todo", "complete", "--agent-id", "agent-a",
+                        "--claim-operation-id", claim["claim_operation_id"])
+        assert completed["ok"] is True
+        assert snapshot()["todos"][0]["status"] == "done"
+
     # The quiescent policy switch must preserve unscoped completion.
     if not registered_agents:
         switched = subprocess.run(

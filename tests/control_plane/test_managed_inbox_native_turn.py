@@ -461,7 +461,6 @@ def _idle_with_material(environment, cart_host, storage_provider, monkeypatch):
                 "fixture idle",
                 "--evidence",
                 "fixture completed",
-                "--execute",
             ],
         )
 

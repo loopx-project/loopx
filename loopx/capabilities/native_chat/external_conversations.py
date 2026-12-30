@@ -256,7 +256,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                 "later_source_input_present": any(item.get("binding_id") == row["binding_id"]
                     and item.get("source") == row["source"] and item.get("command") is None
                     and _iso_datetime(item["created_at"]) > datetime.fromisoformat(row["created_at"])
-                    for item in read_source_controls()) if turn.get("error_code") == "antigravity_step_error" else None,
+                    for item in read_source_controls()) if unfinished or turn.get("error_code") == "antigravity_step_error" else None,
                 "native_input": anchors[0] if len(anchors) == 1 else None,
                 **({"retained_result_review": retained_review} if retained_review is not None else {}),
                 **({"live_work_owner": live_work_owner} if unfinished or related_review is not None else {}),
@@ -695,9 +695,10 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                         recovery.update(work_attempt=1, unfinished_work=plan["unfinished_work"],
                             prior_result_delivery_verified=row.get("delivery_verified") is True,
                             presentation_key=f"{MANAGER_CONTEXT_VERSION}.work.1", not_before=plan["not_before"])
+                        if session.get("steward_context") or plan.get("completed_review_turn_id"):
+                            recovery.update(original_turn=deepcopy(turn), binding_snapshot=selected["binding"])
                         if plan.get("completed_review_turn_id"):
-                            recovery.update(completed_review_turn_id=plan["completed_review_turn_id"],
-                                original_turn=deepcopy(turn), binding_snapshot=selected["binding"])
+                            recovery["completed_review_turn_id"] = plan["completed_review_turn_id"]
                     for kind in ("routing", "quota", "preparation"):
                         if plan.get(f"{kind}_attempt") is not None:
                             recovery.update({f"{kind}_attempt": plan[f"{kind}_attempt"],
@@ -1402,18 +1403,21 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
         if not continuation or continuation.get("work_attempt") != 1:
             return message
         proof = continuation.get("native_observation") or {}
-        if continuation.get("completed_review_turn_id"):
-            row = self.read_request(continuation["request_ref"])
-            retained = self._retained_result_review(row)
-            original = self.controller.store.load_turn(session["session_id"], continuation["failed_turn_id"])
-            binding = self.bindings.resolve(binding_id=row["binding_id"], **row["source"])["binding"]
-            if (not retained or retained["turn"]["turn_id"] != continuation["completed_review_turn_id"]
-                    or retained["turn"].get("status") != "completed" or original != continuation["original_turn"]
-                    or binding != continuation["binding_snapshot"]
-                    or self._source_stop_observed(row, original or {}, self.controller.store.events_after(
-                        session["session_id"], continuation["failed_turn_id"], None))):
-                raise CodexChatAgentError("The retained work source, review or grant changed; continuation stopped.",
-                    error_code="host_gate", gate=None)
+        if session.get("steward_context") or continuation.get("completed_review_turn_id"):
+            error = "The original work source, grant or review changed; continuation stopped."
+            row, _, current, _, _ = self._load_checked_review_state(
+                session, turn, continuation, error_message=error, require_empty_queue=True,
+            )
+            if session.get("steward_context"):
+                if (current.get("manager_runtime_profile") != "trusted_owner"
+                        or current.get("manager_runtime_status") != "ready"
+                        or current.get("manager_context_version") != continuation["version"]):
+                    raise CodexChatAgentError(error, error_code="host_gate", gate=None)
+            else:
+                retained = self._retained_result_review(row)
+                if (not retained or retained["turn"]["turn_id"] != continuation["completed_review_turn_id"]
+                        or retained["turn"].get("status") != "completed"):
+                    raise CodexChatAgentError(error, error_code="host_gate", gate=None)
         if (self.controller.store.queued_turns(session["session_id"])
                 or completed_work_readback(native, str(proof.get("turn_id") or ""),
                     known_turn_ids=self._settled_native_turn_ids(session["session_id"])) != proof):

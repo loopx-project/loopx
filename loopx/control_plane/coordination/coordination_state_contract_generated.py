@@ -225,9 +225,9 @@ COORDINATION_STATE_CONTRACT: Final = _freeze({'schema_version': 'loopx_coordinat
                                  'todo_lock_key': 'legacy-todo-writer',
                                  'lease_lock_key': 'legacy-task-lease-writer',
                                  'fenced_remediation_template': 'legacy coordination '
-                                                                'writer is fenced; use '
-                                                                'the promoted '
-                                                                'canonical authority '
+                                                                'writer is fenced; '
+                                                                'verify the canonical '
+                                                                'authority '
                                                                 '({authority_mode}) '
                                                                 'for goal {goal_id}; '
                                                                 'fence {fence_id}; the '

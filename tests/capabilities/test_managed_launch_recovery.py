@@ -551,3 +551,60 @@ def test_historical_window_does_not_follow_later_executor_rotations():
     window = managed_retry._executor_window(current, stopped, successor)
     assert window["source"] == window["target"] == "codex-app-server"
     assert window["start"] == "2026-01-01T12:01:00.000000+00:00"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_lock_before_first_host_attempt_needs_matching_fresh_nomination(steward, tmp_path, monkeypatch, provider):
+    import time
+    from types import SimpleNamespace
+
+    from loopx.control_plane.turn_driver import executor
+    from loopx.control_plane.turn_driver.journal_store import turn_journal_path
+    from loopx.file_lock import LockAcquireTimeoutError
+
+    service, sid, owner, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
+    store, runtime, *_ = steward
+    actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+    first = finish(runtime, continuation.advance_idle_session(service, actor))
+    assert first["response"]["native_loopx"]["result_kind"] == "validated_progress"
+    before = _start_count(capture)
+    write = executor._write_journal
+
+    def contend(path, snapshot, **kwargs):
+        if snapshot["host_attempt_count"] == 1:
+            raise LockAcquireTimeoutError(incident={}, incident_recorded=False, incident_channel="fixture")
+        return write(path, snapshot, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(executor, "_write_journal", contend)
+        prior = finish(runtime, continuation.advance_idle_session(service, actor))
+    result = prior["response"]["native_loopx"]
+    assert result["error_code"] == "lock_acquire_timeout"
+    assert result["journal_observation"]["recorded_effects"]["host_invoked"] is False
+    journal = turn_journal_path(runtime.coordination_runtime_root, goal_id=actor["goal_id"],
+                                turn_key=result["resume_turn_key"])
+    saved = journal.read_bytes()
+    assert json.loads(saved)["host_attempt_count"] == 0
+    assert continuation.advance_idle_session(service, actor) is None
+
+    read = continuation.task_stop_observation
+
+    def uncertain(*args, **kwargs):
+        facts = read(*args, **kwargs)
+        if facts and facts.get("turn_key") == result["resume_turn_key"]:
+            facts["inspection"]["recorded_effects"]["host_invoked"] = None
+        return facts
+
+    with monkeypatch.context() as clock:
+        clock.setattr(managed_retry, "time", SimpleNamespace(time_ns=lambda: time.time_ns() + 3_600_000_000_000))
+        with monkeypatch.context() as changed:
+            changed.setattr(continuation, "task_stop_observation", uncertain)
+            assert continuation.advance_idle_session(service, actor) is None
+        assert _start_count(capture) == before
+        fresh = continuation.advance_idle_session(service, actor)
+    assert fresh and fresh["loopx_request"]["todo_id"] == task
+    assert fresh["client_turn_id"] == first["client_turn_id"] + ".progress.2"
+    done = finish(runtime, fresh)["response"]["native_loopx"]
+    assert done["status"] == "committed" and done["quota_slot_spend_count"] == 1
+    assert _start_count(capture) == before + 1 and journal.read_bytes() == saved
+    assert store.load_turn(sid, prior["turn_id"])["response"]["native_loopx"] == result

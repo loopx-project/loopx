@@ -19,6 +19,7 @@ import type {
   ExternalPackBindingResult,
   ExternalPullRequestSummary,
   JourneyNode,
+  KernelCheck,
   LeafBindingLifecycle,
   LedgerCheckpointBinding,
   OpenPrRadarEntry,
@@ -883,6 +884,69 @@ export function observeExternalVerifyTreeBinding(
   return { result, findings };
 }
 
+// Only active SYS bindings authorize regression execution. Pending reservations
+// and journey references are useful for planning but cannot cover a new file.
+function kernelLeaves(pack: DomainVerifyTreePack): VerifierLeafBinding[] {
+  return pack.systemInvariants.flatMap(node =>
+    node.leafBindings.filter(leaf => leaf.lifecycle === "active" && leaf.kernel),
+  );
+}
+
+function checkKernelBindings(pack: DomainVerifyTreePack, root: string, findings: DriftFinding[]): void {
+  const active = new Map<string, VerifierLeafBinding>();
+  const reject = (subject: string, message: string) =>
+    findings.push({ code: "ORPHAN_VERIFY_TREE_TEST", severity: "error", subject, message });
+  const isKernelFile = (name: string) =>
+    name.endsWith(".lean") || name.endsWith("Parity.mjs") || name.endsWith("Parity.py");
+  const dir = path.join(root, "regression");
+  for (const leaf of kernelLeaves(pack)) {
+    const file = path.posix.basename(leaf.path);
+    if (leaf.path !== `regression/${file}` || !isKernelFile(file) || active.has(leaf.path)) {
+      reject(leaf.path, "Expected a unique top-level kernel binding.");
+    }
+    active.set(leaf.path, leaf);
+  }
+  for (const [rel, leaf] of active) {
+    const { bindingClass, models } = leaf.kernel!;
+    if (rel.endsWith(".lean")) {
+      if (bindingClass !== "spec_prototype" || models !== undefined) {
+        reject(rel, "A standalone specification cannot qualify production parity.");
+      }
+    } else if (!models?.length || models.some(m => !m.endsWith(".lean") || !active.has(m)) ||
+        (bindingClass !== "production_parity" && bindingClass !== "spec_prototype")) {
+      reject(rel, "A parity adapter requires an evidence class and active Lean models.");
+    }
+  }
+  if (!existsSync(dir)) return; // Active file checks already diagnose missing files.
+  for (const file of readdirSync(dir, { withFileTypes: true })) {
+    if (!isKernelFile(file.name)) continue;
+    const rel = `regression/${file.name}`;
+    if (!file.isFile() || !active.has(rel)) {
+      reject(rel, "Register this regular file as an active SYS kernel leaf in pack_loopx.ts.");
+    }
+  }
+}
+
+function kernelPlan(root: string): KernelCheck[] {
+  const plan: KernelCheck[] = [];
+  for (const leaf of kernelLeaves(LOOPX_VERIFY_TREE_PACK)) {
+    const { bindingClass, checks } = leaf.kernel!;
+    const file = leaf.path;
+    const argv: KernelCheck["argv"] = file.endsWith(".lean")
+      ? ["lean", "-DwarningAsError=true", file]
+      : file.endsWith(".py")
+        ? ["python", "-m", "regression." + path.basename(file, ".py")]
+        : ["node", file];
+    plan.push({ argv, bindingClass });
+    for (const check of checks ?? []) {
+      if (!check.whenPresent || existsSync(path.join(root, check.whenPresent))) {
+        plan.push(check);
+      }
+    }
+  }
+  return plan;
+}
+
 /**
  * Validates any `DomainVerifyTreePack` (Pack 0 self-hosting or customer BYOC RSI pack)
  * and, when `checkRepoFilesystem` is enabled, enforces zero-orphan test/ledger/RFC parity
@@ -1379,6 +1443,7 @@ export function evaluateVerifyTreeDrift(
   }
 
   if (checkRepoFilesystem) {
+    if (pack.packId === LOOPX_VERIFY_TREE_PACK.packId) checkKernelBindings(pack, repoRoot, findings);
     const pyVerifyDir = path.join(repoRoot, "tests/verify_tree");
     if (existsSync(pyVerifyDir)) {
       for (const entry of readdirSync(pyVerifyDir).sort()) {
@@ -1599,6 +1664,10 @@ function runCli(argv: readonly string[]): number {
     failOnUnmappedOpenPrs,
   });
 
+  if (report.ok && argv.includes("--kernel-plan")) {
+    process.stdout.write(JSON.stringify(kernelPlan(repoRoot ?? path.resolve(import.meta.dirname, "../../.."))) + "\n");
+    return 0;
+  }
   if (formatJson) {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   } else if (report.ok) {

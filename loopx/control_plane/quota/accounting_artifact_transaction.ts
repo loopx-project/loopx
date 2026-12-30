@@ -8,6 +8,7 @@ import {
   appendJsonLine,
   atomicWriteJson,
   atomicWriteText,
+  syncDirectoryForDurableWrite,
   withFileMutationLock,
 } from "../effect_runtime_io.ts";
 import { parseExactGoalRef } from "../goals/goal_instance_identity.ts";
@@ -329,6 +330,27 @@ export function parseQuotaAccountingIndex(content: string | null): JsonObject[] 
   return records;
 }
 
+// Feed physical rows scoped to one Goal and spend effect. The ledger
+// charges each row, so matching bytes cannot establish a unique debit.
+// Unbound historical lookups without a transaction keep last-row semantics.
+export class SpendClaims {
+  private count = 0;
+  private bound = false;
+
+  add(row: JsonObject, goalRef: JsonObject | null): void {
+    // The legacy ledger counts non-object GoalRefs against the alias.
+    // This can only veto a duplicate. Owner validation still decides replay.
+    const ref = jsonObject(row.goal_ref);
+    if (goalRef === null ? ref !== null : !sameGoalRef(ref, goalRef)) return;
+    this.count++;
+    this.bound ||= row.quota_spend_commit !== undefined;
+  }
+
+  get ambiguous(): boolean {
+    return this.bound && this.count > 1;
+  }
+}
+
 interface QuotaIndexScanOptions {
   kind?: QuotaAccountingArtifactKind;
   effectId?: string;
@@ -381,6 +403,7 @@ async function scanQuotaAccountingIndex(
   const chunkBuf = Buffer.allocUnsafe(INDEX_STREAM_CHUNK_BYTES);
   const records: JsonObject[] = [];
   let resolution: QuotaAccountingEffectResolution = { kind: "absent" };
+  const claims = new SpendClaims();
   let byteLength = 0;
   let lastByte = -1;
   let lineNumber = 0;
@@ -431,7 +454,10 @@ async function scanQuotaAccountingIndex(
       record.classification === contract.classification
     ) {
       const candidate = matchEffectIdentity(contract, record, options.effectId);
-      if (candidate.kind !== "absent") resolution = candidate;
+      if (candidate.kind !== "absent") {
+        resolution = candidate;
+        if (options.kind === "spend") claims.add(record, options.goalRef ?? null);
+      }
     }
   };
 
@@ -499,10 +525,14 @@ async function scanQuotaAccountingIndex(
     prefixEndsWithNewline,
     hasher,
     records,
-    // Scanning is forward-only. Match the last reference, then validate
-    // its owner after the caller has compared the complete index digest.
-    resolveEffect: () => contract === null ? { kind: "absent" }
-      : checkEffectOwner(contract, resolution, options.goalRef ?? null),
+    // Preserve CAS and latest owner error precedence.
+    resolveEffect: () => {
+      if (contract === null) return { kind: "absent" };
+      const result = checkEffectOwner(contract, resolution, options.goalRef ?? null);
+      return result.kind === "matched" && claims.ambiguous
+        ? {kind: "conflict", reasonCode: "effect_id_conflict", reason: "multiple index rows claim one quota debit"}
+        : result;
+    },
     parseError,
   };
 }
@@ -881,18 +911,19 @@ export async function relocateTransactionReceipt<T extends RelocatableTransactio
   return located;
 }
 
-export async function readQuotaSpendEventFromRun(
+async function readQuotaAccountingEventFromRun(
+  kind: QuotaAccountingArtifactKind,
   runsDir: string,
   run: JsonObject,
   goalId: string,
 ): Promise<JsonObject | null> {
-  const contract = contractFor("spend");
+  const contract = contractFor(kind);
   const indexCommit = run[contract.metadataField];
   const inline = jsonObject(run.quota_event);
   if (inline && indexCommit === undefined) {
     if (spendIdentityMismatch(run, inline)) {
       throw new EffectRuntimeRequestError(
-        "quota spend JSON artifact identity does not match its index row",
+        `${contract.label} JSON artifact identity does not match its index row`,
       );
     }
     return inline;
@@ -932,7 +963,7 @@ export async function readQuotaSpendEventFromRun(
     isAbsolute(relativePath)
   ) {
     throw new EffectRuntimeRequestError(
-      "quota spend json_path must stay inside the goal runs directory",
+      `${contract.label} json_path must stay inside the goal runs directory`,
     );
   }
   if (!isExclusiveRegularFile(candidateStat)) return null;
@@ -947,9 +978,9 @@ export async function readQuotaSpendEventFromRun(
   try {
     value = JSON.parse(content);
   } catch {
-    throw new EffectRuntimeRequestError("quota spend JSON artifact is malformed");
+    throw new EffectRuntimeRequestError(`${contract.label} JSON artifact is malformed`);
   }
-  const record = requiredObject(value, "quota spend JSON artifact");
+  const record = requiredObject(value, `${contract.label} JSON artifact`);
   const artifactCommit = jsonObject(record[contract.metadataField]);
   // The writer repeats its commit identity in the index and artifact. An
   // in-directory file can still describe a different debit for the same Goal.
@@ -970,11 +1001,14 @@ export async function readQuotaSpendEventFromRun(
     (event !== null && spendIdentityMismatch(run, event))
   ) {
     throw new EffectRuntimeRequestError(
-      "quota spend JSON artifact identity does not match its index row",
+      `${contract.label} JSON artifact identity does not match its index row`,
     );
   }
   return event;
 }
+
+export const readQuotaSpendEventFromRun = readQuotaAccountingEventFromRun.bind(null, "spend");
+export const readQuotaVoidEventFromRun = readQuotaAccountingEventFromRun.bind(null, "void");
 
 export async function lookupQuotaAccountingReplay(
   kind: QuotaAccountingArtifactKind,
@@ -1341,6 +1375,23 @@ function indexConflict(
   };
 }
 
+// A complete row can remain visible after a failed sync or an interrupted
+// append. Under the index lock, establish durability before acknowledging
+// either a fresh append or a matched retry. Read-only verification stays pure.
+async function publishIndexRow(path: string, row: JsonObject | null): Promise<void> {
+  if (row) {
+    await appendJsonLine(path, row); // syncs the appended file
+  } else {
+    const handle = await open(path, process.platform === "win32" ? "r+" : "r");
+    try {
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  }
+  await syncDirectoryForDurableWrite(dirname(path));
+}
+
 async function recoverReceiptArtifacts(
   request: QuotaAccountingArtifactCommitRequest,
   contract: QuotaAccountingArtifactContract,
@@ -1398,20 +1449,60 @@ async function recoverReceiptArtifacts(
     receipt.markdown,
   ) || repaired;
   let indexDigest = scan.indexDigest;
+  await publishIndexRow(receipt.index_path, match ? null : receipt.index_record);
   if (!match) {
-    await appendJsonLine(receipt.index_path, receipt.index_record);
     indexDigest = appendedIndexDigest(scan, receipt.index_record);
     repaired = true;
   }
   return { repaired, indexDigest };
 }
 
-export interface QuotaAccountingArtifactVerifyRequest {
-  kind: QuotaAccountingArtifactKind;
+// The index is the debit point. A Turn may finish its marker only after
+// verifying the exact row and both artifacts. Preserve the original paths
+// in storage even when the caller opened a relocated runtime.
+async function finalizeIndexedReceipt(
+  path: string, receipt: QuotaAccountingArtifactReceipt, repaired = false,
+): Promise<QuotaAccountingArtifactReceipt> {
+  if (receipt.status !== "committed" || repaired) {
+    await atomicWriteJson(path, {...receiptBeforeRelocation(receipt), status: "committed"});
+  } else {
+    await syncDirectoryForDurableWrite(dirname(path));
+  }
+  return {...receipt, status: "committed"};
+}
+
+export async function confirmIndexedQuotaSpend(
+  scope: QuotaAccountingArtifactScope, indexLockHeld: boolean,
+  ref: unknown, run: JsonObject | null, {acknowledge, allowLegacy}: {acknowledge: boolean; allowLegacy?: boolean},
+): Promise<void> {
+  if (acknowledge && allowLegacy && run && run.quota_spend_commit === undefined) {
+    await publishIndexRow(join(scope.runsDir, "index.jsonl"), null);
+    return;
+  }
+  const metadata = jsonObject(run?.quota_spend_commit);
+  if (typeof ref !== "string" || !ref || run?.effect_ref !== ref ||
+      metadata?.effect_id !== ref || typeof metadata.request_digest !== "string") {
+    throw new EffectRuntimeRequestError("original debit is unconfirmed", "malformed_settlement_state");
+  }
+  const verified = await verifyIndexedTransaction({
+    ...scope, kind: "spend", indexLockHeld,
+    effectId: ref, requestDigest: metadata.request_digest, acknowledge,
+  }, { indexedRow: run, requireCommitted: !acknowledge }, acknowledge);
+  if (verified.status !== "verified") {
+    throw new EffectRuntimeRequestError(verified.reason, "malformed_settlement_state");
+  }
+}
+
+export interface QuotaAccountingArtifactScope {
   runsDir: string;
+  goalRef?: JsonObject;
+}
+
+export interface QuotaAccountingArtifactVerifyRequest extends QuotaAccountingArtifactScope {
+  kind: QuotaAccountingArtifactKind;
   effectId: string;
   requestDigest: string;
-  goalRef?: JsonObject;
+  acknowledge?: boolean;
   indexLockHeld?: boolean;
   matchesRetainedRequest?: (record: JsonObject, digest: string, sourceRoot: string | null) => boolean;
   digestAtRuntimeRoot?: (runtimeRoot: string) => string;
@@ -1419,7 +1510,7 @@ export interface QuotaAccountingArtifactVerifyRequest {
 
 export type QuotaAccountingArtifactVerifyOutcome =
   | {
-    status: "committed";
+    status: "verified";
     receipt: QuotaAccountingArtifactReceipt;
     indexDigest: string | null;
   }
@@ -1435,8 +1526,21 @@ export type QuotaAccountingArtifactVerifyOutcome =
     indexDigest: string | null;
   };
 
-export async function verifyCommittedQuotaAccountingArtifactTransaction(
+type VerificationEvidence = "committed" | { indexedRow: JsonObject; requireCommitted?: boolean };
+
+export function verifyQuotaAccountingArtifacts(
+  evidence: VerificationEvidence,
   request: QuotaAccountingArtifactVerifyRequest,
+): Promise<QuotaAccountingArtifactVerifyOutcome> {
+  return verifyIndexedTransaction(request, evidence);
+}
+
+// Only exact Turn recovery opts into promotion. A lost-response probe
+// must still distinguish an unfinished preparation from a committed spend.
+async function verifyIndexedTransaction(
+  request: QuotaAccountingArtifactVerifyRequest,
+  evidence: VerificationEvidence,
+  finalizeIndexedSpend = false,
 ): Promise<QuotaAccountingArtifactVerifyOutcome> {
   const contract = contractFor(request.kind);
   const indexPath = join(request.runsDir, "index.jsonl");
@@ -1449,11 +1553,23 @@ export async function verifyCommittedQuotaAccountingArtifactTransaction(
     const receiptPath = transactionPath(contract, request.runsDir, request.effectId);
     const existingReceipt = await readReceipt(contract, receiptPath, request.runsDir);
     if (!existingReceipt || existingReceipt.status !== "committed") {
-      return {
-        status: "not_found",
-        reason: `${contract.label} committed transaction receipt not found`,
-        indexDigest: null,
-      };
+      if (evidence === "committed" || evidence.requireCommitted) {
+        return {
+          status: "not_found",
+          reason: `${contract.label} committed transaction receipt not found`,
+          indexDigest: null,
+        };
+      }
+      // An indexed debit may outlive a writer killed before promotion.
+      // Its transaction metadata must still point to a real receipt.
+      if (!existingReceipt) {
+        return {
+          status: "conflict",
+          reason: `${contract.label} indexed transaction has no receipt`,
+          reasonCode: "artifact_conflict",
+          indexDigest: null,
+        };
+      }
     }
     const conflict = ownerConflict(
       existingReceipt.goal_ref ?? null,
@@ -1503,6 +1619,14 @@ export async function verifyCommittedQuotaAccountingArtifactTransaction(
       return {
         status: "not_found",
         reason: `${contract.label} committed index record not found`,
+        indexDigest: scan.indexDigest,
+      };
+    }
+    if (evidence !== "committed" && canonicalJson(resolution.record) !== canonicalJson(evidence.indexedRow)) {
+      return {
+        status: "conflict",
+        reason: `${contract.label} replay row changed during verification`,
+        reasonCode: "artifact_conflict",
         indexDigest: scan.indexDigest,
       };
     }
@@ -1560,9 +1684,16 @@ export async function verifyCommittedQuotaAccountingArtifactTransaction(
         indexDigest: scan.indexDigest,
       };
     }
+    let receipt = existingReceipt;
+    if (request.acknowledge) {
+      await publishIndexRow(indexPath, null);
+      if (finalizeIndexedSpend || existingReceipt.status === "committed") {
+        receipt = await finalizeIndexedReceipt(receiptPath, existingReceipt);
+      }
+    }
     return {
-      status: "committed",
-      receipt: existingReceipt,
+      status: "verified",
+      receipt,
       indexDigest: scan.indexDigest,
     };
   };
@@ -1619,19 +1750,7 @@ export async function commitQuotaAccountingArtifactTransaction(
       }
       const ensured = await recoverReceiptArtifacts(request, contract, existingReceipt);
       if ("status" in ensured) return ensured;
-      // Repair may rewrite the receipt, but the stored paths remain the
-      // digest's source runtime. This read returns the selected runtime paths.
-      const persistedReceipt = {
-        ...receiptBeforeRelocation(existingReceipt),
-        status: "committed",
-      } satisfies QuotaAccountingArtifactReceipt;
-      const returnedReceipt = {
-        ...existingReceipt,
-        status: "committed",
-      } satisfies QuotaAccountingArtifactReceipt;
-      if (existingReceipt.status !== "committed" || ensured.repaired) {
-        await atomicWriteJson(receiptPath, persistedReceipt);
-      }
+      const returnedReceipt = await finalizeIndexedReceipt(receiptPath, existingReceipt, ensured.repaired);
       return {
         status: ensured.repaired ? "repaired" : "replayed",
         receipt: returnedReceipt,
@@ -1711,7 +1830,7 @@ export async function commitQuotaAccountingArtifactTransaction(
     await atomicWriteJson(receiptPath, prepared);
     await ensureJsonArtifact(contract, prepared.json_path, prepared.record);
     await ensureMarkdownArtifact(contract, prepared.markdown_path, prepared.markdown);
-    await appendJsonLine(indexPath, prepared.index_record);
+    await publishIndexRow(indexPath, prepared.index_record);
     const committedReceipt = {
       ...prepared,
       status: "committed",

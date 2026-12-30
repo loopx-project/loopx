@@ -134,6 +134,62 @@ export function registerTerminalSourceConformance(provider: string, factory: Aut
       assert.equal((afterRace.head.todos as JsonObject[]).find(todo => todo.todo_id === target.todo_id)!.status, "open");
     });
     for (const command of ["complete", "supersede"] as const) {
+      test(`${provider}: ${command} rejects a successor triangle before effects and replays the open chain (${schema})`, async t => {
+        const goal = "terminal-triangle";
+        const source = {todo_id: "todo_a", role: "agent", status: "open", done: false, archive_state: "active",
+          text: "Verify the result", claimed_by: "agent-a", completion_validation_required: true,
+          completion_validation_sha256: canonicalAuthoritySha256(declaration)};
+        const lease = {todo_id: source.todo_id, owner: "agent-a", status: "active", version: 3,
+          lease_epoch: 2, idempotency_key: "execute", expires_at: "2026-09-28T00:00:00Z", write_scopes: []};
+        const done = {role: "agent", status: "done", done: true, archive_state: "active"};
+        const request: CoordinationTodoTerminalLifecycleInput = {
+          goal_id: goal, todo_id: source.todo_id, command, expected_role: "agent", actor_agent_id: "agent-a",
+          registered_agents: ["agent-a"], lifecycle_grants: [], authority_reason: null, decision_outcome: null,
+          operation_identity: {kind: "explicit", operation_id: "link-a-b"},
+          lease_idempotency_key: lease.idempotency_key, lease_expected_version: lease.version,
+          allow_user_gate_auto_acquire: false, requested_no_followup: false, requested_completion_turn_key: null,
+          requested_completion_identity_source: null, linked_successor_todo_ids: ["todo_b"], successor_intents: [],
+          note: null, evidence: "Reviewed result", reason: "Continue linked work", clear_claim: false,
+          validation_declaration: command === "complete" ? declaration : null, validation_receipt: null,
+          completion_policy_request: null, dry_run: false, now: new Date("2026-09-27T00:00:00Z"),
+        };
+        // Persist B → C in both cases. Only the historical return C → A differs.
+        for (const cyclic of [true, false]) {
+          const {store, contender} = await factory(t);
+          const todos = [source, {...done, todo_id: "todo_b", text: "Build", successor_todo_ids: ["todo_c"]},
+            {...done, todo_id: "todo_c", text: "Plan", ...(cyclic ? {superseded_by: source.todo_id} : {})}];
+          await store.commitAuthority({operation_id: "seed", expected_provider_revision: null, events: [], receipts: [],
+            next_projection: authorityProjectionFixture(goal, todos, [lease], schema, {handoff_mode: "hard_lease"})});
+          const before = await loaded(store);
+          const result = await execute(store, request);
+          if (cyclic) {
+            assert.equal(result.reason_code, "todo_successor_cycle", JSON.stringify(result));
+            assert.equal(result.status, "failed");
+            assert.ok(result.validation_effect == null);
+            assert.deepEqual(await loaded(store), before);
+            assert.equal((await store.readReceipt("link-a-b")).status, "missing");
+            continue;
+          }
+          const commit: CoordinationTodoTerminalLifecycleInput = command === "complete"
+            ? {...request, validation_receipt: validation} : request;
+          if (command === "complete") {
+            assert.equal(result.status, "execute_validation", JSON.stringify(result));
+            assert.ok(result.validation_effect);
+            assert.deepEqual(await loaded(store), before);
+            assert.equal((await execute(store, commit)).status, "applied");
+          } else assert.equal(result.status, "applied", JSON.stringify(result));
+          const after = await loaded(store);
+          const completed = (after.head.todos as JsonObject[]).find(row => row.todo_id === source.todo_id)!;
+          assert.equal(completed.status, "done");
+          assert.deepEqual(completed.successor_todo_ids, ["todo_b"]);
+          assert.equal((after.head.leases as JsonObject[])[0]!.status, "released");
+          const receipt = await store.readReceipt("link-a-b");
+          assert.equal(receipt.status, "found");
+          assert.equal((await execute(contender, commit)).status, "replayed");
+          assert.deepEqual(await loaded(store), after);
+          assert.deepEqual(await store.readReceipt("link-a-b"), receipt);
+        }
+      });
       test(`${provider}: ${command} replaces its own title without admitting duplicate work (${schema})`, async t => {
         const {store, contender} = await factory(t);
         const goal = "terminal-same-title", title = "Continue the next verified slice";
@@ -225,7 +281,8 @@ export function registerTerminalSourceConformance(provider: string, factory: Aut
         const target = todos.find(todo => todo.todo_id === fixture.completion_todo_id)!;
         delete target.completion_validation_required;
         delete target.completion_validation_sha256;
-        const candidates = todos.filter(todo => todo.todo_id !== target.todo_id && todo.role === "agent");
+        // Use independent records here. The first completed agent already points at target.
+        const candidates = todos.filter(todo => todo.todo_id !== target.todo_id && todo.role === "agent" && todo.status === "open");
         const source = role === "user" ? todos.find(todo => todo.role === "user")! : candidates[0];
         const successor: JsonObject = {...source, role, status, done: status === "done"};
         const other: JsonObject = {...candidates[1], role: "agent", status: "open", done: false};
@@ -255,6 +312,12 @@ export function registerTerminalSourceConformance(provider: string, factory: Aut
           dry_run: false, now: new Date(String(fixture.semantic_cases.terminal_source!.observed_at)),
         };
         const before = await loaded(store);
+        const prior = todos.find(todo => Array.isArray(todo.successor_todo_ids) &&
+          todo.successor_todo_ids.includes(request.todo_id));
+        assert.ok(prior);
+        const cyclic = await execute(store, {...request, linked_successor_todo_ids: [String(prior.todo_id)]});
+        assert.equal(cyclic.reason_code, "todo_successor_cycle");
+        assert.deepEqual(await loaded(store), before);
         const ordered = await execute(store, {...request, dry_run: true,
           linked_successor_todo_ids: [String(other.todo_id), String(successor.todo_id)]});
         assert.equal(ordered.status, "planned", JSON.stringify(ordered));
@@ -312,7 +375,12 @@ export function registerTerminalSourceConformance(provider: string, factory: Aut
       await foreign.store.commitAuthority({operation_id: "seed-foreign", expected_provider_revision: null,
         next_projection: foreignFixture.projection, events: [], receipts: []});
       const foreignBefore = await loaded(foreign.store);
+      const prior = todos.find(todo => Array.isArray(todo.successor_todo_ids) &&
+        todo.successor_todo_ids.includes(request.todo_id));
+      assert.ok(prior);
       for (const [changes, reason] of [
+        [{linked_successor_todo_ids: [String(prior.todo_id)]}, "todo_successor_cycle"],
+        [{linked_successor_todo_ids: [String(successor.todo_id), String(prior.todo_id)]}, "todo_successor_cycle"],
         [{linked_successor_todo_ids: [request.todo_id]}, "todo_successor_cycle"],
         [{linked_successor_todo_ids: ["todo_missing_successor"]}, "todo_successor_not_found"],
         [{linked_successor_todo_ids: ["todo_foreign_successor"]}, "todo_successor_not_found"],

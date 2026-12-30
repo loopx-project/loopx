@@ -1850,9 +1850,22 @@ def test_open_todo_with_committed_run_only_recovers_its_receipt(tmp_path, provid
     assert cli._spend_run_count(runtime) == 1
 
 
-def test_returned_command_settles_and_repairs_receipts_without_another_debit(tmp_path):
+def _configure_membership(registry, members, limit):
+    from loopx.control_plane.projects.registry_codec import project_registry_transaction
+
+    with project_registry_transaction(registry, operation="change_membership") as tx:
+        payload = tx.payload_copy()
+        goal = payload["goals"][0]
+        goal["coordination"]["registered_agents"] = members
+        goal["quota"]["allowed_slots"] = limit
+        assert tx.commit(payload)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("rejoin", [False, True])
+def test_returned_command_settles_and_repairs_receipts_without_another_debit(tmp_path, provider, rejoin):
     project, runtime, registry = cli._write_fixture(tmp_path)
-    cli._initialize_fixture_authority(project, runtime)
+    cli._initialize_fixture_authority(project, runtime, provider=provider)
     code, guard = _guard(project, runtime, registry)
     assert code == 0, guard
     code, refreshed = _refresh(project, runtime, registry)
@@ -1875,6 +1888,11 @@ def test_returned_command_settles_and_repairs_receipts_without_another_debit(tmp
     retained = [event for event in events if event["event_kind"] != "quota_spend"]
     assert len(events) - len(retained) == 1
     path.write_text("".join(json.dumps(event) + "\n" for event in retained))
+    # Revocation cannot erase the already indexed debit or prevent its repair after rejoin.
+    if rejoin:
+        limit = json.loads(registry.read_text())["goals"][0]["quota"]["allowed_slots"]
+        _configure_membership(registry, ["other-agent"], limit + 1)
+        _configure_membership(registry, [cli.AGENT_ID], limit)
     code, recovery = _refresh(project, runtime, registry)
     assert code == 0, recovery
     assert recovery["settlement_progress"]["state"] == "spend_receipt_required"
@@ -2214,3 +2232,211 @@ def test_non_delivery_guard_bound_modes_and_competing_lease_rejection(interactio
         settlement=normal_settlement, current={"state": "ready"},
         current_proof=proof, requested_proof=None,
     ) is False
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("removed", [cli.AGENT_ID, "other-agent"])
+def test_spend_preview_after_agent_rejoin(tmp_path, monkeypatch, provider, removed):
+    project, runtime, registry = cli._write_fixture(tmp_path)
+    agents = [cli.AGENT_ID, "other-agent"]
+    _configure_membership(registry, agents, 1)
+    cli._initialize_fixture_authority(project, runtime, provider=provider)
+    assert _guard(project, runtime, registry)[0] == 0
+    code, refreshed = _refresh(project, runtime, registry)
+    assert code == 0, refreshed
+    command = refreshed["settlement_owed"]["command"]
+    commit = slot_accounting.record_quota_slot_spend_from_preview
+    observed = []
+
+    def rejoin(preview, status, **kwargs):
+        _configure_membership(registry, [agent for agent in agents if agent != removed], 2)
+        _configure_membership(registry, agents, 1)
+        observed.append(True)
+        return commit(preview, status, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(slot_accounting, "record_quota_slot_spend_from_preview", rejoin)
+        code, result = _execute(command, project, runtime, registry)
+    assert observed == [True]
+    if removed == cli.AGENT_ID:
+        assert code == 1 and result["error_code"] == "stale_goal_authority"
+        assert cli._spend_run_count(runtime) == 0
+        code, result = _execute(command, project, runtime, registry)
+    assert code == 0 and result["appended"] is True, result
+    assert cli._spend_run_count(runtime) == 1
+    code, replay = _execute(command, project, runtime, registry)
+    assert code == 0 and replay["appended"] is False, replay
+    assert cli._spend_run_count(runtime) == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_spend_ticket_cannot_cross_goal_recreation(tmp_path, monkeypatch, provider):
+    from loopx.control_plane.goals.activation_service import set_goal_activation_state
+    from loopx.control_plane.goals.deletion_service import delete_stopped_goal
+    from loopx.control_plane.projects.registry_codec import project_registry_transaction
+
+    project, runtime, registry = cli._write_fixture(tmp_path, provider=provider)
+    original = json.loads(registry.read_text())["goals"][0]
+    shared = runtime / "registry.global.json"
+
+    def activate(state):
+        result = set_goal_activation_state(registry_path=registry, goal_id=cli.GOAL_ID,
+            runtime_root_override=str(runtime), actor_kind="owner", state=state, execute=True)
+        assert result["ok"], result
+        row = json.loads(registry.read_text())["goals"][0]
+        return row["provenance"]["goal_instance_id"], row["provenance"]["lifetime"]
+
+    first = activate("stopped")
+    assert first[1] == 0 and first[0].startswith("ginst_")
+    assert activate("active") == first
+    assert _guard(project, runtime, registry)[0] == 0
+    code, refreshed = _refresh(project, runtime, registry)
+    assert code == 0, refreshed
+    command = refreshed["settlement_owed"]["command"]
+    commit = slot_accounting.record_quota_slot_spend_from_preview
+
+    def recreate(preview, status, **kwargs):
+        assert activate("stopped") == first
+        deleted = delete_stopped_goal(registry_path=shared, goal_id=cli.GOAL_ID, execute=True)
+        assert deleted["ok"], deleted
+        with project_registry_transaction(registry, operation="recreate") as tx:
+            payload = tx.payload_copy()
+            assert not payload["goals"] and payload["goal_lifetimes"][cli.GOAL_ID] == 1
+            payload["goals"].append(original)
+            tx.commit(payload)
+        second = activate("stopped")
+        assert second[1] == 1 and second[0] != first[0]
+        assert activate("active") == second
+        # Even a re-read of membership cannot turn a prior Goal's ticket into
+        # an admission for the successor.
+        current = json.loads(registry.read_text())
+        preview["expected_agent_generation"] = current["goal_agent_generations"][cli.GOAL_ID][cli.AGENT_ID]
+        return commit(preview, status, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(slot_accounting, "record_quota_slot_spend_from_preview", recreate)
+        code, result = _execute(command, project, runtime, registry)
+    assert code == 1 and result["error_code"] == "stale_goal_authority", result
+    assert cli._spend_run_count(runtime) == 0
+    code, retry = _execute(command, project, runtime, registry)
+    assert code == 1 and retry["error_code"] == "stale_goal_authority", retry
+    assert cli._spend_run_count(runtime) == 0
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("missing", [False, True])
+def test_duplicate_indexed_debit_cannot_certify_turn(tmp_path, provider, missing):
+    from loopx.quota import goal_quota_with_spend_ledger
+
+    project, runtime, registry = cli._write_fixture(tmp_path)
+    cli._initialize_fixture_authority(project, runtime, provider=provider)
+    assert _guard(project, runtime, registry)[0] == 0
+    code, refresh = _refresh(
+        project, runtime, registry, "--delivery-boundary", "in_flight_continuation"
+    )
+    assert code == 0
+    command = refresh["settlement_owed"]["command"]
+    assert _execute(command, project, runtime, registry)[0] == 0
+    log = rollout_event_log_path(runtime, cli.GOAL_ID)
+    index = log.parent / "runs" / "index.jsonl"
+    original = index.read_bytes()
+    debit, = [line for line in original.splitlines(keepends=True)
+              if json.loads(line).get("classification") == "quota_slot_spent"]
+    row = json.loads(debit)
+    goal = {"id": cli.GOAL_ID, **(row.get("goal_ref") or {})}
+
+    def slots():
+        rows = list(map(json.loads, index.read_bytes().splitlines()))
+        return goal_quota_with_spend_ledger(goal, rows, runs_dir=index.parent)["spent_slots"]
+
+    assert slots() == 1
+    if missing:
+        log.write_bytes(b"".join(line for line in log.read_bytes().splitlines(keepends=True)
+                                 if json.loads(line)["event_kind"] != "quota_spend"))
+    retained = log.read_bytes()
+    # The alias ledger still charges rows whose GoalRef is not an object.
+    # Those rows may prevent confirmation but cannot establish ownership.
+    assert "goal_ref" not in row
+    malformed = json.dumps({**row, "goal_ref": None}).encode() + b"\n"
+    for history in (original + debit, malformed + original, original + malformed):
+        index.write_bytes(history)
+        assert slots() == 2
+        code, result = _execute(command, project, runtime, registry)
+        assert code != 0 and result["ok"] is False
+        assert "multiple index rows" in result["reason"]
+        assert index.read_bytes() == history and log.read_bytes() == retained
+
+    index.write_bytes(original)
+    code, result = _execute(command, project, runtime, registry)
+    assert code == 0 and result["appended"] is False
+    assert index.read_bytes() == original and slots() == 1
+    assert sum(row["event_kind"] == "quota_spend" for row in map(json.loads, log.read_bytes().splitlines())) == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("path", ["direct", "cache"])
+@pytest.mark.parametrize("removed", [cli.AGENT_ID, "other-agent"])
+def test_spend_preview_after_agent_rejoin_before_planning(tmp_path, provider, path, removed):
+    from loopx.quota import spend_quota_slot
+    from loopx.status import collect_status
+
+    project, runtime, registry = cli._write_fixture(tmp_path)
+    members = [cli.AGENT_ID, "other-agent"]
+
+    def cycle():
+        _configure_membership(registry, [member for member in members if member != removed], 0)
+        _configure_membership(registry, members, 2)
+
+    def read():
+        return collect_status(
+            registry_path=registry, runtime_root_override=str(runtime), goal_id=cli.GOAL_ID,
+            agent_lane_id=cli.AGENT_ID, limit=12, include_presentation_projections=False,
+        )
+
+    def command(*flags):
+        return cli._run_cli(
+            registry, runtime, "quota", "spend-slot", "--source", "controller",
+            "--agent-id", cli.AGENT_ID, "--goal-id", cli.GOAL_ID, *flags, cwd=project,
+        )
+
+    _configure_membership(registry, members, 2)
+    cli._initialize_fixture_authority(project, runtime, provider=provider)
+    original = json.loads(registry.read_bytes())["goals"][0]
+    old = read()
+    if path == "cache":
+        assert command("--write-projection-cache")[1]["status_projection_cache"]["written"]
+    cycle()
+    assert json.loads(registry.read_bytes())["goals"][0] == original
+    if path == "cache":
+        code, reply = command("--use-projection-cache", "--execute")
+        assert code == 0
+        cache = reply["status_projection_cache"]
+        assert cache["hit"] is (removed != cli.AGENT_ID)
+        if removed == cli.AGENT_ID:
+            assert cache["miss_reason"] == "goal_registry_changed"
+    else:
+        def spend(status):
+            return spend_quota_slot(
+                status, goal_id=cli.GOAL_ID, agent_id=cli.AGENT_ID, registry_path=registry,
+                execute=True, source="controller", effect_ref="before-planning#quota_spend",
+            )
+
+        if removed == cli.AGENT_ID:
+            for epoch in (1, 2):
+                stale = spend(old)
+                assert not stale["ok"] and stale["error_code"] == "stale_goal_authority"
+                assert cli._spend_run_count(runtime) == 0
+                old = read()
+                assert old["run_history"]["goals"][0]["registry_agent_generations"] == {removed: epoch}
+                if epoch == 1:
+                    # True compares equal to 1 in Python. It is not a registry epoch.
+                    malformed = json.loads(json.dumps(old))
+                    malformed["run_history"]["goals"][0]["registry_agent_generations"][removed] = True
+                    with pytest.raises(ValueError, match="invalid Agent generations"):
+                        spend(malformed)
+                    assert cli._spend_run_count(runtime) == 0
+                    cycle()
+        assert spend(old)["ok"]
+        cycle()
+        assert spend(old)["idempotent_replay"]
+    assert cli._spend_run_count(runtime) == 1

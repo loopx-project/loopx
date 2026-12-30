@@ -15,6 +15,29 @@ from loopx.canary.runner import run_canary_smoke_check
 from loopx.extensions import process_runtime
 
 
+@pytest.mark.parametrize(("script", "override", "expected"), [
+    ("install-local-smoke.py", None, 600),
+    ("codex-cli-packaged-install-smoke.py", None, 600),
+    ("other/install-local-smoke.py", None, 120),
+    ("install-local-smoke.py", 120, 120),
+])
+def test_install_check_limit(tmp_path, monkeypatch, script, override, expected):
+    path = tmp_path / "examples" / script
+    path.parent.mkdir(parents=True)
+    path.touch()
+    communicate = subprocess.Popen.communicate
+
+    def capture(process, *, timeout):
+        assert timeout == expected
+        return communicate(process, timeout=timeout)
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", capture)
+    result = run_canary_smoke_check(
+        {"command": f"python3 examples/{script}"}, repo_root=tmp_path, timeout_seconds=override,
+    )
+    assert result["ok"] and result["timeout_seconds"] == expected
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX subprocess partial timeout capture")
 @pytest.mark.parametrize("entrypoint", ["catalog", "direct"])
 def test_timeout_retains_bounded_utf8_diagnostics(tmp_path: Path, entrypoint: str) -> None:

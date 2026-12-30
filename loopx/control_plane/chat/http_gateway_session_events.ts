@@ -209,6 +209,7 @@ export async function handleTurnEvents(
   let cursor = String(lastEventId ?? "0");
   let lastHeartbeatAt = Date.now();
   let turn: JsonObject = initialTurn;
+  let terminalSent = false;
   let recoveredTerminal = Object.hasOwn(
     TERMINAL_EVENT_BY_TURN_STATE,
     String(initialTurn.status ?? ""),
@@ -217,11 +218,16 @@ export async function handleTurnEvents(
   try {
     while (!controller.signal.aborted && !res.destroyed && !res.writableEnded) {
       const terminalKind = TERMINAL_EVENT_BY_TURN_STATE[String(turn.status ?? "")] ?? null;
+      // failTurn persists status before appending its event. Sample the exact
+      // producer before the suffix read since it can finish during that read.
+      const draining = terminalKind && !terminalSent && deps.oarRuntime?.hasInflightTurn(sessionId, turnId);
       let events = await eventsAfter(paths, sessionId, turnId, cursor, {
         terminalKind,
         awaitingTerminal,
       });
-      if (terminalKind && events.length === 0 && !recoveredTerminal) {
+      if (draining && events.length === 0) {
+        recoveredTerminal = false;
+      } else if (terminalKind && events.length === 0 && !recoveredTerminal) {
         recoveredTerminal = true;
         if (deps.oarRuntime) {
           await deps.oarRuntime.recoverExitedTurn(sessionId, turnId).catch(() => {});
@@ -239,12 +245,13 @@ export async function handleTurnEvents(
         const frame = `id: ${cursor}\nevent: ${kind}\ndata: ${JSON.stringify(safeEvent)}\n\n`;
         const wrote = await writeSseChunk(res, frame, controller.signal);
         if (!wrote) return;
-        if (awaitingTerminal && TERMINAL_EVENT_KINDS.has(kind)) {
+        terminalSent ||= TERMINAL_EVENT_KINDS.has(kind);
+        if (awaitingTerminal && terminalSent) {
           res.end();
           return;
         }
       }
-      if (terminalKind && events.length === 0) {
+      if (terminalKind && !draining && events.length === 0) {
         res.end();
         return;
       }
@@ -258,7 +265,7 @@ export async function handleTurnEvents(
         return;
       }
       turn = nextLoaded.turn;
-      if (Date.now() - lastHeartbeatAt >= heartbeatIntervalMs) {
+      if (!terminalSent && Date.now() - lastHeartbeatAt >= heartbeatIntervalMs) {
         const heartbeat = JSON.stringify({ kind: "heartbeat", created_at: Date.now() / 1000 });
         const wrote = await writeSseChunk(
           res,

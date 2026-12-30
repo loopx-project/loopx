@@ -1,5 +1,7 @@
 import json
+import os
 from pathlib import Path
+import shlex
 
 import pytest
 
@@ -62,6 +64,9 @@ def test_host_materialization_installs_generated_loopx_entry_skill(
     assert "verified active LoopX Goal/Agent binding" in skill_text
     assert "Do not call `start-goal` for an ordinary phase" in skill_text
     assert "typed Todo/writeback path for the bound agent" in skill_text
+    assert "new or continued" in skill_text
+    assert "--check-codex-heartbeat" in skill_text
+    assert "repeat the check after creation" in skill_text
     assert "explicit new-Goal request" in skill_text
     assert "`ordered_steps` and `goal_start_contract` as authoritative" in skill_text
     assert "surface the exact pasteable gate" in skill_text
@@ -144,6 +149,72 @@ def test_entry_materialization_preserves_user_metadata(tmp_path, user_skill):
         assert skill.read_text() == "User-owned skill\n"
     else:
         assert result["metadata_status"] == "skipped_user_file"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Codex lifecycle IO uses POSIX private files")
+def test_codex_app_context_hook_install_preserves_user_hooks_and_trust(tmp_path):
+    home = tmp_path / "codex"
+    home.mkdir()
+    path = home / "hooks.json"
+    user = {"hooks": [{"type": "command", "command": "echo user"}]}
+    initial = {"hooks": {"SessionStart": [user], "Stop": [user]}}
+    path.write_text(json.dumps(initial))
+    config = home / "config.toml"
+    config.write_text('[hooks.state.user]\nenabled = false\n')
+    original = config.read_bytes()
+
+    def sync(*, execute=True, uninstall=False, cli="loopx", surface="codex"):
+        result = install_slash_commands(execute=execute, uninstall=uninstall,
+            surfaces=[surface], codex_home=str(home), cli_bin=cli)
+        assert config.read_bytes() == original
+        return _row(result, "codex_context_hooks")["status"]
+
+    assert sync(execute=False) == "would_write"
+    assert json.loads(path.read_bytes()) == initial
+    assert sync() == "created"
+    installed = path.read_bytes()
+    assert sync(surface="codex-app") == "unchanged" and path.read_bytes() == installed
+    cli = str(tmp_path / "path with spaces" / "loopx")
+    assert sync(cli=cli) == "updated"
+    hooks = json.loads(path.read_bytes())["hooks"]
+    assert set(hooks) == {"SessionStart", "PreCompact", "PostCompact", "Stop"}
+    assert hooks["Stop"] == [user] and hooks["SessionStart"][:-1] == [user]
+    for name in ("SessionStart", "PreCompact", "PostCompact"):
+        handler, = hooks[name][-1]["hooks"]
+        assert shlex.split(handler["command"])[-7:] == [
+            cli, "--format", "json", "quota", "context-hook", "--codex-app", "--delta-hook-only"]
+    assert sync(execute=False, uninstall=True) == "would_retire"
+    assert sync(uninstall=True) == "retired"
+    assert json.loads(path.read_bytes()) == initial
+    assert sync(uninstall=True) == "absent"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Codex lifecycle IO uses POSIX private files")
+def test_codex_hook_conflicts_are_never_claimed_or_overwritten(tmp_path):
+    options = dict(execute=True, codex_home=str(tmp_path))
+    path = tmp_path / "hooks.json"
+    for surface in ("codex-cli", "codex-ide", "codex-app-ssh"):
+        install_slash_commands(surfaces=[surface], **options)
+        assert not path.exists()
+    for invalid in ('{', '{"hooks":{"PreCompact":{}}}', '{"hooks":{"Stop":[]},"hooks":{}}'):
+        path.write_text(invalid)
+        assert not install_slash_commands(surfaces=["codex"], **options)["ok"]
+        assert path.read_text() == invalid
+    path.write_text('{"hooks":{}}')
+    config = tmp_path / "config.toml"
+    config.write_text('[[hooks.SessionStart]]\n[[hooks.SessionStart.hooks]]\ntype="command"\ncommand="loopx quota context-hook --codex-app"\n')
+    options["surfaces"] = ["codex-app"]
+    assert _row(install_slash_commands(**options), "codex_context_hooks")["status"] == "skipped_user_file"
+    assert path.read_text() == '{"hooks":{}}'
+    config.write_text("")
+    install_slash_commands(**options)
+    hooks = json.loads(path.read_bytes())["hooks"]
+    hooks["PreCompact"][0]["hooks"][0]["timeout"] = 20
+    path.write_text(json.dumps({"hooks": hooks}))
+    assert _row(install_slash_commands(**options), "codex_context_hooks")["status"] == "skipped_user_file"
+    assert json.loads(path.read_bytes())["hooks"] == hooks
+    install_slash_commands(uninstall=True, **options)
+    assert json.loads(path.read_bytes())["hooks"] == {"PreCompact": hooks["PreCompact"]}
 
 
 def test_codex_install_upgrades_managed_loopx_facade(tmp_path: Path) -> None:
@@ -296,6 +367,8 @@ def test_default_and_all_surfaces_install_only_static_opencode_commands(
             "antigravity-app",
         ]
         assert payload["with_goal_bridge"] is False
+        if os.name == "posix":
+            assert (tmp_path / "codex/hooks.json").is_file()
         assert (opencode_home / "commands" / "loopx.md").exists()
         assert not (opencode_home / "plugins" / "loopx-goal.js").exists()
         assert not (opencode_home / "loopx" / "goal-bridge-runtime.mjs").exists()

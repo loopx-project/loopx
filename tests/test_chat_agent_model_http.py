@@ -310,7 +310,9 @@ def test_http_replay_withholds_legacy_raw_reasoning_without_rewriting_history(tm
     server.chat_store = store
     # A completed replay has no exited execution to recover. Keep the HTTP
     # fixture's terminal recovery hook aligned with the real controller.
-    server.runtime_controller = SimpleNamespace(close=lambda: None, recover_exited_turn=lambda *_: None)
+    server.runtime_controller = SimpleNamespace(
+        close=lambda: None, recover_exited_turn=lambda *_: None, owns_turn_worker=lambda *_: False,
+    )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)

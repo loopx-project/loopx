@@ -64,10 +64,14 @@ export function foldersTo(root: string, path: string): string[] {
     .map((c) => c.path);
 }
 
-/** A link inside a Markdown file, made absolute against the folder the file is in. Null for one that is not to a file. */
+/**
+ * A link inside a Markdown file, made absolute against the folder the file is in. Null for one that is not to a file.
+ * The Markdown renderer percent-encodes spaces and non-ASCII names in a link (`café.md` arrives as `caf%C3%A9.md`),
+ * so the path is decoded before it is looked up.
+ */
 export function resolveRelative(dir: string, href: string): string | null {
   if (!href || /^[a-z][a-z0-9+.-]*:/i.test(href) || href.startsWith('#')) return null;
-  const clean = href.replace(/[?#].*$/, '');
+  const clean = decodeSafely(href.replace(/[?#].*$/, ''));
   if (!clean) return null;
   const parts = (clean.startsWith('/') ? clean : `${dir}/${clean}`).split('/');
   const out: string[] = [];
@@ -77,6 +81,14 @@ export function resolveRelative(dir: string, href: string): string | null {
     else out.push(part);
   }
   return `/${out.join('/')}`;
+}
+
+function decodeSafely(href: string): string {
+  try {
+    return decodeURI(href);
+  } catch {
+    return href;
+  }
 }
 
 /** File sizes as people read them. */

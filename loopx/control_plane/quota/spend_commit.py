@@ -28,12 +28,36 @@ QUOTA_SPEND_COMMIT_REQUEST_SCHEMA = "loopx_quota_spend_commit_request_v0"
 QUOTA_SPEND_COMMIT_RESULT_SCHEMA = "loopx_quota_spend_commit_result_v0"
 
 
+def quota_spend_index_basis(
+    status_payload: Mapping[str, object], *, goal_id: str,
+) -> tuple[dict[str, int] | None, str | None]:
+    """Keep the original membership observation paired with its index basis."""
+    from ..runtime.run_history import goal_status_row, status_agent_generations
+
+    row = goal_status_row(status_payload, goal_id)
+    if row is None or "index_digest" not in row:
+        return None, None
+    digest = row["index_digest"]
+    if digest is not None and not isinstance(digest, str):
+        raise ValueError("quota status index digest must be a string or null")
+    epochs = status_agent_generations(row)
+    if epochs is None:
+        raise ValueError("invalid Agent generations in quota status")
+    return epochs, digest
+
+
 def quota_spend_index_digest(index_path: Path) -> str | None:
     try:
         with index_path.open("rb") as handle:
             return f"sha256:{hashlib.file_digest(handle, 'sha256').hexdigest()}"
     except FileNotFoundError:
         return None
+
+
+def spend_preview_agent(preview: Mapping[str, Any]) -> str | None:
+    before = preview.get("before")
+    return (normalize_todo_claimed_by(preview.get("agent_id"))
+            or quota_decision_agent_id(before if isinstance(before, dict) else {}))
 
 
 def _quota_spend_commit_request(
@@ -58,12 +82,11 @@ def _quota_spend_commit_request(
     goal_id = validate_goal_id_path_segment(
         str(preview.get("goal_id") or "").strip()
     )
-    resolved_agent_id = (
-        normalize_todo_claimed_by(preview.get("agent_id"))
-        or quota_decision_agent_id(before)
-    )
+    resolved_agent_id = spend_preview_agent(preview)
     request_preview = dict(preview)
     request_preview.pop("expected_index_digest", None)
+    request_preview.pop("expected_agent_generation", None)
+    request_preview.pop("expected_goal_lifetime", None)
     request_preview["after_recommended_action"] = after.get("recommended_action")
     request = {
         "schema_version": QUOTA_SPEND_COMMIT_REQUEST_SCHEMA,
@@ -96,6 +119,8 @@ def _quota_spend_commit_result(
     settlement_identity: SettlementIdentity | None = None,
     goal_ref: Mapping[str, Any] | None = None,
     source_admission: Mapping[str, Any] | None = None,
+    publication_guard: Mapping[str, object] | None = None,
+    authority: Mapping[str, object] | None = None,
 ) -> Mapping[str, Any]:
     params = _quota_spend_commit_request(
         preview,
@@ -108,6 +133,10 @@ def _quota_spend_commit_result(
         source_admission=source_admission,
     )
     try:
+        if authority is not None:
+            params["registry_authority"] = authority
+        if publication_guard is not None:
+            params["publication_guard"] = publication_guard
         # The complete preview participates in the durable request digest. Keep
         # it intact when wide decision context exceeds the inline wire budget.
         result = effect_runtime_result(
@@ -125,6 +154,8 @@ def _quota_spend_commit_result(
     ):
         raise RuntimeError("TypeScript quota spend commit result shape mismatch")
     if result.get("status") == "conflict":
+        if result.get("reason_code") == "stale_goal_authority":
+            return result
         reason = str(result.get("reason") or "quota spend commit conflict")
         if result.get("reason_code") == QuotaRunIndexConflict.reason_code:
             raise QuotaRunIndexConflict(reason, settlement_identity=settlement_identity)
@@ -248,24 +279,19 @@ def record_quota_slot_spend_from_preview(
         raise ValueError("quota spend preview index basis must be a string or null")
     if execute:
         resolved_runtime_root = runtime_root.resolve()
-        artifact_target = runtime_artifact_lock_target(
-            resolved_runtime_root,
-            safe_goal_id,
-        )
-        maintenance_target = shadow_maintenance_lock_target(
-            resolved_runtime_root,
-            safe_goal_id,
-        )
+        artifact_target = runtime_artifact_lock_target(resolved_runtime_root, safe_goal_id)
+        maintenance_target = shadow_maintenance_lock_target(resolved_runtime_root, safe_goal_id)
 
-        def commit(source_admission: Mapping[str, Any] | None) -> Mapping[str, Any]:
+        def commit(
+            source_admission: Mapping[str, Any] | None,
+            publication_guard: Mapping[str, object] | None = None,
+            authority: Mapping[str, object] | None = None,
+        ) -> Mapping[str, Any]:
             return _quota_spend_commit_result(
-                preview,
-                source=source,
-                generated_at=None,
-                execute=True,
-                runtime_root=runtime_root,
+                preview, source=source, generated_at=None, execute=True, runtime_root=runtime_root,
                 expected_index_digest=expected_index_digest,
                 settlement_identity=settlement_identity,
+                publication_guard=publication_guard, authority=authority,
                 goal_ref=goal_ref,
                 source_admission=source_admission,
             )
@@ -274,13 +300,14 @@ def record_quota_slot_spend_from_preview(
             artifact_target,
             operation="quota_spend_runtime_artifact_guard",
         ):
-            # Legacy commits have no source-lifetime guard, so maintenance must
-            # precede their index lock. Exact commits retain index -> source -> M.
+            # Preserve maintenance-before-index order for alias commits.
             if goal_ref is None:
+                from ..goals.turn_publication import legacy_spend_guard
+
                 with exclusive_cross_runtime_file_lock(
                     maintenance_target,
                     operation="quota_spend_runtime_artifact_commit",
-                ):
+                ), legacy_spend_guard(safe_goal_id) as guard:
                     with quota_accounting_admission(
                         runtime_root=runtime_root,
                         registry_path=registry_path,
@@ -288,7 +315,21 @@ def record_quota_slot_spend_from_preview(
                         goal_ref=None,
                         operation="quota_spend_commit",
                     ) as source_admission:
-                        result = commit(source_admission)
+                        if registry_path is not None:
+                            from ..goals.activation_service import registry_lifetime_facts
+                            from ..projects.registry_codec import host_registry_snapshot
+
+                            with host_registry_snapshot(registry_path, operation="quota_spend_commit") as (current, _):
+                                # Hold the registry through append, after the index lock.
+                                epochs = current.get("goal_agent_generations", {}).get(safe_goal_id, {})
+                                result = commit(source_admission, guard, {
+                                    "ticket": preview.get("expected_goal_lifetime"),
+                                    "current": registry_lifetime_facts(current, safe_goal_id, registry_path),
+                                    "expected_agent": preview.get("expected_agent_generation", 0),
+                                    "current_agent": epochs.get(spend_preview_agent(preview), 0),
+                                })
+                        else:
+                            result = commit(source_admission, guard)
             else:
                 with quota_accounting_admission(
                     runtime_root=runtime_root,
@@ -304,14 +345,8 @@ def record_quota_slot_spend_from_preview(
                         result = commit(source_admission)
     else:
         result = _quota_spend_commit_result(
-            preview,
-            source=source,
-            generated_at=None,
-            execute=False,
-            runtime_root=runtime_root,
-            expected_index_digest=expected_index_digest,
-            goal_ref=None,
-            source_admission=None,
+            preview, source=source, generated_at=None, execute=False,
+            runtime_root=runtime_root, expected_index_digest=expected_index_digest,
         )
     payload = result.get("payload")
     if not isinstance(payload, Mapping):

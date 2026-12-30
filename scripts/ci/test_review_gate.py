@@ -571,9 +571,10 @@ class PythonShardAdmissionTests(unittest.TestCase):
                 with self.subTest(checks=checks, shards=shards):
                     self.assertEqual(result.returncode == 0,
                                      checks == shards == "success")
+                    results = {"checks": checks, "test-shard": shards}
+                    self.assertTrue(self.admitted("pytest", "pull_request", results))
+                    self.assertFalse(self.admitted("pytest", "pull_request", results, cancelled=True))
         gate = self.workflow["jobs"]["pytest"]
-        self.assertEqual(gate["if"], "always() && needs.changes.outputs.python_tests == 'true' "
-                         "&& (github.event_name != 'push' || !cancelled())")
         self.assertEqual(gate["needs"], ["changes", "checks", "test-shard"])
 
     def test_required_python_gate_reads_every_nonempty_coverage_partition(self):

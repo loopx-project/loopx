@@ -57,9 +57,10 @@ _GITHUB_CHECK_SUITE_QUERY = """
 query($owner:String!,$name:String!,$number:Int!) {
   repository(owner:$owner,name:$name) {
     pullRequest(number:$number) {
-      headRef {
-        target {
-          ... on Commit {
+      headRefOid
+      commits(last:1) {
+        nodes {
+          commit {
             oid
             checkSuites(first:100) {
               pageInfo { hasNextPage }
@@ -116,9 +117,14 @@ def _reconcile_cancelled_check_suites(
         return  # Keep the original cancellations when suite provenance is unavailable.
     if _as_dict(response).get("errors"):
         return
-    for field in ("data", "repository", "pullRequest", "headRef", "target"):
+    # A fork branch's target exposes the fork's checks, not the PR workflow suites.
+    for field in ("data", "repository", "pullRequest"):
         response = _as_dict(response).get(field)
-    commit = _as_dict(response)
+    pull = _as_dict(response)
+    nodes = _as_list(_as_dict(pull.get("commits")).get("nodes"))
+    if pull.get("headRefOid") != head_oid or len(nodes) != 1:
+        return
+    commit = _as_dict(_as_dict(nodes[0]).get("commit"))
     if commit.get("oid") == head_oid:
         urls = _resolve("superseded_cancelled_github_urls")(checks, commit)
         if urls:
@@ -267,6 +273,7 @@ def build_pr_merge_readiness_packet(
     reviewer_login: str | None,
     review_threads: Mapping[str, Any],
     source: str,
+    self_merge_delegation: str = "unknown",
     wait_for_ci: bool = True,
 ) -> dict[str, Any]:
     generated_at_text = _resolve("_now_iso")()
@@ -284,6 +291,7 @@ def build_pr_merge_readiness_packet(
         expected_exact_head=expected_exact_head,
         item=item,
         review_threads=review_threads,
+        self_merge_delegation=self_merge_delegation,
         source=source,
         wait_for_ci=wait_for_ci,
     )

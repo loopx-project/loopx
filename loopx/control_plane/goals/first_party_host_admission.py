@@ -33,7 +33,7 @@ from ..projects.registry_codec import (
     host_registry_snapshot,
 )
 from ..effect_program import TurnProviderStepKind
-from ..runtime.startup_timing import slow_startup
+from ..runtime.startup_timing import observe_turn_event, slow_startup
 from ..todos.contract import normalize_todo_claimed_by
 from .activation import goal_activation_state, goal_authority_generation
 from .source_session_registry_state import (
@@ -397,9 +397,12 @@ def _legacy_goal_authority(
         # Routing and defaults apply to every Goal. A sibling's registration
         # and the timestamp of the last registry write do not.
         work = _legacy_running_authority(dict(goal), agent_id)
+        epoch = registry.get("goal_agent_generations", {}).get(goal_id, {}).get(agent_id, 0)
+        if epoch:
+            work["agent_generation"] = epoch
         running_authority = {
             "registry": {k: v for k, v in registry.items() if k not in {
-                "goals", "updated_at", "goal_authority_generations",
+                "goals", "updated_at", "goal_authority_generations", "goal_agent_generations",
             }},
             "generation": goal_authority_generation(registry, goal_id),
             "work": work,
@@ -416,6 +419,7 @@ def _legacy_goal_authority(
     # Retain the planned catalog locally. Neither its contents nor its paths
     # belong in the runtime RPC, logs or the durable journal.
     if planned is None:
+        facts["member_generation"] = epoch
         facts["catalog"] = {k: goal[k] for k in ("authority_registry", "authority_sources") if k in goal}
     elif facts["running_authority_sha256"] != planned.get("running_authority_sha256") and "catalog" in planned:
         prior = planned["catalog"]
@@ -466,13 +470,34 @@ class FirstPartyHostGoalAdmission:
     agent_id: str | None = None
     legacy_generation: int = 0
 
+    def _admitted_generations(self) -> tuple[int, int]:
+        # Missing capture and a captured zero must never be interchangeable.
+        if self.legacy_authority.get("kind") != "present":
+            raise FirstPartyHostRuntimeRejected("goal_authority_unavailable")
+        member = self.legacy_authority.get("member_generation") if self.agent_id else 0
+        if type(member) is not int or member < 0:
+            raise FirstPartyHostRuntimeRejected("goal_authority_unavailable")
+        return self.legacy_generation, member
+
+    def require_publication_generation(
+        self, registry: Mapping[str, Any], generation: int, *, stopped: bool,
+    ) -> None:
+        admitted, member = self._admitted_generations()
+        current = registry.get("goal_agent_generations", {}).get(self.goal_id, {}).get(self.agent_id, 0)
+        # A single stop preserves this admitted step but never a removed member.
+        if (generation, current) != (admitted + int(stopped), member):
+            raise FirstPartyHostRuntimeRejected("stale_goal_authority")
+
     @property
     def turn_generation(self) -> str:
         # A mirror and a direct request for the same source share a fence.
         owner = self.legacy_source_admission or self
+        generation, member = owner._admitted_generations()
         return configuration_payload_revision({
             "source": str(owner.registry_path), "goal_id": owner.goal_id,
-            "generation": owner.legacy_generation,
+            "generation": generation,
+            # Preserve existing journal keys until the first removal.
+            **({"member": owner.agent_id, "member_generation": member} if member else {}),
         })
 
     def require_turn_recovery(self, journal: Mapping[str, Any]) -> None:
@@ -484,6 +509,7 @@ class FirstPartyHostGoalAdmission:
                 return
             expected = None if self.source_profile else self.turn_generation
             if recorded != expected:
+                observe_turn_event("stale_goal_authority")
                 raise FirstPartyHostRuntimeRejected("stale_goal_authority")
 
     @classmethod
@@ -608,6 +634,7 @@ class FirstPartyHostGoalAdmission:
         if not isinstance(decision, dict):
             raise RuntimeError("first-party Host runtime decision must be an object")
         if decision.get("kind") == "reject":
+            observe_turn_event(decision.get("code"))
             raise FirstPartyHostRuntimeRejected(str(decision.get("code") or "invalid"))
         return decision
 

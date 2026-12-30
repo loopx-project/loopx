@@ -62,6 +62,7 @@ from ..capabilities.pr_review_queue.goal_configuration import resolve_configurat
 from ..capabilities.pr_review_queue.order import configuration as order_configuration
 from ..thread_agent_binding import resolve_thread_agent_binding
 from ._host_thread import ambient_host_thread_id
+from .pr_review_registration import register_merge_authorization, register_review_target_arguments
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
@@ -133,13 +134,14 @@ def register_pr_review_command(
         "--check-approval-closeout", metavar="NUMBER@HEAD_OID",
         help="Read effective blocking reviews after exact-head approval; no GitHub writes or merge authority.",
     )
+    register_merge_authorization(parser)
     parser.add_argument(
         "--check-merge-readiness",
         metavar="NUMBER@HEAD_OID",
         help=(
             "Re-read one open PR and fail closed unless this exact reviewed head, "
             "its configured CI policy, approval, and review threads are ready immediately before merge; "
-            "requires --goal-id and records a compact local Goal readiness observation."
+            "with --goal-id, record a compact local Goal readiness observation."
         ),
     )
     parser.add_argument(
@@ -204,87 +206,7 @@ def register_pr_review_command(
         "--fixture",
         help="Read public-safe PR metadata from a JSON fixture instead of live gh output.",
     )
-    parser.add_argument(
-        "--target-exact-head",
-        action="append",
-        default=[],
-        metavar="NUMBER@HEAD_OID",
-        help=(
-            "Read only this exact PR head instead of scanning a lifecycle queue. "
-            "Repeatable for a small explicit review batch."
-        ),
-    )
-    parser.add_argument(
-        "--fresh-audit-exact-head",
-        action="append",
-        default=[],
-        metavar="NUMBER@HEAD_OID",
-        help=(
-            "Explicitly request a fresh evidence audit for one unchanged exact head "
-            "that already has a valid conclusion or independent review. Repeatable."
-        ),
-    )
-    parser.add_argument(
-        "--autonomous-observation",
-        action="store_true",
-        help="Add a read-only autonomous queue observation and at most one exact-head candidate.",
-    )
-    parser.add_argument(
-        "--previous-observation-json",
-        help="Compare against a prior autonomous observation or full pr-review packet.",
-    )
-    parser.add_argument(
-        "--observation-state-file",
-        help=(
-            "Atomically persist and reuse one public-safe autonomous observation "
-            "checkpoint across Codex tasks."
-        ),
-    )
-    parser.add_argument(
-        "--projected-exact-head",
-        action="append",
-        default=[],
-        metavar="NUMBER@HEAD_OID",
-        help=(
-            "Acknowledge that one previously emitted exact-head candidate was "
-            "durably projected to its Todo target. Repeatable."
-        ),
-    )
-    parser.add_argument(
-        "--handled-exact-head",
-        action="append",
-        default=[],
-        metavar="NUMBER@HEAD_OID",
-        help=(
-            "Record one externally completed exact-head candidate so an autonomous "
-            "monitor can advance to the next unhandled PR. Repeatable."
-        ),
-    )
-    parser.add_argument(
-        "--run-private-verify-tree",
-        metavar="NUMBER@HEAD_OID",
-        help=(
-            "Run one applicable machine-configured private VerifyTree pack in isolation "
-            "against --core-repo (default: cwd) and emit a public-safe receipt bound to NUMBER@HEAD_OID."
-        ),
-    )
-    parser.add_argument(
-        "--verify-tree-pack",
-        help="Optional mounted private VerifyTree pack_id for --run-private-verify-tree.",
-    )
-    parser.add_argument(
-        "--verify-tree-suite",
-        help="Optional suite filter for --run-private-verify-tree.",
-    )
-    parser.add_argument(
-        "--verify-tree-preflight-only",
-        action="store_true",
-        help="Inspect mount and exact-head binding without executing private VerifyTree suites (cannot pass).",
-    )
-    parser.add_argument(
-        "--core-repo",
-        help="Core repository checkout path matching NUMBER@HEAD_OID for --run-private-verify-tree (default: cwd).",
-    )
+    register_review_target_arguments(parser)
 
 
 def resolve_pr_review_runtime_root(
@@ -392,6 +314,10 @@ def handle_pr_review_command(
         target_exact_heads=target_exact_heads,
     )
     try:
+        authorization = getattr(args, "self_merge_authorization", None) or []
+        if len(authorization) != int(bool(args.check_merge_readiness)):
+            raise ValueError("Supply --self-merge-authorization yes|no|unknown exactly once with "
+                             "--check-merge-readiness only. Use unknown to check prior permission.")
         machine_configuration = (read_machine_configuration(
             runtime_root, registry=build_builtin_machine_configuration_registry(),
             namespace_ids=("pull_request_review",),
@@ -621,6 +547,7 @@ def handle_pr_review_command(
             if not repository:
                 raise ValueError("repository is required for merge readiness")
             payload = build_pr_merge_readiness_packet(
+                self_merge_delegation=authorization[0],
                 pull_request=pull_request,
                 repository=repository,
                 expected_exact_head=expected_exact_head,
@@ -704,6 +631,14 @@ def handle_pr_review_command(
             {"review_order": explicit_review_order} if explicit_review_order is not None else
             {"review_priority": explicit_review_priority} if explicit_review_priority is not None else
             {"review_order": review_configuration["review_order"]}})["review_order"]
+        # Named inspections are independent of queue assignment. An all-state
+        # scan still includes merged audits from both lanes.
+        open_lane = None if target_exact_heads else review_configuration.get("open_risk_lane")
+        risk_lane = getattr(args, "risk_lane", None)
+        if open_lane and resolved_state_filter == "open":
+            if risk_lane not in (None, "all", open_lane):
+                raise ValueError("requested --risk-lane conflicts with this Agent's open PR assignment")
+            risk_lane, open_lane = open_lane, None
         previous_observation = None
         checkpoint_digest = None
         if args.observation_state_file:
@@ -860,7 +795,7 @@ def handle_pr_review_command(
                 if isinstance(prev_autonomous, dict)
                 else None
             )
-            requested_risk_lane_raw = str(getattr(args, "risk_lane", None) or "").strip().lower()
+            requested_risk_lane_raw = str(risk_lane or "").strip().lower()
             requested_risk_lane = (
                 requested_risk_lane_raw
                 if requested_risk_lane_raw in {"fast_lane", "slow_lane"}
@@ -893,7 +828,7 @@ def handle_pr_review_command(
             wait_for_ci=wait_for_ci,
             readiness_observations=readiness_observations,
             reviewer_model_family=reviewer_model_family or getattr(args, "reviewer_model_family", None),
-            risk_lane_filter=getattr(args, "risk_lane", None),
+            risk_lane_filter=risk_lane, open_risk_lane=open_lane,
             anti_entropy_review=effective_anti_entropy_review,
             repositories=active_repositories,
             private_verify_tree_mount=mount_status,
@@ -928,7 +863,7 @@ def handle_pr_review_command(
                 authenticated_developer_login=reviewer_login,
                 review_priority=resolved_review_priority,
                 review_order=selected_order,
-                risk_lane=getattr(args, "risk_lane", None),
+                risk_lane=risk_lane,
                 owner_logins=payload["scheduling_policy"].get("owner_logins", []),
                 repositories=active_repositories,
             )
