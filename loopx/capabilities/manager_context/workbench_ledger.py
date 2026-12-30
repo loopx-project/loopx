@@ -13,7 +13,8 @@ import os
 from pathlib import Path
 import socket
 import tempfile
-from typing import Any, Mapping
+from typing import Any
+from collections.abc import Mapping
 
 
 WORKBENCH_STEWARD_CREDENTIAL_ENV = "LOOPX_WORKBENCH_STEWARD_CREDENTIAL"

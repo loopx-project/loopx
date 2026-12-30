@@ -6,7 +6,8 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
-from typing import Mapping, Protocol, Sequence
+from typing import Protocol
+from collections.abc import Mapping, Sequence
 
 from ..agent_registry import (
     agent_profile_for_goal,

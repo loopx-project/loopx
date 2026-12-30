@@ -10,7 +10,8 @@ from collections import Counter
 from collections.abc import Callable
 from math import log1p
 import re
-from typing import Iterable, NamedTuple
+from typing import NamedTuple
+from collections.abc import Iterable
 
 
 class BM25Hit(NamedTuple):

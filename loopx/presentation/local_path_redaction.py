@@ -6,7 +6,7 @@ from functools import lru_cache
 import json
 from pathlib import Path
 import re
-from typing import Callable, Iterable
+from collections.abc import Callable, Iterable
 from urllib.parse import unquote
 
 

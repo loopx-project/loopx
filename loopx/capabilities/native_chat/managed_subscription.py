@@ -5,7 +5,8 @@ from importlib import import_module
 import logging
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Mapping, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
+from collections.abc import Mapping
 
 from ...control_plane.content_digest import BARE_SHA256_PATTERN
 from ...hosts.errors import CodexChatAgentError

@@ -12,7 +12,8 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
-from typing import Any, Mapping
+from typing import Any
+from collections.abc import Mapping
 
 from ...control_plane.runtime.document_io import atomic_write_state_text
 from ...control_plane.runtime.file_paths import windows_extended_path

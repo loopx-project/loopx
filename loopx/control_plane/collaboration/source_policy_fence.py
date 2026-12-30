@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock, RLock
-from typing import Iterator
+from collections.abc import Iterator
 
 from ...file_lock import exclusive_file_lock
 

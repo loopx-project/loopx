@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Literal, Mapping, Sequence, TypeAlias, TypedDict, cast, overload
+from typing import Literal, TypeAlias, TypedDict, cast, overload
+from collections.abc import Mapping, Sequence
 
 JsonDict: TypeAlias = dict[str, object]
 JsonMap: TypeAlias = Mapping[str, object]

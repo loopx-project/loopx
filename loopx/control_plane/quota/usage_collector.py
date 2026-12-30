@@ -21,7 +21,8 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Literal, Mapping, MutableMapping, TypedDict
+from typing import Any, Literal, TypedDict
+from collections.abc import Mapping, MutableMapping
 
 
 RUN_USAGE_SCHEMA_VERSION = "run_usage_v0"

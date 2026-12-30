@@ -5,7 +5,8 @@ import copy
 import json
 import runpy
 from pathlib import Path
-from typing import Callable, cast
+from typing import cast
+from collections.abc import Callable
 
 import pytest
 

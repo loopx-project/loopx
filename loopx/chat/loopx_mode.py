@@ -14,7 +14,8 @@ import json
 from pathlib import Path
 import threading
 import time
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 from ..agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
 from .codex_goal import CodexGoalDriver, validate_goal_chat

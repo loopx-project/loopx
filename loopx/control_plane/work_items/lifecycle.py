@@ -7,7 +7,8 @@ from contextvars import ContextVar
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable, Optional, cast
+from typing import Any, Optional, cast
+from collections.abc import Callable
 
 from ..effect_runtime import effect_runtime_result
 

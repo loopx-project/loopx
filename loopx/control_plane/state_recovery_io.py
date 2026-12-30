@@ -21,7 +21,8 @@ import tempfile
 import time
 import unicodedata
 import zlib
-from typing import Any, BinaryIO, Iterator, NoReturn
+from typing import Any, BinaryIO, NoReturn
+from collections.abc import Iterator
 
 from ..paths import RESTORED_RUNTIME_MARKER
 from .effect_runtime import _node_executable, effect_runtime_result, effect_runtime_request_scope

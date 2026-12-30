@@ -10,7 +10,8 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 from .config import load_config, strict_json
 

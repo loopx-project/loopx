@@ -14,7 +14,8 @@ latest run evidence. Internal control machinery is not rendered.
 from __future__ import annotations
 
 from html import escape
-from typing import Any, Mapping
+from typing import Any
+from collections.abc import Mapping
 
 from ..projections.session_dash import SESSION_DASH_PROJECTION_SCHEMA_VERSION
 

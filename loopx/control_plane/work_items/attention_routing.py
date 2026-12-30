@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import AbstractSet, Any, Callable, Optional
+from collections.abc import Callable, Set as AbstractSet
+from typing import Any, Optional
 
 from ..effect_runtime import effect_runtime_projection_result
 from ..runtime.session_runtime import session_runtime_projection_attention

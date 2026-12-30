@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 from .active_state_editing import section_bounds, todo_blocks
 from .contract import normalize_todo_id

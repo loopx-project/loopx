@@ -11,7 +11,8 @@ import hashlib
 import json
 from pathlib import Path
 import re
-from typing import Mapping, cast
+from typing import cast
+from collections.abc import Mapping
 from urllib.parse import quote, unquote
 import uuid
 

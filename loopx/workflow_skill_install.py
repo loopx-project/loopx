@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any, Iterator, Mapping, cast
+from typing import Any, cast
+from collections.abc import Iterator, Mapping
 
 from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, distribution

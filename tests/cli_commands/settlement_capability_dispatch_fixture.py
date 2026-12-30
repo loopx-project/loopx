@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Callable
+from collections.abc import Callable
 
 from loopx.capabilities.periodic_report.post_writeback_hook import (
     build_periodic_report_post_writeback_projection,

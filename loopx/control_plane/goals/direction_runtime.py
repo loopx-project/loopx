@@ -10,7 +10,8 @@ import json
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator, Mapping
+from typing import Any
+from collections.abc import Iterator, Mapping
 
 from ...agent_registry import registered_agent_ids_for_goal
 from ...materials import MAX_REVIEW_MATERIAL_BYTES, resolve_review_material_path, read_bounded_material_file

@@ -21,7 +21,8 @@ import sys
 import tempfile
 import time
 import importlib
-from typing import Any, Iterator, TextIO
+from typing import Any, TextIO
+from collections.abc import Iterator
 from uuid import uuid4
 
 from .control_plane.runtime.file_paths import windows_extended_path

@@ -4,7 +4,8 @@ import hashlib
 import json
 import re
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any
+from collections.abc import Iterable, Mapping
 from urllib.parse import unquote
 
 from .presentation.local_path_redaction import (

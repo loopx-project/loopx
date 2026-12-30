@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from copy import deepcopy
 import re
-from typing import Any, Mapping, Sequence
+from typing import Any
+from collections.abc import Mapping, Sequence
 
 from ...control_plane.todos.contract import (
     TODO_TASK_CLASS_MONITOR,

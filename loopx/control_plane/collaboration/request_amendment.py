@@ -6,7 +6,8 @@ held over Goal IO, and no caller-authored terminal outcome enters the linker.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
+from collections.abc import Mapping
 
 from .request_control_source import _execute, execute_request_control, request_amendment_snapshot
 from ..effect_runtime import EffectRuntimeRejected, effect_runtime_request_scope, effect_runtime_result

@@ -18,7 +18,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, Mapping
+from collections.abc import Iterable, Mapping
 
 from ...public_safe_text import PROVIDER_TOKEN_SHAPE_PATTERN_SOURCE
 

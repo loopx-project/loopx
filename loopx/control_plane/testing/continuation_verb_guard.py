@@ -10,7 +10,8 @@ on what counts as a runnable verb.
 from __future__ import annotations
 
 import re
-from typing import Any, Iterator
+from typing import Any
+from collections.abc import Iterator
 
 COMMAND_FAMILY = re.compile(r"loopx\s+([a-z][a-z-]*)")
 

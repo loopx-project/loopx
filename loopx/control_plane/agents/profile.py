@@ -3,7 +3,8 @@ from __future__ import annotations
 import re
 from fnmatch import fnmatchcase
 from functools import lru_cache
-from typing import Any, Mapping
+from typing import Any
+from collections.abc import Mapping
 
 from ..runtime.public_safety import public_safe_compact_text
 from ..todos.contract import (

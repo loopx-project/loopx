@@ -22,7 +22,8 @@ import shutil
 import tempfile
 import threading
 import time
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 import uuid
 
 from ..chat import VisibleResponseStreamFilter, _turn_prompt, parse_agent_response

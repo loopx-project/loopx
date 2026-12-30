@@ -12,7 +12,8 @@ from pathlib import Path
 import re
 import subprocess
 from time import monotonic
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any
+from collections.abc import Callable, Mapping, Sequence
 
 from ..issue_fix.github_public import _REPO_PATTERN as _REPO_SLUG_RE
 from ..pr_review_queue.review_body import (

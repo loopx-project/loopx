@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any, Iterable, cast
+from typing import Any, cast
+from collections.abc import Iterable
 
 
 CONTRACT_ERROR_DIAGNOSTIC_SCHEMA_VERSION = "loopx_contract_error_diagnostic_v0"

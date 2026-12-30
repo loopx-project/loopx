@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 from ..runtime.time import now_utc_iso
 from ..effect_runtime import MAX_REQUEST_BYTES, effect_runtime_result

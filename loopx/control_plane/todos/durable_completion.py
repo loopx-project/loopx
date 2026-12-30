@@ -15,7 +15,8 @@ from __future__ import annotations
 
 from collections.abc import Collection
 from pathlib import Path
-from typing import Any, Literal, Mapping
+from typing import Any, Literal
+from collections.abc import Mapping
 
 from .active_state_editing import (
     TODO_SECTION_HEADINGS,

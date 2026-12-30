@@ -13,7 +13,8 @@ import threading
 import time
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
 
 from ..chat import VisibleResponseStreamFilter, parse_agent_response
 from .agent import (

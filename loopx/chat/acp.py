@@ -17,7 +17,8 @@ import shutil
 import subprocess
 import threading
 import time
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 from ..chat import (
     CHAT_REVIEW_CLOSE_TAG,

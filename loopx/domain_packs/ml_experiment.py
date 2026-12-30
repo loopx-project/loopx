@@ -4,7 +4,8 @@ import hashlib
 import math
 import re
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
+from collections.abc import Iterable
 
 from ..control_plane.runtime.public_safety import REMOTE_LOCATION_SURFACE_PATTERN
 from ..domain_state import default_domain_state_file_path, upsert_domain_state_jsonl

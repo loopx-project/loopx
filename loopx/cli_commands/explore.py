@@ -4,7 +4,8 @@ import argparse
 import json
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 from ..capabilities.explore.result_log import (
     DEFAULT_FINDING_LIMIT,

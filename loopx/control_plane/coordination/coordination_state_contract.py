@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Mapping
+from collections.abc import Mapping
 
 from .coordination_state_contract_generated import COORDINATION_STATE_CONTRACT
 

@@ -9,7 +9,8 @@ from contextlib import closing
 import json
 from pathlib import Path
 import shlex
-from typing import Any, Mapping
+from typing import Any
+from collections.abc import Mapping
 
 from ...file_lock import exclusive_file_lock
 from ...history import load_registry

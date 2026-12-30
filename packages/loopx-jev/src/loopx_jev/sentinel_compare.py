@@ -17,7 +17,8 @@ import statistics
 import subprocess
 import tempfile
 import time
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 from ._review import (
     AUTONOMOUS_REPLAN_ACK_MATERIAL_RUN_WINDOW,

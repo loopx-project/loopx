@@ -3,7 +3,8 @@ from __future__ import annotations
 
 from contextlib import suppress
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
+from collections.abc import Iterator
 
 from .event_cache import recover_completing_turns
 from .ingress_common import as_dict, chat_store_transact, store_cache_dropper

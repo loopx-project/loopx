@@ -17,7 +17,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Callable, TypeVar
+from typing import TypeVar
+from collections.abc import Callable
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]

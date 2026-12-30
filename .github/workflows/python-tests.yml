@@ -378,7 +378,7 @@ jobs:
       - name: Lint test suite
         run: >-
           python -m ruff check
-          --extend-select W191
+          --extend-select W191,UP035
           tests
           loopx
           scripts

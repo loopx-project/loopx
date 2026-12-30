@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from html import escape
-from typing import Any, Mapping, Sequence
+from typing import Any
+from collections.abc import Mapping, Sequence
 
 from ...control_plane.goals.goal_channel_projection import (
     GOAL_CHANNEL_PROJECTION_SCHEMA_VERSION,

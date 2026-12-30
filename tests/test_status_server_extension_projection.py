@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import sys
 from threading import Thread
-from typing import Iterator
+from collections.abc import Iterator
 import urllib.error
 import urllib.parse
 import urllib.request

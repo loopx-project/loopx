@@ -9,7 +9,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Any, Sequence
+from typing import Any
+from collections.abc import Sequence
 
 from .file_lock import exclusive_file_lock
 from .hosts.oar_distribution import stage_installed_oar

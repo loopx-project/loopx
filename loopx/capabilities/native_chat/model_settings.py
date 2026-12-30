@@ -5,7 +5,8 @@ These are bounded visible provider values, not LoopX entity or file names.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Mapping, Sequence, TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
+from collections.abc import Mapping, Sequence
 
 if TYPE_CHECKING:
     from ...chat.runtime import ChatRuntimeController, ChatRuntimeAdapter

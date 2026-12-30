@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
 
 from .model_tool_behavior import QuotaToolContext, argument_value, loopx_command_tokens
 from .model_behavior_qualification import model_behavior_semantic_contract_from_packet

@@ -3,7 +3,8 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 from ..capabilities.explore.harness_gate import (
     DEFAULT_WORKER_HARNESS_PROFILE,

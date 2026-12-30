@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import shlex
 from datetime import datetime, timedelta
-from typing import Callable
+from collections.abc import Callable
 
 import pytest
 from loopx.entrypoint import main as cli_main

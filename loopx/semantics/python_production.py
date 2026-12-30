@@ -10,7 +10,8 @@ from collections import Counter
 from dataclasses import dataclass
 from functools import lru_cache
 from types import SimpleNamespace
-from typing import Mapping, TypeVar, cast
+from typing import TypeVar, cast
+from collections.abc import Mapping
 
 from .inventory import SourceFile
 

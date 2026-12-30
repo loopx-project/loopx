@@ -9,7 +9,8 @@ import sys
 import threading
 import time
 import unicodedata
-from typing import Any, Callable, TextIO
+from typing import Any, TextIO
+from collections.abc import Callable
 from uuid import uuid4
 
 from .update_artifact import atomic_json

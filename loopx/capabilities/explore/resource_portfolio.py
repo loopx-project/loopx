@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Mapping, Sequence
+from typing import Any
+from collections.abc import Mapping, Sequence
 
 
 RESOURCE_PORTFOLIO_SCHEMA_VERSION = "loopx_explore_resource_portfolio_v0"
