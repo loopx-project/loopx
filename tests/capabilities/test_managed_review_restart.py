@@ -246,9 +246,11 @@ def _lose_review_debit_reply(service, actor, monkeypatch, *, committed):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("interruption", [None, "scheduler", "lost-receipt", "unconfirmed"])
+@pytest.mark.parametrize("spend_lock,interruption", [
+    (True, None), (False, None), (False, "scheduler"), (False, "lost-receipt"), (False, "unconfirmed"),
+])
 def test_review_write_lock_then_debit_conflict_preserves_both_failures(
-    steward, tmp_path, monkeypatch, provider, interruption,
+    steward, tmp_path, monkeypatch, provider, spend_lock, interruption,
 ):
     from loopx.capabilities.native_chat import managed_progress as progress
     from loopx.capabilities.native_chat.managed_route import _reviewed_work
@@ -271,8 +273,14 @@ def test_review_write_lock_then_debit_conflict_preserves_both_failures(
     def reject(*args, **kwargs):
         raise QuotaRunIndexConflict("concurrent append", settlement_identity=kwargs["settlement_identity"])
 
+    def busy(*args, **kwargs):
+        raise LockAcquireTimeoutError(incident={}, incident_recorded=False, incident_channel="fixture")
+
     with monkeypatch.context() as patch:
-        patch.setattr(turn_run_once, "refresh_turn_candidate", contend)
+        if spend_lock:
+            patch.setattr(spend_commit, "_quota_spend_commit_result", busy)
+        else:
+            patch.setattr(turn_run_once, "refresh_turn_candidate", contend)
         turn = finish(runtime, continuation.advance_idle_session(service, actor))
     original = turn["response"]["native_loopx"]
     assert original["error_code"] == "lock_acquire_timeout"
