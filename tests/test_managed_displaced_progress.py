@@ -1227,3 +1227,54 @@ def test_choice_rechecks_a_raced_claim(steward, tmp_path, monkeypatch, provider,
     assert calls == ["readOnly", "readOnly", "workspaceWrite"]
     assert result["ok"] and result["quota_slot_spend_count"] == 1
     assert result["receipt"]["lineage"]["todo_id"] == task
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_reviewed_failed_choice_opens_fresh_task_without_replaying_selection(steward, tmp_path, monkeypatch, provider):
+    import time
+    from types import SimpleNamespace
+    from loopx.capabilities.native_chat import managed_retry
+    from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+    from loopx.configure_goal import configure_goal
+    from test_managed_progress_recovery import _managed_progress
+    from test_native_steward_private import finish
+
+    service, sid, owner, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider, checkpoint=True)
+    store, runtime, *_ = steward
+    assert configure_goal(registry_path=runtime.registry_path, goal_id=owner["goal_id"],
+                          execution_replan_after_turns=2, execute=True)["ok"]
+    actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+
+    def step():
+        return finish(runtime, continuation.advance_idle_session(service, actor))
+
+    assert step()["response"]["native_loopx"]["result_kind"] == "validated_progress"
+    sibling = _add_sibling(runtime, actor)
+    with monkeypatch.context() as patch:
+        _select_task(patch, task)
+        launch = CodexAppServerAdapter.start_native_task_turn
+
+        def fail(adapter, prompt, sink, policy, **kwargs):
+            if policy["type"] == "readOnly":
+                return launch(adapter, prompt, sink, policy, **kwargs)
+            with adapter.session._launch_guard():
+                raise RuntimeError("unclassified worker failure")
+
+        patch.setattr(CodexAppServerAdapter, "start_native_task_turn", fail)
+        failed = step()
+    original = failed["response"]["native_loopx"]
+    assert original["host_failure"]["kind"] == "unknown" and original["quota_slot_spend_count"] == 0
+    monkeypatch.setattr(managed_retry, "time", SimpleNamespace(time_ns=lambda: time.time_ns() + 120_000_000_000))
+    assert step()["response"]["native_loopx"]["receipt"]["lineage"]["todo_id"] == sibling
+    with monkeypatch.context() as patch:
+        _wait_then_review(patch, capture, [task, sibling])
+        assert step()["response"]["native_loopx"]["result_kind"] == "replan_required"
+
+    calls = _select_task(monkeypatch, sibling)
+    fresh = step()
+    result = fresh["response"]["native_loopx"]
+    assert fresh["loopx_request"]["todo_id"] == task
+    assert calls == ["workspaceWrite"]
+    assert result["receipt"]["lineage"]["todo_id"] == task
+    assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
+    assert store.load_turn(sid, failed["turn_id"])["response"]["native_loopx"] == original

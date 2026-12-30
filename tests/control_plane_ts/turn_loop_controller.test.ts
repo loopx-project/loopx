@@ -833,6 +833,18 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
   // admitted task may proceed once both windows have elapsed.
   const refused = {...choiceReceipt, settlement_effect_id: binding.effect_id, failed_phase: "host_execute", completed_phases: []};
   const stopTime = "2026-01-01T00:00:00Z";
+  const unclassified = {...makeChoiceCheck(null, legacyHostFailure).execution,
+    host: {kind: "old", executable: "built-in"}, effects: zero, mode: "run_once",
+    resume_turn_key: refused.turn_key, receipt: refused};
+  const reviewed = {...observed, receipt: refused, host: unclassified.host, host_failure: legacyHostFailure,
+    reviewed_todo: identity.todo_id, attempt: 1, has_result: false, has_attempted_effect: false,
+    completed_phases: [], inspection: {...inspection, journal_status: "failed"}};
+  assert.deepEqual(checkWait(reviewed, unclassified), [{resume_todo_id: identity.todo_id}]);
+  for (const patch of [{reviewed_todo: null}, {reviewed_todo: "other"}, {automatic: false}, {target: "new"},
+    {has_result: true}, {has_attempted_effect: true}, {observed_at_ms: due - 1}, {inspection: null}]) {
+    assert.deepEqual(checkWait({...reviewed, ...patch}, unclassified), [held]);
+  }
+  assert.deepEqual(checkWait(reviewed, {...unclassified, error_code: "quota_exhausted"}), [held]);
   for (const failure of [hostFailure, legacyHostFailure, timeout]) {
     const reset = Date.parse(stopTime) + (failure === timeout ? 180_000 : 7200_000);
     const run = {...makeChoiceCheck(failure === timeout ? null : "quota_exhausted", failure).execution,

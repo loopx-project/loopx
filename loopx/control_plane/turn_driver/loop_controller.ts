@@ -991,12 +991,17 @@ function interruptedBoundAttempt(run: JsonObject, actor: JsonObject, proof: Json
     && unspentReceiptBinding(receipt, proof, receipt.status, receipt.result_kind)?.binding_kind === "todo";
 }
 
+function reviewedWorkerFailure(run: JsonObject, proof: JsonObject, todo: string): boolean {
+  return run.result_kind === "host_failure" && proof.automatic === true
+    && proof.source === proof.target && proof.reviewed_todo === todo
+    && object(run.host_failure).kind === "unknown" && run.error_code == null;
+}
+
 // A repair or blocked no-spend writeback closes only its own slot, without progress credit.
 // A recovered writeback must still explain the original interrupted invocation.
 function closedBoundWindow(run: JsonObject, actor: JsonObject, proof: JsonObject): boolean {
   const receipt = object(run.receipt), origin = object(receipt.lineage), todo = text(origin.todo_id);
-  const reviewed = run.result_kind === "host_failure" && proof.automatic === true && proof.reviewed_todo === todo
-    && object(run.host_failure).kind === "unknown" && run.error_code == null;
+  const reviewed = reviewedWorkerFailure(run, proof, todo);
   if (run.result_kind === "validation_failed" || reviewed) {
     const binding = unspentBinding(run, proof);
     return !!todo && proof.bound_todo === todo && !has(run, "agent_selection")
@@ -1058,7 +1063,9 @@ function retainedSelection(decision: JsonObject, actor: JsonObject, proof: JsonO
   const held = {exclude_todo_id: todo};
   let cooldown = 0;
   if (result.status === "failed") {
-    const delay = workerFailureDelay(result, proof);
+    // A settled replan may reopen the selected task. Its original selection
+    // stays terminal, and fresh admission still owns the next worker.
+    const delay = workerFailureDelay(result, proof, reviewedWorkerFailure(result, proof, todo));
     const sameHost = proof.source === proof.target;
     if (delay === null || proof.automatic !== true || !stoppedBeforeWriteback(result, proof)
         || proof.source !== proof.journal_host
