@@ -42,6 +42,17 @@ def _file_digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def release_toolchain(tool_path: str, files: list[Path]) -> str:
+    """Fingerprint the actual interpreter, installed distributions and external release tools."""
+    tools = [sys.executable, *(shutil.which(name, path=tool_path) for name in ("node", "git", "uv"))]
+    inputs = [Path(t) for t in tools if t] + files
+    return release_payload_digest({
+        "python": sys.version, "platform": sys.platform,
+        "packages": sorted((d.name, d.version) for d in metadata.distributions()),
+        "files": [(str(f), _file_digest(f)) for f in inputs],
+    })
+
+
 def _inputs(core: Path, packs: Path, source: dict[str, Any], pin: str) -> str | None:
     """Fingerprint the private invocation locally. Never emit paths or dependency inventories."""
     # The pack can prefer the candidate's venv over the coordinator. Two venvs
@@ -51,16 +62,12 @@ def _inputs(core: Path, packs: Path, source: dict[str, Any], pin: str) -> str | 
     if python.exists() and (Path(sys.prefix).resolve() != venv.resolve() or Path(sys.executable) != python):
         return None
     env = _pack_environment(Path("."))
-    tools = [sys.executable, shutil.which("node"), shutil.which("git"), shutil.which("uv")]
-    files = [Path(t) for t in tools if t]
-    files.extend([Path(__file__), Path(__file__).with_name("qualify_release_commit.py")])
+    files = [Path(__file__), Path(__file__).with_name("qualify_release_commit.py")]
     if cache := env.get("TIKTOKEN_CACHE_DIR"):
         files.extend(sorted(f for f in Path(cache).iterdir() if f.is_file()))
     return release_payload_digest({
         "source": source, "pin": pin, "core": str(core), "packs": str(packs), "env": env,
-        "python": sys.version, "platform": sys.platform,
-        "packages": sorted((d.name, d.version) for d in metadata.distributions()),
-        "files": [(str(f), _file_digest(f)) for f in files],
+        "toolchain": release_toolchain(os.environ.get("PATH", os.defpath), files),
     })
 
 

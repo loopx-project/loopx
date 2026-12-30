@@ -733,6 +733,15 @@ git worktree add --detach "$PRODUCT" "$candidate"
 python scripts/release_artifacts.py --project-root "$PRODUCT" verify-branch --repo "$repo"
 ```
 
+**Batch repairs before freezing.** While a release branch is changing, run
+`python scripts/qualify_release_commit.py --repo-root "$PRODUCT" --output-dir .local/repair-checks --preflight-since "$LAST_CHECKED_COMMIT"`.
+Advance the comparison point after a successful check. Keep a failed change in
+the next diff. Also rerun the original reproducer when path selection misses it.
+A successful diagnostic, including an empty selection, produces no release
+receipt. Wait for the related fixes on both branches before starting the
+expensive suites or paid calls. Unrelated merges on main leave the frozen tip
+unchanged.
+
 Use a fresh path for `PRODUCT`. For a retry, verify the existing clean worktree
 instead of creating it again. Selection only reads the remote commit. Run
 qualification with `--release-repo` to check the product against that branch
@@ -748,7 +757,7 @@ arguments and a dedicated output directory for that commit, for example
 "$PRODUCT/.venv/bin/python" scripts/qualify_release_commit.py \
   --repo-root "$PRODUCT" --release-repo "$repo" \
   --output-dir "$PRODUCT/.local/release-qualification" \
-  --preflight-since "$PREVIOUS_TAG" \
+  --finalize --preflight-since "$PREVIOUS_TAG" \
   --verify-tree-repo "$LOOPX_PRIVATE_VERIFY_TREES_DIR" \
   --verify-tree-revision "$VERIFY_TREE_REVISION" --resume
 ```
@@ -790,7 +799,7 @@ out four independent qualification lanes in parallel:
    `runtime_activation_qualification`, upgrade from `origin/stable`, and run
    `npm --prefix deprecated/dashboard run smoke:personal-workspace-packaged`.
 4. **Lane D (Private VerifyTree, Single-Wave Sharded Pytest & Release Receipt):**
-   `uv run --extra test python scripts/qualify_release_commit.py --release-repo loopx-project/loopx --repo-root . --output-dir .local/release-qualification --preflight-since <previous-tag> --verify-tree-repo "$LOOPX_PRIVATE_VERIFY_TREES_DIR" --verify-tree-revision "$VERIFY_TREE_REVISION" --resume`
+   `uv run --extra test python scripts/qualify_release_commit.py --release-repo loopx-project/loopx --repo-root . --output-dir .local/release-qualification --finalize --preflight-since <previous-tag> --verify-tree-repo "$LOOPX_PRIVATE_VERIFY_TREES_DIR" --verify-tree-revision "$VERIFY_TREE_REVISION" --resume`
    (using single-wave shard concurrency via `default_pytest_parallelism`), then
    settle with `uv run --extra test loopx canary release-qualification --manifest-json <release-qualification-manifest.json> --repo-root .`.
 
@@ -819,7 +828,7 @@ When equivalence cannot be established, rerun the affected check.
 
 | Scope | What can be retained | What must run |
 | --- | --- | --- |
-| Same frozen candidate | Successful checks with verified receipts. Use `--resume` for matching pytest shards and full offline packs. | Failed, interrupted, missing, stale or invalid work. Reduce all nine receipts together again. |
+| Same frozen candidate | Successful checks with verified receipts. Matching pytest shards and complete offline packs resume by default. | Failed, interrupted, missing, stale or invalid work. Reduce all nine receipts together again. |
 | New candidate | Independently versioned artifacts and their unchanged, component-only tests when source, inputs and artifact bytes match. Keep the original identity and provenance. | Each of the nine commit-bound gates on the new candidate, integration with the new Core and the final manifest check. Never relabel an earlier receipt or combine live-model attempts across candidates. |
 | Publication | Previously verified immutable assets and approved build runs under the existing promotion rules. | Read back current distribution, signatures, feed, release body and remote refs before promotion. |
 
@@ -882,9 +891,14 @@ before it exists on `registry.npmjs.org` (`HTTP 404` catch-22):
 4. **阶段 3（npm 首包建档与 Trusted Publisher 一次性引导）：** 若 `registry.npmjs.org` 尚无包档（`404`），先开启 `auth-and-writes` 2FA，取 GitHub Release 同字节 `.tgz` 经网页 2FA 执行一次 `npm publish --access public --tag latest --ignore-scripts` 后立即 `npm logout`；再到包 Access 页添加 `GitHub Actions`（`loopx-project` / `loopx` / `dsh-plugin-publish.yml`、`Environment name` 留空、必须勾选 **`Allow npm publish`**），随后重跑 `dsh-plugin-publish.yml` 验签。
 5. **阶段 4（全端回读与 `stable` 推广）：** 运行 `release_multi_surface_preflight.py --online --require-published` 与 `verify-distribution.mjs`，核对全部校验和/证明/更新清单/飞书链接/Release 正文哈希无误后推广 `origin/stable`。
 
+**先集中修复，再冻结候选。** 分支还在变动时，用独立目录和 `--preflight-since <上次检查通过的提交>` 做增量预检。
+失败时保留原对照点。路径匹配未选中原故障时，另行复跑复现用例。预检不生成发布回执。
+相关修复在主线和发布分支就位后，再对冻结提交运行完整检查和付费验收。
+组合命令加 `--finalize`，先预检，通过后才运行私仓和全量 pytest。主线的无关合并不改变冻结提交。
+
 **更换候选时先核对已有结果。** 在本机发布记录中保留新旧提交、原结果摘要与时间、输入差异、复用依据和重跑范围。逐项比较测试、执行器、夹具、工具链、依赖锁、构建参数和环境。证据缺失、失败、中断、已过期或无法确认等价的部分重跑。
 
-- 同一冻结提交可保留已验证的成功回执，用 `--resume` 补齐缺少的分片和私仓包，最后重新汇总九项验收。pytest 分片还需匹配 Python 可执行文件路径和子进程的 `PATH`，包括 `--extra-bin-dir` 的顺序。若在原路径替换了工具或依赖，请去掉 `--resume` 重跑。
+- 同一冻结提交可保留已验证的成功回执，默认补齐缺少的分片和私仓包，最后重新汇总九项验收。pytest 分片还需匹配 Python 可执行文件路径和子进程的 `PATH`，包括 `--extra-bin-dir` 的顺序。若在原路径替换了工具或依赖，请加 `--no-resume` 重跑。
 - 换了提交，可沿用具有独立版本、源码和输入均未变化、产物摘要一致的组件及其独立测试结果。保留原始出处。例如 DSH 插件要核对已发布标签与新旧候选的目录树、包摘要和测试记录，仍需实测与本次 Core 的兼容性、按包名安装和线上分发。仅版本号相同不足以复用。
 - 九项绑定提交的验收仍须对应当前候选。禁止把旧回执换成新提交号或跨候选拼接实网模型结果。发布前重新核对线上资产、签名、更新源、发布正文和远端引用。
 
@@ -1624,7 +1638,7 @@ uv run --extra test python scripts/qualify_release_commit.py \
   --output-dir .local/release-qualification \
   --verify-tree-repo "$LOOPX_PRIVATE_VERIFY_TREES_DIR" \
   --verify-tree-revision "$VERIFY_TREE_REVISION" \
-  --preflight-since v2.3.0 \
+  --finalize --preflight-since v2.3.0 \
   --resume
 # Assemble all nine receipts under qualifications in the release manifest.
 loopx canary release-qualification \
@@ -1640,13 +1654,13 @@ The Turn tests start the OAR adapter even with a simulated Codex host.
 If they report `codex_cli_oar_host_unavailable`, check
 `npm ls --depth=0 @botiverse/oar` in that checkout. Building Chat assets
 only prepares the dashboard dependencies. After replacing dependencies,
-use a fresh output directory and rerun without `--resume`.
+use a fresh output directory and rerun with `--no-resume`.
 
 **源码检出目录。** 跑全量 pytest 前，在仓库根目录执行 `npm ci --ignore-scripts`。
 即使用模拟 Codex 宿主，Turn 测试也会启动 OAR 适配器。如果出现
 `codex_cli_oar_host_unavailable`，在同一目录执行 `npm ls --depth=0 @botiverse/oar`
-核对版本。构建 Chat 资源只准备仪表盘依赖。更换依赖后，换用新输出目录并去掉
-`--resume` 重跑。
+核对版本。构建 Chat 资源只准备仪表盘依赖。更换依赖后，换用新输出目录并加
+`--no-resume` 重跑。
 
 **Chat assets.** When the candidate packages `web/chat/`, the full command
 runs `scripts/chat_bundle.py verify --source` before offline packs, preflight
@@ -1666,9 +1680,8 @@ The runner executes the complete L2 deep pack and both offline L3 held-out
 packs (evaluation and benchmark) against the frozen Core checkout. It needs
 no live model credentials. Add `receipt-verify-tree.json` under
 `qualifications.verify_tree`. To run just this lane, keep both VerifyTree
-arguments and replace the preflight argument with `--only-verify-tree`.
-Pass `--resume` on the initial invocation and on retries to retain complete
-offline packs in the same private output directory. Each checkpoint must pass
+arguments and replace `--finalize` and the preflight arguments with `--only-verify-tree`.
+Keep the same private output directory to resume verified packs by default. Each checkpoint must pass
 the same attestation and coverage checks as a fresh pack and match its pack
 ID, candidate, reviewed pin and local input fingerprint. A changed pin reruns
 all packs. Use the candidate's own Python environment. A separate candidate
@@ -1680,17 +1693,18 @@ development do not require a private checkout.
 正式发布前，使用可信、干净的私仓根目录和已审查的完整提交 SHA，准备离线依赖
 与分词缓存。在同一冻结的 Core 提交上完整执行 L2 深度包、L3 留出评估包和
 L3 留出基准包，无需线上模型凭据。把 `receipt-verify-tree.json` 放入清单的
-`qualifications.verify_tree`。单跑时保留两个私仓参数，把预检参数换成
-`--only-verify-tree`。首次和重试都加 `--resume`，沿用同一私有输出目录。
+`qualifications.verify_tree`。单跑时保留两个私仓参数，把 `--finalize` 和预检参数换成
+`--only-verify-tree`。沿用同一私有输出目录，默认恢复通过的整包。
 每个完整通过的包都要重新核对包标识、候选、私仓版本、本机输入指纹、证明摘要和覆盖数。
 私仓版本改变则三包重验。请用候选自己的 Python 环境运行，检测到另一套候选解释器时会停用复用。外部夹具或未跟踪的依赖改变应换新目录。单包记录不能替代
 完整回执。缺包、筛选、跳过、失败或版本漂移均阻止发布。
 用例、输入和日志留在私仓。普通开发与公开 PR 检查无需访问私仓。
 
-For clean full-suite release runs, `scripts/qualify_release_commit.py` runs an
-optional changed-file preflight first (`--preflight-since`), then executes
-isolated pytest shards and reduces them into `receipt-pytest.json` with no
-local paths. On macOS the default wave uses half the logical CPUs, up to
+With `--preflight-since REF`, the runner stops after changed-file checks by
+default. Add `--finalize` to proceed to the full run. A combined command
+requires this flag before it can launch private packs. With no preflight
+requested, the regular pytest command runs the full suite as before.
+Full runs reduce isolated shards into `receipt-pytest.json` with no local paths. On macOS the default wave uses half the logical CPUs, up to
 eight workers. A smaller physical core count in the fastest CPU tier
 (`hw.perflevel0.physicalcpu`) lowers that limit. If the query fails or
 returns no usable count, the half-CPU limit still applies. Other platforms
@@ -1703,7 +1717,9 @@ two at once. Setting only `--shards` keeps the default concurrency limit.
 Explicitly setting both options overrides that limit. Reuse requires the
 same clean commit, tree, partition, pytest selection, Python executable path
 and effective worker `PATH` (including the order of `--extra-bin-dir` entries).
-If you replace tools or dependencies in place, rerun without `--resume`.
+The runner also checks its scripts, Python, installed distribution versions
+and the resolved Git, Node and uv binaries. Use the same Python for the runner
+and workers to enable automatic reuse. If you replace other tools or dependencies in place, rerun with `--no-resume`.
 Keep `--durations-path` unchanged across retries and write `--durations-out` to
 a separate file. A missing or mismatched timing cache causes only that
 group to rerun when recording durations.
@@ -1714,12 +1730,12 @@ can filter or split the list. Every collected item must finish exactly once
 across the relevant workers. Each worker’s JUnit case names and skip outcomes
 must match its observations. Older cached shards rerun once. If coverage is
 incomplete, check for filters and inconsistent collection across workers,
-then rerun without `--resume` before using the timings or receipt.
+then rerun with `--no-resume` before using the timings or receipt.
 
 预检核对选定的测试，完整认证核对全部测试，单进程也一样。两者都在插件筛选或分片前
 记录 pytest 收集的用例 ID。所有进程合计必须恰好执行每项一次，各进程的 JUnit 用例名和
 跳过状态须与实际观测相符。旧缓存分片会重新执行一次。若覆盖不完整，先检查筛选条件和各进程的收集差异，
-再去掉 `--resume` 重跑，通过后再使用耗时数据和回执。
+再加 `--no-resume` 重跑，通过后再使用耗时数据和回执。
 
 Use a separate output directory for each concurrent run. The runner rejects
 a second writer before touching the first run’s receipts. For full-suite

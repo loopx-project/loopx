@@ -819,6 +819,60 @@ def _clean_release_repo(tmp_path: Path, tests: dict[str, str]) -> Path:
     return repo
 
 
+def test_release_repairs_run_changed_tests_until_freeze_then_resume_exact_work(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from scripts.qualify_release_commit import main
+
+    repo = _clean_release_repo(tmp_path, {"test_unchanged.py": "def test_base(): pass\n"})
+    out = tmp_path / "diagnostics"
+    args = ["--repo-root", str(repo), "--output-dir", str(out), "--shards", "1", "--no-pytest-split"]
+    for i in range(2):
+        changed = f"tests/test_fix_{i}.py"
+        (repo / changed).write_text("def test_fix(): pass\n", encoding="utf-8")
+        _git(repo, "add", changed)
+        _git(repo, "commit", "-m", "fix")
+        assert main([*args, "--preflight-since", "HEAD^"]) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result["diagnostic_only"] is True
+        assert result["preflight"]["selected_tests"] == [changed]
+        assert not list(out.glob("pytest-shard-*"))
+        assert not list(out.glob("receipt-*"))
+
+    # Even a green empty selection cannot qualify the candidate.
+    assert main([*args, "--preflight-since", "HEAD"]) == 0
+    assert not list(out.glob("receipt-*"))
+    assert main([*args, "--preflight-since", "HEAD", "--finalize"]) == 0
+    assert json.loads((out / "receipt-pytest.json").read_bytes())["summary"]["passed_count"] == 3
+    shards = out / "pytest-shards-process-summary.json"
+    for options, reused in (([], True), (["--no-resume"], False)):
+        assert main([*args, *options]) == 0
+        assert json.loads(shards.read_bytes())["shards"][0]["resumed"] is reused
+    _git(repo, "commit", "--allow-empty", "-m", "new candidate")
+    assert main(args) == 0
+    assert not json.loads(shards.read_bytes())["shards"][0]["resumed"]
+
+
+def test_failed_change_blocks_private_packs_and_pytest_before_launch(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from scripts.qualify_release_commit import main
+
+    repo = _clean_release_repo(tmp_path, {"test_sample.py": "def test_old(): pass\n"})
+    (repo / "tests/test_sample.py").write_text("def test_bad(): assert False\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "regression")
+    out = tmp_path / "out"
+    args = ["--repo-root", str(repo), "--output-dir", str(out), "--preflight-since", "HEAD^",
+            "--verify-tree-repo", str(tmp_path / "absent"), "--verify-tree-revision", "1" * 40]
+    with pytest.raises(SystemExit):
+        main(args)
+    assert "--finalize" in capsys.readouterr().err
+    assert main([*args, "--finalize", "--no-keep-failed-namespaces"]) == 1
+    assert json.loads(capsys.readouterr().out)["preflight"]["exit_code"] == 1
+    assert not list(out.glob("receipt-*"))
+    assert not list(out.glob("pytest-shard-*"))
+
+
 def test_qualify_release_commit_runs_end_to_end_on_clean_repo(tmp_path: Path) -> None:
     repo = _clean_release_repo(tmp_path, {
         "test_sample.py": (
@@ -1133,7 +1187,14 @@ def test_tool():
             "--extra-bin-dir", str(first), "--extra-bin-dir", str(second), *options,
         ])
 
+    # The search order can stay fixed while a tool at the same path changes.
+    tool = good / ("uv.exe" if os.name == "nt" else "uv")
+    tool.write_bytes(b"first")
+    tool.chmod(0o755)
     assert run(out, good, bad) == 0
+    tool.write_bytes(b"other")
+    assert run(out, good, bad) == 0
+    assert not json.loads((out / "pytest-shards-process-summary.json").read_bytes())["shards"][0]["resumed"]
     retry = shutil.copytree(out, tmp_path / "retry")
     # A different executable in the same directory leaves PATH unchanged.
     with pytest.raises(FileNotFoundError):
