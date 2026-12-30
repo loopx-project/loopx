@@ -20,6 +20,15 @@ def _module_sqlite_runtime(tmp_path_factory):
         yield
 
 
+def _with_result_inventory(code, inventory):
+    start = code.index('    elif method == "thread/turns/list":')
+    end = code.index('    else:\n        result = {}', start)
+    return code[:start] + f'''    elif method in {{"thread/turns/list", "thread/items/list", "thread/backgroundTerminals/list"}}:
+        data = json.load(open({str(inventory)!r})) if __import__("os").path.exists({str(inventory)!r}) else {{}}
+        result = {{"data": data.get(method, [])}}
+''' + code[end:]
+
+
 @pytest.mark.parametrize("fault", ["revoked", "reservation-crash"])
 def test_original_project_worker_reviews_existing_partial_results_without_business_replay(ordinary, monkeypatch, fault):  # noqa: F811
     from datetime import datetime, timedelta, timezone
@@ -41,16 +50,7 @@ def test_original_project_worker_reviews_existing_partial_results_without_busine
     marker = '        result = {"thread": {"id": "durable-thread"},'
     code = code.replace(marker, '''        permissions = request.get("params", {}).get("permissions")
         result = {**({"activePermissionProfile": {"id": permissions}, "runtimeWorkspaceRoots": [request["params"]["cwd"]]} if permissions else {}), "thread": {"id": "durable-thread"},''')
-    start = code.index('    elif method == "thread/turns/list":')
-    end = code.index('    else:\n        result = {}', start)
-    code = code[:start] + f'''    elif method in {{"thread/turns/list", "thread/items/list", "thread/backgroundTerminals/list"}}:
-        if __import__('os').path.exists({str(inventory)!r}):
-            with open({str(inventory)!r}) as observed:
-                saved = json.load(observed)
-            result = {{"data": saved["turns" if method == "thread/turns/list" else "items" if method == "thread/items/list" else "background"]}}
-        else:
-            result = {{"data": []}}
-''' + code[end:]
+    code = _with_result_inventory(code, inventory)
     fake.write_text(code)
     store, runtime, provider, transport = connect(ordinary)
     with closing(runtime):
@@ -70,11 +70,11 @@ def test_original_project_worker_reviews_existing_partial_results_without_busine
         ended = store.load_turn(sid, original["turn_id"])
         old_bytes = store._turn_path(sid, original["turn_id"]).read_bytes()
         native = ended["upstream_turn_id"]
-        inventory.write_text(json.dumps({"turns": [{"id": native, "status": "completed"}],
-            "items": [{"turnId": native, "item": {"id": "user", "type": "userMessage"}},
+        inventory.write_text(json.dumps({"thread/turns/list": [{"id": native, "status": "completed"}],
+            "thread/items/list": [{"turnId": native, "item": {"id": "user", "type": "userMessage"}},
                 {"turnId": native, "item": {"id": "effect", "type": "commandExecution", "status": "failed", "exitCode": 130}},
                 {"turnId": native, "item": {"id": "answer", "type": "agentMessage", "phase": "final_answer", "text": partial}}],
-            "background": [{"itemId": "effect", "processId": "owned"}] if fault == "background" else []}))
+            "thread/backgroundTerminals/list": [{"itemId": "effect", "processId": "owned"}] if fault == "background" else []}))
         artifact = workspace / "existing-result.md"
         artifact.write_text("Already produced by the original execution.\n")
         retained = artifact.read_bytes()
@@ -2981,3 +2981,55 @@ def test_bound_open_drops_the_entire_page_if_authority_changes(private_lobby_tai
     monkeypatch.setattr(chat_server, "read_chat_history_selection", change)
     rejected = read(opening=True, status=409)
     assert "history" not in rejected and "After revocation" not in json.dumps(rejected)
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_trusted_steward_resumes_only_settled_work_on_original_queue(steward, stop):  # noqa: F811
+    from datetime import datetime, timedelta, timezone
+    from pathlib import Path
+    from test_chat_manager_context import _apply_manager_runtime_profile
+    from test_native_steward_private import finish
+
+    store, runtime, provider, transport, binding, capture, workspace = steward
+    _apply_manager_runtime_profile(runtime.coordination_runtime_root, "trusted_owner")
+    work = {"remaining": "Read back the update", "dependency": "Source was unavailable", "effects_settled": True}
+    partial = 'Pending readback.\n<loopx-review-json>' + json.dumps({
+        "message": "", "unfinished_work": work}) + '</loopx-review-json>'
+    fake = Path(runtime.codex_bin)
+    inventory = workspace / "inventory.json"
+    code = fake.read_text()
+    start = code.index("        response = 'Visible runtime response.")
+    end = code.index('        print(json.dumps({"method": "item/agentMessage/delta"', start)
+    code = code[:start] + f'''        response = {partial!r} if turn_count == 1 else "Readback complete."
+''' + code[end:]
+    fake.write_text(_with_result_inventory(code, inventory))
+    event = provider.event("steward-app", "recover-once", "Verify the update")
+    transport.admit("steward-app", event)
+    ref = identity_ref(binding["provider_ref"], event["message_id"])
+    original = transport.core.read_request(ref)
+    sid = original["session_id"]
+    ended = finish(runtime, original)
+    assert ended["response"]["unfinished_work"] == work
+    transport.reconcile()
+    store.update_turn(sid, original["turn_id"], completed_at=(datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat())
+    native = ended["upstream_turn_id"]
+    inventory.write_text(json.dumps({"thread/turns/list": [{"id": native, "status": "completed"}],
+        "thread/items/list": [{"turnId": native, "item": {"id": "user", "type": "userMessage"}},
+            {"turnId": native, "item": {"id": "done", "type": "commandExecution", "status": "completed"}},
+            {"turnId": native, "item": {"id": "answer", "type": "agentMessage", "phase": "final_answer", "text": partial}}]}))
+    path = transport.root / f"{ref}.json"
+    if stop:
+        transport.admit("steward-app", provider.event("steward-app", "later-stop", "/stop"))
+        transport.reconcile_request(path)
+        assert not transport.core.read_request(ref).get("context_recovery")
+        return
+    transport.reconcile_request(path)
+    recovered = transport.core.read_request(ref)
+    assert recovered["session_id"] == sid and recovered["turn_id"] != original["turn_id"]
+    assert recovered["context_recovery"]["work_attempt"] == 1
+    assert finish(runtime, recovered)["status"] == "completed"
+    transport.reconcile_request(path)
+    assert not transport.core.context_recovery_candidate(ref)
+    calls = [json.loads(line) for line in capture.read_text().splitlines()]
+    starts = [item for item in calls if item.get("method") == "turn/start"]
+    assert len(starts) == 2 and "Do only the remaining authorized work" in json.dumps(starts[-1])
