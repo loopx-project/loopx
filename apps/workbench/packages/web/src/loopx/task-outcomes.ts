@@ -66,7 +66,7 @@ export interface TaskGateScopeSummary {
 }
 
 export type TaskOutcomeIndexState =
-  | { status: 'loading'; goalId: string }
+  | { status: 'loading'; goalId: string; previouslyLinked?: ReadonlyMap<string, TaskOutcomeVerificationLayer | null> }
   | {
       status: 'ready';
       goalId: string;

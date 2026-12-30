@@ -12,7 +12,7 @@ import { findMessageRefs, splitAtRefs } from '../path-refs';
 import { DiscussItem, GoalArtifact, GoalItemActions } from './GoalItemActions';
 import { TodoResumeCondition } from './TodoResumeCondition';
 import { IconChevron } from './icons';
-import { type ReactNode, useContext, useEffect, useRef, useState } from 'react';
+import { type ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { formatDateTime, t } from '../i18n';
 import {
   classifyTodoScopeError,
@@ -226,9 +226,21 @@ export function outcomeLayerLabel(layer: TaskOutcomeVerificationLayer): string {
 
 function TaskOutcomeRequirements({ outcome }: { outcome: TaskLinkedOutcome }) {
   const [expanded, setExpanded] = useState(false);
-  if (!outcome.requirements.length) return null;
+  const toggle = useRef<HTMLButtonElement>(null);
+  const hasRequirements = outcome.requirements.length > 0;
+  useLayoutEffect(() => {
+    const button = toggle.current;
+    return () => {
+      // The detail and its links can disappear independently. Keep keyboard navigation
+      // in the inspector without transferring focus to a newly loaded outcome.
+      if (button && button.ownerDocument.activeElement === button) {
+        button.closest<HTMLElement>('aside[data-inspector-todo]')?.focus({ preventScroll: true });
+      }
+    };
+  }, [hasRequirements]);
+  if (!hasRequirements) return null;
   return <div className="goal-todo-outcome-evidence">
-    <button type="button" aria-expanded={expanded} data-testid={`outcome-evidence-${outcome.id}`}
+    <button ref={toggle} type="button" aria-expanded={expanded} data-testid={`outcome-evidence-${outcome.id}`}
       onClick={() => setExpanded(value => !value)}>
       {t('loopx.tasks.outcomes.requirements', outcome.requirements.length)}
       <IconChevron size={14} open={expanded} />
@@ -793,7 +805,7 @@ export function GoalTodoInspector({
   }, [detail, selectionEpoch, showLoading]);
 
   return (
-    <aside ref={inspectorRef} className="goal-todo-inspector" aria-label={t('loopx.tasks.inspector.title')} data-inspector-todo={todoId}>
+    <aside ref={inspectorRef} tabIndex={-1} className="goal-todo-inspector" aria-label={t('loopx.tasks.inspector.title')} data-inspector-todo={todoId}>
       <header className="goal-todo-inspector-head">
         <div className="goal-todo-inspector-title">
           {detail?.state === 'done' ? <h4>{detail.title}</h4> : <strong>{t('loopx.tasks.inspector.title')}</strong>}

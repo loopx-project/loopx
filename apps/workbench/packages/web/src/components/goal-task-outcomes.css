@@ -16,24 +16,24 @@
   white-space: nowrap;
 }
 
-.goal-task-outcome-pill[data-layer='failed'] {
+.goal-task-outcome-pill:not([aria-busy="true"])[data-layer='failed'] {
   border-color: color-mix(in srgb, var(--danger) 42%, var(--border));
   background: color-mix(in srgb, var(--danger) 8%, var(--surface));
   color: var(--danger);
 }
 
-.goal-task-outcome-pill[data-layer='held'],
-.goal-task-outcome-pill[data-layer='partial'],
-.goal-task-outcome-pill[data-layer='stale'],
-.goal-task-outcome-pill[data-layer='agent_self_review'] {
+.goal-task-outcome-pill:not([aria-busy="true"])[data-layer='held'],
+.goal-task-outcome-pill:not([aria-busy="true"])[data-layer='partial'],
+.goal-task-outcome-pill:not([aria-busy="true"])[data-layer='stale'],
+.goal-task-outcome-pill:not([aria-busy="true"])[data-layer='agent_self_review'] {
   border-color: color-mix(in srgb, var(--warn) 42%, var(--border));
   background: color-mix(in srgb, var(--warn) 8%, var(--surface));
   color: var(--warn);
 }
 
-.goal-task-outcome-pill[data-layer='user_accepted'],
-.goal-task-outcome-pill[data-layer='real_usage'],
-.goal-task-outcome-pill[data-layer='formal_verified'] {
+.goal-task-outcome-pill:not([aria-busy="true"])[data-layer='user_accepted'],
+.goal-task-outcome-pill:not([aria-busy="true"])[data-layer='real_usage'],
+.goal-task-outcome-pill:not([aria-busy="true"])[data-layer='formal_verified'] {
   border-color: color-mix(in srgb, var(--positive) 40%, var(--border));
   background: color-mix(in srgb, var(--positive) 8%, var(--surface));
   color: var(--positive);

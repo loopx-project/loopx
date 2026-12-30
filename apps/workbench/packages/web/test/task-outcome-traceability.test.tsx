@@ -3,7 +3,7 @@ import test from 'node:test';
 import React from 'react';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { setLoopxHostId } from '../src/loopx/host-url';
-import { setLocale } from '../src/i18n';
+import { setLocale, t } from '../src/i18n';
 import {
   classifyRequirementLayer,
   taskOutcomeLayer,
@@ -484,6 +484,74 @@ test('GoalTasks renders linked outcome pill on task cards, displays reverse link
 test('an unscoped acceptance response cannot supply links for a named Goal', () => {
   const { goal_id, ...unscoped } = sampleAcceptancePayload();
   assert.equal(parseTaskOutcomeIndex(goal_id, unscoped).status, 'unavailable');
+});
+
+test('only the disappearing evidence toggle returns focus to the task inspector', () => {
+  const goalId = 'goal-demo';
+  const ready = parseTaskOutcomeIndex(goalId, sampleAcceptancePayload());
+  const render = (outcomeIndex: TaskOutcomeIndexState) =>
+    <TaskLinkedOutcomesSection todoId="todo-alpha" outcomeIndex={outcomeIndex} />;
+  for (const moved of [false, true]) {
+    const doc = { activeElement: null as unknown };
+    const inspector = { focus: () => { doc.activeElement = inspector; } };
+    const toggle = { ownerDocument: doc, closest: () => inspector };
+    const other = {};
+    const view = create(render(ready), {
+      createNodeMock: element => element.props['data-testid'] === 'outcome-evidence-outcome-self-review' ? toggle : null,
+    });
+    doc.activeElement = moved ? other : toggle;
+    act(() => view.update(render({ status: 'loading', goalId })));
+    assert.equal(doc.activeElement, moved ? other : inspector);
+    act(() => view.update(render(ready)));
+    assert.equal(doc.activeElement, moved ? other : inspector);
+    view.unmount();
+  }
+});
+
+test('refresh hides the old verdict until the new acceptance read resolves, even for the same task and requirement', async () => {
+  const saved = globalThis.fetch;
+  const goalId = 'goal-demo';
+  const focusTask = { todoId: 'todo-alpha', role: 'agent' as const };
+  const render = (refreshKey: number) => <GoalTasks {...{ goalId, focusTask, refreshKey }} token={undefined} acceptanceObservation={null} />;
+  let view: ReactTestRenderer | undefined;
+  let resolve!: (response: Response) => void;
+  let reads = 0;
+  globalThis.fetch = async input => {
+    const url = String(input);
+    if (!url.includes('goal-acceptance')) return taskResponse(url, goalId);
+    if (++reads === 1) return Response.json(sampleAcceptancePayload());
+    return new Promise<Response>(done => { resolve = done; });
+  };
+  const find = (id: string) => view!.root.findAllByProps({ 'data-testid': id });
+  const pill = () => find('task-linked-outcomes-pill')[0]!;
+  const button = 'outcome-evidence-outcome-self-review';
+  try {
+    await act(async () => { view = create(render(0)); });
+    assert.ok(pill().props['data-layer']);
+    await act(async () => find(button)[0]!.props.onClick());
+    assert.equal(find(button)[0]!.props['aria-expanded'], true);
+    await act(async () => view!.update(render(1)));
+    assert.equal(find('todo-linked-outcomes')[0]!.props['data-outcome-state'], 'loading');
+    assert.equal(find(button).length, 0);
+    assert.equal(pill().props['data-layer'], undefined);
+    assert.equal(pill().props['aria-busy'], true);
+    const next = sampleAcceptancePayload();
+    next.goal_acceptance_contract.acceptance_tree.revision++;
+    next.goal_acceptance_contract.outcome_requirements.outcomes[0].requirements = [
+      { id: 'req-2', description: 'Real usage checked on installed build', status: 'unverified' },
+    ];
+    await act(async () => resolve(Response.json(next)));
+    assert.equal(find(button)[0]!.props['aria-expanded'], false);
+    assert.equal(pill().props['data-layer'], 'unverified');
+    await act(async () => view!.update(render(2)));
+    await act(async () => resolve(Response.json({}, { status: 403 })));
+    assert.equal(find('todo-outcomes-permission-restricted').length, 1);
+    assert.equal(find(button).length, 0);
+    assert.equal(find('task-linked-outcomes-pill').length, 0);
+  } finally {
+    await act(async () => view?.unmount());
+    globalThis.fetch = saved;
+  }
 });
 
 test('same Goal: an old response cannot restore prior links after switching viewers twice', async () => {
@@ -1010,5 +1078,63 @@ test('an open task follows re-verification without reloading the task or accepti
   } finally {
     await act(async () => view?.unmount());
     globalThis.fetch = original;
+  }
+});
+
+test('same revision: a withdrawn pass stays hidden across observation changes and late replies', async () => {
+  const saved = globalThis.fetch;
+  const goalId = 'goal-demo';
+  const focusTask = { todoId: 'todo-alpha', role: 'agent' as const };
+  const render = (status: 'accepted' | 'held') => {
+    const observation: Observation = {
+      goalId, coverage: 'partial', truncated: false, missingSources: ['agent_vision'],
+      historicalCount: 0, gaps: [], guards: [], nextAction: null,
+      contract: { lifecycleState: null, checks: null, outcomes: [{
+        id: 'print', objective: 'print', openWork: 0,
+        requirements: [{ id: 'export', description: 'Export', status, review: null }],
+      }] },
+    };
+    return <GoalTasks token={undefined} goalId={goalId} focusTask={focusTask} acceptanceObservation={observation} />;
+  };
+  const response = (status: string) => Response.json({
+    ok: true, goal_id: goalId, provider_revision: 'sqlite:rev:42', goal_acceptance_contract: { outcome_requirements: {
+      outcomes: ['web', 'print'].map(id => ({
+        id, objective: id, todo_ids: [id === 'print' ? focusTask.todoId : 'todo-unlinked'],
+        requirements: [{ id: 'export', description: 'Export', status: id === 'print' ? status : 'failed' }],
+      })),
+    } },
+  });
+  const pending: ((value: Response) => void)[] = [];
+  let view: ReactTestRenderer | undefined;
+  const find = (id: string) => view!.root.findAllByProps({ 'data-testid': id });
+  const loading = () => {
+    assert.equal(find('todo-linked-outcomes')[0]!.props['data-outcome-state'], 'loading');
+    assert.equal(find('outcome-evidence-print').length, 0);
+    const pills = find('task-linked-outcomes-pill');
+    assert.equal(pills.length, 2);
+    assert.ok(pills.every(p => p.props['aria-busy'] && p.children.join('') === t('common.loading')));
+  };
+  globalThis.fetch = async input => String(input).includes('goal-acceptance')
+    ? new Promise<Response>(done => pending.push(done)) : taskResponse(String(input), goalId);
+  try {
+    await act(async () => { view = create(render('accepted')); });
+    await act(async () => pending[0]!(response('accepted')));
+    assert.equal(find('outcome-layer-print').length, 1);
+    await act(async () => find('outcome-evidence-print')[0]!.props.onClick());
+    await act(async () => view!.update(render('held')));
+    loading();
+    await act(async () => view!.update(render('accepted')));
+    loading();
+    await act(async () => view!.update(render('accepted')));
+    assert.equal(pending.length, 3);
+    await act(async () => pending[1]!(response('accepted')));
+    loading();
+    await act(async () => pending[2]!(response('partial')));
+    assert.equal(find('outcome-evidence-print')[0]!.props['aria-expanded'], false);
+    assert.deepEqual(find('task-linked-outcomes-pill').map(p => p.props['data-layer']).sort(), ['failed', 'partial']);
+    assert.equal(find('outcome-evidence-web').length, 0);
+  } finally {
+    await act(async () => view?.unmount());
+    globalThis.fetch = saved;
   }
 });

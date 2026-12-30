@@ -5,6 +5,7 @@ import {
   taskOutcomeCoverage,
   linkedOutcomesForTodo,
   type TaskLinkedOutcome,
+  type TaskOutcomeVerificationLayer,
   type TaskOutcomeIndexState,
   taskOutcomeLayer,
 } from '../loopx/task-outcomes';
@@ -601,6 +602,7 @@ function TaskCard({
   runReceipt,
   runFailure,
   linkedOutcomes,
+  pendingLayer,
   taskSessions = [],
   sessionRead,
   onOpenTaskSession,
@@ -623,6 +625,7 @@ function TaskCard({
   runReceipt?: string | null;
   runFailure?: string | null;
   linkedOutcomes?: readonly TaskLinkedOutcome[];
+  pendingLayer?: TaskOutcomeVerificationLayer | null;
   taskSessions?: readonly GoalTaskSession[];
   sessionRead: TaskSessionReadState;
   onOpenTaskSession?: (target: TaskSessionOpenTarget) => void;
@@ -657,7 +660,12 @@ function TaskCard({
         {task.taskClass === 'continuous_monitor' && task.watchOnly ? <span className="goal-task-chip">{t('loopx.monitors.watchOnly')}</span> : null}
         {task.dependsOn.length > 0 ? <span className="goal-task-dep-pill">{t('loopx.tasks.dependsCount', task.dependsOn.length)}</span> : null}
         {task.blocks.length > 0 ? <span className="goal-task-dep-pill">{t('loopx.tasks.blocksCount', task.blocks.length)}</span> : null}
-        {linkedOutcomes && linkedOutcomes.length > 0 ? (() => {
+        {pendingLayer !== undefined ? (
+          <span className="goal-task-outcome-pill" data-testid="task-linked-outcomes-pill"
+            data-layer={pendingLayer ?? undefined} aria-busy={true}>
+            {t('common.loading')}
+          </span>
+        ) : linkedOutcomes && linkedOutcomes.length > 0 ? (() => {
           const priorityLayer = taskOutcomeLayer(linkedOutcomes.map(outcome => outcome.primaryLayer));
           return (
             <span
@@ -907,6 +915,7 @@ function Lane({
           runReceipt={runReceipts?.[cardKey]?.message}
           runFailure={failure ? formatMonitorRunFailure(failure) : null}
           linkedOutcomes={linkedOutcomesForTodo(outcomeIndex, task.id)}
+          pendingLayer={outcomeIndex?.status === 'loading' ? outcomeIndex.previouslyLinked?.get(task.id) : undefined}
           taskSessions={sessionsByTodo?.get(task.id)}
           sessionRead={sessionRead}
           onOpenTaskSession={onOpenTaskSession}
@@ -976,14 +985,14 @@ function ViewerTasks({ token, goalId, focusTask, refreshKey = 0, readOnly = fals
   const effectiveRefresh = refreshKey + localRefresh;
   const { data, failure, loading } = useGoalTasks(token, goalId, effectiveRefresh);
   const showOutcomeLinks = acceptanceObservation !== undefined || onOpenAcceptanceOutcome !== undefined;
-  const [cachedIndex, setOutcomeIndex] = useState<TaskOutcomeIndexState | null>(null);
-  const outcomeIndex = useMemo(() => {
-    if (!showOutcomeLinks || cachedIndex?.goalId !== goalId) return null;
-    return cachedIndex.status === 'ready'
-      ? { ...cachedIndex, ...taskOutcomeCoverage(goalId, acceptanceObservation, cachedIndex.partial) }
-      : cachedIndex;
-  }, [showOutcomeLinks, cachedIndex, goalId, acceptanceObservation]);
-  const outcomesRequestedKeyRef = useRef<string | null>(null);
+  // A directory observation invalidates the full read but cannot supply task links.
+  const observed = acceptanceObservation?.goalId === goalId ? acceptanceObservation.contract : null;
+  const signature = useMemo(() => JSON.stringify([observed?.checks, observed?.outcomes]), [observed]);
+  const taskScope = JSON.stringify([goalId, refreshKey, localRefresh, outcomeReloadNonce]);
+  // Returning to an earlier signature still needs a new read (A -> B -> A).
+  const outcomeScopeKey = useMemo(() => ({ taskScope, signature }), [taskScope, signature]);
+  const [outcomeRead, setOutcomeRead] = useState<{ key: typeof outcomeScopeKey; index: TaskOutcomeIndexState } | null>(null);
+  const outcomesRequestedKeyRef = useRef<typeof outcomeScopeKey | null>(null);
   const taskActivity = useGoalTaskActivity({
     token, goalId, enabled: Boolean(onOpenTaskSession), refreshNonce: effectiveRefresh, includeTasks: false,
   });
@@ -1024,26 +1033,39 @@ function ViewerTasks({ token, goalId, focusTask, refreshKey = 0, readOnly = fals
   const [createOpen, setCreateOpen] = useState(false);
   const [inspectionPath, setInspectionPath] = useState<{ todoId: string; role?: TaskRole }[]>([]);
   const inspected = inspectionPath.at(-1);
-  // The directory can observe new verdicts without a new tree or task revision.
-  // Use that change only to invalidate the full read, never as a source of task links.
-  const observedContract = acceptanceObservation?.goalId === goalId ? acceptanceObservation.contract : null;
-  const outcomeScopeKey = useMemo(() => JSON.stringify([
-    goalId, effectiveRefresh, outcomeReloadNonce, observedContract?.checks, observedContract?.outcomes,
-  ]), [goalId, effectiveRefresh, outcomeReloadNonce, observedContract]);
   const hasInspected = Boolean(inspected);
+  const outcomeIndex = useMemo<TaskOutcomeIndexState | null>(() => {
+    if (!showOutcomeLinks) return null;
+    const index = outcomeRead?.index;
+    if (outcomeRead?.key !== outcomeScopeKey || !index || index.goalId !== goalId) {
+      if (!hasInspected) return null;
+      if (!outcomeRead || index?.status !== 'ready' || index.goalId !== goalId) return { status: 'loading', goalId };
+      // Only the list keeps its last layer during an observation-only refresh.
+      // Busy pills have neutral styling and text. The inspector receives no prior evidence.
+      const sameTasks = outcomeRead.key.taskScope === outcomeScopeKey.taskScope;
+      const previouslyLinked = new Map<string, TaskOutcomeVerificationLayer | null>();
+      for (const [id, links] of index.byTodoId) {
+        previouslyLinked.set(id, sameTasks ? taskOutcomeLayer(links.map(row => row.primaryLayer)) : null);
+      }
+      return { status: 'loading', goalId, previouslyLinked };
+    }
+    return index.status === 'ready'
+      ? { ...index, ...taskOutcomeCoverage(goalId, acceptanceObservation, index.partial) }
+      : index;
+  }, [showOutcomeLinks, outcomeRead, outcomeScopeKey, goalId, hasInspected, acceptanceObservation]);
   useEffect(() => {
-    setOutcomeIndex(null);
+    setOutcomeRead(null);
     outcomesRequestedKeyRef.current = null;
   }, [goalId]);
   useEffect(() => {
     if (!showOutcomeLinks) {
-      setOutcomeIndex(null);
+      setOutcomeRead(null);
       outcomesRequestedKeyRef.current = null;
       return;
     }
     // Keep the Tasks tab strictly list-only until an inspector is opened (or already loaded for this scope).
     if (!hasInspected && outcomesRequestedKeyRef.current !== outcomeScopeKey) {
-      setOutcomeIndex(null);
+      setOutcomeRead(null);
       outcomesRequestedKeyRef.current = null;
       return;
     }
@@ -1052,18 +1074,17 @@ function ViewerTasks({ token, goalId, focusTask, refreshKey = 0, readOnly = fals
     const requestGoalId = goalId;
     let settled = false;
     outcomesRequestedKeyRef.current = outcomeScopeKey;
-    setOutcomeIndex(prev => (prev && prev.goalId === requestGoalId ? prev : { status: 'loading', goalId: requestGoalId }));
     void fetchTaskOutcomeIndex(token, requestGoalId, controller.signal)
       .then(result => {
         if (controller.signal.aborted || activeGoalIdRef.current !== requestGoalId) return;
         settled = true;
-        setOutcomeIndex(result);
+        setOutcomeRead({ key: outcomeScopeKey, index: result });
       })
       .catch(err => {
         if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) return;
         if (activeGoalIdRef.current !== requestGoalId) return;
         settled = true;
-        setOutcomeIndex({ status: 'unavailable', goalId: requestGoalId, detail: err instanceof Error ? err.message : null });
+        setOutcomeRead({ key: outcomeScopeKey, index: { status: 'unavailable', goalId: requestGoalId, detail: err instanceof Error ? err.message : null } });
       });
     return () => {
       controller.abort();
