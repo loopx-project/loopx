@@ -44,6 +44,8 @@ def effective_turn_cadence_context(
     tolerate_malformed_history: bool = False,
 ) -> dict[str, Any] | None:
     """Encode a Goal whose live cadence was resolved by the caller."""
+    from ..quota.accounting_admission import spend_retry_fields
+
     profile = goal.get("execution_profile") or {}
     threshold = profile.get("replan_after_effective_turns")
     if goal_ref is None and goal.get("goal_instance_id"):
@@ -61,6 +63,7 @@ def effective_turn_cadence_context(
         "settlement_source": {
             "runtime_root": str(runtime_root.resolve()),
             "goal_id": goal["id"],
+            **spend_retry_fields(goal["id"]),
             **(
                 {"tolerate_malformed_history": True}
                 if tolerate_malformed_history

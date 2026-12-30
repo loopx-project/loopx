@@ -137,6 +137,7 @@ export async function projectSettledReplanHistory(value: unknown): Promise<JsonO
       goalId,
       rolloutSnapshot,
       tolerate,
+      scope.spend_retry ? {terms: requireJsonObject(scope.spend_retry, "spend_retry"), owner} : undefined,
     );
     const qualified = new Map<string, string | null>();
     for (const candidate of admittedCandidates) {

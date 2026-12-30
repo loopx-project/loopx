@@ -11,7 +11,7 @@ from ...command_invocation import loopx_cli_argv
 from ...install_contract import render_host_cli_command
 from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
 from ..settlement_driver import decode_settlement_result
-from .accounting_admission import quota_accounting_admission
+from .accounting_admission import quota_accounting_admission, spend_retry_fields
 from .error_codes import (
     HeartbeatReceiptIdentityConflictError,
     MalformedSettlementStateError,
@@ -625,6 +625,7 @@ def _read_heartbeat_settlement_payload(
                     "runtime_root": str(runtime_root.expanduser()),
                     "goal_id": goal_id,
                     **fields,
+                    **spend_retry_fields(goal_id),
                     **({"goal_ref": dict(goal_ref)} if goal_ref is not None else {}),
                     **(
                         {"source_admission": dict(admission)}
