@@ -339,6 +339,52 @@ test("symlinked and trailing-slash turn_root still prioritizes the turn checkout
   }
 });
 
+test("moving a fully scanned checkout keeps its dirty baseline even when the old path is reused", async t => {
+  const tmp = mkdtempSync(join(tmpdir(), "loopx-git-snap-ts-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const repo = initRepo(tmp);
+  const old = join(tmp, "old");
+  const moved = join(tmp, "moved");
+  git(repo, "worktree", "add", "-b", "codex/existing", old, "main");
+  writeFileSync(join(old, "prior.txt"), "already here\n");
+  git(old, "add", "prior.txt");
+  git(old, "commit", "-m", "before turn");
+  writeFileSync(join(old, "dirty.txt"), "untracked before turn\n");
+  const { baseline } = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_baseline", {
+    work_dir: old,
+  }) as Record<string, any>;
+  assert.equal(baseline.scan_complete, true);
+  const read = async () => (await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_changes", {
+    baseline: JSON.parse(JSON.stringify(baseline)),
+  }) as Record<string, any>).git_changes;
+
+  const legacy = { ...baseline };
+  delete legacy.worktree_paths_by_identity;
+  const unchanged = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_changes", { baseline: legacy });
+  assert.deepEqual(unchanged, { git_changes: null });
+
+  git(repo, "worktree", "move", old, moved);
+  assert.equal(await read(), null);
+  writeFileSync(join(moved, "turn.txt"), "current\n");
+  const change = await read();
+  assert.equal(change.worktree_rel, "moved");
+  assert.deepEqual(change.files, [{ path: "turn.txt", status: "A", added: 1, removed: 0 }]);
+  assert.ok(!JSON.stringify(change).includes(tmp));
+  for (const identity of Object.keys(baseline.worktree_paths_by_identity)) {
+    assert.ok(!JSON.stringify(change).includes(identity));
+  }
+
+  // A different checkout can have the same HEAD as another live checkout.
+  git(repo, "worktree", "add", "-b", "codex/new", old, "main");
+  writeFileSync(join(old, "new.txt"), "fresh\n");
+  const both = await read();
+  const paths = [both, ...both.other_worktrees].map(row => [
+    row.worktree_rel,
+    row.files.map((file: { path: string }) => file.path),
+  ]);
+  assert.deepEqual(paths.sort(), [["moved", ["turn.txt"]], ["old", ["new.txt"]]]);
+});
+
 test("repos with >32 worktrees still capture mid-turn created worktrees and HEAD-changed worktrees without false attribution", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "loopx-git-snap-ts-"));
   try {
@@ -368,6 +414,13 @@ test("repos with >32 worktrees still capture mid-turn created worktrees and HEAD
     assert.ok(!(realpathSync(untouchedWt) in base.baseline.worktrees));
     assert.ok(realpathSync(untouchedWt) in base.baseline.known_worktree_heads);
 
+    const relocated = join(wtRoot, "relocated");
+    git(repo, "worktree", "move", untouchedWt, relocated);
+    const movedOnly = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_changes", {
+      baseline: base.baseline,
+    }) as Record<string, any>;
+    assert.equal(movedOnly.git_changes, null, "a move alone cannot claim old commits or dirt");
+
     // 1. Mid-turn newly created worktree (#37) is captured even though baseline.scan_complete is false.
     const newWt = join(repo, ".local", "wt-mid-turn");
     mkdirSync(join(repo, ".local"), { recursive: true });
@@ -387,12 +440,14 @@ test("repos with >32 worktrees still capture mid-turn created worktrees and HEAD
 
     // 2. A commit inside an unscanned pre-existing worktree (#35) is detected via HEAD delta,
     // while pre-existing untracked files in that HEAD-only fallback worktree are excluded.
-    const movedWt = preExisting[35]!;
-    writeFileSync(join(movedWt, "prior.txt"), "untracked before turn\n");
+    const original = preExisting[35]!;
+    const movedWt = join(wtRoot, "relocated-commit");
+    writeFileSync(join(original, "prior.txt"), "untracked before turn\n");
     const base2 = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_baseline", {
       work_dir: repo,
     }) as Record<string, any>;
-    assert.ok(!(realpathSync(movedWt) in base2.baseline.worktrees));
+    assert.ok(!(realpathSync(original) in base2.baseline.worktrees));
+    git(repo, "worktree", "move", original, movedWt);
     writeFileSync(join(movedWt, "moved.ts"), "export const moved = 1;\n");
     git(movedWt, "add", "moved.ts");
     git(movedWt, "commit", "-m", "commit in pre-existing unscanned worktree");

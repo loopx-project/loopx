@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { copyFileSync, existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import type { JsonObject } from "../effect_program.ts";
@@ -33,6 +33,7 @@ interface WorktreeState {
 }
 
 interface PorcelainWorktree {
+  identity: string | null;
   path: string;
   branch: string | null;
   head: string | null;
@@ -186,15 +187,24 @@ async function listEligibleWorktrees(
 
   const entries: PorcelainWorktree[] = [];
   for (const item of rawEntries) {
-    if (item.bare === "1" || item.prunable || !item.worktree || !existsSync(item.worktree)) {
+    if (item.bare === "1" || item.prunable || !item.worktree) {
       continue;
     }
+    // A same-filesystem Git move renames this directory. Its path, branch and HEAD
+    // can all change independently. Replace the existence probe without spawning Git.
+    let directory;
+    try {
+      directory = statSync(item.worktree, { bigint: true });
+    } catch {
+      continue;
+    }
+    const identity = directory.ino === 0n ? null : [directory.dev, directory.ino, directory.birthtimeNs].join(":");
     const rawBranch = item.branch ?? "";
     const branch = rawBranch.startsWith("refs/heads/")
       ? rawBranch.slice("refs/heads/".length)
       : (rawBranch || null);
     const head = item.HEAD && item.HEAD.length >= 40 ? item.HEAD : null;
-    entries.push({ path: safeRealpath(item.worktree), branch, head });
+    entries.push({ path: safeRealpath(item.worktree), branch, head, identity });
   }
 
   const mainRoot = entries[0]?.path ?? repoRoot;
@@ -355,7 +365,15 @@ export async function captureGitTurnBaseline(params: JsonObject): Promise<JsonOb
   }
   const knownWorktreesComplete = entries.length <= MAX_KNOWN_WORKTREES;
   const knownWorktreeHeads: Record<string, string | null> = {};
-  for (const entry of entries.slice(0, MAX_KNOWN_WORKTREES)) {
+  const pathsByIdentity: Record<string, string> = {};
+  const knownEntries = entries.slice(0, MAX_KNOWN_WORKTREES);
+  // The full scan prioritizes the turn checkout even when it sorts past the metadata cap.
+  if (!knownWorktreesComplete && !knownEntries.some(entry => entry.path === turnRoot)) {
+    const turn = entries.find(entry => entry.path === turnRoot);
+    if (turn) knownEntries[MAX_KNOWN_WORKTREES - 1] = turn;
+  }
+  for (const entry of knownEntries) {
+    if (entry.identity) pathsByIdentity[entry.identity] = entry.path;
     knownWorktreeHeads[entry.path] = entry.head;
   }
   const { states, scanComplete } = await snapshotWorktrees(mainRoot, entries, timeoutMs, {
@@ -370,6 +388,7 @@ export async function captureGitTurnBaseline(params: JsonObject): Promise<JsonOb
       turn_root: turnRoot,
       scan_complete: scanComplete,
       known_worktrees_complete: knownWorktreesComplete,
+      worktree_paths_by_identity: pathsByIdentity,
       known_worktree_heads: knownWorktreeHeads as unknown as JsonObject,
       worktrees: states as unknown as JsonObject,
     },
@@ -404,27 +423,35 @@ export async function computeGitTurnChanges(params: JsonObject): Promise<JsonObj
     return { git_changes: null };
   }
 
-  // Prioritize newly created worktrees and pre-existing worktrees whose HEAD moved during this turn
-  // so repos with >32 worktrees still capture mid-turn worktree creation and commits in O(1).
+  // Resolve once for both scan priority and comparison. A fresh checkout at
+  // a vacated path must not inherit the old checkout's tree. Older snapshots
+  // and filesystems without directory IDs retain path matching.
+  const pathsByIdentity = baseline.worktree_paths_by_identity === undefined
+    ? null
+    : requireJsonObject(baseline.worktree_paths_by_identity, "baseline.worktree_paths_by_identity");
+  const previousPaths = new Map<string, string>();
   const priorityPaths = new Set<string>();
-  const preferredPaths = new Set<string>(Object.keys(beforeWorktrees));
+  const preferredPaths = new Set<string>();
+  let priorityRoot: string | undefined;
   for (const entry of entries) {
-    if (knownWorktreeHeads) {
-      if (!Object.hasOwn(knownWorktreeHeads, entry.path)) {
-        if (knownWorktreesComplete) priorityPaths.add(entry.path);
-      } else {
-        const beforeHead = knownWorktreeHeads[entry.path];
-        if (typeof beforeHead === "string" && beforeHead.length >= 40 && entry.head && entry.head !== beforeHead) {
-          priorityPaths.add(entry.path);
-        }
+    const previous = pathsByIdentity && entry.identity ? pathsByIdentity[entry.identity] : entry.path;
+    if (typeof previous === "string") {
+      previousPaths.set(entry.path, previous);
+      if (previous === turnRoot) priorityRoot = entry.path;
+      if (Object.hasOwn(beforeWorktrees, previous)) preferredPaths.add(entry.path);
+    }
+    if (knownWorktreeHeads && typeof previous === "string" && Object.hasOwn(knownWorktreeHeads, previous)) {
+      const beforeHead = knownWorktreeHeads[previous];
+      if (typeof beforeHead === "string" && beforeHead.length >= 40 && entry.head && entry.head !== beforeHead) {
+        priorityPaths.add(entry.path);
       }
-    } else if (baselineScanComplete && !Object.hasOwn(beforeWorktrees, entry.path)) {
+    } else if ((knownWorktreeHeads ? knownWorktreesComplete : baselineScanComplete) && !preferredPaths.has(entry.path)) {
       priorityPaths.add(entry.path);
     }
   }
 
   const { states: afterStates } = await snapshotWorktrees(mainRoot, entries, timeoutMs, {
-    priorityRoot: turnRoot,
+    priorityRoot,
     priorityPaths,
     preferredPaths,
   });
@@ -461,7 +488,8 @@ export async function computeGitTurnChanges(params: JsonObject): Promise<JsonObj
 
   const candidates: CandidateSummary[] = [];
   for (const [key, after] of Object.entries(afterStates)) {
-    const rawBefore = beforeWorktrees[key];
+    const previous = previousPaths.get(key);
+    const rawBefore = previous ? beforeWorktrees[previous] : undefined;
     let beforeRef: string;
     let afterRef = after.tree;
     if (rawBefore && typeof rawBefore === "object" && !Array.isArray(rawBefore)) {
@@ -472,11 +500,11 @@ export async function computeGitTurnChanges(params: JsonObject): Promise<JsonObj
         continue;
       }
       beforeRef = beforeTree || EMPTY_TREE_SHA;
-    } else if (knownWorktreeHeads && Object.hasOwn(knownWorktreeHeads, key)) {
+    } else if (previous && knownWorktreeHeads && Object.hasOwn(knownWorktreeHeads, previous)) {
       // Pre-existing worktree that exceeded MAX_WORKTREES or baseline deadline:
       // we only recorded its prior HEAD commit (no working-tree baseline), so compare
       // beforeHead..after.head to avoid attributing pre-existing untracked/dirty files.
-      const beforeHead = typeof knownWorktreeHeads[key] === "string" ? knownWorktreeHeads[key] : null;
+      const beforeHead = typeof knownWorktreeHeads[previous] === "string" ? knownWorktreeHeads[previous] : null;
       if (!beforeHead || beforeHead.length < 40 || !after.head || after.head === beforeHead) {
         continue;
       }
