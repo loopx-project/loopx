@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import subprocess
 import sys
 
 from loopx.cli import main
@@ -89,6 +90,24 @@ def run():
             pause()
         return append_event(payload, **kwargs)
 
+    if boundary and boundary.startswith("revoked_native_"):
+        from loopx.control_plane.quota import spend_commit
+
+        dispatch = spend_commit.effect_runtime_result
+
+        def split_dispatch(method, params, **kwargs):
+            if method == "quota.spend.commit" and params.get("execute"):
+                child = subprocess.Popen(
+                    ["node", "--input-type=module", "-e", NATIVE_SPEND],
+                    stdin=subprocess.PIPE, text=True,
+                )
+                child.stdin.write(json.dumps(params))
+                child.stdin.close()
+                pause()
+                raise AssertionError("expected parent termination")
+            return dispatch(method, params, **kwargs)
+
+        spend_commit.effect_runtime_result = split_dispatch
     if boundary == "before_prepare":
         # After the Host-level admission but before the first effect.
         settle = executor.execute_turn_driver_settlement
@@ -103,6 +122,29 @@ def run():
     turn_run_once.spend_quota_slot = observe_provider(turn_run_once.spend_quota_slot, "spend")
     turn_run_once.append_cli_rollout_event = rollout
     return main(sys.argv[1:])
+
+
+NATIVE_SPEND = """
+import {existsSync, readFileSync, renameSync, writeFileSync} from "node:fs";
+import {setTimeout as delay} from "node:timers/promises";
+import {evaluateQuotaSpendCommit} from "./loopx/control_plane/quota/spend_commit.ts";
+
+const root = process.env.FAULT_ROOT;
+const request = JSON.parse(readFileSync(0, "utf8"));
+const deadline = Date.now() + 30000;
+while (!existsSync(root + "/go")) {
+  if (Date.now() > deadline) process.exit(1);
+  await delay(10);
+}
+let status;
+try {
+  status = (await evaluateQuotaSpendCommit(request)).status;
+} catch (error) {
+  status = error.code ?? error.message;
+}
+writeFileSync(root + "/pending", status);
+renameSync(root + "/pending", root + "/native");
+"""
 
 
 if __name__ == "__main__":

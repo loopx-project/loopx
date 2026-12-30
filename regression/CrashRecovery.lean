@@ -595,6 +595,94 @@ example : exportTrace =
 
 end RecoveryChain
 
+-- One admitted legacy debit and its original source marker. "retired" stays
+-- true through any number of same-name recreations. Parent death drops flock,
+-- but a live native claim still excludes deletion. Claim and reclamation use
+-- the same token-specific exclusive file and recheck ownership under it.
+namespace NativeHandoff
+
+structure State where
+  parent : Bool := true
+  pending : Bool := true
+  claimed : Bool := false
+  retired : Bool := false
+  written : Bool := false
+  polluted : Bool := false
+  changed : Bool := false
+  staleCharge : Bool := false
+
+inductive Op where
+  | parentExit | claim | childExit | commit | delete | reconfigure | stop | resume | removeMember | addMember
+
+def run (s : State) : Op → State
+  -- Stop alone allows this admitted debit to finish. Resuming and
+  -- revoking membership invalidate the old observation like a limit edit.
+  -- Re-adding a member does not recreate a consumed source marker.
+  | .stop | .addMember => s
+  | .resume | .removeMember | .reconfigure =>
+    -- A live parent holds the marker until handoff. Reclaiming a dead
+    -- parent's unclaimed marker invalidates the old request before writing.
+    if s.claimed || (s.pending && s.parent) then s
+    else { s with changed := true, pending := false }
+  | .parentExit => { s with parent := false }
+  | .claim =>
+    if s.pending && !s.retired then { s with pending := false, claimed := true } else s
+  | .childExit => { s with pending := false, claimed := false }
+  | .commit =>
+    if s.claimed then { s with written := true, polluted := s.retired, staleCharge := s.changed, claimed := false } else s
+  | .delete =>
+    if !s.parent && !s.claimed then { s with retired := true } else s
+
+def safe (s : State) : Prop :=
+  s.polluted = false ∧ (s.claimed = true → s.retired = false ∧ s.pending = false) ∧
+    (s.written = true → s.pending = false ∧ s.claimed = false) ∧
+    s.staleCharge = false ∧ (s.changed = true → s.pending = false ∧ s.claimed = false)
+
+theorem step (s : State) (op : Op) (h : safe s) : safe (run s op) := by
+  cases op <;> simp [safe, run] at * <;> (try split) <;> simp_all <;> grind
+
+theorem schedules (ops : List Op) (s : State) (h : safe s) : safe (ops.foldl run s) := by
+  induction ops generalizing s with
+  | nil => exact h
+  | cons op rest ih => exact ih _ (step s op h)
+
+theorem noLateDebit (ops : List Op) : (ops.foldl run {}).polluted = false :=
+  (schedules ops {} (by simp [safe])).1
+
+example : ([Op.parentExit, .delete, .claim, .commit].foldl run {}).written = false := by decide
+example : ([Op.claim, .parentExit, .delete, .commit].foldl run {}).written = true := by decide
+example : ([Op.claim, .parentExit, .childExit, .delete].foldl run {}).retired = true := by decide
+
+theorem noStaleCharge (ops : List Op) : (ops.foldl run {}).staleCharge = false :=
+  (schedules ops {} (by simp [safe])).2.2.2.1
+
+example : ([Op.parentExit, .reconfigure, .claim, .commit].foldl run {}).written = false := by decide
+example : ([Op.claim, .parentExit, .reconfigure].foldl run {}).changed = false := by decide
+example : ([Op.claim, .parentExit, .reconfigure, .commit, .reconfigure].foldl run {}).changed = true := by decide
+
+example : ([Op.parentExit, .stop, .resume, .claim, .commit].foldl run {}).written = false := by decide
+example : ([Op.parentExit, .removeMember, .claim, .commit].foldl run {}).written = false := by decide
+example : ([Op.claim, .parentExit, .stop, .commit].foldl run {}).written = true := by decide
+
+-- After losing the marker an old child cannot create a debit, even
+-- after re-registration. A debit already written remains accounted for.
+theorem released (s : State) (pending : s.pending = false) (claimed : s.claimed = false)
+    (ops : List Op) : (ops.foldl run s).written = s.written := by
+  induction ops generalizing s with
+  | nil => rfl
+  | cons op rest ih =>
+    have h : (run s op).pending = false ∧ (run s op).claimed = false ∧
+        (run s op).written = s.written := by
+      cases op <;> simp [run, pending, claimed] <;> split <;> simp [pending, claimed]
+    exact (ih _ h.1 h.2.1).trans h.2.2
+
+theorem rejoinCannotRestoreClaim (later : List Op) :
+    (([Op.parentExit, .removeMember, .addMember] ++ later).foldl run {}).written = false := by
+  rw [List.foldl_append]
+  exact released _ rfl rfl later
+
+end NativeHandoff
+
 end CrashRecovery
 
 namespace CrashRecovery.ReceiptRace

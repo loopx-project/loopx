@@ -284,6 +284,7 @@ function requestObject(value: unknown): QuotaSpendCommitRequest {
   const owner = parseQuotaAccountingOwner({
     goalRefValue: request.goal_ref,
     sourceAdmissionValue: request.source_admission,
+    publicationGuard: request.publication_guard,
     runtimeRoot: runtimeRoot ?? "",
     goalId,
   });

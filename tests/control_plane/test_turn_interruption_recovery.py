@@ -51,6 +51,9 @@ pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 ROOT = Path(__file__).resolve().parents[2]
 # At each physical cut: writeback runs, debit runs, writeback receipts, debit receipts.
+NATIVE = ("revoked_native_before", "revoked_native_after", "revoked_native_quota",
+          "revoked_native_resume", "revoked_native_member", "revoked_native_rejoin",
+          "revoked_native_remove_row", "revoked_native_remove_registry")
 CUTS = {
     "intent": (0, 0, 0, 0),
     "tool": (0, 0, 0, 0),
@@ -219,6 +222,156 @@ def cycle_authority(registry, runtime, goal_id, *, recreate):
     recreate_stopped(registry, goal_id, original)
 
 
+@pytest.fixture(scope="module")
+def native_observations():
+    """Replay the observed ledger result in the pinned Lean job, once per module."""
+    observations = {}
+    yield observations
+    if os.environ.get("LOOPX_TEST_NATIVE_LEAN") != "1":
+        return
+    assert set(observations) == {(provider, cut) for provider in ("file", "sqlite") for cut in NATIVE}
+    checks = ["open CrashRecovery.NativeHandoff"]
+    for (provider, cut), (ops, count) in observations.items():
+        # Only the synthetic schedule and actual ledger count enter Lean.
+        checks.append(f"-- {provider} {cut}\nexample : "
+                      f"([{ops}].foldl run {{}}).written.toNat = {count} := by decide")
+    model = (ROOT / "regression" / "CrashRecovery.lean").read_text()
+    subprocess.run(["lean", "-DwarningAsError=true", "--stdin"], check=True,
+                   input=model + "\n" + "\n".join(checks), text=True, timeout=90)
+
+
+def native_handoff(root, process, registry, runtime, goal_id, boundary):
+    from loopx.control_plane.goals.source_session_registry_state import guard_path
+    from loopx.file_lock import exclusive_mutation_file_lock
+    from loopx.project_uninstall import _removal_scope
+
+    def replace_registration(remove_file):
+        # Only the synthetic fixture's private registry participates.
+        assert registry.resolve().is_relative_to(root.resolve())
+        assert runtime.resolve().is_relative_to(root.resolve())
+        with _removal_scope(registry, runtime, {goal_id}):
+            with project_registry_transaction(registry, operation="test_remove") as tx:
+                empty = tx.payload_copy()
+                empty["goals"] = []
+                assert (tx.remove() if remove_file else tx.commit(empty))
+        with project_registry_transaction(registry, operation="test_recreate", create=lambda: empty) as tx:
+            restored = tx.payload_copy()
+            restored["goals"] = [original]
+            assert tx.commit(restored)
+        assert json.loads(registry.read_text())["goals"] == [original]
+
+    def remove_member():
+        with project_registry_transaction(registry, operation="test_remove_member") as tx:
+            payload = tx.payload_copy()
+            agents = payload["goals"][0]["coordination"]["registered_agents"]
+            assert len(agents) == 1
+            agents.clear()
+            return tx.commit(payload)
+
+    def restore_member():
+        with project_registry_transaction(registry, operation="test_restore_member") as tx:
+            payload = tx.payload_copy()
+            members = original["coordination"]["registered_agents"]
+            payload["goals"][0]["coordination"]["registered_agents"] = members
+            assert tx.commit(payload)
+        assert json.loads(registry.read_text())["goals"][0]["coordination"]["registered_agents"] == members
+
+    def activate(state):
+        result = set_goal_activation_state(
+            registry_path=registry, runtime_root_override=str(runtime),
+            goal_id=goal_id, state=state, actor_kind="owner",
+            reason="Native handoff ordering", execute=True,
+        )
+        assert result["written"] and result["readback"]["verified"]
+
+    def reduce_limit():
+        with project_registry_transaction(registry, operation="test_reduce_limit") as tx:
+            payload = tx.payload_copy()
+            payload["goals"][0].setdefault("quota", {})["allowed_slots"] = 0
+            return tx.commit(payload)
+
+    _, status = os.waitpid(process.pid, os.WUNTRACED)
+    assert os.WIFSTOPPED(status)
+    original, = json.loads(registry.read_text())["goals"]
+    if boundary != "revoked_native_after":
+        process.kill()
+        process.wait(timeout=10)
+        if boundary in {"revoked_native_member", "revoked_native_rejoin"}:
+            assert remove_member()
+            edit = ".removeMember"
+            if boundary == "revoked_native_rejoin":
+                restore_member()
+                edit += ", .addMember"
+        elif boundary == "revoked_native_resume":
+            activate("stopped")
+            activate("active")
+            edit = ".stop, .resume"
+        elif boundary == "revoked_native_quota":
+            assert reduce_limit()
+            edit = ".reconfigure"
+        elif boundary in {"revoked_native_remove_row", "revoked_native_remove_registry"}:
+            replace_registration(boundary == "revoked_native_remove_registry")
+            edit = ".delete"
+        else:
+            cycle_authority(registry, runtime, goal_id, recreate=True)
+            edit = ".stop, .delete"
+        ops = f"Op.parentExit, {edit}, .claim, .commit"
+        (root / "go").touch()
+    else:
+        index = runtime / "goals" / goal_id / "runs" / "index.jsonl"
+        with exclusive_mutation_file_lock(index):
+            (root / "go").touch()
+            target = guard_path(registry, goal_id)
+            deadline = time.monotonic() + 10
+            while not list(target.parent.glob(target.name + "*.claim.*")):
+                assert time.monotonic() < deadline, "no native claim"
+                time.sleep(0.01)
+            process.kill()
+            process.wait(timeout=10)
+            registered = registry.read_bytes()
+            for remove_file in (False, True):
+                with pytest.raises(ValueError, match="settlement is in flight"):
+                    replace_registration(remove_file)
+            assert registry.read_bytes() == registered
+            activate("stopped")
+            prior = registry.read_bytes()
+            with pytest.raises(ValueError, match="settlement is in flight"):
+                remove_member()
+            with pytest.raises(ValueError, match="settlement is in flight"):
+                activate("active")
+            with pytest.raises(ValueError, match="settlement is in flight"):
+                reduce_limit()
+            assert registry.read_bytes() == prior
+            with pytest.raises(ValueError, match="settlement is in flight"):
+                delete_stopped_goal(registry_path=registry, goal_id=goal_id, execute=True)
+            assert registry.read_bytes() == prior
+            assert not (root / "native").exists()
+            ops = "Op.claim, .parentExit, .stop, .removeMember, .resume, .reconfigure, .delete, .commit"
+    deadline = time.monotonic() + 15
+    while not (root / "native").exists():
+        assert time.monotonic() < deadline, "native writer did not finish"
+        time.sleep(0.02)
+    result = (root / "native").read_text()
+    rows = spend_records(runtime, goal_id)
+    if boundary != "revoked_native_after":
+        assert result == "quota_source_admission_expired"
+        assert not rows
+    else:
+        assert result == "written"
+        assert len(rows) == 1
+        activate("active")
+        assert remove_member()
+        restore_member()
+        ops += ", .resume, .removeMember, .addMember"
+        assert spend_records(runtime, goal_id) == rows
+        activate("stopped")
+        assert reduce_limit()
+        assert json.loads(registry.read_text())["goals"][0]["quota"]["allowed_slots"] == 0
+        recreate_stopped(registry, goal_id, original)
+        assert spend_records(runtime, goal_id) == rows
+    return ops, len(rows)
+
+
 def recreate_stopped(registry, goal_id, original):
     assert delete_stopped_goal(registry_path=registry, goal_id=goal_id, execute=True)["ok"]
     # Reuse even the exact original row through the bootstrap merge and writer.
@@ -368,9 +521,9 @@ if os.environ.get('FAULT_BOUNDARY')=='tool':
     reason="SIGSTOP/SIGKILL process-fault qualification is POSIX-specific",
 )
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("boundary", BOUNDARIES)
+@pytest.mark.parametrize("boundary", BOUNDARIES + NATIVE)
 def test_export_interruption_preserves_requirements_and_original_settlement(
-    tmp_path, export_host, provider, boundary
+    tmp_path, export_host, provider, boundary, native_observations
 ):
     service_file = tmp_path / "service.py"
     service_file.write_text(SERVICE)
@@ -425,6 +578,11 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
                 stderr=err,
             )
             wait_for(tmp_path / "paused", running)
+            if boundary in NATIVE:
+                native_observations[provider, boundary] = native_handoff(
+                    tmp_path, running, registry, runtime, f.GOAL_ID, boundary,
+                )
+                return
             journals = [
                 p
                 for p in (runtime / "goals" / f.GOAL_ID / "turns").glob("*.json")
