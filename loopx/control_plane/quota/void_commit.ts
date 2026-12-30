@@ -275,6 +275,12 @@ function legacyInteger(value: unknown, fallback: number): number {
   return fallback;
 }
 
+// A readable zero has no debit to cancel. Raising it to one can cancel
+// another spend with an equivalent timestamp when the ledger is reopened.
+function voidTargetSlots(value: unknown): number {
+  return Math.max(0, legacyInteger(value, 1));
+}
+
 function cloneObject(value: JsonObject): JsonObject {
   return JSON.parse(JSON.stringify(value)) as JsonObject;
 }
@@ -541,7 +547,7 @@ async function remainingTargetSlots(
       const sibling = await readSpendTarget(runsDir, other, request.goal_id, request.owner);
       // Only a known zero contribution is absent from the rolling ledger.
       // Missing evidence cannot establish a unique positive spend.
-      if (!sibling || legacyInteger(sibling.event.slots, 1) > 0) return false;
+      if (!sibling || voidTargetSlots(sibling.event.slots) > 0) return false;
     }
     return true;
   };
@@ -571,7 +577,7 @@ async function previewFor(
   runsDir: string,
   records: readonly JsonObject[],
 ): Promise<JsonObject> {
-  const slots = Math.max(1, legacyInteger(target.event.slots, 1));
+  const slots = voidTargetSlots(target.event.slots);
   const before = cloneObject(request.before);
   const beforeQuota = jsonObject(before.quota) ?? {};
   const after = cloneObject(before);
@@ -628,7 +634,7 @@ function recordFor(
   const event: JsonObject = {
     event_type: QUOTA_SLOT_VOIDED_CLASSIFICATION,
     source,
-    slots: Math.max(1, legacyInteger(preview.slots, 1)),
+    slots: voidTargetSlots(preview.slots),
     reason_summary: safeReason,
     voided_run_generated_at: preview.voided_run_generated_at ?? null,
     voided_run_classification: preview.voided_run_classification ?? null,

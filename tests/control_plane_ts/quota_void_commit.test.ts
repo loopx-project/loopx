@@ -906,11 +906,13 @@ test("receipt repair rejects paths outside the run directory and symbolic links"
   }
 });
 
-test("legacy slot coercion truncates numeric strings and clamps both slot floors", async (t) => {
+test("voiding a readable zero never cancels another slot and unknown quantities stay distinct", async (t) => {
   for (const testCase of [
     { slots: "3.9", spentSlots: "2.9", expectedSlots: 3, expectedAfter: 0 },
-    { slots: 0, spentSlots: 4, expectedSlots: 1, expectedAfter: 3 },
-    { slots: -4, spentSlots: "invalid", expectedSlots: 1, expectedAfter: 0 },
+    { slots: 0, spentSlots: 4, expectedSlots: 0, expectedAfter: 4 },
+    { slots: "0", spentSlots: 4, expectedSlots: 0, expectedAfter: 4 },
+    { slots: 0.5, spentSlots: 4, expectedSlots: 0, expectedAfter: 4 },
+    { slots: -4, spentSlots: "invalid", expectedSlots: 0, expectedAfter: 0 },
     { slots: "0x10", spentSlots: 4, expectedSlots: 1, expectedAfter: 3 },
   ]) {
     const fixture = await targetFixture(t, { slots: testCase.slots });

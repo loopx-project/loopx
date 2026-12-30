@@ -227,6 +227,19 @@ theorem repeatIsNeutral (total slots : Nat) (prior : List Nat) :
   simp [afterVoid, exhausted, ledgerAgreement slots prior]
   <;> omega
 
+-- A correction for a known empty spend must also be neutral if an
+-- equivalent timestamp resolves to a different, positive ledger bucket.
+def correction (reported : Int) := reported.toNat
+
+theorem zeroTarget (balance : Nat) (prior : List Nat) (inside : Bool)
+    (reported : Int) (empty : reported ≤ 0) :
+    afterVoid balance (correction reported) prior inside = balance ∧
+    balance - correction reported = balance := by
+  have neutral : correction reported = 0 := by unfold correction; omega
+  simp [afterVoid, ledgerAgreement, neutral]
+
+example : 4 - max 1 (0 : Nat) ≠ 4 := by decide
+
 -- One positive target and readable, normalized spends at the same instant.
 -- Exact corrections name the target. Other spellings need a unique contributor.
 def applicable (peers exact aliases : List Nat) : List Nat :=
