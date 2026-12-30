@@ -6,7 +6,8 @@ import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { planTodoAuthoringScope, TODO_AUTHORING_SCOPE_REQUEST_SCHEMA,
   normalizeTodoOwnershipIntent, TODO_OWNERSHIP_INTENT_FIELDS } from "./authoring_scope.ts";
 import { planTodoFieldUpdate, TODO_FIELD_UPDATE_REQUEST_SCHEMA } from "./field_update.ts";
-import { planTodoExternalWaitTransition, TODO_EXTERNAL_WAIT_REQUEST_SCHEMA_VERSION } from "./resume_condition.ts";
+import { todoDoneTargetRejection, todoDoneResumeTargetId,
+  planTodoExternalWaitTransition, TODO_EXTERNAL_WAIT_REQUEST_SCHEMA_VERSION } from "./resume_condition.ts";
 import { normalizeTodoWorkRequirements, TODO_WORK_REQUIREMENT_FIELDS } from "./work_requirements.ts";
 import {
   normalizeTodoDecisionScope,
@@ -46,7 +47,16 @@ function externalWait(todo: JsonObject, intent: JsonObject, scope: JsonObject,
   const kind = resume.split(":", 1)[0];
   if (kind !== "todo_done" && kind !== "monitor_changed") return null;
   if (kind === "todo_done" && !(context.role === "agent" && scope.status === "open" &&
-      scope.task_class === "advancement_task")) return null;
+      scope.task_class === "advancement_task")) {
+    // Deferred and blocked waits skip successor routing, but a refreshed
+    // request must not arm an already terminal prerequisite.
+    if (scope.normalized_resume_when && Array.isArray(context.items)) {
+      const target = todoDoneResumeTargetId(resume);
+      const retired = todoDoneTargetRejection(context.items.find(item => item?.todo_id === target));
+      if (retired) throw new EffectRuntimeRequestError(retired.reason, retired.code);
+    }
+    return null;
+  }
   if (!Array.isArray(context.items)) throw new EffectRuntimeRequestError("public update requires its locked Todo snapshot");
   const items = context.items.map(value => {
     const item = requireJsonObject(value, "public update Todo item");

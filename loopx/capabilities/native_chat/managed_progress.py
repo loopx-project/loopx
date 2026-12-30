@@ -454,17 +454,16 @@ def writeback_facts(readback: QuotaSettlementReadback, bound: SettlementIdentity
         "run": None if readback.writeback_run is None else _fields(readback.writeback_run, "settlement_identity"),
         "refresh": readback.writeback_event is not None,
         "pending_spend": readback.pending_spend_for(bound),
-        "recorded": any(row is not None for row in (
-            readback.spend_run, readback.spend_event,
-            readback.completion_event, readback.supersede_event,
-        )),
+        "state": (readback.progress or {}).get("state"),
+        "completion": readback.completion_event,
+        "recorded": any(row is not None for row in (readback.spend_run, readback.spend_event, readback.supersede_event)),
     }
     return basis
 
 
 def _settlement_facts(
     service: Any, turn: dict[str, Any], failure: dict[str, Any], root: Path,
-    *, later: list[dict[str, Any]] | None = None,
+    *, later: list[dict[str, Any]] | None = None, revisions: Mapping[str, str] | None = None,
     review: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     from ...control_plane.turn_driver.loop_controller import interrupted_execution_facts, selection_facts
@@ -477,6 +476,18 @@ def _settlement_facts(
     journal = load_turn_journal(turn_journal_path(root, goal_id=goal, turn_key=key))
     if not journal:
         raise ValueError("managed progress journal unavailable")
+    # A completed task has retired its runnable revision. Like a rejected
+    # debit it can only resume on the evidence of the original effect.
+    if (revisions is not None and failure.get("result_kind") != "quota_spend_failed"
+            and journal.get("result_kind") != "validated_completion"):
+        from .managed_retry import advancement_operation, selected_choice_attempt
+
+        if "advancement_choices" in request:
+            if not selected_choice_attempt(turn, failure, revisions):
+                return None
+        elif (not isinstance(todo := request.get("todo_id"), str) or not (base := revisions.get(todo))
+              or not advancement_operation(turn.get("client_turn_id"), base)):
+            return None
     plan = journal["plan"]
     identity = plan["transaction"]["settlement_plan"]["identity"]
     obligation = identity.get("replan_obligation_id")
@@ -583,7 +594,7 @@ def _settlement_facts(
     basis.update(
         evidence,
         todo=_fields(row, "todo_id", "status", "claimed_by", "role", "task_class",
-                     "content_revision", "completion_validation_required"),
+                     "content_revision", "completion_validation_required", "completion_turn_key"),
         validation_reason=service._validation_source(request, tid, allow_observation=True)["plan"].get("reason"),
     )
     return basis
@@ -622,7 +633,7 @@ def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry:
         raise ValueError("settlement cannot dispatch the host or launch a validator")
 
     result: dict[str, Any] = {}
-    binding = (facts["lease"], facts.get("lease_key", "")) if "lease" in facts else None
+    binding = (facts["lease"], facts["lease_key"]) if "lease_key" in facts else None
     with (task_execution_lease(service.controller, selected, turn["turn_id"], recovery=True, recovery_binding=binding)
           if binding else nullcontext(None)) as lease:
         handle_turn_command(
@@ -636,7 +647,7 @@ def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry:
             },
             native_completion_lease_resolver=(lambda: {
                 **task_lease_proof(service.controller, selected, lease), "expected_writeback_source": facts["writeback_source"],
-            }) if lease else None,
+            }) if lease else refuse_dispatch,
         )
     kind = facts["journal"]["host_result_kind"]
     matches = (result.get("resume_turn_key") == key
@@ -688,27 +699,15 @@ def _intervening(store: Any, turn: dict[str, Any], actor: dict[str, Any]) -> dic
 def settle_displaced_progress(
     service: Any, actor: dict[str, Any], revisions: Mapping[str, str], history: list[dict[str, Any]],
 ) -> bool:
-    """Only consider interrupted automatic steps on this runnable revision or a refused debit, newest first."""
-    from .managed_retry import advancement_operation, selected_choice_attempt
+    """Recover interrupted automatic work across independent replies, newest first."""
     from .steward_followup_reconcile import has_steward_delivery_output
 
     for i, turn in enumerate(history):
         if turn.get("_automatic_continuation") is not True or has_steward_delivery_output(turn):
             break
-        if not i or not (failure := _failure(turn)):
+        if not i or not _failure(turn):
             continue
-        # A debit is bound to a durable result, not to today's runnable set.
-        if failure.get("result_kind") != "quota_spend_failed":
-            request = turn["loopx_request"]
-            todo = request.get("todo_id")
-            if "advancement_choices" in request:
-                if not selected_choice_attempt(turn, failure, revisions):
-                    continue
-            elif not isinstance(todo, str) or not (base := revisions.get(todo)) or not advancement_operation(
-                turn.get("client_turn_id"), base,
-            ):
-                continue
-        if _settle(service, actor, turn, history[:i]):
+        if _settle(service, actor, turn, history[:i], revisions=revisions):
             return True
     return False
 
@@ -733,7 +732,7 @@ def settle_interrupted_review(service: Any, actor: dict[str, Any], packet: dict[
 
 
 def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later: list[dict[str, Any]],
-            *, review: Mapping[str, Any] | None = None) -> bool:
+            *, review: Mapping[str, Any] | None = None, revisions: Mapping[str, str] | None = None) -> bool:
     from .codex_context import cold_writer_busy
 
     store, controller = service.store, service.controller
@@ -775,7 +774,7 @@ def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later
                 return False
         registry, root = native_goal_source(controller, actor["goal_id"])
         try:
-            facts = _settlement_facts(service, turn, failure, root, later=later or None, review=review)
+            facts = _settlement_facts(service, turn, failure, root, later=later or None, review=review, revisions=revisions)
             if facts is None:
                 return False
             admission = service.admit(turn["loopx_request"], progress_settlement=facts)
@@ -815,7 +814,7 @@ def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later
             from ...control_plane.turn_driver.loop_controller import ValidatedTurnReceipt
             published = execution_payload(saved["plan"], saved, execute=True, replayed=True, effects=empty_turn_effects())
             ValidatedTurnReceipt.from_execution(published, original_task=_original_task(turn, failure))
-        if "lease" not in facts and (todo := facts["identity"].get("todo_id")):
+        if "lease_key" not in admission and (todo := facts["identity"].get("todo_id")):
             release_settled_holds(service, actor, {todo})
         # An old reply at the tail would mask every newer request in the Chat index.
         if not later:

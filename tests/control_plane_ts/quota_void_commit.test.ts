@@ -619,11 +619,13 @@ test("distinct effects may append independent voids for the same spend target", 
   const first = await evaluateQuotaVoidCommit(await request(fixture));
   const second = await evaluateQuotaVoidCommit(await request(fixture, {
     effect_id: "quota-void-effect-2",
+    before: beforeDecision(3),
     expected_index_digest: await quotaVoidIndexDigest(fixture.indexPath),
   }));
 
   assert.equal(first.status, "written");
   assert.equal(second.status, "written");
+  assert.equal((second.payload.after as Record<string, unknown>).spent_slots, 3);
   assert.notEqual(first.payload.json_path, second.payload.json_path);
   assert.notEqual(first.payload.markdown_path, second.payload.markdown_path);
   const rows = (await readFile(fixture.indexPath, "utf8")).trim().split("\n");
@@ -632,6 +634,64 @@ test("distinct effects may append independent voids for the same spend target", 
     rows.map((line) => (JSON.parse(line) as Record<string, unknown>).classification),
     ["quota_slot_spent", "quota_slot_voided", "quota_slot_voided"],
   );
+});
+
+test("previous partial voids reduce only the remainder of their own target", async (t) => {
+  const fixture = await targetFixture(t, { slots: 2 });
+  const correction = (stamp: string) => JSON.stringify({
+    goal_id: goalId, generated_at: voidGeneratedAt, classification: "quota_slot_voided",
+    quota_event: { event_type: "quota_slot_voided", voided_run_generated_at: stamp, slots: 1 },
+  });
+  await writeFile(fixture.indexPath, fixture.indexContent +
+    correction("2026-08-25T03:59:00Z") + "\n" + correction("2026-08-25T03:59:01Z") + "\n");
+  const result = await evaluateQuotaVoidCommit(await request(fixture, { before: beforeDecision(4) }));
+  assert.equal(result.status, "written");
+  assert.equal((result.payload.after as Record<string, unknown>).spent_slots, 3);
+});
+
+test("only a readable zero clears an alternate timestamp match", async (t) => {
+  const fixture = await targetFixture(t);
+  const prior = JSON.stringify({
+    goal_id: goalId, generated_at: voidGeneratedAt, classification: "quota_slot_voided",
+    quota_event: { event_type: "quota_slot_voided", voided_run_generated_at: "2026-08-25T03:59:00Z", slots: 2 },
+  });
+  const sibling = {
+    goal_id: goalId, generated_at: "2026-08-25T03:59:00+00:00", classification: "quota_slot_spent",
+  };
+  const preview = async (evidence: Record<string, unknown>) => {
+    const row = JSON.stringify({ ...sibling, ...evidence });
+    await writeFile(fixture.indexPath, fixture.indexContent + prior + "\n" + row + "\n");
+    const result = await evaluateQuotaVoidCommit(await request(fixture, {
+      operation: "preview", execute: false, before: beforeDecision(6),
+    }));
+    assert.equal(result.status, "preview");
+    const after = requireJsonObject(result.payload.after, "after");
+    return requireJsonObject(after.quota, "after.quota").spent_slots;
+  };
+  for (const slots of [0, "0", -1, 0.5]) {
+    assert.equal(await preview({ quota_event: quotaSpendEvent(slots) }), 6);
+  }
+  for (const slots of [1, false, null, "unknown"]) {
+    assert.equal(await preview({ quota_event: quotaSpendEvent(slots) }), 4);
+  }
+  assert.equal(await preview({}), 4);
+  const invalid = join(fixture.runsDir, "invalid.json");
+  await writeFile(invalid, "{");
+  await assert.rejects(preview({ json_path: invalid }), /quota spend JSON artifact is malformed/);
+});
+
+test("void preview includes a target at the cutoff but excludes an older target", async (t) => {
+  const fixture = await targetFixture(t);
+  for (const [at, expected] of [
+    ["2026-08-26T11:59:00+08:00", 3],
+    ["2026-08-26T11:59:00.000001+08:00", 5],
+  ] as const) {
+    const result = await evaluateQuotaVoidCommit(await request(fixture, {
+      operation: "preview", generated_at: at, execute: false,
+    }));
+    const after = result.payload.after as Record<string, Record<string, unknown>>;
+    assert.equal(after.quota.spent_slots, expected);
+  }
 });
 
 test("index CAS serializes distinct racing void effects", async (t) => {
@@ -846,11 +906,13 @@ test("receipt repair rejects paths outside the run directory and symbolic links"
   }
 });
 
-test("legacy slot coercion truncates numeric strings and clamps both slot floors", async (t) => {
+test("voiding a readable zero never cancels another slot and unknown quantities stay distinct", async (t) => {
   for (const testCase of [
     { slots: "3.9", spentSlots: "2.9", expectedSlots: 3, expectedAfter: 0 },
-    { slots: 0, spentSlots: 4, expectedSlots: 1, expectedAfter: 3 },
-    { slots: -4, spentSlots: "invalid", expectedSlots: 1, expectedAfter: 0 },
+    { slots: 0, spentSlots: 4, expectedSlots: 0, expectedAfter: 4 },
+    { slots: "0", spentSlots: 4, expectedSlots: 0, expectedAfter: 4 },
+    { slots: 0.5, spentSlots: 4, expectedSlots: 0, expectedAfter: 4 },
+    { slots: -4, spentSlots: "invalid", expectedSlots: 0, expectedAfter: 0 },
     { slots: "0x10", spentSlots: 4, expectedSlots: 1, expectedAfter: 3 },
   ]) {
     const fixture = await targetFixture(t, { slots: testCase.slots });

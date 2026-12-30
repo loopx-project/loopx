@@ -34,6 +34,7 @@ import {
   type RouteDisposition,
   type RouteFeasibilityStatus,
 } from "../capabilities/budgeted_continuation.ts";
+import { leafFiles, type LeafFiles } from "./acceptance_fields.ts";
 import { isExploreEvidenceRef } from "../capabilities/explore_evidence_ref.ts";
 import type { TrajectoryPlateauEvaluation } from "../capabilities/trajectory_plateau.ts";
 import {
@@ -90,7 +91,7 @@ export interface GateThreshold extends JsonObject {
   unit: string;
 }
 
-export interface GateNode extends JsonObject {
+export interface GateNode extends LeafFiles {
   id: string;
   kind: "gate";
   title: string;
@@ -128,6 +129,7 @@ export interface HeldOutVerifyTreeAttestationReceipt extends JsonObject {
 }
 
 export interface MetricTrajectoryPoint extends JsonObject {
+  measurement_program_digest?: string;
   turn_index: number;
   candidate_ref: string;
   value: number;
@@ -179,7 +181,7 @@ export interface SupersededMetricRevision extends JsonObject {
   history: MetricTrajectoryPoint[];
 }
 
-export interface MetricNode extends JsonObject {
+export interface MetricNode extends LeafFiles {
   composition?: MetricComposition;
   id: string;
   kind: "metric";
@@ -366,6 +368,8 @@ export function normalizeGateNode(
   const id = nodeId(raw.id, "GateNode id");
   const title = boundedText(raw.title ?? raw.description, "GateNode title", 512);
   const checkArgv = normalizeCheckArgv(raw.check_argv ?? raw.validation_argv);
+  const files = leafFiles(raw);
+  treeRequire(!files.validation_files || checkArgv !== null, "validation_files require an executable gate");
   const timeoutRaw = raw.timeout_seconds ?? raw.validation_timeout_seconds ?? 15;
   treeRequire(
     typeof timeoutRaw === "number" &&
@@ -452,6 +456,7 @@ export function normalizeGateNode(
     title,
     tier: tierRaw as AcceptanceTreeTier,
     check_argv: checkArgv,
+    ...files,
     timeout_seconds: timeoutRaw,
     threshold,
     verdict: verdictRaw as GateNodeVerdict,
@@ -562,6 +567,20 @@ function normalizeRatchet(rawValue: unknown): MetricRatchetState {
   };
 }
 
+function optionalMeasurementNumber(raw: unknown, label: string): number | null {
+  if (raw === undefined || raw === null) return null;
+  const value = Number(raw);
+  treeRequire(Number.isFinite(value) && value >= 0, `${label} must be non-negative finite or null`);
+  return value;
+}
+
+function measurementProgram(row: JsonObject): {measurement_program_digest?: string} {
+  const digest = row.measurement_program_digest;
+  if (digest === undefined) return {};
+  treeRequire(typeof digest === "string" && BARE_SHA256_PATTERN.test(digest), "invalid measurement program digest");
+  return {measurement_program_digest: digest};
+}
+
 function normalizeHistoryPoint(rawValue: unknown): MetricTrajectoryPoint {
   const raw = treeObject(rawValue, "MetricTrajectoryPoint");
   treeRequire(
@@ -585,14 +604,7 @@ function normalizeHistoryPoint(rawValue: unknown): MetricTrajectoryPoint {
       (METRIC_RUNNER_STRATEGIES as readonly string[]).includes(strategy),
     "invalid MetricTrajectoryPoint runner_strategy",
   );
-  const variance =
-    raw.relative_variance === undefined || raw.relative_variance === null
-      ? null
-      : Number(raw.relative_variance);
-  treeRequire(
-    variance === null || (Number.isFinite(variance) && variance >= 0),
-    "MetricTrajectoryPoint relative_variance must be non-negative finite or null",
-  );
+  const variance = optionalMeasurementNumber(raw.relative_variance, "MetricTrajectoryPoint relative_variance");
   const failingGates = Array.isArray(raw.failing_gate_ids)
     ? raw.failing_gate_ids.map((id) => nodeId(id, "failing_gate_id"))
     : [];
@@ -600,15 +612,9 @@ function normalizeHistoryPoint(rawValue: unknown): MetricTrajectoryPoint {
     raw.basis_digest === undefined || raw.basis_digest === null || raw.basis_digest === ""
       ? null
       : boundedText(raw.basis_digest, "basis_digest", 128);
-  const tokenCost =
-    raw.token_cost === undefined || raw.token_cost === null
-      ? null
-      : Number(raw.token_cost);
-  treeRequire(
-    tokenCost === null || (Number.isFinite(tokenCost) && tokenCost >= 0),
-    "MetricTrajectoryPoint token_cost must be non-negative finite or null",
-  );
+  const tokenCost = optionalMeasurementNumber(raw.token_cost, "MetricTrajectoryPoint token_cost");
   return {
+    ...measurementProgram(raw),
     turn_index: raw.turn_index,
     candidate_ref: boundedText(raw.candidate_ref, "candidate_ref", 160),
     value: raw.value,
@@ -804,6 +810,8 @@ export function normalizeMetricNode(
     "invalid MetricNode runner_strategy",
   );
   const measureArgv = normalizeCheckArgv(raw.measure_argv);
+  const files = leafFiles(raw);
+  treeRequire(!files.validation_files || measureArgv !== null, "validation_files require an executable metric");
   const timeoutRaw = raw.timeout_seconds ?? 30;
   treeRequire(
     typeof timeoutRaw === "number" &&
@@ -850,6 +858,7 @@ export function normalizeMetricNode(
     primary: raw.primary !== false,
     prerequisite_gate_ids: prereqSet,
     runner_strategy: strategy as MetricRunnerStrategy,
+    ...files,
     ...(measureArgv !== null
       ? { measure_argv: measureArgv, timeout_seconds: timeoutRaw }
       : {}),
@@ -947,15 +956,42 @@ function computeMilestoneStatus(
   }
   if (
     gates.length > 0 &&
+    // Historical candidates can support metric readings. This milestone
+    // describes the displayed verdicts, including legacy all-unbound sets.
     gates.every(
       (g) =>
         g.verdict === "passed" &&
+        g.verified_candidate_ref === gates[0]!.verified_candidate_ref &&
         isCurrentBasisGateObservation(g, currentBasisDigest),
     )
   ) {
     return "gates_verified";
   }
   return "cold_start_ready";
+}
+
+function metricBasis(m: MetricNode) {
+  return {
+    id: m.id,
+    metric: m.metric,
+    unit: m.unit,
+    higher_is_better: m.higher_is_better,
+    primary: m.primary,
+    ...(m.composition ? { composition: m.composition } : {}),
+    prerequisite_gate_ids: m.prerequisite_gate_ids,
+    sealed_holdout_ref: m.sealed_holdout_ref,
+    ...(m.added_by !== undefined && m.added_by !== "cold_start"
+      ? { added_by: m.added_by }
+      : {}),
+    ...(m.measure_argv ? {measure_argv: m.measure_argv, timeout_seconds: m.timeout_seconds ?? 30} : {}),
+    ...leafFiles(m),
+  };
+}
+
+function gateBasis(g: GateNode) {
+  return {id: g.id, check_argv: g.check_argv, timeout_seconds: g.timeout_seconds, threshold: g.threshold,
+    sealed_holdout_ref: g.sealed_holdout_ref, external_pack_id: g.external_pack_id,
+    ...leafFiles(g)};
 }
 
 function acceptanceBasisDigest(fields: {
@@ -966,30 +1002,8 @@ function acceptanceBasisDigest(fields: {
   return canonicalAuthoritySha256({
     schema_version: GOAL_ACCEPTANCE_TREE_SCHEMA,
     goal_id: fields.goal_id,
-    gates: fields.gates.map((g) => ({
-      id: g.id,
-      check_argv: g.check_argv,
-      timeout_seconds: g.timeout_seconds,
-      threshold: g.threshold,
-      sealed_holdout_ref: g.sealed_holdout_ref,
-      external_pack_id: g.external_pack_id,
-    })),
-    metrics: fields.metrics.map((m) => ({
-      id: m.id,
-      metric: m.metric,
-      unit: m.unit,
-      higher_is_better: m.higher_is_better,
-      primary: m.primary,
-      ...(m.composition ? { composition: m.composition } : {}),
-      prerequisite_gate_ids: m.prerequisite_gate_ids,
-      sealed_holdout_ref: m.sealed_holdout_ref,
-      ...(m.added_by !== undefined && m.added_by !== "cold_start"
-        ? { added_by: m.added_by }
-        : {}),
-      ...(m.measure_argv !== undefined && m.measure_argv !== null
-        ? { measure_argv: m.measure_argv, timeout_seconds: m.timeout_seconds ?? 30 }
-        : {}),
-    })),
+    gates: fields.gates.map(gateBasis),
+    metrics: fields.metrics.map(metricBasis),
   });
 }
 
@@ -1009,36 +1023,13 @@ function treeContentDigest(fields: {
     ...(fields.remaining_budget !== undefined && fields.remaining_budget !== null
       ? { remaining_budget: fields.remaining_budget }
       : {}),
-    gates: fields.gates.map((g) => ({
-      id: g.id,
-      title: g.title,
-      tier: g.tier,
-      check_argv: g.check_argv,
-      timeout_seconds: g.timeout_seconds,
-      threshold: g.threshold,
-      sealed_holdout_ref: g.sealed_holdout_ref,
-      external_pack_id: g.external_pack_id,
-      added_by: g.added_by,
-    })),
+    gates: fields.gates.map(g => ({...gateBasis(g), title: g.title, tier: g.tier, added_by: g.added_by})),
     metrics: fields.metrics.map((m) => ({
-      id: m.id,
+      ...metricBasis(m),
       title: m.title,
-      metric: m.metric,
-      unit: m.unit,
-      higher_is_better: m.higher_is_better,
+      runner_strategy: m.runner_strategy,
       ...(m.theoretical_bound !== undefined && m.theoretical_bound !== null
         ? { theoretical_bound: m.theoretical_bound }
-        : {}),
-      primary: m.primary,
-      ...(m.composition ? { composition: m.composition } : {}),
-      prerequisite_gate_ids: m.prerequisite_gate_ids,
-      runner_strategy: m.runner_strategy,
-      sealed_holdout_ref: m.sealed_holdout_ref,
-      ...(m.added_by !== undefined && m.added_by !== "cold_start"
-        ? { added_by: m.added_by }
-        : {}),
-      ...(m.measure_argv !== undefined && m.measure_argv !== null
-        ? { measure_argv: m.measure_argv, timeout_seconds: m.timeout_seconds ?? 30 }
         : {}),
     })),
   });
@@ -1136,6 +1127,8 @@ function buildAcceptanceTreeState(params: {
  * callers declare quantitative constraints and primary `MetricNode`s structurally
  * via `bootstrap-tree --document` or Turn-0 `evolve-tree`.
  */
+const DEFAULT_CORRECTNESS_GATE = "gate.correctness_invariants";
+
 function buildColdStartSkeletonGates(
   sealedHoldoutRef: string | null = null,
   defaultOrigin: GateNodeOrigin = "cold_start",
@@ -1143,7 +1136,7 @@ function buildColdStartSkeletonGates(
   const gates: GateNode[] = [
     normalizeGateNode(
       {
-        id: "gate.correctness_invariants",
+        id: DEFAULT_CORRECTNESS_GATE,
         title: "Functional & regression invariants pass without counterexample",
         tier: "default_on",
         check_argv: null,
@@ -1377,7 +1370,7 @@ export function evolveAcceptanceTree(
   const origin: GateNodeOrigin = isOwner ? "owner" : "agent_tightening";
   const treeUnmeasured = isTreeCompletelyUnmeasured(current);
   const isUnpinnedTurnZeroDraftMetric = (m: MetricNode): boolean =>
-    treeUnmeasured && (m.added_by ?? "cold_start") !== "owner";
+    treeUnmeasured && !m.validation_files?.length && (m.added_by ?? "cold_start") !== "owner";
   const violations: AcceptanceTreeRelaxationViolation[] = [];
 
   const gateMap = new Map<string, GateNode>(current.gates.map((g) => [g.id, g]));
@@ -1425,7 +1418,9 @@ export function evolveAcceptanceTree(
       },
       origin,
     );
-    const contractChanged =
+    const pinsChanged = canonicalAuthoritySha256(leafFiles(existing)) !==
+      canonicalAuthoritySha256(leafFiles(mergedRaw));
+    const contractChanged = pinsChanged ||
       canonicalAuthoritySha256(existing.threshold) !==
         canonicalAuthoritySha256(mergedRaw.threshold) ||
       canonicalAuthoritySha256(existing.check_argv) !==
@@ -1448,11 +1443,11 @@ export function evolveAcceptanceTree(
     // Either deadline change rebases measurements. Extending it may turn a timeout into a pass.
     const rewritten = existing.check_argv !== null &&
       canonicalAuthoritySha256(existing.check_argv) !== canonicalAuthoritySha256(merged.check_argv);
-    if (rewritten || existing.timeout_seconds !== merged.timeout_seconds) {
+    if (pinsChanged || rewritten || existing.timeout_seconds !== merged.timeout_seconds) {
       violations.push({
         code: "gate_check_rewritten",
         subject: gid,
-        detail: `Changing check_argv or timeout_seconds on GateNode '${gid}' requires an Owner Gate.`,
+        detail: `Changing check_argv, declared files or timeout_seconds on GateNode '${gid}' requires an Owner Gate.`,
       });
     }
     if (
@@ -1623,7 +1618,10 @@ export function evolveAcceptanceTree(
         knownGateIds,
         preservedOrigin,
       );
+      const pinsChanged = canonicalAuthoritySha256(leafFiles(existing)) !==
+        canonicalAuthoritySha256(leafFiles(probeMerged));
       const definitionChanged =
+        pinsChanged ||
         JSON.stringify(probeMerged.composition) !== JSON.stringify(existing.composition) ||
         probeMerged.metric !== existing.metric ||
         probeMerged.unit !== existing.unit ||
@@ -1677,7 +1675,7 @@ export function evolveAcceptanceTree(
         violations.push({
           code: "primary_metric_redefined",
           subject: mid,
-          detail: `Redefining metric formula, unit, direction, or primary status on '${mid}' requires an Owner Gate.`,
+          detail: `Redefining metric formula, files, unit, direction, or primary status on '${mid}' requires an Owner Gate.`,
         });
       }
       if (
@@ -1695,14 +1693,14 @@ export function evolveAcceptanceTree(
       if (
         (!definitionChanged || isUnpinnedTurnZeroDraftMetric(existing)) &&
         existing.measure_argv != null &&
-        (existing.timeout_seconds !== merged.timeout_seconds ||
+        (pinsChanged || existing.timeout_seconds !== merged.timeout_seconds ||
           canonicalAuthoritySha256(existing.measure_argv) !==
             canonicalAuthoritySha256(merged.measure_argv ?? null))
       ) {
         violations.push({
           code: "metric_measure_rewritten",
           subject: mid,
-          detail: `Changing measure_argv or timeout_seconds on MetricNode '${mid}' requires an Owner Gate.`,
+          detail: `Changing measure_argv, declared files or timeout_seconds on MetricNode '${mid}' requires an Owner Gate.`,
         });
       }
       if (
@@ -1903,6 +1901,7 @@ export function resolveAcceptanceTreeOwnerGate(
 }
 
 export interface GateEvaluationInput {
+  readonly snapshot_sha256?: string;
   readonly gate_id: string;
   readonly passed: boolean;
   readonly observed_value?: number | null;
@@ -1945,6 +1944,8 @@ export function repeatedBlockedMetrics(
 }
 
 export interface MetricEvaluationInput {
+  readonly snapshot_sha256?: string;
+  readonly measurement_program_digest?: string;
   readonly metric_id: string;
   /** Omit for a derived arithmetic parent. */
   readonly value?: number;
@@ -2266,12 +2267,11 @@ export function evaluateAcceptanceTree(
   const defaultGateCandidateRef =
     topCandidateRef ??
     (metricBatchCandidateRefs.size === 1 ? [...metricBatchCandidateRefs][0]! : null);
-  const basisDigest = acceptanceBasisDigest({
-    goal_id: current.goal_id,
-    gates: current.gates,
-    metrics: current.metrics,
-  });
+  const basisDigest = acceptanceBasisDigest(current);
 
+  // A reused candidate name alone cannot identify the inputs of a new snapshot.
+  const batchPasses = new Set<string>();
+  const sampleKey = (id: string, ref: string, turn?: unknown) => JSON.stringify([id, ref, turn ?? null]);
   const gateMap = new Map<string, GateNode>(current.gates.map((g) => [g.id, g]));
   function retainedRefs(gate: GateNode): string[] {
     if (gate.verified_basis_digest !== basisDigest) return [];
@@ -2315,6 +2315,7 @@ export function evaluateAcceptanceTree(
         : effectivePassed
           ? [...new Set([...priorRefs, gateCandidateRef])].slice(-64)
           : priorRefs.filter((ref) => ref !== gateCandidateRef);
+    if (effectivePassed && gateCandidateRef) batchPasses.add(sampleKey(gid, gateCandidateRef));
     gateMap.set(gid, {
       ...gate,
       verdict: effectivePassed ? "passed" : "failed",
@@ -2339,6 +2340,8 @@ export function evaluateAcceptanceTree(
       matchingGates.length > 0,
       "external_attestations pack_id is not bound to any GateNode",
     );
+    treeRequire(matchingGates.every(g => !g.validation_files),
+      "Use run-tree for pinned gates; bind external attestations separately");
     const passed =
       verified.exit_code === 0 &&
       verified.failed_count === 0 &&
@@ -2349,6 +2352,7 @@ export function evaluateAcceptanceTree(
       const nextVerifiedRefs = passed
         ? [...new Set([...priorRefs, attestedCandidateRef])].slice(-64)
         : priorRefs.filter((ref) => ref !== attestedCandidateRef);
+      if (passed) batchPasses.add(sampleKey(gate.id, attestedCandidateRef));
       gateMap.set(gate.id, {
         ...gate,
         verdict: passed ? "passed" : "failed",
@@ -2368,13 +2372,22 @@ export function evaluateAcceptanceTree(
   const metricMap = new Map<string, MetricNode>(current.metrics.map((m) => [m.id, m]));
   // Only this batch can supply components. Historical bests may belong to different candidates.
   const batch = new Map<string, MetricTrajectoryPoint[]>();
-  const sampleKey = (id: string, ref: string, turn: unknown) => JSON.stringify([id, ref, turn ?? null]);
 
   for (const rawReading of metricReadings) {
     const mr = treeObject(rawReading, "MetricEvaluationInput");
     const mid = nodeId(mr.metric_id, "metric_id");
     const metric = metricMap.get(mid);
     treeRequire(metric !== undefined, "metric_readings references an unknown MetricNode id");
+    // Every accepted point carries the binding forward, including diagnostics
+    // and later entries in this batch. Retention may discard the original best.
+    const program = measurementProgram(mr);
+    const prior = metric.history.at(-1);
+    const previous = prior?.basis_digest === basisDigest ? prior.measurement_program_digest : undefined;
+    const incumbent = metric.ratchet.best_basis_digest === basisDigest && metric.ratchet.best_value !== null;
+    treeRequire(
+      previous === program.measurement_program_digest || (previous === undefined && !incumbent),
+      "Incomparable measurement program. Restore the original evaluator or start a new metric revision.",
+    );
     const candidateRef = boundedText(mr.candidate_ref, "candidate_ref", 160);
     const formula = metric.composition;
     const components = formula?.metric_ids.map((id) => {
@@ -2400,22 +2413,8 @@ export function evaluateAcceptanceTree(
       Number.isSafeInteger(turnIndex) && turnIndex >= 0,
       "turn_index must be a non-negative integer",
     );
-    const variance =
-      mr.relative_variance === undefined || mr.relative_variance === null
-        ? null
-        : Number(mr.relative_variance);
-    treeRequire(
-      variance === null || (Number.isFinite(variance) && variance >= 0),
-      "relative_variance must be non-negative finite or null",
-    );
-    const tokenCost =
-      mr.token_cost === undefined || mr.token_cost === null
-        ? null
-        : Number(mr.token_cost);
-    treeRequire(
-      tokenCost === null || (Number.isFinite(tokenCost) && tokenCost >= 0),
-      "token_cost must be non-negative finite or null",
-    );
+    const variance = optionalMeasurementNumber(mr.relative_variance, "relative_variance");
+    const tokenCost = optionalMeasurementNumber(mr.token_cost, "token_cost");
 
     if (mr.runner_strategy !== undefined && mr.runner_strategy !== null) {
       treeRequire(
@@ -2457,9 +2456,27 @@ export function evaluateAcceptanceTree(
         ? boundedText(mr.recorded_at, "recorded_at", 64)
         : nowIso;
 
+    const observation = {
+      ...program,
+      turn_index: turnIndex,
+      candidate_ref: candidateRef,
+      value: mr.value,
+      relative_variance: variance,
+      runner_strategy: observedStrategy,
+      recorded_at: pointRecordedAt,
+      basis_digest: basisDigest,
+      ...(tokenCost !== null ? { token_cost: tokenCost } : {}),
+    };
+
     let pointStatus: MetricPointStatus;
     let nextRatchet = metric.ratchet;
 
+    for (const gid of requiredGateIds) {
+      if (!metric.snapshot_inputs && !gateMap.get(gid)?.snapshot_inputs) continue;
+      if (!batchPasses.has(sampleKey(gid, candidateRef)) && !failingGateIds.includes(gid)) {
+        failingGateIds.push(gid);
+      }
+    }
     for (const child of components) {
       for (const id of child.failing_gate_ids) if (!failingGateIds.includes(id)) failingGateIds.push(id);
     }
@@ -2517,18 +2534,7 @@ export function evaluateAcceptanceTree(
                 ? pt.value <= metric.theoretical_bound
                 : pt.value >= metric.theoretical_bound)),
         );
-        const previewPt: MetricTrajectoryPoint = {
-          turn_index: turnIndex,
-          candidate_ref: candidateRef,
-          value: mr.value,
-          status: "promoted",
-          relative_variance: variance,
-          runner_strategy: observedStrategy,
-          recorded_at: pointRecordedAt,
-          failing_gate_ids: [],
-          basis_digest: basisDigest,
-          ...(tokenCost !== null ? { token_cost: tokenCost } : {}),
-        };
+        const previewPt: MetricTrajectoryPoint = {...observation, status: "promoted", failing_gate_ids: []};
         const { plateau } = evaluateMetricPlateauForBasis({
           goalId: current.goal_id,
           basisDigest,
@@ -2604,18 +2610,7 @@ export function evaluateAcceptanceTree(
       }
     }
 
-    const point: MetricTrajectoryPoint = {
-      turn_index: turnIndex,
-      candidate_ref: candidateRef,
-      value: mr.value,
-      status: pointStatus,
-      relative_variance: variance,
-      runner_strategy: observedStrategy,
-      recorded_at: pointRecordedAt,
-      failing_gate_ids: failingGateIds,
-      basis_digest: basisDigest,
-      ...(tokenCost !== null ? { token_cost: tokenCost } : {}),
-    };
+    const point: MetricTrajectoryPoint = {...observation, status: pointStatus, failing_gate_ids: failingGateIds};
 
     if (hasComposition) {
       const key = sampleKey(mid, candidateRef, mr.turn_index);
@@ -3259,13 +3254,22 @@ function compareStalledMetricGuidanceEntries(
 export function projectGoalAcceptanceTree(
   head: JsonObject,
   goalId: string,
+  options?: { inspectTree?: boolean },
 ): JsonObject | null {
   const tree = readGoalAcceptanceTree(head, goalId);
   if (tree === null) return null;
   const { owner_goal_ref: _ownerRef, ...publicProjection } = tree;
   const guidance = projectAcceptanceTreeTurnGuidance(tree);
+  // Inspection only. A missing command does not imply an absent tree, and
+  // an unverified verdict alone says nothing about how a gate is evaluated.
+  const missing = options?.inspectTree && !guidance && tree.gates.some(g =>
+    g.id === DEFAULT_CORRECTNESS_GATE && g.added_by === "cold_start" &&
+    g.verdict === "unverified" && g.tier === "default_on" && g.threshold === null &&
+    g.external_pack_id === null && g.sealed_holdout_ref === null && g.check_argv === null
+  );
   return structuredClone({
     ...publicProjection,
+    ...(missing ? {setup_hint: `This tree exists. ${DEFAULT_CORRECTNESS_GATE} has no command. For an authorized automated check, use evolve-tree with update_gates to set check_argv on this gate, then run-tree. Do not bootstrap or append a duplicate.`} : {}),
     ...(guidance !== null ? { turn_guidance: guidance } : {}),
   });
 }

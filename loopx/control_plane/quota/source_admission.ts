@@ -45,7 +45,7 @@ interface QuotaSourceAdmission {
 type AliasScope = Readonly<{ kind: "alias" }>;
 type ExactScope = Readonly<{ kind: "exact_source"; goalRef: ExactGoalRef }>;
 export type QuotaProjectionScope = AliasScope | ExactScope;
-export type QuotaAccountingOwner = AliasScope | Readonly<ExactScope & { admission: QuotaSourceAdmission }>;
+export type QuotaAccountingOwner = Readonly<AliasScope & { publication?: QuotaSourceLock }> | Readonly<ExactScope & { admission: QuotaSourceAdmission }>;
 
 interface ClaimedLock {
   witness: QuotaSourceLock;
@@ -55,7 +55,8 @@ interface ClaimedLock {
 export function quotaAccountingOwnerLocks(
   owner: QuotaAccountingOwner,
 ): readonly Readonly<QuotaSourceLock>[] {
-  return owner.kind === "alias" ? [] : owner.admission.locks;
+  if (owner.kind === "exact_source") return owner.admission.locks;
+  return owner.publication ? [owner.publication] : [];
 }
 
 function sha256(value: string): string {
@@ -168,17 +169,30 @@ export function parseQuotaAccountingOwner(
   {
     goalRefValue,
     sourceAdmissionValue,
+    publicationGuard,
     runtimeRoot,
     goalId,
   }: {
   goalRefValue: unknown;
   sourceAdmissionValue: unknown;
+  publicationGuard?: unknown;
   runtimeRoot: string;
   goalId: string;
   },
 ): QuotaAccountingOwner {
   const hasGoalRef = goalRefValue !== undefined;
   const hasAdmission = sourceAdmissionValue !== undefined;
+  if (publicationGuard !== undefined) {
+    const guard = requireJsonObject(publicationGuard, "legacy publication guard");
+    const path = requireNonEmptyString(guard.registry_path, "publication registry");
+    if (hasGoalRef || hasAdmission || !isAbsolute(path) || resolve(path) !== path) {
+      throw new EffectRuntimeRequestError("invalid legacy quota guard", "quota_source_admission_invalid");
+    }
+    return {
+      kind: "alias",
+      publication: quotaSourceLock(guard, "source_guard", sourceGuardTarget(path, goalId)),
+    };
+  }
   if (!hasGoalRef && !hasAdmission) return { kind: "alias" };
   if (!hasGoalRef || !hasAdmission) {
     throw new EffectRuntimeRequestError(
@@ -266,12 +280,12 @@ export async function withQuotaAccountingOwner<T>(
   owner: QuotaAccountingOwner,
   operation: (indexLockHeld: boolean) => Promise<T>,
 ): Promise<T> {
-  if (owner.kind === "alias") return await operation(false);
-
+  const locks = quotaAccountingOwnerLocks(owner);
+  if (!locks.length) return await operation(false);
   const claims: ClaimedLock[] = [];
   let adopted = false;
   try {
-    for (const witness of owner.admission.locks) {
+    for (const witness of locks) {
       const claim = await claimFileMutationLock(
         witness.target,
         witness.token,
@@ -296,7 +310,7 @@ export async function withQuotaAccountingOwner<T>(
     }
     adopted = true;
     requireCurrentQuotaAccountingOwner(owner);
-    return await operation(true);
+    return await operation(owner.kind === "exact_source");
   } finally {
     for (const entry of claims.reverse()) {
       if (adopted) {

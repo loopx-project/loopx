@@ -184,6 +184,50 @@ def _read(home: Path, automation_id: str, connection: sqlite3.Connection) -> tup
     return source, item, row
 
 
+def observe_thread_heartbeat(thread_id: str) -> dict[str, Any]:
+    """Capture current-thread host facts only. Never expose a saved task body."""
+    try:
+        home = codex_home().resolve()
+        with closing(_connect(codex_automation_database(home))) as connection:
+            ids = [r[0] for r in connection.execute(
+                "SELECT id FROM automations WHERE target_thread_id=? AND kind='heartbeat' "
+                "AND status IS NOT 'DELETED'", (thread_id,),
+            )]
+            # A one-sided install/delete must not be mistaken for an empty thread.
+            manifests = set()
+            root = home / "automations"
+            for directory in root.iterdir() if root.exists() else ():
+                path = directory / "automation.toml"
+                if not path.exists():
+                    continue
+                if directory.is_symlink() or path.is_symlink() or path.stat().st_size > 256_000:
+                    return {"observed": False}
+                item = tomllib.loads(path.read_text(encoding="utf-8"))
+                if (item.get("target_thread_id") == thread_id and item.get("kind") == "heartbeat"
+                        and item.get("status") != "DELETED"):
+                    manifests.add(directory.name)
+            if set(ids) != manifests or len(ids) > 1:
+                return {"observed": False}
+            if not ids:
+                return {"observed": True, "heartbeat": None}
+            _, item, _ = _read(home, ids[0], connection)
+            prompt = item["prompt"]
+            binding = host_bootstrap_binding(prompt) or {}
+            codex = binding.get("codex_app") or binding.get("runtime_profile") == "codex_app_heartbeat"
+            if not binding:
+                binding = bootstrap_binding(prompt) or {}
+                codex = bool(binding)  # The upgrade renderer emits only Codex App loaders.
+            return {"observed": True, "heartbeat": {
+                "id": ids[0], "status": item["status"], "rrule": item["rrule"],
+                "goal_id": binding.get("goal_id"), "agent_id": binding.get("agent_id"),
+                "registry": str(binding.get("registry") or ""),
+                "runtime_root": binding.get("runtime_root"),
+                "codex_app": bool(codex and prompt.startswith(HEARTBEAT_BOOTSTRAP + "\n")),
+            }}
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError):
+        return {"observed": False}
+
+
 def build_plan(*, registry: Path, home: Path | None = None,
                runtime_root: str | None = None, cli_bin: str = "loopx",
                for_install: bool = False) -> dict[str, Any]:

@@ -13,6 +13,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from loopx.control_plane.quota.slot_accounting import (
     build_quota_slot_void_preview_for_decision,
     commit_quota_slot_void,
@@ -162,6 +164,25 @@ def test_same_second_spends_keep_distinct_generated_at_and_void_one_debit(
     assert _ledger(runtime_root)["spent_slots"] == 1
 
 
+def test_distinct_void_receipts_report_the_rolling_ledger_balance(tmp_path: Path) -> None:
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    target = _spend(runtime, agent_id=AGENT_A, slots=2, spent_before=0)
+    _spend(runtime, agent_id=AGENT_B, slots=1, spent_before=2)
+    for effect in ("correction-a", "correction-b"):
+        before = _ledger(runtime)["spent_slots"]
+        args = dict(
+            goal_id=GOAL_ID, voided_run_generated_at=target["generated_at"],
+            before=_decision(AGENT_A, before),
+        )
+        status = {"runtime_root": str(runtime)}
+        preview = build_quota_slot_void_preview_for_decision(status, **args)
+        result = commit_quota_slot_void(status, execute=True, effect_id=effect, source="heartbeat", **args)
+        assert result["ok"] and result["appended"]
+        assert preview["after"]["quota"]["spent_slots"] == result["after"]["spent_slots"] == 1
+        assert _ledger(runtime)["spent_slots"] == 1
+
+
 def test_void_fails_closed_when_historical_spends_share_generated_at(
     tmp_path: Path,
 ) -> None:
@@ -233,6 +254,82 @@ def _inline_spend_row(agent_id: str, slots: int, stamp: str) -> dict[str, Any]:
             "agent_id": agent_id,
         },
     }
+
+
+def _write_spend_history(runs: Path, rows: list[dict[str, Any]]) -> None:
+    with (runs / "index.jsonl").open("w") as index:
+        for i, row in enumerate(rows):
+            artifact = runs / f"historical-{i}.json"
+            artifact.write_text(json.dumps(row))
+            # Only the artifact carries the quantity.
+            entry = {k: v for k, v in row.items() if k != "quota_event"}
+            index.write(json.dumps({**entry, "json_path": str(artifact)}) + "\n")
+
+
+@pytest.mark.parametrize(
+    ("sibling_slots", "exact", "before", "after"),
+    [(0, False, 3, 3), (1, False, 6, 4), (0, True, 3, 3), (1, True, 4, 4)],
+)
+def test_repeat_void_matches_only_contributing_spends_at_the_same_instant(
+    tmp_path: Path, sibling_slots: int, exact: bool, before: int, after: int,
+) -> None:
+    runs = tmp_path / "goals" / GOAL_ID / "runs"
+    runs.mkdir(parents=True)
+    at = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=5)
+    stamp = at.isoformat()
+    sibling = at.astimezone(timezone(timedelta(hours=8))).isoformat()
+    prior = stamp if exact else stamp.replace("+00:00", "Z")
+    rows = [
+        _inline_spend_row(AGENT_A, 2, stamp),
+        _inline_spend_row(AGENT_B, 3, (at + timedelta(seconds=1)).isoformat()),
+        _inline_spend_row(AGENT_B, sibling_slots, sibling),
+        {
+            "goal_id": GOAL_ID, "generated_at": (at + timedelta(seconds=2)).isoformat(),
+            "classification": "quota_slot_voided",
+            "quota_event": {"event_type": "quota_slot_voided", "voided_run_generated_at": prior, "slots": 2},
+        },
+    ]
+    _write_spend_history(runs, rows)
+
+    balance = _ledger(tmp_path)["spent_slots"]
+    assert balance == before
+    status = {"runtime_root": str(tmp_path)}
+    args = dict(goal_id=GOAL_ID, voided_run_generated_at=stamp, before=_decision(AGENT_A, balance))
+    preview = build_quota_slot_void_preview_for_decision(status, **args)
+    written = commit_quota_slot_void(status, execute=True, effect_id="correction", source="heartbeat", **args)
+    assert preview["ok"] and written["ok"] and written["appended"]
+    assert (preview["after"]["quota"]["spent_slots"], written["after"]["spent_slots"],
+            _ledger(tmp_path)["spent_slots"]) == (after, after, after)
+
+
+@pytest.mark.parametrize("peer_slots", [0, 1])
+def test_void_zero_target_never_offsets_another_spend(tmp_path: Path, peer_slots: int) -> None:
+    runs = tmp_path / "goals" / GOAL_ID / "runs"
+    runs.mkdir(parents=True)
+    at = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=5)
+    stamp = at.isoformat()
+    peer = at.astimezone(timezone(timedelta(hours=8))).isoformat()
+    index = runs / "index.jsonl"
+    rows = [
+        _inline_spend_row(AGENT_A, 0, stamp),
+        _inline_spend_row(AGENT_B, peer_slots, peer),
+        _inline_spend_row(AGENT_B, 3, (at + timedelta(seconds=1)).isoformat()),
+    ]
+    _write_spend_history(runs, rows)
+    before = _ledger(tmp_path)["spent_slots"]
+    assert before == 3 + peer_slots
+    status = {"runtime_root": str(tmp_path)}
+    args = dict(goal_id=GOAL_ID, voided_run_generated_at=stamp, before=_decision(AGENT_A, before))
+    preview = build_quota_slot_void_preview_for_decision(status, **args)
+    command = dict(execute=True, effect_id="zero-target", source="heartbeat", **args)
+    written = commit_quota_slot_void(status, **command)
+    saved = index.read_bytes()
+    replay = commit_quota_slot_void(status, **command)
+    assert written["appended"] and replay["idempotent_replay"] and not replay["appended"]
+    assert index.read_bytes() == saved
+    assert _ledger(tmp_path)["spent_slots"] == before
+    assert preview["after"]["quota"]["spent_slots"] == written["after"]["spent_slots"] == before
+    assert preview["slots"] == written["quota_event"]["slots"] == replay["slots"] == 0
 
 
 def test_void_fails_closed_for_pathless_inline_spends_sharing_generated_at(

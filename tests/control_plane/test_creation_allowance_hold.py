@@ -236,11 +236,11 @@ def test_quota_drop_after_acceptance_keeps_same_turn_queued_until_fresh_admissio
 def test_goal_wide_run_cannot_admit_another_todo_for_saved_creation(
     environment, cart_host, consumption, monkeypatch, provider
 ):
-    from loopx.control_plane.quota import live_decision
+    from loopx.cli_commands import turn_decision
     environment[0](provider)
     _, _, controller, _, _, _ = cart_host
     _, _, saved, before = paused_request(cart_host, consumption)
-    build = live_decision.build_live_quota_should_run_decision
+    build = turn_decision.live_turn_quota
 
     def different_selected_todo(*args, **kwargs):
         decision = build(*args, **kwargs)
@@ -248,7 +248,7 @@ def test_goal_wide_run_cannot_admit_another_todo_for_saved_creation(
         decision["selected_todo"]["todo_id"] = "todo_independent_work"
         return decision
 
-    monkeypatch.setattr(live_decision, "build_live_quota_should_run_decision", different_selected_todo)
+    monkeypatch.setattr(turn_decision, "live_turn_quota", different_selected_todo)
     quota(controller, 1)
     count = len(consumption[0])
     controller.turn_release_wakeup.notify()

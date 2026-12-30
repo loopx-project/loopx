@@ -35,6 +35,7 @@ from loopx.control_plane.testing.release_commit_qualification import (  # noqa: 
     EXACT_RELEASE_CHECK_RECEIPT_SCHEMA_VERSION,
     EXPECTED_RESULT_SCHEMA_BY_QUALIFICATION,
     collect_release_source_identity,
+    release_input_delta,
     validate_release_verify_tree,
 )
 from loopx.control_plane.testing.release_metadata import (  # noqa: E402
@@ -479,10 +480,15 @@ def shard_selection_fingerprint(
     extra_pytest_args: Sequence[str],
 ) -> str:
     """Bind resume to the worker command, search path and frozen partition inputs."""
+    from scripts.qualify_release_verify_tree import release_toolchain
+
     return _canonical_sha256(
         {
             # Keep the launch path: different virtualenvs can symlink the same interpreter.
             "python": str(python_bin),
+            "toolchain": release_toolchain(tool_path, [
+                Path(__file__), REPO_ROOT / "scripts/ci/release_pytest.py",
+            ]),
             "path": tool_path,
             "shards": shards,
             "split_algorithm": split_algorithm,
@@ -819,6 +825,59 @@ def run_preflight(
     return receipt
 
 
+def _ancestor_shards(
+    *, output_dir: Path, repo_root: Path, source: Mapping[str, Any], shards: int,
+    selection_fingerprint: str, python_bin: Path, tool_path: str, runtime_stopper: Any,
+) -> dict[int, tuple[dict[str, Any], str]]:
+    """Keep original provenance. Recollect once to locate affected test ordinals."""
+    reusable: dict[int, tuple[dict[str, Any], str]] = {}
+    changes: dict[str, frozenset[str] | None] = {}
+    collection = None
+    for group in range(1, shards + 1):
+        try:
+            row = read_release_json(output_dir / f"pytest-shard-{group}-process-summary.json")
+        except (OSError, ValueError):
+            continue
+        if (not isinstance(row, dict) or row.get("selection_fingerprint") != selection_fingerprint
+                or row.get("exit_code") != 0 or row.get("groups") != shards):
+            continue
+        prior = row.get("source")
+        if not isinstance(prior, dict) or prior == source:
+            continue
+        key = _canonical_sha256(prior)
+        if key not in changes:
+            changes[key] = release_input_delta(repo_root, source, prior)
+        delta = changes[key]
+        part = row.get("partition")
+        digest = row.get("partition_digest")
+        if delta is None or not isinstance(part, dict) or not isinstance(digest, str):
+            continue
+        if delta:
+            if collection is None:
+                with _PytestNamespace("lxq-collect-", keep_failed=False) as attempt:
+                    try:
+                        result = subprocess.run(
+                            [*attempt.command(python_bin), "--collect-only"], cwd=repo_root,
+                            env=_isolated_env(attempt.root, repo_root=repo_root, tool_path=tool_path),
+                            stdout=subprocess.DEVNULL, check=False,
+                        )
+                        if result.returncode:
+                            raise RuntimeError("cannot verify the release test collection")
+                        nodes = json.loads((attempt.root / "partition.json").read_bytes())
+                    finally:
+                        attempt.shutdown(runtime_stopper)
+                collection = hashlib.sha256(json.dumps(nodes).encode()).hexdigest()
+                modules = [node.partition("::")[0] for node in nodes]
+                present = set(modules)
+            if (part.get("collection_sha256") != collection or not delta <= present
+                    or part.get("size") != len(modules) or not isinstance(part.get("completed"), list)
+                    or any(type(n) is not int or not 0 <= n < len(modules) or modules[n] in delta
+                           for n in part["completed"])):
+                continue
+        reusable[group] = prior, digest
+    return reusable
+
+
 def _run_shard(
     *,
     group: int,
@@ -836,6 +895,7 @@ def _run_shard(
     keep_failed_namespaces: bool,
     runtime_stopper: Any,
     resume: bool,
+    ancestor: tuple[dict[str, Any], str] | None = None,
 ) -> tuple[dict[str, Any], bytes | None]:
     name = f"pytest-shard-{group}"
     summary_path = output_dir / f"{name}-process-summary.json"
@@ -843,10 +903,10 @@ def _run_shard(
     timing_cache = output_dir / f"{name}-durations.json"
     if resume:
         cached = _reusable_shard(
-            summary_path, xml_path, expected_source=source, group=group, groups=shards,
+            summary_path, xml_path, expected_source=ancestor[0] if ancestor else source, group=group, groups=shards,
             selection_fingerprint=selection_fingerprint,
         )
-        if cached is not None:
+        if cached is not None and (ancestor is None or cached["partition_digest"] == ancestor[1]):
             if not store_durations:
                 return cached, None
             # Only reuse measurements from this exact successful attempt.
@@ -984,25 +1044,29 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--python", type=Path, default=Path(sys.executable))
     parser.add_argument(
         "--shards", type=int,
-        help="Fix the partition count for retries. Defaults to one wave within the worker limit.",
+        help="Fix the partition count for retries. Defaults to the previous matching layout or one fresh wave.",
     )
     parser.add_argument(
         "--max-workers", type=int,
         help="Limit simultaneous pytest processes. The default respects the macOS performance-core limit "
              "even with --shards. Set both options to override it.",
     )
-    parser.add_argument("--preflight-since", type=str, default=None)
-    parser.add_argument("--only-preflight", action="store_true")
+    parser.add_argument("--preflight-since", metavar="REF",
+                        help="Run changed-path diagnostics only. Use --finalize to continue to full qualification.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--only-preflight", action="store_true")
+    mode.add_argument("--finalize", action="store_true",
+                      help="Run full qualification on the frozen candidate after any requested preflight.")
     parser.add_argument("--verify-tree-repo", type=Path,
                         help="Run the full offline release profile from this trusted, clean Git checkout.")
     parser.add_argument("--verify-tree-revision", help="Required with --verify-tree-repo. Supply the reviewed full commit SHA.")
     parser.add_argument("--verify-tree-diagnostics-dir", type=Path,
                         help="New private directory outside both checkouts and the receipt directory. "
                              "Retain only the last 64 KiB of a failed pack's output locally.")
-    parser.add_argument("--only-verify-tree", action="store_true",
+    mode.add_argument("--only-verify-tree", action="store_true",
                         help="Write only the required VerifyTree release receipt, without running pytest shards.")
-    parser.add_argument("--resume", action="store_true",
-                        help="Resume matching successful pytest shards and complete offline VerifyTree packs.")
+    parser.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True,
+                        help="Reuse verified shards and whole packs by default. --no-resume forces fresh execution.")
     parser.add_argument("--durations-path", type=Path, default=None)
     parser.add_argument("--durations-out", type=Path, default=None)
     parser.add_argument("--no-pytest-split", action="store_true")
@@ -1041,19 +1105,30 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
     # A full retry supersedes its aggregate even if preparation or preflight fails.
     # Keep individual shard evidence for validated resume and standalone checks.
     pytest_receipt = output_dir / "receipt-pytest.json"
-    full_run = not args.only_preflight and not args.only_verify_tree
-    if full_run:
+    full_run = not args.only_verify_tree and (args.preflight_since is None or args.finalize)
+    if not args.only_verify_tree and not args.only_preflight:
         pytest_receipt.unlink(missing_ok=True)
     receipt_path = output_dir / "receipt-verify-tree.json"
+    previous = None
     reviewed_revision = args.verify_tree_revision or ""
     if (args.only_verify_tree or args.verify_tree_repo or args.verify_tree_revision is not None
             or args.verify_tree_diagnostics_dir):
+        if args.resume and not receipt_path.is_symlink() and receipt_path.is_file():
+            try:
+                previous = read_release_json(receipt_path)
+            except (OSError, ValueError, RecursionError):
+                pass
         # Even an omitted release pin must invalidate an older success.
         receipt_path.unlink(missing_ok=True)
         if not args.verify_tree_repo or not reviewed_revision:
             parser.error("VerifyTree requires --verify-tree-repo and a reviewed --verify-tree-revision")
-    if args.verify_tree_repo and args.only_preflight:
-        parser.error("--only-preflight cannot qualify release packs")
+    if args.preflight_since is not None:
+        if not args.preflight_since.strip():
+            parser.error("--preflight-since requires a nonempty revision")
+        if args.only_verify_tree:
+            parser.error("--only-verify-tree cannot run a pytest preflight")
+        if args.verify_tree_repo and not args.finalize:
+            parser.error("Use --finalize to qualify release packs after --preflight-since")
     if args.only_preflight and not args.preflight_since:
         parser.error("--only-preflight requires --preflight-since")
     # Hashing arbitrary argv cannot freeze response files, external ini
@@ -1089,6 +1164,14 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
         if checked["candidate"] != source["git_commit"]:
             parser.error("release checkout changed during qualification")
 
+    if full_run and (repo_root / "loopx/control_plane/oar/session_host_server.ts").is_file():
+        # The tool and the product may be separate checkouts. Chat installs
+        # dashboard dependencies only, while Turn tests use the root adapter.
+        from loopx.hosts.oar_client import oar_dependency
+
+        _, error = oar_dependency(checkout=repo_root)
+        if error:
+            raise RuntimeError(error)
     check_branch()
     if args.ensure_chat_bundle or (full_run and _packages_chat_bundle(repo_root)):
         _ensure_chat_bundle(
@@ -1100,6 +1183,26 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
         post_bundle_source = _require_clean_source(repo_root)
         if post_bundle_source != source:
             raise RuntimeError("candidate source changed while ensuring chat bundle")
+    stopper = None if args.only_verify_tree else _load_runtime_stopper(repo_root)
+
+    if args.preflight_since:
+        preflight = run_preflight(
+            repo_root=repo_root,
+            output_dir=output_dir,
+            python_bin=python_bin,
+            tool_path=tool_path,
+            git_ref=args.preflight_since,
+            keep_failed_namespaces=not args.no_keep_failed_namespaces,
+            runtime_stopper=stopper,
+        )
+        if preflight["exit_code"] == 0:
+            if _require_clean_source(repo_root) != source:
+                raise RuntimeError("candidate source changed during preflight")
+            check_branch()
+        if preflight["exit_code"] != 0 or not full_run:
+            print(json.dumps({"source": source, "preflight": preflight, "diagnostic_only": True}, indent=2))
+            return int(preflight["exit_code"])
+
     (output_dir / "source-identity.json").write_text(
         json.dumps(source, indent=2) + "\n", encoding="utf-8"
     )
@@ -1121,20 +1224,21 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
                         raise ValueError("Keep VerifyTree diagnostics outside both checkouts and release receipts")
                 except (OSError, RuntimeError):
                     raise ValueError("Cannot verify private VerifyTree diagnostics directory") from None
-            summary = run_release_verify_tree(
+            summary, retained = run_release_verify_tree(
                 core=repo_root, source=source, pack_repo=args.verify_tree_repo,
                 expected_revision=reviewed_revision, diagnostics=diagnostics,
-                output_dir=output_dir, resume=args.resume,
+                output_dir=output_dir, resume=args.resume, previous=previous,
             )
             digest = _canonical_sha256(summary)
-            issues = validate_release_verify_tree(summary, commit=source["git_commit"], digest=digest)
+            origin = retained["source"] if retained else source
+            issues = validate_release_verify_tree(summary, commit=origin["git_commit"], digest=digest)
             if issues:
                 raise ValueError("incomplete VerifyTree release evidence")
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
             return 1
         check_branch()
-        evidence = {
+        evidence = retained or {
             "schema_version": EXACT_RELEASE_CHECK_RECEIPT_SCHEMA_VERSION,
             "source": source, "status": "passed",
             "result_schema_version": EXPECTED_RESULT_SCHEMA_BY_QUALIFICATION["verify_tree"],
@@ -1147,24 +1251,6 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
         if args.only_verify_tree:
             print(json.dumps(evidence, indent=2))
             return 0
-    stopper = _load_runtime_stopper(repo_root)
-
-    if args.preflight_since:
-        preflight = run_preflight(
-            repo_root=repo_root,
-            output_dir=output_dir,
-            python_bin=python_bin,
-            tool_path=tool_path,
-            git_ref=args.preflight_since,
-            keep_failed_namespaces=not args.no_keep_failed_namespaces,
-            runtime_stopper=stopper,
-        )
-        if args.only_preflight and preflight["exit_code"] == 0:
-            check_branch()
-        if preflight["exit_code"] != 0 or args.only_preflight:
-            print(json.dumps({"source": source, "preflight": preflight}, indent=2))
-            return int(preflight["exit_code"])
-
     started = time.perf_counter()
     results: list[dict[str, Any]] = []
     measurements: dict[int, tuple[bool, bytes]] = {}
@@ -1175,14 +1261,41 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
             repo_root, args.durations_path.expanduser() if args.durations_path else None,
             store_durations=store_durations,
         )
-    selection_fp = shard_selection_fingerprint(
-        python_bin=python_bin,
-        tool_path=tool_path,
-        shards=shards,
-        split_algorithm=split_algorithm,
-        seed=seed,
-        extra_pytest_args=args.pytest_arg,
-    )
+
+    def fingerprint(groups: int) -> str:
+        return shard_selection_fingerprint(
+            python_bin=python_bin,
+            tool_path=tool_path,
+            shards=groups,
+            split_algorithm=split_algorithm,
+            seed=seed,
+            extra_pytest_args=args.pytest_arg,
+        )
+
+    # A different venv can symlink this executable and load different packages.
+    resume_shards = args.resume and python_bin == Path(sys.executable)
+    if resume_shards and args.shards is None:
+        # A previous wave may have stopped before publishing its aggregate.
+        # Use a matching worker only to size the grid. _run_shard still checks
+        # every report and timing cache before skipping any work.
+        for group in range(1, _MAX_DEFAULT_SHARDS + 1):
+            try:
+                row = read_release_json(output_dir / f"pytest-shard-{group}-process-summary.json")
+            except (OSError, ValueError):
+                continue
+            if not isinstance(row, dict) or row.get("source") != source or row.get("exit_code") != 0:
+                continue
+            previous = row.get("groups")
+            if type(previous) is int and group <= previous <= _MAX_DEFAULT_SHARDS:
+                if previous != shards and row.get("selection_fingerprint") == fingerprint(previous):
+                    shards, workers = previous, min(previous, workers)
+                break
+    selection_fp = fingerprint(shards)
+    ancestors = _ancestor_shards(
+        output_dir=output_dir, repo_root=repo_root, source=source, shards=shards,
+        selection_fingerprint=selection_fp, python_bin=python_bin, tool_path=tool_path,
+        runtime_stopper=stopper,
+    ) if resume_shards else {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {
             pool.submit(
@@ -1201,7 +1314,7 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
                 extra_pytest_args=args.pytest_arg,
                 keep_failed_namespaces=not args.no_keep_failed_namespaces,
                 runtime_stopper=stopper,
-                resume=args.resume,
+                resume=resume_shards, ancestor=ancestors.get(group),
             ): group
             for group in range(1, shards + 1)
         }
@@ -1215,11 +1328,13 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
     if final_source != source:
         raise RuntimeError("candidate source changed during qualification")
 
+    if fingerprint(shards) != selection_fp:
+        raise RuntimeError("release tools changed during qualification")
     counts, all_ok = _reduce_shards(output_dir, results)
     if all_ok and not _complete_partition(results):
         print(
             "Pytest partition is incomplete, overlaps or disagrees with JUnit cases. "
-            "Check shard reports and rerun without --resume if collection changed.",
+            "Check shard reports and rerun with --no-resume if collection changed.",
             file=sys.stderr,
         )
         all_ok = False

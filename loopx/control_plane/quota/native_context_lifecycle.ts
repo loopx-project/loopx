@@ -49,6 +49,22 @@ function cleanBoundedStrings(value: unknown, maxItems = 16, maxChars = 256): str
   return out;
 }
 
+// Preserve whole facts. Never present a sliced obligation as the full requirement.
+function boundedReceipt(text: string, limit: number, fold: JsonObject): string {
+  if (text.length <= limit) return text;
+  let suffix = "...[truncated]";
+  for (const field of ["open_obligations", "failure_facts"]) {
+    const facts = fold["preserved_" + field];
+    if (!Array.isArray(facts) || !facts.length) continue;
+    const line = facts.every(item => typeof item === "string") ? `\n${field}: ${JSON.stringify(facts)}` : "";
+    // Reserve room for a receipt prefix and an explicit notice for the other field.
+    suffix += line && suffix.length + line.length <= limit - 160
+      ? line : `\n${field}: [${facts.length} omitted; consult canonical state]`;
+  }
+  const prefix = text.slice(0, limit - suffix.length).replace(/[\uD800-\uDBFF]$/, "");
+  return prefix.trimEnd() + suffix;
+}
+
 function buildCompactionFoldHandoff(
   rawFolds: unknown,
   sourceEpoch: unknown,
@@ -57,7 +73,7 @@ function buildCompactionFoldHandoff(
 ): JsonObject | null {
   const foldsObj = jsonObject(rawFolds);
   if (!foldsObj) return null;
-  const verified: JsonObject[] = [];
+  const verified: {replayKey: string; fold: JsonObject; rawText: string}[] = [];
   const coveredTokens: string[] = [];
   for (const [replayKey, rawValue] of Object.entries(foldsObj)) {
     const fold = jsonObject(rawValue);
@@ -65,34 +81,36 @@ function buildCompactionFoldHandoff(
     const rawText = typeof fold.replacement_text === "string" ? fold.replacement_text.trim() : "";
     if (!rawText) continue;
     coveredTokens.push(foldDeliveryToken(replayKey, fold));
-    const boundedText = rawText.length > MAX_COMPACTION_HANDOFF_ENTRY_CHARS
-      ? `${rawText.slice(0, MAX_COMPACTION_HANDOFF_ENTRY_CHARS - 16).trimEnd()}...[truncated]`
-      : rawText;
-    verified.push({
-      replay_key: replayKey,
-      todo_id: typeof fold.todo_id === "string" ? fold.todo_id : null,
-      turn_instance_id: typeof fold.turn_instance_id === "string" ? fold.turn_instance_id : null,
-      completion_receipt_id: typeof fold.completion_receipt_id === "string" ? fold.completion_receipt_id : null,
-      replacement_text: boundedText,
-      preserved_failure_facts: cleanBoundedStrings(fold.preserved_failure_facts),
-      preserved_open_obligations: cleanBoundedStrings(fold.preserved_open_obligations),
-    });
+    verified.push({replayKey, fold, rawText});
   }
-  if (verified.length === 0) return null;
-  const retained = verified.slice(-MAX_COMPACTION_HANDOFF_FOLDS);
+  if (!verified.length) return null;
+  const selected = verified.slice(-MAX_COMPACTION_HANDOFF_FOLDS);
+  const retained = selected.map(({replayKey, fold, rawText}) => ({
+    replay_key: replayKey,
+    todo_id: typeof fold.todo_id === "string" ? fold.todo_id : null,
+    turn_instance_id: typeof fold.turn_instance_id === "string" ? fold.turn_instance_id : null,
+    completion_receipt_id: typeof fold.completion_receipt_id === "string" ? fold.completion_receipt_id : null,
+    replacement_text: boundedReceipt(rawText, MAX_COMPACTION_HANDOFF_ENTRY_CHARS, fold),
+    preserved_failure_facts: cleanBoundedStrings(fold.preserved_failure_facts),
+    preserved_open_obligations: cleanBoundedStrings(fold.preserved_open_obligations),
+  }));
   const srcEpochStr = typeof sourceEpoch === "string" && sourceEpoch ? sourceEpoch : null;
   const header = srcEpochStr && srcEpochStr !== targetEpoch
     ? `LoopX verified Todo semantic-unit fold handoff across compaction (${srcEpochStr} -> ${targetEpoch}):`
     : `LoopX verified Todo semantic-unit fold handoff across compaction (${targetEpoch}):`;
-  const parts = [header];
-  for (const entry of retained) {
-    parts.push(String(entry.replacement_text));
-  }
-  let combined = parts.join("\n\n");
-  if (combined.length > MAX_COMPACTION_HANDOFF_TOTAL_CHARS) {
-    const suffix = "\n...[bounded handoff]";
-    combined = `${combined.slice(0, MAX_COMPACTION_HANDOFF_TOTAL_CHARS - suffix.length).trimEnd()}${suffix}`;
-  }
+  // covered_tokens suppresses replay (including evictions). Only folds are presented.
+  const omitted = verified.length - retained.length;
+  const heading = header.length <= 512 ? header : "LoopX verified Todo fold handoff across compaction:";
+  const title = omitted ? `${heading} [${omitted} earlier receipts omitted]` : heading;
+  const budget = MAX_COMPACTION_HANDOFF_TOTAL_CHARS - title.length - 2 * retained.length;
+  const fits = retained.reduce((n, row) => n + row.replacement_text.length, 0) <= budget;
+  const share = Math.floor(budget / retained.length);
+  const parts = retained.map(({replacement_text}, i) => {
+    if (fits || replacement_text.length <= share) return replacement_text;
+    const {rawText, fold} = selected[i];
+    return boundedReceipt(rawText, share, fold);
+  });
+  const combined = [title, ...parts].join("\n\n");
   return {
     schema_version: COMPACTION_FOLD_HANDOFF_SCHEMA,
     source_epoch: srcEpochStr,

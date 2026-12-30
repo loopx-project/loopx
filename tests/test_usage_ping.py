@@ -803,7 +803,7 @@ def test_actual_pr_readiness_cli_keeps_exit_code_and_projects_only_typed_facts(i
     usage_ping.control('enable')
     requests = []
     monkeypatch.setattr(usage_ping, '_detach', requests.append)
-    code = main(['--registry', str(registry), 'pr-review', '--goal-id', 'review-goal', '--fixture', str(fixture), '--check-merge-readiness', '4110@' + 'a' * 40, '--format', 'json'])
+    code = main(['--registry', str(registry), 'pr-review', '--goal-id', 'review-goal', '--fixture', str(fixture), '--self-merge-authorization', 'unknown', '--check-merge-readiness', '4110@' + 'a' * 40, '--format', 'json'])
     payload = json.loads(capsys.readouterr().out)
     assert code == 1 and payload['ok'] and not payload['ready'], payload
     observation = next(row for row in requests if row['action'] == 'observe')

@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 
+import { runWithSharedFixture } from "./shard.mjs";
 import { runCodexAttached } from "./codex-attached.mjs";
 import { outputDir } from "./fixture.mjs";
 import { openWorkspacePage } from "./scenario-context.mjs";
@@ -24,8 +25,9 @@ function runningSession(goalId, mode) {
 
 export const attachedHostFollowUpScenario = {
   id: "attached-host-follow-up",
-  async run({ browser, collectCoverage, url }) {
-    await runCodexAttached(browser);
+  run: runWithSharedFixture,
+  runFixture: runCodexAttached,
+  async runWorkspace({ browser, collectCoverage, url }) {
     const heldStreams = [];
     const posts = [];
     const context = await openWorkspacePage(browser, url, {

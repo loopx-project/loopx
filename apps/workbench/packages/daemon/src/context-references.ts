@@ -5,6 +5,9 @@ import { HttpError } from './errors.js';
 import { listProjectDirectories } from './project-directories.js';
 import { ContextHistory, integer, shellArgument, type HistorySnapshot } from './context-history.js';
 import type { ChainSegment } from './handover.js';
+import type { ChildTaskReport } from './events.js';
+import { admittedBindings } from './worker-session-bindings.js';
+import { autoShortEvidence } from './worker-session-auto-short.js';
 import type { Store } from './store.js';
 import type { ThreadManager } from './threads.js';
 import type { LoopxBinding } from './adapters/loopx/binding.js';
@@ -363,6 +366,101 @@ export class ContextReferences {
     };
   }
 
+  workerSessionReader?: (owner: string, goalId: string, input: Record<string, unknown>) => WorkerSessionRetrievalResponse;
+
+  /** Automatic reads never widen a direct edge through reference grants or fork-family merging. */
+  autoShortRetrieval(owner: string, binding: LoopxBinding, question: string, report?: ChildTaskReport): string[] {
+    try {
+      const { goalId, goalInstanceId } = binding;
+      const current = this.manager.loopx?.binding(owner);
+      if (!question.trim() || !goalInstanceId || binding.goalMissing ||
+          (binding.basis !== 'workbench' && binding.basis !== 'core') ||
+          !this.isSessionRetrievalEnabled() || this.sessionRetrievalPromptMode() !== 'auto_short' ||
+          !current || current.goalMissing || current.goalId !== goalId || current.goalInstanceId !== goalInstanceId ||
+          current.basis !== binding.basis) return [];
+      if (report) {
+        const item = report.items.find(i => i.status === 'completed' || i.status === 'idle');
+        const read = this.workerSessionReader;
+        if (!read || !item?.threadId || item.threadId === owner) return [];
+        const scope = { goalId, parentThreadId: owner, goalInstanceId };
+        if (!queryScopedStewardChildren(this.store.db, scope).taskIds.has(item.taskId)) return [];
+        const task = this.store.db.prepare(`SELECT t.last_turn_id FROM steward_tasks t
+          JOIN steward_task_supervision s ON s.task_id=t.id
+          WHERE t.id=? AND t.thread_id=? AND t.status='idle'
+            AND s.review_status='pending_verification' AND s.last_reviewed_turn_id=t.last_turn_id`)
+          .get(item.taskId, item.threadId) as { last_turn_id: string | null } | undefined;
+        if (!task?.last_turn_id) return [];
+        const rows = admittedBindings(this.store, item.threadId, undefined,
+          { goalId, parent: owner, lifetime: goalInstanceId }, { requestId: item.taskId, turnId: task.last_turn_id });
+        if (rows.length !== 1 || rows[0].request_id !== item.taskId) return [];
+        return autoShortEvidence(question, 'workers', opaqueSessionRef(item.threadId),
+          input => read(owner, goalId, { ...input, requestId: item.taskId, bindingRef: rows[0].binding_ref }));
+      }
+
+      const thread = this.store.getThread(owner);
+      if (!thread) return [];
+      const previous = thread.forkedFrom;
+      let id = owner;
+      let maxSeq: number;
+      if (previous && previous !== owner && !this.store.db.prepare(
+        "SELECT 1 FROM events WHERE thread_id=? AND type='turn.started' LIMIT 1").get(owner)) {
+        const source = this.manager.loopx?.binding(previous);
+        if (!source || source.goalMissing || source.goalId !== goalId || source.goalInstanceId !== goalInstanceId ||
+            (source.basis !== 'workbench' && source.basis !== 'core')) return [];
+        const ceiling = this.forkCeiling(owner, previous);
+        if (!ceiling) return [];
+        maxSeq = ceiling;
+        id = previous;
+      } else {
+        if (!this.repeatedFailure(owner)) return [];
+        maxSeq = this.store.history.latest(owner);
+      }
+      const sessionRef = opaqueSessionRef(id);
+      const target: WorkerSessionBindingTarget = {
+        targetAgentId: id, targetName: id, threadId: id, sessionRef,
+        role: id === owner ? 'self' : 'handover_ancestor', hostObservedState: this.store.getThread(id)?.status ?? 'idle',
+        requestIds: [], todoIds: [], maxSeq,
+      };
+      return autoShortEvidence(question, 'handover', sessionRef,
+        input => this.readScopedSession(owner, parseSessionRetrievalInput(input), [target]));
+    } catch {
+      // Missing optional ledgers or unavailable history must not block a normal turn.
+      return [];
+    }
+  }
+
+  /** Reuse the same creation boundary for the ordinary fork anchor and the optional evidence. */
+  forkCeiling(owner: string, previous: string): number | undefined {
+    const edge = this.store.db.prepare(`SELECT data->>'$.forkedFrom' AS source, data->>'$.sourceUpperSeq' AS ceiling
+      FROM events WHERE thread_id=? AND type='thread.updated' AND turn_id IS NULL
+        AND data->>'$.forkedFrom' IS NOT NULL ORDER BY seq LIMIT 1`).get(owner);
+    if (edge?.source !== previous || edge.ceiling == null) return undefined;
+    const ceiling = edge.ceiling;
+    if (typeof ceiling !== 'number' || !Number.isSafeInteger(ceiling) || ceiling < 0 ||
+        this.store.history.latest(previous) < ceiling || this.store.db.prepare(
+          "SELECT 1 FROM events WHERE thread_id=? AND seq>? AND type='thread.historyChanged' LIMIT 1"
+        ).get(previous, ceiling)) return 0;
+    return ceiling;
+  }
+
+  private repeatedFailure(owner: string): boolean {
+    return Boolean(this.store.db.prepare(`WITH tail AS (
+      SELECT seq, turn_id, type, CASE WHEN type IN ('tool.start','tool.end','turn.error') THEN data END AS data
+      FROM events WHERE thread_id=? ORDER BY seq DESC LIMIT 256
+    ), recent AS (
+      SELECT turn_id FROM tail WHERE turn_id IS NOT NULL GROUP BY turn_id ORDER BY MAX(seq) DESC LIMIT 2
+    ), failures AS (
+      SELECT e.turn_id, e.type,
+        COALESCE(e.data->>'$.tool', e.data->>'$.name', s.data->>'$.tool', s.data->>'$.name', s.data->>'$.kind') AS tool,
+        COALESCE(e.data->>'$.exitCode', e.data->>'$.exit_code', e.data->>'$.code') AS code
+      FROM tail e JOIN recent r ON r.turn_id=e.turn_id
+      LEFT JOIN tail s ON e.type='tool.end' AND s.turn_id=e.turn_id
+        AND s.type='tool.start' AND s.seq<e.seq AND s.data->>'$.id'=e.data->>'$.id'
+      WHERE ${FAILED_EVENT_SQL}
+    ) SELECT 1 FROM failures WHERE (type='tool.end' AND trim(tool)!='') OR (type='turn.error' AND code IS NOT NULL)
+      GROUP BY type, tool, code HAVING COUNT(DISTINCT turn_id)=2 LIMIT 1`).get(owner));
+  }
+
   private getSessionRetrieval(): WorkerSessionRetrieval {
     if (!this.isSessionRetrievalEnabled()) {
       return this.disabledSessionRetrieval;
@@ -467,6 +565,11 @@ export class ContextReferences {
         ? [...targetMap.values()]
         : nonSelfTargets;
 
+    return this.readScopedSession(owner, parsed, candidateTargets, peerGoal);
+  }
+
+  private readScopedSession(owner: string, parsed: ReturnType<typeof parseSessionRetrievalInput>,
+    candidateTargets: WorkerSessionBindingTarget[], peerGoal?: string) {
     const resolved = resolveScopedSessionTargets(
       candidateTargets,
       parsed,
