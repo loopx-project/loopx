@@ -179,16 +179,11 @@ def _attach_goal_observations(
 ) -> None:
     attach_goal_acceptance_observations(payload, history=history)
     attach_goal_artifact_lifecycle_projections(payload, history=history)
-    # Bind the displayed title to its registry snapshot, outside quota history.
-    goal_id = payload["goal_filter"]
-    if not goal_id:
-        return
-    member = next((goal for goal in registry_members if goal.get("id") == goal_id), None)
-    if member is None:
-        return
+    # Workspace and scoped reads must pair titles with the same registry snapshot.
+    instances = {goal["id"]: goal.get("goal_instance_id") for goal in registry_members if goal.get("id")}
     for row in payload["run_history"]["goals"]:
-        if row.get("id") == goal_id and row.get("registry_member") is True:
-            row["goal_instance_id"] = member.get("goal_instance_id")
+        if row.get("registry_member") is True and row.get("id") in instances:
+            row["goal_instance_id"] = instances[row["id"]]
 
 
 def collect_status(

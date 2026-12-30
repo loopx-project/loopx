@@ -929,7 +929,10 @@ test('a Goal directory and its threads can change instances in either order', as
     }
     assert.equal(sidebarReceiver(b)?.sessionId, b.id);
     assert.equal(alignSidebarThreads([b], directory(b.id, 'Restored'))[0], b);
-    assert.equal(alignSidebarThreads([b], directory(undefined, 'Legacy'))[0], b);
+    const preview = directory(undefined, 'Preview');
+    assert.equal(alignSidebarThreads([b], preview)[0]?.loopxInfo?.instanceUnverified, true);
+    const legacy = { ...b, loopx: { ...b.loopx!, goalInstanceId: null } };
+    assert.equal(alignSidebarThreads([legacy], preview)[0], legacy);
     const missing = { ...a, loopx: { ...a.loopx!, goalMissing: true } };
     assert.equal(alignSidebarThreads([missing], goals)[0], missing);
   }

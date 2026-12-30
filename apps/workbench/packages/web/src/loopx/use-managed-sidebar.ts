@@ -38,8 +38,8 @@ export function alignSidebarThreads(threads: Thread[], goals?: readonly LoopxGoa
   return threads.map(thread => {
     const link = thread.loopx;
     if (!link?.goalInstanceId || isIsolatedGoalLink(thread)) return thread;
-    const instance = instances.get(link.goalId);
-    if (!instance || instance === link.goalInstanceId) return thread;
+    // A preview may already carry a replacement title without its instance.
+    if (!instances.has(link.goalId) || instances.get(link.goalId) === link.goalInstanceId) return thread;
     return { ...thread, loopxInfo: {
       goalId: link.goalId, goalTitle: link.goalTitle || link.goalId,
       basis: link.basis ?? 'workbench', source: link.source ?? 'binding', instanceUnverified: true,

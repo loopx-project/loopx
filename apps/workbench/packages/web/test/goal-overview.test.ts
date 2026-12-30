@@ -12,7 +12,7 @@ import { Api, type Thread } from '../src/api.js';
 import { isWritableCadenceThread } from '../src/loopx/automation-cadence.js';
 import { useGoalThreadView } from '../src/loopx/use-managed-sidebar.js';
 import type { GoalSection } from '../src/loopx/goal-navigation.js';
-import type { LoopxAttention, LoopxGoal } from '../src/loopx/status.js';
+import { parseLoopxStatus, type LoopxAttention, type LoopxGoal } from '../src/loopx/status.js';
 import { t } from '../src/i18n/index.js';
 
 (globalThis as unknown as { React: typeof React }).React = React;
@@ -70,8 +70,13 @@ test('a directory refresh isolates the selected conversation before the next thr
   }
   let renderer: ReactTestRenderer | undefined;
   try {
-    for (const [instance, title] of [['old', 'Renamed'], ['new', 'Renamed'], ['new', 'Replacement'], ['old', 'Restored']] as const) {
-      const card = createElement(Overview, { current: { ...goal('river'), goalInstanceId: instance, title } });
+    for (const [instance, title] of [
+      ['old', 'Renamed'], [undefined, 'Preview'], ['new', 'Renamed'], ['new', 'Replacement'], ['old', 'Restored'],
+    ] as const) {
+      const [current] = parseLoopxStatus({ run_history: { goals: [
+        { id: 'river', display_name: title, goal_instance_id: instance, activation_state: 'active' },
+      ] } }).goals;
+      const card = createElement(Overview, { current: current! });
       await act(async () => {
         if (renderer) renderer.update(card);
         else renderer = create(card);
@@ -80,7 +85,8 @@ test('a directory refresh isolates the selected conversation before the next thr
       const output = JSON.stringify(renderer!.toJSON());
       assert.ok(output.includes(instance === 'old' ? title : 'Saved'));
       assert.equal(renderer!.root.findAllByType(GoalLifecycle).length, instance === 'old' ? 1 : 0);
-      if (instance === 'new') {
+      assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'goal-overview-expand' }).length, instance === 'old' ? 1 : 0);
+      if (instance !== 'old') {
         assert.ok(!output.includes(title));
         assert.equal(renderer!.root.findAllByType('button').length, 0);
       }
