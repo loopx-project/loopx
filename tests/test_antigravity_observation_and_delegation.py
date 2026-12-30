@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from argparse import Namespace
 from datetime import datetime, timedelta, timezone
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -32,7 +33,7 @@ from loopx.control_plane.agents.host_thread_activity import (
     attach_host_thread_activity,
 )
 from loopx.control_plane.collaboration.peer_host_route import resolve_peer_host_route
-from loopx.hosts.agy import host_runtime
+from loopx.hosts.agy import host_runtime, thread_activity
 from loopx.hosts.agy.thread_activity import (
     ANTIGRAVITY_BRAIN_ROOT_ENV,
     ANTIGRAVITY_LAUNCH_AGENTS_DIR_ENV,
@@ -728,6 +729,101 @@ def test_peer_host_route_and_deep_link_resolve_antigravity_lanes(
     assert bound["goal_id"] == "goal-agy"
     assert bound["agent_id"] == "antigravity"
     assert bound["host_family"] == "antigravity"
+
+
+@pytest.mark.parametrize("case", ["replaced", "history", "gap", "nan", "oversize"])
+def test_doctor_watchdog_receipts_stay_with_one_installation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    brain, launch, state = (tmp_path / name for name in ("brain", "launch", "state"))
+    launch.mkdir()
+    state.mkdir()
+    monkeypatch.setenv(ANTIGRAVITY_BRAIN_ROOT_ENV, str(brain))
+    monkeypatch.setenv(ANTIGRAVITY_LAUNCH_AGENTS_DIR_ENV, str(launch))
+    binding = dict(agent_id="agent", host_surface="agy", thread_id="thread")
+    goal = dict(id="goal", coordination=dict(thread_agent_bindings=[binding]))
+    registry = tmp_path / "registry.json"
+    registry.write_text(json.dumps({"goals": [goal]}), encoding="utf-8")
+    plist = launch / "com.loopx.agy-watchdog.test.plist"
+
+    def install(directory: Path) -> None:
+        args = [
+            "heartbeat-tick",
+            "--goal-id",
+            "goal",
+            "--agent-id",
+            "agent",
+            "--conversation-id",
+            "thread",
+            "--state-dir",
+            str(directory),
+        ]
+        plist.write_bytes(plistlib.dumps({"ProgramArguments": args}))
+
+    install(tmp_path / "missing" if case == "replaced" else state)
+    prompt = "LoopX managed heartbeat bootstrap v2"
+    now = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=1)
+    stamp = now.isoformat().replace("+00:00", "Z")
+    transcript = _write_transcript(
+        brain,
+        "thread",
+        [
+            dict(
+                source="USER_EXPLICIT",
+                content=prompt,
+                created_at=stamp,
+                type="USER_INPUT",
+            ),
+            dict(
+                source="MODEL", created_at=stamp, type="PLANNER_RESPONSE", status="DONE"
+            ),
+        ],
+    )
+    send = dict(
+        goal_id="goal",
+        agent_id="agent",
+        conversation_id="thread",
+        prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
+    )
+    epochs = {
+        "replaced": [now.timestamp()],
+        "history": [now.timestamp() + offset for offset in (-301, 6, -300)],
+        "gap": [now.timestamp() - 301, now.timestamp() + 6],
+        "nan": [float("nan")],
+        "oversize": [10**400, now.timestamp()],
+    }[case]
+    receipts = [dict(send, sent_at_epoch=epoch) for epoch in epochs]
+    key = hashlib.sha256(b"thread").hexdigest()
+    (state / f"{key}.json").write_text(
+        json.dumps({"confirmed_deliveries": receipts}), encoding="utf-8"
+    )
+    read_bytes = Path.read_bytes
+    read_tail = thread_activity._read_tail_lines
+    scans = 0
+
+    def replace_after_read(path: Path) -> bytes:
+        data = read_bytes(path)
+        if path == plist and case == "replaced":
+            install(state)
+        return data
+
+    def count_reads(path: Path, *, root: Path, max_bytes: int) -> tuple[str, list[str]]:
+        nonlocal scans
+        if path == transcript and max_bytes == thread_activity._EVIDENCE_TAIL_BYTES:
+            scans += 1
+        return read_tail(path, root=root, max_bytes=max_bytes)
+
+    monkeypatch.setattr(Path, "read_bytes", replace_after_read)
+    monkeypatch.setattr(thread_activity, "_read_tail_lines", count_reads)
+    result = collect_registry_host_delivery_diagnosis(registry_path=registry)
+    if case in ("replaced", "gap", "nan"):
+        assert result["status"] == "unverified"
+        if case == "replaced":
+            next_result = collect_registry_host_delivery_diagnosis(registry_path=registry)
+            assert next_result["status"] == "fresh"
+    else:
+        assert result["status"] == "fresh"
+        assert scans == 1
 
 
 def test_antigravity_watchdog_delivery_windows_and_doctor(

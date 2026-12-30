@@ -34,7 +34,7 @@ from ...control_plane.agents.host_thread_activity import (
     HostThreadState,
     HostThreadUnknownReason,
 )
-from ...hosts.codex_rollout_file import open_rollout
+from ...control_plane.runtime.file_paths import open_binary_read_sharing_delete
 from ...thread_agent_binding import (
     ANTIGRAVITY_THREAD_HOST_SURFACES,
     normalize_thread_id,
@@ -203,7 +203,7 @@ def _read_tail_lines(path: Path, *, root: Path, max_bytes: int) -> tuple[str, li
             return "unrecognized", []
         if not path.exists():
             return "missing", []
-        with open_rollout(path) as handle:
+        with open_binary_read_sharing_delete(path) as handle:
             stat_before = os.fstat(handle.fileno())
             if stat_before.st_size == 0:
                 return "empty", []
@@ -1279,9 +1279,13 @@ def inspect_hooks_unknown_antigravity_watchdogs(
     )[1]
 
 
+_WatchdogMap = Mapping[tuple[str, str, str], Mapping[str, Any]]
+
+
 def antigravity_delivery_expectations(
     scopes: Iterable[HostDeliveryScope],
     *,
+    watchdogs: _WatchdogMap | None = None,
     launch_agents_dir: Path | None = None,
     env: Mapping[str, str] | None = None,
     user_home: Path | None = None,
@@ -1294,9 +1298,10 @@ def antigravity_delivery_expectations(
     ]
     if not wanted:
         return {}
-    watchdogs = installed_antigravity_watchdogs(
-        launch_agents_dir=launch_agents_dir, env=env, user_home=user_home
-    )
+    if watchdogs is None:
+        watchdogs = installed_antigravity_watchdogs(
+            launch_agents_dir=launch_agents_dir, env=env, user_home=user_home
+        )
     expectations: dict[HostDeliveryScope, HostDeliveryExpectation] = {}
     for scope in wanted:
         entry = watchdogs.get((scope.goal_id, scope.agent_id, scope.thread_id or ""))
@@ -1341,7 +1346,7 @@ def _read_watchdog_confirmed_deliveries(
         return []
     try:
         payload = json.loads("\n".join(lines))
-    except json.JSONDecodeError:
+    except ValueError:
         return []
     if not isinstance(payload, dict):
         return []
@@ -1371,7 +1376,13 @@ def _read_watchdog_confirmed_deliveries(
             and isinstance(digest, str)
             and len(digest) == 64
         ):
-            pair = (float(sent_epoch), digest)
+            try:
+                epoch = float(sent_epoch)
+            except OverflowError:
+                continue
+            if not math.isfinite(epoch):
+                continue
+            pair = (epoch, digest)
             if pair not in seen:
                 seen.add(pair)
                 deliveries.append(pair)
@@ -1387,7 +1398,22 @@ def find_transcript_prompt_receipt(
     max_epoch: float | None = None,
 ) -> str | None:
     """Return the latest transcript timestamp matching ``prompt_sha256`` within the send window."""
-    if not prompt_sha256 or not conv_dir.is_dir():
+    if not prompt_sha256 or not math.isfinite(min_epoch):
+        return None
+    if max_epoch is not None and not math.isfinite(max_epoch):
+        return None
+    return _latest_prompt_receipt(
+        conv_dir, brain_root, {prompt_sha256: [(min_epoch, max_epoch)]}
+    )
+
+
+def _latest_prompt_receipt(
+    conv_dir: Path,
+    brain_root: Path,
+    windows: Mapping[str, list[tuple[float, float | None]]],
+) -> str | None:
+    """Match all sends against one bounded transcript tail, keeping gaps between sends."""
+    if not windows or not conv_dir.is_dir():
         return None
     transcript = conv_dir / ".system_generated" / "logs" / "transcript.jsonl"
     status, lines = _read_tail_lines(
@@ -1404,22 +1430,23 @@ def find_transcript_prompt_receipt(
             continue
         if not isinstance(record, dict):
             continue
-        if record.get("source") not in {"USER_EXPLICIT", "USER", "SYSTEM"}:
+        if record.get("source") not in ("USER_EXPLICIT", "USER", "SYSTEM"):
             continue
         content = record.get("content")
         if not isinstance(content, str) or not content.startswith(_HEARTBEAT_BOOTSTRAP_MARKER):
             continue
-        if hashlib.sha256(content.encode("utf-8")).hexdigest() != prompt_sha256:
+        try:
+            matches = windows.get(hashlib.sha256(content.encode("utf-8")).hexdigest())
+            if not matches:
+                continue
+            ts = _normalize_iso_timestamp(record.get("created_at"))
+            ts_epoch = _iso_to_epoch(ts)
+        except (ValueError, OverflowError, OSError):
             continue
-        ts = _normalize_iso_timestamp(record.get("created_at"))
-        ts_epoch = _iso_to_epoch(ts)
         if ts is None or ts_epoch is None:
             continue
-        if ts_epoch < min_epoch:
-            continue
-        if max_epoch is not None and ts_epoch > max_epoch:
-            continue
-        matched_ts = _max_iso_timestamp(matched_ts, ts)
+        if any(lo <= ts_epoch and (hi is None or ts_epoch <= hi) for lo, hi in matches):
+            matched_ts = _max_iso_timestamp(matched_ts, ts)
     return matched_ts
 
 
@@ -1427,6 +1454,7 @@ def antigravity_delivery_evidence(
     scopes: Iterable[HostDeliveryScope],
     *,
     brain_root: Path | None = None,
+    watchdogs: _WatchdogMap | None = None,
     launch_agents_dir: Path | None = None,
     env: Mapping[str, str] | None = None,
     user_home: Path | None = None,
@@ -1447,9 +1475,10 @@ def antigravity_delivery_evidence(
     ]
     if not wanted:
         return {}
-    watchdogs = installed_antigravity_watchdogs(
-        launch_agents_dir=launch_agents_dir, env=env, user_home=user_home
-    )
+    if watchdogs is None:
+        watchdogs = installed_antigravity_watchdogs(
+            launch_agents_dir=launch_agents_dir, env=env, user_home=user_home
+        )
     effective_env = os.environ if env is None else env
     effective_home = Path.home() if user_home is None else user_home
     resolved_brain = (
@@ -1475,21 +1504,10 @@ def antigravity_delivery_evidence(
             agent_id=scope.agent_id,
             conversation_id=thread_id,
         )
-        if not deliveries:
-            evidence[scope] = None
-            continue
-        latest_wake: str | None = None
-        for sent_epoch, prompt_sha256 in deliveries:
-            matched = find_transcript_prompt_receipt(
-                conv_dir=conv_dir,
-                brain_root=resolved_brain,
-                prompt_sha256=prompt_sha256,
-                min_epoch=sent_epoch - 5.0,
-                max_epoch=sent_epoch + 300.0,
-            )
-            if matched is not None:
-                latest_wake = _max_iso_timestamp(latest_wake, matched)
-        evidence[scope] = latest_wake
+        windows: dict[str, list[tuple[float, float | None]]] = {}
+        for sent_epoch, digest in deliveries:
+            windows.setdefault(digest, []).append((sent_epoch - 5.0, sent_epoch + 300.0))
+        evidence[scope] = _latest_prompt_receipt(conv_dir, resolved_brain, windows)
     return evidence
 
 

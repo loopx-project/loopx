@@ -532,11 +532,11 @@ def collect_registry_host_delivery_diagnosis(
         measured_goals,
         observers=observers,
         expectations=lambda scopes: {
-            **antigravity_delivery_expectations(scopes),
+            **antigravity_delivery_expectations(scopes, watchdogs=agy_watchdogs),
             **codex.expectations(scopes),
         },
         evidence=lambda scopes: {
-            **antigravity_delivery_evidence(scopes),
+            **antigravity_delivery_evidence(scopes, watchdogs=agy_watchdogs),
             **codex.evidence(scopes),
         },
         max_lanes=max_lanes,
