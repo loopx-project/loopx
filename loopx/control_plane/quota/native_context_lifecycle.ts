@@ -36,17 +36,54 @@ function collectDeliveredFoldTokens(handoff: JsonObject): Set<string> {
   return tokens;
 }
 
-function cleanBoundedStrings(value: unknown, maxItems = 16, maxChars = 256): string[] {
-  if (!Array.isArray(value)) return [];
-  const out: string[] = [];
-  for (const item of value) {
-    if (typeof item !== "string") continue;
-    const trimmed = item.trim();
-    if (!trimmed) continue;
-    out.push(trimmed.length > maxChars ? trimmed.slice(0, maxChars) : trimmed);
-    if (out.length >= maxItems) break;
+function pendingDelivery(value: unknown, epoch: unknown): JsonObject | null {
+  const page = jsonObject(value);
+  if (typeof epoch !== "string" || !epoch || page?.schema_version !== COMPACTION_FOLD_HANDOFF_SCHEMA
+      || page.target_epoch !== epoch || page.delivered !== false) return null;
+  return Array.isArray(page.folds) && page.folds.length ? page : null;
+}
+
+// Only reconcile an already staged delivery. Suppression history belongs
+// to its source epoch and must not turn a pending neighbour into an ack.
+function recoverDelivery(page: JsonObject, live: unknown, target: string): JsonObject | null {
+  const prior = collectDeliveredFoldTokens({prior_delivered_tokens: page.prior_delivered_tokens});
+  const accounted = collectDeliveredFoldTokens(page);
+  const retained = new Map<string, [string, JsonObject]>();
+  const rows = Array.isArray(page.folds) ? page.folds : [];
+  for (const row of rows) {
+    const entry = jsonObject(row);
+    if (!entry || typeof entry.replay_key !== "string" || !entry.replay_key) continue;
+    const token = foldDeliveryToken(entry.replay_key, entry);
+    if (!prior.has(token)) retained.set(token, [entry.replay_key, {...entry, operator: "FoldToReceipt"}]);
   }
-  return out;
+  const fresh = Object.entries(jsonObject(live) ?? {}).filter(([key, value]) => {
+    const fold = jsonObject(value);
+    return fold?.operator === "FoldToReceipt" && !accounted.has(foldDeliveryToken(key, fold));
+  });
+  if (!fresh.length && retained.size === rows.length) return {...page, target_epoch: target};
+  // Re-render from remaining rows so removed text cannot leak through the
+  // old combined body. Distinct revisions may share the same replay key.
+  return buildCompactionFoldHandoff(Object.fromEntries(fresh), page.source_epoch, target, [], retained.values());
+}
+
+// A pending row can be rendered again at a smaller budget. A clipped list
+// would look like the complete set of obligations on that second rendering.
+function handoffFacts(fold: JsonObject, field: string): string[] | number {
+  const count = fold["omitted_" + field];
+  if (typeof count === "number" && Number.isSafeInteger(count) && count > 0) return count;
+  const facts = fold["preserved_" + field];
+  if (!Array.isArray(facts)) return [];
+  // Pool the previous 16 × 256 character allowance, without splitting facts.
+  return facts.every(item => typeof item === "string" && item.length > 0) &&
+    facts.reduce((n, item) => n + item.length, 0) <= MAX_COMPACTION_HANDOFF_TOTAL_CHARS
+    ? facts : facts.length;
+}
+
+function retainedFacts(fold: JsonObject, field: string): JsonObject {
+  const facts = handoffFacts(fold, field);
+  return typeof facts === "number"
+    ? {["preserved_" + field]: [], ["omitted_" + field]: facts}
+    : {["preserved_" + field]: facts};
 }
 
 // Preserve whole facts. Never present a sliced obligation as the full requirement.
@@ -54,12 +91,13 @@ function boundedReceipt(text: string, limit: number, fold: JsonObject): string {
   if (text.length <= limit) return text;
   let suffix = "...[truncated]";
   for (const field of ["open_obligations", "failure_facts"]) {
-    const facts = fold["preserved_" + field];
-    if (!Array.isArray(facts) || !facts.length) continue;
-    const line = facts.every(item => typeof item === "string") ? `\n${field}: ${JSON.stringify(facts)}` : "";
+    const facts = handoffFacts(fold, field);
+    const count = typeof facts === "number" ? facts : facts.length;
+    if (!count) continue;
+    const line = typeof facts === "number" ? "" : `\n${field}: ${JSON.stringify(facts)}`;
     // Reserve room for a receipt prefix and an explicit notice for the other field.
     suffix += line && suffix.length + line.length <= limit - 160
-      ? line : `\n${field}: [${facts.length} omitted; consult canonical state]`;
+      ? line : `\n${field}: [${count} omitted; consult canonical state]`;
   }
   const prefix = text.slice(0, limit - suffix.length).replace(/[\uD800-\uDBFF]$/, "");
   return prefix.trimEnd() + suffix;
@@ -70,12 +108,13 @@ function buildCompactionFoldHandoff(
   sourceEpoch: unknown,
   targetEpoch: string,
   priorDeliveredTokens: readonly string[] = [],
+  carried: Iterable<[string, JsonObject]> = [],
 ): JsonObject | null {
   const foldsObj = jsonObject(rawFolds);
   if (!foldsObj) return null;
   const verified: {replayKey: string; fold: JsonObject; rawText: string}[] = [];
   const coveredTokens: string[] = [];
-  for (const [replayKey, rawValue] of Object.entries(foldsObj)) {
+  for (const [replayKey, rawValue] of [...carried, ...Object.entries(foldsObj)]) {
     const fold = jsonObject(rawValue);
     if (!fold || fold.operator !== "FoldToReceipt") continue;
     const rawText = typeof fold.replacement_text === "string" ? fold.replacement_text.trim() : "";
@@ -91,8 +130,8 @@ function buildCompactionFoldHandoff(
     turn_instance_id: typeof fold.turn_instance_id === "string" ? fold.turn_instance_id : null,
     completion_receipt_id: typeof fold.completion_receipt_id === "string" ? fold.completion_receipt_id : null,
     replacement_text: boundedReceipt(rawText, MAX_COMPACTION_HANDOFF_ENTRY_CHARS, fold),
-    preserved_failure_facts: cleanBoundedStrings(fold.preserved_failure_facts),
-    preserved_open_obligations: cleanBoundedStrings(fold.preserved_open_obligations),
+    ...retainedFacts(fold, "failure_facts"),
+    ...retainedFacts(fold, "open_obligations"),
   }));
   const srcEpochStr = typeof sourceEpoch === "string" && sourceEpoch ? sourceEpoch : null;
   const header = srcEpochStr && srcEpochStr !== targetEpoch
@@ -170,6 +209,9 @@ export function updateNativeContextLifecycle(request: JsonObject): JsonObject {
     && jsonObject(recoveryFile.target)?.context_epoch === state.context_epoch;
   const isCompactionBoundary = name === "PreCompact" || name === "PostCompact"
     || (name === "SessionStart" && event.source === "compact");
+  // A failed read invalidates continuity, not an independently staged
+  // compaction delivery. Never carry transport across a session reset.
+  const readReset = same && (name === "PostToolUse" || name === "Interrupt");
   const invalidate = () => {
     delete state.heartbeat_wake;
     // Reset is idempotent while already invalid. Pre/PostCompact and the
@@ -181,11 +223,15 @@ export function updateNativeContextLifecycle(request: JsonObject): JsonObject {
         const handoff = isCompactionBoundary
           ? buildCompactionFoldHandoff(state.semantic_unit_folds, previousEpoch, String(state.context_epoch))
           : null;
+        const staged = same && (readReset || isCompactionBoundary)
+          ? pendingDelivery(state.compaction_fold_handoff, previousEpoch) : null;
+        const next = staged
+          ? recoverDelivery(staged, state.semantic_unit_folds, String(state.context_epoch)) : handoff;
         delete state.epoch_prefetch;
         delete state.quiet_turn;
         delete state.semantic_unit_anchors;
         delete state.semantic_unit_folds;
-        if (handoff) state.compaction_fold_handoff = handoff;
+        if (next) state.compaction_fold_handoff = next;
         else delete state.compaction_fold_handoff;
       }
     } else if (isCompactionBoundary && typeof state.context_epoch === "string" && state.context_epoch) {
@@ -225,7 +271,7 @@ export function updateNativeContextLifecycle(request: JsonObject): JsonObject {
           : null;
         if (nextHandoff) state.compaction_fold_handoff = nextHandoff;
       }
-    } else if (!isCompactionBoundary) {
+    } else if (!isCompactionBoundary && !readReset) {
       delete state.compaction_fold_handoff;
     }
     delete state.candidate;
