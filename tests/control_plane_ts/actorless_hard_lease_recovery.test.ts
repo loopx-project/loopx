@@ -221,6 +221,36 @@ for (const provider of ["file", "sqlite"] as const) {
     }
   });
 
+  test(`${provider}: a claimed Todo can explain a missing actor without supplying one`, async () => {
+    const store = await createSeededStore(provider, { claimed_by: "agent-a" }, [
+      {
+        todo_id: "todo_a", owner: "agent-a", idempotency_key: "private-lease-key",
+        version: 2, lease_epoch: 1, status: "active", expires_at: "2026-09-06T00:00:00Z", write_scopes: [],
+      },
+    ]);
+    const before = await store.loadAuthority();
+    for (const command of ["complete", "supersede"] as const) {
+      const input = terminalInput({ command, operation_id: command, registered_agents: ["agent-a"] });
+      const result = await executeCoordinationTodoTerminalLifecycle(store, input);
+      assert.equal(result.reason_code, "actor_required");
+      assert.equal(result.status, "failed");
+      const recovery = result.recovery as JsonObject;
+      assert.equal(recovery?.reason_code, "actor_required");
+      assert.equal(recovery.execution_authority_granted, false);
+      assert.match(String(recovery.reason), /--agent-id/);
+      assert.doesNotMatch(JSON.stringify(recovery), /agent-a|private-lease-key/);
+      for (const override of [
+        { lease_idempotency_key: "stale", lease_expected_version: 1 },
+        { registered_agents: [] },
+      ]) {
+        const rejected = await executeCoordinationTodoTerminalLifecycle(store, { ...input, ...override });
+        assert.equal(rejected.status, "failed");
+        assert.equal(rejected.recovery, undefined);
+      }
+      assert.deepEqual(await store.loadAuthority(), before);
+    }
+  });
+
   test(`${provider}: actorless hard_lease complete and supersede distinguish unscoped success from fenced writes`, async () => {
     for (const command of ["complete", "supersede"] as const) {
       for (const registeredAgents of [[], ["agent-a"]] as const) {
