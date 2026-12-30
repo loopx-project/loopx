@@ -4,7 +4,7 @@
  * and explicitly separates unreadable, permission-restricted, partial-coverage,
  * and honestly unlinked states.
  */
-import type { Observation } from './acceptance';
+import type { AcceptanceStatus, Observation } from './acceptance';
 import { loopxApiPath } from './host-url';
 
 export type TaskOutcomeVerificationLayer =
@@ -12,6 +12,7 @@ export type TaskOutcomeVerificationLayer =
   | 'real_usage'
   | 'formal_verified'
   | 'agent_self_review'
+  | Extract<AcceptanceStatus, 'partial' | 'held'>
   | 'stale'
   | 'failed'
   | 'unverified';
@@ -35,6 +36,8 @@ export interface TaskLinkedOutcomeCounts {
   formalVerified: number;
   agentSelfReview: number;
   stale: number;
+  held: number;
+  partial: number;
   failed: number;
   unverified: number;
 }
@@ -63,7 +66,7 @@ export interface TaskGateScopeSummary {
 }
 
 export type TaskOutcomeIndexState =
-  | { status: 'loading'; goalId: string }
+  | { status: 'loading'; goalId: string; previouslyLinked?: ReadonlyMap<string, TaskOutcomeVerificationLayer | null> }
   | {
       status: 'ready';
       goalId: string;
@@ -124,8 +127,8 @@ export function classifyRequirementLayer(rawReq: Record<string, unknown>): {
       // Core can return accepted from a scoped check alone, without a user decision.
       layer = 'formal_verified';
     }
-  } else if (status === 'stale') {
-    layer = 'stale';
+  } else if (status === 'stale' || status === 'held' || status === 'partial') {
+    layer = status;
   } else if (basisCurrent == null) {
     layer = 'unverified';
   } else if (independentlyVerified) {
@@ -143,7 +146,9 @@ export function classifyRequirementLayer(rawReq: Record<string, unknown>): {
 export function taskOutcomeLayer(layers: readonly TaskOutcomeVerificationLayer[]): TaskOutcomeVerificationLayer {
   if (layers.includes('failed')) return 'failed';
   if (layers.includes('stale')) return 'stale';
+  if (layers.includes('held')) return 'held';
   if (!layers.length || layers.includes('unverified')) return 'unverified';
+  if (layers.includes('partial')) return 'partial';
   if (layers.includes('agent_self_review')) return 'agent_self_review';
   if (layers.includes('formal_verified')) return 'formal_verified';
   if (layers.includes('real_usage')) return 'real_usage';
@@ -246,6 +251,8 @@ export function parseTaskOutcomeIndex(
       formalVerified: 0,
       agentSelfReview: 0,
       stale: 0,
+      partial: 0,
+      held: 0,
       failed: 0,
       unverified: 0,
     };
@@ -261,9 +268,7 @@ export function parseTaskOutcomeIndex(
         else if (info.layer === 'real_usage') counts.realUsage += 1;
         else if (info.layer === 'formal_verified') counts.formalVerified += 1;
         else if (info.layer === 'agent_self_review') counts.agentSelfReview += 1;
-        else if (info.layer === 'stale') counts.stale += 1;
-        else if (info.layer === 'failed') counts.failed += 1;
-        else counts.unverified += 1;
+        else counts[info.layer] += 1;
         if (info.basisCurrent === false || info.layer === 'stale') hasStaleBasis = true;
         return {
           id: reqId,

@@ -994,8 +994,8 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onOpenTas
   useEffect(() => setPending(null), [readback?.providerRevision, plan?.proposalId, writable]);
   const checks = contract?.checks ?? null;
   const outcomeReqs = (contract?.outcomes ?? []).flatMap(o => o.requirements);
+  // Core projects each requirement in its outcome. Criterion IDs alone cannot identify a requirement.
   const ownCriteria = checks ? criterionStates(checks).filter(c => !outcomeReqs.some(r => r.id === c.id && r.description === c.description)) : [];
-  const outcomeStates = new Map(checks ? criterionStates(checks).map(c => [c.id, c.state]) : []);
 
   const beginWrite = () => {
     const writeScope = scope;
@@ -1177,7 +1177,7 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onOpenTas
           onClick={() => onOpenTask(confirmed.todoId, outcome.id)}>{t('loopx.outcomes.returnToTask')}</button>
       )}
       <ul>{outcome.requirements.map(req => <li key={req.id} tabIndex={req.id === gateId ? -1 : undefined}>
-        <span className={`goal-accept-chip is-${checks ? (outcomeStates.get(req.id) ?? req.status) : req.status}`}>{statusWord(checks ? (outcomeStates.get(req.id) ?? req.status) : req.status)}</span>
+        <span className={`goal-accept-chip is-${req.status}`}>{statusWord(req.status)}</span>
         <span>{req.description}</span>
         {req.review ? <small>{t(`loopx.accept.review.${req.review.conclusion}`)}{req.review.note ? ` · ${req.review.note}` : ''}</small> : null}
       </li>)}</ul>
