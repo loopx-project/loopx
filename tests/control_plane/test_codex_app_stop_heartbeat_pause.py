@@ -230,26 +230,31 @@ def test_codex_app_stop_pauses_next_scheduled_wake_and_preserves_unsettled_recov
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("owner_goal, owner_agent", [(GOAL_ID, "peer"), ("other-goal", AGENT_ID)])
 def test_stop_on_peer_thread_does_not_pause_unbound_agent_recovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    owner_goal: str, owner_agent: str,
 ) -> None:
     from loopx.thread_agent_binding import bind_thread_agent_in_registry
 
     _, runtime, registry = _write_fixture(tmp_path, provider=provider)
-    peer, thread = "peer", "peer-thread"
+    thread = "peer-thread"
     raw = json.loads(registry.read_text())
-    raw["goals"][0]["coordination"]["registered_agents"].append(peer)
+    if owner_goal == GOAL_ID:
+        raw["goals"][0]["coordination"]["registered_agents"].append(owner_agent)
+    else:
+        raw["goals"].append({**raw["goals"][0], "id": owner_goal, "state_file": "other.md"})
     registry.write_text(json.dumps(raw))
     assert bind_thread_agent_in_registry(
-        registry_path=registry, goal_id=GOAL_ID, host_surface="codex-app",
-        thread_id=thread, agent_id=peer, execute=True,
+        registry_path=registry, goal_id=owner_goal, host_surface="codex-app",
+        thread_id=thread, agent_id=owner_agent, execute=True,
     )["written"]
     home = tmp_path / ".codex"
     monkeypatch.setenv("CODEX_HOME", str(home))
     monkeypatch.setenv("CODEX_THREAD_ID", "original-thread")
     guard = ("quota", "should-run", "--codex-app", "--goal-id", GOAL_ID, "--agent-id")
     rc, first = _run_cli(registry, runtime, *guard, AGENT_ID, "--turn-instance-id", "original", "--todo-id", TODO_ID)
-    assert rc == 0 and first["should_run"]
+    assert rc == 0 and first["should_run"], first
     effect = first["heartbeat_receipt"]["settlement_identity"]["effect_id"]
 
     monkeypatch.setenv("CODEX_THREAD_ID", thread)
@@ -258,8 +263,9 @@ def test_stop_on_peer_thread_does_not_pause_unbound_agent_recovery(
         _event("turn_aborted", timestamp=_T1, turn_id="prior", reason="interrupted"),
         _start("wake", "automation_heartbeat_scheduled"),
     ])
-    rc, paused = _run_cli(registry, runtime, *guard, peer, "--turn-instance-id", "peer-wake")
-    assert rc == 0 and paused["pause_cause"] == "host_turn_interrupted"
+    if owner_goal == GOAL_ID:
+        rc, paused = _run_cli(registry, runtime, *guard, owner_agent, "--turn-instance-id", "peer-wake")
+        assert rc == 0 and paused["pause_cause"] == "host_turn_interrupted"
     for status in ("committed", "replayed"):
         rc, result = _run_cli(registry, runtime, *guard, AGENT_ID, "--turn-instance-id", "retry")
         assert rc == 0 and "host_turn_interrupt" not in result

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from functools import partial
 from pathlib import Path
 from typing import cast
@@ -37,7 +37,8 @@ from .settlement import QuotaSettlementReadback
 def observe_codex_app_host_turn_interrupt(
     *,
     codex_app_host: bool,
-    registered_goal: Mapping[str, object] | None,
+    goals: Iterable[Mapping[str, object]],
+    goal_id: str,
     agent_id: str | None,
     observer: HostTurnInterruptObserver | None = None,
 ) -> dict[str, object] | None:
@@ -52,15 +53,17 @@ def observe_codex_app_host_turn_interrupt(
 
         observer = observe_codex_app_heartbeat_interrupt
 
-    # No binding for this lane still permits a previously unbound App thread,
-    # but never one explicitly assigned to a peer.
+    # Only a thread unbound across the registry may use the fallback.
+    # The same agent name can belong to independent Goals.
     target = normalize_todo_claimed_by(agent_id)
     bound: set[str] = set()
     peers: set[str] = set()
-    for binding in list_attached_session_bindings([registered_goal]):
+    for binding in list_attached_session_bindings(goals):
         if binding["host_surface"] == "codex-app":
-            threads = peers if target and binding["agent_id"] != target else bound
-            threads.add(binding["session_id"])
+            if binding["goal_id"] != goal_id or (target and binding["agent_id"] != target):
+                peers.add(binding["session_id"])
+            else:
+                bound.add(binding["session_id"])
     observation = observer(bound_thread_ids=bound, excluded_thread_ids=peers)
     if isinstance(observation, Mapping) and observation.get("status") == "interrupted":
         return dict(observation)
@@ -79,6 +82,7 @@ def resolve_live_decision_preflight(
         Mapping[str, object] | SchedulerExecutionContextResolution | None
     ),
     host_observation_resolver: HostObservationResolver | None,
+    host_turn_interrupt_observer: HostTurnInterruptObserver | None,
     bounded_research_frontier_projector: BoundedResearchFrontierProjector | None,
 ) -> tuple[
     SchedulerExecutionContextResolution,
@@ -88,13 +92,13 @@ def resolve_live_decision_preflight(
     str,
     dict[str, object],
     Mapping[str, object] | None,
+    dict[str, object] | None,
 ]:
     """Resolve host context, observed schedule state, frontier, and remote config."""
 
     resolved_context = resolve_scheduler_execution_context(scheduler_execution_context)
     from ..coordination.remote_authority_gateway import remote_authority_config
 
-    registered_goal = load_goal_from_registry(registry_path, goal_id)
     host_ctx = resolved_context.context
     app_automation_applicable = (
         resolved_context.ok
@@ -106,6 +110,17 @@ def resolve_live_decision_preflight(
         and host_ctx is not None
         and host_ctx.host_surface.value == "codex_app"
     )
+    goals: list[dict[str, object]] = []
+    if codex_app_host:
+        from ...registry import find_registry_goal, registry_goals
+        from ..hook_runtime.request_scope import load_scoped_registry
+        from ..projects.registry_codec import load_registry
+
+        registry = load_scoped_registry(registry_path, loader=load_registry)
+        registered_goal = find_registry_goal(registry, goal_id)
+        goals = registry_goals(registry)
+    else:
+        registered_goal = load_goal_from_registry(registry_path, goal_id)
     observed_rrule, observed_automation_id = resolve_host_rrule_and_automation(
         codex_app_host=codex_app_host,
         codex_app_current_rrule=codex_app_current_rrule,
@@ -130,6 +145,10 @@ def resolve_live_decision_preflight(
                 "bounded_research_frontier": dict(frontier),
             }
     remote_config = remote_authority_config(registered_goal)
+    host_interrupt = observe_codex_app_host_turn_interrupt(
+        codex_app_host=codex_app_host, goals=goals, goal_id=goal_id,
+        agent_id=agent_id, observer=host_turn_interrupt_observer,
+    )
     return (
         resolved_context,
         registered_goal,
@@ -138,6 +157,7 @@ def resolve_live_decision_preflight(
         observed_automation_id,
         decision_status_payload,
         remote_config,
+        host_interrupt,
     )
 
 
