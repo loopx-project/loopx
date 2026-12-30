@@ -1663,6 +1663,50 @@ test('long streamed message.delta + message.replace indexes authoritative text a
   }
 });
 
+test('timeline attributes a Node TAP assertion only to its own failed test within the existing preview budget', async () => {
+  const h = await makeControllerHarness();
+  try {
+    h.bindGoalMain('main', 'g', 'Goal');
+    createThreadRow(h.store, 'worker', h.cwd, 'worker');
+    h.registerWorkerTask({ taskId: 'job', goalId: 'g', parentThreadId: 'main', workerThreadId: 'worker', title: 'job' });
+    const reason = "  error: 'Missing expected exception.'";
+    const code = "  code: 'ERR_ASSERTION'";
+    const title = 'not ok 1 - rejects invalid values after reloading the configuration';
+    const footer = ['1..1', '# tests 1', '# fail 1', '# skipped 0', '# todo 0', '# duration_ms 120.25'];
+    const split = '  ...\nok 2 - unrelated\n  ---';
+    const log = (id: string, body: string[], exitCode = 1) => {
+      const output = ['TAP version 13', title, '  ---', ...body, '  ...', ...footer].join('\n');
+      appendTurnEvents(h.store, 'worker', id, {
+        ask: 'Run tests', tools: [{ name: 'shell', command: 'node --test', exitCode, output }],
+      });
+    };
+    const name = "  name: 'AssertionError'";
+    log('failure', [reason, code, name]);
+    log('success', [reason, code, name], 0);
+    log('detached', [code, name, split, reason]);
+    log('other-code', [reason, split, code, name]);
+    log('unclosed', [reason, 'ok 2 - unrelated', '  ---', code, name]);
+    log('ambiguous', [reason, "  error: 'Other error'", code, name]);
+    log('multiple', [reason, code, name, '  ...', 'not ok 2 - another failure', '  ---']);
+    log('missing', [reason, name]);
+    log('duplicate-code', [reason, code, "  code: 'OTHER'", name]);
+    log('too-long', ["  error: 'Missing expected exception " + 'x'.repeat(160) + "'", code, name]);
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
+    const result = await h.runMainCli('main', ['session', 'timeline', 'worker', '--execute']);
+    const turns = new Map(result.context.timeline?.map(item => [item.turn_id, item]));
+    assert.equal(turns.size, 10);
+    const preview = turns.get('failure')!.compact_summary;
+    assert.match(preview, /^exit=1 error: 'Missing expected exception\.' \| not ok 1 - rejects/);
+    assert.ok(preview.length <= ['exit=1 TAP version 13', ...footer.slice(-3)].join(' | ').length);
+    assert.equal(turns.get('success')!.has_error, false);
+    for (const [id, turn] of turns) {
+      if (id !== 'failure') assert.doesNotMatch(turn.compact_summary, /Missing expected exception/);
+    }
+  } finally {
+    await h.close();
+  }
+});
+
 test('timeline keeps a pytest comparison on its own log read without inferring a failed command', async () => {
   const h = await makeControllerHarness();
   try {
