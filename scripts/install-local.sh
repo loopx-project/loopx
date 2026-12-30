@@ -21,6 +21,7 @@ Common environment variables:
   LOOPX_SKILL_DEDUPE_OTHER_ROOT=1  Retire managed LoopX skill copies from the alternate well-known root.
   LOOPX_ENTRY_HOST_SURFACE=...     Bind generated $loopx to an exact host (deepseek-harness-native, agy, antigravity-app).
   LOOPX_INSTALL_SLASH_COMMANDS=0   Skip Codex, Claude, OpenCode, and Antigravity command skills.
+  LOOPX_TRUST_CODEX_CONTEXT_HOOKS=1  Authorize the three LoopX Codex App lifecycle hooks for this install.
   LOOPX_INSTALL_OPENCODE=0         Install the OpenCode goal bridge surface.
   LOOPX_INSTALL_WORKBENCH=0       Skip the optional Workbench build for a CLI-only source install.
   LOOPX_INSTALL_DESKTOP_APP=auto   Keep bundled macOS Apps, install/update thin Apps (1=force thin build, 0=skip).
@@ -1070,6 +1071,9 @@ install_slash_commands="${LOOPX_INSTALL_SLASH_COMMANDS:-1}"
 slash_surfaces="${LOOPX_INSTALL_SLASH_COMMAND_SURFACES:-all}"
 if [[ "$install_slash_commands" != "0" ]]; then
   slash_args=(slash-commands --install)
+  if [[ "${LOOPX_TRUST_CODEX_CONTEXT_HOOKS:-0}" == "1" ]]; then
+    slash_args+=(--trust-codex-context-hooks)
+  fi
   IFS=',' read -ra slash_surface_list < <(printf '%s\n' "$slash_surfaces")
   for slash_surface in "${slash_surface_list[@]}"; do
     if [[ -n "$slash_surface" ]]; then
@@ -1103,6 +1107,10 @@ for entry in payload.get("installed", []):
 ' </dev/null
 )"
   else
+    if [[ "${LOOPX_TRUST_CODEX_CONTEXT_HOOKS:-0}" == "1" ]]; then
+      echo "LoopX slash command installation or Codex hook trust verification failed. Check Codex and hook overrides." >&2
+      exit 1
+    fi
     slash_line="- slash commands: install attempted; run manually: loopx slash-commands --install"
   fi
 fi

@@ -1606,3 +1606,97 @@ def test_antigravity_workflow_refresh_preserves_modified_packaged_directory(tmp_
     assert manifest.read_bytes() == original
     assert checked.read_bytes() == initial_skill
     assert notes.read_text(encoding="utf-8") == "Keep user attachments.\n"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Codex lifecycle IO uses POSIX private files")
+def test_codex_trust_requires_explicit_scoped_install(tmp_path, monkeypatch):
+    from loopx.hosts import codex_hooks
+
+    monkeypatch.setattr(codex_hooks, "trust_installed_context_hooks", lambda path: pytest.fail("unexpected trust"))
+    options = dict(surfaces=["codex-app"], codex_home=str(tmp_path))
+    for override in ({"uninstall": True}, {"surfaces": ["claude-code"]}, {"cli_bin": "custom"}):
+        with pytest.raises(ValueError):
+            install_slash_commands(**(options | override), execute=True, trust_codex_context_hooks=True)
+    assert install_slash_commands(**options, execute=False, trust_codex_context_hooks=True)["ok"]
+    assert not list(tmp_path.iterdir())
+    assert install_slash_commands(**options, execute=True)["ok"]
+    path = tmp_path / "hooks.json"
+    data = json.loads(path.read_bytes())
+    data["hooks"]["SessionStart"][0]["hooks"][0]["command"] = "user-edited"
+    path.write_text(json.dumps(data))
+    result = install_slash_commands(**options, execute=True, trust_codex_context_hooks=True)
+    assert not result["ok"] and json.loads(path.read_bytes()) == data
+    assert _row(result, "codex_context_hooks")["status"] == "blocked_codex_hook_trust"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Codex lifecycle IO uses POSIX private files")
+@pytest.mark.parametrize("case", [
+    "success", "changed", "managed", "missing", "duplicate", "disabled", "foreign", "stale",
+    "conflict", "unverified", "symlink", "unavailable", "bad-shim",
+])
+def test_codex_native_trust_is_exact_and_versioned(tmp_path, monkeypatch, case):
+    from contextlib import nullcontext
+    import sys
+    from loopx.extensions import codex_stdio
+
+    home = tmp_path.resolve()
+    path, config, cli = home / "hooks.json", home / "config.toml", home / "loopx"
+    cli.touch(mode=0o700)
+    monkeypatch.setattr(sys, "argv", [str(cli)])
+    monkeypatch.setenv("LOOPX_CLI_SHIM", str(cli))
+    monkeypatch.setenv("CODEX_BIN", str(home / "missing") if case == "unavailable" else sys.executable)
+    if case == "bad-shim":
+        shim = home / "other" / "loopx"
+        shim.parent.mkdir()
+        shim.touch(mode=0o700)
+        monkeypatch.setenv("LOOPX_CLI_SHIM", str(shim))
+    if case == "symlink":
+        config.symlink_to(home / "other.toml")
+    config.write_text("model = 'private-value'\n")
+    path.write_text(json.dumps({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "other"}]}]}}))
+    options = dict(surfaces=["codex-app"], codex_home=str(home), execute=True)
+    assert install_slash_commands(**options)["ok"]
+    groups = json.loads(path.read_bytes())["hooks"]
+    command = groups["PreCompact"][0]["hooks"][0]["command"]
+    rows = [dict(key=f"{path}:{key}", eventName=event, sourcePath=str(path), source="user",
+                 handlerType="command", command=command, enabled=True, isManaged=False,
+                 matcher=None, timeoutSec=10, currentHash="sha256:" + str(i) * 64,
+                 trustStatus="trusted" if i == 0 else "untrusted", **{"async": False})
+            for i, (event, key) in enumerate([("sessionStart", "session_start:1:0"),
+                                              ("preCompact", "pre_compact:0:0"),
+                                              ("postCompact", "post_compact:0:0")])]
+    rows[1].update({"changed": {"command": "other"}, "disabled": {"enabled": False},
+                    "foreign": {"sourcePath": str(config)}, "managed": {"isManaged": True}}.get(case, {}))
+    if case == "missing":
+        rows.pop()
+    if case == "duplicate":
+        rows.append(rows[1])
+    rows.append(dict(rows[0], key=f"{path}:session_start:0:0", command="other", trustStatus="untrusted"))
+    writes = []
+
+    class Native:
+        def request(self, method, params):
+            if method == "config/read":
+                return {"layers": [{"name": {"type": "user", "file": str(config)}, "version": "version1"}]}
+            if method == "hooks/list":
+                if case == "stale":
+                    path.write_text("{}")
+                return {"data": [{"hooks": rows}]}
+            assert method == "config/batchWrite"
+            writes.append(params)
+            assert params["expectedVersion"] == "version1" and params["filePath"] == str(config)
+            assert params["edits"] == [
+                dict(keyPath="hooks.state." + json.dumps(r["key"], ensure_ascii=False) + ".trusted_hash",
+                     value=r["currentHash"], mergeStrategy="replace") for r in rows[1:3]]
+            if case == "conflict":
+                raise RuntimeError("private-value")
+            if case == "success":
+                for row in rows[1:3]:
+                    row["trustStatus"] = "trusted"
+            return {"status": "ok"}
+
+    monkeypatch.setattr(codex_stdio, "native_checkpoint_reader", lambda env, timeout: nullcontext(Native()))
+    result = install_slash_commands(**options, trust_codex_context_hooks=True)
+    assert result["ok"] is (case == "success")
+    assert "private-value" not in str(result)
+    assert len(writes) == int(case in ("success", "conflict", "unverified"))

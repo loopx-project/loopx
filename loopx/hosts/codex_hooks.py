@@ -1,10 +1,12 @@
-"""Install the Codex App delta lifecycle without changing native hook trust."""
+"""Install the Codex App delta lifecycle with optional, scoped native trust."""
 from __future__ import annotations
 
 import json
 import os
 from pathlib import Path
+import re
 import shlex
+import shutil
 import sys
 import tomllib
 from typing import Any
@@ -150,3 +152,77 @@ def sync_codex_context_hooks(path: Path, *, cli_bin: str, execute: bool, uninsta
         return "retired"
     write_json_atomic(marker, {"cli_bin": cli})
     return "updated" if previous else "created"
+
+
+def trust_installed_context_hooks(path: Path) -> bool:
+    """One explicit install grant covers only our exact, enabled user commands."""
+    from ..extensions.codex_stdio import native_checkpoint_reader
+
+    try:
+        home = path.parent.resolve(strict=True)
+        path, config = home / "hooks.json", home / "config.toml"
+        marker = home / ".loopx-codex-context-v1.json"
+        binary = shutil.which(os.environ.get("CODEX_BIN") or "codex")
+        cli = Path(_launcher("loopx"))
+        if (not binary or not Path(binary).is_absolute() or not cli.is_absolute() or cli.name != "loopx"
+                or not cli.samefile(sys.argv[0]) or not os.access(cli, os.X_OK)):
+            return False
+        group = _handler(str(cli))
+        original = path.read_bytes()
+        hooks = json.loads(original, object_pairs_hook=_unique_keys)["hooks"]
+        events = CODEX_APP_HOST_CAPABILITIES.hook_events
+        keys = {}
+        for event in events:
+            groups = hooks[event]
+            if groups.count(group) != 1 or _has_context_hook([g for g in groups if g != group]):
+                return False
+            name = event[0].lower() + event[1:]
+            suffix = re.sub(r"([A-Z])", r"_\1", name).lower()
+            keys[name] = f"{path}:{suffix}:{groups.index(group)}:0"
+
+        def unchanged() -> bool:
+            return (all(not f.is_symlink() and (not f.exists() or (f.is_file() and f.stat().st_nlink == 1))
+                        for f in (config, path, marker))
+                    and path.read_bytes() == original
+                    and json.loads(marker.read_bytes(), object_pairs_hook=_unique_keys) == {"cli_bin": str(cli)})
+
+        if not unchanged():
+            return False
+        env = dict(os.environ, CODEX_BIN=binary, CODEX_HOME=str(home), LOOPX_PROJECT=str(home))
+        with native_checkpoint_reader(env, timeout=10) as native:
+            def selected() -> dict[str, tuple[str, str]]:
+                listing, = native.request("hooks/list", {"cwds": [str(home)]})["data"]
+                result = {}
+                for name, key in keys.items():
+                    row, = [r for r in listing["hooks"] if r["key"] == key]
+                    digest, status = row["currentHash"], row["trustStatus"]
+                    if (row["eventName"] != name or row["sourcePath"] != str(path) or row["source"] != "user"
+                            or row["handlerType"] != "command" or row["command"] != group["hooks"][0]["command"]
+                            or row["enabled"] is not True or row["isManaged"] is not False
+                            or row["matcher"] is not None or row["async"] is not False or row["timeoutSec"] != 10
+                            or status not in ("trusted", "untrusted", "modified")
+                            or not re.fullmatch(r"sha256:[a-f0-9]{64}", digest)):
+                        raise ValueError("unexpected Codex hook")
+                    result[key] = digest, status
+                return result
+
+            layers = native.request("config/read", {"includeLayers": True, "excludeOrigins": True})["layers"]
+            layer, = [item for item in layers if item["name"]["type"] == "user"
+                      and item["name"]["file"] == str(config) and item["name"].get("profile") is None]
+            before = selected()
+            edits = [{"keyPath": "hooks.state." + json.dumps(key, ensure_ascii=False) + ".trusted_hash",
+                      "value": digest, "mergeStrategy": "replace"}
+                     for key, (digest, state) in before.items() if state != "trusted"]
+            if not layer["version"] or not unchanged():
+                return False
+            if edits:
+                result = native.request("config/batchWrite", {
+                    "edits": edits, "filePath": str(config), "expectedVersion": layer["version"],
+                    "reloadUserConfig": False,
+                })
+                if result["status"] != "ok":
+                    return False
+            return selected() == {k: (v[0], "trusted") for k, v in before.items()} and unchanged()
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, IndexError, EOFError):
+        # A protocol error can contain unrelated private config. Never echo it.
+        return False

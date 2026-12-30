@@ -144,6 +144,11 @@ def register_slash_commands_command(
         help="Optionally register the LoopX MCP server in Antigravity mcp_config.json.",
     )
     parser.add_argument(
+        "--trust-codex-context-hooks",
+        action="store_true",
+        help="Authorize this install to trust only LoopX SessionStart, PreCompact and PostCompact in Codex.",
+    )
+    parser.add_argument(
         "--with-agy-hooks",
         action="store_true",
         help="Optionally install an Antigravity Stop recovery hook; pass --goal-id, --agent-id, and --conversation-id (or bind via bind-agent-thread --with-agy-hooks) to enable it.",
@@ -379,6 +384,7 @@ def _prepare_install_options(
         "with_goal_bridge": bool(args.with_goal_bridge),
         "with_agy_mcp": bool(getattr(args, "with_agy_mcp", False)),
         "with_agy_hooks": bool(getattr(args, "with_agy_hooks", False)),
+        "trust_codex_context_hooks": bool(getattr(args, "trust_codex_context_hooks", False)),
         "surfaces": args.surface,
         "cli_bin": effective_cli_bin,
         "include_legacy_aliases": not bool(args.no_legacy_aliases),
@@ -438,6 +444,9 @@ def handle_slash_commands_command(
 ) -> int | None:
     if args.command != "slash-commands":
         return None
+    if getattr(args, "trust_codex_context_hooks", False) and (not args.install or args.inspect or args.uninstall):
+        print("--trust-codex-context-hooks requires --install", file=sys.stderr)
+        return 2
     if args.inspect:
         if args.surface != ["pi"]:
             print("--inspect requires exactly --surface pi", file=sys.stderr)

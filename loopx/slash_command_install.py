@@ -853,6 +853,7 @@ def install_slash_commands(
     with_goal_bridge: bool = False,
     with_agy_mcp: bool = False,
     with_agy_hooks: bool = False,
+    trust_codex_context_hooks: bool = False,
     surfaces: list[str] | None = None,
     cli_bin: str = "loopx",
     include_legacy_aliases: bool = True,
@@ -874,6 +875,9 @@ def install_slash_commands(
     pi_scope: str = "project",
     pi_user_home: str | None = None,
 ) -> dict[str, object]:
+    codex_hooks = os.name == "posix" and bool({"all", "codex", "codex-app"}.intersection(surfaces or ["all"]))
+    if trust_codex_context_hooks and (uninstall or not codex_hooks or cli_bin != "loopx"):
+        raise ValueError("Hook authorization requires a POSIX Codex App install with the default LoopX CLI.")
     facade_specs = _command_prompt_specs(cli_bin=cli_bin, include_legacy_aliases=True)
     canonical_specs = [spec for spec in facade_specs if "alias_for" not in spec]
     legacy_alias_specs = [spec for spec in facade_specs if "alias_for" in spec]
@@ -926,16 +930,25 @@ def install_slash_commands(
         else None
     )
 
-    if os.name == "posix" and {"all", "codex", "codex-app"}.intersection(surfaces or ["all"]):
-        from .hosts.codex_hooks import sync_codex_context_hooks
+    if codex_hooks:
+        from .hosts.codex_hooks import sync_codex_context_hooks, trust_installed_context_hooks
 
         hooks_path = codex_root / "hooks.json"
         status = sync_codex_context_hooks(hooks_path, cli_bin=cli_bin, execute=execute, uninstall=uninstall)
+        synced = status in ("created", "updated", "unchanged")
+        action = None
+        if trust_codex_context_hooks and execute:
+            if synced and trust_installed_context_hooks(hooks_path):
+                action = "Codex verified all three LoopX hooks. They apply on the next bound thread start or resume."
+            else:
+                action = f"Hook sync: {status}. Trust unverified. Check Codex availability and hook overrides."
+                status = "blocked_codex_hook_trust"
+        elif synced and not uninstall and execute:
+            action = ("Use --trust-codex-context-hooks during installation or review and trust the LoopX hooks "
+                      "in Codex, then start or resume the thread.")
         installed.append(_installed_entry(
             surface="codex", host_surfaces=["codex-app"], mechanism="codex_context_hooks",
-            command="quota context-hook", path=hooks_path, status=status,
-            next_action=("Review and trust the LoopX context hooks in Codex, then start or resume the thread."
-                         if not uninstall and status in ("created", "updated", "unchanged") else None),
+            command="quota context-hook", path=hooks_path, status=status, next_action=action,
         ))
 
     if "claude-code" in effective_surfaces:
