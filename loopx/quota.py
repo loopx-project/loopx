@@ -896,22 +896,6 @@ def build_quota_should_run(
     )
 
 
-def _quota_spend_index_basis(status_payload: Mapping[str, object], *, goal_id: str) -> tuple[bool, str | None]:
-    run_history = status_payload.get("run_history")
-    if not isinstance(run_history, Mapping) or not isinstance((goals := run_history.get("goals")), list):
-        return False, None
-    for goal in goals:
-        if not isinstance(goal, Mapping) or str(goal.get("id") or "") != goal_id:
-            continue
-        if "index_digest" not in goal:
-            return False, None
-        digest = goal.get("index_digest")
-        if digest is not None and not isinstance(digest, str):
-            raise ValueError("quota status index digest must be a string or null")
-        return True, digest
-    return False, None
-
-
 def build_quota_slot_preview(
     status_payload: dict[str, object],
     *,
@@ -931,9 +915,15 @@ def build_quota_slot_preview(
     goal_ref: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     from .control_plane.quota.slot_accounting import build_quota_slot_preview_for_decision
+    from .control_plane.quota.spend_commit import quota_spend_index_basis, spend_preview_agent
 
     safe_goal_id = _validate_goal_id_path_segment(str(goal_id or ""))
-    basis_available, expected_index_digest = _quota_spend_index_basis(status_payload, goal_id=safe_goal_id)
+    basis_available, expected_index_digest = quota_spend_index_basis(status_payload, goal_id=safe_goal_id)
+    epochs = {}
+    if registry_path is not None and goal_ref is None:
+        from .control_plane.projects.registry_codec import load_project_registry
+
+        epochs = load_project_registry(registry_path).get("goal_agent_generations", {}).get(safe_goal_id, {})
 
     def _decision(payload: dict[str, object]) -> dict[str, object]:
         return build_quota_should_run(
@@ -952,6 +942,8 @@ def build_quota_slot_preview(
     )
     if preview.get("ok") and basis_available:
         preview["expected_index_digest"] = expected_index_digest
+        if epoch := epochs.get(spend_preview_agent(preview)):
+            preview["expected_agent_generation"] = epoch
     return preview if not effect_ref else {**preview, "effect_ref": str(effect_ref).strip()}
 
 
