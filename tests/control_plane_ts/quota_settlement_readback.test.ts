@@ -608,6 +608,46 @@ test("pending closeout survives maintenance and reads one original receipt snaps
   });
 });
 
+test("direct run-once recovery requires an exact outstanding writeback in both readers", async () => {
+  for (const entry of [
+    {writeback: false, spend: false, owed: false},
+    {writeback: true, spend: false, owed: true},
+    {writeback: true, spend: true, owed: false},
+  ]) {
+    const root = await fixture(entry);
+    try {
+      const log = join(root, "goals", goalId, "rollout-event-log.jsonl");
+      const events = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+      const guard = events.find(event => event.event_kind === "quota_should_run");
+      guard.status = "turn_run_once";
+      guard.details.source = "loopx_turn_run_once";
+      delete guard.details.closeout_required;
+      const input = request(root, {pending_closeout: true, turn_instance_id: null, todo_id: null});
+      const verify = async (owed: boolean) => {
+        await writeFile(log, events.map(event => JSON.stringify(event)).join("\n") + "\n");
+        const pending = await readQuotaSettlement(input);
+        const preflight = await preflightPriorHostTurnCloseout({
+          ...input, schema_version: PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_REQUEST_SCHEMA,
+        });
+        assert.equal(pending.found, owed);
+        assert.equal(preflight.status, owed ? "candidate" : "none");
+        if (owed) {
+          assert.deepEqual((pending.identity as any).result.value, settlementIdentityPayload(identity));
+          assert.deepEqual(preflight.missing_receipts, ["quota_spend_receipt"]);
+        }
+      };
+      await verify(entry.owed);
+      if (entry.owed) {
+        guard.details.source = "other";
+        await verify(false);
+        guard.details.source = "loopx_turn_run_once";
+        events.find(event => event.event_kind === "refresh_state").details.settlement_effect_id = "foreign";
+        await verify(false);
+      }
+    } finally {await rm(root, {recursive: true, force: true});}
+  }
+});
+
 test("explicit pending recovery requires admitted work or verified partial settlement", async t => {
   const denied = {ok: true, should_run: true, must_attempt_work: false,
     delivery_allowed: false, quiet_noop_allowed: true};

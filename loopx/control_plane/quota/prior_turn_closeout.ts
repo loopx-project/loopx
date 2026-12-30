@@ -85,9 +85,10 @@ export function selectCloseoutCandidates(
   goalId: string,
   agentId: string,
   excludeTurnInstanceId: string | null,
-  { includeUnwrittenReplans = false, progressTodoId = null }: {
+  { includeUnwrittenReplans = false, progressTodoId = null, inspectRunOnceWritebacks = false }: {
     includeUnwrittenReplans?: boolean;
     progressTodoId?: string | null;
+    inspectRunOnceWritebacks?: boolean;
   } = {},
 ): { candidates: CloseoutCandidateCheck[]; turnsValidated: number } {
   const perTurn = new Map<string, { fact: HeartbeatReceiptFact; value: JsonObject }[]>();
@@ -162,11 +163,17 @@ export function selectCloseoutCandidates(
     // later direct dispatch can still require closeout before its new work.
     if (currentPosition !== undefined && firstRecorded.get(turnInstanceId)! >= currentPosition &&
         (currentHasSettlementBinding || dispatchJournal === undefined)) continue;
-    if (!fact.closeout_required && !admittedReplan && dispatchJournal === undefined) continue;
+    // A direct run-once receipt records preparation, without the heartbeat's
+    // closeout marker. Only readers that verify its exact writeback can treat
+    // it as a possible debt. A prepared but unwritten Todo is never enough.
+    const runOnce = inspectRunOnceWritebacks && binding.binding_kind === "todo" &&
+      effective.status === "turn_run_once" && heartbeatReceiptDetails(effective).source === "loopx_turn_run_once";
+    if (!fact.closeout_required && !admittedReplan && !runOnce && dispatchJournal === undefined) continue;
     candidates.push({candidate: candidate(
       binding, turnInstanceId, fact, admittedReplan, admittedTodoReplan,
     ),
-      requireWritebackForRecovery: !fact.closeout_required && dispatchJournal === undefined && !includeUnwrittenReplans,
+      requireWritebackForRecovery: !fact.closeout_required && dispatchJournal === undefined &&
+        !(admittedReplan && includeUnwrittenReplans),
       ...(dispatchJournal === undefined ? {} : { dispatchJournal })});
   }
   return {candidates, turnsValidated: validated};

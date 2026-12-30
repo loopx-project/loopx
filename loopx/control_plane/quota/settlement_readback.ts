@@ -1461,7 +1461,7 @@ function owedPriorTurnFromSnapshot(
     request.goal_id,
     agentId,
     turnInstanceId,
-    options,
+    {...options, inspectRunOnceWritebacks: true},
   );
   const closeoutScope = {runtimeRoot: request.runtime_root, goalId: request.goal_id, agentId};
   for (const check of candidates) {
