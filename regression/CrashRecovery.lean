@@ -97,9 +97,9 @@ example : ([Event.rotate, .crash, .write 0 true 0].foldl step {}).writes = 0 := 
 example : ([Event.write 0 true 0, .spend true true 0, .loseReceipt,
     .crash, .spend true true 0, .repair true].foldl step {}).debits = 1 := by decide
 
--- One journal lane. The registry transaction orders stop against admission.
--- The provider publishes later, outside the lock. A pending value represents
--- the current invocation's permission, never a durable retry credential.
+-- One Turn. Preparation is not a committed write. Stop freezes the written
+-- result, but a debit already authorized against that result can still finish.
+-- A pending effect belongs to this invocation and cannot survive a crash.
 structure Lane where
   durable : State := {}
   pending : Option State := none
@@ -120,7 +120,9 @@ def reserve (l : Lane) (e : Event) : Lane :=
 def run (l : Lane) : Action → Lane
   | .prepareWrite ticket same => reserve l (.write ticket same 0)
   | .prepareSpend same terms => reserve l (.spend same terms 0)
-  | .stop => ⟨step l.durable .retire, l.pending.map (step · .retire)⟩
+  | .stop =>
+    let retained := l.pending.filter (·.writes == l.durable.writes)
+    ⟨step l.durable .retire, retained.map (step · .retire)⟩
   | .publish => ⟨l.pending.getD l.durable, none⟩
   | .crashBeforeCommit => {l with pending := none}
 
@@ -138,7 +140,7 @@ theorem admittedPayload (l : Lane) (h : Valid l) (e : Event) (p : State)
 
 theorem validStep (l : Lane) (a : Action) (h : Valid l) : Valid (run l a) := by
   rcases l with ⟨s, _ | p⟩ <;> cases a <;>
-    simp [Valid, run, reserve, step, Safe] at * <;> grind
+    simp [Valid, run, reserve, step, Safe, Option.filter] at * <;> grind
 
 theorem validSchedule (as : List Action) (l : Lane) (h : Valid l) :
     Valid (as.foldl run l) := by
@@ -146,8 +148,7 @@ theorem validSchedule (as : List Action) (l : Lane) (h : Valid l) :
   | nil => exact h
   | cons a rest ih => exact ih _ (validStep l a h)
 
--- Whichever step won admission may finish once. Stop then absorbs every
--- subsequent attempt, including a retry after losing the original process.
+-- Once idle, a stopped Turn cannot start another effect.
 theorem stoppedIdle (s : State) (h : s.live = false) (as : List Action) :
     as.foldl run ⟨s, none⟩ = ⟨s, none⟩ := by
   induction as with
@@ -157,10 +158,29 @@ theorem stoppedIdle (s : State) (h : s.live = false) (as : List Action) :
       cases s <;> cases a <;> simp [run, reserve, step] at h ⊢ <;> simp [h]
     simpa only [List.foldl_cons, idle] using ih
 
-theorem admittedFirst (s p : State) (rest : List Action) :
-    (Action.stop :: .publish :: rest).foldl run ⟨s, some p⟩ =
-      ⟨step p .retire, none⟩ :=
-  stoppedIdle (step p .retire) rfl rest
+theorem stopFreezesWrites (l : Lane) (rest : List Action) :
+    ((Action.stop :: rest).foldl run l).durable.writes = l.durable.writes := by
+  suffices keep : ∀ (as : List Action) (s : Lane), s.durable.live = false →
+      (∀ p, s.pending = some p → p.live = false ∧ p.writes = s.durable.writes) →
+      (as.foldl run s).durable.writes = s.durable.writes by
+    apply keep rest (run l .stop) rfl
+    cases l.pending <;> simp [run, step, Option.filter] <;> grind
+  intro as
+  induction as with
+  | nil => intros; rfl
+  | cons a rest ih =>
+    intro s stopped pending
+    rw [List.foldl_cons, ih]
+    all_goals
+      rcases s with ⟨d, _ | p⟩ <;> cases a <;>
+        simp [run, reserve, step, Option.filter] at * <;> grind
+
+theorem admittedDebit (s : State) (live : s.live = true) (written : s.writes = 1)
+    (unpaid : s.debits = 0) (rest : List Action) :
+    (Action.prepareSpend true true :: .stop :: .publish :: rest).foldl run ⟨s, none⟩ =
+      ⟨{s with live := false, debits := 1}, none⟩ := by
+  simpa [run, reserve, step, Option.filter, live, written, unpaid] using
+    stoppedIdle {s with live := false, debits := 1} rfl rest
 
 theorem crashLosesGrant (s p : State) (rest : List Action) :
     (Action.stop :: .crashBeforeCommit :: rest).foldl run ⟨s, some p⟩ =
@@ -171,7 +191,7 @@ theorem crashLosesGrant (s p : State) (rest : List Action) :
 -- refuse an admitted operation, modeled as no durable commit.
 example : ([Action.stop, .prepareWrite 0 true, .publish].foldl run {}).durable.writes = 0 := by decide
 example : ([Action.prepareWrite 0 true, .stop, .publish, .prepareSpend true true,
-    .publish].foldl run {}).durable = {live := false, writes := 1} := by decide
+    .publish].foldl run {}).durable = {live := false} := by decide
 example : ([Action.prepareWrite 0 true, .publish, .prepareSpend true true, .stop,
     .publish, .publish].foldl run {}).durable.debits = 1 := by decide
 example : ([Action.prepareWrite 0 true, .crashBeforeCommit, .stop,
@@ -179,8 +199,8 @@ example : ([Action.prepareWrite 0 true, .crashBeforeCommit, .stop,
 
 -- Legacy Goal authority is independent of the lease epoch above. The registry
 -- survives removal of the row. Both initial dispatch and a journal retry use
--- the ticket from the original Turn. Publication of an already admitted step
--- follows admittedFirst above and is not a new admission.
+-- the ticket from the original Turn. Finishing an admitted debit is not
+-- a new admission.
 namespace GoalLifetime
 
 inductive Status where
@@ -279,6 +299,27 @@ theorem originalPosition (basis : Nat) (ops : List Op) :
     valid basis (ops.foldl (step basis) { revision := basis }) :=
   schedules basis ops _ (by simp [valid])
 
+-- The index lock orders attempts for one prepared receipt. Other effects
+-- change the CAS basis and must instead take the refresh path.
+def complete (b : Nat) (s : State) := step b (step b s .publish) .finish
+
+theorem retryPrefix (b : Nat) (ops : List Op) (s : State) (h : Op.otherAppend ∉ ops) :
+    complete b (ops.foldl (step b) s) = complete b s := by
+  induction ops generalizing s with
+  | nil => rfl
+  | cons op rest ih =>
+    simp only [List.mem_cons, not_or] at h
+    rw [List.foldl_cons, ih _ h.2]
+    rcases s with ⟨rev, pos, done⟩
+    cases op <;> cases pos <;> simp_all [complete, step] <;> split <;> simp_all
+
+-- Any number of interrupted attempts, then one uninterrupted retry.
+-- Revision counts physical rows, including a row left by a crashed writer.
+theorem completeAfterContention (b : Nat) (ops : List Op) (h : Op.otherAppend ∉ ops) :
+    complete b (ops.foldl (step b) ⟨b, none, false⟩) = ⟨b + 1, some b, true⟩ := by
+  rw [retryPrefix b ops _ h]
+  simp [complete, step]
+
 example : ([Op.crash, .otherAppend, .publish, .finish].foldl (step 0) ⟨0, none, false⟩).position = none := by decide
 example : ([Op.publish, .crash, .otherAppend, .publish, .finish].foldl (step 0) ⟨0, none, false⟩)
     = ⟨2, some 0, true⟩ := by rfl
@@ -366,4 +407,367 @@ example : ([Op.enter 0, .stop, .enter 0, .leave 0, .delete].foldl run {}).pins =
 example : ([Op.stop, .enter 0, .leave 0, .delete, .create, .enter 1].foldl run {}).pins = [1] := by decide
 
 end Publication
+
+namespace AgentGeneration
+
+-- A registry commit records the set of removed agents. Rejoins, quota
+-- changes, and crashes without publication contribute no removals.
+abbrev Epochs := Nat → Nat
+
+def publish (old : Epochs) (removed : List Nat) : Epochs :=
+  fun a => if a ∈ removed then old a + 1 else old a
+
+def history (old : Epochs) (changes : List (List Nat)) : Epochs :=
+  changes.foldl publish old
+
+theorem monotone (e : Epochs) (a : Nat) (xs : List (List Nat)) :
+    e a ≤ history e xs a := by
+  induction xs generalizing e with
+  | nil => exact Nat.le_refl _
+  | cons x xs ih =>
+    apply Nat.le_trans _ (ih (publish e x))
+    unfold publish
+    split <;> omega
+
+theorem peer (e : Epochs) (a : Nat) (xs : List (List Nat))
+    (h : ∀ x ∈ xs, a ∉ x) : history e xs a = e a := by
+  induction xs generalizing e with
+  | nil => rfl
+  | cons x xs ih =>
+    change history (publish e x) xs a = _
+    rw [ih _ (fun y hy => h y (by simp [hy]))]
+    simp [publish, h x (by simp)]
+
+-- Index check, epoch check and append share one critical section.
+-- Already indexed work can repair its receipt without a second append.
+def debit (ticket current indexed : Nat) : Nat :=
+  if indexed = 0 ∧ ticket = current then indexed + 1 else indexed
+
+theorem stale_after_removal (e : Epochs) (a : Nat) (removed : List Nat)
+    (h : a ∈ removed) (later : List (List Nat)) :
+    debit (e a) (history (publish e removed) later a) 0 = 0 := by
+  have bound := monotone (publish e removed) a later
+  have changed : publish e removed a = e a + 1 := by simp [publish, h]
+  rw [changed] at bound
+  have stale : e a ≠ history (publish e removed) later a := by omega
+  simp [debit, stale]
+
+theorem retry_once (t c : Nat) : debit t c 1 = 1 := by simp [debit]
+theorem fresh (c : Nat) : debit c c 0 = 1 := by simp [debit]
+
+end AgentGeneration
+
+namespace RecoveryChain
+
+-- After an authorized writeback for one immutable Turn. A fresh command
+-- serializes at the current owner. Its journal may lag both business rows.
+-- Refinements append obligations to the same Todo. No discharge, retirement,
+-- physical data loss or unrelated ledger repair occurs in this interval.
+structure Head where
+  ledger : State
+  todo : Nat
+  obligations : List Nat
+  revision : Nat
+  writeReceipt : Bool := false
+  journalWrite : Bool := false
+  committed : Bool := false
+
+inductive Command where
+  | refine (requirement : Nat)
+  | replayWrite
+  | repairWrite
+  | acknowledgeWrite
+  | spend (observed : Nat)
+  | repairDebit
+  | publish
+  | crash
+
+def apply (s : Head) : Command → Head
+  | .refine id => {s with obligations := id :: s.obligations, revision := s.revision + 1}
+  | .replayWrite =>
+    let next := step s.ledger (.write s.ledger.epoch true 0)
+    if next.writes > s.ledger.writes then {s with ledger := next, revision := s.revision + 1}
+    else s
+  | .repairWrite => {s with writeReceipt := true}
+  | .acknowledgeWrite => if s.writeReceipt then {s with journalWrite := true} else s
+  | .spend seen => if s.journalWrite then
+      {s with ledger := step s.ledger (.spend true true seen)} else s
+  | .repairDebit => {s with ledger := step s.ledger (.repair true)}
+  | .publish => if s.ledger.receipt then {s with committed := true} else s
+  | .crash => s
+
+def Sound (s : Head) : Prop :=
+  Safe s.ledger ∧ s.ledger.writes = 1 ∧ s.ledger.live = true ∧
+  (s.journalWrite → s.writeReceipt) ∧ (s.ledger.debits = 1 → s.journalWrite) ∧
+  (s.committed → s.ledger.receipt)
+
+def additions : List Command → List Nat
+  | [] => []
+  | .refine id :: rest => additions rest ++ [id]
+  | _ :: rest => additions rest
+
+theorem preserve (s : Head) (cmd : Command) (h : Sound s) :
+    Sound (apply s cmd) ∧ s.ledger.debits ≤ (apply s cmd).ledger.debits := by
+  cases cmd <;> simp [Sound, Safe, apply, step] at * <;> grind
+
+theorem schedules (cmds : List Command) (s : Head) (h : Sound s) :
+    let t := cmds.foldl apply s
+    Sound t ∧ t.todo = s.todo ∧ t.revision = s.revision + (additions cmds).length ∧
+    t.obligations = additions cmds ++ s.obligations ∧ s.ledger.debits ≤ t.ledger.debits := by
+  induction cmds generalizing s with
+  | nil => simp [h, additions]
+  | cons c cs ih =>
+    obtain ⟨hs, hd⟩ := preserve s c h
+    obtain ⟨ht, todo, rev, pending, count⟩ := ih (apply s c) hs
+    refine ⟨ht, ?_, ?_, ?_, Nat.le_trans hd count⟩
+    all_goals
+      simp only [List.foldl_cons, todo, rev, pending]
+      cases c <;> simp [apply, additions, step, h.2.1, List.append_assoc] <;> grind
+
+-- Within the live, loss-free interval each prefix must preserve durable facts.
+theorem durable (s : Head) (h : Sound s) (cs : List Command) :
+    let t := cs.foldl apply s
+    (s.writeReceipt → t.writeReceipt) ∧ (s.ledger.receipt → t.ledger.receipt) ∧
+    (s.committed → t.committed) := by
+  induction cs generalizing s with
+  | nil => simp
+  | cons c rest ih =>
+    obtain ⟨wr, dr, done⟩ := ih (apply s c) (preserve s c h).1
+    simp only [List.foldl_cons]
+    refine ⟨fun h => wr ?_, fun h => dr ?_, fun h => done ?_⟩
+    all_goals cases c <;> simp [apply, step, h] <;> grind
+
+-- For any successful prefix and arbitrary later retries or refinements,
+-- preserve every occurrence of each requirement, irrespective of ordering.
+theorem committed_prefix (s : Head) (h : Sound s) (pre post : List Command)
+    (published : (pre.foldl apply s).committed) :
+    let t := post.foldl apply (pre.foldl apply s)
+    t.committed ∧ t.writeReceipt ∧ t.ledger.receipt ∧ t.ledger.debits = 1 ∧
+    t.obligations.Perm (additions post ++ additions pre ++ s.obligations) := by
+  obtain ⟨hs, _, _, first, _⟩ := schedules pre s h
+  obtain ⟨⟨safe, _, _, logged, spent, paid⟩, _, _, last, _⟩ := schedules post _ hs
+  have done := (durable _ hs post).2.2 published
+  have debit := safe.2.2 (paid done)
+  refine ⟨done, logged (spent debit), paid done, debit, ?_⟩
+  rw [last, first, List.append_assoc]
+
+-- Progress requires an uninterrupted matching retry. An infinite sequence
+-- of crashes alone cannot force settlement.
+theorem complete (s : Head) (h : Sound s) :
+    let t := [Command.repairWrite, .acknowledgeWrite, .spend 0, .repairDebit, .publish].foldl apply s
+    t.committed ∧ t.ledger.debits = 1 := by
+  simp [Sound, Safe, apply, step] at *
+  grind
+
+-- The four process exits in the CLI regression. In particular, a durable
+-- debit can have no receipt, and both receipts can precede publication.
+def written : Head := {ledger := {writes := 1}, todo := 1, obligations := [], revision := 1}
+example : Sound written := by simp [written, Sound, Safe]
+
+-- Write rows, debit rows, write receipts, journaled write, debit receipts,
+-- published status, authority revision and newest-first requirement identities.
+structure Cut where
+  writes : Nat
+  debits : Nat
+  writeReceipts : Nat
+  journalWrite : Nat
+  debitReceipts : Nat
+  committed : Nat
+  revision : Nat
+  obligations : List Nat
+  deriving DecidableEq
+
+def observedCuts (s : Head) : List Command → List Cut
+  | [] => []
+  | .crash :: rest =>
+    ⟨s.ledger.writes, s.ledger.debits, s.writeReceipt.toNat, s.journalWrite.toNat,
+     s.ledger.receipt.toNat, s.committed.toNat, s.revision, s.obligations⟩ ::
+      observedCuts (apply s .crash) rest
+  | cmd :: rest => observedCuts (apply s cmd) rest
+
+def exportTrace := observedCuts written [
+    .crash, .refine 2, .replayWrite, .repairWrite, .acknowledgeWrite, .spend 0, .crash,
+    .refine 3, .spend 0, .repairDebit, .crash, .spend 0, .publish, .crash]
+
+example : exportTrace =
+    [⟨1, 0, 0, 0, 0, 0, 1, []⟩, ⟨1, 1, 1, 1, 0, 0, 2, [2]⟩,
+     ⟨1, 1, 1, 1, 1, 0, 3, [3, 2]⟩, ⟨1, 1, 1, 1, 1, 1, 3, [3, 2]⟩] := by decide
+
+end RecoveryChain
+
+-- One admitted legacy debit and its original source marker. "retired" stays
+-- true through any number of same-name recreations. Parent death drops flock,
+-- but a live native claim still excludes deletion. Claim and reclamation use
+-- the same token-specific exclusive file and recheck ownership under it.
+namespace NativeHandoff
+
+structure State where
+  parent : Bool := true
+  pending : Bool := true
+  claimed : Bool := false
+  retired : Bool := false
+  written : Bool := false
+  polluted : Bool := false
+  changed : Bool := false
+  staleCharge : Bool := false
+
+inductive Op where
+  | parentExit | claim | childExit | commit | delete | reconfigure | stop | resume | removeMember | addMember
+
+def run (s : State) : Op → State
+  -- Stop alone allows this admitted debit to finish. Resuming and
+  -- revoking membership invalidate the old observation like a limit edit.
+  -- Re-adding a member does not recreate a consumed source marker.
+  | .stop | .addMember => s
+  | .resume | .removeMember | .reconfigure =>
+    -- A live parent holds the marker until handoff. Reclaiming a dead
+    -- parent's unclaimed marker invalidates the old request before writing.
+    if s.claimed || (s.pending && s.parent) then s
+    else { s with changed := true, pending := false }
+  | .parentExit => { s with parent := false }
+  | .claim =>
+    if s.pending && !s.retired then { s with pending := false, claimed := true } else s
+  | .childExit => { s with pending := false, claimed := false }
+  | .commit =>
+    if s.claimed then { s with written := true, polluted := s.retired, staleCharge := s.changed, claimed := false } else s
+  | .delete =>
+    if !s.parent && !s.claimed then { s with retired := true } else s
+
+def safe (s : State) : Prop :=
+  s.polluted = false ∧ (s.claimed = true → s.retired = false ∧ s.pending = false) ∧
+    (s.written = true → s.pending = false ∧ s.claimed = false) ∧
+    s.staleCharge = false ∧ (s.changed = true → s.pending = false ∧ s.claimed = false)
+
+theorem step (s : State) (op : Op) (h : safe s) : safe (run s op) := by
+  cases op <;> simp [safe, run] at * <;> (try split) <;> simp_all <;> grind
+
+theorem schedules (ops : List Op) (s : State) (h : safe s) : safe (ops.foldl run s) := by
+  induction ops generalizing s with
+  | nil => exact h
+  | cons op rest ih => exact ih _ (step s op h)
+
+theorem noLateDebit (ops : List Op) : (ops.foldl run {}).polluted = false :=
+  (schedules ops {} (by simp [safe])).1
+
+example : ([Op.parentExit, .delete, .claim, .commit].foldl run {}).written = false := by decide
+example : ([Op.claim, .parentExit, .delete, .commit].foldl run {}).written = true := by decide
+example : ([Op.claim, .parentExit, .childExit, .delete].foldl run {}).retired = true := by decide
+
+theorem noStaleCharge (ops : List Op) : (ops.foldl run {}).staleCharge = false :=
+  (schedules ops {} (by simp [safe])).2.2.2.1
+
+example : ([Op.parentExit, .reconfigure, .claim, .commit].foldl run {}).written = false := by decide
+example : ([Op.claim, .parentExit, .reconfigure].foldl run {}).changed = false := by decide
+example : ([Op.claim, .parentExit, .reconfigure, .commit, .reconfigure].foldl run {}).changed = true := by decide
+
+example : ([Op.parentExit, .stop, .resume, .claim, .commit].foldl run {}).written = false := by decide
+example : ([Op.parentExit, .removeMember, .claim, .commit].foldl run {}).written = false := by decide
+example : ([Op.claim, .parentExit, .stop, .commit].foldl run {}).written = true := by decide
+
+-- After losing the marker an old child cannot create a debit, even
+-- after re-registration. A debit already written remains accounted for.
+theorem released (s : State) (pending : s.pending = false) (claimed : s.claimed = false)
+    (ops : List Op) : (ops.foldl run s).written = s.written := by
+  induction ops generalizing s with
+  | nil => rfl
+  | cons op rest ih =>
+    have h : (run s op).pending = false ∧ (run s op).claimed = false ∧
+        (run s op).written = s.written := by
+      cases op <;> simp [run, pending, claimed] <;> split <;> simp [pending, claimed]
+    exact (ih _ h.1 h.2.1).trans h.2.2
+
+theorem rejoinCannotRestoreClaim (later : List Op) :
+    (([Op.parentExit, .removeMember, .addMember] ++ later).foldl run {}).written = false := by
+  rw [List.foldl_append]
+  exact released _ rfl rfl later
+
+end NativeHandoff
+
 end CrashRecovery
+
+namespace CrashRecovery.ReceiptRace
+
+-- Fix one indexed debit and one live effect key. Stop/resume and budget
+-- changes cannot undo the debit. A crash before publication contributes no
+-- attempt, one after publication leaves the row intact. Excludes log loss.
+structure Attempt where
+  sameEffect : Bool
+  seenRows : Nat
+
+-- Count physical rows. Both readers can arrive with seenRows = 0.
+def publish (rows : Nat) (a : Attempt) : Nat :=
+  if a.sameEffect && rows == 0 then rows + 1 else rows
+
+-- Project the locked row count back to the existing abstract repair.
+theorem refines (s : State) (live : s.live = true) (paid : s.debits = 1)
+    (a : Attempt) :
+    publish s.receipt.toNat a = (step s (.repair a.sameEffect)).receipt.toNat := by
+  cases hr : s.receipt <;> cases ha : a.sameEffect <;>
+    simp [publish, step, live, paid, hr, ha]
+
+theorem unique (schedule : List Attempt) (rows : Nat) (h : rows ≤ 1) :
+    schedule.foldl publish rows ≤ 1 := by
+  induction schedule generalizing rows with
+  | nil => exact h
+  | cons a rest ih =>
+    apply ih
+    unfold publish
+    split
+    · simp_all
+    · exact h
+
+-- Once a matching repair reaches the lock, any number of later attempts
+-- preserve exactly one physical receipt, including a retry after lost reply.
+theorem repaired (schedule : List Attempt) (rows seen : Nat) (h : rows ≤ 1) :
+    schedule.foldl publish (publish rows ⟨true, seen⟩) = 1 := by
+  have first : publish rows ⟨true, seen⟩ = 1 := by
+    have : rows = 0 ∨ rows = 1 := by omega
+    rcases this with rfl | rfl <;> rfl
+  rw [first]
+  induction schedule with
+  | nil => rfl
+  | cons a rest ih => simp [publish, ih]
+
+-- A Boolean receipt alone cannot distinguish these two histories.
+def stale (rows : Nat) (a : Attempt) : Nat :=
+  if a.sameEffect && a.seenRows == 0 then rows + 1 else rows
+
+example : ([Attempt.mk true 0, ⟨true, 0⟩].foldl stale 0) = 2 := by decide
+example : ([Attempt.mk true 0, ⟨true, 0⟩].foldl publish 0) = 1 := by decide
+
+-- Both decisions precede either publication. Process completion order
+-- need not be lock order. Observe each worker's intent, debit and append.
+structure Reply where
+  requested : Bool
+  debited : Bool
+  appended : Bool
+  deriving DecidableEq
+
+def ordered (initial final : Nat) (first second : Reply) : Bool :=
+  let attempt : Attempt := ⟨true, initial⟩
+  let middle := publish initial attempt
+  let last := publish middle attempt
+  let request := initial == 0
+  first == ⟨request, false, middle != initial⟩ &&
+    second == ⟨request, false, last != middle⟩ && final == last
+
+def accepts (initial final : Nat) (a b : Reply) : Bool :=
+  initial ≤ 1 && (ordered initial final a b || ordered initial final b a)
+
+theorem acceptedAccounting (initial final : Nat) (a b : Reply)
+    (h : accepts initial final a b = true) :
+    final = 1 ∧ a.debited = false ∧ b.debited = false ∧
+    initial + a.appended.toNat + b.appended.toNat = final := by
+  simp only [accepts, Bool.and_eq_true, decide_eq_true_eq, Bool.or_eq_true] at h
+  have cases : initial = 0 ∨ initial = 1 := by omega
+  rcases cases with rfl | rfl <;>
+    simp [ordered, publish] at h <;>
+    rcases h with ((⟨⟨rfl, rfl⟩, rfl⟩) | (⟨⟨rfl, rfl⟩, rfl⟩)) <;> decide
+
+-- A correct final row count alone cannot justify both workers claiming it.
+example : accepts 0 1 ⟨true, false, true⟩ ⟨true, false, true⟩ = false := by decide
+example : accepts 1 1 ⟨false, true, false⟩ ⟨false, false, false⟩ = false := by decide
+example : accepts 0 1 ⟨false, false, false⟩ ⟨true, false, true⟩ = false := by decide
+example : accepts 0 1 ⟨true, false, false⟩ ⟨true, false, true⟩ = true := by decide
+
+end CrashRecovery.ReceiptRace

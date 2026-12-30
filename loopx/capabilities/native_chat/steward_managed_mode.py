@@ -724,7 +724,11 @@ class ManagedSessionTurn:
         owner = adapter.session if codex else adapter
         prior = owner._launch_guard
         # Direct owner input shares interactive context, not governed work acknowledgement.
-        message = previous_context(self.controller, session, adapter, turn["message"])
+        message = previous_context(
+            self.controller, session, adapter,
+            "Continue as the same managed member under current permissions. Earlier chat and review "
+            "formats apply only to those turns. Owner request:\n" + turn["message"],
+        )
 
         @contextmanager
         def launch() -> Iterator[None]:
@@ -749,16 +753,21 @@ class ManagedSessionTurn:
         finally:
             owner._launch_guard = prior
 
+    def _preview(self, session_id: str, agent_id: str) -> dict[str, Any]:
+        """Check the receiver. Only an actual task can require a checkout."""
+        request = self._request(session_id, agent_id, "preview")
+        self.admit(request)
+        return request
+
     def prepare_continuation(self, session_id: str, *, agent_id: str) -> dict[str, Any]:
         """Check the receiver before the owner retires an old wake source."""
         from .managed_goal_continuation import check_continuation, continuation_status
-        request = self._request(session_id, agent_id, "preview")
-        self.admit(request)
+        request = self._preview(session_id, agent_id)
         row = self.store.load_session(session_id)
         if not row or row.get("active_turn_id") or self.store.queued_turns(session_id):
             raise ValueError("the original managed conversation must be idle")
         check_continuation(self, request["actor"], authorized_continuation_reply_routes(row), session=row, enrolling=True)
-        self.admit(self._request(session_id, agent_id, "preview"))
+        self._preview(session_id, agent_id)
         return {"ok": True, "session_id": session_id, "managed_agent_id": agent_id,
                 "can_guard_launch": True,
                 "continuation": continuation_status(self.controller, self.store.load_session(session_id))}
@@ -827,7 +836,7 @@ class ManagedSessionTurn:
                 self._check_initial_launch(session_id, row, if_session_updated_at)
             existing_routes = authorized_continuation_reply_routes(row)
             if continue_goal and (row.get("continue_goal") is not True or existing_routes != tuple(normalized_routes)):
-                self.admit(self._request(session_id, agent_id, "continuation"))
+                self._preview(session_id, agent_id)
             self.store.update_session(
                 session_id,
                 expected_updated_at=if_session_updated_at,
@@ -878,7 +887,7 @@ class ManagedSessionTurn:
             result["turn"] = public_chat_turn(self.store.turn_for_client(session_id, "managed." + operation_id)
                                               or wake_turn(self.store, session_id, operation_id))
         try:
-            self.admit(self._request(session_id, agent_id or session.get("managed_agent_id") or "", "preview"))
+            self._preview(session_id, agent_id or session.get("managed_agent_id") or "")
             result["available"] = True
         except ValueError as exc:
             result["reason"] = str(exc)

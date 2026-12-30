@@ -45,6 +45,22 @@ def test_source_owns_no_binary_core_or_install_dependency(tmp_path):
         prepare(source)
 
 
+def test_core_runtime_extra_pins_only_the_optional_same_release_package(tmp_path):
+    import tomllib
+
+    spec = importlib.util.spec_from_file_location("prepare_core", ROOT / "packages/loopx-core/prepare.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    source = module.prepare_core_source(tmp_path / "core")
+    version = runpy.run_path(str(ROOT / "loopx/__init__.py"))["__version__"]
+    project = tomllib.loads((source / "pyproject.toml").read_text())
+    assert project["tool"]["setuptools"]["dynamic"]["optional-dependencies"]["runtime"] == {"file": "requires-runtime.txt"}
+    assert (source / "requires-runtime.txt").read_text() == f"loopx-node-runtime=={version}\n"
+    assert all("node-runtime" not in requirement for requirement in project["project"]["dependencies"])
+    meta = module.prepare_meta_source(tmp_path / "meta")
+    assert "loopx-node-runtime" not in (meta / "requires-release.txt").read_text()
+
+
 @pytest.mark.parametrize("license_kind", ["regular", "missing", "duplicate", "symlink"])
 @pytest.mark.parametrize("target,tag", [
     ("aarch64-apple-darwin", "macosx_14_0_arm64"),

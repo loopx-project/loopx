@@ -14,6 +14,7 @@ import {
 } from "../../loopx/control_plane/capabilities/benchmark_frontier_qualification.ts";
 import {
   METRIC_POINT_STATUSES,
+  readGoalAcceptanceTree,
   METRIC_RUNNER_STRATEGIES,
 } from "../../loopx/control_plane/goals/acceptance_tree.ts";
 import {
@@ -493,6 +494,15 @@ test("external loopx-verify-trees held_out_verify_tree_attestation_v0 binds cryp
   );
   assert.equal(afterPass.metrics[0]!.ratchet.best_value, 33.5);
 
+  const pinned = bootstrapAcceptanceTree({
+    goal_id: "separate-checks", objective: "Require the local gate",
+    gates: [{ id: "gate.local", title: "Local", external_pack_id: "loopx-core-deep",
+      check_argv: ["check"], validation_files: [{ path: "policy", sha256: "a".repeat(64) }] }],
+  });
+  assert.throws(() => evaluateAcceptanceTree(pinned, {
+    external_attestations: [passAttestation],
+  }), /bind external attestations separately/);
+
   // Reject dry-run verify-only and tampered/path-leaking attestations
   assert.throws(
     () => verifyHeldOutVerifyTreeAttestation({ ...passAttestation, verified_only: true }),
@@ -642,6 +652,75 @@ test("LeafRunner out_of_tree_seal freezes hardlinked read-only holdout and paire
     await rm(scratch, { recursive: true, force: true });
   }
 });
+
+test("evolution preserves measured history and cannot seed new or redefined metrics", () => {
+  const metric = {id: "metric.time", metric: "latency", unit: "ms", higher_is_better: false};
+  const base = bootstrapAcceptanceTree({goal_id: "metric-evolution", objective: "Measure latency",
+    gates: [{id: "gate.check", title: "Check output"}], metrics: [metric]});
+  const measured = evaluateAcceptanceTree(base, {
+    gate_results: [{gate_id: "gate.check", passed: true, candidate_ref: "A"}],
+    metric_readings: [{metric_id: metric.id, candidate_ref: "A", value: 5}],
+  });
+  const original = measured.metrics[0]!;
+  const proposed = {ratchet: {...original.ratchet, best_value: 1, best_candidate_ref: "B"},
+    history: original.history.map(point => ({...point, candidate_ref: "B"}))};
+  const edit = (change: Record<string, unknown>) =>
+    evolveAcceptanceTree(measured, {upsert_metrics: [{...metric, ...proposed, ...change}]}, "agent-a");
+  assert.deepEqual(edit({}).tree.metrics[0], original);
+  const added = edit({id: "metric.other", primary: false}).tree.metrics.find(m => m.id === "metric.other")!;
+  const held = edit({metric: "duration"});
+  assert.equal(held.status, "owner_gate_required");
+  const revised = resolveAcceptanceTreeOwnerGate(held.tree, "approve").metrics[0]!;
+  assert.deepEqual(revised.superseded_revisions?.at(-1)?.history, original.history);
+  for (const fresh of [added, revised]) {
+    assert.equal(fresh.ratchet.best_value, null);
+    assert.equal(fresh.ratchet.historical_best_candidate_ref ?? null, null);
+    assert.deepEqual(fresh.history, []);
+  }
+});
+
+for (const provider of ["file", "sqlite"] as const) {
+  test(`${provider}: evolution preserves evaluator-owned candidate evidence across reload and replay`, async () => {
+    const scratch = await mkdtemp(join(tmpdir(), "loopx-tree-evolve-"));
+    try {
+      const goal = "goal-evolve-evidence";
+      const store = provider === "file" ? new FileAuthorityStore(scratch, goal) : new SqliteAuthorityStore(scratch, goal);
+      await store.commitAuthority({operation_id: "seed", expected_provider_revision: null,
+        next_projection: authorityProjectionFixture(goal, []), events: [], receipts: []});
+      async function load() {
+        const head = await store.loadAuthority();
+        assert.equal(head.status, "loaded");
+        return head;
+      }
+      async function apply(op: string, document: Record<string, unknown>) {
+        const req = {goal_id: goal, operation_id: "op-" + op, tree_operation: op,
+          actor_agent_id: op === "bootstrap" ? null : "agent-a", document,
+          expected_provider_revision: (await load()).provider_revision};
+        const result = await mutateGoalAcceptanceTree(store, req);
+        assert.equal(result.status, "applied", JSON.stringify(result));
+        assert.equal((await mutateGoalAcceptanceTree(store, req)).status, "replayed");
+      }
+      await apply("bootstrap", {objective: "Measure latency after checks",
+        gates: [{id: "gate.check", title: "Check result"}],
+        metrics: [{id: "metric.time", metric: "latency", unit: "ms", higher_is_better: false}]});
+      await apply("evaluate", {gate_results: [{gate_id: "gate.check", candidate_ref: "A", passed: true}]});
+      const before = readGoalAcceptanceTree((await load()).head, goal)!;
+      await apply("evolve", {update_gates: [{id: "gate.check", title: "Check output",
+        verified_candidate_ref: "B", verified_candidate_refs: ["B"]}],
+        upsert_metrics: [{id: "metric.time", ratchet: {best_candidate_ref: "B", best_value: 1}}]});
+      const after = readGoalAcceptanceTree((await load()).head, goal)!;
+      assert.deepEqual(after.metrics, before.metrics);
+      const measure = (candidate_ref: string) => evaluateAcceptanceTree(after, {metric_readings: [
+        {metric_id: "metric.time", value: 3, candidate_ref},
+      ]}).metrics[0]!.ratchet.best_candidate_ref;
+      assert.equal(measure("B"), null);
+      assert.equal(measure("A"), "A");
+      assert.deepEqual(after.gates[0], {...before.gates[0], title: "Check output"});
+    } finally {
+      await rm(scratch, {recursive: true, force: true});
+    }
+  });
+}
 
 for (const provider of ["file", "sqlite"] as const) {
   test(`${provider}: AuthorityStore preserves default-off parity and persists AcceptanceTree CAS mutations + idempotent replay`, async () => {
@@ -1515,3 +1594,58 @@ test("benchmark_frontier_qualification reuses AcceptanceTree single-owner metric
   assert.strictEqual(BFQ_METRIC_RUNNER_STRATEGIES, METRIC_RUNNER_STRATEGIES);
   assert.strictEqual(BFQ_METRIC_POINT_STATUSES, METRIC_POINT_STATUSES);
 });
+
+for (const provider of ["file", "sqlite"] as const) {
+  test(`${provider}: promotion uses the same retained gate evidence across a reload`, async () => {
+    const scratch = await mkdtemp(join(tmpdir(), "gate-evidence-"));
+    const goalId = "gate-reload";
+    const open = () => provider === "file"
+      ? new FileAuthorityStore(scratch, goalId)
+      : new SqliteAuthorityStore(scratch, goalId);
+    try {
+      const seeded = await open().commitAuthority({
+        operation_id: "seed",
+        expected_provider_revision: null,
+        next_projection: authorityProjectionFixture(goalId, []),
+        events: [], receipts: [],
+      });
+      assert.equal(seeded.status, "applied");
+      async function submit(operation_id: string, document: Record<string, unknown>) {
+        const store = open();
+        const loaded = await store.loadAuthority();
+        assert.equal(loaded.status, "loaded");
+        const result = await mutateGoalAcceptanceTree(store, {
+          goal_id: goalId, operation_id, actor_agent_id: null, expected_provider_revision: loaded.provider_revision,
+          tree_operation: operation_id === "bootstrap" ? "bootstrap" : "evaluate", document,
+        });
+        assert.equal(result.status, "applied", JSON.stringify(result));
+        const reloaded = await open().loadAuthority();
+        assert.equal(reloaded.status, "loaded");
+        return readGoalAcceptanceTree(reloaded.head, goalId)!;
+      }
+      await submit("bootstrap", {
+        objective: "Measure latency",
+        gates: [{ id: "gate.check", title: "Correct output" }],
+        metrics: [{ id: "metric.time", metric: "latency", unit: "ms", higher_is_better: false }],
+      });
+      const pass = (i: number) => ({ gate_id: "gate.check", passed: true, candidate_ref: `build-${i}` });
+      const full = await submit("fill", { gate_results: Array.from({ length: 64 }, (_, i) => pass(i)) });
+      const gate_results = [pass(64)];
+      const metric_readings = [{ metric_id: "metric.time", candidate_ref: "build-0", value: 5, turn_index: 1 }];
+      const together = evaluateAcceptanceTree(full, { gate_results, metric_readings });
+      const evicted = await submit("evict", { gate_results });
+      assert.equal(evicted.gates[0]!.verified_candidate_refs?.includes("build-0"), false);
+      const separate = await submit("read", { metric_readings });
+      for (const tree of [separate, together]) {
+        const metric = tree.metrics[0]!;
+        assert.equal(metric.history.at(-1)!.status, "diagnostic_only");
+        assert.deepEqual(metric.history.at(-1)!.failing_gate_ids, ["gate.check"]);
+        assert.equal(metric.ratchet.best_candidate_ref, null);
+      }
+      const fresh = await submit("recheck", { gate_results: [pass(0)], metric_readings });
+      assert.equal(fresh.metrics[0]!.ratchet.best_candidate_ref, "build-0");
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
+    }
+  });
+}

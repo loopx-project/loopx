@@ -389,6 +389,13 @@ def _record_non_guard_quota_event(
     )
     if args.quota_command == "spend-slot" and spend_turn_instance_id:
         assert context is not None  # A settlement requires a prepared authority context.
+        if payload.get("rollout_event_log_error"):
+            # A visible row is insufficient evidence after a failed write or sync.
+            payload.update(
+                ok=False, receipt_repair_required=True,
+                reason="quota receipt write failed; retry the same Turn settlement",
+            )
+            return
         readback = _export("attach_spend_settlement_result")(
             payload,
             runtime_root=context.runtime_root,
@@ -410,12 +417,15 @@ def _record_non_guard_quota_event(
 
 
 def _quota_goal_source(
-    registry_path: Path, runtime_root_arg: str | None, goal_id: str | None,
+    registry_path: Path, runtime_root_arg: str | None, args: argparse.Namespace,
 ) -> tuple[Path, str | None]:
     from ..control_plane.runtime.runtime_projection_route import resolve_goal_command_source
 
     try:
-        return resolve_goal_command_source(registry_path, runtime_root_arg, goal_id)
+        return resolve_goal_command_source(
+            registry_path, runtime_root_arg, getattr(args, "goal_id", None),
+            bind_matching_source=args.quota_command == "spend-slot",
+        )
     except ValueError as exc:
         raise QuotaCommandValidationError(str(exc)) from exc
 
@@ -437,7 +447,7 @@ def handle_quota_command(
 
         try:
             registry_path, runtime_root_arg = _quota_goal_source(
-                registry_path, runtime_root_arg, getattr(args, "goal_id", None),
+                registry_path, runtime_root_arg, args,
             )
         except QuotaCommandValidationError as exc:
             payload = {"ok": False, "schema_version": QUOTA_RECEIPT_READBACK_SCHEMA, "error": str(exc)}
@@ -474,7 +484,7 @@ def handle_quota_command(
     def execute() -> int:
         try:
             source_registry, source_runtime = _quota_goal_source(
-                registry_path, runtime_root_arg, getattr(args, "goal_id", None),
+                registry_path, runtime_root_arg, args,
             )
         except QuotaCommandValidationError as exc:
             blocked = _export("quota_validation_failure_payload")(

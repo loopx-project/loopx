@@ -1000,6 +1000,8 @@ export class ThreadManager {
     if (explicitImages.length) await this.checkImages(targetAgent, copyModel, explicitImages);
 
     const copyId = randomUUID();
+    const sourceUpperSeq = lightweight && this.references.isSessionRetrievalEnabled() &&
+      this.references.sessionRetrievalPromptMode() === 'auto_short' ? this.store.history.latest(id) : undefined;
     // Where the copy runs. In place, it shares whatever worktree its source stands in.
     let cwd = thread.cwd;
     let worktree = thread.worktree;
@@ -1099,7 +1101,8 @@ export class ThreadManager {
       throw err;
     }
     // The last event of the copy: what comes before it was copied, what comes after is its own.
-    this.emitThreadEvent(copyId, null, 'thread.updated', { forkedFrom: thread.id, ...(forkGroup ? { forkGroup } : {}), ...(forkKind ? { forkKind } : {}), ...(forkTag ? { forkTag } : {}), ...(added ? { worktree: { branch: added.tree.branch } } : {}) });
+    this.emitThreadEvent(copyId, null, 'thread.updated', { forkedFrom: thread.id,
+      ...(sourceUpperSeq !== undefined ? { sourceUpperSeq } : {}), ...(forkGroup ? { forkGroup } : {}), ...(forkKind ? { forkKind } : {}), ...(forkTag ? { forkTag } : {}), ...(added ? { worktree: { branch: added.tree.branch } } : {}) });
     if (continueFromSource || claimCollaboration) {
       this.quotaResume.drop(id);
       this.personal.inherit(id, copyId);
@@ -3925,10 +3928,11 @@ export class ThreadManager {
       && Boolean(thread.forkedFrom) && !thread.agentSessionId
       && this.store.listEventsOfType(threadId, 'turn.started').length === 0;
     const forkSource = isFreshLightFork ? this.store.getThread(thread.forkedFrom!) : null;
+    const ceiling = forkSource ? this.references.forkCeiling(threadId, forkSource.id) : undefined;
     const anchorBlock = forkSource
       ? buildForkAnchor(
           { id: forkSource.id, title: forkSource.title, cwd: forkSource.cwd, worktree: forkSource.worktree },
-          this.store.listEvents(forkSource.id, 0, -1),
+          this.store.listEvents(forkSource.id, 0, -1, ceiling),
         )
       : null;
     const withAnchor = anchorBlock && gate('fork-anchor', anchorBlock) ? (withForks ? `${withForks}\n\n${anchorBlock}` : anchorBlock) : withForks;
@@ -3974,7 +3978,7 @@ export class ThreadManager {
     const personalHuman = this.personal.router.status().threadId === threadId && input.fromUser === true
       && !delivery && !input.scheduled && !input.review && !input.proactive && !input.autoContinuation && !input.childTaskReport;
     const context = personalHuman && !slashCommand ? await this.personal.router.context(threadId) : null;
-    const goalContext = !slashCommand && rawText && !bare ? await this.loopx?.context(threadId) ?? '' : '';
+    const goalContext = !slashCommand && rawText && !bare ? await this.loopx?.context(threadId, rawText, input.childTaskReport) ?? '' : '';
     const promptBody = (context?.text ?? '') + goalContext + quotedText + this.attachments.videoNote(threadId, storedVideos);
     const promptText = interruptedContext ? interruptedFollowupPrompt(interruptedContext, promptBody) : promptBody;
     // A quoted image reaches a model that can read pictures as one more image of the turn.

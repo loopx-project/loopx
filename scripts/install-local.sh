@@ -1097,6 +1097,9 @@ if summary.get("antigravity_app_skill_dir"):
 if not parts:
     parts.append("no supported surfaces selected")
 print("- slash commands: {} ({})".format("; ".join(parts), count_text))
+for entry in payload.get("installed", []):
+    if entry.get("mechanism") == "codex_context_hooks" and entry.get("next_action"):
+        print("- " + entry["next_action"])
 ' </dev/null
 )"
   else

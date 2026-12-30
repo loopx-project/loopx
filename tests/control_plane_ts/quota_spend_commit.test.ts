@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { promisify } from "node:util";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   cp,
@@ -258,6 +259,32 @@ test("lease and spend replay identities survive a host locale change", () => {
   const baseline = digest("en_US.UTF-8");
   assert.equal(digest("da_DK.UTF-8"), baseline);
   assert.equal(digest("cs_CZ.UTF-8"), baseline);
+});
+
+test("read-time decision envelopes do not change debit identity", async (t) => {
+  const root = await tempRuntime(t);
+  const observed = (at: string) => preview({
+    before: decision(0, { projection_envelope: { observed_at: at } }),
+    after: decision(1, { projection_envelope: { served_at: at } }),
+  });
+  const original = await evaluateQuotaSpendCommit(request(root, {
+    preview: observed("2026-08-25T12:00:00Z"),
+  }));
+  assert.equal(original.status, "written");
+  const later = observed("2026-08-25T12:01:00Z");
+  const retry = await evaluateQuotaSpendCommit(request(root, { preview: later }));
+  assert.equal(retry.status, "replayed");
+  assert.equal(retry.request_digest, original.request_digest);
+  for (const change of [
+    { source: "adapter" },
+    { preview: { ...later, slots: 2, after: decision(2) }, after: decision(2) },
+    { preview: { ...later, before: decision(0, { checkpoint_required: true }) } },
+    { preview: { ...later, after: decision(1, { allowed_slots: 10 }) } },
+  ]) {
+    const refused = await evaluateQuotaSpendCommit(request(root, { preview: later, ...change }));
+    assert.equal(refused.reason_code, "effect_id_conflict");
+  }
+  assert.equal((await readFile(String(original.payload.index_path), "utf8")).trim().split("\n").length, 1);
 });
 
 test("a pre-upgrade Czech receipt replays only the original spend", async (t) => {
@@ -999,6 +1026,64 @@ test("native spend crash before append can still repair an unchanged index", asy
   assert.equal((await readFile(receipt.index_path, "utf8")).trim().split("\n").length, 1);
 });
 
+for (const prefix of ["", '{"label":"原"}']) {
+  test(`opened ${prefix ? "separator" : "empty file"} permits only its original or current preview`, async (t) => {
+    const root = await tempRuntime(t);
+    const runs = join(root, "goals", goalId, "runs");
+    const index = join(runs, "index.jsonl");
+    await mkdir(runs, { recursive: true });
+    if (prefix) await writeFile(index, prefix);
+    const original = await quotaSpendIndexDigest(index);
+    const params = request(root, { expected_index_digest: original });
+    const { path } = await killSpend(params, "opened");
+    const opened = await quotaSpendIndexDigest(index);
+    assert.notEqual(opened, original);
+    assert.equal(await readFile(index, "utf8"), prefix ? prefix + "\n" : "");
+    const prepared = await readFile(path, "utf8");
+
+    async function reject(observation: string | null) {
+      const before = await readFile(index, "utf8");
+      const retry = await evaluateQuotaSpendCommit({ ...params, expected_index_digest: observation });
+      assert.equal(retry.status, "conflict");
+      assert.equal(retry.reason_code, "index_digest_conflict");
+      assert.equal(retry.index_digest, await quotaSpendIndexDigest(index));
+      assert.equal(await readFile(index, "utf8"), before);
+      assert.equal(await readFile(path, "utf8"), prepared);
+    }
+
+    await reject("sha256:" + "a".repeat(64));
+    if (prefix) {
+      // A fresh preview cannot authorize replacing even one retained character.
+      const replaced = prefix.replace("原", "新") + "\n";
+      await writeFile(index, replaced);
+      const fresh = await quotaSpendIndexDigest(index);
+      await assert.rejects(
+        () => evaluateQuotaSpendCommit({ ...params, expected_index_digest: fresh }),
+        /quota spend run index no longer retains its transaction prefix/,
+      );
+      assert.equal(await readFile(index, "utf8"), replaced);
+      assert.equal(await readFile(path, "utf8"), prepared);
+      await writeFile(index, prefix + "\n");
+    }
+    const winner = await evaluateQuotaSpendCommit(request(root, {
+      effect_id: "quota-spend-other",
+      generated_at: "2026-08-25T12:01:00+08:00",
+      expected_index_digest: opened,
+    }));
+    assert.equal(winner.status, "written");
+    await reject(original);
+    await reject(opened);
+    const before = await readFile(index, "utf8");
+    const refreshed = { ...params, expected_index_digest: await quotaSpendIndexDigest(index) };
+    assert.equal((await evaluateQuotaSpendCommit(refreshed)).status, "repaired");
+    const repaired = await readFile(index, "utf8");
+    assert(repaired.startsWith(before));
+    assert.equal(JSON.parse(repaired.slice(before.length)).quota_spend_commit.effect_id, params.effect_id);
+    assert.equal((await evaluateQuotaSpendCommit(params)).status, "replayed");
+    assert.equal(await readFile(index, "utf8"), repaired);
+  });
+}
+
 test("prepared transaction repairs partial artifacts exactly once", async (t) => {
   const runtimeRoot = await tempRuntime(t);
   const params = request(runtimeRoot);
@@ -1348,6 +1433,81 @@ test("concurrent settlement retries share one debit across quota observation cha
   });
   assert.equal(replacedWriteback.reason_code, "effect_id_conflict");
   assert.equal(await readFile(indexPath, "utf8"), originalRows);
+});
+
+// Both contenders must observe the dead writer's lock before either can
+// reclaim it. Only the rendezvous is instrumented, never lock ownership.
+async function competeForRecovery(params: Record<string, unknown>, id: number) {
+  const worker = `
+    import fs from "node:fs/promises";
+    import { syncBuiltinESMExports } from "node:module";
+    import { join } from "node:path";
+    import { setTimeout as delay } from "node:timers/promises";
+    const params = JSON.parse(process.argv[2]);
+    const id = Number(process.argv[3]);
+    const marker = n => join(params.runtime_root, "waiting-" + n);
+    const open = fs.open;
+    let waited = false;
+    fs.open = async (path, ...args) => {
+      try { return await open(path, ...args); }
+      catch (error) {
+        if (!waited && error.code === "EEXIST" && String(path).endsWith("index.jsonl.ts-effect.lock")) {
+          waited = true;
+          await fs.writeFile(marker(id), "");
+          for (;;) {
+            try { await fs.access(marker(1 - id)); break; }
+            catch (e) { if (e.code !== "ENOENT") throw e; }
+            await delay(5);
+          }
+        }
+        throw error;
+      }
+    };
+    syncBuiltinESMExports();
+    const { evaluateQuotaSpendCommit } = await import(process.argv[1]);
+    const result = await evaluateQuotaSpendCommit(params);
+    console.log(JSON.stringify({ waited, status: result.status, digest: result.index_digest }));
+  `;
+  const module = new URL("../../loopx/control_plane/quota/spend_commit.ts", import.meta.url);
+  const { stdout } = await promisify(execFile)(process.execPath, [
+    "--input-type=module", "-e", worker, module.href, JSON.stringify(params), String(id),
+  ], { timeout: 15000 });
+  return JSON.parse(stdout);
+}
+
+test("two processes recover one debit after a writer crash", async t => {
+  const checks = ["open CrashRecovery.PreparedAppend"];
+  for (const cut of ["prepared", "partial", "indexed"] as const) {
+    const params = request(await tempRuntime(t));
+    const { path, receipt } = await killSpend(params, cut);
+    const outcomes = await Promise.allSettled([0, 1].map(id => competeForRecovery(params, id)));
+    const results = outcomes.map(result => {
+      if (result.status === "rejected") throw result.reason;
+      return result.value;
+    });
+    const digest = await quotaSpendIndexDigest(receipt.index_path);
+    assert.ok(digest && results.every(result => result.waited && result.digest === digest), cut);
+    assert.deepEqual(results.map(result => result.status).sort(),
+      [cut === "indexed" ? "replayed" : "repaired", "replayed"], cut);
+    const rows = (await readFile(receipt.index_path, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+    assert.deepEqual(rows, [receipt.index_record], cut);
+    const event = await readQuotaSpendEventFromRun(dirname(receipt.index_path), rows[0], goalId);
+    assert.equal(event?.slots, 1, cut);
+    const final = JSON.parse(await readFile(path, "utf8"));
+    assert.deepEqual(final, { ...receipt, status: "committed" }, cut);
+    const ops = cut === "indexed" ? "[Op.publish, .crash]" : "[Op.crash]";
+    checks.push(
+      `-- ${cut}`,
+      `example : complete 0 (complete 0 (${ops}.foldl (step 0) ⟨0, none, false⟩))`,
+      `    = ⟨${rows.length}, some 0, ${final.status === "committed"}⟩ := by rfl`,
+    );
+  }
+  if (process.env.LOOPX_TEST_NATIVE_LEAN === "1") {
+    const model = await readFile(new URL("../../regression/CrashRecovery.lean", import.meta.url), "utf8");
+    execFileSync("lean", ["-DwarningAsError=true", "--stdin"], {
+      input: model + "\n" + checks.join("\n") + "\n", timeout: 90000,
+    });
+  }
 });
 
 test("concurrent exact-effect retries serialize to one spend", async (t) => {
@@ -1829,6 +1989,26 @@ test("verify_committed fails closed on absent, prepared-only, incomplete, or con
   const preparedOnly = await evaluateQuotaSpendCommit({ ...params, operation: "verify_committed" });
   assert.equal(preparedOnly.status, "preview");
   assert.equal(preparedOnly.payload.replay_found, false);
+
+  // The marker alone cannot confirm transport success. The independently
+  // indexed debit can still prove its exact terms without promoting it.
+  const replay = (slots = 1, source = "heartbeat") => evaluateQuotaSpendCommit({
+    ...replayRequest(runtimeRoot, receiptObj.effect_id),
+    read_only: true,
+    spend_request: { slots, source },
+  });
+  assert.equal((await replay()).status, "replayed");
+  assert.equal((await replay(2)).status, "conflict");
+  assert.equal((await replay(1, "adapter")).status, "conflict");
+  assert.equal(await readFile(receiptPath, "utf8"), JSON.stringify(receiptObj));
+  assert.deepEqual((await readFile(indexPath, "utf8")).trim().split("\n"), beforeLines);
+  await unlink(mdPath);
+  assert.equal((await replay()).status, "conflict");
+  await writeFile(mdPath, savedMd, "utf8");
+  await writeFile(String(written.payload.json_path), "{}", "utf8");
+  assert.equal((await replay()).status, "conflict");
+  await unlink(indexPath);
+  assert.equal((await replay()).payload.replay_found, false);
 });
 
 test("stale CAS digest returns index_digest_conflict before malformed_run_index on partial trailing row", async (t) => {

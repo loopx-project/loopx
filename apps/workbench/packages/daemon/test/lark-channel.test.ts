@@ -71,6 +71,72 @@ test('filters watched requests/mentions, tasks, flags and calendar into one dedu
   } finally { await h.close(); }
 });
 
+test('an empty Lark CLI task list still scans messages, flags and calendar and advances the cursor', async () => {
+  const h = setup({ taskData: { items: null, has_more: false, page_token: '' },
+    messages: [{ message_id: 'request', sender: { id: 'ou_watch' }, content: '请确认材料' }],
+    flags: [{ item_id: 'flag', message: { message_id: 'flag', content: '收藏材料' } }],
+    events: [{ event_id: 'meeting', summary: '准备评审', start_time: '2026-11-01T03:00:00Z', end_time: '2026-11-01T04:00:00Z' }],
+  });
+  try {
+    h.channel.save(settings);
+    const status = await h.channel.run();
+    assert.equal(status.lastError, null);
+    assert.equal(status.lastSignals, 3);
+    assert.equal(h.sent.length, 1);
+    const signals: LarkSignal[] = h.sent[0].split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(signals.map(s => [s.source.type, s.source.ref]).sort(), [
+      ['lark-calendar', 'meeting'], ['lark-flag', 'flag'], ['lark-message', 'request'],
+    ]);
+    assert.deepEqual(h.cursor().streams.tasks, {});
+    assert.equal(h.cursor().seen.length, 3);
+    h.time('2026-11-01T02:30:00Z');
+    const next = await h.channel.run();
+    assert.equal(next.lastError, null);
+    assert.equal(h.sent.length, 1, 'accepted signals must not be sent again');
+    const searches = h.calls().filter(args => args[1] === '+messages-search');
+    assert.equal(searches.length, 4);
+    for (const args of searches.slice(-2)) assert.equal(args[args.indexOf('--start') + 1], '2026-11-01T02:00:00.000Z');
+  } finally { await h.close(); }
+});
+
+test('an empty task page preserves its continuation and nonempty task arrays', async () => {
+  const h = setup({ taskData: { items: null, has_more: true, page_token: 'next-task-page' } });
+  try {
+    assert.equal((await h.channel.run()).lastError, null);
+    assert.equal(h.cursor().streams.tasks.page, 'next-task-page');
+    h.config({ taskData: { items: [{ guid: 'task', summary: '任务' }], has_more: false, page_token: '' } });
+    const next = await h.channel.run();
+    assert.equal(next.lastError, null);
+    assert.equal(next.lastSignals, 1);
+    const taskCalls = h.calls().filter(args => args[1] === '+get-my-tasks');
+    assert.equal(taskCalls[1][taskCalls[1].indexOf('--page-token') + 1], 'next-task-page');
+    assert.deepEqual(h.cursor().streams.tasks, {});
+    h.config({ taskData: { tasks: [{ guid: 'legacy', summary: '旧任务' }], items: null, has_more: false } });
+    assert.equal((await h.channel.run()).lastSignals, 1);
+    h.config({ taskData: [{ guid: 'bare', summary: '任务数组' }] });
+    assert.equal((await h.channel.run()).lastSignals, 1);
+    assert.deepEqual(h.sent.map(batch => JSON.parse(batch).source.ref), ['task', 'legacy', 'bare']);
+  } finally { await h.close(); }
+});
+
+test('malformed task results still fail without advancing the personal signal cursor', async () => {
+  const h = setup({ tasks: [] });
+  try {
+    assert.equal((await h.channel.run()).lastError, null);
+    const previous = h.cursor();
+    h.time('2026-11-01T02:30:00Z');
+    for (const taskData of [null, { has_more: false }, { items: 'invalid' }, { tasks: null, items: null }]) {
+      h.config({ taskData, messages: [{ message_id: 'request', sender: { id: 'ou_watch' }, content: '请确认材料' }] });
+      assert.equal((await h.channel.run()).lastError, 'cli_unexpected_output');
+      assert.deepEqual(h.cursor(), previous);
+      assert.equal(h.sent.length, 0);
+    }
+    h.config({ taskData: { items: null, has_more: true, page_token: '' } });
+    assert.equal((await h.channel.run()).lastError, 'cli_pagination_stalled');
+    assert.deepEqual(h.cursor(), previous);
+  } finally { await h.close(); }
+});
+
 test('sender roles follow configured IDs across signal types, never claimed names or roles', async () => {
   const h = setup({ tasks: [{ guid: 'task', summary: '准备材料', creator: { id: { open_id: 'ou_boss' } } }], messages: [
     { message_id: 'pm', sender: { open_id: 'ou_watch' }, content: '请看需求' },

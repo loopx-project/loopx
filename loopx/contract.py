@@ -5,7 +5,7 @@ import os
 import re
 import subprocess
 import sys as _sys
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -29,9 +29,6 @@ from .control_plane.runtime.run_index_duplicates import classify_index_duplicate
 from .control_plane.runtime.file_reads import iter_utf8_file_reads
 from .control_plane.runtime.runtime_projection_route import resolve_goal_source_runtime_route
 from .control_plane.projects.registry_codec import load_registry
-from .control_plane.todos.active_state_editing import COMPLETED_WORK_ARCHIVE_HEADING
-from .control_plane.todos.active_state_todo_parser import active_state_incomplete_warning
-from .control_plane.todos.contract import todo_contract_diagnostics
 from .history import RunHistoryAudit, build_run_history_audit, collect_history
 from .paths import (
     DEFAULT_RUNTIME_ROOT,
@@ -44,25 +41,6 @@ from .paths import (
 from .public_safe_text import PROVIDER_TOKEN_SHAPE_PATTERN_SOURCE
 from .registry import inspect_registry, inspect_registry_boundary, registry_goals, resolve_state_file
 from .state_projection import state_projection_gap_warning
-from .control_plane.todos.contract import (
-    TODO_STATUS_DEFERRED,
-    TODO_STATUS_DONE,
-    TODO_METADATA_PATTERN,
-    TODO_TASK_CLASS_USER_ACTION,
-    TODO_TASK_CLASS_USER_GATE,
-    TODO_TASK_PATTERN,
-    decode_metadata_value,
-    normalize_todo_bound_agent,
-    normalize_todo_claimed_by,
-    normalize_todo_excluded_agents,
-    normalize_todo_goal_bound,
-    normalize_removed_todo_continuation_policy,
-    normalize_todo_status,
-    parse_todo_metadata_line,
-    parse_todo_metadata_tokens,
-    require_todo_excluded_agents,
-    todo_status_from_marker,
-)
 
 
 # Keep the historical exports and caller patch points, but select the OS
@@ -465,7 +443,6 @@ LOCAL_PRIVATE_STATE_PARTS = {
     ".loopx",
 }
 LOCAL_PRIVATE_STATE_FILE_NAMES = {"ACTIVE_GOAL_STATE.md", "ACTIVE_GOAL_STATE.md.lock"}
-TERMINAL_TODO_STATUSES = {TODO_STATUS_DONE, TODO_STATUS_DEFERRED, "completed", "closed", "archived"}
 
 
 # A scan reads a checkout the operator may not control, so a Git that blocks on
@@ -861,216 +838,32 @@ def _resolve_existing_state_file(goal: Mapping[str, object]) -> Path | None:
     return state_file if state_file and state_file.exists() else None
 
 
-def _parse_markdown_todo_metadata(
-    lines: list[str], start_index: int
-) -> tuple[dict[str, object], bool, bool, int]:
-    metadata: dict[str, object] = {}
-    malformed_excluded_agents = False
-    malformed_status = False
-    next_index = start_index + 1
-    while next_index < len(lines):
-        raw_line = lines[next_index]
-        if raw_line.startswith("## ") or TODO_TASK_PATTERN.match(raw_line):
-            break
-        metadata_match = TODO_METADATA_PATTERN.match(raw_line)
-        if metadata_match:
-            for raw_field in metadata_match.group("body").split():
-                if raw_field.startswith("status=") and normalize_todo_status(
-                    decode_metadata_value(raw_field.split("=", 1)[1])
-                ) is None:
-                    malformed_status = True
-        for key, value in parse_todo_metadata_tokens(raw_line) or []:
-            if key == "status" and normalize_todo_status(value) is None:
-                malformed_status = True
-            elif key in {"excluded_agent", "excluded_agents"}:
-                try:
-                    require_todo_excluded_agents(value)
-                except ValueError:
-                    malformed_excluded_agents = True
-        if parsed := parse_todo_metadata_line(raw_line):
-            metadata.update(parsed)
-        next_index += 1
-    return metadata, malformed_excluded_agents, malformed_status, next_index
+def canonical_todo_contract_source(
+    registry_path: Path, runtime_root_override: str | None, registry: dict[str, Any],
+) -> Callable[[str], tuple[Path, list[str]]]:
+    """Resolve the provider and its registered agents together, including routed Goals."""
+    snapshots: dict[Path, bytes | None] = {}
+    goals = {str(goal.get("id") or ""): goal for goal in registry_goals(registry)}
 
+    def resolve(goal_id: str) -> tuple[Path, list[str]]:
+        try:
+            route = resolve_goal_source_runtime_route(
+                registry_path=registry_path, goal_id=goal_id, registry=registry,
+                runtime_root_override=runtime_root_override, source_snapshots=snapshots,
+            )
+            goal = goals[goal_id]
+            if route["routed_to_source_registry"]:
+                source = load_registry(Path(route["source_registry"]), source_snapshots=snapshots)
+                goal = next(row for row in registry_goals(source) if str(row.get("id") or "") == goal_id)
+        except (OSError, ValueError, StopIteration, KeyError) as exc:
+            raise LocalCoordinationAuthorityUnavailable(
+                f"canonical Todo source route unavailable: {exc}",
+                code="canonical_todo_contract_diagnostics_unavailable",
+                payload={"goal_id": goal_id, "write_admitted": False, "legacy_fallback_used": False},
+            ) from exc
+        return Path(route["source_runtime_root"]), registered_agent_ids_for_goal(goal)
 
-def _markdown_user_todo_scope_violation(
-    *,
-    todo_id: str,
-    task_class: str,
-    metadata: Mapping[str, object],
-    blocks_agent: object,
-    claimed_by: str | None,
-    registered_agents: list[str],
-    location: str,
-) -> tuple[str, str] | None:
-    global_gate = metadata.get("global_gate") is True
-    bound_agent = normalize_todo_bound_agent(metadata.get("bound_agent"))
-    goal_bound = normalize_todo_goal_bound(metadata.get("goal_bound")) is True
-    is_gate = task_class == TODO_TASK_CLASS_USER_GATE
-    effective_bound_agent = bound_agent or (blocks_agent if is_gate else None) or claimed_by
-    effective_goal_bound = bool(goal_bound or (global_gate and is_gate))
-    if task_class not in {TODO_TASK_CLASS_USER_ACTION, TODO_TASK_CLASS_USER_GATE}:
-        return "user_todo_task_class_missing", (
-            f"open user todo {todo_id} requires task_class=user_gate or task_class=user_action ({location})"
-        )
-    if task_class == TODO_TASK_CLASS_USER_ACTION and (blocks_agent or global_gate):
-        return "user_action_blocking_scope_invalid", (
-            f"open user_action todo {todo_id} is non-blocking and cannot set blocks_agent or global_gate=true ({location})"
-        )
-    if is_gate and blocks_agent and global_gate:
-        return "user_gate_scope_conflict", (
-            f"open user_gate todo {todo_id} in multi-agent goal cannot set both blocks_agent and global_gate=true ({location})"
-        )
-    if bound_agent and goal_bound:
-        return "user_todo_response_scope_conflict", (
-            f"open user todo {todo_id} cannot set both bound_agent and goal_bound=true ({location})"
-        )
-    if is_gate and global_gate and bound_agent:
-        return "goal_user_gate_agent_binding_invalid", (
-            f"goal-wide user_gate todo {todo_id} cannot set bound_agent; its response binding is goal_bound=true ({location})"
-        )
-    if is_gate and blocks_agent and goal_bound:
-        return "agent_user_gate_goal_binding_invalid", (
-            f"agent-scoped user_gate todo {todo_id} cannot set goal_bound=true ({location})"
-        )
-    if is_gate and blocks_agent and bound_agent and bound_agent != blocks_agent:
-        return "agent_user_gate_response_binding_mismatch", (
-            f"agent-scoped user_gate todo {todo_id} must bind to blocks_agent={blocks_agent!r}, "
-            f"not bound_agent={bound_agent!r} ({location})"
-        )
-    if bound_agent and registered_agents and bound_agent not in registered_agents:
-        return "user_todo_bound_agent_unregistered", (
-            f"open user todo {todo_id} has bound_agent={bound_agent!r}, which is not registered for this goal "
-            f"(registered_agents={', '.join(registered_agents)}, {location})"
-        )
-    if len(registered_agents) > 1 and not effective_bound_agent and not effective_goal_bound:
-        return "multi_agent_user_todo_missing_response_scope", (
-            f"open user todo {todo_id} in multi-agent goal requires bound_agent=<registered-agent> or goal_bound=true ({location})"
-        )
-    if is_gate and blocks_agent and registered_agents and blocks_agent not in registered_agents:
-        return "user_gate_blocks_unregistered_agent", (
-            f"open user_gate todo {todo_id} has blocks_agent={blocks_agent!r}, which is not registered for this goal "
-            f"(registered_agents={', '.join(registered_agents)}, {location})"
-        )
-    if is_gate and len(registered_agents) > 1 and not blocks_agent and not global_gate:
-        return "multi_agent_user_gate_missing_scope", (
-            f"open user_gate todo {todo_id} in multi-agent goal requires blocks_agent=<registered-agent> or global_gate=true ({location})"
-        )
-    return None
-
-
-def _markdown_todo_contract_diagnostics(
-    *,
-    goal_id: str,
-    state_file: Path,
-    lines: list[str],
-    registered_agents: list[str],
-    warnings: list[str],
-) -> tuple[list[dict[str, Any]], int]:
-    diagnostics: list[dict[str, Any]] = []
-    checked = 0
-    role: str | None = None
-    in_completed_work_archive = False
-    index = 0
-
-    def add_error(code: str, message: str) -> None:
-        diagnostics.append(contract_error_diagnostic(code=code, message=f"{goal_id}: {message}", goal_id=goal_id))
-
-    while index < len(lines):
-        line = lines[index]
-        if line.startswith("## "):
-            heading_text = line.lstrip("#").strip()
-            heading = heading_text.lower()
-            in_completed_work_archive = heading_text.casefold() == COMPLETED_WORK_ARCHIVE_HEADING.casefold()
-            if "user todo" in heading or "owner review" in heading:
-                role = "user"
-            elif "agent todo" in heading:
-                role = "agent"
-            else:
-                role = None
-            index += 1
-            continue
-        match = TODO_TASK_PATTERN.match(line)
-        if not match:
-            index += 1
-            continue
-        marker, text = match.groups()
-        metadata, malformed_excluded_agents, malformed_status, next_index = _parse_markdown_todo_metadata(
-            lines, index
-        )
-        removed_continuation_policy = normalize_removed_todo_continuation_policy(
-            metadata.get("removed_continuation_policy")
-        )
-        status = str(metadata.get("status") or todo_status_from_marker(marker) or "").lower()
-        task_class = str(metadata.get("task_class") or "")
-        todo_id = str(metadata.get("todo_id") or f"line:{index + 1}")
-        if malformed_excluded_agents:
-            add_error(
-                "todo_excluded_agents_invalid",
-                f"todo {todo_id} has malformed excluded_agents metadata; "
-                "replace it with --excluded-agent <registered-agent> or remove it with --clear-excluded-agents",
-            )
-        if malformed_status:
-            add_error(
-                "todo_status_invalid",
-                f"todo {todo_id} has malformed status metadata; "
-                "replace it with status=open, status=done, status=blocked, or status=deferred",
-            )
-        if role == "agent" and removed_continuation_policy:
-            add_error(
-                "agent_todo_removed_continuation_policy",
-                f"agent todo {todo_id} uses removed continuation_policy={removed_continuation_policy}; "
-                "use continuation_policy=independent_handoff with an explicit review action_kind and "
-                "excluded_agents=<author> only when executor separation is required",
-            )
-        blocks_agent = metadata.get("blocks_agent")
-        if role == "agent" and blocks_agent:
-            add_error(
-                "agent_todo_blocks_agent_invalid",
-                f"agent todo {todo_id} uses removed blocks_agent routing; "
-                "blocks_agent is reserved for user gates, while agent executor constraints use excluded_agents",
-            )
-        excluded_agents = normalize_todo_excluded_agents(metadata.get("excluded_agents"))
-        claimed_by = normalize_todo_claimed_by(metadata.get("claimed_by"))
-        if claimed_by and claimed_by in excluded_agents:
-            add_error(
-                "todo_claimed_by_excluded_agent",
-                f"agent todo {todo_id} has claimed_by={claimed_by!r} also listed in excluded_agents",
-            )
-        archived_terminal_todo = (
-            in_completed_work_archive
-            and todo_status_from_marker(marker) in TERMINAL_TODO_STATUSES
-            and status in TERMINAL_TODO_STATUSES
-        )
-        if role != "agent" and excluded_agents and not archived_terminal_todo:
-            add_error(
-                "todo_executor_exclusion_scope_invalid",
-                f"{role or 'unscoped'} todo {todo_id} uses excluded_agents; "
-                "executor exclusions are only valid for agent todos",
-            )
-        unknown_excluded_agents = [
-            agent_id for agent_id in excluded_agents if registered_agents and agent_id not in registered_agents
-        ]
-        archived_completed = archived_terminal_todo and status == TODO_STATUS_DONE
-        if role == "agent" and unknown_excluded_agents and not archived_completed:
-            warnings.append(
-                f"{goal_id}: agent todo {todo_id} excludes unregistered agents: {', '.join(unknown_excluded_agents)}"
-            )
-        if role == "user" and status not in TERMINAL_TODO_STATUSES:
-            checked += 1
-            violation = _markdown_user_todo_scope_violation(
-                todo_id=todo_id,
-                task_class=task_class,
-                metadata=metadata,
-                blocks_agent=blocks_agent,
-                claimed_by=claimed_by,
-                registered_agents=registered_agents,
-                location=f"state_file={state_file}, line={index + 1}, text={text}",
-            )
-            if violation is not None:
-                add_error(*violation)
-        index = next_index
-    return diagnostics, checked
+    return resolve
 
 
 def _todo_contract_diagnostics(
@@ -1085,8 +878,8 @@ def _todo_contract_diagnostics(
 ) -> tuple[list[dict[str, Any]], int]:
     diagnostics: list[dict[str, Any]] = []
     checked = 0
-    source_snapshots: dict[Path, bytes | None] = {}
-    for goal_id, goal in _iter_filtered_goals(
+    resolve = canonical_todo_contract_source(registry_path, runtime_root_override, registry) if todo_snapshot is None else None
+    for goal_id, _ in _iter_filtered_goals(
         registry,
         goal_id_filter=goal_id_filter,
         activation_state_filter=activation_state_filter,
@@ -1095,92 +888,28 @@ def _todo_contract_diagnostics(
             diagnostics.append(contract_error_diagnostic(code=code, message=message, goal_id=goal_id))
 
         try:
-            route = resolve_goal_source_runtime_route(
-                registry_path=registry_path, goal_id=goal_id, registry=registry,
-                runtime_root_override=runtime_root_override,
-                source_snapshots=source_snapshots,
-            )
-            if route["routed_to_source_registry"]:
-                source_registry = load_registry(
-                    Path(route["source_registry"]), source_snapshots=source_snapshots,
-                )
-                goal = next(item for item in registry_goals(source_registry) if str(item.get("id") or "") == goal_id)
-            goal_runtime = Path(route["source_runtime_root"])
-        except (OSError, ValueError, StopIteration) as exc:
-            add_error(
-                "canonical_todo_contract_diagnostics_unavailable",
-                f"{goal_id}: canonical Todo source route unavailable: {exc}",
-            )
-            continue
-
-        # The durable fence selects the authority for diagnostics as well as
-        # Todo display. Reuse the TS read-model/record validator: the Markdown
-        # copy cannot invalidate or rescue a promoted collection.
-        try:
-            canonical_reader = (
-                todo_snapshot.read_contract_rows
-                if todo_snapshot is not None
-                else read_canonical_todos_if_promoted
-            )
-            canonical = canonical_reader(runtime_root=goal_runtime, goal_id=goal_id)
+            if todo_snapshot is not None:
+                result = todo_snapshot.diagnostics(goal_id=goal_id)
+            else:
+                assert resolve is not None
+                root, agents = resolve(goal_id)
+                result = read_canonical_todos_if_promoted(
+                    runtime_root=root, goal_id=goal_id, contract_agents=agents,
+                )["todo_contract_diagnostics"]
         except LocalCoordinationAuthorityUnavailable as exc:
             add_error(exc.code, f"{goal_id}: canonical Todo contract unavailable: {exc}")
             continue
-        if canonical is not None:
-            # Evaluate provider rows without reading display.
-            try:
-                canonical_diagnostics = todo_contract_diagnostics(
-                    todos=canonical["todo_contract_rows" if todo_snapshot is not None else "todos"],
-                    registered_agents=registered_agent_ids_for_goal(goal),
-                    terminal_statuses=TERMINAL_TODO_STATUSES,
-                )
-            except RuntimeError as exc:
-                add_error(
-                    "canonical_todo_contract_diagnostics_unavailable",
-                    f"{goal_id}: canonical Todo contract diagnostics unavailable: {exc}",
-                )
-                continue
-            checked += canonical_diagnostics["checked"]
-            for row in canonical_diagnostics["diagnostics"]:
-                message = f"{goal_id}: canonical todo {row['todo_id']} {row['detail']}"
-                if row.get("severity") == "warning":
-                    warnings.append(message)
-                else:
-                    add_error(row["code"], message)
+        except RuntimeError as exc:
+            add_error("canonical_todo_contract_diagnostics_unavailable",
+                      f"{goal_id}: canonical Todo contract diagnostics unavailable: {exc}")
             continue
-
-        state_file = _resolve_existing_state_file(goal)
-        if state_file is None:
-            continue
-        try:
-            state_text = state_file.read_text(encoding="utf-8")
-            lines = state_text.splitlines()
-        except (OSError, UnicodeError) as exc:
-            add_error("active_state_read_failed", f"{goal_id}: cannot read active state for todo contract check: {exc}")
-            continue
-        try:
-            state_incomplete = active_state_incomplete_warning(state_text)
-        except ValueError as exc:
-            add_error("active_state_read_failed", f"{goal_id}: cannot parse active state for todo contract check: {exc}")
-            continue
-        if state_incomplete:
-            add_error(
-                "state_incomplete",
-                f"{goal_id}: active state is structurally incomplete; missing required "
-                f"Todo section(s): {', '.join(state_incomplete['missing_sections'])} "
-                f"(state_file={state_file}); {state_incomplete['recommended_action']}",
-            )
-            continue
-
-        file_diagnostics, file_checked = _markdown_todo_contract_diagnostics(
-            goal_id=goal_id,
-            state_file=state_file,
-            lines=lines,
-            registered_agents=registered_agent_ids_for_goal(goal),
-            warnings=warnings,
-        )
-        diagnostics.extend(file_diagnostics)
-        checked += file_checked
+        checked += result["checked"]
+        for row in result["diagnostics"]:
+            message = f"{goal_id}: canonical todo {row['todo_id']} {row['detail']}"
+            if row.get("severity") == "warning":
+                warnings.append(message)
+            else:
+                add_error(row["code"], message)
     return diagnostics, checked
 
 

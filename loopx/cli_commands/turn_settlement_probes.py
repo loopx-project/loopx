@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     )
 
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "confirm_rollout_replay": ("..rollout_event_log", "confirm_rollout_replay"),
     "turn_rollout_identity_fields": ("..cli_rollout", "turn_rollout_identity_fields"),
     "QuotaSettlementReadback": ("..control_plane.quota.settlement", "QuotaSettlementReadback"),
     "SettlementIdentity": ("..control_plane.quota.settlement", "SettlementIdentity"),
@@ -289,6 +290,8 @@ def build_turn_settlement_resolvers(
                     "kind": "unknown",
                     "reason": "refresh-state receipt has no durable run",
                 }
+            if event is not None and not _resolve("confirm_rollout_replay")(runtime_root, goal_id):
+                return {"kind": "unknown", "reason": "writeback receipt sync failed"}
             delivered = finish_explore_delivery(
                 {
                     **run,
@@ -352,6 +355,8 @@ def build_turn_settlement_resolvers(
                     status="receipt_repaired",
                     details={"command": "turn recovery probe"},
                 )
+            elif not _resolve("confirm_rollout_replay")(runtime_root, goal_id):
+                return {"kind": "unknown", "reason": "quota receipt sync failed"}
             return {
                 "kind": "committed",
                 "payload": {
@@ -383,6 +388,8 @@ def build_turn_settlement_resolvers(
                     "kind": "unknown",
                     "reason": "Todo state does not prove terminal no-followup",
                 }
+            if event is not None and not _resolve("confirm_rollout_replay")(runtime_root, goal_id):
+                return {"kind": "unknown", "reason": "closeout receipt sync failed"}
             if event is None:
                 append_settlement_event(
                     {"ok": True, "appended": True},

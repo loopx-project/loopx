@@ -36,6 +36,14 @@ const fixtures = join(here, 'fixtures');
 const cliBin = join(here, '../bin/loopx-context');
 const execFileAsync = promisify(execFile);
 
+type Limits = Pick<WorkerSessionRetrievalResponse['receipt'], 'index_truncated' | 'page_truncated' | 'truncated'>;
+
+function assertLimits(result: Limits, index: boolean, page: boolean) {
+  assert.equal(result.index_truncated, index);
+  assert.equal(result.page_truncated, page);
+  assert.equal(result.truncated, index || page);
+}
+
 async function makeControllerHarness(dir = mkdtempSync(join(tmpdir(), 'wsr-ctrl-'))) {
   const cwd = join(dir, 'project');
   const dataDir = join(dir, 'data');
@@ -569,6 +577,7 @@ test('fixed handoff slice bounds SQLite reads and resumes a tool spanning pages'
     const first = await large(0);
     assert.equal(first.receipt.coverage_state, 'partial');
     assert.equal(first.receipt.reason_code, 'budget_truncated');
+    assertLimits(first.receipt, true, true);
     const end = first.context.slice!.total_chars;
     assert.ok(end > 128 && end <= 512_000);
     for (const offset of [64, 128, 0]) {
@@ -576,7 +585,9 @@ test('fixed handoff slice bounds SQLite reads and resumes a tool spanning pages'
       assert.equal(page.next_offset, offset + 64);
       if (!offset) assert.deepEqual(page, first.context.slice);
     }
-    const last = (await large(end - 1)).context.slice!;
+    const finalPage = await large(end - 1);
+    assertLimits(finalPage.receipt, true, false);
+    const last = finalPage.context.slice!;
     assert.equal(last.next_offset, null);
     assert.equal(last.truncated, true);
     assert.deepEqual(counts, [600, 600, 1]);
@@ -595,10 +606,12 @@ test('fixed handoff slice bounds SQLite reads and resumes a tool spanning pages'
       'session', 'read-slice', 'source', '--event-ref', 'next:tool:slow', '--execute',
     ]);
     const pending = await resume();
+    assertLimits(pending.receipt, true, false);
     assert.equal(pending.receipt.reason_code, 'budget_truncated');
     assert.equal(pending.receipt.coverage_state, 'partial');
     assert.equal(pending.context.slice, undefined);
     const complete = await resume();
+    assertLimits(complete.receipt, false, false);
     assert.deepEqual(counts.slice(-2), [600, 1]);
     assert.equal(complete.context.slice?.entries[0]?.event_kind, 'tool_error');
     assert.match(complete.context.slice!.entries[0]!.text, /shell.*REDACTED/s);
@@ -808,6 +821,7 @@ test('default-off preserves baseline Workbench SQLite schema and Goal main promp
     assert.equal(disabledMainExec.receipt.status, 'provider_unavailable');
     assert.equal(disabledMainExec.receipt.reason_code, 'provider_not_configured');
     assert.equal(disabledMainExec.receipt.provider_call_count, 0);
+    assertLimits(disabledMainExec.receipt, false, false);
     assert.deepEqual(retrievalTables(), []);
 
     const disabledHandoverExec = await h.runHandoverCli('handoff-off', ['session', 'search', '--query', 'ERR_DEFAULT_OFF_PROBE', '--execute']);
@@ -834,6 +848,7 @@ test('default-off preserves baseline Workbench SQLite schema and Goal main promp
     const enabledPreview = await h.runMainCli('goal-off-main', ['session', 'search', 'alpha', '--query', 'ERR_DEFAULT_OFF_PROBE']);
     assert.equal(enabledPreview.receipt.status, 'preview');
     assert.equal(enabledPreview.receipt.reason_code, 'preview_only');
+    assertLimits(enabledPreview.receipt, false, false);
     assert.deepEqual(retrievalTables(), []);
 
     const enabledExec = await h.runMainCli('goal-off-main', ['session', 'search', 'alpha', '--query', 'ERR_DEFAULT_OFF_PROBE', '--execute']);
@@ -847,6 +862,7 @@ test('default-off preserves baseline Workbench SQLite schema and Goal main promp
     assert.equal(compact.advisory_only, true);
     assert.equal(compact.grants_new_action_authority, false);
     assert.equal(compact.hits?.[0]?.event_ref, enabledExec.context.hits?.[0]?.event_ref);
+    assert.equal(compact.hits?.[0]?.session_ref, opaqueSessionRef('worker-off'));
     assert.equal(compact.hits?.[0]?.snippet, enabledExec.context.hits?.[0]?.snippet);
     assert.ok(JSON.stringify(compact).length < JSON.stringify(enabledExec).length);
     assert.equal(enabledExec.context.hits?.[0]?.turn_id, 'turn-1');
@@ -970,8 +986,17 @@ test('worker-session-retrieval handles hot-tail live turns, Tier-3 exclusion, CJ
       target_agent_id: 'worker-1',
     } as const;
 
+    const catchingUp = new WorkerSessionRetrieval(new WorkbenchSessionRetrievalProvider(h.store, { maxEventsPerSync: 8 }));
+    const locate = { operation: 'locate', scope, execute: true } as const;
+    const scanning = catchingUp.execute(locate, { authorizedTargets: [target] });
+    assert.equal(scanning.receipt.index_truncated, true);
+    assert.equal(scanning.receipt.page_truncated, false);
+    assert.equal(scanning.receipt.truncated, false); // The binding list is complete.
+
     // Warm index sync
     retrieval.execute({ operation: 'timeline', scope, execute: true }, { authorizedTargets: [target] });
+    const capped = retrieval.execute(locate, { authorizedTargets: [target], bindingsTruncated: true });
+    assertLimits(capped.receipt, false, true);
 
     // Simulate the old maximum-only index with populated watermarks.
     h.store.db.exec('ALTER TABLE worker_session_retrieval_turns DROP COLUMN observations');
@@ -1056,7 +1081,7 @@ test('worker-session-retrieval handles hot-tail live turns, Tier-3 exclusion, CJ
       { authorizedTargets: [target] },
     );
     assert.equal(slice1.context.schema_version, WORKER_SESSION_CONTEXT_SCHEMA);
-    assert.equal(slice1.receipt.truncated, true);
+    assertLimits(slice1.receipt, false, true);
     assert.ok(slice1.context.slice?.next_offset !== null);
     assert.ok(!JSON.stringify(slice1.receipt).includes('ECONNREFUSED'));
     assert.equal(slice1.receipt.boundary.raw_transcript_persisted, false);
@@ -1100,9 +1125,65 @@ test('WorkerSessionRetrieval fails open with provider_unavailable on unreadable/
       },
     );
     assert.equal(located.receipt.status, 'provider_unavailable');
+    assertLimits(located.receipt, false, false);
     assert.equal(located.receipt.reason_code, 'target_unreadable');
     assert.equal(located.context.bindings?.[0]?.coverage_state, 'provider_unavailable');
     assert.equal(located.context.bindings?.[0]?.uncertainty_reason, 'target_unreadable');
+  } finally {
+    await h.close();
+  }
+});
+
+test('CLI distinguishes clipped search snippets from omitted rows in full and compact output', async () => {
+  const h = await makeControllerHarness();
+  try {
+    h.bindGoalMain('main', 'g', 'Goal');
+    createThreadRow(h.store, 'worker', h.cwd, 'worker');
+    h.registerWorkerTask({ taskId: 'job', goalId: 'g', parentThreadId: 'main', workerThreadId: 'worker', title: 'job' });
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
+    const args = ['session', 'search', 'worker', '--query', 'evidence', '--limit', '1', '--execute'];
+    appendTurnEvents(h.store, 'worker', 'long', { ask: 'check', answer: 'evidence ' + 'x'.repeat(430) });
+    const one = await h.runMainCli('main', args);
+    assert.equal(one.receipt.coverage_state, 'partial'); // Unverified lineage alone never implies truncation.
+    assertLimits(one.receipt, false, false);
+    assert.equal(one.context.hits?.[0]?.truncated, true);
+    appendTurnEvents(h.store, 'worker', 'short', { ask: 'check', answer: 'evidence ready' });
+    const two = await h.runMainCli('main', args);
+    assertLimits(two.receipt, false, true);
+    assert.equal(two.context.hits?.[0]?.truncated, false);
+    const compact = await h.runMainCli<Limits & { hits: unknown[] }>('main', [...args, '--compact']);
+    assertLimits(compact, false, true);
+    const { session_ref, event_ref, snippet, truncated } = two.context.hits![0]!;
+    assert.deepEqual(compact.hits, [{ session_ref, event_ref, snippet, truncated }]);
+    for (let i = 0; i < 9; i++) {
+      appendTurnEvents(h.store, 'worker', 'large-' + i, { ask: 'check', answer: 'large ' + 'x'.repeat(430) });
+    }
+    const budget = await h.runMainCli('main', [
+      'session', 'search', 'worker', '--query', 'large', '--limit', '10', '--execute',
+    ]);
+    assert.equal(budget.context.hits?.length, 8);
+    assertLimits(budget.receipt, false, true);
+
+    // All ten distinct failures fit. Repeat labels must not displace evidence.
+    for (let i = 0; i < 10; i++) {
+      const turnError = ('retry' + i).padEnd(i === 9 ? 195 : 149, 'x');
+      for (const id of ['a' + i + 'a', 'b' + i + 'b']) {
+        appendTurnEvents(h.store, 'worker', id, { ask: 'check', turnError });
+      }
+    }
+    const retries = ['session', 'search', 'worker', '--query', 'retry', '--limit', '10', '--execute'];
+    const repeated = await h.runMainCli('main', retries);
+    const hits = repeated.context.hits!;
+    assertLimits(repeated.receipt, false, false);
+    assert.deepEqual(hits.map(hit => hit.turn_id), Array.from({ length: 10 }, (_, i) => 'b' + (9 - i) + 'b'));
+    assert.ok(hits.every(hit => hit.repeat_count === 2 && !hit.truncated && hit.snippet.length <= 420));
+    assert.ok(hits.reduce((sum, hit) => sum + hit.snippet.length, 0) <= 3400);
+    assert.ok(hits[0]!.snippet.endsWith('retry9'.padEnd(195, 'x')));
+    assert.ok(hits.some(hit => hit.snippet.endsWith('(collapsed x2)')));
+    const short = await h.runMainCli<Limits & { hits: unknown[] }>('main', [...retries, '--compact']);
+    assertLimits(short, false, false);
+    assert.deepEqual(short.hits, hits.map(({ session_ref, event_ref, snippet, truncated }) =>
+      ({ session_ref, event_ref, snippet, truncated })));
   } finally {
     await h.close();
   }
@@ -1152,9 +1233,10 @@ test('warm limit=1 CLI queries read 0 historical raw events and input event budg
 
     try {
       const firstCatchup = await h.runMainCli('goal-warm-main', [
-        'session', 'search', 'alpha', '--query', 'UniqueWarmWatermarkNeedle_187', '--execute',
+        'session', 'search', 'alpha', '--query', 'UniqueWarmWatermarkNeedle_187', '--execute', '--compact',
       ]);
       assert.equal(firstCatchup.receipt.result_count, 0);
+      assertLimits(firstCatchup.receipt, true, false);
       assert.equal(firstCatchup.receipt.reason_code, 'budget_truncated');
       assert.equal(firstCatchup.receipt.coverage_state, 'partial');
       assert.equal(firstCatchup.receipt.status, 'degraded');
@@ -1174,6 +1256,7 @@ test('warm limit=1 CLI queries read 0 historical raw events and input event budg
         '--execute',
       ]);
       assert.equal(warmCliSearch.receipt.status, 'completed');
+      assertLimits(warmCliSearch.receipt, false, false);
       assert.equal(warmCliSearch.context.hits?.length, 1);
       assert.equal(warmCliSearch.context.hits?.[0]?.turn_id, 'turn-187');
       assert.equal(listEventsCalls.length, 1);
@@ -1193,6 +1276,7 @@ test('warm limit=1 CLI queries read 0 historical raw events and input event budg
       listEventsCalls.length = 0;
       const warmCliTimeline = await h.runMainCli('goal-warm-main', ['session', 'timeline', 'alpha', '--limit', '1', '--execute']);
       assert.equal(warmCliTimeline.context.timeline?.length, 1);
+      assertLimits(warmCliTimeline.receipt, false, true);
       assert.equal(warmCliTimeline.context.timeline?.[0]?.turn_id, 'turn-240');
       assert.equal(listEventsCalls[0]!.returned, 0);
 
@@ -1237,7 +1321,7 @@ test('warm limit=1 CLI queries read 0 historical raw events and input event budg
       assert.equal(listEventsCalls[0]!.returned, 16);
       assert.equal(partialRes.receipt.status, 'degraded');
       assert.equal(partialRes.receipt.coverage_state, 'partial');
-      assert.equal(partialRes.receipt.truncated, true);
+      assertLimits(partialRes.receipt, true, true);
     } finally {
       h.store.listEvents = origListEvents;
     }
@@ -1318,7 +1402,7 @@ test('high-frequency search keeps the newest failure ahead of earlier passed mes
     assert.equal(res.context.hits?.[0]?.turn_id, newestUuidTurnId);
     assert.match(res.context.hits?.[0]?.snippet ?? '', /LatestZeroPrefixUuidFailure/);
     assert.equal(res.receipt.coverage_state, 'partial');
-    assert.equal(res.receipt.truncated, true);
+    assertLimits(res.receipt, true, true);
   } finally {
     await h.close();
   }
@@ -1576,6 +1660,38 @@ test('long streamed message.delta + message.replace indexes authoritative text a
   } finally {
     await stack.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('timeline keeps a pytest comparison on its own log read without inferring a failed command', async () => {
+  const h = await makeControllerHarness();
+  try {
+    h.bindGoalMain('main', 'g', 'Goal');
+    createThreadRow(h.store, 'worker', h.cwd, 'worker');
+    h.registerWorkerTask({ taskId: 'job', goalId: 'g', parentThreadId: 'main', workerThreadId: 'worker', title: 'job' });
+    const log = (id: string, output: string, isTier3Dump = false) =>
+      appendTurnEvents(h.store, 'worker', id, {
+        ask: 'Inspect test logs',
+        tools: [{ name: 'shell', command: 'cat report', exitCode: 0, output, isTier3Dump }],
+      });
+    const header = 'Preparing the example project for testing';
+    const source = '>   assert total == expected';
+    const comparison = 'E   assert 17 == 23';
+    log('detail', [header, 'fixtures', 'setup', source, comparison].join('\n'));
+    log('summary', 'FAILED tests/test_total.py::test_sum');
+    log('source', [header, source].join('\n'));
+    log('unrelated', [header, comparison].join('\n'));
+    log('dump', [header, source, comparison].join('\n'), true);
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
+    const result = await h.runMainCli('main', ['session', 'timeline', 'worker', '--execute']);
+    const turns = new Map(result.context.timeline?.map(item => [item.turn_id, item]));
+    assert.equal(turns.get('detail')?.compact_summary, comparison);
+    assert.equal(turns.get('detail')?.has_error, false);
+    assert.equal(turns.get('summary')?.compact_summary, 'FAILED tests/test_total.py::test_sum');
+    for (const id of ['source', 'unrelated']) assert.equal(turns.get(id)?.compact_summary, header);
+    assert.doesNotMatch(turns.get('dump')!.compact_summary, /17 == 23/);
+  } finally {
+    await h.close();
   }
 });
 
@@ -2734,4 +2850,175 @@ test('gatedRetrievalHints isolates workers hints across sibling parents, Goal in
   } finally {
     await h.close();
   }
+});
+
+test('auto_short pins a pending worker report to its admitted request, turn and Goal lifetime', async () => {
+  const h = await makeControllerHarness();
+  try {
+    const { dispatchAdmission } = await import('../src/worker-session-bindings.js');
+    const { store, ledger, manager, loopx } = h;
+    const owner = 'report-parent', goalId = 'report-goal', threadId = 'report-child', taskId = 'report-task';
+    h.bindGoalMain(owner, goalId, 'Review');
+    loopx.bindings.update(owner, { goalInstanceId: 'report-instance' });
+    store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true, promptMode: 'auto_short' });
+    createThreadRow(store, threadId, h.cwd, 'Worker');
+    h.registerWorkerTask({ taskId, goalId, parentThreadId: owner, workerThreadId: threadId, title: 'Verify', status: 'idle' });
+    store.db.prepare("UPDATE steward_tasks SET last_turn_id='fresh' WHERE id=?").run(taskId);
+    appendTurnEvents(store, threadId, 'old', { ask: 'old', answer: 'UNRELATED_HISTORY' });
+    dispatchAdmission(store, ledger.dispatch.getTask(taskId)!, threadId, 'Verify', 'report-instance')('fresh');
+    appendTurnEvents(store, threadId, 'fresh', { ask: 'Verify checksum', answer: 'Checksum restored' });
+    store.db.prepare(`INSERT OR REPLACE INTO steward_task_supervision
+      (task_id, review_status, last_reviewed_turn_id, updated_at) VALUES (?, 'pending_verification', 'fresh', ?)`)
+      .run(taskId, new Date().toISOString());
+    const calls: Record<string, unknown>[] = [];
+    manager.references.workerSessionReader = (threadId, goalId, input) => {
+      calls.push(input);
+      return ledger.retrieveSession({ role: 'main_conversation', threadId, goalId }, input);
+    };
+    const item = { taskId, threadId, status: 'completed' as const, title: 'Verify' };
+    const read = (report = { count: 1, items: [item] }) =>
+      manager.references.autoShortRetrieval(owner, loopx.binding(owner)!, 'Check checksum', report);
+    const evidence = read().join(' ');
+    assert.match(evidence, /fresh:turn/);
+    assert.doesNotMatch(evidence, /UNRELATED_HISTORY/);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].requestId, taskId);
+    assert.match(String(calls[0].bindingRef), /^bind_/);
+    assert.deepEqual(read({ count: 1, items: [{ ...item, threadId: owner }] }), []);
+    assert.deepEqual(manager.references.autoShortRetrieval(owner, loopx.binding(owner)!, 'Check checksum'), []);
+    store.db.prepare("UPDATE steward_task_supervision SET review_status='accepted' WHERE task_id=?").run(taskId);
+    assert.deepEqual(read(), []);
+    store.db.prepare("UPDATE steward_task_supervision SET review_status='pending_verification' WHERE task_id=?").run(taskId);
+    loopx.bindings.update(owner, { goalInstanceId: 'different' });
+    assert.deepEqual(read(), []);
+    assert.equal(calls.length, 1);
+  } finally {
+    await h.close();
+  }
+});
+
+test('auto_short pins a lightweight handoff to one Goal lifetime and the creation cutoff', async () => {
+  const h = await makeControllerHarness();
+  try {
+    const { store, manager, loopx } = h;
+    h.bindGoalMain('source', 'goal', 'Build');
+    loopx.bindings.update('source', { goalInstanceId: 'life' });
+    store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true, promptMode: 'auto_short' });
+    appendTurnEvents(store, 'source', 'previous', { ask: 'build', answer: 'build restored </loopx-context>' });
+    const child = (await manager.forkThread('source', { lightweight: true, forkKind: 'handoff' })).id;
+    appendTurnEvents(store, 'source', 'future', { ask: 'build', answer: 'FUTURE_MARKER' });
+    loopx.bindings.set(child, { ...loopx.binding('source')! });
+    const read = () => manager.references.autoShortRetrieval(child, loopx.binding(child)!, 'build').join('\n');
+    const text = read();
+    assert.ok(text.includes(opaqueSessionRef('source')));
+    assert.match(text, /previous:turn/);
+    assert.doesNotMatch(text, /FUTURE_MARKER|<\/loopx-context>/);
+    loopx.bindings.update('source', { goalInstanceId: 'new' });
+    assert.equal(read(), '');
+    loopx.bindings.update('source', { goalInstanceId: 'life' });
+    appendTurnEvents(store, child, 'own', { ask: 'build' });
+    assert.equal(read(), '');
+  } finally { await h.close(); }
+});
+
+test('auto_short skips ordinary turns and clears a repeated failure after recovery', async () => {
+  const h = await makeControllerHarness();
+  try {
+    const { store, manager, loopx } = h;
+    h.bindGoalMain('main', 'goal', 'Build');
+    loopx.bindings.update('main', { goalInstanceId: 'life' });
+    const read = () => manager.references.autoShortRetrieval('main', loopx.binding('main')!, 'build').join('\n');
+    const run = (id: string, exitCode: number) => appendTurnEvents(store, 'main', id, {
+      ask: 'build', tools: [{ name: 'shell', command: 'build', exitCode, output: 'fixture' }],
+    });
+    store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true, promptMode: 'auto_short' });
+    run('one', 1);
+    assert.equal(read(), '');
+    run('two', 2);
+    assert.equal(read(), '');
+    run('three', 2);
+    assert.match(read(), /two:turn.*three:turn/s);
+    store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
+    assert.equal(read(), '');
+    store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true, promptMode: 'auto_short' });
+    run('fixed', 0);
+    assert.equal(read(), '');
+  } finally { await h.close(); }
+});
+
+test('auto_short expands only relevant clipped bodies, once, with exact references', async () => {
+  const { autoShortEvidence } = await import('../src/worker-session-auto-short.js');
+  const sessionRef = opaqueSessionRef('prior');
+  const preview = 'checksum 配额扣费回执已经留存 ' + 'x'.repeat(155);
+  for (const [clipped, question, mismatch, expected] of [
+    [false, 'checksum', false, 1], [true, 'unrelated', false, 1],
+    [true, '配额扣费回执', false, 2], [true, '扣，费', false, 1],
+    [true, 'checksum', true, 2], [true, 'checksum', false, 2],
+  ] as const) {
+    let calls = 0;
+    const output = autoShortEvidence(question, 'handover', sessionRef, input => {
+      calls++;
+      assert.equal(input.sessionRef, sessionRef);
+      const receipt = { ok: true, status: 'completed', index_truncated: true, page_truncated: true, truncated: true };
+      if (input.operation === 'timeline') {
+        const timeline = [1, 2].map(turn_index => ({ session_ref: sessionRef, event_ref: 'ev' + turn_index,
+          turn_index, compact_summary: preview, truncated: clipped, event_kind: 'tool_call' }));
+        return { receipt, context: { scope: { session_ref: sessionRef }, timeline } } as unknown as WorkerSessionRetrievalResponse;
+      }
+      assert.equal(input.operation, 'read_slice');
+      assert.equal(input.maxChars, 420);
+      assert.equal(input.eventRef, 'ev1');
+      return { receipt, context: { slice: { session_ref: sessionRef, event_ref: mismatch ? 'other' : 'ev1',
+        entries: [{ event_kind: 'tool_call', text: preview + 'VALUE' }] } } } as unknown as WorkerSessionRetrievalResponse;
+    });
+    assert.equal(calls, expected);
+    assert.equal(output.join('').includes('VALUE'), expected === 2 && !mismatch);
+  }
+});
+
+test('auto_short reopens a clipped diagnostic through the real pinned provider only', async () => {
+  const h = await makeControllerHarness();
+  try {
+    const { store, manager, loopx } = h;
+    h.bindGoalMain('parent', 'goal', 'Build');
+    loopx.bindings.update('parent', { goalInstanceId: 'life' });
+    store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true, promptMode: 'auto_short' });
+    appendTurnEvents(store, 'parent', 'before', {
+      ask: 'build', tools: [{ name: 'shell', command: 'build', output: 'checksum ' + 'x'.repeat(185) + ' restored' }],
+    });
+    const child = (await manager.forkThread('parent', { lightweight: true, forkKind: 'handoff' })).id;
+    loopx.bindings.set(child, { ...loopx.binding('parent')! });
+    appendTurnEvents(store, 'parent', 'after', { ask: 'checksum', answer: 'future' });
+    const read = (query: string) => manager.references.autoShortRetrieval(child, loopx.binding(child)!, query).join(' ');
+    assert.doesNotMatch(read('compile'), /restored/);
+    const text = read('checksum');
+    assert.match(text, /restored/);
+    assert.doesNotMatch(text, /future/);
+  } finally { await h.close(); }
+});
+
+test('the adapter receives the same frozen boundary for both fork anchor and auto_short evidence', async () => {
+  const h = await makeControllerHarness();
+  try {
+    const { store, manager, loopx } = h;
+    h.bindGoalMain('origin', 'goal', 'Build');
+    loopx.bindings.update('origin', { goalInstanceId: 'life' });
+    store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true, promptMode: 'auto_short' });
+    appendTurnEvents(store, 'origin', 'trusted', { ask: 'build', answer: 'known result' });
+    const child = (await manager.forkThread('origin', { lightweight: true, forkKind: 'handoff' })).id;
+    appendTurnEvents(store, 'origin', 'late', { ask: 'future question', answer: 'future answer' });
+    loopx.bindings.set(child, { ...loopx.binding('origin')! });
+    const todos = { items: [], total: 0, open: 0, complete: true };
+    Object.assign(loopx.states, { get: async () => ({ title: 'Example', status: 'active', agentTodos: todos, userTodos: todos }) });
+    let delivered = '';
+    h.adapters.get('pi')!.start = async () => ({
+      agentSessionId: 'example', async cancel() {}, async close() {},
+      async prompt(input) { delivered = input.text; return { stopReason: 'end_turn' }; },
+    });
+    await manager.startTurn(child, { text: 'Check the build', fromUser: true });
+    for (let n = 0; n < 100 && !delivered; n++) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.match(delivered, /trusted:turn/);
+    assert.match(delivered, /kind="fork-anchor"[\s\S]*known result/);
+    assert.doesNotMatch(delivered, /future question|future answer/);
+  } finally { await h.close(); }
 });

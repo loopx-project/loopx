@@ -61,7 +61,6 @@ def _status_index_labels(
     goal_id: str,
     role: str,
     todo: dict[str, Any],
-    source: str,
     public_safe_compact_text: CompactText,
 ) -> dict[str, Any] | None:
     text = public_safe_compact_text(todo.get("title") or todo.get("text"), limit=320)
@@ -71,7 +70,7 @@ def _status_index_labels(
         "schema_version": TODO_INDEX_ITEM_SCHEMA_VERSION,
         "goal_id": goal_id,
         "role": role,
-        "source": source,
+        "source": "attention_queue",
         "text": text,
         "title": public_safe_compact_text(todo.get("title"), limit=320) or text,
     }
@@ -150,14 +149,15 @@ def build_todo_index(
     max_rollout_events_per_goal: int = MAX_TODO_INDEX_ROLLOUT_EVENTS_PER_GOAL,
     events_for_goal: EventsForGoal | None = None,
 ) -> dict[str, Any]:
-    indexed: dict[tuple[str, str], dict[str, Any]] = {}
+    # Each entry holds the merged row, its original handoff source and optional display labels.
+    indexed: dict[tuple[str, str], tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]] = {}
     unavailable_goal_ids = {
         str(item["goal_id"])
         for item in queue.get("items") or []
         if isinstance(item, dict) and item.get("goal_id")
         and item.get("todo_source") == "unavailable"
     }
-    status_sources: list[tuple[str, str, dict[str, Any]]] = []
+    current_count = 0
     for entry in queue.get("items") or []:
         if not isinstance(entry, dict):
             continue
@@ -166,22 +166,20 @@ def build_todo_index(
             continue
         for role in ("user", "agent"):
             todos = entry.get(f"{role}_todos")
-            if isinstance(todos, dict):
-                status_sources.extend((goal_id, role, todo) for todo in todos.get("items") or []
-                                      if isinstance(todo, dict))
-    compacts = [_compact_todo_item_record(todo) for _, _, todo in status_sources]
-    status_rows, context_sources, index_labels = [], [], []
-    for (goal_id, role, _), compact in zip(status_sources, compacts, strict=True):
-        labels = _status_index_labels(goal_id=goal_id, role=role, todo=compact,
-            source="attention_queue", public_safe_compact_text=public_safe_compact_text)
-        if labels is not None:
-            status_rows.append({**compact, **labels})
-            context_sources.append(todo_read_source(compact))
-            index_labels.append(labels)
-    current_count = len(status_rows)
+            if not isinstance(todos, dict):
+                continue
+            for todo in todos.get("items") or []:
+                if not isinstance(todo, dict):
+                    continue
+                compact = _compact_todo_item_record(todo)
+                labels = _status_index_labels(goal_id=goal_id, role=role, todo=compact,
+                    public_safe_compact_text=public_safe_compact_text)
+                if labels is not None:
+                    current_count += 1
+                    row = {**compact, **labels}
+                    indexed[_todo_index_key(goal_id, row)] = row, compact, labels
 
     rollout_event_count = 0
-    event_rows = []
     goal_ids = [
         str(goal.get("id") or "")
         for goal in history.get("goals") or []
@@ -211,19 +209,11 @@ def build_todo_index(
             )
             if event_item is None:
                 continue
-            event_rows.append(event_item)
-    contexts = project_handoff_context([
-        *context_sources, *(todo_read_source(row) for row in event_rows)],
-        index_labels=[*index_labels, *([None] * len(event_rows))])
-    for row, context in zip([*status_rows, *event_rows], contexts, strict=True):
-        if context["note"]:
-            row["handoff_note"] = context["note"]
-    for row in status_rows:
-        indexed[_todo_index_key(row["goal_id"], row)] = row
-    for event_item in event_rows:
-        key = _todo_index_key(event_item["goal_id"], event_item)
-        existing = indexed.get(key)
-        if existing:
+            key = _todo_index_key(event_item["goal_id"], event_item)
+            if key not in indexed:
+                indexed[key] = event_item.copy(), event_item, None
+                continue
+            existing = indexed[key][0]
             existing["event_count"] = int(existing.get("event_count") or 0) + 1
             kinds = list(existing.get("event_kinds") or [])
             latest_kind = event_item.get("latest_event_kind")
@@ -249,26 +239,32 @@ def build_todo_index(
                 event_item.get("latest_event_summary")
                 or existing.get("latest_event_summary")
             )
-            continue
-        indexed[key] = event_item
 
-    items = sorted(
+    visible = sorted(
         indexed.values(),
-        key=lambda item: (
-            0 if not item.get("done") else 1,
-            str(item.get("goal_id") or ""),
-            str(item.get("todo_id") or ""),
-            str(item.get("latest_event_at") or ""),
+        key=lambda entry: (
+            0 if not entry[0].get("done") else 1,
+            str(entry[0].get("goal_id") or ""),
+            str(entry[0].get("todo_id") or ""),
+            str(entry[0].get("latest_event_at") or ""),
         ),
+    )[: max(0, limit)]
+    contexts = project_handoff_context(
+        [todo_read_source(source) for _, source, _ in visible],
+        index_labels=[labels for _, _, labels in visible],
     )
+    items = [row for row, _, _ in visible]
+    for row, context in zip(items, contexts, strict=True):
+        if context["note"]:
+            row["handoff_note"] = context["note"]
     result: dict[str, Any] = {
         "schema_version": TODO_INDEX_SCHEMA_VERSION,
         "source": "attention_queue_and_rollout_event_log",
-        "total_count": len(items),
+        "total_count": len(indexed),
         "current_projected_count": current_count,
         "rollout_event_count": rollout_event_count,
         "item_limit": limit,
-        "items": items[: max(0, limit)],
+        "items": items,
     }
     if unavailable_goal_ids:
         result["complete"] = False

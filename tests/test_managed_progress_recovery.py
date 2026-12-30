@@ -44,7 +44,7 @@ def _managed_progress(steward, tmp_path, monkeypatch, provider, *, checkpoint=Fa
             },
         }))
     service, session, actor, tid, _, capture = managed_fixture(
-        steward, tmp_path, monkeypatch, provider, validator=False, candidate=candidate,
+        steward, tmp_path, monkeypatch, provider, validator=kind == "validated_completion", candidate=candidate,
     )
     sid = session["session_id"]
     store, runtime, *_ = steward
@@ -549,19 +549,63 @@ def test_prepared_writeback_lock_timeout_uses_released_generation_once(steward, 
         _expect_fresh_task(actor, turn, tid, runtime, capture, monkeypatch)
 
 
+def _independent_progress(service, runtime, sid, actor, other, monkeypatch):
+    from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+    from loopx.capabilities.native_chat.managed_goal_continuation import advancement_turn_id
+
+    launch = CodexAppServerAdapter.start_native_task_turn
+
+    def advance(*args, **kwargs):
+        answer = launch(*args, **kwargs)
+        return {**answer, "message": json.dumps({**json.loads(answer["message"]), "result_kind": "validated_progress"})}
+
+    row = next(r for r in commands.native_agent_todos(runtime, actor) if r["todo_id"] == other)
+    with monkeypatch.context() as patch:
+        patch.setattr(CodexAppServerAdapter, "start_native_task_turn", advance)
+        sibling, created = service.submit(sid, agent_id=actor["agent_id"], todo_id=other,
+            operation_id=advancement_turn_id(row), _automatic=True)
+        assert created
+        later = runtime.wait_for_turn(session_id=sid, turn_id=sibling["turn_id"], timeout_sec=45)
+    assert later["response"]["native_loopx"]["result_kind"] == "validated_progress"
+    return later
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("persisted", [False, True])
-def test_managed_run_lost_refresh_ack_finishes_original_turn(steward, tmp_path, monkeypatch, provider, persisted):
+@pytest.mark.parametrize("kind,persisted,displaced", [
+    ("validated_progress", False, False), ("validated_progress", True, False),
+    ("validated_completion", None, False), ("validated_completion", None, True),
+    ("validated_completion", False, False), ("validated_completion", True, False),
+])
+def test_managed_run_lost_refresh_ack_finishes_original_turn(
+    steward, tmp_path, monkeypatch, provider, kind, persisted, displaced,
+):
     from loopx.capabilities.native_chat.managed_goal_continuation import advancement_turn_id
     from loopx.cli_commands import turn_run_once
 
-    service, sid, actor, tid, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
+    service, sid, actor, tid, capture = _managed_progress(steward, tmp_path, monkeypatch, provider, kind=kind)
     store, runtime, *_ = steward
     _, root = commands.native_goal_source(runtime, actor["goal_id"])
     todo = next(row for row in commands.native_agent_todos(runtime, actor) if row["todo_id"] == tid)
     append = turn_run_once.append_turn_settlement_event
 
+    choices = None
+    operation = advancement_turn_id(todo)
+    if persisted is None:
+        from loopx.capabilities.native_chat.managed_retry import choice_operation
+        from test_managed_displaced_progress import _active, _add_sibling, _select_task
+
+        sibling = _add_sibling(runtime, actor)
+        choices = _active(service, actor)
+        assert set(choices) == {tid, sibling}
+        calls = _select_task(monkeypatch, tid)
+        operation = choice_operation(choices)
+
     def interrupt(*args, **kwargs):
+        if persisted is None and kwargs["event_kind"] == "todo_complete":
+            from loopx.file_lock import LockAcquireTimeoutError
+
+            append(*args, **kwargs)
+            raise LockAcquireTimeoutError(incident={}, incident_recorded=False, incident_channel="test")
         if kwargs["event_kind"] == "refresh_state":
             if persisted:
                 append(*args, **kwargs)
@@ -571,19 +615,33 @@ def test_managed_run_lost_refresh_ack_finishes_original_turn(steward, tmp_path, 
     with monkeypatch.context() as patch:
         patch.setattr(turn_run_once, "append_turn_settlement_event", interrupt)
         accepted, created = service.submit(
-            sid, agent_id=actor["agent_id"], operation_id=advancement_turn_id(todo), todo_id=tid, _automatic=True,
+            sid, agent_id=actor["agent_id"], operation_id=operation, todo_id=None if choices else tid,
+            _automatic=True, _advancement_choices=choices,
         )
         assert created
         turn = runtime.wait_for_turn(session_id=sid, turn_id=accepted["turn_id"], timeout_sec=45)
     failed, req = turn["response"]["native_loopx"], turn["loopx_request"]
     saved = capture.read_bytes()
     facts = progress._settlement_facts(service, turn, failed, root)
-    _assert_original_settlement_due(service, req, facts, persisted=persisted)
+    if kind == "validated_progress":
+        _assert_original_settlement_due(service, req, facts, persisted=persisted)
     assert not facts["pending_writeback"]
     assert service.admit(req, progress_settlement=facts)["resume_progress"]
-    assert facts["observed_effects"]["refresh"] is persisted
+    assert facts["observed_effects"]["refresh"] is bool(persisted)
+    if kind == "validated_completion":
+        assert facts["todo"]["status"] == "done"
+        for change in ({"completion_turn_key": "other"}, {"status": "open"}, {"claimed_by": "other"}):
+            invalid = {**facts, "todo": {**facts["todo"], **change}}
+            assert not service.admit(req, progress_settlement=invalid)["resume_progress"]
+        event = facts["observed_effects"]["completion"]
+        for other in (None, {**event, "todo_id": "other"}, {**event, "details": {}}, {**event, "status": "unknown"}):
+            invalid = {**facts, "observed_effects": {**facts["observed_effects"], "completion": other}}
+            assert not service.admit(req, progress_settlement=invalid)["resume_progress"]
+        monkeypatch.setattr(turn_run_once, "write_turn_validated_completion",
+                            lambda **kw: pytest.fail("repeated Todo completion"))
     for change in ({"refresh": not persisted}, {"pending_spend": not persisted},
-                   {"run": None}, {"run": {"settlement_identity": {**facts["identity"], "todo_id": "another"}}},
+                   {"run": None if persisted is not None else {"settlement_identity": facts["identity"]}},
+                   {"run": {"settlement_identity": {**facts["identity"], "todo_id": "another"}}},
                    {"recorded": True}, {"phase": "settled"}, {"spend": None}):
         invalid = {**facts, "observed_effects": {**facts["observed_effects"], **change}}
         assert not service.admit(req, progress_settlement=invalid)["resume_progress"]
@@ -594,7 +652,16 @@ def test_managed_run_lost_refresh_ack_finishes_original_turn(steward, tmp_path, 
         return [row for row in map(json.loads, index.read_text().splitlines())
                 if row.get("turn_instance_id") == req["turn_instance_id"]]
 
-    original, = original_rows()
+    original = original_rows() if index.exists() else []
+    assert len(original) == int(persisted is not None)
+    if displaced:
+        latest = _independent_progress(service, runtime, sid, actor, sibling, monkeypatch)
+        evidence = progress._settlement_facts(service, turn, failed, root, later=[latest])
+        assert service.admit(req, progress_settlement=evidence)["resume_progress"]
+        evidence["later"][0]["same_actor"] = False
+        assert not service.admit(req, progress_settlement=evidence)["resume_progress"]
+        saved = capture.read_bytes()
+        messages = store.messages(sid)
     refreshes = []
 
     def observe(*args, **kwargs):
@@ -603,21 +670,36 @@ def test_managed_run_lost_refresh_ack_finishes_original_turn(steward, tmp_path, 
         return append(*args, **kwargs)
 
     monkeypatch.setattr(turn_run_once, "append_turn_settlement_event", observe)
+    if displaced:
+        def unavailable(*args, **kwargs):
+            raise OSError("lost publication")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(progress, "append_native_result", unavailable)
+            with pytest.raises(OSError, match="lost publication"):
+                progress.settle_displaced_progress(service, req["actor"], {sibling: choices[sibling]}, [latest, turn])
+        assert not progress.recovered_progress(store, turn)
+        assert len(original_rows()) == 2
     pump_managed_session_monitors(runtime)
+    if displaced:
+        assert store.messages(sid) == messages
     result = progress.recovered_progress(store, turn)
     assert result and result["status"] == "committed" and result["resume_turn_key"] == failed["resume_turn_key"]
     assert result["effects"]["host_invoked"] is False and result["quota_slot_spend_count"] == 1
     assert not progress.settle_idle_progress(service, req["actor"])
     assert refreshes == ([] if persisted else [facts["identity"]["effect_id"]])
     write, spend = original_rows()
-    assert write == original and spend["effect_ref"] == facts["identity"]["effect_id"] + "#quota_spend"
+    assert result["result_kind"] == kind
+    assert (not original or write == original[0]) and spend["effect_ref"] == facts["identity"]["effect_id"] + "#quota_spend"
     assert capture.read_bytes() == saved
-    _check_recovered_view(store, runtime, turn)
+    if choices:
+        assert len(calls) == (3 if displaced else 2)
+    _check_recovered_view(store, runtime, turn, independent=displaced)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_prepared_spend_lock_timeout_resumes_original_effect_once(steward, tmp_path, monkeypatch, provider):
-    from loopx.file_lock import LockAcquireTimeoutError
+    from loopx.file_lock import LockAcquireTimeoutError, exclusive_mutation_file_lock, lock_holder_liveness
 
     service, sid, actor, tid, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
     store, runtime, *_ = steward
@@ -650,9 +732,17 @@ def test_prepared_spend_lock_timeout_resumes_original_effect_once(steward, tmp_p
         assert not service.admit(req, progress_settlement=altered)["resume_progress"], (group, field)
     for altered in ({"writeback_confirmed": False}, {"pending_spend": False}, {"later": []}):
         assert not service.admit(req, progress_settlement={**facts, **altered})["resume_progress"]
+    path = store.turn_execution_lock_path(sid, turn["turn_id"])
+    original = lock_holder_liveness(path)
+    assert original[1]["operation"] == "execute_chat_turn"
+    with exclusive_mutation_file_lock(path, timeout_seconds=0):
+        assert progress.settle_idle_progress(service, req["actor"])  # reserve this check without dispatch
+        assert not progress.recovered_progress(store, turn, controller=runtime)
+        assert not progress._settlement_facts(service, turn, failed, root)["spend_run"]
     assert progress.settle_idle_progress(service, req["actor"])
     assert not progress.settle_idle_progress(service, req["actor"])
     assert progress.recovered_progress(store, turn, controller=runtime)
+    assert lock_holder_liveness(path) == original
     journal = progress.load_turn_journal(progress.turn_journal_path(
         root, goal_id=actor["goal_id"], turn_key=failed["resume_turn_key"]))
     assert journal["status"] == "committed" and journal["host_attempt_count"] == 1
@@ -1116,9 +1206,21 @@ def test_stale_writeback_resumes_only_the_original(steward, tmp_path, monkeypatc
 def test_managed_spend_rechecks_a_competing_index_without_rerunning_work(
     steward, tmp_path, monkeypatch, provider, conflicts, checkpoint, automatic,
 ):
+    _competing_index(steward, tmp_path, monkeypatch, provider, conflicts, checkpoint, automatic)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("displaced", [False, True])
+def test_finished_work_recovers_only_its_missing_debit(steward, tmp_path, monkeypatch, provider, displaced):
+    _competing_index(steward, tmp_path, monkeypatch, provider, 2, False, True,
+                     kind="validated_completion", displaced=displaced)
+
+
+def _competing_index(steward, tmp_path, monkeypatch, provider, conflicts, checkpoint, automatic,
+                     *, kind="validated_progress", displaced=False):
     from loopx.control_plane.quota import slot_accounting
 
-    service, sid, actor, tid, capture = _managed_progress(steward, tmp_path, monkeypatch, provider, checkpoint=checkpoint)
+    service, sid, actor, tid, capture = _managed_progress(steward, tmp_path, monkeypatch, provider, checkpoint=checkpoint, kind=kind)
     store, runtime, *_ = steward
     registry, root = commands.native_goal_source(runtime, actor["goal_id"])
     index = root / "goals" / actor["goal_id"] / "runs" / "index.jsonl"
@@ -1184,17 +1286,49 @@ def test_managed_spend_rechecks_a_competing_index_without_rerunning_work(
                        {"inspection": {**facts["inspection"], "last_recovery": {}}},
                        {"journal": {**facts["journal"], "host_result_kind": "wait"}}):
             assert not service.admit(req, progress_settlement={**facts, **change})["resume_progress"]
+        if kind == "validated_completion":
+            wrong = {**facts["journal"], "completion": {"todo_id": "another-task"}}
+            assert not service.admit(req, progress_settlement={**facts, "journal": wrong})["resume_progress"]
+        if displaced:
+            from loopx.capabilities.native_chat import managed_goal_continuation as continuation
+
+            # Another automatic task has replied. The completed Todo no
+            # longer belongs to the runnable set, but its debit is still due.
+            other = cli(runtime, "todo", "add", "--goal-id", actor["goal_id"], "--role", "agent",
+                        "--text", "Check the next signal.", "--claimed-by", actor["agent_id"],
+                        "--action-kind", "validate", "--continuation-policy", "same_agent_non_delivery", "--execute")["todo_id"]
+            with monkeypatch.context() as patch:
+                patch.setattr(slot_accounting, "record_quota_slot_spend_from_preview", record)
+                later = _independent_progress(service, runtime, sid, actor, other, patch)
+            saved = capture.read_bytes()
+            messages = store.messages(sid)
+
+            def unavailable(*args, **kwargs):
+                raise OSError("publication interrupted")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(progress, "append_native_result", unavailable)
+                with pytest.raises(OSError, match="publication interrupted"):
+                    continuation.advance_idle_session(service, req["actor"])
+            assert_accounted()
+            assert not progress.recovered_progress(store, turn)
+            continuation.advance_idle_session(service, req["actor"])
+            assert store.messages(sid) == messages and store.previous_reply_turn(sid)["turn_id"] == later["turn_id"]
         if automatic:
             if conflicts == 4:
                 assert progress.settle_idle_progress(service, req["actor"])
                 assert len(attempts) == 4 and not progress.recovered_progress(store, turn)
-            assert progress.settle_idle_progress(service, req["actor"])
+            if not displaced:
+                assert progress.settle_idle_progress(service, req["actor"])
             assert not progress.settle_idle_progress(service, req["actor"])
             recovered = progress.recovered_progress(store, turn)
             assert recovered and recovered["receipt"]["settlement_effect_id"] + "#quota_spend" == ref
             assert [a[0] for a in attempts] == [ref] * (conflicts + 1)
             assert capture.read_bytes() == saved and progress.load_turn_journal(path)["writeback"] == journal["writeback"]
-            assert store.previous_reply_turn(sid)["response"]["native_loopx"] == result
+            assert recovered["result_kind"] == kind
+            if kind == "validated_completion":
+                assert next(r for r in commands.native_agent_todos(runtime, actor) if r["todo_id"] == tid)["status"] == "done"
+            assert store.load_turn(sid, turn["turn_id"])["response"]["native_loopx"] == result
             assert_accounted()
             return
 

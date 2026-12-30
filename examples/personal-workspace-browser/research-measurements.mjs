@@ -12,11 +12,11 @@ import {startHistoryOwner} from "./research-history.mjs";
 // source identities reachable through one disclosure rather than repeated prose.
 export const researchMeasurementsScenario = {
   id: "research-measurements",
-  async run({browser, collectCoverage}) {
+  async run({browser}) {
     const temporary = await mkdtemp(resolve(tmpdir(), "loopx-measurement-reading-"));
     const fixture = resolve(temporary, "capture.json");
     const goal = "synthetic-measurement-reading";
-    let owner, session;
+    let owner, page;
     try {
       execFileSync(resolveTestPython(), ["-c", `
 import json, sys
@@ -52,15 +52,9 @@ events.append(build_explore_finding_event(goal_id=goal,node_id='paired',finding_
 Path(sys.argv[1]).write_text(json.dumps({'goal_id':goal,'display_name':'合成研究 · 量化结果阅读','events':events},ensure_ascii=False))
 `, fixture], {cwd: repoRoot});
       owner = await startHistoryOwner(fixture);
-      const page = await browser.newPage({viewport: {width: 1440, height: 900}, hasTouch: true});
+      page = await browser.newPage({viewport: {width: 1440, height: 900}, hasTouch: true});
       const errors = [];
       page.on("pageerror", error => errors.push(error.message));
-      if (collectCoverage) await page.coverage.startJSCoverage({resetOnNavigation: false});
-      session = {page, close: async () => {
-        const coverage = collectCoverage ? await page.coverage.stopJSCoverage() : [];
-        await page.close();
-        return coverage;
-      }};
       const url = `${owner.base}/chat/`;
       const open = async node => {
         await page.goto(new URL(`?goalId=${goal}&view=research&research_goal=${goal}&research_node=${node}&statusUrl=%2Fstatus.json`, url).href, {waitUntil: "domcontentloaded"});
@@ -145,15 +139,15 @@ Path(sys.argv[1]).write_text(json.dumps({'goal_id':goal,'display_name':'合成�
       const readback = await (await page.request.get(`${owner.base}/fixture/readback`)).json();
       assert(readback.source_unchanged && readback.mutation_attempts === 0, "Reading and help do not rewrite source or execute work");
       assert.deepEqual(errors, []);
-      return {coverageEntries: await session.close(), note: "real-owner measured/unknown/zero/regression readback, one source disclosure, desktop/phone/English detail and effect-free help"};
+      return {coverageEntries: [], note: "real-owner measured/unknown/zero/regression readback, one source disclosure, desktop/phone/English detail and effect-free help"};
     } catch (error) {
-      if (session && !session.page.isClosed()) {
-        await session.page.screenshot({path: resolve(outputDir, "research-measurements-failed.png")});
-        console.error((await session.page.locator("body").innerText()).slice(0, 1600));
+      if (page && !page.isClosed()) {
+        await page.screenshot({path: resolve(outputDir, "research-measurements-failed.png")});
+        console.error((await page.locator("body").innerText()).slice(0, 1600));
       }
       throw error;
     } finally {
-      if (session && !session.page.isClosed()) await session.close();
+      if (page && !page.isClosed()) await page.close();
       await owner?.close();
       await rm(temporary, {recursive: true, force: true});
     }

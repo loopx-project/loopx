@@ -74,6 +74,7 @@ def _render_automation_cadence(result: dict[str, Any]) -> str:
         f"Interval threshold time: {next_at}\n"
         f"Enforcement: {result['enforcement']}\n"
         "Host wake cadence and pre-model guarantees must be read back separately."
+        + (f"\nCodex heartbeat: {result['codex_heartbeat']['action']}" if "codex_heartbeat" in result else "")
     )
 
 
@@ -84,6 +85,8 @@ def register_automation_cadence_command(subparsers: Any, add_format: Any) -> Non
     )
     add_format(p)
     p.add_argument("--goal-id", required=True)
+    p.add_argument("--check-codex-heartbeat", action="store_true",
+                   help="Check the bound Codex App thread before activation or after readback (read-only).")
     p.add_argument(
         "--agent-id",
         help="Omit for the Goal policy; Goal constraints inherit into every agent lane.",
@@ -149,6 +152,27 @@ def handle_automation_cadence_command(
             or args.expected_revision is not None
         ):
             raise ValueError("configuration flags require --min-interval-minutes")
+        check: dict[str, Any] = {}
+        if args.check_codex_heartbeat:
+            if change or not args.agent_id or args.automation_id is not None:
+                raise ValueError("--check-codex-heartbeat requires an agent-scoped read")
+            from ..agent_registry import registered_agent_ids_for_goal
+            from ..control_plane.heartbeat.automation_upgrade import observe_thread_heartbeat
+            from ..registry import find_registry_goal, goal_activation_state
+            from ..thread_agent_binding import ambient_host_thread_id, resolve_thread_agent_binding
+
+            goal = find_registry_goal(registry, goal_id)
+            thread = ambient_host_thread_id("codex-app")
+            binding = resolve_thread_agent_binding(goal, host_surface="codex-app", thread_id=thread)
+            bound = (
+                binding["agent_id"] == args.agent_id
+                and args.agent_id in registered_agent_ids_for_goal(goal)
+                and goal_activation_state(goal).value == "active"
+            )
+            check["codex_thread"] = {
+                "registry": str(registry_path.resolve()),
+                **(observe_thread_heartbeat(thread) if thread and bound else {"observed": False}),
+            }
         result = effect_runtime_result(
             "quota.automation_cadence.manage",
             {
@@ -156,6 +180,7 @@ def handle_automation_cadence_command(
                 "goal_id": goal_id,
                 "agent_id": args.agent_id,
                 "automation_id": args.automation_id,
+                **check,
                 "operation": "configure" if change else "read",
                 "min_interval_minutes": args.min_interval_minutes,
                 "expected_revision": args.expected_revision,

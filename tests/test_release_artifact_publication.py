@@ -231,6 +231,46 @@ def test_split_install_report_refuses_invalid_origin_or_missing_required(split_i
     assert {p.name: p.read_bytes() for p in packages.iterdir()} == before
 
 
+@pytest.mark.parametrize(
+    "corruption",
+    [None, "missing_runtime", "wrong_hash", "wrong_root", "extra_root", "workspace", "missing_extras", "wrong_extras"],
+)
+def test_core_runtime_install_binds_the_selected_companion(split_artifacts, corruption):
+    packages, checksums, command = split_artifacts
+    for artifact in packages.glob("loopx_core-*"):
+        _write_split_artifact(artifact, "loopx-core", pins=(f'loopx-node-runtime=={SPLIT_VERSION}; extra == "runtime"',))
+    for suffix in ("-py3-none-any.whl", ".tar.gz"):
+        _write_split_artifact(packages / f"loopx_node_runtime-{SPLIT_VERSION}{suffix}", "loopx-node-runtime")
+    assert command("write-checksums", "--output", checksums).returncode == 0
+    entries = []
+    for name in ("loopx-core", "loopx-node-runtime", *(["loopx-workspace"] if corruption == "workspace" else [])):
+        wheel = packages / f"{name.replace('-', '_')}-{SPLIT_VERSION}-py3-none-any.whl"
+        entry = {"metadata": {"name": name, "version": SPLIT_VERSION},
+                 "requested": name == "loopx-core",
+                 "download_info": {"archive_info": {"hashes": {"sha256": hashlib.sha256(wheel.read_bytes()).hexdigest()}}}}
+        if name == "loopx-core":
+            entry["requested_extras"] = ["runtime"]
+        entries.append(entry)
+    if corruption == "missing_runtime":
+        entries.pop()
+    elif corruption == "wrong_hash":
+        entries[1]["download_info"]["archive_info"]["hashes"]["sha256"] = "0" * 64
+    elif corruption == "wrong_root":
+        entries[0]["requested"], entries[1]["requested"] = False, True
+    elif corruption == "extra_root":
+        entries[1]["requested"] = True
+    elif corruption == "missing_extras":
+        entries[0].pop("requested_extras")
+    elif corruption == "wrong_extras":
+        entries[0]["requested_extras"] = ["standard"]
+    report = packages.parent / "runtime-install.json"
+    report.write_text(json.dumps({"version": "1", "install": entries}))
+    result = command("verify-split-install", "--core-runtime", "--checksum-file", checksums, "--report", report, split=False)
+    assert result.returncode == (2 if corruption else 0), result.stderr
+    if corruption in {"missing_extras", "wrong_extras"}:
+        assert "loopx-core[runtime]" in result.stderr
+
+
 @pytest.mark.parametrize("extension", ["*.whl", "*.tar.gz"])
 @pytest.mark.parametrize("requirement", ["loopx-core==1.2.2", 'loopx_core==1.2.2; extra == "standard"'])
 def test_split_artifacts_refuse_conflicting_companion_pins(split_artifacts, extension, requirement):
@@ -863,7 +903,16 @@ def test_release_branch_freezes_once_and_checks_each_backport(tmp_path):
         return git("rev-parse", "HEAD")
 
     git("init", "-q", "-b", "main")
+    common = commit("source", "original")
+    git("switch", "-qc", "stable")
+    commit("source", "intermediate")
+    stable = commit("source", "base")
+    git("switch", "-q", "main")
     base = commit("source", "base")
+    # Matching files and a stale tracking ref cannot prove fast-forward ancestry.
+    assert git("rev-parse", "stable^{tree}") == git("rev-parse", "main^{tree}")
+    git("update-ref", "refs/remotes/origin/stable", common)
+    stable_reads = []
     ref = "refs/heads/codex/release-v1.2.3"
     remote = {}
     writes = []
@@ -876,6 +925,9 @@ def test_release_branch_freezes_once_and_checks_each_backport(tmp_path):
             writes.append(base)
             remote[ref] = base
             return b"{}"
+        if args[1] == "repos/owner/repo/git/ref/heads/stable":
+            stable_reads.append(stable)
+            return stable.encode()
         if args[1] == "repos/owner/repo/git/ref/heads/main":
             return git("rev-parse", "main").encode()
         if args[1] == "repos/owner/repo/git/matching-refs/heads/codex/release-v1.2.3":
@@ -891,6 +943,12 @@ def test_release_branch_freezes_once_and_checks_each_backport(tmp_path):
         remote[ref + "-other"] = base
         with pytest.raises(owner.ReleaseArtifactError, match="must point"):
             check()
+        with pytest.raises(owner.ReleaseArtifactError, match="stable"):
+            check(freeze=base)
+        assert not writes and ref not in remote
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+            "-c", "commit.gpgsign=false", "merge", "--no-ff", "-qm", "retain stable history", "stable")
+        base = git("rev-parse", "HEAD")
         assert check(freeze=base)["candidate"] == base
         git("switch", "-qc", "release")
         git("switch", "-q", "main")
@@ -901,6 +959,17 @@ def test_release_branch_freezes_once_and_checks_each_backport(tmp_path):
         fix = commit("source", "fixed")
         with pytest.raises(owner.ReleaseArtifactError, match="must point"):
             check(freeze=fix)
+        # The release tip still points at base. Test the exact merge preview
+        # while the two PRs are open, without mutating either remote branch.
+        git("switch", "-qc", "preview", base)
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+            "-c", "commit.gpgsign=false", "merge", "--no-ff", "-qm", "test merge", fix)
+        preview = git("rev-parse", "HEAD")
+        with pytest.raises(owner.ReleaseArtifactError, match="missing or conflicting"):
+            check(fix_head=fix)
+        with pytest.raises(owner.ReleaseArtifactError, match="must point"):
+            check()
+        git("switch", "-q", "release")
         remote[ref] = fix
         with pytest.raises(owner.ReleaseArtifactError, match="missing or conflicting"):
             check()
@@ -912,11 +981,25 @@ def test_release_branch_freezes_once_and_checks_each_backport(tmp_path):
         git("switch", "-q", "main")
         main = commit("source", "fixed")
         git("switch", "-q", "release")
+        git("switch", "-q", "preview")
+        with pytest.raises(owner.ReleaseArtifactError, match="preview"):
+            check(fix_head=fix)  # remote release tip advanced
+        remote[ref] = base
+        with pytest.raises(owner.ReleaseArtifactError, match="preview"):
+            check(fix_head=main)
+        assert check(fix_head=fix) == {
+            "ref": ref, "candidate": preview, "main": main, "equivalent_fixes": [fix, preview],
+            "release_base": base, "fix_head": fix,
+        }
+        assert remote[ref] == base
+        remote[ref] = fix
+        git("switch", "-q", "release")
         assert check() == {"ref": ref, "candidate": fix, "main": main, "equivalent_fixes": [fix]}
         with pytest.raises(owner.ReleaseArtifactError, match="branch differ"):
             check(tagged=True)
         assert git("rev-parse", "HEAD") == fix and git("rev-parse", "main") == main
         assert writes == [base]
+        assert stable_reads == [stable, stable]
 
 
 def test_branch_permission_failure_blocks_release_creation(tmp_path):

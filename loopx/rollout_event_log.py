@@ -212,8 +212,8 @@ def _idempotency_body(payload: Mapping[str, Any]) -> dict[str, Any]:
 
 def _open_rollout_log(path: Path, mode: str) -> BinaryIO:
     """Bind tail repair, append and reads to a single regular file."""
-    if mode not in ("rb", "a+b"):
-        raise ValueError("rollout logs require binary read or append mode")
+    if mode not in ("rb", "r+b", "a+b"):
+        raise ValueError("rollout logs require binary read, update or append mode")
     append = mode == "a+b"
 
     def checked_entry() -> os.stat_result:
@@ -230,7 +230,9 @@ def _open_rollout_log(path: Path, mode: str) -> BinaryIO:
         if not append:
             raise
         before = None
-    flags = os.O_RDWR | os.O_APPEND if append else os.O_RDONLY
+    flags = os.O_RDONLY if mode == "rb" else os.O_RDWR
+    if append:
+        flags |= os.O_APPEND
     if before is None:
         flags |= os.O_CREAT | os.O_EXCL
     fd = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -241,7 +243,7 @@ def _open_rollout_log(path: Path, mode: str) -> BinaryIO:
                 or not os.path.samestat(opened, checked_entry())
                 or (before is not None and not os.path.samestat(opened, before))):
             raise OSError(errno.EINVAL, "rollout log changed while opening", path)
-        return os.fdopen(fd, "a+b") if append else os.fdopen(fd, "rb")
+        return os.fdopen(fd, mode)
     except BaseException:
         os.close(fd)
         raise
@@ -544,6 +546,35 @@ class RolloutAppendPreconditionChanged(RuntimeError):
     """The proposed transition needs to be recomputed before append."""
 
 
+def _sync_rollout_parent(path: Path) -> None:
+    if os.name == "posix":
+        fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _sync_existing_rollout_log(path: Path) -> None:
+    # A complete line can survive a writer exit before fsync. Never create
+    # a missing log or complete a torn tail while confirming a replay.
+    # Windows FlushFileBuffers requires write access even for an unchanged log.
+    with _open_rollout_log(path, "r+b" if os.name == "nt" else "rb") as handle:
+        os.fsync(handle.fileno())
+    _sync_rollout_parent(path)
+
+
+def confirm_rollout_replay(runtime_root: Path, goal_id: str) -> bool:
+    """Require fresh sync evidence for an already matched Turn receipt."""
+    path = rollout_event_log_path(runtime_root, goal_id)
+    try:
+        with exclusive_cross_runtime_file_lock(path, operation="sync_rollout_replay"):
+            _sync_existing_rollout_log(path)
+    except OSError:
+        return False
+    return True
+
+
 def append_rollout_event_once(
     log_path: Path,
     event: Mapping[str, Any],
@@ -571,6 +602,10 @@ def append_rollout_event_once(
     event_id = str(payload.get("event_id") or "").strip()
     if not event_id:
         raise ValueError("rollout event_id is required")
+    kind = payload.get("event_kind")
+    turn_receipt = kind in ("quota_spend", "quota_should_run") or (
+        "run_id" in fields and kind in ("refresh_state", "todo_complete")
+    )
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with exclusive_cross_runtime_file_lock(
         log_path, operation="append_rollout_event_once"
@@ -582,19 +617,24 @@ def append_rollout_event_once(
                 continue
             if not isinstance(existing, dict):
                 continue
-            if (
+            same_identity = (
                 all(existing.get(field) == payload.get(field) for field in fields)
                 and ("goal_ref" in existing) == ("goal_ref" in payload)
                 and existing.get("goal_ref") == payload.get("goal_ref")
-            ):
-                return existing, False
-            if existing.get("event_id") == event_id:
-                if _idempotency_body(existing) == _idempotency_body(payload):
-                    return existing, False
-                raise ValueError(f"conflicting rollout event_id: {event_id}")
+            )
+            if not same_identity:
+                if existing.get("event_id") != event_id:
+                    continue
+                if _idempotency_body(existing) != _idempotency_body(payload):
+                    raise ValueError(f"conflicting rollout event_id: {event_id}")
+            if turn_receipt:
+                _sync_existing_rollout_log(log_path)
+            return existing, False
         if precondition is not None:
             precondition()
         _append_rollout_event_line(log_path, payload)
+        if turn_receipt:
+            _sync_rollout_parent(log_path)
     return payload, True
 
 

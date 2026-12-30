@@ -66,7 +66,7 @@ export function foldersTo(root: string, path: string): string[] {
 
 /**
  * A link inside a Markdown file, made absolute against the folder the file is in. Null for one that is not to a file.
- * The Markdown renderer percent-encodes spaces and non-ASCII names in a link (`设计.md` arrives as `%E8%AE%BE%E8%AE%A1.md`),
+ * The Markdown renderer percent-encodes spaces and non-ASCII names in a link (`café.md` arrives as `caf%C3%A9.md`),
  * so the path is decoded before it is looked up.
  */
 export function resolveRelative(dir: string, href: string): string | null {

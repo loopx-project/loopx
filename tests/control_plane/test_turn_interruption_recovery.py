@@ -51,6 +51,9 @@ pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 ROOT = Path(__file__).resolve().parents[2]
 # At each physical cut: writeback runs, debit runs, writeback receipts, debit receipts.
+NATIVE = ("revoked_native_before", "revoked_native_after", "revoked_native_quota",
+          "revoked_native_resume", "revoked_native_member", "revoked_native_rejoin",
+          "revoked_native_remove_row", "revoked_native_remove_registry")
 CUTS = {
     "intent": (0, 0, 0, 0),
     "tool": (0, 0, 0, 0),
@@ -59,6 +62,8 @@ CUTS = {
     "writeback_run_only": (1, 0, 0, 0),
     "writeback": (1, 0, 1, 0),
     "spend_before_effect": (1, 0, 1, 0),
+    "spend_native_prepared": (1, 0, 1, 0),
+    "spend_native_indexed": (1, 1, 1, 0),
     "spend_run_only": (1, 1, 1, 0),
     "spend": (1, 1, 1, 1),
     "receipt": (1, 1, 1, 1),
@@ -70,10 +75,11 @@ RETIRED = {
     "retired_receipt": "receipt",
 }
 # Pause a live process, commit revocation through the registry writer and
-# continue the same attempt. Only the already admitted step may finish.
+# continue the same attempt. Writeback rechecks Stop inside the registry
+# fence. A debit already admitted for a committed write can still finish.
 LIVE_REVOKE = {
     "revoked_before_write": ("before_prepare", 0, 0),
-    "revoked_after_write_admission": ("writeback_before_effect", 1, 0),
+    "revoked_after_write_admission": ("writeback_before_effect", 0, 0),
     "revoked_publish_first": ("spend_before_effect", 1, 1),
     "revoked_after_spend_admission": ("spend_before_effect", 1, 1),
 }
@@ -84,7 +90,9 @@ ABA = {
     "revoked_resume_retry": ("writeback_before_effect", False),
     "revoked_recreate_retry": ("writeback_before_effect", True),
 }
+RECOVERY_CHAIN = "recovery_chain_writeback_then_spend_run_only_then_commit"
 RESTORE_AT = {
+    RECOVERY_CHAIN: "writeback_run_only",
     **{case: cut for case, (cut, _) in ABA.items()},
     **{case: cut for case, (cut, _, _) in LIVE_REVOKE.items()},
     "revoked_kill_publisher": "spend_before_effect",
@@ -93,6 +101,7 @@ RESTORE_AT = {
     "revoked_retry": "writeback_before_effect",
     "writeback_receipt_only": "writeback",
     "spend_receipt_only": "spend",
+    "spend_native_repair": "spend_native_prepared",
     "writeback_wrong_turn": "writeback",
     "spend_wrong_turn": "spend",
     "writeback_wrong_turn_no_receipt": "writeback_run_only",
@@ -101,7 +110,7 @@ RESTORE_AT = {
     "writeback_wrong_work_item_no_receipt": "writeback_run_only",
     "spend_wrong_ref_no_receipt": "spend_run_only",
 }
-BOUNDARIES = (*CUTS, *RESTORE_AT)
+BOUNDARIES = (*CUTS, *RESTORE_AT, "revoked_detached")
 
 # Independent downstream: append EVERY received operation, deliberately no dedup.
 SERVICE = """import json,os,sqlite3,sys
@@ -216,12 +225,219 @@ def cycle_authority(registry, runtime, goal_id, *, recreate):
     recreate_stopped(registry, goal_id, original)
 
 
+@pytest.fixture(scope="module")
+def native_observations():
+    """Replay the observed ledger result in the pinned Lean job, once per module."""
+    observations = {}
+    yield observations
+    if os.environ.get("LOOPX_TEST_NATIVE_LEAN") != "1":
+        return
+    assert set(observations) == {(provider, cut) for provider in ("file", "sqlite") for cut in NATIVE}
+    checks = ["open CrashRecovery.NativeHandoff"]
+    for (provider, cut), (ops, count) in observations.items():
+        # Only the synthetic schedule and actual ledger count enter Lean.
+        checks.append(f"-- {provider} {cut}\nexample : "
+                      f"([{ops}].foldl run {{}}).written.toNat = {count} := by decide")
+    model = (ROOT / "regression" / "CrashRecovery.lean").read_text()
+    subprocess.run(["lean", "-DwarningAsError=true", "--stdin"], check=True,
+                   input=model + "\n" + "\n".join(checks), text=True, timeout=90)
+
+
+def native_handoff(root, process, registry, runtime, goal_id, boundary):
+    from loopx.control_plane.goals.source_session_registry_state import guard_path
+    from loopx.file_lock import exclusive_mutation_file_lock
+    from loopx.project_uninstall import _removal_scope
+
+    def replace_registration(remove_file):
+        # Only the synthetic fixture's private registry participates.
+        assert registry.resolve().is_relative_to(root.resolve())
+        assert runtime.resolve().is_relative_to(root.resolve())
+        with _removal_scope(registry, runtime, {goal_id}):
+            with project_registry_transaction(registry, operation="test_remove") as tx:
+                empty = tx.payload_copy()
+                empty["goals"] = []
+                assert (tx.remove() if remove_file else tx.commit(empty))
+        with project_registry_transaction(registry, operation="test_recreate", create=lambda: empty) as tx:
+            restored = tx.payload_copy()
+            restored["goals"] = [original]
+            assert tx.commit(restored)
+        assert json.loads(registry.read_text())["goals"] == [original]
+
+    def remove_member():
+        with project_registry_transaction(registry, operation="test_remove_member") as tx:
+            payload = tx.payload_copy()
+            agents = payload["goals"][0]["coordination"]["registered_agents"]
+            assert len(agents) == 1
+            agents.clear()
+            return tx.commit(payload)
+
+    def restore_member():
+        with project_registry_transaction(registry, operation="test_restore_member") as tx:
+            payload = tx.payload_copy()
+            members = original["coordination"]["registered_agents"]
+            payload["goals"][0]["coordination"]["registered_agents"] = members
+            assert tx.commit(payload)
+        assert json.loads(registry.read_text())["goals"][0]["coordination"]["registered_agents"] == members
+
+    def activate(state):
+        result = set_goal_activation_state(
+            registry_path=registry, runtime_root_override=str(runtime),
+            goal_id=goal_id, state=state, actor_kind="owner",
+            reason="Native handoff ordering", execute=True,
+        )
+        assert result["written"] and result["readback"]["verified"]
+
+    def reduce_limit():
+        with project_registry_transaction(registry, operation="test_reduce_limit") as tx:
+            payload = tx.payload_copy()
+            payload["goals"][0].setdefault("quota", {})["allowed_slots"] = 0
+            return tx.commit(payload)
+
+    _, status = os.waitpid(process.pid, os.WUNTRACED)
+    assert os.WIFSTOPPED(status)
+    original, = json.loads(registry.read_text())["goals"]
+    if boundary != "revoked_native_after":
+        process.kill()
+        process.wait(timeout=10)
+        if boundary in {"revoked_native_member", "revoked_native_rejoin"}:
+            assert remove_member()
+            edit = ".removeMember"
+            if boundary == "revoked_native_rejoin":
+                restore_member()
+                edit += ", .addMember"
+        elif boundary == "revoked_native_resume":
+            activate("stopped")
+            activate("active")
+            edit = ".stop, .resume"
+        elif boundary == "revoked_native_quota":
+            assert reduce_limit()
+            edit = ".reconfigure"
+        elif boundary in {"revoked_native_remove_row", "revoked_native_remove_registry"}:
+            replace_registration(boundary == "revoked_native_remove_registry")
+            edit = ".delete"
+        else:
+            cycle_authority(registry, runtime, goal_id, recreate=True)
+            edit = ".stop, .delete"
+        ops = f"Op.parentExit, {edit}, .claim, .commit"
+        (root / "go").touch()
+    else:
+        index = runtime / "goals" / goal_id / "runs" / "index.jsonl"
+        with exclusive_mutation_file_lock(index):
+            (root / "go").touch()
+            target = guard_path(registry, goal_id)
+            deadline = time.monotonic() + 10
+            while not list(target.parent.glob(target.name + "*.claim.*")):
+                assert time.monotonic() < deadline, "no native claim"
+                time.sleep(0.01)
+            process.kill()
+            process.wait(timeout=10)
+            registered = registry.read_bytes()
+            for remove_file in (False, True):
+                with pytest.raises(ValueError, match="settlement is in flight"):
+                    replace_registration(remove_file)
+            assert registry.read_bytes() == registered
+            activate("stopped")
+            prior = registry.read_bytes()
+            with pytest.raises(ValueError, match="settlement is in flight"):
+                remove_member()
+            with pytest.raises(ValueError, match="settlement is in flight"):
+                activate("active")
+            with pytest.raises(ValueError, match="settlement is in flight"):
+                reduce_limit()
+            assert registry.read_bytes() == prior
+            with pytest.raises(ValueError, match="settlement is in flight"):
+                delete_stopped_goal(registry_path=registry, goal_id=goal_id, execute=True)
+            assert registry.read_bytes() == prior
+            assert not (root / "native").exists()
+            ops = "Op.claim, .parentExit, .stop, .removeMember, .resume, .reconfigure, .delete, .commit"
+    deadline = time.monotonic() + 15
+    while not (root / "native").exists():
+        assert time.monotonic() < deadline, "native writer did not finish"
+        time.sleep(0.02)
+    result = (root / "native").read_text()
+    rows = spend_records(runtime, goal_id)
+    if boundary != "revoked_native_after":
+        assert result == "quota_source_admission_expired"
+        assert not rows
+    else:
+        assert result == "written"
+        assert len(rows) == 1
+        activate("active")
+        assert remove_member()
+        restore_member()
+        ops += ", .resume, .removeMember, .addMember"
+        assert spend_records(runtime, goal_id) == rows
+        activate("stopped")
+        assert reduce_limit()
+        assert json.loads(registry.read_text())["goals"][0]["quota"]["allowed_slots"] == 0
+        recreate_stopped(registry, goal_id, original)
+        assert spend_records(runtime, goal_id) == rows
+    return ops, len(rows)
+
+
 def recreate_stopped(registry, goal_id, original):
     assert delete_stopped_goal(registry_path=registry, goal_id=goal_id, execute=True)["ok"]
     # Reuse even the exact original row through the bootstrap merge and writer.
     with project_registry_transaction(registry, operation="test_recreate") as tx:
         restored, action = merge_goal(tx.payload_copy(), original, force=False)
         assert action == "appended" and tx.commit(restored)
+
+
+def test_spend_run_only_rejects_single_row_with_wrong_amount_or_identity(tmp_path):
+    path = tmp_path / "debit.json"
+    identity = dict(goal_id="g", agent_id="a", todo_id="t", turn_instance_id="r", effect_id="e")
+    plan = {"transaction": {"turn_key": "k", "settlement_plan": {"identity": identity}}}
+    ref = "e#quota_spend"
+    row = dict(goal_id="g", agent_id="a", classification="quota_slot_spent", json_path=str(path),
+               effect_ref=ref, quota_spend_commit={"effect_id": ref, "request_digest": "original"})
+    call = dict(step="spend", rows=[row], requested_slots=2)
+    observed = dict(host_launches=[], runs=[row], provider_io=[call], receipts=[])
+
+    def check(**changes):
+        event = dict(agent_id="a", event_type="quota_slot_spent", effect_ref=ref, slots=2)
+        path.write_text(json.dumps({**row, "quota_event": {**event, **changes}}))
+        assert_turn_observations(observed, plan, host=0, writebacks=0, debits=1,
+                                 writeback_receipts=0, debit_receipts=0)
+
+    check()
+    for mismatch in (dict(slots=1), dict(slots=3), dict(effect_ref="other#quota_spend"),
+                     dict(agent_id="other"), dict(todo_id="other"),
+                     dict(settlement_identity={**identity, "turn_instance_id": "other"})):
+        with pytest.raises(AssertionError):
+            check(**mismatch)
+
+
+def recovery_authority(runtime, goal_id):
+    from loopx.control_plane.todos.goal_todo_projection import project_todo_read
+
+    read = project_todo_read({
+        "kind": "canonical_fields",
+        "source": {"runtime_root": str(runtime), "goal_id": goal_id},
+        "observed_at": 1, "evaluated_at": "1970-01-01T00:00:01Z",
+    })
+    return read["canonical"], read["fields"]["agent_todos"]["items"]
+
+
+def refine_during_recovery(tmp_path, runtime, registry, f, prior, key, description):
+    from loopx.control_plane.testing.canary_harness import run_json_cli_result
+
+    document = tmp_path / "additional-requirement.json"
+    document.write_text(json.dumps({
+        "outcome_id": key, "owner_agent_id": f.AGENT_ID,
+        "objective": "Keep exports portable",
+        "requirements": [{"id": key, "description": description}],
+        "source": {"ref": "fixture:export", "summary": description},
+    }))
+    code, result = run_json_cli_result(
+        "goal-acceptance", "refine", "--goal-id", f.GOAL_ID, "--agent-id", f.AGENT_ID,
+        "--document", str(document), "--operation-id", key,
+        "--expected-provider-revision", prior["provider_revision"], "--execute",
+        registry_path=registry, runtime_root=runtime,
+    )
+    assert code == 0, result
+    latest, todos = recovery_authority(runtime, f.GOAL_ID)
+    assert latest["provider_revision"] != prior["provider_revision"]
+    return latest, todos
 
 
 def setup_export(tmp_path, provider, fifo):
@@ -308,9 +524,9 @@ if os.environ.get('FAULT_BOUNDARY')=='tool':
     reason="SIGSTOP/SIGKILL process-fault qualification is POSIX-specific",
 )
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("boundary", BOUNDARIES)
+@pytest.mark.parametrize("boundary", BOUNDARIES + NATIVE)
 def test_export_interruption_preserves_requirements_and_original_settlement(
-    tmp_path, export_host, provider, boundary
+    tmp_path, export_host, provider, boundary, native_observations
 ):
     service_file = tmp_path / "service.py"
     service_file.write_text(SERVICE)
@@ -365,12 +581,22 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
                 stderr=err,
             )
             wait_for(tmp_path / "paused", running)
+            if boundary in NATIVE:
+                native_observations[provider, boundary] = native_handoff(
+                    tmp_path, running, registry, runtime, f.GOAL_ID, boundary,
+                )
+                return
             journals = [
                 p
                 for p in (runtime / "goals" / f.GOAL_ID / "turns").glob("*.json")
                 if not p.name.endswith(".lock.holder.json")
             ]
             assert len(journals) == 1
+            native = environment["FAULT_BOUNDARY"] in {"spend_native_prepared", "spend_native_indexed"}
+            if native:
+                transaction = Path((tmp_path / "native-cut").read_text())
+                prepared_receipt = json.loads(transaction.read_text())
+                assert prepared_receipt["status"] == "prepared"
             before = json.loads(journals[0].read_text())
             (tmp_path / "before.json").write_text(json.dumps(before, indent=2))
             with sqlite3.connect(downstream) as database:
@@ -382,6 +608,18 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
                     )
                 )
             plan = before["plan"]
+            if boundary == "revoked_detached":
+                wait_for(tmp_path / "child-ready", running)
+                running.kill()
+                assert running.wait(timeout=10) == -signal.SIGKILL
+                cycle_authority(registry, runtime, f.GOAL_ID, recreate=True)
+                (tmp_path / "release-child").touch()
+                result = tmp_path / "child-result"
+                wait_for(result, service)
+                assert result.read_text() == "stale_goal_authority"
+                observed = settlement_observations(tmp_path, runtime, workspace, f.GOAL_ID)
+                assert not observed["runs"] and not observed["receipts"]
+                return
             version = plan["schema_version"]
             assert version in (LOOPX_TURN_PLAN_SCHEMA_VERSION, COMPLETE_TURN_PLAN_SCHEMA_VERSION)
             source = plan if version == COMPLETE_TURN_PLAN_SCHEMA_VERSION else plan["turn_envelope"]
@@ -416,8 +654,18 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
                 else:
                     assert running.returncode == 1, reply
                     assert reply["error_code"] == "goal_stopped", json.dumps(reply)
-                assert reply["effects"]["state_written"] is bool(writes)
-                assert reply["effects"]["quota_spent"] is bool(spends)
+                if boundary == "revoked_after_write_admission":
+                    # The prepared journal needs readback. Verify actual zero
+                    # writes and debits independently against both stores below.
+                    assert reply["effects"]["state_written"] is None
+                    assert reply["effects"]["quota_spent"] is None
+                    journal = reply["journal_observation"]
+                    assert journal["recorded_effects"]["quota_spent"] is False
+                    assert journal["recovery_decision"]["resume_from"] == "durable_writeback"
+                    assert journal["recovery_decision"]["reinvoke_host"] is False
+                else:
+                    assert reply["effects"]["state_written"] is bool(writes)
+                    assert reply["effects"]["quota_spent"] is bool(spends)
                 if boundary == "revoked_publish_first":
                     recreate_stopped(registry, f.GOAL_ID, original)
                 assert_export(workspace, downstream, 1)
@@ -433,11 +681,15 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
         def observe():
             return settlement_observations(tmp_path, runtime, workspace, f.GOAL_ID)
 
+        # An indexed native crash has no Python provider return. Verify the
+        # actual row and receipt independently even when this call is absent.
+        returned = boundary != "spend_native_indexed"
         at_cut = observe()
         step = "spend" if boundary.startswith("spend") else "writeback"
         writebacks, debits, wb_receipts, debit_receipts = CUTS[environment["FAULT_BOUNDARY"]]
         assert_turn_observations(at_cut, plan, host=int(boundary != "intent"),
-            writebacks=writebacks, debits=debits, writeback_receipts=wb_receipts, debit_receipts=debit_receipts)
+            writebacks=writebacks, debits=debits, writeback_receipts=wb_receipts, debit_receipts=debit_receipts,
+            instrumented=returned)
         if boundary in RETIRED:
             current = json.loads(registry.read_text())
             current["goals"][0]["status"] = "retired"
@@ -454,6 +706,24 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
             "--execute",
         ]
         clean_env = {k: v for k, v in environment.items() if k != "FAULT_BOUNDARY"}
+        if boundary == "spend_native_repair":
+            # Die again while recovering the prepared debit, this time after
+            # the index append and before the native receipt can be promoted.
+            for marker in ("native-cut", "paused"):
+                (tmp_path / marker).unlink()
+            running = subprocess.Popen(
+                [sys.executable, str(driver), *resume], cwd=ROOT,
+                env={**clean_env, "FAULT_BOUNDARY": "spend_native_indexed"},
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            wait_for(tmp_path / "paused", running)
+            running.kill()
+            assert running.wait(timeout=10) == -signal.SIGKILL
+            assert Path((tmp_path / "native-cut").read_text()) == transaction
+            assert json.loads(transaction.read_text()) == prepared_receipt
+            returned = False
+            assert_turn_observations(observe(), plan, host=1, writebacks=1, debits=1,
+                writeback_receipts=1, debit_receipts=0, instrumented=False)
         if boundary in ABA or boundary in {"revoked_missing_generation", "revoked_kill_publisher"}:
             if boundary == "revoked_kill_publisher":
                 recreate_stopped(registry, f.GOAL_ID, original)
@@ -523,11 +793,63 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
                 assert held["settlement_result"]["failure"]["kind"] == "effect_outcome_unknown", held
                 assert observe() == partial
 
-        def recover() -> subprocess.CompletedProcess[str]:
-            return subprocess.run([sys.executable, str(driver), *resume], cwd=ROOT,
-                env=clean_env, capture_output=True, text=True, timeout=60)
+        if boundary == RECOVERY_CHAIN:
+            assert "durable_writeback" not in before["completed_phases"]
+            assert before["status"] != "committed"
+            from tests.control_plane.turn_interruption_oracle import recovery_cut, check_recovery_trace
 
-        if boundary in {"writeback_before_effect", "spend_before_effect", "spend_run_only"}:
+            prior, todos = recovery_authority(runtime, f.GOAL_ID)
+            assert any(item["todo_id"] == f.TODO_ID for item in todos)
+            revisions = [prior["provider_revision"]]
+            trace = [recovery_cut(at_cut, before, prior, revisions)]
+            latest, current_todos = refine_during_recovery(
+                tmp_path, runtime, registry, f, prior, "headers", "Document all column names")
+            assert current_todos == todos
+            revisions.append(latest["provider_revision"])
+
+            def read_recovery(*, committed, debit_receipts):
+                journal = json.loads(journals[0].read_text())
+                assert journal["turn_key"] == before["turn_key"]
+                assert journal["plan"] == plan
+                assert (journal["status"] == "committed") == committed
+                current, current_todos = recovery_authority(runtime, f.GOAL_ID)
+                assert current == latest and current_todos == todos
+                observed = observe()
+                assert_turn_observations(observed, plan, host=1, writebacks=1, debits=1,
+                    writeback_receipts=1, debit_receipts=debit_receipts)
+                return journal, current, observed
+
+            for cut in ("spend_run_only", "spend", "receipt"):
+                (tmp_path / "paused").unlink()
+                with errors.open("w") as err, output.open("w") as out:
+                    running = subprocess.Popen(
+                        [sys.executable, str(driver), *resume], cwd=ROOT,
+                        env={**clean_env, "FAULT_BOUNDARY": cut}, stdout=out, stderr=err,
+                    )
+                    wait_for(tmp_path / "paused", running)
+                    assert (tmp_path / "paused").read_text() == cut
+                    running.kill()
+                    assert running.wait(timeout=10) == -signal.SIGKILL
+                journal, current, observed = read_recovery(
+                    committed=cut == "receipt", debit_receipts=int(cut != "spend_run_only"))
+                trace.append(recovery_cut(observed, journal, current, revisions))
+                if cut == "spend_run_only":
+                    latest, current_todos = refine_during_recovery(
+                        tmp_path, runtime, registry, f, current, "encoding", "Document the export encoding")
+                    assert latest["provider_revision"] not in revisions and current_todos == todos
+                    revisions.append(latest["provider_revision"])
+                assert "durable_writeback" in journal["completed_phases"]
+                assert ("quota_spend" in journal["completed_phases"]) == (cut == "receipt")
+
+        def recover() -> subprocess.CompletedProcess[str]:
+            reply = subprocess.run([sys.executable, str(driver), *resume], cwd=ROOT,
+                env=clean_env, capture_output=True, text=True, timeout=60)
+            if boundary == RECOVERY_CHAIN:
+                # A second replay must not hide a regression during the first.
+                read_recovery(committed=True, debit_receipts=1)
+            return reply
+
+        if native or boundary in {"writeback_before_effect", "spend_before_effect", "spend_run_only"}:
             # Two fresh CLI processes race to recover the same journal. The
             # downstream service records every call, including duplicates.
             with ThreadPoolExecutor(max_workers=2) as pool:
@@ -580,19 +902,38 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
                 assert payload["receipt"]["turn_key"] == before["turn_key"]
                 effect_id = plan["transaction"]["settlement_plan"]["identity"]["effect_id"]
                 assert rows[0]["effect_ref"] == f"{effect_id}#quota_spend"
+            if native:
+                assert rows[0]["quota_spend_commit"]["request_digest"] == prepared_receipt["request_digest"]
+                if boundary == "spend_native_prepared":
+                    assert json.loads(transaction.read_text())["status"] == "committed"
             repeated = recover()
             assert repeated.returncode == 0, repeated.stdout + repeated.stderr
             assert not any(json.loads(repeated.stdout)["effects"].values())
             assert len(spend_records(runtime, f.GOAL_ID)) == 1
+        if boundary == RECOVERY_CHAIN:
+            check_recovery_trace(trace)
+            assert payload["replayed"] and not any(payload["effects"].values())
+            assert all(row["status"] == "receipt_repaired" for row in observe()["receipts"])
         final_observation = observe()
         if boundary not in RETIRED:
             settled = int(boundary not in {"intent", "tool"})
             assert_turn_observations(final_observation, plan, host=int(boundary != "intent"),
-                writebacks=settled, debits=settled, writeback_receipts=settled, debit_receipts=settled)
-        if boundary.endswith("_run_only"):
+                writebacks=settled, debits=settled, writeback_receipts=settled, debit_receipts=settled,
+                instrumented=returned)
+        if boundary.endswith("_run_only") or boundary in {"spend_native_indexed", "spend_native_repair"}:
             event_kind = "refresh_state" if step == "writeback" else "quota_spend"
             repaired, = [r for r in final_observation["receipts"] if r["event_kind"] == event_kind]
             assert repaired["status"] == "receipt_repaired"
+        if native:
+            from loopx.control_plane.quota.spend_commit import replay_quota_spend_by_effect_ref
+            marker = transaction.read_bytes()
+            check = replay_quota_spend_by_effect_ref(
+                runtime, goal_id=f.GOAL_ID, effect_ref=prepared_receipt["effect_id"],
+                agent_id=rows[0]["agent_id"], read_only=True, registry_path=registry,
+                goal_ref=plan.get("goal_ref"), spend_request={"slots": 1, "source": "adapter"},
+            )
+            assert check["ok"] and check["replay_found"] and not check["appended"], check
+            assert transaction.read_bytes() == marker and observe() == final_observation
         assert_host_stopped(workspace)
         assert capture_path.read_bytes() == capture
         assert_export(workspace, downstream, 0 if boundary == "intent" else 1)

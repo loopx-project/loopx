@@ -3,11 +3,31 @@ on:
   pull_request:
     paths:
       - ".github/workflows/kernel-parity.yml"
+      - "loopx/cli_commands/quota.py"
+      - "loopx/cli_commands/quota_failure_report.py"
+      - "loopx/cli_rollout.py"
+      - "loopx/rollout_event_log.py"
+      - "tests/control_plane/test_settlement_receipt_race.py"
       - "regression/*Parity.mjs"
       - "regression/*.lean"
+      - "tests/control_plane/test_native_compaction_fold_handoff.py"
+      - "tests/control_plane_ts/native_compaction_fold_handoff.test.ts"
+      - "loopx/control_plane/goals/acceptance_tree.ts"
+      - "tests/control_plane_ts/goal_acceptance_tree.test.ts"
       - "loopx/control_plane/quota/**"
+      - "loopx/control_plane/effect_runtime_io.ts"
       - "loopx/control_plane/coordination/**"
+      - "loopx/control_plane/todos/**"
+      - "loopx/control_plane/goals/acceptance_*.ts"
+      - "tests/control_plane_ts/authority_projection_fixture.ts"
+      - "tests/control_plane_ts/acceptance_deadlines.test.ts"
+      - "tests/control_plane_ts/replan_dependency_race.test.ts"
+      - "tests/control_plane/test_goal_acceptance_cli.py"
       - "loopx/control_plane/work_items/**"
+      - "loopx/control_plane/verify_tree/leaf_runner.ts"
+      - "loopx/control_plane/goals/acceptance_tree_runner.ts"
+      - "tests/control_plane_ts/goal_acceptance_tree_runner.test.ts"
+      - "tests/control_plane/test_goal_acceptance_tree_cli.py"
       - "loopx/control_plane/turn_driver/**"
       - "loopx/control_plane/goals/first_party_host_admission.py"
       - "loopx/control_plane/goals/first_party_host_runtime.ts"
@@ -18,20 +38,40 @@ on:
       - "loopx/control_plane/goals/deletion_recovery.py"
       - "loopx/control_plane/goals/turn_publication.py"
       - "loopx/file_lock.py"
+      - "loopx/state_refresh.py"
+      - "loopx/quota.py"
+      - "loopx/cli_commands/turn_run_once_host_wiring.py"
+      - "loopx/cli_commands/turn_todo_writeback.py"
+      - "loopx/cli_commands/quota_should_run.py"
+      - "loopx/cli_commands/turn_settlement_probes.py"
+      - "tests/control_plane/test_quota_rollout_sync.py"
       - "loopx/control_plane/projects/registry_codec.py"
+      - "tests/control_plane_ts/coordination_command_fixture.ts"
+      - "tests/control_plane_ts/production_scale_coordination_fixture.ts"
       - "tests/control_plane/turn_interruption_driver.py"
+      - "tests/control_plane/turn_interruption_oracle.py"
       - "tests/control_plane/test_verify_tree_release_invariants.py"
       - "tests/control_plane/test_turn_interruption_recovery.py"
+      - "tests/control_plane/test_quota_authority_settlement_journey.py"
       - "tests/control_plane_ts/quota_spend_commit.test.ts"
       - "tests/control_plane_ts/quota_void_commit.test.ts"
+      - "tests/control_plane/test_canonical_dependency_execution.py"
+      - "loopx/control_plane/todos/resume_condition.ts"
+      - "tests/control_plane_ts/leased_continuation.test.ts"
+      - "tests/control_plane_ts/terminal_source_conformance.ts"
       - "package-lock.json"
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: kernel-parity-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   lean:
     runs-on: ubuntu-latest
     timeout-minutes: 12
+    env:
+      LOOPX_VERIFY_RECOVERY_LEAN: "1"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -47,21 +87,89 @@ jobs:
           echo '85097a4d659fe388193a5efb0c413b880e101f1290cc41d00eb60847b18f064e  lean.tar.zst' | sha256sum -c -
           tar --zstd -xf lean.tar.zst
           echo "$PWD/lean-4.22.0-linux/bin" >> "$GITHUB_PATH"
+      - name: Verify the first blocking Todo across successive releases on File and SQLite
+        run: node regression/ReplanGuardParity.mjs
       - name: Check extracted guards and executable observations
         run: |
           node regression/RecoveryParity.mjs
           node regression/SettlementParity.mjs
+          node regression/MutationWaitParity.mjs
+          node regression/LifetimeParity.mjs
+          node regression/AcceptanceParity.mjs
+          node --test --test-name-pattern="retained gate evidence" tests/control_plane_ts/goal_acceptance_tree.test.ts
+          node regression/ReplanParity.mjs
           lean -DwarningAsError=true regression/CrashRecovery.lean
+      - name: Compare plan replacement and candidate edits with Lean
+        run: |
+          node regression/PlanParity.mjs
+          node --test tests/control_plane_ts/acceptance_deadlines.test.ts
+      - name: Exercise competing revisions when the race fixture is present
+        if: hashFiles('tests/control_plane_ts/replan_dependency_race.test.ts') != ''
+        run: node --test tests/control_plane_ts/replan_dependency_race.test.ts
+      - name: Verify declared gate files when the model is present
+        if: hashFiles('regression/AcceptanceGateFiles.lean') != ''
+        run: lean -DwarningAsError=true regression/AcceptanceGateFiles.lean
       - name: Exercise native quota recovery across interrupted appends
+        env:
+          LOOPX_TEST_NATIVE_LEAN: "1"
         run: >-
           node --test tests/control_plane_ts/quota_spend_commit.test.ts
           tests/control_plane_ts/quota_void_commit.test.ts
+      - name: Verify acceptance evolution and persisted candidate evidence
+        run: |
+          node regression/EvolutionParity.mjs
+          node --test --test-name-pattern="evolution preserves" tests/control_plane_ts/goal_acceptance_tree.test.ts
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: python -m pip install -e '.[test]'
+      - name: Check live waits across replan, lease transfer and native compaction with Lean
+        env:
+          LOOPX_VERIFY_REPLAN_LEAN: "1"
+        run: python -m pytest -q tests/control_plane/test_canonical_dependency_execution.py -k waiting_chain
+      - name: Compare leased handoff decisions and receipt readback with Lean
+        env:
+          LOOPX_TEST_NATIVE_LEAN: "1"
+        run: node --test --test-name-pattern="revision-bound adoption" tests/control_plane_ts/leased_continuation.test.ts
+      - name: Verify frozen sample requirements and filtered metric runs
+        run: |
+          node regression/HoldoutParity.mjs
+          node --test --test-name-pattern="sealed leaf" tests/control_plane_ts/goal_acceptance_tree_runner.test.ts
+          python -m pytest -q tests/control_plane/test_goal_acceptance_tree_cli.py -k missing_sealed_sample
       - run: python -m pytest -q tests/control_plane/test_verify_tree_release_invariants.py -k turn_settlement_and_quota_spend_idempotent_replay
+      - name: Check CLI dependency admission and release on both stores
+        run: >-
+          python -m pytest -q tests/control_plane/test_canonical_dependency_execution.py
+          tests/control_plane/test_goal_acceptance_cli.py
+          -k 'canonical_dependency_execution or run_tree'
+      - name: Verify settlement after competing index updates
+        env:
+          LOOPX_TEST_NATIVE_LEAN: "1"
+        run: |
+          python -m pytest -q tests/control_plane/test_settlement_receipt_race.py
+          python -m pytest -q tests/control_plane/test_quota_authority_settlement_journey.py -k spend_index_conflict
+      - name: Check rollout sync on Turn retries against Lean
+        env:
+          LOOPX_TEST_NATIVE_LEAN: "1"
+        run: python -m pytest -q tests/control_plane/test_quota_rollout_sync.py
+      - name: Verify link rejection and replay on both stores
+        run: >-
+          node --test --test-name-pattern="supersede links existing work|completion resolves linked work|terminal review and validation|successor triangle"
+          tests/control_plane_ts/authority_store.test.ts
+          tests/control_plane_ts/sqlite_authority_store.test.ts
       - name: Race CLI recovery and refuse retired Goals on File and SQLite
+        env:
+          LOOPX_TEST_NATIVE_LEAN: "1"
         run: >-
           python -m pytest -q tests/control_plane/test_turn_interruption_recovery.py
-          -k 'before_effect or spend_run_only or retired or revoked or normal_export'
+          -k 'before_effect or spend_native or spend_run_only or retired or revoked or normal_export'
+      - name: Verify paired measurement identity across workspaces
+        run: |
+          node regression/MeasurementParity.mjs
+          node --test --test-name-pattern="paired measurement|single-arm measurement|two-arm baseline" tests/control_plane_ts/goal_acceptance_tree_runner.test.ts
+          python -m pytest -q tests/control_plane/test_goal_acceptance_tree_cli.py -k high_jitter_baseline
+      - name: Check compaction budget and native delivery
+        run: |
+          node regression/HandoffBudgetParity.mjs
+          node --test tests/control_plane_ts/native_compaction_fold_handoff.test.ts
+      - run: python -m pytest -q tests/control_plane/test_native_compaction_fold_handoff.py
