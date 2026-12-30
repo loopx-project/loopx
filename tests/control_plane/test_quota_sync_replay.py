@@ -55,6 +55,16 @@ def test_turn_retry_requires_index_sync(tmp_path, provider, missing):
         log.write_bytes(retained)
     before = index.read_bytes()
     if not missing:
+        # Losing both locators cannot downgrade a native debit to index-only replay.
+        rows = [json.loads(line) for line in before.splitlines()]
+        debit, = (row for row in rows if row["classification"] == "quota_slot_spent")
+        del debit["effect_ref"], debit["quota_spend_commit"]
+        damaged = b"".join(json.dumps(row).encode() + b"\n" for row in rows)
+        index.write_bytes(damaged)
+        assert _probe(*binding, strict=True)["kind"] == "unknown"
+        assert _execute(command, project, runtime, registry)[0] != 0
+        assert index.read_bytes() == damaged and log.read_bytes() == retained
+        index.write_bytes(before)
         assert _probe(*binding)["kind"] == "committed"
         assert _probe(*binding, strict=True)["kind"] == "committed"
     probe = tmp_path / "fail-sync.mjs"

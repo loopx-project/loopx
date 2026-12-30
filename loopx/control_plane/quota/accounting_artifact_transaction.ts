@@ -1,8 +1,8 @@
 import { createHash, type Hash } from "node:crypto";
-import { access, lstat, open, readFile, realpath } from "node:fs/promises";
+import { lstat, open, readFile, realpath } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
-import type { JsonObject } from "../effect_program.ts";
+import { settlementIdentity, WORK_LANE_OBLIGATION_ID_PATTERN, type JsonObject } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {
   appendJsonLine,
@@ -228,7 +228,7 @@ function isExclusiveRegularFile(stats: { isFile(): boolean; nlink: number }): bo
 
 async function pathExists(path: string): Promise<boolean> {
   try {
-    await access(path);
+    await lstat(path); // A dangling link still occupies a reserved path.
     return true;
   } catch (error) {
     if (isNodeErrorCode(error, "ENOENT")) return false;
@@ -336,14 +336,25 @@ export function parseQuotaAccountingIndex(content: string | null): JsonObject[] 
 export class SpendClaims {
   private count = 0;
   private bound = false;
+  private unlocated = false;
 
-  add(row: JsonObject, goalRef: JsonObject | null): void {
+  add(row: JsonObject, goalRef: JsonObject | null, unmatchedEffect?: string): void {
     // The legacy ledger counts non-object GoalRefs against the alias.
     // This can only veto a duplicate. Owner validation still decides replay.
     const ref = jsonObject(row.goal_ref);
     if (goalRef === null ? ref !== null : !sameGoalRef(ref, goalRef)) return;
+    if (unmatchedEffect !== undefined) {
+      this.unlocated ||= claimsUnlocatedSpend(row, unmatchedEffect);
+      return;
+    }
     this.count++;
     this.bound ||= row.quota_spend_commit !== undefined;
+  }
+
+  blocks(result: QuotaAccountingEffectResolution): boolean {
+    if (result.kind === "conflict") return false; // Keep the original owner or identity error.
+    if (result.kind === "absent") return this.unlocated;
+    return this.ambiguous || (this.unlocated && result.record.quota_spend_commit !== undefined);
   }
 
   get ambiguous(): boolean {
@@ -454,9 +465,9 @@ async function scanQuotaAccountingIndex(
       record.classification === contract.classification
     ) {
       const candidate = matchEffectIdentity(contract, record, options.effectId);
-      if (candidate.kind !== "absent") {
-        resolution = candidate;
-        if (options.kind === "spend") claims.add(record, options.goalRef ?? null);
+      if (candidate.kind !== "absent") resolution = candidate;
+      if (options.kind === "spend") {
+        claims.add(record, options.goalRef ?? null, candidate.kind === "absent" ? options.effectId : undefined);
       }
     }
   };
@@ -529,8 +540,8 @@ async function scanQuotaAccountingIndex(
     resolveEffect: () => {
       if (contract === null) return { kind: "absent" };
       const result = checkEffectOwner(contract, resolution, options.goalRef ?? null);
-      return result.kind === "matched" && claims.ambiguous
-        ? {kind: "conflict", reasonCode: "effect_id_conflict", reason: "multiple index rows claim one quota debit"}
+      return claims.blocks(result)
+        ? {kind: "conflict", reasonCode: "effect_id_conflict", reason: "index does not establish a unique quota debit"}
         : result;
     },
     parseError,
@@ -672,6 +683,29 @@ function effectIdentityValue(
     return { value: null, malformed: true };
   }
   return { value: value.trim(), malformed: false };
+}
+
+// A historical row can still charge the ledger via its JSON artifact. Its
+// Turn binding can rule out an absent debit, but cannot authenticate replay.
+function claimsUnlocatedSpend(record: JsonObject, effectId: string): boolean {
+  if (!effectId.endsWith("#quota_spend") || effectIdentityValue(record.effect_ref).value ||
+      effectIdentityValue(jsonObject(record.quota_spend_commit)?.effect_id).value) return false;
+  const nested = effectIdentityValue(jsonObject(record.settlement_identity)?.effect_id).value;
+  if (nested && `${nested}#quota_spend` === effectId) return true;
+  const goal = effectIdentityValue(record.goal_id).value;
+  const agent = effectIdentityValue(record.agent_id).value;
+  const turn = effectIdentityValue(record.turn_instance_id).value;
+  const todo = effectIdentityValue(record.todo_id).value;
+  const replan = effectIdentityValue(record.replan_obligation_id).value;
+  const lane = effectIdentityValue(record.work_lane_obligation_id).value;
+  if (!goal || !agent || !turn || [todo, replan, lane].filter(Boolean).length !== 1) return false;
+  // Invalid lane IDs must not make unrelated historical rows throw during the scan.
+  if (record.work_lane_obligation_id && (!lane || !WORK_LANE_OBLIGATION_ID_PATTERN.test(lane))) return false;
+  const identity = settlementIdentity({
+    goal_id: goal, agent_id: agent.toLowerCase().replace(/\s+/g, "-"), turn_instance_id: turn,
+    todo_id: todo?.toLowerCase(), replan_obligation_id: replan, work_lane_obligation_id: lane,
+  });
+  return `${identity.effect_id}#quota_spend` === effectId;
 }
 
 function matchEffectIdentity(
@@ -1010,6 +1044,12 @@ async function readQuotaAccountingEventFromRun(
 export const readQuotaSpendEventFromRun = readQuotaAccountingEventFromRun.bind(null, "spend");
 export const readQuotaVoidEventFromRun = readQuotaAccountingEventFromRun.bind(null, "void");
 
+// A damaged native row cannot opt into index-only legacy replay by losing
+// its metadata. Any entry at the original transaction path rules that out.
+function hasDebitTransaction(runsDir: string, effectId: string): Promise<boolean> {
+  return pathExists(transactionPath(contractFor("spend"), runsDir, effectId));
+}
+
 export async function lookupQuotaAccountingReplay(
   kind: QuotaAccountingArtifactKind,
   indexPath: string,
@@ -1028,10 +1068,16 @@ export async function lookupQuotaAccountingReplay(
       goalRef,
       retainRecords: false,
     });
-    return {
-      resolution: scan.resolveEffect(),
-      indexDigest: scan.indexDigest,
-    };
+    const resolution = scan.resolveEffect();
+    if (kind === "spend" && resolution.kind === "matched" && resolution.record.quota_spend_commit === undefined &&
+        await hasDebitTransaction(dirname(indexPath), effectId)) {
+      const conflict: QuotaAccountingEffectResolution = {
+        kind: "conflict", reasonCode: "effect_id_conflict",
+        reason: "a native debit lost its transaction metadata",
+      };
+      return {resolution: conflict, indexDigest: scan.indexDigest};
+    }
+    return {resolution, indexDigest: scan.indexDigest};
   };
   return readOnly || indexLockHeld
     ? await lookup()
@@ -1475,7 +1521,8 @@ export async function confirmIndexedQuotaSpend(
   scope: QuotaAccountingArtifactScope, indexLockHeld: boolean,
   ref: unknown, run: JsonObject | null, {acknowledge, allowLegacy}: {acknowledge: boolean; allowLegacy?: boolean},
 ): Promise<void> {
-  if (acknowledge && allowLegacy && run && run.quota_spend_commit === undefined) {
+  if (acknowledge && allowLegacy && run && run.quota_spend_commit === undefined &&
+      typeof ref === "string" && ref && !await hasDebitTransaction(scope.runsDir, ref)) {
     await publishIndexRow(join(scope.runsDir, "index.jsonl"), null);
     return;
   }
