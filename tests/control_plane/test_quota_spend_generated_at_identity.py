@@ -13,6 +13,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from loopx.control_plane.quota.slot_accounting import (
     build_quota_slot_void_preview_for_decision,
     commit_quota_slot_void,
@@ -252,6 +254,48 @@ def _inline_spend_row(agent_id: str, slots: int, stamp: str) -> dict[str, Any]:
             "agent_id": agent_id,
         },
     }
+
+
+@pytest.mark.parametrize(
+    ("sibling_slots", "exact", "before", "after"),
+    [(0, False, 3, 3), (1, False, 6, 4), (0, True, 3, 3), (1, True, 4, 4)],
+)
+def test_repeat_void_matches_only_contributing_spends_at_the_same_instant(
+    tmp_path: Path, sibling_slots: int, exact: bool, before: int, after: int,
+) -> None:
+    runs = tmp_path / "goals" / GOAL_ID / "runs"
+    runs.mkdir(parents=True)
+    at = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=5)
+    stamp = at.isoformat()
+    sibling = at.astimezone(timezone(timedelta(hours=8))).isoformat()
+    prior = stamp if exact else stamp.replace("+00:00", "Z")
+    rows = [
+        _inline_spend_row(AGENT_A, 2, stamp),
+        _inline_spend_row(AGENT_B, 3, (at + timedelta(seconds=1)).isoformat()),
+        _inline_spend_row(AGENT_B, sibling_slots, sibling),
+        {
+            "goal_id": GOAL_ID, "generated_at": (at + timedelta(seconds=2)).isoformat(),
+            "classification": "quota_slot_voided",
+            "quota_event": {"event_type": "quota_slot_voided", "voided_run_generated_at": prior, "slots": 2},
+        },
+    ]
+    with (runs / "index.jsonl").open("w") as index:
+        for i, row in enumerate(rows):
+            artifact = runs / f"historical-{i}.json"
+            artifact.write_text(json.dumps(row))
+            # Only the artifact carries the quantity.
+            entry = {k: v for k, v in row.items() if k != "quota_event"}
+            index.write(json.dumps({**entry, "json_path": str(artifact)}) + "\n")
+
+    balance = _ledger(tmp_path)["spent_slots"]
+    assert balance == before
+    status = {"runtime_root": str(tmp_path)}
+    args = dict(goal_id=GOAL_ID, voided_run_generated_at=stamp, before=_decision(AGENT_A, balance))
+    preview = build_quota_slot_void_preview_for_decision(status, **args)
+    written = commit_quota_slot_void(status, execute=True, effect_id="correction", source="heartbeat", **args)
+    assert preview["ok"] and written["ok"] and written["appended"]
+    assert (preview["after"]["quota"]["spent_slots"], written["after"]["spent_slots"],
+            _ledger(tmp_path)["spent_slots"]) == (after, after, after)
 
 
 def test_void_fails_closed_for_pathless_inline_spends_sharing_generated_at(

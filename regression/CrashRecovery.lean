@@ -207,6 +207,35 @@ theorem repeatIsNeutral (total slots : Nat) (prior : List Nat) :
   simp [afterVoid, exhausted, ledgerAgreement slots prior]
   <;> omega
 
+-- One positive target and readable, normalized spends at the same instant.
+-- Exact corrections name the target. Other spellings need a unique contributor.
+def applicable (peers exact aliases : List Nat) : List Nat :=
+  if peers.all (· == 0) then exact ++ aliases else exact
+
+-- Compare record-wise matching with the net ledger. Any number of zero
+-- rows is neutral, while a positive peer keeps ambiguous corrections out.
+theorem instantAgreement (other slots : Nat) (peers exact aliases : List Nat) :
+    let balance := other + peers.sum +
+      (slots - exact.sum - (if peers.sum = 0 then aliases.sum else 0))
+    afterVoid balance slots (applicable peers exact aliases) true = other + peers.sum := by
+  have neutral : peers.all (· == 0) = true ↔ peers.sum = 0 := by
+    induction peers with
+    | nil => simp
+    | cons a rest ih => simp [ih, Nat.add_eq_zero]
+  have add : (exact ++ aliases).sum = exact.sum + aliases.sum := by
+    induction exact with
+    | nil => simp
+    | cons a rest ih => simp [ih, Nat.add_assoc]
+  simp only [afterVoid, ledgerAgreement, applicable, neutral, if_true]
+  split
+  · rw [add]
+    omega
+  · omega
+
+example : afterVoid 3 2 (applicable [0] [] [2]) true = 3 ∧
+    afterVoid 6 2 (applicable [1] [] [2]) true = 4 ∧
+    afterVoid 4 2 (applicable [1] [2] []) true = 4 := by decide
+
 -- Subtracting face value twice would consume the other debit.
 example : afterVoid 1 2 [2] true = 1 ∧ (1 : Nat) - 2 = 0 := by decide
 

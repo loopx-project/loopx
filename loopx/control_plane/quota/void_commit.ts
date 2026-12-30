@@ -534,6 +534,17 @@ async function remainingTargetSlots(
   const inScope = (row: JsonObject) =>
     String(row.goal_id || request.goal_id) === request.goal_id &&
     quotaOwnerOwnsProjection(request.owner, row.goal_ref);
+  const onlyContributingSpend = async () => {
+    for (const other of records) {
+      if (other === target.run || other.classification !== QUOTA_SLOT_SPENT_CLASSIFICATION ||
+          !inScope(other) || spendInstant(other.generated_at) !== instant) continue;
+      const sibling = await readSpendTarget(runsDir, other, request.goal_id, request.owner);
+      // Only a known zero contribution is absent from the rolling ledger.
+      // Missing evidence cannot establish a unique positive spend.
+      if (!sibling || legacyInteger(sibling.event.slots, 1) > 0) return false;
+    }
+    return true;
+  };
   let uniqueInstant: boolean | undefined;
   let remaining = slots;
   for (const row of records) {
@@ -545,10 +556,7 @@ async function remainingTargetSlots(
     requireQuotaOwnerProjection(request.owner, prior.goal_ref, "quota void event");
     if (prior.voided_run_generated_at !== stamp) {
       if (instant === null || spendInstant(prior.voided_run_generated_at) !== instant) continue;
-      // As in the rolling ledger, a different spelling requires one spend at that instant.
-      uniqueInstant ??= !records.some(other => other !== target.run && inScope(other) &&
-        other.classification === QUOTA_SLOT_SPENT_CLASSIFICATION &&
-        spendInstant(other.generated_at) === instant);
+      uniqueInstant ??= await onlyContributingSpend();
       if (!uniqueInstant) continue;
     }
     remaining -= Math.max(0, legacyInteger(prior.slots, 0));

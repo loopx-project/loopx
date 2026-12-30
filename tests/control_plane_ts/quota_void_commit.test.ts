@@ -649,6 +649,37 @@ test("previous partial voids reduce only the remainder of their own target", asy
   assert.equal((result.payload.after as Record<string, unknown>).spent_slots, 3);
 });
 
+test("only a readable zero clears an alternate timestamp match", async (t) => {
+  const fixture = await targetFixture(t);
+  const prior = JSON.stringify({
+    goal_id: goalId, generated_at: voidGeneratedAt, classification: "quota_slot_voided",
+    quota_event: { event_type: "quota_slot_voided", voided_run_generated_at: "2026-08-25T03:59:00Z", slots: 2 },
+  });
+  const sibling = {
+    goal_id: goalId, generated_at: "2026-08-25T03:59:00+00:00", classification: "quota_slot_spent",
+  };
+  const preview = async (evidence: Record<string, unknown>) => {
+    const row = JSON.stringify({ ...sibling, ...evidence });
+    await writeFile(fixture.indexPath, fixture.indexContent + prior + "\n" + row + "\n");
+    const result = await evaluateQuotaVoidCommit(await request(fixture, {
+      operation: "preview", execute: false, before: beforeDecision(6),
+    }));
+    assert.equal(result.status, "preview");
+    const after = requireJsonObject(result.payload.after, "after");
+    return requireJsonObject(after.quota, "after.quota").spent_slots;
+  };
+  for (const slots of [0, "0", -1, 0.5]) {
+    assert.equal(await preview({ quota_event: quotaSpendEvent(slots) }), 6);
+  }
+  for (const slots of [1, false, null, "unknown"]) {
+    assert.equal(await preview({ quota_event: quotaSpendEvent(slots) }), 4);
+  }
+  assert.equal(await preview({}), 4);
+  const invalid = join(fixture.runsDir, "invalid.json");
+  await writeFile(invalid, "{");
+  await assert.rejects(preview({ json_path: invalid }), /quota spend JSON artifact is malformed/);
+});
+
 test("void preview includes a target at the cutoff but excludes an older target", async (t) => {
   const fixture = await targetFixture(t);
   for (const [at, expected] of [
