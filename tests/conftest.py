@@ -516,9 +516,8 @@ def pytest_addoption(parser) -> None:
         "--loopx-smoke-timeout",
         "--smoke-timeout",
         type=float,
-        default=120.0,
         dest="loopx_smoke_timeout",
-        help="Per-check timeout in seconds for each subprocess smoke.",
+        help="Override the runner's per-check timeouts in seconds.",
     )
 
 
