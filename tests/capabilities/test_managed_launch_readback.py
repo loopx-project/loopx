@@ -201,7 +201,9 @@ def test_direct_loop_instruction_keeps_owner_authority_and_never_claims_a_todo(
     calls = [json.loads(line) for line in capture.read_bytes()[start:].splitlines()]
     starts = [call["params"] for call in calls if call["method"] == "turn/start"]
     assert len(starts) == 1 and starts[0]["sandboxPolicy"]["type"] == expected
-    assert starts[0]["input"][0]["text"] == params["message"]
+    scope, message = starts[0]["input"][0]["text"].split("Owner request:\n", 1)
+    assert "same managed member under current permissions" in scope
+    assert message == turn["message"] == params["message"]
     assert native_agent_todos(runtime, actor) == before
     assert post(**{**params, "message": "A different request."})[0] == 409
     assert context_reads == ["directory"]
@@ -277,7 +279,7 @@ def test_instruction_after_handoff_runs_on_the_actual_receiver(steward, tmp_path
         assert status == 202 and receipt["created"]
         done = finish(runtime, store.load_turn(sid, receipt["turn_id"]))
         assert done["status"] == "completed", done.get("error")
-        assert client.prompts[-1]["input"] == original
+        assert client.prompts[-1]["input"].split("Owner request:\n", 1)[1] == original
         assert store.load_session(sid)["upstream_thread_id"] == row["upstream_thread_id"]
         assert not post(**followup)[1]["created"]
     assert len(client.prompts) == 3
@@ -316,7 +318,7 @@ def test_queued_instructions_keep_the_linked_checkout_and_order(steward, tmp_pat
         assert result["status"] == "completed", result.get("error")
     calls = [json.loads(line) for line in capture.read_bytes()[start:].splitlines()]
     turns = [call["params"] for call in calls if call["method"] == "turn/start"]
-    assert [turn["input"][0]["text"] for turn in turns] == ["first", "second"]
+    assert [turn["input"][0]["text"].split("Owner request:\n", 1)[1] for turn in turns] == ["first", "second"]
     assert all(turn["sandboxPolicy"]["writableRoots"] == [checkout] for turn in turns)
     assert native_agent_todos(runtime, actor) == initial
 
@@ -368,7 +370,7 @@ def test_automatic_launch_yields_to_owner_before_reservation(steward, tmp_path, 
     assert finish(runtime, turn)["status"] == "completed"
     calls = [json.loads(line) for line in capture.read_bytes()[offset:].splitlines()]
     turns = [call["params"] for call in calls if call["method"] == "turn/start"]
-    assert len(turns) == 2 and turns[0]["input"][0]["text"] == params["message"]
+    assert len(turns) == 2 and turns[0]["input"][0]["text"].split("Owner request:\n", 1)[1] == params["message"]
     assert store.load_session(sid)["upstream_thread_id"] == session["upstream_thread_id"]
 
 

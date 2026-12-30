@@ -157,15 +157,21 @@ for (const provider of ["file", "sqlite"] as const) {
     assert.notEqual((bounded.todos as JsonObject[])[0].text, body);
     const {query: _query, ...summaryRequest} = {...request, kind: "canonical_fields"};
     const summary = await readTodo(summaryRequest);
-    const statusRequest = {...summaryRequest, canonical_contract_fields: ["todo_id", "status", "archive_state"]};
+    const statusRequest = {...summaryRequest, canonical_contract: {summary: true, registered_agents: []}};
     const status = await readTodo(statusRequest);
     const compact = status.canonical as JsonObject;
     assert.equal(compact.provider_revision, committed.provider_revision);
     assert.ok(!Object.hasOwn(compact, "todos") && !Object.hasOwn(compact, "todo_ids"));
-    assert.deepEqual(compact.todo_contract_rows, [
-      {todo_id: "todo_archived", status: "done", archive_state: "archive"},
-      {todo_id: "todo_waiting", status: "deferred", archive_state: "active"},
-    ]);
+    assert.deepEqual(compact.todo_contract_rows, []);
+    assert.deepEqual(compact.todo_contract_diagnostics, {
+      schema_version: "todo_contract_diagnostics_result_v0", checked: 0, diagnostics: [], population: 2,
+    });
+    const standalone = await readTodo({...statusRequest,
+      canonical_contract: {...statusRequest.canonical_contract, summary: false}});
+    assert.deepEqual(standalone.canonical, compact);
+    assert.equal(standalone.fields, undefined);
+    assert.equal(standalone.source_projection, undefined);
+    await assert.rejects(() => readTodo({...statusRequest, canonical_contract: {summary: true}}), /registered_agents/);
     assert.deepEqual(status.fields, summary.fields);
     assert.deepEqual(status.field_evaluations, summary.field_evaluations);
     const {replay_read: replay, ...provenance} = status.source_projection as JsonObject;
@@ -885,7 +891,7 @@ async function checkLargeRead(t: import("node:test").TestContext, withAcceptance
   const request = {
     schema_version: TODO_READ_REQUEST,
     kind: "canonical_fields",
-    ...(!withAcceptance ? {canonical_contract_fields: ["todo_id", "status", "archive_state"]} : {}),
+    ...(!withAcceptance ? {canonical_contract: {summary: true, registered_agents: []}} : {}),
     source: {runtime_root: root, goal_id: goal},
     observed_at: Date.parse(now) / 1000,
     evaluated_at: now,

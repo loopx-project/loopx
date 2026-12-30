@@ -279,6 +279,27 @@ theorem originalPosition (basis : Nat) (ops : List Op) :
     valid basis (ops.foldl (step basis) { revision := basis }) :=
   schedules basis ops _ (by simp [valid])
 
+-- The index lock orders attempts for one prepared receipt. Other effects
+-- change the CAS basis and must instead take the refresh path.
+def complete (b : Nat) (s : State) := step b (step b s .publish) .finish
+
+theorem retryPrefix (b : Nat) (ops : List Op) (s : State) (h : Op.otherAppend ∉ ops) :
+    complete b (ops.foldl (step b) s) = complete b s := by
+  induction ops generalizing s with
+  | nil => rfl
+  | cons op rest ih =>
+    simp only [List.mem_cons, not_or] at h
+    rw [List.foldl_cons, ih _ h.2]
+    rcases s with ⟨rev, pos, done⟩
+    cases op <;> cases pos <;> simp_all [complete, step] <;> split <;> simp_all
+
+-- Any number of interrupted attempts, then one uninterrupted retry.
+-- Revision counts physical rows, including a row left by a crashed writer.
+theorem completeAfterContention (b : Nat) (ops : List Op) (h : Op.otherAppend ∉ ops) :
+    complete b (ops.foldl (step b) ⟨b, none, false⟩) = ⟨b + 1, some b, true⟩ := by
+  rw [retryPrefix b ops _ h]
+  simp [complete, step]
+
 example : ([Op.crash, .otherAppend, .publish, .finish].foldl (step 0) ⟨0, none, false⟩).position = none := by decide
 example : ([Op.publish, .crash, .otherAppend, .publish, .finish].foldl (step 0) ⟨0, none, false⟩)
     = ⟨2, some 0, true⟩ := by rfl
@@ -366,4 +387,140 @@ example : ([Op.enter 0, .stop, .enter 0, .leave 0, .delete].foldl run {}).pins =
 example : ([Op.stop, .enter 0, .leave 0, .delete, .create, .enter 1].foldl run {}).pins = [1] := by decide
 
 end Publication
+
+namespace AgentGeneration
+
+-- A registry commit records the set of removed agents. Rejoins, quota
+-- changes, and crashes without publication contribute no removals.
+abbrev Epochs := Nat → Nat
+
+def publish (old : Epochs) (removed : List Nat) : Epochs :=
+  fun a => if a ∈ removed then old a + 1 else old a
+
+def history (old : Epochs) (changes : List (List Nat)) : Epochs :=
+  changes.foldl publish old
+
+theorem monotone (e : Epochs) (a : Nat) (xs : List (List Nat)) :
+    e a ≤ history e xs a := by
+  induction xs generalizing e with
+  | nil => exact Nat.le_refl _
+  | cons x xs ih =>
+    apply Nat.le_trans _ (ih (publish e x))
+    unfold publish
+    split <;> omega
+
+theorem peer (e : Epochs) (a : Nat) (xs : List (List Nat))
+    (h : ∀ x ∈ xs, a ∉ x) : history e xs a = e a := by
+  induction xs generalizing e with
+  | nil => rfl
+  | cons x xs ih =>
+    change history (publish e x) xs a = _
+    rw [ih _ (fun y hy => h y (by simp [hy]))]
+    simp [publish, h x (by simp)]
+
+-- Index check, epoch check and append share one critical section.
+-- Already indexed work can repair its receipt without a second append.
+def debit (ticket current indexed : Nat) : Nat :=
+  if indexed = 0 ∧ ticket = current then indexed + 1 else indexed
+
+theorem stale_after_removal (e : Epochs) (a : Nat) (removed : List Nat)
+    (h : a ∈ removed) (later : List (List Nat)) :
+    debit (e a) (history (publish e removed) later a) 0 = 0 := by
+  have bound := monotone (publish e removed) a later
+  have changed : publish e removed a = e a + 1 := by simp [publish, h]
+  rw [changed] at bound
+  have stale : e a ≠ history (publish e removed) later a := by omega
+  simp [debit, stale]
+
+theorem retry_once (t c : Nat) : debit t c 1 = 1 := by simp [debit]
+theorem fresh (c : Nat) : debit c c 0 = 1 := by simp [debit]
+
+end AgentGeneration
 end CrashRecovery
+
+namespace CrashRecovery.ReceiptRace
+
+-- Fix one indexed debit and one live effect key. Stop/resume and budget
+-- changes cannot undo the debit. A crash before publication contributes no
+-- attempt, one after publication leaves the row intact. Excludes log loss.
+structure Attempt where
+  sameEffect : Bool
+  seenRows : Nat
+
+-- Count physical rows. Both readers can arrive with seenRows = 0.
+def publish (rows : Nat) (a : Attempt) : Nat :=
+  if a.sameEffect && rows == 0 then rows + 1 else rows
+
+-- Project the locked row count back to the existing abstract repair.
+theorem refines (s : State) (live : s.live = true) (paid : s.debits = 1)
+    (a : Attempt) :
+    publish s.receipt.toNat a = (step s (.repair a.sameEffect)).receipt.toNat := by
+  cases hr : s.receipt <;> cases ha : a.sameEffect <;>
+    simp [publish, step, live, paid, hr, ha]
+
+theorem unique (schedule : List Attempt) (rows : Nat) (h : rows ≤ 1) :
+    schedule.foldl publish rows ≤ 1 := by
+  induction schedule generalizing rows with
+  | nil => exact h
+  | cons a rest ih =>
+    apply ih
+    unfold publish
+    split
+    · simp_all
+    · exact h
+
+-- Once a matching repair reaches the lock, any number of later attempts
+-- preserve exactly one physical receipt, including a retry after lost reply.
+theorem repaired (schedule : List Attempt) (rows seen : Nat) (h : rows ≤ 1) :
+    schedule.foldl publish (publish rows ⟨true, seen⟩) = 1 := by
+  have first : publish rows ⟨true, seen⟩ = 1 := by
+    have : rows = 0 ∨ rows = 1 := by omega
+    rcases this with rfl | rfl <;> rfl
+  rw [first]
+  induction schedule with
+  | nil => rfl
+  | cons a rest ih => simp [publish, ih]
+
+-- A Boolean receipt alone cannot distinguish these two histories.
+def stale (rows : Nat) (a : Attempt) : Nat :=
+  if a.sameEffect && a.seenRows == 0 then rows + 1 else rows
+
+example : ([Attempt.mk true 0, ⟨true, 0⟩].foldl stale 0) = 2 := by decide
+example : ([Attempt.mk true 0, ⟨true, 0⟩].foldl publish 0) = 1 := by decide
+
+-- Both decisions precede either publication. Process completion order
+-- need not be lock order. Observe each worker's intent, debit and append.
+structure Reply where
+  requested : Bool
+  debited : Bool
+  appended : Bool
+  deriving DecidableEq
+
+def ordered (initial final : Nat) (first second : Reply) : Bool :=
+  let attempt : Attempt := ⟨true, initial⟩
+  let middle := publish initial attempt
+  let last := publish middle attempt
+  let request := initial == 0
+  first == ⟨request, false, middle != initial⟩ &&
+    second == ⟨request, false, last != middle⟩ && final == last
+
+def accepts (initial final : Nat) (a b : Reply) : Bool :=
+  initial ≤ 1 && (ordered initial final a b || ordered initial final b a)
+
+theorem acceptedAccounting (initial final : Nat) (a b : Reply)
+    (h : accepts initial final a b = true) :
+    final = 1 ∧ a.debited = false ∧ b.debited = false ∧
+    initial + a.appended.toNat + b.appended.toNat = final := by
+  simp only [accepts, Bool.and_eq_true, decide_eq_true_eq, Bool.or_eq_true] at h
+  have cases : initial = 0 ∨ initial = 1 := by omega
+  rcases cases with rfl | rfl <;>
+    simp [ordered, publish] at h <;>
+    rcases h with ((⟨⟨rfl, rfl⟩, rfl⟩) | (⟨⟨rfl, rfl⟩, rfl⟩)) <;> decide
+
+-- A correct final row count alone cannot justify both workers claiming it.
+example : accepts 0 1 ⟨true, false, true⟩ ⟨true, false, true⟩ = false := by decide
+example : accepts 1 1 ⟨false, true, false⟩ ⟨false, false, false⟩ = false := by decide
+example : accepts 0 1 ⟨false, false, false⟩ ⟨true, false, true⟩ = false := by decide
+example : accepts 0 1 ⟨true, false, false⟩ ⟨true, false, true⟩ = true := by decide
+
+end CrashRecovery.ReceiptRace

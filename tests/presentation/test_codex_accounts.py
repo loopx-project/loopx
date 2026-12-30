@@ -1016,3 +1016,35 @@ def test_expired_automatic_evidence_does_not_even_quit_the_client(native, monkey
     with pytest.raises(Exception, match="quota_stale"):
         adapter.switch("b", "initial", reopen=True, restart_clients=True, not_after=time.time() - 1)
     assert not state["quit"] and not state["switch"]
+
+
+def test_client_churn_pauses_switches_but_keeps_conversation_observations_fresh(native, tmp_path, monkeypatch):
+    provider, transport, clock = configured(native, tmp_path)
+    provider.configure(expected_revision=1, enabled=True, slots=["a", "b"], restart_clients=True)
+
+    def churn(adapter, operation, **params):
+        if operation == "switch":
+            raise native.HostError("client_changed")
+        return transport(adapter, operation, **params)
+
+    provider.transport = churn
+    for _ in range(3):
+        assert provider.tick()["action"] == "client_changed"
+        clock.now += 301
+    assert provider._load()["failure_count"] == 3
+    # Reopen an already paused store after every observation has expired.
+    restarted = native.NativeAccounts(tmp_path, transport=transport, clock=clock)
+    monkeypatch.setattr(restarted, "observer_health", lambda _: {"state": "healthy"})
+    transport.calls.clear()
+    for _ in range(2):
+        result = restarted.tick()
+        assert result["action"] == "client_changed" and result["retry_at"] == clock.now + 60
+        assert result["last_checked_at"] == clock.now
+        assert restarted._load()["failure_count"] == 3
+        assert native.policy({"operation": "conversation-subscriptions", "native": result,
+                              "now": clock.now, "preferred": "b"}) == {"slots": ["b"]}
+        clock.now += 60
+    assert [op for op, _ in transport.calls] == ["status", "observe"] * 2
+    transport.active, transport.revision = "b", "owner-choice"
+    assert restarted.tick()["action"] == "selection_changed"
+    assert restarted._load()["failure_count"] == 0

@@ -8,6 +8,7 @@ import type { AgentAdapter, ApprovalRequest } from '../types.js';
 import { isWithinWorkdirs, type Workdirs } from '../../workdirs.js';
 import type { ThreadManager, ThreadView } from '../../threads.js';
 import { corePermission, exceedsGoalPermission, isLoopxPermission, goalAgentFor, goalThreadMode, LOOPX_PERMISSIONS, workspaceSandboxed, LoopxBindings, managedReceiver, permissionAvailable, type GoalAdapter, type GoalTitle, type LoopxBinding, type LoopxPermission } from './binding.js';
+import type { ChildTaskReport } from '../../events.js';
 import { AttachmentStore, imagePathNote } from '../../attachments.js';
 import { MAX_FILE_BYTES, MAX_UPLOADS, MAX_VIDEO_BYTES } from '../../videos.js';
 import { goalContextBlock } from './context.js';
@@ -45,7 +46,7 @@ export interface LoopxHooks {
   binding(threadId: string, sessionId?: string | null): LoopxBinding | null;
   handoffLocked?(id: string): boolean;
   /** The block that rides with a Goal conversation's message; empty for an ordinary one. */
-  context(threadId: string): Promise<string>;
+  context(threadId: string, question?: string, report?: ChildTaskReport): Promise<string>;
   /** A C1 Controller session accepts input through its original Turn entrypoint. */
   requireOrdinaryTurn(thread: Pick<ThreadView, 'agent' | 'agentSessionId' | 'cwd'>): Promise<void>;
   /** What marks this thread as a Goal conversation in a list: its binding, or what the scan read from its session. */
@@ -624,7 +625,7 @@ export class LoopxService implements LoopxHooks {
     return { binding: current, state, error, verifiedInstance: binding.goalInstanceId };
   }
 
-  async context(threadId: string): Promise<string> {
+  async context(threadId: string, question?: string, report?: ChildTaskReport): Promise<string> {
     const original = this.bindings.get(threadId);
     if (!original) return '';
     const { binding, state, error } = await this.boundState(threadId, original);
@@ -639,6 +640,11 @@ export class LoopxService implements LoopxHooks {
         ? { sessionRetrievalGatedHints: refs?.gatedRetrievalHints(threadId, binding) }
         : {}),
     };
+    if (state && sessionRetrievalPromptMode === 'auto_short' && question && this.bindings.get(threadId) === original) {
+      return goalContextBlock(binding, state, undefined, {
+        ...opts, sessionRetrievalEvidence: refs?.autoShortRetrieval(threadId, binding, question, report),
+      });
+    }
     return goalContextBlock(binding, state, error, opts);
   }
 

@@ -89,9 +89,10 @@ test("canonical flagship descriptors cover all three integration tiers truthfull
 
   assert.equal(CODEX_APP_HOST_CAPABILITIES.integration_tier, "orchestrated_app");
   assert.deepEqual(CODEX_APP_HOST_CAPABILITIES.supported_capabilities, [
-    "local_file_pointer_read", "session_identity_binding", "delta_captured_file",
+    "compact_hook", "local_file_pointer_read", "session_identity_binding",
+    "delta_captured_file", "delta_lifecycle_hook",
   ]);
-  assert.deepEqual(CODEX_APP_HOST_CAPABILITIES.hook_events, []);
+  assert.deepEqual(CODEX_APP_HOST_CAPABILITIES.hook_events, ["SessionStart", "PreCompact", "PostCompact"]);
   assert.equal(CODEX_APP_HOST_CAPABILITIES.native_goal_primitive, false);
   assert.equal(CODEX_APP_HOST_CAPABILITIES.native_scheduler_primitive, true);
 
@@ -251,7 +252,7 @@ test("capability lookup and tier/capability list filters behave deterministicall
   );
   assert.deepEqual(
     listHostCapabilities({ capability: "compact_hook" }).map((item) => item.host_id),
-    ["codex-cli-hooks"],
+    ["codex-app", "codex-cli-hooks"],
   );
   assert.deepEqual(
     listHostCapabilities({ capability: "in_tree_span_fold" }).map((item) => item.host_id),
@@ -273,7 +274,7 @@ test("runtime aliases keep file-based and hook-based continuity independent", ()
   assert.equal(hostSupportsCapability("antigravity_app", "delta_lifecycle_hook"), false);
   assert.equal(hostSupportsCapability("agy", "delta_captured_file"), false);
   assert.equal(hostSupportsCapability("codex_app", "delta_captured_file"), true);
-  assert.equal(hostSupportsCapability("codex_app", "delta_lifecycle_hook"), false);
+  assert.equal(hostSupportsCapability("codex_app", "delta_lifecycle_hook"), true);
   assert.equal(hostSupportsCapability("codex-cli-hooks", "delta_lifecycle_hook"), true);
   assert.equal(hostSupportsCapability("codex-cli-hooks", "delta_captured_file"), false);
   assert.equal(hostSupportsCapability("dsh", "in_tree_span_fold"), true);
@@ -294,7 +295,7 @@ test("v0 descriptors round-trip without acquiring v1 semantics", () => {
     ...legacy, supported_capabilities: ["session_identity_binding"],
   }), /require a v1 descriptor/);
   assert.throws(() => validateHostHarnessCapabilities({
-    ...CODEX_APP_HOST_CAPABILITIES, supported_capabilities: ["delta_lifecycle_hook"],
+    ...CODEX_APP_HOST_CAPABILITIES, supported_capabilities: ["delta_lifecycle_hook"], hook_events: [],
   }), /require non-empty hook_events/);
 });
 

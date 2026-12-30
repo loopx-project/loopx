@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from enum import Enum
 from typing import Any
 
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_projection_result, effect_runtime_result
 
 
 def _text(value: Any) -> str:
@@ -86,29 +86,16 @@ def require_consistent_delivery_claim(record: Mapping[str, Any]) -> None:
 def project_delivery_response(
     run: Mapping[str, Any], summary: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Select a canonical source row; TS alone decides its supervision meaning."""
-    from ..todos.summary_item import todo_planning_source_items
+    """Project the bound row and its supervision together in the typed owner."""
+    from ..todos.summary_item import todo_planning_source
     from ..todos.todo_semantics import todo_summary_claim_scope_agent_id
 
-    source = next((item for item in todo_planning_source_items(summary, include_terminal=True)
-                   if item.get("todo_id") == run.get("todo_id")), None) if summary else None
-    fields = ("todo_id", "role", "status", "task_class", "archive_state", "claimed_by",
-              "excluded_agents", "resume_when", "resume_ready", "resume_condition",
-              "resume_monitor_generation", "task_repository")
-    todo = {key: source[key] for key in fields if key in source} if source else None
-    if todo and isinstance(todo.get("resume_condition"), dict):
-        condition = todo["resume_condition"]
-        todo["resume_condition"] = {key: condition[key] for key in (
-            "schema_version", "resume_when", "satisfied", "invalid_target", "invalid_state",
-            "kind", "target", "target_todo_id", "target_status", "target_task_class", "target_archive_state",
-            "baseline_generation", "material_change_generation", "monitor_change_scope",
-            "scoped_material_change_generation", "provider_required", "provider", "capability",
-            "pr_repo", "pr_number", "repository_binding_state", "repository_binding_source",
-            "scheduled_for", "evaluated_at", "clock_provider", "generation_fence", "material_change",
-            "resume_receipt",
-        ) if key in condition}
-    result = effect_runtime_result("work_item.delivery_response.project", {
-        "run": _run_facts(run), "todo": todo,
+    facts = _run_facts(run)
+    # A normalized diagnostic id must never grant a different source binding.
+    bound = facts["todo_id"] and run.get("todo_id") == facts["todo_id"]
+    source = todo_planning_source(summary) if summary and bound else None
+    result = effect_runtime_projection_result("work_item.delivery_response.project", {
+        "run": facts, "source": source,
         "agent_id": todo_summary_claim_scope_agent_id(summary),
         "run_agent_id": run.get("agent_id"),
     })

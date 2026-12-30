@@ -1,3 +1,4 @@
+import { ACTION_PORTFOLIO_SELECTION_RESULT_SCHEMA } from "../coordination/coordination_state_contract.generated.ts";
 import { isDeepStrictEqual } from "node:util";
 import { turnStartHookMutation } from "../capability_hooks.ts";
 import { blockedCloseout } from "./blocked_closeout.ts";
@@ -24,11 +25,20 @@ export function selectedOriginalTask(todo: unknown, original: JsonObject): boole
 
 /** Reconcile the request, the pre-execution choice and the actual journal
  * binding. A revision digest alone does not bind a choice to a Todo key. */
-export function matchesOriginalTask(todo: unknown, request: JsonObject, original: JsonObject, automatic: unknown): boolean {
+export function matchesOriginalTask(
+  todo: unknown, request: JsonObject, original: JsonObject, automatic: unknown, journalSelection?: unknown,
+): boolean {
   if (typeof todo !== "string" || !todo.trim()) return false;
   if (Object.hasOwn(request, "advancement_choices")) {
-    return request.todo_id === null && Object.hasOwn(object(request.advancement_choices), todo)
-      && selectedOriginalTask(todo, original);
+    if (request.todo_id !== null || !Object.hasOwn(object(request.advancement_choices), todo)) return false;
+    if (journalSelection === undefined) return selectedOriginalTask(todo, original);
+    // Only a settled automatic replay can use the pre-dispatch Quota
+    // qualification. A surviving selector receipt must agree with it.
+    const choice = object(journalSelection);
+    return automatic === true && choice.schema_version === ACTION_PORTFOLIO_SELECTION_RESULT_SCHEMA
+      && choice.state === "qualified" && choice.requested_todo_id === todo
+      && object(choice.selected_todo).todo_id === todo
+      && (!Object.hasOwn(original, "agent_selection") || selectedOriginalTask(todo, original));
   }
   if (Object.hasOwn(original, "agent_selection") && !selectedOriginalTask(todo, original)) return false;
   // A manual single Turn can leave the choice to the Turn planner.
@@ -61,19 +71,24 @@ export function interruptedInvocation(original: JsonObject): boolean {
          "dry_run", "execution_mode"].some(key => Object.hasOwn(original, key));
 }
 
-export function beforeWriteback(observation: JsonObject): boolean {
+function beforePreparation(observation: JsonObject): boolean {
   const decision = object(observation.recovery_decision);
-  return observation.journal_status === "in_progress" && reachedWriteback(observation)
-    && decision.action === "continue" && decision.can_continue === true && decision.reason === "resume_in_progress"
+  return observation.journal_status === "in_progress" && decision.action === "continue"
+    && decision.can_continue === true && decision.reason === "resume_in_progress";
+}
+
+export function beforeWriteback(observation: JsonObject): boolean {
+  return beforePreparation(observation) && reachedWriteback(observation)
     && object(observation.recorded_effects).state_written === false;
 }
 
-/** A registry change stopped a validated Turn before its first effect.
+/** A Goal authority check stopped a validated Turn before its first effect.
  * Quota and the original Goal lifetime still have to admit the write. */
 export function interruptedTurnWrite(result: JsonObject, observation: JsonObject): boolean {
   const effects = object(result.effects);
   return interruptedInvocation(result)
-    && result.error_code === "stale_goal_authority" && beforeWriteback(observation)
+    && (result.error_code === "stale_goal_authority" || result.error_code === "goal_authority_unavailable")
+    && beforeWriteback(observation)
     && observation.scope === "original_turn" && observation.status === "observed" && effects.host_invoked === true
     && effects.quota_spent === false && effects.scheduler_acknowledged === false
     && typeof effects.state_written === "boolean" && effects.state_written === turnStartHookMutation(result, true);
@@ -86,18 +101,29 @@ export function preparedWriteback(observation: JsonObject): boolean {
     && object(observation.recorded_effects).state_written === null;
 }
 
-export function recoverableWrite(facts: JsonObject, effectId: string, {unprepared = false, allowReceipt = false} = {}): boolean {
+export function recoverableWrite(
+  facts: JsonObject, effectId: string, {unprepared = false, allowReceipt = false, completed = false} = {},
+): boolean {
   // A prepared write can lose its acknowledgement on either side of the
   // refresh event. Only Quota can confirm delivery with the original debit due.
   const receiptOnly = allowReceipt && facts.pending_writeback === false;
-  const delivered = receiptOnly && object(facts.observed_effects).pending_spend === true;
+  const effects = object(facts.observed_effects);
+  const delivered = receiptOnly && effects.state === "spend_required";
+  // Quota matched the event to this Goal, Agent, Turn and effect. Only a
+  // completed Todo can owe refresh before there is a corresponding Run.
+  const completion = object(effects.completion);
+  if (completed && (!receiptOnly || completion.event_kind !== "todo_complete" || completion.status !== "completed"
+      || completion.todo_id !== object(facts.identity).todo_id
+      || object(completion.details).settlement_effect_id !== effectId)) return false;
+  const needsRun = receiptOnly && !(completed && effects.state === "writeback_required");
   const attempt = object(facts.writeback_attempt);
   return (unprepared || (attempt?.status === "prepared" && attempt.effect_ref === effectId + "#durable_writeback"))
     && isDeepStrictEqual(facts.observed_effects, {
+      state: delivered ? "spend_required" : needsRun ? "writeback_receipt_required" : "writeback_required",
       writeback: delivered ? null : "writeback_missing", spend: "receipt_missing", recorded: false,
-      refresh: delivered, pending_spend: delivered,
+      completion: completed ? completion : null, refresh: delivered, pending_spend: delivered,
       phase: receiptOnly ? "settlement_pending" : "open",
-      run: receiptOnly ? {settlement_identity: facts.identity} : null,
+      run: needsRun ? {settlement_identity: facts.identity} : null,
     });
 }
 
@@ -128,6 +154,19 @@ export function reachedSpend(observation: JsonObject): boolean {
     && decision.resume_from === "quota_spend" && recorded.host_invoked === true
     && recorded.state_written === true && recorded.scheduler_acknowledged === false
     && isDeepStrictEqual(observation.completed_phases, ["host_execute", "typed_result", "validation", "durable_writeback"]);
+}
+
+/** A debit with no prepared attempt can still be admitted by the original Turn. */
+export function beforeSpend(observation: JsonObject): boolean {
+  return beforePreparation(observation) && reachedSpend(observation)
+    && object(observation.recorded_effects).quota_spent === false;
+}
+
+export function interruptedTurnSpend(result: JsonObject, observation: JsonObject): boolean {
+  return interruptedInvocation(result) && result.error_code === "goal_authority_unavailable"
+    && observation.scope === "original_turn" && observation.status === "observed" && beforeSpend(observation)
+    && !Object.hasOwn(result, "host_failure") && !Object.hasOwn(result, "scheduler")
+    && isDeepStrictEqual(result.effects, observation.recorded_effects);
 }
 
 export function preparedSpend(observation: JsonObject): boolean {

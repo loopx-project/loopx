@@ -11,6 +11,7 @@ export interface GoalContextRetrievalHints {
 export interface GoalContextOptions {
   sessionRetrievalEnabled?: boolean;
   sessionRetrievalPromptMode?: SessionRetrievalPromptMode;
+  sessionRetrievalEvidence?: string[];
   sessionRetrievalGatedHints?: GoalContextRetrievalHints;
 }
 
@@ -56,6 +57,9 @@ export function goalContextBlock(
   const promptMode: SessionRetrievalPromptMode = !opts.sessionRetrievalEnabled
     ? 'off'
     : (opts.sessionRetrievalPromptMode ?? 'off');
+  if (state && peerEligible && promptMode === 'auto_short' && opts.sessionRetrievalEvidence?.length) {
+    lines.push(...opts.sessionRetrievalEvidence);
+  }
   const passive = promptMode === 'passive';
   const hints = promptMode === 'gated' ? opts.sessionRetrievalGatedHints : undefined;
   if (peerEligible && (passive || hints?.peers)) {

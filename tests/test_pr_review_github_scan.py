@@ -1607,6 +1607,8 @@ def test_merge_readiness_uses_latest_check_attempt_per_workflow_job() -> None:
         ("newer_without_jobs", False),
         ("incomplete_suites", False),
         ("changed_head", False),
+        ("retargeted_head", False),
+        ("missing_commit", False),
         ("partial_graphql_response", False),
         ("api_unavailable", False),
     ],
@@ -1654,7 +1656,10 @@ def test_live_merge_readiness_reconciles_cancelled_workflow_suites(
             ]},
         },
     }
-    response = {"data": {"repository": {"pullRequest": {"headRef": {"target": commit}}}}}
+    response = {"data": {"repository": {"pullRequest": {
+        "headRefOid": HEAD_2 if scenario == "retargeted_head" else HEAD_1,
+        "commits": {"nodes": [] if scenario == "missing_commit" else [{"commit": commit}]},
+    }}}}
     if scenario == "partial_graphql_response":
         response["errors"] = [{"message": "Incomplete workflow evidence"}]
 
@@ -1662,6 +1667,7 @@ def test_live_merge_readiness_reconciles_cancelled_workflow_suites(
         if args[:2] == ["pr", "view"]:
             return pr
         assert args[:2] == ["api", "graphql"] and "number=4110" in args
+        assert any("commits(last:1)" in arg for arg in args)
         if scenario == "api_unavailable":
             raise OSError("GitHub check-suite metadata unavailable")
         return response

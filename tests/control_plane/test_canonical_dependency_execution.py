@@ -22,8 +22,13 @@ FALLBACK = "todo_fallback"
 pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
+@pytest.fixture
+def prior_wait():
+    return None
+
+
 @pytest.fixture(params=["file", "sqlite"])
-def canonical_dependency(request, tmp_path):
+def canonical_dependency(request, tmp_path, prior_wait):
     runtime, state, registry = tmp_path / "runtime", tmp_path / "state.md", tmp_path / "registry.json"
     state.write_text("# Synthetic dependency execution\n\n## Agent Todo\n")
     registry.write_text(json.dumps({"common_runtime_root": str(runtime), "goals": [{
@@ -42,6 +47,10 @@ def canonical_dependency(request, tmp_path):
         (WAITING, "Wait for the prerequisite before executing", "agent-a"),
         (FALLBACK, "Advance unrelated work while waiting", "agent-a"),
     ], 1)]
+    if prior_wait:
+        todos[0].update(status="done", done=True, archive_state=prior_wait,
+                        superseded_by=FALLBACK, successor_todo_ids=[FALLBACK])
+        todos[1].update(resume_when=f"todo_done:{PREREQUISITE}")
     projection = build_todo_runtime_shadow_projection(
         goal_id=GOAL, handoff_mode="hard_lease", leases=[], todos=todos,
     )
@@ -156,6 +165,13 @@ def test_actual_prerequisite_completion_restores_execution(canonical_dependency,
     resumed = _acquire(cli, WAITING, "agent-a", "waiting-next", version=1)
     assert resumed["acquired"]
     assert resumed["lease"]["lease_epoch"] == 2
+    request = ("--agent-id", "agent-a", "--note", "Observed original completion.",
+               "--update-operation-id", "unrelated-copy", "--task-lease-idempotency-key", "waiting-next",
+               "--task-lease-expected-version", resumed["lease"]["version"])
+    assert cli(["todo", "update"], WAITING, *request)["status"] == "applied"
+    assert cli(["todo", "update"], WAITING, *request)["status"] == "replayed"
+    retained = cli(["todo", "list"], WAITING)["todo"]
+    assert retained["resume_when"] == f"todo_done:{PREREQUISITE}" and retained["resume_ready"] is True
     assert _complete(cli, WAITING, "agent-a", "waiting-next", resumed["lease"]["version"])["completed"]
 
 
@@ -325,3 +341,79 @@ def test_owner_can_pause_and_reopen_released_future_date_wait(canonical_dependen
                    blocked["authority_read"]["provider_revision"])
     assert reopened["status"] == "applied"
     assert _acquire(cli, WAITING, "agent-a", "timed-after-reopen", version=1)["acquired"]
+
+
+@pytest.mark.parametrize("route", [("--successor-todo-id", FALLBACK),
+                                   ("--next-agent-todo", "Execute replacement work")])
+def test_replan_cannot_silently_discharge_wait(canonical_dependency, route):
+    cli = canonical_dependency
+    first = _acquire(cli, WAITING, "agent-a", "waiting-original")
+    _arm_wait(cli, first["lease"]["version"])
+    cli(["task-lease", "release"], WAITING, "--owner", "agent-a", "--idempotency-key", "waiting-original",
+        "--expected-version", "1")
+    lease = _acquire(cli, PREREQUISITE, "agent-b", "replan")["lease"]
+    before = cli(["todo", "list"], WAITING)
+    args = ("--agent-id", "agent-b", "--reason", "Replace the plan with existing work.",
+            *route, "--task-lease-idempotency-key", "replan",
+            "--task-lease-expected-version", lease["version"])
+    for mode in (["--dry-run"], []):
+        refused = cli(["todo", "supersede"], PREREQUISITE, *args, *mode, expected_exit=1)
+        assert refused["error_code"] == "todo_dependency_pending", refused
+        retained = cli(["todo", "list"], WAITING)
+        assert retained["authority_read"]["provider_revision"] == before["authority_read"]["provider_revision"]
+        assert retained["todo"]["resume_ready"] is False
+        assert cli(["task-lease", "inspect"], PREREQUISITE)["lease"] == lease
+    assert not _acquire(cli, WAITING, "agent-a", "premature", version=1, expected_exit=1)["ok"]
+
+    # The waiting owner explicitly retires the dependency without granting execution.
+    paused = cli(["todo", "update"], WAITING, "--agent-id", "agent-a", "--status", "blocked",
+                 "--clear-resume-when", "--reason", "Owner retired this prerequisite",
+                 "--update-operation-id", "retire-wait", "--update-expected-provider-revision",
+                 before["authority_read"]["provider_revision"])
+    assert paused["status"] == "applied"
+    assert cli(["todo", "supersede"], PREREQUISITE, *args)["superseded"]
+    assert cli(["todo", "list"], WAITING)["todo"]["status"] == "blocked"
+
+
+@pytest.mark.parametrize("route", [(), ("--successor-todo-id", FALLBACK)])
+@pytest.mark.parametrize("status", ["deferred", "blocked"])
+def test_new_wait_cannot_consume_a_replaced_prerequisite(canonical_dependency, route, status):
+    cli = canonical_dependency
+    lease = _acquire(cli, PREREQUISITE, "agent-b", "replace")["lease"]
+    cli(["todo", "supersede"], PREREQUISITE, "--agent-id", "agent-b", "--reason", "Use another route.",
+        *route, "--task-lease-idempotency-key", "replace",
+        "--task-lease-expected-version", lease["version"])
+    before = cli(["todo", "list"], WAITING)
+    request = ("--agent-id", "agent-a", "--status", status, "--reason", "Await actual completion.",
+               "--resume-when", f"todo_done:{PREREQUISITE}", "--update-operation-id", "late-wait",
+               "--update-expected-provider-revision", before["authority_read"]["provider_revision"])
+    for mode in (["--dry-run"], []):
+        refused = cli(["todo", "update"], WAITING, *request, *mode, expected_exit=1)
+        assert "todo_done dependency is already complete" in json.dumps(refused)
+        retained = cli(["todo", "list"], WAITING)
+        assert retained["authority_read"]["provider_revision"] == before["authority_read"]["provider_revision"]
+        assert retained["todo"] == before["todo"]
+
+
+@pytest.mark.parametrize("prior_wait", ["active", "archive"])
+def test_stored_wait_cannot_consume_replacement_as_completion(canonical_dependency, prior_wait):
+    cli = canonical_dependency
+    waiting = cli(["todo", "list"], WAITING)["todo"]
+    assert waiting["resume_ready"] is False
+    assert waiting["resume_condition"]["invalid_target"] is True
+    rejected = _acquire(cli, WAITING, "agent-a", "prior-wait", expected_exit=1)
+    assert rejected["error_code"] == "todo_dependency_invalid", rejected
+
+
+@pytest.mark.parametrize("state", ["open", "deferred"])
+def test_add_wait_cannot_consume_retirement_without_successor(canonical_dependency, state):
+    cli = canonical_dependency
+    lease = _acquire(cli, PREREQUISITE, "agent-b", "replace")["lease"]
+    cli(["todo", "supersede"], PREREQUISITE, "--agent-id", "agent-b", "--reason", "Retire.",
+        "--task-lease-idempotency-key", "replace", "--task-lease-expected-version", lease["version"])
+    before = cli(["todo", "list"], WAITING)
+    refused = cli(["todo", "add"], None, "--claimed-by", "agent-a", "--role", "agent",
+                  "--task-class", "advancement_task", "--text", "Review result",
+                  "--resume-when", f"todo_done:{PREREQUISITE}", "--status", state, expected_exit=1)
+    assert "todo_done dependency is already complete" in json.dumps(refused)
+    assert cli(["todo", "list"], WAITING)["authority_read"] == before["authority_read"]

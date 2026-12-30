@@ -69,7 +69,7 @@ Today, these insights either evaporate in chat history or stall inside passive r
 
 Audited on implementation baseline `76ca8af63f`:
 
-- **LoopX Core (`loopx/control_plane/`):** Owns canonical Goals, Todos (`user` / `agent` / `continuous_monitor`), authority gates, and the design roadmap for a governed read-only [Dreaming Exploration Lane](../../product/roadmaps/dreaming-exploration-lane.md). Core currently has **no** persistent `SuggestionProposal` entity, no suppression store, and no `adopt` / `dismiss` transitions.
+- **LoopX Core (`loopx/control_plane/`):** Owns canonical Goals, Todos (`user` / `agent` / `continuous_monitor`), authority gates, and the design roadmap for a governed read-only [Dreaming Exploration Lane](../../product/roadmaps/dreaming-exploration-lane.md). Core currently has **no** persistent `SuggestionProposal` entity, no suppression store, and no `adopt` / `dismiss` transitions. The existing [Dreaming decision path](../../../loopx/dreaming.py) already resolves recorded proposals and promotes approvals via `add_goal_todo`, recording `promoted_todo_id`.
 - **Workbench Daemon (`apps/workbench/packages/daemon/src/product-loops.ts`):** Maintains a single ephemeral `cycle.suggestion` (`title`, `hypothesis`, `expectedImpact`, `findings`, `sources`) and `ingestSignal()` scoped to legacy `ProductLoop` records rather than canonical Core Goals.
 - **Workbench Web AUI (`apps/workbench/packages/web/`):** Renders read-only evidence cards with source category and evidence level metadata, without embedded UI/engineering drafts, root-cause structure, or one-click Todo adoption.
 
@@ -77,7 +77,7 @@ Audited on implementation baseline `76ca8af63f`:
 
 ### Ownership and authority
 
-- **Single decision owner (TypeScript-first):** `loopx/control_plane/work_items/suggestions.ts` owns proposal schema validation, deduplication, suppression matching, cycle cap enforcement (`<= 5` active items per Goal), and state transitions (`open`, `deferred`, `adopted`, `dismissed`).
+- **Queue adapter:** `loopx/control_plane/work_items/suggestions.ts` validates, deduplicates, filters suppression and caps active cards at five per Goal. It projects decisions from the shared Core owner below.
 - **Storage boundary:** Proposals and suppression records persist alongside Goal control-plane state through the active state provider (File / SQLite / PostgreSQL) without inventing a separate Workbench-only database of record.
 - **Forbidden alternate authorities:** Workbench Daemon and Web AUI act strictly as typed projection and action-forwarding layers; neither may fabricate adoption success before Core readback confirms the created `todo_id`.
 
@@ -157,13 +157,15 @@ export interface SuggestionProposal {
 ```
 
 - **Idempotency:** Repeating `adopt` with the same `idempotency_key` (or on an already `adopted` proposal) returns the existing `adopted_todo_id` without creating duplicate Todos.
-- **Fail-closed readback:** If Core writeback fails or readback does not confirm `adopted_todo_id`, the UI keeps the proposal actionable and displays an honest unconfirmed state rather than collapsing as succeeded.
+- **One decision per proposal.** Before enabling adoption, route both cards and `dreaming decide` through one Core transition. Map adopt/defer/dismiss to approve/defer/reject under the same authority checks. Reuse the recorded `(goal_id, proposal_id)` across surfaces and retries, independent of request keys and suppression fingerprints. Import prior decisions and project `promoted_todo_id` as `adopted_todo_id`. Block ambiguous mappings.
+- **Concurrency and recovery.** Compare the expected revision and atomically commit either approval with one uniquely keyed Todo and receipt, rejection with suppression, or deferral without promotion. Only a reopened deferral may change again. Reject stale conflicting actions. After a timeout show unconfirmed and allow only lookup or replay of the original request against that revision. Recover the committed receipt before reporting success. Disable writes on providers lacking these guarantees. Test simultaneous approvals across both surfaces, adoption racing dismissal and lost readback after commit on each provider.
 
 ### Provider and source adapter contract
 
 Source miners implement a narrow read-only interface returning candidate observations with explicit `source_kind`, `observed_window`, `sample_denominator`, and `redacted_evidence`:
 
-- **Endogenous RSI miner (local-only, opt-in):** Scans local session logs / Workbench turn metadata on a bounded schedule (default daily or on-demand), classifies compensatory manual turns (status polling, manual handoffs, runtime version checks, UI/bug error reports) vs. real owner decisions, probes relevant repository files for concrete root causes, and emits redacted `SuggestionProposal` candidates.
+- **Local RSI miner.** Keep this read-only adapter outside Core, off by default and manually invoked after opt-in. Before reading any session, turn metadata or repository evidence, use the [scoped retrieval contract](worker-session-retrieval-v0.md) or an equivalent authorized projection. Bind caller, Goal, work unit and allowlisted sources before locating and reading. Deny missing bindings and cross-Goal access. Exclude private reasoning before classification. Never fall back to raw logs. Classify friction separately from decisions and emit redacted observations only.
+- Test denied reads with zero content delivered to the classifier. Scheduling requires separate approval after isolation tests and measured cost against a declared budget.
 - **External adapters (optional):** Consume community digests, metric probes, or open-source teardowns without coupling Core to any specific chat vendor or web scraper.
 
 ## 6. Alternatives and design choices
@@ -209,7 +211,10 @@ Every proposal cycle is treated as a falsifiable hypothesis evaluated over the f
 | **Compensatory-turn share** | `(manual status checks + version checks + bug/UI friction turns) / total human turns` | Monotonic decrease from Goal baseline |
 | **7-day friction recurrence** | Count of repeat reports for an adopted & merged friction category within 7 days | Approaches `0` |
 | **Proposal adoption rate** | `adopted / (adopted + dismissed)` across surfaced Top 3–5 cards | Sustained `>= 30%` without attention spam |
+| **Decision coverage** | `decided / eligible` | Always display beside adoption |
 | **Subtractive ratio** | Share of adopted proposals resolved via root-cause fix / product capability vs. prompt-only additions | Majority resolved in code/product/tests |
+
+For each Goal, source and week, count distinct surfaced proposals once at close. Eligible includes open and deferred cards. Decided counts confirmed adoptions and dismissals only. One adoption and four deferrals give 100% adoption at 20% coverage. Publish counts. A zero denominator means N/A and cannot qualify a source or count toward a threshold streak. Keep observations, owner decisions and independently verified outcomes separate. Reflect cannot replace SessionBench verification.
 
 **Falsification / stop conditions:** If 2 consecutive weeks of mining yield `< 30%` adoption, fail to reduce compensatory-turn share, or repeatedly surface symptom-only prose instead of verified root causes, halt automatic surfacing for that source and tighten its extraction and root-cause filters before re-enabling.
 
@@ -217,14 +222,13 @@ Every proposal cycle is treated as a falsifiable hypothesis evaluated over the f
 
 1. **Slice 1 — Core TS proposal contract (`loopx/control_plane/`):** Add `SuggestionProposal` & `SuggestionSuppression` schema, provider-neutral persistence, idempotent `adopt` (creating a Canonical Todo) / `defer` / `dismiss` commands, and unit/state-machine regression tests.
 2. **Slice 2 — Workbench visual-first AUI surface (`apps/workbench/`):** Upgrade the Suggestions projection to render bounded visual-first draft cards, single-layer full-draft sheet, and fail-closed `adopt`/`dismiss` readback across 390px and 1440px Light/Dark viewports.
-3. **Slice 3 — First live endogenous RSI source (opt-in):** Ship a local-only, redacted trajectory pattern & friction miner wired to a bounded schedule, plus 7-day Reflect baseline/post-change reporting.
+3. **Slice 3.** Qualify the manual adapter under §5 and report 7-day Reflect comparisons.
 4. **Slice 4 — External source adapters (optional):** Connect structured open-source teardown and community digest producers into the same Core proposal contract.
 
 ## 11. Unresolved decisions
 
 1. **Default Workbench layout:** Choose between the 3-column visual card gallery (recommended for rapid visual scanning) vs. accordion focus stream (top-1 expanded, rest collapsed to single lines).
-2. **Suppression re-open policy:** Confirm default cooldown (proposed: permanent suppression for identical fingerprint unless observed frequency doubles in a fresh 7-day window).
-3. **Initial RSI mining trigger:** Start manual/on-demand during Slice 3 qualification before enabling default daily background cadence, or opt directly into daily scheduled runs.
+2. **Suppression cooldown.** Decide whether to allow a new review after escalation. Proposed trigger for the same fingerprint across comparable consecutive 7-day windows is a doubling of repeat reports per human turn from a positive baseline. Counts alone or missing exposure never lift suppression. Preserve the original rejection.
 
 ## Appendix A: Execution ledger
 

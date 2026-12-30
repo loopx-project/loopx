@@ -333,6 +333,34 @@ view on PayPal or any control company.
 
 ## Install And Run
 
+### Historical data room
+
+Send `finance_data_room_input_v1` to `loopx-finance-value-discovery` on stdin
+to receive `finance_data_room_assessment_v1`. The [provider test](tests/test_data_room.py)
+shows a request with one scope (subject, period dates, basis, unit) and a
+minimum source class. Supply up to 64 required metrics and 4,096 facts.
+The adapter verifies the public files, source labels, revision families,
+conversions, clocks and evidence anchors
+(file and excerpt SHA-256, one-based locator such as `page:3:line:4`).
+
+Freeze a decision `cutoff` before retrieval. For each version require
+`published_at <= available_at <= cutoff`. Use the release in the reporting
+zone and the first time that version was usable by this workflow. Supply
+ISO timestamps with seconds and known offsets. An unknown clock (`null` on a
+fact) excludes the fact. Date-only or unzoned timestamps invalidate the request.
+Never infer these instants from period dates, filenames or file metadata.
+
+Among eligible revisions of each metric, keep the latest release per source
+class and series. Prefer filings, then issuers, then vendors. Exclude drafts.
+Only `metrics` from a `ready` assessment may enter research. Missing required
+sources or conflicting top-ranked values withhold the entire set. Keep the
+input and audit outside retrieval, and recheck outputs against frozen evidence.
+
+财务扩展按决策时点筛选历史指标。调用方核实来源、时区、口径和原文定位，逐版本记录
+披露时间与本流程首次可用时间。两者必须顺序正确且均不晚于决策时点。时间未知的事实
+不参与选证，禁止用文件日期补齐。仅当 `ready` 为真时将 `metrics` 交给投研流程。
+缺少必需来源或最高优先级证据冲突时扣留整组指标。交付前按冻结证据复核成品。
+
 ### Cumulative flow difference (candidate 0.8.11)
 
 To derive a tail flow, provide a cumulative total and its prefix. The new

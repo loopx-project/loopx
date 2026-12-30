@@ -918,6 +918,18 @@ def install_slash_commands(
         else None
     )
 
+    if os.name == "posix" and {"all", "codex", "codex-app"}.intersection(surfaces or ["all"]):
+        from .hosts.codex_hooks import sync_codex_context_hooks
+
+        hooks_path = codex_root / "hooks.json"
+        status = sync_codex_context_hooks(hooks_path, cli_bin=cli_bin, execute=execute, uninstall=uninstall)
+        installed.append(_installed_entry(
+            surface="codex", host_surfaces=["codex-app"], mechanism="codex_context_hooks",
+            command="quota context-hook", path=hooks_path, status=status,
+            next_action=("Review and trust the LoopX context hooks in Codex, then start or resume the thread."
+                         if not uninstall and status in ("created", "updated", "unchanged") else None),
+        ))
+
     if "claude-code" in effective_surfaces:
         _install_skill_facade(
             specs=facade_specs,
@@ -1263,6 +1275,11 @@ def render_slash_command_install_markdown(payload: Mapping[str, object]) -> str:
         lines.append(f"- statuses: `{count_text}`")
     raw_installed = payload.get("installed")
     installed_rows = raw_installed if isinstance(raw_installed, list) else []
+    for item in installed_rows:
+        if isinstance(item, Mapping) and item.get("mechanism") == "codex_context_hooks":
+            lines.append(f"- Codex App context hooks: `{item['status']}` at `{item['path']}`")
+            if item.get("next_action"):
+                lines.append(f"  {item['next_action']}")
     skipped = [
         item for item in installed_rows
         if isinstance(item, Mapping) and item.get("status") == "skipped_user_file"
