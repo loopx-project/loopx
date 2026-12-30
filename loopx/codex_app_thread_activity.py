@@ -18,13 +18,13 @@ import tomllib
 from threading import Lock
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from .hosts.codex_capabilities import (
     CODEX_APP_HOST_CAPABILITIES as CODEX_APP_HOST_CAPABILITIES,
 )
 from .hosts.codex_rollout_cursor import Reader, RolloutCursor
-from .hosts.codex_rollout_file import open_rollout
+from .control_plane.runtime.file_paths import open_binary_read_sharing_delete as open_rollout
 from .control_plane.agents.host_thread_activity import (
     HostDeliveryExpectation,
     HostDeliveryScope,
@@ -475,20 +475,16 @@ def _automation_rrule_interval_minutes(rrule: Any) -> int | None:
     return interval if interval > 0 else None
 
 
-def _installed_automation_intervals(
-    homes: list[Path] | None = None,
-) -> dict[tuple[str, str, str], int]:
-    values: dict[tuple[str, str, str], int] = {}
-    for key, entry in _installed_automations(homes).items():
-        interval = entry.get("interval_minutes")
-        if isinstance(interval, int):
-            values[key] = interval
-    return values
+class _InstalledHeartbeat(NamedTuple):
+    home: Path
+    interval_minutes: int
+    automation_id: str
+    prompt_sha256: str
 
 
 def _installed_automations(
     homes: list[Path] | None = None,
-) -> dict[tuple[str, str, str], dict[str, object]]:
+) -> dict[tuple[str, str, str], _InstalledHeartbeat]:
     """Map each installed heartbeat automation to the lane it serves.
 
     A lane is identified the way the canonical resolver identifies it
@@ -505,7 +501,7 @@ def _installed_automations(
         prompt_digest,
     )
 
-    intervals: dict[tuple[str, str, str], dict[str, object]] = {}
+    installations: dict[tuple[str, str, str], _InstalledHeartbeat] = {}
     ambiguous: set[tuple[str, str, str]] = set()
     identities: set[tuple[int, int]] = set()
     for home in codex_homes() if homes is None else homes:
@@ -546,25 +542,19 @@ def _installed_automations(
             # the installed prompt is the only text a scheduled delivery must
             # reproduce byte-for-byte, and a digest never leaves this process.
             key = (goal_id, agent_id, target_thread_id)
-            if key in intervals:
+            if key in installations:
                 # Two automations claim one lane: neither is that lane's cadence.
-                del intervals[key]
+                del installations[key]
                 ambiguous.add(key)
                 continue
             if key not in ambiguous:
-                intervals[key] = {
-                    "interval_minutes": interval,
-                    # The id names which automation's envelope may claim this
-                    # lane; a sibling automation's tick is not this one's. The
-                    # installer falls back to the directory name the same way.
-                    "automation_id": str(item.get("id") or path.parent.name).strip(),
-                    # A scheduled tick wraps the installed prompt in the host's
-                    # heartbeat envelope, so the envelope is stripped before the
-                    # digest is taken and compared against each message the same
-                    # way.
-                    "prompt_sha256": prompt_digest(prompt.strip()),
-                }
-    return intervals
+                installations[key] = _InstalledHeartbeat(
+                    home=home,
+                    interval_minutes=interval,
+                    automation_id=str(item.get("id") or path.parent.name).strip(),
+                    prompt_sha256=prompt_digest(prompt.strip()),
+                )
+    return installations
 
 
 # The backward scan mirrors the activity observer's budget: a heartbeat turn can
@@ -603,14 +593,14 @@ def _message_text(payload: Mapping[str, Any]) -> str | None:
     content = payload.get("content")
     if not isinstance(content, list):
         return None
-    parts = [
-        item.get("text")
-        for item in content
-        if isinstance(item, Mapping) and item.get("type") == "input_text"
-    ]
-    if not parts or not all(isinstance(part, str) for part in parts):
-        return None
-    return "".join(parts)
+    parts: list[str] = []
+    for item in content:
+        if isinstance(item, Mapping) and item.get("type") == "input_text":
+            part = item.get("text")
+            if not isinstance(part, str):
+                return None
+            parts.append(part)
+    return "".join(parts) if parts else None
 
 
 def _heartbeat_automation_id(text: str) -> tuple[bool, str]:
@@ -775,13 +765,13 @@ def _prompt_digest_of(text: str) -> str:
 
 
 def _thread_rollouts(
-    thread_ids: Iterable[str], homes: list[Path] | None, *, timeout: float = 5.0,
-) -> dict[str, Path]:
-    """Map each thread this local store records to its rollout file."""
+    thread_ids: Iterable[str], homes: list[Path], *, timeout: float = 5.0,
+) -> dict[tuple[Path, str], Path]:
+    """Keep the home that supplied each thread's first indexed row."""
 
     remaining = sorted(set(thread_ids))
-    paths: dict[str, Path] = {}
-    for home in codex_homes() if homes is None else homes:
+    paths: dict[tuple[Path, str], Path] = {}
+    for home in homes:
         if not remaining:
             break
         try:
@@ -804,14 +794,16 @@ def _thread_rollouts(
             # a license to read a file outside the home that records it.
             if not path.is_relative_to(root):
                 continue
-            paths[thread_id] = path
-            remaining = [item for item in remaining if item != thread_id]
+            paths[home, thread_id] = path
+        # Match observe_codex_threads even when the first row is archived or
+        # unusable. A later copy cannot supply evidence for that observation.
+        remaining = [item for item in remaining if item not in rows]
     return paths
 
 
 def indexed_active_codex_rollout(home: Path, thread_id: str) -> Path | None:
     """Read one active native thread's rollout in the selected host store."""
-    path = _thread_rollouts([thread_id], [home], timeout=0.1).get(thread_id)
+    path = _thread_rollouts([thread_id], [home], timeout=0.1).get((home, thread_id))
     return path if path is not None and path.is_relative_to(home / "sessions") else None
 
 
@@ -836,30 +828,27 @@ def codex_delivery_evidence(
     ]
     if not wanted:
         return {}
-    automations = _installed_automations(homes)
-    placements: dict[HostDeliveryScope, Mapping[str, object]] = {}
+    # Use the same ordered profiles for both lookups. A copied session in a
+    # sibling home may have the same thread id, automation id and prompt.
+    profiles = codex_homes() if homes is None else homes
+    automations = _installed_automations(profiles)
+    placements: dict[HostDeliveryScope, _InstalledHeartbeat] = {}
     for scope in wanted:
         entry = automations.get((scope.goal_id, scope.agent_id, scope.thread_id or ""))
         if entry is not None:
             placements[scope] = entry
     if not placements:
         return {}
-    rollouts = _thread_rollouts(
-        (scope.thread_id or "" for scope in placements), homes
-    )
+    rollouts = _thread_rollouts((scope.thread_id or "" for scope in placements), profiles)
     cache: dict[tuple[Path, str, str], str | None] = {}
     evidence: dict[HostDeliveryScope, str | None] = {}
-    for scope, entry in placements.items():
-        path = rollouts.get(scope.thread_id or "")
+    for scope, heartbeat in placements.items():
+        path = rollouts.get((heartbeat.home, scope.thread_id or ""))
         if path is None:
             continue
-        digest = str(entry.get("prompt_sha256") or "")
-        if not digest:
-            continue
-        automation_id = str(entry.get("automation_id") or "")
-        key = (path, digest, automation_id)
+        key = (path, heartbeat.prompt_sha256, heartbeat.automation_id)
         if key not in cache:
-            cache[key] = _rollout_prompt_evidence(path, digest, automation_id)
+            cache[key] = _rollout_prompt_evidence(*key)
         evidence[scope] = cache[key]
     return evidence
 
@@ -880,7 +869,7 @@ def codex_delivery_expectations(
     wanted = list(scopes)
     if not any(scope.host_surface == CODEX_APP_BINDING_SURFACE for scope in wanted):
         return {}
-    intervals = _installed_automation_intervals(homes)
+    automations = _installed_automations(homes)
     expectations: dict[HostDeliveryScope, HostDeliveryExpectation] = {}
     for scope in wanted:
         if scope.host_surface != CODEX_APP_BINDING_SURFACE:
@@ -889,11 +878,11 @@ def codex_delivery_expectations(
             # Without the binding, this lane cannot be told apart from another
             # lane of the same Goal and agent.
             continue
-        interval = intervals.get((scope.goal_id, scope.agent_id, scope.thread_id))
-        if interval is None:
+        heartbeat = automations.get((scope.goal_id, scope.agent_id, scope.thread_id))
+        if heartbeat is None:
             continue
         expectations[scope] = HostDeliveryExpectation(
-            expected_interval_minutes=interval,
+            expected_interval_minutes=heartbeat.interval_minutes,
             source="codex_app_automation_rrule",
         )
     return expectations

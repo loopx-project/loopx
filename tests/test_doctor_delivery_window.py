@@ -1199,6 +1199,51 @@ def test_doctor_keeps_a_quiet_workspace_healthy(
     assert payload["ok"] is True
 
 
+@pytest.mark.parametrize("placement", ["owner", "sibling", "shadowed", "archived"])
+def test_doctor_requires_the_observed_thread_in_the_automation_home(
+    isolated_doctor: tuple[Path, Path], placement: str,
+) -> None:
+    first, runtime = isolated_doctor
+    owner = _CodexHome(first.with_name(".codex-owner"))
+    sibling = _CodexHome(first)
+    owner.automation(
+        "nightly", goal_id="release-work", agent_id="operations", target_thread_id="thread-lane"
+    )
+    tick = _ts(datetime.now(timezone.utc) - timedelta(minutes=2))
+    records = [
+        _task_started(tick),
+        _user_message(tick, _automation_prompt("release-work", "operations")),
+        _event(tick, "task_complete"),
+    ]
+    if placement != "sibling":
+        owner.thread("thread-lane", records)
+    if placement != "owner":
+        # A copied thread can carry the same scheduled prompt in an earlier home.
+        sibling.thread("thread-lane", records)
+    if placement == "archived":
+        with sqlite3.connect(sibling.db) as connection:
+            connection.execute("UPDATE threads SET archived = 1")
+        scope = HostDeliveryScope(
+            goal_id="release-work", agent_id="operations", host_surface="codex-app",
+            thread_id="thread-lane",
+        )
+        assert not codex_activity.codex_delivery_evidence([scope]).get(scope)
+    _write_registry(runtime, _goal())
+
+    diagnosis = doctor.collect_doctor()["host_prompt_delivery"]
+
+    [lane] = diagnosis["lanes"]
+    if placement == "archived":
+        assert lane["thread_state"] == "archived"
+    else:
+        assert lane["last_observed_at"] == tick
+    if placement == "owner":
+        assert diagnosis["status"] == "fresh"
+    else:
+        assert diagnosis["status"] == "unverified"
+        assert lane.get("delivery_evidence_at") is None
+
+
 def test_a_lane_bound_to_a_non_app_surface_is_not_reported_as_unverified(
     isolated_doctor: tuple[Path, Path]
 ) -> None:
