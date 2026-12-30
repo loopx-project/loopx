@@ -153,7 +153,7 @@ def _gh_release_view(github_repo: str, tag: str) -> dict[str, Any]:
         "tag_name": payload.get("tagName"),
         "is_draft": payload.get("isDraft"),
         "is_prerelease": payload.get("isPrerelease"),
-        "body": str(payload.get("body") or ""),
+        "body": payload.get("body"),
         "asset_names": sorted(a["name"] for a in assets if isinstance(a.get("name"), str)),
         "assets": assets,
     }
@@ -650,6 +650,12 @@ def _check_dsh(
     return surface, remediations
 
 
+def _guide_urls(text: str) -> set[str]:
+    return set(re.findall(
+        r"(?<![^\s(<])https://(?:[A-Za-z0-9-]+\.)*feishu\.cn/docx/[A-Za-z0-9]+(?=$|[\s)>\]?#])", text
+    ))
+
+
 def _check_notes(
     repo_root: Path,
     *,
@@ -657,6 +663,7 @@ def _check_notes(
     github_repo: str,
     online: bool,
     gh_release: Callable[[str, str], dict[str, Any]],
+    reviewed_release_body: bytes | None,
 ) -> tuple[dict[str, Any], list[dict[str, str]]]:
     remediations: list[dict[str, str]] = []
     note_rel = f"docs/product/releases/v{version}.md"
@@ -672,7 +679,7 @@ def _check_notes(
         has_en_decision = "## Release Decision" in text
         has_zh_decision = "### 升级决策" in text
         boundary_hits = [needle for needle in FORBIDDEN_NOTE_PATTERNS if needle in text]
-        feishu_urls = sorted(set(re.findall(r"https://[^\s)>\]]*feishu\.cn/docx/[A-Za-z0-9]+", text)))
+        feishu_urls = sorted(_guide_urls(text))
     readiness_doc = repo_root / "docs" / "product" / "release-readiness.md"
     if not feishu_urls and readiness_doc.is_file():
         rtext = readiness_doc.read_text(encoding="utf-8")
@@ -680,7 +687,7 @@ def _check_notes(
         idx = rtext.find(marker)
         if idx >= 0:
             snippet = rtext[idx : idx + 2000]
-            feishu_urls = sorted(set(re.findall(r"https://[^\s)>\]]*feishu\.cn/docx/[A-Za-z0-9]+", snippet)))
+            feishu_urls = sorted(_guide_urls(snippet))
 
     local_ok = exists and has_en_decision and has_zh_decision and not boundary_hits
     if not exists:
@@ -721,18 +728,26 @@ def _check_notes(
     if online:
         expected_tag = f"v{version}"
         gh_info = gh_release(github_repo, expected_tag)
-        body = str(gh_info.get("body") or "")
+        body = gh_info.get("body")
+        if not isinstance(body, str):
+            body = ""
         release_exists = bool(gh_info.get("exists") and gh_info.get("is_draft") is False)
-        release_bilingual = "## Release Decision" in body and "### 升级决策" in body
         release_boundary_hits = [needle for needle in FORBIDDEN_NOTE_PATTERNS if needle in body]
-        feishu_present = bool(feishu_urls)
-        release_links_feishu = feishu_present and all(url in body for url in feishu_urls)
-        release_notes_ok = (
-            release_exists
-            and release_bilingual
-            and not release_boundary_hits
-            and release_links_feishu
-        )
+        missing_reference = not feishu_urls and reviewed_release_body is None
+        matches = True
+        if reviewed_release_body is None:
+            release_bilingual = "## Release Decision" in body and "### 升级决策" in body
+            release_links_feishu = bool(feishu_urls) and set(feishu_urls) <= _guide_urls(body)
+        else:
+            # The guide can postdate the tag. Compare raw bytes first, then
+            # check both languages without exposing the private input file.
+            matches = body.encode("utf-8") == reviewed_release_body
+            english, _, chinese = body.replace("\r\n", "\n").partition("\n## 中文摘要\n")
+            release_bilingual = "## Release Decision" in english and "### 升级决策" in chinese
+            shared = _guide_urls(english) & _guide_urls(chinese)
+            release_links_feishu = bool(shared) and set(feishu_urls) <= shared
+            surface["reviewed_body_matches"] = matches
+        release_notes_ok = release_exists and release_bilingual and not release_boundary_hits
         surface["online"] = {
             "release_tag": expected_tag,
             "release_exists": release_exists,
@@ -741,18 +756,26 @@ def _check_notes(
             "release_body_links_feishu": release_links_feishu,
             "feishu_doc_verification": "requires_authenticated_lark_cli",
         }
-        surface["published_ok"] = local_ok and release_notes_ok
-        if not feishu_present:
+        surface["published_ok"] = local_ok and release_notes_ok and release_links_feishu and matches
+        if missing_reference:
             remediations.append(
                 {
                     "surface": "notes",
                     "code": "feishu_guide_link_missing",
-                    "action": "Publish the companion Personal Feishu Release Guide and link its URL in bilingual sections.",
+                    "action": "Supply --reviewed-release-body with the verified guide linked in both languages.",
                 }
             )
         if gh_info.get("error"):
             remediations.append(_unavailable("notes", f"GitHub release {expected_tag}"))
-        elif not (release_exists and release_bilingual and not release_boundary_hits and (not feishu_present or release_links_feishu)):
+        elif release_exists and not matches:
+            remediations.append(
+                {
+                    "surface": "notes",
+                    "code": "reviewed_release_body_mismatch",
+                    "action": "Compare the exact reviewed UTF-8 body with the GitHub release, including line endings.",
+                }
+            )
+        elif not release_notes_ok or (not missing_reference and not release_links_feishu):
             remediations.append(
                 {
                     "surface": "notes",
@@ -770,11 +793,14 @@ def run_preflight(
     online: bool = False,
     require_published: bool = False,
     require_clean: bool = False,
+    reviewed_release_body: bytes | None = None,
     github_repo: str = DEFAULT_GITHUB_REPO,
     awesome_dsh_repo: str = DEFAULT_AWESOME_DSH_REPO,
     http_get: Callable[[str], tuple[int | None, str, str | None]] = _http_get_text,
     gh_release: Callable[[str, str], dict[str, Any]] = _gh_release_view,
 ) -> dict[str, Any]:
+    if reviewed_release_body is not None and not (online and require_published and "notes" in selected_surfaces):
+        raise ValueError("Reviewed body requires published notes readback")
     # The installers, Python packages and notes must coexist on the same release.
     # Cache failures too. A separate invocation always starts with a fresh read.
     gh_release = cache(gh_release)
@@ -823,6 +849,7 @@ def run_preflight(
             github_repo=github_repo,
             online=online,
             gh_release=gh_release,
+            reviewed_release_body=reviewed_release_body,
         )
         surfaces["notes"] = surf
         remediations.extend(rem)
@@ -899,6 +926,10 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Fail local preflight when tracked repository files have uncommitted modifications.",
     )
+    parser.add_argument(
+        "--reviewed-release-body", type=Path,
+        help="Match the exact reviewed UTF-8 Markdown and bilingual guide links (--require-published with notes).",
+    )
     parser.add_argument("--github-repo", default=DEFAULT_GITHUB_REPO)
     parser.add_argument("--awesome-dsh-repo", default=DEFAULT_AWESOME_DSH_REPO)
     parser.add_argument(
@@ -911,14 +942,25 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    surfaces = _parse_surfaces(args.surface)
+    reviewed = None
+    if args.reviewed_release_body is not None:
+        if not args.require_published or "notes" not in surfaces:
+            parser.error("--reviewed-release-body requires --require-published and the notes surface")
+        try:
+            reviewed = args.reviewed_release_body.read_bytes()
+        except OSError:
+            parser.error("Cannot read --reviewed-release-body")
     online = bool(args.online or args.require_published)
     if not args.keep_proxy:
         for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
             os.environ.pop(key, None)
     payload = run_preflight(
         repo_root=args.repo_root.resolve(),
-        selected_surfaces=_parse_surfaces(args.surface),
+        selected_surfaces=surfaces,
+        reviewed_release_body=reviewed,
         online=online,
         require_published=bool(args.require_published),
         require_clean=bool(args.require_clean),

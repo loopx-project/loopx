@@ -417,3 +417,63 @@ def test_fixture_detects_bilingual_note_gap_updater_version_skew_and_keep_proxy(
     assert os.environ.get("HTTPS_PROXY") == "http://127.0.0.1:7890"
     mod["main"](["--repo-root", str(repo), "--surface", "core", "--format", "json"])
     assert "HTTPS_PROXY" not in os.environ
+
+
+def test_reviewed_body_binds_late_guide_to_exact_publication(tmp_path: Path) -> None:
+    run = runpy.run_path(str(SCRIPT_PATH))["run_preflight"]
+    repo = _create_fixture_repo(tmp_path)
+    note = repo / "docs/product/releases/v2.4.0.md"
+    guide = "https://my.feishu.cn/docx/FixtureDoc123"
+    frozen = note.read_text().replace(guide, "")
+    note.write_text(frozen)
+    link = f"[Guide]({guide})"
+    english = f"## Release Decision\n{link}\n"
+    chinese = f"## 中文摘要\n### 升级决策\n{link}\n"
+    final = english + chinese
+
+    def check(remote: str, reviewed: bytes | None, **overrides: Any) -> bool:
+        result = run(
+            repo_root=repo, selected_surfaces=("notes",), online=True, require_published=True,
+            reviewed_release_body=reviewed,
+            gh_release=lambda *args: {"exists": True, "is_draft": False, "body": remote, **overrides},
+        )
+        assert result["ok"] is result["published_complete"] is result["surfaces"]["notes"]["published_ok"]
+        return result["ok"] is True
+
+    assert not check(final, None)
+    assert check(final, final.encode())
+    crlf = final.replace("\n", "\r\n")
+    assert check(crlf, crlf.encode())
+    assert not check(final, crlf.encode())
+    assert not check(final + "changed", final.encode())
+    assert not check(final, final.encode(), is_draft=True)
+    for invalid in (
+        english + chinese.replace(link, ""),
+        english + chinese.replace("Doc123", "Doc1234"),
+        final.replace("my.feishu.cn", "notfeishu.cn"),
+        final.replace("https://", "https://example.org/?target=https://"),
+        final.replace("## 中文摘要", "## Other"),
+        final + "raw_thread",
+    ):
+        assert not check(invalid, invalid.encode())
+    assert note.read_text() == frozen
+    note.write_text(frozen + "raw_thread")
+    assert not check(final, final.encode())
+    note.write_text(frozen + guide)
+    other = final.replace("Doc123", "Doc1234")
+    assert not check(other, other.encode())
+    assert not check(other, None)
+
+
+def test_reviewed_body_cannot_be_silently_ignored(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    main = runpy.run_path(str(SCRIPT_PATH))["main"]
+    private = tmp_path / "unavailable-body.md"
+    for args, message in (
+        ([], "requires --require-published"),
+        (["--require-published", "--surface", "core"], "notes surface"),
+        (["--require-published"], "Cannot read"),
+    ):
+        with pytest.raises(SystemExit, match="2"):
+            main([*args, "--reviewed-release-body", str(private)])
+        error = capsys.readouterr().err
+        assert message in error and str(private) not in error

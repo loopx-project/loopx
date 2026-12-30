@@ -873,9 +873,15 @@ before it exists on `registry.npmjs.org` (`HTTP 404` catch-22):
 
 ### Stage 4: Complete Cross-Surface Readback & `stable` Promotion
 
-1. Run end-to-end online readback:
+1. Set `REVIEWED_BODY` to the exact UTF-8 Markdown file reviewed before
+   publication. Keep the frozen checkout unchanged when adding the guide
+   after tagging. The check compares the full GitHub body byte for byte
+   and requires the same guide on both sides of `## 中文摘要`. Existing
+   guide references still have to match. Without this option the check
+   relies on repository references. Verify ownership and rendering separately.
    ```bash
-   uv run --extra test python scripts/release_multi_surface_preflight.py --online --require-published
+   uv run --extra test python scripts/release_multi_surface_preflight.py --online --require-published \
+     --reviewed-release-body "$REVIEWED_BODY"
    node packages/dsh-loopx-plugin/scripts/verify-distribution.mjs --tarball <downloaded-dsh-tarball.tgz>
    ```
 2. Verify `SHA256SUMS` / `DESKTOP-SHA256SUMS`, GitHub artifact attestations,
@@ -891,7 +897,7 @@ before it exists on `registry.npmjs.org` (`HTTP 404` catch-22):
 2. **阶段 1（本地四路并行资格化）：** 在同一冻结提交上并发执行静态/边界/文档/DSH smoke、低频模型行为门禁（`scripts/qualify-doubao-model-behavior-live.py --qualification-id <release-qual-id>`）、Wheel+Upgrade+Packaged UI（`npm --prefix deprecated/dashboard run smoke:personal-workspace-packaged`）全链路，以及 `qualify_release_commit.py` 的私仓 VerifyTree 全包验证与单波分片 pytest。按下文固定私仓提交，将九项回执汇总至 `loopx canary release-qualification`。
 3. **阶段 2（触发发布构建）** 推送核心版本标签后，发布对应的 GitHub Release。三个构建与更新工作流由 `release.published` 触发，单推标签不会启动构建。DSH 插件有变动时，单独发布插件版本并手动触发 `dsh-plugin-publish.yml`。构建期间并行准备个人飞书指南与插件目录更新。
 4. **阶段 3（npm 首包建档与 Trusted Publisher 一次性引导）：** 若 `registry.npmjs.org` 尚无包档（`404`），先开启 `auth-and-writes` 2FA，取 GitHub Release 同字节 `.tgz` 经网页 2FA 执行一次 `npm publish --access public --tag latest --ignore-scripts` 后立即 `npm logout`；再到包 Access 页添加 `GitHub Actions`（`loopx-project` / `loopx` / `dsh-plugin-publish.yml`、`Environment name` 留空、必须勾选 **`Allow npm publish`**），随后重跑 `dsh-plugin-publish.yml` 验签。
-5. **阶段 4（全端回读与 `stable` 推广）：** 运行 `release_multi_surface_preflight.py --online --require-published` 与 `verify-distribution.mjs`，核对全部校验和/证明/更新清单/飞书链接/Release 正文哈希无误后推广 `origin/stable`。
+5. **阶段 4（全端回读与 `stable` 推广）：** 以发布前审阅的完整正文为 `REVIEWED_BODY`，运行 `release_multi_surface_preflight.py --online --require-published --reviewed-release-body "$REVIEWED_BODY"` 与 `verify-distribution.mjs`，核对全部校验和/证明/更新清单/飞书链接/Release 正文哈希无误后推广 `origin/stable`。
 
 **先集中修复，再冻结候选。** 分支还在变动时，用独立目录和 `--preflight-since <上次检查通过的提交>` 做增量预检。
 失败时保留原对照点。路径匹配未选中原故障时，另行复跑复现用例。预检不生成发布回执。
