@@ -904,12 +904,13 @@ def advance_idle_session(
     cancelled: Callable[[], bool] = lambda: False,
     _after_reopen: bool = False,
 ) -> dict[str, Any] | None:
+    from .managed_progress import settle_idle_progress
+
     owner_wake = bool(getattr(service, "_wake_id", None))
     agent = actor["agent_id"]
     session = actor["session_id"]
     session_row = service.store.load_session(session) or {}
     if session_row.get("continue_goal") and session_row.get("last_activity_at"):
-        from .managed_progress import settle_idle_progress
         if settle_idle_progress(service, actor):
             record_check(service.controller, session, "checking")
             return None
@@ -972,6 +973,10 @@ def advance_idle_session(
                 return delivered
         # Already delivered via steering or enqueue. Recheck once with reply
         # preemption cleared, keeping the same execution context for binding.
+    if action == EffectiveAction.UNSETTLED_HOST_TURN_RECOVERY.value:
+        if settle_idle_progress(service, actor, recovery=guard.get("unsettled_host_turn_recovery")):
+            record_check(service.controller, session, "checking")
+        return None
     if action == AgentScopeFrontierAction.SUCCESSOR_REPLAN_REQUIRED.value:
         return _resume_ready_successor(service, actor, guard, cancelled, already_reopened=_after_reopen)
     drift_facts = _inbox_binding_drift_facts(guard)

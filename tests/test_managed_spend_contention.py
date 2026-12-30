@@ -94,3 +94,56 @@ def test_automatic_task_rechecks_only_an_unspent_original(steward, tmp_path, mon
         assert attempts == [ref] * (7 if contention == "publication_race" else 3)
         assert [row for row in rows if row.get("settlement_identity") == identity
                 and row["classification"] != "quota_slot_spent"] == work
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_quota_resume_only_the_original_automatic_debit(steward, tmp_path, monkeypatch, provider):
+    service, sid, actor, tid, capture = _managed_progress(steward, tmp_path, monkeypatch, provider, checkpoint=True)
+    store, runtime, *_ = steward
+    actor = service._request(sid, actor["agent_id"], "preview")["actor"]
+    _, root = steward_commands.native_goal_source(runtime, actor["goal_id"])
+
+    def interrupted(*args, **kwargs):
+        raise ValueError("unspecified interruption")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(slot_accounting, "record_quota_slot_spend_from_preview", interrupted)
+        turn = finish(runtime, continuation.advance_idle_session(service, actor))
+    request = turn["loopx_request"]
+    result = turn["response"]["native_loopx"]
+    saved = capture.read_bytes()
+    assert not result["ok"] and "error_code" not in result
+    facts = managed_progress._settlement_facts(service, turn, result, root)
+    assert facts["pending_spend"] and not managed_progress.settle_idle_progress(service, actor)
+    _, guard = continuation.check_continuation(service, actor, (), session=store.load_session(sid))
+    debt = guard["unsettled_host_turn_recovery"]
+
+    def admitted(recovery, **changes):
+        evidence = {**facts, "unsettled_host_turn_recovery": recovery, **changes}
+        return service.admit(request, progress_settlement=evidence)["resume_progress"]
+
+    assert admitted(debt)
+    for key in ("resume_turn_instance_id", "prior_turn_instance_id", "binding_id", "settlement_effect_id",
+                "repair", "state", "binding_kind", "reason_code", "schema_version"):
+        assert not admitted({**debt, key: "other"}), key
+    assert not admitted({**debt, "missing_receipts": ["durable_writeback_receipt", "quota_spend_receipt"]})
+    assert not admitted(debt, pending_spend=False)
+    assert not admitted(debt, prior={**facts["prior"], "_automatic_continuation": False})
+    assert not admitted(debt, inspection={**facts["inspection"], "last_recovery": {}})
+    assert not admitted(debt, failure={**facts["failure"], "error_code": "runtime_error"})
+
+    with exclusive_mutation_file_lock(store.turn_execution_lock_path(sid, turn["turn_id"]), timeout_seconds=0):
+        assert continuation.advance_idle_session(service, actor) is None
+        assert not managed_progress.recovered_progress(store, turn, controller=runtime)
+    assert continuation.advance_idle_session(service, actor) is None
+    assert managed_progress.recovered_progress(store, turn, controller=runtime)
+    assert not managed_progress.settle_idle_progress(service, actor, recovery=debt)
+    journal = managed_progress.load_turn_journal(managed_progress.turn_journal_path(
+        root, goal_id=actor["goal_id"], turn_key=result["resume_turn_key"],
+    ))
+    assert journal["status"] == "committed" and journal["host_attempt_count"] == 1
+    assert saved == capture.read_bytes()
+    index = root / "goals" / actor["goal_id"] / "runs" / "index.jsonl"
+    rows = [json.loads(line) for line in index.read_text().splitlines()]
+    assert [row["classification"] for row in rows if row.get("settlement_identity") == facts["identity"]] == [
+        "implementation", "quota_slot_spent"]

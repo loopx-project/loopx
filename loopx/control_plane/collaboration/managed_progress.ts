@@ -191,6 +191,25 @@ export function recoverableProgress(
   const prepared = interruptedWrite && (lockTimeout || failure.error_code == null
     || failure.error_code === "request_too_large");
   const spendInterrupted = observed && preparedSpend(original);
+  const owed = jsonObject(facts.unsettled_host_turn_recovery);
+  if (facts.unsettled_host_turn_recovery !== undefined) {
+    // Quota may name a prior delivery even when its original interruption
+    // lost the error code. Only the latest automatic single-task attempt is
+    // eligible, once. Do not fall through to unrelated recovery paths.
+    if (!owed || owed.schema_version !== "unsettled_host_turn_recovery_v0" || owed.state !== "recovery_required"
+        || owed.reason_code !== "required_closeout_receipt_missing" || owed.repair !== "resume_prior_turn"
+        || owed.binding_kind !== "todo" || bound?.binding_kind !== "todo" || owed.binding_id !== identity.todo_id
+        || owed.prior_turn_instance_id !== identity.turn_instance_id || owed.resume_turn_instance_id !== identity.turn_instance_id
+        || owed.settlement_effect_id !== bound.effect_id || !isDeepStrictEqual(owed.missing_receipts, ["quota_spend_receipt"])
+        || prior._automatic_continuation !== true || facts.later !== undefined || request.todo_id !== identity.todo_id
+        || !interrupted || !spendInterrupted || !interruptedInvocation(failure) || !preparedSpend(inspection)
+        || "error_code" in failure || "agent_selection" in failure || "host_failure" in failure || "scheduler" in failure
+        || inspection.last_recovery !== null || journal.host_result_kind !== "validated_progress"
+        || journal.result_kind !== journal.host_result_kind
+        || !isDeepStrictEqual(failure.effects, {
+          host_invoked: null, state_written: null, quota_spent: null, scheduler_acknowledged: null,
+        })) return null;
+  }
   // After writeback the original effect owns settlement. A fresh review
   // preview cannot authorize or replace that debit.
   const reviewWrite = replan && interrupted && contendedReviewWrite(failure) && interruptedInvocation(failure)
@@ -345,9 +364,9 @@ export function recoverableProgress(
     }
     if (debitRace) return pending ? {retry_spend: true} : null;
     if (paid) return {};
-    // A lock timeout before the original debit differs from an ambiguous
-    // provider reply. Only the journal may resolve the prepared effect again.
-    return lockTimeout && spendInterrupted && pending ? {retry_spend: true} : null;
+    // Never retry an ambiguous invocation on a missing receipt alone. A
+    // fresh same-Turn closeout goes through Turn's locked provider probe.
+    return spendInterrupted && pending && (lockTimeout || owed) ? {retry_spend: true} : null;
   }
   if ((prepared || repair || staleWrite || displaced) && !recoverableWrite(facts, bound.effect_id, {
     unprepared: staleWrite,

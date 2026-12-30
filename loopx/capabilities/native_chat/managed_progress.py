@@ -725,12 +725,12 @@ def settle_displaced_progress(
     return False
 
 
-def settle_idle_progress(service: Any, actor: dict[str, Any]) -> bool:
+def settle_idle_progress(service: Any, actor: dict[str, Any], *, recovery: Mapping[str, Any] | None = None) -> bool:
     """True reserves this check for settlement. Only a committed result wakes the next operation."""
     previous = service.store.previous_reply_turn(actor["session_id"])
     if not previous or not _failure(previous):
         return False
-    return _settle(service, actor, previous, [])
+    return _settle(service, actor, previous, [], recovery=recovery)
 
 
 def settle_interrupted_review(service: Any, actor: dict[str, Any], packet: dict[str, Any], *,
@@ -745,7 +745,8 @@ def settle_interrupted_review(service: Any, actor: dict[str, Any], packet: dict[
 
 
 def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later: list[dict[str, Any]],
-            *, review: Mapping[str, Any] | None = None, revisions: Mapping[str, str] | None = None) -> bool:
+            *, review: Mapping[str, Any] | None = None, revisions: Mapping[str, str] | None = None,
+            recovery: Mapping[str, Any] | None = None) -> bool:
     from .codex_context import cold_writer_busy
 
     store, controller = service.store, service.controller
@@ -790,6 +791,8 @@ def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later
             facts = _settlement_facts(service, turn, failure, root, later=later or None, review=review, revisions=revisions)
             if facts is None:
                 return False
+            if recovery is not None:
+                facts["unsettled_host_turn_recovery"] = recovery
             admission = service.admit(turn["loopx_request"], progress_settlement=facts)
         except (OSError, ValueError):
             # Missing historical evidence cannot authorize a write or pin a
