@@ -839,7 +839,7 @@ def upgrade_goal_activation_registries(
                 if not isinstance(goal, dict):
                     raise ValueError("Registry Goal must be an object")
                 facts = {key: goal[key] for key in (
-                    "id", "goal_instance_id", "status", "activation_state",
+                    "id", "goal_instance_id", "lifetime", "status", "activation_state",
                 ) if key in goal}
                 if "activation" in goal:
                     activation = goal["activation"]
