@@ -284,7 +284,7 @@ def build_quota_slot_preview_for_decision(
             reason="goal has no quota payload to preview",
             before=before,
         )
-    return build_preview_success_payload(
+    preview = build_preview_success_payload(
         status_payload,
         goal_id=safe_goal_id,
         slots=safe_slots,
@@ -304,6 +304,9 @@ def build_quota_slot_preview_for_decision(
         capability_repair_spend=capability_repair_spend,
         delivery_completion_spend=delivery_completion_spend,
     )
+    if settlement_identity is not None and settlement.delivery_run:
+        preview["expected_goal_lifetime"] = settlement.delivery_run.get("registry_ticket")
+    return preview
 
 
 # ---------------------------------------------------------------------------

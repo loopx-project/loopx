@@ -919,8 +919,9 @@ def build_quota_slot_preview(
 
     safe_goal_id = _validate_goal_id_path_segment(str(goal_id or ""))
     basis_available, expected_index_digest = quota_spend_index_basis(status_payload, goal_id=safe_goal_id)
-    epochs = {}
+    registry = None
     if registry_path is not None and goal_ref is None:
+        from .control_plane.goals.activation_service import registry_lifetime_facts
         from .control_plane.projects.registry_codec import (
             load_project_registry,
             require_runtime_compatible_project_registry,
@@ -928,7 +929,6 @@ def build_quota_slot_preview(
 
         registry = load_project_registry(registry_path)
         require_runtime_compatible_project_registry(registry, operation="quota slot preview")
-        epochs = registry.get("goal_agent_generations", {}).get(safe_goal_id, {})
 
     def _decision(payload: dict[str, object]) -> dict[str, object]:
         return build_quota_should_run(
@@ -947,8 +947,12 @@ def build_quota_slot_preview(
     )
     if preview.get("ok") and basis_available:
         preview["expected_index_digest"] = expected_index_digest
-        if epoch := epochs.get(spend_preview_agent(preview)):
-            preview["expected_agent_generation"] = epoch
+        if registry is not None and registry_path is not None:
+            if "expected_goal_lifetime" not in preview:
+                preview["expected_goal_lifetime"] = registry_lifetime_facts(registry, safe_goal_id, registry_path)
+            epochs = registry.get("goal_agent_generations", {}).get(safe_goal_id, {})
+            if epoch := epochs.get(spend_preview_agent(preview)):
+                preview["expected_agent_generation"] = epoch
     return preview if not effect_ref else {**preview, "effect_ref": str(effect_ref).strip()}
 
 
