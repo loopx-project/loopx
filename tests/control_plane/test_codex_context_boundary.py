@@ -283,13 +283,24 @@ def test_installed_app_delta_across_automatic_compaction(tmp_path, trusted):
                 "name": "exec_command", "arguments": json.dumps({
                     "cmd": f"{guard} | tee view{number}.json", "yield_time_ms": 10000, "max_output_tokens": 2000})}
 
-    with local_inference_provider(respond, _usage) as (url, calls, requests):
+    # An ordinary thread in the same registered project must not start a
+    # journal. Bind this exact thread in the synthetic registry before resume.
+    with local_inference_provider(lambda request, number, message: message, _usage) as (url, _, _):
         _configure_provider(home, url)
         original = (home / "config.toml").read_bytes()
         subprocess.run([cli, "slash-commands", "--install", "--surface", "codex-app"],
                        env=env, cwd=project, capture_output=True, check=True, timeout=30)
         assert (home / "config.toml").read_bytes() == original
         thread = _app_server(binary, env, project, home, trusted, sandbox="workspace-write", turn_timeout_sec=60)
+    assert not list(runtime.rglob("session.json"))
+    snapshot = json.loads(registry.read_text())
+    snapshot["goals"][0]["coordination"]["thread_agent_bindings"] = [
+        dict(host_surface="codex-app", thread_id=thread, agent_id=AGENT_ID)]
+    registry.write_text(json.dumps(snapshot))
+    with local_inference_provider(respond, _usage) as (url, calls, requests):
+        _configure_provider(home, url)
+        assert _app_server(binary, env, project, home, trusted, sandbox="workspace-write",
+                           resume=thread, turn_timeout_sec=60) == thread
     assert len(calls) == 6 and _heartbeat_receipt_count(runtime, turn) == 1 and _spend_run_count(runtime) == 0
     views = [json.loads((project / f"view{i}.json").read_text()) for i in (1, 2, 4, 5)]
     assert all(view["ok"] for view in views)
