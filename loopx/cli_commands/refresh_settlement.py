@@ -344,6 +344,8 @@ def present_settled_refresh(payload: dict[str, Any], *, runtime_root: Path) -> d
     from ..control_plane.turn_driver.decision_capture import private_capture_supported
 
     if not private_capture_supported():
+        from .quota_capture import settlement_receipt_status
+
         # This plan-composed command carries no output option to remove: the
         # budget is implicit here. A host without a qualified private capture
         # reader therefore keeps the already evaluated result inline instead of
@@ -354,7 +356,7 @@ def present_settled_refresh(payload: dict[str, Any], *, runtime_root: Path) -> d
             "reason": (
                 "This platform cannot validate a private context capture, so bounded result "
                 "delivery was skipped and the complete result is returned inline. "
-                + ("The exact Turn is settled; read the original Turn receipts to confirm commitment."
+                + (settlement_receipt_status(payload)
                    if payload.get("ok") is True else
                    "Use the inline failure controls and the returned recovery step.")
             ),
