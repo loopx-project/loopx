@@ -107,29 +107,47 @@ test("write requests and arbitrary diagnostic prose never authorize a retry", as
   assert.equal(fixture.calls.length, 1);
 });
 
-test("paired research history keeps the selected app and runs its own compiled readers once", async () => {
-  const history = scenarioCatalog.find(row => row.id === "research-history");
+test("shared fixture checks run once while both selected builds keep their acceptance", async () => {
+  const mixed = scenarioCatalog.filter(row => row.runFixture);
+  assert.deepEqual(mixed.map(row => row.id).sort(), [
+    "attached-host-follow-up", "navigation-sorting", "research-history",
+  ]);
   const browser = {};
-  for (const mode of [
-    {url: "http://localhost/", collectCoverage: true, pairedBundle: false},
-    {url: "http://localhost/chat/", collectCoverage: false, pairedBundle: true},
-    {url: "http://localhost/chat/", collectCoverage: false}, // standalone or release
-  ]) {
-    const visits = [];
-    const result = {coverageEntries: []};
-    const scenario = {
-      ...history,
-      async readCapturedHistory(actual) {
-        assert.equal(actual, browser);
-        visits.push("captured");
-      },
-      async readWorkspaceHistory(actual) {
-        assert.deepEqual(actual, {browser, url: mode.url, collectCoverage: mode.collectCoverage});
-        visits.push("workspace");
-        return result;
-      },
-    };
-    assert.equal(await scenario.run({browser, ...mode}), result);
-    assert.deepEqual(visits, mode.pairedBundle ? ["workspace"] : ["captured", "workspace"]);
+  for (const journey of mixed) {
+    for (const mode of [
+      {url: "http://localhost/", collectCoverage: true, pairedBundle: false},
+      {url: "http://localhost/chat/", collectCoverage: false, pairedBundle: true},
+      {url: "http://localhost/chat/", collectCoverage: false}, // standalone or release
+    ]) {
+      const visits = [];
+      const coverageEntries = [journey.id];
+      const scenario = {
+        ...journey,
+        async runFixture(actual) {
+          assert.equal(actual, browser);
+          visits.push("fixture");
+          return "checked fixture";
+        },
+        async runWorkspace(actual) {
+          assert.deepEqual(actual, {browser, url: mode.url, collectCoverage: mode.collectCoverage});
+          visits.push("workspace");
+          return {coverageEntries, note: "checked app"};
+        },
+      };
+      const result = await scenario.run({browser, ...mode});
+      assert.deepEqual(visits, mode.pairedBundle ? ["workspace"] : ["fixture", "workspace"]);
+      assert.equal(result.coverageEntries, coverageEntries);
+      assert.equal(result.note, mode.pairedBundle ? "checked app" : "checked fixture checked app");
+    }
   }
+});
+
+test("failure in either required part of a mixed journey rejects acceptance", async () => {
+  const scenario = {
+    ...scenarioCatalog.find(row => row.id === "navigation-sorting"),
+    async runFixture() { throw new Error("fixture failed"); },
+    async runWorkspace() { throw new Error("workspace failed"); },
+  };
+  await assert.rejects(scenario.run({}), /fixture failed/);
+  await assert.rejects(scenario.run({pairedBundle: true}), /workspace failed/);
 });

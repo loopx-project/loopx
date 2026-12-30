@@ -5,6 +5,7 @@ import {tmpdir} from "node:os";
 import {resolve} from "node:path";
 import {createInterface} from "node:readline";
 import {resolveTestPython, testPythonCommand} from "../../scripts/test-python.mjs";
+import { runWithSharedFixture } from "./shard.mjs";
 import {outputDir, repoRoot} from "./fixture.mjs";
 import {fetchWorkspaceBackend, openWorkspacePage} from "./scenario-context.mjs";
 import { legacyDashboardPath } from "../legacy-dashboard-paths.mjs";
@@ -492,13 +493,8 @@ Path(sys.argv[1]).write_text(json.dumps({'goal_id': goal, 'display_name': 'Synth
 
 export const researchHistoryScenario = {
   id: "research-history",
-  async run({browser, collectCoverage, url, pairedBundle = false}) {
-    // These readers start their own HTTP owners serving the same compiled UI in
-    // both jobs. Only the last journey uses the selected build and coverage.
-    if (!pairedBundle) await this.readCapturedHistory(browser);
-    return this.readWorkspaceHistory({browser, collectCoverage, url});
-  },
-  async readCapturedHistory(browser) {
+  run: runWithSharedFixture,
+  async runFixture(browser) {
     await readElapsedTimePrecision(browser);
     await readDecisionTrail(browser);
     await readRevisedFinding(browser);
@@ -953,7 +949,7 @@ export const researchHistoryScenario = {
       await synthesisOwner.close();
     }
   },
-  async readWorkspaceHistory({browser, collectCoverage, url}) {
+  async runWorkspace({browser, collectCoverage, url}) {
     const capture = JSON.parse(await readFile(legacyDashboardPath(repoRoot, "src/data/fixtures/edgebench-research-history.json")));
     let owner = await startHistoryOwner([
       "edgebench-research-history.json", "edgebench-graph-checkpoint-history.json", "edgebench-ad-checkpoint-history.json",
