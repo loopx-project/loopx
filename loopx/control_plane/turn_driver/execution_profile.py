@@ -16,11 +16,13 @@ onto two different managed models.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from typing import Any
 
 from ...reasoning_effort import REASONING_EFFORTS
-from ..operator_credential import env_text
+from ..effect_runtime import EffectRuntimeRejected, effect_runtime_projection_result
+from ..operator_credential import env_text as env_text
 
 MANAGED_EXECUTION_PROFILE_SCHEMA_VERSION = "managed_execution_profile_v0"
 CODEX_CLI_SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
@@ -78,24 +80,24 @@ PROFILE_SOURCE_EXPLICIT_ARGUMENT = "explicit_argument"
 # request the endpoint is known to reject.
 INVALID_REASONING_EFFORT = "invalid_reasoning_effort"
 
+_EXECUTION_PROFILE_METHOD = "turn_driver.execution_profile.resolve"
+_EXECUTION_PROFILE_REQUEST_SCHEMA = "turn_driver_execution_profile_request_v0"
+_PROFILE_ENV_VARS = (
+    PROVIDER_ENV_VAR,
+    LEGACY_PROVIDER_ENV_VAR,
+    MODEL_ENV_VAR,
+    LEGACY_MODEL_ENV_VAR,
+    REASONING_EFFORT_ENV_VAR,
+)
 
-def _resolve_field(
-    *,
-    default: str,
-    env_var: str,
-    legacy_env_var: str | None,
-    environ: Mapping[str, str] | None,
-) -> tuple[str, str, str]:
-    """Return the resolved value, its source, and the variable that set it."""
 
-    explicit = env_text(env_var, environ)
-    if explicit:
-        return explicit, PROFILE_SOURCE_ENV_OVERRIDE, env_var
-    if legacy_env_var:
-        legacy = env_text(legacy_env_var, environ)
-        if legacy:
-            return legacy, PROFILE_SOURCE_ENV_OVERRIDE, legacy_env_var
-    return default, PROFILE_SOURCE_PRODUCT_DEFAULT, ""
+def _compact_profile_env(environ: Mapping[str, str] | None) -> dict[str, str | None]:
+    source: Mapping[str, str] = os.environ if environ is None else environ
+    out: dict[str, str | None] = {}
+    for name in _PROFILE_ENV_VARS:
+        raw = source.get(name)
+        out[name] = None if raw is None else str(raw)
+    return out
 
 
 def managed_execution_profile(
@@ -105,123 +107,85 @@ def managed_execution_profile(
     model: str | None = None,
     reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
-    """Return the resolved managed execution profile and every field's source.
+    """Return the resolved managed execution profile and every field's source."""
 
-    ``reasoning_effort_supported`` is the only derived field: it records whether
-    LoopX could launch this profile at all. Resolution never raises and never
-    falls back to a different effort, so a caller that has to fail closed reads
-    one explicit verdict instead of catching a configuration error.
-
-    An explicit ``provider``/``model``/``reasoning_effort`` argument wins over
-    the environment for that field and is reported as ``explicit_argument``, so
-    the readback a command publishes matches the values that same command hands
-    to the host adapter.
-    """
-
-    # Keep the arguments under names of their own: the resolution below reuses
-    # ``provider``/``model``/``reasoning_effort`` for the resolved values, and
-    # testing those would read a decided default as a caller override.
-    explicit_provider, explicit_model, explicit_effort = (
-        provider,
-        model,
-        reasoning_effort,
+    response = effect_runtime_projection_result(
+        _EXECUTION_PROFILE_METHOD,
+        {
+            "schema_version": _EXECUTION_PROFILE_REQUEST_SCHEMA,
+            "operation": "resolve_profile",
+            "env": _compact_profile_env(environ),
+            "provider": provider,
+            "model": model,
+            "reasoning_effort": reasoning_effort,
+            "supported_efforts": list(REASONING_EFFORTS),
+        },
     )
-    provider, provider_source, provider_env = _resolve_field(
-        default=MANAGED_PROVIDER_DEFAULT,
-        env_var=PROVIDER_ENV_VAR,
-        legacy_env_var=LEGACY_PROVIDER_ENV_VAR,
-        environ=environ,
-    )
-    model, model_source, model_env = _resolve_field(
-        default=MANAGED_MODEL_DEFAULT,
-        env_var=MODEL_ENV_VAR,
-        legacy_env_var=LEGACY_MODEL_ENV_VAR,
-        environ=environ,
-    )
-    effort, effort_source, effort_env = _resolve_field(
-        default=MANAGED_REASONING_EFFORT_DEFAULT,
-        env_var=REASONING_EFFORT_ENV_VAR,
-        legacy_env_var=None,
-        environ=environ,
-    )
-    if explicit_provider:
-        provider, provider_source, provider_env = (
-            explicit_provider,
-            PROFILE_SOURCE_EXPLICIT_ARGUMENT,
-            "",
+    profile = response.get("profile")
+    if not isinstance(profile, dict):
+        raise RuntimeError(
+            "turn_driver.execution_profile.resolve(resolve_profile) returned non-object profile"
         )
-    if explicit_model:
-        model, model_source, model_env = (
-            explicit_model,
-            PROFILE_SOURCE_EXPLICIT_ARGUMENT,
-            "",
-        )
-    if explicit_effort:
-        effort, effort_source, effort_env = (
-            explicit_effort,
-            PROFILE_SOURCE_EXPLICIT_ARGUMENT,
-            "",
-        )
-    return {
-        "schema_version": MANAGED_EXECUTION_PROFILE_SCHEMA_VERSION,
-        "provider": provider,
-        "provider_source": provider_source,
-        "provider_env_var": provider_env,
-        "model": model,
-        "model_source": model_source,
-        "model_env_var": model_env,
-        "reasoning_effort": effort,
-        "reasoning_effort_source": effort_source,
-        "reasoning_effort_env_var": effort_env,
-        "reasoning_effort_supported": effort in REASONING_EFFORTS,
-    }
+    return profile
 
 
 def managed_profile_unavailable_reason(profile: Mapping[str, Any]) -> str | None:
     """Return the typed reason a resolved profile cannot launch, if any."""
 
-    if profile.get("reasoning_effort_supported") is False:
-        return INVALID_REASONING_EFFORT
-    return None
+    supported = profile.get("reasoning_effort_supported")
+    if supported is not False:
+        return None
+    response = effect_runtime_projection_result(
+        _EXECUTION_PROFILE_METHOD,
+        {
+            "schema_version": _EXECUTION_PROFILE_REQUEST_SCHEMA,
+            "operation": "unavailable_reason",
+            "reasoning_effort_supported": supported,
+        },
+    )
+    reason = response.get("reason")
+    return reason if isinstance(reason, str) else None
 
 
 def managed_execution_profile_line(profile: Mapping[str, Any]) -> str:
-    """Return the one-line profile an agent-facing payload carries.
+    """Return the one-line profile an agent-facing payload carries."""
 
-    The agent-facing output budget is a contract, and it will not grant a nested
-    object per planned Turn on the hot path. Repeating shipped constants is not
-    information either, so this readback stays one line: the model and the
-    reasoning effort that would run, in that order. Whatever the resolved values
-    are, they are the values -- an owner-set model appears here as itself rather
-    than as the shipped default.
-
-    The provider is named only when it is not the shipped one. It is a constant
-    in the ordinary case, but dropping it when the operator resolved a different
-    provider would make the line claim a profile the Turn would not use.
-
-    The field-by-field form, with each value's source and the variable that set
-    it, belongs to the surfaces a person reads while configuring LoopX, not to
-    every plan an agent parses.
-    """
-
-    provider = str(profile.get("provider") or "")
-    model = str(profile.get("model") or "")
-    effort = str(profile.get("reasoning_effort") or "")
-    if provider and provider != MANAGED_PROVIDER_DEFAULT:
-        return f"{provider}/{model}@{effort}"
-    return f"{model}@{effort}"
+    response = effect_runtime_projection_result(
+        _EXECUTION_PROFILE_METHOD,
+        {
+            "schema_version": _EXECUTION_PROFILE_REQUEST_SCHEMA,
+            "operation": "format_profile_line",
+            "provider": str(profile.get("provider") or ""),
+            "model": str(profile.get("model") or ""),
+            "reasoning_effort": str(profile.get("reasoning_effort") or ""),
+        },
+    )
+    line = response.get("line")
+    if not isinstance(line, str):
+        raise RuntimeError(
+            "turn_driver.execution_profile.resolve(format_profile_line) returned non-string line"
+        )
+    return line
 
 
 def require_supported_reasoning_effort(effort: str) -> str:
-    """Return the effort when the provider vocabulary accepts it.
+    """Return the effort when the provider vocabulary accepts it."""
 
-    The launch boundary calls this so a profile that cannot run fails as a typed
-    contract refusal instead of a silent provider error.
-    """
-
-    if effort not in REASONING_EFFORTS:
-        raise ValueError(
-            f"unsupported reasoning effort {effort!r}; expected one of "
-            + ", ".join(REASONING_EFFORTS)
+    try:
+        response = effect_runtime_projection_result(
+            _EXECUTION_PROFILE_METHOD,
+            {
+                "schema_version": _EXECUTION_PROFILE_REQUEST_SCHEMA,
+                "operation": "validate_reasoning_effort",
+                "effort": effort,
+                "supported_efforts": list(REASONING_EFFORTS),
+            },
         )
-    return effort
+    except EffectRuntimeRejected as exc:
+        raise ValueError(str(exc)) from None
+    resolved = response.get("effort")
+    if not isinstance(resolved, str):
+        raise RuntimeError(
+            "turn_driver.execution_profile.resolve(validate_reasoning_effort) returned non-string effort"
+        )
+    return resolved

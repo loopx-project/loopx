@@ -1044,6 +1044,10 @@ export function createEffectRuntimeHandlers(
       "todo.supervise.plan",
       lazyHandler(() => import("./todos/supervise_plan.ts"), ({evaluateTodoSupervisionPlan}) => evaluateTodoSupervisionPlan),
     ],
+    [
+      "turn_driver.execution_profile.resolve",
+      lazyHandler(() => import("./turn_driver/execution_profile_policy.ts"), ({evaluateExecutionProfilePolicy}) => evaluateExecutionProfilePolicy),
+    ],
   ]);
 }
 
