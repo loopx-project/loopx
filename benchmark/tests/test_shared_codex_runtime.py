@@ -872,10 +872,23 @@ def test_harbor_owns_official_stop_hook_opt_in(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("blocked_method", ["initialize", "hooks/list"])
-def test_official_stop_discovery_spends_the_same_phase_clock(tmp_path, blocked_method):
+def test_official_stop_discovery_spends_the_same_phase_clock(tmp_path, monkeypatch, blocked_method):
+    from loopx.extensions.codex_stdio import StdioNativeGoalTransport
+
+    # Observe the budget at the real transport boundary. A fixed delay in
+    # initialize can consume the time needed to reach hooks/list on busy hosts.
+    deadlines = []
+    request = StdioNativeGoalTransport.request
+
+    def observe(self, method, params, *, deadline=None):
+        deadlines.append((method, deadline))
+        return request(self, method, params, deadline=deadline)
+
+    monkeypatch.setattr(StdioNativeGoalTransport, "request", observe)
     env = worker_env(tmp_path)
     binary = Path(env["CODEX_BIN"])
-    binary.write_text(f"#!{sys.executable}\n" + """
+    # The fake server only needs the standard library.
+    binary.write_text(f"#!{sys.executable} -S\n" + """
 import json
 import os
 from pathlib import Path
@@ -892,7 +905,6 @@ for line in sys.stdin:
     Path("last-method").write_text(method)
     if method == os.environ["BLOCKED_METHOD"]:
         time.sleep(60)
-    time.sleep(.4)
     print(json.dumps({"id": request["id"], "result": {}}), flush=True)
 """)
     env.update(LOOPX_OFFICIAL_STOP_HOOK="1", BLOCKED_METHOD=blocked_method)
@@ -901,6 +913,10 @@ for line in sys.stdin:
     result = run_once(env)
     assert time.time() - started < 5
     assert (tmp_path / "last-method").read_text() == blocked_method
+    methods = ["initialize"] if blocked_method == "initialize" else ["initialize", "hooks/list"]
+    assert [method for method, _ in deadlines] == methods
+    assert deadlines[0][1] is not None
+    assert len({deadline for _, deadline in deadlines}) == 1
     assert result["budget_exhausted"] and result["timed_out"]
     assert result["host_invoked"] is False and "official_stop_hook_verified" not in result
     assert not (tmp_path / "home" / "sessions").exists()
