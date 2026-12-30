@@ -145,3 +145,38 @@ def test_bounded_spend_without_getuid_rejects_before_effect(tmp_path, monkeypatc
     assert main(["--format", "json", "--registry", str(tmp_path / "unused.json"),
         "quota", "spend-slot", "--goal-id", "fixture", "--agent-id", "fixture",
         "--turn-instance-id", "same-turn", "--execute", "--max-page-output-bytes", "64000"]) == 1
+
+
+def test_receipt_field_option_reads_one_snapshot_without_displacing_controls(tmp_path):
+    payload = {
+        "ok": True,
+        "warnings": ["检查尚未结束"],
+        "settlement_progress": {"checkpoint_recovery_required": True},
+        "state": {"history": "not needed " * 2000},
+        "todo_source": {"cursor": "42"},
+    }
+
+    def present(limit):
+        return budgeted_settlement_result(
+            payload, runtime_root=tmp_path, output_bytes=limit,
+            supporting_fields=("state", "todo_source"),
+        )
+
+    view = present(8192)
+    details = view["result_details"]
+    assert "todo_source" in details["deferred_fields"]
+    option = details.pop("field_option").replace("<deferred_field>", "todo_source")
+    rc, page = _read(f"{details['command']} {option}")
+    assert rc == 0 and page["eof"]
+    assert json.loads(page["content"])["selections"] == [
+        {"pointer": "/todo_source", "value": payload["todo_source"]}
+    ]
+
+    # Leave room for the previous receipt but not for the optional example.
+    limit = len(json.dumps(view, ensure_ascii=False, separators=(",", ":")).encode()) + 16
+    tight = present(limit)
+    assert "field_option" not in tight["result_details"]
+    assert tight["warnings"] == payload["warnings"]
+    assert tight["settlement_progress"] == payload["settlement_progress"]
+    assert tight["instruction"] == view["instruction"]
+    assert "checkpoint_context_command" in tight["instruction"]
