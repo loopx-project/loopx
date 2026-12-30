@@ -528,6 +528,24 @@ def test_required_merge_gate_workflow_is_not_suppressed_by_path_filters() -> Non
     assert "paths-ignore" not in triggers["pull_request"]
 
 
+def test_only_the_bundle_paired_with_full_dashboard_acceptance_can_deduplicate() -> None:
+    jobs = workflow("python-tests")["jobs"]
+    bundle, dashboard = jobs["chat-bundle-browser"], jobs["dashboard-browser"]
+    flag = "LOOPX_PERSONAL_WORKSPACE_PAIRED_BUNDLE"
+    assert bundle["env"][flag] == "1"
+    assert flag not in dashboard.get("env", {})
+    assert bundle["if"] == dashboard["if"]
+    assert bundle["needs"] == dashboard["needs"] == ["changes", "chat-bundle"]
+    for job in (bundle, dashboard):
+        downloads = [step["with"] for step in job["steps"]
+                     if step.get("uses", "").startswith("actions/download-artifact@")]
+        assert any(item.get("name") == "chat-bundle-${{ github.sha }}" and
+                   item.get("path") == "loopx/web/chat/" for item in downloads)
+    assert "dashboard-browser" in jobs["dashboard-acceptance"]["needs"]
+    assert {"dashboard-acceptance", "chat-bundle-browser"} <= set(jobs["checks"]["needs"])
+    assert flag not in json.dumps(workflow("release-artifacts"))
+
+
 @pytest.mark.parametrize("name,paths,expected", [
     ("release-artifacts", ["loopx/cli.py"], False),
     ("release-artifacts", ["README.md"], False),

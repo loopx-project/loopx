@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
-import {selectScenarioShard} from "./shard.mjs";
+import {fixtureHosted, selectScenarioShard} from "./shard.mjs";
 import {requireBackendReadback, scenarioCatalog} from "../personal-workspace-browser-smoke.mjs";
 import {fetchWorkspaceBackend} from "./scenario-context.mjs";
 test("shards cover each current and newly appended scenario exactly once", () => {
@@ -17,6 +17,33 @@ test("invalid partitions fail before running a partial acceptance", () => {
   for (const shard of ["", "0/3", "4/3", "1/0", "1/4", "1/NaN", "1/2/3"]) {
     assert.throws(() => selectScenarioShard([1,2,3], shard));
   }
+});
+
+test("only the paired bundle omits journeys that serve their own compiled pages", () => {
+  // Independent inventory of journeys verified against their own HTTP servers.
+  const once = new Set([
+    "research-real-benchmark", "research-source-recovery", "research-measurements",
+    "research-tool-context", "research-turn-costs", "research-native-reading",
+    "research-finding-reader", "research-route-reading", "research-display-language",
+    "managed-agent-sessions",
+  ]);
+  const catalog = [...scenarioCatalog, {id: "new-journey"}];
+  const omitted = [];
+  for (const index of [1, 2, 3]) {
+    const shard = `${index}/3`;
+    const full = catalog.filter((_, offset) => offset % 3 === index - 1);
+    assert.deepEqual(selectScenarioShard(catalog, shard), full, "Dashboard and release keep every journey");
+    const paired = selectScenarioShard(catalog, shard, {pairedBundle: true});
+    assert.deepEqual(paired, full.filter(row => !once.has(row.id)));
+    omitted.push(...full.filter(row => !paired.includes(row)).map(row => row.id));
+  }
+  assert.deepEqual(omitted.sort(), [...once].sort());
+});
+
+test("a fixture-hosted journey cannot silently start depending on the lane URL", async () => {
+  const scenario = fixtureHosted({id: "fixture", requiresBackendReadback: true, async run({url}) { return url; }});
+  await assert.rejects(scenario.run({browser: {}, url: "http://localhost/"}), /fixture.*URL/);
+  assert.throws(() => requireBackendReadback(scenario, {}), /Required backend readback/);
 });
 
 test("a required backend journey cannot qualify from an early return", () => {
