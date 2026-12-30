@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { metricChange } from '../a2ui/goal-surface';
 import { copyText } from '../clipboard';
 import { formatNumber, t } from '../i18n';
-import type { AcceptanceTreeView } from '../loopx/acceptance';
+import type { AcceptanceTreeView, Outcome } from '../loopx/acceptance';
 import type { LoopxGoalDetail } from '../loopx/goal-detail';
 import { homeBasis, goalHome, type Direction, type HomeDestination, type HomeScene, type HomeTarget } from '../loopx/goal-home';
 import { compactGoalText, executionSummary, goalStatusInfo } from '../loopx/goal-summary';
@@ -129,13 +129,14 @@ export function GoalSource({ token, goalId, summary }: { token?: string; goalId:
   </>;
 }
 
-export function GoalHome({ token, goalId, detail, goal, tree, observations, previous, choice, draftEdits, failed, refreshKey, onChoose, onOpen, onDraft }: {
+export function GoalHome({ token, goalId, detail, goal, tree, outcomes, observations, previous, choice, draftEdits, failed, refreshKey, onChoose, onOpen, onDraft }: {
   token?: string;
   goalId: string;
   refreshKey: number;
   detail: LoopxGoalDetail | null;
   goal?: LoopxGoal;
   tree: AcceptanceTreeView | null;
+  outcomes?: readonly Outcome[];
   observations?: Direction['basis'];
   previous?: Direction['basis'];
   choice?: string;
@@ -146,7 +147,8 @@ export function GoalHome({ token, goalId, detail, goal, tree, observations, prev
   onOpen: (section: HomeDestination, row?: HomeTarget) => void;
 }) {
   const { heading, title, objective, directions, scene, reading, hasMetric, completed } = useMemo(
-    () => goalHome(detail, goal, observations?.acceptanceTree ?? tree, observations), [detail, goal, tree, observations],
+    () => goalHome(detail, goal, observations?.acceptanceTree ?? tree, observations, undefined, outcomes),
+    [detail, goal, tree, observations, outcomes],
   );
   const status = goalStatusInfo({ goal: goal && detail ? {
     ...goal, status: detail.status ?? goal.status,

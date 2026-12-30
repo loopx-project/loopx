@@ -3,7 +3,7 @@ import {
   type A2UIComponent, type A2UISurfaceSpec, type GoalSurfaceDataModel,
 } from '../a2ui/goal-surface';
 import { t } from '../i18n';
-import { prioritizeOutcomes, summarizeGateCandidateScope, type AcceptanceTreeView, type ProjectedGate, type Gap } from './acceptance';
+import { prioritizeOutcomes, summarizeGateCandidateScope, type AcceptanceTreeView, type ProjectedGate, type Gap, type Outcome } from './acceptance';
 import type { LoopxGoalDetail, LoopxTodoItem } from './goal-detail';
 import type { GoalSection } from './goal-navigation';
 import { executionNext, isPlaceholderGoalText, isRedundantGoalSummary, passedCandidateLabel, repeatsCompletion } from './goal-summary';
@@ -176,7 +176,7 @@ export function homeBasis(data: GoalSurfaceDataModel, expanded: boolean): A2UISu
 
 /** Reading suggestions only. Neither their order nor the reader's choice changes Core priority. */
 export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undefined, tree: AcceptanceTreeView | null,
-  observations?: GoalSurfaceDataModel, now = Date.now()) {
+  observations?: GoalSurfaceDataModel, now = Date.now(), readOutcomes?: readonly Outcome[]) {
   const title = [goal?.title, detail?.title].find(text => text && text !== (detail?.goalId ?? goal?.goalId) && !isPlaceholderGoalText(text));
   const objective = !isPlaceholderGoalText(goal?.objective) ? goal?.objective : null;
   const heading = title && !isRedundantGoalSummary(objective, title) ? title : objective || title;
@@ -194,6 +194,7 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
   };
   const distinct = (text: string) => !isRedundantGoalSummary(title, text) && !isRedundantGoalSummary(objective, text);
   const acceptance = goal?.acceptance?.goalId === detail.goalId ? goal.acceptance : null;
+  const outcomes = readOutcomes ?? acceptance?.contract?.outcomes ?? [];
   const hasAcceptanceCriteria = !!tree?.gates.length || !!acceptance?.contract?.checks?.criteria.length;
   const failed = tree?.gates.find(row => row.verdict === 'failed');
   const gap = acceptance?.coverage === 'unavailable' ? undefined : acceptance?.gaps.find(row => row.reason);
@@ -211,7 +212,7 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
     && !monitorText.has(text.trim()));
   const agent = workItems.find(row => row.text.trim() === next?.trim()) ?? workItems[0];
   // Shorten only the exact Workbench creation template. Keep the task ID and original checklist.
-  const completion = acceptance?.contract?.outcomes.find(row => row.id === 'goal-creation')
+  const completion = outcomes.find(row => row.id === 'goal-creation')
     ?.requirements.find(row => row.id === 'completion')?.description;
   const initial = (item: LoopxTodoItem) => repeatsCompletion(item.text, completion);
   const taskTitle = (item: LoopxTodoItem) => item !== user && initial(item) ? t('loopx.home.slice') : item.text;
@@ -255,7 +256,7 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
   const gateScope = tree?.gates.length ? summarizeGateCandidateScope(tree.gates) : null;
   const prioritizedOutcomes = acceptance?.coverage === 'unavailable'
     ? []
-    : prioritizeOutcomes(acceptance?.contract?.outcomes ?? []);
+    : prioritizeOutcomes(outcomes);
   const topUnmetOutcome = prioritizedOutcomes.find(outcome =>
     outcome.id !== 'goal-creation' && outcome.requirements.some(req => req.status !== 'accepted'));
   if (delivery && !delivery.secondary) {

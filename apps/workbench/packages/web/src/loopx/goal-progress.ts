@@ -9,7 +9,7 @@
  *   a declared acceptance gap remains, or open todos still wait.
  * - Derives observed liveness exclusively from `hostTurns` (`turn_open`), never from stored status.
  */
-import { criterionStates, gateCounts, summarizeOutcomeRequirements, technicalAcceptanceTree, type AcceptanceTreeView, type Contract, type Observation } from './acceptance';
+import { criterionStates, gateCounts, summarizeOutcomeRequirements, technicalAcceptanceTree, type AcceptanceTreeView, type Contract, type Observation, type Outcome } from './acceptance';
 import type { LoopxGoalDetail } from './goal-detail';
 import { isPlaceholderGoalText } from './goal-summary';
 import { countHostTurnStates, type LoopxGoal } from './status';
@@ -88,6 +88,7 @@ function summarizeBasis(
   detail: LoopxGoalDetail,
   tree: AcceptanceTreeView | null,
   contract: Contract | null,
+  outcomes: readonly Outcome[],
 ): {
   basis: GoalDistanceBasis;
   completed: number | null;
@@ -109,7 +110,7 @@ function summarizeBasis(
   }
 
   // Without a tree, use Core's outcome rows before falling back to technical checks.
-  const summary = summarizeOutcomeRequirements(contract?.outcomes ?? []);
+  const summary = summarizeOutcomeRequirements(outcomes);
   if (summary.totalRequirements) {
     return {
       basis: 'acceptance_outcomes',
@@ -165,16 +166,19 @@ export function deriveGoalDistance(input: {
   goal?: LoopxGoal;
   tree?: AcceptanceTreeView | null;
   observation?: Observation | null;
+  outcomes?: readonly Outcome[];
 }): GoalDistanceSummary {
   const { detail, goal } = input;
   const observation = input.observation ?? goal?.acceptance ?? null;
   const contract = observation?.contract ?? null;
+  const outcomes = input.outcomes ?? contract?.outcomes ?? [];
   const tree = input.tree ?? contract?.acceptanceTree ?? null;
 
   const { basis, completed, total, failedChecks, unverifiedChecks } = summarizeBasis(
     detail,
     tree,
     contract,
+    outcomes,
   );
 
   const pendingOwnerGate = Boolean(tree?.pendingOwnerGate);
@@ -216,7 +220,7 @@ export function deriveGoalDistance(input: {
 
   // Technical gate coverage and outcome coverage are separate. A green tree
   // cannot certify an unmet requirement, nor can a task count fill a missing read.
-  const outcomeGap = contract?.outcomes.some(out => out.requirements.some(req => req.status !== 'accepted'));
+  const outcomeGap = outcomes.some(out => out.requirements.some(req => req.status !== 'accepted'));
   const hasHardBlocker =
     !!outcomeGap ||
     observation?.coverage === 'unavailable' ||

@@ -997,6 +997,95 @@ for (const mode of ['shared', 'distinct', 'checks', 'fallback', 'previous'] as c
   });
 }
 
+for (const source of ['direct', 'parent'] as const) {
+  test(`direct overview uses the same outcome receipt for progress, rows and the primary shortcut: ${source}`, async () => {
+    const original = globalThis.fetch;
+    const goal_id = baseGoal.goalId;
+    let owner = 'web';
+    const contract = () => ({
+      revision: owner === 'web' ? 1 : 2, digest: owner, status: 'accepted', scope: { kind: 'goal' }, outcome_id: owner,
+      criteria: [{ id: 'read', description: 'Read the report', oracle: { state: 'current' } }],
+      verification: { operation_id: owner, contract_revision: owner === 'web' ? 1 : 2, contract_digest: owner,
+        results: [{ criterion_id: 'read', passed: true }] },
+      outcome_requirements: { current_lifetime: true, outcomes: ['web', 'print'].map(id => ({
+        id, objective: 'Review ' + id, requirements: [{ id: 'read', description: 'Read the report',
+          status: id === owner ? 'accepted' : 'unverified' }],
+      })) },
+    });
+    const current = source === 'direct' ? baseGoal : observed(parseContract(contract())!);
+    globalThis.fetch = async (url, init) => {
+      assert.equal(init?.method ?? 'GET', 'GET');
+      return String(url).includes('/chat/goal-acceptance')
+        ? Response.json({ ok: true, goal_id, provider_revision: owner, goal_acceptance_contract: contract() })
+        : Response.json({ goal_filter: goal_id, attention_queue: { items: [{ goal_id }] } });
+    };
+    try {
+      await withView(<GoalDetails goal={current} goalId={goal_id} directReader readOnlySession
+        token="reader" section="overview" threads={[]} onBrowseFiles={() => {}} />, async view => {
+        const byId = (id: string) => view.root.findByProps({ 'data-testid': id });
+        const check = (pending: string) => {
+          const layer = (id: string) => byId('goal-outcome-' + id).findByProps({ className: 'goal-outcome-req' }).props['data-layer'];
+          assert.equal(layer(owner), 'accepted');
+          assert.equal(layer(pending), 'unverified');
+          assert.equal(byId('goal-distance-hero').props['data-reached'], 'false');
+          assert.ok(view.root.findAllByType('h3').some(h => h.children.join('') === 'Review ' + pending));
+        };
+        check('print');
+        owner = 'print';
+        const refresh = view.root.findAllByType('button').find(b => b.children.join('') === t('loopx.goal.refresh'))!;
+        await act(async () => refresh.props.onClick());
+        check('web');
+        await act(async () => view.root.findByProps({ className: 'goal-home-primary' }).props.onClick());
+        assert.deepEqual(view.root.findByType(GoalAcceptance).props.focus, { outcomeId: 'web', requirementId: 'read' });
+      });
+    } finally { globalThis.fetch = original; }
+  });
+}
+
+test('overview refresh orders equal revisions by request, but preserves higher revisions', async () => {
+  const original = globalThis.fetch;
+  const goal_id = baseGoal.goalId;
+  const pending: ((response: Response) => void)[] = [];
+  globalThis.fetch = async url => String(url).includes('/chat/goal-acceptance')
+    ? new Promise<Response>(resolve => pending.push(resolve))
+    : Response.json({ goal_filter: goal_id, attention_queue: { items: [{ goal_id }] } });
+  const answer = (index: number, accepted: boolean, revision = 1) => act(async () => {
+    pending[index]!(Response.json({ ok: true, goal_id, provider_revision: 'same', goal_acceptance_contract: {
+      revision, digest: 'report', status: 'accepted', outcome_id: 'web', scope: { kind: 'goal' },
+      criteria: [{ id: 'read', description: 'Read the report', oracle: { state: accepted ? 'current' : 'stale' } }],
+      verification: { operation_id: 'verify', contract_revision: revision, contract_digest: 'report',
+        results: [{ criterion_id: 'read', passed: true }] },
+      outcome_requirements: { current_lifetime: true, outcomes: [{ id: 'web', objective: 'Review report',
+        requirements: [{ id: 'read', description: 'Read the report', status: accepted ? 'accepted' : 'unverified' }],
+      }] },
+    } }));
+  });
+  try {
+    await withView(<GoalDetails goal={baseGoal} goalId={goal_id} directReader readOnlySession
+      token="reader" section="overview" threads={[]} onBrowseFiles={() => {}} />, async view => {
+      const refresh = () => act(async () => {
+        view.root.findAllByType('button').find(b => b.children.join('') === t('loopx.goal.refresh'))!.props.onClick();
+      });
+      const check = (accepted: boolean) => {
+        assert.equal(view.root.findByProps({ className: 'goal-outcome-req' }).props['data-layer'],
+          accepted ? 'accepted' : 'unverified');
+        assert.equal(view.root.findByProps({ 'data-testid': 'goal-distance-hero' }).props['data-reached'], String(accepted));
+      };
+      await answer(0, true);
+      check(true);
+      for (const [earlier, latest, revision] of [[true, false, 1], [false, true, 1], [true, false, 2]] as const) {
+        const first = pending.length;
+        await refresh();
+        await refresh();
+        await answer(first + 1, latest);
+        check(latest);
+        await answer(first, earlier, revision);
+        check(revision > 1 ? earlier : latest);
+      }
+    });
+  } finally { globalThis.fetch = original; }
+});
+
 test('direct overview drops the previous reader’s outcomes before a denied or incomplete read', async () => {
   const original = globalThis.fetch;
   const goal_id = baseGoal.goalId;

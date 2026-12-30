@@ -84,6 +84,7 @@ export interface OverviewLiveTreeSnapshot {
   tree: AcceptanceTreeView;
   outcomes?: Contract['outcomes'];
   reader?: AcceptanceTreeReadArbiter;
+  readId?: number;
 }
 
 export function reconcileOverviewAcceptanceTree(
@@ -105,7 +106,7 @@ export function mergeOverviewLiveTreeSnapshot(
   prev: OverviewLiveTreeSnapshot | null,
   targetGoalId: string,
   incoming: AcceptanceTreeView | null,
-  options?: Pick<OverviewLiveTreeSnapshot, 'outcomes' | 'reader'> & { allowClear?: boolean; floorRevision?: number | null },
+  options?: Pick<OverviewLiveTreeSnapshot, 'outcomes' | 'reader' | 'readId'> & { allowClear?: boolean; floorRevision?: number | null },
 ): OverviewLiveTreeSnapshot | null {
   if (prev?.reader !== options?.reader) prev = null;
   if (!incoming) {
@@ -123,10 +124,13 @@ export function mergeOverviewLiveTreeSnapshot(
       ? prev
       : null;
   }
-  if (prev && prev.goalId === targetGoalId && prev.tree.revision > incoming.revision) {
-    return prev;
+  if (prev?.goalId === targetGoalId) {
+    if (prev.tree.revision > incoming.revision) return prev;
+    // Evidence can change without a revision bump. Compare reads only within this reader.
+    if (prev.tree.revision === incoming.revision && prev.readId !== undefined &&
+        options?.readId !== undefined && prev.readId > options.readId) return prev;
   }
-  return { goalId: targetGoalId, tree: incoming, outcomes: options?.outcomes, reader: options?.reader };
+  return { goalId: targetGoalId, tree: incoming, outcomes: options?.outcomes, reader: options?.reader, readId: options?.readId };
 }
 
 function GoalOverviewRead({
@@ -213,7 +217,7 @@ function GoalOverviewRead({
     }
     setSnapshot(prev =>
       mergeOverviewLiveTreeSnapshot(prev, targetGoalId, incoming, {
-        reader: readArbiter, outcomes: contract?.outcomes, allowClear: true,
+        reader: readArbiter, readId: attempt.id, outcomes: contract?.outcomes, allowClear: true,
         floorRevision: parentNativeRevisionRef.current,
       }),
     );
@@ -271,7 +275,7 @@ function GoalOverviewRead({
   const technical = technicalAcceptanceTree(overviewTree);
   const { detail = null, error } = read?.refreshKey === refreshKey ? read : {};
   const home = (detail || goal?.goalId === goalId) && <GoalHome token={token} goalId={goalId} detail={detail} refreshKey={refreshKey}
-    goal={goal?.goalId === goalId ? goal : undefined} tree={overviewTree} failed={!!error}
+    goal={goal?.goalId === goalId ? goal : undefined} tree={overviewTree} outcomes={outcomes} failed={!!error}
     choice={choice} draftEdits={draftEdits} onChoose={onChoose} onOpen={onOpen} onDraft={onDraft} />;
   const agentsStrip = <GoalDispatchOverview {...dispatch} goalId={goalId} goal={goal} detail={detail} />;
   if (!detail) return <div className="goal-detail-overview">{home}{agentsStrip}{children}
@@ -413,7 +417,7 @@ function GoalOverviewRead({
       <button type="button" onClick={handleManualRefresh}>{t('loopx.goal.refresh')}</button>
     </div>
     <div hidden={!progressOpen}>
-    <GoalProgressHero detail={detail} goal={goal} tree={overviewTree} observation={goal?.acceptance ?? null}
+    <GoalProgressHero detail={detail} goal={goal} tree={overviewTree} outcomes={outcomes} observation={goal?.acceptance ?? null}
       hideObjective statusLabel={statusText} onOpenAcceptance={onOpenAcceptance} onOpenTasks={() => onOpen('tasks')} />
     {detail.monitors.length > 0 && (
       <p className="goal-detail-monitors">
