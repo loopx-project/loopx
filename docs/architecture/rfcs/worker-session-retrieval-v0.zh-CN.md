@@ -136,7 +136,7 @@ flowchart LR
 
 #### 4. 双输出面契约
 
-每次调用返回 `{ context, receipt }`：
+默认响应为 `{ context, receipt }`。检索 worker 或同级会话成功且有命中时，`--compact` 保留每条建议性命中的完整 `session_ref` 和 `event_ref`，并将两个回执标志放在顶层。空结果、降级和拒绝请求均保留完整响应。
 
 1. **瞬时私有上下文（`worker_session_retrieval_context_v0`）**——仅返回给已授权调用方用于本轮推理，绝不写入 LoopX 状态：
 
@@ -210,6 +210,8 @@ flowchart LR
   },
   "result_count": 1,
   "truncated": false,
+  "index_truncated": false,
+  "page_truncated": false,
   "redaction_categories": [],
   "provider_call_count": 1,
   "latency_ms": 4,
@@ -226,6 +228,12 @@ flowchart LR
   }
 }
 ```
+
+回执区分两种独立的预算限制，两者可以同时触发。
+
+- `index_truncated` 表示索引仍有积压、候选扫描达到上限、切片回放尚未完成或仅保留了有界前缀。即便 `next_offset=null`，可读内容也可能不完整。
+- `page_truncated` 表示绑定或匹配行受条数、字符上限限制而未全部返回，或切片存在下一页。原有 `truncated` 表示两者任一触发，唯有 `locate` 仍只表示绑定列表是否截断。
+- `hits[].truncated` 只表示当前摘要被裁短。相关摘要被裁短时可按原作用域调用 `read-slice`。两个回执标志都不能单独证明这条摘要丢字。血缘未核实时，即便两者都为假，覆盖度仍可能是部分覆盖。
 
 ### 命令生命周期与 Provider 边界
 

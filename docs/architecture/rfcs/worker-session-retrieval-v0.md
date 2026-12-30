@@ -136,7 +136,7 @@ Binding continuity and fail-closed validation (`status=scope_rejected`):
 
 #### 4. Dual-surface output contract
 
-Every call returns `{ context, receipt }`:
+The default response is `{ context, receipt }`. For a completed worker or peer search, `--compact` projects advisory hits with their full `session_ref` and `event_ref` and exposes both receipt flags at the top level. Empty, degraded and rejected searches retain the full response.
 
 1. **Transient private context (`worker_session_retrieval_context_v0`)** — returned only to the authorized caller for current-turn reasoning, never persisted to LoopX state:
 
@@ -210,6 +210,8 @@ Every call returns `{ context, receipt }`:
   },
   "result_count": 1,
   "truncated": false,
+  "index_truncated": false,
+  "page_truncated": false,
   "redaction_categories": [],
   "provider_call_count": 1,
   "latency_ms": 4,
@@ -226,6 +228,12 @@ Every call returns `{ context, receipt }`:
   }
 }
 ```
+
+The receipt separates two independent budgets. Both can apply to one read.
+
+- `index_truncated` signals a backlog, a candidate scan limit, unfinished slice replay or a bounded source prefix. A page with `next_offset=null` can still have incomplete source coverage.
+- `page_truncated` signals omitted bindings or matching rows due to count or character limits, or a slice with a continuation offset. The legacy `truncated` combines both flags except on `locate`, where it still describes only the binding list.
+- `hits[].truncated` stays specific to the clipped snippet. Consider a scoped `read-slice` when a relevant snippet was clipped. Neither receipt flag alone implies text loss in that hit. Missing lineage can cause partial coverage with both flags false.
 
 ### Command lifecycle and provider boundary
 

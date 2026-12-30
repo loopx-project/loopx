@@ -36,6 +36,14 @@ const fixtures = join(here, 'fixtures');
 const cliBin = join(here, '../bin/loopx-context');
 const execFileAsync = promisify(execFile);
 
+type Limits = Pick<WorkerSessionRetrievalResponse['receipt'], 'index_truncated' | 'page_truncated' | 'truncated'>;
+
+function assertLimits(result: Limits, index: boolean, page: boolean) {
+  assert.equal(result.index_truncated, index);
+  assert.equal(result.page_truncated, page);
+  assert.equal(result.truncated, index || page);
+}
+
 async function makeControllerHarness(dir = mkdtempSync(join(tmpdir(), 'wsr-ctrl-'))) {
   const cwd = join(dir, 'project');
   const dataDir = join(dir, 'data');
@@ -569,6 +577,7 @@ test('fixed handoff slice bounds SQLite reads and resumes a tool spanning pages'
     const first = await large(0);
     assert.equal(first.receipt.coverage_state, 'partial');
     assert.equal(first.receipt.reason_code, 'budget_truncated');
+    assertLimits(first.receipt, true, true);
     const end = first.context.slice!.total_chars;
     assert.ok(end > 128 && end <= 512_000);
     for (const offset of [64, 128, 0]) {
@@ -576,7 +585,9 @@ test('fixed handoff slice bounds SQLite reads and resumes a tool spanning pages'
       assert.equal(page.next_offset, offset + 64);
       if (!offset) assert.deepEqual(page, first.context.slice);
     }
-    const last = (await large(end - 1)).context.slice!;
+    const finalPage = await large(end - 1);
+    assertLimits(finalPage.receipt, true, false);
+    const last = finalPage.context.slice!;
     assert.equal(last.next_offset, null);
     assert.equal(last.truncated, true);
     assert.deepEqual(counts, [600, 600, 1]);
@@ -595,10 +606,12 @@ test('fixed handoff slice bounds SQLite reads and resumes a tool spanning pages'
       'session', 'read-slice', 'source', '--event-ref', 'next:tool:slow', '--execute',
     ]);
     const pending = await resume();
+    assertLimits(pending.receipt, true, false);
     assert.equal(pending.receipt.reason_code, 'budget_truncated');
     assert.equal(pending.receipt.coverage_state, 'partial');
     assert.equal(pending.context.slice, undefined);
     const complete = await resume();
+    assertLimits(complete.receipt, false, false);
     assert.deepEqual(counts.slice(-2), [600, 1]);
     assert.equal(complete.context.slice?.entries[0]?.event_kind, 'tool_error');
     assert.match(complete.context.slice!.entries[0]!.text, /shell.*REDACTED/s);
@@ -808,6 +821,7 @@ test('default-off preserves baseline Workbench SQLite schema and Goal main promp
     assert.equal(disabledMainExec.receipt.status, 'provider_unavailable');
     assert.equal(disabledMainExec.receipt.reason_code, 'provider_not_configured');
     assert.equal(disabledMainExec.receipt.provider_call_count, 0);
+    assertLimits(disabledMainExec.receipt, false, false);
     assert.deepEqual(retrievalTables(), []);
 
     const disabledHandoverExec = await h.runHandoverCli('handoff-off', ['session', 'search', '--query', 'ERR_DEFAULT_OFF_PROBE', '--execute']);
@@ -834,6 +848,7 @@ test('default-off preserves baseline Workbench SQLite schema and Goal main promp
     const enabledPreview = await h.runMainCli('goal-off-main', ['session', 'search', 'alpha', '--query', 'ERR_DEFAULT_OFF_PROBE']);
     assert.equal(enabledPreview.receipt.status, 'preview');
     assert.equal(enabledPreview.receipt.reason_code, 'preview_only');
+    assertLimits(enabledPreview.receipt, false, false);
     assert.deepEqual(retrievalTables(), []);
 
     const enabledExec = await h.runMainCli('goal-off-main', ['session', 'search', 'alpha', '--query', 'ERR_DEFAULT_OFF_PROBE', '--execute']);
@@ -847,6 +862,7 @@ test('default-off preserves baseline Workbench SQLite schema and Goal main promp
     assert.equal(compact.advisory_only, true);
     assert.equal(compact.grants_new_action_authority, false);
     assert.equal(compact.hits?.[0]?.event_ref, enabledExec.context.hits?.[0]?.event_ref);
+    assert.equal(compact.hits?.[0]?.session_ref, opaqueSessionRef('worker-off'));
     assert.equal(compact.hits?.[0]?.snippet, enabledExec.context.hits?.[0]?.snippet);
     assert.ok(JSON.stringify(compact).length < JSON.stringify(enabledExec).length);
     assert.equal(enabledExec.context.hits?.[0]?.turn_id, 'turn-1');
@@ -970,8 +986,17 @@ test('worker-session-retrieval handles hot-tail live turns, Tier-3 exclusion, CJ
       target_agent_id: 'worker-1',
     } as const;
 
+    const catchingUp = new WorkerSessionRetrieval(new WorkbenchSessionRetrievalProvider(h.store, { maxEventsPerSync: 8 }));
+    const locate = { operation: 'locate', scope, execute: true } as const;
+    const scanning = catchingUp.execute(locate, { authorizedTargets: [target] });
+    assert.equal(scanning.receipt.index_truncated, true);
+    assert.equal(scanning.receipt.page_truncated, false);
+    assert.equal(scanning.receipt.truncated, false); // The binding list is complete.
+
     // Warm index sync
     retrieval.execute({ operation: 'timeline', scope, execute: true }, { authorizedTargets: [target] });
+    const capped = retrieval.execute(locate, { authorizedTargets: [target], bindingsTruncated: true });
+    assertLimits(capped.receipt, false, true);
 
     // Simulate the old maximum-only index with populated watermarks.
     h.store.db.exec('ALTER TABLE worker_session_retrieval_turns DROP COLUMN observations');
@@ -1056,7 +1081,7 @@ test('worker-session-retrieval handles hot-tail live turns, Tier-3 exclusion, CJ
       { authorizedTargets: [target] },
     );
     assert.equal(slice1.context.schema_version, WORKER_SESSION_CONTEXT_SCHEMA);
-    assert.equal(slice1.receipt.truncated, true);
+    assertLimits(slice1.receipt, false, true);
     assert.ok(slice1.context.slice?.next_offset !== null);
     assert.ok(!JSON.stringify(slice1.receipt).includes('ECONNREFUSED'));
     assert.equal(slice1.receipt.boundary.raw_transcript_persisted, false);
@@ -1100,9 +1125,65 @@ test('WorkerSessionRetrieval fails open with provider_unavailable on unreadable/
       },
     );
     assert.equal(located.receipt.status, 'provider_unavailable');
+    assertLimits(located.receipt, false, false);
     assert.equal(located.receipt.reason_code, 'target_unreadable');
     assert.equal(located.context.bindings?.[0]?.coverage_state, 'provider_unavailable');
     assert.equal(located.context.bindings?.[0]?.uncertainty_reason, 'target_unreadable');
+  } finally {
+    await h.close();
+  }
+});
+
+test('CLI distinguishes clipped search snippets from omitted rows in full and compact output', async () => {
+  const h = await makeControllerHarness();
+  try {
+    h.bindGoalMain('main', 'g', 'Goal');
+    createThreadRow(h.store, 'worker', h.cwd, 'worker');
+    h.registerWorkerTask({ taskId: 'job', goalId: 'g', parentThreadId: 'main', workerThreadId: 'worker', title: 'job' });
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
+    const args = ['session', 'search', 'worker', '--query', 'evidence', '--limit', '1', '--execute'];
+    appendTurnEvents(h.store, 'worker', 'long', { ask: 'check', answer: 'evidence ' + 'x'.repeat(430) });
+    const one = await h.runMainCli('main', args);
+    assert.equal(one.receipt.coverage_state, 'partial'); // Unverified lineage alone never implies truncation.
+    assertLimits(one.receipt, false, false);
+    assert.equal(one.context.hits?.[0]?.truncated, true);
+    appendTurnEvents(h.store, 'worker', 'short', { ask: 'check', answer: 'evidence ready' });
+    const two = await h.runMainCli('main', args);
+    assertLimits(two.receipt, false, true);
+    assert.equal(two.context.hits?.[0]?.truncated, false);
+    const compact = await h.runMainCli<Limits & { hits: unknown[] }>('main', [...args, '--compact']);
+    assertLimits(compact, false, true);
+    const { session_ref, event_ref, snippet, truncated } = two.context.hits![0]!;
+    assert.deepEqual(compact.hits, [{ session_ref, event_ref, snippet, truncated }]);
+    for (let i = 0; i < 9; i++) {
+      appendTurnEvents(h.store, 'worker', 'large-' + i, { ask: 'check', answer: 'large ' + 'x'.repeat(430) });
+    }
+    const budget = await h.runMainCli('main', [
+      'session', 'search', 'worker', '--query', 'large', '--limit', '10', '--execute',
+    ]);
+    assert.equal(budget.context.hits?.length, 8);
+    assertLimits(budget.receipt, false, true);
+
+    // All ten distinct failures fit. Repeat labels must not displace evidence.
+    for (let i = 0; i < 10; i++) {
+      const turnError = ('retry' + i).padEnd(i === 9 ? 195 : 149, 'x');
+      for (const id of ['a' + i + 'a', 'b' + i + 'b']) {
+        appendTurnEvents(h.store, 'worker', id, { ask: 'check', turnError });
+      }
+    }
+    const retries = ['session', 'search', 'worker', '--query', 'retry', '--limit', '10', '--execute'];
+    const repeated = await h.runMainCli('main', retries);
+    const hits = repeated.context.hits!;
+    assertLimits(repeated.receipt, false, false);
+    assert.deepEqual(hits.map(hit => hit.turn_id), Array.from({ length: 10 }, (_, i) => 'b' + (9 - i) + 'b'));
+    assert.ok(hits.every(hit => hit.repeat_count === 2 && !hit.truncated && hit.snippet.length <= 420));
+    assert.ok(hits.reduce((sum, hit) => sum + hit.snippet.length, 0) <= 3400);
+    assert.ok(hits[0]!.snippet.endsWith('retry9'.padEnd(195, 'x')));
+    assert.ok(hits.some(hit => hit.snippet.endsWith('(collapsed x2)')));
+    const short = await h.runMainCli<Limits & { hits: unknown[] }>('main', [...retries, '--compact']);
+    assertLimits(short, false, false);
+    assert.deepEqual(short.hits, hits.map(({ session_ref, event_ref, snippet, truncated }) =>
+      ({ session_ref, event_ref, snippet, truncated })));
   } finally {
     await h.close();
   }
@@ -1152,9 +1233,10 @@ test('warm limit=1 CLI queries read 0 historical raw events and input event budg
 
     try {
       const firstCatchup = await h.runMainCli('goal-warm-main', [
-        'session', 'search', 'alpha', '--query', 'UniqueWarmWatermarkNeedle_187', '--execute',
+        'session', 'search', 'alpha', '--query', 'UniqueWarmWatermarkNeedle_187', '--execute', '--compact',
       ]);
       assert.equal(firstCatchup.receipt.result_count, 0);
+      assertLimits(firstCatchup.receipt, true, false);
       assert.equal(firstCatchup.receipt.reason_code, 'budget_truncated');
       assert.equal(firstCatchup.receipt.coverage_state, 'partial');
       assert.equal(firstCatchup.receipt.status, 'degraded');
@@ -1174,6 +1256,7 @@ test('warm limit=1 CLI queries read 0 historical raw events and input event budg
         '--execute',
       ]);
       assert.equal(warmCliSearch.receipt.status, 'completed');
+      assertLimits(warmCliSearch.receipt, false, false);
       assert.equal(warmCliSearch.context.hits?.length, 1);
       assert.equal(warmCliSearch.context.hits?.[0]?.turn_id, 'turn-187');
       assert.equal(listEventsCalls.length, 1);
@@ -1193,6 +1276,7 @@ test('warm limit=1 CLI queries read 0 historical raw events and input event budg
       listEventsCalls.length = 0;
       const warmCliTimeline = await h.runMainCli('goal-warm-main', ['session', 'timeline', 'alpha', '--limit', '1', '--execute']);
       assert.equal(warmCliTimeline.context.timeline?.length, 1);
+      assertLimits(warmCliTimeline.receipt, false, true);
       assert.equal(warmCliTimeline.context.timeline?.[0]?.turn_id, 'turn-240');
       assert.equal(listEventsCalls[0]!.returned, 0);
 
@@ -1237,7 +1321,7 @@ test('warm limit=1 CLI queries read 0 historical raw events and input event budg
       assert.equal(listEventsCalls[0]!.returned, 16);
       assert.equal(partialRes.receipt.status, 'degraded');
       assert.equal(partialRes.receipt.coverage_state, 'partial');
-      assert.equal(partialRes.receipt.truncated, true);
+      assertLimits(partialRes.receipt, true, true);
     } finally {
       h.store.listEvents = origListEvents;
     }
@@ -1318,7 +1402,7 @@ test('high-frequency search keeps the newest failure ahead of earlier passed mes
     assert.equal(res.context.hits?.[0]?.turn_id, newestUuidTurnId);
     assert.match(res.context.hits?.[0]?.snippet ?? '', /LatestZeroPrefixUuidFailure/);
     assert.equal(res.receipt.coverage_state, 'partial');
-    assert.equal(res.receipt.truncated, true);
+    assertLimits(res.receipt, true, true);
   } finally {
     await h.close();
   }
