@@ -1382,6 +1382,35 @@ def test_qualify_release_commit_clean_durations_and_resume_seed_merge(tmp_path: 
     assert qualify(resumed_out, "--resume") == [True, False]
 
 
+def test_release_resume_preserves_partition_when_throttling_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import qualify_release_commit as runner
+
+    monkeypatch.setattr(runner, "default_pytest_parallelism", lambda: 4)
+    repo = _clean_release_repo(tmp_path, {
+        "test_cases.py": "import pytest\n@pytest.mark.parametrize('n', range(8))\ndef test_case(n): assert n >= 0\n",
+    })
+    out = tmp_path / "out"
+    summary = out / "pytest-shards-process-summary.json"
+
+    def run(*flags: str) -> list[bool]:
+        assert runner.main(["--repo-root", str(repo), "--output-dir", str(out), *flags]) == 0
+        result = json.loads(summary.read_bytes())
+        assert result["passed"] and result["summary"]["passed_count"] == 8
+        return [row["resumed"] for row in result["shards"]]
+
+    assert run("--max-workers", "2") == [False, False]
+    summary.unlink()
+    (out / "pytest-shard-1-process-summary.json").write_text("{")
+    assert run("--max-workers", "1") == [False, True]
+    assert run() == [True, True]
+    assert run("--shards", "1") == [False]
+    assert run("--max-workers", "2", "--no-resume") == [False, False]
+    _git(repo, "commit", "--allow-empty", "-m", "freeze again")
+    assert run("--max-workers", "1") == [False]
+
+
 def test_release_resume_preserves_unseeded_measurements_and_repairs_only_damaged_shards(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
