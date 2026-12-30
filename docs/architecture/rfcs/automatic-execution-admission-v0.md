@@ -308,3 +308,86 @@ invocation-local trust bypass only in this disposable test. This qualifies the
 runtime hook mechanism, **not** the App timer-to-hook path, installed hook trust,
 reconnect/resume, or reliable automatic/manual classification. No production
 hook was installed. A raw prompt marker is not an authenticated trigger identity.
+
+### Provider-capacity pre-wake investigation — 2026-12-30 (proposed follow-up)
+
+A subscription limit is not the Core Goal budget or the owner minimum interval.
+The failure is user-visible even when Core spends nothing: a native App timer
+can append a heartbeat and encounter an exhausted plan before the bootstrap
+ever runs. Repeating that turn is not a useful retry. Notification filtering,
+a larger context, and a guard inside the prompt are not pre-wake admission.
+
+**Evidence and existing owners (baseline `4476c4318b`).**
+
+- A disposable Codex CLI `0.180.0-alpha.5.1` app-server successfully answered
+  `account/rateLimits/read` after initialization: the selected Codex bucket
+  contained a usage window with both used percent and reset time. No
+  `turn/start` was sent; no credential, account identifier, or allowance value
+  is needed in the public evidence. The generated experimental protocol also
+  contains `account/rateLimits/updated` notifications and `turn/start`, but no
+  automation management request. This establishes a quota observation path,
+  not a native timer interception or notification-delivery guarantee.
+- The optional Codex provider-routing package already implements
+  `app_server_usage` and the typed `native_policy.account` interpretation
+  (selected product bucket, reset, freshness and credits).
+  The Workbench Codex adapter also exposes `fetchQuota` through
+  `account/rateLimits/read`; its existing `QuotaResume` groups due watches,
+  rechecks fresh capacity, and resumes a parked turn. Its Antigravity, Claude
+  and other adapters can expose the same quota capability where supported.
+  Managed Goal continuation already observes post-failure executor cooldown.
+  Do not implement a third subscription observer or a second retry ledger.
+- The native Codex App activation contract requires its host's
+  `automation_update` tool and declares that CLI cannot directly mutate the
+  timer. The bounded `loopx-apply-rrule` repair fallback is deliberately not
+  the routine path. A prompt-submit hook can be investigated as a mitigation
+  but must not be advertised as preventing an App-created heartbeat message.
+
+**Recommended boundary.** First qualify an opt-in LoopX-controlled scheduler
+using its existing managed Turn dispatcher and the exact bound host/account
+quota observation, with no additional model calls and no new daemon. Reuse
+the existing quota-capable adapter/observer, retry receipt identity and
+temporal admission owner. A provider observation is availability evidence,
+not an execution grant or a Core quota debit. This is proposed, not a
+modification of accepted M1–M4 policy.
+
+The dispatcher checks capacity *before* reserving a new automatic invocation
+or writing a model-facing message. Known exhaustion parks only the affected
+executor/plan/model scope until the last binding window resets, or a newer
+authoritative observation proves recovery. Coalesce ticks and retain the
+original pending work identity; expose one wait transition and one recovery
+transition rather than appending messages each tick. Recheck after a reset
+(no assumption that reset means allowance), including early resets, and
+use bounded, cheap read-only probing when reset time is absent. A stale or
+unavailable observation is unknown, not new allowance or exhaustion. For
+a previously verified exhausted scope, retain a bounded hold until
+fresh evidence permits recovery; manual owner intent and already-admitted
+settlement retain their existing contracts. No silent account/model change,
+credit purchase, or bypass of explicit permission, interval, budget or claim.
+Other harnesses adopt only the adapter capability with actual evidence;
+unsupported hosts retain their current behavior and disclose the limitation.
+
+**Exit tests for product delivery (not passed by this investigation):**
+
+- On the actual controlled entrypoint, simulate ten three-minute timer ticks
+  with a fresh exhausted Codex window; count **zero** host invocations,
+  **zero** new model-visible heartbeat messages, no duplicate spend, and exactly
+  one durable wait transition. Restart, concurrent ticks and a second Goal
+  using the same bound account must not reopen the fence.
+- Supply a newer positive capacity observation (including one before the
+  previously reported reset); verify exactly one admitted continuation per
+  eligible pending work identity (assuming other gates pass) and normal settlement. Test two binding windows,
+  unknown reset, stale/failed observations, account/model changes and a
+  peer on another account. No model invocation should result from mere polling.
+- For native Codex App, either qualify a supported pre-dispatch host seam
+  that suppresses messages as well as provider requests, or explicitly
+  transfer only selected LoopX-owned lanes through a user-authorized
+  timer pause/readback to the existing managed launcher; never run both
+  owners simultaneously. Test an isolated native App timer, restart and
+  rollback with no live-provider generation before promotion. If no supported
+  seam or migration exists, report native App as unqualified; align with
+  the host maintainers instead of patching private scheduler storage.
+
+A focused transport regression pins the read-only Codex source with synthetic
+RPC responses. This PR records the qualified observation and the dispatch
+proposal; it does not change runtime behavior, pause installed automations,
+or claim the native App heartbeat defect has been fixed.
