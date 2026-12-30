@@ -73,9 +73,10 @@ def is_progress_signal_run(run: dict[str, Any]) -> bool:
     return bool(classification and classification not in {"quota_slot_spent", "quota_slot_voided", "state_refreshed"})
 
 
-def blank_usage_goal(goal_id: str) -> dict[str, Any]:
+def _blank_usage_totals(precise_cost: bool) -> dict[str, Any]:
+    # Keep decimal measurements until the wire boundary for admission.
+    zero_cost = Decimal(0) if precise_cost else 0.0
     return {
-        "goal_id": goal_id,
         "runs_24h": 0,
         "runs_7d": 0,
         "quota_spend_slots_24h": 0,
@@ -84,18 +85,21 @@ def blank_usage_goal(goal_id: str) -> dict[str, Any]:
         "automation_run_count_7d": 0,
         "progress_signal_run_count_24h": 0,
         "progress_signal_run_count_7d": 0,
-        "project_share_24h": 0.0,
         "input_tokens_24h": 0,
         "input_tokens_7d": 0,
         "output_tokens_24h": 0,
         "output_tokens_7d": 0,
         "cache_tokens_24h": 0,
         "cache_tokens_7d": 0,
-        "cost_usd_24h": 0.0,
-        "cost_usd_7d": 0.0,
+        "cost_usd_24h": zero_cost,
+        "cost_usd_7d": zero_cost,
         "duration_ms_24h": 0,
         "duration_ms_7d": 0,
     }
+
+
+def blank_usage_goal(goal_id: str, *, precise_cost: bool = False) -> dict[str, Any]:
+    return {"goal_id": goal_id, **_blank_usage_totals(precise_cost), "project_share_24h": 0.0}
 
 
 def _accumulate_usage(
@@ -103,8 +107,6 @@ def _accumulate_usage(
     sample: UsageSample,
     suffix: str,
     observed_metrics: set[str],
-    *,
-    precise_cost: bool = False,
 ) -> None:
     bucket[f"input_tokens_{suffix}"] = (
         int(bucket.get(f"input_tokens_{suffix}") or 0) + sample.input_tokens
@@ -121,12 +123,12 @@ def _accumulate_usage(
         observed_metrics.add(f"cache_tokens_{suffix}")
     if sample.cost_usd is not None:
         key = f"cost_usd_{suffix}"
-        if precise_cost:
-            # Sum decimal measurements before converting once to the wire number.
-            # Dropping display rounding alone would expose drift such as 0.1 + 0.2.
-            accumulated_cost = (bucket.get(key) or 0) + Decimal(str(sample.cost_usd))
-        else:
-            accumulated_cost = float(bucket.get(key) or 0.0) + sample.cost_usd
+        previous = bucket.get(key)
+        accumulated_cost = (
+            previous + Decimal(str(sample.cost_usd))
+            if isinstance(previous, Decimal)
+            else float(previous or 0.0) + sample.cost_usd
+        )
         if not math.isfinite(accumulated_cost):
             raise UsageRowError(f"usage summary {key} must be finite")
         bucket[key] = accumulated_cost
@@ -184,32 +186,18 @@ def build_usage_summary(
     current = now_utc() if now is None else now
     cutoff_24h = current - timedelta(hours=24)
     cutoff_7d = current - timedelta(days=7)
-    totals = {
-        "runs_24h": 0,
-        "runs_7d": 0,
-        "quota_spend_slots_24h": 0,
-        "quota_spend_slots_7d": 0,
-        "automation_run_count_24h": 0,
-        "automation_run_count_7d": 0,
-        "progress_signal_run_count_24h": 0,
-        "progress_signal_run_count_7d": 0,
-        "input_tokens_24h": 0,
-        "input_tokens_7d": 0,
-        "output_tokens_24h": 0,
-        "output_tokens_7d": 0,
-        "cache_tokens_24h": 0,
-        "cache_tokens_7d": 0,
-        "cost_usd_24h": 0.0,
-        "cost_usd_7d": 0.0,
-        "duration_ms_24h": 0,
-        "duration_ms_7d": 0,
-    }
+    totals = _blank_usage_totals(precise_cost)
     goals: dict[str, dict[str, Any]] = {}
     observed_usage_metrics: set[str] = set()
     goal_usage_metrics: dict[str, set[str]] = {}
     slot_contributions_24h: list[SlotContribution] = []
     slot_contributions_7d: list[SlotContribution] = []
     sample_count = 0
+
+    def goal_bucket(goal_id: str) -> dict[str, Any]:
+        if goal_id not in goals:
+            goals[goal_id] = blank_usage_goal(goal_id, precise_cost=precise_cost)
+        return goals[goal_id]
 
     for run in history.get("runs") or []:
         if not isinstance(run, dict):
@@ -225,13 +213,13 @@ def build_usage_summary(
                 goal_id=str(run.get("goal_id") or "") or None,
             )
             if unreadable:
-                goal = goals.setdefault(goal_id, blank_usage_goal(goal_id))
+                goal = goal_bucket(goal_id)
                 for window in ("7d", "24h"):
                     key = f"unreadable_event_count_{window}"
                     totals[key] = totals.get(key, 0) + unreadable
                     goal[key] = goal.get(key, 0) + unreadable
             continue
-        goal = goals.setdefault(goal_id, blank_usage_goal(goal_id))
+        goal = goal_bucket(goal_id)
         slot_contribution, unreadable_reason = quota_slot_observation(
             run,
             runs_dir=_usage_runs_dir(runtime_root, str(run.get("goal_id") or "")),
@@ -262,8 +250,8 @@ def build_usage_summary(
                 totals["progress_signal_run_count_7d"] += 1
                 goal["progress_signal_run_count_7d"] += 1
             if usage_sample is not None:
-                _accumulate_usage(totals, usage_sample, "7d", observed_usage_metrics, precise_cost=precise_cost)
-                _accumulate_usage(goal, usage_sample, "7d", goal_metrics, precise_cost=precise_cost)
+                _accumulate_usage(totals, usage_sample, "7d", observed_usage_metrics)
+                _accumulate_usage(goal, usage_sample, "7d", goal_metrics)
         if generated_at >= cutoff_24h:
             totals["runs_24h"] += 1
             goal["runs_24h"] += 1
@@ -280,8 +268,8 @@ def build_usage_summary(
                 totals["progress_signal_run_count_24h"] += 1
                 goal["progress_signal_run_count_24h"] += 1
             if usage_sample is not None:
-                _accumulate_usage(totals, usage_sample, "24h", observed_usage_metrics, precise_cost=precise_cost)
-                _accumulate_usage(goal, usage_sample, "24h", goal_metrics, precise_cost=precise_cost)
+                _accumulate_usage(totals, usage_sample, "24h", observed_usage_metrics)
+                _accumulate_usage(goal, usage_sample, "24h", goal_metrics)
 
     goal_slots_24h, total_slots_24h = _goal_quota_spend_slots(slot_contributions_24h)
     goal_slots_7d, total_slots_7d = _goal_quota_spend_slots(slot_contributions_7d)
