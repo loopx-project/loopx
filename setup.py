@@ -15,7 +15,7 @@ def verify_frontend():
     root = Path(__file__).parent
     # Same reason as scripts/chat_bundle.py: the contract delegates its digest shape to
     # the shared owner, and a source distribution is verified before LoopX is installed.
-    if str(root) not in sys.path:
+    if not sys.path or sys.path[0] != str(root):
         sys.path.insert(0, str(root))
     spec = importlib.util.spec_from_file_location(
         "chat_bundle_contract", root / "loopx/presentation/chat_bundle.py"
