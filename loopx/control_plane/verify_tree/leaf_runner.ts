@@ -99,7 +99,7 @@ function pathsOverlap(dirA: string, dirB: string): boolean {
   return false;
 }
 
-function assertNoSymlinkChain(rootDir: string, relPath: string): string {
+export function assertNoSymlinkChain(rootDir: string, relPath: string): string {
   let cursor = rootDir;
   for (const segment of relPath.split("/")) {
     cursor = path.join(cursor, segment);
