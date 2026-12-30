@@ -850,6 +850,14 @@ def test_run_tree_requires_same_measurement_files_in_both_arms(acceptance_goal):
                    "--agent-id", "agent-a", "--expected-provider-revision", boot["provider_revision"],
                    "--operation-id", op, "--execute")
 
+    # Inspect can add setup guidance absent from the bootstrap receipt.
+    # Compare the complete readback before and after every refused run.
+    code, initial = cli("inspect")
+    assert code == 0 and initial["provider_revision"] == boot["provider_revision"]
+    original = initial["goal_acceptance_contract"]["acceptance_tree"]
+    assert original["digest"] == boot["goal_acceptance_contract"]["acceptance_tree"]["digest"]
+    assert original["metrics"][0]["validation_files"] == pins
+
     # Matching programs in both arms can still differ from the pinned evaluator.
     for op, roots, name, value, reason in [
         ("baseline", (baseline,), "scale", "20", "declared baseline"),
@@ -863,7 +871,7 @@ def test_run_tree_requires_same_measurement_files_in_both_arms(acceptance_goal):
         assert reason in drift["error"], drift
         current = cli("inspect")[1]
         assert current["provider_revision"] == boot["provider_revision"]
-        assert current["goal_acceptance_contract"]["acceptance_tree"] == boot["goal_acceptance_contract"]["acceptance_tree"]
+        assert current["goal_acceptance_contract"]["acceptance_tree"] == original
         for root in roots:
             (root / name).write_text(files[name])
     code, accepted = run("unchanged")
