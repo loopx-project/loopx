@@ -205,8 +205,51 @@ def test_mistyped_choice_names_the_closest_match_without_listing_every_command(
     assert "invalid choice" in result.stderr and suggestion in result.stderr
     # Neither the top-level command list nor a multi-kilobyte option list
     # is repeated for one mistyped word.
+    assert "Actions:" not in result.stderr and "Related commands:" not in result.stderr
     assert "bootstrap-command-pack" not in result.stderr
     assert len(result.stderr) < 1000, result.stderr
+
+
+@pytest.mark.parametrize("module", ["loopx.entrypoint", "loopx.cli"])
+@pytest.mark.parametrize(
+    ("argv", "expected", "unrelated", "suffix"),
+    [
+        (["goal", "show"], ["goal-acceptance", "goal-direction"], "configure-goal", "commands --registered"),
+        (["todo", "show"], ["list", "receipt", "supersede"], "--validation-command", "todo --help"),
+    ],
+)
+def test_unknown_family_or_action_exposes_local_choices_without_dispatch(
+    tmp_path: Path, module: str, argv: list[str], expected: list[str], unrelated: str, suffix: str,
+) -> None:
+    registry = tmp_path / "missing.json"
+    result = run_cli_main(module, [
+        "--format", "json", "--registry", str(registry), *argv,
+    ], environment={"LOOPX_USAGE_PING": "0"})
+    assert result.returncode == 2 and result.stdout == ""
+    assert not registry.exists()
+    error = result.stderr
+    assert "invalid choice" in error and _extract_see_hint(error).endswith(suffix)
+    assert all(re.search(rf"(?<![\w-]){name}(?![\w-])", error) for name in expected), error
+    assert unrelated not in error and len(error.encode()) < 1000
+
+
+def test_choice_index_never_expands_an_unrelated_enum_or_a_large_family(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from loopx.cli_runtime import build_cli_parser
+
+    parser, sub = build_cli_parser()
+    names = [f"demo-command-{number:02}" for number in range(20)]
+    for name in names:
+        sub.add_parser(name)
+    parser.add_argument("--sample", choices=names)
+    for argv in (["demo"], ["--sample", "demo"]):
+        with pytest.raises(SystemExit) as exc:
+            parser.parse_args(argv)
+        assert exc.value.code == 2
+        error = capsys.readouterr().err
+        assert "invalid choice" in error
+        assert "Related commands" not in error and "Actions:" not in error
 
 
 _MODULE_HINT_CASES = [
@@ -1851,6 +1894,9 @@ def test_split_unknown_command_keeps_full_diagnostic_without_importing_providers
 
     with monkeypatch.context() as blocked:
         blocked.setitem(sys.modules, "loopx.cli", None)
+        assert parsed_exit(cli_runtime.main, ["goal", "show"]) == parsed_exit(
+            parser.parse_args, ["goal", "show"],
+        )
         for prefix in ([], ["--format=json"], ["--format", "bad"]):
             argv = [*prefix, "no-such-command", "--help"]
             assert parsed_exit(cli_runtime.main, argv) == parsed_exit(parser.parse_args, argv)

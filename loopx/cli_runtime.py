@@ -111,9 +111,10 @@ _CORE_BACKUP_COMMANDS = frozenset({"backup-state", "configuration-backup"})
 
 
 # Above this many choices an invalid-choice error names the closest match
-# instead of repeating every choice. The root command set points at
-# `commands --registered`; other large sets stay in that command's --help.
+# instead of repeating every choice. Without a close match, show a bounded
+# command family or an indexed action list alongside the full lookup.
 _INLINE_CHOICE_LIMIT = 12
+_INLINE_INDEX_BYTES = 160
 # A usage line longer than this (24 of 470 parsers; `todo` and `quota` exceed
 # 4 KB) is replaced in error output by a pointer to the command's --help.
 _ERROR_USAGE_LIMIT = 1000
@@ -183,10 +184,25 @@ class LoopXArgumentParser(argparse.ArgumentParser):
         if not names:
             detail = f"see: {self._hint_prog()} --help"
         elif len(names) > _INLINE_CHOICE_LIMIT:
-            if getattr(action, "_loopx_root_commands", False):
-                detail = f"{len(names)} choices; see: {self._hint_prog()} commands --registered"
-            else:
-                detail = f"{len(names)} choices; see: {self._hint_prog()} --help"
+            root = getattr(action, "_loopx_root_commands", False)
+            lookup = "commands --registered" if root else "--help"
+            detail = f"{len(names)} choices; see: {self._hint_prog()} {lookup}"
+            if not close:
+                # Use the current parser's registrations, never aliases or a
+                # guessed operation. Other enums keep the compact diagnostic.
+                help_action = self._option_string_actions.get("--help")
+                index = ""
+                if root and value:
+                    family = sorted(name for name in names if name.startswith(f"{value}-"))
+                    if family:
+                        index = "Related commands: " + " ".join(family)
+                elif (
+                    getattr(help_action, "show_index", False)
+                    and action.dest == getattr(help_action, "command_dest", None)
+                ):
+                    index = "Actions: " + " ".join(names)
+                if index and len(index.encode()) <= _INLINE_INDEX_BYTES:
+                    detail = f"{index}; {detail}"
         else:
             detail = f"choose from {', '.join(map(repr, names))}"
         suggestion = f"; did you mean {' or '.join(map(repr, close))}?" if close else ""
