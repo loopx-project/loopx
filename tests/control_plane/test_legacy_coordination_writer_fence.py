@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -155,7 +156,7 @@ def test_present_fence_delegates_to_typescript_and_blocks(
     # The adapter renders the operator remediation from the guard's data and
     # keeps the complete check result under its contract name.
     assert str(exc_info.value) == (
-        "legacy coordination writer is fenced; use the promoted canonical authority "
+        "legacy coordination writer is fenced; verify the canonical authority "
         "(file_v0) for goal goal-a; fence fence-a; the primary record was not changed"
     )
     assert exc_info.value.payload == {"write_check": blocked}
@@ -166,7 +167,7 @@ _RENDER_CASES: list[tuple[str, dict[str, object], str]] = [
         "blocked_file_v0",
         {"status": "blocked", "reason_code": "legacy_coordination_writer_fenced",
          "authority_mode": "file_v0", "fence_id": "legacy-writer-fence:goal-a:state-1"},
-        "legacy coordination writer is fenced; use the promoted canonical authority "
+        "legacy coordination writer is fenced; verify the canonical authority "
         "(file_v0) for goal goal-a; fence legacy-writer-fence:goal-a:state-1; "
         "the primary record was not changed",
     ),
@@ -174,20 +175,20 @@ _RENDER_CASES: list[tuple[str, dict[str, object], str]] = [
         "blocked_opaque_profile",
         {"status": "blocked", "reason_code": "legacy_coordination_writer_fenced",
          "authority_mode": "profile-x", "fence_id": "fence-b"},
-        "legacy coordination writer is fenced; use the promoted canonical authority "
+        "legacy coordination writer is fenced; verify the canonical authority "
         "(profile-x) for goal goal-a; fence fence-b; the primary record was not changed",
     ),
     (
         "blocked_single_pass_substitution",
         {"status": "blocked", "reason_code": "legacy_coordination_writer_fenced",
          "authority_mode": "file_v0", "fence_id": "fence $&{goal_id}"},
-        "legacy coordination writer is fenced; use the promoted canonical authority "
+        "legacy coordination writer is fenced; verify the canonical authority "
         "(file_v0) for goal goal-a; fence fence $&{goal_id}; the primary record was not changed",
     ),
     (
         "blocked_without_binding_facts",
         {"status": "blocked", "reason_code": "legacy_coordination_writer_fenced"},
-        "legacy coordination writer is fenced; use the promoted canonical authority "
+        "legacy coordination writer is fenced; verify the canonical authority "
         "(unknown_fail_closed) for goal goal-a; fence unknown; the primary record was not changed",
     ),
     (
@@ -279,3 +280,96 @@ def test_goal_todo_add_uses_provider_at_override_root_when_promoted(
     assert isinstance(params, dict)
     assert params["runtime_root"] == str(runtime_override.resolve())
     assert state.read_text(encoding="utf-8") == state_before
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("origin", ["creation", "cold"])
+def test_original_authority_after_reopen(
+    tmp_path, monkeypatch, provider, origin, shared_module_sqlite_runtime,
+):
+    from canonical_authority_fixture import run_json_cli_inprocess
+    from test_cold_source_import_cli import workspace
+
+    project, runtime = tmp_path / "project", tmp_path / "runtime"
+    registry = project / ".loopx/registry.json"
+    if origin == "creation":
+        project.mkdir()
+        config = runtime / "machine/configuration.json"
+        config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({"schema_version": "loopx_machine_configuration_v0",
+            "namespaces": {"goal_storage": {"schema_version": "loopx_goal_storage_defaults_v1",
+                "new_goal_provider": provider, "canonical_creation": True, "new_goal_handoff_mode": "hard_lease"}}}))
+        rc, created = run_json_cli_inprocess(
+            "bootstrap", "--project", str(project), "--goal-id", "cold",
+            "--objective", "Keep the original authority", "--no-global-sync",
+            registry_path=registry, runtime_root=runtime,
+        )
+        assert rc == 0 and created["storage_selection"]["provider"] == provider
+    else:
+        cli, state, backup, _, _, _, _ = workspace(tmp_path, monkeypatch)
+        plan = cli("prepare-import", "--backup-manifest", backup["manifest_path"],
+                   "--provider", provider, "--target-handoff-mode", "hard_lease")["cold_import"]
+        args = ["--plan-sha256", plan["plan_sha256"], "--execute"]
+        assert cli("apply-import", "--writers-stopped", *args)["cold_import"]["status"] == "applied"
+        state.unlink()
+
+    fence = legacy_coordination_writer_fence_path(runtime_root=runtime, goal_id="cold")
+    original = fence.read_bytes()
+    other = tmp_path / "other"
+    other.mkdir()
+    observations = []
+    modes = {"file_v0": "(some 0)", "sqlite_v0": "(some 1)", "unknown_fail_closed": "none"}
+
+    def observe(*, bound=True, conflict=False):
+        before = fence.read_bytes(), registry.read_bytes()
+        rc, reply = run_json_cli_inprocess(
+            "connect", "--goal-id", "cold", "--project", str(other),
+            "--state-file", str(other / "state.md"), "--objective", "Probe the old writer",
+            "--no-global-sync", registry_path=other / "registry.json", runtime_root=runtime,
+        )
+        assert rc != 0 and reply["error_code"] == "legacy_coordination_writer_fenced", reply
+        check = reply["write_check"]
+        assert check["fence_id"] == json.loads(original)["fence_id"]
+        expected = f"{provider}_v0" if bound and not conflict else "unknown_fail_closed"
+        assert check["status"] == "blocked" and check["authority_mode"] == expected
+        assert f"({expected})" in reply["error"]
+        assert not (other / "state.md").exists()
+        assert before == (fence.read_bytes(), registry.read_bytes())
+        source = int(provider == "sqlite")
+        blocked = check["status"] == "blocked"
+        observations.append(
+            f"example : accepts ⟨{source}, {str(bound).lower()}, {str(conflict).lower()}⟩ "
+            f"{str(blocked).lower()} {modes[check['authority_mode']]} := by decide"
+        )
+
+    observe()
+    if origin == "creation":
+        value = json.loads(original)
+        fence.write_text(json.dumps({**value, "creation_completed": False}))
+        observe(bound=False)
+        fence.write_text(json.dumps({**value, "creation_identity_sha256": "a" * 64}))
+        observe(bound=False)
+        fence.write_bytes(original)
+    else:
+        carrier = Path(plan["plan_path"])
+        marker = Path(str(carrier) + ".completed.json")
+        marker.write_text("{}")
+        observe(conflict=True)
+        marker.unlink()
+        observe()  # A durable commit can precede this auxiliary file.
+        assert not marker.exists()
+        saved = carrier.read_bytes()
+        carrier.unlink()
+        observe(bound=False)
+        assert not carrier.exists()
+        carrier.write_bytes(saved)
+        replay = cli("recover-import", *args)["cold_import"]
+        assert replay["status"] == "replayed" and replay["cursor"] == "1"
+        assert replay["execution_authority_granted"] is False
+    observe()
+    if os.environ.get("LOOPX_TEST_NATIVE_LEAN") == "1":
+        model = (REPO / "regression/WriterFence.lean").read_text(encoding="utf-8")
+        subprocess.run(
+            ["lean", "-DwarningAsError=true", "--stdin"], check=True, text=True,
+            input=model + "\nopen WriterFence\n" + "\n".join(observations), timeout=60,
+        )

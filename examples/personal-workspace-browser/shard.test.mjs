@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
-import {selectScenarioShard} from "./shard.mjs";
+import {fixtureHosted, selectScenarioShard} from "./shard.mjs";
 import {requireBackendReadback, scenarioCatalog} from "../personal-workspace-browser-smoke.mjs";
 import {fetchWorkspaceBackend} from "./scenario-context.mjs";
 test("shards cover each current and newly appended scenario exactly once", () => {
@@ -17,6 +17,33 @@ test("invalid partitions fail before running a partial acceptance", () => {
   for (const shard of ["", "0/3", "4/3", "1/0", "1/4", "1/NaN", "1/2/3"]) {
     assert.throws(() => selectScenarioShard([1,2,3], shard));
   }
+});
+
+test("only the paired bundle omits journeys that serve their own compiled pages", () => {
+  // Independent inventory of journeys verified against their own HTTP servers.
+  const once = new Set([
+    "research-real-benchmark", "research-source-recovery", "research-measurements",
+    "research-tool-context", "research-turn-costs", "research-native-reading",
+    "research-finding-reader", "research-route-reading", "research-display-language",
+    "managed-agent-sessions",
+  ]);
+  const catalog = [...scenarioCatalog, {id: "new-journey"}];
+  const omitted = [];
+  for (const index of [1, 2, 3]) {
+    const shard = `${index}/3`;
+    const full = catalog.filter((_, offset) => offset % 3 === index - 1);
+    assert.deepEqual(selectScenarioShard(catalog, shard), full, "Dashboard and release keep every journey");
+    const paired = selectScenarioShard(catalog, shard, {pairedBundle: true});
+    assert.deepEqual(paired, full.filter(row => !once.has(row.id)));
+    omitted.push(...full.filter(row => !paired.includes(row)).map(row => row.id));
+  }
+  assert.deepEqual(omitted.sort(), [...once].sort());
+});
+
+test("a fixture-hosted journey cannot silently start depending on the lane URL", async () => {
+  const scenario = fixtureHosted({id: "fixture", requiresBackendReadback: true, async run({url}) { return url; }});
+  await assert.rejects(scenario.run({browser: {}, url: "http://localhost/"}), /fixture.*URL/);
+  assert.throws(() => requireBackendReadback(scenario, {}), /Required backend readback/);
 });
 
 test("a required backend journey cannot qualify from an early return", () => {
@@ -78,4 +105,31 @@ test("write requests and arbitrary diagnostic prose never authorize a retry", as
   const fixture = proxyFixture("GET", [error]);
   await assert.rejects(fetchWorkspaceBackend(fixture.route, "http://127.0.0.1:9123"), observed => observed === error);
   assert.equal(fixture.calls.length, 1);
+});
+
+test("paired research history keeps the selected app and runs its own compiled readers once", async () => {
+  const history = scenarioCatalog.find(row => row.id === "research-history");
+  const browser = {};
+  for (const mode of [
+    {url: "http://localhost/", collectCoverage: true, pairedBundle: false},
+    {url: "http://localhost/chat/", collectCoverage: false, pairedBundle: true},
+    {url: "http://localhost/chat/", collectCoverage: false}, // standalone or release
+  ]) {
+    const visits = [];
+    const result = {coverageEntries: []};
+    const scenario = {
+      ...history,
+      async readCapturedHistory(actual) {
+        assert.equal(actual, browser);
+        visits.push("captured");
+      },
+      async readWorkspaceHistory(actual) {
+        assert.deepEqual(actual, {browser, url: mode.url, collectCoverage: mode.collectCoverage});
+        visits.push("workspace");
+        return result;
+      },
+    };
+    assert.equal(await scenario.run({browser, ...mode}), result);
+    assert.deepEqual(visits, mode.pairedBundle ? ["workspace"] : ["captured", "workspace"]);
+  }
 });

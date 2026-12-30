@@ -17,6 +17,7 @@ from coverage import CoverageData
 
 WORKFLOW_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = (WORKFLOW_ROOT / ".github/workflows/python-tests.yml").read_text(encoding="utf-8")
+JOBS = yaml.safe_load(WORKFLOW)["jobs"]
 
 
 @pytest.mark.parametrize("provider", ["loopx-memt-turn"])
@@ -79,7 +80,7 @@ def test_dashboard_acceptance_and_kernel_checks_run_independently() -> None:
     assert "merge-dashboard-coverage.mjs" in coverage
     assert "name: dashboard-coverage\n" in coverage
 
-    assert "if: always() && needs.changes.outputs.core_tests == 'true'" in aggregate
+    assert "always() && needs.changes.outputs.core_tests == 'true'" in JOBS["checks"]["if"]
     assert "NEEDS_JSON: ${{ toJSON(needs) }}" in aggregate
     assert "scripts/ci/review_gate.py verify-core" in aggregate
     assert (
@@ -165,9 +166,8 @@ def test_minimum_node_lane_exercises_sqlite_without_a_skip_list() -> None:
 @pytest.mark.parametrize("result", ["success", "failure", "cancelled", "skipped", ""])
 def test_stage2c_gate_requires_all_lanes(result: str) -> None:
     gate = WORKFLOW.split("  stage2c-correctness-e2e:", 1)[1].split("  windows-powershell:", 1)[0]
-    assert "if: always()" in gate
-    assert "needs: [changes, stage2c-suite]" in gate
-    assert "if: always() && needs.changes.outputs.stage2c_tests == 'true'" in gate
+    assert JOBS["stage2c-correctness-e2e"]["needs"] == ["changes", "stage2c-suite"]
+    assert "always() && needs.changes.outputs.stage2c_tests == 'true'" in JOBS["stage2c-correctness-e2e"]["if"]
     assert "STAGE2C_RESULT: ${{ needs.stage2c-suite.result }}" in gate
     script = gate.split("run: ", 1)[1].strip()
     actual = subprocess.run(
@@ -261,7 +261,7 @@ def test_required_pytest_check_rejects_incomplete_upstream_jobs(
         check=False,
     )
     assert (result.returncode == 0) == (checks == shards == "success")
-    assert "if: always() && needs.changes.outputs.python_tests == 'true'" in WORKFLOW
+    assert "always() && needs.changes.outputs.python_tests == 'true'" in JOBS["pytest"]["if"]
     assert "needs: [changes, checks, test-shard]" in WORKFLOW
 
 
@@ -276,7 +276,7 @@ def test_merge_gate_runs_on_all_prs_and_checks_every_core_aggregate() -> None:
     ) in gate
     assert "NEEDS_JSON: ${{ toJSON(needs) }}" in gate
     assert "run: python scripts/ci/review_gate.py verify" in gate
-    gate_policy = yaml.safe_load(WORKFLOW)["jobs"]["merge-gate"]
+    gate_policy = JOBS["merge-gate"]
     assert "continue-on-error" not in gate_policy
     # Only the read-only diagnostic report may fail independently. Checkout,
     # setup and the qualification verdict must still fail the required check.
@@ -290,7 +290,7 @@ def test_merge_gate_runs_on_all_prs_and_checks_every_core_aggregate() -> None:
                 "needs: [changes, kernel-static-checks, kernel-contracts, typescript-coverage, "
                 "dashboard-acceptance, chat-bundle-browser]"
             ) in job
-            assert "if: always() && needs.changes.outputs.core_tests == 'true'" in job
+            assert "always() && needs.changes.outputs.core_tests == 'true'" in JOBS["checks"]["if"]
         elif name == "test-shard":
             # One addition over the original admission: the shared duration
             # snapshot, so all six shards split from one input. changes and
@@ -373,7 +373,7 @@ def test_windows_lifecycle_suite_references_existing_tests() -> None:
         path for path in test_paths if not (WORKFLOW_ROOT / path).is_file()
     ] == []
     fixture_step = next(
-        step for step in yaml.safe_load(WORKFLOW)["jobs"]["windows-powershell"]["steps"]
+        step for step in JOBS["windows-powershell"]["steps"]
         if step.get("name") == "Qualify native CLI output fixture and diagnostic boundaries"
     )
     args = shlex.split(fixture_step["run"])
@@ -407,7 +407,7 @@ def test_windows_lane_qualifies_the_host_native_settlement_turn_rendering() -> N
         "the settlement Turn rendering case must stay native Windows only"
     )
 
-    steps = yaml.safe_load(WORKFLOW)["jobs"]["windows-powershell"]["steps"]
+    steps = JOBS["windows-powershell"]["steps"]
     step = next(
         (
             candidate
@@ -638,7 +638,7 @@ def test_shard_names_failed_cases_before_the_remaining_tests_finish(tmp_path: Pa
 
 
 def test_python_shards_use_three_workers_and_preserve_deadline_diagnostics() -> None:
-    shard_job = yaml.safe_load(WORKFLOW)["jobs"]["test-shard"]
+    shard_job = JOBS["test-shard"]
     assert shard_job["timeout-minutes"] == 60
     steps = {step.get("name", f"idx-{idx}"): step for idx, step in enumerate(shard_job["steps"])}
     start_step = shard_job["steps"][0]
@@ -684,13 +684,13 @@ def test_every_shard_must_fetch_the_shared_snapshot() -> None:
     # split by measured cost produces overlapping partitions: duplicated and
     # dropped cases with all six shards exiting 0. The fetch must therefore be
     # a hard requirement, and the producer must always publish an artifact.
-    shard_job = yaml.safe_load(WORKFLOW)["jobs"]["test-shard"]
+    shard_job = JOBS["test-shard"]
     snapshot_step = next(
         step for step in shard_job["steps"]
         if step.get("with", {}).get("name") == "python-durations-baseline"
     )
     assert snapshot_step.get("continue-on-error") is not True
-    snapshot_job = yaml.safe_load(WORKFLOW)["jobs"]["test-durations-snapshot"]
+    snapshot_job = JOBS["test-durations-snapshot"]
     publish = next(
         step for step in snapshot_job["steps"]
         if step.get("with", {}).get("name") == "python-durations-baseline"
@@ -713,8 +713,7 @@ def test_a_shard_rejects_a_snapshot_the_producer_did_not_publish() -> None:
     digest the producer exported, and it has to fail on a missing, empty,
     malformed or non-object snapshot as well.
     """
-    jobs = yaml.safe_load(WORKFLOW)["jobs"]
-    producer = jobs["test-durations-snapshot"]
+    producer = JOBS["test-durations-snapshot"]
     digest_step = next(
         step for step in producer["steps"]
         if step.get("id") == "digest"
@@ -734,7 +733,7 @@ def test_a_shard_rejects_a_snapshot_the_producer_did_not_publish() -> None:
     assert publish["with"]["path"] == ".test_durations"
     assert ".test_durations" in digest_step["run"]
 
-    shard_job = jobs["test-shard"]
+    shard_job = JOBS["test-shard"]
     verify = next(
         step for step in shard_job["steps"]
         if step.get("name") == "Verify the shared snapshot identity"
@@ -772,9 +771,8 @@ def test_the_snapshot_job_does_not_run_without_python_selection() -> None:
     while the matrix is skipped is wasted work, and a matrix that runs while
     the producer is skipped would fail at the download step.
     """
-    jobs = yaml.safe_load(WORKFLOW)["jobs"]
-    producer = jobs["test-durations-snapshot"]
-    shard = jobs["test-shard"]
+    producer = JOBS["test-durations-snapshot"]
+    shard = JOBS["test-shard"]
     assert "needs.changes.outputs.python_tests == 'true'" in producer["if"]
     assert "needs.changes.result == 'success'" in producer["if"]
     assert producer["needs"] == ["changes"]
@@ -793,13 +791,12 @@ def test_the_snapshot_outlives_the_shard_rerun_window() -> None:
     download step, and the only recovery left was a whole new run. The artifact
     has to live at least as long as the shard measurement artifacts it feeds.
     """
-    jobs = yaml.safe_load(WORKFLOW)["jobs"]
     publish = next(
-        step for step in jobs["test-durations-snapshot"]["steps"]
+        step for step in JOBS["test-durations-snapshot"]["steps"]
         if step.get("with", {}).get("name") == "python-durations-baseline"
     )
     shard_measurement = next(
-        step for step in jobs["test-shard"]["steps"]
+        step for step in JOBS["test-shard"]["steps"]
         if step.get("with", {}).get("name", "").startswith("python-durations-shard-")
     )
     retention = int(publish["with"]["retention-days"])
@@ -817,16 +814,15 @@ def test_a_rerun_can_save_its_own_measurement() -> None:
     to overwrite — the rerun reports success while its fresh measurement is
     discarded, so the next run still splits on the failed attempt's weights.
     """
-    jobs = yaml.safe_load(WORKFLOW)["jobs"]
     save = next(
-        step for step in jobs["test-durations-merge"]["steps"]
+        step for step in JOBS["test-durations-merge"]["steps"]
         if str(step.get("uses", "")).startswith("actions/cache/save")
     )
     key = save["with"]["key"]
     assert "github.run_id" in key
     assert "github.run_attempt" in key, f"cache key cannot distinguish attempts: {key}"
     restore = next(
-        step for step in jobs["test-durations-snapshot"]["steps"]
+        step for step in JOBS["test-durations-snapshot"]["steps"]
         if str(step.get("uses", "")).startswith("actions/cache/restore")
     )
     # The save key must stay reachable through the restore prefix, or the
@@ -843,14 +839,13 @@ def test_backend_and_mixed_prs_require_the_browser_qualified_artifact() -> None:
     assert "needs.changes.outputs.core_tests == 'true'" in producer
     aggregate = WORKFLOW.split("  checks:\n", 1)[1].split("    steps:", 1)[0]
     assert "chat-bundle-browser" in aggregate
-    jobs = yaml.safe_load(WORKFLOW)["jobs"]
     for name in ("chat-bundle-browser", "kernel-contracts", "typescript-core", "dashboard-browser", "test-shard", "stage2c-suite", "windows-powershell", "presentation"):
         job = WORKFLOW.split(f"  {name}:\n", 1)[1].split("      - uses: actions/setup-", 1)[0]
         assert "name: chat-bundle-${{ github.sha }}" in job
         # The original admission still holds; test-shard additionally waits for
         # the shared duration snapshot. Checked as a set so the assertion states
         # which dependency was added rather than matching one exact string.
-        needs = jobs[name]["needs"]
+        needs = JOBS[name]["needs"]
         assert {"changes", "chat-bundle"} <= set(needs), f"{name} lost original admission: {needs}"
         extra = set(needs) - {"changes", "chat-bundle"}
         expected = {"test-durations-snapshot"} if name == "test-shard" else set()
@@ -948,10 +943,9 @@ def test_windows_long_path_control_distinguishes_path_limit_from_permission_erro
     import re
     from contextlib import redirect_stdout
 
-    jobs = yaml.safe_load(WORKFLOW)["jobs"]
     step = next(
         entry
-        for entry in jobs["windows-powershell"]["steps"]
+        for entry in JOBS["windows-powershell"]["steps"]
         if entry.get("name") == "Qualify source-scoped research long paths on native Windows"
     )
     match = re.search(r"\$probe = '\n(.*?)\n'", step["run"], re.S)

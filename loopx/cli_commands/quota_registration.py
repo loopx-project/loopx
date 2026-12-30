@@ -259,6 +259,8 @@ def register_quota_command(
              "Enabled supported calls choose private context/capture paths automatically unless overridden. A directory alone never enables it; declarations are not retention proof.")
     quota_parser.add_argument("--delta-delivery", choices=DELTA_DELIVERY_SETTINGS,
         help="Independently disable cross-Turn Delta or use it automatically on supported continuity hosts. Does not disable progressive presentation or grant host continuity.")
+    quota_parser.add_argument("--delta-hook-only", action="store_true",
+        help="For Codex App context-hook, handle session and compaction events without claiming work.")
     context_location = quota_parser.add_mutually_exclusive_group()
     context_location.add_argument("--codex-context-dir",
         help="Opt-in private native Codex lifecycle directory. For context-hook, consume one native hook event on stdin. "

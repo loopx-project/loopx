@@ -70,7 +70,9 @@ def has_open_user_gate_todo(summary: dict[str, Any] | None) -> bool:
     return bool(open_user_gate_todo_items(summary))
 
 
-def has_only_open_user_actions(summary: dict[str, Any] | None) -> bool:
+def has_only_open_user_actions(
+    summary: dict[str, Any] | None, *, require_explicit_rows: bool = False,
+) -> bool:
     """Return whether every open user Todo is an explicit non-gating action."""
 
     if not isinstance(summary, dict) or has_open_user_gate_todo(summary):
@@ -83,7 +85,7 @@ def has_only_open_user_actions(summary: dict[str, Any] | None) -> bool:
     if expected_count <= 0:
         return False
     try:
-        if int(summary.get("user_action_open_count") or 0) == expected_count:
+        if not require_explicit_rows and int(summary.get("user_action_open_count") or 0) == expected_count:
             return True
     except (TypeError, ValueError):
         pass
@@ -99,6 +101,8 @@ def has_only_open_user_actions(summary: dict[str, Any] | None) -> bool:
         for item in rows:
             if not isinstance(item, dict) or item.get("done") is True:
                 continue
+            if require_explicit_rows and item.get("task_class") != TODO_TASK_CLASS_USER_ACTION:
+                return False
             identity = (item.get("todo_id"), item.get("index"), item.get("text"))
             visible[identity] = item
     return len(visible) == expected_count and all(

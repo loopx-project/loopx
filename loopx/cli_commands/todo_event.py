@@ -268,6 +268,12 @@ def append_todo_rollout_event(
         },
         idempotency_fields=idempotency_fields,
     )
+    if turn_instance_id and args.todo_command == "complete" and payload.get("rollout_event_log_error"):
+        payload.update(
+            ok=False, receipt_repair_required=True,
+            error="Could not confirm the Todo receipt. Retry the same Turn completion.",
+        )
+        return
     capability_gap_status = str(
         getattr(args, "capability_gap_status", None) or ""
     ).strip()

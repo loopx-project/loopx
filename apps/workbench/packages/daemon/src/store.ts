@@ -2052,15 +2052,15 @@ export class Store {
   }
 
   /** Events after a sequence number, oldest first. A negative limit means all of them. */
-  listEvents(threadId: string, afterSeq = 0, limit = 5000): StoredEvent[] {
-    return [...this.iterateEvents(threadId, afterSeq, limit)];
+  listEvents(threadId: string, afterSeq = 0, limit = 5000, upperSeq?: number): StoredEvent[] {
+    return [...this.iterateEvents(threadId, afterSeq, limit, upperSeq)];
   }
 
   /** Read one row at a time so replay can discard superseded tool snapshots immediately. */
-  *iterateEvents(threadId: string, afterSeq = 0, limit = -1): IterableIterator<StoredEvent> {
+  *iterateEvents(threadId: string, afterSeq = 0, limit = -1, upperSeq = Number.MAX_SAFE_INTEGER): IterableIterator<StoredEvent> {
     const rows = this.db
-      .prepare('SELECT * FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?')
-      .iterate(threadId, afterSeq, limit);
+      .prepare('SELECT * FROM events WHERE thread_id = ? AND seq > ? AND seq <= ? ORDER BY seq ASC LIMIT ?')
+      .iterate(threadId, afterSeq, upperSeq, limit);
     for (const row of rows) yield toEvent(row as unknown as EventRow);
   }
 
