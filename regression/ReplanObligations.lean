@@ -148,3 +148,75 @@ theorem fresh (target v : Nat) (rows : List Row) :
   cases h : (rows.flatMap outgoing).any (·.2 == target) <;>
     simp [revise, guard, h, failure]
 end ReplanObligations
+
+namespace ReplanObligations.Race
+
+-- Project one live edge, including the supersession marker on its target.
+-- A CAS version is a logical publication number. Replayed receipts, failed
+-- requests and interruption before commit all leave the current head intact.
+structure Head where
+  version : Nat
+  waiting : Bool
+  replaced : Bool
+
+inductive Action where
+  | arm
+  | replace
+  | release
+  | replay
+
+def publish (s : Head) (expected : Nat) (op : Action) : Head :=
+  if expected != s.version then s else
+  match op with
+  | .arm => if s.replaced then s else ⟨s.version + 1, true, s.replaced⟩
+  | .replace => if s.waiting then s else ⟨s.version + 1, s.waiting, true⟩
+  | .release => ⟨s.version + 1, false, s.replaced⟩
+  | .replay => s
+
+theorem stale (s : Head) (v : Nat) (op : Action) (old : v < s.version) :
+    publish s v op = s := by simp [publish, Nat.ne_of_lt old]
+
+theorem retained (s : Head) (v : Nat) (op : Action) :
+    let t := publish s v op
+    s.version ≤ t.version ∧ (s.replaced → t.replaced) ∧
+    (s.waiting → op ≠ .release → t.waiting) := by
+  cases s with
+  | mk n w r =>
+    cases op <;> cases w <;> cases r <;> by_cases eq : v = n <;> simp_all [publish]
+
+def applyRequest (s : Head) (r : Nat × Action) := publish s r.1 r.2
+
+def Consistent (s : Head) := s.waiting = false ∨ s.replaced = false
+
+theorem exclusive (s : Head) (rs : List (Nat × Action)) (ok : Consistent s) :
+    Consistent (rs.foldl applyRequest s) := by
+  induction rs generalizing s with
+  | nil => exact ok
+  | cons r rs ih =>
+    apply ih
+    obtain ⟨n, w, b⟩ := s
+    obtain ⟨v, op⟩ := r
+    cases op <;> cases w <;> cases b <;> by_cases eq : v = n <;>
+      simp_all [Consistent, applyRequest, publish]
+
+theorem arbitrary_revisions (s : Head) (rs : List (Nat × Action)) :
+    s.version ≤ (rs.foldl applyRequest s).version ∧
+    (s.replaced → (rs.foldl applyRequest s).replaced) ∧
+    (s.waiting → (∀ r ∈ rs, r.2 ≠ .release) → (rs.foldl applyRequest s).waiting) := by
+  induction rs generalizing s with
+  | nil => simp
+  | cons r rs ih =>
+    obtain ⟨inc, marker, wait⟩ := retained s r.1 r.2
+    obtain ⟨bound, later, pending⟩ := ih (applyRequest s r)
+    exact ⟨Nat.le_trans inc bound, fun h => later (marker h),
+      fun h keep => pending (wait h (keep r (by simp))) (fun q mem => keep q (List.mem_cons_of_mem r mem))⟩
+
+-- Check both same-head orders, then issue the loser again with a fresh basis.
+example : ([ (0, Action.replace), (0, .arm), (1, .arm) ].foldl applyRequest
+    ⟨0, false, false⟩).waiting = false := by decide
+example : ([ (0, Action.arm), (0, .replace), (1, .replace) ].foldl applyRequest
+    ⟨0, false, false⟩).replaced = false := by decide
+example : ([ (1, Action.release), (2, .arm), (1, .release) ].foldl applyRequest
+    ⟨1, true, false⟩).waiting = true := by decide
+
+end ReplanObligations.Race
