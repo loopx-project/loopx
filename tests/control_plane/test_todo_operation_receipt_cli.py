@@ -96,14 +96,15 @@ def test_ambiguous_validated_completion_returns_exact_receipt_lookup(
     display = state.read_bytes()
     dispatch = provider_terminal_lifecycle.effect_runtime_result
 
-    def inspect_trigger():
-        assert main([*selectors, "todo", "list", "--goal-id", "goal-a", "--todo-id", todo_id]) == 0
+    def inspect_trigger(*options):
+        assert main([*selectors, "todo", "list", "--goal-id", "goal-a", "--todo-id", todo_id, *options]) == 0
         detail = json.loads(capsys.readouterr().out)
         assert detail["todo"]["completion_validation_required"] is True
         assert validator not in json.dumps(detail) and "validation_command_argv" not in detail["todo"]
         return detail["todo_detail_projection"].get("completion_validation_trigger")
 
     assert inspect_trigger() == "todo_complete"
+    assert inspect_trigger("--limit", "1") == "todo_complete"
     assert not calls.exists()
     assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-a") == before
 
