@@ -123,3 +123,85 @@ print(responses[path.removeprefix("repos/owner/repo/")])
         recovered = run(verify)
         assert recovered.returncode == 0, recovered.stderr
         assert f"verified successful build 123 for v1.2.3@{head}" in recovered.stdout
+
+
+def test_select_and_qualify_fixed_tip_without_moving_refs(tmp_path):
+    """Main advances, two fixes land on both branches, then a third races qualification."""
+    product = tmp_path / "product"
+    product.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=product, text=True).strip()
+
+    def commit(name):
+        (product / name).write_text(name)
+        git("add", "--", name)
+        git("commit", "-qm", name)
+        return git("rev-parse", "HEAD")
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "commit.gpgsign", "false")
+    (product / "loopx").mkdir()
+    (product / "loopx/__init__.py").write_text('__version__ = "1.2.3"\n')
+    (product / "pyproject.toml").write_text('[project]\nname = "loopx"\nversion = "1.2.3"\n')
+    (product / ".gitignore").write_text("__pycache__/\n.pytest_cache/\n")
+    (product / "test_sample.py").write_text("def test_sample(): pass\n")
+    git("add", "--", ".gitignore", "loopx/__init__.py", "pyproject.toml", "test_sample.py")
+    base = commit("base")
+    commit("feature")
+    commit("fix1")
+    main = commit("fix2")
+    git("switch", "-qc", "release", base)
+    commit("fix1")
+    fixed = commit("fix2")
+    git("switch", "-q", "main")
+    tip = tmp_path / "tip"
+    gh = tmp_path / "gh"
+    gh.write_text("""#!/usr/bin/env python3
+import json, os, pathlib, sys
+assert sys.argv[1] == "api" and "--method" not in sys.argv
+path = sys.argv[2]
+if path.endswith("/git/ref/heads/main"):
+    print(os.environ["MAIN"])
+else:
+    branch = "heads/codex/release-v1.2.3"
+    assert path == "repos/owner/repo/git/matching-refs/" + branch
+    tip = pathlib.Path(os.environ["TIP"])
+    print(json.dumps([{"ref": "refs/" + branch, "object": {"sha": tip.read_text()}}]))
+    if os.environ.get("DRIFT"):
+        tip.write_text(os.environ["DRIFT"])
+""")
+    gh.chmod(0o700)
+
+    def run(script, *args, drift=""):
+        return subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / script), *args],
+            cwd=product, capture_output=True, text=True, timeout=60,
+            env=dict(os.environ, PATH=str(tmp_path) + os.pathsep + os.environ["PATH"],
+                     MAIN=main, TIP=str(tip), DRIFT=drift),
+        )
+
+    tip.write_text("not-a-commit")
+    invalid = run("release_artifacts.py", "select-branch", "--repo", "owner/repo")
+    assert invalid.returncode == 2 and not invalid.stdout
+    tip.write_text(fixed)
+    selected = run("release_artifacts.py", "select-branch", "--repo", "owner/repo")
+    assert selected.returncode == 0, selected.stderr
+    assert selected.stdout.strip() == fixed and git("rev-parse", "HEAD") == main
+    out = tmp_path / "out"
+    args = ("qualify_release_commit.py", "--release-repo", "owner/repo", "--output-dir", str(out),
+            "--shards", "1", "--no-pytest-split")
+    stale = run(*args)
+    assert stale.returncode == 2 and fixed in stale.stderr and "select-branch" in stale.stderr
+    assert not (out / "source-identity.json").exists()
+    git("switch", "--detach", selected.stdout.strip())
+    valid = run(*args)
+    assert valid.returncode == 0, valid.stderr
+    receipt = out / "receipt-pytest.json"
+    assert fixed in receipt.read_text() and not (product / "feature").exists()
+    changed = run(*args, drift=main)
+    assert changed.returncode == 2 and main in changed.stderr
+    assert not receipt.exists() and git("rev-parse", "HEAD") == fixed
+    assert git("rev-parse", "main") == main and git("rev-parse", "release") == fixed

@@ -1,3 +1,5 @@
+import {canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
+import {todoItemIsActionableOpen} from "../agents/agent_scope_policy.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {
   optionalNonEmptyString,
@@ -455,9 +457,9 @@ export function projectTodoPlanningInventory(value: unknown): TodoPlanningInvent
 
 /** Full inventory for a scheduled wake. Quota's summary can veto a row, never
  * grant a claim. The caller still needs a fresh bound Turn before dispatch. */
-export function continuationCandidates(params: JsonObject): JsonObject {
-  const {agent, rows, selected} = params;
-  if (typeof agent !== "string" || !agent || !Array.isArray(rows)) return {ids: []};
+export function continuationInventory(rows: JsonObject[], agent: string, params: JsonObject): JsonObject {
+  const {selected} = params;
+  const reserved = requireStringArray(params.reserved_prefixes, "reserved_prefixes");
   const blocked = new Set<string>();
   const current = new Map<string, JsonObject>();
   const summary = requireJsonObject(params.summary, "summary");
@@ -476,16 +478,21 @@ export function continuationCandidates(params: JsonObject): JsonObject {
   }
   const available = [...current].filter(([id, row]) => {
     if (blocked.has(id) || row.claimed_by !== agent || row.status !== "open" || row.resume_ready === false) return false;
-    if (Array.isArray(row.dependencies) && row.dependencies.some(dep =>
-      typeof dep === "string" && current.has(dep) && current.get(dep)?.status !== "done")) return false;
+    if (Array.isArray(row.depends_on) && row.depends_on.some(value => {
+      const dep = typeof value === "object" && value !== null ? (value as JsonObject).todo_id : value;
+      return typeof dep === "string" && current.has(dep) && current.get(dep)?.status !== "done";
+    })) return false;
     if (row.task_class === "continuous_monitor") return id === selected;
-    return row.task_class === "advancement_task" && row.actionable === true
-      && row.reserved !== true && row.action_kind !== "generate_periodic_report";
+    return row.task_class === "advancement_task" && todoItemIsActionableOpen(row)
+      && !reserved.some(prefix => String(row.target_key ?? "").startsWith(prefix)) && row.action_kind !== "generate_periodic_report";
   });
   const priority = (value: unknown) => typeof value === "string" && /^P[0-3]$/.test(value) ? Number(value[1]) : 99;
   const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
   available.sort(([a, x], [b, y]) => Number(b === selected) - Number(a === selected)
     || priority(x.priority) - priority(y.priority)
     || compare(String(x.created_at ?? ""), String(y.created_at ?? "")) || compare(a, b));
-  return {ids: available.map(([id]) => id)};
+  // Resolve dependencies and ambiguous IDs before removing history. On a
+  // stale-source retry the wake still compares the entire scoped snapshot.
+  return {candidate_ids: available.map(([id]) => id), snapshot: canonicalAuthoritySha256(rows),
+    todos: rows.filter(row => row.status === "open")};
 }

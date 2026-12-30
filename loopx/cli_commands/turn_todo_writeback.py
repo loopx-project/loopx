@@ -178,6 +178,9 @@ def refresh_turn_candidate(
     )
     if dry_run:
         return refresh_state_fn(**kwargs)
+    from ..control_plane.goals.turn_publication import publication_constraints
+
+    kwargs.update(publication_constraints())
     try:
         return refresh_state_fn(**kwargs)
     except RefreshTaskLeaseUnavailable:

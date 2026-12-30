@@ -189,6 +189,25 @@ export function recoverableProgress(
       || !matchesOriginalTask(identity.todo_id, request, failure, prior._automatic_continuation)
       || selected?.todo_id !== identity.todo_id || selected.agent_id !== actor.agent_id)) return null;
 
+  const displaced = facts.later !== undefined;
+  if (displaced && !independentReplies(facts.later, prior, actor, request.host, identity.todo_id)) return null;
+
+  const originalTask = todo && todo.todo_id === identity.todo_id && todo.claimed_by === actor.agent_id
+    && todo.role === "agent" && todo.task_class === "advancement_task"
+    && typeof todo.content_revision === "string" && ENVELOPED_SHA256_PATTERN.test(todo.content_revision)
+    && admitted?.content_revision === todo.content_revision && admitted.todo_id === todo.todo_id
+    && admitted.agent_id === actor.agent_id && admitted.claimed_by === actor.agent_id;
+  // Todo completion retires its lease before refresh. Resume the journal
+  // without reacquiring the task. Turn rechecks durable completion under lock.
+  if (prepared && !replan && journal.host_result_kind === "validated_completion"
+      && journal.result_kind === journal.host_result_kind && preparedWriteback(inspection)) {
+    return prior._automatic_continuation === true
+      && originalTask && todo.status === "done"
+      && todo.completion_turn_key === identity.turn_instance_id && facts.lease_active === false
+      && recoverableWrite(facts, bound.effect_id, {allowReceipt: true, completed: true})
+      ? {retry_spend: true} : null;
+  }
+
   // With no debit attempt, only the original Turn may reacquire authority.
   // Never treat a prepared or ambiguous debit as a first attempt.
   if (original && interruptedTurnSpend(failure, original)) {
@@ -220,8 +239,16 @@ export function recoverableProgress(
   // Chat records the original failure. A continuation can finish the write
   // and then lose the debit race. Validate each phase against its own record.
   const rejected = observed && rejectedSettlement(failure, original);
+  // A completed Todo has left the runnable set. Its recorded work still
+  // owns the rejected debit, never another validation or writeback.
+  const completedTask = !replan && prior._automatic_continuation === true
+    && journal.host_result_kind === "validated_completion" && jsonObject(journal.completion)?.todo_id === identity.todo_id;
+  const completionDebit = completedTask && rejected && failure.result_kind === "quota_spend_failed"
+    && spendConflict(failure.error_code);
+  const paidCompletion = completedTask && (completionDebit || prepared) && journal.status === "committed"
+    && journal.result_kind === "validated_completion" && recorded.quota_spent === true;
   const retry = rejected && prior._automatic_continuation === true
-    && (replan || journal.host_result_kind === "validated_progress")
+    && (replan || journal.host_result_kind === "validated_progress" || completionDebit && journal.result_kind === failure.result_kind)
     && rejectedSettlement(journal, inspection) && inspection.replay_legal === true;
   const spendRef = bound.effect_id + "#quota_spend";
   const debitRace = retry && journal.result_kind === "quota_spend_failed" && retryableDebit(facts, failure, inspection, spendRef);
@@ -242,15 +269,11 @@ export function recoverableProgress(
   const paidReview = replan && rejected && journal.result_kind === "replan_required" && awaitingScheduler(inspection);
   if (replan) {
     if (!interruptedDebit && !paidReview && !(debitRace && facts.original_receipt === true)) return null;
-  } else if (!debitRace && !staleWrite && !repair && (journal.result_kind !== "validated_progress"
+  } else if (!debitRace && !staleWrite && !repair && !paidCompletion && (journal.result_kind !== "validated_progress"
       || !(leaseFailure || prepared || schedulerRead || spendInterrupted
         || journal.status === "committed" && rejected && failure.result_kind === "quota_spend_failed"))) return null;
 
-  const displaced = facts.later !== undefined;
-  // Only a scheduler acknowledgement may follow an interrupted choice across
-  // other replies. Compare against the verified selection, never the null offer.
-  if (displaced && ((request.advancement_choices !== undefined && !schedulerRead)
-      || !independentReplies(facts.later, prior, actor, request.host, identity.todo_id))) return null;
+  if (displaced && request.advancement_choices !== undefined && !schedulerRead && !completionDebit && !paidCompletion) return null;
 
   // A crash between settlement and Chat publication needs no new execution lease.
   // A committed typed_blocked_writeback_no_spend journal legitimately has quota_spent === false.
@@ -277,7 +300,7 @@ export function recoverableProgress(
   if (debitRace || preparedSpend(inspection)) {
     const attempt = jsonObject(facts.attempt);
     if (facts.writeback_confirmed !== true) return null;
-    const pending = !displaced && isDeepStrictEqual(run, {}) && facts.pending_spend === true;
+    const pending = (!displaced || completionDebit) && isDeepStrictEqual(run, {}) && facts.pending_spend === true;
     if (!debitRace && (attempt?.status !== "prepared" || attempt.effect_ref !== spendRef)) return null;
     // A native guard can settle the same replan before the managed wake.
     // Confirm its debit under the Turn lock without calling the provider.
@@ -295,11 +318,7 @@ export function recoverableProgress(
     allowReceipt: prepared && !repair && !displaced && prior._automatic_continuation === true,
   })) return null;
   if (!(staleWrite || (leaseFailure || prepared) && preparedWriteback(inspection))
-      || !todo || todo.todo_id !== identity.todo_id || todo.status !== "open" || todo.claimed_by !== actor.agent_id
-      || todo.role !== "agent" || todo.task_class !== "advancement_task"
-      || typeof todo.content_revision !== "string" || !ENVELOPED_SHA256_PATTERN.test(todo.content_revision)
-      || admitted?.content_revision !== todo.content_revision || admitted.todo_id !== todo.todo_id
-      || admitted.agent_id !== actor.agent_id || admitted.claimed_by !== actor.agent_id
+      || !originalTask || todo.status !== "open"
       || validation.validator_kind !== "undeclared_progress_boundary"
       || facts.validation_reason !== "no_declaration" || todo.completion_validation_required === true) return null;
 

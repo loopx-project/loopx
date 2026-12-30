@@ -1,0 +1,69 @@
+name: Native Node runtime
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/native-node-runtime.yml
+      - .github/workflows/split-release-candidate.yml
+      - examples/native-node-runtime-smoke.py
+      - packages/loopx-core/prepare.py
+      - packages/loopx-core/pyproject.toml
+      - packages/loopx-node-runtime/**
+      - scripts/desktop_node_sidecar.py
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@v7
+      - name: Stage one Core wheel and one runtime source distribution
+        run: |
+          python packages/loopx-core/prepare.py --output "$RUNNER_TEMP/core"
+          python packages/loopx-core/prepare.py --distribution loopx-node-runtime --output "$RUNNER_TEMP/runtime"
+          uv build "$RUNNER_TEMP/core" --wheel --out-dir dist
+          uv build "$RUNNER_TEMP/runtime" --sdist --out-dir dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-inputs
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+            examples/native-node-runtime-smoke.py
+          retention-days: 1
+          if-no-files-found: error
+
+  native:
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, arch: x64}
+          - {runner: ubuntu-24.04-arm, arch: arm64}
+          - {runner: windows-2025, arch: x64}
+          - {runner: windows-11-arm, arch: arm64}
+          - {runner: macos-15-intel, arch: x64}
+          - {runner: macos-15, arch: arm64}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: native-inputs
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          architecture: ${{ matrix.arch }}
+      - name: Build, install, probe and remove the native runtime
+        run: python -I examples/native-node-runtime-smoke.py dist ${{ matrix.arch }}

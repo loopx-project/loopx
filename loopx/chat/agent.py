@@ -1079,15 +1079,13 @@ class CodexChatAgentSession:
                         self._message_dispatch_lock.release()
                 break
             if message.get("id") == request_id:
-                if message.get("error"):
-                    if method in {
-                        "thread/start",
-                        "thread/resume",
-                    } and _is_legacy_model_catalog_error(message.get("error")):
+                if error := message.get("error"):
+                    if method in {"thread/start", "thread/resume"} and _is_legacy_model_catalog_error(error):
                         raise _LegacyModelCatalogSchemaError
-                    raise self._runtime_error(
-                        f"Codex app-server rejected {method}."
-                    )
+                    failure = self._runtime_error(f"Codex app-server rejected {method}.")
+                    if method == "account/read":
+                        failure.native_routing_timeout = _routing_discovery_timeout(error, account_read_rpc=True)
+                    raise failure
                 result = message.get("result")
                 return result if isinstance(result, dict) else {}
             raise self._runtime_error(
@@ -1424,6 +1422,7 @@ class CodexChatAgentSession:
                 reply_documents=reply_documents,
                 workspace_instructions_loaded=self.workspace_instructions_loaded and not self.read_only_review,
                 session_primed=is_primed,
+                managed_member=self._managed_goal_read_default,
             )
         turn_input = native_user_inputs(text, attachments)
         from ..control_plane.turn_driver.codex_resume_usage import CodexAppAttemptUsage

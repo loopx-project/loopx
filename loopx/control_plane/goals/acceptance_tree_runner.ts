@@ -1,13 +1,13 @@
 /**
  * Domain-neutral lock-free executable runner for Goal `AcceptanceTree` nodes:
  *
- * 1. `GateNode` execution (`check_argv` + optional `OutOfTreeSealedHoldoutManifest` verification):
+ * 1. `GateNode` execution (`check_argv` + required manifest verification for sealed leaves):
  *    - Spawns `check_argv` directly without shell interpolation (`shell: false`),
  *      bounded by `gate.timeout_seconds` inside `workspace_root`.
  *    - When `gate.threshold !== null`, parses structured JSON (`{"observed_value": N}` /
  *      `{"value": N}`) or the trailing finite numeric token from stdout; missing numeric
  *      output fails closed (`missing_observed_value:<gate_id>`).
- *    - Verifies out-of-tree sealed holdout manifests when supplied so any tampered or
+ *    - Verifies out-of-tree sealed holdout manifests for every selected seal so any changed or
  *      writable holdout deterministically fails the gate before metric evaluation.
  *
  * 2. `MetricNode` execution (`measure_argv` + Turn-0 Dual-Probe Auto-`paired_abba` Escalation):
@@ -210,37 +210,47 @@ export interface RunAcceptanceTreeLeavesResult {
   readonly skipped_metric_ids: string[];
 }
 
-async function runSingleGateLeaf(
-  gate: GateNode,
-  options: RunAcceptanceTreeLeavesOptions,
-): Promise<ExecutedGateReceipt | null> {
-  // 1. Verify out-of-tree sealed holdout integrity when manifest is supplied
-  if (gate.sealed_holdout_ref !== null && options.sealedHoldoutManifests) {
-    const manifest =
-      options.sealedHoldoutManifests[gate.id] ??
-      options.sealedHoldoutManifests[gate.sealed_holdout_ref];
-    if (manifest) {
-      const check = verifyOutOfTreeSealedHoldout(manifest, options.workspaceRoot);
-      if (!check.ok || check.seal_digest !== gate.sealed_holdout_ref) {
-        return {
-          gate_id: gate.id,
-          passed: false,
-          candidate_ref: options.candidateRef,
-          counterexample_ref: `holdout_integrity_failed:${gate.id}`,
-        };
-      }
-      if (gate.check_argv === null) {
-        return {
-          gate_id: gate.id,
-          passed: true,
-          candidate_ref: options.candidateRef,
-        };
+type SealedLeaf = Pick<GateNode, "id" | "sealed_holdout_ref">;
+
+// Resolve each selected leaf separately, even when multiple leaves share a
+// digest. Recheck the exact manifests before returning any observations.
+function holdoutChecks(options: RunAcceptanceTreeLeavesOptions) {
+  const checked = new Map<OutOfTreeSealedHoldoutManifest, boolean>();
+  function verify(leaf: SealedLeaf): boolean {
+    const ref = leaf.sealed_holdout_ref;
+    if (ref === null) return true;
+    const manifests = options.sealedHoldoutManifests;
+    const manifest = manifests?.[leaf.id] ?? manifests?.[ref];
+    if (!manifest) throw new Error(`Missing sealed holdout manifest for ${leaf.id}`);
+    if (manifest.seal_digest !== ref) return false;
+    if (!checked.has(manifest)) {
+      checked.set(manifest, verifyOutOfTreeSealedHoldout(manifest, options.workspaceRoot).ok);
+    }
+    return checked.get(manifest) === true;
+  }
+  function finish() {
+    for (const [manifest, valid] of checked) {
+      if (valid && !verifyOutOfTreeSealedHoldout(manifest, options.workspaceRoot).ok) {
+        throw new Error("Sealed holdout changed during acceptance execution");
       }
     }
   }
+  return {verify, finish};
+}
 
+async function runSingleGateLeaf(
+  gate: GateNode,
+  options: RunAcceptanceTreeLeavesOptions,
+  validHoldout: boolean,
+): Promise<ExecutedGateReceipt | null> {
+  const identity = {gate_id: gate.id, candidate_ref: options.candidateRef};
+  if (!validHoldout) {
+    return {...identity, passed: false, counterexample_ref: `holdout_integrity_failed:${gate.id}`};
+  }
   if (gate.check_argv === null) {
-    return null;
+    if (gate.sealed_holdout_ref === null) return null;
+    return gate.threshold === null ? {...identity, passed: true}
+      : {...identity, passed: false, counterexample_ref: `missing_observed_value:${gate.id}`};
   }
 
   const outcome = await runBoundedArgv({
@@ -456,6 +466,8 @@ export async function runAcceptanceTreeLeaves(
   const gateFilter = options.gateIds ? new Set(options.gateIds) : null;
   const metricFilter = options.metricIds ? new Set(options.metricIds) : null;
 
+  const seals = holdoutChecks(options);
+  const sealedGates = new Map(options.tree.gates.filter(g => g.sealed_holdout_ref !== null).map(g => [g.id, g]));
   const gateResults: ExecutedGateReceipt[] = [];
   const executedGateIds: string[] = [];
   const skippedGateIds: string[] = [];
@@ -465,7 +477,7 @@ export async function runAcceptanceTreeLeaves(
       skippedGateIds.push(gate.id);
       continue;
     }
-    const receipt = await runSingleGateLeaf(gate, options);
+    const receipt = await runSingleGateLeaf(gate, options, seals.verify(gate));
     if (receipt === null) {
       skippedGateIds.push(gate.id);
     } else {
@@ -484,6 +496,19 @@ export async function runAcceptanceTreeLeaves(
       skippedMetricIds.push(metric.id);
       continue;
     }
+    // Filters may reuse a prior verdict, but the sample must still match now.
+    if (metric.measure_argv?.length) {
+      const invalid = metric.prerequisite_gate_ids.find(id => {
+        const gate = sealedGates.get(id);
+        return gate !== undefined && !seals.verify(gate);
+      });
+      if (invalid !== undefined) {
+        if (gateFilter && !gateFilter.has(invalid)) throw new Error(`Invalid sealed holdout for ${invalid}`);
+        skippedMetricIds.push(metric.id);
+        continue;
+      }
+      if (!seals.verify(metric)) throw new Error(`Invalid sealed holdout for ${metric.id}`);
+    }
     const receipt = await runSingleMetricLeaf(metric, options, distinctBaselineCwd);
     if (receipt === null) {
       skippedMetricIds.push(metric.id);
@@ -493,6 +518,7 @@ export async function runAcceptanceTreeLeaves(
     }
   }
 
+  seals.finish();
   return {
     candidate_ref: options.candidateRef,
     gate_results: gateResults,
