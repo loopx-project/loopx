@@ -629,4 +629,27 @@ WORKFLOW_DOMAIN_PROFILES: tuple[Mapping[str, object], ...] = (
             },
         ],
     },
+    {
+        "id": "steward-report-publication",
+        "title": "Steward report publication",
+        "purpose": "Check that publication advances the original report window exactly once.",
+        "catalog_families": ["Evidence Lifecycle"],
+        "trigger_hints": (
+            "loopx/capabilities/native_chat/steward_reports.py",
+            "loopx/extensions/lark/steward_reports.py",
+            "loopx/control_plane/collaboration/steward_reports.ts",
+            "loopx/capabilities/periodic_report/incremental.py",
+            "tests/test_lark_steward_reports.py",
+            "tests/test_native_steward_reports.py",
+            "tests/capabilities/test_periodic_report_incremental.py",
+            "examples/periodic-report-smoke.py",
+        ),
+        "checks": [
+            {
+                "command": "python3 examples/periodic-report-smoke.py",
+                "tier": "default",
+                "reason": "verify cursor readback after publication, retry and conflicting delivery",
+            },
+        ],
+    },
 )
