@@ -11,6 +11,9 @@ import { resolveTestPython } from '../../scripts/test-python.mjs';
 import { launchEnvironment, oarHostEnvironment, prepareLaunch, workbench } from '../../loopx/control_plane/runtime/workbench.ts';
 import { WorkbenchAutostart, servicePlan, type ServiceRun } from '../../loopx/control_plane/runtime/workbench_autostart.ts';
 
+// macOS can supply a long per-user TMPDIR. Leave room for the nested daemon sockets.
+const socketTmpDir = process.platform === 'darwin' ? '/tmp' : tmpdir();
+
 const nodeHostLifecycle = `export function configuredOarSessionOwner(env) {
   const root = env.LOOPX_WORKBENCH_OAR_CORE_ROOT ?? env.LOOCHAT_OAR_CORE_ROOT;
   const hostEntry = env.LOOPX_WORKBENCH_OAR_CORE_HOST_ENTRY ?? env.LOOCHAT_OAR_CORE_HOST_ENTRY;
@@ -33,7 +36,7 @@ function workbenchBuild(dir: string, lifecycle = nodeHostLifecycle) {
 }
 
 test('a Desktop recovery bundle stays subordinate to an operator pin', async t => {
-  const root = mkdtempSync(join(tmpdir(), 'wb-desktop-bundle-'));
+  const root = mkdtempSync(join(socketTmpDir, 'wb-desktop-bundle-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const state = join(root, 'state');
   mkdirSync(state);
@@ -90,7 +93,7 @@ test('the shared OAR host gets Core storage and system paths without Workbench o
 });
 
 test('a registered Workbench service supplies its Node to agent tools after relaunch', { skip: process.platform === 'win32' }, t => {
-  const state = realpathSync(mkdtempSync(join(tmpdir(), 'wb-node-')));
+  const state = realpathSync(mkdtempSync(join(socketTmpDir, 'wb-node-')));
   t.after(() => rmSync(state, { recursive: true, force: true }));
   const app = workbenchBuild(state);
   const daemonDir = join(app, 'packages/daemon');
@@ -147,7 +150,7 @@ test('a registered Workbench service supplies its Node to agent tools after rela
 });
 
 test('managed launch keeps its Core locator across service restarts and Workbench account overrides', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'wb-oar-'));
+  const dir = mkdtempSync(join(socketTmpDir, 'wb-oar-'));
   try {
     const app = workbenchBuild(dir);
     const envFile = join(dir, 'account.env');
@@ -186,7 +189,7 @@ test('managed launch keeps its Core locator across service restarts and Workbenc
 });
 
 test('--with-core and the Workbench bridge resolve relative OAR storage from the same directory', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'wb-host-'));
+  const dir = mkdtempSync(join(socketTmpDir, 'wb-host-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const app = workbenchBuild(dir);
   const envFile = join(dir, 'account.env');
@@ -212,7 +215,7 @@ test('--with-core and the Workbench bridge resolve relative OAR storage from the
 });
 
 test('managed launch accepts a matching Node-host build and rejects prior Python-bridge builds before spawning', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'wb-protocol-compat-'));
+  const dir = mkdtempSync(join(socketTmpDir, 'wb-protocol-compat-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const root = fileURLToPath(new URL('../../', import.meta.url));
   const worker = join(root, 'loopx/control_plane/runtime/workbench_service.ts');
@@ -425,6 +428,11 @@ test('old PID records cannot authorize a signal; absent status and stop preserve
 
 
 test('launch rejects overlong Unix socket paths before they can be silently truncated', () => {
+  const suffix = '/coordination/calli.sock';
+  const data = '/tmp/工作' + 'x'.repeat(103 - Buffer.byteLength('/tmp/工作' + suffix));
+  const launch = (dir: string) => launchEnvironment({ LOOPX_WORKBENCH_DATA_DIR: dir }, '/tmp/state', '/tmp/app');
+  assert.equal(launch(data).LOOPX_WORKBENCH_DATA_DIR, data);
+  assert.throws(() => launch(data + 'x'), /104 bytes > 103-byte Unix socket limit/);
   assert.throws(
     () => launchEnvironment({}, '/tmp/' + 'x'.repeat(100), '/tmp/app'),
     /socket path is too long \(\d+ bytes > 103-byte Unix socket limit\)/,
@@ -512,7 +520,7 @@ function fakeLinuxAutostart(state: string, root: string, hooks?: { onStop?: () =
 }
 
 test('managed startup timeout with --with-core throws and cleans up spawned Core and core.json', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'wb-mto-'));
+  const dir = mkdtempSync(join(socketTmpDir, 'wb-mto-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const state = join(dir, 'st');
   mkdirSync(state, { recursive: true });
@@ -549,7 +557,7 @@ test('managed startup timeout with --with-core throws and cleans up spawned Core
 });
 
 test('workbench preserves Core while draining and stops it after native shutdown is confirmed', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'wb-stp-'));
+  const dir = mkdtempSync(join(socketTmpDir, 'wb-stp-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const state = join(dir, 'st');
   mkdirSync(state, { recursive: true });
@@ -678,7 +686,7 @@ test('workbench_autostart includes Linux x86_64 TypeScript V8 flags and verifies
 });
 
 test('stopped launches follow the active release and retain saved external pins', async () => {
-  const root = mkdtempSync(join(process.platform === 'darwin' ? '/tmp' : tmpdir(), 'wb-upgrade-'));
+  const root = mkdtempSync(join(socketTmpDir, 'wb-upgrade-'));
   const { LOOPX_WORKBENCH_DIR, LOOPX_WORKBENCH_HOME, LOOCHAT_HOME } = process.env;
   delete process.env.LOOPX_WORKBENCH_DIR;
   delete process.env.LOOPX_WORKBENCH_HOME;
@@ -769,7 +777,7 @@ test('missing or unbuilt Workbench emits typed error_code over CLI JSON', t => {
 });
 
 test('managed Core receives explicit runtimeRoot before chat, retains ownership across restarts, and stops cleanly', async t => {
-  const dir = mkdtempSync(join(process.platform === 'darwin' ? '/tmp' : tmpdir(), 'wb-rt-'));
+  const dir = mkdtempSync(join(socketTmpDir, 'wb-rt-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const state = join(dir, 'st');
   mkdirSync(state, { recursive: true });
