@@ -2537,6 +2537,16 @@ test("returns not-found when compatibility inference has no typed run", async ()
 test("rejects malformed request authority at the runtime boundary", async () => {
   const runtimeRoot = await fixture();
 
+  for (const overrides of [
+    {pending_closeout: true}, {infer_turn_instance_id: true}, {turn_instance_id: null},
+    {tolerate_malformed_history: true}, {resolve_original_binding: true}, {allow_unbound_binding: true},
+    {agent_id: null}, {spend_precheck: true}, {confirm_cli_replay: "yes"},
+  ]) {
+    await assert.rejects(
+      readQuotaSettlement(request(runtimeRoot, {confirm_cli_replay: true, ...overrides})),
+      /CLI replay confirmation requires an exact Turn read/,
+    );
+  }
   await assert.rejects(
     readQuotaSettlement(request(runtimeRoot, { agent_id: [agentId] })),
     /agent_id must be a string or null/,

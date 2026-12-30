@@ -741,6 +741,7 @@ def read_heartbeat_settlement(
     inbox_observed_directory_sha256: str | None = None,
     confirm_spend_ref: str | None = None,
     allow_absent_spend: bool = False,
+    confirm_cli_replay: bool = False,
 ) -> QuotaSettlementReadback | None:
     """Read one complete heartbeat settlement through the TS domain owner."""
 
@@ -767,6 +768,7 @@ def read_heartbeat_settlement(
             **({"resolve_original_binding": True} if resolve_original_binding else {}),
             **({"confirm_spend_ref": confirm_spend_ref} if confirm_spend_ref is not None else {}),
             **({"allow_absent_spend": True} if allow_absent_spend else {}),
+            **({"confirm_cli_replay": True} if confirm_cli_replay else {}),
             **({"pending_closeout": True} if pending_closeout else {}),
             **({"inbox_observed_directory_sha256": inbox_observed_directory_sha256}
                if inbox_observed_directory_sha256 is not None else {}),
