@@ -1478,12 +1478,19 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     if (!cols.some((c) => c.name === 'redaction_categories')) {
       db.exec(`ALTER TABLE worker_session_retrieval_turns ADD COLUMN redaction_categories TEXT NOT NULL DEFAULT '[]'`);
     }
-    if (!cols.some((c) => c.name === 'observations')) {
-      // A maximum cannot recover individual exits. Replay only the derived index.
+    const missingObservations = !cols.some((c) => c.name === 'observations');
+    const migration = 'migration.workerSessionDiagnosticClipping';
+    if (missingObservations || !this.store.hubSetting(migration, false)) {
+      // Both closed turns and open accumulators can predate the clipping bit.
+      // An exact-length preview is indistinguishable from a clipped one. Replay
+      // from source events through the normal bounded sync on subsequent reads.
       this.store.transaction(() => {
         db.exec(`DELETE FROM worker_session_retrieval_turns;
-          DELETE FROM worker_session_retrieval_watermarks;
-          ALTER TABLE worker_session_retrieval_turns ADD COLUMN observations TEXT NOT NULL DEFAULT '{}';`);
+          DELETE FROM worker_session_retrieval_watermarks;`);
+        if (missingObservations) {
+          db.exec(`ALTER TABLE worker_session_retrieval_turns ADD COLUMN observations TEXT NOT NULL DEFAULT '{}'`);
+        }
+        this.store.saveHubSetting(migration, true);
       });
     }
     const wmCols = db.prepare('PRAGMA table_info(worker_session_retrieval_watermarks)').all() as Array<{ name: string }>;
