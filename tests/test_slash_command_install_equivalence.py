@@ -70,6 +70,24 @@ def _load_baseline_module(
             "`--conversation-id`; if already bound on macOS without a loaded "
             "`com.loopx.agy-watchdog.*` LaunchAgent, rerun that `bind-agent-thread` command immediately; do not create",
         )
+        # Explicit Codex starts and continuations now verify the bound thread.
+        # Keep both CLI interpolations and the rest of each facade under byte comparison.
+        .replace(
+            '"For a Codex App heartbeat, run the returned activation command, require ok=true, and save its '
+            '`LoopX managed heartbeat bootstrap v2` task_body through automation_update. The saved loader fetches '
+            'the current thin contract on every wake; do not persist a raw thin/compact/full execution body. '
+            'Preserve the current goal, registered agent, task binding and existing schedule; '
+            'read back the automation through the same App."',
+            'f"For every explicit Codex App task (new or continued), after binding and planning, before work, '
+            'run `{cli_bin} --format json automation-cadence --goal-id <goal> --agent-id <agent> --check-codex-heartbeat` '
+            'in the same registry/runtime. Follow codex_heartbeat.action. Only on create, with host activation allowed '
+            'and no stop or pause, run the activation command (on continuation: '
+            '`{cli_bin} --format json heartbeat-prompt --bootstrap --thin --codex-app --goal-id <goal> --agent-id <agent>`), '
+            'require ok=true, and save its `LoopX managed heartbeat bootstrap v2` task_body through automation_update '
+            'for this thread at interval_minutes. Never persist a raw thin/compact/full execution body. '
+            'Preserve existing schedules and bindings. View through the same App and repeat the check after creation. '
+            'On hold, failed readback or unavailable checks, report the gap without changing automation or claiming readiness."',
+        )
         # Ark Managed Agent was retired from main.
         .replace(
             ", kiro-cli, deepseek-harness, or ark-managed-agent).",
