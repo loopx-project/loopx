@@ -299,6 +299,85 @@ function taskResponse(url: string, goalId: string) {
   });
 }
 
+for (const formerOnly of [false, true]) {
+  test(`task conversation targets keep their recorded actor after handoff (former only: ${formerOnly})`, async () => {
+    const saved = globalThis.fetch;
+    const goalId = 'goal-demo', todoId = 'todo-alpha';
+    const session = (id: string, actor: string, day: number, todo = todoId) => ({
+      goal_id: goalId, session_id: id, channel_id: 'task.' + todo, agent_id: actor,
+      updated_at: `2026-12-0${day}T03:00:00Z`, status: 'ready',
+    });
+    const sessions = [
+      session('previous', 'former', 1),
+      session('unrelated', 'field-researcher', 4, 'todo-unlinked'),
+      ...(formerOnly ? [] : [session('active', 'field-researcher', 2), session('other', 'former', 3)]),
+    ];
+    globalThis.fetch = async input => String(input).includes('/chat/sessions?')
+      ? Response.json({ ok: true, sessions }) : taskResponse(String(input), goalId);
+    const opened: Array<[string, string | null]> = [];
+    let view: ReactTestRenderer | undefined;
+    try {
+      await act(async () => {
+        view = create(<GoalTasks token={undefined} goalId={goalId} readOnly
+          onOpenTaskSession={target => opened.push([target.sessionId, target.agentId])} />);
+      });
+      const card = view!.root.findByProps({ 'data-task-id': todoId });
+      if (formerOnly) {
+        const button = card.findByProps({ 'data-session-id': 'previous' });
+        button.props.onClick();
+        assert.deepEqual(opened, [['previous', 'former']]);
+        assert.match(button.children.join(''), /former/);
+      } else {
+        const choose = card.findByProps({ 'data-task-sessions': todoId });
+        await act(async () => choose.props.onClick());
+        assert.deepEqual(opened, []);
+        const inspector = view!.root.findByProps({ 'data-inspector-todo': todoId });
+        const buttons = inspector.findAll(n => n.type === 'button' && !!n.props['data-session-id']);
+        for (const button of buttons) button.props.onClick();
+        assert.deepEqual(opened, [['other', 'former'], ['active', 'field-researcher'], ['previous', 'former']]);
+      }
+    } finally {
+      await act(async () => view?.unmount());
+      globalThis.fetch = saved;
+    }
+  });
+}
+
+test('an open task inspector drops conversation choices on access loss but marks transient failures stale', async () => {
+  const saved = globalThis.fetch;
+  const goalId = 'goal-demo', todoId = 'todo-alpha';
+  const focusTask = { todoId, role: 'agent' as const };
+  const render = (refreshKey: number) => <GoalTasks token={undefined} goalId={goalId} focusTask={focusTask}
+    readOnly refreshKey={refreshKey} onOpenTaskSession={() => assert.fail('unexpected conversation')} />;
+  let view: ReactTestRenderer | undefined;
+  let status = 200;
+  globalThis.fetch = async input => {
+    if (!String(input).includes('/chat/sessions?')) return taskResponse(String(input), goalId);
+    if (status !== 200) return Response.json({}, { status });
+    return Response.json({ ok: true, sessions: [{
+      goal_id: goalId, channel_id: 'task.' + todoId, session_id: 'source', agent_id: 'former', active_turn_id: 'turn',
+    }] });
+  };
+  try {
+    await act(async () => { view = create(render(0)); });
+    const section = () => view!.root.findByProps({ 'data-inspector-section': 'sessions' });
+    const choices = () => section().findAllByProps({ 'data-session-id': 'source' });
+    assert.equal(choices().length, 1);
+    status = 503;
+    await act(async () => view!.update(render(1)));
+    assert.equal(choices().length, 1);
+    assert.equal(section().findAllByType('p').length, 1);
+    assert.equal(choices()[0]!.findAllByType('span').length, 0);
+    status = 403;
+    await act(async () => view!.update(render(2)));
+    assert.equal(choices().length, 0);
+    assert.equal(view!.root.findAllByProps({ 'data-session-id': 'source' }).length, 0);
+  } finally {
+    await act(async () => view?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
 test('GoalTasks renders linked outcome pill on task cards, displays reverse links in GoalTodoInspector, and skips acceptance fetch when opt-in props are omitted', async () => {
   setLocale('zh');
   const originalFetch = globalThis.fetch;

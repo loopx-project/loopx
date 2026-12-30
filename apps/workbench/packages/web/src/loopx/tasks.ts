@@ -183,6 +183,12 @@ export interface TaskSessionOpenTarget {
   agentId: string | null;
 }
 
+/** A handoff changes task ownership, never the identity of an existing conversation. */
+export function taskSessionTarget(session: GoalTaskSession, title: string): TaskSessionOpenTarget {
+  const { goalId, todoId, sessionId, agentId } = session;
+  return { goalId, todoId, sessionId, agentId, title };
+}
+
 export interface TaskDispatchReceipt {
   proposalId: string;
   goalId: string;
