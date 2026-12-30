@@ -19,7 +19,7 @@ from ..control_plane.effect_program import (
     SETTLEMENT_RECEIPT_SCHEMA_VERSION, SettlementStepKind, decode_settlement_receipt_payload,
 )
 from ..control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
-from ..control_plane.quota.error_codes import QuotaRunIndexConflict
+from ..control_plane.quota.error_codes import MalformedSettlementStateError, QuotaRunIndexConflict
 from ..control_plane.quota.execution_preparation import WritebackLockBusy
 from ..control_plane.quota.settlement import (
     SettlementIdentity, attach_settlement_progress, read_heartbeat_settlement, render_owed_host_command,
@@ -291,14 +291,20 @@ def settle_refreshed_turn(
         payload["settlement_result"] = spent["settlement_result"]
         payload.pop("settlement_owed", None)
         return
+    # Only the confirmed readback may publish a settled replay.
+    if settled_replay:
+        payload.pop("settlement_progress", None)
+        payload.pop("settlement_result", None)
     try:
         readback = read_heartbeat_settlement(
             runtime_root, registry_path=registry_path, goal_ref=goal_ref,
             goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
             replan_obligation_id=replan_obligation_id, turn_instance_id=turn_instance_id,
-            include_record_bodies=False,
+            include_record_bodies=False, confirm_cli_replay=True,
         )
     except Exception as exc:
+        if isinstance(exc, MalformedSettlementStateError):
+            payload["error_code"] = exc.diagnostic_code
         payload["ok"] = False
         payload["error"] = f"Writeback retained; exact quota settlement readback failed: {exc}. Retry the original identity."
         return

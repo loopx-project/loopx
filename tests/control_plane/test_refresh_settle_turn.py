@@ -419,6 +419,26 @@ def test_exact_spend_and_combined_replay_reject_disagreeing_billing_terms(tmp_pa
                      if (record := json.loads(line))["classification"] == "quota_slot_spent")
     artifact = Path(debit_record["json_path"])
     assert artifact.resolve().is_relative_to(runtime.resolve())
+    # A committed transaction must still have both artifacts on replay. An
+    # intact index and a complete event cannot certify a damaged transaction.
+    assert debit_record["quota_spend_commit"]
+    for path in (artifact, Path(debit_record["markdown_path"])):
+        saved = path.rename(tmp_path / path.name)
+        for command in (combined, debit):
+            rc, rejected = _run_cli(registry, runtime, *command, cwd=project)
+            assert rc != 0 and not rejected["ok"], rejected
+            assert rejected.get("error_code") == "malformed_settlement_state", rejected
+            assert rejected.get("settlement_progress", {}).get("state") != "settled"
+            assert not rejected.get("settlement_owed") and not rejected.get("appended")
+            assert log.read_text(encoding="utf-8") == receipt_log and index.read_bytes() == initial_index
+        saved.rename(path)
+        for command in (combined, debit):
+            rc, replay = _run_cli(registry, runtime, *command, cwd=project)
+            assert rc == 0 and replay["ok"] and replay["idempotent_replay"], replay
+            assert replay["settlement_identity"] == original
+            assert not replay.get("appended") and index.read_bytes() == initial_index
+            assert log.read_text(encoding="utf-8") == receipt_log
+
     for field, bad_value in ((None, None), ("slots", 2), ("source", "visible-goal"),
                               ("missing", None), ("legacy_empty", ""), ("legacy_empty", None),
                               ("missing_artifact", None), ("missing", None), ("legacy_empty", None),
@@ -435,6 +455,12 @@ def test_exact_spend_and_combined_replay_reject_disagreeing_billing_terms(tmp_pa
         elif field == "legacy_empty":
             details.update(slots=bad_value, source=bad_value)
         elif field == "missing_artifact":
+            # Model an actual pre-transaction index, not a damaged modern debit.
+            rows_index = [json.loads(line) for line in initial_index.splitlines()]
+            legacy, = (row for row in rows_index if row["classification"] == "quota_slot_spent")
+            legacy.pop("quota_spend_commit")
+            initial_index = "".join(json.dumps(row) + "\n" for row in rows_index).encode()
+            index.write_bytes(initial_index)
             artifact.rename(tmp_path / "legacy-unavailable-spend.json")
         elif field in ("unknown_admission_source", "unknown_legacy_terms"):
             admission, = (row for row in rows if row["event_kind"] == "quota_should_run")
