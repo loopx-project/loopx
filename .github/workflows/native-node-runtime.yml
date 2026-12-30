@@ -6,7 +6,7 @@ on:
     paths:
       - .github/workflows/native-node-runtime.yml
       - .github/workflows/split-release-candidate.yml
-      - examples/native-node-runtime-smoke.py
+      - scripts/ci/verify_native_node_runtime.py
       - packages/loopx-core/prepare.py
       - packages/loopx-core/pyproject.toml
       - packages/loopx-node-runtime/**
@@ -39,7 +39,7 @@ jobs:
           path: |
             dist/*.whl
             dist/*.tar.gz
-            examples/native-node-runtime-smoke.py
+            scripts/ci/verify_native_node_runtime.py
           retention-days: 1
           if-no-files-found: error
 
@@ -66,4 +66,4 @@ jobs:
           python-version: "3.13"
           architecture: ${{ matrix.arch }}
       - name: Build, install, probe and remove the native runtime
-        run: python -I examples/native-node-runtime-smoke.py dist ${{ matrix.arch }}
+        run: python -I scripts/ci/verify_native_node_runtime.py dist ${{ matrix.arch }}
