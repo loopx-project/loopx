@@ -325,7 +325,8 @@ export async function acquireFileMutationLock(
   await mkdir(dirname(targetPath), { recursive: true, mode: 0o700 });
   const lockPath = `${targetPath}.ts-effect.lock`;
   const token = randomUUID();
-  const deadline = Date.now() + timeoutMs;
+  // File ages use wall time. The caller's wait budget must survive clock adjustments.
+  const deadline = performance.now() + timeoutMs;
   let retriedAfterReclaim = false;
   let contended = false;
   while (true) {
@@ -366,7 +367,7 @@ export async function acquireFileMutationLock(
         ))
       ) {
         await removeCreatedFile(lockPath, identity);
-        if (Date.now() >= deadline) {
+        if (performance.now() >= deadline) {
           throw new EffectRuntimeLockTimeoutError();
         }
         continue;
@@ -378,7 +379,7 @@ export async function acquireFileMutationLock(
       // deletion. Retry only the unopened pathname within the original budget;
       // initial permission errors and failures after creation remain fatal.
       if (!opened && contended && process.platform === "win32" && code === "EPERM") {
-        if (Date.now() >= deadline) throw error;
+        if (performance.now() >= deadline) throw error;
       } else {
         if (code !== "EEXIST") throw error;
         if (!opened) contended = true;
@@ -390,14 +391,14 @@ export async function acquireFileMutationLock(
           retriedAfterReclaim = true;
           continue;
         }
-        if (Date.now() >= deadline) {
+        if (performance.now() >= deadline) {
           throw new EffectRuntimeLockTimeoutError();
         }
       }
       await new Promise((resolve) =>
         setTimeout(
           resolve,
-          Math.min(MUTATION_LOCK_POLL_MS, Math.max(0, deadline - Date.now())),
+          Math.min(MUTATION_LOCK_POLL_MS, Math.max(0, deadline - performance.now())),
         )
       );
     }
@@ -480,14 +481,7 @@ async function atomicWriteTextFile(
       await handle.close();
     }
     await rename(temporary, path);
-    if (process.platform !== "win32") {
-      const directoryHandle = await open(directory, "r");
-      try {
-        await directoryHandle.sync();
-      } finally {
-        await directoryHandle.close();
-      }
-    }
+    await syncDirectoryForDurableWrite(directory);
   } finally {
     await rm(temporary, { force: true });
   }
@@ -724,7 +718,7 @@ export function appendJsonLineSync(
   }
 }
 
-async function syncDirectoryForDurableWrite(directory: string): Promise<void> {
+export async function syncDirectoryForDurableWrite(directory: string): Promise<void> {
   if (process.platform === "win32") return;
   const handle = await open(directory, "r");
   try {

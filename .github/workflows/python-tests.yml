@@ -232,9 +232,10 @@ jobs:
     if: needs.changes.outputs.frontend_tests == 'true' && !cancelled() && needs.chat-bundle.result == 'success'
     # Pin to Ubuntu 24.04 until Playwright supports Ubuntu 26.04 (resolute) apt font packages.
     runs-on: ubuntu-24.04
-    # The packaged scenario catalog outgrew one 15-minute runner, so the
-    # catalog is partitioned like dashboard-browser and the companion smokes
-    # are spread across the shards. The aggregate needs every shard to pass.
+    # The required Dashboard shards already exercise this same bundle for
+    # journeys that serve their own pages. All other journeys run in both jobs.
+    env:
+      LOOPX_PERSONAL_WORKSPACE_PAIRED_BUNDLE: "1"
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -267,23 +268,31 @@ jobs:
           node-version: "24"
           cache: npm
           cache-dependency-path: ${{ steps.legacy-dashboard.outputs.dir }}/package-lock.json
+      - name: Install packaged browser dependencies
+        working-directory: ${{ steps.legacy-dashboard.outputs.dir }}
+        run: |
+          npm ci --ignore-scripts
+          ./node_modules/.bin/playwright install --with-deps chromium --only-shell
+      # The catalog is sharded, but its preflight and companions are not.
+      - name: Check the packaged workspace and its shard selection once
+        if: matrix.shard == 3
+        working-directory: ${{ steps.legacy-dashboard.outputs.dir }}
+        run: |
+          node "${{ github.workspace }}/examples/personal-workspace-browser/shard.test.mjs"
+          npm run smoke:personal-workspace-packaged:checks
       - name: Qualify the actual compiled UI
         working-directory: ${{ steps.legacy-dashboard.outputs.dir }}
         env:
           LOOPX_PERSONAL_WORKSPACE_SHARD: "${{ matrix.shard }}/3"
-        run: |
-          npm ci --ignore-scripts
-          ./node_modules/.bin/playwright install --with-deps chromium
-          node "${{ github.workspace }}/examples/personal-workspace-browser/shard.test.mjs"
-          npm run smoke:personal-workspace-packaged:catalog
+        run: npm run smoke:personal-workspace-packaged:browser
       - name: Qualify turn acceptance retry and the upgrade window
-        if: matrix.shard == 1
+        if: matrix.shard == 3
         working-directory: ${{ steps.legacy-dashboard.outputs.dir }}
         run: |
           npm run smoke:chat-turn-acceptance-retry
           npm run smoke:chat-upgrade
           npm run smoke:delegation-search
-          npm run smoke:task-inspector-route
+          npm run smoke:task-inspector-route:browser
           npm run smoke:explore-timeline-scan
           npm run smoke:conversation-find
           node smoke/todo-confirmation-browser-smoke.mjs
@@ -296,9 +305,7 @@ jobs:
         env:
           LOOPX_PLAYWRIGHT_PACKAGE: ${{ github.workspace }}/${{ steps.legacy-dashboard.outputs.dir }}/node_modules/playwright
           LOOPX_USAGE_PING: "0"
-        run: |
-          python -m pip install --disable-pip-version-check -e ".[test]"
-          node "${{ steps.legacy-dashboard.outputs.dir }}/smoke/team-task-revalidation-smoke.mjs"
+        run: node "${{ steps.legacy-dashboard.outputs.dir }}/smoke/team-task-revalidation-smoke.mjs"
       - name: Qualify packaged remote task inspection and recovery
         if: matrix.shard == 2
         working-directory: ${{ steps.legacy-dashboard.outputs.dir }}
@@ -332,7 +339,6 @@ jobs:
           LOOPX_USAGE_PING: "0"
           DO_NOT_TRACK: "1"
         run: |
-          python -m pip install --disable-pip-version-check -e ".[test]"
           npm ci --ignore-scripts
           node examples/zcode-persistent-browser-smoke.mjs
 
@@ -620,19 +626,17 @@ jobs:
           npm ci --ignore-scripts
           npm ci --ignore-scripts --prefix "${{ steps.legacy-dashboard.outputs.dir }}"
 
-      - name: Check the CSS custom-property classifier contract
-        run: node scripts/check-css-custom-properties.test.mjs
-
-      - name: Reject undefined CSS custom properties
-        run: node scripts/check-css-custom-properties.mjs dashboard
-
       # The coverage merger consumes the unit report from shard 1 only.
       - name: Check Dashboard startup ownership and measure unit coverage once
         if: matrix.shard == 1
         env:
           LOOPX_DASHBOARD_DIR: ${{ steps.legacy-dashboard.outputs.dir }}
         run: |
-          node --test examples/personal-workspace-browser/server-startup.test.mjs
+          node scripts/check-css-custom-properties.test.mjs
+          node scripts/check-css-custom-properties.mjs dashboard
+          node --test examples/personal-workspace-browser/server-startup.test.mjs \
+            examples/personal-workspace-browser/shard.test.mjs \
+            examples/personal-workspace-browser/goal-workspace-m2.test.mjs
           npm run test:dashboard:coverage
 
       - name: Measure Dashboard browser interactions
@@ -641,9 +645,8 @@ jobs:
           LOOPX_DASHBOARD_COVERAGE: "1"
           LOOPX_PLAYWRIGHT_PACKAGE: ${{ github.workspace }}/${{ steps.legacy-dashboard.outputs.dir }}/node_modules/playwright
         run: |
-          node --test examples/personal-workspace-browser/shard.test.mjs examples/personal-workspace-browser/goal-workspace-m2.test.mjs
           cd "${{ steps.legacy-dashboard.outputs.dir }}"
-          npx playwright install --with-deps chromium --only-shell
+          ./node_modules/.bin/playwright install --with-deps chromium --only-shell
           node "${{ github.workspace }}/examples/personal-workspace-browser-smoke.mjs"
           cp "${{ github.workspace }}/output/playwright/personal-workspace/acceptance-results.json" "${{ github.workspace }}/coverage/dashboard/acceptance-results.json"
 
@@ -694,8 +697,11 @@ jobs:
 
   checks:
     # Preserve the required check name while exposing independent failure lanes.
-    # Cancelled main pushes must not retain runner-backed aggregate work.
-    if: always() && needs.changes.outputs.core_tests == 'true' && (github.event_name != 'push' || !cancelled())
+    # Stop intermediate aggregates on PR or push cancellation. The PR
+    # merge-gate still rejects any required aggregate that did not succeed.
+    if: >-
+      always() && needs.changes.outputs.core_tests == 'true' &&
+      (!cancelled() || (github.event_name != 'push' && github.event_name != 'pull_request'))
     needs: [changes, kernel-static-checks, kernel-contracts, typescript-coverage, dashboard-acceptance, chat-bundle-browser]
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -1061,7 +1067,9 @@ jobs:
 
   pytest:
     # Keep the required check name; a skipped/failed shard must not turn it green.
-    if: always() && needs.changes.outputs.python_tests == 'true' && (github.event_name != 'push' || !cancelled())
+    if: >-
+      always() && needs.changes.outputs.python_tests == 'true' &&
+      (!cancelled() || (github.event_name != 'push' && github.event_name != 'pull_request'))
     needs: [changes, checks, test-shard]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1198,7 +1206,9 @@ jobs:
 
   stage2c-correctness-e2e:
     # Preserve the public check name and reject failed, cancelled or skipped lanes.
-    if: always() && needs.changes.outputs.stage2c_tests == 'true' && (github.event_name != 'push' || !cancelled())
+    if: >-
+      always() && needs.changes.outputs.stage2c_tests == 'true' &&
+      (!cancelled() || (github.event_name != 'push' && github.event_name != 'pull_request'))
     needs: [changes, stage2c-suite]
     runs-on: ubuntu-latest
     timeout-minutes: 2

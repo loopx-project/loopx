@@ -9,10 +9,10 @@ from ..runtime.time import now_utc
 from .frontier_deadline import todo_summary_frontier_deadline
 from .quota_selection import (
     _decode_quota_summary_wire, attach_backlog_hygiene_request,
-    collect_quota_authority_checks, decode_wire_backlog_hygiene,
-    project_quota_planning, project_quota_wires_with_head_checks,
+    decode_wire_backlog_hygiene,
+    project_quota_planning, project_quota_wires,
 )
-from .summary_item import todo_planning_source_items, todo_summary_source_items
+from .summary_item import collect_quota_authority_checks, todo_planning_source_items, todo_summary_source_items
 
 Payload = dict[str, object]
 PayloadView = Mapping[str, object]
@@ -452,52 +452,6 @@ def _quota_projection_request(
     ))
 
 
-def _project_quota_wires(requests: list[Payload], *, error: str) -> list[object]:
-    from .goal_todo_projection import project_todo_read
-
-    result = project_todo_read({"kind": "quota_projection", "requests": requests})
-    wires = result.get("quota_wires")
-    if not isinstance(wires, list) or len(wires) != len(requests):
-        raise RuntimeError(error)
-    return cast(list[object], wires)
-
-
-def select_quota_todo_summaries(
-    user_source: object, agent_source: object, *, agent_identity: PayloadView | None,
-) -> tuple[Payload | None, Payload | None]:
-    """Compose the refresh caller's two native summaries in one transaction.
-
-    Supplied and expired source references retain the standalone adapters.
-    The native owner still validates every source and independent request.
-    """
-    from .quota_selection import _decode_quota_summary_wire
-    from .summary_item import _CanonicalTodoSummary
-
-    if isinstance(user_source, _CanonicalTodoSummary) and isinstance(agent_source, _CanonicalTodoSummary):
-        requests = [
-            _quota_projection_request(
-                source, agent_identity=agent_identity, filter_user_gate_blocks_agent=index == 0
-            )
-            for index, source in enumerate((user_source, agent_source))
-        ]
-        if all(
-            (summary_req := _as_dict(request.get("summary_request"))) is not None
-            and "source_reference" in summary_req
-            for request in requests
-        ):
-            wires = _project_quota_wires(requests, error="invalid complete quota summary response")
-            return (
-                cast(Payload, _decode_quota_summary_wire(wires[0], user_source)),
-                cast(Payload, _decode_quota_summary_wire(wires[1], agent_source)),
-            )
-    return (
-        select_quota_todo_summary(
-            user_source, None, agent_identity=agent_identity, filter_user_gate_blocks_agent=True
-        ),
-        select_quota_todo_summary(agent_source, None, agent_identity=agent_identity),
-    )
-
-
 def select_quota_todo_summaries_with_terminal(
     user_source: object, agent_source: object, *, agent_identity: PayloadView | None,
     bound_work_todo_id: str | None = None,
@@ -505,8 +459,6 @@ def select_quota_todo_summaries_with_terminal(
     backlog_hygiene_out: Payload | None = None,
 ) -> tuple[Payload | None, Payload | None, list[Payload]]:
     """Read both summaries and the full Agent terminal view in one typed transaction."""
-    from .quota_selection import _decode_quota_summary_wire
-
     sources: list[tuple[str, Payload]] = [
         (role, cast(Payload, value))
         for role, value in (("user", user_source), ("agent", agent_source))
@@ -529,7 +481,7 @@ def select_quota_todo_summaries_with_terminal(
     summaries: dict[str, Payload] = {}
     terminal: list[Payload] = []
     if requests:
-        wires = _project_quota_wires(requests, error="invalid complete quota projection response")
+        wires = project_quota_wires(requests)
         for (role, source), wire in zip(sources, wires, strict=True):
             summaries[role] = cast(Payload, _decode_quota_summary_wire(wire, source))
             if role == "agent":
@@ -561,8 +513,13 @@ def select_quota_todo_contexts(
         (role, *pair) for role, c, a in (("user", user_canonical, user_asset), ("agent", agent_canonical, agent_asset))
         if (pair := _select_todo_source(c, a)) is not None
     ]
-    values, roles = [source for _, _, source in selected], [role for role, _, _ in selected]
-    authority_checks = collect_quota_authority_checks(values) if reuse_fresh_canonical_snapshot and selected else []
+    values = [source for _, _, source in selected]
+    # Limit inline transport only. Larger snapshots keep their original
+    # references for the typed reader to verify against current authority.
+    inline = reuse_fresh_canonical_snapshot and not any(
+        isinstance(items := source.get("items"), list) and len(items) > 500 for source in values
+    )
+    authority_checks = collect_quota_authority_checks(values) if inline else []
     requests: list[Payload] = []
     for role, kind, source in selected:
         request = _quota_projection_request(
@@ -588,12 +545,8 @@ def select_quota_todo_contexts(
     views: dict[str, list[Payload]] = {"summary": [], "planning": [], "terminal": []}
     user_rows: list[Payload] = []
     if requests:
-        error = "invalid complete quota projection response"
-        wires = (
-            project_quota_wires_with_head_checks(requests, authority_checks=authority_checks, error=error)
-            if authority_checks else _project_quota_wires(requests, error=error)
-        )
-        for role, source, wire in zip(roles, values, wires, strict=True):
+        wires = project_quota_wires(requests, authority_checks=authority_checks)
+        for (role, _, source), wire in zip(selected, wires, strict=True):
             summaries[role] = cast(Payload, _decode_quota_summary_wire(wire, source))
             wire_dict = _as_dict(wire)
             if role == "user":
@@ -620,16 +573,11 @@ def select_quota_todo_contexts(
 
 def _select_todo_source(canonical_value: object, project_asset_value: object) -> tuple[str, Payload] | None:
     """Keep the projection kind selected by precedence, including aliased values."""
-    sources: tuple[tuple[str, object], ...] = (
-        ("user", canonical_value),
-        ("project_asset", project_asset_value),
-    )
-    if not is_canonical_attention_todo_summary(canonical_value):
-        sources = tuple(reversed(sources))
-    return next(
-        ((kind, cast(Payload, source)) for kind, source in sources if isinstance(source, dict)),
-        None,
-    )
+    if isinstance(project_asset_value, dict) and not is_canonical_attention_todo_summary(canonical_value):
+        return "project_asset", project_asset_value
+    if isinstance(canonical_value, dict):
+        return "user", canonical_value
+    return None
 
 
 def select_quota_todo_source_items(canonical_value: object, project_asset_value: object) -> list[Payload]:
@@ -640,14 +588,13 @@ def select_quota_todo_source_items(canonical_value: object, project_asset_value:
 
 def select_planning_inventory_source_items(
     canonical_value: object, project_asset_value: object, *, include_terminal: bool = False,
+    todo_id_filter: str | None = None,
 ) -> list[Payload]:
-    """Select the canonical non-terminal rows shared by planning read models."""
+    """Select the authoritative source before projecting the requested planning rows."""
     selected = _select_todo_source(canonical_value, project_asset_value)
-    return (
-        cast(list[Payload], todo_planning_source_items(selected[1], include_terminal=include_terminal))
-        if selected is not None
-        else []
-    )
+    return todo_planning_source_items(
+        selected[1], include_terminal=include_terminal, todo_id_filter=todo_id_filter,
+    ) if selected else []
 
 
 def _task_orchestration_authority_items(value: object, *, role: str) -> list[Payload] | None:

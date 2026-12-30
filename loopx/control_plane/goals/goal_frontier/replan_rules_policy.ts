@@ -7,6 +7,8 @@
  * in-process so deriving a frontier obligation executes in a single crossing).
  */
 
+import { classifyLongChainAck } from "../../todos/frontier_revision.ts";
+import { projectReplanSemantics } from "../../work_items/replan_semantics.ts";
 import { projectOutcomeContinuity } from "./outcome_continuity.ts";
 import { canonicalAuthorityJson } from "../../coordination/authority_store_codec.ts";
 import type { JsonObject, JsonValue } from "../../effect_program.ts";
@@ -782,6 +784,36 @@ export function buildRuleReplanObligation(rawParams: unknown): JsonObject | null
   );
 }
 
+function evaluate(request: JsonObject): JsonObject {
+  const decision = selectGoalFrontierReplanRule(request.facts);
+  const obligation = decision.derives_obligation === true
+    ? buildRuleReplanObligation({ ...request, rule: decision.rule }) : null;
+  return {schema_version: GOAL_FRONTIER_REPLAN_RULE_POLICY_RESULT_SCHEMA, decision, obligation};
+}
+
+// Reuse the live rule order and builders. Only ACK coverage, rearming and the
+// resulting digest can change between predecessors of this one receipt.
+function matchReceipt(request: JsonObject): JsonObject | null {
+  const selected = requireNonEmptyString(request.obligation_id, "obligation_id");
+  const facts = requireJsonObject(request.facts, "facts");
+  const gaps = decodeObjectList(request.compact_acceptance_gaps, "compact_acceptance_gaps");
+  const chain = decodeOptionalObject(request.long_chain_observation, "long_chain_observation");
+  if (!Array.isArray(request.source_acks)) throw new EffectRuntimeRequestError("expected receipt sources");
+  for (const value of request.source_acks) {
+    const ack = decodeOptionalObject(value, "source_ack");
+    const vision = ack && gaps.length ? projectReplanSemantics({
+      operation: "vision_ack", acceptance_gaps: gaps, ack, now: request.now,
+      unbound_vision_observed_at: request.unbound_vision_observed_at,
+    }) : null;
+    const decision = chain && classifyLongChainAck(chain, ack);
+    const {obligation} = evaluate({...request, latest_replan_ack: ack, long_chain_ack_decision: decision,
+      facts: {...facts, vision_gap_acknowledged: vision?.acknowledged === true,
+        long_todo_chain_triggered: decision?.acknowledged === false}});
+    if (isPlainObject(obligation) && obligation.obligation_id === selected) return obligation;
+  }
+  return null;
+}
+
 export function evaluateGoalFrontierReplanRules(value: unknown): JsonObject {
   const request = requireJsonObject(value, "goal-frontier replan rules request");
   if (request.schema_version !== GOAL_FRONTIER_REPLAN_RULE_POLICY_REQUEST_SCHEMA) {
@@ -815,17 +847,9 @@ export function evaluateGoalFrontierReplanRules(value: unknown): JsonObject {
       obligation: buildRuleReplanObligation(request),
     };
   }
-  if (operation === "evaluate") {
-    const decision = selectGoalFrontierReplanRule(request.facts);
-    const obligation =
-      decision.derives_obligation === true
-        ? buildRuleReplanObligation({ ...request, rule: decision.rule })
-        : null;
-    return {
-      schema_version: GOAL_FRONTIER_REPLAN_RULE_POLICY_RESULT_SCHEMA,
-      decision,
-      obligation,
-    };
+  if (operation === "evaluate") return evaluate(request);
+  if (operation === "match_receipt") {
+    return {schema_version: GOAL_FRONTIER_REPLAN_RULE_POLICY_RESULT_SCHEMA, obligation: matchReceipt(request)};
   }
   throw new EffectRuntimeRequestError(
     `unsupported goal-frontier replan rules operation: ${operation}`,

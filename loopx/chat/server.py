@@ -783,10 +783,14 @@ class ChatRequestHandler(
                 raise ValueError("turn receipts require a bounded history page")
             selection = parse_chat_history_selection(query, store=store, session_id=session_id)
             # An exact managed open already read the receiver in this request.
-            # Only idle receivers have no Turn to reconcile. Always read the
-            # journal and recheck live membership and binding before returning.
-            if (admitted is not None and admitted.get("session_id") == session_id
-                    and admitted.get("status") == "ready" and admitted.get("active_turn_id") is None):
+            # An exact local worker owns its own terminalization. A busy flag alone
+            # cannot rule out a crash. Always read the snapshot and recheck binding.
+            active = admitted.get("active_turn_id") if admitted else None
+            if (admitted is not None and admitted.get("session_id") == session_id and (
+                (admitted.get("status") == "ready" and active is None)
+                or (admitted.get("status") == "busy" and isinstance(active, str) and active
+                    and self.server.runtime_controller.owns_turn_worker(session_id, active))
+            )):
                 session = admitted
             else:
                 session = prepare_chat_history_session(store, session_id, selection,
@@ -948,17 +952,26 @@ class ChatRequestHandler(
         cursor = str(last_event_id or "0")
         heartbeat_at = checked_at = time.monotonic()
         turn = initial_turn
+        terminal_sent = False
         recovered_terminal = initial_turn.get("status") in TERMINAL_EVENT_BY_TURN_STATE
         try:
             while True:
                 terminal_kind = TERMINAL_EVENT_BY_TURN_STATE.get(turn.get("status"))
-                events = self.server.chat_store.events_after(
+                # Failure status can precede its event. Sample the exact local worker
+                # before reading the suffix: it may append and exit during that read.
+                draining = (
+                    terminal_kind is not None and not terminal_sent
+                    and self.server.runtime_controller.owns_turn_worker(session_id, turn_id)
+                )
+                events = store.events_after(
                     session_id, turn_id, cursor, terminal_kind=terminal_kind, awaiting_terminal=awaiting_terminal,
                 )
-                if terminal_kind and not events and not recovered_terminal:
+                if draining and not events:
+                    recovered_terminal = False  # Allow orphan recovery after a failed append.
+                elif terminal_kind and not events and not recovered_terminal:
                     recovered_terminal = True
                     self.server.runtime_controller.recover_exited_turn(session_id, turn_id)
-                    events = self.server.chat_store.events_after(
+                    events = store.events_after(
                         session_id, turn_id, cursor, terminal_kind=terminal_kind, awaiting_terminal=awaiting_terminal,
                     )
                 for event in events:
@@ -972,10 +985,11 @@ class ChatRequestHandler(
                         f"id: {cursor}\nevent: {event['kind']}\ndata: {data}\n\n".encode("utf-8")
                     )
                     self.wfile.flush()
-                    if awaiting_terminal and event["kind"] in TERMINAL_EVENT_KINDS:
+                    terminal_sent = terminal_sent or event["kind"] in TERMINAL_EVENT_KINDS
+                    if awaiting_terminal and terminal_sent:
                         self.close_connection = True
                         return
-                if terminal_kind and not events:
+                if terminal_kind and not draining and not events:
                     self.close_connection = True
                     break
                 # Tail events every tick. A quiet stream need not fetch the whole
@@ -988,7 +1002,7 @@ class ChatRequestHandler(
                     if turn is None:
                         self.close_connection = True
                         break
-                if time.monotonic() - heartbeat_at >= 15.0:
+                if not terminal_sent and time.monotonic() - heartbeat_at >= 15.0:
                     heartbeat = json.dumps({"kind": "heartbeat", "created_at": time.time()})
                     self.wfile.write(f"event: heartbeat\ndata: {heartbeat}\n\n".encode("utf-8"))
                     self.wfile.flush()

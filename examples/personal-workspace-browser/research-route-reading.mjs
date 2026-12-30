@@ -71,9 +71,11 @@ async function assertPrimaryRow(history, minimumHeight) {
   assert(await controls.evaluate(element => element.scrollWidth <= element.clientWidth + 1), "The action row fits without horizontal scrolling");
 }
 
+// The history owner serves compiled /chat/ assets even in the Vite job.
+// Recording them on every reload produces no /src/ entries for source coverage.
 export const researchRouteReadingScenario = {
   id: "research-route-reading",
-  async run({browser, collectCoverage}) {
+  async run({browser}) {
     const temporary = await mkdtemp(resolve(tmpdir(), "loopx-route-reading-"));
     let owner, page;
     try {
@@ -87,7 +89,6 @@ export const researchRouteReadingScenario = {
       };
       owner = await startHistoryOwner(fixture);
       page = await browser.newPage({viewport: {width: 1440, height: 900}, hasTouch: true, timezoneId: "Asia/Shanghai"});
-      if (collectCoverage) await page.coverage.startJSCoverage({resetOnNavigation: false});
       const url = new URL("/chat/?goalId=synthetic-route-reading&view=research&statusUrl=%2Fstatus.json", owner.base).href;
       let state = "deep", analysisWrites = 0, releaseLoading;
       let loadingRead = Promise.resolve();
@@ -426,7 +427,7 @@ export const researchRouteReadingScenario = {
       const shortReadback = await (await page.request.get(`${owner.base}/fixture/readback`)).json();
       assert(shortReadback.source_unchanged && shortReadback.mutation_attempts === 0, "Short-history reading remains read-only");
       assert.equal(analysisWrites, 0);
-      return {coverageEntries: collectCoverage ? await page.coverage.stopJSCoverage() : [], note: "complete route endpoint reading, exact keyboard return, reload/Back, bilingual action states on desktop/narrow/390 with zero model effects"};
+      return {coverageEntries: [], note: "complete route endpoint reading, exact keyboard return, reload/Back, bilingual action states on desktop/narrow/390 with zero model effects"};
     } catch (error) {
       if (page && !page.isClosed()) await page.screenshot({path: resolve(outputDir, "research-route-reading-failed.png")});
       throw error;

@@ -153,20 +153,20 @@ export const goalHierarchyScenario = {
       await row("graph").locator(".personal-goal-link").click();
       await page.waitForURL(target => target.searchParams.get("goalId") === "graph");
       assertNoResearchFocus();
-      await page.goBack({waitUntil: "networkidle"});
+      await page.goBack({waitUntil: "domcontentloaded"});
       await row("calibration").locator('[aria-current="page"]').waitFor();
       assertResearchFocus();
       const legacyCalibrationBookmark = new URL(scopedCalibration);
       legacyCalibrationBookmark.searchParams.delete("research_goal");
       legacyCalibrationBookmark.searchParams.delete("research_analysis_goal");
-      await page.goto(legacyCalibrationBookmark.href, {waitUntil: "networkidle"});
+      await page.goto(legacyCalibrationBookmark.href, {waitUntil: "domcontentloaded"});
       await row("calibration").locator('[aria-current="page"]').waitFor();
       const legacyQuery = new URL(page.url()).searchParams;
       for (const key of Object.keys(researchFocus)) assert.equal(legacyQuery.get(key), legacyCalibrationBookmark.searchParams.get(key));
       await row("graph").locator(".personal-goal-link").click();
       await page.waitForURL(target => target.searchParams.get("goalId") === "graph");
       assertNoResearchFocus();
-      await page.goto(scopedCalibration, {waitUntil: "networkidle"});
+      await page.goto(scopedCalibration, {waitUntil: "domcontentloaded"});
       await row("calibration").locator('[aria-current="page"]').waitFor();
       assertResearchFocus();
       await assertTreeLayout();
@@ -182,7 +182,7 @@ export const goalHierarchyScenario = {
       await row("daily").waitFor();
       await row("calibration").locator('[aria-current="page"]').waitFor();
       assertResearchFocus();
-      await page.goBack({waitUntil: "networkidle"});
+      await page.goBack({waitUntil: "domcontentloaded"});
       await row("calibration").locator('[aria-current="page"]').waitFor();
       assert.equal(await row("daily").count(), 0, "Back restores the root scope and selected child");
       assertResearchFocus();
@@ -195,7 +195,7 @@ export const goalHierarchyScenario = {
       await row("graph").and(page.locator("[data-load-error]")).waitFor({state: "hidden"});
       await row("graph").waitFor();
       await page.setViewportSize({width: 390, height: 844});
-      await page.reload({waitUntil: "networkidle"});
+      await page.reload({waitUntil: "domcontentloaded"});
       await page.getByRole("button", {name: "打开 Goal 导航", exact: true}).click();
       await row("calibration").locator('[aria-current="page"]').waitFor();
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
@@ -205,7 +205,7 @@ export const goalHierarchyScenario = {
       unavailable.searchParams.set("rootGoalId", "missing");
       unavailable.searchParams.set("goalId", "daily");
       statusReads.length = 0;
-      await page.goto(unavailable.href, {waitUntil: "networkidle"});
+      await page.goto(unavailable.href, {waitUntil: "domcontentloaded"});
       await page.getByRole("alert").filter({hasText: "当前来源中此 Goal 范围不可用"}).waitFor();
       assert.equal(await page.locator(".personal-goal-row").count(), 0);
       assert.equal(statusReads.length, 0, "an absent root never fans out to unrelated Goal state");
@@ -216,13 +216,13 @@ export const goalHierarchyScenario = {
         "An unavailable research root cannot offer unrelated steward navigation");
       assert.notEqual(await page.locator(".personal-channel-title h1").textContent(), "LoopX 管家");
       unavailable.searchParams.set("rootGoalId", "../missing");
-      await page.goto(unavailable.href, {waitUntil: "networkidle"});
+      await page.goto(unavailable.href, {waitUntil: "domcontentloaded"});
       await page.getByRole("alert").filter({hasText: "当前来源中此 Goal 范围不可用"}).waitFor();
       assert.equal(await page.locator(".personal-goal-row").count(), 0, "An invalid scope cannot silently reopen all Goals");
       await page.setViewportSize({width: 1512, height: 982});
       for (const invalid of ["[]", '[""]', '["research"]', "{}", ""]) {
         unavailable.searchParams.set("rootGoalId", invalid);
-        await page.goto(unavailable.href, {waitUntil: "networkidle"});
+        await page.goto(unavailable.href, {waitUntil: "domcontentloaded"});
         await page.getByRole("alert").filter({hasText: "当前来源中此 Goal 范围不可用"}).waitFor();
         assert.equal(await page.locator(".personal-goal-row").count(), 0, `${invalid}: decoded values cannot widen the scope`);
         assert.equal(await page.locator(".personal-manager-greeting, .personal-composer-wrap").count(), 0);
@@ -230,7 +230,7 @@ export const goalHierarchyScenario = {
         assert.notEqual(await page.locator(".personal-channel-title h1").textContent(), "LoopX 管家");
         await page.getByRole("button", {name: "全部 Goals", exact: true}).click();
         await row("daily").waitFor();
-        await page.goBack({waitUntil: "networkidle"});
+        await page.goBack({waitUntil: "domcontentloaded"});
         await page.getByRole("alert").filter({hasText: "当前来源中此 Goal 范围不可用"}).waitFor();
         assert.equal(await page.locator(".personal-goal-row").count(), 0, "Back preserves an explicitly invalid scope");
       }
@@ -240,7 +240,7 @@ export const goalHierarchyScenario = {
       const scopedA = new URL(url);
       scopedA.searchParams.set("statusUrl", "/status.json");
       scopedA.searchParams.set("rootGoalId", "research");
-      await page.goto(scopedA.href, {waitUntil: "networkidle"});
+      await page.goto(scopedA.href, {waitUntil: "domcontentloaded"});
       await row("portfolio").waitFor();
       const sourceSelect = page.getByRole("combobox", {name: "选择控制面来源"});
       await sourceSelect.click();

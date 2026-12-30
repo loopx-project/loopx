@@ -235,7 +235,7 @@ test("exact legacy release honors an engaged promotion fence without writes", as
   assert.equal(result.error_code, "legacy_coordination_writer_fenced");
   assert.equal(
     result.error,
-    "legacy coordination writer is fenced; use the promoted canonical authority " +
+    "legacy coordination writer is fenced; verify the canonical authority " +
       "(file_v0) for goal goal-a; fence legacy-writer-fence:goal-a:state-1; " +
       "the primary record was not changed",
   );

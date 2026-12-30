@@ -3,9 +3,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from ...turn_identity import normalize_turn_instance_id
+from ..quota.effect_program import turn_reference
 from ..quota.settlement import (
     SettlementPlan,
-    build_codex_app_settlement_plan,
     build_turn_scoped_cli_settlement_plan,
 )
 from ..scheduler.execution_context import (
@@ -32,60 +32,19 @@ def build_accountable_work_item_settlement_plan(
     handoff_mode: str | None = None,
     todo_task_class: str | None = None,
 ) -> SettlementPlan | None:
-    if runtime_profile in APP_HEARTBEAT_SETTLEMENT_RUNTIME_PROFILES:
-        normalized_turn_instance_id = normalize_turn_instance_id(turn_instance_id)
-        return build_codex_app_settlement_plan(
-            goal_id=goal_id,
-            agent_id=agent_id,
-            command_prefix=command_prefix,
-            todo_id=todo_id,
-            replan_obligation_id=replan_obligation_id,
-            scoped_cli_args=scoped_cli_args,
-            lifecycle_actor_args=lifecycle_actor_args,
-            turn_instance_id_ref=normalized_turn_instance_id,
-            delivery_boundary=delivery_boundary,
-            goal_ref=goal_ref,
-            autonomous_replan=autonomous_replan,
-            handoff_mode=handoff_mode,
-            todo_task_class=todo_task_class,
-        )
-    if runtime_profile in VISIBLE_GOAL_SETTLEMENT_RUNTIME_PROFILES:
-        normalized_turn_instance_id = normalize_turn_instance_id(turn_instance_id)
-        if normalized_turn_instance_id is None:
-            return None
-        return build_turn_scoped_cli_settlement_plan(
-            goal_id=goal_id,
-            agent_id=agent_id,
-            command_prefix=command_prefix,
-            todo_id=todo_id,
-            replan_obligation_id=replan_obligation_id,
-            scoped_cli_args=scoped_cli_args,
-            lifecycle_actor_args=lifecycle_actor_args,
-            turn_instance_id=normalized_turn_instance_id,
-            delivery_boundary=delivery_boundary,
-            quota_spend_source="visible-goal",
-            goal_ref=goal_ref,
-            autonomous_replan=autonomous_replan,
-            handoff_mode=handoff_mode,
-            todo_task_class=todo_task_class,
-        )
-    if runtime_profile is not SchedulerRuntimeProfile.GENERIC_CLI_AGENT_LOOP:
+    # Only an App heartbeat may defer the Turn identity to its host shell.
+    app = runtime_profile in APP_HEARTBEAT_SETTLEMENT_RUNTIME_PROFILES
+    visible = runtime_profile in VISIBLE_GOAL_SETTLEMENT_RUNTIME_PROFILES
+    if not (app or visible or runtime_profile is SchedulerRuntimeProfile.GENERIC_CLI_AGENT_LOOP):
         return None
-    normalized_turn_instance_id = normalize_turn_instance_id(turn_instance_id)
-    if normalized_turn_instance_id is None:
+    turn = normalize_turn_instance_id(turn_instance_id)
+    if turn is None and not app:
         return None
     return build_turn_scoped_cli_settlement_plan(
-        goal_id=goal_id,
-        agent_id=agent_id,
-        command_prefix=command_prefix,
-        todo_id=todo_id,
-        replan_obligation_id=replan_obligation_id,
-        scoped_cli_args=scoped_cli_args,
-        lifecycle_actor_args=lifecycle_actor_args,
-        turn_instance_id=normalized_turn_instance_id,
-        delivery_boundary=delivery_boundary,
-        goal_ref=goal_ref,
-        autonomous_replan=autonomous_replan,
-        handoff_mode=handoff_mode,
-        todo_task_class=todo_task_class,
+        goal_id=goal_id, agent_id=agent_id, todo_id=todo_id, replan_obligation_id=replan_obligation_id,
+        turn_instance_id=turn_reference(turn), command_prefix=command_prefix,
+        quota_spend_source="visible-goal" if visible and not app else "heartbeat",
+        scoped_cli_args=scoped_cli_args, lifecycle_actor_args=lifecycle_actor_args,
+        delivery_boundary=delivery_boundary, goal_ref=goal_ref, autonomous_replan=autonomous_replan,
+        handoff_mode=handoff_mode, todo_task_class=todo_task_class,
     )

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -115,7 +116,11 @@ def main() -> int:
         no_git_bin = root / "no-git-bin"
         no_git_bin.mkdir()
         env = os.environ.copy()
+        # Hide Git without also hiding the runtime required for status projection.
+        if node := shutil.which("node"):
+            env.setdefault("LOOPX_NODE_BIN", node)
         env["PATH"] = str(no_git_bin)
+        assert shutil.which("git", path=env["PATH"]) is None
         env["PYTHONPATH"] = str(REPO_ROOT)
         quota = run_cli(
             registry_path,

@@ -239,6 +239,7 @@ CONSUMER_MODULES = (
     "loopx.control_plane.turn_driver.operation_requests",
     "loopx.control_plane.turn_driver.session_recovery",
     "loopx.control_plane.work_items.governed_transition_proposal",
+    "loopx.control_plane.work_items.progress_observation",
     "loopx.control_plane.work_items.progress_review_policy",
     "loopx.control_plane.work_items.work_lane",
     "loopx.domain_packs.issue_fix",

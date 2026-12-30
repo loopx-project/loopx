@@ -10,6 +10,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ...control_plane.runtime.startup_timing import turn_stage
 from ...control_plane.collaboration.goal_instance_scope import (
     collaboration_goal_scope,
     observe_collaboration_goal,
@@ -302,6 +303,7 @@ class ManagedInbox:
                     counts["queued"] += 1
 
 
+@turn_stage("managed_inbox")
 def managed_inbox_read(
     *, actor: Mapping[str, object], authority: Mapping[str, object],
     registry_path: Path, runtime_root: Path, workspace: Path, receiver: ManagedInbox | None = None,

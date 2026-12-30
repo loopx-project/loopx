@@ -987,3 +987,56 @@ def test_overlapping_status_reads_share_only_verified_input(tmp_path, monkeypatc
             release.set()
         assert first.result() == ["first"]
     assert loads[0]() is None
+
+
+def test_turn_history_redecodes_only_appends_after_complete_verified_rows(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from loopx.control_plane.runtime import run_index_source as source
+
+    registry, root = _write_fixture(tmp_path)
+    goal = REGISTERED_GOAL_ID
+    path = root / "goals" / goal / "runs" / "index.jsonl"
+    first = b'{"generated_at":"2026-01-01","agent_id":"a","note":"first"}\r\n'
+    overlay = b'{"generated_at":"2026-01-01","note":null}\n'
+    peer = b'{"generated_at":"2026-01-02","agent_id":"b"}\n'
+    turn = source.TurnHistorySource()
+    decoded = []
+
+    def observe(line):
+        decoded.append(line.encode())
+        return json.loads(line)
+
+    def read():
+        with monkeypatch.context() as patch:
+            patch.setattr(source, "json", SimpleNamespace(loads=observe, JSONDecodeError=json.JSONDecodeError))
+            decoded.clear()
+            collect_history(registry_path=registry, runtime_root=root, goal_id=goal, limit=1,
+                            index_observer=lambda *_: None, _turn_source=turn)
+        snapshot = turn.entry.snapshot
+        assert snapshot == history_module.load_index_snapshot(
+            path, include_artifact_status=False, observe_source_revision=True,
+        )
+        return snapshot
+
+    path.write_bytes(first)
+    original = read()
+    path.write_bytes(first + overlay + peer)
+    updated = read()
+    assert decoded == [overlay, peer]
+    assert original.records[0]["note"] == "first"
+    assert updated.records[0]["note"] is None
+    assert updated.raw_count == 3 and not updated.rows_preserved
+    # Growth can also replace old bytes or extend an unterminated record.
+    replaced = first.replace(b"first", b"other")
+    path.write_bytes(replaced + overlay + peer + b"\n")
+    read()
+    assert decoded == [replaced, overlay, peer]
+    path.write_bytes(first.rstrip())
+    read()
+    path.write_bytes(first.rstrip() + peer)
+    assert read().invalid_count == 1
+    path.write_bytes(first)
+    read()
+    path.write_bytes(first + b"\xff")
+    with pytest.raises(UnicodeDecodeError):
+        read()
