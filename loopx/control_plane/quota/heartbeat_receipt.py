@@ -867,20 +867,14 @@ def requalify_bound_heartbeat_receipt(
         # unchanged through the append below.
         guard_details = dict(details)
         guard_details.pop("lease_takeover_source", None)
-        changed_open_generation = bool(
-            todo_id and original_details.get("prepared_lease_key_sha256")
-            and details.get("prepared_lease_key_sha256")
-            and (original_details.get("prepared_lease_key_sha256") != details.get("prepared_lease_key_sha256")
-                 or original_details.get("prepared_lease_epoch") != details.get("prepared_lease_epoch"))
-        )
-        completed_takeover_candidate = False
-        if (
-            not changed_open_generation
-            and todo_id
-            and observed_binding is not None
-            and original_details.get("prepared_lease_key_sha256")
-            and not details.get("prepared_lease_key_sha256")
-        ):
+        original_key = original_details.get("prepared_lease_key_sha256")
+        current_key = details.get("prepared_lease_key_sha256")
+        needs_source = bool(todo_id and original_key and (
+            details.get("claim_lease_epoch")
+            or (current_key and (current_key != original_key
+                                 or original_details.get("prepared_lease_epoch") != details.get("prepared_lease_epoch")))
+        ))
+        if not needs_source and todo_id and observed_binding is not None and original_key and not current_key:
             expected_effect_id = observed_binding[2]
             turn_kinds = {
                 event.get("event_kind")
@@ -891,10 +885,10 @@ def requalify_bound_heartbeat_receipt(
             if "todo_complete" in turn_kinds and not (turn_kinds & {"refresh_state", "quota_spend", "todo_supersede"}):
                 from ..coordination.local_authority import local_authority_is_promoted
 
-                completed_takeover_candidate = local_authority_is_promoted(
+                needs_source = local_authority_is_promoted(
                     runtime_root=runtime_root, goal_id=goal_id,
                 )
-        if changed_open_generation or completed_takeover_candidate:
+        if needs_source:
             assert todo_id is not None
             from ..coordination.shadow_management import (
                 require_shadow_primary_write_allowed, shadow_maintenance_lock_target,
