@@ -1124,6 +1124,8 @@ function buildAcceptanceTreeState(params: {
  * callers declare quantitative constraints and primary `MetricNode`s structurally
  * via `bootstrap-tree --document` or Turn-0 `evolve-tree`.
  */
+const DEFAULT_CORRECTNESS_GATE = "gate.correctness_invariants";
+
 function buildColdStartSkeletonGates(
   sealedHoldoutRef: string | null = null,
   defaultOrigin: GateNodeOrigin = "cold_start",
@@ -1131,7 +1133,7 @@ function buildColdStartSkeletonGates(
   const gates: GateNode[] = [
     normalizeGateNode(
       {
-        id: "gate.correctness_invariants",
+        id: DEFAULT_CORRECTNESS_GATE,
         title: "Functional & regression invariants pass without counterexample",
         tier: "default_on",
         check_argv: null,
@@ -3249,13 +3251,22 @@ function compareStalledMetricGuidanceEntries(
 export function projectGoalAcceptanceTree(
   head: JsonObject,
   goalId: string,
+  options?: { inspectTree?: boolean },
 ): JsonObject | null {
   const tree = readGoalAcceptanceTree(head, goalId);
   if (tree === null) return null;
   const { owner_goal_ref: _ownerRef, ...publicProjection } = tree;
   const guidance = projectAcceptanceTreeTurnGuidance(tree);
+  // Inspection only. A missing command does not imply an absent tree, and
+  // an unverified verdict alone says nothing about how a gate is evaluated.
+  const missing = options?.inspectTree && !guidance && tree.gates.some(g =>
+    g.id === DEFAULT_CORRECTNESS_GATE && g.added_by === "cold_start" &&
+    g.verdict === "unverified" && g.tier === "default_on" && g.threshold === null &&
+    g.external_pack_id === null && g.sealed_holdout_ref === null && g.check_argv === null
+  );
   return structuredClone({
     ...publicProjection,
+    ...(missing ? {setup_hint: `This tree exists. ${DEFAULT_CORRECTNESS_GATE} has no command. For an authorized automated check, use evolve-tree with update_gates to set check_argv on this gate, then run-tree. Do not bootstrap or append a duplicate.`} : {}),
     ...(guidance !== null ? { turn_guidance: guidance } : {}),
   });
 }

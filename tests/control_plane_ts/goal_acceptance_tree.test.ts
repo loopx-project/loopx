@@ -15,6 +15,7 @@ import {
 import {
   METRIC_POINT_STATUSES,
   readGoalAcceptanceTree,
+  projectGoalAcceptanceTree,
   METRIC_RUNNER_STRATEGIES,
 } from "../../loopx/control_plane/goals/acceptance_tree.ts";
 import {
@@ -51,6 +52,32 @@ function buildSignedAttestation(overrides: Record<string, unknown> = {}): Record
   payload.attestation_sha256 = createHash("sha256").update(canonical).digest("hex");
   return payload;
 }
+
+test("explicit inspection distinguishes a missing default command from an unverified result", () => {
+  const input = { goal_id: "setup", objective: "Preserve the release behavior" };
+  const bare = bootstrapAcceptanceTree(input);
+  const inspect = (tree: typeof bare) =>
+    projectGoalAcceptanceTree({ goal_acceptance_tree: tree }, input.goal_id, { inspectTree: true });
+  const stored = structuredClone(bare);
+  const view = inspect(bare);
+  assert.match(String(view?.setup_hint), /evolve-tree.*update_gates.*check_argv/);
+  assert.equal(view?.turn_guidance, undefined);
+  assert.deepEqual(bare, stored);
+  assert.equal(projectGoalAcceptanceTree({goal_acceptance_tree: bare}, input.goal_id)?.setup_hint, undefined);
+  assert.equal(projectGoalAcceptanceTree({}, input.goal_id, {inspectTree: true}), null);
+  const gate = { id: bare.gates[0].id, title: "Existing check" };
+  for (const custom of [
+    { ...gate, check_argv: ["verify"] },
+    { ...gate, threshold: { operator: "<=", value: 1, unit: "ms" } },
+    { ...gate, external_pack_id: "external" },
+    { ...gate, added_by: "owner" },
+    { ...gate, id: "gate.manual" },
+  ]) {
+    const tree = bootstrapAcceptanceTree({ ...input, gates: [custom] });
+    assert.equal(tree.gates[0].verdict, "unverified");
+    assert.equal(inspect(tree)?.setup_hint, undefined);
+  }
+});
 
 test("cold-start bootstrapAcceptanceTree uses zero-regex deterministic skeleton and adapts climbing_curve vs compact_gates from structured metrics", () => {
   // Bare cold-start with numeric prose ("<= 15ms", "<=4 跳") never regex-guesses thresholds or metrics
