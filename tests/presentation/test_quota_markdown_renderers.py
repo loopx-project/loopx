@@ -99,3 +99,44 @@ def test_slot_renderer_preserves_accounting_transition_context() -> None:
     assert "- after: state=eligible should_run=True slots=5/10" in markdown
     assert "- after_plan_next_automatic_turn: quality-goal" in markdown
     assert "- rolling_window_note: older events may expire" in markdown
+
+
+def test_quota_should_run_markdown_renders_monitor_catchup_and_stale_peer_watches() -> None:
+    from loopx.presentation.renderers.quota_markdown import render_quota_should_run_markdown
+
+    base_payload = {
+        "goal_id": "quality-goal",
+        "decision": "run",
+        "should_run": True,
+        "effective_action": "normal_run",
+        "state": "eligible",
+        "quota": {"spent_slots": 1, "allowed_slots": 10},
+        "agent_todo_summary": {
+            "open_count": 3,
+            "total_count": 5,
+            "monitor_due_count": 2,
+            "watch_only_monitor_due_count": 1,
+            "overdue_monitor_turn": {
+                "todo_id": "todo_monitor_overdue",
+                "after_todo_id": "todo_primary_p1",
+            },
+            "stale_peer_watches": {
+                "count": 1,
+                "items": [{"claimed_by": "triage-peer", "todo_id": "todo_peer_watch"}],
+            },
+        },
+    }
+    rendered = render_quota_should_run_markdown(base_payload)
+    assert "monitor_due=2" in rendered
+    assert "watch_only_monitor_due=1" in rendered
+    assert "- agent_todo_overdue_monitor_turn: todo_id=todo_monitor_overdue after_todo_id=todo_primary_p1" in rendered
+    assert "- agent_todo_stale_peer_watches: count=1 items=triage-peer:todo_peer_watch (diagnostic_only)" in rendered
+
+    quiet_payload = {
+        **base_payload,
+        "agent_todo_summary": {"open_count": 1, "total_count": 1},
+    }
+    quiet_rendered = render_quota_should_run_markdown(quiet_payload)
+    assert "watch_only_monitor_due" not in quiet_rendered
+    assert "overdue_monitor_turn" not in quiet_rendered
+    assert "stale_peer_watches" not in quiet_rendered

@@ -95,6 +95,7 @@ def _append_todo_summary(lines: list[str], label: str, summary: dict[str, Any]) 
         ]
     for key, name in (
         ("monitor_due_count", "monitor_due"),
+        ("watch_only_monitor_due_count", "watch_only_monitor_due"),
         ("monitor_schedule_gap_count", "monitor_schedule_gap"),
         ("current_agent_blocker_count", "current_agent_blocker"),
         ("completed_without_successor_count", "succession_warning"),
@@ -124,6 +125,27 @@ def _append_todo_summary(lines: list[str], label: str, summary: dict[str, Any]) 
         ]
         if identities:
             lines.append(f"- {label}_{suffix}: {'; '.join(identities)}")
+
+    overdue_turn = as_dict(summary.get("overdue_monitor_turn"))
+    if overdue_turn and overdue_turn.get("todo_id"):
+        after_todo = str(overdue_turn.get("after_todo_id") or "").strip()
+        after_suffix = f" after_todo_id={after_todo}" if after_todo else ""
+        lines.append(
+            f"- {label}_overdue_monitor_turn: todo_id={overdue_turn.get('todo_id')}{after_suffix}"
+        )
+
+    stale_watches = as_dict(summary.get("stale_peer_watches"))
+    stale_count = stale_watches.get("count") if stale_watches else 0
+    if isinstance(stale_count, int) and not isinstance(stale_count, bool) and stale_count > 0:
+        stale_items = [
+            f"{str(item.get('claimed_by') or 'peer')}:{item.get('todo_id')}"
+            for item in as_list(stale_watches.get("items"))[:3]
+            if isinstance(item, dict) and item.get("todo_id")
+        ]
+        items_suffix = f" items={','.join(stale_items)}" if stale_items else ""
+        lines.append(
+            f"- {label}_stale_peer_watches: count={stale_count}{items_suffix} (diagnostic_only)"
+        )
 
     succession_warning = as_dict(summary.get("todo_succession_warning"))
     if succession_warning:

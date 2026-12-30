@@ -391,3 +391,81 @@ def test_lane_material_budget_excludes_neutral_accounting_before_counting() -> N
     )
     assert obligation is not None
     assert obligation["triggers"][0]["run_count"] == len(material)
+
+
+def _lane_unchanged_monitor_poll_flood(count: int = 40) -> list[dict[str, Any]]:
+    return [
+        {
+            "classification": "quota_monitor_poll",
+            "generated_at": f"2026-09-01T01:{index // 60:02d}:{index % 60:02d}Z",
+            "agent_id": LANE_AGENT_ID,
+            "turn_instance_id": f"monitor-poll-{index}",
+            "monitor_event": {
+                "agent_id": LANE_AGENT_ID,
+                "todo_id": "todo_watch_feed",
+                "target_key": "watch-feed",
+                "monitor_mode": "due_monitor_observed_without_material_transition",
+                "material_change": False,
+            },
+        }
+        for index in reversed(range(count))
+    ]
+
+
+def test_history_producer_retains_material_window_behind_unchanged_monitor_poll_flood(
+    tmp_path: Path,
+) -> None:
+    from loopx.control_plane.quota.recent_runs import agent_delivery_history
+    from loopx.control_plane.runtime.run_context_retention import LANE_UNCHANGED_MONITOR_LOOKBACK
+
+    material = [
+        {
+            **row,
+            "todo_id": "todo_primary_long",
+            "delivery_outcome": "outcome_progress",
+            "turn_instance_id": f"work-turn-{idx}",
+        }
+        for idx, row in enumerate(_lane_material_runs(count=AUTONOMOUS_REPLAN_PERIODIC_RUN_THRESHOLD))
+    ]
+    runs = [*_lane_unchanged_monitor_poll_flood(40), *material]
+    registry_path, runtime_root = _write_multi_lane_history(tmp_path, runs)
+    display_limit = 5
+    lane_history = collect_history(
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        goal_id=MULTI_LANE_GOAL_ID,
+        limit=display_limit,
+        agent_lane_id=LANE_AGENT_ID,
+    )
+    retained = lane_history["goals"][0]["latest_runs"]
+    assert len(retained) <= display_limit + AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK + LANE_UNCHANGED_MONITOR_LOOKBACK
+    retained_polls = [r for r in retained if r.get("classification") == "quota_monitor_poll"]
+    assert len(retained_polls) >= 6
+    # Periodic review fires identically to full history when watch_only polls are ignored as work.
+    original = autonomous_replan_obligation_from_runs(
+        material, agent_todos=None, agent_id=LANE_AGENT_ID,
+    )
+    assert original is not None
+    # Delivery continuity / sibling advancement_choice still sees the recent progress turns behind the poll flood.
+    _, progress_todo_ids = agent_delivery_history(retained, LANE_AGENT_ID)
+    assert len(progress_todo_ids) == AUTONOMOUS_REPLAN_PERIODIC_RUN_THRESHOLD
+    assert all(todo == "todo_primary_long" for todo in progress_todo_ids)
+
+
+def test_material_monitor_poll_still_counts_in_lane_work_budget() -> None:
+    material_poll = {
+        "classification": "quota_monitor_poll",
+        "generated_at": "2026-09-01T02:00:00Z",
+        "agent_id": LANE_AGENT_ID,
+        "turn_instance_id": "material-poll-1",
+        "monitor_event": {
+            "agent_id": LANE_AGENT_ID,
+            "todo_id": "todo_watch_feed",
+            "target_key": "watch-feed",
+            "monitor_mode": "due_monitor_material_transition",
+            "material_change": True,
+        },
+    }
+    runs = [*_lane_unchanged_monitor_poll_flood(25), material_poll]
+    retained = latest_runs_with_agent_context(runs, limit=2, agent_lane_id=LANE_AGENT_ID)
+    assert material_poll in retained
