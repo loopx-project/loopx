@@ -585,11 +585,11 @@ export class GoalAcceptanceRead {
     return {acceptance, failed_checks: failures};
   }
 
-  contract(registeredAgents?: unknown): JsonObject {
+  contract(registeredAgents?: unknown, options?: {inspectTree?: boolean}): JsonObject {
     const checks = structuredClone(this.checks());
     const outcomes = projectGoalOutcomes(this.head, this.goalId, checks, registeredAgents);
     const objective = projectGoalObjective(this.head, registeredAgents);
-    const acceptanceTree = projectGoalAcceptanceTree(this.head, this.goalId);
+    const acceptanceTree = projectGoalAcceptanceTree(this.head, this.goalId, options);
     return {
       ...checks,
       ...(outcomes === null ? {} : {outcome_requirements: outcomes}),

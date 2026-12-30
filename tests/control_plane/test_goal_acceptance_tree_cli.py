@@ -1011,6 +1011,21 @@ def test_cli_run_tree_auto_bootstrap_executable_leaves_mounted_pack_attestation_
     tree_after_auto = auto_ran["goal_acceptance_contract"]["acceptance_tree"]  # type: ignore[index]
     assert "turn_guidance" not in tree_after_auto  # No-Harm Gate silence on healthy cold start!
     assert tree_after_auto["metrics"] == []
+    assert "setup_hint" not in tree_after_auto
+    code, reading = _run_cli(repo_root, home, *base_opts, "goal-acceptance", "inspect", "--goal-id", "run-tree-goal")
+    assert code == 0 and reading["provider_revision"] == auto_ran["provider_revision"]
+    observed = reading["goal_acceptance_contract"]["acceptance_tree"]  # type: ignore[index]
+    hint = observed.pop("setup_hint")
+    assert observed == tree_after_auto
+    assert all(word in hint for word in ("gate.correctness_invariants", "evolve-tree", "update_gates", "check_argv"))
+    code, duplicate = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "bootstrap-tree",
+        "--goal-id", "run-tree-goal", "--agent-id", "solver",
+        "--expected-provider-revision", str(reading["provider_revision"]),
+        "--operation-id", "op-duplicate", "--execute",
+    )
+    assert code == 1 and duplicate["error_code"] == "acceptance_tree_already_initialized"
+    assert "update_gates" in str(duplicate["error_detail"])
 
     # 2. Tighten tree with real executable check_argv, measure_argv, and bound external pack, then run-tree!
     metric_id = "metric.latency"
@@ -1057,6 +1072,9 @@ def test_cli_run_tree_auto_bootstrap_executable_leaves_mounted_pack_attestation_
         "--operation-id", "op-evolve-exec", "--execute",
     )
     assert code == 0, evolved
+    code, configured = _run_cli(repo_root, home, *base_opts, "goal-acceptance", "inspect", "--goal-id", "run-tree-goal")
+    assert code == 0 and configured["provider_revision"] == evolved["provider_revision"]
+    assert "setup_hint" not in configured["goal_acceptance_contract"]["acceptance_tree"]  # type: ignore[index]
 
     code, ran = _run_cli(
         repo_root, home, *base_opts, "goal-acceptance", "run-tree",

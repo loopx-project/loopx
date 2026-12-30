@@ -11,7 +11,7 @@ import {AuthorityStoreProtocolError, canonicalAuthorityObject, canonicalAuthorit
 import {CoordinationCommandReceipt} from "../coordination/command_receipt.ts";
 import {withCanonicalWriter} from "../coordination/local_authority_write.ts";
 import {openLocalAuthorityStore, localAuthorityOpenFailure} from "../coordination/local_authority_provider.ts";
-import {GOAL_ACCEPTANCE_SCHEMA, clearedGoalAcceptance, acceptanceKeys, acceptanceRequire, acceptanceTask,
+import {GoalAcceptanceRead, GOAL_ACCEPTANCE_SCHEMA, clearedGoalAcceptance, acceptanceKeys, acceptanceRequire, acceptanceTask,
   acceptanceText, acceptanceTodos, acceptanceCompletionRequirements, bindGoalAcceptanceStateOwner,
   goalAcceptanceTodoDigest, goalAcceptanceWorkDigest, normalizeAcceptanceResults,
   resolveGoalAcceptanceDocument, projectGoalAcceptance, readGoalAcceptance, readGoalAcceptanceAuthority,
@@ -652,7 +652,9 @@ export async function inspectGoalAcceptance(
     ...(state ? acceptanceTask(key, todo, state)
       : {todo_id: key, state: "unbound", criterion_ids: [], applicable: false}),
   }));
-  const contract = projectGoalAcceptance(head.head, goalId, registeredAgents);
+  const contract = new GoalAcceptanceRead(head.head, goalId).contract(registeredAgents, {
+    inspectTree: includeWorkDetails && todoId === undefined && contextAgentId === undefined,
+  });
   const context = !includeWorkDetails && contextAgentId !== undefined
     ? outcomeContextNavigation(head.head, goalId, contextAgentId, todoId ?? null, contract) : null;
   if (context && (!Array.isArray(registeredAgents) || !registeredAgents.includes(contextAgentId))) {
@@ -805,13 +807,11 @@ export async function mutateGoalAcceptanceTree(
       );
     }
     if (existingTree !== null && actor !== null) {
-      return source(
-        store,
-        failure(
-          "acceptance_tree_already_initialized",
-          "AcceptanceTree is already initialized for this Goal; Agents must use evolve-tree (append-only tightening) rather than re-bootstrapping.",
-        ),
-      );
+      const detail = "AcceptanceTree already exists. Inspect it first. Use evolve-tree with update_gates for an existing gate or append_gates for a new one. Replacing a configured command requires owner approval.";
+      return source(store, {
+        ...failure("acceptance_tree_already_initialized", detail),
+        error_detail: detail,
+      });
     }
     const resolvedObjective = resolveGoalObjectiveText();
     const explicitOwnerDefinition =
