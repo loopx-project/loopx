@@ -116,6 +116,7 @@ def _quota_spend_commit_result(
     settlement_identity: SettlementIdentity | None = None,
     goal_ref: Mapping[str, Any] | None = None,
     source_admission: Mapping[str, Any] | None = None,
+    publication_guard: Mapping[str, object] | None = None,
 ) -> Mapping[str, Any]:
     params = _quota_spend_commit_request(
         preview,
@@ -128,6 +129,8 @@ def _quota_spend_commit_result(
         source_admission=source_admission,
     )
     try:
+        if publication_guard is not None:
+            params["publication_guard"] = publication_guard
         # The complete preview participates in the durable request digest. Keep
         # it intact when wide decision context exceeds the inline wire budget.
         result = effect_runtime_result(
@@ -277,7 +280,10 @@ def record_quota_slot_spend_from_preview(
             safe_goal_id,
         )
 
-        def commit(source_admission: Mapping[str, Any] | None) -> Mapping[str, Any]:
+        def commit(
+            source_admission: Mapping[str, Any] | None,
+            publication_guard: Mapping[str, object] | None = None,
+        ) -> Mapping[str, Any]:
             return _quota_spend_commit_result(
                 preview,
                 source=source,
@@ -286,6 +292,7 @@ def record_quota_slot_spend_from_preview(
                 runtime_root=runtime_root,
                 expected_index_digest=expected_index_digest,
                 settlement_identity=settlement_identity,
+                publication_guard=publication_guard,
                 goal_ref=goal_ref,
                 source_admission=source_admission,
             )
@@ -294,13 +301,14 @@ def record_quota_slot_spend_from_preview(
             artifact_target,
             operation="quota_spend_runtime_artifact_guard",
         ):
-            # Legacy commits have no source-lifetime guard, so maintenance must
-            # precede their index lock. Exact commits retain index -> source -> M.
+            # Preserve maintenance-before-index order for alias commits.
             if goal_ref is None:
+                from ..goals.turn_publication import legacy_spend_guard
+
                 with exclusive_cross_runtime_file_lock(
                     maintenance_target,
                     operation="quota_spend_runtime_artifact_commit",
-                ):
+                ), legacy_spend_guard(safe_goal_id) as guard:
                     with quota_accounting_admission(
                         runtime_root=runtime_root,
                         registry_path=registry_path,
@@ -321,9 +329,9 @@ def record_quota_slot_spend_from_preview(
                                         "error_code": "stale_goal_authority",
                                         "reason": "Agent membership changed. Refresh the original Turn before retrying.",
                                     }
-                                result = commit(source_admission)
+                                result = commit(source_admission, guard)
                         else:
-                            result = commit(source_admission)
+                            result = commit(source_admission, guard)
             else:
                 with quota_accounting_admission(
                     runtime_root=runtime_root,

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from enum import Enum
 import hashlib
@@ -402,10 +402,12 @@ class ProjectRegistryTransaction:
         path: Path,
         *,
         document: _ProjectRegistryDocument,
+        guards: ExitStack,
         existed: bool,
         mode: int | None,
     ) -> None:
         self._path = path
+        self._guards = guards
         self._document = document
         self._existed = existed
         self._mode = mode
@@ -438,6 +440,10 @@ class ProjectRegistryTransaction:
             self._finished = True
             return False
 
+        if self._existed and self._document.format is not _ProjectRegistryFormat.STRICT_ENVELOPE_V2:
+            from ..goals.turn_publication import guard_debit_changes
+
+            guard_debit_changes(self._guards, self._path, self._document.payload, payload)
         encoded = _encode_document(
             payload,
             format=self._document.format,
@@ -550,7 +556,7 @@ def _registry_transaction(
         expanded,
         agent_id=agent_id,
         operation=operation,
-    ):
+    ), ExitStack() as guards:
         existed = expanded.exists()
         if existed:
             document = _read_document(expanded)
@@ -568,6 +574,7 @@ def _registry_transaction(
         yield ProjectRegistryTransaction(
             expanded,
             document=document,
+            guards=guards,
             existed=existed,
             mode=mode,
         )
