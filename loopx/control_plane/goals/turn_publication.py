@@ -51,7 +51,12 @@ def _publication_marker(registry: Path, goal_id: str) -> Iterator[Path]:
 
 def _invalidates_debit(old: dict[str, object], new: dict[str, object]) -> bool:
     from ...agent_registry import registered_agent_ids_for_goal
-    from .activation import goal_owner_resume_id
+    from .activation import goal_owner_resume_id, requires_activation_upgrade
+
+    # Only the upgrade writer admits retired storage. Serialize that change
+    # without interpreting a legacy alias as a live activation decision.
+    if requires_activation_upgrade(old):
+        return True
 
     if old.get("quota") != new.get("quota") or old.get("compute_quota") != new.get("compute_quota"):
         return True
