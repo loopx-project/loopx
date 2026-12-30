@@ -101,6 +101,7 @@ FAMILY_SELECTOR_HINTS: dict[str, tuple[str, ...]] = {
     "Work Routing": (
         "quota",
         "should-run",
+        "tests/control_plane/test_refresh_settle_turn.py",
         "status",
         "review-packet",
         "heartbeat",

@@ -23,6 +23,7 @@ from ..extensions.process_runtime import (
     force_terminate_process,
     remove_owned_tree,
 )
+from .catalog_markdown import catalog_profile_id, mapping_list
 from .planner import (
     REPO_ROOT,
     build_catalog_canary_plan,
@@ -1004,6 +1005,7 @@ def build_canary_smoke_suite_run(
     repo_root: Path | None = None,
     cli_output_base_ref: str | None = None,
     reusable_results_by_command: Mapping[tuple[tuple[str, ...], str], dict[str, Any]] | None = None,
+    supplement_diff: bool = False,
 ) -> dict[str, Any]:
     """Build and optionally execute a continue-on-failure smoke suite.
 
@@ -1025,13 +1027,14 @@ def build_canary_smoke_suite_run(
         suite_choices=SMOKE_SUITE_CHOICES,
         modules=modules,
         exclude_modules=exclude_modules,
-        profiles=profiles,
+        # Premerge accepts catalog IDs, not named smoke-suite expansions.
+        profiles=[] if supplement_diff else profiles,
     )
     normalized_suite = str(profile_resolution["suite"])
     modules = list(profile_resolution["modules"])
     exclude_modules = list(profile_resolution["exclude_modules"])
     smoke_profiles = list(profile_resolution["smoke_profiles"])
-    catalog_profiles = list(profile_resolution["catalog_profiles"])
+    catalog_profiles = profiles if supplement_diff else list(profile_resolution["catalog_profiles"])
     profile_expansions = list(profile_resolution["profile_expansions"])
     catalog_selector_requested = bool(families or catalog_profiles or changed_files or surfaces)
     suite_requested = normalized_suite != "catalog-plan"
@@ -1060,7 +1063,7 @@ def build_canary_smoke_suite_run(
     if catalog_selector_requested or normalized_suite == "catalog-plan":
         plan = build_catalog_canary_plan(
             catalog_path=resolve_canary_catalog_path(catalog_path, repo_root=repo_root),
-            changed_files=changed_files,
+            changed_files=[] if supplement_diff else changed_files,
             surfaces=surfaces,
             families=families,
             profiles=catalog_profiles,
@@ -1069,6 +1072,35 @@ def build_canary_smoke_suite_run(
             max_checks_per_profile=max_checks_per_profile,
         )
         catalog_checks = flatten_catalog_canary_checks(plan)
+        if supplement_diff:
+            if not catalog_checks:
+                raise ValueError("No catalog checks matched the explicit premerge selectors")
+            if changed_files:
+                # Profile/family filters and caller limits must never remove or
+                # displace an automatic check from the bounded premerge tier.
+                automatic = build_catalog_canary_plan(
+                    catalog_path=catalog_path, changed_files=changed_files,
+                    include_deep_checks=include_deep_checks, max_checks_per_profile=4,
+                )
+                required = flatten_catalog_canary_checks(automatic)
+                combined = _dedupe_checks([*required, *catalog_checks])
+                if limit and len(combined) > limit:
+                    visible = {check["command"] for check in combined[:limit]}
+                    if any(check["command"] not in visible for check in catalog_checks[:limit]):
+                        raise ValueError(
+                            "Additional catalog checks exceed the premerge tier. "
+                            "Use a wider tier or run them separately."
+                        )
+                catalog_checks = combined
+                for group, checks in (("profiles", "candidate_checks"), ("domain_profiles", "checks")):
+                    # Both plans select prefixes from the same catalog.
+                    by_id: dict[str, Mapping[str, object]] = {}
+                    for row in mapping_list(automatic, group) + mapping_list(plan, group):
+                        name = catalog_profile_id(row)
+                        prior = by_id.get(name)
+                        if prior is None or len(mapping_list(row, checks)) > len(mapping_list(prior, checks)):
+                            by_id[name] = row
+                    plan[group] = list(by_id.values())
         if catalog_profiles:
             # Explicit catalog profiles are targeted validation, so do not let
             # a global limit get consumed first by broader named-suite matches.

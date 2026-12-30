@@ -420,3 +420,44 @@ def test_missing_checkout_inputs_fail_instead_of_empty_success(tmp_path):
         build_premerge_validation_gate(repo_root=tmp_path, changed_files=["app.py"], execute=False)
     with pytest.raises(ValueError, match="examples.*checkout"):
         build_canary_smoke_suite_run(repo_root=tmp_path)
+
+
+def test_premerge_settlement_diff_and_explicit_catalog_selectors(tmp_path, monkeypatch, capsys):
+    repo = _checkout(tmp_path / "repo")
+    monkeypatch.chdir(repo)
+    settlement = "tests/control_plane/test_refresh_settle_turn.py"
+    quota = "python3 examples/control_plane/quota-plan-smoke.py"
+    scheduler = "python3 examples/control_plane/monitor-poll-writeback-smoke.py"
+    release = "python3 examples/release/exact-release-commit-qualification-smoke.py"
+
+    def preview(*args):
+        code = main([
+            "--format", "json", "canary", "premerge", "--git-diff-base", "HEAD",
+            "--no-execute", *args,
+        ])
+        payload = json.loads(capsys.readouterr().out)
+        assert code == 0, payload
+        assert not payload["gate"]["merge_gate_passed"]
+        run = payload["catalog_run"]
+        assert not run["executed_check_count"]
+        return [c["command"] for c in run["selected_checks"]]
+
+    assert preview("--changed-file", "tests/control_plane/test_unrelated.py") == []
+    assert quota in preview("--surface", "quota")
+    assert scheduler in preview("--surface", "scheduler")
+    assert preview("--family", "Work Routing", "--max-checks-per-family", "1") == [quota]
+    automatic = preview("--changed-file", settlement)
+    assert quota in automatic and scheduler not in automatic
+    combined = preview("--changed-file", settlement, "--surface", "scheduler")
+    assert combined[:len(automatic)] == automatic and scheduler in combined
+    assert len(combined) == len(set(combined))
+    targeted = preview("--changed-file", settlement, "--profile", "release-promotion")
+    assert targeted[:len(automatic)] == automatic and release in targeted
+    assert preview("--surface", "quota", "--surface", "scheduler") == preview("--surface", "scheduler")
+    for args in (
+        ["--profile", "unknown-profile"],
+        ["--surface", " "],
+        ["--changed-file", settlement, "--tier", "quick", "--profile", "release-promotion"],
+    ):
+        assert main(["--format", "json", "canary", "premerge", "--no-execute", *args]) == 1
+        assert json.loads(capsys.readouterr().out)["error"]
