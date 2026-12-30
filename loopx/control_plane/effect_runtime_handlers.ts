@@ -1044,6 +1044,10 @@ export function createEffectRuntimeHandlers(
       "todo.supervise.plan",
       lazyHandler(() => import("./todos/supervise_plan.ts"), ({evaluateTodoSupervisionPlan}) => evaluateTodoSupervisionPlan),
     ],
+    [
+      "turn_driver.subagent_reconciliation.evaluate",
+      lazyHandler(() => import("./turn_driver/subagent_execution_reconciliation_policy.ts"), ({evaluateSubagentExecutionReconciliationPolicy}) => evaluateSubagentExecutionReconciliationPolicy),
+    ],
   ]);
 }
 
