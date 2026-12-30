@@ -1597,7 +1597,8 @@ def test_pending_monitor_confirmation_preserves_the_registered_source_fence(conf
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
-def test_implicit_monitor_key_preserves_schedule_and_recovers_scope(confirmation, monkeypatch, interrupted):
+@pytest.mark.parametrize("scope_only", [False, True])
+def test_implicit_monitor_key_preserves_schedule_and_recovers_scope(confirmation, monkeypatch, interrupted, scope_only):
     service, _, runtime, _ = confirmation
     created = service.apply(_preview_scoped_monitor(service, "implicit-create"))["proposal"]
     todo_id = created["receipt"]["resource_ids"]["todo_id"]
@@ -1606,7 +1607,10 @@ def test_implicit_monitor_key_preserves_schedule_and_recovers_scope(confirmation
     params = request["normalized_parameters"]
     for key in ("target_key", "cadence", "stop_condition"):
         del params[key]
-    params["target"] = "Review service availability and recovery"
+    if scope_only:
+        params.pop("target", None)
+    else:
+        params["target"] = "Review service availability and recovery"
     edit_id = service.preview(request)["proposal_id"]
     if interrupted:
         with monkeypatch.context() as faults:
@@ -1623,7 +1627,10 @@ def test_implicit_monitor_key_preserves_schedule_and_recovers_scope(confirmation
     after, = _snapshot(runtime)["todos"]
     for key in ("todo_id", "cadence", "next_due_at", "target_key"):
         assert after[key] == before[key]
-    assert params["target"] in after["text"]
+    if scope_only:
+        assert after["text"] == before["text"]
+    else:
+        assert params["target"] in after["text"]
 
 
 @pytest.mark.parametrize("invalid", [None, {"todo_id": "other"}, {"task_class": "advancement_task"},
