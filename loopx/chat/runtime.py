@@ -469,8 +469,13 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         """Under the controller lock, distinguish local work from model transport."""
         if not turn or turn.get("status") not in {"starting", "running", "interrupting"}:
             return False
-        done = self.turn_done_events.get((session["session_id"], turn["turn_id"]))
-        return done is not None and not done.is_set()
+        return self.owns_turn_worker(session["session_id"], turn["turn_id"])
+
+    def owns_turn_worker(self, session_id: str, turn_id: str) -> bool:
+        """Observe this controller's unfinished worker without inferring execution rights."""
+        with self.lock:
+            done = self.turn_done_events.get((session_id, turn_id))
+            return done is not None and not done.is_set()
 
     @guard_submission
     @guard_control
