@@ -161,7 +161,11 @@ def serve_generation(server: ChatHTTPServer, fd: int, start: Callable[[], None])
                 start()
                 started = True
                 if command != b"A":
-                    threading.Thread(target=_recover_queues, args=(server,), daemon=True).start()
+                    # A scan can discover a reserved queue after retirement.
+                    # Keep its wake channel alive just like a late HTTP handler.
+                    scan = threading.Thread(target=_recover_queues, args=(server,), daemon=True)
+                    scan.start()
+                    handlers.add(scan)
             elif command == b"D" and started and not stopping:
                 stopping = True
                 threading.Thread(target=_stop_background, args=(server, stopped), daemon=True).start()
