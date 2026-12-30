@@ -284,7 +284,7 @@ interface RawGoal {
   host_worker_observations?: unknown;
 }
 
-function recordOf(value: unknown): Record<string, unknown> {
+export function recordOf(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
@@ -444,12 +444,12 @@ function text(value: unknown): string | null {
   return typeof value === 'string' && value.trim() ? value : null;
 }
 
-function registration(coordination: RawGoal['coordination']): Pick<LoopxGoal, 'registeredAgents'> {
+export function registration(coordination: unknown): Pick<LoopxGoal, 'registeredAgents'> {
   if (!coordination || typeof coordination !== 'object' || Array.isArray(coordination)) return {};
   // Bootstrap omits the roster until the first registration. A missing
   // coordination record or an invalid roster cannot establish that fact.
   if (!Object.hasOwn(coordination, 'registered_agents')) return { registeredAgents: [] };
-  const roster = coordination.registered_agents;
+  const roster = recordOf(coordination).registered_agents;
   return Array.isArray(roster) && roster.every((id): id is string => typeof id === 'string' && !!id.trim())
     ? { registeredAgents: roster } : {};
 }

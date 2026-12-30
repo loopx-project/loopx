@@ -4,7 +4,8 @@
  * not only the counts the sidebar's global read has, so the work page can list them.
  */
 import { isTaskDone, parseReviewMaterials, type Task } from './tasks';
-import { LoopxStatusError, parseGoalActivity, type HostTurnObservation, type GoalSubagentActivity, type GoalHostWorkerObservations, type LoopxTodoCounts } from './status';
+import { redactRawPathsInText } from './scope-paths';
+import { recordOf, registration, LoopxStatusError, parseGoalActivity, type HostTurnObservation, type GoalSubagentActivity, type GoalHostWorkerObservations, type LoopxTodoCounts } from './status';
 import { loopxApiPath } from './host-url';
 
 /** One todo row with its own identity, as the attention queue lists it. */
@@ -48,6 +49,7 @@ export interface GoalChannelSummary {
 }
 
 export interface LoopxGoalDetail {
+  memberDeliveries?: MemberDelivery[];
   hostTurns: HostTurnObservation | null;
   subagentActivity?: GoalSubagentActivity | null;
   hostWorkerObservations?: GoalHostWorkerObservations | null;
@@ -65,6 +67,11 @@ export interface LoopxGoalDetail {
 }
 
 interface RawItem {
+  goal_id?: string;
+  goal_instance_id?: string;
+  archive_state?: string;
+  created_at?: string;
+  superseded_by?: string;
   todo_id?: string;
   text?: string;
   title?: string;
@@ -131,6 +138,70 @@ function readGoalChannel(payload: Record<string, unknown>, goalId: string): Goal
   };
 }
 
+interface MemberDelivery {
+  agentId: string;
+  todoId: string;
+  title: string;
+  recordedAt: string;
+  evidenceCount: number;
+}
+
+function timestamp(value: unknown) {
+  return typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(value)
+    ? Date.parse(value) : NaN;
+}
+
+// Only Core's per-agent evidence slot identifies progress. Never reconstruct
+// it from the run window, a session, a task edit or an acceptance owner.
+function memberDeliveries(goal: Record<string, unknown>, row: Record<string, unknown>): MemberDelivery[] {
+  const source = recordOf(goal.semantic_history);
+  if (source.schema_version !== 'goal_semantic_history_v0' || !Array.isArray(source.agents)) return [];
+  const contract = recordOf(recordOf(row.agent_todos).goal_acceptance_contract);
+  if (recordOf(contract.outcome_requirements).current_lifetime === false) return [];
+  const roster = new Set(registration(goal.coordination).registeredAgents);
+  const tasks = new Map<string, RawItem | null>();
+  for (const lane of [row.agent_todos, row.user_todos]) {
+    const items = (lane as RawGroup | undefined)?.items;
+    if (!Array.isArray(items)) continue;
+    for (const task of items) {
+      if (task?.todo_id) tasks.set(task.todo_id, tasks.has(task.todo_id) || lane === row.user_todos ? null : task);
+    }
+  }
+  const agents = source.agents.map(recordOf);
+  const counts = new Map<unknown, number>();
+  for (const { agent_id } of agents) counts.set(agent_id, (counts.get(agent_id) ?? 0) + 1);
+  const now = Date.now();
+  const result: MemberDelivery[] = [];
+  for (const member of agents) {
+    const agentId = member.agent_id;
+    if (typeof agentId !== 'string' || !agentId || agentId.trim() !== agentId || !roster.has(agentId)
+      || counts.get(agentId) !== 1) continue;
+    const run = recordOf(member.latest_evidence_delivery_run);
+    const { todo_id: todoId, generated_at: recordedAt } = run;
+    if (run.goal_id !== goal.id || run.agent_id !== agentId || typeof todoId !== 'string'
+      || !todoId || todoId.trim() !== todoId || typeof recordedAt !== 'string'
+      || (run.delivery_outcome !== 'outcome_progress' && run.delivery_outcome !== 'primary_goal_outcome')) continue;
+    const task = tasks.get(todoId);
+    if (!task || typeof task.text !== 'string' || !task.text.trim()
+      || task.role !== 'agent' || task.task_class !== 'advancement_task' || task.claimed_by !== agentId
+      || !['open', 'blocked', 'deferred', 'done'].includes(task.status ?? '')
+      || task.archive_state !== 'active' || task.superseded_by || (task.goal_id != null && task.goal_id !== goal.id)
+      || ![run, row, task].every(item => item.goal_instance_id === undefined || (typeof item.goal_instance_id === 'string'
+        && item.goal_instance_id.length > 0 && item.goal_instance_id === goal.goal_instance_id))) continue;
+    const at = timestamp(recordedAt);
+    if (!(timestamp(task.created_at) <= at && at <= now)) continue;
+    const observation = recordOf(run.progress_observation);
+    const refs = observation.evidence_ids;
+    if (observation.schema_version !== 'typed_progress_observation_v0' || observation.result_class !== 'advanced'
+      || observation.work_item_id !== todoId || !Array.isArray(refs) || !refs.length
+      || !refs.every(ref => typeof ref === 'string' && ref.trim())) continue;
+    const label = task.title ?? task.text;
+    if (typeof label !== 'string' || !label.trim()) continue;
+    result.push({ agentId, todoId, title: redactRawPathsInText(label.trim()), recordedAt, evidenceCount: new Set(refs).size });
+  }
+  return result.sort((a, b) => timestamp(b.recordedAt) - timestamp(a.recordedAt));
+}
+
 /** Parse the scoped attention row; a foreign or missing row is an error, not a guess. */
 export function parseGoalDetail(payload: unknown, goalId: string): LoopxGoalDetail {
   if (typeof payload !== 'object' || payload === null) throw new Error('status is not an object');
@@ -140,11 +211,15 @@ export function parseGoalDetail(payload: unknown, goalId: string): LoopxGoalDeta
   const rows = Array.isArray(queue.items) ? (queue.items as Array<Record<string, unknown>>) : [];
   const row = rows.find(item => item.goal_id === goalId && item.status !== 'status_collection_failed');
   if (!row) throw new Error('this Goal is not in the attention queue');
-  const history = record.run_history as { goals?: unknown } | undefined;
+  const history = recordOf(record.run_history);
+  const goals = Array.isArray(history.goals) ? history.goals.filter(item => item?.id === goalId) : [];
+  const deliveries = record.ok === true && history.available === true && goals.length === 1
+    && rows.filter(item => item.goal_id === goalId).length === 1 ? memberDeliveries(goals[0], row) : [];
   const channel = (row.goal_channel_projection ?? {}) as Record<string, unknown>;
   return {
     goalId,
-    ...parseGoalActivity(Array.isArray(history?.goals) ? history.goals.find(item => item?.id === goalId) : undefined),
+    ...parseGoalActivity(goals[0]),
+    ...(deliveries.length > 0 && { memberDeliveries: deliveries }),
     monitors: readMonitors(row.agent_todos),
     channel: readGoalChannel(record, goalId),
     title: typeof channel.display_name === 'string' && channel.display_name.trim() ? channel.display_name : goalId,

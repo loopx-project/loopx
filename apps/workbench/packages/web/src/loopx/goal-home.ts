@@ -3,7 +3,7 @@ import {
   type A2UIComponent, type A2UISurfaceSpec, type GoalSurfaceDataModel,
 } from '../a2ui/goal-surface';
 import { t } from '../i18n';
-import { prioritizeOutcomes, summarizeGateCandidateScope, type AcceptanceTreeView, type ProjectedGate, type Gap } from './acceptance';
+import { prioritizeOutcomes, priorityGap, summarizeGateCandidateScope, type AcceptanceTreeView, type ProjectedGate, type Gap } from './acceptance';
 import type { LoopxGoalDetail, LoopxTodoItem } from './goal-detail';
 import type { GoalSection } from './goal-navigation';
 import { executionNext, isPlaceholderGoalText, isRedundantGoalSummary, passedCandidateLabel, repeatsCompletion } from './goal-summary';
@@ -271,8 +271,7 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
       'acceptance', check, refText);
   }
   if (topUnmetOutcome && !gap?.reason && !failed) {
-    const unmetReq = topUnmetOutcome.requirements.find(req => req.status === 'failed')
-      ?? topUnmetOutcome.requirements.find(req => req.status !== 'accepted');
+    const unmetReq = priorityGap(topUnmetOutcome.requirements)?.requirement;
     if (unmetReq && distinct(topUnmetOutcome.objective || unmetReq.description)) {
       add('outcome:' + topUnmetOutcome.id, topUnmetOutcome.objective || unmetReq.description,
         unmetReq.description || t('loopx.home.gap'), 'acceptance', check, unmetReq.description, undefined,

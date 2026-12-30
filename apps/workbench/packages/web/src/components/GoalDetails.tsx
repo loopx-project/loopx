@@ -24,7 +24,7 @@ import { GoalFiles } from './GoalFiles';
 import { AcceptanceTreeAdaptiveCard, GoalAcceptance } from './GoalAcceptance';
 import { GoalOutcomesTree } from './GoalOutcomesTree';
 import { GoalProgressHero } from './GoalProgressHero';
-import { ExplorationDraft, GoalHome, type HomeDraft } from './GoalHome';
+import { ExplorationDraft, GoalHome, GoalMemberRecords, type HomeDraft } from './GoalHome';
 import {
   createAcceptanceTreeReadArbiter,
   readAcceptance,
@@ -170,7 +170,7 @@ function GoalOverviewRead({
   onMutated?: () => void;
   onRefresh?: () => void;
 }) {
-  const [read, setRead] = useState<{ refreshKey: number; detail?: LoopxGoalDetail; error?: string } | null>(null);
+  const [read, setRead] = useState<{ reader: object; refreshKey: number; detail?: LoopxGoalDetail; error?: string } | null>(null);
   const [revision, setRevision] = useState(0);
   const [progressOpen, setProgressOpen] = useState(false);
   const [gateBusy, setGateBusy] = useState(false);
@@ -195,7 +195,8 @@ function GoalOverviewRead({
     goalIdRef.current === targetGoalId && scopeRef.current === targetScope;
   const stillWritable = (targetScope: string) => inScope(goalId, targetScope)
     && canWrite.current === refreshKey && host === getLoopxHostId();
-  const parentContract = goal?.acceptance?.goalId === goalId ? goal.acceptance.contract : null;
+  const parentAcceptance = goal?.goalId === goalId && goal.acceptance?.goalId === goalId ? goal.acceptance : null;
+  const parentContract = parentAcceptance?.contract ?? null;
   const parentNativeRevision = parentContract?.acceptanceTree?.revision ?? null;
   const parentNativeRevisionRef = useRef<number | null>(parentNativeRevision);
   parentNativeRevisionRef.current = parentNativeRevision;
@@ -240,10 +241,11 @@ function GoalOverviewRead({
   useEffect(() => {
     let active = true;
     const controller = new AbortController();
+    const reader = treeReadArbiter.current;
     setRead(null);
     void fetchGoalDetail(token, goalId, { signal: controller.signal }).then(
-      detail => { if (active) setRead({ refreshKey, detail }); },
-      cause => { if (active && !controller.signal.aborted) setRead({ refreshKey, error: failureLabel(loopxFailureOf(cause)) }); },
+      detail => { if (active) setRead({ reader, refreshKey, detail }); },
+      cause => { if (active && !controller.signal.aborted) setRead({ reader, refreshKey, error: failureLabel(loopxFailureOf(cause)) }); },
     );
     return () => { active = false; controller.abort(); };
   }, [token, goalId, revision, refreshKey]);
@@ -271,9 +273,10 @@ function GoalOverviewRead({
   const overviewTree = reconcileOverviewAcceptanceTree(goalId, parentTree, parentNativeRevision, liveTree);
   // Navigation shortcuts can share requirement IDs. Render the outcomes from the
   // same read as the selected tree, never count the shortcuts as checks.
-  const outcomes = overviewTree === parentTree ? parentContract?.outcomes : liveTree?.outcomes;
+  const outcomes = overviewTree !== parentTree ? liveTree?.outcomes
+    : parentAcceptance?.coverage === 'unavailable' ? undefined : parentContract?.outcomes;
   const technical = technicalAcceptanceTree(overviewTree);
-  const { detail = null, error } = read?.refreshKey === refreshKey ? read : {};
+  const { detail = null, error } = read?.refreshKey === refreshKey && read.reader === treeReadArbiter.current ? read : {};
   const home = (detail || goal?.goalId === goalId) && <GoalHome token={token} goalId={goalId} detail={detail} refreshKey={refreshKey}
     goal={goal?.goalId === goalId ? goal : undefined} tree={overviewTree} outcomes={outcomes} failed={!!error}
     choice={choice} draftEdits={draftEdits} onChoose={onChoose} onOpen={onOpen} onDraft={onDraft} />;
@@ -392,8 +395,12 @@ function GoalOverviewRead({
   const statusText = !compactOverview?.hideStatus ? statusWord(detail.status ?? goal?.status ?? 'unknown') : null;
   return <div className="goal-detail-overview">
     {home}
+    {goal?.goalId === goalId && !gateError && <GoalMemberRecords goal={goal} detail={detail} onOpen={onOpen} />}
     {agentsStrip}
     {outcomes && <GoalOutcomesTree outcomes={outcomes} compact onOpenAcceptance={onOpenAcceptance}
+      registeredAgents={goal?.goalId === goalId && !gateError && parentAcceptance?.coverage !== 'unavailable'
+        ? goal.registeredAgents : undefined}
+      onOpenRequirement={acceptance => onOpen('acceptance', { acceptance })}
       onOpenTask={(todoId, outcomeId) => onOpen('tasks', { task: { todoId, outcomeId } })} />}
     {technical && (
       <AcceptanceTreeAdaptiveCard

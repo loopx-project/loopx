@@ -191,6 +191,42 @@ const text = (v: unknown): string | null => (typeof v === 'string' && v.trim() ?
 const STATUSES: AcceptanceStatus[] = ['unverified', 'stale', 'failed', 'partial', 'accepted', 'held'];
 const status = (v: unknown): AcceptanceStatus => STATUSES.includes(v as AcceptanceStatus) ? v as AcceptanceStatus : 'unverified';
 
+// Declaration and work rows describe the same links. Preserve valid IDs without
+// inventing a task from a padded identifier or picking a winner by array order.
+function parseOutcomeLinks(outcome: Record<string, unknown>, current: boolean) {
+  // A recreated Goal can reuse IDs from a historical declaration.
+  if (!current) return { incompleteLinks: true, openWork: 0 };
+  let incomplete = (outcome.work !== undefined && !Array.isArray(outcome.work))
+    || (outcome.todo_ids !== undefined && !Array.isArray(outcome.todo_ids));
+  const ids = new Set<string>();
+  const states = new Map<string, string>();
+  function addId(raw: unknown) {
+    const id = text(raw);
+    if (!id || id !== id.trim()) {
+      incomplete = true;
+      return null;
+    }
+    ids.add(id);
+    return id;
+  }
+  for (const id of list(outcome.todo_ids)) addId(id);
+  for (const item of list(outcome.work)) {
+    const row = record(item);
+    const id = addId(row.todo_id);
+    if (!id) continue;
+    const state = text(row.status) ?? 'unknown';
+    const previous = states.get(id);
+    states.set(id, previous === undefined || previous === state ? state : 'unknown');
+  }
+  const workItems = Array.from(states, ([todoId, status]) => ({ todoId, status }));
+  return {
+    openWork: workItems.filter(w => w.status === 'open' || w.status === 'blocked' || w.status === 'deferred').length,
+    ...(incomplete ? { incompleteLinks: true } : {}),
+    ...(ids.size ? { todoIds: [...ids] } : {}),
+    ...(workItems.length ? { workItems } : {}),
+  };
+}
+
 function parseOutcomes(raw: unknown): Pick<Contract, 'outcomes' | 'historicalOutcomes'> {
   const declaration = record(raw);
   // Older observations can carry a recorded owner without a roster. Never infer
@@ -200,17 +236,6 @@ function parseOutcomes(raw: unknown): Pick<Contract, 'outcomes' | 'historicalOut
     const outcome = record(o);
     const ownerAgentId = current && text(outcome.owner_agent_id);
     const origin = current && text(outcome.declaration_owner_agent_id);
-    // A recreated Goal can reuse task IDs. Keep its historical requirements
-    // readable, but never resolve either link source against the new Goal.
-    const work = current ? list(outcome.work) : [];
-    const declaredIds = current ? list(outcome.todo_ids) : [];
-    const workItems: OutcomeWorkLink[] = work.map(w => {
-      const wr = record(w);
-      const todoId = text(wr.todo_id);
-      return todoId ? { todoId, status: text(wr.status) ?? 'unknown' } : null;
-    }).filter((w): w is OutcomeWorkLink => w !== null);
-    const ids = declaredIds.map(text).filter((id): id is string => !!id);
-    const todoIds = [...new Set([...ids, ...workItems.map(w => w.todoId)])];
     return {
       id: String(outcome.id ?? ''),
       ...(!current ? { historical: true } : {}),
@@ -235,14 +260,10 @@ function parseOutcomes(raw: unknown): Pick<Contract, 'outcomes' | 'historicalOut
           } : null,
         };
       }),
-      openWork: work.filter(w => record(w).status !== 'done').length,
-      ...(!current || workItems.length !== work.length || ids.length !== declaredIds.length
-        ? { incompleteLinks: true } : {}),
+      ...parseOutcomeLinks(outcome, current),
       ...(ownerAgentId ? { ownerAgentId } : {}),
       ...(ownerAgentId && outcome.owner_registration_missing === true ? { ownerRegistrationMissing: true } : {}),
       ...(origin && origin !== ownerAgentId ? { declarationOwnerAgentId: origin } : {}),
-      ...(todoIds.length > 0 ? { todoIds } : {}),
-      ...(workItems.length > 0 ? { workItems } : {}),
     };
   }).filter(o => o.id);
   // Only the current declaration can contribute to progress, suggestions or fallback gates.
@@ -301,13 +322,30 @@ function outcomePriorityRank(outcome: Outcome): number {
   // Historical rows keep declaration order, even when a former pass is stale.
   if (outcome.historical) return 8;
   const rows = outcome.requirements;
-  if (rows.some(req => req.status === 'failed')) return 0;
-  if (rows.some(req => ['held', 'stale', 'partial'].includes(req.status))) return 1;
-  // Historical feedback stays readable but cannot promote an old gap above active work.
-  if (rows.some(req => req.status === 'unverified' && req.review?.basisCurrent === true
-    && req.review.conclusion !== 'met')) return 2;
-  if (!rows.some(req => req.status === 'unverified')) return 7;
+  const gap = priorityGap(rows);
+  if (!gap) return 7;
+  if (gap.rank < 3) return gap.rank;
   return { open: 3, waiting: 4, unknown: 5, ended: 6 }[outcomeWorkGroup(outcome)];
+}
+
+function requirementRank(req: OutcomeRequirement): number {
+  if (req.status === 'failed') return 0;
+  if (req.status === 'held' || req.status === 'stale' || req.status === 'partial') return 1;
+  // Historical feedback stays readable but cannot promote an old gap above active work.
+  if (req.review?.basisCurrent === true && req.review.conclusion !== 'met') return 2;
+  return 3;
+}
+
+/** Keep the first requirement at the highest priority, including for Home navigation. */
+export function priorityGap(rows: readonly OutcomeRequirement[]) {
+  let gap: { requirement: OutcomeRequirement; rank: number } | undefined;
+  for (const requirement of rows) {
+    if (requirement.status === 'accepted') continue;
+    const rank = requirementRank(requirement);
+    if (!gap || rank < gap.rank) gap = { requirement, rank };
+    if (rank === 0) break;
+  }
+  return gap;
 }
 
 /** Order outcomes by failures, held/stale checks, unmet gaps, and active work first; verified outcomes sort last. */

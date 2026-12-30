@@ -5,6 +5,7 @@ import {
   outcomeAccepted, outcomesForTodo,
   outcomeWorkGroup,
   prioritizeOutcomes,
+  priorityGap,
   requirementVerificationLayer,
   summarizeOutcomeRequirements,
   type Outcome,
@@ -19,11 +20,20 @@ export interface GoalOutcomesTreeProps {
   linkedTask?: { outcomeId: string; todoId: string };
   /** Compact overview mode shows at most 3 prioritized open outcomes and collapses the rest. */
   compact?: boolean;
+  registeredAgents?: readonly string[];
+  onOpenRequirement?: (target: RequirementTarget) => void;
   onOpenAcceptance?: () => void;
   onOpenTask?: (todoId: string, outcomeId: string, returnTo?: RequirementTarget) => void;
 }
 
 const COMPACT_DEFAULT_ROWS = 3;
+
+function OwnerGap({ requirement }: { requirement: OutcomeRequirement }) {
+  const layer = requirementVerificationLayer(requirement);
+  return <span className="goal-owner-gap">
+    <strong>{layerLabel(layer)}</strong>{' '}{requirement.description}
+  </span>;
+}
 
 function layerLabel(layer: VerificationLayer): string {
   if (layer === 'agent_self_review') return t('loopx.outcomes.layer.agentSelfReview');
@@ -101,6 +111,7 @@ function OutcomeRow({ outcome, returnId, focusRequirement, onOpenTask, moves }:
   const work = new Map(outcome.workItems?.map(item => [item.todoId, item.status]));
   const links = [...new Set([...work.keys(), ...(outcome.todoIds ?? [])])];
 
+  const group = outcomeWorkGroup(outcome);
   const renderRequirement = (req: OutcomeRequirement) => {
     const layer = requirementVerificationLayer(req);
     const chipTone = layer === 'agent_self_review' ? 'unverified' : layer;
@@ -160,7 +171,9 @@ function OutcomeRow({ outcome, returnId, focusRequirement, onOpenTask, moves }:
         <span className="goal-outcome-title">{outcome.objective || outcome.id}</span>
         <span className="goal-outcome-badges">
           {counts.outcomesWithGaps > 0 && (
-            <span className="goal-outcome-tag">{t(`loopx.outcomes.work.${outcomeWorkGroup(outcome)}`)}</span>
+            <span className="goal-outcome-tag">
+              {group === 'unknown' && links.length > 0 ? t('loopx.outcomes.taskStatusUnknown') : t(`loopx.outcomes.work.${group}`)}
+            </span>
           )}
           <span className="goal-outcome-owner" data-missing={outcome.ownerRegistrationMissing}>
             {!outcome.ownerAgentId ? t('loopx.outcomes.noOwner')
@@ -182,7 +195,9 @@ function OutcomeRow({ outcome, returnId, focusRequirement, onOpenTask, moves }:
               {links.map(id => {
                 const status = work.get(id);
                 const known = status === 'open' || status === 'blocked' || status === 'deferred' || status === 'done';
-                const label = <><code>{id}</code>{known && <span>{t(`loopx.tasks.state.${status}`)}</span>}</>;
+                const label = <><code>{id}</code>{status && <span>
+                  {known ? t(`loopx.tasks.state.${status}`) : t('loopx.outcomes.taskStatusUnknown')}
+                </span>}</>;
                 return onOpenTask
                   ? <button key={id} type="button" className="goal-outcome-task-chip"
                       data-testid={returnId === id ? 'return-to-linked-task' : undefined}
@@ -192,6 +207,9 @@ function OutcomeRow({ outcome, returnId, focusRequirement, onOpenTask, moves }:
                     </button>
                   : <span key={id} className="goal-outcome-task-chip">{label}</span>;
               })}
+              {outcome.incompleteLinks && <span className="goal-outcome-missing-link">
+                {t('loopx.outcomes.partialLinks')}
+              </span>}
             </div>
           ) : (
             <span className="goal-outcome-missing-link">
@@ -209,6 +227,8 @@ export function GoalOutcomesTree({
   focusRequirement: requested,
   linkedTask,
   compact = false,
+  registeredAgents,
+  onOpenRequirement,
   onOpenAcceptance,
   onOpenTask,
 }: GoalOutcomesTreeProps) {
@@ -223,13 +243,12 @@ export function GoalOutcomesTree({
     setSearch('');
   }
 
-
   const ordered = useMemo(() => prioritizeOutcomes(outcomes), [outcomes]);
 
   // The current task may have no link to the other outcomes this person owns.
   const owners = useMemo(() => {
     const index = new Map<string, { total: number; pending: number; missing: boolean; example: Outcome }>();
-    if (compact && byOwner) {
+    if (compact) {
       for (const row of ordered) {
         if (!row.ownerAgentId) continue;
         const entry = index.get(row.ownerAgentId) ?? { total: 0, pending: 0, missing: false, example: row };
@@ -244,7 +263,16 @@ export function GoalOutcomesTree({
       }
     }
     return index;
-  }, [compact, byOwner, ordered]);
+  }, [compact, ordered]);
+  // The roster can confirm a recorded owner, never assign one. Keep every
+  // recorded owner (including former members) in the expanded picker.
+  const members = useMemo(() => {
+    if (!registeredAgents?.length || owners.size < 2) return [];
+    const roster = new Set(registeredAgents);
+    return Array.from(owners)
+      .filter(([id, row]) => roster.has(id) && !row.missing && row.pending)
+      .slice(0, COMPACT_DEFAULT_ROWS);
+  }, [owners, registeredAgents]);
   const query = compact ? (owners.has(search) ? search : '') : search.trim();
   if (compact && search && !query) setSearch('');
   const filtered = useMemo(() => !query ? ordered : byOwner
@@ -307,24 +335,47 @@ export function GoalOutcomesTree({
 
       <p className="goal-outcomes-note">{t('loopx.outcomes.verificationDistinction')}</p>
 
-      {compact && ordered.some(row => row.ownerAgentId) && (
+      {compact && owners.size > 0 && (
         <div className="goal-work-groups goal-owner-picker">
           <button type="button" className="ghost" data-testid="overview-owners" aria-expanded={byOwner}
             onClick={() => { setExpandedAll(false); changeMode(!byOwner); }}>
             {t('loopx.outcomes.byOwner')} <IconChevron size={13} open={byOwner} />
           </button>
-          {byOwner && <div className="goal-owner-list">
-            {Array.from(owners, ([id, { total, pending, missing, example }]) => (
-              <button key={id} type="button" className="ghost" data-outcome-owner={id}
-                aria-pressed={id === query}
-                onClick={() => { setGroup(null); setExpandedAll(false); setSearch(query === id ? '' : id); }}>
-                <span className="goal-owner-heading">
-                  <strong>{missing ? t('loopx.outcomes.missingOwner', id) : id}</strong>
-                  <span className="goal-owner-count">{t('loopx.outcomes.ownerTotal', total, pending)}</span>
-                </span>
-                <span className="goal-owner-example">{example.objective || example.id}</span>
-              </button>
-            ))}
+          {(byOwner || members.length > 0) && <div className="goal-owner-list" data-preview={!byOwner || undefined}>
+            {(byOwner ? Array.from(owners) : members).map(([id, { total, pending, missing, example }]) => {
+              const requirement = priorityGap(example.requirements)?.requirement;
+              const showGap = requirement?.description && requirement.description !== example.objective;
+              const canOpen = showGap && onOpenRequirement && !ambiguousIds.has(example.id)
+                && example.id && example.id.trim() === example.id
+                && requirement.id && requirement.id.trim() === requirement.id
+                && example.requirements.filter(row => row.id === requirement.id).length === 1;
+              const label = canOpen ? t('loopx.outcomes.openGap', id, requirement.description) : undefined;
+              return (
+                <div className="goal-owner-entry" key={id}>
+                  <button type="button" className="ghost" data-outcome-owner={id}
+                    aria-pressed={id === query}
+                    onClick={() => {
+                      setByOwner(true);
+                      setGroup(null);
+                      setExpandedAll(false);
+                      setSearch(query === id ? '' : id);
+                    }}>
+                    <span className="goal-owner-heading">
+                      <strong>{missing ? t('loopx.outcomes.missingOwner', id) : id}</strong>
+                      <span className="goal-owner-count">{t('loopx.outcomes.ownerTotal', total, pending)}</span>
+                    </span>
+                    <span className="goal-owner-example">{example.objective || example.id}</span>
+                    {showGap && <OwnerGap requirement={requirement} />}
+                  </button>
+                  {canOpen && <button type="button" className="ghost goal-owner-requirement"
+                    data-owner-requirement={id}
+                    title={label} aria-label={label}
+                    onClick={() => onOpenRequirement({ outcomeId: example.id, requirementId: requirement.id })}>
+                    <IconArrowRight size={16} />
+                  </button>}
+                </div>
+              );
+            })}
           </div>}
         </div>
       )}

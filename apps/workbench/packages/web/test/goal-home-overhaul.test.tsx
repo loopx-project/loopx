@@ -1191,3 +1191,317 @@ test('owner summary does not infer acceptance from self review, missing criteria
     assert.equal(owner().findByProps({ className: 'goal-owner-example' }).children.join(''), 'done');
   });
 });
+
+test('Home targets the requirement that gives the outcome priority, preserving ties', () => {
+  const ordinary = exportOutcome.requirements[0];
+  const current = { ...ordinary, id: 'now', agent_review: { basis_current: true, conclusion: 'unmet' } };
+  const old = { ...ordinary, id: 'old', agent_review: { basis_current: false, conclusion: 'unmet' } };
+  const failed = { ...ordinary, id: 'failure', status: 'failed' };
+  const target = (requirements: unknown[]) => {
+    const contract = parseContract({ outcome_requirements: { current_lifetime: true,
+      outcomes: [{ ...exportOutcome, requirements }] } })!;
+    return goalHome(makeDetail(), observed(contract), null).directions
+      .find(row => row.reason === ordinary.description)?.acceptance;
+  };
+  for (const status of ['held', 'stale', 'partial']) {
+    const blocked = { ...ordinary, id: 'first', status };
+    assert.deepEqual(target([ordinary, current, blocked, { ...blocked, id: 'second' }]),
+      { outcomeId: 'export', requirementId: 'first' });
+    assert.deepEqual(target([blocked, failed]), { outcomeId: 'export', requirementId: 'failure' });
+  }
+  assert.deepEqual(target([old, current]), { outcomeId: 'export', requirementId: 'now' });
+  assert.deepEqual(target([ordinary, old]), { outcomeId: 'export', requirementId: 'read' });
+});
+
+test('owner preview shows the priority requirement and its layer only when a gap exists', async () => {
+  const { outcomes } = parseContract({ outcome_requirements: { current_lifetime: true, outcomes: [
+    { ...exportOutcome, owner_agent_id: 'editor', requirements: [
+      ...exportOutcome.requirements, { id: 'pages', status: 'held', description: 'Verify page numbers' },
+    ] },
+    { id: 'done', owner_agent_id: 'writer', requirements: [{ id: 'save', status: 'accepted', description: 'Save' }] },
+    { id: 'empty', owner_agent_id: 'reader', requirements: [] },
+  ] } })!;
+  await withView(<GoalOutcomesTree compact outcomes={outcomes} />, async view => {
+    await act(async () => view.root.findByProps({ 'data-testid': 'overview-owners' }).props.onClick());
+    const gaps = (id: string) => view.root.findByProps({ 'data-outcome-owner': id })
+      .findAllByProps({ className: 'goal-owner-gap' });
+    assert.equal(gaps('editor').length, 1);
+    assert.equal(gaps('editor')[0].findByType('strong').children.join(''), t('loopx.accept.status.held'));
+    assert.ok(gaps('editor')[0].children.includes('Verify page numbers'));
+    assert.equal(gaps('writer').length + gaps('reader').length, 0);
+  });
+});
+
+for (const surface of ['direct', 'surface']) {
+  test('overview previews recorded members and filters by current ownership: ' + surface, async () => {
+    const saved = globalThis.fetch;
+    const goal_id = baseGoal.goalId;
+    globalThis.fetch = async () => Response.json({ goal_filter: goal_id, attention_queue: { items: [{ goal_id }] } });
+    function render(mode = 'current') {
+      const current = observed(parseContract({ outcome_requirements: { current_lifetime: mode !== 'old', outcomes: [
+        { ...exportOutcome, owner_agent_id: mode === 'swap' ? 'author-two' : 'author',
+          requirements: [...exportOutcome.requirements, { id: 'layout', status: 'held', description: 'Verify page numbers' }] },
+        { ...exportOutcome, id: 'share', objective: 'Invite a reader', declaration_owner_agent_id: 'author',
+          owner_agent_id: mode === 'swap' ? 'author' : 'author-two' },
+        { ...exportOutcome, id: 'lost', owner_agent_id: 'former', owner_registration_missing: true },
+        { ...exportOutcome, id: 'unknown', owner_agent_id: 'author-three' },
+      ] } })!);
+      if (mode !== 'no-roster') current.registeredAgents = ['author', 'author-two', 'former'];
+      if (mode === 'foreign') current.acceptance.goalId = 'another';
+      if (mode === 'denied') current.acceptance.coverage = 'unavailable';
+      return surface === 'direct'
+        ? <GoalDetails goal={current} goalId={goal_id} directReader readOnlySession section="overview"
+            threads={[]} onBrowseFiles={() => {}} />
+        : overview(current);
+    }
+    try {
+      await withView(render(), async view => {
+        const buttons = () => view.root.findAll(node => node.type === 'button' && !!node.props['data-outcome-owner']);
+        const button = (owner: string) => buttons().find(n => n.props['data-outcome-owner'] === owner)!;
+        const toggle = () => view.root.findByProps({ 'data-testid': 'overview-owners' });
+        for (const swapped of [false, true]) {
+          if (swapped) await act(async () => view.update(render('swap')));
+          assert.equal(toggle().props['aria-expanded'], false);
+          assert.deepEqual(buttons().map(n => n.props['data-outcome-owner']).sort(), ['author', 'author-two']);
+          const owner = swapped ? 'author-two' : 'author';
+          const link = button(owner);
+          assert.equal(link.findByProps({ className: 'goal-owner-example' }).children.join(''), 'Export the report');
+          assert.ok(link.findByProps({ className: 'goal-owner-gap' }).children.includes('Verify page numbers'));
+          await act(async () => link.props.onClick());
+          assert.equal(button(owner).props['aria-pressed'], true);
+          assert.deepEqual(view.root.findAllByProps({ className: 'goal-outcome-row' }).map(n => n.props['data-testid']),
+            ['goal-outcome-export']);
+          assert.ok(button('former'));
+          await act(async () => toggle().props.onClick());
+        }
+        for (const mode of ['no-roster', 'old', 'foreign', 'denied']) {
+          await act(async () => view.update(render(mode)));
+          assert.equal(buttons().length, 0, mode);
+        }
+      });
+    } finally { globalThis.fetch = saved; }
+  });
+}
+
+test('member previews stop at three pending owners without limiting the full picker', async () => {
+  const roster = ['done', 'one', 'two', 'three', 'four'];
+  const { outcomes } = parseContract({ outcome_requirements: { current_lifetime: true,
+    outcomes: roster.map(id => ({
+      ...exportOutcome, id, owner_agent_id: id,
+      requirements: id === 'done' ? [{ id: 'save', status: 'accepted', description: 'Saved' }] : exportOutcome.requirements,
+    })),
+  } })!;
+  await withView(<GoalOutcomesTree compact outcomes={outcomes} registeredAgents={roster} />, async view => {
+    const ids = () => view.root.findAll(n => n.type === 'button' && !!n.props['data-outcome-owner'])
+      .map(n => n.props['data-outcome-owner']);
+    assert.deepEqual(ids(), ['one', 'two', 'three']);
+    await act(async () => view.root.findByProps({ 'data-testid': 'overview-owners' }).props.onClick());
+    assert.deepEqual(ids().sort(), [...roster].sort());
+  });
+});
+
+test('a task cannot be both open in a group and done in its detail, in either record order', async () => {
+  const first = { todo_id: 'report', status: 'open' };
+  const last = { ...first, status: 'done' };
+  for (const work of [[first, last], [last, first], [first, last, first]]) {
+    const { outcomes } = parseContract({ outcome_requirements: { outcomes: [{ ...exportOutcome, work }] } })!;
+    assert.deepEqual(outcomes[0].workItems, [{ todoId: 'report', status: 'unknown' }]);
+    for (const compact of [true, false]) {
+      const opened: string[][] = [];
+      await withView(<GoalOutcomesTree compact={compact} outcomes={outcomes}
+        onOpenTask={(task, outcome) => opened.push([task, outcome])} />, view => {
+        const row = view.root.findByProps({ 'data-testid': 'goal-outcome-export' });
+        assert.equal(row.findByProps({ className: 'goal-outcome-tag' }).children.join(''), t('loopx.outcomes.taskStatusUnknown'));
+        const chip = row.findByProps({ className: 'goal-outcome-task-chip' });
+        assert.equal(chip.findByType('span').children.join(''), t('loopx.outcomes.taskStatusUnknown'));
+        chip.props.onClick();
+        assert.deepEqual(opened, [['report', 'export']]);
+      });
+    }
+  }
+});
+
+test('identical observations count once and a separate open task survives partial links', async () => {
+  const item = { todo_id: 'draft', status: 'open' };
+  const work = [item, item, { todo_id: ' draft ', status: 'done' }, { todo_id: 'report', status: 'blocked' },
+    { todo_id: 'report', status: 'done' }];
+  const { outcomes } = parseContract({ outcome_requirements: { outcomes: [
+    { ...exportOutcome, todo_ids: ['draft', ' invalid '], work },
+  ] } })!;
+  assert.deepEqual(outcomes[0].todoIds, ['draft', 'report']);
+  assert.equal(outcomes[0].openWork, 1);
+  await withView(<GoalOutcomesTree compact outcomes={outcomes} />, view => {
+    const row = view.root.findByProps({ 'data-testid': 'goal-outcome-export' });
+    assert.equal(row.findByProps({ className: 'goal-outcome-tag' }).children.join(''), t('loopx.outcomes.work.open'));
+    assert.equal(row.findByProps({ className: 'goal-outcome-missing-link' }).children.join(''), t('loopx.outcomes.partialLinks'));
+    assert.deepEqual(row.findAllByType('code').map(n => n.children.join('')), ['draft', 'report']);
+  });
+});
+
+test('malformed collections never turn into a claim that there are no linked tasks', async () => {
+  for (const links of [{ todo_ids: 'report' }, { work: {} }, { work: null }, { todo_ids: [' report'] }]) {
+    const { outcomes } = parseContract({ outcome_requirements: { outcomes: [{ ...exportOutcome, ...links }] } })!;
+    await withView(<GoalOutcomesTree outcomes={outcomes} />, view => {
+      assert.equal(view.root.findByProps({ className: 'goal-outcome-missing-link' }).children.join(''),
+        t('loopx.outcomes.unavailableLinks'));
+    });
+  }
+});
+
+test('a member shortcut opens the previewed requirement, independently of filtering and the global suggestion', async () => {
+  const opened: unknown[] = [];
+  const contract = parseContract({ outcome_requirements: { current_lifetime: true, outcomes: [
+    { ...exportOutcome, id: 'archive', owner_agent_id: 'author-two', objective: 'Archive',
+      requirements: [{ id: 'layout', status: 'failed', description: 'Recover an archive' }] },
+    { ...exportOutcome, owner_agent_id: 'author',
+      requirements: [...exportOutcome.requirements, { id: 'layout', status: 'held', description: 'Check page numbers' }] },
+  ] } })!;
+  const current = { ...observed(contract), registeredAgents: ['author', 'author-two'] };
+  await withView(overview(current, null, undefined, (...args) => opened.push(args)), async view => {
+    const shortcut = () => view.root.findByProps({ 'data-owner-requirement': 'author' });
+    const filter = () => view.root.findByProps({ 'data-outcome-owner': 'author' });
+    assert.ok(shortcut().props['aria-label'].includes('Check page numbers'));
+    await act(async () => shortcut().props.onClick());
+    assert.deepEqual(opened, [['acceptance', { acceptance: { outcomeId: 'export', requirementId: 'layout' } }]]);
+    assert.equal(filter().props['aria-pressed'], false);
+    await act(async () => filter().props.onClick());
+    assert.equal(filter().props['aria-pressed'], true);
+    assert.equal(opened.length, 1);
+  });
+});
+
+test('member shortcuts require an unambiguous current gap and update on handoff', async () => {
+  const sample = { ...exportOutcome, owner_agent_id: 'author' };
+  const opened: unknown[] = [];
+  const render = (rows: unknown[], current = true) => overview({ ...observed(parseContract({
+    outcome_requirements: { current_lifetime: current, outcomes: rows },
+  })!), registeredAgents: ['author', 'reader'] }, null, undefined, (...args) => opened.push(args));
+  const other = { ...sample, id: 'share', owner_agent_id: 'reader' };
+  const req = sample.requirements[0];
+  await withView(render([sample, other]), async view => {
+    const actions = () => view.root.findAll(node => !!node.props['data-owner-requirement']);
+    assert.equal(actions().length, 2);
+    for (const rows of [
+      [sample, { ...other, id: sample.id }], [{ ...sample, requirements: [req, req] }],
+      [{ ...sample, requirements: [{ ...req, id: ' read ' }] }], [{ ...sample, requirements: [] }],
+      [{ ...sample, requirements: [{ ...req, status: 'accepted' }] }],
+    ]) {
+      await act(async () => view.update(render(rows)));
+      await act(async () => view.root.findByProps({ 'data-testid': 'overview-owners' }).props.onClick());
+      assert.equal(actions().length, 0);
+      await act(async () => view.root.findByProps({ 'data-testid': 'overview-owners' }).props.onClick());
+    }
+    await act(async () => view.update(render([{ ...sample, owner_agent_id: 'reader' }, { ...other, owner_agent_id: 'author' }])));
+    assert.equal(actions().length, 2);
+    await act(async () => view.root.findByProps({ 'data-owner-requirement': 'author' }).props.onClick());
+    assert.deepEqual(opened, [['acceptance', { acceptance: { outcomeId: 'share', requirementId: 'read' } }]]);
+    await act(async () => view.update(render([sample, other], false)));
+    assert.equal(actions().length, 0);
+  });
+});
+
+function deliveryFixture() {
+  const goal_id = baseGoal.goalId;
+  const agents = ['editor', 'author', 'reviewer', 'publisher'].map((agent_id, i) => {
+    const todo_id = 'task-' + agent_id;
+    return { agent_id, latest_evidence_delivery_run: {
+      agent_id, goal_id, todo_id, generated_at: new Date(NOW + i * 60000).toISOString(),
+      delivery_outcome: 'outcome_progress', recommended_action: 'unrelated instruction',
+      progress_observation: { schema_version: 'typed_progress_observation_v0', result_class: 'advanced',
+        work_item_id: todo_id, evidence_ids: ['private-ref', 'private-ref', 'another-ref'] },
+    } };
+  });
+  const items = agents.map(({ agent_id, latest_evidence_delivery_run: run }) => ({
+    role: 'agent', todo_id: run.todo_id, claimed_by: agent_id, status: 'open', done: false,
+    text: 'Track ' + agent_id, task_class: 'advancement_task', archive_state: 'active',
+    created_at: ONE_HOUR_AGO, updated_at: new Date(NOW + 900000).toISOString(),
+  }));
+  const history = { id: goal_id, coordination: { registered_agents: agents.map(a => a.agent_id) },
+    semantic_history: { schema_version: 'goal_semantic_history_v0', agents } };
+  const row = { goal_id, agent_todos: { items }, user_todos: { items: [] as typeof items } };
+  const payload = { ok: true, goal_filter: goal_id, attention_queue: { items: [row] },
+    run_history: { available: true, goals: [history] } };
+  return { agents, items, row, history, payload, run: agents[0].latest_evidence_delivery_run };
+}
+
+test('member progress uses the scoped Core evidence slot and the recorded time, never a task update or recommendation', () => {
+  const { payload, agents } = deliveryFixture();
+  const rows = parseGoalDetail(payload, goal.id).memberDeliveries!;
+  assert.deepEqual(rows.map(r => r.agentId), ['publisher', 'reviewer', 'author', 'editor']);
+  assert.deepEqual(rows.at(-1), { agentId: 'editor', todoId: 'task-editor', title: 'Track editor',
+    recordedAt: agents[0].latest_evidence_delivery_run.generated_at, evidenceCount: 2 });
+});
+
+test('handoffs, ambiguous links, invalid evidence and other Goal lifetimes never supply a member record', () => {
+  for (const mutate of [
+    ({ run }) => { run.agent_id = 'author'; }, ({ run }) => { run.goal_id = 'same-title'; },
+    ({ run }) => { run.progress_observation.work_item_id = 'other'; },
+    ({ run }) => { run.delivery_outcome = 'outcome_gap'; },
+    ({ run }) => { run.progress_observation.result_class = 'blocked'; },
+    ({ run }) => { run.progress_observation.evidence_ids = ['  ']; },
+    ({ run }) => { run.generated_at = TWO_WEEKS_AGO; },
+    ({ run }) => { run.generated_at = '2999-01-01T00:00:00Z'; },
+    ({ run }) => { Object.assign(run, { goal_instance_id: 'previous' }); },
+    ({ items }) => { items[0].claimed_by = 'author'; },
+    ({ items }) => { items[0].created_at = ''; },
+    ({ items }) => { items[0].archive_state = 'archived'; },
+    ({ items }) => { items[0].task_class = 'continuous_monitor'; },
+    ({ items, row }) => { row.user_todos.items.push(items[0]); },
+    ({ agents }) => { agents.push(agents[0]); },
+    ({ history }) => { history.coordination.registered_agents.shift(); },
+  ] as ((data: ReturnType<typeof deliveryFixture>) => void)[]) {
+    const fixture = deliveryFixture();
+    mutate(fixture);
+    assert.deepEqual(parseGoalDetail(fixture.payload, goal.id).memberDeliveries?.map(r => r.agentId),
+      ['publisher', 'reviewer', 'author'], String(mutate));
+  }
+});
+
+test('member progress is absent for ambiguous, unavailable or legacy snapshots', () => {
+  for (const mutate of [
+    ({ row }) => { Object.assign(row.agent_todos, { goal_acceptance_contract: { outcome_requirements: { current_lifetime: false } } }); },
+    ({ history }) => { history.semantic_history.schema_version = 'unknown'; },
+    ({ payload }) => { payload.ok = false; },
+    ({ payload }) => { payload.run_history.available = false; },
+    ({ payload, row }) => { payload.attention_queue.items.push(row); },
+    ({ payload, history }) => { payload.run_history.goals.push(history); },
+  ] as ((data: ReturnType<typeof deliveryFixture>) => void)[]) {
+    const data = deliveryFixture();
+    mutate(data);
+    assert.equal(parseGoalDetail(data.payload, goal.id).memberDeliveries, undefined);
+  }
+});
+
+for (const surface of ['direct', 'overview']) {
+  test(surface + ' shows three dated member records and discloses older tasks without quoting private references', async () => {
+    const saved = globalThis.fetch;
+    const { payload, history } = deliveryFixture();
+    globalThis.fetch = async () => Response.json(payload);
+    const current = { ...baseGoal, registeredAgents: history.coordination.registered_agents };
+    const opened: unknown[] = [];
+    const reader = { goal: current, tree: null, agents: [], onOpen: (...args: unknown[]) => opened.push(args),
+      onSelectConversation() {}, onNewConversation() {} };
+    try {
+      await withView(surface === 'direct'
+        ? <GoalDetails goal={current} goalId={goal.id} directReader readOnlySession section="overview"
+            threads={[]} onBrowseFiles={() => {}} />
+        : <GoalSurfaceOverview reader={reader} detail={parseGoalDetail(payload, goal.id)} data={{ goal }}>{null}</GoalSurfaceOverview>,
+      async view => {
+        const list = view.root.findByProps({ className: 'goal-member-records' });
+        const records = () => list.findAllByType('time');
+        assert.equal(records().length, 3);
+        assert.equal(records()[0].props.dateTime, new Date(NOW + 180000).toISOString());
+        assert.doesNotMatch(JSON.stringify(view.toJSON()), /private-ref|unrelated instruction/);
+        await act(async () => list.findByProps({ 'aria-expanded': false }).props.onClick());
+        assert.equal(records().length, 4);
+        if (surface === 'overview') {
+          await act(async () => records()[3].parent!.props.onClick());
+          assert.deepEqual(opened, [['tasks', { task: { todoId: 'task-editor', role: 'agent' } }]]);
+          await act(async () => view.update(<GoalSurfaceOverview reader={reader}
+            detail={{ ...parseGoalDetail(payload, goal.id), goalId: 'foreign' }} data={{ goal }}>{null}</GoalSurfaceOverview>));
+          assert.equal(view.root.findAllByType('time').length, 0);
+        }
+      });
+    } finally { globalThis.fetch = saved; }
+  });
+}

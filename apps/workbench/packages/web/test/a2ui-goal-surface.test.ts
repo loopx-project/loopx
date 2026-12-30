@@ -2373,3 +2373,24 @@ test('DiffPreview distinguishes attached PR without diff from missing PR and loc
   }));
   assert.ok(says(withLines.root).includes(t('a2ui.pr.stats', 2, 18, 4)), 'localizes file/line stats');
 });
+
+test('switching viewers removes member records while the next scoped read is pending', async context => {
+  context.after(unmountAll);
+  const api = new Api('');
+  const current = detail({ goalId: 'g', memberDeliveries: [
+    { agentId: 'writer', todoId: 'task', title: 'Check the export', recordedAt: '2026-12-11T10:00:00Z', evidenceCount: 1 },
+  ] });
+  let hold = false;
+  context.mock.method(api, 'getGoalDetail', async () => hold ? new Promise<LoopxGoalDetail>(() => {}) : current);
+  context.mock.method(api, 'listStitchLoops', async () => []);
+  context.mock.method(api, 'getGoalSurface', async () => ({ ...stageEnvelope('g', 'explore', valid()), source: 'synthesized' }));
+  const page = (token: string) => React.createElement(GoalSurfaceRenderer, {
+    api, token, goalId: 'g', reader: { goal: { ...goal, registeredAgents: ['writer'] }, tree: null, onOpen() {} }, onClassic() {},
+  });
+  const view = await render(page('first'));
+  const records = () => view.root.findAllByProps({ className: 'goal-member-records' });
+  assert.equal(records().length, 1);
+  hold = true;
+  await act(async () => view.update(page('second')));
+  assert.equal(records().length, 0);
+});
