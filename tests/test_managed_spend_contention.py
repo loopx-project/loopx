@@ -203,3 +203,56 @@ def test_task_debit_survives_chat_and_unbound_choice(steward, tmp_path, monkeypa
     rows = [json.loads(line) for line in index.read_text().splitlines()]
     assert [row["classification"] for row in rows if row.get("settlement_identity") == identity] == [
         "implementation", "quota_slot_spent"]
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("collision", ["once", "persistent", "after_commit"])
+def test_review_debit_rechecks_the_original_obligation(steward, tmp_path, monkeypatch, provider, collision):
+    from loopx.capabilities.native_chat import steward_turn_execution
+    from test_managed_replan_refresh import _decision, _due_review, _review_prompt
+    from test_native_steward_turn_host import cli
+
+    _, runtime, *_ = steward
+    service, sid, owner, capture = _due_review(steward, tmp_path, monkeypatch, provider)
+    cli(runtime, "todo", "add", "--goal-id", owner["goal_id"], "--role", "agent",
+        "--text", "Check the follow-up.", "--claimed-by", owner["agent_id"], "--action-kind", "validate", "--execute")
+    service.configure_continuation(sid, agent_id=owner["agent_id"], continue_goal=True)
+    actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+    registry, root = steward_commands.native_goal_source(runtime, actor["goal_id"])
+    finalize = steward_turn_execution._finalize_candidate_and_build_result
+    record = slot_accounting.record_quota_slot_spend_from_preview
+    attempts = []
+
+    def review(host, **kwargs):
+        prompt = _review_prompt(capture).split("Steward governance replan context (data):\n", 1)[1]
+        reply = _decision(json.JSONDecoder().raw_decode(prompt)[0])
+        return finalize(host, **{**kwargs, "response": {"message": json.dumps(reply)}})
+
+    def contend(preview, status, **kwargs):
+        attempts.append(preview["effect_ref"])
+        if collision == "after_commit":
+            record(preview, status, **kwargs)
+        if collision == "persistent" or len(attempts) == 1:
+            with exclusive_mutation_file_lock(guard_path(registry, actor["goal_id"]), operation="peer"):
+                return record(preview, status, **kwargs)
+        return record(preview, status, **kwargs)
+
+    monkeypatch.setattr(steward_turn_execution, "_finalize_candidate_and_build_result", review)
+    monkeypatch.setattr(slot_accounting, "record_quota_slot_spend_from_preview", contend)
+    turn = finish(runtime, continuation.advance_idle_session(service, actor))
+    result = turn["response"]["native_loopx"]
+    journal = managed_progress.load_turn_journal(managed_progress.turn_journal_path(
+        root, goal_id=actor["goal_id"], turn_key=result["resume_turn_key"],
+    ))
+    identity = journal["plan"]["transaction"]["settlement_plan"]["identity"]
+    assert identity["binding_kind"] == "autonomous_replan" and not identity.get("todo_id")
+    assert journal["host_attempt_count"] == 1 and journal["writeback"]["appended"]
+    assert attempts == [identity["effect_id"] + "#quota_spend"] * (1 if collision == "after_commit" else 2)
+    if collision == "once":
+        assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
+    else:
+        assert result["error_code"] == "lock_acquire_timeout"
+    index = root / "goals" / actor["goal_id"] / "runs" / "index.jsonl"
+    rows = [r["classification"] for r in map(json.loads, index.read_text().splitlines())
+            if r.get("settlement_identity") == identity]
+    assert rows == ["periodic_review"] + ([] if collision == "persistent" else ["quota_slot_spent"])
