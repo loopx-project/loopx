@@ -650,20 +650,13 @@ def _next_advancement(
                 return
             window = retry
             if wake_decision and not choices and candidate_operation and max_turns is None:
-                from .managed_route import reviewed_after_wait
-
                 decision = wake_decision
                 reopened = receipt is not None and superseded_stop(
                     last, owner_wake, index, (proof or {}).get("stop") or final_turn.get("completed_at"),
                 )
                 nominated = (decision.get("selected_todo") or {}).get("todo_id") == final_todo
                 if reopened or retry is None or retry.get("recheck"):
-                    if not nominated and (reopened or (proof and (
-                        receipt is None or retry is not None or (
-                            receipt.result_kind == "wait"
-                            and reviewed_after_wait(store, controller, actor, index, final_turn, final_todo)
-                        )
-                    ))):
+                    if not nominated and (reopened or (proof and (receipt is None or retry is not None))):
                         decision = recheck(final_todo)
                         if not decision:
                             return
