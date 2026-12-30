@@ -50,6 +50,11 @@ Never count a preview as validation or discard unresolved holds.
 For a scoped release, verify each PR is a required dependency. Once qualified,
 merge and verify the target commit before moving on. Refresh the base for each
 subsequent PR. If blocked, report the specific blocker and what clears it.
+For LoopX version-branch fixes, prepare both PRs together and land the main
+equivalent first. Before merging the backport, run the reviewed main tool
+`python scripts/release_artifacts.py --project-root "$PREVIEW" verify-fix --repo loopx-project/loopx --head "$PR_HEAD"`
+on its clean GitHub merge preview. Resolve any missing fix on main and recheck.
+Run `verify-branch` on the actual release tip afterward. Report both commits.
 Keep final release qualification separate from pre-merge requirements.
 
 ## Decision Precondition

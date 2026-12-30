@@ -682,11 +682,25 @@ python scripts/release_artifacts.py freeze-branch --repo loopx-project/loopx --c
 python scripts/release_artifacts.py verify-branch --repo loopx-project/loopx
 ```
 
-Keep `codex/release-vX.Y.Z` fixed while main advances. Base release fixes on
-that branch and review each fix through a PR. Never pull main into the release
-checkout. For each repair, open a corresponding PR into main or record the
-existing equivalent there. Retain the PRs and exact commits with the private
-release evidence. Do not apply an equivalent change twice.
+Keep `codex/release-vX.Y.Z` fixed while main advances. Prepare the release fix
+and its main PR together. Review and validate both against their own bases.
+Merge the main PR first or verify an existing equivalent. Never pull main
+into the release checkout or apply an equivalent change twice.
+
+Before merging the release PR, check out its current two-parent GitHub merge
+preview in a clean worktree. Run the reviewed tool from main against that
+worktree, with the approved PR head (second parent):
+
+```bash
+python scripts/release_artifacts.py --project-root "$PREVIEW" verify-fix --repo loopx-project/loopx --head "$PR_HEAD"
+```
+
+The first parent must be the live version branch tip. The preview must match
+the automatic merge and pass the same main comparison as the frozen branch.
+Refresh stale previews. Resolve missing fixes on main, including any earlier
+backports. A pending main PR is still outstanding. Record both PRs, observed
+commits and the comparison with the private release evidence. After merging,
+verify the actual branch again. A preview never qualifies a release.
 
 When a release fix reaches main through a cherry-pick or squash, the files may
 match while the tagged commit remains outside main's history. Once `stable`
