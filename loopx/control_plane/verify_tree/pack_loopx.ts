@@ -543,6 +543,8 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
           nodeTest(["acceptance_deadlines.test.ts", "native_compaction_fold_handoff.test.ts"]),
         ]),
         proof("AcceptanceGateFiles", [nodeTest(["verify_tree_drift_guard.test.ts"])]),
+        proof("TreeRunParity"),
+        adapter("TreeRunParity.mjs", "production_parity", "TreeRunParity"),
         proof("AcceptanceParity", [
           pytest(["test_goal_acceptance_tree_cli.py"], "missing_sealed_sample or high_jitter_baseline or run_tree_tolerates"),
           pytest(["test_goal_acceptance_cli.py"], "run_tree or replanning_does_not"),
