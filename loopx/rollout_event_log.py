@@ -243,7 +243,11 @@ def _open_rollout_log(path: Path, mode: str) -> BinaryIO:
                 or not os.path.samestat(opened, checked_entry())
                 or (before is not None and not os.path.samestat(opened, before))):
             raise OSError(errno.EINVAL, "rollout log changed while opening", path)
-        return os.fdopen(fd, mode)
+        if append:
+            return os.fdopen(fd, "a+b")
+        if mode == "r+b":
+            return os.fdopen(fd, "r+b")
+        return os.fdopen(fd, "rb")
     except BaseException:
         os.close(fd)
         raise
