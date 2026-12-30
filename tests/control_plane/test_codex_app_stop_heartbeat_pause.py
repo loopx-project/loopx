@@ -229,6 +229,46 @@ def test_codex_app_stop_pauses_next_scheduled_wake_and_preserves_unsettled_recov
     assert debt["admissions_without_progress"] == 0, debt
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_stop_on_peer_thread_does_not_pause_unbound_agent_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    from loopx.thread_agent_binding import bind_thread_agent_in_registry
+
+    _, runtime, registry = _write_fixture(tmp_path, provider=provider)
+    peer, thread = "peer", "peer-thread"
+    raw = json.loads(registry.read_text())
+    raw["goals"][0]["coordination"]["registered_agents"].append(peer)
+    registry.write_text(json.dumps(raw))
+    assert bind_thread_agent_in_registry(
+        registry_path=registry, goal_id=GOAL_ID, host_surface="codex-app",
+        thread_id=thread, agent_id=peer, execute=True,
+    )["written"]
+    home = tmp_path / ".codex"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    monkeypatch.setenv("CODEX_THREAD_ID", "original-thread")
+    guard = ("quota", "should-run", "--codex-app", "--goal-id", GOAL_ID, "--agent-id")
+    rc, first = _run_cli(registry, runtime, *guard, AGENT_ID, "--turn-instance-id", "original", "--todo-id", TODO_ID)
+    assert rc == 0 and first["should_run"]
+    effect = first["heartbeat_receipt"]["settlement_identity"]["effect_id"]
+
+    monkeypatch.setenv("CODEX_THREAD_ID", thread)
+    _write_codex_rollout(home, thread_id=thread, records=[
+        _start("prior", "composer", timestamp=_T0),
+        _event("turn_aborted", timestamp=_T1, turn_id="prior", reason="interrupted"),
+        _start("wake", "automation_heartbeat_scheduled"),
+    ])
+    rc, paused = _run_cli(registry, runtime, *guard, peer, "--turn-instance-id", "peer-wake")
+    assert rc == 0 and paused["pause_cause"] == "host_turn_interrupted"
+    for status in ("committed", "replayed"):
+        rc, result = _run_cli(registry, runtime, *guard, AGENT_ID, "--turn-instance-id", "retry")
+        assert rc == 0 and "host_turn_interrupt" not in result
+        assert result["heartbeat_receipt"]["status"] == status
+        assert result["unsettled_host_turn_recovery"]["settlement_effect_id"] == effect
+        assert result["normal_delivery_allowed"] is False
+    assert _spend_run_count(runtime) == 0
+
+
 def test_reenabled_automation_after_completed_stop_pause_wake_resumes_without_looping(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

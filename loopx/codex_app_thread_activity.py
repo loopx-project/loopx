@@ -167,6 +167,7 @@ def observe_codex_app_heartbeat_interrupt(
     env: Mapping[str, str] | None = None,
     *,
     bound_thread_ids: Iterable[str] | None = None,
+    excluded_thread_ids: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Check whether the invoking Codex App scheduled wake follows a user Stop.
 
@@ -185,7 +186,7 @@ def observe_codex_app_heartbeat_interrupt(
         for item in (bound_thread_ids or ())
         if str(item or "").strip()
     }
-    if allowed_threads and thread not in allowed_threads:
+    if thread in excluded_thread_ids or (allowed_threads and thread not in allowed_threads):
         return {"status": "not_interrupted", "reason": "thread_not_bound_to_lane"}
     home = Path(env.get("CODEX_HOME") or str(Path.home() / ".codex")).expanduser().resolve()
     if not home.is_dir():

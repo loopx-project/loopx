@@ -34,39 +34,6 @@ from .live_decision_replan import (
 from .settlement import QuotaSettlementReadback
 
 
-def _codex_app_bound_thread_ids(
-    registered_goal: Mapping[str, object] | None,
-    *,
-    agent_id: str | None,
-) -> tuple[str, ...]:
-    coordination = (
-        registered_goal.get("coordination")
-        if isinstance(registered_goal, Mapping)
-        else None
-    )
-    raw_bindings = (
-        coordination.get("thread_agent_bindings")
-        if isinstance(coordination, Mapping)
-        else None
-    )
-    if not isinstance(raw_bindings, list):
-        return ()
-    target_agent = str(agent_id or "").strip()
-    threads: list[str] = []
-    for entry in raw_bindings:
-        if not isinstance(entry, Mapping):
-            continue
-        if str(entry.get("host_surface") or "").strip() != "codex-app":
-            continue
-        entry_agent = str(entry.get("agent_id") or "").strip()
-        if target_agent and entry_agent and entry_agent != target_agent:
-            continue
-        thread_id = str(entry.get("thread_id") or "").strip()
-        if thread_id and thread_id not in threads:
-            threads.append(thread_id)
-    return tuple(threads)
-
-
 def observe_codex_app_host_turn_interrupt(
     *,
     codex_app_host: bool,
@@ -78,12 +45,23 @@ def observe_codex_app_host_turn_interrupt(
 
     if not codex_app_host:
         return None
+    from ...thread_agent_binding import list_attached_session_bindings, normalize_todo_claimed_by
+
     if observer is None:
         from ...codex_app_thread_activity import observe_codex_app_heartbeat_interrupt
 
         observer = observe_codex_app_heartbeat_interrupt
-    bound_threads = _codex_app_bound_thread_ids(registered_goal, agent_id=agent_id)
-    observation = observer(bound_thread_ids=bound_threads)
+
+    # No binding for this lane still permits a previously unbound App thread,
+    # but never one explicitly assigned to a peer.
+    target = normalize_todo_claimed_by(agent_id)
+    bound: set[str] = set()
+    peers: set[str] = set()
+    for binding in list_attached_session_bindings([registered_goal]):
+        if binding["host_surface"] == "codex-app":
+            threads = peers if target and binding["agent_id"] != target else bound
+            threads.add(binding["session_id"])
+    observation = observer(bound_thread_ids=bound, excluded_thread_ids=peers)
     if isinstance(observation, Mapping) and observation.get("status") == "interrupted":
         return dict(observation)
     return None
