@@ -2,7 +2,7 @@
  * Host receipts and active bindings are observations, never model-supplied links. */
 import {isDeepStrictEqual} from "node:util";
 import {hasExactAuthorityKeys} from "../coordination/authority_store_codec.ts";
-import {freshReviewTarget, isArtifact} from "./artifact_flow.ts";
+import {freshReviewTarget, isArtifact, singleReport} from "./artifact_flow.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {jsonObject, requireJsonObject, requireNonEmptyString, type JsonObject} from "../runtime_decode.ts";
 import {check, squadDigest} from "./squad_library.ts";
@@ -44,7 +44,8 @@ function prepare(input: JsonObject) {
     && d.ref === edge.ref && d.sha256 === edge.sha256 && d.state === "current"));
   one(rows(source.artifacts).filter(a => a.ref === edge.ref && a.sha256 === edge.sha256));
   const replacement = one(rows(revision.artifacts));
-  const report = one(rows(consumer.artifacts));
+  const report = singleReport(rows(consumer.artifacts));
+  check(report, "recheck requires exactly one prior report");
   check(replacement.sha256 !== edge.sha256, "the replacement has identical content");
   const target = requireJsonObject(input.target, "recheck binding");
   check(target.id === selection.binding && freshReviewTarget(target, consumer, deliveries),

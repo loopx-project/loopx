@@ -1504,7 +1504,7 @@ test('artifact lineage previews the exact downstream branch and rechecks only a 
   const sha = ref => createHash('sha256').update(ref).digest('hex');
   const artifact = d => ({ref:d.ref,sha256:sha(d.ref),text:'Synthetic result for '+d.ref});
   const selection = {source:'build-1',consumer:'qa-1',revision:'fix-1',binding:'qa-retest'};
-  let stale = true;
+  let stale = true, multipleReports = true;
   await page.route('**/api/chat/sessions/' + session_id + '/loopx',async route => {
     const req=route.request();
     const respond=json => route.fulfill({json});
@@ -1517,7 +1517,9 @@ test('artifact lineage previews the exact downstream branch and rechecks only a 
       const source=deliveries[parent];
       const state = stale && ['qa','signoff'].includes(d.agent_id) ? 'unavailable' : 'current';
       const child=deliveries[{build:1,qa:2}[d.agent_id]];
-      return respond({ok:true,...d,artifacts:[artifact(d)],
+      const artifacts = [artifact(d)];
+      if (multipleReports && d.agent_id === 'qa') artifacts.push(artifact({ref:'regression-v1.txt'}));
+      return respond({ok:true,...d,artifacts,
         ...(source && {dependencies:[{...artifact(source),operation_id:source.operation_id,input_ref:source.ref,
           relation:d.agent_id==='fix'?'revises':'uses',state}],current_use:{state}}),
         ...(child && {adoptions:[{consumer_operation_id:child.operation_id,source_artifacts:[artifact(d)],state:stale?'unavailable':'current'}]})});
@@ -1547,6 +1549,15 @@ test('artifact lineage previews the exact downstream branch and rechecks only a 
   assert.match(await page.locator('.af-isolated').innerText(),/refund-check/);
   await page.locator('.af-wires path[data-kind]').nth(2).waitFor({state:'attached'});
   assert.equal(await page.locator('.af-wires path[data-kind]').count(),3);
+  const plan = page.locator('.af-plan');
+  assert.match(await plan.innerText(), /多份文件/);
+  assert.ok(await button('核对版本和复验任务').isDisabled());
+  assert.equal(await plan.getByRole('button',{name:/verify-new-checkout/}).count(),0);
+  assert.ok(!calls.includes('preview_recheck'));
+  assert.equal(launches.length,0);
+  multipleReports=false;
+  await button('刷新').click();
+  await plan.getByRole('button',{name:/verify-new-checkout/}).waitFor();
   await page.locator('.af-col button[data-operation=fix-1]').click();
   await page.locator('.af-diff summary').click();
   assert.match(await page.locator('.af-diff').innerText(),/Synthetic result/);

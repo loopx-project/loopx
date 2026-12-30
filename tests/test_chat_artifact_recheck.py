@@ -63,6 +63,7 @@ def test_recheck_refuses_drift_or_unrelated_records(graph, monkeypatch):
     service, session, target, results, rows = graph
     for item, key, changed in [
         (results["review"],"current_use",{"state":"unavailable"}),
+        (results["review"],"artifacts",[*results["review"]["artifacts"], {"ref":"other.txt","sha256":"b"*64}]),
         (results["revision"]["dependencies"][0],"relation","responds_to"),
         (results["revision"]["dependencies"][0],"sha256","9"*64),
         (rows["source"]["conversation"],"session_id","other"),

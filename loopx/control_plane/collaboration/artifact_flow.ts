@@ -78,6 +78,11 @@ export function downstream(links:FlowLink[], source:FlowNode, file?:ArtifactRef)
   return affected;
 }
 
+/** Keep multi-file deliveries in the impact graph, but never guess which report to revise. */
+export function singleReport<T>(files: readonly T[]): T | undefined {
+  return files.length === 1 ? files[0] : undefined;
+}
+
 export function transitions(nodes:FlowNode[], links:FlowLink[]) {
   return links.filter(l => l.dependency.relation === 'revises' && l.current && usable(l.to)
     && l.to.result!.artifacts.length === 1 && l.to.result!.artifacts[0].sha256 !== l.dependency.sha256)
@@ -87,7 +92,7 @@ export function transitions(nodes:FlowNode[], links:FlowLink[]) {
       const successor = nodes.find(node=>usable(node)
         && links.some(l=>l.current && l.from===change.to && l.to===node && l.dependency.relation==='uses')
         && links.some(l=>l.current && l.from===link.to && l.to===node && l.dependency.relation==='revises'));
-      return {change,consumer:link.to,successor};
+      return {change, consumer:link.to, successor, report:singleReport(link.to.result!.artifacts)};
     }));
 }
 

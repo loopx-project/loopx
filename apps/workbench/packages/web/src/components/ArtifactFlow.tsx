@@ -85,7 +85,7 @@ function Links({links,focus}: {links:FlowLink[];focus:Set<FlowNode>}) {
 
 function Handoff({token,session,mode,change,onStart,disabled}: Pick<Props,'token'|'session'|'mode'|'onStart'|'disabled'> & {change:Change}) {
   const {change:{from,to},consumer} = change;
-  const options = targets(mode,consumer);
+  const options = change.report ? targets(mode,consumer) : [];
   const [choice,setChoice] = useState(options.length===1 ? options[0].id : '');
   const [check,setCheck] = useState('');
   const [failed,setFailed] = useState(false);
@@ -111,7 +111,7 @@ function Handoff({token,session,mode,change,onStart,disabled}: Pick<Props,'token
       {options.map(b=><button type="button" key={b.id} aria-pressed={b===target} disabled={pending || disabled}
         onClick={()=>{setChoice(b.id);setCheck('');setFailed(false);}}>{b.agent_id} · {b.todo_id}</button>)}
     </div>
-    {!options.length ? <p>{t('af.noBinding')}</p> : <>
+    {change.report && !options.length ? <p>{t('af.noBinding')}</p> : <>
       {failed && <p role="alert">{t('af.checkFailed')}</p>}
       {check && <p role="status">{t(mode.status==='blocked' ? 'af.resumeHint' : 'af.confirmHint',consumer.agent_id, mode.budget!.toLocaleString())}</p>}
       <button type="button" className="gt-primary" disabled={pending || disabled || !target} onClick={prepare}>
@@ -225,7 +225,7 @@ export function ArtifactFlow(props:Props) {
         onClick={()=>{choose(i);select('');expand(false);}}>{label(c.consumer)}</button>)}</div>}
       <div className="af-swap"><span>{label(change.change.from)} · {change.change.dependency.sha256.slice(0,8)}</span>
         <IconArrowRight size={15}/><strong>{label(change.change.to)} · {version(change.change.to)}</strong></div>
-      <p>{t('af.scope',label(change.consumer))}</p>
+      <p>{change.report ? t('af.scope',label(change.consumer)) : t('af.multipleReports',change.consumer.agent_id)}</p>
       {planImpact.size>1 && <p>{t('af.wait', [...planImpact].filter(n=>n!==change.consumer).map(label).join(' · '))}</p>}
       <Handoff key={JSON.stringify([round,plan])} {...props} disabled={busy || partial} change={change}/>
     </section> : <p className="af-empty">{t(unresolved ? 'af.verifySource' : changes.length?'af.done':links.length?'af.noRevision':'af.noLinks')}</p>}

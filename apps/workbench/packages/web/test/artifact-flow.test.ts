@@ -22,7 +22,16 @@ test('impact follows declared uses only and matches the exact revision while lea
   assert.deepEqual([...downstream(links,a)],[b,c]);
   assert.deepEqual([...downstream(links,a,{ref:'other',sha256:'a'.repeat(64)})],[]);
   assert.equal(links.filter(l=>l.adopted).length,0);
-  assert.equal(transitions(nodes,links)[0].consumer,b);
+  const single=transitions(nodes,links)[0];
+  assert.equal(single.consumer,b);
+  assert.equal(single.report,b.result!.artifacts[0]);
+  b.result!.artifacts.push({ref:'second',sha256:'c'.repeat(64),text:''});
+  const multiple=transitions(nodes,flowLinks(nodes))[0];
+  assert.equal(multiple.consumer,b);
+  assert.equal(multiple.report,undefined);
+  assert.equal(multiple.successor,undefined);
+  assert.deepEqual([...downstream(flowLinks(nodes),a)],[b,c]);
+  b.result!.artifacts.pop();
   assert.equal(layout(nodes,links).length,3);
   const rerun=node('new-report');
   rerun.result!.dependencies=[{...input('patch'),sha256:'b'.repeat(64)},input('test','revises')];
