@@ -754,10 +754,12 @@ the agent should do one of two things:
 
 - create the next public-safe agent or user todo with `--next-agent-todo`,
   `--next-user-todo`, or a follow-up `todo add`;
-- for a new `todo complete` with no successor, use `--no-follow-up` with
-  `--note` or `--evidence` explaining why no further work remains. For an
-  already completed Todo, follow the projected `--completion-identity-key`
-  command unchanged. It preserves the original note and evidence.
+- when no real successor remains, explain why in `--note` or `--evidence`
+  on `todo complete`. Use `--no-follow-up` only at terminal closeout. In a
+  quota-bound Turn, complete the work first and follow the settlement plan
+  before terminal closeout. If the guard instead projects a
+  `--completion-identity-key` command for a previously completed Todo, use
+  that command unchanged. It preserves the original note and evidence.
 
 This succession decision is durable Todo state. A later progress observation,
 vision ACK, coverage-exhausted result, or rewritten rationale cannot substitute

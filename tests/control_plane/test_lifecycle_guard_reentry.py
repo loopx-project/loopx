@@ -46,6 +46,7 @@ def test_hidden_completed_source_recovers_its_original_guard_after_new_work(
         "status": "done", "done": True, "task_class": "advancement_task",
         "claimed_by": AGENT, "last_actor_agent_id": AGENT,
         "note": "The finite maintenance outcome was independently accepted.",
+        "evidence": "evidence:original-maintenance",
         "completed_at": "2026-08-01T00:00:00Z", "updated_at": "2026-08-01T00:00:00Z",
         "completion_turn_key": completion_key, "completion_continuation": "active_goal",
     }
@@ -145,7 +146,9 @@ def test_hidden_completed_source_recovers_its_original_guard_after_new_work(
     assert closeout[closeout.index("--completion-identity-key") + 1] == completion_key
     closed = call(*closeout[1:])
     assert closed["completion_recovery"] == "lifecycle_reentry_terminal_closeout"
-    assert call("todo", "list", "--goal-id", GOAL, "--todo-id", original_id)["todo"]["note"] == completed["note"]
+    saved = call("todo", "list", "--goal-id", GOAL, "--todo-id", original_id)["todo"]
+    assert saved["note"] == completed["note"]
+    assert saved["evidence"] == completed["evidence"]
     if later is None:
         later = add_work()
     user_gate = None
