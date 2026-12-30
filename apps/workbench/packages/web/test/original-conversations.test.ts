@@ -2544,3 +2544,39 @@ test('a replacement attachment never inherits a cached original while its direct
   await act(async () => ui.update(render()));
   assert.deepEqual(frames.at(-1), [['next', undefined]]);
 });
+
+test('a versioned Goal cannot inherit an unversioned sidebar session during directory refresh', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { useManagedSidebar } = await import('../src/loopx/use-managed-sidebar');
+  const { goals } = parseLoopxStatus({ run_history: { goals: [
+    { id: 'goal', coordination: { registered_agents: ['writer'] } },
+  ] } });
+  const replacement = goals.map(goal => ({ ...goal, goalInstanceId: 'new' }));
+  let release!: () => void;
+  const ready = new Promise<void>(resolve => { release = resolve; });
+  let instance: string | null = null;
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (instance && url.includes('managed_agent_id')) await ready;
+    return Response.json({ ...directory, goal_instance_id: instance, sessions: [
+      { ...session, goal_instance_id: instance, session_id: instance ?? 'legacy', continue_goal: !instance },
+    ] });
+  });
+  const frames: string[][] = [];
+  function List({ board }: { board: typeof goals }) {
+    const { originals } = useManagedSidebar('owner', board, []);
+    frames.push(originals?.get('goal')?.map(row => row.sessionId) ?? []);
+    return null;
+  }
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(React.createElement(List, { board: goals })); });
+  ctx.after(() => act(() => ui.unmount()));
+  assert.deepEqual(frames.at(-1), ['legacy']);
+  frames.length = 0;
+  instance = 'new';
+  await act(async () => ui.update(React.createElement(List, { board: replacement })));
+  assert.ok(frames.length);
+  for (const rows of frames) assert.deepEqual(rows, []);
+  await act(async () => release());
+  assert.deepEqual(frames.at(-1), ['new']);
+});

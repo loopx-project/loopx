@@ -228,7 +228,7 @@ export function useManagedSidebar(token: string | undefined, goals: readonly Loo
       const visible: SidebarOriginal[] = [];
       for (const row of rows) {
         if (goals && !goal?.registeredAgents?.includes(row.agentId)) continue;
-        if (goal?.goalInstanceId && row.instance && row.instance !== goal.goalInstanceId) continue;
+        if (goal?.goalInstanceId && row.instance !== goal.goalInstanceId) continue;
         const instances = bound.get(row.sessionId);
         if (instances && (!row.instance || instances.has(null) || instances.has(row.instance))) {
           managedSessions.set(row.sessionId, row);
