@@ -59,6 +59,14 @@ def test_preview_captures_real_versions_and_never_trusts_model_supplied_links(gr
         artifact_recheck.prepare(service,session,SELECTION)
 
 
+@pytest.mark.parametrize("delivery", ["revision", "review"])
+def test_recheck_does_not_choose_between_multiple_outputs(graph, delivery):
+    service, session, _, results, _ = graph
+    results[delivery]["artifacts"].append({"ref": "second.json", "sha256": "9" * 64})
+    with pytest.raises(ValueError, match="unambiguous"):
+        artifact_recheck.prepare(service, session, SELECTION)
+
+
 def test_recheck_refuses_drift_or_unrelated_records(graph, monkeypatch):
     service, session, target, results, rows = graph
     for item, key, changed in [
@@ -67,7 +75,9 @@ def test_recheck_refuses_drift_or_unrelated_records(graph, monkeypatch):
         (results["revision"]["dependencies"][0],"sha256","9"*64),
         (rows["source"]["conversation"],"session_id","other"),
         (results["revision"],"status","rejected"),
-        (target,"agent_id","unrelated"),
+        (target, "agent_id", "unrelated"),
+        (target, "todo_id", results["source"]["todo_id"]),
+        (results["review"]["artifacts"][0], "sha256", "invalid"),
         (target,"output_refs",["old.json"]),
     ]:
         before = deepcopy(item[key])

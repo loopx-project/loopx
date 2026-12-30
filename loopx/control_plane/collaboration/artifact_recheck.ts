@@ -2,7 +2,7 @@
  * Host receipts and active bindings are observations, never model-supplied links. */
 import {isDeepStrictEqual} from "node:util";
 import {hasExactAuthorityKeys} from "../coordination/authority_store_codec.ts";
-import {freshReviewTarget, isArtifact} from "./artifact_flow.ts";
+import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {jsonObject, requireJsonObject, requireNonEmptyString, type JsonObject} from "../runtime_decode.ts";
 import {createHash} from "node:crypto";
@@ -30,6 +30,17 @@ function link(operation_id: string, file: JsonObject, relation: "uses" | "revise
   const {ref, sha256} = file;
   return {ref, sha256, description: relation === "uses" ? "Checked replacement" : "Previous report for this revision",
     delegation: {operation_id, ref, relation}};
+}
+
+function isArtifact(item: JsonObject): boolean {
+  return typeof item.ref === "string" && item.ref.length > 0
+    && typeof item.sha256 === "string" && BARE_SHA256_PATTERN.test(item.sha256);
+}
+
+function freshReviewTarget(target: JsonObject, consumer: JsonObject, deliveries: JsonObject[]): boolean {
+  return typeof target.agent_id === "string" && target.agent_id === consumer.agent_id
+    && typeof target.todo_id === "string" && target.todo_id.length > 0 && target.todo_id !== consumer.todo_id
+    && !deliveries.some(delivery => delivery.todo_id === target.todo_id);
 }
 
 function prepare(input: JsonObject) {
