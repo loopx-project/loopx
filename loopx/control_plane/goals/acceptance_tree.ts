@@ -920,6 +920,17 @@ function isCurrentBasisGateObservation(
   return basis === null || basis === currentBasisDigest;
 }
 
+function usableCheckpoint(m: MetricNode, gates: readonly GateNode[], basis: string): boolean {
+  const { best_value, best_candidate_ref: ref, best_basis_digest } = m.ratchet;
+  return best_value !== null && !!ref && (best_basis_digest == null || best_basis_digest === basis) &&
+    m.prerequisite_gate_ids.every((id) => {
+      const gate = gates.find((g) => g.id === id);
+      return gate?.verified_basis_digest === basis &&
+        (gate.verified_candidate_refs?.includes(ref) ||
+          (gate.verdict === "passed" && gate.verified_candidate_ref === ref));
+    });
+}
+
 function computeMilestoneStatus(
   gates: readonly GateNode[],
   metrics: readonly MetricNode[],
@@ -945,13 +956,11 @@ function computeMilestoneStatus(
   ) {
     return "blocked_m1_prerequisite";
   }
-  const hasCurrentBasisBest = (m: MetricNode): boolean =>
-    m.ratchet.best_value !== null &&
-    (m.ratchet.best_basis_digest == null || m.ratchet.best_basis_digest === currentBasisDigest);
-  if (metrics.some((m) => hasCurrentBasisBest(m) && m.ratchet.l4_counterfactual_escalated)) {
+  const eligible = metrics.filter((m) => usableCheckpoint(m, gates, currentBasisDigest));
+  if (eligible.some((m) => m.ratchet.l4_counterfactual_escalated)) {
     return "stalled_l4_branching";
   }
-  if (metrics.some((m) => hasCurrentBasisBest(m))) {
+  if (eligible.length) {
     return "ratchet_promoted";
   }
   if (
@@ -1792,11 +1801,7 @@ export function evolveAcceptanceTree(
     };
   }
 
-  const priorBasisDigest = acceptanceBasisDigest({
-    goal_id: current.goal_id,
-    gates: current.gates,
-    metrics: current.metrics,
-  });
+  const priorBasisDigest = acceptanceBasisDigest(current);
   const candidateMetrics = [...metricMap.values()];
   const nextBasisDigest = acceptanceBasisDigest({
     goal_id: current.goal_id,
@@ -3112,12 +3117,8 @@ export function projectAcceptanceTreeTurnGuidance(
     };
   }
 
+  const currentBasis = acceptanceBasisDigest(tree);
   if (tree.milestone_status === "blocked_m1_prerequisite") {
-    const currentBasis = acceptanceBasisDigest({
-      goal_id: tree.goal_id,
-      gates: tree.gates,
-      metrics: tree.metrics,
-    });
     const latestFailingIds = new Set<string>();
     for (const g of tree.gates) {
       if (g.verdict === "failed" && isCurrentBasisGateObservation(g, currentBasis)) {
@@ -3151,11 +3152,6 @@ export function projectAcceptanceTreeTurnGuidance(
   }
 
   if (tree.milestone_status === "stalled_l4_branching") {
-    const currentBasis = acceptanceBasisDigest({
-      goal_id: tree.goal_id,
-      gates: tree.gates,
-      metrics: tree.metrics,
-    });
     const budgetEnvelope =
       options?.remaining_budget !== undefined
         ? normalizeBudgetEnvelope(options.remaining_budget)
@@ -3193,7 +3189,7 @@ function compareStalledMetricGuidanceEntries(
 }
 
     const stalledMetrics = tree.metrics
-      .filter((m) => m.ratchet.l4_counterfactual_escalated)
+      .filter((m) => m.ratchet.l4_counterfactual_escalated && usableCheckpoint(m, tree.gates, currentBasis))
       .map((m): StalledMetricGuidanceEntry => {
         const stats = collectPostCheckpointDeadEnds(m, currentBasis, tree.goal_id);
         return {
@@ -3210,15 +3206,13 @@ function compareStalledMetricGuidanceEntries(
         };
       })
       .sort(compareStalledMetricGuidanceEntries);
-    const selectedMetric = stalledMetrics[0] ?? null;
-    const recommendedAction: StalledL4RecommendedAction =
-      selectedMetric?.budget_feasibility.recommended_action ??
-      "branch_counterfactual_architecture_from_best_checkpoint";
+    const selectedMetric = stalledMetrics[0];
+    if (!selectedMetric) return null;
     return {
       schema_version: ACCEPTANCE_TREE_TURN_GUIDANCE_SCHEMA,
       kind: "stalled_l4_branching",
-      recommended_action: recommendedAction,
-      selected_metric_id: selectedMetric?.id ?? null,
+      recommended_action: selectedMetric.budget_feasibility.recommended_action,
+      selected_metric_id: selectedMetric.id,
       failing_gates: [],
       stalled_metrics: stalledMetrics,
       pending_owner_gate: null,
@@ -3226,7 +3220,7 @@ function compareStalledMetricGuidanceEntries(
   }
 
   const noiseLimited = tree.metrics.filter((m) =>
-    Boolean(m.ratchet.noise_limited_candidate_ref),
+    Boolean(m.ratchet.noise_limited_candidate_ref) && usableCheckpoint(m, tree.gates, currentBasis),
   );
   if (noiseLimited.length > 0) {
     return {

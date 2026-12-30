@@ -474,6 +474,8 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
         "Peer Todos crowd out a candidate, workspace_guard suppresses replan, replay moves a deadline or masks new evidence, or an unchanged blocker stalls or wakes the lane on every check.",
       leafBindings: [
         monitorSuccessor,
+        proof("CheckpointParity"),
+        adapter("CheckpointParity.mjs", "production_parity", "CheckpointParity"),
         proof("ReplanParity", [
           nodeTest(["authority_store.test.ts", "sqlite_authority_store.test.ts"],
             "supersede links existing work|completion resolves linked work|terminal review and validation|successor triangle"),

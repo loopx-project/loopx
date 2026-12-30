@@ -709,6 +709,37 @@ def test_goal_only_checks_keep_local_work_free_and_outcome_unmet(acceptance_goal
     assert {gap["outcome_id"] for gap in current["outcome_requirements"]["acceptance_gaps"]} == {"independent"}
 
 
+def test_replanning_does_not_recommend_an_incumbent_after_its_gate_fails(acceptance_goal):
+    _, document, cli, _ = acceptance_goal
+
+    def submit(operation, **payload):
+        document.write_text(json.dumps(payload))
+        code, result = cli("bootstrap-tree" if operation == "create" else "evaluate-tree",
+            "--document", str(document), "--operation-id", operation, "--agent-id", "agent-a",
+            "--expected-provider-revision", cli("inspect")[1]["provider_revision"], "--execute")
+        assert code == 0, result
+        tree = cli("inspect")[1]["goal_acceptance_contract"]["acceptance_tree"]
+        assert tree == result["goal_acceptance_contract"]["acceptance_tree"]
+        return tree
+
+    submit("create", objective="Keep correct output fast", gates=[{"id": "check", "title": "Correct"}],
+           metrics=[{"id": "speed", "metric": "latency", "unit": "ms", "higher_is_better": False}])
+    passed = [{"gate_id": "check", "passed": True}]
+    for turn, (candidate, value) in enumerate([("A", 12), ("B", 12.2), ("C", 12.1)], 1):
+        stalled = submit(candidate, candidate_ref=candidate, gate_results=passed,
+            metric_readings=[{"metric_id": "speed", "value": value, "candidate_ref": candidate, "turn_index": turn}])
+    assert stalled["turn_guidance"]["stalled_metrics"][0]["best_candidate_ref"] == "A"
+    failed = submit("fail", candidate_ref="A", gate_results=[{"gate_id": "check", "passed": False}])
+    assert failed["milestone_status"] == "blocked_m1_prerequisite"
+    peer = submit("peer", candidate_ref="B", gate_results=passed)
+    assert "A" not in peer["gates"][0]["verified_candidate_refs"]
+    assert peer["milestone_status"] == "gates_verified"
+    assert "turn_guidance" not in peer
+    assert peer["metrics"][0]["ratchet"] == stalled["metrics"][0]["ratchet"]
+    restored = submit("restore", candidate_ref="A", gate_results=passed)
+    assert restored["turn_guidance"]["stalled_metrics"][0]["best_candidate_ref"] == "A"
+
+
 def test_run_tree_retries_failed_gate_before_repeating_dependent_measurement(acceptance_goal):
     project, document, acceptance, _ = acceptance_goal
     gate = "gate.correct"
