@@ -50,6 +50,40 @@ def _seed_session_with_verified_fold(
     return ctx_dir
 
 
+def test_bounded_compaction_exposes_each_retained_obligation(tmp_path: Path) -> None:
+    for rotate in (False, True):
+        root = tmp_path / str(rotate)
+        ctx = _seed_session_with_verified_fold(root, with_candidate=rotate)
+        state = codex_context._state(ctx)
+        state["semantic_unit_folds"] = {
+            f"k{i}": {
+                "operator": "FoldToReceipt",
+                "todo_id": f"todo_{i}",
+                "completion_receipt_id": f"cqr_{i}",
+                "turn_instance_id": f"turn_{i}",
+                "replacement_text": f"UNIT_{i} " + "x" * 1800 + f'\nopen_obligations: ["wait-{i}"]',
+                "preserved_open_obligations": [f"wait-{i}"],
+                "preserved_failure_facts": [f"failure-{i}"],
+            }
+            for i in range(6)
+        }
+        codex_context._save(ctx, state)
+        event = {"session_id": "sess-real-compact", "cwd": str(root)}
+        for name in ("PreCompact", "PostCompact"):
+            codex_context.codex_context_hook(str(ctx), dict(event, hook_event_name=name))
+        start = dict(event, hook_event_name="SessionStart", source="compact")
+        out = codex_context.codex_context_hook(str(ctx), start)["hookSpecificOutput"]
+        folds = out["semanticUnitCompactionHandoff"]["folds"]
+        assert [row["todo_id"] for row in folds] == [f"todo_{i}" for i in range(2, 6)]
+        text = out["additionalContext"]
+        assert all(f"wait-{i}" in text for i in range(2, 6))
+        assert all(f"failure-{i}" in text for i in range(2, 6))
+        assert "2 earlier receipts omitted" in text
+        assert len(codex_context._state(ctx)["compaction_fold_handoff"]["additional_context"]) <= 4096
+        replay = codex_context.codex_context_hook(str(ctx), start)
+        assert "semanticUnitCompactionHandoff" not in replay.get("hookSpecificOutput", {})
+
+
 def test_real_host_precompact_postcompact_sessionstart_compact_delivers_fold_once(tmp_path: Path) -> None:
     ctx_dir = _seed_session_with_verified_fold(tmp_path, with_recovery=True, with_candidate=True)
 

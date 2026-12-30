@@ -10,6 +10,8 @@ on:
       - "tests/control_plane/test_settlement_receipt_race.py"
       - "regression/*Parity.mjs"
       - "regression/*.lean"
+      - "tests/control_plane/test_native_compaction_fold_handoff.py"
+      - "tests/control_plane_ts/native_compaction_fold_handoff.test.ts"
       - "loopx/control_plane/goals/acceptance_tree.ts"
       - "tests/control_plane_ts/goal_acceptance_tree.test.ts"
       - "loopx/control_plane/quota/**"
@@ -21,7 +23,6 @@ on:
       - "tests/control_plane_ts/acceptance_deadlines.test.ts"
       - "tests/control_plane_ts/replan_dependency_race.test.ts"
       - "tests/control_plane/test_goal_acceptance_cli.py"
-      - "tests/control_plane/test_canonical_dependency_execution.py"
       - "loopx/control_plane/work_items/**"
       - "loopx/control_plane/verify_tree/leaf_runner.ts"
       - "loopx/control_plane/goals/acceptance_tree_runner.ts"
@@ -167,3 +168,8 @@ jobs:
           node regression/MeasurementParity.mjs
           node --test --test-name-pattern="paired measurement|single-arm measurement|two-arm baseline" tests/control_plane_ts/goal_acceptance_tree_runner.test.ts
           python -m pytest -q tests/control_plane/test_goal_acceptance_tree_cli.py -k high_jitter_baseline
+      - name: Check compaction budget and native delivery
+        run: |
+          node regression/HandoffBudgetParity.mjs
+          node --test tests/control_plane_ts/native_compaction_fold_handoff.test.ts
+      - run: python -m pytest -q tests/control_plane/test_native_compaction_fold_handoff.py
