@@ -956,9 +956,12 @@ function computeMilestoneStatus(
   }
   if (
     gates.length > 0 &&
+    // Historical candidates can support metric readings. This milestone
+    // describes the displayed verdicts, including legacy all-unbound sets.
     gates.every(
       (g) =>
         g.verdict === "passed" &&
+        g.verified_candidate_ref === gates[0]!.verified_candidate_ref &&
         isCurrentBasisGateObservation(g, currentBasisDigest),
     )
   ) {
