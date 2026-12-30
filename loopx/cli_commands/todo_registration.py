@@ -50,7 +50,7 @@ def register_todo_command(
         ),
     )
     add_subcommand_format(todo_parser)
-    todo_parser.add_argument(
+    todo_action = todo_parser.add_argument(
         "todo_command", nargs="?", choices=tuple(TODO_ACTION_FIELDS),
         help=(
             "Use add to append work, claim to prepare execution, and receipt to "
@@ -59,6 +59,8 @@ def register_todo_command(
             "previews an initial outcome and Todo batch."
         ),
     )
+    # Recovery text only. Never dispatch an unrecognized verb as another action.
+    setattr(todo_action, "_loopx_choice_hints", {"show": "list --goal-id GOAL_ID [--todo-id TODO_ID]"})
     todo_parser.add_argument("--goal-id", required=True, help="Goal id whose active state should receive the todo.")
     todo_parser.add_argument("--role", choices=["user", "agent"], help="Todo owner. Required for add; optional todo_id search scope for lifecycle commands. Defaults to agent for archive-completed.")
     todo_parser.add_argument("--text", help="Todo text. Required for add; keep it short and public-safe enough for local status.")

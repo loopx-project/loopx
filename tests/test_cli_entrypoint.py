@@ -209,6 +209,40 @@ def test_mistyped_choice_names_the_closest_match_without_listing_every_command(
     assert len(result.stderr) < 1000, result.stderr
 
 
+@pytest.mark.parametrize("module", ["loopx.entrypoint", "loopx.cli"])
+def test_unknown_todo_show_points_to_a_real_read_without_dispatch(
+    tmp_path: Path, module: str,
+) -> None:
+    from tests.control_plane.canonical_authority_fixture import (
+        initialize_canonical_source_fixture,
+    )
+
+    registry, runtime = write_command_fixture(tmp_path)
+    state = registry.parent.parent / ".codex/goals/perf-goal/ACTIVE_GOAL_STATE.md"
+    initialize_canonical_source_fixture(runtime, "perf-goal", state_path=state, provider="sqlite")
+    prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
+    env = {"LOOPX_USAGE_PING": "0"}
+    before = registry.read_bytes()
+    rejected = run_cli_main(module, [*prefix, "todo", "show", "--goal-id", "perf-goal"], environment=env)
+    assert rejected.returncode == 2 and rejected.stdout == ""
+    assert registry.read_bytes() == before
+    assert "invalid choice" in rejected.stderr
+    assert "list --goal-id GOAL_ID [--todo-id TODO_ID]" in rejected.stderr
+    assert _extract_see_hint(rejected.stderr).endswith("todo --help")
+    assert len(rejected.stderr.encode()) < 1000
+
+    read = run_cli_main(
+        module, [*prefix, "todo", "list", "--goal-id", "perf-goal", "--todo-id", "todo_cli_dispatch"],
+        environment=env,
+    )
+    assert read.returncode == 0, read.stderr
+    payload = json.loads(read.stdout)
+    assert payload["read_only"] and payload["todo"]["todo_id"] == "todo_cli_dispatch"
+
+    other = run_cli_main(module, [*prefix, "todo", "unknown"], environment=env)
+    assert other.returncode == 2 and "[--todo-id TODO_ID]" not in other.stderr
+
+
 _MODULE_HINT_CASES = [
     (["stauts"], "commands --registered"),
     (["todo", "lst", "--goal-id", "example-goal"], "todo --help"),
