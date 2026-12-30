@@ -1038,3 +1038,66 @@ def test_hard_lease_prunes_retired_unregistered_excluded_agent_and_clears_warnin
             clear_excluded_agents=True,
         )
     assert error.value.code == "handoff_mode_requires_lease"
+
+
+def test_gate_auto_acquire_replaces_released_generation(tmp_path, canonical_workspace, capsys):
+    import os
+    import subprocess
+
+    from loopx.cli import main
+    from loopx.rollout_event_log import iter_rollout_events, rollout_event_log_path
+
+    registry, _ = canonical_workspace(tmp_path, handoff_mode="hard_lease")
+    _, gate = _add_exact_user_gate_pair(registry)
+    key = gate["todo_id"]
+    _acquire(registry, tmp_path, key, owner=AGENT_B)
+    assert release_task_lease(
+        registry_path=registry, runtime_root=tmp_path / "runtime", goal_id=GOAL_ID,
+        todo_id=key, owner=AGENT_B, idempotency_key="turn-lease-1", expected_version=1,
+    )["released"]
+    before = _lease(registry, key)
+    capsys.readouterr()
+    assert main([
+        "--registry", str(registry), "--format", "json", "todo", "complete",
+        "--goal-id", GOAL_ID, "--todo-id", key, "--role", "user",
+        "--agent-id", AGENT_A, "--decision-outcome", "approve",
+        "--evidence", "validation://approved",
+    ]) == 0
+    decision = json.loads(capsys.readouterr().out)["mutation_authority"]
+    assert decision["lease_fence"] == "auto_acquire"
+    after = _lease(registry, key)
+    assert after["lease_epoch"] == before["lease_epoch"] + 1
+    assert after["version"] == before["version"] + 1
+    assert after["owner"] == AGENT_A
+    for field in ("owner", "status", "lease_epoch", "version", "idempotency_key"):
+        assert after[field] == decision["next_lease"][field]
+
+    log = rollout_event_log_path(tmp_path / "runtime", GOAL_ID)
+    [details] = [event["details"] for event in iter_rollout_events(log, strict=True)
+                 if event["event_kind"] == "todo_complete" and event["todo_id"] == key]
+    assert details["mutation_authority"] == decision["schema_version"]
+    assert details["authority_mode"] == "exact_user_gate_decision_scope_override"
+    assert details["authority_lease_fence"] == "auto_acquire"
+    assert details["authority_outcome"] == "apply"
+    assert details["authority_code"] == "terminal_transition"
+    assert details["authority_released"] is True
+    assert details["authority_lease_version"] == after["version"]
+    assert details["authority_lease_epoch"] == after["lease_epoch"]
+    assert after["idempotency_key"] not in json.dumps(details)
+
+    # Opt-in kernel check. Only natural numbers cross into the proof source.
+    if lean := os.environ.get("LOOPX_TEST_LEAN"):
+        def generation(epoch, version):
+            assert all(type(n) is int and n > 0 for n in (epoch, version))
+            return f"⟨{epoch}, {version}⟩"
+
+        prior = generation(before["lease_epoch"], before["version"])
+        receipt = generation(details["authority_lease_epoch"], details["authority_lease_version"])
+        stored = generation(after["lease_epoch"], after["version"])
+        model = Path(__file__).resolve().parents[2] / "regression/TodoGateGeneration.lean"
+        proof = model.read_text() + (
+            f"\nopen TodoGateGeneration\nexample : replay {prior} "
+            f"[({receipt}, {stored})] = some {stored} := by decide\n"
+        )
+        subprocess.run([lean, "-DwarningAsError=true", "--stdin"], input=proof,
+                       text=True, check=True, timeout=30)
