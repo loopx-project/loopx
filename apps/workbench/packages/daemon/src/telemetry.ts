@@ -181,9 +181,10 @@ export class Telemetry {
     const from = new Date(now - DAILY_DAYS * 86400000).toISOString(), until = new Date(now).toISOString();
     // en-CA writes dates as YYYY-MM-DD. Throws a RangeError on a zone it does not know.
     const format = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' });
-    // SQLite only knows UTC and the host's zone, so it sums ten-minute slices and the day is named
-    // here: fine enough for the zones that sit half or three quarters of an hour off.
-    const dayOf = (slice: string) => format.format(new Date(`${slice}0:00Z`));
+    // Modern UTC offsets are multiples of 15 minutes. Align both queries to that grid
+    // so a slice never straddles local midnight (e.g. 18:15 UTC in Kathmandu).
+    const sliceSeconds = 15 * 60;
+    const dayOf = (slice: number) => format.format(slice * sliceSeconds * 1000);
     const days = new Map<string, { date: string; total: number | null; output: number | null; turns: number }>();
     const day = (date: string) => {
       let entry = days.get(date);
@@ -191,13 +192,13 @@ export class Telemetry {
       return entry;
     };
     const add = (a: number | null, b: number | null) => b == null ? a : (a ?? 0) + b;
-    const turns = this.db.prepare(`SELECT substr(started_at,1,15) AS slice,COUNT(*) AS turns FROM telemetry_turns
-      WHERE started_at>=? AND started_at<=? AND (?='' OR agent=?) GROUP BY slice`).all(from, until, agent, agent) as Array<{ slice: string; turns: number }>;
+    const turns = this.db.prepare(`SELECT unixepoch(started_at) / ${sliceSeconds} AS slice,COUNT(*) AS turns FROM telemetry_turns
+      WHERE started_at>=? AND started_at<=? AND (?='' OR agent=?) GROUP BY slice`).all(from, until, agent, agent) as Array<{ slice: number; turns: number }>;
     for (const row of turns) day(dayOf(row.slice)).turns += row.turns;
-    const tokens = this.db.prepare(`SELECT substr(s.ts,1,15) AS slice,
+    const tokens = this.db.prepare(`SELECT unixepoch(s.ts) / ${sliceSeconds} AS slice,
         SUM(json_extract(s.data,'$.total')) AS total,SUM(json_extract(s.data,'$.output')) AS output
       FROM telemetry_samples s JOIN telemetry_turns t USING(thread_id,turn_id)
-      WHERE s.ts>=? AND s.ts<=? AND (?='' OR t.agent=?) GROUP BY slice`).all(from, until, agent, agent) as Array<{ slice: string; total: number | null; output: number | null }>;
+      WHERE s.ts>=? AND s.ts<=? AND (?='' OR t.agent=?) GROUP BY slice`).all(from, until, agent, agent) as Array<{ slice: number; total: number | null; output: number | null }>;
     for (const row of tokens) {
       const entry = day(dayOf(row.slice));
       entry.total = add(entry.total, row.total);

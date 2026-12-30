@@ -172,6 +172,26 @@ test('daily token activity groups by local day, keeps unmeasured days unknown an
     assert.deepEqual(store.telemetry.daily('zone', 'Asia/Shanghai', at).days.map(d => d.date), ['2026-10-21']);
     assert.deepEqual(store.telemetry.daily('zone', 'America/New_York', at).days.map(d => d.date), ['2026-10-20']);
     assert.equal(store.telemetry.daily('zone', 'Asia/Kolkata', at).since, '2026-10-21', 'half-hour zones land on the right side of midnight');
+
+    // The first minute of a local day must never fall before the recorded history.
+    create('d', 'night');
+    const midnight = Date.UTC(2026, 9, 20, 18, 15); // 00:00 in Kathmandu
+    emit('d', 'new', 'turn.started', {}, midnight);
+    emit('d', 'new', 'usage.sample', { id: 'new', scope: 'request', total: 850, output: 271 }, midnight + 60_000);
+    const kathmandu = () => store.telemetry.daily('night', 'Asia/Kathmandu', at);
+    assert.equal(kathmandu().since, '2026-10-21');
+    assert.deepEqual(kathmandu().days, [{ date: '2026-10-21', turns: 1, total: 850, output: 271 }]);
+
+    // Both sides of midnight used to share the 18:10–18:19 UTC bucket.
+    emit('d', 'old', 'turn.started', {}, midnight - 1);
+    emit('d', 'old', 'usage.sample', { id: 'old', scope: 'request', total: 120 }, midnight - 1);
+    assert.deepEqual(kathmandu().days, [
+      { date: '2026-10-20', turns: 1, total: 120, output: null },
+      { date: '2026-10-21', turns: 1, total: 850, output: 271 },
+    ]);
+    assert.deepEqual(store.telemetry.daily('night', 'UTC', at).days, [
+      { date: '2026-10-20', turns: 2, total: 970, output: 271 },
+    ]);
     assert.throws(() => store.telemetry.daily('zone', 'Mars/Olympus', at), RangeError);
   } finally {
     store.close();
