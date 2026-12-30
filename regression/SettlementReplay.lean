@@ -78,6 +78,13 @@ def replay (debit : Terms) (visible : Bool) : List Event → Option Bool
   | .loseReceipt :: rest => replay debit false rest
   | .publish r :: rest => if matchesDebit debit r then replay debit true rest else none
 
+-- The contract applies to arbitrary amounts and opaque source identities.
+-- Omitting a source on lookup does not change the amount being retried.
+theorem replayTerms (d : Terms) (q : Retry) :
+    matchesDebit d q = true ↔
+      q.slots = d.slots ∧ (∀ src, q.source = some src → src = d.source) := by
+  rcases q with ⟨slots, _ | src⟩ <;> simp [matchesDebit]
+
 theorem sameTerms (debit : Terms) (events : List Event) (visible final : Bool)
     (ok : replay debit visible events = some final) (r : Retry)
     (used : Event.publish r ∈ events) :
@@ -94,8 +101,7 @@ theorem sameTerms (debit : Terms) (events : List Event) (visible final : Bool)
       · rename_i h
         rcases List.mem_cons.mp used with eq | later
         · cases eq
-          simp [matchesDebit] at h
-          exact ⟨h.1, fun s hs => by simpa [hs] using h.2⟩
+          exact (replayTerms debit r).mp h
         · exact ih true ok later
       · contradiction
 

@@ -7,6 +7,28 @@ Fast deterministic examples stay under `examples/`. Files here may exercise
 real local tools such as Codex CLI when explicitly requested, so they should be
 run deliberately during release or major control-plane changes.
 
+## Kernel parity
+
+From a checkout with Node 24, the root npm dependencies, Python's test extra
+and Lean 4.22.0 on PATH, run the same public checks as the Kernel parity job.
+
+```bash
+uv run --extra test python regression/run-kernel-parity.py
+```
+
+Reserve top-level `*Parity.mjs` and `*Parity.py` for deterministic, synthetic
+adapters. The runner discovers both in sorted order, invokes Python adapters
+as modules, and stops on failure. Keep other regressions outside those globs.
+Add provider tests to the relevant suite. Update workflow paths only for
+inputs outside the existing triggers. No private packs or live agents are needed.
+
+State the law in Lean independently. Check actual results after reopening the
+store and show a counterexample that the law rejects. For example,
+`SettlementReplay.lean` covers arbitrary debit amounts and source identities.
+The native quota test compares a finite set of verified replays against that
+law, including an omitted source and a changed amount. This does not prove
+equivalence for every TypeScript input or atomicity across stores.
+
 ## Current Regressions
 
 Run all default contract-only regressions:

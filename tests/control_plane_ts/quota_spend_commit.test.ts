@@ -39,6 +39,7 @@ import {
   evaluateQuotaSpendCommit,
   quotaSpendIndexDigest,
   QUOTA_SPEND_COMMIT_REQUEST_SCHEMA,
+  QUOTA_SPEND_SOURCES,
 } from "../../loopx/control_plane/quota/spend_commit.ts";
 import {
   readQuotaSpendEventFromRun,
@@ -782,6 +783,48 @@ test("read-only replay returns the digest of the index that supplied its record"
   const [writer, reader] = await Promise.allSettled([publish(), replay()]);
   if (writer.status === "rejected") throw writer.reason;
   if (reader.status === "rejected") throw reader.reason;
+});
+
+test("verified debit replay binds amount and any restated source", async (t) => {
+  const observations = ["open SettlementReplay"];
+  for (const [id, source] of QUOTA_SPEND_SOURCES.entries()) {
+    for (const amount of [1, 2]) {
+      const root = await tempRuntime(t);
+      const after = decision(amount);
+      const written = await evaluateQuotaSpendCommit(request(root, {
+        source, after, preview: preview({slots: amount, after}),
+      }));
+      assert.equal(written.status, "written");
+      const index = join(root, "goals", goalId, "runs", "index.jsonl");
+      const before = await readFile(index, "utf8");
+      const event = await readQuotaSpendEventFromRun(dirname(index), JSON.parse(before), goalId);
+      assert.equal(event?.source, source);
+      assert.equal(event?.slots, amount);
+      for (const slots of [1, 2, 3]) {
+        for (const stated of [undefined, null, ...QUOTA_SPEND_SOURCES]) {
+          const result = await evaluateQuotaSpendCommit({
+            ...replayRequest(root, written.effect_id), read_only: true,
+            spend_request: stated === undefined ? {slots} : {slots, source: stated},
+          });
+          const matches = slots === amount && (stated == null || stated === source);
+          assert.equal(result.status, matches ? "replayed" : "conflict");
+          if (!matches) assert.equal(result.reason_code, "effect_id_conflict");
+          assert.equal(result.written, false);
+          const ref = stated == null ? "none" : `some ${QUOTA_SPEND_SOURCES.indexOf(stated)}`;
+          observations.push(
+            `example : matchesDebit ⟨${amount}, ${id}⟩ ⟨${slots}, ${ref}⟩ = ${result.replayed} := by decide`,
+          );
+        }
+      }
+      assert.equal(await readFile(index, "utf8"), before);
+    }
+  }
+  if (process.env.LOOPX_TEST_NATIVE_LEAN === "1") {
+    const model = await readFile(new URL("../../regression/SettlementReplay.lean", import.meta.url), "utf8");
+    execFileSync("lean", ["-DwarningAsError=true", "--stdin"], {
+      input: [model, ...observations, ""].join("\n"), timeout: 60000, stdio: ["pipe", "inherit", "inherit"],
+    });
+  }
 });
 
 test("native replay rejects incomplete transaction metadata", async (t) => {
