@@ -54,6 +54,8 @@ on:
       - "tests/control_plane/test_quota_authority_settlement_journey.py"
       - "tests/control_plane_ts/quota_spend_commit.test.ts"
       - "tests/control_plane_ts/quota_void_commit.test.ts"
+      - "tests/control_plane/test_canonical_dependency_execution.py"
+      - "loopx/control_plane/todos/resume_condition.ts"
       - "tests/control_plane_ts/leased_continuation.test.ts"
       - "tests/control_plane_ts/terminal_source_conformance.ts"
       - "package-lock.json"
@@ -120,6 +122,10 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install -e '.[test]'
+      - name: Check live waits across replan, lease transfer and native compaction with Lean
+        env:
+          LOOPX_VERIFY_REPLAN_LEAN: "1"
+        run: python -m pytest -q tests/control_plane/test_canonical_dependency_execution.py -k waiting_chain
       - name: Compare leased handoff decisions and receipt readback with Lean
         env:
           LOOPX_TEST_NATIVE_LEAN: "1"
