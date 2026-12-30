@@ -1984,3 +1984,50 @@ slot_accounting.record_quota_slot_spend_from_preview = commit_after_competitor
     assert settled["settlement_progress"]["state"] == "settled", settled
     assert settled["settlement_identity"] == identity, settled
     assert _spend_run_count(runtime) == 3
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_paid_checkpoint_recovers_through_original_runtime_alias(tmp_path, monkeypatch, provider):
+    from loopx.cli_commands.refresh_settlement import present_settled_refresh
+    from loopx.control_plane.turn_driver import decision_capture
+
+    project, root, registry = _write_fixture(tmp_path, provider=provider)
+    runtime = tmp_path / "runtime-alias"
+    try:
+        runtime.symlink_to(root, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"directory aliases unavailable: {exc}")
+    binding = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID,
+               "--turn-instance-id", TURN_ID)
+    rc, guard = _run_cli(registry, runtime, "quota", "should-run", "--codex-app", *binding, cwd=project)
+    assert rc == 0 and guard["should_run"], guard
+    identity = guard["heartbeat_receipt"]["settlement_identity"]
+    delivery = ("refresh-state", *binding, "--classification", "verified_slice",
+                "--delivery-batch-scale", "implementation", "--delivery-outcome", "outcome_progress",
+                "--delivery-boundary", "semantic_closeout", "--no-global-sync", "--suppress-external-sinks",
+                "--settle-turn", "--settlement-receipt")
+    rc, paid = _run_cli(registry, runtime, *delivery,
+        "--vision-unchanged-reason", "Keep prior acceptance.", cwd=project)
+    assert rc == 0 and paid["ok"] and paid["settlement_identity"] == identity, paid
+    progress = paid["settlement_progress"]
+    assert progress["state"] == "settled" and progress["checkpoint_recovery_required"] is True
+    assert _spend_run_count(root) == 1
+    rc, context = _run_generated_cli(progress["checkpoint_context_command"], registry_path=registry, cwd=project)
+    assert rc == 0 and context["settlement_identity"] == identity, context
+    supplement = (*delivery, "--checkpoint-read-context", context["read_context_id"],
+                  "--vision-acceptance", "The independently verified slice advances the current route.",
+                  "--vision-summary", "Keep remaining work open.")
+    rc, repaired = _run_cli(registry, runtime, *supplement, cwd=project)
+    assert rc == 0 and repaired["vision_checkpoint"]["satisfied"], repaired.get("error", repaired)
+    assert repaired["settlement_identity"] == identity
+    assert not repaired["settlement_progress"].get("checkpoint_recovery_required")
+    rc, replay = _run_cli(registry, runtime, *supplement, cwd=project)
+    assert rc == 0 and replay["idempotent_replay"] and replay["settlement_identity"] == identity, replay
+    assert _spend_run_count(root) == 1
+    key = "checkpoint_context_command"
+    if decision_capture.private_capture_supported():
+        assert key in paid["instruction"] and key not in repaired["instruction"]
+    with monkeypatch.context() as patch:
+        patch.setattr(decision_capture, "private_capture_supported", lambda: False)
+        view = present_settled_refresh({"ok": True, "settlement_progress": progress}, runtime_root=runtime)
+        assert key in json.dumps(view["result_delivery_error"])
