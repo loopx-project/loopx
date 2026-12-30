@@ -864,6 +864,7 @@ def _resume_index_conflict(service, actor, replanned, root, attempts, monkeypatc
 
 
 @pytest.mark.parametrize("provider,legacy,interrupt", [
+    ("file", False, "mutation"), ("sqlite", False, "mutation"),
     ("file", False, "lock"), ("sqlite", False, "lock"),
     ("file", False, "native-index"), ("sqlite", False, "native-index"),
     ("file", False, "index"), ("sqlite", False, "index"),
@@ -983,9 +984,14 @@ def test_managed_progress_follows_only_quota_replan_cadence(
     from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
     commit = spend_commit.effect_runtime_result
 
+    contention = interrupt in ("lock", "mutation")
+
     def lose_reply(method, request, **kwargs):
         if method != "quota.spend.commit" or request.get("execute") is not True:
             return commit(method, request, **kwargs)
+        if interrupt == "mutation":
+            from loopx.control_plane.effect_runtime import EffectRuntimeLockTimeout
+            raise EffectRuntimeLockTimeout("busy", diagnostic_code="mutation_lock_timeout")
         if interrupt == "lock":
             from loopx.file_lock import LockAcquireTimeoutError
             raise LockAcquireTimeoutError(incident={}, incident_recorded=False, incident_channel="test")
@@ -1008,7 +1014,7 @@ def test_managed_progress_follows_only_quota_replan_cadence(
             from loopx.control_plane.quota import slot_accounting
             record = slot_accounting.record_quota_slot_spend_from_preview
             patch.setattr(slot_accounting, "record_quota_slot_spend_from_preview", index_conflict)
-        elif interrupt in ("lost", "lock"):
+        elif contention or interrupt == "lost":
             patch.setattr(spend_commit, "effect_runtime_result", lose_reply)
         elif interrupt == "portfolio":
             pass
@@ -1017,20 +1023,20 @@ def test_managed_progress_follows_only_quota_replan_cadence(
         else:
             patch.setattr(quota, "build_quota_slot_preview", conflict)
         replanned = finish(runtime, continuation.advance_idle_session(service, actor))
-    if interrupt not in ("lock", "lost", "portfolio", "index", "native-index"):
+    if not contention and interrupt not in ("lost", "portfolio", "index", "native-index"):
         assert attempts == [replanned["loopx_request"]["turn_instance_id"]] * 2
     if interrupt and interrupt != "portfolio":
         failure = replanned["response"]["native_loopx"]
-        if interrupt in ("lost", "lock"):
+        if contention or interrupt == "lost":
             assert "receipt" not in failure and failure["journal_observation"]["journal_status"] == "in_progress"
         else:
             assert failure["result_kind"] == ("writeback_failed" if legacy else "quota_spend_failed"), failure
         assert not managed_route._reviewed_work(runtime, actor, replanned)
         saved = capture.read_bytes()
         registry, root = native_goal_source(runtime, actor["goal_id"])
-        if interrupt == "lock":
+        if contention:
             from loopx.capabilities.native_chat import managed_progress
-            assert failure["error_code"] == "lock_acquire_timeout"
+            assert failure["error_code"] == ("mutation_lock_timeout" if interrupt == "mutation" else "lock_acquire_timeout")
             req = replanned["loopx_request"]
             facts = managed_progress._settlement_facts(service, replanned, failure, root)
             assert facts["writeback_confirmed"] and facts["pending_spend"]
@@ -1038,6 +1044,10 @@ def test_managed_progress_follows_only_quota_replan_cadence(
                             {"attempt": {**facts["attempt"], "effect_ref": "other#quota_spend"}},
                             {"failure": {**facts["failure"], "error_code": "runtime_error"}}):
                 assert not service.admit(req, progress_settlement={**facts, **invalid})["resume_progress"]
+            if interrupt == "mutation":
+                for extra in ({"scheduler": {}}, {"effects": {**failure["effects"], "quota_spent": True}}):
+                    changed = {**facts, "failure": {**facts["failure"], **extra}}
+                    assert not service.admit(req, progress_settlement=changed)["resume_progress"]
             if provider == "sqlite":
                 _native_replan_debit(runtime, actor, facts["identity"])
             assert managed_progress.settle_idle_progress(service, actor)
