@@ -986,16 +986,20 @@ export function matchSingleQuestionTextReply(
     }
     return candidate;
   };
+  const resolveOrdinalOption = (rawToken: string) => {
+    const normalized = normalizeToken(rawToken);
+    const numeric = normalized.replace(/[.、:：)）．]+$/, "").trim();
+    if (!/^\d+$/.test(numeric)) return null;
+    const idx = Number(numeric) - 1;
+    return idx >= 0 && idx < q.options.length ? q.options[idx]! : null;
+  };
   const findOption = (token: string) => {
     const raw = token.trim();
     if (!raw) return null;
     const t = normalizeToken(raw);
-    const numeric = t.replace(/[.、:：)）．]+$/, "").trim();
     // Explicit ordinals win over internal values that happen to look numeric.
-    if (/^\d+$/.test(numeric)) {
-      const idx = Number(numeric) - 1;
-      if (idx >= 0 && idx < q.options.length) return q.options[idx]!;
-    }
+    const ordinalOption = resolveOrdinalOption(raw);
+    if (ordinalOption) return ordinalOption;
     const rawLow = raw.toLowerCase();
     const labelExact = q.options.find((opt) =>
       opt.label.trim().toLowerCase() === rawLow || opt.label.trim().toLowerCase() === t.toLowerCase()
@@ -1023,9 +1027,16 @@ export function matchSingleQuestionTextReply(
   };
   if (q.options.length > 0) {
     if (q.multiple) {
+      const tokens = text.split(/[,，、\s]+/).map((s) => s.trim()).filter(Boolean);
+      if (tokens.length >= 2) {
+        const ordinalOpts = tokens.map(resolveOrdinalOption);
+        if (ordinalOpts.every(Boolean)) {
+          const opts = ordinalOpts as Array<{ value: string; label: string }>;
+          return { selected: [...new Set(opts.map((o) => o.value))], summary: opts.map((o) => o.label).join("、") };
+        }
+      }
       const whole = findOption(text);
       if (whole) return { selected: [whole.value], summary: whole.label };
-      const tokens = text.split(/[,，、\s]+/).map((s) => s.trim()).filter(Boolean);
       const matched = tokens.map(findOption);
       if (tokens.length > 0 && matched.every(Boolean)) {
         const opts = matched as Array<{ value: string; label: string }>;

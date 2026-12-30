@@ -1549,6 +1549,47 @@ test('single-choice row-split ordinals match text replies and duplicate labels s
   assert.ok(multiParsed && !('cancelled' in multiParsed) && !('error' in multiParsed));
   assert.deepEqual(multiParsed.answers.qm, ['b'], 'copied ordinal-label text resolves one option instead of two');
 
+  const multiCases = [
+    {
+      name: 'letter values',
+      question: {
+        id: 'ql',
+        question: '多选',
+        multiple: true,
+        options: [
+          { value: 'a', label: '测试' },
+          { value: 'b', label: '预发' },
+        ],
+      },
+      expected: ['a', 'b'],
+      single: { reply: '2. 预发', expected: ['b'] },
+    },
+    {
+      name: 'numeric values',
+      question: {
+        id: 'qn',
+        question: '多选',
+        multiple: true,
+        options: [
+          { value: '1', label: '测试' },
+          { value: '2', label: '预发' },
+        ],
+      },
+      expected: ['1', '2'],
+      single: { reply: '2. 预发', expected: ['2'] },
+    },
+  ] as const;
+  for (const multiCase of multiCases) {
+    for (const reply of ['1 2', '1,2', '1，2', '1、2'] as const) {
+      const parsed = parseInputTextReply(reply, [multiCase.question], true);
+      assert.ok(parsed && !('cancelled' in parsed) && !('error' in parsed), `${multiCase.name} reply ${reply} must parse`);
+      assert.deepEqual(parsed.answers[multiCase.question.id], multiCase.expected, `${multiCase.name} reply ${reply}`);
+    }
+    const copied = parseInputTextReply(multiCase.single.reply, [multiCase.question], true);
+    assert.ok(copied && !('cancelled' in copied) && !('error' in copied), `${multiCase.name} copied line must parse`);
+    assert.deepEqual(copied.answers[multiCase.question.id], multiCase.single.expected, `${multiCase.name} copied line`);
+  }
+
   const duplicate = buildInputCard({
     inputId: 'inp-dup-labels',
     threadId: 't-1',
