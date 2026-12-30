@@ -477,21 +477,46 @@ process.stdout.write(JSON.stringify({clock,calls,notes,error}));
         assert not any("Retired obsolete" in note for note in observed["notes"])
 
 
-def test_dashboard_unit_coverage_runs_once_while_all_browser_shards_remain_required() -> None:
-    job = workflow("python-tests")["jobs"]["dashboard-browser"]
+@pytest.mark.parametrize("name,catalog,shared", [
+    ("dashboard-browser", "personal-workspace-browser-smoke.mjs", (
+        "test:dashboard:coverage", "check-css-custom-properties.test.mjs",
+        "check-css-custom-properties.mjs", "goal-workspace-m2.test.mjs", "server-startup.test.mjs",
+    )),
+    ("chat-bundle-browser", "smoke:personal-workspace-packaged:browser", (
+        "smoke:personal-workspace-packaged:checks", "smoke:chat-turn-acceptance-retry",
+        "smoke:personal-workspace-packaged:team", "smoke:personal-workspace-packaged:craft",
+        "smoke:task-inspector-route:browser", "zcode-persistent-browser-smoke.mjs",
+    )),
+])
+def test_browser_catalog_runs_on_every_shard_and_shared_checks_run_once(name, catalog, shared) -> None:
+    job = workflow("python-tests")["jobs"][name]
     shards = job["strategy"]["matrix"]["shard"]
     assert shards == [1, 2, 3]
     assert job["strategy"]["fail-fast"] is False
-    unit_steps = [step for step in job["steps"] if "npm run test:dashboard:coverage" in step.get("run", "")]
-    assert len(unit_steps) == 1
-    unit = unit_steps[0]
-    assert [shard for shard in shards if expression(unit["if"], {"matrix": SimpleNamespace(shard=shard)})] == [1]
-    browser = next(step for step in job["steps"] if "personal-workspace-browser-smoke.mjs" in step.get("run", ""))
-    assert "if" not in browser
-    assert browser["env"]["LOOPX_PERSONAL_WORKSPACE_SHARD"] == "${{ matrix.shard }}/3"
-    for step in (unit, browser):
-        assert "continue-on-error" not in step
     assert "continue-on-error" not in job
+    runs = {command: [] for command in (*shared, "shard.test.mjs", catalog, "pip")}
+    for step in job["steps"]:
+        script = re.sub(r"\\\n\s*", " ", step.get("run", ""))
+        for line in script.splitlines():
+            argv = shlex.split(line, comments=True)
+            if not argv or argv[0] not in ("node", "npm", "python"):
+                continue
+            for arg in argv:
+                key = Path(arg).name
+                if key not in runs:
+                    continue
+                assert "continue-on-error" not in step
+                if key == catalog:
+                    assert "if" not in step
+                    assert step["env"]["LOOPX_PERSONAL_WORKSPACE_SHARD"] == "${{ matrix.shard }}/3"
+                runs[key].extend(shard for shard in shards
+                    if expression(step.get("if", True), {"matrix": SimpleNamespace(shard=shard)}))
+    assert runs[catalog] == runs["pip"] == shards
+    for command in (*shared, "shard.test.mjs"):
+        assert len(runs[command]) == 1, command
+    if name == "dashboard-browser":
+        # The merger reads the unit LCOV file from this shard.
+        assert runs["test:dashboard:coverage"] == [1]
 
 
 def test_required_merge_gate_workflow_is_not_suppressed_by_path_filters() -> None:
