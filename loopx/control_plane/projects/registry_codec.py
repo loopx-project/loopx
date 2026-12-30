@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from enum import Enum
@@ -207,6 +207,16 @@ def load_project_registry(path: Path) -> dict[str, Any]:
     payload = _read_document(path.expanduser()).payload
     _require_current_goal_activation(payload)
     return payload
+
+
+def observed_agent_generations(registry: Mapping[str, Any], goal: dict[str, Any]) -> dict[str, int]:
+    """Expose only live members with a nonzero epoch, never departed identities."""
+    from ...agent_registry import registered_agent_ids_for_goal
+
+    epochs = registry.get("goal_agent_generations", {}).get(goal["id"], {})
+    if not epochs:
+        return {}
+    return {agent: epochs[agent] for agent in registered_agent_ids_for_goal(goal) if agent in epochs}
 
 
 def decode_project_registry(raw_bytes: bytes) -> dict[str, Any]:

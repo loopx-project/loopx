@@ -186,11 +186,8 @@ def turn_publication_scope(
             if len(rows) != 1:
                 raise FirstPartyHostRuntimeRejected("goal_not_registered")
             generation = goal_authority_generation(current, goal_id)
-            # Stop advances once. Only the already admitted step may finish
-            # while stopped. Delete requires stop and cannot overlap this pin.
             stopped = goal_activation_state(rows[0]) is GoalActivationState.STOPPED
-            if generation != owner.legacy_generation + int(stopped):
-                raise FirstPartyHostRuntimeRejected("stale_goal_authority")
+            owner.require_publication_generation(current, generation, stopped=stopped)
 
         if recovering:
             check(owner.goal_id)

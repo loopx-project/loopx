@@ -918,7 +918,7 @@ def build_quota_slot_preview(
     from .control_plane.quota.spend_commit import quota_spend_index_basis, spend_preview_agent
 
     safe_goal_id = _validate_goal_id_path_segment(str(goal_id or ""))
-    basis_available, expected_index_digest = quota_spend_index_basis(status_payload, goal_id=safe_goal_id)
+    epochs, expected_index_digest = quota_spend_index_basis(status_payload, goal_id=safe_goal_id)
     registry = None
     if registry_path is not None and goal_ref is None:
         from .control_plane.goals.activation_service import registry_lifetime_facts
@@ -945,13 +945,13 @@ def build_quota_slot_preview(
         todo_id=todo_id, replan_obligation_id=replan_obligation_id, turn_instance_id=turn_instance_id,
         source=source, registry_path=registry_path, goal_ref=goal_ref,
     )
-    if preview.get("ok") and basis_available:
+    if preview.get("ok") and epochs is not None:
         preview["expected_index_digest"] = expected_index_digest
         if registry is not None and registry_path is not None:
             if "expected_goal_lifetime" not in preview:
                 preview["expected_goal_lifetime"] = registry_lifetime_facts(registry, safe_goal_id, registry_path)
-            epochs = registry.get("goal_agent_generations", {}).get(safe_goal_id, {})
-            if epoch := epochs.get(spend_preview_agent(preview)):
+            # Only the original observation can supply the membership epoch.
+            if (agent := spend_preview_agent(preview)) and (epoch := epochs.get(agent)):
                 preview["expected_agent_generation"] = epoch
     return preview if not effect_ref else {**preview, "effect_ref": str(effect_ref).strip()}
 

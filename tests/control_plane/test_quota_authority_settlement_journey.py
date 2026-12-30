@@ -2371,3 +2371,72 @@ def test_duplicate_indexed_debit_cannot_certify_turn(tmp_path, provider, missing
     assert code == 0 and result["appended"] is False
     assert index.read_bytes() == original and slots() == 1
     assert sum(row["event_kind"] == "quota_spend" for row in map(json.loads, log.read_bytes().splitlines())) == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("path", ["direct", "cache"])
+@pytest.mark.parametrize("removed", [cli.AGENT_ID, "other-agent"])
+def test_spend_preview_after_agent_rejoin_before_planning(tmp_path, provider, path, removed):
+    from loopx.quota import spend_quota_slot
+    from loopx.status import collect_status
+
+    project, runtime, registry = cli._write_fixture(tmp_path)
+    members = [cli.AGENT_ID, "other-agent"]
+
+    def cycle():
+        _configure_membership(registry, [member for member in members if member != removed], 0)
+        _configure_membership(registry, members, 2)
+
+    def read():
+        return collect_status(
+            registry_path=registry, runtime_root_override=str(runtime), goal_id=cli.GOAL_ID,
+            agent_lane_id=cli.AGENT_ID, limit=12, include_presentation_projections=False,
+        )
+
+    def command(*flags):
+        return cli._run_cli(
+            registry, runtime, "quota", "spend-slot", "--source", "controller",
+            "--agent-id", cli.AGENT_ID, "--goal-id", cli.GOAL_ID, *flags, cwd=project,
+        )
+
+    _configure_membership(registry, members, 2)
+    cli._initialize_fixture_authority(project, runtime, provider=provider)
+    original = json.loads(registry.read_bytes())["goals"][0]
+    old = read()
+    if path == "cache":
+        assert command("--write-projection-cache")[1]["status_projection_cache"]["written"]
+    cycle()
+    assert json.loads(registry.read_bytes())["goals"][0] == original
+    if path == "cache":
+        code, reply = command("--use-projection-cache", "--execute")
+        assert code == 0
+        cache = reply["status_projection_cache"]
+        assert cache["hit"] is (removed != cli.AGENT_ID)
+        if removed == cli.AGENT_ID:
+            assert cache["miss_reason"] == "goal_registry_changed"
+    else:
+        def spend(status):
+            return spend_quota_slot(
+                status, goal_id=cli.GOAL_ID, agent_id=cli.AGENT_ID, registry_path=registry,
+                execute=True, source="controller", effect_ref="before-planning#quota_spend",
+            )
+
+        if removed == cli.AGENT_ID:
+            for epoch in (1, 2):
+                stale = spend(old)
+                assert not stale["ok"] and stale["error_code"] == "stale_goal_authority"
+                assert cli._spend_run_count(runtime) == 0
+                old = read()
+                assert old["run_history"]["goals"][0]["registry_agent_generations"] == {removed: epoch}
+                if epoch == 1:
+                    # True compares equal to 1 in Python. It is not a registry epoch.
+                    malformed = json.loads(json.dumps(old))
+                    malformed["run_history"]["goals"][0]["registry_agent_generations"][removed] = True
+                    with pytest.raises(ValueError, match="invalid Agent generations"):
+                        spend(malformed)
+                    assert cli._spend_run_count(runtime) == 0
+                    cycle()
+        assert spend(old)["ok"]
+        cycle()
+        assert spend(old)["idempotent_replay"]
+    assert cli._spend_run_count(runtime) == 1

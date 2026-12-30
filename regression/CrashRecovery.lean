@@ -532,6 +532,38 @@ theorem stale_after_removal (e : Epochs) (a : Nat) (removed : List Nat)
 theorem retry_once (t c : Nat) : debit t c 1 = 1 := by simp [debit]
 theorem fresh (c : Nat) : debit c c 0 = 1 := by simp [debit]
 
+-- A status read, preview construction and locked publication may be
+-- separated by any number of registry commits. A preview that reads a
+-- newer epoch must reject the old observation, never relabel its debit.
+def checkedPreview (observed prepared current indexed : Nat) : Nat :=
+  if observed = prepared then debit prepared current indexed else indexed
+
+-- A smaller kernel can skip the intermediate read by carrying the original
+-- epoch to the existing locked comparison. This requires no epoch rewind.
+theorem oneRead (observed prepared current indexed : Nat)
+    (first : observed ≤ prepared) (last : prepared ≤ current) :
+    checkedPreview observed prepared current indexed = debit observed current indexed := by
+  unfold checkedPreview debit
+  grind
+
+theorem delayedPreview (e : Epochs) (a indexed : Nat) (before after : List (List Nat)) :
+    let prepared := history e before
+    let current := history prepared after
+    checkedPreview (e a) (prepared a) (current a) indexed =
+      debit (e a) (history e (before ++ after) a) indexed := by
+  intro prepared current
+  have eq := oneRead (e a) (prepared a) (current a) indexed
+    (monotone e a before) (monotone prepared a after)
+  simpa [history, List.foldl_append, prepared, current] using eq
+
+example : checkedPreview 0 1 1 0 = 0 := by decide
+example : checkedPreview 1 2 2 0 = 0 := by decide
+example : checkedPreview 1 1 2 0 = 0 := by decide
+example : checkedPreview 1 2 2 1 = 1 := by decide
+example : checkedPreview 2 2 2 0 = 1 := by decide
+example : checkedPreview 2 2 2 1 = 1 := by decide
+example : history (fun _ => 0) [[1], []] 1 = 1 := by decide
+
 end AgentGeneration
 
 namespace RecoveryChain
@@ -848,3 +880,38 @@ example : accepts 0 1 ⟨false, false, false⟩ ⟨true, false, true⟩ = false 
 example : accepts 0 1 ⟨true, false, false⟩ ⟨true, false, true⟩ = true := by decide
 
 end CrashRecovery.ReceiptRace
+
+namespace CrashRecovery.GoalLifetime
+
+-- Hold all non-generation inputs constant. Only a publication already
+-- admitted before a single stop may proceed while the Goal is stopped.
+def turnDecisions (ticket member current peer : Nat) (stopped : Bool) : Bool × Bool × Bool :=
+  let live := admits ⟨if stopped then .stopped else .active, current⟩ ticket && member == peer
+  let publish := (live || (stopped && current == ticket + 1)) && member == peer
+  (live, publish, live)
+
+theorem memberMismatch (ticket member current peer : Nat) (stopped : Bool) (h : member ≠ peer) :
+    turnDecisions ticket member current peer stopped = (false, false, false) := by
+  simp [turnDecisions, h]
+
+open AgentGeneration
+
+-- One committed removal is enough. Later rejoining, rebuilding a Goal
+-- from old fields and retrying a journal cannot rewind the writer's history.
+theorem afterRemoval (e : Epochs) (a ticket current : Nat) (stopped : Bool)
+    (removed : List Nat) (h : a ∈ removed) (later : List (List Nat)) :
+    let now := history (publish e removed) later a
+    turnDecisions ticket (e a) current now stopped = (false, false, false) ∧
+    debit (e a) now 0 = 0 ∧ debit (e a) now 1 = 1 := by
+  have stale := stale_after_removal e a removed h later
+  have ne : e a ≠ history (publish e removed) later a := by
+    intro eq
+    simp [debit, eq] at stale
+  exact ⟨memberMismatch _ _ _ _ _ ne, stale, retry_once ..⟩
+
+#guard turnDecisions 0 0 0 (history (fun _ => 0) [[0], [], [0], []] 0) false ==
+  (false, false, false)
+#guard turnDecisions 0 0 1 1 true == (false, false, false)
+#guard turnDecisions 0 0 1 0 true == (false, true, false)
+
+end CrashRecovery.GoalLifetime
