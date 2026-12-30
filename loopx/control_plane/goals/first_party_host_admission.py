@@ -22,6 +22,7 @@ from ..agents.work_mode import agent_work_mode_for_goal
 from ..coordination.shadow_management import runtime_artifact_lock_target
 from ..effect_runtime import (
     CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS,
+    CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
     EffectRuntimeRemoteError,
     EffectRuntimeStartupError,
     effect_runtime_request_scope,
@@ -778,6 +779,7 @@ class FirstPartyHostGoalAdmission:
                 self.goal_id,
             ),
             operation="first_party_host_journal_runtime_artifact_guard",
+            timeout_seconds=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
         ):
             with exclusive_cross_runtime_file_lock(
                 target,
