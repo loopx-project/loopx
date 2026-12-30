@@ -912,6 +912,31 @@ function createTurnAccumulator(turnId: string, turnIndex: number, startSeq: numb
   };
 }
 
+// Keep the indentation: a sibling test's diagnostics must never explain this failure.
+function tapAssertionPreview(output: string, fallback: string[]): string[] {
+  if (!output.startsWith('TAP version 13')) return fallback;
+  const lines = output.split(/\r?\n/);
+  if (lines[0] !== 'TAP version 13') return fallback;
+  const start = lines.findIndex(line => /^not ok \d+ - /.test(line));
+  if (start < 0 || lines[start + 1] !== '  ---' || lines.some((line, i) => i !== start && /^not ok\b/.test(line))) {
+    return fallback;
+  }
+  const end = lines.indexOf('  ...', start + 2);
+  if (end < 0) return fallback;
+  const block = lines.slice(start + 2, end);
+  if (block.some(line => !line.startsWith('  ') || line === '  ---')) return fallback;
+  const fields = block.filter(line => /^  (error|code|name):/.test(line));
+  const [error, code, name] = fields;
+  if (fields.length !== 3 || !error || !/^  error: '[^']+'$/.test(error)
+    || code !== "  code: 'ERR_ASSERTION'" || name !== "  name: 'AssertionError'") return fallback;
+
+  const reason = error.trim();
+  const title = lines[start]!;
+  const available = Math.min(150, fallback.join(' | ').length) - reason.length - ' | '.length;
+  if (available < 12) return fallback;
+  return [reason, title.length <= available ? title : title.slice(0, available - 1) + '…'];
+}
+
 function extractToolDiagnosticLines(output: string): {
   hasErrorHint: boolean;
   headLines: string[];
@@ -1015,7 +1040,9 @@ function mergeToolEventIntoPendingState(prev: PendingToolState | null, ev: Store
     const extracted = extractToolDiagnosticLines(said);
     state.outputHasErrorHint = extracted.hasErrorHint;
     state.headLines = extracted.headLines;
-    state.diagnosticLines = extracted.diagnosticLines;
+    state.diagnosticLines = ev.type === 'tool.end' && (state.explicitExitCode ?? 0) > 0
+      ? tapAssertionPreview(said, extracted.diagnosticLines)
+      : extracted.diagnosticLines;
   }
   return state;
 }
