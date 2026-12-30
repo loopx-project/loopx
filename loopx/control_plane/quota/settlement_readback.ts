@@ -32,6 +32,7 @@ import {
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { hasMonitorPollTransaction } from "./monitor_poll_commit.ts";
 import {
+  SpendClaims,
   readQuotaSpendEventFromRun,
   verifyQuotaAccountingArtifacts,
 } from "./accounting_artifact_transaction.ts";
@@ -619,13 +620,15 @@ function contradictsBinding(record: JsonObject | null, identity: SettlementIdent
 }
 
 /** A legacy row can omit its binding, but a claimed effect cannot name two different Turns. */
-function conflictingRunBinding(snapshot: QuotaSettlementReadbackSnapshot, identity: SettlementIdentity,
-  owner: QuotaProjectionScope, turnRuns: readonly JsonObject[]): boolean {
+function runBindingConflict(snapshot: QuotaSettlementReadbackSnapshot, identity: SettlementIdentity,
+  owner: QuotaProjectionScope, turnRuns: readonly JsonObject[]): string | null {
+  const mismatch = "a Run claiming this effect names a different settlement binding";
   const writebacks = new Set(snapshot.runsByEffectRef.get(`${identity.effect_id}#durable_writeback`) ?? []);
   const candidates = new Set(turnRuns.filter(run => runMatchesBinding(run, identity)));
   for (const step of ["durable_writeback", "quota_spend"]) {
     for (const run of snapshot.runsByEffectRef.get(`${identity.effect_id}#${step}`) ?? []) candidates.add(run);
   }
+  const claims = new SpendClaims();
   for (const run of candidates) {
     if (!quotaOwnerOwnsProjection(owner, run.goal_ref)) continue;
     const spend = run.classification === "quota_slot_spent";
@@ -633,19 +636,17 @@ function conflictingRunBinding(snapshot: QuotaSettlementReadbackSnapshot, identi
       const observedWorkItem = optionalString(jsonObject(run.progress_observation)?.work_item_id);
       if (writebacks.has(run) && isTurnScopedSettlementOutcome(
         run.delivery_outcome, run.progress_observation, observedWorkItem,
-      )) return true;
+      )) return mismatch;
       continue;
     }
-    if (!runEffectMatches(run, identity, spend ? "quota_spend" : "durable_writeback")) return true;
-    if (contradictsBinding(run, identity) || contradictsBinding(jsonObject(run.settlement_identity), identity)) return true;
+    if (spend) claims.add(run);
+    if (!runEffectMatches(run, identity, spend ? "quota_spend" : "durable_writeback")) return mismatch;
+    if (contradictsBinding(run, identity) || contradictsBinding(jsonObject(run.settlement_identity), identity)) return mismatch;
   }
-  return false;
+  return claims.ambiguous ? "multiple index rows claim one quota debit" : null;
 }
 
-function persistedIdentityMatches(
-  rawIdentity: unknown,
-  expectedEffectId: string,
-): boolean {
+function persistedIdentityMatches(rawIdentity: unknown, expectedEffectId: string): boolean {
   if (rawIdentity === undefined) return true;
   const identity = jsonObject(rawIdentity);
   if (!identity) return false;
@@ -1648,9 +1649,8 @@ function readQuotaSettlementFromRequest(
   if (Object.hasOwn(receiptDetails, "prepared_lease_required") && receiptDetails.prepared_lease_required !== true) {
     throw new EffectRuntimeRequestError("Turn readiness requirement is malformed", "malformed_settlement_state");
   }
-  if (conflictingRunBinding(snapshot, identity, request.owner, runs)) {
-    return failedReadback(failedIdentity("a Run claiming this effect names a different settlement binding", "identity_mismatch"));
-  }
+  const conflict = runBindingConflict(snapshot, identity, request.owner, runs);
+  if (conflict) return failedReadback(failedIdentity(conflict, "identity_mismatch"));
   const writebackRun = findWriteback(runs, identity);
   const writebackEvent = findStepEvent(events, identity, "refresh_state");
   const spendRun = findSpend(
