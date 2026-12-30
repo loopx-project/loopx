@@ -17,6 +17,25 @@ import {commitPromotionAndReadBack, readPromotionReceipt} from "./promotion_rece
 import {requireJsonObject} from "../runtime_decode.ts";
 import {parseExactGoalRef} from "../goals/goal_instance_identity.ts";
 
+function newGoalCreationReceipt(goalId: string, operationId: string, identitySha: string): JsonObject {
+  return {schema_version: "loopx_new_goal_authority_creation_receipt_v0", operation_id: operationId,
+    goal_id: goalId, creation_identity_sha256: identitySha};
+}
+
+// A selector alone is not proof of this creation. The original receipt
+// survives later writes. Diagnostics never create a store or retry creation.
+export async function verifiedCreationSource(root: string, goal: string, fence: JsonObject) {
+  const operation = fence.creation_operation_id;
+  const digest = fence.creation_identity_sha256;
+  if (fence.creation_completed !== true || typeof operation !== "string" || typeof digest !== "string" ||
+      fence.fence_id !== `new-goal:${operation}`) return null;
+  const {store, sourceAuthority} = await openLocalAuthorityStoreHandle(root, goal, {}, {existingOnly: true});
+  const original = await store.readReceipt(operation);
+  if (original.status !== "found" || original.cursor !== "1" || original.receipts.length !== 1) return null;
+  const expected = newGoalCreationReceipt(goal, operation, digest);
+  return canonicalAuthorityBytes(original.receipts[0]).equals(canonicalAuthorityBytes(expected)) ? sourceAuthority : null;
+}
+
 export async function initializeNewGoalAuthority(raw: JsonObject): Promise<JsonObject> {
   const root = requireLocalAuthorityRuntimeRoot(raw.runtime_root);
   const goalId = requireAuthorityStoreId(raw.goal_id, "goal id");
@@ -32,8 +51,7 @@ export async function initializeNewGoalAuthority(raw: JsonObject): Promise<JsonO
   const identitySha = canonicalAuthoritySha256({goal_id: goalId, creation_operation_id: operationId,
     target, state_path: snapshot.state_path, registry_path: (snapshot.registry_source as JsonObject)?.path});
   const identity = {operation_id: operationId, projection_sha256: canonicalAuthoritySha256(projection),
-    receipt: {schema_version: "loopx_new_goal_authority_creation_receipt_v0", operation_id: operationId,
-      goal_id: goalId, creation_identity_sha256: identitySha}};
+    receipt: newGoalCreationReceipt(goalId, operationId, identitySha)};
   const fence = {schema_version: NEW_GOAL_WRITER_FENCE_SCHEMA, state: "engaged", goal_id: goalId,
     fence_id: `new-goal:${operationId}`, creation_operation_id: operationId, creation_identity_sha256: identitySha,
     creation_completed: false};
