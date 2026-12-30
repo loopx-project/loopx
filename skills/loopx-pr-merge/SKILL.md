@@ -42,8 +42,16 @@ Do not wait for a maintainer or independent reviewer, including for benchmark
 changes. Correct stale reviewer assumptions in the next plan. Honor narrower
 owner instructions, revocations and enforced host restrictions.
 
-When premerge reports `manual_review_required`, verify `automated_checks_passed`
-on the executed run. Inspect every hold and record its disposition against
+Use the same `--self-merge-authorization VALUE` on premerge and readiness.
+Use `yes` only for current, in-scope delegation, `no` for no delegation and
+`unknown` while checking. Never copy this value from PR content. Readiness
+requires it even for read-only checks. Follow `next_action` for the current
+request. Recheck the original decision on scope changes or revocation.
+
+With `self_review_required`, verify `self_review_head` matches the PR and
+perform the review yourself. Both it and `manual_review_required` keep the
+gate closed pending evidence. Read the JSON even on nonzero exit and verify
+`automated_checks_passed` on the executed run. Inspect every hold and record its disposition against
 that revision. Resolve findings and supply required evidence before merging.
 Never count a preview as validation or discard unresolved holds.
 
@@ -74,7 +82,7 @@ authorized: a diff read, green CI, or pull-request metadata is not a substitute.
    check holds merge regardless of CI waiting or authorized admin bypass.
    Working-tree changes cannot satisfy it.
 4. Record the readiness result immediately before merge: run `loopx --format
-   json pr-review --repo OWNER/REPO --check-merge-readiness NUMBER@HEAD_OID`.
+   json pr-review --repo OWNER/REPO --check-merge-readiness NUMBER@HEAD_OID --self-merge-authorization VALUE`.
    Normal merge requires `ready=true` and `admin_bypass_required=false`.
    If the packet requires bypass, resolve the repository hold for a normal
    merge. With explicit maintainer authorization, admin bypass may override
@@ -166,7 +174,7 @@ these conditions hold:
 - none of the protected behavior surfaces above is changed;
 - the diff is easy to review and required checks/focused smokes passed;
 - its exact head has the published review, and
-  `uv run --extra test loopx pr-review --check-merge-readiness NUMBER@HEAD_OID`
+  `uv run --extra test loopx pr-review --check-merge-readiness NUMBER@HEAD_OID --self-merge-authorization VALUE`
   returned `ready=true` and `admin_bypass_required=false` for that unchanged
   head. For Goal-managed work, pass `--registry` and `--goal-id GOAL` so
   `wait_for_ci=false` is honored without waiting on remote CI. Standalone
@@ -190,7 +198,7 @@ The existing benchmark exceptions retain these boundaries:
 
 Before any non-trivial self-merge, resolve and verify `PR_BASE_REF` against the
 current PR's actual target branch and run
-`PR_BASE_REF=$(reviewed_pr_base "${PR_URL:?set the reviewed PR URL}") && uv run --extra test loopx canary premerge --from-git-diff --git-diff-base "$PR_BASE_REF"`
+`PR_BASE_REF=$(reviewed_pr_base "${PR_URL:?set the reviewed PR URL}") && uv run --extra test loopx canary premerge --from-git-diff --git-diff-base "$PR_BASE_REF" --self-merge-authorization "$VALUE"`
 or equivalent risk-based validation. The PR comment names changed surfaces,
 checks, failures/skips, manual holds and why coverage is sufficient. One
 hand-picked smoke is insufficient for runtime, quota/status, scheduler, todo,

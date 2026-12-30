@@ -941,6 +941,8 @@ def _merge_readiness_args(**overrides: object) -> SimpleNamespace:
         "review_priority": None,
     }
     values.update(overrides)
+    if values["check_merge_readiness"]:
+        values.setdefault("self_merge_authorization", ["unknown"])
     return SimpleNamespace(**values)
 
 
@@ -2862,3 +2864,49 @@ def test_unknown_confirmation_reread_timeout_preserves_initial_unknown_snapshot(
     assert calls["n"] == 2
     assert row["mergeStateStatus"] == "UNKNOWN"
     assert row["mergeable"] == "UNKNOWN"
+
+
+@pytest.mark.parametrize("declaration", [None, ["yes", "no"], ["yes", "yes"]])
+def test_readiness_requires_one_caller_declaration_before_remote_access(tmp_path, declaration):
+    out = []
+    result = pr_review_cli_module.handle_pr_review_command(
+        _merge_readiness_args(self_merge_authorization=declaration),
+        runtime_root=tmp_path, registry_path=None,
+        output_format=lambda _: "json", print_payload=_capture_payload(out),
+    )
+    assert result != 0
+    assert "--self-merge-authorization" in out[0]["error"]
+
+
+def test_authorization_routes_only_current_invocation_and_never_repairs_evidence():
+    pr = _merge_ready_pr()
+    pr["self_merge_authorization"] = "yes"
+
+    def decide(value, *, unresolved=0, head=HEAD_1):
+        return merge_readiness_module.build_pr_merge_readiness_packet(
+            pull_request=pr, repository="owner/repo", expected_exact_head=f"4110@{head}",
+            reviewer_login="reviewer", review_threads=_complete_review_threads(unresolved),
+            source="fixture", self_merge_authorization=value,
+        )
+
+    yes, no, unknown = (decide(x) for x in ("yes", "no", "unknown"))
+    assert yes["ready"] and yes["next_action"] == "self_merge_after_validation"
+    assert no["next_action"] == "follow_repository_policy"
+    assert unknown["next_action"] == "verify_existing_authorization"
+    assert yes["material_fingerprint"] == no["material_fingerprint"] == unknown["material_fingerprint"]
+    assert not yes["authority"]["grants_merge_authority"]
+    assert decide("yes", unresolved=1)["next_action"] == "resolve_blockers"
+    assert decide("yes", head="b" * 40)["next_action"] == "resolve_blockers"
+    pr["mergeStateStatus"] = "BLOCKED"
+    assert decide("yes")["next_action"] == "verify_admin_bypass_authority"
+    pr["mergeStateStatus"] = "CLEAN"
+    pr["reviewDecision"] = "CHANGES_REQUESTED"
+    assert decide("yes")["next_action"] == "resolve_blockers"
+    pr["reviews"] = []
+    pr["reviewDecision"] = "REVIEW_REQUIRED"
+    missing = decide("yes")
+    assert missing["next_action"] == "self_review" and not missing["ready"]
+    assert not missing["authority"]["admin_bypass_overrides_this_gate"]
+    assert decide("no")["next_action"] == "follow_repository_policy"
+    pr["isDraft"] = True
+    assert decide("yes")["next_action"] == "resolve_blockers"

@@ -15,6 +15,8 @@ from ..capabilities.machine_configuration.verify_tree_packs import (
     resolve_verify_tree_pack_statuses,
 )
 from ..capabilities.pr_review_queue.visual_assessment import ui_presentation_paths
+from ..capabilities.change_quality.scope import build_change_quality_scope
+from ..control_plane.effect_runtime import effect_runtime_result
 from ..contract import scan_public_boundary
 from ..paths import default_runtime_route
 from .planner import REPO_ROOT, resolve_canary_catalog_path
@@ -985,36 +987,17 @@ def _gate_status(
     risk_profile_run: dict[str, Any] | None,
     boundary_run: dict[str, Any] | None,
     manual_holds: list[dict[str, str]],
+    self_review_head: str | None = None,
+    self_merge_authorization: str = "unknown",
 ) -> dict[str, Any]:
-    direct_failures = sum(not check.get("ok") for check in direct_checks)
     runs = (catalog_run, risk_profile_run, boundary_run)
-    run_failures = sum(isinstance(run, dict) and not run.get("ok") for run in runs)
-    if direct_failures or run_failures:
-        status = "failed"
-    elif not changed_files:
-        status = "no_changes"
-    elif manual_holds:
-        status = "manual_review_required"
-    elif not execute:
-        status = "preview_only"
-    else:
-        status = "passed"
-    return {
-        "status": status,
-        "automated_checks_passed": execute and status in {"passed", "manual_review_required"},
-        "merge_gate_passed": status == "passed",
-        # Only the owner can delegate review and merge authority.
-        "self_merge_allowed": False,
-        "self_merge_validation_passed": status == "passed",
-        "self_merge_authority": {
-            "granted": False,
-            "reason": "repository_policy_required",
-            "next_gate": "apply repository policy and exact-head merge readiness",
-        },
-        "direct_failure_count": direct_failures,
-        "run_failure_count": run_failures,
-        "manual_hold_count": len(manual_holds),
-    }
+    return dict(effect_runtime_result("capabilities.pr_review.premerge", {
+        "self_merge_authorization": self_merge_authorization,
+        "execute": execute, "changed": bool(changed_files),
+        "direct_failures": sum(check.get("ok") is not True for check in direct_checks),
+        "run_failures": sum(isinstance(run, dict) and run.get("ok") is not True for run in runs),
+        "manual_holds": len(manual_holds), "self_review_head": self_review_head,
+    }))
 
 
 def _check_command(check: dict[str, Any]) -> str:
@@ -1144,6 +1127,7 @@ def apply_change_quality_verification(
     gate["quality_receipt_failure_count"] = 1 if enforced_failure else 0
     summary["policy_failure_count"] = 1 if enforced_failure else 0
     if enforced_failure:
+        gate.pop("self_review_head", None)
         status = str(verification.get("status") or "receipt_invalid")
         gate.update(
             {
@@ -1502,8 +1486,16 @@ def _attach_compile_cache_cleanup_failures(
     target_run["ok"] = False
 
 
+def _review_scope(root: Path, base: str, files: list[str]) -> tuple[str, str]:
+    scope = build_change_quality_scope(repo_path=root, base_ref=base, committed_only=True)
+    if set(scope["changed_files"]) != set(files):
+        raise ValueError("Self-review requires the complete committed diff")
+    return scope["head_commit"], scope["scope_fingerprint"]
+
+
 def build_premerge_validation_gate(
     *,
+    self_merge_authorization: str = "unknown",
     changed_files: list[str] | None = None,
     base_ref: str = "origin/main",
     tier: str = "standard",
@@ -1520,6 +1512,7 @@ def build_premerge_validation_gate(
     target_repo_root = (repo_root or REPO_ROOT).resolve()
     base_ref = (base_ref or "origin/main").strip() or "origin/main"
     files = _dedupe(list(changed_files or []))
+    scope = _review_scope(target_repo_root, base_ref, files) if execute and self_merge_authorization == "yes" else None
     if files:
         catalog_path = resolve_canary_catalog_path(catalog_path, repo_root=target_repo_root)
     classification = dict(classify_premerge_surfaces(files, repo_root=target_repo_root))
@@ -1742,7 +1735,11 @@ def build_premerge_validation_gate(
             changed_files=files,
         )
 
+    if scope and scope != _review_scope(target_repo_root, base_ref, files):
+        raise ValueError("Self-review scope changed during validation")
     gate = _gate_status(
+        self_review_head=scope[0] if scope else None,
+        self_merge_authorization=self_merge_authorization,
         execute=execute,
         changed_files=files,
         direct_checks=direct_checks,
@@ -1866,6 +1863,7 @@ def render_premerge_validation_gate_markdown(payload: dict[str, Any]) -> str:
         "# Pre-Merge Validation Gate",
         "",
         f"- status: `{gate.get('status')}`",
+        *([f"- self_review_head: `{gate['self_review_head']}`"] if "self_review_head" in gate else []),
         f"- ok: `{str(payload.get('ok')).lower()}`",
         f"- automated_checks_passed: `{str(gate.get('automated_checks_passed')).lower()}`",
         f"- merge_gate_passed: `{str(gate.get('merge_gate_passed')).lower()}`",

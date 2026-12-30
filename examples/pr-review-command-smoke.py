@@ -409,7 +409,7 @@ def main() -> int:
         standalone = json.loads(run_cli(
             "--runtime-root", str(runtime_root), "--registry", str(registry_path),
             "--format", "json", "pr-review", "--fixture", str(merge_fixture_path),
-            "--check-merge-readiness", f"4110@{merge_head}",
+            "--self-merge-authorization", "unknown", "--check-merge-readiness", f"4110@{merge_head}",
         ).stdout)
         assert standalone["ready"] is True, standalone
         assert standalone["local_goal_observation_write_performed"] is False, standalone
@@ -428,7 +428,7 @@ def main() -> int:
                 "test-goal",
                 "--fixture",
                 str(merge_fixture_path),
-                "--check-merge-readiness",
+                "--self-merge-authorization", "unknown", "--check-merge-readiness",
                 f"4110@{merge_head}",
             ).stdout
         )
@@ -477,7 +477,7 @@ def main() -> int:
             "test-goal",
             "--fixture",
             str(merge_fixture_path),
-            "--check-merge-readiness",
+            "--self-merge-authorization", "unknown", "--check-merge-readiness",
             f"4110@{merge_head}",
             check=False,
         )
@@ -490,7 +490,7 @@ def main() -> int:
         standalone_blocked = run_cli(
             "--runtime-root", str(runtime_root), "--registry", str(registry_path),
             "--format", "json", "pr-review", "--fixture", str(merge_fixture_path),
-            "--check-merge-readiness", f"4110@{merge_head}", check=False,
+            "--self-merge-authorization", "unknown", "--check-merge-readiness", f"4110@{merge_head}", check=False,
         )
         assert standalone_blocked.returncode == 1, standalone_blocked
         standalone_hold = json.loads(standalone_blocked.stdout)
@@ -622,7 +622,7 @@ def main() -> int:
                     "test-goal",
                     "--fixture",
                     str(approval_fixture_path),
-                    "--check-merge-readiness",
+                    "--self-merge-authorization", "unknown", "--check-merge-readiness",
                     f"{number}@{approval_head}",
                     check=not expected_blockers,
                 ).stdout
