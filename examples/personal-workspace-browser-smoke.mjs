@@ -218,7 +218,7 @@ async function main() {
         const scenarioBrowser = scenario.id === "workspace-locale"
           ? browser
           : { newPage: (options = {}) => browser.newPage({ locale: "zh-CN", ...options }) };
-        const result = await scenario.run({ browser: scenarioBrowser, collectCoverage, url });
+        const result = await scenario.run({ browser: scenarioBrowser, collectCoverage, url, pairedBundle });
         requireBackendReadback(scenario, result);
         coverageEntries.push(...result.coverageEntries);
         results[scenario.id] = {
