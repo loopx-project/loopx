@@ -11,7 +11,7 @@ from loopx.chat.store import _atomic_write_json, _read_json
 from loopx.extensions.lark.manager_returns import LarkManagerReturnTransport
 from loopx.chat.store import ChatSessionStore
 from loopx.capabilities.manager_context import acknowledge
-from loopx.capabilities.manager_context.roundtrip import drain, report, reply_status
+from loopx.capabilities.manager_context.roundtrip import ReturnResolutionBlocked, drain, report, reply_status
 from loopx.control_plane.collaboration.turn_context_observation import read_delegation_turn_context
 
 
@@ -139,46 +139,63 @@ def test_private_return_recovery_rechecks_binding_without_resending(private_retu
     assert len(replies) == 1
 
 
-@pytest.mark.parametrize("fault", ["binding", "app", "source", "scope", "policy"])
-def test_private_return_rejects_changed_authority_or_original_source(private_return, monkeypatch, fault):
+def test_private_return_rejects_changed_authority_or_original_source(private_return, monkeypatch):
     sender, session, turn, route, row, provider, transport, replies = private_return
-    if fault == "binding":
-        transport.bindings.disconnect(row["binding_id"], expected_revision=transport.bindings.read()["revision"])
-    elif fault == "app":
-        observe = transport.bindings.observe
-        monkeypatch.setattr(transport.bindings, "observe", lambda p: {**observe(p), "provider_ref": "f" * 24})
-    elif fault == "workspace":
-        monkeypatch.setattr(transport.bindings.projects, "available", lambda: [])
-    elif fault == "source":
-        record = _read_json(transport.root / f"{row['request_ref']}.json")
-        provider.messages[record["event"]["message_id"]]["sender"]["id"] = "ou_other"
-    elif fault in {"native_turn", "transport_turn"}:
-        root = transport.core.root if fault == "native_turn" else transport.root
-        path = root / f"{row['request_ref']}.json"
-        value = _read_json(path)
-        value["turn_id"] = "another-turn"
-        _atomic_write_json(path, value)
-    elif fault == "scope":
-        binding = transport._binding("steward-app")
-        transport.bindings.configure(transport_ref="steward-app", project_ref=binding["project_ref"],
-            executor_endpoint_id=binding["executor_endpoint_id"], context_kind="steward", goal_scope="selected")
-        # An explicit selected scope no longer includes the commissioned Goal.
-        # Empty goal_ids alone does not revoke the current all_registered default.
-        value = transport.bindings.read()
-        next(b for b in value["bindings"] if b["binding_id"] == row["binding_id"])["goal_ids"] = []
-        _atomic_write_json(transport.bindings.path, value)
-    elif fault == "policy":
-        _write(_root(sender.root) / "policy.json", {"schema_version": POLICY_SCHEMA, "sources": {}})
-    else:
-        config, _ = transport.return_inbox(route=route, session=session, turn=turn)
-        from loopx.extensions.lark.event_inbox import load_lark_event_inbox_config
-        inbox = load_lark_event_inbox_config(project=transport.runtime_root, config_path=config)["inbox_path"]
-        (inbox / "processed.json").unlink()
+    text = "Worker conclusion"
+
+    # Restore each input before checking the next gate on the same request.
+    policy = _root(sender.root) / "policy.json"
+    original = _read_json(policy)
+    _write(policy, {"schema_version": POLICY_SCHEMA, "sources": {}})
     try:
-        result = sender(route, session, turn, "Must not reach another audience")
-        assert not result["reply_verified"]
-    except ValueError:
-        pass
+        with pytest.raises(ReturnResolutionBlocked) as revoked:
+            sender(route, session, turn, text)
+        assert revoked.value.reason == "return_authorization_unavailable"
+        assert replies == []
+    finally:
+        _write(policy, original)
+
+    with monkeypatch.context() as app:
+        observe = transport.bindings.observe
+        app.setattr(transport.bindings, "observe", lambda p: {**observe(p), "provider_ref": "f" * 24})
+        with pytest.raises(ReturnResolutionBlocked) as changed:
+            sender(route, session, turn, text)
+        assert changed.value.reason == "original_route_unavailable"
+        assert replies == []
+
+    record = _read_json(transport.root / f"{row['request_ref']}.json")
+    with monkeypatch.context() as source:
+        source.setitem(provider.messages[record["event"]["message_id"]]["sender"], "id", "ou_other")
+        denied = sender(route, session, turn, text)
+        assert denied["blocker"] == "lark_inbox_reply_sender_not_in_configured_chat"
+        assert not denied["reply_verified"] and not denied["external_write_performed"]
+        assert replies == []
+
+    assert sender(route, session, turn, text)["reply_verified"]
+    assert len(replies) == 1
+
+
+def test_private_return_rejects_disconnected_binding(private_return):
+    sender, session, turn, route, row, _, transport, replies = private_return
+    transport.bindings.disconnect(row["binding_id"], expected_revision=transport.bindings.read()["revision"])
+    with pytest.raises(ReturnResolutionBlocked) as blocked:
+        sender(route, session, turn, "Must not reach another audience")
+    assert blocked.value.reason == "return_authorization_unavailable"
+    assert replies == []
+
+
+def test_private_return_rejects_excluded_goal(private_return):
+    sender, session, turn, route, row, _, transport, replies = private_return
+    binding = transport._binding("steward-app")
+    transport.bindings.configure(transport_ref="steward-app", project_ref=binding["project_ref"],
+        executor_endpoint_id=binding["executor_endpoint_id"], context_kind="steward", goal_scope="selected")
+    # Empty goal_ids alone does not revoke the current all_registered default.
+    value = transport.bindings.read()
+    next(b for b in value["bindings"] if b["binding_id"] == row["binding_id"])["goal_ids"] = []
+    _atomic_write_json(transport.bindings.path, value)
+    with pytest.raises(ReturnResolutionBlocked) as blocked:
+        sender(route, session, turn, "Must not reach another audience")
+    assert blocked.value.reason == "original_route_unavailable"
     assert replies == []
 
 
