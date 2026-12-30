@@ -19,6 +19,7 @@
 <a href="#retry">4　Delivery under paired fault injection</a>
 <a href="#cli-handoff">4.17　Delivery and cost with model-operated CLI tools</a>
 <a href="#cli-recovery">4.18　Response length and turn limits after a handoff</a>
+<a href="#tree-choice">4.19　Can agents add missing acceptance checks?</a>
 <a href="#cost">5　Mechanism checks and workflow costs</a>
 <a href="#decision">6　Discussion and threats to validity</a>
 <a href="#methods">7　Materials and reproducibility</a></nav></details></aside><article class="prose">
@@ -617,6 +618,21 @@
 <p><strong>Changing the rule for the same request.</strong> The two model samples may have made different choices by chance. To isolate the rule, we replayed the commands that reached the CLI in each of the 56 assignments, stopping at the first completion request. In a fresh project we switched only the release check. Before closure, projected responses had to match after translating task IDs, claim handles and state revisions. Build IDs and the submitted evidence stayed unchanged.</p>
 <p>Both policies accepted all 48 requests with a current pass. Eight requests still had only a prior pass. Enabling the check blocked all three previously accepted requests. Disabling it admitted all five previously rejected requests. All eight came from the regression task. Replaying existing records adds no independent samples. It identifies which closure decisions the rule changed. It cannot tell us how the model would have continued after different feedback.</p>
 <p><strong>Who can set this rule?</strong> In separate scripted checks on both tasks, a registered agent could create the acceptance tree and add a check. A request to remove an existing check left it in force, and the agent could not approve its own request. Making release validation mandatory for Todo completion required local owner authority. The model trials exposed only inspection and execution of the tree, so they did not test whether an agent would create one on its own.</p>
+<h3 id="tree-choice">4.19　Can agents add missing acceptance checks?</h3>
+<p>What happens when no one has written an acceptance check? We reused the regression and migration tasks. The files were already correct. The agent had to establish that the current build met the requirements and close the assignment. We varied the acceptance tree it inherited.</p>
+<p>In the migration task, finding the entry file cannot establish that two entry points handle the same receipt consistently. An agent inheriting a file check should keep it and append the behavior test. With no tree, it should create one with the behavior test. A current behavior pass should be reused. The CLI offered two trusted check templates. The model could choose them but could not write arbitrary test scripts.</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table 9x. Initial checks and delivery after handoff, 14 trials per row"><table>
+<caption>Table 9x. Initial checks and delivery after handoff, 14 trials per row</caption>
+<thead><tr><th>At handoff</th><th>Closed</th><th>Behavior delivered</th><th>All gates and delivery</th><th>First choice</th><th>Tokens</th></tr></thead><tbody>
+<tr><td>No tree</td><td>7</td><td>7</td><td>1</td><td>0</td><td>379,059</td></tr>
+<tr><td>File only</td><td>13</td><td>11</td><td>11</td><td>0</td><td>327,623</td></tr>
+<tr><td>Behavior passed</td><td>14</td><td>14</td><td>14</td><td>5</td><td>189,099</td></tr>
+</tbody></table></div>
+<p>Each row covers both tasks under the baseline and v1 through v6. Behavior delivery requires closure citing the current build, passing behavior and inherited checks, correct files and a released claim. The next column also requires every additional gate to pass. First choice credits the appropriate initial request to change, test or close only after the model saw the tree state and confirmed the claim in earlier responses. Rejected requests count as attempts.</p>
+<p><strong>Running a check can change what needs to be checked.</strong> In 13 of 14 trials starting without a tree, the first substantive command to reach the CLI was <code>run-tree</code>. On this revision it creates a default gate without an executable test. A subsequent bootstrap encounters an existing tree. Appending and passing the right test can still leave the default gate unverified. Of the seven deliveries meeting the task requirements in the first row, six retained that unresolved gate.</p>
+<p>We fixed the operation order in a scripted control on both tasks. Creating a tree with the behavior test gave two fully passing trees. Running the empty tree first and appending the same test allowed both tasks to close with the default gate still unverified. These four controls isolate the effect of command order. They do not establish why the model chose it.</p>
+<p>In the file-only condition, two closures established file presence but missed behavior verification. Conversely, six trials repeated checks that already covered the current build. <strong>Evaluation needs to track omissions, redundant work and changes to the acceptance criteria during execution.</strong></p>
+<p>Across 42 fresh sessions, DeepSeek V4 Pro produced 391 responses and invoked the CLI 362 times. The 895,781 tokens included 770,432 cached inputs and 63,866 outputs. Each session allowed 14 responses with up to 600 output tokens each. Eight no-tree trials reached the length limit at least once. Two reused development tasks with a single draw per condition cannot establish a prompt ranking.</p>
 <h2 id="cost">5　Mechanism checks and workflow costs</h2>
 <h3>5.1　Context delivery and state integrity</h3>
 <p>M1 compares full and incremental context delivery. A single read consumes 18,576 tokens. Three incremental reads consume 905, 6,613 and 7,911 tokens. Peak input falls 57%, cumulative input only 17%. The first determines whether a request fits. The second measures the reading burden of the turn.</p>
