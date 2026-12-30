@@ -423,6 +423,8 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
       counterexample:
         "Stale-candidate receipt or mid-turn prompt mutation folds raw failure facts or busts prefix KV-cache.",
       leafBindings: [
+        proof("FoldParity"),
+        adapter("FoldParity.mjs", "production_parity", "FoldParity"),
         proof("HandoffBudget", [
           pytest(["test_native_compaction_fold_handoff.py"]),
           { ...pytest(["test_semantic_unit_fold_hooks.py"],
