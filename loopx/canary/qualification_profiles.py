@@ -4,6 +4,28 @@ from typing import Any
 
 CONTROL_PLANE_QUALIFICATION_PROFILES: tuple[dict[str, Any], ...] = (
     {
+        "id": "lark-result-file-readback",
+        "title": "Lark result file readback",
+        "quality_risk": "high",
+        "purpose": "Verify the original reply and downloaded result bytes after resource key remapping.",
+        "catalog_families": ["Evidence Lifecycle", "State And Boundary"],
+        "trigger_hints": (
+            "loopx/extensions/lark/manager_returns.py",
+            "loopx/extensions/lark/return_files.py",
+            "packages/loopx-lark/src/markdown-post.ts",
+            "tests/extensions/test_lark_private_manager_returns.py",
+            "tests/extensions/test_lark_private_result_files.py",
+            "examples/lark-result-file-readback-smoke.py",
+        ),
+        "checks": [
+            {
+                "command": "python3 examples/lark-result-file-readback-smoke.py",
+                "tier": "default",
+                "reason": "Check message binding, remapped resources, byte integrity and unavailable reads.",
+            },
+        ],
+    },
+    {
         "id": "lark-goal-channel-human-gate-delivery",
         "title": "Lark Goal Channel human-gate delivery",
         "quality_risk": "high",

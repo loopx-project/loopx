@@ -378,6 +378,35 @@ QUALITY_SURFACE_CATALOG: tuple[dict[str, Any], ...] = (
         },
     },
     {
+        "surface_id": "lark-result-file-readback",
+        "title": "Lark result file readback",
+        "risk": "high",
+        "canary_profile_id": "lark-result-file-readback",
+        "owner_paths": [
+            "loopx/extensions/lark/manager_returns.py",
+            "loopx/extensions/lark/return_files.py",
+            "packages/loopx-lark/src/markdown-post.ts",
+        ],
+        "semantic_oracle": {
+            "source_kind": "specification",
+            "refs": ["loopx/capabilities/manager_context/README.md"],
+            "independence_rationale": (
+                "The return contract requires verification of downloaded bytes on the original "
+                "reply and preserves the sent message for recovery after a failed read."
+            ),
+        },
+        "layers": {
+            "unit_contract": _covered("tests/extensions/test_lark_private_result_files.py"),
+            "durable_smoke": _covered("examples/lark-result-file-readback-smoke.py"),
+            "catalog_canary": _covered("lark-result-file-readback"),
+            "host_upgrade": _not_applicable("Readback of a single recorded message has no installation step."),
+            "model_behavior": _not_applicable("The expected message and file bytes are fixed before verification."),
+            "release_gate": _covered(
+                "loopx canary premerge --changed-file loopx/extensions/lark/return_files.py"
+            ),
+        },
+    },
+    {
         "surface_id": "lark-goal-channel-human-gate-delivery",
         "title": "Lark Goal Channel human-gate delivery",
         "risk": "high",
