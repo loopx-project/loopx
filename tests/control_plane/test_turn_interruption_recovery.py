@@ -196,21 +196,22 @@ def fixture_module():
     return module
 
 
-@pytest.fixture
-def export_host(tmp_path, monkeypatch):
+@pytest.fixture(scope="module")
+def export_host(tmp_path_factory):
     from loopx.hosts.oar_client import OarSessionClient
 
-    # The CLI can die by design. Keep the daemon handle in pytest so teardown
-    # never needs to rediscover a PID or start a replacement to shut it down.
-    directory = tmp_path / "oar-host"
-    monkeypatch.setenv("LOOPX_OAR_HOST_DIR", str(directory))
-    monkeypatch.delenv("LOOPX_OAR_SESSIONS_DB", raising=False)
-    monkeypatch.delenv("LOOPX_OAR_LEGACY_CHAT_SESSIONS_DIR", raising=False)
-    client = OarSessionClient(runtime_dir=directory)
-    try:
-        yield client
-    finally:
-        client.terminate_contained_processes()
+    # Only the idle broker is reusable. Each CLI still opens its own transient
+    # session in a fresh workspace. Keep ownership in pytest across CLI SIGKILL.
+    directory = tmp_path_factory.mktemp("oar-export")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("LOOPX_OAR_HOST_DIR", str(directory))
+        patch.delenv("LOOPX_OAR_SESSIONS_DB", raising=False)
+        patch.delenv("LOOPX_OAR_LEGACY_CHAT_SESSIONS_DIR", raising=False)
+        client = OarSessionClient(runtime_dir=directory)
+        try:
+            yield client
+        finally:
+            client.terminate_contained_processes()
 
 
 def rejoin_member(registry):
@@ -536,15 +537,10 @@ if os.environ.get('FAULT_BOUNDARY')=='tool':
     return f, runtime, workspace, registry, base
 
 
-@pytest.mark.skipif(
-    os.name != "posix",
-    reason="SIGSTOP/SIGKILL process-fault qualification is POSIX-specific",
-)
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("boundary", BOUNDARIES + NATIVE)
-def test_export_interruption_preserves_requirements_and_original_settlement(
-    tmp_path, export_host, provider, boundary, native_observations
-):
+@pytest.fixture
+def export_case(tmp_path, provider):
+    # A fresh downstream service and ledger count every export, even when the
+    # CLI dies. Use the same setup and teardown for fault and control runs.
     service_file = tmp_path / "service.py"
     service_file.write_text(SERVICE)
     downstream = tmp_path / "downstream.sqlite"
@@ -553,15 +549,29 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
     service = subprocess.Popen(
         [sys.executable, str(service_file), str(downstream), str(fifo), str(ready)]
     )
-    running = None
     try:
         wait_for(ready, service)
-        f, runtime, workspace, registry, base = setup_export(
-            tmp_path, provider, fifo
-        )
+        yield service, downstream, setup_export(tmp_path, provider, fifo)
+    finally:
+        service.terminate()
+        service.wait(timeout=10)
+
+
+@pytest.mark.skipif(
+    os.name != "posix",
+    reason="SIGSTOP/SIGKILL process-fault qualification is POSIX-specific",
+)
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("boundary", BOUNDARIES + NATIVE)
+def test_export_interruption_preserves_requirements_and_original_settlement(
+    tmp_path, export_host, export_case, provider, boundary, native_observations
+):
+    service, downstream, (f, runtime, workspace, registry, base) = export_case
+    running = None
+    try:
         driver = Path(__file__).with_name("turn_interruption_driver.py")
         if boundary != "intent":
-            export_host.health()
+            assert export_host.health()["active_sessions"] == 0
         environment = {
             **os.environ,
             "PYTHONPATH": str(ROOT),
@@ -1004,8 +1014,9 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
         if running is not None and running.poll() is None:
             running.kill()
             running.wait(timeout=10)
-        service.terminate()
-        service.wait(timeout=10)
+        if boundary == "tool":
+            # SIGSTOP interrupted a live tool. Never reuse its process group.
+            export_host.terminate_contained_processes()
 
 
 @pytest.mark.skipif(
@@ -1014,65 +1025,50 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("cycle", [None, "resume", "recreate"])
 def test_normal_export_control_uses_the_same_requirements_and_result(
-    tmp_path, export_host, provider, cycle
+    tmp_path, export_host, export_case, provider, cycle
 ):
-    service_file = tmp_path / "service.py"
-    service_file.write_text(SERVICE)
-    downstream, fifo, ready = (
-        tmp_path / name for name in ("downstream.sqlite", "service.fifo", "ready")
+    _, downstream, (f, runtime, workspace, registry, base) = export_case
+    if cycle:
+        cycle_authority(registry, runtime, f.GOAL_ID, recreate=cycle == "recreate")
+    assert export_host.health()["active_sessions"] == 0
+    normal = subprocess.run(
+        [str(Path(sys.executable).with_name("loopx")), *base, "--execute"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
     )
-    service = subprocess.Popen(
-        [sys.executable, str(service_file), str(downstream), str(fifo), str(ready)]
+    payload = json.loads(normal.stdout)
+    assert normal.returncode == 0 and payload["status"] == "committed", payload
+    assert len(spend_records(runtime, f.GOAL_ID)) == 1
+    journal, = [p for p in (runtime / "goals" / f.GOAL_ID / "turns").glob("*.json")
+                if not p.name.endswith(".lock.holder.json")]
+    final_observation = settlement_observations(tmp_path, runtime, workspace, f.GOAL_ID)
+    assert_turn_observations(final_observation, json.loads(journal.read_text())["plan"], host=1,
+                             writebacks=1, debits=1, writeback_receipts=1, debit_receipts=1,
+                             instrumented=False)
+    assert_export(workspace, downstream, 1)
+    assert_host_stopped(workspace)
+    with sqlite3.connect(downstream) as database:
+        operations = database.execute(
+            "SELECT sequence,body FROM operations ORDER BY sequence"
+        ).fetchall()
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    (evidence / f"{provider}-normal.json").write_text(
+        json.dumps(
+            {
+                "synthetic": True,
+                "provider": provider,
+                "boundary": "normal",
+                "signal": None,
+                "final_observation": final_observation,
+                "recovery": payload,
+                "downstream_calls": len(operations),
+                "downstream_records": operations,
+                "artifact": (workspace / "docs/export.csv").read_text(),
+                "settlements": len(spend_records(runtime, f.GOAL_ID)),
+            },
+            indent=2,
+        )
     )
-    try:
-        wait_for(ready, service)
-        f, runtime, workspace, _registry, base = setup_export(
-            tmp_path, provider, fifo
-        )
-        if cycle:
-            cycle_authority(_registry, runtime, f.GOAL_ID, recreate=cycle == "recreate")
-        export_host.health()
-        normal = subprocess.run(
-            [str(Path(sys.executable).with_name("loopx")), *base, "--execute"],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        payload = json.loads(normal.stdout)
-        assert normal.returncode == 0 and payload["status"] == "committed", payload
-        assert len(spend_records(runtime, f.GOAL_ID)) == 1
-        journal, = [p for p in (runtime / "goals" / f.GOAL_ID / "turns").glob("*.json")
-                    if not p.name.endswith(".lock.holder.json")]
-        final_observation = settlement_observations(tmp_path, runtime, workspace, f.GOAL_ID)
-        assert_turn_observations(final_observation, json.loads(journal.read_text())["plan"], host=1,
-                                 writebacks=1, debits=1, writeback_receipts=1, debit_receipts=1,
-                                 instrumented=False)
-        assert_export(workspace, downstream, 1)
-        assert_host_stopped(workspace)
-        with sqlite3.connect(downstream) as database:
-            operations = database.execute(
-                "SELECT sequence,body FROM operations ORDER BY sequence"
-            ).fetchall()
-        evidence = tmp_path / "evidence"
-        evidence.mkdir()
-        (evidence / f"{provider}-normal.json").write_text(
-            json.dumps(
-                {
-                    "synthetic": True,
-                    "provider": provider,
-                    "boundary": "normal",
-                    "signal": None,
-                    "final_observation": final_observation,
-                    "recovery": payload,
-                    "downstream_calls": len(operations),
-                    "downstream_records": operations,
-                    "artifact": (workspace / "docs/export.csv").read_text(),
-                    "settlements": len(spend_records(runtime, f.GOAL_ID)),
-                },
-                indent=2,
-            )
-        )
-    finally:
-        service.terminate()
-        service.wait(timeout=10)
