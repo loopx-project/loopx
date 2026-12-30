@@ -3,7 +3,7 @@ import {
   type A2UIComponent, type A2UISurfaceSpec, type GoalSurfaceDataModel,
 } from '../a2ui/goal-surface';
 import { t } from '../i18n';
-import { prioritizeOutcomes, summarizeGateCandidateScope, type AcceptanceTreeView, type ProjectedGate, type Gap, type Outcome } from './acceptance';
+import { prioritizeOutcomes, summarizeGateCandidateScope, type AcceptanceTreeView, type ProjectedGate, type Gap } from './acceptance';
 import type { LoopxGoalDetail, LoopxTodoItem } from './goal-detail';
 import type { GoalSection } from './goal-navigation';
 import { executionNext, isPlaceholderGoalText, isRedundantGoalSummary, passedCandidateLabel, repeatsCompletion } from './goal-summary';
@@ -176,7 +176,7 @@ export function homeBasis(data: GoalSurfaceDataModel, expanded: boolean): A2UISu
 
 /** Reading suggestions only. Neither their order nor the reader's choice changes Core priority. */
 export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undefined, tree: AcceptanceTreeView | null,
-  observations?: GoalSurfaceDataModel, now = Date.now(), readOutcomes?: readonly Outcome[]) {
+  observations?: GoalSurfaceDataModel, now = Date.now(), readOutcomes?: readonly import('./acceptance').Outcome[]) {
   const title = [goal?.title, detail?.title].find(text => text && text !== (detail?.goalId ?? goal?.goalId) && !isPlaceholderGoalText(text));
   const objective = !isPlaceholderGoalText(goal?.objective) ? goal?.objective : null;
   const heading = title && !isRedundantGoalSummary(objective, title) ? title : objective || title;

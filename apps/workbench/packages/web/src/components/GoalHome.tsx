@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { metricChange } from '../a2ui/goal-surface';
 import { copyText } from '../clipboard';
 import { formatNumber, t } from '../i18n';
-import type { AcceptanceTreeView, Outcome } from '../loopx/acceptance';
+import type { AcceptanceTreeView } from '../loopx/acceptance';
 import type { LoopxGoalDetail } from '../loopx/goal-detail';
 import { homeBasis, goalHome, type Direction, type HomeDestination, type HomeScene, type HomeTarget } from '../loopx/goal-home';
 import { compactGoalText, executionSummary, goalStatusInfo } from '../loopx/goal-summary';
@@ -136,7 +136,7 @@ export function GoalHome({ token, goalId, detail, goal, tree, outcomes, observat
   detail: LoopxGoalDetail | null;
   goal?: LoopxGoal;
   tree: AcceptanceTreeView | null;
-  outcomes?: readonly Outcome[];
+  outcomes?: readonly import('../loopx/acceptance').Outcome[];
   observations?: Direction['basis'];
   previous?: Direction['basis'];
   choice?: string;
