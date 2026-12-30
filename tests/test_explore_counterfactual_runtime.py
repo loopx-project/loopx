@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
+from loopx.capabilities.explore import replay_runtime
 from loopx.capabilities.explore.counterfactual_runtime import (
     CounterfactualCandidate,
     CounterfactualDecision,
@@ -1041,8 +1043,9 @@ def test_base_exception_and_failing_finalizer_quarantines_point_with_cause(
 def test_suffix_minutes_includes_finalizer_duration_for_existing_adapters(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    clock = [time.perf_counter()]
-    monkeypatch.setattr(time, "perf_counter", lambda: clock[0])
+    # Only replay sees simulated time. The release observer measures the whole session.
+    clock = [0.0]
+    monkeypatch.setattr(replay_runtime, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
 
     class _TimedFinalizerAdapter(SyntheticReplayAdapter):
         def __init__(self, *, fail_restore: bool = False) -> None:
