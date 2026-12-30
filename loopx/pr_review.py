@@ -1253,7 +1253,10 @@ def _normalize_pr(
     author_approved_families = conclusion.pop("author_exact_head_approved_families", None)
     selected_review_body = conclusion.pop("selected_review_body", None)
     risk_notes = _risk_notes(pr, files, wait_for_ci=wait_for_ci)
-    from .capabilities.pr_review_queue.approval_closeout import classify_risk_lane
+    from .capabilities.pr_review_queue.approval_closeout import (
+        classify_risk_lane,
+        evaluate_pr_anti_entropy_shadow,
+    )
     head_oid_raw = str(pr.get("headRefOid") or pr.get("head_oid") or "").strip()
     escalation_texts = _collect_verified_escalation_texts(
         pr,
@@ -1279,6 +1282,16 @@ def _normalize_pr(
         "escalation_texts": escalation_texts,
         "anti_entropy_review": anti_entropy_review,
     })
+    anti_entropy_shadow = evaluate_pr_anti_entropy_shadow(
+        files=files,
+        raw_files=pr.get("files"),
+        declared_changed_files=int(pr.get("changedFiles") or pr.get("changed_files") or 0),
+        pr_additions=pr.get("additions"),
+        pr_deletions=pr.get("deletions"),
+        in_flight_overlaps=overlap_rows,
+        escalation_texts=escalation_texts,
+        overlap_observation_status=overlap_observation_status,
+    )
     if overlap_rows:
         peer_nums = ", ".join(f"#{row.get('number')}" for row in overlap_rows[:5])
         risk_notes.append(
@@ -1330,6 +1343,7 @@ def _normalize_pr(
         **({"independent_review": independent} if independent else {}),
         **({"author_exact_head_approved_families": author_approved_families} if author_approved_families else {}),
         "risk_lane": risk_lane_info,
+        "anti_entropy_shadow": anti_entropy_shadow,
         **({"in_flight_overlaps": overlap_rows} if overlap_rows else {}),
         "merge_state": str(
             pr.get("mergeStateStatus") or pr.get("mergeable") or "UNKNOWN"
