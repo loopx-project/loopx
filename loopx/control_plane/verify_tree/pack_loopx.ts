@@ -436,6 +436,8 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
         adapter("HandoffRotationParity.mjs", "production_parity", "HandoffRotation"),
         adapter("HandoffBudgetParity.mjs", "production_parity", "HandoffBudget"),
         RELEASE_INVARIANTS_LEAF,
+        proof("CaptureCursor"),
+        adapter("CaptureCursorParity.py", "production_parity", "CaptureCursor"),
         CONTEXT_DELIVERY_TREE_LEAF,
         PROJECTION_OUTPUT_BUDGET_TREE_LEAF,
       ],
