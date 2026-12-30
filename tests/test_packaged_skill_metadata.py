@@ -208,6 +208,9 @@ def _missing_adversarial_skill_clauses(skill_id: str, text: str) -> list[str]:
                     "reporting through steward does not redirect",
                     "a protected steward request keeps its confirmation flow",
                     "report the specific blocker",
+                    "explicit self-merge takes precedence over default reviewer assignment",
+                    "inspect every hold",
+                    "never count a preview as validation",
                 )
             ),
             "bounded refactoring & adversarial judgment": all(
@@ -308,6 +311,12 @@ def test_adversarial_engineering_lenses_and_guardrails_in_workflow_skills(skill_
             r"(?ms)^- \*\*Bounded future-facing refactoring & adversarial check:.*?(?=\n\n)",
             "",
             "bounded refactoring & adversarial judgment",
+        ),
+        (
+            "loopx-pr-merge",
+            r"takes precedence over default reviewer assignment",
+            "still requires a maintainer",
+            "recover scoped authority before deferring a requested merge",
         ),
         (
             "loopx-pr-merge",

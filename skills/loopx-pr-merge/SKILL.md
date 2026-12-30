@@ -36,14 +36,21 @@ Distinguish the origin of the action from its reporting destination. Reporting
 through Steward does not redirect a separately authorized worker request.
 A protected Steward request keeps its confirmation flow across handoffs.
 
-For a scoped release, verify each PR is a required dependency. Reuse applicable
-authorization within the current host's controls. A permitted self-review still
-needs the published exact-head evidence. Do not add an independent-review wait
-unless another applicable rule requires one. When prerequisites pass, follow
-the authorized route and verify the merge commit on the target branch before
-moving on. Refresh the base for each subsequent PR. If blocked, report the
-specific blocker and what clears it before switching to other work. Keep
-post-merge release qualification separate from pre-merge requirements.
+Explicit self-merge takes precedence over default reviewer assignment.
+Within that scope, review the exact head yourself and publish the evidence.
+Do not wait for a maintainer or independent reviewer, including for benchmark
+changes. Correct stale reviewer assumptions in the next plan. Honor narrower
+owner instructions, revocations and enforced host restrictions.
+
+When premerge reports `manual_review_required`, verify `automated_checks_passed`
+on the executed run. Inspect every hold and record its disposition against
+that revision. Resolve findings and supply required evidence before merging.
+Never count a preview as validation or discard unresolved holds.
+
+For a scoped release, verify each PR is a required dependency. Once qualified,
+merge and verify the target commit before moving on. Refresh the base for each
+subsequent PR. If blocked, report the specific blocker and what clears it.
+Keep final release qualification separate from pre-merge requirements.
 
 ## Decision Precondition
 

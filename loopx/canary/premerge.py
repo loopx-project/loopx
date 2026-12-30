@@ -506,8 +506,8 @@ def classify_premerge_surfaces(
             {
                 "kind": "benchmark_sensitive",
                 "reason": (
-                    "benchmark adapter, scoring, runner, or evidence paths require "
-                    "explicit maintainer review before self-merge"
+                    "Review benchmark behavior and evidence on this exact head. With explicit "
+                    "self-merge authority, record the authorized self-review. Otherwise seek maintainer review."
                 ),
             }
         )
@@ -1001,15 +1001,15 @@ def _gate_status(
         status = "preview_only"
     else:
         status = "passed"
-    self_merge_validation_passed = status == "passed" and not manual_holds
     return {
         "status": status,
+        "automated_checks_passed": execute and status in {"passed", "manual_review_required"},
         "merge_gate_passed": status == "passed",
         # This gate owns validation, not repository merge authority.  Keep the
         # historical field fail-closed so a green canary cannot be mistaken for
         # permission to bypass a repository's independent-maintainer policy.
         "self_merge_allowed": False,
-        "self_merge_validation_passed": self_merge_validation_passed,
+        "self_merge_validation_passed": status == "passed",
         "self_merge_authority": {
             "granted": False,
             "reason": "repository_policy_required",
@@ -1152,6 +1152,7 @@ def apply_change_quality_verification(
         gate.update(
             {
                 "status": f"quality_{status}",
+                "automated_checks_passed": False,
                 "merge_gate_passed": False,
                 "self_merge_allowed": False,
                 "self_merge_validation_passed": False,
@@ -1870,6 +1871,7 @@ def render_premerge_validation_gate_markdown(payload: dict[str, Any]) -> str:
         "",
         f"- status: `{gate.get('status')}`",
         f"- ok: `{str(payload.get('ok')).lower()}`",
+        f"- automated_checks_passed: `{str(gate.get('automated_checks_passed')).lower()}`",
         f"- merge_gate_passed: `{str(gate.get('merge_gate_passed')).lower()}`",
         f"- self_merge_allowed: `{str(gate.get('self_merge_allowed')).lower()}`",
         f"- self_merge_validation_passed: "
