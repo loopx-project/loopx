@@ -219,6 +219,76 @@ test("an unconfirmed reservation resumes while a confirmed start fails closed", 
   } finally {await rm(root, {recursive: true, force: true});}
 });
 
+test("a shared floor cannot transfer a pending Turn to another automation", async t => {
+  const root = await mkdtemp(join(tmpdir(), "cadence-recovery-"));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const base = {runtime_root: root, goal_id: "fixture", agent_id: "a"};
+  const path = cadenceStorePath(root, "fixture");
+  const start = (automation_id: string | null, request_id: string, now_ms: number, extra = {}) =>
+    admit({...base, automation_id, request_id, now_ms, trigger_at_ms: now_ms, ...extra});
+  for (const [automation_id, minutes, revision] of [[null, 1, 0], ["slow", 60, 1]] as const) {
+    await manage({...base, automation_id, operation: "configure", expected_revision: revision,
+      min_interval_minutes: minutes, owner_reference: "owner-request", execute: true});
+  }
+  assert.equal((await start("slow", "previous", 1000)).reserved, true);
+  await confirm({...base, automation_id: "slow", request_id: "previous"});
+  assert.equal((await start("fast", "retry", 61_000)).reserved, true);
+  const before = await readFile(path, "utf8");
+  assert.equal((await start("slow", "fresh", 61_001)).reason, "minimum_interval_wait");
+  for (const automation_id of ["slow", "other", null]) {
+    const denied = await start(automation_id, "retry", 61_001);
+    assert.equal(denied.admitted, false);
+    assert.equal(denied.next_eligible_at_ms, automation_id === "slow" ? 3_601_000 : 121_000);
+    assert.equal((await start(automation_id, "retry", 61_001, {manual_reason: "owner"})).admitted, false);
+    assert.equal((await confirm({...base, automation_id, request_id: "retry"})).reason, "reservation_missing");
+  }
+  assert.equal((await start("fast", "retry", 61_002)).resumed, true);
+  assert.equal(await readFile(path, "utf8"), before);
+  assert.equal((await confirm({...base, automation_id: "fast", request_id: "retry"})).confirmed, true);
+  assert.equal((await start("fast", "retry", 121_000)).reason, "duplicate_or_stale_trigger");
+});
+
+test("confirming a scoped start leaves a sibling with the same request ID resumable", async t => {
+  const root = await mkdtemp(join(tmpdir(), "cadence-siblings-"));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const base = {runtime_root: root, goal_id: "fixture", agent_id: "a", request_id: "turn:1"};
+  const start = (automation_id: string) => admit({...base, automation_id, now_ms: 1000, trigger_at_ms: 1000});
+  for (const [automation_id, expected_revision] of [["first", 0], ["second", 1]] as const) {
+    await manage({...base, automation_id, operation: "configure", expected_revision,
+      min_interval_minutes: 60, owner_reference: "owner-request", execute: true});
+    assert.equal((await start(automation_id)).reason, "admitted");
+  }
+  assert.equal((await confirm({...base, automation_id: "first"})).reason, "start_confirmed");
+  assert.equal((await start("first")).admitted, false);
+  assert.equal((await start("second")).resumed, true);
+  assert.equal((await confirm({...base, automation_id: "second"})).reason, "start_confirmed");
+});
+
+test("a legacy shared row only identifies a named automation through its scoped copy", async t => {
+  const root = await mkdtemp(join(tmpdir(), "cadence-legacy-"));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const base = {runtime_root: root, goal_id: "fixture", agent_id: "a"};
+  const path = cadenceStorePath(root, "fixture");
+  const request = {...base, request_id: "turn:1", now_ms: 1000, trigger_at_ms: 1000};
+  for (const [automation_id, expected_revision] of [[null, 0], ["daily", 1]] as const) {
+    await manage({...base, automation_id, operation: "configure", expected_revision,
+      min_interval_minutes: 60, owner_reference: "owner-request", execute: true});
+  }
+  await admit({...request, automation_id: "daily"});
+  const saved = JSON.parse(await readFile(path, "utf8"));
+  const shared = saved.starts.find((row: {automation_id: string | null}) => row.automation_id === null);
+  delete shared.source_automation_id;
+  await writeFile(path, JSON.stringify(saved));
+  assert.equal((await confirm({...request, automation_id: null})).confirmed, false);
+  assert.equal((await admit({...request, automation_id: "daily"})).resumed, true);
+  assert.equal((await confirm({...request, automation_id: "daily"})).confirmed, true);
+  assert.ok(JSON.parse(await readFile(path, "utf8")).starts.every((row: {state: string}) => row.state === "started"));
+  await writeFile(path, JSON.stringify({...saved, starts: [shared]}));
+  assert.equal((await admit({...request, automation_id: "daily"})).admitted, false);
+  assert.equal((await confirm({...request, automation_id: "daily"})).confirmed, false);
+  assert.equal((await admit({...request, automation_id: null})).resumed, true);
+});
+
 test("confirmation rejects a reservation replaced before its locked read", async t => {
   const root = await mkdtemp(join(tmpdir(), "cadence-confirm-race-"));
   const base = {runtime_root: root, goal_id: "fixture", agent_id: "a", automation_id: null};
