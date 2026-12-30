@@ -1274,7 +1274,7 @@ def prepare(steward, provider, tmp_path, monkeypatch):
     return sid, actor, added
 
 
-@pytest.mark.parametrize("provider", ["sqlite"])
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("material", [True])
 def test_native_turn_uses_original_app_server_and_kernel_without_a_new_session(steward, tmp_path, monkeypatch, provider, material):
     sid, actor, added = prepare(steward, provider, tmp_path, monkeypatch)
@@ -1308,6 +1308,31 @@ def test_native_turn_uses_original_app_server_and_kernel_without_a_new_session(s
     runtime.adapters.pop(sid).close_session()  # Reopen the same synthetic native thread with this response.
     calls_before_native = capture.read_bytes()
     host = StewardTurnHost(runtime)
+    # At the persisted preparation checkpoint, the host may spend minutes
+    # restoring history. Another worker must still be able to publish its Turn.
+    from concurrent.futures import ThreadPoolExecutor
+    from loopx.file_lock import try_exclusive_file_lock
+
+    session_lock = runtime._session_adapter_lock(sid)
+    update, observed = store.update_turn, []
+
+    def probe(turn_id):
+        if not runtime.lock.acquire(blocking=False):
+            return "controller busy"
+        try:
+            with try_exclusive_file_lock(host.bindings.path, preserve_holder=True) as acquired:
+                return (acquired is not None, session_lock.locked(), runtime.owns_turn_worker(sid, turn_id))
+        finally:
+            runtime.lock.release()
+
+    def checkpoint(*args, **kwargs):
+        result = update(*args, **kwargs)
+        if "native_context_preparation" in kwargs:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                observed.append(pool.submit(probe, args[1]).result())
+        return result
+
+    monkeypatch.setattr(store, "update_turn", checkpoint)
     validator = ([sys.executable, "-c", "from pathlib import Path; assert Path('native-observation.json').read_text() == 'source observed'"] if material else None)
     accepted, created = host.submit(binding["binding_id"], turn_instance_id="native-fixture-1", todo_id=todo_id,
         validation_command=validator)
@@ -1332,7 +1357,32 @@ def test_native_turn_uses_original_app_server_and_kernel_without_a_new_session(s
     assert not created and replay["turn_id"] == accepted["turn_id"]
     with pytest.raises(ValueError, match="identity conflict"):
         host.submit(binding["binding_id"], turn_instance_id="native-fixture-1", todo_id="todo_other_work")
+    assert observed == [(True, True, True)]
     assert capture.read_bytes() == calls
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_steward_restore_failure_releases_the_reserved_turn(steward, tmp_path, monkeypatch, provider):
+    sid, _, added = prepare(steward, provider, tmp_path, monkeypatch)
+    store, runtime, _, _, binding, capture, _ = steward
+    todo = added.get("todo_id") or added["todo"]["todo_id"]
+    before = capture.read_bytes()
+    reserved = []
+
+    def unavailable(session, *, accepted_turn_id, **kwargs):
+        assert runtime.owns_turn_worker(sid, accepted_turn_id)
+        reserved.append(accepted_turn_id)
+        raise ValueError("synthetic restore failure")
+
+    monkeypatch.setattr(runtime, "_ensure_adapter_locked", unavailable)
+    with pytest.raises(ValueError, match="synthetic restore failure"):
+        StewardTurnHost(runtime).submit(binding["binding_id"], turn_instance_id="failed-restore", todo_id=todo)
+    turn_id, = reserved
+    assert store.load_turn(sid, turn_id)["status"] == "failed"
+    assert not store.load_session(sid)["active_turn_id"]
+    assert not runtime.owns_turn_worker(sid, turn_id)
+    assert not runtime._session_adapter_lock(sid).locked()
+    assert capture.read_bytes() == before
 
 
 @pytest.mark.parametrize("fault", ["revoked"])
