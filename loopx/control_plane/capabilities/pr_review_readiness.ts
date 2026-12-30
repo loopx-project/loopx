@@ -23,11 +23,14 @@ export function qualifyMergeReadiness(request: JsonObject): JsonObject {
   const threads = requireJsonObject(facts.review_threads, "review_threads");
   const wait = requireBoolean(facts.wait_for_ci, "wait_for_ci");
   const approved = review.valid === true && review.verdict === "APPROVE";
-  const fallback = request.author_owned === true && approved && review.state === "COMMENTED";
+  const reapproval = facts.review_decision === "CHANGES_REQUESTED" || facts.review_decision === "DISMISSED"
+    || review.state === "CHANGES_REQUESTED" || review.state === "DISMISSED" || review.reapproval_required === true;
+  const fallback = !reapproval && request.author_owned === true && approved && review.state === "COMMENTED";
   const blocked: string[] = [];
   if (facts.state !== "OPEN") blocked.push("pull_request_not_open");
   if (facts.is_draft) blocked.push("draft_pull_request");
   if (facts.exact_head !== expected) blocked.push("remote_head_mismatch");
+  if (reapproval) blocked.push("fresh_exact_head_approval_required");
   if (review.valid !== true) blocked.push("current_head_review_missing_or_invalid");
   else if (!approved) blocked.push("current_head_conclusion_not_approval");
   if (facts.review_decision !== "APPROVED" && !fallback) blocked.push("github_review_decision_not_approved");
@@ -69,7 +72,7 @@ export function qualifyMergeReadiness(request: JsonObject): JsonObject {
   const otherBlocker = blocked.some(reason => reason !== "current_head_review_missing_or_invalid"
     && reason !== "github_review_decision_not_approved" && reason !== "repository_merge_state_blocked");
   let next: string;
-  if (otherBlocker || facts.review_decision === "CHANGES_REQUESTED") next = "resolve_blockers";
+  if (otherBlocker) next = "resolve_blockers";
   else if (delegated === "unknown") next = "verify_existing_authorization";
   else if (delegated === "no") next = "follow_repository_policy";
   else if (needsReview) next = "self_review";
