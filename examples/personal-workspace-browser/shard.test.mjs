@@ -79,3 +79,30 @@ test("write requests and arbitrary diagnostic prose never authorize a retry", as
   await assert.rejects(fetchWorkspaceBackend(fixture.route, "http://127.0.0.1:9123"), observed => observed === error);
   assert.equal(fixture.calls.length, 1);
 });
+
+test("paired research history keeps the selected app and runs its own compiled readers once", async () => {
+  const history = scenarioCatalog.find(row => row.id === "research-history");
+  const browser = {};
+  for (const mode of [
+    {url: "http://localhost/", collectCoverage: true, pairedBundle: false},
+    {url: "http://localhost/chat/", collectCoverage: false, pairedBundle: true},
+    {url: "http://localhost/chat/", collectCoverage: false}, // standalone or release
+  ]) {
+    const visits = [];
+    const result = {coverageEntries: []};
+    const scenario = {
+      ...history,
+      async readCapturedHistory(actual) {
+        assert.equal(actual, browser);
+        visits.push("captured");
+      },
+      async readWorkspaceHistory(actual) {
+        assert.deepEqual(actual, {browser, url: mode.url, collectCoverage: mode.collectCoverage});
+        visits.push("workspace");
+        return result;
+      },
+    };
+    assert.equal(await scenario.run({browser, ...mode}), result);
+    assert.deepEqual(visits, mode.pairedBundle ? ["workspace"] : ["captured", "workspace"]);
+  }
+});

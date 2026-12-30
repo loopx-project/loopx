@@ -180,9 +180,15 @@ export function requireBackendReadback(scenario, result) {
 
 async function main() {
   const requestedScenario = process.env.LOOPX_PERSONAL_WORKSPACE_SCENARIO;
+  const shard = process.env.LOOPX_PERSONAL_WORKSPACE_SHARD;
+  // The packaged preflight also launches a source runner to test port ownership.
+  const pairedBundle = packaged && process.env.LOOPX_PERSONAL_WORKSPACE_PAIRED_BUNDLE === "1";
+  if (pairedBundle && (!shard || requestedScenario || process.env.LOOPX_RELEASE_SOURCES_FILE)) {
+    throw new Error("Paired bundle selection requires a non-release packaged shard");
+  }
   const scenarios = requestedScenario
     ? scenarioCatalog.filter((scenario) => scenario.id === requestedScenario)
-    : selectScenarioShard(scenarioCatalog, process.env.LOOPX_PERSONAL_WORKSPACE_SHARD);
+    : selectScenarioShard(scenarioCatalog, shard, {pairedBundle});
   const releaseSourcesSha256 = process.env.LOOPX_RELEASE_SOURCES_FILE
     ? createHash("sha256").update(await readFile(process.env.LOOPX_RELEASE_SOURCES_FILE)).digest("hex")
     : undefined;
@@ -212,7 +218,7 @@ async function main() {
         const scenarioBrowser = scenario.id === "workspace-locale"
           ? browser
           : { newPage: (options = {}) => browser.newPage({ locale: "zh-CN", ...options }) };
-        const result = await scenario.run({ browser: scenarioBrowser, collectCoverage, url });
+        const result = await scenario.run({ browser: scenarioBrowser, collectCoverage, url, pairedBundle });
         requireBackendReadback(scenario, result);
         coverageEntries.push(...result.coverageEntries);
         results[scenario.id] = {
@@ -233,7 +239,7 @@ async function main() {
         console.log(`scenario-end=${scenario.id} duration_ms=${Date.now() - startedAt}`);
         await writeFile(
           resolve(outputDir, "acceptance-results.json"),
-          `${JSON.stringify({ shard: process.env.LOOPX_PERSONAL_WORKSPACE_SHARD, catalog_count: scenarioCatalog.length, release_sources_sha256: releaseSourcesSha256, selected: scenarios.map(scenario => scenario.id), scenarios: results }, null, 2)}\n`,
+          `${JSON.stringify({ shard, catalog_count: scenarioCatalog.length, release_sources_sha256: releaseSourcesSha256, selected: scenarios.map(scenario => scenario.id), scenarios: results }, null, 2)}\n`,
           "utf8",
         );
       }
