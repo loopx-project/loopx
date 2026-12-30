@@ -1734,6 +1734,14 @@ def test_installed_core_backs_up_and_verifies_isolated_recovery(core_python, tmp
 def test_installed_core_recovers_confirmed_result_after_process_loss(
     core_python, tmp_path, monkeypatch, provider, lease_change,
 ):
+    _exercise_confirmed_recovery(
+        core_python, tmp_path, monkeypatch, provider, lease_change, resume_python=core_python,
+    )
+
+
+def _exercise_confirmed_recovery(
+    core_python, tmp_path, monkeypatch, provider, lease_change, *, resume_python,
+):
     workspace, runtime, registry, arguments = _prepare_task(
         tmp_path, monkeypatch, core_python, provider=provider, claim=False,
     )
@@ -1821,16 +1829,19 @@ def test_installed_core_recovers_confirmed_result_after_process_loss(
     # Supplying the original adapter cannot stand in for the missing validator.
     adapter_arg = arguments[arguments.index("--host-adapter-command-json") + 1]
     for command in (replay, [*replay, "--host-adapter-command-json", adapter_arg]):
-        missing_validator = json.loads(_run(core_python, command, workspace, expected=1).stdout)
+        missing_validator = json.loads(_run(resume_python, command, workspace, expected=1).stdout)
         assert missing_validator["status"] == "unavailable"
         assert "--validation-command-json" in missing_validator["reason"]
         assert all(value is False for value in missing_validator["effects"].values())
         assert journal_path.read_bytes() == before
-    result = json.loads(_run(core_python, resume, workspace).stdout)
-    _assert_committed(core_python, workspace, runtime, result)
+    result = json.loads(_run(resume_python, resume, workspace).stdout)
+    assert _assert_committed(resume_python, workspace, runtime, result) == journal["turn_key"]
     assert result["effects"]["host_invoked"] is False
+    # Replay from the original installation after recovery has committed.
     settled = json.loads(_run(core_python, replay, workspace).stdout)
     assert settled["replayed"] is True and all(value is False for value in settled["effects"].values())
+    assert json.loads(journal_path.read_text())["quota_spend"]["slots"] == 1
+    assert _spends(runtime) == 1
     assert (workspace / "host-invocations").read_text().splitlines() == ["called"]
     assert validator_invocations.read_text().splitlines() == ["called", "called"]
 
