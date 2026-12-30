@@ -25,7 +25,7 @@ from ..control_plane.quota.settlement import (
     SettlementIdentity, attach_settlement_progress, read_heartbeat_settlement, render_owed_host_command,
     settlement_result_payload,
 )
-from ..file_lock import LockAcquireTimeoutError
+from ..file_lock import LOCK_INCIDENT_SCHEMA_VERSION, LockAcquireTimeoutError
 from ..paths import effective_runtime_root
 
 
@@ -188,6 +188,20 @@ def _definitive_index_conflict(returncode: int, result: Mapping[str, Any], goal_
     )
 
 
+def _spend_lock_timeout(returncode: int, result: Mapping[str, Any], goal_id: str) -> bool:
+    # Only the pinned child's waiter identifies the failed operation.
+    incident = result.get("lock_timeout")
+    if not isinstance(incident, Mapping) or incident.get("schema_version") != LOCK_INCIDENT_SCHEMA_VERSION:
+        return False
+    waiter = incident.get("waiter")
+    return (
+        returncode == 1 and result.get("ok") is False and result.get("mode") == "spend-slot"
+        and result.get("goal_id") == goal_id and result.get("error_code") == LockAcquireTimeoutError.code
+        and incident.get("error_code") == LockAcquireTimeoutError.code
+        and isinstance(waiter, Mapping) and waiter.get("operation") == "quota_spend_commit"
+    )
+
+
 def settle_refreshed_turn(
     payload: dict[str, Any], *, registry_path: Path, runtime_root: Path,
     goal_id: str, agent_id: str, todo_id: str | None,
@@ -197,7 +211,7 @@ def settle_refreshed_turn(
 ) -> None:
     """Follow one owed step, then verify its exact receipts; never collect a guard.
 
-    A definitive run-index rejection allows one retry of the same owed command.
+    Share one retry across an index rejection and verified pre-debit contention.
     Ambiguous outcomes go through authoritative receipt readback.
     """
     if payload.get("ok") is not True or payload.get("dry_run"):
@@ -207,8 +221,9 @@ def settle_refreshed_turn(
     if not isinstance(owed, dict) and not settled_replay:
         return  # Missing checkpoints and typed no-spend closeout.
     identity = payload.get("settlement_identity")
-    expected = SettlementIdentity(goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
-        replan_obligation_id=replan_obligation_id, turn_instance_id=turn_instance_id).as_dict()
+    original = SettlementIdentity(goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
+        replan_obligation_id=replan_obligation_id, turn_instance_id=turn_instance_id)
+    expected = original.as_dict()
     if (not isinstance(identity, dict)
             or any(identity.get(k) != v for k, v in expected.items() if k != "schema_version")
             or isinstance(owed, dict) and (owed.get("schema_version") != "turn_settlement_owed_v0"
@@ -268,10 +283,17 @@ def settle_refreshed_turn(
             deadline = monotonic() + timeout
             returncode, spent = _run_owed_spend(argv, workspace, timeout)
             index_conflict = _definitive_index_conflict(returncode, spent, goal_id)
-            if index_conflict and (remaining := deadline - monotonic()) > 0:
-                # The CAS rejection proves the first invocation made no debit.
-                # A new invocation rereads the same Turn and can replay its receipt
-                # if another process has already settled it.
+            retry = index_conflict
+            if todo_id and _spend_lock_timeout(returncode, spent, goal_id):
+                # A timeout alone cannot rule out a partial debit. Use the
+                # native Turn's exact receipt check after all locks unwind.
+                prior = read_heartbeat_settlement(
+                    runtime_root, registry_path=registry_path, goal_ref=goal_ref,
+                    goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
+                    replan_obligation_id=replan_obligation_id, turn_instance_id=turn_instance_id,
+                )
+                retry = prior is not None and prior.pending_spend_for(original)
+            if retry and (remaining := deadline - monotonic()) > 0:
                 spent = {}
                 index_conflict = False
                 returncode, spent = _run_owed_spend(argv, workspace, remaining)

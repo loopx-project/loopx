@@ -1788,6 +1788,11 @@ def test_owed_command_checks_child_receipts_or_recovers_without_another_debit(tm
     pytest.param("file", "once", id="one-conflict-file"),
     pytest.param("sqlite", "persistent", id="persistent-conflict-sqlite"),
     pytest.param("file", "other_settles_before_readback", id="concurrent-settlement-file"),
+    pytest.param("sqlite", "lock_once", id="launch-contention-sqlite"),
+    pytest.param("file", "lock_once", id="launch-contention-file"),
+    pytest.param("file", "lock_persistent", id="persistent-lock-file"),
+    pytest.param("sqlite", "lock_other", id="unrelated-lock-sqlite"),
+    pytest.param("sqlite", "lock_paid", id="after-spend-sqlite"),
 ])
 def test_combined_settlement_recovers_only_one_rejected_index_write(
     tmp_path, monkeypatch, provider, interleaving,
@@ -1816,8 +1821,25 @@ def test_combined_settlement_recovers_only_one_rejected_index_write(
     def concurrent_child(argv, **kwargs):
         attempts.append(argv)
         original_argv = argv
-        reject = interleaving != "once" or len(attempts) == 1
-        if reject:
+        lock = interleaving.startswith("lock_")
+        reject = interleaving not in {"once", "lock_once"} or len(attempts) == 1
+        if reject and lock:
+            # Contend inside the actual child after preview, with a zero wait
+            # instead of spending five seconds at each lock boundary.
+            interleave = f"""
+from loopx.control_plane.quota import slot_accounting
+from loopx.file_lock import exclusive_file_lock
+commit = slot_accounting.record_quota_slot_spend_from_preview
+def contend(preview, status, **kwargs):
+    if {interleaving == "lock_paid"}:
+        commit(preview, status, **kwargs)
+    target = kwargs["registry_path"]
+    with exclusive_file_lock(target, operation="native_conversation_turn_launch"):
+        with exclusive_file_lock(target, operation={"other" if interleaving == "lock_other" else "quota_spend_commit"!r}, timeout_seconds=0):
+            raise AssertionError("lock not contested")
+slot_accounting.record_quota_slot_spend_from_preview = contend
+"""
+        elif reject:
             competing = [*argv[:5], *route, "quota", "spend-slot", "--execute",
                          "--source", "controller", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID]
             # Inject another real CLI debit after the original preview.
@@ -1833,13 +1855,17 @@ def commit_after_competitor(preview, status, **kwargs):
     return commit(preview, status, **kwargs)
 slot_accounting.record_quota_slot_spend_from_preview = commit_after_competitor
 """
+        if reject:
             entry = argv[3].replace("import runpy;", interleave + "\nimport runpy;", 1)
             argv = [*argv[:3], entry, *argv[4:]]
         result = subprocess.run(argv, **kwargs)
         if reject:
             failure = json.loads(result.stdout)
             assert result.returncode == 1, failure
-            assert failure["error_code"] == "index_digest_conflict" and not failure["appended"]
+            if lock:
+                assert failure["error_code"] == "lock_acquire_timeout", failure
+            else:
+                assert failure["error_code"] == "index_digest_conflict" and not failure["appended"]
         if interleaving == "other_settles_before_readback" and len(attempts) == 2:
             # The second child has definitively lost its own CAS. A separate
             # invocation now pays the same original Turn before the parent's
@@ -1860,16 +1886,28 @@ slot_accounting.record_quota_slot_spend_from_preview = commit_after_competitor
             run=concurrent_child, TimeoutExpired=subprocess.TimeoutExpired))
         rc = main([*route, *refresh])
     outcome = json.loads(stdout.getvalue())
-    assert len(attempts) == 2 and attempts[0] == attempts[1], outcome
+    expected_attempts = 1 if interleaving in {"lock_other", "lock_paid"} else 2
+    assert attempts == [attempts[0]] * expected_attempts, outcome
     assert outcome["settlement_identity"] == identity and outcome["appended"]
     assert _heartbeat_receipt_count(runtime, TURN_ID) == 1
-    expected_spends = 3 if interleaving == "other_settles_before_readback" else 2
+    expected_spends = {"lock_once": 1, "lock_paid": 1, "lock_other": 0, "lock_persistent": 0,
+                       "other_settles_before_readback": 3}.get(interleaving, 2)
     assert _spend_run_count(runtime) == expected_spends
     receipts = outcome["settlement_result"]["receipts"]
     assert all(row["effect_id"] == identity["effect_id"] for row in receipts)
-    if interleaving == "persistent":
+    if interleaving == "lock_paid":
+        assert rc == 1 and outcome["quota_spend"]["error_code"] == "lock_acquire_timeout"
+        # The index was written but the rollout receipt was not. No automatic
+        # retry: only the original receipt repair can confirm the debit.
+        owed = outcome["settlement_owed"]
+        assert owed["effect_id"] == identity["effect_id"]
+        code, repair = _run_generated_cli(owed["command"], registry_path=registry, cwd=project)
+        assert code == 0 and repair["settlement_progress"]["state"] == "settled", repair
+        assert _spend_run_count(runtime) == 1
+    elif interleaving in {"persistent", "lock_persistent", "lock_other"}:
         assert rc == 1 and outcome["settlement_progress"]["state"] == "spend_required", outcome
-        assert outcome["quota_spend"]["error_code"] == "index_digest_conflict"
+        assert outcome["quota_spend"]["error_code"] == (
+            "index_digest_conflict" if interleaving == "persistent" else "lock_acquire_timeout")
         assert [row["step_kind"] for row in receipts] == ["validation", "durable_writeback"]
         owed = outcome["settlement_owed"]
         assert owed["effect_id"] == identity["effect_id"] and owed["kind"] == "quota_spend"
