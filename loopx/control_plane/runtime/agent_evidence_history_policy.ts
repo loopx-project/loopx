@@ -124,25 +124,35 @@ function chronologyKeyOf(value: unknown): ChronologyKey {
   return { rank: 1, micros: parsed, raw };
 }
 
-function compareChronologyDesc(
-  leftRow: JsonObject,
-  rightRow: JsonObject,
+function compareChronologyKeysDesc(
+  left: ChronologyKey,
+  leftSource: string,
+  right: ChronologyKey,
+  rightSource: string,
 ): number {
-  const left = chronologyKeyOf(leftRow.recorded_at);
-  const right = chronologyKeyOf(rightRow.recorded_at);
   if (right.rank !== left.rank) return right.rank - left.rank;
   if (right.micros !== left.micros) return right.micros > left.micros ? 1 : -1;
   const rawCmp = unicodeCompare(right.raw, left.raw);
   if (rawCmp !== 0) return rawCmp;
-  return unicodeCompare(
-    String(rightRow.source ?? ""),
+  return unicodeCompare(rightSource, leftSource);
+}
+
+function compareChronologyDesc(
+  leftRow: JsonObject,
+  rightRow: JsonObject,
+): number {
+  return compareChronologyKeysDesc(
+    chronologyKeyOf(leftRow.recorded_at),
     String(leftRow.source ?? ""),
+    chronologyKeyOf(rightRow.recorded_at),
+    String(rightRow.source ?? ""),
   );
 }
 
-function isChronologyNewer(candidateTs: unknown, currentTs: unknown): boolean {
-  const candidate = chronologyKeyOf(candidateTs);
-  const current = chronologyKeyOf(currentTs);
+function isChronologyKeyNewer(
+  candidate: ChronologyKey,
+  current: ChronologyKey,
+): boolean {
   if (candidate.rank !== current.rank) return candidate.rank > current.rank;
   if (candidate.micros !== current.micros) {
     return candidate.micros > current.micros;
@@ -333,7 +343,34 @@ function runMatches(
 interface SelectedFrontierWinner {
   index: number;
   agentId: string;
-  recordedAt: unknown;
+  key: ChronologyKey;
+}
+
+function buildSortedFrontierWinners(
+  runs: JsonObject[],
+  goalId: string,
+  excludeAgentId: string | null,
+): SelectedFrontierWinner[] {
+  const latestByAgent = new Map<string, SelectedFrontierWinner>();
+  for (let index = 0; index < runs.length; index += 1) {
+    const run = runs[index];
+    const rawGoal = String(run.raw_goal_id ?? run.goal_id ?? "") || goalId;
+    if (rawGoal !== goalId) continue;
+    const otherAgent = nonEmptyString(run.other_agent_id ?? run.agent_id);
+    if (otherAgent === null || otherAgent === excludeAgentId) continue;
+    const key = chronologyKeyOf(run.generated_at);
+    const current = latestByAgent.get(otherAgent);
+    if (current === undefined || isChronologyKeyNewer(key, current.key)) {
+      latestByAgent.set(otherAgent, {
+        index,
+        agentId: otherAgent,
+        key,
+      });
+    }
+  }
+  return Array.from(latestByAgent.values()).sort((left, right) =>
+    compareChronologyKeysDesc(left.key, "run_history", right.key, "run_history"),
+  );
 }
 
 function selectOtherAgentFrontierWinners(
@@ -344,42 +381,29 @@ function selectOtherAgentFrontierWinners(
 ): SelectedFrontierWinner[] {
   const maxItems = Math.max(0, limit);
   if (maxItems === 0) return [];
-  const latestByAgent = new Map<string, SelectedFrontierWinner>();
-  for (let index = 0; index < runs.length; index += 1) {
-    const run = runs[index];
-    const rawGoal = String(run.raw_goal_id ?? run.goal_id ?? "") || goalId;
-    if (rawGoal !== goalId) continue;
-    const otherAgent = nonEmptyString(run.other_agent_id ?? run.agent_id);
-    if (otherAgent === null || otherAgent === agentId) continue;
-    const current = latestByAgent.get(otherAgent);
-    if (
-      current === undefined ||
-      isChronologyNewer(run.generated_at, current.recordedAt)
-    ) {
-      latestByAgent.set(otherAgent, {
-        index,
-        agentId: otherAgent,
-        recordedAt: run.generated_at,
-      });
-    }
-  }
-  return Array.from(latestByAgent.values())
-    .sort((left, right) =>
-      compareChronologyDesc(
-        { recorded_at: left.recordedAt as JsonObject["recorded_at"], source: "run_history" },
-        { recorded_at: right.recordedAt as JsonObject["recorded_at"], source: "run_history" },
-      ),
-    )
-    .slice(0, maxItems);
+  return buildSortedFrontierWinners(runs, goalId, agentId).slice(0, maxItems);
 }
 
-function projectOtherAgentFrontier(
-  runs: JsonObject[],
-  goalId: string,
+function selectOtherAgentFrontierFromSorted(
+  sortedWinners: readonly SelectedFrontierWinner[],
   agentId: string,
   limit: number,
+): SelectedFrontierWinner[] {
+  const maxItems = Math.max(0, limit);
+  if (maxItems === 0 || sortedWinners.length === 0) return [];
+  const selected: SelectedFrontierWinner[] = [];
+  for (const winner of sortedWinners) {
+    if (winner.agentId === agentId) continue;
+    selected.push(winner);
+    if (selected.length >= maxItems) break;
+  }
+  return selected;
+}
+
+function projectOtherAgentFrontierFromWinners(
+  runs: JsonObject[],
+  winners: readonly SelectedFrontierWinner[],
 ): JsonObject {
-  const winners = selectOtherAgentFrontierWinners(runs, goalId, agentId, limit);
   const rows = winners.map((winner) => {
     const row = safeRunHistoryRow(runs[winner.index]);
     row.agent_id = winner.agentId;
@@ -396,18 +420,25 @@ function projectOtherAgentFrontier(
 interface MatchedLedgerCandidate {
   source: "rollout_event_log" | "run_history";
   index: number;
-  recordedAt: unknown;
+  key: ChronologyKey;
   seq: number;
 }
 
-export function buildAgentScopedEvidenceLog(rawParams: JsonObject): JsonObject {
+function parseSharedEvidenceQuery(rawParams: JsonObject): {
+  safeGoalId: string;
+  safeTodoId: string | null;
+  rawSince: string | null;
+  sinceMicros: bigint | null;
+  normalizedKinds: Set<string>;
+  sortedKinds: string[];
+  maxRows: number;
+  selectOnly: boolean;
+  rolloutEvents: JsonObject[];
+  historyRuns: JsonObject[];
+} {
   const safeGoalId = nonEmptyString(rawParams.goal_id);
-  const safeAgentId = nonEmptyString(rawParams.agent_id);
   if (!safeGoalId) {
     throw new EffectRuntimeRequestError("goal_id is required");
-  }
-  if (!safeAgentId) {
-    throw new EffectRuntimeRequestError("agent_id is required");
   }
   const safeTodoId = nonEmptyString(rawParams.todo_id);
   const rawSince = nonEmptyString(rawParams.since);
@@ -427,84 +458,40 @@ export function buildAgentScopedEvidenceLog(rawParams: JsonObject): JsonObject {
   if (typeof rawLimit !== "number" || !Number.isInteger(rawLimit)) {
     throw new EffectRuntimeRequestError("limit must be an integer");
   }
-  const maxRows = Math.max(0, rawLimit);
-  const selectOnly = rawParams.select_only === true;
+  return {
+    safeGoalId,
+    safeTodoId,
+    rawSince,
+    sinceMicros,
+    normalizedKinds,
+    sortedKinds: Array.from(normalizedKinds).sort(unicodeCompare),
+    maxRows: Math.max(0, rawLimit),
+    selectOnly: rawParams.select_only === true,
+    rolloutEvents: arrayOfObjects(rawParams.rollout_events),
+    historyRuns: arrayOfObjects(rawParams.history_runs),
+  };
+}
 
-  const rolloutEvents = arrayOfObjects(rawParams.rollout_events);
-  const historyRuns = arrayOfObjects(rawParams.history_runs);
-
-  const candidates: MatchedLedgerCandidate[] = [];
-  let rolloutEventCount = 0;
-  let runHistoryRefCount = 0;
-  let seq = 0;
-
-  for (let index = 0; index < rolloutEvents.length; index += 1) {
-    const event = rolloutEvents[index];
-    if (!eventMatches(event, safeAgentId, safeTodoId, normalizedKinds, sinceMicros)) {
-      continue;
-    }
-    rolloutEventCount += 1;
-    if (maxRows > 0) {
-      candidates.push({
-        source: "rollout_event_log",
-        index,
-        recordedAt: event.recorded_at,
-        seq,
-      });
-      seq += 1;
-    }
-  }
-
-  for (let index = 0; index < historyRuns.length; index += 1) {
-    const run = historyRuns[index];
-    if (!runMatches(run, safeGoalId, safeAgentId, safeTodoId, sinceMicros)) {
-      continue;
-    }
-    runHistoryRefCount += 1;
-    if (maxRows > 0) {
-      candidates.push({
-        source: "run_history",
-        index,
-        recordedAt: run.generated_at,
-        seq,
-      });
-      seq += 1;
-    }
-  }
-
-  const matchedCount = rolloutEventCount + runHistoryRefCount;
-  const selectedCandidates =
-    maxRows === 0 || candidates.length === 0
-      ? []
-      : [...candidates]
-          .sort((left, right) => {
-            const cmp = compareChronologyDesc(
-              { recorded_at: left.recordedAt as JsonObject["recorded_at"], source: left.source },
-              { recorded_at: right.recordedAt as JsonObject["recorded_at"], source: right.source },
-            );
-            return cmp !== 0 ? cmp : left.seq - right.seq;
-          })
-          .slice(0, maxRows);
-
-  const baseEnvelope: JsonObject = {
+function buildSharedEvidenceEnvelope(options: {
+  safeGoalId: string;
+  safeTodoId: string | null;
+  since: string | null;
+  sortedKinds: readonly string[];
+  maxRows: number;
+}): JsonObject {
+  return {
     ok: true,
     schema_version: AGENT_EVIDENCE_LOG_SCHEMA_VERSION,
     mode: "thin",
-    goal_id: safeGoalId,
-    agent_id: safeAgentId,
-    todo_id: safeTodoId,
-    since: sinceMicros !== null ? rawSince : null,
-    event_kinds: Array.from(normalizedKinds).sort(unicodeCompare),
-    limit: maxRows,
-    matched_count: matchedCount,
-    ledger_count: selectedCandidates.length,
-    truncated: matchedCount > selectedCandidates.length,
+    goal_id: options.safeGoalId,
+    todo_id: options.safeTodoId,
+    since: options.since,
+    event_kinds: [...options.sortedKinds],
+    limit: options.maxRows,
     source_refs: [
       "rollout_event_log.public_safe_view",
       "compact_run_history.public_refs",
     ],
-    rollout_event_count: rolloutEventCount,
-    run_history_ref_count: runHistoryRefCount,
     boundary: {
       raw_task_text_recorded: false,
       raw_logs_recorded: false,
@@ -515,14 +502,78 @@ export function buildAgentScopedEvidenceLog(rawParams: JsonObject): JsonObject {
       other_agent_event_stream_expanded: false,
     },
   };
+}
+
+function selectLedgerCandidates(
+  candidates: MatchedLedgerCandidate[],
+  maxRows: number,
+): MatchedLedgerCandidate[] {
+  if (maxRows === 0 || candidates.length === 0) {
+    return [];
+  }
+  return candidates
+    .sort((left, right) => {
+      const cmp = compareChronologyKeysDesc(
+        left.key,
+        left.source,
+        right.key,
+        right.source,
+      );
+      return cmp !== 0 ? cmp : left.seq - right.seq;
+    })
+    .slice(0, maxRows);
+}
+
+function assembleEvidenceLogEnvelope(options: {
+  safeGoalId: string;
+  safeAgentId: string;
+  safeTodoId: string | null;
+  since: string | null;
+  sortedKinds: readonly string[];
+  maxRows: number;
+  selectOnly: boolean;
+  rolloutEventCount: number;
+  runHistoryRefCount: number;
+  candidates: MatchedLedgerCandidate[];
+  rolloutEvents: JsonObject[];
+  historyRuns: JsonObject[];
+  frontierWinners: readonly SelectedFrontierWinner[];
+}): JsonObject {
+  const {
+    safeGoalId,
+    safeAgentId,
+    safeTodoId,
+    since,
+    sortedKinds,
+    maxRows,
+    selectOnly,
+    rolloutEventCount,
+    runHistoryRefCount,
+    candidates,
+    rolloutEvents,
+    historyRuns,
+    frontierWinners,
+  } = options;
+  const matchedCount = rolloutEventCount + runHistoryRefCount;
+  const selectedCandidates = selectLedgerCandidates(candidates, maxRows);
+
+  const baseEnvelope: JsonObject = {
+    ...buildSharedEvidenceEnvelope({
+      safeGoalId,
+      safeTodoId,
+      since,
+      sortedKinds,
+      maxRows,
+    }),
+    agent_id: safeAgentId,
+    matched_count: matchedCount,
+    ledger_count: selectedCandidates.length,
+    truncated: matchedCount > selectedCandidates.length,
+    rollout_event_count: rolloutEventCount,
+    run_history_ref_count: runHistoryRefCount,
+  };
 
   if (selectOnly) {
-    const frontierWinners = selectOtherAgentFrontierWinners(
-      historyRuns,
-      safeGoalId,
-      safeAgentId,
-      3,
-    );
     return {
       ...baseEnvelope,
       selected_ledger: selectedCandidates.map((item) => ({
@@ -545,13 +596,96 @@ export function buildAgentScopedEvidenceLog(rawParams: JsonObject): JsonObject {
   return {
     ...baseEnvelope,
     ledger: ledgerRows,
-    other_agent_frontier: projectOtherAgentFrontier(
+    other_agent_frontier: projectOtherAgentFrontierFromWinners(
       historyRuns,
-      safeGoalId,
-      safeAgentId,
-      3,
+      frontierWinners,
     ),
   };
+}
+
+export function buildAgentScopedEvidenceLog(rawParams: JsonObject): JsonObject {
+  const safeAgentId = nonEmptyString(rawParams.agent_id);
+  const query = parseSharedEvidenceQuery(rawParams);
+  if (!safeAgentId) {
+    throw new EffectRuntimeRequestError("agent_id is required");
+  }
+
+  const candidates: MatchedLedgerCandidate[] = [];
+  let rolloutEventCount = 0;
+  let runHistoryRefCount = 0;
+  let seq = 0;
+
+  for (let index = 0; index < query.rolloutEvents.length; index += 1) {
+    const event = query.rolloutEvents[index];
+    if (
+      !eventMatches(
+        event,
+        safeAgentId,
+        query.safeTodoId,
+        query.normalizedKinds,
+        query.sinceMicros,
+      )
+    ) {
+      continue;
+    }
+    rolloutEventCount += 1;
+    if (query.maxRows > 0) {
+      candidates.push({
+        source: "rollout_event_log",
+        index,
+        key: chronologyKeyOf(event.recorded_at),
+        seq,
+      });
+      seq += 1;
+    }
+  }
+
+  for (let index = 0; index < query.historyRuns.length; index += 1) {
+    const run = query.historyRuns[index];
+    if (
+      !runMatches(
+        run,
+        query.safeGoalId,
+        safeAgentId,
+        query.safeTodoId,
+        query.sinceMicros,
+      )
+    ) {
+      continue;
+    }
+    runHistoryRefCount += 1;
+    if (query.maxRows > 0) {
+      candidates.push({
+        source: "run_history",
+        index,
+        key: chronologyKeyOf(run.generated_at),
+        seq,
+      });
+      seq += 1;
+    }
+  }
+
+  const frontierWinners = selectOtherAgentFrontierWinners(
+    query.historyRuns,
+    query.safeGoalId,
+    safeAgentId,
+    3,
+  );
+  return assembleEvidenceLogEnvelope({
+    safeGoalId: query.safeGoalId,
+    safeAgentId,
+    safeTodoId: query.safeTodoId,
+    since: query.sinceMicros !== null ? query.rawSince : null,
+    sortedKinds: query.sortedKinds,
+    maxRows: query.maxRows,
+    selectOnly: query.selectOnly,
+    rolloutEventCount,
+    runHistoryRefCount,
+    candidates,
+    rolloutEvents: query.rolloutEvents,
+    historyRuns: query.historyRuns,
+    frontierWinners,
+  });
 }
 
 export function buildAgentScopedEvidenceLogsBatch(
@@ -561,18 +695,179 @@ export function buildAgentScopedEvidenceLogsBatch(
   if (!Array.isArray(rawAgentIds)) {
     throw new EffectRuntimeRequestError("agent_ids must be an array");
   }
-  const logsByAgent: JsonObject = {};
+  const uniqueAgentIds: string[] = [];
+  const agentSet = new Set<string>();
   for (const rawAgentId of rawAgentIds) {
     const safeAgentId = nonEmptyString(rawAgentId);
     if (!safeAgentId) {
       throw new EffectRuntimeRequestError("agent_id is required");
     }
-    if (Object.prototype.hasOwnProperty.call(logsByAgent, safeAgentId)) {
+    if (!agentSet.has(safeAgentId)) {
+      agentSet.add(safeAgentId);
+      uniqueAgentIds.push(safeAgentId);
+    }
+  }
+  if (uniqueAgentIds.length === 0) {
+    return {};
+  }
+
+  const query = parseSharedEvidenceQuery(rawParams);
+  const since = query.sinceMicros !== null ? query.rawSince : null;
+
+  interface AgentBucket {
+    rolloutEventCount: number;
+    runHistoryRefCount: number;
+    candidates: MatchedLedgerCandidate[];
+  }
+  const buckets = new Map<string, AgentBucket>();
+  for (const agentId of uniqueAgentIds) {
+    buckets.set(agentId, {
+      rolloutEventCount: 0,
+      runHistoryRefCount: 0,
+      candidates: [],
+    });
+  }
+
+  // Single O(E) pass over rollout events, bucketed by requested agent.
+  for (let index = 0; index < query.rolloutEvents.length; index += 1) {
+    const event = query.rolloutEvents[index];
+    const rawAgent = String(event.raw_agent_id ?? event.agent_id ?? "");
+    const bucket = buckets.get(rawAgent);
+    if (bucket === undefined) continue;
+    if (query.safeTodoId !== null) {
+      const rawTodo = String(event.raw_todo_id ?? event.todo_id ?? "");
+      if (rawTodo !== query.safeTodoId) continue;
+    }
+    const normalizedKind = normalizeEventKind(event.event_kind);
+    if (query.normalizedKinds.size === 0 && normalizedKind === "evidence_log_read") {
       continue;
     }
-    logsByAgent[safeAgentId] = buildAgentScopedEvidenceLog({
-      ...rawParams,
-      agent_id: safeAgentId,
+    if (query.normalizedKinds.size > 0 && !query.normalizedKinds.has(normalizedKind)) {
+      continue;
+    }
+    const key = chronologyKeyOf(event.recorded_at);
+    if (
+      query.sinceMicros !== null &&
+      (key.rank === 0 || key.micros < query.sinceMicros)
+    ) {
+      continue;
+    }
+    bucket.rolloutEventCount += 1;
+    if (query.maxRows > 0) {
+      bucket.candidates.push({
+        source: "rollout_event_log",
+        index,
+        key,
+        seq: bucket.candidates.length,
+      });
+    }
+  }
+
+  // Single O(H) pass over history runs: aggregate latest frontier per agent
+  // AND bucket matching runs for requested agents simultaneously.
+  const latestFrontierByAgent = new Map<string, SelectedFrontierWinner>();
+  for (let index = 0; index < query.historyRuns.length; index += 1) {
+    const run = query.historyRuns[index];
+    const rawGoal = String(run.raw_goal_id ?? run.goal_id ?? "") || query.safeGoalId;
+    if (rawGoal !== query.safeGoalId) continue;
+
+    const otherAgent = nonEmptyString(run.other_agent_id ?? run.agent_id);
+    const rawAgent = String(run.raw_agent_id ?? run.agent_id ?? "");
+    const bucket = buckets.get(rawAgent);
+    if (otherAgent === null && bucket === undefined) continue;
+
+    const key = chronologyKeyOf(run.generated_at);
+    if (otherAgent !== null) {
+      const current = latestFrontierByAgent.get(otherAgent);
+      if (current === undefined || isChronologyKeyNewer(key, current.key)) {
+        latestFrontierByAgent.set(otherAgent, {
+          index,
+          agentId: otherAgent,
+          key,
+        });
+      }
+    }
+
+    if (bucket !== undefined) {
+      if (query.safeTodoId !== null && !runMentionsTodo(run, query.safeTodoId)) {
+        continue;
+      }
+      if (
+        query.sinceMicros !== null &&
+        (key.rank === 0 || key.micros < query.sinceMicros)
+      ) {
+        continue;
+      }
+      bucket.runHistoryRefCount += 1;
+      if (query.maxRows > 0) {
+        bucket.candidates.push({
+          source: "run_history",
+          index,
+          key,
+          seq: bucket.candidates.length,
+        });
+      }
+    }
+  }
+
+  // Sort shared frontier once in O(U log U); stable sort preserves Map insertion
+  // order on equal timestamps, matching per-agent filtering byte-for-byte.
+  const sortedFrontierAll = Array.from(latestFrontierByAgent.values()).sort(
+    (left, right) =>
+      compareChronologyKeysDesc(
+        left.key,
+        "run_history",
+        right.key,
+        "run_history",
+      ),
+  );
+
+  const compactBatch = rawParams.compact_batch === true && query.selectOnly;
+  const logsByAgent: JsonObject = {};
+  for (const safeAgentId of uniqueAgentIds) {
+    const bucket = buckets.get(safeAgentId)!;
+    const frontierWinners = selectOtherAgentFrontierFromSorted(
+      sortedFrontierAll,
+      safeAgentId,
+      3,
+    );
+    if (compactBatch) {
+      const matchedCount = bucket.rolloutEventCount + bucket.runHistoryRefCount;
+      const selectedCandidates = selectLedgerCandidates(
+        bucket.candidates,
+        query.maxRows,
+      );
+      logsByAgent[safeAgentId] = {
+        matched_count: matchedCount,
+        ledger_count: selectedCandidates.length,
+        truncated: matchedCount > selectedCandidates.length,
+        rollout_event_count: bucket.rolloutEventCount,
+        run_history_ref_count: bucket.runHistoryRefCount,
+        selected_ledger: selectedCandidates.map((item) => [
+          item.source === "rollout_event_log" ? 0 : 1,
+          item.index,
+        ]),
+        selected_frontier: frontierWinners.map((winner) => [
+          winner.index,
+          winner.agentId,
+        ]),
+      };
+      continue;
+    }
+    logsByAgent[safeAgentId] = assembleEvidenceLogEnvelope({
+      safeGoalId: query.safeGoalId,
+      safeAgentId,
+      safeTodoId: query.safeTodoId,
+      since,
+      sortedKinds: query.sortedKinds,
+      maxRows: query.maxRows,
+      selectOnly: query.selectOnly,
+      rolloutEventCount: bucket.rolloutEventCount,
+      runHistoryRefCount: bucket.runHistoryRefCount,
+      candidates: bucket.candidates,
+      rolloutEvents: query.rolloutEvents,
+      historyRuns: query.historyRuns,
+      frontierWinners,
     });
   }
   return logsByAgent;
@@ -624,10 +919,26 @@ export function evaluateAgentEvidenceHistoryPolicy(
     };
   }
   if (operation === "build_evidence_logs_batch") {
+    const logsByAgent = buildAgentScopedEvidenceLogsBatch(request);
+    if (request.compact_batch === true && request.select_only === true) {
+      const query = parseSharedEvidenceQuery(request);
+      return {
+        schema_version: AGENT_EVIDENCE_HISTORY_POLICY_RESULT_SCHEMA,
+        operation,
+        shared_envelope: buildSharedEvidenceEnvelope({
+          safeGoalId: query.safeGoalId,
+          safeTodoId: query.safeTodoId,
+          since: query.sinceMicros !== null ? query.rawSince : null,
+          sortedKinds: query.sortedKinds,
+          maxRows: query.maxRows,
+        }),
+        logs_by_agent: logsByAgent,
+      };
+    }
     return {
       schema_version: AGENT_EVIDENCE_HISTORY_POLICY_RESULT_SCHEMA,
       operation,
-      logs_by_agent: buildAgentScopedEvidenceLogsBatch(request),
+      logs_by_agent: logsByAgent,
     };
   }
   return {

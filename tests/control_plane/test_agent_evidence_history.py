@@ -590,3 +590,52 @@ def test_uppercase_todo_id_in_list_and_receipt_python_whitespace_parity() -> Non
     nel_receipt = evidence_log_read_receipt({**base_event, "status": "\u0085completed"})
     assert nel_receipt is not None
     assert nel_receipt["status"] == "completed"
+
+
+def test_build_agent_scoped_evidence_logs_batch_50_member_tie_and_empty_history_parity() -> None:
+    from loopx.control_plane.runtime.agent_evidence_history import (
+        build_agent_scoped_evidence_logs_batch,
+    )
+
+    agents = [f"agent-{idx:02d}" for idx in range(50)]
+    rollout_events = [
+        {
+            "event_id": f"ev-{idx:04d}",
+            "event_kind": "turn_completed",
+            "status": "completed",
+            "goal_id": "goal-50",
+            "agent_id": agents[idx % 50],
+            "recorded_at": f"2026-12-20T00:{idx // 60:02d}:{idx % 60:02d}Z",
+            "summary": f"Step {idx}",
+        }
+        for idx in range(400)
+    ]
+    history_runs = [
+        {
+            "goal_id": "goal-50",
+            "agent_id": agents[idx % 50],
+            "generated_at": f"2026-12-20T01:{(idx // 3) // 60:02d}:{(idx // 3) % 60:02d}Z",
+            "classification": f"progress-{idx}",
+            "recommended_action": f"Action {idx}",
+        }
+        for idx in range(80)
+    ]
+
+    for runs in (history_runs, []):
+        batched = build_agent_scoped_evidence_logs_batch(
+            goal_id="goal-50",
+            agent_ids=agents,
+            rollout_events=rollout_events,
+            history_runs=runs,
+            limit=6,
+        )
+        assert list(batched.keys()) == agents
+        for agent_id in agents:
+            single = build_agent_scoped_evidence_log(
+                goal_id="goal-50",
+                agent_id=agent_id,
+                rollout_events=rollout_events,
+                history_runs=runs,
+                limit=6,
+            )
+            assert batched[agent_id] == single

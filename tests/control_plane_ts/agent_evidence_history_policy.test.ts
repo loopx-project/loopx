@@ -304,3 +304,46 @@ test("uppercase Todo IDs in list fields match while structured todo_id takes pre
   )) as Record<string, unknown>;
   assert.equal((nelReceipt.receipt as Record<string, unknown>).status, "completed");
 });
+
+test("build_evidence_logs_batch shares frontier aggregation and matches per-agent output byte-for-byte with timestamp ties", () => {
+  const agents = Array.from({ length: 50 }, (_, idx) => `agent-${String(idx).padStart(2, "0")}`);
+  const rolloutEvents = Array.from({ length: 400 }, (_, idx) => ({
+    recorded_at: `2026-12-20T00:${String(Math.floor(idx / 60)).padStart(2, "0")}:${String(idx % 60).padStart(2, "0")}Z`,
+    event_id: `ev-${idx}`,
+    event_kind: "turn_completed",
+    agent_id: agents[idx % 50],
+    summary: `Step ${idx}`,
+  }));
+  // Include identical timestamps across different agents to verify stable tie order.
+  const historyRuns = Array.from({ length: 80 }, (_, idx) => ({
+    goal_id: "goal-50",
+    agent_id: agents[idx % 50],
+    generated_at: `2026-12-20T01:${String(Math.floor(Math.floor(idx / 3) / 60)).padStart(2, "0")}:${String(Math.floor(idx / 3) % 60).padStart(2, "0")}Z`,
+    classification: `progress-${idx}`,
+  }));
+
+  for (const runs of [historyRuns, []]) {
+    const batch = evaluateAgentEvidenceHistoryPolicy({
+      schema_version: AGENT_EVIDENCE_HISTORY_POLICY_REQUEST_SCHEMA,
+      operation: "build_evidence_logs_batch",
+      goal_id: "goal-50",
+      agent_ids: agents,
+      limit: 6,
+      rollout_events: rolloutEvents,
+      history_runs: runs,
+    }).logs_by_agent as Record<string, unknown>;
+
+    for (const agentId of agents) {
+      const single = evaluateAgentEvidenceHistoryPolicy({
+        schema_version: AGENT_EVIDENCE_HISTORY_POLICY_REQUEST_SCHEMA,
+        operation: "build_evidence_log",
+        goal_id: "goal-50",
+        agent_id: agentId,
+        limit: 6,
+        rollout_events: rolloutEvents,
+        history_runs: runs,
+      }).log;
+      assert.deepEqual(batch[agentId], single);
+    }
+  }
+});
