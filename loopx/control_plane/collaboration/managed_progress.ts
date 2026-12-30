@@ -193,9 +193,11 @@ export function recoverableProgress(
   const spendInterrupted = observed && preparedSpend(original);
   // After writeback the original effect owns settlement. A fresh review
   // preview cannot authorize or replace that debit.
-  const interruptedDebit = replan && lockTimeout && spendInterrupted
-    && journal.result_kind === journal.host_result_kind
-    && (preparedSpend(inspection) || awaitingScheduler(inspection));
+  const reviewWrite = replan && interrupted && contendedReviewWrite(failure) && interruptedInvocation(failure)
+    && !("agent_selection" in failure || "host_failure" in failure || "scheduler" in failure)
+    && isDeepStrictEqual(facts.receipt, {});
+  const interruptedSettlement = replan && lockTimeout && journal.result_kind === journal.host_result_kind
+    && (spendInterrupted && preparedSpend(inspection) || (spendInterrupted || reviewWrite) && awaitingScheduler(inspection));
   if (replan && validation.validator_kind !== "callback") return null;
   if (!replan && (bound?.binding_kind !== "todo" || typeof identity.todo_id !== "string"
       || !matchesOriginalTask(identity.todo_id, request, failure, prior._automatic_continuation)
@@ -240,8 +242,7 @@ export function recoverableProgress(
     const first = planned?.resume_from === "durable_writeback" && planned.retry_failed === false
       && planned.reason === "resolve_prepared_effect";
     const repeated = planned?.resume_from === "quota_spend" && planned.retry_failed === true;
-    if (!contendedReviewWrite(failure) || !interruptedInvocation(failure) || "agent_selection" in failure
-        || "host_failure" in failure || "scheduler" in failure || !isDeepStrictEqual(facts.receipt, {})
+    if (!reviewWrite
         || receipt?.status !== "failed" || receipt.result_kind !== journal.result_kind
         || !matchesReviewDebit(receipt, key, identity) || !rejectedSettlement(journal, inspection)
         || inspection.replay_legal !== true || facts.attempt !== null
@@ -250,7 +251,7 @@ export function recoverableProgress(
         || actual.host_invoked !== false || !isDeepStrictEqual(actual.completed_phases, inspection.completed_phases)
         || !matchesSpendRefusal(refusal, bound.effect_id + "#quota_spend")) return null;
   } else if (replan && interrupted) {
-    if (!interruptedDebit) {
+    if (!interruptedSettlement) {
       return currentReview && journal.result_kind === journal.host_result_kind
         && pendingReviewWrite(failure, inspection, facts, bound.effect_id) ? {retry_spend: true} : null;
     }
@@ -297,7 +298,7 @@ export function recoverableProgress(
   // Only the scheduler handoff can still be due on that original identity.
   const paidReview = replan && rejected && journal.result_kind === "replan_required" && awaitingScheduler(inspection);
   if (replan) {
-    if (!interruptedDebit && !paidReview && !recoveredConflict && !(debitRace && facts.original_receipt === true)) return null;
+    if (!interruptedSettlement && !paidReview && !recoveredConflict && !(debitRace && facts.original_receipt === true)) return null;
   } else if (!debitRace && !staleWrite && !repair && !paidCompletion && (journal.result_kind !== "validated_progress"
       || !(leaseFailure || prepared || schedulerRead || spendInterrupted
         || journal.status === "committed" && rejected && failure.result_kind === "quota_spend_failed"))) return null;

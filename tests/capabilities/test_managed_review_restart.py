@@ -222,7 +222,8 @@ def test_interrupted_review_finishes_original_write_once(steward, tmp_path, monk
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_review_write_lock_then_debit_conflict_preserves_both_failures(steward, tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("interrupt_scheduler", [False, True])
+def test_review_write_lock_then_debit_conflict_preserves_both_failures(steward, tmp_path, monkeypatch, provider, interrupt_scheduler):
     from loopx.capabilities.native_chat import managed_progress as progress
     from loopx.capabilities.native_chat.managed_route import _reviewed_work
     from loopx.cli_commands import turn_run_once
@@ -268,6 +269,28 @@ def test_review_write_lock_then_debit_conflict_preserves_both_failures(steward, 
             assert not service.admit(turn["loopx_request"], progress_settlement={**facts, **change})["resume_progress"]
         assert progress.settle_idle_progress(service, actor)
         assert load_turn_journal(path)["status"] == "failed"
+    if interrupt_scheduler:
+        from test_managed_progress_recovery import _interrupt_scheduler
+
+        _interrupt_scheduler(service, actor, monkeypatch)
+        paid = progress._settlement_facts(service, turn, original, root)
+        assert paid["inspection"]["recovery_decision"]["resume_from"] == "scheduler_apply"
+        admission = service.admit(turn["loopx_request"], progress_settlement=paid)
+        assert admission["resume_progress"] and not admission.get("retry_spend")
+        for change in (
+            {"settled": False}, {"spend_run": {}}, {"later": []},
+            {"spend_run": {**paid["spend_run"], "effect_ref": "other#quota_spend"}},
+            {"journal": {**paid["journal"], "effect_attempts": {}}},
+            {"failure": {**paid["failure"], "error_code": "unknown"}},
+            {"inspection": {**paid["inspection"], "recorded_effects": {}}},
+        ):
+            assert not service.admit(turn["loopx_request"], progress_settlement={**paid, **change})["resume_progress"]
+
+        def forbid_repeat(*args, **kwargs):
+            pytest.fail("scheduler handoff must not write or spend again")
+
+        monkeypatch.setattr(turn_run_once, "refresh_turn_candidate", forbid_repeat)
+        monkeypatch.setattr(turn_run_once, "spend_quota_slot", forbid_repeat)
     assert progress.settle_idle_progress(service, actor)
     assert not progress.settle_idle_progress(service, actor)
     saved = load_turn_journal(path)
