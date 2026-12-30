@@ -32,10 +32,14 @@ import {
 import {
   repeatedBlockedMetrics,
   type AcceptanceTreeState,
+  type AcceptanceTreeEvaluationInput,
+  AcceptanceTreeValidationError,
   type GateNode,
   type MetricNode,
   type MetricRunnerStrategy,
 } from "./acceptance_tree.ts";
+
+import {batchVerifier, requireLeafFiles, withLeafSnapshot} from "./acceptance_snapshot.ts";
 
 const MAX_CAPTURE_BYTES = 65_536;
 
@@ -183,6 +187,7 @@ export interface RunAcceptanceTreeLeavesOptions {
 }
 
 export interface ExecutedGateReceipt {
+  readonly snapshot_sha256?: string;
   readonly gate_id: string;
   readonly passed: boolean;
   readonly candidate_ref: string;
@@ -191,6 +196,7 @@ export interface ExecutedGateReceipt {
 }
 
 export interface ExecutedMetricReceipt {
+  readonly snapshot_sha256?: string;
   readonly measurement_program_digest?: string;
   readonly metric_id: string;
   readonly candidate_ref: string;
@@ -252,11 +258,13 @@ async function runSingleGateLeaf(
       : {...identity, passed: false, counterexample_ref: `missing_observed_value:${gate.id}`};
   }
 
+  await requireLeafFiles(gate, options.workspaceRoot);
   const outcome = await runBoundedArgv({
     argv: gate.check_argv,
     cwd: options.workspaceRoot,
     timeoutSeconds: gate.timeout_seconds,
   });
+  await requireLeafFiles(gate, options.workspaceRoot);
 
   if (outcome.timedOut) {
     return {
@@ -316,11 +324,13 @@ async function measureMetricOnce(
   if (!argv || argv.length === 0) {
     throw new Error(`MetricNode '${metric.id}' has no executable measure_argv`);
   }
+  await requireLeafFiles(metric, cwd);
   const outcome = await runBoundedArgv({
     argv,
     cwd,
     timeoutSeconds: metric.timeout_seconds ?? 30,
   });
+  await requireLeafFiles(metric, cwd);
   if (outcome.timedOut) {
     throw new Error(`MetricNode '${metric.id}' timed out after ${metric.timeout_seconds ?? 30}s`);
   }
@@ -492,6 +502,72 @@ async function runSingleMetricLeaf(
 export async function runAcceptanceTreeLeaves(
   options: RunAcceptanceTreeLeavesOptions,
 ): Promise<RunAcceptanceTreeLeavesResult> {
+  // A later leaf can change an earlier gate's inputs. Recheck before
+  // returning any receipts, including gates reused by a filtered metric.
+  const pinned = new Map(options.tree.gates.filter(g => g.validation_files !== undefined).map(g => [g.id, g]));
+  const used = new Set<string>();
+  for (const metric of options.tree.metrics) {
+    if (!metric.measure_argv || (options.metricIds && !options.metricIds.includes(metric.id))) continue;
+    for (const id of metric.prerequisite_gate_ids) {
+      const gate = pinned.get(id);
+      if (!gate || used.has(id)) continue;
+      used.add(id);
+      if (options.gateIds && !options.gateIds.includes(id)) {
+        if (gate.snapshot_inputs?.length) {
+          throw new AcceptanceTreeValidationError(`Include snapshot prerequisite '${id}' in this run`);
+        }
+        await requireLeafFiles(gate, options.workspaceRoot);
+      }
+    }
+  }
+  const receipts = await runSelectedLeaves(options);
+  if (pinned.size || options.tree.metrics.some(m => m.validation_files)) {
+    await requireRunFiles(options.tree, receipts, path.resolve(options.workspaceRoot),
+      options.baselineWorkspaceRoot ? path.resolve(options.baselineWorkspaceRoot) : null);
+  }
+  return receipts;
+}
+
+// Derive the covered leaves from the actual observations, not the caller's
+// execution summary. Filtered measurements can reuse a gate from a prior run.
+export async function requireRunFiles(
+  tree: AcceptanceTreeState, input: AcceptanceTreeEvaluationInput, candidate: unknown, baseline: unknown,
+) {
+  if (typeof candidate !== "string" || !path.isAbsolute(candidate)) {
+    throw new AcceptanceTreeValidationError("Missing candidate workspace for baseline verification");
+  }
+  const results = input.gate_results ?? [];
+  const byGate = new Map(results.map(r => [r.gate_id, r]));
+  if (byGate.size !== results.length) throw new AcceptanceTreeValidationError("Duplicate gate in acceptance run");
+  const gates = new Set(byGate.keys());
+  const inputs = new Map<string, string>();
+  const verify = batchVerifier(tree, candidate, inputs);
+  const snapshots = [];
+  const measured = new Map(tree.metrics.map(m => [m.id, m]));
+  for (const sample of input.metric_readings ?? []) {
+    const metric = measured.get(sample.metric_id);
+    if (!metric) continue;
+    for (const id of metric.prerequisite_gate_ids) gates.add(id);
+    let paired = null;
+    if (sample.runner_strategy === "paired_abba" && metric.validation_files) {
+      if (typeof baseline !== "string" || !path.isAbsolute(baseline)) {
+        throw new AcceptanceTreeValidationError("Missing paired baseline workspace");
+      }
+      paired = resolveDistinctBaselineWorkspaceRoot(candidate, baseline);
+    }
+    await verify(metric, paired, sample.snapshot_sha256);
+    if (sample.snapshot_sha256) snapshots.push({metric_id: metric.id, sha256: sample.snapshot_sha256});
+  }
+  for (const gate of tree.gates) {
+    if (!gates.has(gate.id)) continue;
+    const observed = byGate.get(gate.id);
+    await verify(gate, null, observed?.snapshot_sha256);
+    if (observed?.snapshot_sha256) snapshots.push({gate_id: gate.id, sha256: observed.snapshot_sha256});
+  }
+  return {snapshots, inputs: Object.fromEntries(inputs)};
+}
+
+async function runSelectedLeaves(options: RunAcceptanceTreeLeavesOptions): Promise<RunAcceptanceTreeLeavesResult> {
   const distinctBaselineCwd = resolveDistinctBaselineWorkspaceRoot(
     options.workspaceRoot,
     options.baselineWorkspaceRoot,
@@ -510,7 +586,9 @@ export async function runAcceptanceTreeLeaves(
       skippedGateIds.push(gate.id);
       continue;
     }
-    const receipt = await runSingleGateLeaf(gate, options, seals.verify(gate));
+    const validHoldout = seals.verify(gate);
+    const receipt = await withLeafSnapshot(options.tree, gate, options.workspaceRoot, null,
+      workspaceRoot => runSingleGateLeaf(gate, {...options, workspaceRoot}, validHoldout));
     if (receipt === null) {
       skippedGateIds.push(gate.id);
     } else {
@@ -542,7 +620,8 @@ export async function runAcceptanceTreeLeaves(
       }
       if (!seals.verify(metric)) throw new Error(`Invalid sealed holdout for ${metric.id}`);
     }
-    const receipt = await runSingleMetricLeaf(metric, options, distinctBaselineCwd);
+    const receipt = await withLeafSnapshot(options.tree, metric, options.workspaceRoot, distinctBaselineCwd,
+      (workspaceRoot, baseline) => runSingleMetricLeaf(metric, {...options, workspaceRoot}, baseline));
     if (receipt === null) {
       skippedMetricIds.push(metric.id);
     } else {

@@ -768,3 +768,266 @@ def test_run_tree_retries_failed_gate_before_repeating_dependent_measurement(acc
     assert repaired["milestone_status"] == "ratchet_promoted"
     assert promoted["ratchet"]["best_candidate_ref"] == "other"
     assert promoted["ratchet"]["best_value"] == 50
+
+
+@pytest.mark.parametrize("changed", ["check.py", "policy.json", "during"])
+def test_run_tree_keeps_explicit_baseline_gate_inputs_fixed(acceptance_goal, changed):
+    project, document, cli, _ = acceptance_goal
+    script = ("from pathlib import Path\nimport sys, json, runpy\n"
+              "Path('ran').write_text('checked')\n"
+              "minimum = json.loads(Path(sys.argv[2]).read_text())['minimum']\n"
+              "assert runpy.run_path('implementation.py')['score'] >= minimum\n")
+    files = {"check.py": script, "policy.json": '{"minimum": 5}'}
+    for name, value in files.items():
+        (project / name).write_text(value)
+    pins = [{"path": name, "sha256": hashlib.sha256(value.encode()).hexdigest()} for name, value in files.items()]
+    (project / "implementation.py").write_text("score = 1")
+    document.write_text(json.dumps({"objective": "Validate output against a fixed minimum.",
+        "gates": [{"id": "correct", "title": "Check score",
+                   "validation_files": pins, "check_argv": [sys.executable, "check.py", "--config", "policy.json"]}]}))
+    revision = cli("inspect")[1]["provider_revision"]
+    code, boot = cli("bootstrap-tree", "--document", str(document), "--agent-id", "agent-a",
+                     "--expected-provider-revision", revision, "--operation-id", "setup", "--execute")
+    assert code == 0, boot
+
+    def run(op, revision):
+        return cli("run-tree", "--candidate-ref", op,
+                   "--agent-id", "agent-a", "--expected-provider-revision", revision,
+                   "--operation-id", op, "--execute")
+
+    code, rejected = run("original", boot["provider_revision"])
+    assert code == 0, rejected
+    original = rejected["goal_acceptance_contract"]["acceptance_tree"]
+    assert original["gates"][0]["verdict"] == "failed"
+    (project / "ran").unlink()
+    if changed == "during":
+        (project / "implementation.py").write_text("from pathlib import Path\nPath('policy.json').write_text('{}')\nscore = 5")
+    else:
+        (project / changed).write_text("pass\n" if changed == "check.py" else '{"minimum": 0}')
+    code, drift = run("drift", rejected["provider_revision"])
+    assert code == 1, drift
+    assert "baseline" in str(drift)
+    assert (project / "ran").exists() == (changed == "during")
+    current = cli("inspect")[1]
+    assert current["provider_revision"] == rejected["provider_revision"]
+    assert current["goal_acceptance_contract"]["acceptance_tree"] == original
+    for name, value in files.items():
+        (project / name).write_text(value)
+    (project / "implementation.py").write_text("score = 5")
+    code, fixed = run("fixed", current["provider_revision"])
+    assert code == 0, fixed
+    assert fixed["goal_acceptance_contract"]["acceptance_tree"]["gates"][0]["verdict"] == "passed"
+    document.write_text(json.dumps({"update_gates": [{"id": "correct", "validation_files": []}]}))
+    code, attempted = cli("evolve-tree", "--document", str(document), "--agent-id", "agent-a",
+                          "--expected-provider-revision", fixed["provider_revision"], "--operation-id", "unpin", "--execute")
+    assert code == 0, attempted
+    held = cli("inspect")[1]["goal_acceptance_contract"]["acceptance_tree"]
+    assert held["pending_owner_gate"]["violations"][0]["code"] == "gate_check_rewritten"
+    assert held["gates"] == fixed["goal_acceptance_contract"]["acceptance_tree"]["gates"]
+    assert held["gates"][0]["validation_files"] == pins
+
+
+def test_run_tree_requires_same_measurement_files_in_both_arms(acceptance_goal):
+    project, document, cli, _ = acceptance_goal
+    baseline = project.parent / "baseline"
+    baseline.mkdir()
+    script = "from pathlib import Path\nprint(Path('scale').read_text())\n"
+    files = {"measure.py": script, "scale": "10"}
+    for root in (project, baseline):
+        for name, value in files.items():
+            (root / name).write_text(value)
+    pins = [{"path": k, "sha256": hashlib.sha256(v.encode()).hexdigest()} for k, v in files.items()]
+    document.write_text(json.dumps({"objective": "Keep the measurement method fixed.",
+        "metrics": [{"id": "speed", "metric": "latency", "unit": "ms", "higher_is_better": False,
+                     "measure_argv": [sys.executable, "measure.py"], "validation_files": pins}]}))
+    revision = cli("inspect")[1]["provider_revision"]
+    code, boot = cli("bootstrap-tree", "--document", str(document), "--agent-id", "agent-a",
+                     "--expected-provider-revision", revision, "--operation-id", "setup", "--execute")
+    assert code == 0, boot
+
+    def run(op):
+        return cli("run-tree", "--candidate-ref", op, "--baseline-cwd", str(baseline),
+                   "--agent-id", "agent-a", "--expected-provider-revision", boot["provider_revision"],
+                   "--operation-id", op, "--execute")
+
+    # Matching programs in both arms can still differ from the pinned evaluator.
+    for op, roots, name, value, reason in [
+        ("baseline", (baseline,), "scale", "20", "declared baseline"),
+        ("candidate", (project,), "measure.py", "print(1)", "measurement program differs"),
+        ("both", (project, baseline), "measure.py", "print(1)", "declared baseline"),
+    ]:
+        for root in roots:
+            (root / name).write_text(value)
+        code, drift = run(op)
+        assert code == 1, drift
+        assert reason in drift["error"], drift
+        current = cli("inspect")[1]
+        assert current["provider_revision"] == boot["provider_revision"]
+        assert current["goal_acceptance_contract"]["acceptance_tree"] == boot["goal_acceptance_contract"]["acceptance_tree"]
+        for root in roots:
+            (root / name).write_text(files[name])
+    code, accepted = run("unchanged")
+    assert code == 0, accepted
+    metric = accepted["goal_acceptance_contract"]["acceptance_tree"]["metrics"][0]
+    assert metric["validation_files"] == pins
+    assert metric["history"][-1]["candidate_ref"] == "unchanged"
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_run_tree_rechecks_files_on_provider_retry_and_preserves_replay(acceptance_goal, monkeypatch, paired):
+    from loopx.capabilities.machine_configuration.verify_tree_packs import run_goal_acceptance_tree
+    from loopx.control_plane.goals import acceptance
+
+    project, document, cli, run = acceptance_goal
+    baseline = project.parent / "baseline"
+    baseline.mkdir()
+    for root in (project, baseline):
+        (root / "policy").write_text("strict")
+    policy = (baseline if paired else project) / "policy"
+    pins = [{"path": "policy", "sha256": hashlib.sha256(b"strict").hexdigest()}]
+    value = "Path('output').read_text()" if paired else "1"
+    argv = [sys.executable, "-c", f"from pathlib import Path; assert Path('policy').read_text() == 'strict'; print({value})"]
+    gate = {"id": "check", "title": "Check", "validation_files": pins, "check_argv": argv}
+    metric = {"id": "time", "metric": "time", "higher_is_better": False, "unit": "ms",
+              "validation_files": pins, "measure_argv": argv}
+    if paired:
+        # Same relative path, deliberately distinct candidate and baseline versions.
+        (project / "output").write_text("1")
+        (baseline / "output").write_text("3")
+        gate["snapshot_inputs"] = metric["snapshot_inputs"] = ["output"]
+    document.write_text(json.dumps({"objective": "Check the policy.", "gates": [gate],
+                                    "metrics": [metric] if paired else []}))
+    code, boot = cli("bootstrap-tree", "--document", str(document), "--agent-id", "agent-a",
+                     "--expected-provider-revision", cli("inspect")[1]["provider_revision"],
+                     "--operation-id", "start", "--execute")
+    assert code == 0, boot
+    commit = acceptance.mutate_goal_acceptance_tree
+    attempts = []
+
+    def interleave(**kwargs):
+        assert kwargs["tree_operation"] == "run_commit"
+        assert kwargs["document"]["gate_results"][0]["passed"] is True
+        if paired:
+            assert kwargs["document"]["metric_readings"][0]["runner_strategy"] == "paired_abba"
+        attempts.append(kwargs)
+        if len(attempts) == 1:
+            code, peer = run("todo", "add", "--goal-id", "goal-acceptance", "--role", "agent",
+                             "--text", "Unrelated revision")
+            assert code == 0, peer
+        elif len(attempts) == 2:
+            policy.write_text("changed")
+        return commit(**kwargs)
+
+    monkeypatch.setattr(acceptance, "mutate_goal_acceptance_tree", interleave)
+    with pytest.raises(acceptance.GoalAcceptanceRejected) as rejected:
+        run_goal_acceptance_tree(registry_path=project.parent / "registry.json",
+            runtime_root=project.parent / "runtime", goal_id="goal-acceptance", agent_id="agent-a",
+            options={"baseline_workspace_root": str(baseline)} if paired else {},
+            operation_id="sample", expected_provider_revision=boot["provider_revision"])
+    assert "declared baseline" in rejected.value.payload["error_detail"]
+    assert len(attempts) == 2
+    current = cli("inspect")[1]
+    assert current["provider_revision"] == attempts[1]["expected_provider_revision"]
+    assert current["goal_acceptance_contract"]["acceptance_tree"] == boot["goal_acceptance_contract"]["acceptance_tree"]
+    policy.write_text("strict")
+    if paired:
+        for root, original in ((project, "1"), (baseline, "3")):
+            (root / "output").write_text("2")
+            with pytest.raises(acceptance.GoalAcceptanceRejected) as changed:
+                commit(**attempts[1])
+            assert "snapshot" in changed.value.payload["error_detail"]
+            (root / "output").write_text(original)
+    applied = commit(**attempts[1])
+    policy.write_text("later")
+    replay = commit(**attempts[1])
+    assert replay["status"] == "replayed"
+    assert cli("inspect")[1]["provider_revision"] == applied["provider_revision"]
+    receipt = replay["tree_execution_receipt"]
+    assert receipt == applied["tree_execution_receipt"]
+    if paired:
+        tree = boot["goal_acceptance_contract"]["acceptance_tree"]
+        assert (receipt["source_tree_digest"], receipt["source_tree_revision"]) == (tree["digest"], tree["revision"])
+        assert receipt["input_snapshots"] == [
+            {"metric_id": "time", "sha256": attempts[1]["document"]["metric_readings"][0]["snapshot_sha256"]},
+            {"gate_id": "check", "sha256": attempts[1]["document"]["gate_results"][0]["snapshot_sha256"]}]
+        assert str(project) not in json.dumps(receipt)
+    else:
+        assert "input_snapshots" not in receipt
+
+
+def test_run_tree_snapshot_metric_needs_current_gate_for_reused_candidate(acceptance_goal):
+    project, document, cli, _ = acceptance_goal
+    output = project / "output"
+    output.write_text("correct 10")
+    script = "from pathlib import Path\nprint(Path('output').read_text().split()[1])\n"
+    (project / "measure.py").write_text(script)
+    check = "from pathlib import Path; assert Path('output').read_text().split()[0] == 'correct'"
+    gate = {"id": "correct", "title": "Check output", "check_argv": [sys.executable, "-c", check]}
+    metric = {"id": "speed", "metric": "latency", "unit": "ms", "higher_is_better": False,
+              "validation_files": [{"path": "measure.py", "sha256": hashlib.sha256(script.encode()).hexdigest()}],
+              "measure_argv": [sys.executable, "measure.py"], "snapshot_inputs": ["output"]}
+
+    def apply(op, **options):
+        document.write_text(json.dumps(options))
+        code, result = cli("bootstrap-tree" if op == "create" else "run-tree",
+            "--document", str(document), "--agent-id", "agent-a", "--operation-id", op,
+            "--expected-provider-revision", cli("inspect")[1]["provider_revision"], "--execute")
+        assert code == 0, result
+        return result["goal_acceptance_contract"]["acceptance_tree"]["metrics"][0]
+
+    apply("create", objective="Keep correct output fast", gates=[gate], metrics=[metric])
+    first = apply("original", candidate_ref="worktree")
+    assert first["ratchet"]["best_value"] == 10
+    output.write_text("wrong 1")
+    stale = apply("filtered", candidate_ref="worktree", gate_ids=[], metric_ids=["speed"])
+    assert stale["ratchet"]["best_value"] == 10
+    assert stale["history"][-1]["status"] == "diagnostic_only"
+    assert stale["history"][-1]["failing_gate_ids"] == ["correct"]
+    output.write_text("correct 2")
+    repaired = apply("fresh", candidate_ref="worktree")
+    assert repaired["ratchet"]["best_value"] == 2
+
+
+def test_snapshot_checkpoint_identity_follows_content_not_workspace_name(acceptance_goal):
+    project, document, cli, _ = acceptance_goal
+    output = project / "output"
+    script = "from pathlib import Path\nprint(Path('output').read_text())\n"
+    (project / "measure.py").write_text(script)
+    files = {"validation_files": [{"path": "measure.py", "sha256": hashlib.sha256(script.encode()).hexdigest()}],
+             "snapshot_inputs": ["output"]}
+    gate = {"id": "correct", "title": "Correct", **files,
+            "check_argv": [sys.executable, "-c", "from pathlib import Path; assert int(Path('output').read_text()) > 0"]}
+    metric = {"id": "speed", "metric": "latency", "unit": "ms", "higher_is_better": False,
+              **files, "measure_argv": [sys.executable, "measure.py"]}
+
+    def submit(op, verb="run-tree", **options):
+        document.write_text(json.dumps(options))
+        return cli(verb, "--document", str(document), "--agent-id", "agent-a", "--operation-id", op,
+                   "--expected-provider-revision", cli("inspect")[1]["provider_revision"], "--execute")
+
+    def run(op, value):
+        output.write_text(str(value))
+        code, result = submit(op, candidate_ref="worktree")
+        assert code == 0, result
+        tree = result["goal_acceptance_contract"]["acceptance_tree"]
+        receipt = result["tree_execution_receipt"]
+        assert receipt["candidate_ref"] == "worktree"
+        assert receipt["snapshot_candidate_ref"] == tree["metrics"][0]["history"][-1]["candidate_ref"]
+        assert receipt["snapshot_candidate_ref"] in tree["gates"][0]["verified_candidate_refs"]
+        return tree
+
+    assert submit("create", "bootstrap-tree", objective="Keep correct output fast", gates=[gate], metrics=[metric])[0] == 0
+    first = run("first", 10)
+    best = first["metrics"][0]["ratchet"]["best_candidate_ref"]
+    before = cli("inspect")[1]["provider_revision"]
+    passes = {"gate_results": [{"gate_id": "correct", "passed": True}]}
+    score = {"metric_readings": [{"metric_id": "speed", "candidate_ref": "worktree", "value": 1}]}
+    for index, payload in enumerate([passes, score, {**passes, **score}]):
+        code, refused = submit(f"manual-{index}", "evaluate-tree", candidate_ref="worktree", **payload)
+        assert code == 1 and "run-tree" in json.dumps(refused)
+        assert cli("inspect")[1]["provider_revision"] == before
+    slower = run("slower", 20)
+    assert slower["metrics"][0]["ratchet"]["best_value"] == 10
+    assert slower["metrics"][0]["history"][-1]["candidate_ref"] != best
+    restored = run("restored", 10)
+    assert restored["metrics"][0]["history"][-1]["candidate_ref"] == best

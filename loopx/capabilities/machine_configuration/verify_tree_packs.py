@@ -1199,6 +1199,7 @@ def run_goal_acceptance_tree(
                 agent_id=agent_id,
                 tree_operation="run_commit",
                 document=commit_doc,
+                run_workspaces={"candidate": str(workspace_root), "baseline": baseline_workspace_root},
                 expected_provider_revision=commit_revision,
                 operation_id=operation_id,
                 execute=True,

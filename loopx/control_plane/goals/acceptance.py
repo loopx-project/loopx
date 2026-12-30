@@ -325,6 +325,7 @@ def mutate_goal_acceptance_tree(
     *, registry_path: Path, goal_id: str, tree_operation: str, expected_provider_revision: str,
     document: PayloadView | None = None, runtime_root: str | None = None,
     agent_id: str | None = None, operation_id: str | None = None, execute: bool = False,
+    run_workspaces: PayloadView | None = None,
 ) -> Payload:
     """Delegate Goal AcceptanceTree mutations to the TypeScript authority."""
     _, goal, route = _routing(registry_path, goal_id, runtime_root, agent_id)
@@ -337,6 +338,8 @@ def mutate_goal_acceptance_tree(
         "tree_operation": tree_operation, "document": dict(document) if document is not None else {},
         "dry_run": not execute, "operation_id": operation_id or f"goal-acceptance-tree:{tree_operation}:{uuid4().hex}",
     }
+    if run_workspaces is not None:
+        request["run_workspaces"] = dict(run_workspaces)
     raw_objective = goal.get("objective") or goal.get("goal_objective") or goal.get("display_name")
     if isinstance(raw_objective, str) and raw_objective.strip():
         request["source_objective"] = raw_objective.strip()

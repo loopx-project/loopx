@@ -474,6 +474,49 @@ to that criterion, using a delivery-workspace-relative path. The host checks the
 declared file bytes before and after the real run to detect changes. This bounded
 check does not prove all transitive imports or interpreter/external-tool identity.
 
+In `bootstrap-tree`, put `validation_files` next to a gate's `check_argv` or a
+metric's `measure_argv`. List each fixed script and policy file separately. Leave candidate
+code and outputs out of the array. `run-tree` compares those bytes before and
+after the check and again before returning the batch, including prerequisites of
+filtered metrics. A mismatch aborts the run without publishing its results.
+For paired measurements, the same metric files must match in both workspaces
+before and after each respective sample and at batch return. Under the Goal
+writer lock, each new commit attempt rechecks the files used by the results,
+including after a provider conflict. Replaying an existing receipt does not
+repeat the check. The lock does not freeze external files between the final
+read and the storage write. Pin edits and
+replacement of a pinned draft metric require Owner Gate review. Existing
+unpinned leaves stay unpinned. A temporary change restored between reads or an unlisted import is
+outside this check.
+
+Use `run-tree` for pinned gates, pinned metrics and metrics depending on pinned
+gates. Manual observations cannot replace these checks. Bind an external pack
+to a separate gate. For snapshot runs, the execution receipt records the supplied
+name and `snapshot_candidate_ref`. Gate evidence and metric history use this
+opaque reference, derived from the name and the declared input versions covered
+by this batch on each workspace arm. A different filtered input set can produce
+a different reference. Repeating the same inputs under a new tree revision
+preserves the reference, while the execution receipt remains revision-specific.
+
+For a self-contained check, add `"snapshot_inputs": ["result.json"]` alongside
+`validation_files`. The runner copies the pins and up to 16 separate input files
+into a fresh directory per leaf and workspace, marks the copies read-only and
+runs the command there. Use relative paths. Paired samples reuse their arm's
+copy. If two leaves use the same declared path in one workspace, their file
+digests must agree. Candidate and baseline versions may differ for the same
+input path. A filtered run must include any snapshot prerequisite gate.
+If either the gate or metric uses snapshot inputs, promotion requires a pass
+for that gate and candidate in this evaluation batch. A snapshot measurement
+that skips a regular prerequisite is diagnostic only, even when a prior run
+passed under the same candidate name. Rerun the metric with its gates to
+qualify the result. Ordinary dependencies retain their existing behavior. Removing or
+changing the input list requires owner review. The receipt retains the source
+tree revision and digest plus a content digest per leaf covering both arms.
+Input bytes and local roots are omitted. Temporary copies are removed after
+execution. This isolates ordinary edits to the original files, assuming trusted
+commands. It does not isolate absolute paths, imports or external state, or
+make independent file reads a simultaneous filesystem snapshot.
+
 Configure without `--agent-id`: registered Agent-role invocations can inspect
 and verify, but cannot configure or remove command checks. **This is a trusted
 local invocation role, not an authentication boundary.** The CLI relies on
@@ -803,6 +846,30 @@ status 同时在独立的 `run_history.goals[].artifact_lifecycle` 和 Markdown 
 `"validation_files": [{"path": "verify.py", "sha256": "<64-hex-digest>"}]`，
 路径相对于交付工作区。host 在真实运行前后检查声明文件的字节以发现变更；
 这项有界检查不证明全部传递导入或解释器/外部工具身份。
+
+在 `bootstrap-tree` 中，将 `validation_files` 与门禁的 `check_argv` 或指标的 `measure_argv` 并列声明。
+逐一列出需固定的检查脚本和策略文件，保留候选代码和产物的可变性。`run-tree` 在检查前后
+及批次返回前核对文件，也覆盖筛选后执行的指标所依赖的门禁。文件不一致时终止本次运行并
+保留原结果。双工作区测量使用同一份指标文件清单，每次采样前后核对对应工作区，批次返回前复核两边。
+每次新提交都会在 Goal 写锁内复核结果所依赖的文件，版本冲突后重试也一样。已提交回执的重放不再读取文件。
+写锁无法阻止外部进程在最后读取和存储写入之间修改文件。
+Agent 变更文件清单或替换已固定的草稿指标需经 Owner Gate 审核。未声明的旧节点不会自动启用。
+两次读取之间短暂修改后又恢复的内容和未声明的依赖不在验证范围内。
+
+固定验证文件的门禁、指标以及依赖此类门禁的指标必须通过 `run-tree` 运行，手工观测无法替代。
+外部验证包请绑定独立门禁。快照执行回执同时记录原候选名和 `snapshot_candidate_ref`。
+门禁证据和指标历史使用后者，它由候选名和本批次各工作区覆盖的声明输入版本共同确定。
+筛选改变输入集合时，引用可能改变。同名候选以相同输入跨修订复测时引用不变，执行回执仍绑定具体修订。
+
+对于可独立执行的检查，可在 `validation_files` 旁添加 `"snapshot_inputs": ["result.json"]`。
+每个检查项在每个工作区单独复制固定文件和最多 16 个额外输入，副本设为只读。命令在临时目录中
+使用相对路径运行，配对测量的各轮复用对应副本，结束后清理。同一工作区内多个检查项引用同一路径时，文件摘要必须一致。
+候选与基线的同名输入允许不同。筛选指标时须同时运行其依赖的快照门禁。
+只要门禁或指标一方启用快照，晋升就要求同一候选在本批次通过对应门禁。快照指标跳过普通前置门禁时，
+即使同名候选在上轮通过，测量也仅用于诊断。将指标与所需门禁一起重跑即可重新评定。普通依赖沿用原有规则。
+移除或修改输入清单需经所有者审核。回执记录源树版本、摘要和各检查项覆盖两侧输入的内容摘要，
+不保存输入内容或本地根路径。这里假定命令可信，隔离原文件的普通变更。绝对路径、外部导入和外部
+状态不受隔离，多个文件的读取也不保证发生在同一时刻。
 
 所有者使用 `goal-acceptance configure --goal-id example-goal --document acceptance.json
 --expected-provider-revision '<provider_revision>'` 预览，再加 `--execute` 保存配置；
