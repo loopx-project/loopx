@@ -631,6 +631,14 @@ def handle_pr_review_command(
             {"review_order": explicit_review_order} if explicit_review_order is not None else
             {"review_priority": explicit_review_priority} if explicit_review_priority is not None else
             {"review_order": review_configuration["review_order"]}})["review_order"]
+        # Named inspections are independent of queue assignment. An all-state
+        # scan still includes merged audits from both lanes.
+        open_lane = None if target_exact_heads else review_configuration.get("open_risk_lane")
+        risk_lane = getattr(args, "risk_lane", None)
+        if open_lane and resolved_state_filter == "open":
+            if risk_lane not in (None, "all", open_lane):
+                raise ValueError("requested --risk-lane conflicts with this Agent's open PR assignment")
+            risk_lane, open_lane = open_lane, None
         previous_observation = None
         checkpoint_digest = None
         if args.observation_state_file:
@@ -787,7 +795,7 @@ def handle_pr_review_command(
                 if isinstance(prev_autonomous, dict)
                 else None
             )
-            requested_risk_lane_raw = str(getattr(args, "risk_lane", None) or "").strip().lower()
+            requested_risk_lane_raw = str(risk_lane or "").strip().lower()
             requested_risk_lane = (
                 requested_risk_lane_raw
                 if requested_risk_lane_raw in {"fast_lane", "slow_lane"}
@@ -820,7 +828,7 @@ def handle_pr_review_command(
             wait_for_ci=wait_for_ci,
             readiness_observations=readiness_observations,
             reviewer_model_family=reviewer_model_family or getattr(args, "reviewer_model_family", None),
-            risk_lane_filter=getattr(args, "risk_lane", None),
+            risk_lane_filter=risk_lane, open_risk_lane=open_lane,
             anti_entropy_review=effective_anti_entropy_review,
             repositories=active_repositories,
             private_verify_tree_mount=mount_status,
@@ -855,7 +863,7 @@ def handle_pr_review_command(
                 authenticated_developer_login=reviewer_login,
                 review_priority=resolved_review_priority,
                 review_order=selected_order,
-                risk_lane=getattr(args, "risk_lane", None),
+                risk_lane=risk_lane,
                 owner_logins=payload["scheduling_policy"].get("owner_logins", []),
                 repositories=active_repositories,
             )
