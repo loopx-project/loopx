@@ -144,6 +144,20 @@ class ChatMonitorActionMixin:
                         text=_monitor_text(parameters),
                         monitor_metadata=base_metadata,
                     )
+            # Scope follows the existing monitor when the edit leaves its routing
+            # key alone. Provider update receipts need not contain the Todo body.
+            # Do not turn this lookup into a metadata mutation on a leased Todo.
+            target_key = str(parameters.get("target_key") or "").strip()
+            implicit_key = parameters.get("signal_scope") is not None and not target_key
+            if implicit_key:
+                todo = list_goal_todos(
+                    **source.writer_scope(), goal_id=goal_id, role="agent", todo_id=str(parameters["todo_id"]),
+                ).get("todo")
+                if (not isinstance(todo, Mapping) or todo.get("todo_id") != parameters["todo_id"]
+                        or todo.get("task_class") != "continuous_monitor"
+                        or not isinstance(todo.get("target_key"), str) or not todo["target_key"].strip()):
+                    raise ValueError("signal_scope update requires an existing monitor target_key")
+                target_key = todo["target_key"].strip()
             result = update_goal_todo(**kwargs)
             if not dry_run and parameters.get("signal_scope") is not None:
                 from ..capabilities.native_chat.steward_monitor import (
@@ -157,11 +171,6 @@ class ChatMonitorActionMixin:
                 requested_scope = normalize_steward_monitor_scope(dict(raw_signal_scope))
                 if requested_scope is None:
                     raise ValueError("signal_scope cannot be empty")
-                target_key = str(
-                    parameters.get("target_key") or (result.get("todo") or {}).get("target_key") or ""
-                ).strip()
-                if not target_key:
-                    raise ValueError("signal_scope update requires target_key")
                 todo_id = str(result.get("todo_id") or parameters.get("todo_id") or "").strip()
                 commit_revision = result.get("provider_revision")
                 commit_cursor = result.get("cursor")
@@ -171,7 +180,7 @@ class ChatMonitorActionMixin:
                     if isinstance(raw_original, Mapping) and isinstance(raw_original.get("operation_id"), str)
                     else (result.get("operation_id") if isinstance(result.get("operation_id"), str) else None)
                 )
-                require_commit_witness = result.get("status") in {"replayed", "recovered"}
+                require_commit_witness = implicit_key or result.get("status") in {"replayed", "recovered"}
                 commit_state = "unavailable"
 
                 def _should_write_update_scope(_current: dict[str, object] | None) -> bool:
