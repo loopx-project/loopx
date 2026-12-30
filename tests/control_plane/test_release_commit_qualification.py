@@ -861,13 +861,18 @@ def test_release_reuses_only_verified_unchanged_inputs(tmp_path: Path) -> None:
 def test_release_rechecks_only_affected_partitions(tmp_path: Path) -> None:
     from scripts.qualify_release_commit import main
 
-    repo = _clean_release_repo(tmp_path, {
-        f"test_{i}.py": f"def test_{i}(): pass\n" for i in range(8)
-    })
+    cases = {f"test_{i}.py": f"def test_{i}(): pass\n" for i in range(8)}
+    # The producer still passes when its helper breaks a different shard.
+    cases["test_1.py"] += "def value(): return 1\n"
+    cases["test_4.py"] += "from test_1 import value as shared\n"
+    cases["test_7.py"] = "def test_7():\n    from test_4 import shared\n    assert shared() == 1\n"
+    cases["conftest.py"] = "def shared_input():\n    import test_3\n    return test_3\n"
+    repo = _clean_release_repo(tmp_path, cases)
     out = tmp_path / "results"
     args = ["--repo-root", str(repo), "--output-dir", str(out), "--shards", "4"]
-    def run():
-        assert main(args) == 0
+
+    def run(expected_exit=0):
+        assert main(args) == expected_exit
         return json.loads((out / "pytest-shards-process-summary.json").read_text())["shards"]
 
     before = run()
@@ -881,6 +886,16 @@ def test_release_rechecks_only_affected_partitions(tmp_path: Path) -> None:
     (repo / "tests/test_0.py").write_text("def test_0(): assert False\n", encoding="utf-8")
     _git(repo, "commit", "-am", "regression")
     assert main(args) == 1
+    (repo / "tests/test_0.py").write_text(cases["test_0.py"], encoding="utf-8")
+    (repo / "tests/test_1.py").write_text(cases["test_1.py"].replace("return 1", "return 2"))
+    _git(repo, "commit", "-am", "fix local failure but break a shared helper")
+    failed = run(expected_exit=1)
+    assert {n for row in failed if row["resumed"] for n in row["partition"]["completed"]} == {2, 3}
+    assert json.loads((out / "receipt-pytest.json").read_bytes())["summary"]["failed_count"] == 1
+    (repo / "tests/test_1.py").write_text(cases["test_1.py"], encoding="utf-8")
+    (repo / "tests/test_3.py").write_text("def test_3(): assert True\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "change a conftest input")
+    assert not any(row["resumed"] for row in run())
     (repo / "tests/test_0.py").write_text("def test_renamed(): pass\n", encoding="utf-8")
     _git(repo, "commit", "-am", "changed collection")
     assert not any(row["resumed"] for row in run())
