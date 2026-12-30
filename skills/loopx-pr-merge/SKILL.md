@@ -203,8 +203,10 @@ The existing benchmark exceptions retain these boundaries:
 
 Before any non-trivial self-merge, resolve and verify `PR_BASE_REF` against the
 current PR's actual target branch and run
-`PR_BASE_REF=$(reviewed_pr_base "${PR_URL:?set the reviewed PR URL}") && uv run --extra test loopx canary premerge --from-git-diff --git-diff-base "$PR_BASE_REF" --self-merge-authorization "$VALUE"`
-or equivalent risk-based validation. The PR comment names changed surfaces,
+`PR_BASE_REF=$(reviewed_pr_base "${PR_URL:?set the reviewed PR URL}") && env -u PYTHONPATH uv run --extra test loopx canary premerge --from-git-diff --git-diff-base "$PR_BASE_REF" --self-merge-authorization "$VALUE"`
+or equivalent risk-based validation. Clear inherited `PYTHONPATH` for this
+command so the checkout selects the checks even when another release is on
+the caller's import path. The PR comment names changed surfaces,
 checks, failures/skips, manual holds and why coverage is sufficient. One
 hand-picked smoke is insufficient for runtime, quota/status, scheduler, todo,
 install, dashboard, benchmark-boundary or public/private evidence changes.
