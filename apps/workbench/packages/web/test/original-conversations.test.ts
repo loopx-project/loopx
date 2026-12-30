@@ -1957,6 +1957,45 @@ test('an isolated link cannot hide a verified original from another Goal instanc
   }
 });
 
+for (const enabled of [false, true]) {
+  test(`a late receiver lookup preserves the latest auto-continue change to ${enabled}`, async ctx => {
+    const React = await import('react');
+    const { act, create } = await import('react-test-renderer');
+    const { useManagedSidebar, verifiedSidebarReceiver } = await import('../src/loopx/use-managed-sidebar');
+    const { goals } = parseLoopxStatus({ run_history: { goals: [
+      { id: 'goal', coordination: { registered_agents: ['writer'] } },
+    ] } });
+    const threads = [{ loopx: {
+      goalId: 'goal', goalInstanceId: 'lifetime', managedAgentId: 'writer',
+      managedLaunch: { sessionId: 'second', confirmed: true },
+    } }] as unknown as Parameters<typeof useManagedSidebar>[2];
+    let release!: () => void;
+    ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+      if (!url.includes('session_id=')) return Response.json({ ...directory, sessions: [] });
+      await new Promise<void>(resolve => { release = resolve; });
+      return Response.json({ ...directory, sessions: [{ ...session, continue_goal: !enabled }] });
+    });
+    let state!: ReturnType<typeof useManagedSidebar>;
+    function List() {
+      state = useManagedSidebar('owner', goals, threads);
+      return null;
+    }
+    let ui!: ReturnType<typeof create>;
+    await act(async () => { ui = create(React.createElement(List)); });
+    ctx.after(() => act(() => ui.unmount()));
+    const receiver = () => verifiedSidebarReceiver(threads[0]!, state.managedSessions);
+    await act(async () => {
+      state.observe!({ ...target, activeTurnId: null, continueGoal: !enabled });
+      state.observe!({ ...target, activeTurnId: null, continueGoal: enabled });
+      state.observe!({ ...target, instance: 'retired', activeTurnId: 'unrelated', continueGoal: !enabled });
+    });
+    assert.equal(receiver(), undefined, 'activity alone cannot verify a receiver');
+    await act(async () => release());
+    assert.equal(receiver()?.continueGoal, enabled);
+    assert.equal(receiver()?.activeTurnId, null);
+  });
+}
+
 test('a binding moves one verified row without refetching or reviving stale activity', async ctx => {
   const React = await import('react');
   const { act, create } = await import('react-test-renderer');
@@ -2005,6 +2044,10 @@ test('a binding moves one verified row without refetching or reviving stale acti
   const next = goals.slice();
   await act(async () => ui.update(render(true, next)));
   await act(async () => observe({ ...target, activeTurnId: null, continueGoal: false }));
+  // A different receiver must not displace the stop while the page is in flight.
+  for (const other of [{ instance: 'retired' }, { agentId: 'editor' }, { goalId: 'another' }, { sessionId: 'first' }]) {
+    await act(async () => observe({ ...target, ...other, activeTurnId: 'unrelated', continueGoal: true }));
+  }
   await act(async () => late());
   assert.equal(boundRow()?.activeTurnId, null);
   assert.equal(boundRow()?.continueGoal, false);

@@ -71,6 +71,11 @@ export function stabilizeSidebarGoals<T extends LoopxGoal>(
   return { key, goals: next };
 }
 
+// The same session ID may be observed under a different Goal lifetime during a refresh.
+function activityKey({ goalId, instance, agentId, sessionId }: Activity): string {
+  return JSON.stringify([goalId, instance, agentId, sessionId]);
+}
+
 function withActivity(row: SidebarOriginal, update?: Activity) {
   if (!update || row.sessionId !== update.sessionId || row.goalId !== update.goalId
     || row.agentId !== update.agentId || row.instance !== update.instance
@@ -102,7 +107,7 @@ export function useManagedSidebar(token: string | undefined, goals: readonly Loo
   // must not restore a setting the owner just disabled or a turn that ended.
   const pendingReads = useRef<{ token: string; updates: Map<string, Activity> } | null>(null);
   const observe = useCallback((activity: Activity) => {
-    if (pendingReads.current?.token === token) pendingReads.current?.updates.set(activity.sessionId, activity);
+    if (pendingReads.current?.token === token) pendingReads.current?.updates.set(activityKey(activity), activity);
     setSnapshot(previous => {
       if (!previous || previous.token !== token) return previous;
       const group = previous.rows.get(activity.goalId);
@@ -124,7 +129,7 @@ export function useManagedSidebar(token: string | undefined, goals: readonly Loo
     function publish(goalId: string, incoming: SidebarOriginal[]) {
       if (signal.aborted) return;
       verified.set(goalId, incoming);
-      const group = incoming.map(row => withActivity(row, updates.get(row.sessionId)));
+      const group = incoming.map(row => withActivity(row, updates.get(activityKey(row))));
       setSnapshot(previous => {
         const rows = new Map(previous && previous.token === token ? previous.rows : []);
         if (group.length) rows.set(goalId, group);
