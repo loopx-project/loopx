@@ -3,6 +3,7 @@
 import {createHash} from "node:crypto";
 import {isDeepStrictEqual} from "node:util";
 import {settlementIdentity, settlementIdentityFromPlan} from "../effect_program.ts";
+import {EffectRuntimeLockTimeoutError} from "../effect_runtime_errors.ts";
 import type {JsonObject} from "../runtime_decode.ts";
 import {jsonObject} from "../runtime_decode.ts";
 import {parseIsoTimestamp} from "../runtime_timestamp.ts";
@@ -184,14 +185,25 @@ export function recoverableProgress(
   const original = jsonObject(failure.journal_observation);
   const observed = original?.scope === "original_turn" && original.status === "observed";
   const interrupted = observed && failure.status === undefined && failure.result_kind === undefined;
-  const lockTimeout = interrupted && failure.error_code === "lock_acquire_timeout";
+  const spendInterrupted = observed && preparedSpend(original);
+  // File and Effect locks can interrupt the same prepared debit. Never
+  // generalize a runtime timeout to permission to start work or write again.
+  const runtimeLock = failure.error_code === EffectRuntimeLockTimeoutError.code;
+  const lockTimeout = interrupted && (failure.error_code === "lock_acquire_timeout" || runtimeLock);
   const interruptedWrite = interrupted && preparedWriteback(original);
   // A transport interruption does not say whether a write landed. Both
   // observations, the bound effect and durable readback must agree below.
   const prepared = interruptedWrite && (lockTimeout || failure.error_code == null
     || failure.error_code === "request_too_large");
-  const spendInterrupted = observed && preparedSpend(original);
   const owed = jsonObject(facts.unsettled_host_turn_recovery);
+  if (runtimeLock || facts.unsettled_host_turn_recovery !== undefined) {
+    if (prior._automatic_continuation !== true || facts.later !== undefined || !interrupted
+        || !spendInterrupted || !interruptedInvocation(failure) || "agent_selection" in failure
+        || "host_failure" in failure || "scheduler" in failure
+        || !isDeepStrictEqual(failure.effects, {
+          host_invoked: null, state_written: null, quota_spent: null, scheduler_acknowledged: null,
+        })) return null;
+  }
   if (facts.unsettled_host_turn_recovery !== undefined) {
     // Quota may name a prior delivery even when its original interruption
     // lost the error code. Only the latest automatic single-task attempt is
@@ -201,14 +213,9 @@ export function recoverableProgress(
         || owed.binding_kind !== "todo" || bound?.binding_kind !== "todo" || owed.binding_id !== identity.todo_id
         || owed.prior_turn_instance_id !== identity.turn_instance_id || owed.resume_turn_instance_id !== identity.turn_instance_id
         || owed.settlement_effect_id !== bound.effect_id || !isDeepStrictEqual(owed.missing_receipts, ["quota_spend_receipt"])
-        || prior._automatic_continuation !== true || facts.later !== undefined || request.todo_id !== identity.todo_id
-        || !interrupted || !spendInterrupted || !interruptedInvocation(failure) || !preparedSpend(inspection)
-        || "error_code" in failure || "agent_selection" in failure || "host_failure" in failure || "scheduler" in failure
+        || request.todo_id !== identity.todo_id || !preparedSpend(inspection) || "error_code" in failure
         || inspection.last_recovery !== null || journal.host_result_kind !== "validated_progress"
-        || journal.result_kind !== journal.host_result_kind
-        || !isDeepStrictEqual(failure.effects, {
-          host_invoked: null, state_written: null, quota_spent: null, scheduler_acknowledged: null,
-        })) return null;
+        || journal.result_kind !== journal.host_result_kind) return null;
   }
   // After writeback the original effect owns settlement. A fresh review
   // preview cannot authorize or replace that debit.
