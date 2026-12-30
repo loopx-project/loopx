@@ -146,7 +146,6 @@ class ChatMonitorActionMixin:
                     )
             # Scope follows the existing monitor when the edit leaves its routing
             # key alone. Provider update receipts need not contain the Todo body.
-            # Do not turn this lookup into a metadata mutation on a leased Todo.
             target_key = str(parameters.get("target_key") or "").strip()
             implicit_key = parameters.get("signal_scope") is not None and not target_key
             if implicit_key:
@@ -158,6 +157,10 @@ class ChatMonitorActionMixin:
                         or not isinstance(todo.get("target_key"), str) or not todo["target_key"].strip()):
                     raise ValueError("signal_scope update requires an existing monitor target_key")
                 target_key = todo["target_key"].strip()
+                # Scope lives outside the Todo. A filter-only edit still needs
+                # a reviewed commit witness, subject to the usual lease checks.
+                if operation == "edit" and not kwargs.get("text") and not kwargs.get("monitor_metadata"):
+                    kwargs["monitor_metadata"] = {"target_key": target_key}
             result = update_goal_todo(**kwargs)
             if not dry_run and parameters.get("signal_scope") is not None:
                 from ..capabilities.native_chat.steward_monitor import (
