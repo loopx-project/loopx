@@ -507,10 +507,18 @@ def test_only_a_later_direct_turn_on_this_waited_todo_can_supply_progress(tmp_pa
     assert located() is None
     following = {"turn_id": "third", "created_at": "2026-01-01T10:03:00Z"}
     assert located(next_turn=following) is None
-    messages.write_bytes(note + after)
+    # Keep a complete reply at the byte boundary, but never parse a partial first row.
+    request_line = b'{"role":"user","turn_id":"second"}\n'
+    tail = note + after
+    padding = 512 * 1024 - len(tail)
+    for extra, expected in ((1, None), (0, progress), (-1, progress)):
+        messages.write_bytes(request_line + b" " * (padding + extra) + tail)
+        assert located(next_turn=following) == expected
+    messages.write_bytes(tail)
     assert located(next_turn=following) == progress
     assert located(next_turn={**following, "created_at": direct["completed_at"]}) is None
-    for data in (note[:-1], after, note + b"{\n", b'{"role":"agent","turn_id":"second","text":"' + b"x" * 600_000 + b'"}\n'):
+    for data in (note[:-1], after, note + b"{\n", note + b'{"role":"agent","turn_id":"bad id"}\n',
+                 b'{"role":"agent","turn_id":"second","text":"' + b"x" * 600_000 + b'"}\n'):
         messages.write_bytes(data)
         assert store.previous_reply_turn("original") is None
 
