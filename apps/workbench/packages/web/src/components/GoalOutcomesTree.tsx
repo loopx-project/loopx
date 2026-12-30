@@ -28,6 +28,16 @@ export interface GoalOutcomesTreeProps {
 
 const COMPACT_DEFAULT_ROWS = 3;
 
+function duplicateIds(rows: readonly { id: string }[]): Set<string> {
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const { id } of rows) {
+    if (seen.has(id)) duplicates.add(id);
+    seen.add(id);
+  }
+  return duplicates;
+}
+
 function OwnerGap({ requirement }: { requirement: OutcomeRequirement }) {
   const layer = requirementVerificationLayer(requirement);
   return <span className="goal-owner-gap">
@@ -112,14 +122,15 @@ function OutcomeRow({ outcome, returnId, focusRequirement, onOpenTask, moves }:
   const links = [...new Set([...work.keys(), ...(outcome.todoIds ?? [])])];
 
   const group = outcomeWorkGroup(outcome);
-  const renderRequirement = (req: OutcomeRequirement) => {
+  const repeated = useMemo(() => duplicateIds(outcome.requirements), [outcome.requirements]);
+  const renderRequirement = (req: OutcomeRequirement, index: number) => {
     const layer = requirementVerificationLayer(req);
     const chipTone = layer === 'agent_self_review' ? 'unverified' : layer;
     const refs = req.review?.evidenceRefs ?? [];
     const staleBasis = req.review?.basisCurrent === false;
     return (
       <li
-        key={req.id}
+        key={JSON.stringify([req.id, repeated.has(req.id) ? index : null])}
         className="goal-outcome-req"
         data-layer={layer}
         tabIndex={req === focused ? -1 : undefined}
@@ -280,13 +291,7 @@ export function GoalOutcomesTree({
     : outcomesForTodo(ordered, query), [ordered, byOwner, query]);
   const summary = useMemo(() => summarizeOutcomeRequirements(filtered), [filtered]);
   const ambiguousIds = useMemo(() => {
-    const seen = new Set<string>();
-    const duplicates = new Set<string>();
-    for (const row of outcomes) {
-      if (seen.has(row.id)) duplicates.add(row.id);
-      seen.add(row.id);
-    }
-    return duplicates;
+    return duplicateIds(outcomes);
   }, [outcomes]);
   // A shortcut may outlive the read that produced it. Only focus a unique pair.
   const target = requested && !ambiguousIds.has(requested.outcomeId)

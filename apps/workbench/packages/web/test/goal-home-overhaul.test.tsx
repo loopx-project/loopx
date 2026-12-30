@@ -1400,6 +1400,43 @@ test('member shortcuts require an unambiguous current gap and update on handoff'
   });
 });
 
+test('refresh replaces ambiguous requirement rows without retaining earlier text', async () => {
+  const screen = (...entries: [string, string][]) => overview(observed(parseContract({
+    outcome_requirements: { current_lifetime: true, outcomes: [{
+      ...exportOutcome, requirements: entries.map(([id, description]) => ({ id, description, status: 'unverified' })),
+    }] },
+  })!));
+  await withView(screen(['read', 'Earlier copy'], ['read', 'Second copy']), async view => {
+    const labels = () => JSON.stringify(view.toJSON()).match(/Earlier copy|Second copy|New copy/g) ?? [];
+    assert.deepEqual(labels(), ['Earlier copy', 'Second copy']);
+    await act(async () => view.update(screen(['write', 'New copy'])));
+    assert.deepEqual(labels(), ['New copy']);
+    await act(async () => view.update(screen(['read', 'Second copy'])));
+    assert.deepEqual(labels(), ['Second copy']);
+  });
+});
+
+test('switching the active Goal drops the previous evidence card on failed reads', async () => {
+  const saved = globalThis.fetch;
+  const viewer = 'synthetic-overview-reader';
+  globalThis.fetch = async () => Response.json({}, { status: 503 });
+  const screen = (goalId: string, readOnlySession = false) =>
+    <GoalDetails goalId={goalId} goal={{ ...baseGoal, goalId }} token={viewer}
+      section="overview" threads={[]} readOnlySession={readOnlySession} onBrowseFiles={() => {}} />;
+  try {
+    await withView(screen('first'), async view => {
+      const cards = () => (JSON.stringify(view.toJSON()).match(/"goal-evidence-card"/g) ?? []).length;
+      assert.equal(cards(), 1);
+      await act(async () => view.update(screen('second')));
+      assert.equal(cards(), 1);
+      await act(async () => view.update(screen('second', true)));
+      assert.equal(cards(), 0);
+      await act(async () => view.update(screen('first')));
+      assert.equal(cards(), 1);
+    });
+  } finally { globalThis.fetch = saved; }
+});
+
 function deliveryFixture() {
   const goal_id = baseGoal.goalId;
   const agents = ['editor', 'author', 'reviewer', 'publisher'].map((agent_id, i) => {

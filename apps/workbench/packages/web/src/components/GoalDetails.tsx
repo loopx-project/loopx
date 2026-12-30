@@ -645,7 +645,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
       ? () => openFromHome('conversations') : undefined,
   };
   const evidenceNode = token && machineAvailable && !readOnlySession
-    ? <GoalEvidenceCard key={JSON.stringify([hostId, goalId])} token={token} goalId={goalId} refreshKey={refreshKey + localRefresh + probeRefresh} />
+    ? <GoalEvidenceCard key={JSON.stringify(['evidence', hostId, goalId])} token={token} goalId={goalId} refreshKey={refreshKey + localRefresh + probeRefresh} />
     : null;
   const localOwnerAuthenticated = Boolean(token) && machineAvailable;
   const showControllerProfile = Boolean(bound?.loopx && (bound.agent === 'codex' || bound.loopx.goalAgentId === 'codex'));
