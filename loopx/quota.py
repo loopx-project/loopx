@@ -921,9 +921,14 @@ def build_quota_slot_preview(
     basis_available, expected_index_digest = quota_spend_index_basis(status_payload, goal_id=safe_goal_id)
     epochs = {}
     if registry_path is not None and goal_ref is None:
-        from .control_plane.projects.registry_codec import load_project_registry
+        from .control_plane.projects.registry_codec import (
+            load_project_registry,
+            require_runtime_compatible_project_registry,
+        )
 
-        epochs = load_project_registry(registry_path).get("goal_agent_generations", {}).get(safe_goal_id, {})
+        registry = load_project_registry(registry_path)
+        require_runtime_compatible_project_registry(registry, operation="quota slot preview")
+        epochs = registry.get("goal_agent_generations", {}).get(safe_goal_id, {})
 
     def _decision(payload: dict[str, object]) -> dict[str, object]:
         return build_quota_should_run(
