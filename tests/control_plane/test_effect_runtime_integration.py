@@ -35,6 +35,20 @@ _TURN_KEY = "sha256:" + "a" * 64
 _TODO_ID = "todo_fixture0001"
 
 
+def test_network_disabled_codex_tool_uses_pipes_only_by_default(monkeypatch):
+    monkeypatch.delenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", raising=False)
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    monkeypatch.setenv("CODEX_SANDBOX_NETWORK_DISABLED", "1")
+    assert not effect_runtime._uses_stdio_runtime()
+    monkeypatch.setenv("CODEX_THREAD_ID", "fixture")
+    assert effect_runtime._uses_stdio_runtime() is (os.name == "posix")
+    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", "tcp")
+    assert not effect_runtime._uses_stdio_runtime()
+    monkeypatch.delenv("LOOPX_EFFECT_RUNTIME_TRANSPORT")
+    monkeypatch.delenv("CODEX_SANDBOX_NETWORK_DISABLED")
+    assert not effect_runtime._uses_stdio_runtime()
+
+
 @pytest.mark.parametrize(
     ("replacement", "owns_group"),
     [

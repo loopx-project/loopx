@@ -1200,7 +1200,7 @@ diaries in this RFC.
    [artifact verifier](../../../scripts/release_artifacts.py)
 
    **D1 evidence and proposal for review.** The current Core wheel exposes
-   only the `standard` extra. It contains no Node executable. The
+   the `standard` and `runtime` extras. It contains no Node executable. The
    [resolver](../../../loopx/control_plane/runtime/node_probe.py) honors
    `LOOPX_NODE_BIN` first and fails closed on an invalid explicit path.
    Otherwise it checks PATH, then the interpreter's scripts directory.
@@ -1296,9 +1296,20 @@ diaries in this RFC.
    ownership and missing/duplicate/symlink license rejection; only macOS arm64
    has real execution evidence here. macOS wheels conservatively require 14+
    because wheel tags cannot express Node's 13.5 floor. Bare Core and Meta
-   retain their existing dependencies. Core's `runtime` extra, optional-package
-   production in the candidate workflow, other native platforms and public
-   release qualification remain open; this producer does not close D1.
+   retain their existing default dependencies. Core's `runtime` extra now pins
+   the same-release companion. The candidate workflow builds its source archive
+   and all six platform wheels from the Desktop target inventory before the
+   existing checksum gate. Bare Core and Meta must omit the companion.
+   The [native matrix](../../../.github/workflows/native-node-runtime.yml)
+   checks out the recorded source commit and reuses the same candidate on
+   Linux, macOS and Windows (x64 and arm64). Each runner verifies the inventory,
+   installs only the pinned Core extra as the requested root offline, checks
+   the pip report against the verified wheels, and probes the actual Node
+   architecture and SQLite through deep Doctor. Removing the companion must
+   leave the explicit path missing. The Ubuntu journey also preserves a
+   pre-existing command. PRs build one untagged candidate for all six runners. Manual native
+   runs still exercise builds from the source archive. D1 still needs a successful
+   tagged run and public release qualification.
 
 2. **D2 — Which capabilities remain in core.** Owner: kernel + capability
    maintainers. Refresh the Section 2 import inventory on the target revision. Recommendation: keep

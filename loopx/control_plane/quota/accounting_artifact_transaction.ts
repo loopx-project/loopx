@@ -1406,12 +1406,15 @@ async function recoverReceiptArtifacts(
   return { repaired, indexDigest };
 }
 
-export interface QuotaAccountingArtifactVerifyRequest {
-  kind: QuotaAccountingArtifactKind;
+export interface QuotaAccountingArtifactScope {
   runsDir: string;
+  goalRef?: JsonObject;
+}
+
+export interface QuotaAccountingArtifactVerifyRequest extends QuotaAccountingArtifactScope {
+  kind: QuotaAccountingArtifactKind;
   effectId: string;
   requestDigest: string;
-  goalRef?: JsonObject;
   indexLockHeld?: boolean;
   matchesRetainedRequest?: (record: JsonObject, digest: string, sourceRoot: string | null) => boolean;
   digestAtRuntimeRoot?: (runtimeRoot: string) => string;
@@ -1419,7 +1422,7 @@ export interface QuotaAccountingArtifactVerifyRequest {
 
 export type QuotaAccountingArtifactVerifyOutcome =
   | {
-    status: "committed";
+    status: "verified";
     receipt: QuotaAccountingArtifactReceipt;
     indexDigest: string | null;
   }
@@ -1435,7 +1438,8 @@ export type QuotaAccountingArtifactVerifyOutcome =
     indexDigest: string | null;
   };
 
-export async function verifyCommittedQuotaAccountingArtifactTransaction(
+export async function verifyQuotaAccountingArtifacts(
+  evidence: "committed" | { indexedRow: JsonObject },
   request: QuotaAccountingArtifactVerifyRequest,
 ): Promise<QuotaAccountingArtifactVerifyOutcome> {
   const contract = contractFor(request.kind);
@@ -1449,11 +1453,23 @@ export async function verifyCommittedQuotaAccountingArtifactTransaction(
     const receiptPath = transactionPath(contract, request.runsDir, request.effectId);
     const existingReceipt = await readReceipt(contract, receiptPath, request.runsDir);
     if (!existingReceipt || existingReceipt.status !== "committed") {
-      return {
-        status: "not_found",
-        reason: `${contract.label} committed transaction receipt not found`,
-        indexDigest: null,
-      };
+      if (evidence === "committed") {
+        return {
+          status: "not_found",
+          reason: `${contract.label} committed transaction receipt not found`,
+          indexDigest: null,
+        };
+      }
+      // An indexed debit may outlive a writer killed before promotion.
+      // Its transaction metadata must still point to a real receipt.
+      if (!existingReceipt) {
+        return {
+          status: "conflict",
+          reason: `${contract.label} indexed transaction has no receipt`,
+          reasonCode: "artifact_conflict",
+          indexDigest: null,
+        };
+      }
     }
     const conflict = ownerConflict(
       existingReceipt.goal_ref ?? null,
@@ -1503,6 +1519,14 @@ export async function verifyCommittedQuotaAccountingArtifactTransaction(
       return {
         status: "not_found",
         reason: `${contract.label} committed index record not found`,
+        indexDigest: scan.indexDigest,
+      };
+    }
+    if (evidence !== "committed" && canonicalJson(resolution.record) !== canonicalJson(evidence.indexedRow)) {
+      return {
+        status: "conflict",
+        reason: `${contract.label} replay row changed during verification`,
+        reasonCode: "artifact_conflict",
         indexDigest: scan.indexDigest,
       };
     }
@@ -1561,7 +1585,7 @@ export async function verifyCommittedQuotaAccountingArtifactTransaction(
       };
     }
     return {
-      status: "committed",
+      status: "verified",
       receipt: existingReceipt,
       indexDigest: scan.indexDigest,
     };

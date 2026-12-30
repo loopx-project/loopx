@@ -441,13 +441,16 @@ export const CODEX_APP_HOST_CAPABILITIES: HostHarnessCapabilities =
     host_id: "codex-app",
     integration_tier: "orchestrated_app",
     adapter_module: "loopx.codex_app_thread_activity",
-    supported_capabilities: ["local_file_pointer_read", "session_identity_binding", "delta_captured_file"],
-    hook_events: [],
+    supported_capabilities: [
+      "compact_hook", "local_file_pointer_read", "session_identity_binding",
+      "delta_captured_file", "delta_lifecycle_hook",
+    ],
+    hook_events: ["SessionStart", "PreCompact", "PostCompact"],
     requires_utf8_stdio: true,
     native_goal_primitive: false,
     native_scheduler_primitive: true,
     description:
-      "Codex App orchestrated host surface using native automation.toml RRULE heartbeat scheduling and local thread activity inspection; Goal admission stays outer-driven via skills and CLI.",
+      "Codex App orchestrated host surface using native automation.toml RRULE heartbeat scheduling, local thread activity inspection and compaction-aware delta delivery; Goal admission stays outer-driven via skills and CLI.",
   });
 
 export const CODEX_APP_SERVER_HOST_CAPABILITIES: HostHarnessCapabilities =

@@ -135,7 +135,8 @@ owner/GitHub authority, preserving discussion and unresolved reviews. Merge rout
 `loopx-pr-merge`; `APPROVE` is not merge authority; a public blocker belongs on the PR.
 
 Immediately before every merge, run `loopx --format json pr-review --repo OWNER/REPO
---check-merge-readiness NUMBER@HEAD_OID` (pass explicit `--registry` and `--goal-id GOAL` on
+--check-merge-readiness NUMBER@HEAD_OID --self-merge-authorization VALUE` (use `yes` for verified scoped delegation, `no` when absent,
+`unknown` when unverified. Pass explicit `--registry` and `--goal-id GOAL` on
 Goal-managed work so `wait_for_ci=false` is honored without waiting on remote CI; standalone work
 needs no Goal). `ready=true` with `wait_for_ci=false` clears CI waiting when an authorized merge or
 maintainer-authorized self-merge runs (never implying automatic self-merge without authorization);

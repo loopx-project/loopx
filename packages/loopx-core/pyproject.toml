@@ -24,6 +24,7 @@ version = {attr = "loopx.__version__"}
 
 [tool.setuptools.dynamic.optional-dependencies]
 standard = {file = "requires-standard.txt"}
+runtime = {file = "requires-runtime.txt"}
 
 [tool.setuptools.packages.find]
 include = ["loopx*"]

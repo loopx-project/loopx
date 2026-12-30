@@ -13,6 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 from loopx.canary.runner import (  # noqa: E402
+    CANARY_TIMEOUT_HELP,
     build_canary_smoke_suite_run,
     render_canary_smoke_suite_run_markdown,
 )
@@ -76,12 +77,7 @@ def parse_args() -> argparse.Namespace:
         default=0,
         help="Skip this many matched checks before applying --limit.",
     )
-    parser.add_argument(
-        "--timeout-seconds",
-        type=float,
-        default=120.0,
-        help="Per-check timeout for executed smoke scripts.",
-    )
+    parser.add_argument("--timeout-seconds", type=float, help=CANARY_TIMEOUT_HELP)
     parser.add_argument(
         "--no-execute",
         action="store_true",
@@ -122,7 +118,7 @@ def main() -> int:
         offset=int(args.offset or 0),
         limit=int(args.limit or 0),
         execute=not bool(args.no_execute),
-        timeout_seconds=float(args.timeout_seconds or 120.0),
+        timeout_seconds=args.timeout_seconds,
         fail_fast=bool(args.fail_fast),
         parallel_jobs=int(args.jobs or 1),
     )
