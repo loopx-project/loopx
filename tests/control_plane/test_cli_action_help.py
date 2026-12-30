@@ -159,6 +159,13 @@ def test_archive_help_preview_matches_real_state_readback(tmp_path, capsys):
     preview = cli(*args)
     assert preview["dry_run"] is True
     assert state.read_bytes() == before
+    code, conflict = run_json_cli_result(
+        "todo", *args, "--goal-id", "goal-a", "--dry-run", "--execute",
+        registry_path=registry, runtime_root=runtime,
+    )
+    assert code == 1 and conflict["ok"] is False, conflict
+    assert "--dry-run" in conflict["error"] and "--execute" in conflict["error"]
+    assert state.read_bytes() == before
     archived = cli(*args, "--execute")
     assert archived["dry_run"] is False
     assert archived["moved_todo_ids"] == [todo_id]
