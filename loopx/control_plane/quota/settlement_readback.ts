@@ -629,9 +629,11 @@ function runBindingConflict(snapshot: QuotaSettlementReadbackSnapshot, identity:
     for (const run of snapshot.runsByEffectRef.get(`${identity.effect_id}#${step}`) ?? []) candidates.add(run);
   }
   const claims = new SpendClaims();
+  const goalRef = quotaGoalRef(owner);
   for (const run of candidates) {
-    if (!quotaOwnerOwnsProjection(owner, run.goal_ref)) continue;
     const spend = run.classification === "quota_slot_spent";
+    if (spend) claims.add(run, goalRef);
+    if (!quotaOwnerOwnsProjection(owner, run.goal_ref)) continue;
     if (!spend && !isTurnScopedSettlementOutcome(run.delivery_outcome, run.progress_observation, identity.binding_id)) {
       const observedWorkItem = optionalString(jsonObject(run.progress_observation)?.work_item_id);
       if (writebacks.has(run) && isTurnScopedSettlementOutcome(
@@ -639,7 +641,6 @@ function runBindingConflict(snapshot: QuotaSettlementReadbackSnapshot, identity:
       )) return mismatch;
       continue;
     }
-    if (spend) claims.add(run);
     if (!runEffectMatches(run, identity, spend ? "quota_spend" : "durable_writeback")) return mismatch;
     if (contradictsBinding(run, identity) || contradictsBinding(jsonObject(run.settlement_identity), identity)) return mismatch;
   }
@@ -1570,8 +1571,9 @@ function readQuotaSettlementFromRequest(
   // Only latest-Turn inference needs the full run history. Explicit readback
   // must use the existing Turn indexes before applying the Goal owner fence;
   // otherwise a batch over N Turns repeatedly scans all N receipts.
+  const owns = (row: JsonObject) => quotaOwnerOwnsProjection(request.owner, row.goal_ref);
   const ownerRuns = request.infer_turn_instance_id
-    ? snapshot.runs.filter((run) => quotaOwnerOwnsProjection(request.owner, run.goal_ref))
+    ? snapshot.runs.filter(owns)
     : [];
   const explicitEvents = !request.infer_turn_instance_id &&
       explicitAgentId !== null && request.turn_instance_id !== null
@@ -1580,10 +1582,8 @@ function readQuotaSettlementFromRequest(
       request.goal_id,
       explicitAgentId,
       request.turn_instance_id,
-    ).filter((event) =>
-      quotaOwnerOwnsProjection(request.owner, event.goal_ref)
-    )
-    : snapshot.events.filter((event) => quotaOwnerOwnsProjection(request.owner, event.goal_ref));
+    ).filter(owns)
+    : snapshot.events.filter(owns);
   const identityResult = resolveIdentity(
     request,
     explicitEvents,
@@ -1617,12 +1617,9 @@ function readQuotaSettlementFromRequest(
     identity.goal_id,
     identity.agent_id,
     identity.turn_instance_id,
-  ).filter((event) =>
-    quotaOwnerOwnsProjection(request.owner, event.goal_ref)
-  );
-  const runs = indexedRuns(snapshot, identity).filter((run) =>
-    quotaOwnerOwnsProjection(request.owner, run.goal_ref)
-  );
+  ).filter(owns);
+  const turnRuns = indexedRuns(snapshot, identity);
+  const runs = turnRuns.filter(owns);
   const heartbeatReceipt = effectiveHeartbeatReceipt(events, identity);
   const admissionReceipt = admissionHeartbeatReceipt(events, identity);
   if (heartbeatReceipt === null) {
@@ -1649,14 +1646,12 @@ function readQuotaSettlementFromRequest(
   if (Object.hasOwn(receiptDetails, "prepared_lease_required") && receiptDetails.prepared_lease_required !== true) {
     throw new EffectRuntimeRequestError("Turn readiness requirement is malformed", "malformed_settlement_state");
   }
-  const conflict = runBindingConflict(snapshot, identity, request.owner, runs);
+  const conflict = runBindingConflict(snapshot, identity, request.owner, turnRuns);
   if (conflict) return failedReadback(failedIdentity(conflict, "identity_mismatch"));
   const writebackRun = findWriteback(runs, identity);
   const writebackEvent = findStepEvent(events, identity, "refresh_state");
   const spendRun = findSpend(
-    spendCandidateRuns(snapshot, identity, runs).filter((run) =>
-      quotaOwnerOwnsProjection(request.owner, run.goal_ref)
-    ),
+    spendCandidateRuns(snapshot, identity, runs).filter(owns),
     identity,
   );
   const spendEvent = findStepEvent(events, identity, "quota_spend");

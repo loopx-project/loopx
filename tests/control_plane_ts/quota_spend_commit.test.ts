@@ -2149,7 +2149,9 @@ test("a repeated indexed transaction cannot certify a unique spend", async (t) =
   other.effect_ref = other.quota_spend_commit.effect_id = "independent";
   const unrelated = JSON.stringify(other) + "\n";
   const verify = {...params, operation: "verify_committed"};
-  for (const content of [one + one, one + unrelated + one, one + one + one]) {
+  const scoped = (goal_ref: unknown) => JSON.stringify({...JSON.parse(one), goal_ref}) + "\n";
+  for (const content of [one + one, one + unrelated + one, one + one + one,
+    scoped(null) + one, scoped("invalid") + one, scoped([]) + one]) {
     await writeFile(path, content);
     for (const input of [verify, replayRequest(runtimeRoot, "same-debit")]) {
       const outcome = await evaluateQuotaSpendCommit(input);
@@ -2159,8 +2161,12 @@ test("a repeated indexed transaction cannot certify a unique spend", async (t) =
     await assert.rejects(evaluateQuotaSpendCommit(params), {code: "effect_id_conflict"});
     assert.equal(await readFile(path, "utf8"), content);
   }
-  await writeFile(path, one + unrelated);
-  assert.equal((await evaluateQuotaSpendCommit(verify)).status, "replayed");
+  for (const content of [one + unrelated, scoped({goal_id: goalId, goal_instance_id: instanceA}) + one]) {
+    await writeFile(path, content);
+    assert.equal((await evaluateQuotaSpendCommit(verify)).status, "replayed");
+  }
+  await writeFile(path, scoped(null));
+  await assert.rejects(evaluateQuotaSpendCommit(verify), {code: "malformed_transaction_receipt"});
 });
 
 // Both workers carry the original pre-crash digest. Hold them at a barrier

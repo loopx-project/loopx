@@ -336,7 +336,11 @@ export class SpendClaims {
   private count = 0;
   private bound = false;
 
-  add(row: JsonObject): void {
+  add(row: JsonObject, goalRef: JsonObject | null): void {
+    // The legacy ledger counts non-object GoalRefs against the alias.
+    // This can only veto a duplicate. Owner validation still decides replay.
+    const ref = jsonObject(row.goal_ref);
+    if (goalRef === null ? ref !== null : !sameGoalRef(ref, goalRef)) return;
     this.count++;
     this.bound ||= row.quota_spend_commit !== undefined;
   }
@@ -451,9 +455,7 @@ async function scanQuotaAccountingIndex(
       const candidate = matchEffectIdentity(contract, record, options.effectId);
       if (candidate.kind !== "absent") {
         resolution = candidate;
-        if (options.kind === "spend" && (options.goalRef == null
-          ? record.goal_ref === undefined
-          : sameGoalRef(jsonObject(record.goal_ref), options.goalRef))) claims.add(record);
+        if (options.kind === "spend") claims.add(record, options.goalRef ?? null);
       }
     }
   };

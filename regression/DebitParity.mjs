@@ -26,15 +26,27 @@ async function observe(rows, claims) {
   assert.equal(resolution.kind === "absent", claims.length === 0);
   if (resolution.kind === "conflict") assert.equal(resolution.reasonCode, "effect_id_conflict");
   checks.push(`example : ambiguous ([${claims}].foldl add {}) = ${resolution.kind === "conflict"} := by decide`);
+}
+
+async function explore(rows, claims) {
+  await observe(rows, claims);
   if (rows.length === 4) return;
   for (const [row, bit] of alphabet) {
-    await observe([...rows, row], bit === null ? claims : [...claims, bit]);
+    await explore([...rows, row], bit === null ? claims : [...claims, bit]);
   }
 }
 
 try {
-  await observe([], []);
-  assert.equal(checks.length, 341);
+  await explore([], []);
+  // A non-object scope contributes to the alias ledger. It cannot authorize
+  // replay, so use a valid final row to isolate the duplicate veto.
+  const debit = {...legacy, ...metadata};
+  for (const goal_ref of [null, [], "invalid"]) {
+    await observe([{...debit, goal_ref}, debit], [true, true]);
+  }
+  const other = {goal_id: "goal", goal_instance_id: "ginst_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"};
+  await observe([{...debit, goal_ref: other}, debit], [true]);
+  assert.equal(checks.length, 345);
   execFileSync("lean", ["-DwarningAsError=true", "--stdin"], {
     input: model + "\nopen DebitClaims\n" + checks.join("\n"), encoding: "utf8",
   });
