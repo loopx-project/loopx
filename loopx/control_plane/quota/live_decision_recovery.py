@@ -53,18 +53,23 @@ def observe_codex_app_host_turn_interrupt(
 
         observer = observe_codex_app_heartbeat_interrupt
 
-    # Only a thread unbound across the registry may use the fallback.
-    # The same agent name can belong to independent Goals.
     target = normalize_todo_claimed_by(agent_id)
     bound: set[str] = set()
     peers: set[str] = set()
+    foreign: set[str] = set()
     for binding in list_attached_session_bindings(goals):
-        if binding["host_surface"] == "codex-app":
-            if binding["goal_id"] != goal_id or (target and binding["agent_id"] != target):
-                peers.add(binding["session_id"])
-            else:
-                bound.add(binding["session_id"])
-    observation = observer(bound_thread_ids=bound, excluded_thread_ids=peers)
+        if binding["host_surface"] != "codex-app":
+            continue
+        thread = binding["session_id"]
+        if binding["goal_id"] != goal_id:
+            foreign.add(thread)
+        elif target and binding["agent_id"] != target:
+            peers.add(thread)
+        else:
+            bound.add(thread)
+    # Different Goals can bind the same thread. A conflicting agent in this
+    # Goal still excludes it, even if the requested agent also appears.
+    observation = observer(bound_thread_ids=bound, excluded_thread_ids=peers | (foreign - bound))
     if isinstance(observation, Mapping) and observation.get("status") == "interrupted":
         return dict(observation)
     return None
