@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { goalCreateRequest, goalCreationAgentId } from "./goal-create-request.ts";
 import { localizedCapabilityFieldCopy } from "./capability-localization.ts";
 import { taskSessionStatus } from "./goal-activity.ts";
-import { todoResumeTransition } from "./todo-resume-condition.ts";
+import { parseTodoResumeCondition, todoResumeTransition } from "./todo-resume-condition.ts";
 import "./monitor-readback.test.mjs";
 // Exercise shared reconciliation semantics rather than freezing where its
 // helpers are called in the dashboard's revision-aware observation path.
@@ -59,12 +59,32 @@ for (const operation of ["reassign", "block"]) {
 }
 assert.match(drawer, /previewTodoTransition\(selection\.item, "defer"/, "Todo defer collects a resume condition before preview");
 assert.match(drawer, /todoResumeTransition\(resumeWhen\)/, "Todo preview carries the validated form intent");
-assert.deepEqual(todoResumeTransition("monitor_changed:todo_watch@case-b/run-2"),
-  {operation: "edit", status: "open", resume_when: "monitor_changed:todo_watch@case-b/run-2"},
-  "A Monitor dependency keeps the Task open and preserves its exact scope");
-assert.deepEqual(todoResumeTransition("resume_at:2026-12-01T09:00:00Z"),
-  {operation: "defer", resume_when: "resume_at:2026-12-01t09:00:00z"},
-  "A time-based pause still uses defer and preserves its explicit condition");
+for (const condition of [
+  "todo_done:todo_release",
+  "monitor_changed:todo_monitor",
+  "monitor_changed:todo_monitor@Case-A/Run-1",
+  "monitor_changed:todo_monitor@suite:case-a/run-1",
+  "monitor_changed:todo_watch@case-b/run-2",
+]) {
+  const resume_when = condition.toLowerCase();
+  assert.equal(parseTodoResumeCondition(condition), resume_when);
+  assert.deepEqual(todoResumeTransition(condition), {operation: "edit", status: "open", resume_when});
+}
+for (const condition of [
+  "pr_merged:example/project#42", "capacity_available:worker",
+  "resume_at:2026-10-01T09:00:00Z", "resume_at:2026-12-01T09:00:00Z",
+]) {
+  const resume_when = condition.toLowerCase();
+  assert.equal(parseTodoResumeCondition(condition), resume_when);
+  assert.deepEqual(todoResumeTransition(condition), {operation: "defer", resume_when});
+}
+for (const condition of [
+  "tomorrow", "owner_resume", "pr_merged:#0", "todo_done:",
+  "monitor_changed:todo_monitor@", "monitor_changed:todo_monitor@../bad", "resume_at:2026-10-01",
+]) {
+  assert.equal(parseTodoResumeCondition(condition), null, condition);
+  assert.equal(todoResumeTransition(condition), null, condition);
+}
 assert.doesNotMatch(drawer + page, /owner_resume/, "Personal Workspace never emits the unsupported owner_resume sentinel");
 assert.match(drawer, /\["blocked", "deferred"\]\.includes\(selection\.item\.status/, "Paused Todos offer resume through the existing primary action");
 assert.match(drawer, /className="personal-primary-action" onClick=\{\(\) => void previewTodoTransition\(selection\.item, todoAwaitingResume \? "resume" : "complete"/, "The primary Todo action resumes paused work and completes open work through typed preview");
