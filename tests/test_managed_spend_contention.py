@@ -140,7 +140,7 @@ def test_quota_resume_only_the_original_automatic_debit(steward, tmp_path, monke
         assert not managed_progress.recovered_progress(store, turn, controller=runtime)
     assert continuation.advance_idle_session(service, actor) is None
     assert managed_progress.recovered_progress(store, turn, controller=runtime)
-    assert not managed_progress.settle_idle_progress(service, actor, recovery=debt)
+    assert not managed_progress.settle_idle_progress(service, actor, lookup_debit=True)
     journal = managed_progress.load_turn_journal(managed_progress.turn_journal_path(
         root, goal_id=actor["goal_id"], turn_key=result["resume_turn_key"],
     ))
@@ -149,4 +149,57 @@ def test_quota_resume_only_the_original_automatic_debit(steward, tmp_path, monke
     index = root / "goals" / actor["goal_id"] / "runs" / "index.jsonl"
     rows = [json.loads(line) for line in index.read_text().splitlines()]
     assert [row["classification"] for row in rows if row.get("settlement_identity") == facts["identity"]] == [
+        "implementation", "quota_slot_spent"]
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_task_debit_survives_chat_and_unbound_choice(steward, tmp_path, monkeypatch, provider):
+    from datetime import datetime, timezone
+
+    from test_managed_displaced_progress import _add_sibling
+
+    service, sid, actor, tid, capture = _managed_progress(steward, tmp_path, monkeypatch, provider, checkpoint=True)
+    store, runtime, *_ = steward
+    actor = service._request(sid, actor["agent_id"], "preview")["actor"]
+    _, root = steward_commands.native_goal_source(runtime, actor["goal_id"])
+
+    def interrupted(*args, **kwargs):
+        raise ValueError("unspecified interruption")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(slot_accounting, "record_quota_slot_spend_from_preview", interrupted)
+        turn = finish(runtime, continuation.advance_idle_session(service, actor))
+    result = turn["response"]["native_loopx"]
+    saved = capture.read_bytes()
+    assert not result["ok"] and "error_code" not in result
+    _add_sibling(runtime, actor)
+    reply, _ = store.create_turn(sid, client_turn_id="question", message="How is the work going?")
+    store.update_turn(sid, reply["turn_id"], status="completed", completed_at=datetime.now(timezone.utc).isoformat())
+    store.update_session(sid, active_turn_id=None)
+    store.append_message(sid, role="agent", origin="web", turn_id=reply["turn_id"], text="I checked.")
+    _, guard = continuation.check_continuation(service, actor, (), session=store.load_session(sid))
+    assert guard["action_portfolio"]["selection_policy"]["requires_explicit_turn_binding"]
+    assert not guard.get("unsettled_host_turn_recovery")
+    latest = store.previous_reply_turn(sid)
+    facts = managed_progress._settlement_facts(service, turn, result, root, later=[latest], lookup_debit=True)
+    request = turn["loopx_request"]
+    assert service.admit(request, progress_settlement=facts)["resume_progress"]
+    row, = facts["later"]
+    for change in ({"origin": "native_loopx"}, {"loopx_execution": True}, {"session_id": "another"},
+                   {"status": "failed"}, {"delivery": True}, {"created_at": turn["created_at"]}, {"request": {}}):
+        evidence = {**facts, "later": [{**row, **change}]}
+        assert not service.admit(request, progress_settlement=evidence)["resume_progress"], change
+    assert continuation.advance_idle_session(service, actor) is None
+    assert managed_progress.recovered_progress(store, turn, controller=runtime)
+    assert not managed_progress.settle_idle_progress(service, actor, lookup_debit=True)
+    assert store.previous_reply_turn(sid) == latest
+    assert saved == capture.read_bytes()
+    journal = managed_progress.load_turn_journal(managed_progress.turn_journal_path(
+        root, goal_id=actor["goal_id"], turn_key=result["resume_turn_key"],
+    ))
+    assert journal["status"] == "committed" and journal["host_attempt_count"] == 1
+    identity = journal["plan"]["transaction"]["settlement_plan"]["identity"]
+    index = root / "goals" / actor["goal_id"] / "runs" / "index.jsonl"
+    rows = [json.loads(line) for line in index.read_text().splitlines()]
+    assert [row["classification"] for row in rows if row.get("settlement_identity") == identity] == [
         "implementation", "quota_slot_spent"]

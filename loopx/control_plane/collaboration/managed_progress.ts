@@ -77,7 +77,7 @@ function retryableDebit(facts: JsonObject, failure: JsonObject, inspection: Json
 /** A later reply is a boundary unless its receipt proves another binding.
  * Candidate membership is not selection. A replan is bound to its obligation. */
 function independentReplies(
-  later: unknown, prior: JsonObject, actor: JsonObject, host: unknown, originalTodo: unknown,
+  later: unknown, prior: JsonObject, actor: JsonObject, host: unknown, originalTodo: unknown, debitOnly: boolean,
 ): boolean {
   if (!Array.isArray(later) || !later.length || later.length >= 64 || prior._automatic_continuation !== true
       || typeof originalTodo !== "string" || !originalTodo
@@ -89,9 +89,18 @@ function independentReplies(
     const receipt = jsonObject(row?.receipt), lineage = jsonObject(receipt?.lineage);
     const client = row?.client_turn_id, start = observedTime(row?.created_at), end = observedTime(row?.completed_at);
     if (!boundary || !start || !end || start < boundary || end < start
-        || !row || row.session_id !== actor.session_id || row.status !== "completed" || row.origin !== "native_loopx"
+        || !row || row.session_id !== actor.session_id || row.status !== "completed" || row.delivery !== false
+        || typeof client !== "string" || !client || seen.has(client)) return false;
+    seen.add(client);
+    boundary = end;
+    if (debitOnly) {
+      if (row.origin !== "web" || row.loopx_execution !== undefined || row._automatic_continuation !== undefined
+          || row.request !== undefined || row.execution !== undefined || row.receipt !== undefined) return false;
+      continue;
+    }
+    if (row.origin !== "native_loopx"
         || row.loopx_execution !== true || row._automatic_continuation !== true || row.same_actor !== true
-        || row.delivery !== false || row.other_work !== false || typeof client !== "string" || seen.has(client)
+        || row.other_work !== false
         || next?.operation !== "native_turn" || next.work_kind !== "native_turn" || next.host !== host
         || next.turn_instance_id !== "managed-session." + client.slice("managed.".length)
         || result?.schema_version !== "loopx_turn_execution_v0" || result.mode !== "run_once"
@@ -100,8 +109,6 @@ function independentReplies(
         || typeof receipt.turn_key !== "string" || !ENVELOPED_SHA256_PATTERN.test(receipt.turn_key)
         || receipt.turn_key !== result.resume_turn_key || lineage?.goal_id !== actor.goal_id
         || lineage.agent_id !== actor.agent_id) return false;
-    seen.add(client);
-    boundary = end;
     const todo = lineage.todo_id, obligation = lineage.replan_obligation_id;
     if (todo === "") {
       if (typeof obligation !== "string" || !obligation || next.todo_id !== null || row.choice !== false
@@ -197,7 +204,7 @@ export function recoverableProgress(
     || failure.error_code === "request_too_large");
   const owed = jsonObject(facts.unsettled_host_turn_recovery);
   if (runtimeLock || facts.unsettled_host_turn_recovery !== undefined) {
-    if (prior._automatic_continuation !== true || facts.later !== undefined || !interrupted
+    if (prior._automatic_continuation !== true || (runtimeLock && facts.later !== undefined) || !interrupted
         || !spendInterrupted || !interruptedInvocation(failure) || "agent_selection" in failure
         || "host_failure" in failure || "scheduler" in failure
         || !isDeepStrictEqual(failure.effects, {
@@ -206,7 +213,7 @@ export function recoverableProgress(
   }
   if (facts.unsettled_host_turn_recovery !== undefined) {
     // Quota may name a prior delivery even when its original interruption
-    // lost the error code. Only the latest automatic single-task attempt is
+    // lost the error code. Only the last automatic single-task attempt is
     // eligible, once. Do not fall through to unrelated recovery paths.
     if (!owed || owed.schema_version !== "unsettled_host_turn_recovery_v0" || owed.state !== "recovery_required"
         || owed.reason_code !== "required_closeout_receipt_missing" || owed.repair !== "resume_prior_turn"
@@ -230,7 +237,7 @@ export function recoverableProgress(
       || selected?.todo_id !== identity.todo_id || selected.agent_id !== actor.agent_id)) return null;
 
   const displaced = facts.later !== undefined;
-  if (displaced && !independentReplies(facts.later, prior, actor, request.host, identity.todo_id)) return null;
+  if (displaced && !independentReplies(facts.later, prior, actor, request.host, identity.todo_id, !!owed)) return null;
 
   const originalTask = todo && todo.todo_id === identity.todo_id && todo.claimed_by === actor.agent_id
     && todo.role === "agent" && todo.task_class === "advancement_task"
@@ -359,7 +366,7 @@ export function recoverableProgress(
   if (debitRace || preparedSpend(inspection)) {
     const attempt = jsonObject(facts.attempt);
     if (facts.writeback_confirmed !== true) return null;
-    const pending = (!displaced || completionDebit) && isDeepStrictEqual(run, {}) && facts.pending_spend === true;
+    const pending = (!displaced || completionDebit || owed) && isDeepStrictEqual(run, {}) && facts.pending_spend === true;
     if (!debitRace && (attempt?.status !== "prepared" || attempt.effect_ref !== spendRef)) return null;
     // A native guard can settle the same replan before the managed wake.
     // Confirm its debit under the Turn lock without calling the provider.

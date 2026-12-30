@@ -911,7 +911,7 @@ def advance_idle_session(
     session = actor["session_id"]
     session_row = service.store.load_session(session) or {}
     if session_row.get("continue_goal") and session_row.get("last_activity_at"):
-        if settle_idle_progress(service, actor):
+        if settle_idle_progress(service, actor, lookup_debit=True):
             record_check(service.controller, session, "checking")
             return None
 
@@ -974,8 +974,6 @@ def advance_idle_session(
         # Already delivered via steering or enqueue. Recheck once with reply
         # preemption cleared, keeping the same execution context for binding.
     if action == EffectiveAction.UNSETTLED_HOST_TURN_RECOVERY.value:
-        if settle_idle_progress(service, actor, recovery=guard.get("unsettled_host_turn_recovery")):
-            record_check(service.controller, session, "checking")
         return None
     if action == AgentScopeFrontierAction.SUCCESSOR_REPLAN_REQUIRED.value:
         return _resume_ready_successor(service, actor, guard, cancelled, already_reopened=_after_reopen)
