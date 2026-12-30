@@ -1356,7 +1356,7 @@ def test_startup_reconciles_only_an_adopted_steward_executor(steward, monkeypatc
     assert sum(call.get("method") == "turn/start" for call in calls) == 2
 
 
-def test_startup_reconciles_flexible_steward_executor_primary(steward, monkeypatch):  # noqa: F811
+def test_startup_reconciles_flexible_steward_executor_primary(steward, monkeypatch, caplog):  # noqa: F811
     from test_chat_manager_model_adoption import configure
 
     store, runtime, provider, transport, binding, _, _ = steward
@@ -1400,6 +1400,17 @@ def test_startup_reconciles_flexible_steward_executor_primary(steward, monkeypat
         "configured_model": "gpt-6.1-sol",
         "configured_reasoning_effort": "xhigh",
     }
+    # A legacy binding can outlive its transport. Merely changing machine
+    # defaults must not probe a provider before this session adopts them.
+    prior = {**session, "manager_executor_allocation": {
+        **session["manager_executor_allocation"], "selection_policy": "preferred",
+    }}
+    store._session_path(sid).write_text(json.dumps(prior))
+    with monkeypatch.context() as patch:
+        patch.setattr(bindings, "observe", lambda *_: pytest.fail("unadopted session probed a provider"))
+        bindings.reconcile_steward_executors()
+    assert bindings.read() == stale
+    assert store.load_session(sid) == prior
     store._session_path(sid).write_text(json.dumps(session))
 
     # Queued work must hold startup reconciliation until the queue clears.
@@ -1409,6 +1420,32 @@ def test_startup_reconciles_flexible_steward_executor_primary(steward, monkeypat
     bindings.reconcile_steward_executors()
     assert bindings.read() == stale
     store.update_turn(sid, queued_hold["turn_id"], status="interrupted")
+
+    def unavailable(ref):
+        raise ValueError("private provider detail")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bindings, "observe", unavailable)
+        bindings.reconcile_steward_executors()
+    assert "Steward executor reconciliation held (ValueError)" in caplog.text
+    assert "private provider detail" not in caplog.text
+    assert bindings.read() == stale
+
+    # Identity verification can race with new work. Revalidate before
+    # attempting adoption, even when the returned identity is correct.
+    observe = bindings.observe
+
+    def enqueue_during_probe(ref):
+        store.create_queued_turn(sid, client_turn_id="during-probe", message="New work", origin="web")
+        return observe(ref)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bindings, "observe", enqueue_during_probe)
+        patch.setattr(bindings, "_core", lambda *_: pytest.fail("queued work reached adoption"))
+        bindings.reconcile_steward_executors()
+    assert bindings.read() == stale
+    pending, = store.queued_turns(sid)
+    store.update_turn(sid, pending["turn_id"], status="interrupted")
 
     # A private topic is a different thread under the same binding. It must
     # remain usable without voting for the root's executor or losing its work.
