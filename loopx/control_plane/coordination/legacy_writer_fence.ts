@@ -18,6 +18,10 @@ import {
   requireAuthorityStoreId,
 } from "./authority_store_codec.ts";
 import {
+  inspectExclusiveRegularFile,
+  readExclusiveRegularUtf8,
+} from "./exclusive_regular_file_io.ts";
+import {
   COORDINATION_STATE_CONTRACT,
   LEGACY_COORDINATION_WRITER_FENCE_ENGAGE_REQUEST_SCHEMA,
   LEGACY_COORDINATION_WRITER_FENCE_RESULT_SCHEMA,
@@ -196,6 +200,8 @@ export async function completeNewGoalWriterFenceUnderLocks(root: string, goalId:
   });
 }
 
+const MAX_LEGACY_WRITER_FENCE_BYTES = 64 * 1024;
+
 export async function loadLegacyCoordinationWriterFence(
   root: string,
   goalId: string,
@@ -205,7 +211,15 @@ export async function loadLegacyCoordinationWriterFence(
   reason: string;
 }> {
   try {
-    const raw = await readFile(legacyCoordinationWriterFencePath(runtimeRoot(root), goalId), "utf8");
+    const fencePath = legacyCoordinationWriterFencePath(runtimeRoot(root), goalId);
+    const inspected = await inspectExclusiveRegularFile(fencePath, "legacy writer fence");
+    const raw = inspected === null
+      ? await readFile(fencePath, "utf8")
+      : await readExclusiveRegularUtf8(fencePath, {
+        label: "legacy writer fence",
+        maxBytes: MAX_LEGACY_WRITER_FENCE_BYTES,
+      });
+    if (raw === null) return { status: "missing" };
     const fence = decodeLegacyCoordinationWriterFence(JSON.parse(raw));
     if (fence.goal_id !== goalId) throw new Error("legacy writer fence goal mismatch");
     return { status: "loaded", fence };

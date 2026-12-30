@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import { mkdir, open, rename, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 
 import type { JsonObject } from "../effect_program.ts";
@@ -24,11 +24,16 @@ import {
   normalizeAuthorityStoreCommit,
   requireAuthorityStoreId,
 } from "./authority_store_codec.ts";
+import {
+  readExclusiveRegularBytes,
+  readExclusiveRegularUtf8,
+} from "./exclusive_regular_file_io.ts";
 import {transactionForRevision} from "./authority_store_transactions.ts";
 import {FileAuthorityJournal} from "./file_authority_journal.ts";
 import {AuthorityJournalScan} from "./authority_journal_scan.ts";
 
 const STORE_IDENTITY_PATTERN = /^file:[0-9a-f]{32}$/;
+const MAX_STORE_IDENTITY_BYTES = 256;
 // File retains a checkpoint/delta journal in one durable envelope. A managed Effect server
 // opens a new store handle for each request. Retain a bounded working set across
 // handles so alternating Goals do not evict each other on every observation.
@@ -230,29 +235,31 @@ export class FileAuthorityStore implements AuthorityStore {
   }
 
   private async readStoreIdentity(createIfMissing = !this.existingOnly): Promise<string> {
-    try {
-      const identity = await readFile(this.identityPath, "utf8");
-      if (!STORE_IDENTITY_PATTERN.test(identity) ||
-          (this.expectedIdentity !== undefined && identity !== this.expectedIdentity)) {
+    const existingIdentity = await readExclusiveRegularUtf8(this.identityPath, {
+      label: "file authority store identity",
+      maxBytes: MAX_STORE_IDENTITY_BYTES,
+    });
+    if (existingIdentity !== null) {
+      if (!STORE_IDENTITY_PATTERN.test(existingIdentity) ||
+          (this.expectedIdentity !== undefined && existingIdentity !== this.expectedIdentity)) {
         throw new AuthorityStoreProtocolError("store identity is invalid or differs from the expected File lineage");
       }
       if (createIfMissing) await syncAuthorityDirectory(this.directory);
-      return identity;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      return existingIdentity;
     }
     if (!createIfMissing || this.expectedIdentity !== undefined) throw new FileStoreUnavailableError("existing store identity is missing");
     return await withFileMutationLock(this.identityPath, async () => {
-      try {
-        const identity = await readFile(this.identityPath, "utf8");
-        if (!STORE_IDENTITY_PATTERN.test(identity) ||
-          (this.expectedIdentity !== undefined && identity !== this.expectedIdentity)) {
+      const lockedIdentity = await readExclusiveRegularUtf8(this.identityPath, {
+        label: "file authority store identity",
+        maxBytes: MAX_STORE_IDENTITY_BYTES,
+      });
+      if (lockedIdentity !== null) {
+        if (!STORE_IDENTITY_PATTERN.test(lockedIdentity) ||
+          (this.expectedIdentity !== undefined && lockedIdentity !== this.expectedIdentity)) {
           throw new AuthorityStoreProtocolError("store identity is invalid or differs from the expected File lineage");
         }
         await syncAuthorityDirectory(this.directory);
-        return identity;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        return lockedIdentity;
       }
       const identity = `file:${randomUUID().replaceAll("-", "")}`;
       await this.replaceDurably(this.identityPath, Buffer.from(identity, "ascii"));
@@ -278,15 +285,18 @@ export class FileAuthorityStore implements AuthorityStore {
   }
 
   private async readVerified(knownIdentity?: string, requireHistory = false): Promise<VerifiedDocument | null> {
-    let raw: Buffer;
+    let raw: Buffer | null;
     try {
-      raw = await readFile(this.path);
+      raw = await readExclusiveRegularBytes(this.path, {
+        label: "file authority document",
+      });
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      verifiedDocuments.delete(this.path);
       throw new FileStoreUnavailableError(
         error instanceof Error ? error.message : "authority document unavailable",
       );
     }
+    if (raw === null) return null;
     const identity = knownIdentity ?? await this.readStoreIdentity();
     try {
       const digest = documentDigest(raw);
@@ -588,14 +598,15 @@ export class FileAuthorityStore implements AuthorityStore {
       return await withFileMutationLock(this.path, async () => {
         const identity = await this.readStoreIdentity(false);
         let archived: FileAuthorityJournal | null = null;
-        try {
+        const archivedRaw = await readExclusiveRegularUtf8(archivePath, {
+          label: "file authority archive",
+        });
+        if (archivedRaw !== null) {
           archived = await decodeDocument(
-            JSON.parse(await readFile(archivePath, "utf8")),
+            JSON.parse(archivedRaw),
             this.goalId,
             identity,
           );
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         }
         const current = await this.readDocument();
         if (archived) {
