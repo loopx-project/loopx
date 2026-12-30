@@ -168,6 +168,30 @@ def _unavailable(surface: str, source: str) -> dict[str, str]:
     }
 
 
+def _release_ready(
+    info: dict[str, Any], tag: str, surface: str, remediations: list[dict[str, str]], *, require_final: bool,
+) -> bool:
+    # The desktop-stable pointer is itself a prerelease. Only the named
+    # Core release needs the final-release check used by promote_latest.
+    draft = info.get("is_draft")
+    prerelease = info.get("is_prerelease")
+    if (
+        info.get("error") or info.get("exists") is not True or not isinstance(draft, bool)
+        or (require_final and not isinstance(prerelease, bool))
+    ):
+        remediations.append(_unavailable(surface, f"GitHub release {tag}"))
+        return False
+    if draft or (require_final and prerelease):
+        state = "a draft" if draft else "a prerelease"
+        remediations.append({
+            "surface": surface,
+            "code": "github_release_state_mismatch",
+            "action": f"GitHub release {tag} is {state}. Verify its publication state before promotion.",
+        })
+        return False
+    return True
+
+
 def _load_core_metadata(repo_root: Path) -> dict[str, str]:
     metadata_script = repo_root / "loopx" / "control_plane" / "testing" / "release_metadata.py"
     if not metadata_script.is_file():
@@ -248,13 +272,8 @@ def _check_core(
         asset_names = set(gh_info.get("asset_names") or [])
         expected_whl = f"loopx-{version}-py3-none-any.whl"
         expected_sdist = f"loopx-{version}.tar.gz"
-        github_release_ok = bool(
-            gh_info.get("exists")
-            and gh_info.get("is_draft") is False
-            and expected_whl in asset_names
-            and expected_sdist in asset_names
-            and "SHA256SUMS" in asset_names
-        )
+        release_ok = _release_ready(gh_info, expected_tag, "core", remediations, require_final=True)
+        assets_ok = {expected_whl, expected_sdist, "SHA256SUMS"} <= asset_names
 
         code, body, err = http_get(f"https://pypi.org/pypi/{urllib.parse.quote(core_meta['name'])}/json")
         pypi_has_version = False
@@ -273,7 +292,7 @@ def _check_core(
             "github_release": {
                 "exists": bool(gh_info.get("exists")),
                 "is_draft": gh_info.get("is_draft"),
-                "expected_assets_present": github_release_ok,
+                "expected_assets_present": assets_ok,
                 "error": gh_info.get("error"),
             },
             "pypi": {
@@ -282,10 +301,8 @@ def _check_core(
                 "error": err,
             },
         }
-        surface["published_ok"] = github_release_ok and pypi_has_version
-        if gh_info.get("error"):
-            remediations.append(_unavailable("core", f"GitHub release {expected_tag}"))
-        elif not github_release_ok:
+        surface["published_ok"] = release_ok and assets_ok and pypi_has_version
+        if release_ok and not assets_ok:
             remediations.append(
                 {
                     "surface": "core",
@@ -384,9 +401,10 @@ def _check_desktop(
         checksum_present = "DESKTOP-SHA256SUMS" in asset_names
         updater_info = gh_release(github_repo, "desktop-stable")
         updater_assets = set(updater_info.get("asset_names") or [])
-        updater_assets_present = bool(
-            updater_info.get("exists")
-            and "desktop-updater.json" in updater_assets
+        release_ok = _release_ready(gh_info, expected_tag, "desktop", remediations, require_final=True)
+        pointer_ok = _release_ready(updater_info, "desktop-stable", "desktop", remediations, require_final=False)
+        updater_assets_present = (
+            "desktop-updater.json" in updater_assets
             and "desktop-updater.json" in asset_names
             and "LoopX.app.tar.gz" in asset_names
             and "LoopX.app.tar.gz.sig" in asset_names
@@ -411,7 +429,8 @@ def _check_desktop(
             except ValueError:
                 feed_err = "invalid updater json"
         updater_feed_ok = bool(
-            updater_assets_present and feed_code == 200 and feed_platforms_non_empty and feed_version == core_version
+            pointer_ok and updater_assets_present and feed_code == 200
+            and feed_platforms_non_empty and feed_version == core_version
         )
         surface["online"] = {
             "release_tag": expected_tag,
@@ -423,15 +442,8 @@ def _check_desktop(
             "updater_feed_http_status": feed_code,
             "updater_feed_error": feed_err,
         }
-        surface["published_ok"] = (
-            bool(gh_info.get("exists"))
-            and not missing_assets
-            and checksum_present
-            and updater_feed_ok
-        )
-        if gh_info.get("error"):
-            remediations.append(_unavailable("desktop", f"GitHub release {expected_tag}"))
-        elif missing_assets or not checksum_present:
+        surface["published_ok"] = release_ok and not missing_assets and checksum_present and updater_feed_ok
+        if release_ok and (missing_assets or not checksum_present):
             remediations.append(
                 {
                     "surface": "desktop",
@@ -439,9 +451,11 @@ def _check_desktop(
                     "action": f"Dispatch desktop-release-artifacts.yml for tag {expected_tag} (missing: {missing_assets}).",
                 }
             )
-        if updater_info.get("error") or feed_code not in (200, 404) or (feed_code == 200 and feed_err):
+        if not (release_ok and pointer_ok):
+            return surface, remediations
+        if feed_code not in (200, 404) or (feed_code == 200 and feed_err):
             remediations.append(_unavailable("desktop", "the desktop-stable release and updater feed"))
-        elif not gh_info.get("error") and (not updater_assets_present or feed_code != 200 or not feed_platforms_non_empty):
+        elif not updater_assets_present or feed_code != 200 or not feed_platforms_non_empty:
             remediations.append(
                 {
                     "surface": "desktop",
@@ -524,7 +538,8 @@ def _check_dsh(
     if online:
         gh_info = gh_release(github_repo, expected_tag)
         asset_names = set(gh_info.get("asset_names") or [])
-        gh_tarball_ok = bool(gh_info.get("exists") and expected_tarball_name in asset_names)
+        release_ok = _release_ready(gh_info, expected_tag, "dsh", remediations, require_final=False)
+        gh_tarball_ok = expected_tarball_name in asset_names
 
         npm_code, npm_body, npm_err = http_get(f"https://registry.npmjs.org/{urllib.parse.quote(name)}")
         npm_state = "error"
@@ -599,11 +614,9 @@ def _check_dsh(
                 "error": cat_err,
             },
         }
-        surface["published_ok"] = gh_tarball_ok and npm_state == "published" and catalog_ok
+        surface["published_ok"] = release_ok and gh_tarball_ok and npm_state == "published" and catalog_ok
 
-        if gh_info.get("error"):
-            remediations.append(_unavailable("dsh", f"GitHub release {expected_tag}"))
-        elif not gh_tarball_ok:
+        if release_ok and not gh_tarball_ok:
             remediations.append(
                 {
                     "surface": "dsh",
@@ -731,7 +744,7 @@ def _check_notes(
         body = gh_info.get("body")
         if not isinstance(body, str):
             body = ""
-        release_exists = bool(gh_info.get("exists") and gh_info.get("is_draft") is False)
+        release_ok = _release_ready(gh_info, expected_tag, "notes", remediations, require_final=True)
         release_boundary_hits = [needle for needle in FORBIDDEN_NOTE_PATTERNS if needle in body]
         missing_reference = not feishu_urls and reviewed_release_body is None
         matches = True
@@ -747,10 +760,10 @@ def _check_notes(
             shared = _guide_urls(english) & _guide_urls(chinese)
             release_links_feishu = bool(shared) and set(feishu_urls) <= shared
             surface["reviewed_body_matches"] = matches
-        release_notes_ok = release_exists and release_bilingual and not release_boundary_hits
+        release_notes_ok = release_ok and release_bilingual and not release_boundary_hits
         surface["online"] = {
             "release_tag": expected_tag,
-            "release_exists": release_exists,
+            "release_exists": gh_info.get("exists") is True,
             "release_has_bilingual_decisions": release_bilingual,
             "release_public_boundary_clean": not release_boundary_hits,
             "release_body_links_feishu": release_links_feishu,
@@ -765,9 +778,9 @@ def _check_notes(
                     "action": "Supply --reviewed-release-body with the verified guide linked in both languages.",
                 }
             )
-        if gh_info.get("error"):
-            remediations.append(_unavailable("notes", f"GitHub release {expected_tag}"))
-        elif release_exists and not matches:
+        if not release_ok:
+            return surface, remediations
+        if not matches:
             remediations.append(
                 {
                     "surface": "notes",

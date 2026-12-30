@@ -163,7 +163,7 @@ def published_repo(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 def _published_release(_repo: str, tag: str) -> dict[str, Any]:
-    published = {"available": True, "exists": True, "is_draft": False}
+    published = {"available": True, "exists": True, "is_draft": False, "is_prerelease": tag != "v2.4.0"}
     if tag == "v2.4.0":
         return {
             **published,
@@ -227,6 +227,28 @@ def test_fixture_online_classifies_npm_bootstrap_staging_and_published(
     expected_code: str | None,
     expected_published: bool,
 ) -> None:
+    result = _read_publication(published_repo, npm_status, npm_payload)
+    assert result["surfaces"]["dsh"]["online"]["npm"]["state"] == expected_state
+    assert result["surfaces"]["dsh"]["published_ok"] is expected_published
+    assert result["surfaces"]["desktop"]["online"]["updater_feed_version"] == "2.4.0"
+    assert result["surfaces"]["notes"]["online"]["feishu_doc_verification"] == "requires_authenticated_lark_cli"
+    assert result["published_complete"] is expected_published
+    assert result["ok"] is expected_published
+    codes = [item["code"] for item in result["remediations"]]
+    if expected_code is None:
+        assert codes == []
+    else:
+        assert expected_code in codes
+        if expected_code == "npm_bootstrap_required":
+            bootstrap_msg = next(
+                item["action"] for item in result["remediations"] if item["code"] == "npm_bootstrap_required"
+            )
+            assert "Allow npm publish" in bootstrap_msg
+
+
+def _read_publication(
+    published_repo: Path, npm_status: int, npm_payload: dict[str, Any], changed_tag: str = "", **overrides: Any,
+) -> dict[str, Any]:
     mod = runpy.run_path(str(SCRIPT_PATH))
     run_preflight = mod["run_preflight"]
 
@@ -234,7 +256,10 @@ def test_fixture_online_classifies_npm_bootstrap_staging_and_published(
 
     def fake_gh_release(_gh_repo: str, tag: str) -> dict[str, Any]:
         reads.append(tag)
-        return _published_release(_gh_repo, tag)
+        info = _published_release(_gh_repo, tag)
+        if tag == changed_tag:
+            info.update(overrides)
+        return info
 
     def fake_http(url: str) -> tuple[int | None, str, str | None]:
         if "pypi.org/pypi/loopx/json" in url:
@@ -256,7 +281,7 @@ def test_fixture_online_classifies_npm_bootstrap_staging_and_published(
             return 200, f"tarball: {DSH_TARBALL}\n", None
         return 404, "", "HTTP 404"
 
-    result = run_preflight(
+    result: dict[str, Any] = run_preflight(
         repo_root=published_repo,
         selected_surfaces=("core", "desktop", "dsh", "notes"),
         online=True,
@@ -265,22 +290,31 @@ def test_fixture_online_classifies_npm_bootstrap_staging_and_published(
         gh_release=fake_gh_release,
     )
     assert sorted(reads) == ["desktop-stable", "dsh-loopx-plugin-v0.1.1-beta.7", "v2.4.0"]
-    assert result["surfaces"]["dsh"]["online"]["npm"]["state"] == expected_state
-    assert result["surfaces"]["dsh"]["published_ok"] is expected_published
-    assert result["surfaces"]["desktop"]["online"]["updater_feed_version"] == "2.4.0"
-    assert result["surfaces"]["notes"]["online"]["feishu_doc_verification"] == "requires_authenticated_lark_cli"
-    assert result["published_complete"] is expected_published
-    assert result["ok"] is expected_published
-    codes = [item["code"] for item in result["remediations"]]
-    if expected_code is None:
-        assert codes == []
-    else:
-        assert expected_code in codes
-        if expected_code == "npm_bootstrap_required":
-            bootstrap_msg = next(
-                item["action"] for item in result["remediations"] if item["code"] == "npm_bootstrap_required"
-            )
-            assert "Allow npm publish" in bootstrap_msg
+    return result
+
+
+@pytest.mark.parametrize(
+    ("tag", "change", "blocked"),
+    [
+        ("v2.4.0", {"is_prerelease": True}, {"core", "desktop", "notes"}),
+        ("v2.4.0", {"is_prerelease": None}, {"core", "desktop", "notes"}),
+        ("v2.4.0", {"is_draft": True}, {"core", "desktop", "notes"}),
+        ("desktop-stable", {"is_draft": True}, {"desktop"}),
+        ("dsh-loopx-plugin-v0.1.1-beta.7", {"is_draft": True}, {"dsh"}),
+        ("desktop-stable", {"is_draft": "false"}, {"desktop"}),
+    ],
+)
+def test_publication_requires_the_right_release_state(
+    published_repo: Path, tag: str, change: dict[str, Any], blocked: set[str],
+) -> None:
+    npm = {"dist-tags": {"latest": "0.1.1-beta.7"}, "versions": {"0.1.1-beta.7": {"version": "0.1.1-beta.7"}}}
+    result = _read_publication(published_repo, 200, npm, tag, **change)
+    assert result["ready_for_local_qualification"]
+    assert result["ok"] is result["published_complete"] is False
+    assert {name for name, row in result["surfaces"].items() if not row["published_ok"]} == blocked
+    assert {item["surface"] for item in result["remediations"]} == blocked
+    code = "github_release_state_mismatch" if any(value is True for value in change.values()) else "release_readback_unavailable"
+    assert {item["code"] for item in result["remediations"]} == {code}
 
 
 def test_release_readback_never_combines_two_partial_publications(published_repo: Path) -> None:
@@ -435,7 +469,7 @@ def test_reviewed_body_binds_late_guide_to_exact_publication(tmp_path: Path) -> 
         result = run(
             repo_root=repo, selected_surfaces=("notes",), online=True, require_published=True,
             reviewed_release_body=reviewed,
-            gh_release=lambda *args: {"exists": True, "is_draft": False, "body": remote, **overrides},
+            gh_release=lambda *args: {**_published_release(*args), "body": remote, **overrides},
         )
         assert result["ok"] is result["published_complete"] is result["surfaces"]["notes"]["published_ok"]
         return result["ok"] is True
@@ -447,6 +481,7 @@ def test_reviewed_body_binds_late_guide_to_exact_publication(tmp_path: Path) -> 
     assert not check(final, crlf.encode())
     assert not check(final + "changed", final.encode())
     assert not check(final, final.encode(), is_draft=True)
+    assert not check(final, final.encode(), is_prerelease=True)
     for invalid in (
         english + chinese.replace(link, ""),
         english + chinese.replace("Doc123", "Doc1234"),
