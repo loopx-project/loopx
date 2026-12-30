@@ -1060,6 +1060,39 @@ def test_delete_stopped_goal_recovers_interrupted_registry_commit(
         _delete_fixture_goal(registry_path=retry_registry, goal_id="goal-one", execute=False)
 
 
+def test_deletion_recovery_requires_exact_agent_generations(
+    connected_registries: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source, mirror = connected_registries
+    for path in (source, mirror):
+        payload = json.loads(path.read_text())
+        payload["goals"][0]["coordination"] = {"registered_agents": ["alice"]}
+        payload["goal_agent_generations"] = {"goal-one": {"alice": 3}}
+        _write_json(path, payload)
+    preview = _interrupt_goal_deletion(
+        global_registry=mirror, monkeypatch=monkeypatch, interrupt_after_write=1,
+    )
+    committed = json.loads(source.read_text())
+    assert committed["goal_agent_generations"] == {"goal-one": {"alice": 4}}
+
+    def recover():
+        return delete_stopped_goal(
+            registry_path=mirror, goal_id="goal-one", execute=True,
+            expected_state_fingerprint=preview["observed_state_fingerprint"],
+            expected_source_basis=preview["source_basis"],
+        )
+
+    before = mirror.read_bytes()
+    _write_json(source, {**committed, "goal_agent_generations": {"goal-one": {"alice": 5}}})
+    with pytest.raises(ValueError, match="conflicts with current registry state"):
+        recover()
+    assert mirror.read_bytes() == before
+    _write_json(source, committed)
+    assert recover()["recovered"] is True
+    assert json.loads(source.read_text()) == committed
+
+
 def test_delete_stopped_goal_recovery_rejects_concurrent_registry_change(
     connected_registries: tuple[Path, Path],
     monkeypatch: pytest.MonkeyPatch,
