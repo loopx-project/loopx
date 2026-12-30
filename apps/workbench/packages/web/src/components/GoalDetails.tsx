@@ -82,8 +82,9 @@ function GoalDetailSection({ label, children, initiallyOpen = false, forceOpenSi
 export interface OverviewLiveTreeSnapshot {
   goalId: string;
   tree: AcceptanceTreeView;
-  outcomes?: Contract['outcomes'];
+  contract?: Contract;
   reader?: AcceptanceTreeReadArbiter;
+  readId?: number;
 }
 
 export function reconcileOverviewAcceptanceTree(
@@ -105,7 +106,7 @@ export function mergeOverviewLiveTreeSnapshot(
   prev: OverviewLiveTreeSnapshot | null,
   targetGoalId: string,
   incoming: AcceptanceTreeView | null,
-  options?: Pick<OverviewLiveTreeSnapshot, 'outcomes' | 'reader'> & { allowClear?: boolean; floorRevision?: number | null },
+  options?: Pick<OverviewLiveTreeSnapshot, 'contract' | 'reader' | 'readId'> & { allowClear?: boolean; floorRevision?: number | null },
 ): OverviewLiveTreeSnapshot | null {
   if (prev?.reader !== options?.reader) prev = null;
   if (!incoming) {
@@ -123,10 +124,13 @@ export function mergeOverviewLiveTreeSnapshot(
       ? prev
       : null;
   }
-  if (prev && prev.goalId === targetGoalId && prev.tree.revision > incoming.revision) {
-    return prev;
+  if (prev?.goalId === targetGoalId) {
+    if (prev.tree.revision > incoming.revision) return prev;
+    // Evidence can change without a revision bump. Compare reads only within this reader.
+    if (prev.tree.revision === incoming.revision && prev.readId !== undefined &&
+        options?.readId !== undefined && prev.readId > options.readId) return prev;
   }
-  return { goalId: targetGoalId, tree: incoming, outcomes: options?.outcomes, reader: options?.reader };
+  return { goalId: targetGoalId, tree: incoming, contract: options?.contract, reader: options?.reader, readId: options?.readId };
 }
 
 function GoalOverviewRead({
@@ -214,7 +218,7 @@ function GoalOverviewRead({
     }
     setSnapshot(prev =>
       mergeOverviewLiveTreeSnapshot(prev, targetGoalId, incoming, {
-        reader: readArbiter, outcomes: contract?.outcomes, allowClear: true,
+        reader: readArbiter, readId: attempt.id, contract: contract ?? undefined, allowClear: true,
         floorRevision: parentNativeRevisionRef.current,
       }),
     );
@@ -256,7 +260,6 @@ function GoalOverviewRead({
     void readAcceptance(token, targetGoalId, controller.signal)
       .then(readback => {
         if (!active || controller.signal.aborted) return;
-        if (!readback.providerRevision.trim()) throw new Error('Missing acceptance revision');
         applyOverviewRead(targetGoalId, targetScope, readArbiter, attempt, readback.contract);
       })
       .catch(() => {
@@ -270,12 +273,13 @@ function GoalOverviewRead({
   const overviewTree = reconcileOverviewAcceptanceTree(goalId, parentTree, parentNativeRevision, liveTree);
   // Navigation shortcuts can share requirement IDs. Render the outcomes from the
   // same read as the selected tree, never count the shortcuts as checks.
-  const outcomes = overviewTree !== parentTree ? liveTree?.outcomes
+  const treeContract = overviewTree !== parentTree ? liveTree?.contract : undefined;
+  const outcomes = treeContract ? treeContract.outcomes
     : parentAcceptance?.coverage === 'unavailable' ? undefined : parentContract?.outcomes;
   const technical = technicalAcceptanceTree(overviewTree);
   const { detail = null, error } = read?.refreshKey === refreshKey && read.reader === treeReadArbiter.current ? read : {};
   const home = (detail || goal?.goalId === goalId) && <GoalHome token={token} goalId={goalId} detail={detail} refreshKey={refreshKey}
-    goal={goal?.goalId === goalId ? goal : undefined} tree={overviewTree} failed={!!error}
+    goal={goal?.goalId === goalId ? goal : undefined} tree={overviewTree} outcomes={outcomes} failed={!!error}
     choice={choice} draftEdits={draftEdits} onChoose={onChoose} onOpen={onOpen} onDraft={onDraft} />;
   const agentsStrip = <GoalDispatchOverview {...dispatch} goalId={goalId} goal={goal} detail={detail} />;
   if (!detail) return <div className="goal-detail-overview">{home}{agentsStrip}{children}
@@ -319,7 +323,7 @@ function GoalOverviewRead({
       if (nextTree) {
         setSnapshot(prev =>
           mergeOverviewLiveTreeSnapshot(prev, targetGoalId, nextTree, {
-            reader: writeArbiter, outcomes: resolved.contract?.outcomes,
+            reader: writeArbiter, contract: resolved.contract ?? undefined,
             floorRevision: parentNativeRevisionRef.current,
           }),
         );
@@ -354,7 +358,7 @@ function GoalOverviewRead({
       if (nextTree) {
         setSnapshot(prev =>
           mergeOverviewLiveTreeSnapshot(prev, targetGoalId, nextTree, {
-            reader: writeArbiter, outcomes: ran.contract?.outcomes,
+            reader: writeArbiter, contract: ran.contract ?? undefined,
             floorRevision: parentNativeRevisionRef.current,
           }),
         );
@@ -382,7 +386,6 @@ function GoalOverviewRead({
       setGateError('');
       void readAcceptance(token, targetGoalId)
         .then(readback => {
-          if (!readback.providerRevision.trim()) throw new Error('Missing acceptance revision');
           applyOverviewRead(targetGoalId, targetScope, readArbiter, attempt, readback.contract);
         })
         .catch(() => {
@@ -422,7 +425,7 @@ function GoalOverviewRead({
       <button type="button" onClick={handleManualRefresh}>{t('loopx.goal.refresh')}</button>
     </div>
     <div hidden={!progressOpen}>
-    <GoalProgressHero detail={detail} goal={goal} tree={overviewTree} observation={goal?.acceptance ?? null}
+    <GoalProgressHero detail={detail} goal={goal} tree={overviewTree} treeContract={treeContract} observation={parentAcceptance}
       hideObjective statusLabel={statusText} onOpenAcceptance={onOpenAcceptance} onOpenTasks={() => onOpen('tasks')} />
     {detail.monitors.length > 0 && (
       <p className="goal-detail-monitors">
@@ -619,7 +622,9 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
     onChanged?.();
   };
   const selectDirectSection = (id: GoalDetailTabId, target?: HomeTarget) => {
-    setFocus(target);
+    // Restore only the requirement that led to this task. Explicit destinations win.
+    const returning = activeSection === 'tasks' && id === 'acceptance' && focus?.task && focus.acceptance;
+    setFocus(target ?? (returning ? { acceptance: returning } : undefined));
     setSurface({ goalId, hostId, on: false });
     userSelectedRef.current = true;
     if (id === 'conversations') setConversationsMounted(true);
@@ -701,7 +706,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
     ) },
     { id: 'acceptance', label: t('loopx.accept.title'), open: section === 'acceptance', body: (
       goal?.goalId === goalId ? <GoalAcceptance key={JSON.stringify([hostId, goalId])} token={token} goal={goal} focus={focus?.acceptance}
-        onOpenTask={(todoId, outcomeId) => openFromHome('tasks', { task: { todoId, outcomeId } })} readOnly={!bound && !localOwnerAuthenticated} onAskSteward={goalStopped ? undefined : onAskSteward} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>
+        onOpenTask={(todoId, outcomeId, acceptance) => openFromHome('tasks', { task: { todoId, outcomeId }, acceptance })} readOnly={!bound && !localOwnerAuthenticated} onAskSteward={goalStopped ? undefined : onAskSteward} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>
     ) },
     { id: 'research', label: t('loopx.tabResearch'), open: section === 'research', body: (
       <GoalResearch key={JSON.stringify([hostId, goalId])} machineAvailable={machineAvailable} token={token} goalId={goalId} goal={goal} />

@@ -20,7 +20,7 @@ import { isWritableCadenceThread } from '../loopx/automation-cadence';
 import type { LoopxGoal } from '../loopx/status';
 import { draftQuestion, GoalMemberRecords, GoalSource } from './GoalHome';
 import { GoalVerification } from './GoalAcceptance';
-import { GoalOutcomesTree } from './GoalOutcomesTree';
+import { GoalOutcomesTree, outcomeCheckLabels } from './GoalOutcomesTree';
 import { GoalHorizon, IdeaArt } from './GoalHomeArt';
 import type { GoalTurns } from './GoalInlineTurns';
 import { GoalArtifact, GoalItemActions } from './GoalItemActions';
@@ -357,7 +357,7 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
     else if (actions) actions.discuss(t('loopx.tasks.next', next));
     else onOpen('tasks', { task: step?.task });
   };
-  const statusLine = [
+  const statusLine = [...new Set([
     (finished || stopped || (!active && !isOngoingGoal)) && goalDisplayTitle(data.goal.status || t('loopx.goal.status.unknown')),
     (decision || gate || scene === 'decision') && t('loopx.goalsPage.filterNeedsYou'),
     coverageNotice,
@@ -365,7 +365,7 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
     !isOngoingGoal && checks,
     !isOngoingGoal && activity,
     !isOngoingGoal && !checks && !activity && data.latestProgress && t('loopx.delivery.progress'),
-  ].filter(Boolean).join(' · ');
+  ].filter(Boolean))].join(' · ');
   const last = turns?.readFailed ? undefined : turns?.turns.at(-1);
   return <div className="gs-overview" data-tint={attention ? 'decision' : idle ? 'idle' : 'work'}>
     <header className="gs-hero">
@@ -388,6 +388,7 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
                 outcomeSummary.agentSelfReportedMet > 0 && t('loopx.progress.dim.outcomesSelfReview', outcomeSummary.agentSelfReportedMet),
                 outcomeSummary.historicalMet > 0 && t('loopx.outcomes.historicalMet', outcomeSummary.historicalMet),
                 outcomeSummary.unknownBasisMet > 0 && t('loopx.outcomes.unknownBasisMet', outcomeSummary.unknownBasisMet),
+                ...outcomeCheckLabels(outcomeSummary).map(item => item.label),
                 outcomeSummary.unverified > 0 && t('loopx.progress.dim.outcomesUnverified', outcomeSummary.unverified),
               ].filter(Boolean).join(' · ') || t('loopx.outcomes.summaryLine', outcomeSummary.totalOutcomes, outcomeSummary.totalRequirements)}
             </span>
@@ -459,7 +460,7 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
     </section>
     {detail && data.goal.id === goal.goalId && <GoalMemberRecords key={goal.goalId} goal={goal} detail={detail} onOpen={onOpen} />}
     {outcomes.length > 0 && (
-      <GoalOutcomesTree
+      <GoalOutcomesTree key={`outcomes:${goal.goalId}`}
         outcomes={outcomes}
         registeredAgents={goal.registeredAgents}
         compact

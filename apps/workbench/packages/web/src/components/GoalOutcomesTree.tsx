@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { RequirementTarget } from '../loopx/goal-home';
 import { t } from '../i18n';
 import {
@@ -23,7 +23,7 @@ export interface GoalOutcomesTreeProps {
   registeredAgents?: readonly string[];
   onOpenRequirement?: (target: RequirementTarget) => void;
   onOpenAcceptance?: () => void;
-  onOpenTask?: (todoId: string, outcomeId: string) => void;
+  onOpenTask?: (todoId: string, outcomeId: string, returnTo?: RequirementTarget) => void;
 }
 
 const COMPACT_DEFAULT_ROWS = 3;
@@ -51,10 +51,22 @@ function layerLabel(layer: VerificationLayer): string {
   return t(`loopx.accept.status.${layer}`);
 }
 
+export function outcomeCheckLabels(counts: ReturnType<typeof summarizeOutcomeRequirements>) {
+  return (['held', 'partial', 'stale'] as const)
+    .filter(state => counts[state] > 0)
+    .map(state => ({ state, label: t(`loopx.accept.status.${state}`) + ' (' + counts[state] + ')' }));
+}
+
+function CheckBadges({ counts }: { counts: ReturnType<typeof summarizeOutcomeRequirements> }) {
+  return outcomeCheckLabels(counts).map(({ state, label }) => (
+    <span key={state} className={`goal-accept-chip is-${state}`}>{label}</span>
+  ));
+}
+
 function CountChips({ counts, aggregate = false }:
   { counts: ReturnType<typeof summarizeOutcomeRequirements>; aggregate?: boolean }) {
   const { failed, accepted, totalRequirements, agentSelfReportedMet, historicalMet, unknownBasisMet } = counts;
-  const pending = aggregate ? counts.unverified : totalRequirements - failed - accepted;
+  const pending = counts.unverified;
   const pendingChip = pending > 0 && (
     <span className="goal-accept-chip is-unverified">{t('loopx.outcomes.countUnverified', pending)}</span>
   );
@@ -62,6 +74,7 @@ function CountChips({ counts, aggregate = false }:
     {failed > 0 && <span className="goal-accept-chip is-failed">
       {aggregate && <IconAlertTriangle size={12} />}{t('loopx.outcomes.countFailed', failed)}
     </span>}
+    <CheckBadges counts={counts} />
     {aggregate && pendingChip}
     {agentSelfReportedMet > 0 && (
       <span className="goal-outcome-tag" data-testid={aggregate ? 'goal-outcomes-self-review-count' : undefined}>
@@ -71,17 +84,40 @@ function CountChips({ counts, aggregate = false }:
     {!aggregate && pendingChip}
     {aggregate && historicalMet > 0 && <span className="goal-outcome-tag">{t('loopx.outcomes.historicalMet', historicalMet)}</span>}
     {aggregate && unknownBasisMet > 0 && <span className="goal-outcome-tag">{t('loopx.outcomes.unknownBasisMet', unknownBasisMet)}</span>}
-    {accepted > 0 && <span className="goal-accept-chip is-accepted">
-      {aggregate && <IconCheckCircle size={12} />}{t('loopx.outcomes.countAccepted', accepted, totalRequirements)}
+    {(aggregate ? totalRequirements > 0 : accepted > 0) && <span className={accepted > 0 ? 'goal-accept-chip is-accepted' : 'goal-accept-chip is-unverified'}>
+      {aggregate && accepted > 0 && <IconCheckCircle size={12} />}{t('loopx.outcomes.countAccepted', accepted, totalRequirements)}
     </span>}
   </>;
 }
 
-function OutcomeRow({ outcome, returnId, focusRequirement, onOpenTask }:
-  Pick<GoalOutcomesTreeProps, 'focusRequirement' | 'onOpenTask'> & { outcome: Outcome; returnId?: string }) {
-  const focusId = focusRequirement?.outcomeId === outcome.id ? focusRequirement.requirementId : undefined;
+// React remounts a row when it crosses the verified group. Transfer only the
+// native disclosure and focus of a visible, uniquely identified row in this commit.
+type RowMoves = Map<string, { open: boolean; focused: boolean }>;
+
+function rowRef(id: string, moves: RowMoves) {
+  let previous: HTMLDetailsElement | null = null;
+  return (node: HTMLDetailsElement | null) => {
+    if (!node && previous && previous.closest<HTMLDetailsElement>('.goal-outcomes-verified')?.open !== false) {
+      const focused = previous.contains(previous.ownerDocument.activeElement);
+      if (previous.open || focused) moves.set(id, { open: previous.open, focused });
+    }
+    previous = node;
+    const reading = node && moves.get(id);
+    if (!node || !reading) return;
+    moves.delete(id);
+    const group = node.closest<HTMLDetailsElement>('.goal-outcomes-verified');
+    if (group) group.open = true;
+    if (reading.open) node.open = true;
+    if (reading.focused) node.querySelector('summary')?.focus();
+  };
+}
+
+function OutcomeRow({ outcome, returnId, focusRequirement, onOpenTask, moves }:
+  Pick<GoalOutcomesTreeProps, 'focusRequirement' | 'onOpenTask'> & { outcome: Outcome; returnId?: string; moves?: RowMoves }) {
+  const ref = useMemo(() => moves && rowRef(outcome.id, moves), [moves, outcome.id]);
   const counts = useMemo(() => summarizeOutcomeRequirements([outcome]), [outcome]);
-  const hasFocus = Boolean(focusId && outcome.requirements.some(req => req.id === focusId));
+  const focused = focusRequirement?.outcomeId === outcome.id
+    ? outcome.requirements.find(req => req.id === focusRequirement.requirementId) : undefined;
   const work = new Map(outcome.workItems?.map(item => [item.todoId, item.status]));
   const links = [...new Set([...work.keys(), ...(outcome.todoIds ?? [])])];
 
@@ -97,7 +133,7 @@ function OutcomeRow({ outcome, returnId, focusRequirement, onOpenTask }:
         key={JSON.stringify([req.id, repeated.has(req.id) ? index : null])}
         className="goal-outcome-req"
         data-layer={layer}
-        tabIndex={req.id === focusId ? -1 : undefined}
+        tabIndex={req === focused ? -1 : undefined}
       >
         <div className="goal-outcome-req-head">
           <span className={`goal-accept-chip is-${chipTone}`} data-verification-layer={layer}>
@@ -135,10 +171,11 @@ function OutcomeRow({ outcome, returnId, focusRequirement, onOpenTask }:
 
   return (
     <details
+      ref={ref}
       className="goal-outcome-row"
       data-testid={`goal-outcome-${outcome.id}`}
       data-has-failed={counts.failed > 0 || undefined}
-      open={Boolean(returnId) || hasFocus || undefined}
+      open={Boolean(returnId) || Boolean(focused) || undefined}
     >
       <summary className="goal-outcome-summary" data-linked-outcome-focus={returnId ? true : undefined}>
         <IconChevron size={13} />
@@ -175,7 +212,7 @@ function OutcomeRow({ outcome, returnId, focusRequirement, onOpenTask }:
                 return onOpenTask
                   ? <button key={id} type="button" className="goal-outcome-task-chip"
                       data-testid={returnId === id ? 'return-to-linked-task' : undefined}
-                      title={t('loopx.dispatch.openTask', id)} onClick={() => onOpenTask(id, outcome.id)}>
+                      title={t('loopx.dispatch.openTask', id)} onClick={() => onOpenTask(id, outcome.id, focused ? focusRequirement : undefined)}>
                       {returnId === id && <strong>{t('loopx.outcomes.returnToTask')}</strong>}
                       {label}<IconArrowRight size={14} />
                     </button>
@@ -198,7 +235,7 @@ function OutcomeRow({ outcome, returnId, focusRequirement, onOpenTask }:
 
 export function GoalOutcomesTree({
   outcomes,
-  focusRequirement,
+  focusRequirement: requested,
   linkedTask,
   compact = false,
   registeredAgents,
@@ -256,8 +293,17 @@ export function GoalOutcomesTree({
   const ambiguousIds = useMemo(() => {
     return duplicateIds(outcomes);
   }, [outcomes]);
+  // A shortcut may outlive the read that produced it. Only focus a unique pair.
+  const target = requested && !ambiguousIds.has(requested.outcomeId)
+    ? outcomes.find(row => row.id === requested.outcomeId) : undefined;
+  const focusRequirement = requested && target?.requirements.filter(req => req.id === requested.requirementId).length === 1
+    ? requested : undefined;
+  const moves = useRef<RowMoves>(new Map()).current;
+  // An item removed by a filter or a later read must not reclaim focus on return.
+  useEffect(() => { moves.clear(); });
   const renderRow = (outcome: Outcome) => (
     <OutcomeRow key={JSON.stringify([outcome.id, ambiguousIds.has(outcome.id) ? outcomes.indexOf(outcome) : null])}
+      moves={outcome.id.trim() && !ambiguousIds.has(outcome.id) ? moves : undefined}
       outcome={outcome} focusRequirement={focusRequirement} onOpenTask={!outcome.id.trim() || ambiguousIds.has(outcome.id) ? undefined : onOpenTask}
       returnId={linkedTask?.outcomeId === outcome.id ? linkedTask.todoId : undefined} />
   );
@@ -408,7 +454,8 @@ export function GoalOutcomesTree({
 
           {verifiedOutcomes.length > 0 && (
             <details className="goal-outcomes-verified" data-testid="goal-outcomes-verified-group"
-              open={verifiedOutcomes.some(row => row.id === (linkedTask ?? focusRequirement)?.outcomeId) || undefined}>
+              open={verifiedOutcomes.some(row => linkedTask ? row.id === linkedTask.outcomeId
+                : row.id === focusRequirement?.outcomeId && row.requirements.some(req => req.id === focusRequirement.requirementId)) || undefined}>
               <summary>
                 <IconChevron size={13} />
                 <span>{t('loopx.outcomes.verifiedGroup', verifiedOutcomes.length)}</span>

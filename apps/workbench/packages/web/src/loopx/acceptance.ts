@@ -50,6 +50,7 @@ export interface Outcome {
   todoIds?: string[];
   workItems?: OutcomeWorkLink[];
   incompleteLinks?: boolean;
+  historical?: boolean;
 }
 
 export interface Criterion { id: string; description: string; oracleState: OracleState | null }
@@ -58,6 +59,7 @@ export interface Receipt { operationId: string; contractRevision: number; contra
 
 /** Checks the owner configured. Absent when only the default outcome requirements exist. */
 export interface Checks {
+  outcomeId?: string;
   revision: number;
   digest: string;
   objective: string;
@@ -147,11 +149,11 @@ export function mergeAcceptanceReadback(
     : !nextTree || nextTree.revision <= previousTree.revision)) {
     return previous;
   }
-  const keepPrevious = Boolean(previousTree) && (
-    (!nextTree && options.allowEmptyTree !== true)
-    || (nextTree !== undefined && previousTree!.revision > nextTree.revision)
-  );
-  if (!keepPrevious) return incoming;
+  // A lower native revision also predates the outcome rows and check receipt in this read.
+  // Equal revisions can carry a fresh verification without changing the tree.
+  if (!previousTree) return incoming;
+  if (nextTree) return nextTree.revision < previousTree.revision ? previous : incoming;
+  if (options.allowEmptyTree) return incoming;
   const base = incoming.contract ?? previous?.contract;
   if (!base || !previousTree) return incoming;
   return {
@@ -236,6 +238,7 @@ function parseOutcomes(raw: unknown): Pick<Contract, 'outcomes' | 'historicalOut
     const origin = current && text(outcome.declaration_owner_agent_id);
     return {
       id: String(outcome.id ?? ''),
+      ...(!current ? { historical: true } : {}),
       objective: text(outcome.objective) ?? '',
       requirements: list(outcome.requirements).map(r => {
         const req = record(r), review = record(req.agent_review);
@@ -243,10 +246,10 @@ function parseOutcomes(raw: unknown): Pick<Contract, 'outcomes' | 'historicalOut
         const conclusion: 'met' | 'unmet' | 'uncertain' | null = c === 'met' || c === 'unmet' || c === 'uncertain' ? c : null;
         const evidenceRefs = list(review.evidence_refs).map(text).filter((ref): ref is string => ref !== null);
         const recordedForAgentId = text(review.recorded_for_agent_id);
-        const basisCurrent = typeof review.basis_current === 'boolean' ? review.basis_current : null;
+        const basisCurrent = !current ? false : typeof review.basis_current === 'boolean' ? review.basis_current : null;
         const independentlyVerified = typeof review.independently_verified === 'boolean' ? review.independently_verified : null;
         return {
-          id: String(req.id ?? ''), description: text(req.description) ?? '', status: status(req.status),
+          id: String(req.id ?? ''), description: text(req.description) ?? '', status: status(!current && req.status === 'accepted' ? 'stale' : req.status),
           review: conclusion ? {
             conclusion,
             note: text(review.note) ?? '',
@@ -316,6 +319,8 @@ export function outcomeWorkGroup(outcome: Outcome): 'open' | 'waiting' | 'ended'
 }
 
 function outcomePriorityRank(outcome: Outcome): number {
+  // Historical rows keep declaration order, even when a former pass is stale.
+  if (outcome.historical) return 8;
   const rows = outcome.requirements;
   const gap = priorityGap(rows);
   if (!gap) return 7;
@@ -361,14 +366,43 @@ export function outcomesForTodo(outcomes: readonly Outcome[], todoId: string): O
   );
 }
 
-// Only the local fallback projection needs the originating outcome. Native gates
-// retain their own identities and the Core contract is unchanged.
-export type ProjectedGate = GateNodeView & { requirementOutcomeId?: string };
+/** A check may narrow an existing positive result only within its declared outcome.
+ * Core owns work coverage. A matching technical pass cannot promote a requirement. */
+function boundCriterion(outcome: Outcome, req: OutcomeRequirement, checks: Checks | null) {
+  return checks?.outcomeId === outcome.id && req.description
+    ? checks.criteria.find(c => c.id === req.id && c.description === req.description)
+    : undefined;
+}
+
+// The displayed gate ID can be scoped or reassigned. Navigation retains the original pair.
+export type ProjectedGate = GateNodeView & { requirement?: { outcomeId: string; requirementId: string } };
+
+/** Distinguish fallback gate IDs for requirements with the same local ID.
+ * Native IDs exclude '/', so scoped display IDs cannot shadow an owner gate. */
+function requirementGateIds(outcomes: readonly Outcome[], checks: Checks | null) {
+  const seen = new Set(checks?.criteria.map(c => c.id));
+  const repeated = new Set<string>();
+  for (const out of outcomes) {
+    for (const req of out.requirements) {
+      if (seen.has(req.id)) repeated.add(req.id);
+      seen.add(req.id);
+    }
+  }
+  const ids = new Map<OutcomeRequirement, string>();
+  for (const out of outcomes) {
+    for (const req of out.requirements) {
+      const scoped = repeated.has(req.id) && !boundCriterion(out, req, checks);
+      ids.set(req, scoped ? out.id + '/' + req.id : req.id);
+    }
+  }
+  return ids;
+}
 
 /** Outcome shortcuts support navigation but are not additional technical checks. */
 export function technicalAcceptanceTree(tree: AcceptanceTreeView | null): AcceptanceTreeView | null {
-  if (!tree || !tree.gates.some(gate => 'requirementOutcomeId' in gate)) return tree;
-  const gates = tree.gates.filter(gate => !('requirementOutcomeId' in gate));
+  if (!tree) return null;
+  const gates = tree.gates.filter((gate: ProjectedGate) => !gate.requirement || gate.addedBy === 'owner');
+  if (gates.length === tree.gates.length) return tree;
   return gates.length ? { ...tree, gates } : null;
 }
 
@@ -376,40 +410,26 @@ export function technicalAcceptanceTree(tree: AcceptanceTreeView | null): Accept
 export function resolveAcceptanceTreeView(contract: Contract | null | undefined): AcceptanceTreeView | null {
   if (!contract) return null;
   if (contract.acceptanceTree) return contract.acceptanceTree;
-  const gates: ProjectedGate[] = [];
-  const seen = new Set<string>();
-  if (contract.checks) {
-    for (const c of criterionStates(contract.checks)) {
-      seen.add(c.id);
-      gates.push({
-        id: c.id,
-        title: c.description || c.id,
-        tier: 'default_on',
-        verdict: c.state === 'accepted' ? 'passed' : c.state === 'failed' ? 'failed' : 'unverified',
-        thresholdLabel: null,
-        counterexampleRef: null,
-        sealedHoldout: false,
-        externalPackId: null,
-        addedBy: 'owner',
-      });
-    }
-  }
+  const checks = contract.checks;
+  const criteria = checks ? criterionStates(checks) : [];
+  const gates = criteria.map(c => fallbackGate(c.id, c.description || c.id, c.state, 'owner'));
+  const byId = new Map(gates.map(g => [g.id, g]));
+  const ids = requirementGateIds(contract.outcomes, checks);
+  const shared = new Set<string>();
+  for (const [req, id] of ids) if (id !== req.id) shared.add(req.id);
   for (const out of contract.outcomes) {
     for (const req of out.requirements) {
-      if (seen.has(req.id)) continue;
-      seen.add(req.id);
-      gates.push({
-        id: req.id,
-        requirementOutcomeId: out.id,
-        title: req.description || req.id,
-        tier: 'default_on',
-        verdict: req.status === 'accepted' ? 'passed' : req.status === 'failed' ? 'failed' : 'unverified',
-        thresholdLabel: null,
-        counterexampleRef: null,
-        sealedHoldout: false,
-        externalPackId: null,
-        addedBy: 'cold_start',
-      });
+      const id = ids.get(req)!;
+      const gate = byId.get(id);
+      const requirement = { outcomeId: out.id, requirementId: req.id };
+      const label = req.description || req.id;
+      if (gate) {
+        gate.requirement = requirement;
+        if (gate.verdict === 'passed') gate.verdict = gateVerdict(req.status);
+        if (shared.has(req.id)) gate.title = out.id + ' · ' + label;
+        continue;
+      }
+      gates.push({ ...fallbackGate(id, id === req.id ? label : out.id + ' · ' + label, req.status, 'cold_start'), requirement });
     }
   }
   if (gates.length === 0) return null;
@@ -428,6 +448,18 @@ export function resolveAcceptanceTreeView(contract: Contract | null | undefined)
   };
 }
 
+function gateVerdict(state: AcceptanceStatus): GateNodeView['verdict'] {
+  return state === 'accepted' ? 'passed' : state === 'failed' ? 'failed' : 'unverified';
+}
+
+function fallbackGate(id: string, title: string, state: AcceptanceStatus, addedBy: GateNodeView['addedBy']): ProjectedGate {
+  return {
+    id, title, addedBy, tier: 'default_on',
+    verdict: gateVerdict(state),
+    thresholdLabel: null, counterexampleRef: null, sealedHoldout: false, externalPackId: null,
+  };
+}
+
 /** The contract as the owner supplies it; `{}` (nothing declared) is a contract with nothing in it, not an error. */
 export function parseContract(raw: unknown): Contract | null {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
@@ -437,7 +469,9 @@ export function parseContract(raw: unknown): Contract | null {
   if (Array.isArray(c.criteria)) {
     const v = record(c.verification);
     const scope = record(c.scope).kind;
+    const outcomeId = text(c.outcome_id);
     checks = {
+      ...(outcomeId ? { outcomeId } : {}),
       revision: Number(c.revision ?? 0), digest: String(c.digest ?? ''), objective: text(c.objective) ?? '', status: status(c.status),
       scope: scope === 'goal' || scope === 'all_advancement' || scope === 'selected_work' ? scope : null,
       criteria: c.criteria.map(item => {
@@ -451,9 +485,21 @@ export function parseContract(raw: unknown): Contract | null {
       } : null,
     };
   }
+  const { outcomes, historicalOutcomes } = parseOutcomes(c.outcome_requirements);
+  if (checks?.outcomeId) {
+    const states = new Map(criterionStates(checks).map(row => [row.id, row.state]));
+    for (const outcome of outcomes) {
+      if (outcome.id !== checks.outcomeId) continue;
+      for (const req of outcome.requirements) {
+        if (req.status !== 'accepted') continue;
+        req.status = boundCriterion(outcome, req, checks) ? states.get(req.id) ?? 'unverified' : 'unverified';
+      }
+    }
+  }
   return {
     lifecycleState: text(c.lifecycle_state),
-    ...parseOutcomes(c.outcome_requirements),
+    outcomes,
+    ...(historicalOutcomes ? { historicalOutcomes } : {}),
     checks,
     ...(acceptanceTree ? { acceptanceTree } : {}),
   };
@@ -474,7 +520,7 @@ export function parseObservation(raw: unknown): Observation | null {
     guards: list(o.guards).map(g => { const x = record(g); return { reason: text(x.reason), evidenceRequired: text(x.evidence_required), scope: text(x.decision_scope), todoId: text(x.todo_id) }; }),
     nextAction: text(o.next_action),
     historicalCount: list(o.historical_progress).length,
-    contract: parseContract(o.goal_acceptance_contract),
+    contract: o.coverage === 'unavailable' ? null : parseContract(o.goal_acceptance_contract),
   };
 }
 
@@ -484,7 +530,8 @@ export function parseObservation(raw: unknown): Observation | null {
  */
 export function criterionStates(checks: Checks): Array<Criterion & { state: AcceptanceStatus }> {
   const receipt = checks.receipt;
-  const same = receipt?.contractRevision === checks.revision && receipt.contractDigest === checks.digest;
+  const same = checks.revision > 0 && !!checks.digest && receipt?.contractRevision === checks.revision
+    && receipt.contractDigest === checks.digest;
   const results = new Map(receipt?.results.map(r => [r.criterionId, r.passed]));
   return checks.criteria.map(c => {
     let state: AcceptanceStatus = 'unverified';
@@ -511,6 +558,7 @@ export function displayStatus(checks: Checks): AcceptanceStatus {
   if (states.includes('failed')) return 'failed';
   if (states.includes('stale')) return 'stale';
   if (states.includes('unverified')) return 'unverified';
+  if (states.includes('partial')) return 'partial';
   return checks.status;
 }
 
@@ -530,6 +578,7 @@ const ACCEPTANCE = '/api/loopx/api/chat/goal-acceptance';
 
 function parseReadback(goalId: string, raw: Record<string, unknown>): Readback {
   if (raw.ok !== true || typeof raw.provider_revision !== 'string' || raw.goal_id !== goalId) throw new ActionError(502, 'acceptance_source_changed', 'Acceptance answered for another Goal');
+  if (!raw.provider_revision.trim()) throw new ActionError(502, 'acceptance_source_changed', 'Missing acceptance revision');
   const mountedVerifyTree = parseMountedVerifyTree(raw.mounted_verify_tree);
   return {
     goalId,

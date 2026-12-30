@@ -6,7 +6,7 @@
  * Every delta is derived strictly from canonical typed fields—unknown values never become zero.
  */
 import { formatNumber, t } from '../i18n';
-import type { AcceptanceTreeView } from '../loopx/acceptance';
+import { gateCounts, technicalAcceptanceTree, type AcceptanceTreeView } from '../loopx/acceptance';
 import type { LoopxGoalDetail } from '../loopx/goal-detail';
 import {
   isMetricUnavailable,
@@ -150,16 +150,14 @@ export function buildGoalViewCheckpoint(
   canonicalStage?: GoalSurfaceStage | null,
 ): GoalViewCheckpoint {
   const effectiveTree = data.acceptanceTree ?? tree ?? null;
-  const gates = effectiveTree?.gates ?? [];
+  const technical = technicalAcceptanceTree(effectiveTree);
+  const counts = technical?.gates.length ? gateCounts(technical) : null;
   const acceptanceTreeAvailable = effectiveTree !== null;
   // Only an explicit null means "no owner gate pending". Missing tree data stays unknown.
   const pendingOwnerGate = effectiveTree?.pendingOwnerGate;
   const pendingOwnerGateId = pendingOwnerGate === null
     ? null
     : optionalString(pendingOwnerGate?.gateId, 160) ?? undefined;
-  const acceptanceTotal = gates.length > 0 ? gates.length : null;
-  const acceptancePassed = acceptanceTotal !== null ? gates.filter(g => g.verdict === 'passed').length : null;
-  const acceptanceFailed = acceptanceTotal !== null ? gates.filter(g => g.verdict === 'failed').length : null;
 
   let tasksDone: number | null = null;
   let tasksTotal: number | null = null;
@@ -206,9 +204,9 @@ export function buildGoalViewCheckpoint(
     stage,
     tasksDone,
     tasksTotal,
-    acceptancePassed,
-    acceptanceFailed,
-    acceptanceTotal,
+    acceptancePassed: counts?.passed ?? null,
+    acceptanceFailed: counts?.failed ?? null,
+    acceptanceTotal: counts?.total ?? null,
     acceptanceTreeAvailable,
     pendingOwnerGateId,
     evidenceCount: evidence.length,
@@ -309,8 +307,10 @@ export function diffSinceLastView(
     }
   }
 
+  // Earlier checkpoints also counted outcome shortcuts. Never restate a prior count over a different total.
+  const sameTotal = current.acceptanceTotal === previous.acceptanceTotal;
   if (
-    current.acceptanceFailed !== null
+    sameTotal && current.acceptanceFailed !== null
     && previous.acceptanceFailed !== null
     && current.acceptanceFailed > previous.acceptanceFailed
   ) {
@@ -321,7 +321,7 @@ export function diffSinceLastView(
     });
   } else if (
     current.acceptancePassed !== null
-    && current.acceptanceTotal !== null
+    && current.acceptanceTotal !== null && sameTotal
     && previous.acceptancePassed !== null
     && current.acceptancePassed > previous.acceptancePassed
   ) {

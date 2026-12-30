@@ -5,7 +5,7 @@ import type { LoopxGoalDetail } from '../loopx/goal-detail';
 import { goalDisplayTitle, passedCandidateLabel, isRedundantGoalSummary } from '../loopx/goal-summary';
 import { DiscussItem, GoalItemActions } from './GoalItemActions';
 import { GoalDeliveryGraph } from './GoalDeliveryGraph';
-import { GoalOutcomesTree } from './GoalOutcomesTree';
+import { GoalOutcomesTree, type GoalOutcomesTreeProps } from './GoalOutcomesTree';
 import { IconAlertTriangle, IconChevron, IconShield } from './icons';
 import {
   adoptPlan,
@@ -986,7 +986,7 @@ type Pending = { kind: 'verify' | 'clear-checks' } | { kind: 'adopt' };
 
 /** The Goal's unified AcceptanceTree & owner check surface. */
 export function GoalAcceptance({ token, goal, readOnly = false, focus, onOpenTask, onAskSteward }: {
-  onOpenTask?: (todoId: string, outcomeId: string) => void;
+  onOpenTask?: GoalOutcomesTreeProps['onOpenTask'];
   token: string | undefined; goal: LoopxGoal; readOnly?: boolean; focus?: HomeTarget['acceptance']; onAskSteward?: (draft: string) => void;
 }) {
   const link = focus && 'todoId' in focus ? focus : undefined;
@@ -1012,7 +1012,7 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onOpenTas
   useEffect(() => setPending(null), [readback?.providerRevision, plan?.proposalId, writable]);
   const checks = contract?.checks ?? null;
   const outcomeReqs = (contract?.outcomes ?? []).flatMap(o => o.requirements);
-  const ownCriteria = checks ? criterionStates(checks).filter(c => !outcomeReqs.some(r => r.id === c.id && r.description === c.description)) : [];
+  const ownCriteria = checks ? criterionStates(checks) : [];
 
   const beginWrite = () => {
     const writeScope = scope;
@@ -1145,7 +1145,7 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onOpenTas
   return <section ref={region} tabIndex={focus ? -1 : undefined} className="goal-acceptance" aria-label={t('loopx.accept.title')} aria-busy={busy}>
     <div className="goal-acceptance-head">
       <h2>{t('loopx.accept.title')}</h2>
-      {checks ? <span className={`goal-accept-chip is-${displayStatus(checks)}`}>{statusWord(displayStatus(checks))}</span> : null}
+      {checks ? <span className={`goal-accept-chip is-${displayStatus(checks)}`}>{t('loopx.accept.checks')} · {statusWord(displayStatus(checks))}</span> : null}
       {writable && !contract?.acceptanceTree ? (
         <button
           type="button"
@@ -1158,6 +1158,10 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onOpenTas
         </button>
       ) : null}
     </div>
+    {!readback && !failed && observation?.coverage === 'unavailable'
+      ? <p className="goal-failure" role="alert">{t('loopx.accept.unavailable')}</p> : null}
+    {observation?.coverage === 'partial' && (observation.truncated || observation.missingSources.length > 0)
+      ? <p className="goal-acceptance-note">{t('loopx.home.partialAcceptance')}</p> : null}
     {failed && (link || treeView) ? <p className="goal-failure" role="alert"
       tabIndex={link ? -1 : undefined} data-testid={link ? 'outcome-link-missing' : undefined}>
       {link ? t('loopx.outcomes.linkUnavailable') : t('loopx.accept.unavailable')}{' '}
@@ -1195,12 +1199,12 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onOpenTas
     {contract?.historicalOutcomes && (
       <details className="goal-acceptance-history" data-testid="historical-outcomes">
         <summary>{t('loopx.outcomes.outsideLifetime')}</summary>
-        <GoalOutcomesTree outcomes={contract.historicalOutcomes} />
+        <GoalOutcomesTree key={goal.goalId} outcomes={contract.historicalOutcomes} />
       </details>
     )}
 
     {contract && contract.outcomes.length > 0 ? (
-      <GoalOutcomesTree key={confirmed && JSON.stringify([confirmed.outcomeId, confirmed.todoId])}
+      <GoalOutcomesTree key={JSON.stringify([goal.goalId, confirmed?.outcomeId, confirmed?.todoId])}
         outcomes={contract.outcomes} linkedTask={confirmed}
         focusRequirement={focus && 'requirementId' in focus ? focus : undefined}
         onOpenTask={live ? onOpenTask : undefined} />
@@ -1258,7 +1262,7 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onOpenTas
 
     {observation && observation.coverage !== 'unavailable' ? <div className="goal-accept-observation">
       {observation.nextAction ? <div><h3>{t('loopx.accept.next')}</h3><p>{observation.nextAction}</p></div> : null}
-      <h3>{t('loopx.accept.gaps', gaps.length)}</h3>
+      {gaps.length > 0 && <h3>{t('loopx.accept.gaps', gaps.length)}</h3>}
       {gaps.map((gap, i) => <div className="goal-accept-gap" key={i} tabIndex={i === gapIndex ? -1 : undefined}>
         <p>{gap.reason ?? t('loopx.accept.unknown')}</p>
         {gap.resolutionHint ? <p>{gap.resolutionHint}</p> : null}
