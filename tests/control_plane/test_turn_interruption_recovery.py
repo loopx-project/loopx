@@ -85,7 +85,9 @@ ABA = {
     "revoked_resume_retry": ("writeback_before_effect", False),
     "revoked_recreate_retry": ("writeback_before_effect", True),
 }
+RECOVERY_CHAIN = "recovery_chain_writeback_then_spend_run_only_then_commit"
 RESTORE_AT = {
+    RECOVERY_CHAIN: "writeback_run_only",
     **{case: cut for case, (cut, _) in ABA.items()},
     **{case: cut for case, (cut, _, _) in LIVE_REVOKE.items()},
     "revoked_kill_publisher": "spend_before_effect",
@@ -223,6 +225,63 @@ def recreate_stopped(registry, goal_id, original):
     with project_registry_transaction(registry, operation="test_recreate") as tx:
         restored, action = merge_goal(tx.payload_copy(), original, force=False)
         assert action == "appended" and tx.commit(restored)
+
+
+def test_spend_run_only_rejects_single_row_with_wrong_amount_or_identity(tmp_path):
+    path = tmp_path / "debit.json"
+    identity = dict(goal_id="g", agent_id="a", todo_id="t", turn_instance_id="r", effect_id="e")
+    plan = {"transaction": {"turn_key": "k", "settlement_plan": {"identity": identity}}}
+    ref = "e#quota_spend"
+    row = dict(goal_id="g", agent_id="a", classification="quota_slot_spent", json_path=str(path),
+               effect_ref=ref, quota_spend_commit={"effect_id": ref, "request_digest": "original"})
+    call = dict(step="spend", rows=[row], requested_slots=2)
+    observed = dict(host_launches=[], runs=[row], provider_io=[call], receipts=[])
+
+    def check(**changes):
+        event = dict(agent_id="a", event_type="quota_slot_spent", effect_ref=ref, slots=2)
+        path.write_text(json.dumps({**row, "quota_event": {**event, **changes}}))
+        assert_turn_observations(observed, plan, host=0, writebacks=0, debits=1,
+                                 writeback_receipts=0, debit_receipts=0)
+
+    check()
+    for mismatch in (dict(slots=1), dict(slots=3), dict(effect_ref="other#quota_spend"),
+                     dict(agent_id="other"), dict(todo_id="other"),
+                     dict(settlement_identity={**identity, "turn_instance_id": "other"})):
+        with pytest.raises(AssertionError):
+            check(**mismatch)
+
+
+def recovery_authority(runtime, goal_id):
+    from loopx.control_plane.todos.goal_todo_projection import project_todo_read
+
+    read = project_todo_read({
+        "kind": "canonical_fields",
+        "source": {"runtime_root": str(runtime), "goal_id": goal_id},
+        "observed_at": 1, "evaluated_at": "1970-01-01T00:00:01Z",
+    })
+    return read["canonical"], read["fields"]["agent_todos"]["items"]
+
+
+def refine_during_recovery(tmp_path, runtime, registry, f, prior, key, description):
+    from loopx.control_plane.testing.canary_harness import run_json_cli_result
+
+    document = tmp_path / "additional-requirement.json"
+    document.write_text(json.dumps({
+        "outcome_id": key, "owner_agent_id": f.AGENT_ID,
+        "objective": "Keep exports portable",
+        "requirements": [{"id": key, "description": description}],
+        "source": {"ref": "fixture:export", "summary": description},
+    }))
+    code, result = run_json_cli_result(
+        "goal-acceptance", "refine", "--goal-id", f.GOAL_ID, "--agent-id", f.AGENT_ID,
+        "--document", str(document), "--operation-id", key,
+        "--expected-provider-revision", prior["provider_revision"], "--execute",
+        registry_path=registry, runtime_root=runtime,
+    )
+    assert code == 0, result
+    latest, todos = recovery_authority(runtime, f.GOAL_ID)
+    assert latest["provider_revision"] != prior["provider_revision"]
+    return latest, todos
 
 
 def setup_export(tmp_path, provider, fifo):
@@ -546,9 +605,61 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
                 assert held["settlement_result"]["failure"]["kind"] == "effect_outcome_unknown", held
                 assert observe() == partial
 
+        if boundary == RECOVERY_CHAIN:
+            assert "durable_writeback" not in before["completed_phases"]
+            assert before["status"] != "committed"
+            from tests.control_plane.turn_interruption_oracle import recovery_cut, check_recovery_trace
+
+            prior, todos = recovery_authority(runtime, f.GOAL_ID)
+            assert any(item["todo_id"] == f.TODO_ID for item in todos)
+            revisions = [prior["provider_revision"]]
+            trace = [recovery_cut(at_cut, before, prior, revisions)]
+            latest, current_todos = refine_during_recovery(
+                tmp_path, runtime, registry, f, prior, "headers", "Document all column names")
+            assert current_todos == todos
+            revisions.append(latest["provider_revision"])
+
+            def read_recovery(*, committed, debit_receipts):
+                journal = json.loads(journals[0].read_text())
+                assert journal["turn_key"] == before["turn_key"]
+                assert journal["plan"] == plan
+                assert (journal["status"] == "committed") == committed
+                current, current_todos = recovery_authority(runtime, f.GOAL_ID)
+                assert current == latest and current_todos == todos
+                observed = observe()
+                assert_turn_observations(observed, plan, host=1, writebacks=1, debits=1,
+                    writeback_receipts=1, debit_receipts=debit_receipts)
+                return journal, current, observed
+
+            for cut in ("spend_run_only", "spend", "receipt"):
+                (tmp_path / "paused").unlink()
+                with errors.open("w") as err, output.open("w") as out:
+                    running = subprocess.Popen(
+                        [sys.executable, str(driver), *resume], cwd=ROOT,
+                        env={**clean_env, "FAULT_BOUNDARY": cut}, stdout=out, stderr=err,
+                    )
+                    wait_for(tmp_path / "paused", running)
+                    assert (tmp_path / "paused").read_text() == cut
+                    running.kill()
+                    assert running.wait(timeout=10) == -signal.SIGKILL
+                journal, current, observed = read_recovery(
+                    committed=cut == "receipt", debit_receipts=int(cut != "spend_run_only"))
+                trace.append(recovery_cut(observed, journal, current, revisions))
+                if cut == "spend_run_only":
+                    latest, current_todos = refine_during_recovery(
+                        tmp_path, runtime, registry, f, current, "encoding", "Document the export encoding")
+                    assert latest["provider_revision"] not in revisions and current_todos == todos
+                    revisions.append(latest["provider_revision"])
+                assert "durable_writeback" in journal["completed_phases"]
+                assert ("quota_spend" in journal["completed_phases"]) == (cut == "receipt")
+
         def recover() -> subprocess.CompletedProcess[str]:
-            return subprocess.run([sys.executable, str(driver), *resume], cwd=ROOT,
+            reply = subprocess.run([sys.executable, str(driver), *resume], cwd=ROOT,
                 env=clean_env, capture_output=True, text=True, timeout=60)
+            if boundary == RECOVERY_CHAIN:
+                # A second replay must not hide a regression during the first.
+                read_recovery(committed=True, debit_receipts=1)
+            return reply
 
         if boundary in {"writeback_before_effect", "spend_before_effect", "spend_run_only"}:
             # Two fresh CLI processes race to recover the same journal. The
@@ -607,6 +718,10 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
             assert repeated.returncode == 0, repeated.stdout + repeated.stderr
             assert not any(json.loads(repeated.stdout)["effects"].values())
             assert len(spend_records(runtime, f.GOAL_ID)) == 1
+        if boundary == RECOVERY_CHAIN:
+            check_recovery_trace(trace)
+            assert payload["replayed"] and not any(payload["effects"].values())
+            assert all(row["status"] == "receipt_repaired" for row in observe()["receipts"])
         final_observation = observe()
         if boundary not in RETIRED:
             settled = int(boundary not in {"intent", "tool"})
