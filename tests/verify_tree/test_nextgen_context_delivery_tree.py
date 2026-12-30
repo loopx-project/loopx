@@ -590,6 +590,110 @@ def _settle_context_turn(
     )
 
 
+def _assert_compaction_recovery(
+    base_args: tuple[str, ...],
+    *,
+    project_dir: Path,
+    home_dir: Path,
+    runtime_root: Path,
+    goal_id: str,
+    agent_id: str,
+    todo_id: str,
+    thread: str,
+    turns: tuple[str, str],
+    delivery: str,
+    capabilities: tuple[str, ...] = (),
+    expected_note: str | None = None,
+) -> dict[str, Any]:
+    """Observe a full Turn, settle it, then invalidate reuse during the next Turn."""
+    journal = project_dir.parent / "native-journal"
+    captures = project_dir.parent / "native-captures"
+    journal.mkdir(mode=0o700)
+    captures.mkdir(mode=0o700)
+    env = {"CODEX_THREAD_ID": thread}
+    native = ("--codex-app", "--context-delivery", delivery, "--codex-context-dir", str(journal))
+
+    def hook(event: str, **fields: str) -> None:
+        proc = _run_cli(
+            *base_args, "quota", "context-hook", *native,
+            cwd=project_dir, home_dir=home_dir, extra_env=env,
+            stdin_text=json.dumps({
+                "session_id": thread, "cwd": str(project_dir), "hook_event_name": event, **fields,
+            }),
+        )
+        assert proc.returncode == 0, proc.stderr
+
+    def admit(turn: str, mode: str) -> dict[str, Any]:
+        rc, view, proc = _run_json(
+            *base_args, "quota", "should-run", *native, "--delta-delivery", "auto",
+            "--goal-id", goal_id, "--agent-id", agent_id, "--todo-id", todo_id,
+            *capabilities, "--turn-instance-id", turn, "--decision-output-root", str(captures),
+            cwd=project_dir, home_dir=home_dir, extra_env=env,
+        )
+        assert rc == 0 and view["ok"] is True and view["mode"] == mode, (view, proc.stderr)
+        return view
+
+    def effects() -> tuple[int, int]:
+        return (
+            _rollout_event_count(runtime_root, goal_id, "quota_slot_spent"),
+            _rollout_event_count(runtime_root, goal_id, "heartbeat_receipt"),
+        )
+
+    hook("SessionStart", source="startup")
+    cold = admit(turns[0], "full")
+    # Keep multi-page observation for the long note. The fold cases use
+    # the native 64 kB budget. Warm reads retain the emitted page sizes.
+    cold_pages, cold_bytes = _follow_pages(
+        base_args, cold["first_read_command"], cwd=project_dir, home_dir=home_dir,
+        extra_env=env, page_limit=24_000 if expected_note else 64_000,
+    )
+    if expected_note is not None:
+        assert len(cold_pages) > 1
+    meta = json.loads(Path(cold["reference_file"]).read_text(encoding="utf-8"))["navigation"]
+    full_command = shlex.join([
+        "quota", "context-read", "--capture-file", meta["path"], "--capture-sha256", meta["sha256"],
+    ])
+    full_pages, _ = _follow_pages(
+        base_args, full_command,
+        cwd=project_dir, home_dir=home_dir, extra_env=env,
+    )
+    for idx, page in enumerate([*full_pages, *cold_pages]):
+        hook("PostToolUse", tool_use_id=f"vt-page-{idx}", tool_response=json.dumps(page))
+
+    _settle_context_turn(
+        base_args, turns[0], goal_id=goal_id, todo_id=todo_id, project_dir=project_dir,
+        home_dir=home_dir, agent_id=agent_id,
+    )
+    warm = admit(turns[1], "delta")
+    before = effects()
+    command = warm["first_read_command"]
+    pages, delta = _follow_pages(
+        base_args, command, cwd=project_dir, home_dir=home_dir, extra_env=env,
+    )
+    reused = pages[0]["previously_delivered_fields"]
+    assert reused
+    hook("PostCompact")
+    restored_pages, restored = _follow_pages(
+        base_args, command, cwd=project_dir, home_dir=home_dir, extra_env=env,
+    )
+    assert "previously_delivered_fields" not in restored_pages[0]
+    assert len(restored) > len(delta)
+    original = _decode_selected_values(cold_bytes.decode())
+    recovered = _decode_selected_values(restored.decode())
+    assert recovered["/selected_todo/todo_id"] == todo_id
+    # A reused parent may be delivered as a selection of child pointers.
+    # Compare exactly the fields in the ordinary opening under that parent.
+    for pointer in reused:
+        expected = {k: v for k, v in original.items() if k == pointer or k.startswith(pointer + "/")}
+        assert expected, pointer
+        for key, value in expected.items():
+            assert recovered[key] == value, key
+    if expected_note is not None:
+        assert any(expected_note in str(v) for v in recovered.values())
+    assert effects() == before
+    return cold
+
+
 def test_vt_ctx_delivery_03_capture_retention_delta_delivery_and_compaction_recovery(
     tmp_path: Path,
 ) -> None:
@@ -685,7 +789,6 @@ def test_vt_ctx_delivery_03_capture_retention_delta_delivery_and_compaction_reco
             tmp_path / "delta-lane", goal_id=delta_goal, extra_narrative=narrative
         )
     )
-    delta_lane = ("--goal-id", delta_goal, "--agent-id", "vt-agent", "--todo-id", delta_todo)
     # Attach a substantial durable note to the claimed Todo so it stays invariant across refresh-state
     # and qualifies for native observed-field reuse + PostCompact recovery.
     long_note = ("Preserve exact acceptance evidence and stop boundary. " * 220).strip()
@@ -717,169 +820,11 @@ def test_vt_ctx_delivery_03_capture_retention_delta_delivery_and_compaction_reco
     )
     assert rc_upd == 0 and upd_out["ok"] is True, (upd_out, p_upd.stderr)
 
-    journal_dir = tmp_path / "native-journal"
-    journal_dir.mkdir(mode=0o700)
-    captures_dir = tmp_path / "native-captures"
-    captures_dir.mkdir(mode=0o700)
-    thread_id = "vt-ctx-03-session"
-    native_env = {"CODEX_THREAD_ID": thread_id}
-    session_event = {
-        "session_id": thread_id,
-        "cwd": str(delta_proj),
-        "hook_event_name": "SessionStart",
-        "source": "startup",
-    }
-    proc_start = _run_cli(
-        *delta_base,
-        "quota",
-        "context-hook",
-        "--codex-app",
-        "--context-delivery",
-        "on",
-        "--codex-context-dir",
-        str(journal_dir),
-        cwd=delta_proj,
-        home_dir=delta_home,
-        extra_env=native_env,
-        stdin_text=json.dumps(session_event),
+    _assert_compaction_recovery(
+        delta_base, project_dir=delta_proj, home_dir=delta_home, runtime_root=delta_rt,
+        goal_id=delta_goal, agent_id="vt-agent", todo_id=delta_todo, thread="vt-ctx-03-session",
+        turns=("vt-delta-a", "vt-delta-b"), delivery="on", expected_note=long_note,
     )
-    assert proc_start.returncode == 0, proc_start.stderr
-
-    # Cold Turn A under native session.
-    rc_a, view_a, proc_a = _run_json(
-        *delta_base,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--context-delivery",
-        "on",
-        "--delta-delivery",
-        "auto",
-        *delta_lane,
-        "--turn-instance-id",
-        "vt-delta-a",
-        "--codex-context-dir",
-        str(journal_dir),
-        "--decision-output-root",
-        str(captures_dir),
-        cwd=delta_proj,
-        home_dir=delta_home,
-        extra_env=native_env,
-    )
-    assert rc_a == 0 and view_a["ok"] is True, (view_a, proc_a.stderr)
-    assert view_a["mode"] == "full"
-    pages_a, _ = _follow_pages(
-        delta_base,
-        view_a["first_read_command"],
-        cwd=delta_proj,
-        home_dir=delta_home,
-        extra_env=native_env,
-    )
-    # Also read the full delivery capture using its verified path/sha256 so Turn A establishes a delta baseline.
-    nav_meta = json.loads(Path(str(view_a["reference_file"])).read_text(encoding="utf-8"))["navigation"]
-    full_delivery_cmd = (
-        f"loopx quota context-read --capture-file {shlex.quote(str(nav_meta['path']))} "
-        f"--capture-sha256 {nav_meta['sha256']}"
-    )
-    full_pages_a, _ = _follow_pages(
-        delta_base, full_delivery_cmd, cwd=delta_proj, home_dir=delta_home, extra_env=native_env
-    )
-    # Record PostToolUse observation for full-delivery pages (establishes delta baseline)
-    # and first-read pages (records observed fields for warm reuse).
-    for idx, page in enumerate([*full_pages_a, *pages_a]):
-        proc_hook = _run_cli(
-            *delta_base,
-            "quota",
-            "context-hook",
-            "--codex-app",
-            "--context-delivery",
-            "on",
-            "--codex-context-dir",
-            str(journal_dir),
-            cwd=delta_proj,
-            home_dir=delta_home,
-            extra_env=native_env,
-            stdin_text=json.dumps(
-                {
-                    **session_event,
-                    "hook_event_name": "PostToolUse",
-                    "tool_use_id": f"vt-page-{idx}",
-                    "tool_response": json.dumps(page),
-                }
-            ),
-        )
-        assert proc_hook.returncode == 0, proc_hook.stderr
-
-    # Settle Turn A so Turn B runs cleanly in normal_run rather than unsettled recovery.
-    _settle_context_turn(
-        delta_base, "vt-delta-a", goal_id=delta_goal, todo_id=delta_todo, project_dir=delta_proj, home_dir=delta_home
-    )
-
-    # Warm Turn B in same session uses delta mode + reuses previously observed long note.
-    rc_b, view_b, proc_b = _run_json(
-        *delta_base,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--context-delivery",
-        "on",
-        "--delta-delivery",
-        "auto",
-        *delta_lane,
-        "--turn-instance-id",
-        "vt-delta-b",
-        "--codex-context-dir",
-        str(journal_dir),
-        "--decision-output-root",
-        str(captures_dir),
-        cwd=delta_proj,
-        home_dir=delta_home,
-        extra_env=native_env,
-    )
-    assert rc_b == 0 and view_b["ok"] is True, (view_b, proc_b.stderr)
-    assert view_b["mode"] == "delta", view_b
-    warm_pages, warm_bytes = _follow_pages(
-        delta_base,
-        view_b["first_read_command"],
-        cwd=delta_proj,
-        home_dir=delta_home,
-        extra_env=native_env,
-    )
-    assert warm_pages[0].get("previously_delivered_fields"), warm_pages[0]
-
-    # Trigger PostCompact and re-read the SAME Turn B first_read_command:
-    # must transparently fall back to full un-elided facts without re-running admission or spend.
-    spends_before = _rollout_event_count(delta_rt, delta_goal, "quota_slot_spent")
-    admits_before = _rollout_event_count(delta_rt, delta_goal, "heartbeat_receipt")
-    proc_compact = _run_cli(
-        *delta_base,
-        "quota",
-        "context-hook",
-        "--codex-app",
-        "--context-delivery",
-        "on",
-        "--codex-context-dir",
-        str(journal_dir),
-        cwd=delta_proj,
-        home_dir=delta_home,
-        extra_env=native_env,
-        stdin_text=json.dumps({**session_event, "hook_event_name": "PostCompact"}),
-    )
-    assert proc_compact.returncode == 0, proc_compact.stderr
-
-    recovered_pages, recovered_bytes = _follow_pages(
-        delta_base,
-        view_b["first_read_command"],
-        cwd=delta_proj,
-        home_dir=delta_home,
-        extra_env=native_env,
-    )
-    assert "previously_delivered_fields" not in recovered_pages[0]
-    assert len(recovered_bytes) > len(warm_bytes)
-    recovered_values = _decode_selected_values(recovered_bytes.decode("utf-8"))
-    assert any(long_note in str(v) for v in recovered_values.values())
-    assert _rollout_event_count(delta_rt, delta_goal, "quota_slot_spent") == spends_before
-    assert _rollout_event_count(delta_rt, delta_goal, "heartbeat_receipt") == admits_before
 
 
 def test_vt_ctx_delivery_04_tampered_digest_symlink_traversal_and_public_safe_hygiene(
@@ -1234,7 +1179,7 @@ def test_vt_ctx_delivery_06_semantic_unit_fold_stage_swap_and_delta_continuity(
     tmp_path: Path,
 ) -> None:
     """VT-CTX-DELIVERY-06: Context Folding (FoldToReceipt vs >=4096 KeepRaw gate) + differential context-read parity across sqlite and file."""
-    parity_summary: dict[str, dict[str, Any]] = {}
+    # Both providers must independently meet the same concrete expectations.
 
     for provider in ("sqlite", "file"):
         root = tmp_path / f"fold-ctx-{provider}"
@@ -1378,8 +1323,6 @@ def test_vt_ctx_delivery_06_semantic_unit_fold_stage_swap_and_delta_continuity(
             todo_ids.append(tid)
 
         todo_1, todo_2, todo_3 = todo_ids
-        captures_dir = root / "captures-auto"
-        captures_dir.mkdir(mode=0o700)
 
         host_script = root / "vt_generic_host.py"
         host_script.write_text(
@@ -1571,180 +1514,13 @@ sys.stdout.write(json.dumps({{"ok": True, "verified": True}}) + "\\n")
         fold_2 = t2b_out["semantic_unit_fold"]
         assert fold_2["operator"] == "KeepRaw", fold_2
 
-        # 3) Post-fold native context: cold switch is full, same-task next Turn
-        # reuses observed fields as delta, and PostCompact restores full fallback.
-        journal_dir = root / "fold-native-journal"
-        journal_dir.mkdir(mode=0o700)
-        thread_id = f"vt-ctx-fold-06-{provider}-session"
-        native_env = {"CODEX_THREAD_ID": thread_id}
-        session_event = {
-            "session_id": thread_id,
-            "cwd": str(project_dir),
-            "hook_event_name": "SessionStart",
-            "source": "startup",
-        }
-        proc_start = _run_cli(
-            *base_args,
-            "quota",
-            "context-hook",
-            "--codex-app",
-            "--context-delivery",
-            "auto",
-            "--codex-context-dir",
-            str(journal_dir),
-            cwd=project_dir,
-            home_dir=home_dir,
-            extra_env=native_env,
-            stdin_text=json.dumps(session_event),
+        cold = _assert_compaction_recovery(
+            base_args, project_dir=project_dir, home_dir=home_dir, runtime_root=runtime_root,
+            goal_id=goal_id, agent_id=agent_id, todo_id=todo_3, thread=f"vt-ctx-fold-06-{provider}-session",
+            turns=(f"vt-ctx-fold-nav-{provider}-3", f"vt-ctx-fold-nav-{provider}-4"),
+            delivery="auto", capabilities=("--available-capability", "filesystem_read"),
         )
-        assert proc_start.returncode == 0, proc_start.stderr
-
-        turn3_id = f"vt-ctx-fold-nav-{provider}-3"
-        rc_nav2, nav2, proc_nav2 = _run_json(
-            *base_args,
-            "quota",
-            "should-run",
-            "--codex-app",
-            "--context-delivery",
-            "auto",
-            "--delta-delivery",
-            "auto",
-            "--goal-id",
-            goal_id,
-            "--agent-id",
-            agent_id,
-            "--todo-id",
-            todo_3,
-            "--available-capability",
-            "filesystem_read",
-            "--turn-instance-id",
-            turn3_id,
-            "--codex-context-dir",
-            str(journal_dir),
-            "--decision-output-root",
-            str(captures_dir),
-            cwd=project_dir,
-            home_dir=home_dir,
-            extra_env=native_env,
-        )
-        assert rc_nav2 == 0 and nav2["ok"] is True, (nav2, proc_nav2.stderr)
-        assert nav2["mode"] == "full", nav2
-        cold_pages, _ = _follow_pages(
-            base_args,
-            nav2["first_read_command"],
-            cwd=project_dir,
-            home_dir=home_dir,
-            extra_env=native_env,
-        )
-        nav_meta = json.loads(Path(str(nav2["reference_file"])).read_text(encoding="utf-8"))["navigation"]
-        full_delivery_cmd = (
-            f"loopx quota context-read --capture-file {shlex.quote(str(nav_meta['path']))} "
-            f"--capture-sha256 {nav_meta['sha256']}"
-        )
-        full_pages, _ = _follow_pages(
-            base_args,
-            full_delivery_cmd,
-            cwd=project_dir,
-            home_dir=home_dir,
-            extra_env=native_env,
-        )
-        for idx, page in enumerate([*full_pages, *cold_pages]):
-            proc_hook = _run_cli(
-                *base_args,
-                "quota",
-                "context-hook",
-                "--codex-app",
-                "--context-delivery",
-                "auto",
-                "--codex-context-dir",
-                str(journal_dir),
-                cwd=project_dir,
-                home_dir=home_dir,
-                extra_env=native_env,
-                stdin_text=json.dumps(
-                    {
-                        **session_event,
-                        "hook_event_name": "PostToolUse",
-                        "tool_use_id": f"vt-fold-page-{provider}-{idx}",
-                        "tool_response": json.dumps(page),
-                    }
-                ),
-            )
-            assert proc_hook.returncode == 0, proc_hook.stderr
-
-        _settle_context_turn(
-            base_args,
-            turn3_id,
-            goal_id=goal_id,
-            todo_id=todo_3,
-            project_dir=project_dir,
-            home_dir=home_dir,
-            agent_id=agent_id,
-        )
-        rc_warm, warm_view, proc_warm = _run_json(
-            *base_args,
-            "quota",
-            "should-run",
-            "--codex-app",
-            "--context-delivery",
-            "auto",
-            "--delta-delivery",
-            "auto",
-            "--goal-id",
-            goal_id,
-            "--agent-id",
-            agent_id,
-            "--todo-id",
-            todo_3,
-            "--available-capability",
-            "filesystem_read",
-            "--turn-instance-id",
-            f"vt-ctx-fold-nav-{provider}-4",
-            "--codex-context-dir",
-            str(journal_dir),
-            "--decision-output-root",
-            str(captures_dir),
-            cwd=project_dir,
-            home_dir=home_dir,
-            extra_env=native_env,
-        )
-        assert rc_warm == 0 and warm_view["ok"] is True, (warm_view, proc_warm.stderr)
-        assert warm_view["mode"] == "delta", warm_view
-        warm_pages, warm_bytes = _follow_pages(
-            base_args,
-            warm_view["first_read_command"],
-            cwd=project_dir,
-            home_dir=home_dir,
-            extra_env=native_env,
-        )
-        assert warm_pages[0].get("previously_delivered_fields"), warm_pages[0]
-
-        proc_compact = _run_cli(
-            *base_args,
-            "quota",
-            "context-hook",
-            "--codex-app",
-            "--context-delivery",
-            "auto",
-            "--codex-context-dir",
-            str(journal_dir),
-            cwd=project_dir,
-            home_dir=home_dir,
-            extra_env=native_env,
-            stdin_text=json.dumps({**session_event, "hook_event_name": "PostCompact"}),
-        )
-        assert proc_compact.returncode == 0, proc_compact.stderr
-        recovered_pages, recovered_bytes = _follow_pages(
-            base_args,
-            warm_view["first_read_command"],
-            cwd=project_dir,
-            home_dir=home_dir,
-            extra_env=native_env,
-        )
-        assert "previously_delivered_fields" not in recovered_pages[0]
-        assert len(recovered_bytes) > len(warm_bytes)
-
-        ref_file_2 = str((nav2.get("recovery") or {})["reference_file"])
+        ref_file_2 = str(cold["recovery"]["reference_file"])
         rc_sel2, sel2, proc_sel2 = _run_json(
             "quota",
             "context-read",
@@ -1790,30 +1566,3 @@ sys.stdout.write(json.dumps({{"ok": True, "verified": True}}) + "\\n")
         assert statuses[todo_1] == "done"
         assert statuses[todo_2] == "done"
         assert statuses[todo_3] == "open"
-
-        parity_summary[provider] = {
-            "fold_1_operator": fold_1["operator"],
-            "progress_folded": "semantic_unit_fold" in t2a_out,
-            "fold_2_operator": fold_2["operator"],
-            "post_fold_cold_full": nav2["mode"] == "full",
-            "post_fold_warm_delta": warm_view["mode"] == "delta"
-            and bool(warm_pages[0].get("previously_delivered_fields")),
-            "invalidated_baseline_full": "previously_delivered_fields"
-            not in recovered_pages[0]
-            and len(recovered_bytes) > len(warm_bytes),
-            "todo_1_done": statuses[todo_1] == "done",
-            "todo_2_done": statuses[todo_2] == "done",
-            "todo_3_open": statuses[todo_3] == "open",
-        }
-
-    assert parity_summary["sqlite"] == parity_summary["file"] == {
-        "fold_1_operator": "FoldToReceipt",
-        "progress_folded": False,
-        "fold_2_operator": "KeepRaw",
-        "post_fold_cold_full": True,
-        "post_fold_warm_delta": True,
-        "invalidated_baseline_full": True,
-        "todo_1_done": True,
-        "todo_2_done": True,
-        "todo_3_open": True,
-    }
