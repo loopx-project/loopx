@@ -138,9 +138,12 @@ def test_hidden_completed_source_recovers_its_original_guard_after_new_work(
             "--no-global-sync", "--suppress-external-sinks", expected_code=1)
         assert rejected.get("ok") is not True
 
-    closed = call("todo", "complete", "--goal-id", GOAL, "--todo-id", original_id,
-        "--agent-id", AGENT, "--completion-identity-key", completion_key,
-        "--no-follow-up", "--reason", "The finite maintenance outcome was independently accepted.")
+    # Execute the guard's conditional closeout with the original identity.
+    action = admitted["interaction_contract"]["cli_channel"]["next_cli_actions"][0]
+    closeout = shlex.split(action.partition(": ")[2])
+    assert closeout[closeout.index("--todo-id") + 1] == original_id
+    assert closeout[closeout.index("--completion-identity-key") + 1] == completion_key
+    closed = call(*closeout[1:])
     assert closed["completion_recovery"] == "lifecycle_reentry_terminal_closeout"
     assert call("todo", "list", "--goal-id", GOAL, "--todo-id", original_id)["todo"]["note"] == completed["note"]
     if later is None:

@@ -754,9 +754,10 @@ the agent should do one of two things:
 
 - create the next public-safe agent or user todo with `--next-agent-todo`,
   `--next-user-todo`, or a follow-up `todo add`;
-- record a compact no-follow-up rationale with `--no-follow-up` plus `--note`
-  / `--reason` / `--evidence`, explaining why the feature is truly finished
-  and does not need rollout, audit, docs, or product-path proof.
+- for a new `todo complete` with no successor, use `--no-follow-up` with
+  `--note` or `--evidence` explaining why no further work remains. For an
+  already completed Todo, follow the projected `--completion-identity-key`
+  command unchanged. It preserves the original note and evidence.
 
 This succession decision is durable Todo state. A later progress observation,
 vision ACK, coverage-exhausted result, or rewritten rationale cannot substitute
