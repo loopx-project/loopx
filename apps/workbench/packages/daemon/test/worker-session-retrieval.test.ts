@@ -3020,6 +3020,47 @@ test('auto_short expands only relevant clipped bodies, once, with exact referenc
   }
 });
 
+test('diagnostic clipping survives upgrade of both indexed and unfinished turns without repeated replay', async () => {
+  const h = await makeControllerHarness();
+  try {
+    const { store } = h;
+    const threadId = 'source';
+    createThreadRow(store, threadId, h.cwd, 'Source');
+    const target = {
+      threadId, sessionRef: opaqueSessionRef(threadId), role: 'self', targetName: threadId,
+      targetAgentId: threadId, hostObservedState: 'idle', requestIds: [], todoIds: [],
+    };
+    const reopen = () => new WorkbenchSessionRetrievalProvider(store).timeline([target], { limit: 10 }).items;
+    for (const id of ['exact', 'closed', 'open']) {
+      appendTurnEvents(store, threadId, id, {
+        ask: 'build', closed: id !== 'open',
+        tools: [{ name: 'shell', command: 'build', output: 'x'.repeat(id === 'exact' ? 180 : 200) }],
+      });
+    }
+    const check = (items: ReturnType<typeof reopen>) => {
+      assert.equal(items.length, 3);
+      for (const item of items) {
+        assert.equal(item.compact_summary.length, 180);
+        assert.equal(!!item.truncated, item.turn_id !== 'exact', item.turn_id);
+      }
+    };
+    check(reopen());
+    // Previous writers persisted exit observations but no diagnostic clipping bit.
+    store.deleteHubSetting('migration.workerSessionDiagnosticClipping');
+    store.db.exec(`
+      UPDATE worker_session_retrieval_turns SET observations = json_remove(observations, '$.diagnosticClipped');
+      UPDATE worker_session_retrieval_watermarks SET open_turns_json = json_remove(open_turns_json, '$[0].diagnosticClipped');
+    `);
+    store.appendEvent(threadId, 'open', 'turn.done', { stopReason: 'end_turn' });
+    const upgraded = reopen();
+    check(upgraded);
+    const changes = () => store.db.prepare('SELECT total_changes() AS n').get();
+    const before = changes();
+    assert.deepEqual(reopen(), upgraded);
+    assert.deepEqual(changes(), before);
+  } finally { await h.close(); }
+});
+
 test('auto_short reopens a clipped diagnostic through the real pinned provider only', async () => {
   const h = await makeControllerHarness();
   try {
