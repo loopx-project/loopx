@@ -891,6 +891,19 @@ revision-locked preview, apply, readback, disable and rollback owner. Read-only
 editors cannot save; sibling settings and Goal records remain unchanged. No choice
 installs hooks, trusts a host or proves actual delivery or model retention.
 
+On POSIX, `loopx slash-commands --install --surface codex-app` (also `codex` and
+the default `all`) merges `SessionStart`, `PreCompact` and `PostCompact` into
+`$CODEX_HOME/hooks.json`. Review and trust the three LoopX commands in Codex
+and start or resume a thread in a registered project. The shared file checks
+for the project registry before invoking LoopX. The hooks only maintain context
+continuity and recovery. They do not claim work or schedule heartbeats.
+Without an initialized journal the first capture stays full. After compaction
+the next work Turn starts a fresh full baseline. Network-disabled POSIX Codex
+tools use local pipes unless a transport is explicitly set.
+Set `delta_delivery` to `off` to disable reuse, or use
+`loopx slash-commands --uninstall --surface codex-app` to remove the managed
+hooks and command skills. User hooks and trust settings are preserved.
+
 The editor saves `context_delivery_machine_defaults_v1` with both choices.
 For example, `{"schema_version":"context_delivery_machine_defaults_v1","mode":"off","delta_delivery":"auto"}`
 allows a supported host to compare complete documents without progressive presentation.
@@ -1400,6 +1413,15 @@ quota 能力候选沿用同一精确 codec 复用已登记 Todo 的正文、标�
 （`delta_delivery`），沿用现有精确修订的预览、
 应用、读回、关闭和回滚 owner。只读编辑器不能保存；不改写其他配置和 Goal，不安装／信任 hook，
 保存偏好不证明原生初始化、实际投递或模型保留。
+
+POSIX 上，`loopx slash-commands --install --surface codex-app`、`codex` 和默认的 `all`
+会把 `SessionStart`、`PreCompact`、`PostCompact` 合并到 `$CODEX_HOME/hooks.json`。
+在 Codex 中检查并信任这三条 LoopX 命令，再到已注册的项目启动或恢复会话。
+共享配置会先检查项目注册文件。钩子只维护上下文连续性和恢复入口，不领取任务，也不调度心跳。
+未初始化时保留全量交付，压缩后的下一轮工作从新的全量基线开始。
+禁网的 POSIX Codex 工具默认使用本地管道，显式传输设置优先。
+把 `delta_delivery` 设为 `off` 可停用复用。用 `loopx slash-commands --uninstall --surface codex-app`
+可移除托管钩子和命令技能，保留用户钩子和信任设置。
 
 设置页以 `context_delivery_machine_defaults_v1` 同时保存两个选择。
 例如 `{"schema_version":"context_delivery_machine_defaults_v1","mode":"off","delta_delivery":"auto"}`
