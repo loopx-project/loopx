@@ -654,61 +654,60 @@ def test_web_result_keeps_unknown_or_revoked_mirror_without_duplicate_delivery(w
     drain(sender.root, registry, store, sender)
     message = next(item for item in store.messages(session["session_id"])
                    if item.get("origin") == "manager_followup" and item["turn_id"] == turn["turn_id"])
+    ref = None
     if fault == "unknown":
+        expected = ("retry_pending", "initial_delivery_receipt_unavailable")
         provider.lose_next_reply = True
         transport._web_projection_scan_at = 0
         transport.reconcile()
         phase = _read_json(mirror)["deliveries"]["web." + message["message_id"]]
         assert phase["started"] and not phase.get("attempt")
+        writes = list(provider.writes)
     else:
         flush(message["message_id"])
         phase = _read_json(mirror)["deliveries"]["web." + message["message_id"]]
-
-        def narrow_scope():
-            value = transport.bindings.read()
-            binding = next(item for item in value["bindings"] if item["binding_id"] == session["steward_context"]["binding_id"])
-            binding.update(goal_scope="selected", goal_ids=[])
-            _atomic_write_json(transport.bindings.path, value)
-
-        if fault == "revoked":
-            transport.bindings.disconnect(session["steward_context"]["binding_id"],
-                expected_revision=transport.bindings.read()["revision"])
-        elif fault == "scope":
-            narrow_scope()
-        elif fault in {"revoked-after-read", "scope-after-read"}:
+        writes = list(provider.writes)
+        before = len(provider.calls)
+        ref = phase["attempt"]["message_ref"]
+        if fault == "revoked-after-read":
+            # drain holds the source policy lock. Disconnecting inside its
+            # callback only times out. Race the adapter read directly, then
+            # restart the pump against the committed revocation.
             runner = transport.runner
 
             def revoked_after_read(args, cwd=None, timeout=None):
                 result = runner(args, cwd, timeout)
-                if "+messages-mget" in args and args[args.index("--message-ids") + 1] == phase["attempt"]["message_ref"]:
-                    if fault == "scope-after-read":
-                        narrow_scope()
-                    else:
-                        transport.bindings.disconnect(session["steward_context"]["binding_id"],
-                            expected_revision=transport.bindings.read()["revision"])
+                if "+messages-mget" in args and args[args.index("--message-ids") + 1] == ref:
+                    transport.bindings.disconnect(session["steward_context"]["binding_id"],
+                        expected_revision=transport.bindings.read()["revision"])
                 return result
 
-            monkeypatch.setattr(transport, "runner", revoked_after_read)
-        elif fault == "receipt":
-            row = _read_json(mirror)
-            row["deliveries"]["web." + message["message_id"]]["attempt"] = next(
-                item["attempt"] for key, item in row["deliveries"].items()
-                if key != "web." + message["message_id"] and item.get("verified"))
-            _atomic_write_json(mirror, row)
+            from loopx.capabilities.manager_context.roundtrip import ReturnResolutionBlocked
+
+            saved_route = {**route, "return_message_id": message["message_id"]}
+            with monkeypatch.context() as patch:
+                patch.setattr(transport, "runner", revoked_after_read)
+                with pytest.raises(ReturnResolutionBlocked) as denied:
+                    sender.verify(saved_route, session, turn, message["text"], phase["attempt"])
+            assert denied.value.reason == "original_route_unavailable"
+            expected = ("retry_pending", "return_authorization_unavailable")
         else:
-            target = provider.messages[phase["attempt"]["message_ref"]]
+            expected = ("explicit_unverified", "provider_delivery_mismatch")
+            target = provider.messages[ref]
             if fault == "audience":
                 target["chat_id"] = "oc_another_audience"
             else:
                 target["body"] = {"content": json.dumps({"zh_cn": {"title": "", "content": [[{"tag": "text", "text": "Different result"}]]}})}
-    writes = list(provider.writes)
     for minutes in [10, 20]:
         transport.reconcile()
         drain(sender.root, registry, ChatSessionStore(store.root.parent),
               LarkManagerReturnTransport(sender.server, sender.root),
               now=datetime.now(timezone.utc) + timedelta(minutes=minutes))
-    assert provider.writes == writes
-    assert reply_status(sender.root, route)[0]["status"] != "delivered"
+        (status,) = reply_status(sender.root, route)
+        assert (status["status"], status["error"]) == expected
+        assert provider.writes == writes
+    if ref is not None:
+        assert any("+messages-mget" in args and ref in args for args in provider.calls[before:])
     assert len([item for item in store.messages(session["session_id"])
                 if item.get("origin") == "manager_followup" and item["turn_id"] == turn["turn_id"]]) == 1
 
