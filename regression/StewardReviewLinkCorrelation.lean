@@ -1,7 +1,7 @@
 import Std
 
 /-
-Run with Lean 4.22.0: `lean -DwarningAsError=true regression/StewardReviewLinkCorrelation.lean`.
+Run with Lean 4.36.0: `lean -DwarningAsError=true regression/StewardReviewLinkCorrelation.lean`.
 
 This models the choice of a review URL after parsing and indexing. A direct
 match carries its distinct nonempty URLs. Fallback requires a complete REST

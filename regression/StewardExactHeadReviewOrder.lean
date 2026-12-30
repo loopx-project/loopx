@@ -1,7 +1,7 @@
 import Std
 
 /-
-Run with Lean 4.22.0: `lean -DwarningAsError=true regression/StewardExactHeadReviewOrder.lean`.
+Run with Lean 4.36.0: `lean -DwarningAsError=true regression/StewardExactHeadReviewOrder.lean`.
 
 The model starts with exact-head records. Its optional UTC microsecond field
 comes from the parser and the actionable flag comes from existing review

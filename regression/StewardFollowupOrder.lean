@@ -1,7 +1,7 @@
 import Std
 
 /-
-Run with Lean 4.22.0: `lean -DwarningAsError=true regression/StewardFollowupOrder.lean`.
+Run with Lean 4.36.0: `lean -DwarningAsError=true regression/StewardFollowupOrder.lean`.
 
 This models `runnable_advancement_todos` after eligibility and timestamp
 parsing. Smaller priority numbers rank first. Timestamps are optional UTC
@@ -42,7 +42,7 @@ theorem runnable_keeps_exactly_the_eligible_todos (todos : List Todo) :
 theorem runnable_is_ordered (todos : List Todo) :
     (runnable todos).Pairwise (fun a b => beforeOrAt a b = true) := by
   unfold runnable
-  apply List.sorted_mergeSort
+  apply List.pairwise_mergeSort
   · rintro ⟨_, ap, atime, ar, ai⟩ ⟨_, bp, btime, br, bi⟩ ⟨_, cp, ctime, cr, ci⟩ hab hbc
     cases atime <;> cases btime <;> cases ctime <;>
       simp [beforeOrAt, timeBeforeOrAt, tieBeforeOrAt] at * <;> omega
@@ -73,5 +73,6 @@ theorem text_sort_can_put_a_newer_equal_priority_todo_first :
 #print axioms priority_precedes_time
 #print axioms equal_priority_uses_chronological_order
 #print axioms text_sort_can_put_a_newer_equal_priority_todo_first
+#print axioms runnable_is_ordered
 
 end StewardFollowupOrder

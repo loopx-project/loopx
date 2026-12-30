@@ -1,7 +1,7 @@
 import Std
 
 /-
-Run with Lean 4.22.0: `lean -DwarningAsError=true regression/ChatIngressReceiptOrder.lean`.
+Run with Lean 4.36.0: `lean -DwarningAsError=true regression/ChatIngressReceiptOrder.lean`.
 
 The model of `loopx_ingress` starts after timestamp parsing. Parsed instants
 are UTC microseconds. Natural ranks represent the Python string order of raw
@@ -46,7 +46,7 @@ theorem keeps_exactly_the_retained_receipts (rows : List Receipt) :
 theorem readback_is_ordered (rows : List Receipt) :
     (readback rows).Pairwise (fun a b => beforeOrAt a b = true) := by
   unfold readback
-  apply List.sorted_mergeSort
+  apply List.pairwise_mergeSort
   · rintro ⟨_, a, ar, ai⟩ ⟨_, b, br, bi⟩ ⟨_, c, cr, ci⟩ hab hbc
     cases a <;> cases b <;> cases c <;> simp [beforeOrAt, tieBeforeOrAt] at * <;> omega
   · rintro ⟨_, a, ar, ai⟩ ⟨_, b, br, bi⟩

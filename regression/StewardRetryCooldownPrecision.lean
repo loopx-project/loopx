@@ -1,7 +1,7 @@
 import Std
 
 /-
-Run with Lean 4.22.0: `lean -DwarningAsError=true regression/StewardRetryCooldownPrecision.lean`.
+Run with Lean 4.36.0: `lean -DwarningAsError=true regression/StewardRetryCooldownPrecision.lean`.
 
 The model assumes a parsed completion instant in UTC microseconds. It checks
 the calendar-independent comparison used by both Python retry callers. The

@@ -1,0 +1,70 @@
+name: Formal Verification (Lean 4 & TLA+)
+
+on:
+  pull_request:
+    paths:
+      - "regression/**"
+      - "tests/models/**"
+      - "scripts/check_formal_verification.py"
+      - "loopx/control_plane/verify_tree/pack_loopx.ts"
+      - ".github/workflows/formal-verification.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "regression/**"
+      - "tests/models/**"
+      - "scripts/check_formal_verification.py"
+      - "loopx/control_plane/verify_tree/pack_loopx.ts"
+      - ".github/workflows/formal-verification.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: formal-verification-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lean-and-tla:
+    name: Lean v4.36.0 (L0.5/L1/L2) + TLA+ TLC (Safe & Unsafe)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Cache elan toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-leanprover-lean4-v4.36.0-${{ runner.os }}
+
+      - name: Install elan & Lean v4.36.0
+        run: |
+          if [ ! -x "$HOME/.elan/bin/elan" ]; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+              | sh -s -- -y --default-toolchain leanprover/lean4:v4.36.0 --no-modify-path
+          fi
+          "$HOME/.elan/bin/elan" toolchain install leanprover/lean4:v4.36.0
+          "$HOME/.elan/bin/elan" default leanprover/lean4:v4.36.0
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Download and verify tla2tools.jar v1.8.0
+        run: |
+          mkdir -p "$HOME/.cache/loopx-formal"
+          TLA_JAR="$HOME/.cache/loopx-formal/tla2tools.jar"
+          TLA_SHA="28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b"
+          curl -fL --retry 3 https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o "$TLA_JAR"
+          printf '%s  %s\n' "$TLA_SHA" "$TLA_JAR" | sha256sum -c -
+
+      - name: Run pinned formal verification gate (L0.5 + L1 + L2 + TLC)
+        run: |
+          python3 scripts/check_formal_verification.py --require-toolchains --workers 4 --format json

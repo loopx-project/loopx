@@ -1,7 +1,7 @@
 import Std
 
 /-
-Run with Lean 4.22.0 using
+Run with Lean 4.36.0 using
 `lean -DwarningAsError=true regression/PeriodicReportDisplayWindow.lean`.
 
 UTC bounds and timezone offsets are integer microseconds. The model uses
@@ -60,9 +60,8 @@ theorem both_display_endpoints_remain_representable (minimum maximum : Int)
   | none => simpa [displayOffsets, representable, fromUtc] using valid
   | some offsets =>
     by_cases fits : representable minimum maximum (fromUtc utc offsets)
-    · rw [displayOffsets, if_pos fits]
-      exact fits
-    · rw [displayOffsets, if_neg fits]
+    · simp only [displayOffsets, fits, ↓reduceIte]
+    · simp only [displayOffsets, fits, ↓reduceIte]
       simpa [representable, fromUtc] using valid
 
 theorem display_keeps_both_utc_instants (minimum maximum : Int) (utc : Window)

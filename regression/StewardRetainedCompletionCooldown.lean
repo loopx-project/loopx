@@ -1,7 +1,7 @@
 import Std
 
 /-
-Run with Lean 4.22.0: `lean -DwarningAsError=true regression/StewardRetainedCompletionCooldown.lean`.
+Run with Lean 4.36.0: `lean -DwarningAsError=true regression/StewardRetainedCompletionCooldown.lean`.
 
 The model starts after parsing. Times are integer microseconds and the existing
 non-time retry checks supply the eligibility flag. Python tests exercise the

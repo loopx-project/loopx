@@ -46,4 +46,12 @@ theorem later_subscription_cannot_expand_roster (original current received : Nat
 theorem missing_roster_uses_only_surviving_receipts (current received : Nat → Prop) (matter : Nat) :
     mayRoute none true current received matter ↔ received matter := by simp [mayRoute]
 
+
+#print axioms started_never_dispatches
+#print axioms lost_result_holds
+#print axioms original_result_reused
+#print axioms queued_target_pinned
+#print axioms independent_key
+#print axioms later_subscription_cannot_expand_roster
+#print axioms missing_roster_uses_only_surviving_receipts
 end WorkbenchWorkerDelivery

@@ -82,4 +82,16 @@ theorem changed_intent {recorded fresh : Nat} (changed : recorded ≠ fresh) :
 
 theorem missing_original (recorded intent : Nat) : proposal (some recorded) intent false = .reconcile := rfl
 
+
+#print axioms replay
+#print axioms rollback_with_witness
+#print axioms recover_queue
+#print axioms cancelled_without_proposal
+#print axioms cancelled_with_proposal
+#print axioms automatic_handover
+#print axioms manual_rebind
+#print axioms independent_id
+#print axioms reused_intent
+#print axioms changed_intent
+#print axioms missing_original
 end LarkRouterAdmission

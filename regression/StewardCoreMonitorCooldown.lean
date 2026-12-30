@@ -1,7 +1,7 @@
 import Std
 
 /-
-Run with Lean 4.22.0: `lean -DwarningAsError=true regression/StewardCoreMonitorCooldown.lean`.
+Run with Lean 4.36.0: `lean -DwarningAsError=true regression/StewardCoreMonitorCooldown.lean`.
 
 The model starts with a parsed UTC completion in microseconds and the exact
 rational value of the finite wire clock sample in epoch seconds. Its positive

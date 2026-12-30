@@ -92,3 +92,8 @@ A later isolated rerun used the official v1.8.0 release asset with SHA-256
 and Temurin 17.0.9. TLC 2026.11.28.004411 (40a7882) produced the same state
 counts and unsafe invariant failure. The earlier digest above identifies the
 historical binary. Check the release asset digest before running either build.
+
+The current pinned official `v1.8.0` GitHub Release asset (updated 2026-12-06)
+carries SHA-256
+`28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b`, enforced by
+`scripts/check_formal_verification.py` and `.github/workflows/formal-verification.yml`.

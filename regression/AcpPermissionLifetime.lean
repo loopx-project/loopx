@@ -37,4 +37,11 @@ theorem changed_input_differs_from_partial_snapshot (known revised : Nat) (h : r
   change some revised ≠ some known
   simpa using h
 
+
+#print axioms revoked
+#print axioms superseded
+#print axioms current_offered
+#print axioms missing_field_uses_known_input
+#print axioms explicit_field_overrides_known_input
+#print axioms changed_input_differs_from_partial_snapshot
 end AcpPermissionLifetime

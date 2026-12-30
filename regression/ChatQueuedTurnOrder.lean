@@ -1,7 +1,7 @@
 import Std
 
 /-
-Run with Lean 4.22.0: `lean -DwarningAsError=true regression/ChatQueuedTurnOrder.lean`.
+Run with Lean 4.36.0: `lean -DwarningAsError=true regression/ChatQueuedTurnOrder.lean`.
 
 `selected` represents the Core queue selection for a specific read.
 `eligible` represents the later checks under a fixed, uncontended claim.
@@ -45,7 +45,7 @@ theorem readback_keeps_exactly_the_selected_turns (rows : List Turn) :
 theorem readback_is_ordered (rows : List Turn) :
     (readback rows).Pairwise (fun a b => beforeOrAt a b = true) := by
   unfold readback
-  apply List.sorted_mergeSort
+  apply List.pairwise_mergeSort
   · rintro ⟨_, _, a, ar, ai⟩ ⟨_, _, b, br, bi⟩ ⟨_, _, c, cr, ci⟩ hab hbc
     cases a <;> cases b <;> cases c <;> simp [beforeOrAt, tieBeforeOrAt] at * <;> omega
   · rintro ⟨_, _, a, ar, ai⟩ ⟨_, _, b, br, bi⟩
@@ -96,5 +96,7 @@ theorem text_sort_can_claim_the_newer_turn_first :
 #print axioms claim_selects_an_eligible_turn
 #print axioms claim_has_no_earlier_eligible_instant
 #print axioms text_sort_can_claim_the_newer_turn_first
+#print axioms readback_is_ordered
+#print axioms candidate_membership
 
 end ChatQueuedTurnOrder
