@@ -54,12 +54,13 @@ def run():
             runtime = kwargs["runtime_root_override"] if step == "writeback" else args[0]["runtime_root"]
             index = Path(runtime) / "goals" / kwargs["goal_id"] / "runs" / "index.jsonl"
             before = index.read_bytes() if index.exists() else b""
+            request = {"requested_slots": kwargs["slots"]} if step == "spend" else {}
             result = provider(*args, **kwargs)
             after = index.read_bytes() if index.exists() else b""
             assert after.startswith(before)
             appended = [json.loads(line) for line in after[len(before):].splitlines()]
             with (root / "provider-io.jsonl").open("a") as stream:
-                stream.write(json.dumps({"step": step, "rows": appended}) + "\n")
+                stream.write(json.dumps({"step": step, "rows": appended, **request}) + "\n")
             return result
         return observed
 

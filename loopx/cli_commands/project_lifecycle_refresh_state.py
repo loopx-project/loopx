@@ -837,6 +837,16 @@ def _handle_refresh_state_command(
             getattr(args, "todo_id", None)
             or getattr(args, "replan_obligation_id", None)
         ):
+            if payload.get("rollout_event_log_error"):
+                # A replay can carry progress read before this failed confirmation.
+                for field in ("settlement_progress", "settlement_result", "settlement_owed"):
+                    payload.pop(field, None)
+                payload.update(
+                    ok=False, receipt_repair_required=True,
+                    error="Could not confirm the writeback receipt. Retry the same Turn refresh.",
+                )
+                print_payload(payload, fmt, render_state_refresh_markdown)
+                return 1
             runtime_root = effective_runtime_root(registry_path, args.runtime_root)
             settlement_readback = read_heartbeat_settlement(
                 runtime_root,

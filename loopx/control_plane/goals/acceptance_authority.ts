@@ -853,6 +853,11 @@ export async function mutateGoalAcceptanceTree(
       existingTree !== null,
       "AcceptanceTree is not initialized; run bootstrap-tree first",
     );
+    treeAuthorityRequire(
+      !Array.isArray(doc.metric_readings) || !doc.metric_readings.some(row =>
+        row !== null && typeof row === "object" && Object.hasOwn(row, "measurement_program_digest")),
+      "Only run-tree can supply a measurement program digest",
+    );
     nextTree = evaluateAcceptanceTree(
       existingTree,
       doc as AcceptanceTreeEvaluationInput,

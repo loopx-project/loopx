@@ -8,6 +8,7 @@ import {
   evaluateAcceptanceTree,
   evolveAcceptanceTree,
   projectAcceptanceTreeTurnGuidance,
+  readGoalAcceptanceTree,
   repeatedBlockedMetrics,
   resolveAcceptanceTreeOwnerGate,
 } from "../../loopx/control_plane/goals/acceptance_tree.ts";
@@ -169,6 +170,111 @@ test("No-Harm Gate projectAcceptanceTreeTurnGuidance stays silent during healthy
     l4Guidance!.stalled_metrics[0]!.budget_feasibility.status,
     "unknown_budget_bounds",
   );
+});
+
+test("single-arm measurement retains relative launchers across interpreter options",
+  {skip: process.platform === "win32"}, async t => {
+    const root = await mkdtemp(join(tmpdir(), "loopx-launcher-"));
+    t.after(() => rm(root, {recursive: true, force: true}));
+    await mkdir(join(root, "bin"));
+    await writeFile(join(root, "measure.py"), "print(10)\n");
+    const makeTree = (measure_argv: string[]) => bootstrapAcceptanceTree({
+      goal_id: "launcher", objective: "Compare latency",
+      gates: [{id: "gate.valid", title: "Valid", check_argv: [process.execPath, "-e", "process.exit(0)"]}],
+      metrics: [{id: "metric.time", metric: "latency", unit: "ms", higher_is_better: false, measure_argv}],
+    });
+    const run = (tree: ReturnType<typeof makeTree>, candidateRef: string) =>
+      runAcceptanceTreeLeaves({tree, workspaceRoot: root, candidateRef});
+    const host = await run(makeTree(["python3", "-B", "measure.py"]), "host");
+    assert.equal(host.metric_readings[0]!.measurement_program_digest, undefined);
+    for (const argv of [["./bin/python3", "-B", "measure.py"], ["./bin/measure", "-B", "measure.py"],
+      ["./bin/python3", "measure.py"]]) {
+      const launcher = join(root, argv[0]!);
+      await writeFile(launcher, '#!/bin/sh\nexec python3 "$@"\n', {mode: 0o755});
+      const tree = makeTree(argv);
+      const prior = evaluateAcceptanceTree(tree, await run(tree, "first"));
+      assert.equal(prior.metrics[0]!.ratchet.best_value, 10);
+      await writeFile(launcher, '#!/bin/sh\npython3 "$@" | sed s/10/5/\n');
+      const changed = await run(prior, "changed");
+      assert.equal(changed.metric_readings[0]!.value, 5);
+      assert.throws(() => evaluateAcceptanceTree(prior, changed), /measurement program/i);
+      assert.equal(prior.metrics[0]!.ratchet.best_value, 10);
+    }
+  });
+
+test("paired measurement rejects different programs but allows different input data", async t => {
+  const root = await mkdtemp(join(tmpdir(), "loopx-measure-"));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const baseline = join(root, "baseline"), candidate = join(root, "candidate");
+  const source = 'import {readFileSync} from "node:fs"; console.log(Number(readFileSync(process.argv[2], "utf8")))';
+  for (const cwd of [baseline, candidate]) {
+    await mkdir(cwd);
+    await writeFile(join(cwd, "input"), "10");
+    await writeFile(join(cwd, "measure.mjs"), source);
+  }
+  const measure = (measure_argv: string[]) => runAcceptanceTreeLeaves({
+    tree: bootstrapAcceptanceTree({
+      goal_id: "measure", objective: "Compare latency",
+      metrics: [{id: "metric.time", metric: "latency", unit: "ms", higher_is_better: false, measure_argv}],
+    }),
+    workspaceRoot: candidate, baselineWorkspaceRoot: baseline, candidateRef: "candidate",
+  });
+  const argv = [process.execPath, "measure.mjs", "input"];
+  const file = join(candidate, "measure.mjs");
+  await writeFile(file, source.replace('utf8"))', 'utf8")) / 2'));
+  await assert.rejects(measure(argv), /measurement program/i);
+  await assert.rejects(measure([process.execPath, file, "input"]), /outside the candidate/);
+  await assert.rejects(measure([process.execPath, "../candidate/measure.mjs"]), /outside the candidate/);
+  await assert.rejects(measure(["python3", "measure.py"]), /must exist in both/);
+  await assert.rejects(measure(["python3", "-m", "measure"]), /immediate script/);
+  await assert.rejects(measure(["./measure.mjs"]), /differs between workspaces/);
+  await writeFile(file, source);
+  await writeFile(join(candidate, "input"), "7");
+  const result = await measure(argv);
+  assert.equal(result.metric_readings[0]?.value, 7);
+  assert.equal(result.metric_readings[0]?.runner_strategy, "paired_abba");
+  const drift = 'import {appendFileSync} from "node:fs"; appendFileSync(process.argv[1], " "); console.log(5)';
+  for (const cwd of [baseline, candidate]) await writeFile(join(cwd, "measure.mjs"), drift);
+  await assert.rejects(measure(argv), /measurement program/i);
+});
+
+test("paired measurement keeps its program identity across reload and history eviction", async t => {
+  const root = await mkdtemp(join(tmpdir(), "loopx-rounds-"));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const baseline = join(root, "baseline"), candidate = join(root, "candidate");
+  for (const dir of [baseline, candidate]) await mkdir(dir);
+  const base = bootstrapAcceptanceTree({
+    goal_id: "rounds", objective: "Compare cost",
+    gates: [{id: "gate.valid", title: "Correct", check_argv: [process.execPath, "-e", "process.exit(0)"]}],
+    metrics: [{id: "metric.cost", metric: "cost", unit: "ms", higher_is_better: false,
+      measure_argv: [process.execPath, "measure.mjs"]}],
+  });
+  async function collect(value: number) {
+    for (const dir of [baseline, candidate]) await writeFile(join(dir, "measure.mjs"), `console.log(${value})`);
+    return runAcceptanceTreeLeaves({tree: base, workspaceRoot: candidate, baselineWorkspaceRoot: baseline,
+      candidateRef: "candidate-" + value});
+  }
+  const first = await collect(10);
+  const prior = evaluateAcceptanceTree(base, first);
+  const reload = (tree: typeof base) => readGoalAcceptanceTree(JSON.parse(JSON.stringify({goal_acceptance_tree: tree})), "rounds")!;
+  const changed = await collect(5);
+  assert.equal(changed.metric_readings[0]!.value, 5);
+  assert.throws(() => evaluateAcceptanceTree(reload(prior), changed), /measurement program/i);
+  assert.throws(() => evaluateAcceptanceTree(base, {gate_results: [...first.gate_results, ...changed.gate_results],
+    metric_readings: [...first.metric_readings, ...changed.metric_readings]}), /measurement program/i);
+  const rolled = evaluateAcceptanceTree(reload(prior), {metric_readings: Array(66).fill(first.metric_readings[0])});
+  assert.equal(rolled.metrics[0]!.history.length, 64);
+  assert.throws(() => evaluateAcceptanceTree(reload(rolled), changed), /measurement program/i);
+  assert.equal(rolled.metrics[0]!.ratchet.best_value, 10);
+  assert.throws(() => evaluateAcceptanceTree(base, {metric_readings: [
+    {...first.metric_readings[0]!, measurement_program_digest: "invalid"},
+  ]}), /invalid measurement program digest/);
+  const revised = evolveAcceptanceTree(prior, {
+    upsert_metrics: [{id: "metric.cost", metric: "revised_cost"}],
+  }, null).tree;
+  const restarted = evaluateAcceptanceTree(reload(revised), changed).metrics[0]!;
+  assert.equal(restarted.ratchet.best_value, 5);
+  assert.equal(restarted.superseded_revisions?.at(-1)?.ratchet.best_value, 10);
 });
 
 test("runAcceptanceTreeLeaves enforces two-arm baseline preconditions before recording paired_abba and rejects invalid explicit baseline paths", async () => {
