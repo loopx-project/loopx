@@ -197,6 +197,70 @@ example : ([Action.prepareWrite 0 true, .publish, .prepareSpend true true, .stop
 example : ([Action.prepareWrite 0 true, .crashBeforeCommit, .stop,
     .prepareWrite 0 true, .publish].foldl run {}).durable.writes = 0 := by decide
 
+-- One resolved debit in one rolling window. The input total must reflect
+-- that same window. Matching prior corrections may be partial or repeated.
+namespace VoidBalance
+
+def remaining (slots : Nat) (prior : List Nat) : Nat :=
+  prior.foldl Nat.sub slots
+
+theorem ledgerAgreement (slots : Nat) (prior : List Nat) :
+    remaining slots prior = slots - prior.sum := by
+  induction prior generalizing slots with
+  | nil => simp [remaining]
+  | cons a rest ih =>
+    change remaining (slots - a) rest = slots - (a :: rest).sum
+    rw [ih, List.sum_cons]
+    omega
+
+def afterVoid (total slots : Nat) (prior : List Nat) (inWindow : Bool) : Nat :=
+  total - if inWindow then remaining slots prior else 0
+
+theorem unrelatedUnchanged (other slots : Nat) (prior : List Nat) (inside : Bool) :
+    afterVoid (other + if inside then slots - prior.sum else 0) slots prior inside = other := by
+  simp [afterVoid, ledgerAgreement]
+
+theorem repeatIsNeutral (total slots : Nat) (prior : List Nat) :
+    afterVoid total slots (prior ++ [slots]) true = total := by
+  have exhausted : ∀ n : Nat, remaining n (prior ++ [slots]) = remaining n prior - slots := by
+    simp [remaining, List.foldl_append]
+  simp [afterVoid, exhausted, ledgerAgreement slots prior]
+  <;> omega
+
+-- One positive target and readable, normalized spends at the same instant.
+-- Exact corrections name the target. Other spellings need a unique contributor.
+def applicable (peers exact aliases : List Nat) : List Nat :=
+  if peers.all (· == 0) then exact ++ aliases else exact
+
+-- Compare record-wise matching with the net ledger. Any number of zero
+-- rows is neutral, while a positive peer keeps ambiguous corrections out.
+theorem instantAgreement (other slots : Nat) (peers exact aliases : List Nat) :
+    let balance := other + peers.sum +
+      (slots - exact.sum - (if peers.sum = 0 then aliases.sum else 0))
+    afterVoid balance slots (applicable peers exact aliases) true = other + peers.sum := by
+  have neutral : peers.all (· == 0) = true ↔ peers.sum = 0 := by
+    induction peers with
+    | nil => simp
+    | cons a rest ih => simp [ih, Nat.add_eq_zero]
+  have add : (exact ++ aliases).sum = exact.sum + aliases.sum := by
+    induction exact with
+    | nil => simp
+    | cons a rest ih => simp [ih, Nat.add_assoc]
+  simp only [afterVoid, ledgerAgreement, applicable, neutral, if_true]
+  split
+  · rw [add]
+    omega
+  · omega
+
+example : afterVoid 3 2 (applicable [0] [] [2]) true = 3 ∧
+    afterVoid 6 2 (applicable [1] [] [2]) true = 4 ∧
+    afterVoid 4 2 (applicable [1] [2] []) true = 4 := by decide
+
+-- Subtracting face value twice would consume the other debit.
+example : afterVoid 1 2 [2] true = 1 ∧ (1 : Nat) - 2 = 0 := by decide
+
+end VoidBalance
+
 -- Legacy Goal authority is independent of the lease epoch above. The registry
 -- survives removal of the row. Both initial dispatch and a journal retry use
 -- the ticket from the original Turn. Finishing an admitted debit is not
