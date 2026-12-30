@@ -962,6 +962,7 @@ def test_quota_change_holds_publication_until_compensation_finishes(connected_re
     from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
     from loopx.control_plane.goals.turn_publication import legacy_spend_guard, turn_publication_scope
     from loopx.control_plane.projects.registry_codec import project_registry_transaction
+    from loopx.file_lock import LockAcquireTimeoutError
 
     source, mirror = connected_registries
     admission = FirstPartyHostGoalAdmission.for_plan(
@@ -975,8 +976,9 @@ def test_quota_change_holds_publication_until_compensation_finishes(connected_re
             assert tx.commit(changed)
             with legacy_spend_guard("sibling") as other:
                 assert other is not None
-            with pytest.raises(ValueError, match="settlement is in flight"), legacy_spend_guard("goal-one"):
+            with pytest.raises(LockAcquireTimeoutError) as busy, legacy_spend_guard("goal-one"):
                 pytest.fail("debit observed a provisional quota")
+            assert busy.value.waited_for("quota_spend_commit")
             tx.restore()
             assert source.read_bytes() == before
         with legacy_spend_guard("goal-one") as guard:

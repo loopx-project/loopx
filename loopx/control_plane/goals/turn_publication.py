@@ -35,16 +35,18 @@ def deletion_barrier(registry: Path, goal_id: str) -> Iterator[None]:
 
 
 @contextmanager
-def _publication_marker(registry: Path, goal_id: str) -> Iterator[Path]:
+def _publication_marker(registry: Path, goal_id: str, *, debit: bool = False) -> Iterator[Path]:
     # Deletion takes this before maintenance. Spend already holds maintenance.
     # Neither may wait here, and a native claim survives loss of the caller.
     target = guard_path(registry.resolve(), goal_id)
     with ExitStack() as stack:
         try:
             stack.enter_context(exclusive_mutation_file_lock(
-                target, operation="goal_publication", timeout_seconds=0,
+                target, operation="quota_spend_commit" if debit else "goal_publication", timeout_seconds=0,
             ))
         except LockAcquireTimeoutError as exc:
+            if debit:  # Turn can recheck the original effect before retrying this pre-dispatch refusal.
+                raise
             raise ValueError("Goal settlement is in flight; retry after publication") from exc
         yield target
 
@@ -107,7 +109,7 @@ def legacy_spend_guard(goal_id: str) -> Iterator[dict[str, object] | None]:
     if source is None:
         yield None
         return
-    with _publication_marker(source, goal_id) as target:
+    with _publication_marker(source, goal_id, debit=True) as target:
         yield {"registry_path": str(source), "role": "source_guard", **cross_runtime_lock_witness(target)}
 
 
