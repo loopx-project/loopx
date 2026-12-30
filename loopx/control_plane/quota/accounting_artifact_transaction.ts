@@ -330,6 +330,27 @@ export function parseQuotaAccountingIndex(content: string | null): JsonObject[] 
   return records;
 }
 
+// Feed physical rows scoped to one Goal and spend effect. The ledger
+// charges each row, so matching bytes cannot establish a unique debit.
+// Unbound historical lookups without a transaction keep last-row semantics.
+export class SpendClaims {
+  private count = 0;
+  private bound = false;
+
+  add(row: JsonObject, goalRef: JsonObject | null): void {
+    // The legacy ledger counts non-object GoalRefs against the alias.
+    // This can only veto a duplicate. Owner validation still decides replay.
+    const ref = jsonObject(row.goal_ref);
+    if (goalRef === null ? ref !== null : !sameGoalRef(ref, goalRef)) return;
+    this.count++;
+    this.bound ||= row.quota_spend_commit !== undefined;
+  }
+
+  get ambiguous(): boolean {
+    return this.bound && this.count > 1;
+  }
+}
+
 interface QuotaIndexScanOptions {
   kind?: QuotaAccountingArtifactKind;
   effectId?: string;
@@ -382,6 +403,7 @@ async function scanQuotaAccountingIndex(
   const chunkBuf = Buffer.allocUnsafe(INDEX_STREAM_CHUNK_BYTES);
   const records: JsonObject[] = [];
   let resolution: QuotaAccountingEffectResolution = { kind: "absent" };
+  const claims = new SpendClaims();
   let byteLength = 0;
   let lastByte = -1;
   let lineNumber = 0;
@@ -432,7 +454,10 @@ async function scanQuotaAccountingIndex(
       record.classification === contract.classification
     ) {
       const candidate = matchEffectIdentity(contract, record, options.effectId);
-      if (candidate.kind !== "absent") resolution = candidate;
+      if (candidate.kind !== "absent") {
+        resolution = candidate;
+        if (options.kind === "spend") claims.add(record, options.goalRef ?? null);
+      }
     }
   };
 
@@ -500,10 +525,14 @@ async function scanQuotaAccountingIndex(
     prefixEndsWithNewline,
     hasher,
     records,
-    // Scanning is forward-only. Match the last reference, then validate
-    // its owner after the caller has compared the complete index digest.
-    resolveEffect: () => contract === null ? { kind: "absent" }
-      : checkEffectOwner(contract, resolution, options.goalRef ?? null),
+    // Preserve CAS and latest owner error precedence.
+    resolveEffect: () => {
+      if (contract === null) return { kind: "absent" };
+      const result = checkEffectOwner(contract, resolution, options.goalRef ?? null);
+      return result.kind === "matched" && claims.ambiguous
+        ? {kind: "conflict", reasonCode: "effect_id_conflict", reason: "multiple index rows claim one quota debit"}
+        : result;
+    },
     parseError,
   };
 }

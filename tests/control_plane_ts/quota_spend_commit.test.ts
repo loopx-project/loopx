@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { promisify } from "node:util";
-import { execFile, execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   cp,
@@ -959,7 +959,7 @@ test("native replay ignores malformed metadata unrelated to its effect", async (
 // parent must reclaim a dead writer's lock and read actual partial artifacts.
 async function killSpend(
   params: Record<string, unknown>,
-  boundary: "prepared" | "artifacts" | "indexed" | "opened" | "partial",
+  boundary: "prepared" | "artifacts" | "indexed" | "opened" | "partial" | "replace",
 ) {
   const worker = `
     import fs from "node:fs/promises";
@@ -983,6 +983,7 @@ async function killSpend(
     };
     const rename = fs.rename;
     fs.rename = async (from, to) => {
+      if (boundary === "replace" && to.endsWith("index.jsonl")) process.kill(process.pid, "SIGKILL");
       const receipt = to.includes(".transactions") && to.endsWith(".json");
       const status = receipt ? JSON.parse(await fs.readFile(from, "utf8")).status : null;
       if (boundary === "indexed" && status === "committed") process.kill(process.pid, "SIGKILL");
@@ -2146,5 +2147,103 @@ test("same-effect GoalRef validation follows CAS and only inspects the latest ma
       assert.equal((await replay()).payload.idempotent_replay, true);
     }
     assert.equal(await readFile(index, "utf8"), content);
+  }
+});
+
+test("a repeated indexed transaction cannot certify a unique spend", async (t) => {
+  const runtimeRoot = await tempRuntime(t);
+  const params = request(runtimeRoot, {effect_id: "same-debit"});
+  const written = await evaluateQuotaSpendCommit(params);
+  assert.equal(written.status, "written");
+  const path = String(written.payload.index_path);
+  const one = await readFile(path, "utf8");
+  const other = JSON.parse(one);
+  other.effect_ref = other.quota_spend_commit.effect_id = "independent";
+  const unrelated = JSON.stringify(other) + "\n";
+  const verify = {...params, operation: "verify_committed"};
+  const scoped = (goal_ref: unknown) => JSON.stringify({...JSON.parse(one), goal_ref}) + "\n";
+  for (const content of [one + one, one + unrelated + one, one + one + one,
+    scoped(null) + one, scoped("invalid") + one, scoped([]) + one]) {
+    await writeFile(path, content);
+    for (const input of [verify, replayRequest(runtimeRoot, "same-debit")]) {
+      const outcome = await evaluateQuotaSpendCommit(input);
+      assert.equal(outcome.status, "conflict");
+      assert.equal(outcome.reason_code, "effect_id_conflict");
+    }
+    await assert.rejects(evaluateQuotaSpendCommit(params), {code: "effect_id_conflict"});
+    assert.equal(await readFile(path, "utf8"), content);
+  }
+  for (const content of [one + unrelated, scoped({goal_id: goalId, goal_instance_id: instanceA}) + one]) {
+    await writeFile(path, content);
+    assert.equal((await evaluateQuotaSpendCommit(verify)).status, "replayed");
+  }
+  await writeFile(path, scoped(null));
+  await assert.rejects(evaluateQuotaSpendCommit(verify), {code: "malformed_transaction_receipt"});
+});
+
+// Both workers carry the original pre-crash digest. Hold them at a barrier
+// until both have loaded the real writer, then race to reclaim the dead writer's lock.
+async function raceSpend(params: Record<string, unknown>) {
+  const module = new URL("../../loopx/control_plane/quota/spend_commit.ts", import.meta.url);
+  const worker = `
+    const { evaluateQuotaSpendCommit } = await import(process.argv[1]);
+    process.once("message", async params => {
+      const result = await evaluateQuotaSpendCommit(params);
+      process.send({status: result.status, digest: result.index_digest});
+    });
+    process.send("ready");
+  `;
+  const children = [0, 1].map(() => spawn(process.execPath,
+    ["--input-type=module", "-e", worker, module.href],
+    {stdio: ["ignore", "ignore", "inherit", "ipc"], timeout: 20000}));
+  type Reply = {status: string; digest: string};
+  let ready = 0;
+  const finished = children.map(child => new Promise<Reply>((resolve, reject) => {
+    let result: Reply | undefined;
+    child.on("error", reject);
+    child.on("message", (value: "ready" | Reply) => {
+      if (value === "ready") {
+        if (++ready === children.length) for (const peer of children) peer.send(params);
+      } else result = value;
+    });
+    child.on("exit", code => code === 0 && result ? resolve(result) : reject(new Error("retry worker failed")));
+  }));
+  return Promise.all(finished);
+}
+
+test("two native writers recover one physical debit after every spend cut", async t => {
+  const checks: string[] = [];
+  for (const cut of ["prepared", "artifacts", "opened", "partial", "indexed"] as const) {
+    const params = request(await tempRuntime(t));
+    const {path, receipt} = await killSpend(params, cut);
+    if (cut === "partial") await killSpend(params, "replace");
+    if (cut === "indexed") await killSpend(params, "indexed");
+    const prefix = await readFile(receipt.index_path, "utf8").catch(error => {
+      if (error.code === "ENOENT") return "";
+      throw error;
+    });
+    const initial = prefix.split("\n").length - 1;
+    assert.equal(initial, cut === "indexed" ? 1 : 0);
+    const outcomes = await raceSpend(params);
+    const index = receipt.index_path;
+    const rows = (await readFile(index, "utf8")).trim().split("\n");
+    assert.deepEqual(rows.map(row => JSON.parse(row)), [receipt.index_record], cut);
+    assert.equal(JSON.parse(await readFile(path, "utf8")).status, "committed");
+    const digest = await quotaSpendIndexDigest(index);
+    for (const result of outcomes) assert.equal(result.digest, digest, cut);
+    assert.deepEqual(outcomes.map(r => r.status).sort(),
+      cut === "indexed" ? ["replayed", "replayed"] : ["repaired", "replayed"], cut);
+    const repairs = outcomes.filter(r => r.status === "repaired").length;
+    checks.push(`example :
+      let start : Store := {rows := ${initial}}
+      let stop := (retry 1 ++ retry 2).foldl step start
+      stop.rows = ${rows.length} ∧ stop.committed = true ∧
+        writes start (retry 1 ++ retry 2) = ${repairs} := by decide`);
+  }
+  if (process.env.LOOPX_TEST_NATIVE_LEAN === "1") {
+    const model = await readFile(new URL("../../regression/DebitClaims.lean", import.meta.url), "utf8");
+    execFileSync("lean", ["-DwarningAsError=true", "--stdin"], {
+      input: model + "\nopen DebitClaims.Writer\n" + checks.join("\n"), timeout: 30000,
+    });
   }
 });

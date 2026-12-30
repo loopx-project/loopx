@@ -2321,3 +2321,53 @@ def test_spend_ticket_cannot_cross_goal_recreation(tmp_path, monkeypatch, provid
     code, retry = _execute(command, project, runtime, registry)
     assert code == 1 and retry["error_code"] == "stale_goal_authority", retry
     assert cli._spend_run_count(runtime) == 0
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("missing", [False, True])
+def test_duplicate_indexed_debit_cannot_certify_turn(tmp_path, provider, missing):
+    from loopx.quota import goal_quota_with_spend_ledger
+
+    project, runtime, registry = cli._write_fixture(tmp_path)
+    cli._initialize_fixture_authority(project, runtime, provider=provider)
+    assert _guard(project, runtime, registry)[0] == 0
+    code, refresh = _refresh(
+        project, runtime, registry, "--delivery-boundary", "in_flight_continuation"
+    )
+    assert code == 0
+    command = refresh["settlement_owed"]["command"]
+    assert _execute(command, project, runtime, registry)[0] == 0
+    log = rollout_event_log_path(runtime, cli.GOAL_ID)
+    index = log.parent / "runs" / "index.jsonl"
+    original = index.read_bytes()
+    debit, = [line for line in original.splitlines(keepends=True)
+              if json.loads(line).get("classification") == "quota_slot_spent"]
+    row = json.loads(debit)
+    goal = {"id": cli.GOAL_ID, **(row.get("goal_ref") or {})}
+
+    def slots():
+        rows = list(map(json.loads, index.read_bytes().splitlines()))
+        return goal_quota_with_spend_ledger(goal, rows, runs_dir=index.parent)["spent_slots"]
+
+    assert slots() == 1
+    if missing:
+        log.write_bytes(b"".join(line for line in log.read_bytes().splitlines(keepends=True)
+                                 if json.loads(line)["event_kind"] != "quota_spend"))
+    retained = log.read_bytes()
+    # The alias ledger still charges rows whose GoalRef is not an object.
+    # Those rows may prevent confirmation but cannot establish ownership.
+    assert "goal_ref" not in row
+    malformed = json.dumps({**row, "goal_ref": None}).encode() + b"\n"
+    for history in (original + debit, malformed + original, original + malformed):
+        index.write_bytes(history)
+        assert slots() == 2
+        code, result = _execute(command, project, runtime, registry)
+        assert code != 0 and result["ok"] is False
+        assert "multiple index rows" in result["reason"]
+        assert index.read_bytes() == history and log.read_bytes() == retained
+
+    index.write_bytes(original)
+    code, result = _execute(command, project, runtime, registry)
+    assert code == 0 and result["appended"] is False
+    assert index.read_bytes() == original and slots() == 1
+    assert sum(row["event_kind"] == "quota_spend" for row in map(json.loads, log.read_bytes().splitlines())) == 1
