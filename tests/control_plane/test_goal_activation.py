@@ -925,6 +925,83 @@ def test_owner_confirmed_lifecycle_action_recovers_after_committed_stop(
     )
 
 
+def test_native_debit_allows_addition_but_serializes_member_removal_and_owner_resume(connected_registries):
+    from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
+    from loopx.control_plane.goals.turn_publication import legacy_spend_guard, turn_publication_scope
+    from loopx.control_plane.projects.registry_codec import project_registry_transaction
+
+    source, mirror = connected_registries
+
+    def register(agents):
+        with project_registry_transaction(source, operation="test_membership") as tx:
+            payload = tx.payload_copy()
+            goal = payload["goals"][0]
+            goal["registered_agents"] = ["worker-a"]
+            goal.setdefault("coordination", {})["registered_agents"] = agents
+            assert tx.commit(payload)
+
+    register(["worker-a"])
+    admission = FirstPartyHostGoalAdmission.for_plan(
+        registry_path=mirror, goal_id="goal-one", planned_goal_ref=None,
+    )
+    with turn_publication_scope(admission, recovering=False), legacy_spend_guard("goal-one"):
+        register(["worker-a", "worker-b"])
+        before = source.read_bytes()
+        with pytest.raises(ValueError, match="settlement is in flight"):
+            register(["worker-b"])  # The top-level alias still lists worker-a.
+        with pytest.raises(ValueError, match="settlement is in flight"):
+            set_goal_activation_state(
+                registry_path=source, goal_id="goal-one", state="active", actor_kind="owner",
+                owner_resume_action=True, execute=True,
+            )
+        assert source.read_bytes() == before
+    register(["worker-b"])
+
+
+def test_quota_change_holds_publication_until_compensation_finishes(connected_registries):
+    from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
+    from loopx.control_plane.goals.turn_publication import legacy_spend_guard, turn_publication_scope
+    from loopx.control_plane.projects.registry_codec import project_registry_transaction
+
+    source, mirror = connected_registries
+    admission = FirstPartyHostGoalAdmission.for_plan(
+        registry_path=mirror, goal_id="goal-one", planned_goal_ref=None,
+    )
+    before = source.read_bytes()
+    with turn_publication_scope(admission, recovering=False):
+        with project_registry_transaction(source, operation="test_quota_edit") as tx:
+            changed = tx.payload_copy()
+            changed["goals"][0]["quota"]["allowed_slots"] = 0
+            assert tx.commit(changed)
+            with legacy_spend_guard("sibling") as other:
+                assert other is not None
+            with pytest.raises(ValueError, match="settlement is in flight"), legacy_spend_guard("goal-one"):
+                pytest.fail("debit observed a provisional quota")
+            tx.restore()
+            assert source.read_bytes() == before
+        with legacy_spend_guard("goal-one") as guard:
+            assert guard is not None
+
+
+@pytest.mark.parametrize("route", ["source", "global"])
+def test_mirrored_native_debit_excludes_deletion_on_both_routes(connected_registries, route):
+    from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
+    from loopx.control_plane.goals.turn_publication import legacy_spend_guard, turn_publication_scope
+
+    source, mirror = connected_registries
+    admission = FirstPartyHostGoalAdmission.for_plan(
+        registry_path=mirror, goal_id="goal-one", planned_goal_ref=None,
+    )
+    assert _stop_goal(mirror)["written"]
+    registry = source if route == "source" else mirror
+    # No storage check yet, so only the cross-runtime marker can block deletion.
+    with turn_publication_scope(admission, recovering=False), legacy_spend_guard("goal-one") as guard:
+        assert guard["registry_path"] == str(source.resolve())
+        with pytest.raises(ValueError, match="settlement is in flight"):
+            delete_stopped_goal(registry_path=registry, goal_id="goal-one", execute=True)
+    assert delete_stopped_goal(registry_path=registry, goal_id="goal-one", execute=True)["ok"]
+
+
 @pytest.mark.parametrize(
     ("interrupt_after_write", "retry_from"),
     [(1, "source"), (1, "global"), (2, "source"), (2, "global")],

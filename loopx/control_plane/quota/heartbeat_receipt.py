@@ -430,6 +430,7 @@ def ensure_turn_heartbeat_settlement_receipt(
     agent_lane_at_admission: object = None,
     decision_at_admission: Mapping[str, object] | None = None,
     host_dispatch_turn_key: str | None = None,
+    host_attempt_turn_key: str | None = None,
     progress_writeback_only: bool = False,
     goal_ref: Mapping[str, object] | None = None,
     before_bind: Callable[[], bool] | None = None,
@@ -487,6 +488,15 @@ def ensure_turn_heartbeat_settlement_receipt(
         dispatch_fields = _host_dispatch_receipt_fields(
             identity, effective_details, host_dispatch_turn_key, progress_writeback_only=progress_writeback_only,
         )
+        if host_attempt_turn_key is not None:
+            from ..turn_driver.journal_store import TURN_KEY_RE
+
+            if identity.binding_kind != SettlementBindingKind.TODO or not TURN_KEY_RE.fullmatch(host_attempt_turn_key):
+                raise ValueError("Host attempt requires a Todo and its exact journal key")
+            if effective_details.get("host_attempt_turn_key") not in (None, host_attempt_turn_key):
+                raise HeartbeatReceiptIdentityConflictError("Turn heartbeat belongs to another Host attempt")
+            if "host_attempt_turn_key" not in effective_details:
+                dispatch_fields["host_attempt_turn_key"] = host_attempt_turn_key
         previous_source = effective_details.get("quota_spend_source")
         if previous_source is not None and quota_spend_source not in (None, previous_source):
             raise HeartbeatReceiptIdentityConflictError(

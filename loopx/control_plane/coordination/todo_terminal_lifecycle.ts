@@ -672,7 +672,8 @@ function releasedLease(
 ): JsonObject | null {
   if (decision.next_lease === null) return null;
   const observedAt = input.now.toISOString().replace(/\.\d{3}Z$/u, "Z");
-  if (current !== undefined) {
+  // Auto-acquisition creates a new generation even when a retired row exists.
+  if (current !== undefined && decision.lease_fence !== "auto_acquire") {
     return {
       ...current,
       status: "released",

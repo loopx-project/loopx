@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -40,7 +41,19 @@ def _invoke(argv):
         [sys.executable, "-m", "loopx.entrypoint", *argv],
         cwd=REPO, text=True, capture_output=True, timeout=60,
     )
-    assert not result.stderr, result.stderr
+    if "--resume-turn-key" in argv:
+        summary, detail = result.stderr.splitlines()
+        assert re.fullmatch(
+            r"(Observed|Slow) LoopX Turn start_ms=\d+ elapsed_ms=\d+ capped=(True|False) "
+            r"stage_wall_ms_cpu_ms_calls_exchange_ms=\[.*\]", summary,
+        )
+        match = re.fullmatch(
+            r"LoopX Turn detail start_ms=\d+ elapsed_ms=\d+ omitted_calls=\d+ events=(\S+) "
+            r"row_operation_calls_wall_us_exchange_us_peak_us_snapshot_requests=\[.*\]", detail,
+        )
+        assert match and json.loads(match[1]) == {"recovery_checked": 1, "return_existing": 1}
+    else:
+        assert not result.stderr, result.stderr
     return result.returncode, json.loads(result.stdout)
 
 

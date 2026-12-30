@@ -19,15 +19,16 @@ from typing import IO
 import pytest
 
 from loopx.control_plane import effect_runtime as head_runtime
+from loopx.control_plane.runtime import startup_timing
 from loopx.control_plane.runtime.node_probe import NodeProbe, NodeProbeOutcome
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 @lru_cache(maxsize=1)
-def _baseline_runtime() -> types.ModuleType:
+def _main_revision() -> str:
     completed = subprocess.run(
-        ["git", "show", "origin/main:loopx/control_plane/effect_runtime.py"],
+        ["git", "rev-parse", "--verify", "origin/main^{commit}"],
         cwd=_REPO_ROOT,
         capture_output=True,
         text=True,
@@ -36,30 +37,38 @@ def _baseline_runtime() -> types.ModuleType:
     )
     if completed.returncode != 0:
         pytest.skip(f"origin/main unavailable for paired check: {completed.stderr.strip()}")
-    module = types.ModuleType("_baseline_origin_main_effect_runtime")
+    return completed.stdout.strip()
+
+
+def _load_runtime(revision: str) -> types.ModuleType:
+    # Use a single commit even if a fetch updates origin/main between reads.
+    module = types.ModuleType(f"_baseline_effect_runtime_{revision}")
     module.__package__ = "loopx.control_plane"
     module.__file__ = str(Path(head_runtime.__file__))
-    sys.modules[module.__name__] = module
-    guard_patch = pytest.MonkeyPatch()
-    guard_patch.setattr(atexit, "register", lambda func, *_a, **_kw: func)
-    if hasattr(os, "register_at_fork"):
-        guard_patch.setattr(os, "register_at_fork", lambda **_kw: None)
-    try:
-        # Compare a coherent baseline. Mixing its caller with HEAD's pool
-        # tests a cross-version private function signature that never ships.
-        name = "loopx.control_plane.runtime.tcp_pool"
-        pool = types.ModuleType(name)
-        pool.__package__ = "loopx.control_plane.runtime"
-        source = "origin/main:loopx/control_plane/runtime/tcp_pool.py"
-        guard_patch.setitem(sys.modules, name, pool)
-        exec(compile(subprocess.check_output(["git", "show", source], cwd=_REPO_ROOT), source, "exec"), vars(pool))
-        exec(
-            compile(completed.stdout, "origin/main:loopx/control_plane/effect_runtime.py", "exec"),
-            module.__dict__,
-        )
-    finally:
-        guard_patch.undo()
+    with pytest.MonkeyPatch.context() as guard_patch:
+        guard_patch.setitem(sys.modules, module.__name__, module)
+        guard_patch.setattr(atexit, "register", lambda func, *_a, **_kw: func)
+        if hasattr(os, "register_at_fork"):
+            guard_patch.setattr(os, "register_at_fork", lambda **_kw: None)
+
+        def load(target: types.ModuleType, path: str) -> None:
+            source = f"{revision}:loopx/control_plane/{path}.py"
+            data = subprocess.check_output(["git", "show", source], cwd=_REPO_ROOT)
+            exec(compile(data, source, "exec"), vars(target))
+
+        for leaf in ("startup_timing", "tcp_pool"):
+            name = f"loopx.control_plane.runtime.{leaf}"
+            helper = types.ModuleType(name)
+            helper.__package__ = "loopx.control_plane.runtime"
+            guard_patch.setitem(sys.modules, name, helper)
+            load(helper, f"runtime/{leaf}")
+        load(module, "effect_runtime")
     return module
+
+
+@lru_cache(maxsize=1)
+def _baseline_runtime() -> types.ModuleType:
+    return _load_runtime(_main_revision())
 
 
 def _run_paired(
@@ -109,7 +118,19 @@ def test_public_exports_and_constants_match_origin_main() -> None:
         name for name in vars(base)
         if not name.startswith("_") and name != "Any"
     }
-    assert base_public <= set(vars(head_runtime))
+    assert base.observe_exchange is not head_runtime.observe_exchange
+    assert head_runtime.observe_exchange is startup_timing.observe_exchange
+    missing = base_public.difference(vars(head_runtime))
+    if missing:
+        # A release branch need not backport a new tracing import from main.
+        # Still reject every lost name inherited at the fork, including tracing.
+        for name in missing:
+            assert getattr(getattr(base, name), "__module__", None) == startup_timing.__name__, name
+            assert not hasattr(startup_timing, name), name
+        fork = subprocess.check_output(
+            ["git", "merge-base", "HEAD", _main_revision()], cwd=_REPO_ROOT, text=True,
+        ).strip()
+        assert missing.isdisjoint(vars(_load_runtime(fork))), missing
 
 
 @pytest.mark.parametrize(
@@ -291,6 +312,8 @@ def test_error_timeout_and_retry_circuit_breaker_equivalence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def run_cases(mod: types.ModuleType, ctx: pytest.MonkeyPatch) -> list[object]:
+        # This fixture injects TCP connection failures, even under a stdio host.
+        ctx.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", "tcp")
         ctx.setattr(mod, "_runtime_dir", lambda: tmp_path)
         ctx.setattr(mod, "_runtime_fingerprint_for_request", lambda: "a" * 64)
         ctx.setattr(mod, "RUNTIME_RETRY_SETTLE_SECONDS", 0.0)
@@ -317,6 +340,7 @@ def test_error_timeout_and_retry_circuit_breaker_equivalence(
             ctx.setattr(mod, "_request_with_info", fail_with(exc))
             with pytest.raises(expected_cls) as raised:
                 mod.effect_runtime_request("todo.list", {}, retry_safe=True, timeout=2.0)
+            assert attempts == 1
             outcomes.append((type(raised.value).__name__, raised.value.diagnostic_code, attempts))
 
         # Pre-connect socket PermissionError -> EffectRuntimeHostPermissionError without retry
@@ -325,6 +349,7 @@ def test_error_timeout_and_retry_circuit_breaker_equivalence(
         ctx.setattr(mod.socket, "create_connection", fail_with(PermissionError("denied")))
         with pytest.raises(mod.EffectRuntimeHostPermissionError) as perm_raised:
             mod.effect_runtime_request("todo.list", {}, retry_safe=True, timeout=2.0)
+        assert attempts == 1
         outcomes.append((type(perm_raised.value).__name__, perm_raised.value.diagnostic_code, attempts))
 
         # 2. Pre-send ConnectionRefusedError / StartupError respects retry_safe
@@ -333,6 +358,7 @@ def test_error_timeout_and_retry_circuit_breaker_equivalence(
             ctx.setattr(mod, "_request_with_info", fail_with(ConnectionRefusedError("refused")))
             with pytest.raises(mod.EffectRuntimeStartupError) as raised:
                 mod.effect_runtime_request("todo.list", {}, retry_safe=retry_safe, timeout=0.05)
+            assert attempts == (2 if retry_safe else 1)
             outcomes.append((retry_safe, raised.value.diagnostic_code, attempts))
 
             attempts = 0
@@ -342,6 +368,7 @@ def test_error_timeout_and_retry_circuit_breaker_equivalence(
             )
             with pytest.raises(mod.EffectRuntimeStartupError) as raised2:
                 mod.effect_runtime_request("todo.list", {}, retry_safe=retry_safe, timeout=0.05)
+            assert attempts == (2 if retry_safe else 1)
             outcomes.append((retry_safe, raised2.value.diagnostic_code, attempts))
 
         # 3. Remote error classification parity

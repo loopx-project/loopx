@@ -256,6 +256,23 @@ test("long-lived same-epoch session never re-emits earlier folds after 70+ deliv
   assert.equal((afterIdle.compaction_fold_handoff as Record<string, unknown>).delivered, true);
 });
 
+test("oversize structured facts report omissions without splitting Unicode or exceeding the budget", () => {
+  const event = {session_id: "s", cwd: "/repo", hook_event_name: "PreCompact"};
+  const folds = Object.fromEntries([0, 1, 2, 3].map(i => [String(i), {
+    operator: "FoldToReceipt", todo_id: String(i),
+    replacement_text: `row-${i} ` + "🌱".repeat(1500),
+    preserved_open_obligations: Array(16).fill("x".repeat(256)),
+    preserved_failure_facts: [`failure-${i}`],
+  }]));
+  const state = {...event, context_epoch: "e".repeat(4096), semantic_unit_folds: folds};
+  const result = updateNativeContextLifecycle({state, event});
+  const text = String((result.compaction_fold_handoff as JsonObject).additional_context);
+  assert.ok(text.length <= 4096);
+  assert.equal(Buffer.from(text).toString(), text);
+  assert.equal(text.match(/16 omitted/g)?.length, 4);
+  for (const i of [0, 1, 2, 3]) assert.ok(text.includes(`failure-${i}`));
+});
+
 test("compaction handoff bounds fold count to 4 and total additional_context to 4096 chars", () => {
   const folds: Record<string, unknown> = {};
   for (let i = 0; i < 6; i += 1) {

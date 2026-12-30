@@ -199,12 +199,21 @@ def test_python_facade_uses_typed_event_and_durable_transaction(
     )
 
 
+@pytest.mark.parametrize("registered", [False, True])
 def test_python_facade_serializes_concurrent_exact_effect_retries(
-    tmp_path: Path,
+    tmp_path: Path, registered: bool,
 ) -> None:
+    registry = tmp_path / "registry.json"
+    registry.write_text(json.dumps({
+        "goals": [{"id": GOAL_ID, "coordination": {"registered_agents": [AGENT_ID]}}],
+        "goal_agent_generations": {GOAL_ID: {AGENT_ID: 1}},
+    }))
     preview = _preview(effect_ref="provider-effect#quota_spend")
+    if registered:
+        preview["expected_agent_generation"] = 1
     with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(lambda _: _commit(tmp_path, preview), range(2)))
+        path = registry if registered else None
+        results = list(pool.map(lambda _: _commit(tmp_path, preview, registry_path=path), range(2)))
 
     assert sorted(result["appended"] for result in results) == [False, True]
     assert sum(bool(result["idempotent_replay"]) for result in results) == 1

@@ -603,6 +603,7 @@ def test_rollout_log_refuses_unsafe_entry(tmp_path: Path, kind: str) -> None:
     event = build_rollout_event(goal_id="goal-a", event_kind="quota_should_run",
                                 run_id="test", summary="reject unsafe log")
     for operation in (
+        lambda: rollout_event_log._sync_existing_rollout_log(log),
         lambda: append_rollout_event(log, event),
         lambda: append_rollout_event_once(log, event, identity_fields=("run_id",)),
         lambda: list(iter_rollout_events(log)),
@@ -622,9 +623,36 @@ def test_rollout_log_rejects_text_and_truncating_modes_before_open(tmp_path: Pat
     log = tmp_path / "events.jsonl"
     log.write_bytes(b"existing\n")
     for mode in ("r", "a", "wb"):
-        with pytest.raises(ValueError, match="binary read or append"):
+        with pytest.raises(ValueError, match="binary read, update or append"):
             rollout_event_log._open_rollout_log(log, mode)
     assert log.read_bytes() == b"existing\n"
+
+
+def test_windows_replay_sync_requires_write_access_without_repairing_the_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    log = tmp_path / "events.jsonl"
+    original = b'{}\n{"torn":'
+    log.write_bytes(original)
+    real_open = os.open
+    flags_seen = []
+
+    def track_open(path, flags, mode):
+        flags_seen.append(flags)
+        return real_open(path, flags, mode)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "name", "nt")
+        patch.setattr(os, "open", track_open)
+        rollout_event_log._sync_existing_rollout_log(log)
+    assert len(flags_seen) == 1
+    assert flags_seen[0] & os.O_RDWR
+    assert not flags_seen[0] & (os.O_CREAT | os.O_TRUNC | os.O_APPEND)
+    assert log.read_bytes() == original
+    log.unlink()
+    with pytest.raises(FileNotFoundError):
+        rollout_event_log._sync_existing_rollout_log(log)
+    assert not log.exists()
 
 
 def test_append_rollout_event_creates_exclusive_durable_file_and_fsyncs(

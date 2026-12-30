@@ -1264,8 +1264,13 @@ binary formats and unreadable text remain scan failures; SVG remains text.
 The complete public sweep remains explicit and bounded:
 
 ```bash
-loopx canary smoke-suite --suite full-public --jobs 4 --timeout-seconds 120
+loopx canary smoke-suite --suite full-public --jobs 4
 ```
+
+The local installer and Codex packaged installer checks have 600 seconds each
+to build and install from scratch. Other checks keep the 120-second default.
+An explicit `--timeout-seconds` applies to every check, including installs.
+Read each selected check's `timeout_seconds` for its effective limit.
 
 The smoke runner gives every check a disposable HOME, host configuration and
 temporary directory, removes inherited registry/runtime routes, disables usage

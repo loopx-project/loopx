@@ -232,4 +232,14 @@ def test_public_acquire_renew_complete_and_retired_retry(tmp_path, monkeypatch, 
     assert readback["todo"]["status"] == "done"
     terminal = cli(["task-lease", "inspect"], via_subprocess=True)
     assert terminal["lease"]["status"] == "released" and not terminal["active"]
+    from loopx.rollout_event_log import iter_rollout_events, rollout_event_log_path
+
+    log = rollout_event_log_path(runtime, goal)
+    [details] = [row["details"] for row in iter_rollout_events(log, strict=True)
+                 if row["event_kind"] == "todo_complete"]
+    assert details["authority_lease_fence"] == "required"
+    assert details["authority_lease_version"] == 3
+    assert details["authority_lease_epoch"] == 2
+    assert details["authority_released"] is True
+    assert "admission-next" not in json.dumps(details)
     assert (cli(["task-lease", "acquire"], *next_proof, "--ttl-seconds", "600", expected_exit=1))["error_code"] == "todo_not_open"

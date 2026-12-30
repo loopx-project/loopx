@@ -492,7 +492,13 @@ Path(sys.argv[1]).write_text(json.dumps({'goal_id': goal, 'display_name': 'Synth
 
 export const researchHistoryScenario = {
   id: "research-history",
-  async run({browser, collectCoverage, url}) {
+  async run({browser, collectCoverage, url, pairedBundle = false}) {
+    // These readers start their own HTTP owners serving the same compiled UI in
+    // both jobs. Only the last journey uses the selected build and coverage.
+    if (!pairedBundle) await this.readCapturedHistory(browser);
+    return this.readWorkspaceHistory({browser, collectCoverage, url});
+  },
+  async readCapturedHistory(browser) {
     await readElapsedTimePrecision(browser);
     await readDecisionTrail(browser);
     await readRevisedFinding(browser);
@@ -946,6 +952,8 @@ export const researchHistoryScenario = {
       await synthesisPage.close();
       await synthesisOwner.close();
     }
+  },
+  async readWorkspaceHistory({browser, collectCoverage, url}) {
     const capture = JSON.parse(await readFile(legacyDashboardPath(repoRoot, "src/data/fixtures/edgebench-research-history.json")));
     let owner = await startHistoryOwner([
       "edgebench-research-history.json", "edgebench-graph-checkpoint-history.json", "edgebench-ad-checkpoint-history.json",
@@ -963,7 +971,10 @@ export const researchHistoryScenario = {
     let unavailableTask = false;
     const taskReads = [];
     try {
-      context = await openWorkspacePage(browser, url, {collectCoverage, beforeGoto: async (_, page) => {
+      // Live refreshes can keep the network busy. Each navigation below waits
+      // for its own history, detail or action before checking page state.
+      const navigation = {waitUntil: "domcontentloaded"};
+      context = await openWorkspacePage(browser, url, {collectCoverage, gotoWaitUntil: navigation.waitUntil, beforeGoto: async (_, page) => {
         await page.route("**/api/chat/research-analysis**", async route => {
           if (route.request().method() !== "GET") {analysisWrites++; return route.fulfill({status: 403, json: {error: "Read-only presentation fixture"}});}
           analysisReads++;
@@ -1161,7 +1172,7 @@ export const researchHistoryScenario = {
       await realDetail.getByRole('button',{name:'返回问题列表',exact:true}).click();
       assert.equal(await realDetail.locator('.research-question-index button:focus').count(),1,'Closing a question restores its exact index control');
       const realDay=new URL(page.url()).searchParams.get('research_group');
-      await page.reload({waitUntil:'networkidle'});
+      await page.reload(navigation);
       await realDetail.waitFor();
       assert.equal(new URL(page.url()).searchParams.get('research_group'),realDay);
       assert(await realDetail.evaluate(e=>e===document.activeElement),'Reload restores the selected reader after its actual content mounts');
@@ -1342,7 +1353,7 @@ Path(sys.argv[1]).write_text(json.dumps({'goal_id':goal,'display_name':'Syntheti
       const realOwner=owner; owner=collisionOwner;
       await realOwner.close();
       await page.setViewportSize({width:1280,height:900});
-      await page.goto(new URL(`?goalId=${goal}&view=research&statusUrl=%2Fstatus.json`,url).href,{waitUntil:'networkidle'});
+      await page.goto(new URL(`?goalId=${goal}&view=research&statusUrl=%2Fstatus.json`,url).href,navigation);
       await history.getByRole('status').filter({hasText:'12 / 12'}).waitFor();
       assert(await history.locator('.research-density .is-gap').count() > 0, 'The sparse capture includes recording gaps');
       const gapLegend = history.getByText('无记录', {exact: true});
@@ -1362,7 +1373,7 @@ Path(sys.argv[1]).write_text(json.dumps({'goal_id':goal,'display_name':'Syntheti
       assert(await timelineHelp.evaluate(e => e === document.activeElement));
       // The default reading must survive a locale switch, not only the zh copy.
       await page.evaluate(key => localStorage.setItem(key, 'en'), 'loopx-pw-locale');
-      await page.reload({waitUntil: 'networkidle'});
+      await page.reload(navigation);
       const englishHistory = page.getByRole('region', {name: 'Research history', exact: true});
       await englishHistory.getByRole('button', {name:'Reading the timeline', exact:true}).focus();
       const englishBarLegend = page.locator('.context-help-popover:popover-open .research-density-help');
@@ -1372,7 +1383,7 @@ Path(sys.argv[1]).write_text(json.dumps({'goal_id':goal,'display_name':'Syntheti
       await englishHistory.getByText('No records', {exact: true}).waitFor()
         .catch(error => {throw new Error(`The English reading keeps the recording-gap key: ${error.message}`);});
       await page.evaluate(key => localStorage.setItem(key, 'zh-CN'), 'loopx-pw-locale');
-      await page.reload({waitUntil: 'networkidle'});
+      await page.reload(navigation);
       await history.getByRole('button', {name:'时间线读法', exact:true}).waitFor();
       const target = await history.locator(".research-timeline-marker").first().evaluate(button => {
         const box = button.getBoundingClientRect(), dot = getComputedStyle(button, "::after");
@@ -1435,7 +1446,7 @@ Path(sys.argv[1]).write_text(json.dumps({'goal_id':goal,'display_name':'Syntheti
         await detail.press('Escape');
         assert.deepEqual(selectedNodes(),ids,'Escape returns to the original group');
         assert(await detail.locator('[data-research-node="hit-6"] button').evaluate(e=>e===document.activeElement));
-        await page.reload({waitUntil:'networkidle'});
+        await page.reload(navigation);
         await detail.waitFor();
         assert.deepEqual(selectedNodes(),ids,'Grouped selection survives reload');
         await detail.press('Escape');
@@ -1467,7 +1478,7 @@ Path(sys.argv[1]).write_text(json.dumps({'goal_id':goal,'display_name':'Syntheti
       await history.getByRole("button", {name: /^Synthetic hit target 0/}).click();
       await history.locator(".research-history-detail").waitFor();
       const selected = new URL(page.url()).searchParams.get("research_node");
-      await page.reload({waitUntil: "networkidle"});
+      await page.reload(navigation);
       await history.locator(".research-history-detail").waitFor();
       assert.equal(new URL(page.url()).searchParams.get("research_node"), selected);
       assert(await history.locator('.research-history-detail').evaluate(e=>e===document.activeElement),'Saved evidence focus is restored after reload');
@@ -1491,7 +1502,7 @@ Path(sys.argv[1]).write_text(json.dumps({'goal_id':goal,'display_name':'Syntheti
       // Same Goal, different packs with the same analysis key: an old poll
       // must not replace the newly selected pack or its interpretation.
       analysisFixture = true;
-      await page.reload({waitUntil: "networkidle"});
+      await page.reload(navigation);
       const progress = history.getByRole("region", {name: "长程效果与用量", exact: true});
       await progress.locator(`.research-progress-scope[data-pack-id="${"a".repeat(64)}"]`).waitFor();
       const effects = progress.locator('.research-effect-metrics');
@@ -1506,7 +1517,7 @@ Path(sys.argv[1]).write_text(json.dumps({'goal_id':goal,'display_name':'Syntheti
             attributed_requests: 1, total_requests: 1, attributed_input_tokens: 1_000_000, total_input_tokens: 1_000_000,
             loopx_input_tokens: tokens, loopx_cached_input_tokens: null, input_fraction: tokens / 1_000_000,
             uncached_input_fraction: null, input_fraction_bounds: [tokens / 1_000_000, tokens / 1_000_000]};
-          await page.reload({waitUntil: 'networkidle'});
+          await page.reload(navigation);
           const basis = localizedProgress.locator('.research-progress-basis');
           if (!await basis.evaluate(e => e.open)) {
             await basis.locator(':scope > summary').focus();
@@ -1539,7 +1550,7 @@ Path(sys.argv[1]).write_text(json.dumps({'goal_id':goal,'display_name':'Syntheti
       }
       inputShare = undefined;
       await page.evaluate(() => localStorage.setItem('loopx-pw-locale', 'zh-CN'));
-      await page.reload({waitUntil: 'networkidle'});
+      await page.reload(navigation);
       await effects.waitFor();
       assert.equal(await effects.locator('.research-effect-metric').count(), 6, 'All six analyzer metrics are primary without opening analysis or cost details');
       assert.equal(await progress.locator('.research-progress-basis').evaluate(e => e.open), false, 'Sources and cost share one secondary disclosure by default');
@@ -1707,7 +1718,7 @@ Path(sys.argv[1]).write_text(json.dumps({'goal_id':goal,'display_name':'Syntheti
       await progress.locator('.research-progress-basis > summary').click();
       for (const limit of [1, 0]) {
         episodeMetadataLimit = limit;
-        await page.reload({waitUntil: 'networkidle'});
+        await page.reload(navigation);
         await progress.locator(`.research-progress-scope[data-pack-id="${"a".repeat(64)}"]`).waitFor();
         assert.match(await benefitMetric.innerText(), /0 \/ 1/);
         assert.doesNotMatch(await benefitMetric.innerText(), /不适用/,
@@ -1716,7 +1727,7 @@ Path(sys.argv[1]).write_text(json.dumps({'goal_id':goal,'display_name':'Syntheti
       }
       episodeMetadataLimit = null;
       await page.evaluate(() => localStorage.setItem('loopx-pw-locale', 'en'));
-      await page.reload({waitUntil: 'networkidle'});
+      await page.reload(navigation);
       const englishBenefit = page.locator('.research-progress [data-metric="benefit_test"]');
       await englishBenefit.waitFor();
       assert.match(await englishBenefit.innerText(), /Ineligible 1/);
@@ -1724,7 +1735,7 @@ Path(sys.argv[1]).write_text(json.dumps({'goal_id':goal,'display_name':'Syntheti
       await englishBenefit.press('Enter');
       assert.match(await page.locator('.research-progress .research-effect-excluded').innerText(), /Was the later decision informed/);
       await page.evaluate(() => localStorage.setItem('loopx-pw-locale', 'zh-CN'));
-      await page.reload({waitUntil: 'networkidle'});
+      await page.reload(navigation);
       await progress.locator(`.research-progress-scope[data-pack-id="${"a".repeat(64)}"]`).waitFor();
       const basis = progress.locator('.research-progress-basis');
       assert.equal(await basis.evaluate(e => e.open), false);
@@ -1844,7 +1855,7 @@ Path(sys.argv[1]).write_text(json.dumps({'goal_id':goal,'display_name':'Syntheti
       await page.keyboard.press('Escape');
       assert.equal(await nativeResults.locator('[data-native-point="retained"] strong').textContent(), '3');
       assert.equal(await nativeResults.locator('[data-native-point="final_valid"] strong').textContent(), '5', 'The last submission is not silently presented as retained or best');
-      await page.reload({waitUntil: "networkidle"});
+      await page.reload(navigation);
       await analysis.locator("header p").first().filter({hasText: /^Synthetic analysis B$/}).waitFor();
       await page.setViewportSize({width: 390, height: 844});
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
@@ -1974,7 +1985,7 @@ print(json.dumps([
       emptyOwner = await startHistoryOwner([emptyFixture, taskFixture]);
       const previousOwner = owner; owner = emptyOwner; await previousOwner.close();
       analysisFixture = false;
-      await page.reload({waitUntil: "networkidle"});
+      await page.reload(navigation);
       await history.getByRole("status").filter({hasText: "0 / 0"}).waitFor();
       const emptyHistory = history.locator('.research-history-empty');
       await emptyHistory.screenshot({path: resolve(outputDir, 'research-history-empty.png'), animations: 'disabled'});
@@ -1983,7 +1994,7 @@ print(json.dumps([
       await emptyHistory.getByTestId('open-goal-research-settings').waitFor();
 
       analysisFixture = true;
-      await page.reload({waitUntil: "networkidle"});
+      await page.reload(navigation);
       await progress.locator(':scope > header select').selectOption('d'.repeat(64));
       await progress.locator(`.research-progress-scope[data-pack-id="${"d".repeat(64)}"]`).waitFor();
       await history.getByRole('status').filter({hasText: '0 / 0'}).waitFor();
@@ -1994,7 +2005,7 @@ print(json.dumps([
       comparisonFixture = true;
       await progress.locator(':scope > header select').selectOption('a'.repeat(64));
       await progress.locator(`.research-progress-scope[data-pack-id="${"a".repeat(64)}"]`).waitFor();
-      await page.reload({waitUntil: "networkidle"});
+      await page.reload(navigation);
       const comparison = progress.locator('[data-metric="goal_alignment"]');
       await comparison.click();
       assert.match(await comparison.innerText(), /1 \/ 4.*未知 3/s);
@@ -2059,7 +2070,7 @@ print(json.dumps([
       await metricDetail.getByRole('button', {name: '收起指标详情', exact: true}).click();
       assert.equal(await comparison.evaluate(element => element === document.activeElement), true);
       localizedFixture = true;
-      await page.reload({waitUntil: 'networkidle'});
+      await page.reload(navigation);
       await progress.locator('[data-metric="goal_alignment"]').click();
       assert.equal(await metricDetail.locator('.research-assessment-name').first().innerText(), 'variant-alpha 是否检验原始目标？',
         'The metric reader uses the same localized question as deep analysis');
@@ -2104,7 +2115,7 @@ print(json.dumps([
       assert(await episodeRows.first().evaluate(element => element.scrollWidth <= element.clientWidth + 1), 'Expanded evidence wraps within a narrow row');
       await page.screenshot({path: resolve(outputDir, 'research-analysis-reading-expanded-mobile.png'), animations: 'disabled'});
       await page.evaluate(key => localStorage.setItem(key, 'en'), 'loopx-pw-locale');
-      await page.reload({waitUntil: 'networkidle'});
+      await page.reload(navigation);
       const englishAnalysis = page.getByRole('region', {name: 'Trajectory analysis', exact: true});
       await englishAnalysis.locator('.analysis-episode-name').first().filter({hasText: 'variant-alpha'}).waitFor();
       assert.equal(await englishAnalysis.locator('.analysis-episode[open]').count(), 0, 'Language changes reset optional episode details');
@@ -2114,11 +2125,11 @@ print(json.dumps([
       await englishAnalysis.locator('.analysis-episode').first().getByText('Did variant-alpha test the original objective?', {exact: true}).waitFor();
       assert.doesNotMatch(await englishAnalysis.innerText(), /来源只记录了实验结果/);
       await page.evaluate(key => localStorage.setItem(key, 'zh-CN'), 'loopx-pw-locale');
-      await page.reload({waitUntil: 'networkidle'});
+      await page.reload(navigation);
       await chineseAnalysis.locator('.analysis-episode > summary').first().filter({hasText: 'variant-alpha'}).waitFor();
       assert.equal(await chineseAnalysis.locator('.analysis-episode[open]').count(), 0);
       continuationFixture = true;
-      await page.reload({waitUntil: 'networkidle'});
+      await page.reload(navigation);
       // Version bookkeeping is optional detail; the saved analysis leads.
       const version = chineseAnalysis.locator('.analysis-continuation');
       await version.getByText('版本与变化', {exact: true}).waitFor();
@@ -2138,33 +2149,33 @@ print(json.dumps([
       await previousVersion.focus(); await previousVersion.press('Enter');
       await chineseAnalysis.getByText('Synthetic original analysis', {exact: true}).waitFor();
       assert.equal(await chineseAnalysis.locator('.analysis-continuation').count(), 0);
-      await page.goBack({waitUntil: 'networkidle'});
+      await page.goBack(navigation);
       await version.getByText('版本与变化', {exact: true}).waitFor();
-      await page.reload({waitUntil: 'networkidle'});
+      await page.reload(navigation);
       await version.getByText('版本与变化', {exact: true}).waitFor();
       for (const [mode, label] of [["unchanged", /共同判断 \d+ 项 · 变化 0 项/], ["disjoint", "无共同判断项"], ["legacy", "共同判断项数量未知。"]]) {
         versionComparison = mode;
-        await page.reload({waitUntil: 'networkidle'});
+        await page.reload(navigation);
         await version.getByText('版本与变化', {exact: true}).click();
         await version.getByText(label, {exact: true}).waitFor();
         if (mode !== "unchanged") assert.doesNotMatch(await version.innerText(), /共同判断 \d+ 项 · 变化 0 项|0 项判断变化/);
       }
       versionComparison = "shared";
-      await page.reload({waitUntil: 'networkidle'});
+      await page.reload(navigation);
       await page.setViewportSize({width: 390, height: 844});
       await chineseAnalysis.evaluate(element => element.scrollIntoView({block: 'start'}));
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
       await page.screenshot({path: resolve(outputDir, 'research-analysis-continuation-mobile.png'), animations: 'disabled'});
       await page.evaluate(key => localStorage.setItem(key, 'en'), 'loopx-pw-locale');
-      await page.reload({waitUntil: 'networkidle'});
+      await page.reload(navigation);
       await page.getByRole('button', {name: 'Previous version', exact: true}).waitFor();
       versionComparison = "disjoint";
-      await page.reload({waitUntil: 'networkidle'});
+      await page.reload(navigation);
       await page.getByText('Version and changes', {exact: true}).click();
       await page.getByText('No shared judgments', {exact: true}).waitFor();
       versionComparison = "shared";
       equivalentContinuation = true;
-      await page.reload({waitUntil: 'networkidle'});
+      await page.reload(navigation);
       await page.getByRole('button', {name: 'Reuse analysis', exact: true}).first().waitFor();
       await page.getByRole('button', {name: 'About deep analysis', exact: true}).click();
       await page.getByText('This action reuses existing judgments without a model call; original usage stays with the previous version.', {exact: true}).waitFor();
