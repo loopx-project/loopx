@@ -48,6 +48,7 @@ on:
       - "tests/control_plane_ts/coordination_command_fixture.ts"
       - "tests/control_plane_ts/production_scale_coordination_fixture.ts"
       - "tests/control_plane/turn_interruption_driver.py"
+      - "tests/control_plane/turn_interruption_oracle.py"
       - "tests/control_plane/test_verify_tree_release_invariants.py"
       - "tests/control_plane/test_turn_interruption_recovery.py"
       - "tests/control_plane/test_quota_authority_settlement_journey.py"
@@ -66,6 +67,8 @@ jobs:
   lean:
     runs-on: ubuntu-latest
     timeout-minutes: 12
+    env:
+      LOOPX_VERIFY_RECOVERY_LEAN: "1"
     steps:
       - uses: actions/checkout@v7
         with:

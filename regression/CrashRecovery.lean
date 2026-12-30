@@ -436,6 +436,145 @@ theorem retry_once (t c : Nat) : debit t c 1 = 1 := by simp [debit]
 theorem fresh (c : Nat) : debit c c 0 = 1 := by simp [debit]
 
 end AgentGeneration
+
+namespace RecoveryChain
+
+-- After an authorized writeback for one immutable Turn. A fresh command
+-- serializes at the current owner. Its journal may lag both business rows.
+-- Refinements append obligations to the same Todo. No discharge, retirement,
+-- physical data loss or unrelated ledger repair occurs in this interval.
+structure Head where
+  ledger : State
+  todo : Nat
+  obligations : List Nat
+  revision : Nat
+  writeReceipt : Bool := false
+  journalWrite : Bool := false
+  committed : Bool := false
+
+inductive Command where
+  | refine (requirement : Nat)
+  | replayWrite
+  | repairWrite
+  | acknowledgeWrite
+  | spend (observed : Nat)
+  | repairDebit
+  | publish
+  | crash
+
+def apply (s : Head) : Command → Head
+  | .refine id => {s with obligations := id :: s.obligations, revision := s.revision + 1}
+  | .replayWrite =>
+    let next := step s.ledger (.write s.ledger.epoch true 0)
+    if next.writes > s.ledger.writes then {s with ledger := next, revision := s.revision + 1}
+    else s
+  | .repairWrite => {s with writeReceipt := true}
+  | .acknowledgeWrite => if s.writeReceipt then {s with journalWrite := true} else s
+  | .spend seen => if s.journalWrite then
+      {s with ledger := step s.ledger (.spend true true seen)} else s
+  | .repairDebit => {s with ledger := step s.ledger (.repair true)}
+  | .publish => if s.ledger.receipt then {s with committed := true} else s
+  | .crash => s
+
+def Sound (s : Head) : Prop :=
+  Safe s.ledger ∧ s.ledger.writes = 1 ∧ s.ledger.live = true ∧
+  (s.journalWrite → s.writeReceipt) ∧ (s.ledger.debits = 1 → s.journalWrite) ∧
+  (s.committed → s.ledger.receipt)
+
+def additions : List Command → List Nat
+  | [] => []
+  | .refine id :: rest => additions rest ++ [id]
+  | _ :: rest => additions rest
+
+theorem preserve (s : Head) (cmd : Command) (h : Sound s) :
+    Sound (apply s cmd) ∧ s.ledger.debits ≤ (apply s cmd).ledger.debits := by
+  cases cmd <;> simp [Sound, Safe, apply, step] at * <;> grind
+
+theorem schedules (cmds : List Command) (s : Head) (h : Sound s) :
+    let t := cmds.foldl apply s
+    Sound t ∧ t.todo = s.todo ∧ t.revision = s.revision + (additions cmds).length ∧
+    t.obligations = additions cmds ++ s.obligations ∧ s.ledger.debits ≤ t.ledger.debits := by
+  induction cmds generalizing s with
+  | nil => simp [h, additions]
+  | cons c cs ih =>
+    obtain ⟨hs, hd⟩ := preserve s c h
+    obtain ⟨ht, todo, rev, pending, count⟩ := ih (apply s c) hs
+    refine ⟨ht, ?_, ?_, ?_, Nat.le_trans hd count⟩
+    all_goals
+      simp only [List.foldl_cons, todo, rev, pending]
+      cases c <;> simp [apply, additions, step, h.2.1, List.append_assoc] <;> grind
+
+-- Within the live, loss-free interval each prefix must preserve durable facts.
+theorem durable (s : Head) (h : Sound s) (cs : List Command) :
+    let t := cs.foldl apply s
+    (s.writeReceipt → t.writeReceipt) ∧ (s.ledger.receipt → t.ledger.receipt) ∧
+    (s.committed → t.committed) := by
+  induction cs generalizing s with
+  | nil => simp
+  | cons c rest ih =>
+    obtain ⟨wr, dr, done⟩ := ih (apply s c) (preserve s c h).1
+    simp only [List.foldl_cons]
+    refine ⟨fun h => wr ?_, fun h => dr ?_, fun h => done ?_⟩
+    all_goals cases c <;> simp [apply, step, h] <;> grind
+
+-- For any successful prefix and arbitrary later retries or refinements,
+-- preserve every occurrence of each requirement, irrespective of ordering.
+theorem committed_prefix (s : Head) (h : Sound s) (pre post : List Command)
+    (published : (pre.foldl apply s).committed) :
+    let t := post.foldl apply (pre.foldl apply s)
+    t.committed ∧ t.writeReceipt ∧ t.ledger.receipt ∧ t.ledger.debits = 1 ∧
+    t.obligations.Perm (additions post ++ additions pre ++ s.obligations) := by
+  obtain ⟨hs, _, _, first, _⟩ := schedules pre s h
+  obtain ⟨⟨safe, _, _, logged, spent, paid⟩, _, _, last, _⟩ := schedules post _ hs
+  have done := (durable _ hs post).2.2 published
+  have debit := safe.2.2 (paid done)
+  refine ⟨done, logged (spent debit), paid done, debit, ?_⟩
+  rw [last, first, List.append_assoc]
+
+-- Progress requires an uninterrupted matching retry. An infinite sequence
+-- of crashes alone cannot force settlement.
+theorem complete (s : Head) (h : Sound s) :
+    let t := [Command.repairWrite, .acknowledgeWrite, .spend 0, .repairDebit, .publish].foldl apply s
+    t.committed ∧ t.ledger.debits = 1 := by
+  simp [Sound, Safe, apply, step] at *
+  grind
+
+-- The four process exits in the CLI regression. In particular, a durable
+-- debit can have no receipt, and both receipts can precede publication.
+def written : Head := {ledger := {writes := 1}, todo := 1, obligations := [], revision := 1}
+example : Sound written := by simp [written, Sound, Safe]
+
+-- Write rows, debit rows, write receipts, journaled write, debit receipts,
+-- published status, authority revision and newest-first requirement identities.
+structure Cut where
+  writes : Nat
+  debits : Nat
+  writeReceipts : Nat
+  journalWrite : Nat
+  debitReceipts : Nat
+  committed : Nat
+  revision : Nat
+  obligations : List Nat
+  deriving DecidableEq
+
+def observedCuts (s : Head) : List Command → List Cut
+  | [] => []
+  | .crash :: rest =>
+    ⟨s.ledger.writes, s.ledger.debits, s.writeReceipt.toNat, s.journalWrite.toNat,
+     s.ledger.receipt.toNat, s.committed.toNat, s.revision, s.obligations⟩ ::
+      observedCuts (apply s .crash) rest
+  | cmd :: rest => observedCuts (apply s cmd) rest
+
+def exportTrace := observedCuts written [
+    .crash, .refine 2, .replayWrite, .repairWrite, .acknowledgeWrite, .spend 0, .crash,
+    .refine 3, .spend 0, .repairDebit, .crash, .spend 0, .publish, .crash]
+
+example : exportTrace =
+    [⟨1, 0, 0, 0, 0, 0, 1, []⟩, ⟨1, 1, 1, 1, 0, 0, 2, [2]⟩,
+     ⟨1, 1, 1, 1, 1, 0, 3, [3, 2]⟩, ⟨1, 1, 1, 1, 1, 1, 3, [3, 2]⟩] := by decide
+
+end RecoveryChain
+
 end CrashRecovery
 
 namespace CrashRecovery.ReceiptRace
