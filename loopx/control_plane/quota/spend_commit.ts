@@ -11,7 +11,7 @@ import {
   quotaAccountingIndexDigest,
   readQuotaAccountingIndex,
   renderQuotaSlotMarkdown,
-  verifyCommittedQuotaAccountingArtifactTransaction,
+  verifyQuotaAccountingArtifacts,
 } from "./accounting_artifact_transaction.ts";
 import { parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import {
@@ -284,6 +284,7 @@ function requestObject(value: unknown): QuotaSpendCommitRequest {
   const owner = parseQuotaAccountingOwner({
     goalRefValue: request.goal_ref,
     sourceAdmissionValue: request.source_admission,
+    publicationGuard: request.publication_guard,
     runtimeRoot: runtimeRoot ?? "",
     goalId,
   });
@@ -347,7 +348,24 @@ function derivedEffectId(
   return `quota-spend:${digest.slice("sha256:".length)}`;
 }
 
-function requestDigest(request: QuotaSpendCommitRequest, locale = "en-US"): string {
+// Full CLI decisions also carry a read-time projection envelope. Its clock
+// and freshness describe the observation, not the requested debit.
+function spendPreviewIdentity(preview: JsonObject): JsonObject {
+  let identity = preview;
+  for (const key of ["before", "after"]) {
+    const decision = jsonObject(preview[key]);
+    if (!decision || !("projection_envelope" in decision)) continue;
+    const { projection_envelope: _observation, ...facts } = decision;
+    identity = { ...identity, [key]: facts };
+  }
+  return identity;
+}
+
+function requestDigest(
+  request: QuotaSpendCommitRequest,
+  locale = "en-US",
+  preview = spendPreviewIdentity(request.preview),
+): string {
   const goalRef = quotaGoalRef(request.owner);
   return sha256(canonicalJson({
     schema_version: request.schema_version,
@@ -358,7 +376,7 @@ function requestDigest(request: QuotaSpendCommitRequest, locale = "en-US"): stri
     // generated_at, execute, and the CAS observation are transport facts.
     // A retry of the same semantic effect may observe a later clock/index
     // after a response loss; the prepared receipt must remain repairable.
-    preview: request.preview,
+    preview,
     before: request.before,
     after: request.after,
     resolved_agent_id: request.resolved_agent_id,
@@ -366,15 +384,16 @@ function requestDigest(request: QuotaSpendCommitRequest, locale = "en-US"): stri
   }, locale));
 }
 
-// Older receipts used the writer's ambient collation. Only on a digest miss,
-// compare the complete original request on that host, without rewriting it.
+// Older writers hashed the full preview, sometimes with ambient collation.
+// Only accept an exact old digest. Never reconstruct missing observations.
 function retainedSpendMatcher(request: QuotaSpendCommitRequest, record: JsonObject) {
   return (retained: JsonObject, digest: string, sourceRoot: string | null) => {
     if (matchesRetainedSettlementSpend(request, record, retained)) return true;
+    const original = sourceRoot ? { ...request, runtime_root: sourceRoot } : request;
+    if (spendPreviewIdentity(request.preview) !== request.preview &&
+        digest === requestDigest(original, "en-US", request.preview)) return true;
     const locale = Intl.Collator().resolvedOptions().locale;
-    return locale !== "en-US" && digest === requestDigest(
-      sourceRoot ? { ...request, runtime_root: sourceRoot } : request, locale,
-    );
+    return locale !== "en-US" && digest === requestDigest(original, locale, request.preview);
   };
 }
 
@@ -748,12 +767,12 @@ async function evaluateQuotaSpendReplay(
     const commit = jsonObject(row.quota_spend_commit);
     let event = row.quota_spend_commit === undefined ? jsonObject(row.quota_event) : null;
     if (typeof commit?.request_digest === "string") {
-      const verified = await verifyCommittedQuotaAccountingArtifactTransaction({
+      const verified = await verifyQuotaAccountingArtifacts({ indexedRow: row }, {
         kind: "spend", runsDir: join(request.runtime_root, "goals", request.goal_id, "runs"),
         effectId: request.effect_id, requestDigest: commit.request_digest,
         goalRef: goalRef ?? undefined, indexLockHeld,
       });
-      event = verified.status === "committed" ? jsonObject(verified.receipt.record.quota_event) : null;
+      event = verified.status === "verified" ? jsonObject(verified.receipt.record.quota_event) : null;
     }
     if ((!event && (row.quota_spend_commit !== undefined || terms.slots !== 1 || terms.source != null)) ||
         (event && (terms.slots !== event.slots || (terms.source != null && terms.source !== event.source))) ||
@@ -990,7 +1009,7 @@ async function evaluateQuotaSpendVerifyCommitted(
   const goalRef = quotaGoalRef(request.owner);
   const outcome = await withQuotaAccountingOwner(
     request.owner,
-    async (indexLockHeld) => await verifyCommittedQuotaAccountingArtifactTransaction({
+    async (indexLockHeld) => await verifyQuotaAccountingArtifacts("committed", {
       kind: "spend",
       runsDir,
       effectId: request.effect_id,

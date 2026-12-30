@@ -5,7 +5,7 @@ import type {JsonObject} from "../effect_program.ts";
 import {atomicWriteJson, withFileMutationLock} from "../effect_runtime_io.ts";
 import {EffectRuntimeConflictError, EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {requireBoolean, requireJsonObject, requireNonEmptyString, requireInteger, requireStringLiteral} from "../runtime_decode.ts";
-import {schedulerStatePath} from "../scheduler/state_store.ts";
+import {schedulerRruleIntervalMinutes, schedulerStatePath} from "../scheduler/state_store.ts";
 
 const LEGACY_SCHEMA = "automation_cadence_store_v1";
 const SCHEMA = "automation_cadence_store_v2";
@@ -306,13 +306,38 @@ export function projectCadenceSchedule(p: JsonObject): JsonObject {
 }
 
 /** Local owner CLI boundary. Same-UID filesystem access is not an authentication sandbox. */
+// Explicit App activation only. Registration never admits work or overrides a pause.
+function checkCodexHeartbeat(store: Store, s: Scope, request: JsonObject): JsonObject {
+  const facts = requireJsonObject(request.codex_thread, "codex_thread");
+  const hold = (reason: string) => ({action: "hold", ready: false, reason});
+  if (!s.agent_id || s.automation_id || facts.observed !== true) return hold("unverified_thread_or_store");
+  if (facts.heartbeat === null) {
+    const floor = Number(projection(store, s).min_interval_minutes);
+    return {action: "create", ready: false, interval_minutes: Math.max(3, floor)};
+  }
+  const row = requireJsonObject(facts.heartbeat, "heartbeat");
+  if (row.status !== "ACTIVE") return hold("inactive_automation");
+  if (row.codex_app !== true || row.goal_id !== store.goal_id ||
+      row.agent_id !== s.agent_id || row.registry !== facts.registry ||
+      (row.runtime_root != null && row.runtime_root !== request.runtime_root) ||
+      typeof row.rrule !== "string" || !row.rrule.trim()) return hold("unverified_binding");
+  const id = text(row.id, "automation_id");
+  const floor = Number(projection(store, {...s, automation_id: id}).min_interval_minutes);
+  if (floor > 0 && (schedulerRruleIntervalMinutes(row.rrule) ?? 0) < floor) return hold("minimum_interval_unconfirmed");
+  return {action: "preserve", ready: true, automation_id: id, rrule: row.rrule};
+}
+
 export async function manageAutomationCadence(p: JsonObject): Promise<JsonObject> {
   const operation = requireStringLiteral(p.operation, ["read", "configure"] as const, "operation");
   const goal = text(p.goal_id, "goal_id"), s = scope(p);
   const path = cadenceStorePath(requireNonEmptyString(p.runtime_root, "runtime_root"), goal);
   const act = async (): Promise<JsonObject> => {
     const store = await load(path, goal);
-    if (operation === "read") return projection(store, s);
+    if (operation === "read") {
+      const result = projection(store, s);
+      if (p.codex_thread !== undefined) result.codex_heartbeat = checkCodexHeartbeat(store, s, p);
+      return result;
+    }
     if (operation === "configure") {
       if (integer(p.expected_revision, "expected_revision") !== store.revision)
         conflict("configuration revision conflict; read current policy before changing it");

@@ -494,6 +494,15 @@ test("external loopx-verify-trees held_out_verify_tree_attestation_v0 binds cryp
   );
   assert.equal(afterPass.metrics[0]!.ratchet.best_value, 33.5);
 
+  const pinned = bootstrapAcceptanceTree({
+    goal_id: "separate-checks", objective: "Require the local gate",
+    gates: [{ id: "gate.local", title: "Local", external_pack_id: "loopx-core-deep",
+      check_argv: ["check"], validation_files: [{ path: "policy", sha256: "a".repeat(64) }] }],
+  });
+  assert.throws(() => evaluateAcceptanceTree(pinned, {
+    external_attestations: [passAttestation],
+  }), /bind external attestations separately/);
+
   // Reject dry-run verify-only and tampered/path-leaking attestations
   assert.throws(
     () => verifyHeldOutVerifyTreeAttestation({ ...passAttestation, verified_only: true }),

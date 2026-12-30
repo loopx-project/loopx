@@ -45,15 +45,26 @@ export function matchesOriginalTask(
   return request.todo_id === todo || (request.todo_id === null && automatic !== true);
 }
 
+function pendingHostStart(observation: JsonObject, invoked: false | null): boolean {
+  return observation.journal_status === "in_progress" && observation.journal_consistent === true
+    && isDeepStrictEqual(observation.completed_phases, [])
+    && object(observation.recovery_decision).resume_from === "host_execute"
+    && isDeepStrictEqual(observation.recorded_effects, {host_invoked: invoked, state_written: false,
+      quota_spent: false, scheduler_acknowledged: false});
+}
+
 /** An unresolved first launch cannot by itself authorize another execution. */
 export function unresolvedHostStart(observation: JsonObject): boolean {
   const decision = object(observation.recovery_decision);
-  return observation.journal_status === "in_progress" && observation.journal_consistent === true
-    && isDeepStrictEqual(observation.completed_phases, [])
-    && decision.action === "blocked" && decision.reason === "host_outcome_unknown"
-    && decision.resume_from === "host_execute" && decision.can_continue === false && decision.reinvoke_host === false
-    && isDeepStrictEqual(observation.recorded_effects, {host_invoked: null, state_written: false,
-      quota_spent: false, scheduler_acknowledged: false});
+  return pendingHostStart(observation, null) && decision.action === "blocked" && decision.reason === "host_outcome_unknown"
+    && decision.can_continue === false && decision.reinvoke_host === false;
+}
+
+/** The journal explicitly permits execution before the first host attempt. */
+export function unstartedHost(observation: JsonObject): boolean {
+  const decision = object(observation.recovery_decision);
+  return pendingHostStart(observation, false) && decision.action === "continue" && decision.reason === "resume_in_progress"
+    && decision.can_continue === true && decision.reinvoke_host === true;
 }
 
 export function reachedWriteback(observation: JsonObject): boolean {

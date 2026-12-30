@@ -339,11 +339,14 @@ def test_original_progress_summary_is_a_bounded_typed_host_field():
 
     host = {"turn_key": "same", "schema_version": "loopx_turn_result_v0", "result_kind": "validated_progress",
             "summary": "Published the first check.", "next_action": "This stays private."}
-    assert _original_summary({"host_result": host}, "same") == host["summary"]
+    journal = {"host_result": host, "result_kind": "validated_progress"}
+    assert _original_summary(journal, "same") == host["summary"]
+    assert _original_summary({"host_result": host}, "same") is None
+    assert _original_summary({**journal, "result_kind": "validated_completion"}, "same") is None
     for change in ({"turn_key": "different"}, {"schema_version": "unknown"}, {"result_kind": "wait"},
                    {"summary": None}, {"summary": {}}, {"summary": " "}, {"summary": "x" * 401},
                    {"summary": "Unprintable\x00answer"}, {"summary": str(Path("/") / "home" / "sample" / "notes")}):
-        assert _original_summary({"host_result": {**host, **change}}, "same") is None
+        assert _original_summary({**journal, "host_result": {**host, **change}}, "same") is None
 
 
 def test_interval_wait_renders_distinct_non_failure_feedback_and_reprojects_saved_failure_copy():

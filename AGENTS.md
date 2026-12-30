@@ -161,7 +161,8 @@ PR instead of writing placating code ([review disputes](docs/development/README.
 Before approval or merge, read [merge workflow](skills/loopx-pr-merge/SKILL.md)
 and its [self-merge rules](skills/loopx-pr-merge/SKILL.md#self-merge-eligibility-and-benchmark-exceptions).
 Propose and review the exact head, pass required validation, and run
-`uv run --extra test loopx pr-review --check-merge-readiness NUMBER@HEAD_OID`
+`uv run --extra test loopx pr-review --check-merge-readiness NUMBER@HEAD_OID --self-merge-authorization VALUE`
+(`yes` for confirmed delegation, `no` when absent, `unknown` when unverified)
 (`--goal-id GOAL` if Goal-managed) for that unchanged head. Normal merge
 requires `ready=true` and `admin_bypass_required=false`. Author-owned PRs
 publish a `COMMENTED` review carrying the approval conclusion and an English

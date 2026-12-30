@@ -756,7 +756,11 @@ function isValidManagedActor(
 
 function managedPermission(session: JsonObject, host: string) {
   if (host === "oar") return "unrestricted_explicit";
-  const mode = session.managed_permission_mode === undefined ? "workspace_write" : session.managed_permission_mode;
+  return session.managed_permission_mode === undefined ? "workspace_write" : session.managed_permission_mode;
+}
+
+function requireManagedPermission(session: JsonObject, host: string) {
+  const mode = managedPermission(session, host);
   if (!codexTaskPermission(mode)) throw new EffectRuntimeRequestError("unknown managed permission");
   return mode;
 }
@@ -1128,7 +1132,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     // Managed work consumes the checked Core envelope. Other work kinds
     // retain their existing evidence contracts, including observation.
     defer_manager_status: request.work_kind === "native_turn",
-    ...(request.work_kind === "native_turn" ? {session_permission_mode: managedPermission(session, expectedHost)} : {}),
+    ...(request.work_kind === "native_turn" ? {session_permission_mode: requireManagedPermission(session, expectedHost)} : {}),
     ...(jsonObject(request.creation_request)?.permission === "read_only" ? {creation_read_only: true} : {})};
 }
 

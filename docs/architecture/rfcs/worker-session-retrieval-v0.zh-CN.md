@@ -136,7 +136,7 @@ flowchart LR
 
 #### 4. 双输出面契约
 
-每次调用返回 `{ context, receipt }`：
+默认响应为 `{ context, receipt }`。检索 worker 或同级会话成功且有命中时，`--compact` 保留每条建议性命中的完整 `session_ref` 和 `event_ref`，并将两个回执标志放在顶层。空结果、降级和拒绝请求均保留完整响应。
 
 1. **瞬时私有上下文（`worker_session_retrieval_context_v0`）**——仅返回给已授权调用方用于本轮推理，绝不写入 LoopX 状态：
 
@@ -210,6 +210,8 @@ flowchart LR
   },
   "result_count": 1,
   "truncated": false,
+  "index_truncated": false,
+  "page_truncated": false,
   "redaction_categories": [],
   "provider_call_count": 1,
   "latency_ms": 4,
@@ -226,6 +228,12 @@ flowchart LR
   }
 }
 ```
+
+回执区分两种独立的预算限制，两者可以同时触发。
+
+- `index_truncated` 表示索引仍有积压、候选扫描达到上限、切片回放尚未完成或仅保留了有界前缀。即便 `next_offset=null`，可读内容也可能不完整。
+- `page_truncated` 表示绑定或匹配行受条数、字符上限限制而未全部返回，或切片存在下一页。原有 `truncated` 表示两者任一触发，唯有 `locate` 仍只表示绑定列表是否截断。
+- `hits[].truncated` 只表示当前摘要被裁短。相关摘要被裁短时可按原作用域调用 `read-slice`。两个回执标志都不能单独证明这条摘要丢字。血缘未核实时，即便两者都为假，覆盖度仍可能是部分覆盖。
 
 ### 命令生命周期与 Provider 边界
 
@@ -261,6 +269,8 @@ Provider profile（同一 `(scope, source_class)` 路由下至多激活一个历
 ## 8. 迁移与回滚
 
 守护进程配置中，`LOOPX_WORKBENCH_SESSION_RETRIEVAL=1` 开启检索，`0` 关闭检索，两者均优先于 Hub 设置。修改环境变量后需重启守护进程。未设置该变量时，守护进程读取 Hub 中的 `workerSessionRetrieval.enabled`，默认关闭。生效配置切换为关闭后，检索停止，已有索引表保留，Core 的 Goal/Todo 状态保持不变。
+
+拟议的 `auto_short` 模式及其独立回退方式见 [Workbench 自动摘录](#workbench-自动摘录)。默认仍为 `promptMode=off`。
 
 ## 9. 验证与验收
 
@@ -324,6 +334,22 @@ loopx-context session search --scope peers --session-ref "$SESSION_REF" --query 
 ## 附录 A：执行台账（非规范性）
 
 里程碑检查点统一浓缩记录于[附录 B](#附录-b决策日志)与[附录 C](#附录-c证据登记表)；遵循 [`monorepo-distribution-split-v0.zh-CN.md`](monorepo-distribution-split-v0.zh-CN.md) 控制文档膨胀的约定，在多阶段实证运行产出外部归档前不单独拆分数千行 `ledger/` 流水账。
+
+### Workbench 自动摘录
+
+[PR #12991](https://github.com/loopx-project/loopx/pull/12991) 的 `026ac62c39` 提出一种需显式启用的 Goal 提示词模式。在包含该改动的构建中，须按 §8 启用检索，**同时**设置 `workerSessionRetrieval.promptMode=auto_short` 或 `LOOPX_WORKBENCH_SESSION_RETRIEVAL_PROMPT=auto_short`。非空白环境变量优先，未知模式按 `off` 处理。将生效模式改回 `off` 可停止自动摘录，保留手动读取。修改环境变量后需重启守护进程。
+
+问题非空且 Workbench 或 Core 的当前 Goal 绑定与实例有效时，`ContextReferences.autoShortRetrieval` 按下列顺序至多选取一个来源。
+
+| 信号 | 来源与边界 |
+| --- | --- |
+| 子任务报告 | 第一条已完成或空闲的报告项须对应本父会话下的空闲子任务，最新轮次处于待核验状态，且请求和轮次在当前 Goal 实例中有唯一准入绑定。报告不合格即结束查询。 |
+| 轻分叉首轮 | 只读同一 Goal 实例的直接父会话。启用该模式时创建的轻分叉用 `sourceUpperSeq` 同时限定进度锚点和证据。之后切换模式仍保留已有上限。没有固定上限的分叉不会自动查父会话。 |
+| 重复失败 | 当前会话最近 256 条事件中的最近两轮必须存在相同的结构化失败特征（事件类型、工具和代码）。仅有相同字样不会触发读取。 |
+
+无信号时仍可能检查本地状态，但不会调用检索。选定来源后保持不变。从一次成功的 `timeline` 读取中取至多 20 行，选出至多五段并按时间顺序排列。仅当入选摘要明确被裁短且与问题相关时，才对第一条符合条件的记录从偏移量 0 调用一次 `read_slice`，最多读取 420 个 UTF-16 代码单元。仅有索引或分页受限信号不会触发补读。扩展内容须与会话、绑定、事件、类型及摘要前缀匹配。
+
+摘录正文合计最多 **800 个 UTF-16 代码单元**（五段各 160，或一段扩至 320、其余四段各 120）。计算提示词成本时还需计入警示语、JSON 转义、`session_ref` 和各条 `event_ref`。摘录属于不可信上下文，不能授权操作或充当核验结果。取不到证据时，当前轮次仍可继续。[M4 对照](session-retrieval-benchmark-study-v0.zh-CN.md#自动摘录对照)使用不同的输入和预算。
 
 ## 附录 B：决策日志
 

@@ -19,17 +19,19 @@ CODEX_APP_HOST_CAPABILITIES: HostHarnessCapabilities = (
             integration_tier="orchestrated_app",
             adapter_module="loopx.codex_app_thread_activity",
             supported_capabilities=(
+                "compact_hook",
                 "local_file_pointer_read",
                 "session_identity_binding",
                 "delta_captured_file",
+                "delta_lifecycle_hook",
             ),
-            hook_events=(),
+            hook_events=("SessionStart", "PreCompact", "PostCompact"),
             requires_utf8_stdio=True,
             native_goal_primitive=False,
             native_scheduler_primitive=True,
             description=(
                 "Codex App orchestrated host surface using native automation.toml "
-                "RRULE heartbeat scheduling and local thread activity inspection; "
+                "RRULE heartbeat scheduling, local thread activity inspection and compaction-aware delta delivery; "
                 "Goal admission stays outer-driven via skills and CLI."
             ),
         )

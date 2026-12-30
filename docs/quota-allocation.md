@@ -817,6 +817,29 @@ eligible for exact Todo-bound Turn settlement only when it includes a
 `evidence_ids`. Missing schemas, prose-only blockers, malformed evidence, and
 Todo identity mismatches remain fail-closed.
 
+#### Observing repeated execution without pausing work
+
+For an actual execution attempt, a host can include an optional
+`execution_delta` in the existing `progress_observation_json`. Report
+`activity="execution"`, a stable `todo_revision`, and both pairs of lowercase
+SHA-256 digests (`artifact_before`, `artifact_after`, `validation_before`,
+`validation_after`). Hash the same scoped artifact manifest and validation
+inputs, checks and results on both sides, excluding timestamps and run IDs.
+`unblocked_count` counts dependencies verified to have cleared in that attempt.
+Omit the delta when evidence is incomplete, during CI waits, scheduled polls,
+rate limiting or settlement recovery. Missing data never implies zero change.
+
+The existing `typed_progress_repeat` trigger can carry a replayable
+`stall_observation` for distinct execution Turns on the same Agent, Todo and
+revision (default window of two). Each Turn supplies its own before/after
+baseline. `would_pause=true` includes a decision for review only. No pause,
+notification, user gate or debit follows from the observation. Deduplicate by
+Goal, Agent, Todo, revision and ordered Turn IDs. Count reviewed alerts where
+independent evidence shows useful progress divided by all adjudicated alerts
+to estimate the false-pause share. Report pending labels and unobserved repeats
+separately. The signal measures host-reported evidence, not independently
+verified completion.
+
 New Todo-bound blocked writebacks also require a bounded retry on the same
 unfinished advancement Todo. A legacy Todo must have a pending
 `resume_when=resume_at:<timezone-aware-time>` due in 1–30 minutes. With promoted
