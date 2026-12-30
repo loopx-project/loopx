@@ -238,6 +238,7 @@ for (const provider of ["file", "sqlite"] as const) {
       assert.equal(recovery?.reason_code, "actor_required");
       assert.equal(recovery.execution_authority_granted, false);
       assert.match(String(recovery.reason), /--agent-id/);
+      assert.match(String(recovery.reason), /--claim-operation-id/);
       assert.doesNotMatch(JSON.stringify(recovery), /agent-a|private-lease-key/);
       for (const override of [
         { lease_idempotency_key: "stale", lease_expected_version: 1 },
