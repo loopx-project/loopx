@@ -273,6 +273,7 @@ def build_pr_merge_readiness_packet(
     reviewer_login: str | None,
     review_threads: Mapping[str, Any],
     source: str,
+    self_merge_delegation: str = "unknown",
     wait_for_ci: bool = True,
 ) -> dict[str, Any]:
     generated_at_text = _resolve("_now_iso")()
@@ -290,6 +291,7 @@ def build_pr_merge_readiness_packet(
         expected_exact_head=expected_exact_head,
         item=item,
         review_threads=review_threads,
+        self_merge_delegation=self_merge_delegation,
         source=source,
         wait_for_ci=wait_for_ci,
     )
