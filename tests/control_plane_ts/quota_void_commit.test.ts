@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   cp,
@@ -488,6 +489,16 @@ test("invalid source and filesystem paths fail before mutation", async (t) => {
   await writeFile(fixture.indexPath, originalIndex, "utf8");
   assert.deepEqual((await readdir(fixture.runsDir)).sort(), originalFiles);
 });
+
+for (const first of ["file", "directory", "receipt"]) {
+  test(`void retry must sync a visible index after ${first} sync fails`, { skip: process.platform === "win32" }, async t => {
+    const params = await request(await targetFixture(t));
+    const worker = join(import.meta.dirname, "quota_sync_fault.mjs");
+    execFileSync(process.execPath, [worker, "void"], {
+      input: JSON.stringify({ params, first }), timeout: 15000,
+    });
+  });
+}
 
 test("commit atomically owns the JSON, Markdown, and index artifacts", async (t) => {
   const fixture = await targetFixture(t);

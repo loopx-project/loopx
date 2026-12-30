@@ -346,6 +346,7 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
             "returned_command_settles_and_repairs_receipts_without_another_debit or " +
             "spend_cli_exit_at_receipt or refresh_retry_cannot or recreated_goal_has_its_own", nativeLean),
         ]),
+        proof("QuotaDurability"),
         proof("RolloutDurability", [
           pytest(["test_quota_rollout_sync.py"], undefined, nativeLean),
           { ...pytest(["test_quota_sync_replay.py"], undefined, nativeLean), whenPresent: py + "test_quota_sync_replay.py" },

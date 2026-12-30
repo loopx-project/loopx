@@ -29,11 +29,12 @@ import {
   type SettlementIdentity,
   type SettlementResult,
 } from "../effect_program.ts";
+import { withFileMutationLock } from "../effect_runtime_io.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { hasMonitorPollTransaction } from "./monitor_poll_commit.ts";
 import {
   readQuotaSpendEventFromRun,
-  verifyQuotaAccountingArtifacts,
+  confirmIndexedQuotaSpend,
 } from "./accounting_artifact_transaction.ts";
 import {
   jsonObject,
@@ -2093,52 +2094,31 @@ export async function readQuotaSettlement(value: unknown): Promise<JsonObject> {
       !Number.isSafeInteger(spendRequest.slots) || typeof spendRequest.source !== "string")) {
     throw new EffectRuntimeRequestError("spend_request requires spend_precheck, integer slots and a source");
   }
+  if (spendRequest?.execute !== undefined && typeof spendRequest.execute !== "boolean") {
+    throw new EffectRuntimeRequestError("spend_request.execute must be a boolean");
+  }
+  if ((input.confirm_spend_ref !== undefined || input.allow_absent_spend !== undefined) &&
+      (typeof input.confirm_spend_ref !== "string" || spendPrecheck || !request.include_record_bodies ||
+       (input.allow_absent_spend !== undefined && typeof input.allow_absent_spend !== "boolean"))) {
+    throw new EffectRuntimeRequestError("spend confirmation requires a complete probe without precheck");
+  }
   if (spendPrecheck) request.include_record_bodies = true;
   const withOwner = request.borrow_source_admission ? withBorrowedQuotaAccountingOwner : withQuotaAccountingOwner;
-  return await withOwner(
-    request.owner,
-    async (indexLockHeld) => {
+  const acknowledge = spendRequest?.execute === true || input.confirm_spend_ref !== undefined;
+  return await withOwner(request.owner, async held => {
+    const read = async (indexLockHeld: boolean) => {
       const matchedSpend: MatchedSpendRecords = {run: null, receipt: null};
       const result = readQuotaSettlementFromRequest(request,
         await readQuotaSettlementSnapshot(
-          request.runtime_root,
-          request.goal_id,
-          undefined,
-          request.tolerate_malformed_history,
+          request.runtime_root, request.goal_id, undefined, request.tolerate_malformed_history,
         ), {matchedSpend});
       const identity = jsonObject(jsonObject(jsonObject(result.identity)?.result)?.value);
       const receipt = spendReceiptTerms(matchedSpend.receipt);
-      // Only exact readback opens its matched debit artifact. Check its
-      // identity even when the receipt is missing or omits billing terms.
-      // Snapshot readers for history and guard discovery use the bounded index.
+      // Exact reads verify the debit even when the receipt omits billing terms.
       const retained = matchedSpend.run !== null
         ? await readQuotaSpendEventFromRun(scope.runsDir, matchedSpend.run, request.goal_id)
         : null;
       const ledger = {slots: retained?.slots ?? undefined, source: retained?.source ?? undefined};
-      // A delayed Turn confirmation must be at least as strict about durable
-      // artifacts as the immediate lost-reply probe. Historical index-only
-      // projections do not opt into this proof and keep their existing rules.
-      if (input.confirm_spend_ref !== undefined) {
-        // Delivery binds the original identity and its writeback. Recheck
-        // both under this lock before an existing debit can settle the Turn.
-        if (jsonObject(jsonObject(result.delivery)?.result)?.failure !== null) {
-          throw new EffectRuntimeRequestError("original writeback is unconfirmed", "malformed_settlement_state");
-        }
-        const ref = input.confirm_spend_ref;
-        const run = matchedSpend.run;
-        const metadata = jsonObject(run?.quota_spend_commit);
-        if (typeof ref !== "string" || !ref || run?.effect_ref !== ref || metadata?.effect_id !== ref
-            || typeof metadata.request_digest !== "string" || ledger.slots !== ORIGINAL_TURN_SPEND_SLOTS) {
-          throw new EffectRuntimeRequestError("original debit is unconfirmed", "malformed_settlement_state");
-        }
-        const verified = await verifyQuotaAccountingArtifacts("committed", {
-          ...scope, kind: "spend", indexLockHeld, effectId: ref,
-          requestDigest: metadata.request_digest,
-        });
-        if (verified.status !== "verified") {
-          throw new EffectRuntimeRequestError(verified.reason, "malformed_settlement_state");
-        }
-      }
       let conflict = spendTermsConflict(ledger, receipt);
       if (retained === null && matchedSpend.run !== null && matchedSpend.receipt !== null) {
         // An index row identifies the original debit, but does not provide its
@@ -2150,6 +2130,17 @@ export async function readQuotaSettlement(value: unknown): Promise<JsonObject> {
       }
       if (conflict !== null && spendRequest === null) {
         throw new EffectRuntimeRequestError(conflict, "malformed_settlement_state");
+      }
+      // Only a delivered, single-slot Turn can confirm its indexed transaction.
+      if (input.confirm_spend_ref !== undefined) {
+        if (jsonObject(jsonObject(result.delivery)?.result)?.failure !== null) {
+          throw new EffectRuntimeRequestError("original writeback is unconfirmed", "malformed_settlement_state");
+        }
+        // Only an ordinary probe may report absence, from this same locked snapshot.
+        if (input.allow_absent_spend === true && matchedSpend.run === null && matchedSpend.receipt === null &&
+            identity?.effect_id && input.confirm_spend_ref === `${identity.effect_id}#quota_spend`) return result;
+        await confirmIndexedQuotaSpend(scope, indexLockHeld, input.confirm_spend_ref,
+          ledger.slots === ORIGINAL_TURN_SPEND_SLOTS ? matchedSpend.run : null);
       }
       if (identity && request.refresh_retry &&
           jsonObject(result.refresh_recovery)?.decision !== "reject" &&
@@ -2169,6 +2160,10 @@ export async function readQuotaSettlement(value: unknown): Promise<JsonObject> {
       const rejection = conflict === null
         ? spendRequest && identity ? originalSpendRejection(result, spendRequest, ledger, receipt) : null
         : rejectedSpend(conflict);
+      if (spendRequest?.execute && rejection === null && matchedSpend.run) {
+        await confirmIndexedQuotaSpend(scope, indexLockHeld,
+          identity && `${identity.effect_id}#quota_spend`, matchedSpend.run, true);
+      }
       return {
         schema_version: result.schema_version,
         found: true,
@@ -2178,8 +2173,13 @@ export async function readQuotaSettlement(value: unknown): Promise<JsonObject> {
         spend_run_present: matchedSpend.run !== null,
         ...(rejection === null ? {} : {spend_request_rejection: bundle(rejection)}),
       };
-    },
-  );
+    };
+    // A source handoff already carries the lock. Legacy aliases need it
+    // across snapshot selection and acknowledgement, never just at sync.
+    return acknowledge && !held
+      ? await withFileMutationLock(join(scope.runsDir, "index.jsonl"), () => read(true))
+      : await read(held);
+  });
 }
 
 function spendReceiptTerms(event: JsonObject | null): SpendTerms {

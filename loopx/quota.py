@@ -1318,7 +1318,7 @@ def spend_quota_slot(
             replan_obligation_id=None if infer_turn else replan_obligation_id,
             infer_turn_instance_id=infer_turn,
             allow_unbound_binding=infer_turn and recover_unbound_visible_goal,
-            registry_path=registry_path, goal_ref=goal_ref, spend_request=spend_request,
+            registry_path=registry_path, goal_ref=goal_ref, spend_request={**spend_request, "execute": execute},
         )
         if not infer_turn and settlement_readback is None:
             raise RuntimeError("exact settlement readback unexpectedly returned not-found")
