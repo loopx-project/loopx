@@ -1368,7 +1368,8 @@ def manager_session_model_allocation(
 #     conversations overfull and unable to compact before their next request.
 # 22: resolve role shorthand by subject evidence; a past handoff is not ownership.
 # 23: source-neutral discovery and task-search tools reach existing conversations.
-MANAGER_CONTEXT_VERSION = 23
+# 24: trusted owners can report settled work to the existing Turn continuation.
+MANAGER_CONTEXT_VERSION = 24
 
 # An installed manager workspace keeps the marker it was written with. The
 # writer refreshes that workspace skill while the file still carries any
@@ -1381,6 +1382,7 @@ MANAGED_SKILL_MARKER_V4 = "<!-- loopx-managed-manager-skill:v4 -->"
 MANAGED_SKILL_MARKER_V5 = "<!-- loopx-managed-manager-skill:v5 -->"
 MANAGED_SKILL_MARKER_V6 = "<!-- loopx-managed-manager-skill:v6 -->"
 MANAGED_SKILL_MARKER_V7 = "<!-- loopx-managed-manager-skill:v7 -->"
+MANAGED_SKILL_MARKER_V8 = "<!-- loopx-managed-manager-skill:v8 -->"
 MANAGED_SKILL_MARKERS = (
     MANAGED_SKILL_MARKER_V1,
     MANAGED_SKILL_MARKER_V2,
@@ -1389,8 +1391,9 @@ MANAGED_SKILL_MARKERS = (
     MANAGED_SKILL_MARKER_V5,
     MANAGED_SKILL_MARKER_V6,
     MANAGED_SKILL_MARKER_V7,
+    MANAGED_SKILL_MARKER_V8,
 )
-MANAGED_SKILL_CURRENT_MARKER = MANAGED_SKILL_MARKER_V7
+MANAGED_SKILL_CURRENT_MARKER = MANAGED_SKILL_MARKER_V8
 
 MANAGED_REPORTING_MARKER_V1 = "<!-- loopx-managed-reporting:v1 -->"
 MANAGED_REPORTING_MARKERS = (MANAGED_REPORTING_MARKER_V1,)
@@ -1406,7 +1409,7 @@ MANAGED_FOLLOWTHROUGH_CURRENT_MARKER = MANAGED_FOLLOWTHROUGH_MARKER_V1
 
 _MANAGER_WORKSPACE_COMPANION_INSTRUCTIONS = (
     "\n## Workspace companion specifications\n\n"
-    "- Read `.agents/skills/loopx-manager/SKILL.md` in this workspace when preparing a multi-lane team plan preview "
+    "- Read `.agents/skills/loopx-manager/SKILL.md` for existing monitor edits, a multi-lane team plan preview "
     "(`steward_team_plan_preview`), resolving peer directories or peer routes (`agent-directory` / `resolve-peer-route`), "
     "or prioritizing multiple PRs.\n"
     "- When the user asks for a report (such as “汇报” or a date-, project-, or decision-scoped variant), "
