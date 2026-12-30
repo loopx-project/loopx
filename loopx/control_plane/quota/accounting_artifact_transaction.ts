@@ -104,7 +104,7 @@ export type QuotaAccountingArtifactPreparation =
 export interface QuotaAccountingArtifactCommitRequest {
   kind: QuotaAccountingArtifactKind;
   runsDir: string;
-  generatedAt: string;
+  publicationTime: (records: readonly JsonObject[]) => string;
   effectId: string;
   requestDigest: string;
   expectedIndexDigest: string | null;
@@ -112,8 +112,10 @@ export interface QuotaAccountingArtifactCommitRequest {
   indexLockHeld?: boolean;
   matchesRetainedRequest?: (record: JsonObject, digest: string, sourceRoot: string | null) => boolean;
   digestAtRuntimeRoot?: (runtimeRoot: string) => string;
+  expiredPreparation?: (record: JsonObject) => boolean;
   prepare: (
     context: QuotaAccountingArtifactPrepareContext,
+    generatedAt: string,
   ) =>
     | QuotaAccountingArtifactPreparation
     | Promise<QuotaAccountingArtifactPreparation>;
@@ -1308,14 +1310,15 @@ function appendedIndexDigest(
 }
 
 async function scanReceiptIndex(
-  kind: QuotaAccountingArtifactKind,
+  request: QuotaAccountingArtifactCommitRequest,
+  expired: boolean,
   receipt: QuotaAccountingArtifactReceipt,
-): Promise<{ scan: QuotaIndexScanResult; repaired: boolean }> {
+) {
   const scanOptions: QuotaIndexScanOptions = {
-    kind,
+    kind: request.kind,
     effectId: receipt.effect_id,
     goalRef: receipt.goal_ref ?? null,
-    retainRecords: false,
+    retainRecords: expired,
     prefixCheckBytes: receipt.expected_index_bytes,
   };
   try {
@@ -1333,6 +1336,20 @@ async function scanReceiptIndex(
         receipt.expected_index_digest,
         receipt.expected_index_bytes,
       );
+    if (expired && recovered !== null && indexBytes !== null) {
+      // The authenticated prefix and the observed torn file are the two
+      // possible retry bases. Validate before changing a single byte.
+      if (request.expectedIndexDigest !== receipt.expected_index_digest) {
+        const conflict = indexConflict(request, sha256Bytes(indexBytes));
+        if (conflict) return conflict;
+      }
+      const prefix = indexBytes.subarray(0, receipt.expected_index_bytes);
+      await atomicWriteText(receipt.index_path, prefix.toString("utf8"));
+      return {
+        scan: await scanQuotaAccountingIndex(receipt.index_path, scanOptions),
+        repaired: true,
+      };
+    }
     if (recovered === null) throw error;
     await atomicWriteText(receipt.index_path, recovered);
     return {
@@ -1397,7 +1414,12 @@ async function recoverReceiptArtifacts(
   contract: QuotaAccountingArtifactContract,
   receipt: QuotaAccountingArtifactReceipt,
 ) {
-  const { scan, repaired: indexRepaired } = await scanReceiptIndex(request.kind, receipt);
+  const expired = receipt.status === "prepared" && request.expiredPreparation?.(receipt.record) === true;
+  // A torn tail is not a published debit. Restore only a byte-verified
+  // prefix before the ordinary CAS. A committed receipt still repairs in place.
+  const recovered = await scanReceiptIndex(request, expired, receipt);
+  if ("status" in recovered) return recovered;
+  const { scan, repaired: indexRepaired } = recovered;
   let repaired = indexRepaired;
   const matchResolution = scan.resolveEffect();
   if (matchResolution.kind === "conflict") {
@@ -1437,8 +1459,12 @@ async function recoverReceiptArtifacts(
       const createdEmpty = receipt.expected_index_digest === null && scan.byteLength === 0;
       const separatorOnly = expected > 0 && !scan.prefixEndsWithNewline &&
         scan.byteLength === expected + 1 && scan.endsWithNewline;
-      if (conflict && (request.expectedIndexDigest !== receipt.expected_index_digest ||
+      const restoredPrefix = expired && indexRepaired && scan.byteLength === expected;
+      if (conflict && !restoredPrefix && (request.expectedIndexDigest !== receipt.expected_index_digest ||
           !(createdEmpty || separatorOnly))) return conflict;
+      // Only a missing row may be prepared anew. An indexed debit keeps
+      // its original time even after it leaves the rolling window.
+      if (expired) return { reprepare: scan };
     }
   }
   repaired = await ensureJsonArtifact(contract, receipt.json_path, receipt.record) ||
@@ -1749,6 +1775,7 @@ export async function commitQuotaAccountingArtifactTransaction(
         };
       }
       const ensured = await recoverReceiptArtifacts(request, contract, existingReceipt);
+      if ("reprepare" in ensured && ensured.reprepare) return publish(ensured.reprepare, receiptPath, "repaired");
       if ("status" in ensured) return ensured;
       const returnedReceipt = await finalizeIndexedReceipt(receiptPath, existingReceipt, ensured.repaired);
       return {
@@ -1762,7 +1789,7 @@ export async function commitQuotaAccountingArtifactTransaction(
       kind: request.kind,
       effectId: request.effectId,
       goalRef: requestedGoalRef,
-      retainRecords: request.kind === "void",
+      retainRecords: true,
       deferParseError: true,
     });
     const currentDigest = scan.indexDigest;
@@ -1789,10 +1816,21 @@ export async function commitQuotaAccountingArtifactTransaction(
       };
     }
 
+    return publish(scan, receiptPath, "written");
+  };
+  const publish = async (
+    scan: QuotaIndexScanResult,
+    receiptPath: string,
+    status: "written" | "repaired",
+  ): Promise<QuotaAccountingArtifactCommitOutcome> => {
+    const currentDigest = scan.indexDigest;
+    // Select paths and record time from the same locked snapshot, including
+    // the restored prefix when an expired preparation lost its final row.
+    const generatedAt = request.publicationTime(scan.records);
     const { jsonPath, markdownPath } = await nextQuotaAccountingArtifactPaths(
       request.kind,
       request.runsDir,
-      request.generatedAt,
+      generatedAt,
       request.effectId,
     );
     const preparation = await request.prepare({
@@ -1801,7 +1839,7 @@ export async function commitQuotaAccountingArtifactTransaction(
       indexPath,
       indexDigest: currentDigest,
       indexRecords: scan.records,
-    });
+    }, generatedAt);
     if (preparation.kind === "not_found") {
       return {
         status: "not_found",
@@ -1837,7 +1875,7 @@ export async function commitQuotaAccountingArtifactTransaction(
     } satisfies QuotaAccountingArtifactReceipt;
     await atomicWriteJson(receiptPath, committedReceipt);
     return {
-      status: "written",
+      status,
       receipt: committedReceipt,
       indexDigest: appendedIndexDigest(scan, prepared.index_record),
     };

@@ -1,6 +1,8 @@
+import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { promisify } from "node:util";
-import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFile, execFileSync, fork, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { createHash } from "node:crypto";
 import {
   cp,
@@ -961,49 +963,19 @@ async function killSpend(
   params: Record<string, unknown>,
   boundary: "prepared" | "artifacts" | "indexed" | "opened" | "partial" | "replace",
 ) {
-  const worker = `
-    import fs from "node:fs/promises";
-    import { readFileSync } from "node:fs";
-    import { syncBuiltinESMExports } from "node:module";
-    const { params, boundary } = JSON.parse(readFileSync(0, "utf8"));
-    const open = fs.open;
-    fs.open = async (path, ...args) => {
-      const file = await open(path, ...args);
-      if (String(path).endsWith("index.jsonl")) {
-        const write = file.writeFile.bind(file);
-        file.writeFile = async (data, ...options) => {
-          if (String(data).startsWith("{")) {
-            if (boundary === "partial") await write(data.slice(0, 10));
-            if (boundary === "partial" || boundary === "opened") process.kill(process.pid, "SIGKILL");
-          }
-          return write(data, ...options);
-        };
-      }
-      return file;
-    };
-    const rename = fs.rename;
-    fs.rename = async (from, to) => {
-      if (boundary === "replace" && to.endsWith("index.jsonl")) process.kill(process.pid, "SIGKILL");
-      const receipt = to.includes(".transactions") && to.endsWith(".json");
-      const status = receipt ? JSON.parse(await fs.readFile(from, "utf8")).status : null;
-      if (boundary === "indexed" && status === "committed") process.kill(process.pid, "SIGKILL");
-      await rename(from, to);
-      if ((boundary === "prepared" && status === "prepared") ||
-          (boundary === "artifacts" && to.endsWith(".md"))) process.kill(process.pid, "SIGKILL");
-    };
-    syncBuiltinESMExports();
-    const { evaluateQuotaSpendCommit } = await import(process.argv[1]);
-    await evaluateQuotaSpendCommit(params);
-  `;
-  const module = new URL("../../loopx/control_plane/quota/spend_commit.ts", import.meta.url);
-  const child = spawnSync(process.execPath, ["--input-type=module", "-e", worker, module.href], {
+  const worker = new URL("./quota_spend_interruption.mjs", import.meta.url);
+  const child = spawnSync(process.execPath, [fileURLToPath(worker)], {
     input: JSON.stringify({ params, boundary }), encoding: "utf8", timeout: 15000,
   });
   assert.equal(child.signal, "SIGKILL", child.stderr);
   const dir = join(String(params.runtime_root), "goals", goalId, "runs", ".transactions", "quota-spend");
-  const [name] = (await readdir(dir)).filter((file) => file.endsWith(".json"));
-  const path = join(dir, name);
-  const receipt = JSON.parse(await readFile(path, "utf8"));
+  const receipts = await Promise.all((await readdir(dir)).filter(name => name.endsWith(".json")).map(async name => {
+    const path = join(dir, name);
+    return { path, receipt: JSON.parse(await readFile(path, "utf8")) };
+  }));
+  const matches = receipts.filter(item => item.receipt.effect_id === params.effect_id);
+  assert.equal(matches.length, 1);
+  const [{ path, receipt }] = matches;
   assert.equal(receipt.status, "prepared");
   assert.equal(receipt.effect_id, params.effect_id);
   return { path, receipt };
@@ -1061,6 +1033,171 @@ for (const prefix of ["", "{}"]) {
     });
   }
 }
+
+for (const boundary of ["prepared", "artifacts", "indexed", "partial"] as const) {
+  test(`expired spend recovery at ${boundary} preserves only indexed time`, async (t) => {
+    const params = request(await tempRuntime(t));
+    const { receipt } = await killSpend(params, boundary);
+    const now = "2026-08-26T04:00:00.000001Z";
+    const retry = { ...params, generated_at: now };
+    if (boundary === "partial") {
+      const torn = await readFile(receipt.index_path);
+      const stale = await evaluateQuotaSpendCommit({
+        ...retry, expected_index_digest: "sha256:" + "1".repeat(64),
+      });
+      assert.equal(stale.reason_code, "index_digest_conflict");
+      assert.deepEqual(await readFile(receipt.index_path), torn);
+    }
+    const result = await evaluateQuotaSpendCommit(retry);
+    assert.equal(result.status, boundary === "indexed" ? "replayed" : "repaired");
+    const row = JSON.parse(await readFile(receipt.index_path, "utf8"));
+    assert.equal(row.generated_at, boundary === "indexed" ? params.generated_at : now);
+    assert.equal(JSON.parse(await readFile(row.json_path, "utf8")).generated_at, row.generated_at);
+    assert.equal((await evaluateQuotaSpendCommit(retry)).status, "replayed");
+    assert.deepEqual(JSON.parse(await readFile(receipt.index_path, "utf8")), row);
+  });
+}
+
+// Project only the synthetic second shared by the interrupted spend and peer.
+const stampChecks: string[] = [];
+function observeStamp(before: string, published: string) {
+  const offsets = (text: string) => text.trim().split("\n").filter(Boolean).flatMap(line => {
+    const row = JSON.parse(line);
+    if (row.classification !== "quota_slot_spent") return [];
+    const match = /^2026-08-27T04:00:00(?:\.(\d{6}))?Z$/.exec(row.generated_at);
+    assert(match);
+    return [Number(match[1] ?? 0)];
+  });
+  const occupied = offsets(before);
+  const selected = offsets(published);
+  assert.equal(selected.length, 1);
+  // With N occupied times, one of the first N+1 candidates must be free.
+  stampChecks.push(`#guard choose [${occupied.join(",")}] (List.range ${occupied.length + 1}) == some ${selected[0]}`);
+}
+
+test.after(async () => {
+  if (process.env.LOOPX_TEST_NATIVE_LEAN !== "1" || !stampChecks.length) return;
+  const model = await readFile(new URL("../../regression/CrashRecovery.lean", import.meta.url), "utf8");
+  execFileSync("lean", ["-DwarningAsError=true", "--stdin"], {
+    input: model + "\nopen CrashRecovery.SpendTime\n" + stampChecks.join("\n"), timeout: 90000,
+  });
+});
+
+// Interrupt a second process after it restores the expired preparation's
+// prefix. No new preparation or debit may survive this second interruption.
+async function interruptRestoration(params: Record<string, unknown>, index: string, prefix: string) {
+  const worker = new URL("./quota_spend_interruption.mjs", import.meta.url);
+  const child = fork(worker, [], { silent: true, execArgv: [], timeout: 15000 });
+  const exit = once(child, "exit");
+  const ready = once(child, "message");
+  child.stdin!.end(JSON.stringify({ params, boundary: "restored" }));
+  try {
+    const [message] = await Promise.race([ready, exit]);
+    assert.equal(message, "restored");
+    assert.equal(await readFile(index, "utf8"), prefix);
+    await assert.rejects(acquireFileMutationLock(index, process.pid, 0), EffectRuntimeLockTimeoutError);
+  } finally {
+    child.kill("SIGKILL");
+    await exit;
+  }
+  assert.equal(child.signalCode, "SIGKILL");
+}
+
+for (const prefix of ["", '{"label":"原"}']) {
+  for (const compete of [false, true]) {
+    test(`expired torn debit interrupted after restoring ${prefix ? "UTF-8" : "empty"} prefix, compete=${compete}`, async (t) => {
+      const root = await tempRuntime(t);
+      const runs = join(root, "goals", goalId, "runs");
+      const index = join(runs, "index.jsonl");
+      await mkdir(runs, { recursive: true });
+      if (prefix) await writeFile(index, prefix);
+      const original = await quotaSpendIndexDigest(index);
+      const params = request(root, { expected_index_digest: original });
+      const { path } = await killSpend(params, "partial");
+      const prepared = await readFile(path, "utf8");
+      const torn = await quotaSpendIndexDigest(index);
+      const now = "2026-08-27T04:00:00Z";
+      const retry = { ...params, generated_at: now, expected_index_digest: torn };
+      await interruptRestoration(retry, index, prefix);
+      assert.equal(await readFile(path, "utf8"), prepared);
+      const restored = await quotaSpendIndexDigest(index);
+      if (compete) {
+        const winner = await evaluateQuotaSpendCommit(request(root, {
+          effect_id: "quota-spend-other", generated_at: now, expected_index_digest: restored,
+        }));
+        assert.equal(winner.status, "written");
+      }
+      const before = await readFile(index, "utf8");
+      const current = await quotaSpendIndexDigest(index);
+      for (const observation of compete ? [torn, original, restored] : [torn]) {
+        const stale = await evaluateQuotaSpendCommit({ ...retry, expected_index_digest: observation });
+        assert.equal(stale.reason_code, "index_digest_conflict");
+        assert.equal(stale.index_digest, current);
+        assert.equal(await readFile(index, "utf8"), before);
+        assert.equal(await readFile(path, "utf8"), prepared);
+      }
+      const result = await evaluateQuotaSpendCommit({ ...retry, expected_index_digest: current });
+      assert.equal(result.status, "repaired");
+      const after = await readFile(index, "utf8");
+      assert(after.startsWith(before));
+      observeStamp(before, after.slice(before.length));
+      const row = JSON.parse(after.slice(before.length));
+      assert.equal(row.quota_spend_commit.effect_id, params.effect_id);
+      assert.equal(row.generated_at, compete ? "2026-08-27T04:00:00.000001Z" : now);
+      assert.equal((await evaluateQuotaSpendCommit(retry)).status, "replayed");
+      assert.equal(await readFile(index, "utf8"), after);
+    });
+  }
+}
+
+test("expired torn preparation respects timestamps already in its restored prefix", async (t) => {
+  const root = await tempRuntime(t);
+  const now = "2026-08-27T04:00:00Z";
+  // A delayed preparation carries an older observation than the existing row.
+  const peer = await evaluateQuotaSpendCommit(request(root, {
+    effect_id: "quota-spend-other", generated_at: now,
+  }));
+  assert.equal(peer.status, "written");
+  const index = join(root, "goals", goalId, "runs", "index.jsonl");
+  const before = await readFile(index, "utf8");
+  const params = request(root, { expected_index_digest: await quotaSpendIndexDigest(index) });
+  await killSpend(params, "partial");
+  const retry = { ...params, generated_at: now, expected_index_digest: await quotaSpendIndexDigest(index) };
+  const result = await evaluateQuotaSpendCommit(retry);
+  assert.equal(result.status, "repaired");
+  const after = await readFile(index, "utf8");
+  assert(after.startsWith(before));
+  observeStamp(before, after.slice(before.length));
+  const row = JSON.parse(after.slice(before.length));
+  assert.equal(row.generated_at, "2026-08-27T04:00:00.000001Z");
+  assert.equal(JSON.parse(await readFile(row.json_path, "utf8")).generated_at, row.generated_at);
+  assert.equal((await evaluateQuotaSpendCommit(retry)).status, "replayed");
+  assert.equal(await readFile(index, "utf8"), after);
+});
+
+test("a fresh digest of the verified torn row permits expired debit recovery", async (t) => {
+  const params = request(await tempRuntime(t));
+  const { receipt } = await killSpend(params, "partial");
+  const retry = {
+    ...params,
+    generated_at: "2026-08-27T04:00:00Z",
+    expected_index_digest: await quotaSpendIndexDigest(receipt.index_path),
+  };
+  const result = await evaluateQuotaSpendCommit(retry);
+  assert.equal(result.status, "repaired");
+  const row = JSON.parse(await readFile(receipt.index_path, "utf8"));
+  assert.equal(row.generated_at, retry.generated_at);
+  assert.equal((await evaluateQuotaSpendCommit(retry)).status, "replayed");
+  assert.deepEqual(JSON.parse(await readFile(receipt.index_path, "utf8")), row);
+});
+
+test("prepared debit at the inclusive cutoff keeps its original time", async (t) => {
+  const params = request(await tempRuntime(t));
+  const { receipt } = await killSpend(params, "artifacts");
+  const result = await evaluateQuotaSpendCommit({ ...params, generated_at: "2026-08-26T04:00:00Z" });
+  assert.equal(result.status, "repaired");
+  assert.equal(JSON.parse(await readFile(receipt.index_path, "utf8")).generated_at, params.generated_at);
+});
 
 test("native spend crash before append can still repair an unchanged index", async (t) => {
   const params = request(await tempRuntime(t));
