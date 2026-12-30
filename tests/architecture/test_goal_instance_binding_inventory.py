@@ -51,6 +51,7 @@ OBSERVED_OWNER_IDS = {
 }
 PARTIALLY_ENFORCED_OWNER_IDS = {
     "first_party_host_runtime",
+    "heartbeat_automation",
 }
 QUALIFIED_OWNER_IDS = {
     "attached_host_chat_session",

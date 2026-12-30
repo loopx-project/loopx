@@ -483,13 +483,10 @@ function hostFactsRequest(value: unknown): {
   return { request, operation_id: operationId };
 }
 
-interface CurrentGoalInstance {
-  readonly kind: "legacy" | "absent" | "instance" | "ambiguous" | "unverifiable";
-  readonly goalInstanceId?: string;
-  readonly active?: boolean;
-  readonly activationActive?: boolean;
-  readonly issue?: string;
-}
+type RegistryGoal =
+  | { readonly kind: "registered"; readonly goal: JsonObject }
+  | { readonly kind: "absent" }
+  | { readonly kind: "ambiguous" | "unverifiable"; readonly issue: string };
 
 function isGoalActivationActive(goal: JsonObject): boolean {
   if (goal.status === "paused" || goal.status === "stopped") return false;
@@ -509,23 +506,13 @@ export async function isRegistryGoalActive(
   goalId: string,
 ): Promise<boolean> {
   const current = await readCurrentGoalInstance(registryPath, goalId);
-  if (current.kind === "instance" || current.kind === "legacy") {
-    return current.activationActive === true;
-  }
-  return false;
+  return current.kind === "registered" && isGoalActivationActive(current.goal);
 }
 
-/**
- * The registered Goal lifetime that owns scheduler writes right now.
- *
- * Only the registry declares a current instance; a legacy registry keeps the
- * established goal-scoped path.  A registry that cannot be read is reported as
- * legacy so an unreadable local file does not invent an instance.
- */
 async function readCurrentGoalInstance(
   registryPath: string,
   goalId: string,
-): Promise<CurrentGoalInstance> {
+): Promise<RegistryGoal> {
   let text: string;
   try {
     text = await readFile(registryPath, "utf8");
@@ -550,15 +537,16 @@ async function readCurrentGoalInstance(
   const envelope = Array.isArray(root) && root.length === 2 ? root : null;
   const header = envelope === null ? null : envelope[0];
   const payload = envelope === null ? root : envelope[1];
-  if (header !== null && (
+  if (envelope !== null && (
     typeof header !== "object" || header === null ||
     typeof (header as JsonObject).schema_version !== "string" ||
     !String((header as JsonObject).schema_version)
       .startsWith("loopx_project_registry_envelope_")
-  )) return { kind: "legacy" };
-  if (typeof payload !== "object" || payload === null) return { kind: "legacy" };
-  const goals = (payload as JsonObject).goals;
-  if (!Array.isArray(goals)) return { kind: "legacy" };
+  )) return { kind: "unverifiable", issue: "invalid project registry envelope" };
+  const goals = (payload as JsonObject | null)?.goals;
+  if (!Array.isArray(goals)) {
+    return { kind: "unverifiable", issue: "the project registry has no Goal list" };
+  }
   const matching = goals.filter((item) => (
     typeof item === "object" && item !== null &&
     (item as JsonObject).id === goalId
@@ -573,18 +561,7 @@ async function readCurrentGoalInstance(
       issue: "the project registry lists the Goal more than once",
     };
   }
-  const goal = matching[0] as JsonObject;
-  const activationActive = isGoalActivationActive(goal);
-  const instanceId = goal.goal_instance_id;
-  if (typeof instanceId !== "string" || !/^ginst_[0-9a-f]{32}$/.test(instanceId)) {
-    return { kind: "legacy", activationActive };
-  }
-  return {
-    kind: "instance",
-    goalInstanceId: instanceId,
-    active: (goal as JsonObject).status === "active",
-    activationActive,
-  };
+  return { kind: "registered", goal: matching[0] as JsonObject };
 }
 
 function commitMetadata(state: JsonObject | null): CommitMetadata | null {
@@ -960,67 +937,58 @@ type GoalLifetimeDecision =
  * goal-scoped path.
  */
 function decideGoalLifetime(
-  current: CurrentGoalInstance,
+  current: RegistryGoal,
   receiptGoalRef: JsonObject | null,
 ): GoalLifetimeDecision {
+  if (current.kind === "absent") {
+    return {
+      kind: "reject",
+      message: "scheduler writeback requires the registered Goal; it is not in the project registry",
+      reasonCode: "goal_instance_absent",
+    };
+  }
+  if (current.kind !== "registered") {
+    return {
+      kind: "reject",
+      message: `the current Goal lifetime is not verifiable from the project registry: ${current.issue}`,
+      reasonCode: current.kind === "ambiguous" ? "goal_instance_ambiguous" : "goal_instance_unverifiable",
+    };
+  }
+  // Only an omitted field denotes a legacy Goal. A malformed ID cannot
+  // downgrade an instance-scoped scheduler write to alias-only matching.
+  const { goal } = current;
+  if (!Object.hasOwn(goal, "goal_instance_id")) return { kind: "accept", goalInstanceId: null };
+  const parsed = parseExactGoalRef({ goal_id: goal.id, goal_instance_id: goal.goal_instance_id });
+  if (parsed.kind === "invalid") {
+    return {
+      kind: "reject",
+      message: `the current Goal lifetime is not verifiable from the project registry: ${parsed.issue}`,
+      reasonCode: "goal_instance_unverifiable",
+    };
+  }
   if (receiptGoalRef === null) {
-    return current.kind === "instance"
-      ? {
-        kind: "reject",
-        message:
-          "scheduler writeback from this Goal lifetime must name the current Goal reference",
-        reasonCode: "heartbeat_receipt_goal_ref_missing",
-      }
-      : { kind: "accept", goalInstanceId: null };
+    return {
+      kind: "reject",
+      message: "scheduler writeback from this Goal lifetime must name the current Goal reference",
+      reasonCode: "heartbeat_receipt_goal_ref_missing",
+    };
   }
-  switch (current.kind) {
-    case "absent":
-      return {
-        kind: "reject",
-        message:
-          "scheduler writeback requires the registered Goal; it is not in the project registry",
-        reasonCode: "goal_instance_absent",
-      };
-    case "unverifiable":
-      return {
-        kind: "reject",
-        message: `the current Goal lifetime is not verifiable from the project registry: ${
-          current.issue ?? "unknown registry state"
-        }`,
-        reasonCode: "goal_instance_unverifiable",
-      };
-    case "ambiguous":
-      return {
-        kind: "reject",
-        message: `the current Goal lifetime is not verifiable from the project registry: ${
-          current.issue ?? "duplicate entries"
-        }`,
-        reasonCode: "goal_instance_ambiguous",
-      };
-    case "instance":
-      if (current.active !== true) {
-        return {
-          kind: "reject",
-          message:
-            "the Goal is not active in the project registry; refusing scheduler writeback from its previous lifetime",
-          reasonCode: "goal_instance_inactive",
-        };
-      }
-      if (receiptGoalRef.goal_instance_id !== current.goalInstanceId) {
-        return {
-          kind: "reject",
-          message:
-            "heartbeat receipt belongs to a superseded Goal instance; refusing scheduler writeback",
-          reasonCode: "heartbeat_receipt_goal_instance_superseded",
-        };
-      }
-      // An `instance` row without an id cannot be matched against the receipt's
-      // Goal reference; the null keeps the state field absent rather than
-      // writing a lifetime the registry did not name.
-      return { kind: "accept", goalInstanceId: current.goalInstanceId ?? null };
-    case "legacy":
-      return { kind: "accept", goalInstanceId: null };
+  if (goal.status !== "active") {
+    return {
+      kind: "reject",
+      message: "the Goal is not active in the project registry; refusing scheduler writeback from its previous lifetime",
+      reasonCode: "goal_instance_inactive",
+    };
   }
+  const goalInstanceId = parsed.value.goalInstanceId.value;
+  if (receiptGoalRef.goal_instance_id !== goalInstanceId) {
+    return {
+      kind: "reject",
+      message: "heartbeat receipt belongs to a superseded Goal instance; refusing scheduler writeback",
+      reasonCode: "heartbeat_receipt_goal_instance_superseded",
+    };
+  }
+  return { kind: "accept", goalInstanceId };
 }
 
 /** Registry transactions hold this marker across their whole read-modify-write. */
@@ -1122,15 +1090,11 @@ export async function evaluateSchedulerHeartbeatCommit(
   const commit = async (): Promise<SchedulerHeartbeatCommitResult> => {
     const canonical = await readStateUnderLock(path, request.scope);
     let existing = canonical ?? loaded.state;
-    // One owner decides which Goal lifetime may still write scheduler state.
-    // The registry is read under the state lock, before any receipt or replay
-    // read, so an replaced or cancelled lifetime cannot overwrite or replay a
-    // newer instance's commit with the same Goal/Agent/surface/state key.
     let goalInstanceId: string | null = null;
     if (registryPath !== null) {
       // One owner decides which Goal lifetime may still write scheduler state.
       // The registry is read under the state lock, before any receipt or
-      // replay read, so an replaced or cancelled lifetime cannot overwrite or
+      // replay read, so a replaced or cancelled lifetime cannot overwrite or
       // replay a newer instance's commit with the same Goal/Agent/surface/state
       // key.  The rename repeats the same decision under the registry marker
       // lock, because a Goal recreation can publish a new lifetime while this

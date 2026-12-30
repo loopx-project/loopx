@@ -934,6 +934,14 @@ test("a cancelled Goal lifetime and duplicate registry entries refuse writeback"
   assert.equal(ambiguous.reason_code, "goal_instance_ambiguous");
   await assert.rejects(readFile(statePath, "utf8"), { code: "ENOENT" });
 
+  const damaged = { id: scope.goal_id, goal_instance_id: "broken", status: "active" };
+  await writeFile(registryPath, JSON.stringify({ goals: [damaged] }));
+  const unverifiable = await evaluateSchedulerHeartbeatCommit(request(runtimeRoot), {
+    registryPath, heartbeatReceiptGoalRef: goalRef,
+  });
+  assert.equal(unverifiable.reason_code, "goal_instance_unverifiable");
+  await assert.rejects(readFile(statePath, "utf8"), { code: "ENOENT" });
+
   // A legacy registry without instance identity keeps the goal-scoped path.
   await writeFile(duplicatePath, JSON.stringify([
     { schema_version: "loopx_project_registry_envelope_v1" },

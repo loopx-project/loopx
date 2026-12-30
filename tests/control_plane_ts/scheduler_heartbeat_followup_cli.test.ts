@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { deflateSync } from "node:zlib";
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { schedulerStatePath } from "../../loopx/control_plane/scheduler/state_store.ts";
 import {
   isSupportedNodeVersion,
   isSupportedOarNodeVersion,
@@ -378,6 +379,45 @@ test("native host-failure CLI preserves the legacy Markdown surface", async (t) 
   assert.match(child.stdout, /- failure_kind: `timeout`/);
   assert.match(child.stdout, /- failure_count: `1`/);
 });
+
+for (const [mode, command] of [["ACK", argv], ["failure", failureArgv]] as const) {
+  test(`unstamped ${mode} requires one verifiable legacy Goal before write or replay`, async (t) => {
+    const root = await tempRuntime(t);
+    await writeReceipt(root);
+    const registry = join(root, "registry.json");
+    const run = () => {
+      const child = runCli(["--registry", registry, ...command(root)]);
+      return JSON.parse(child.stdout);
+    };
+    const goal = {id: goalId, status: "active"};
+    const invalid = [
+      [[{...goal, goal_instance_id: goalRefA.goal_instance_id},
+        {...goal, goal_instance_id: goalRefB.goal_instance_id}], "goal_instance_ambiguous"],
+      [[{...goal, goal_instance_id: "broken"}], "goal_instance_unverifiable"],
+      [[{...goal, goal_instance_id: null}], "goal_instance_unverifiable"],
+      [[], "goal_instance_absent"],
+    ] as const;
+    const state = schedulerStatePath(root, {
+      goalId, agentId, surface: "codex_app", stateKey: "scheduler_hint.app_automation.stateful_backoff",
+    });
+    const reject = async (before: string | null) => {
+      for (const [goals, reason] of invalid) {
+        await writeFile(registry, JSON.stringify({goals}));
+        const result = run();
+        assert.equal(result.ok, false, reason);
+        assert.equal(result.scheduler_commit.reason_code, reason);
+        assert.equal(result.scheduler_commit.status, "conflict");
+        if (before === null) await assert.rejects(readFile(state), {code: "ENOENT"});
+        else assert.equal(await readFile(state, "utf8"), before);
+      }
+    };
+    await reject(null);
+    await writeFile(registry, JSON.stringify({goals: [goal]}));
+    assert.equal(run().scheduler_commit.status, "written");
+    assert.equal(run().scheduler_commit.status, "replayed");
+    await reject(await readFile(state, "utf8"));
+  });
+}
 
 test("native scheduler CLI carries the hint Goal instance into ACK and failure writeback", async (t) => {
   const runtimeRoot = await tempRuntime(t);

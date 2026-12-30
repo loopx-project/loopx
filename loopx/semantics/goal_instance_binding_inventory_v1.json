@@ -136,10 +136,10 @@
     },
     {
       "owner_id": "heartbeat_automation",
-      "locator": "<runtime_root>/goals/<goal_id>/runs/index.jsonl#heartbeat_receipt",
+      "locator": "<runtime_root>/goals/<goal_id>/rollout-event-log.jsonl#heartbeat_receipt",
       "revision_signal": "turn_instance_id and effect_id",
       "content_digest_signal": "rollout event record",
-      "observed_reference": "goal_id",
+      "observed_reference": "goal_id + goal_instance_id when supplied by the source registry",
       "producer_sites": [
         "loopx/control_plane/quota/heartbeat_receipt.py::ensure_turn_heartbeat_settlement_receipt"
       ],
@@ -148,9 +148,9 @@
       ],
       "effect_boundary": "loopx/control_plane/scheduler/heartbeat_commit.ts::evaluateSchedulerHeartbeatCommit",
       "authority_role": "scheduler_receipt_binding",
-      "current_identity_strength": "goal_alias_only",
+      "current_identity_strength": "source_exact_partial",
       "cleanup_support": "receipt_failure_and_terminalization",
-      "m1_disposition": "alias_only_inventory",
+      "m1_disposition": "source_exact_partial_enforcement",
       "target_milestone": "M3"
     },
     {
