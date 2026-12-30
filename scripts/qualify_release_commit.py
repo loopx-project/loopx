@@ -989,7 +989,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--python", type=Path, default=Path(sys.executable))
     parser.add_argument(
         "--shards", type=int,
-        help="Fix the partition count for retries. Defaults to one wave within the worker limit.",
+        help="Fix the partition count for retries. Defaults to the previous matching layout or one fresh wave.",
     )
     parser.add_argument(
         "--max-workers", type=int,
@@ -1192,19 +1192,35 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
             store_durations=store_durations,
         )
 
-    def fingerprint() -> str:
+    def fingerprint(groups: int) -> str:
         return shard_selection_fingerprint(
             python_bin=python_bin,
             tool_path=tool_path,
-            shards=shards,
+            shards=groups,
             split_algorithm=split_algorithm,
             seed=seed,
             extra_pytest_args=args.pytest_arg,
         )
 
-    selection_fp = fingerprint()
     # A different venv can symlink this executable and load different packages.
     resume_shards = args.resume and python_bin == Path(sys.executable)
+    if resume_shards and args.shards is None:
+        # A previous wave may have stopped before publishing its aggregate.
+        # Use a matching worker only to size the grid. _run_shard still checks
+        # every report and timing cache before skipping any work.
+        for group in range(1, _MAX_DEFAULT_SHARDS + 1):
+            try:
+                row = read_release_json(output_dir / f"pytest-shard-{group}-process-summary.json")
+            except (OSError, ValueError):
+                continue
+            if not isinstance(row, dict) or row.get("source") != source or row.get("exit_code") != 0:
+                continue
+            previous = row.get("groups")
+            if type(previous) is int and group <= previous <= _MAX_DEFAULT_SHARDS:
+                if previous != shards and row.get("selection_fingerprint") == fingerprint(previous):
+                    shards, workers = previous, min(previous, workers)
+                break
+    selection_fp = fingerprint(shards)
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {
             pool.submit(
@@ -1237,7 +1253,7 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
     if final_source != source:
         raise RuntimeError("candidate source changed during qualification")
 
-    if fingerprint() != selection_fp:
+    if fingerprint(shards) != selection_fp:
         raise RuntimeError("release tools changed during qualification")
     counts, all_ok = _reduce_shards(output_dir, results)
     if all_ok and not _complete_partition(results):

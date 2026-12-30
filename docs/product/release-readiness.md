@@ -1708,8 +1708,15 @@ Full runs reduce isolated shards into `receipt-pytest.json` with no local paths.
 eight workers. A smaller physical core count in the fastest CPU tier
 (`hw.perflevel0.physicalcpu`) lowers that limit. If the query fails or
 returns no usable count, the half-CPU limit still applies. Other platforms
-use two-thirds of the CPUs, up to 12 workers. A lower `--max-workers`
-also reduces the automatic shard count so each worker collects the suite once.
+use two-thirds of the CPUs, up to 12 workers. A fresh run sizes one wave to the worker limit.
+When you change `--max-workers` on retry, a matching successful shard can
+restore the previous layout up to the automatic ceiling of 12 groups. Each
+shard still needs its own verified evidence. Explicit `--shards` takes priority.
+Use `--no-resume` to start a new wave at the current worker limit.
+
+首次运行按并发数分片。重试时可以直接调低或调高 `--max-workers`。
+有匹配的成功分片时，工具沿用原分组（自动恢复最多 12 组），再逐组核验。
+显式 `--shards` 优先。用 `--no-resume` 可按当前并发重新开始。
 
 Use `--shards` to fix the partition count across retries. For example,
 `--shards 8 --max-workers 2 --resume` keeps eight groups and runs at most
