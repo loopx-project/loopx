@@ -850,15 +850,22 @@ def test_run_tree_requires_same_measurement_files_in_both_arms(acceptance_goal):
                    "--agent-id", "agent-a", "--expected-provider-revision", boot["provider_revision"],
                    "--operation-id", op, "--execute")
 
-    for op, path in [("baseline", baseline / "scale"), ("candidate", project / "measure.py")]:
-        path.write_text("20" if op == "baseline" else "print(1)")
+    # Matching programs in both arms can still differ from the pinned evaluator.
+    for op, roots, name, value, reason in [
+        ("baseline", (baseline,), "scale", "20", "declared baseline"),
+        ("candidate", (project,), "measure.py", "print(1)", "measurement program differs"),
+        ("both", (project, baseline), "measure.py", "print(1)", "declared baseline"),
+    ]:
+        for root in roots:
+            (root / name).write_text(value)
         code, drift = run(op)
         assert code == 1, drift
-        assert "declared baseline" in str(drift)
+        assert reason in drift["error"], drift
         current = cli("inspect")[1]
         assert current["provider_revision"] == boot["provider_revision"]
         assert current["goal_acceptance_contract"]["acceptance_tree"] == boot["goal_acceptance_contract"]["acceptance_tree"]
-        path.write_text(files[path.name])
+        for root in roots:
+            (root / name).write_text(files[name])
     code, accepted = run("unchanged")
     assert code == 0, accepted
     metric = accepted["goal_acceptance_contract"]["acceptance_tree"]["metrics"][0]
