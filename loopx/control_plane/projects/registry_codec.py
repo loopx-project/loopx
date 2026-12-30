@@ -14,6 +14,7 @@ from typing import Any, TypeVar
 
 from ..content_digest import ENVELOPED_SHA256_PATTERN
 from ..goals.activation import require_current_registry_goal_activation
+from ..regular_file_io import read_regular_file_bytes
 from ..runtime.private_permissions import protect_private_path, require_private_path
 from ...file_lock import exclusive_cross_runtime_file_lock
 from ...paths import GLOBAL_REGISTRY_FILENAME
@@ -29,6 +30,7 @@ _STRICT_HEADER_KEYS = {
     "minimum_writer_protocol",
     "payload_sha256",
 }
+_MAX_REGISTRY_BYTES = 16 * 1024 * 1024
 
 T = TypeVar("T")
 
@@ -435,7 +437,15 @@ class ProjectRegistryTransaction:
         from ..runtime.document_io import fsync_state_directory
 
         raw = self._document.raw_bytes
-        if self._path.read_bytes() != raw:
+        if (
+            read_regular_file_bytes(
+                self._path.expanduser().resolve(),
+                max_bytes=_MAX_REGISTRY_BYTES,
+                label="project registry",
+                allow_hard_links=True,
+            )
+            != raw
+        ):
             raise ProjectRegistryMutationError("Registry changed before preimage backup")
         directory = self._path.parent / "backups" / "registry-preimages"
         for parent in (directory.parent, directory):
@@ -444,9 +454,9 @@ class ProjectRegistryTransaction:
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         protect_private_path(directory, directory=True)
         target = directory / f"{self._path.name}.{hashlib.sha256(raw).hexdigest()}.bak"
+        if target.is_symlink():
+            raise OSError("Registry backup path is redirected")
         if not target.exists():
-            from ..runtime.document_io import fsync_state_directory
-
             with target.open("xb") as stream:
                 protect_private_path(target)
                 stream.write(raw)
@@ -454,7 +464,15 @@ class ProjectRegistryTransaction:
                 os.fsync(stream.fileno())
             fsync_state_directory(directory)
         require_private_path(target)
-        if target.read_bytes() != raw:
+        if (
+            read_regular_file_bytes(
+                target,
+                max_bytes=_MAX_REGISTRY_BYTES,
+                label="registry preimage backup",
+                allow_hard_links=False,
+            )
+            != raw
+        ):
             raise ProjectRegistryMutationError("Registry backup does not match original bytes")
         return target
 
@@ -481,7 +499,15 @@ class ProjectRegistryTransaction:
                 self._document.raw_bytes,
                 mode=self._mode,
             )
-            if self._path.read_bytes() != self._document.raw_bytes:
+            if (
+                read_regular_file_bytes(
+                    self._path,
+                    max_bytes=_MAX_REGISTRY_BYTES,
+                    label="project registry",
+                    allow_hard_links=False,
+                )
+                != self._document.raw_bytes
+            ):
                 raise ProjectRegistryRestoreError(
                     "project registry exact-byte restore did not verify"
                 )

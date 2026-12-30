@@ -555,16 +555,17 @@ def test_pending_receipts_fail_closed_when_journal_is_unreadable(
     append_composition_retry_receipt(journal_path, receipt)
     assert pending_composition_retry_receipts(runtime_root, "goal-1") == [receipt]
 
-    real_read_text = Path.read_text
+    import loopx.control_plane.post_writeback_composition_retry as retry_module
+    from loopx.control_plane.regular_file_io import read_regular_file_text as real_read_text
 
     def deny_journal_read(
-        path: Path, *args: object, **kwargs: object
-    ) -> str:
+        path: Path, *args: Any, **kwargs: Any
+    ) -> str | None:
         if path == journal_path:
             raise PermissionError("injected journal read denial")
-        return real_read_text(path, *args, **kwargs)
+        return str(real_read_text(path, *args, **kwargs))
 
-    monkeypatch.setattr(Path, "read_text", deny_journal_read)
+    monkeypatch.setattr(retry_module, "read_regular_file_text", deny_journal_read)
 
     with pytest.raises(
         RuntimeError, match="composition retry receipt journal is unreadable"

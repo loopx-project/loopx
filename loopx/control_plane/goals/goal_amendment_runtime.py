@@ -5,7 +5,6 @@ this named owner does not activate the generic source-session runtime profile.
 """
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -25,7 +24,7 @@ from ..status.autonomous_replan_projection import (
     open_replan_obligation_inventory as _open_replan_obligation_inventory,
 )
 from .source_session_registry_state import current_goal_ref
-from .source_session_turn_effects import source_turn_effect_gate_path
+from .source_session_turn_effects import read_source_turn_effect_gate
 from .goal_frontier.ack_policy import replan_successor_transition_ack, autonomous_replan_ack_satisfies_obligation
 from ..work_items.autonomous_replan_obligation import ensure_replan_novelty_policy
 
@@ -92,8 +91,7 @@ def _execute_goal_amendment(
                 raise ValueError("amendment runtime root does not match source Goal routing")
             if not local_authority_is_promoted(runtime_root=root, goal_id=goal_id):
                 raise ValueError("amendment requires existing canonical authority; it never promotes a provider")
-            gate_path = source_turn_effect_gate_path(registry_path, goal_id)
-            gate = json.loads(gate_path.read_text(encoding="utf-8")) if gate_path.exists() else None
+            gate = read_source_turn_effect_gate(registry_path, goal_id)
             agents = registered_agent_ids_for_goal(goal)
             if operation in {"receipt", "request_basis"} or goal_ref != lock_goal_ref:
                 derived = {}

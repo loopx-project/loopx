@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..regular_file_io import read_regular_file_bytes
 from ...history import decode_registry_snapshot
 from ...registry import registry_goals
 from .activation import GoalActivationState, goal_activation_state
@@ -21,6 +22,7 @@ GOAL_ACTION_PROJECTION_REQUEST_SCHEMA_VERSION = (
     "loopx_goal_action_projection_request_v3"
 )
 GOAL_ACTION_CATALOG_SCHEMA_VERSION = "loopx_goal_action_catalog_v1"
+_MAX_REGISTRY_BYTES = 16 * 1024 * 1024
 
 
 def _goal(payload: Mapping[str, Any], goal_id: str) -> Mapping[str, Any]:
@@ -88,7 +90,12 @@ def build_goal_action_catalog(
     if not normalized_goal_id:
         raise ValueError("goal id is required")
     requested_registry = Path(registry_path).expanduser().resolve()
-    requested_bytes = requested_registry.read_bytes()
+    requested_bytes = read_regular_file_bytes(
+        requested_registry,
+        max_bytes=_MAX_REGISTRY_BYTES,
+        label="requested Goal registry",
+        allow_hard_links=True,
+    )
     requested_payload = decode_registry_snapshot(
         requested_registry,
         requested_bytes,
@@ -106,7 +113,12 @@ def build_goal_action_catalog(
         target_state=target_state,
         runtime_root_override=runtime_root_override,
     )
-    source_bytes = authority_route.source_registry.read_bytes()
+    source_bytes = read_regular_file_bytes(
+        authority_route.source_registry,
+        max_bytes=_MAX_REGISTRY_BYTES,
+        label="source Goal registry",
+        allow_hard_links=True,
+    )
     source_payload = decode_registry_snapshot(
         authority_route.source_registry,
         source_bytes,

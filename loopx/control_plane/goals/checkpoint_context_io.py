@@ -19,6 +19,7 @@ from ..coordination.shadow_management import shadow_maintenance_lock_target, req
 from ..effect_runtime import effect_runtime_result, EffectRuntimeRejected
 from ..quota.accounting_admission import quota_accounting_admission
 from ..quota.settlement import SettlementIdentity, read_heartbeat_settlement
+from ..regular_file_io import read_regular_file_text
 from ..todos.active_state_todo_parser import parse_todo_source
 from ..todos.machine_region import find_todo_source_regions
 from .active_state_metadata import split_state_frontmatter
@@ -104,6 +105,10 @@ def _source_guard(root: Path, goal_id: str, state_file: Path) -> Iterator[None]:
         yield
 
 
+_MAX_CHECKPOINT_STATE_BYTES = 16 * 1024 * 1024
+_MAX_CHECKPOINT_RECEIPT_BYTES = 1 * 1024 * 1024
+
+
 def _local_source_facts(
     root: Path,
     registry_path: Path,
@@ -111,7 +116,12 @@ def _local_source_facts(
     identity: SettlementIdentity,
     goal_ref: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
-    text = state_file.read_text(encoding="utf-8")
+    text = read_regular_file_text(
+        state_file,
+        max_bytes=_MAX_CHECKPOINT_STATE_BYTES,
+        label="goal state file",
+        allow_hard_links=True,
+    )
     metadata, body = split_state_frontmatter(text)
     lines = body.splitlines()
     regions = find_todo_source_regions(lines)
@@ -231,10 +241,14 @@ def checkpoint_commit_guard(
     """Capture/preview under source locks. The native save repeats the check
     under the real provider fence; this preliminary check is not the commit."""
     with _source_guard(runtime_root, identity.goal_id, state_file):
-        try:
-            receipt: object = json.loads(_receipt_path(runtime_root, identity).read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            receipt = None
+        raw_receipt = read_regular_file_text(
+            _receipt_path(runtime_root, identity),
+            max_bytes=_MAX_CHECKPOINT_RECEIPT_BYTES,
+            label="checkpoint read context receipt",
+            allow_hard_links=False,
+            missing_ok=True,
+        )
+        receipt: object = None if raw_receipt is None else json.loads(raw_receipt)
         result = _resolve(
             runtime_root,
             phase="check",

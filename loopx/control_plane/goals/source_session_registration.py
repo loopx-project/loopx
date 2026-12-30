@@ -18,6 +18,7 @@ from ..projects.registry_codec import (
     SOURCE_SESSION_PROFILE_ID,
     source_session_registry_transaction,
 )
+from ..regular_file_io import read_regular_file_text
 from ..runtime.time import now_local_iso
 from ..runtime.document_io import atomic_write_state_text
 from .source_session_registry_state import (
@@ -32,6 +33,8 @@ from .source_session_registry_state import (
 
 _JOURNAL_SCHEMA = "loopx_source_session_lifetime_journal_v1"
 _CREATION_RECEIPT_SCHEMA = "loopx_goal_creation_receipt_v1"
+_MAX_REGISTRATION_JOURNAL_BYTES = 1 * 1024 * 1024
+_MAX_REGISTRATION_STATE_BYTES = 16 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,9 +107,16 @@ def _registration_journals(
 
 
 def _read_journal(path: Path) -> dict[str, Any] | None:
-    if not path.exists():
+    raw = read_regular_file_text(
+        path,
+        max_bytes=_MAX_REGISTRATION_JOURNAL_BYTES,
+        label="source-session lifetime journal",
+        allow_hard_links=False,
+        missing_ok=True,
+    )
+    if raw is None:
         return None
-    value = json.loads(path.read_text(encoding="utf-8"))
+    value = json.loads(raw)
     if not isinstance(value, dict):
         raise ValueError("source-session lifetime journal must be a JSON object")
     required = {
@@ -195,8 +205,14 @@ def _ensure_registration_state(
         request.state_file,
         operation="source_session_registration_state",
     ):
-        if request.state_file.exists():
-            existing = request.state_file.read_text(encoding="utf-8")
+        existing = read_regular_file_text(
+            request.state_file,
+            max_bytes=_MAX_REGISTRATION_STATE_BYTES,
+            label="goal state file",
+            allow_hard_links=True,
+            missing_ok=True,
+        )
+        if existing is not None:
             if not registration_state_matches(
                 existing,
                 expected,

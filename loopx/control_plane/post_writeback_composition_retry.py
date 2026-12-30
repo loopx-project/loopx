@@ -11,6 +11,8 @@ from typing import Any
 
 from ..file_lock import exclusive_file_lock
 from ..history import validate_goal_id_path_segment
+from .regular_file_io import open_exclusive_regular_file, read_regular_file_text
+from .runtime.document_io import fsync_state_directory
 
 
 POST_WRITEBACK_COMPOSITION_RETRY_RECEIPT_SCHEMA_VERSION = (
@@ -35,6 +37,7 @@ POST_WRITEBACK_COMPOSITION_RETRY_REPLAY_ACTION = (
 # they cross this bound; reads scan every row so no unresolved receipt is
 # ever silently dropped from the pending view.
 _COMPOSITION_RETRY_JOURNAL_COMPACT_ROW_LIMIT = 512
+_MAX_COMPOSITION_RETRY_JOURNAL_BYTES = 16 * 1024 * 1024
 
 
 def _now_iso() -> str:
@@ -187,13 +190,20 @@ def _iter_composition_retry_rows(
     """
 
     try:
-        lines = log_path.read_text(encoding="utf-8").splitlines()
-    except FileNotFoundError:
-        return []
-    except OSError as error:
+        raw_text = read_regular_file_text(
+            log_path,
+            max_bytes=_MAX_COMPOSITION_RETRY_JOURNAL_BYTES,
+            label="composition retry receipt journal",
+            allow_hard_links=False,
+            missing_ok=True,
+        )
+    except (OSError, UnicodeDecodeError) as error:
         raise RuntimeError(
             "composition retry receipt journal is unreadable"
         ) from error
+    if raw_text is None:
+        return []
+    lines = raw_text.splitlines()
     selected = lines if row_limit is None else lines[-max(0, row_limit) :]
     rows: list[dict[str, Any]] = []
     for line in selected:
@@ -269,12 +279,21 @@ def append_composition_retry_receipt(
         raise ValueError("composition retry receipt_id is required")
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with exclusive_file_lock(log_path):
-        with log_path.open("a+", encoding="utf-8") as handle:
+        descriptor = open_exclusive_regular_file(
+            log_path,
+            flags=os.O_RDWR | os.O_CREAT | os.O_APPEND,
+            mode=0o600,
+            label="composition retry receipt journal",
+            max_bytes=_MAX_COMPOSITION_RETRY_JOURNAL_BYTES,
+        )
+        with os.fdopen(descriptor, "a+", encoding="utf-8") as handle:
             current = _current_composition_retry_row(handle, receipt_id)
             if current is not None and current.get("status") == "settled":
                 return current, False
             _separate_unterminated_jsonl_tail(handle)
             handle.write(json.dumps(payload, sort_keys=True, ensure_ascii=False) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
             _compact_composition_retry_journal(log_path, handle)
     return payload, True
 
@@ -342,6 +361,7 @@ def _compact_composition_retry_journal(log_path: Path, handle: Any) -> None:
         if [str(row.get("receipt_id")) for row in verified] != order:
             raise OSError("composition retry journal replacement is unverifiable")
         os.replace(temporary_name, log_path)
+        fsync_state_directory(log_path)
     except BaseException:
         if temporary_name:
             try:
@@ -374,10 +394,29 @@ def settle_composition_retry_receipt(
         status="settled",
     )
     receipt_id = str(settled["receipt_id"])
-    if not log_path.is_file():
+    try:
+        descriptor = open_exclusive_regular_file(
+            log_path,
+            flags=os.O_RDWR,
+            mode=0o600,
+            label="composition retry receipt journal",
+            max_bytes=_MAX_COMPOSITION_RETRY_JOURNAL_BYTES,
+        )
+    except FileNotFoundError:
         return {}, False
+    os.close(descriptor)
     with exclusive_file_lock(log_path):
-        with log_path.open("r+", encoding="utf-8") as handle:
+        try:
+            locked_descriptor = open_exclusive_regular_file(
+                log_path,
+                flags=os.O_RDWR,
+                mode=0o600,
+                label="composition retry receipt journal",
+                max_bytes=_MAX_COMPOSITION_RETRY_JOURNAL_BYTES,
+            )
+        except FileNotFoundError:
+            return {}, False
+        with os.fdopen(locked_descriptor, "r+", encoding="utf-8") as handle:
             current = _current_composition_retry_row(handle, receipt_id)
             if current is not None and current.get("status") == "settled":
                 return current, False
@@ -385,6 +424,8 @@ def settle_composition_retry_receipt(
                 return {}, False
             _separate_unterminated_jsonl_tail(handle)
             handle.write(json.dumps(settled, sort_keys=True, ensure_ascii=False) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
     return settled, True
 
 

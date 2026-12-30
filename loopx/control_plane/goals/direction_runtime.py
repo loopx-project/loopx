@@ -6,7 +6,6 @@ by the Agent's read call. A separate exact-offer acknowledgement records usage.
 from __future__ import annotations
 
 import hashlib
-import json
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,7 +21,7 @@ from ..effect_runtime import (
 )
 from .goal_ref_validation import exact_goal_ref
 from .source_session_registry_state import current_goal_ref
-from .source_session_turn_effects import source_turn_effect_gate_path
+from .source_session_turn_effects import read_source_turn_effect_gate
 from ..projects.registry_codec import load_project_registry, source_session_registry_transaction
 from ..quota.accounting_admission import quota_accounting_admission
 
@@ -48,10 +47,9 @@ def _source(*, registry_path: Path, goal_id: str, goal_instance_id: str, agent_i
                 raise ValueError("Direction source routing changed")
             if not local_authority_is_promoted(runtime_root=root, goal_id=goal_id):
                 raise ValueError("Direction requires existing canonical authority; no provider is promoted")
-            gate_path = source_turn_effect_gate_path(registry_path, goal_id)
             source = {"profile_id": registry.get("profile_id"), "current_goal_ref": ref,
                 "goal_status": goal.get("status"), "registered_agents": registered_agent_ids_for_goal(goal),
-                "gate": json.loads(gate_path.read_text(encoding="utf-8")) if gate_path.exists() else None,
+                "gate": read_source_turn_effect_gate(registry_path, goal_id),
                 "registry_source": transaction.source_read_witness(), "accounting_admission": admission,
                 "legacy_authority_present": bool(goal.get("authority_registry") or goal.get("authority_sources"))}
             yield {"goal_ref": requested, "actor_agent_id": agent_id, "runtime_root": str(root),
