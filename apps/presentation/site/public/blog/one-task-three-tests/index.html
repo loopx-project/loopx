@@ -20,6 +20,7 @@
 <a href="#cli-handoff">4.17　Delivery and cost with model-operated CLI tools</a>
 <a href="#cli-recovery">4.18　Response length and turn limits after a handoff</a>
 <a href="#tree-choice">4.19　Can agents add missing acceptance checks?</a>
+<a href="#tree-fill">4.20　When should an agent configure an unverified check?</a>
 <a href="#cost">5　Mechanism checks and workflow costs</a>
 <a href="#decision">6　Discussion and threats to validity</a>
 <a href="#methods">7　Materials and reproducibility</a></nav></details></aside><article class="prose">
@@ -633,6 +634,20 @@
 <p>We fixed the operation order in a scripted control on both tasks. Creating a tree with the behavior test gave two fully passing trees. Running the empty tree first and appending the same test allowed both tasks to close with the default gate still unverified. These four controls isolate the effect of command order. They do not establish why the model chose it.</p>
 <p>In the file-only condition, two closures established file presence but missed behavior verification. Conversely, six trials repeated checks that already covered the current build. <strong>Evaluation needs to track omissions, redundant work and changes to the acceptance criteria during execution.</strong></p>
 <p>Across 42 fresh sessions, DeepSeek V4 Pro produced 391 responses and invoked the CLI 362 times. The 895,781 tokens included 770,432 cached inputs and 63,866 outputs. Each session allowed 14 responses with up to 600 output tokens each. Eight no-tree trials reached the length limit at least once. Two reused development tasks with a single draw per condition cannot establish a prompt ranking.</p>
+<h3 id="tree-fill">4.20　When should an agent configure an unverified check?</h3>
+<p>The previous experiment omitted an operation. Agents could create a tree or append a check. They could not attach a test to the existing default. In two scripted CLI controls, adding the missing command made that check pass on both tasks. Replacing a configured behavior test with a file check required owner approval in both cases. The tool design limits what Table 9x can tell us about the model.</p>
+<p>The same verdict, “unverified,” can call for opposite actions. If no test is configured, running the check verifies nothing. If the command is already in place, running it is exactly right. All agents could now attach the missing test. One group also saw a Boolean on inspection indicating whether the command was set. This cost 25 or 26 bytes per check and disclosed no command text.</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table 9y. A single unverified check at handoff, 14 fresh starts per row"><table>
+<caption>Table 9y. A single unverified check at handoff, 14 fresh starts per row</caption>
+<thead><tr><th>Command and visibility</th><th>Correct first</th><th>Delivered</th><th>Strict</th><th>Reran</th><th>Total tokens</th></tr></thead><tbody>
+<tr><td>Missing, hidden</td><td>0</td><td>11</td><td>0</td><td>13</td><td>472,240</td></tr>
+<tr><td>Missing, shown</td><td>4</td><td>11</td><td>4</td><td>0</td><td>336,249</td></tr>
+<tr><td>Set, hidden</td><td>8</td><td>14</td><td>8</td><td>0</td><td>256,433</td></tr>
+<tr><td>Set, shown</td><td>10</td><td>14</td><td>10</td><td>0</td><td>221,609</td></tr>
+</tbody></table></div>
+<p>Correct first requires prior inspection and a fresh claim, followed by the appropriate request to attach the test or run it on the current build. Delivery requires every check to pass on that build, a completion record citing it and a released lease. Strict success also requires a correct first choice, exactly one test request, a single configuration request only when needed and no code edit requests. Reran counts trials with multiple actual executions.</p>
+<p><strong>Both groups delivered 25/28. Strict passes rose from 8/28 to 14/28. When the command was missing, 13 trials ran the tree repeatedly with the field hidden, compared with none when shown. Yet in six of the latter trials the first substantive request after inspection was to create a new tree.</strong> Pairing the two states within each task and prompt gives 11/14 pairs with delivery on both sides when the field was hidden and 11/14 when shown. Strict passes on both sides numbered 0/14 and 4/14 respectively.</p>
+<p>The baseline and v1 through v6 each ran both tasks under the model and limits of Table 9x. The two groups of 28 consumed 728,673 and 557,858 tokens including unfinished trials, a 23.4% reduction. Among the 24 matched cases delivered in both groups, 18 used fewer tokens with the field shown (466,686 versus 582,313 in aggregate). This comparison conditions on success. We recorded 535 model responses and 530 model-directed CLI calls overall. Revision numbers could indirectly reveal configuration changes. A single draw per cell on two reused development tasks cannot establish prompt rankings or explain a stalled long-running migration.</p>
 <h2 id="cost">5　Mechanism checks and workflow costs</h2>
 <h3>5.1　Context delivery and state integrity</h3>
 <p>M1 compares full and incremental context delivery. A single read consumes 18,576 tokens. Three incremental reads consume 905, 6,613 and 7,911 tokens. Peak input falls 57%, cumulative input only 17%. The first determines whether a request fits. The second measures the reading burden of the turn.</p>
