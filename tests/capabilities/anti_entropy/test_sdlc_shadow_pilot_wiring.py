@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -160,6 +162,146 @@ def test_normalize_pr_marks_missing_file_inventory_shadow_unavailable() -> None:
     assert shadow["status"] == "unavailable"
     assert shadow["blocking"] is False
     assert shadow["error"] == "file_inventory_incomplete"
+
+
+def _normalize_pr_shadow_case(
+    files: Any,
+    *,
+    additions: int,
+    deletions: int,
+    number: int = 9,
+) -> dict[str, Any]:
+    from loopx import pr_review
+
+    return pr_review._normalize_pr(
+        {
+            "number": number,
+            "title": "Update library",
+            "state": "OPEN",
+            "headRefOid": "c" * 40,
+            "changedFiles": 1,
+            "additions": additions,
+            "deletions": deletions,
+            "files": files,
+        },
+        reviewer_login="reviewer",
+        generated_at=datetime.now(timezone.utc),
+        fresh_audit_exact_heads=set(),
+        wait_for_ci=False,
+    )
+
+
+def test_normalize_pr_path_only_inventory_marks_shadow_unavailable_and_keeps_formal_lane() -> None:
+    for files in (["lib/plain.py"], [{"path": "lib/plain.py"}]):
+        with patch(
+            "loopx.capabilities.pr_review_queue.approval_closeout.evaluate_anti_entropy_shadow",
+            side_effect=AssertionError("path-only inventory must not be evaluated"),
+        ):
+            item = _normalize_pr_shadow_case(files, additions=600, deletions=0)
+        assert item["risk_lane"]["risk_lane"] == "slow_lane"
+        shadow = item["anti_entropy_shadow"]
+        assert shadow["status"] == "unavailable"
+        assert shadow["blocking"] is False
+        assert shadow["error"] == "file_stats_incomplete"
+
+
+def test_normalize_pr_shadow_matches_formal_lane_for_complete_stats_and_explicit_zeros() -> None:
+    path_only = _normalize_pr_shadow_case(["lib/plain.py"], additions=600, deletions=0)
+    complete = _normalize_pr_shadow_case(
+        [{"path": "lib/plain.py", "additions": 600, "deletions": 0}],
+        additions=600,
+        deletions=0,
+    )
+    assert complete["risk_lane"] == path_only["risk_lane"]
+    assert complete["risk_lane"]["risk_lane"] == "slow_lane"
+    shadow = complete["anti_entropy_shadow"]
+    assert shadow.get("status") != "unavailable"
+    assert shadow["blocking"] is False
+    assert shadow["risk_lane"]["risk_lane"] == "slow_lane"
+    assert shadow["diff_scope"]["whole_pr"]["additions"] == 600
+    assert shadow["diff_scope"]["whole_pr"]["deletions"] == 0
+
+    zero_value = _normalize_pr_shadow_case(
+        [{"path": "docs/note.md", "additions": 1, "deletions": 0}],
+        additions=1,
+        deletions=0,
+    )
+    assert zero_value["risk_lane"]["risk_lane"] == "fast_lane"
+    zero_shadow = zero_value["anti_entropy_shadow"]
+    assert zero_shadow.get("status") != "unavailable"
+    assert zero_shadow["risk_lane"]["risk_lane"] == "fast_lane"
+    assert zero_shadow["diff_scope"]["whole_pr"]["deletions"] == 0
+
+
+def test_normalize_pr_inconsistent_file_stats_mark_shadow_unavailable() -> None:
+    item = _normalize_pr_shadow_case(
+        [{"path": "lib/plain.py", "additions": 1, "deletions": 0}],
+        additions=600,
+        deletions=0,
+    )
+    assert item["risk_lane"]["risk_lane"] == "slow_lane"
+    shadow = item["anti_entropy_shadow"]
+    assert shadow["status"] == "unavailable"
+    assert shadow["blocking"] is False
+    assert shadow["error"] == "file_stats_inconsistent_with_pr_totals"
+
+
+def test_pr_review_fixture_compares_path_only_and_complete_inventory(
+    tmp_path: Path, capsys: Any
+) -> None:
+    from loopx.cli import main as cli_main
+
+    base = {
+        "title": "Update library",
+        "url": "https://github.com/owner/repo/pull/9",
+        "author": {"login": "contributor"},
+        "baseRefName": "main",
+        "headRefName": "codex/update-library",
+        "headRefOid": "c" * 40,
+        "createdAt": "2026-12-30T00:00:00Z",
+        "updatedAt": "2026-12-30T00:00:00Z",
+        "isDraft": False,
+        "reviewDecision": "REVIEW_REQUIRED",
+        "mergeStateStatus": "CLEAN",
+        "body": "Update library.",
+        "changedFiles": 1,
+        "additions": 600,
+        "deletions": 0,
+        "statusCheckRollup": [
+            {"name": "build", "status": "COMPLETED", "conclusion": "SUCCESS"}
+        ],
+        "commits": [{"messageHeadline": "Update library"}],
+    }
+    fixture = tmp_path / "fixture.json"
+    fixture.write_text(
+        json.dumps(
+            {
+                "repository": "owner/repo",
+                "pull_requests": [
+                    {**base, "number": 901, "files": ["lib/plain.py"]},
+                    {
+                        **base,
+                        "number": 902,
+                        "files": [
+                            {"path": "lib/plain.py", "additions": 600, "deletions": 0}
+                        ],
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert cli_main(["--format", "json", "pr-review", "--fixture", str(fixture)]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    by_number = {item["number"]: item for item in payload["pull_requests"]}
+    path_only = by_number[901]
+    complete = by_number[902]
+    assert path_only["risk_lane"]["risk_lane"] == "slow_lane"
+    assert path_only["risk_lane"] == complete["risk_lane"]
+    assert path_only["anti_entropy_shadow"]["status"] == "unavailable"
+    assert path_only["anti_entropy_shadow"]["blocking"] is False
+    assert complete["anti_entropy_shadow"].get("status") != "unavailable"
+    assert complete["anti_entropy_shadow"]["risk_lane"]["risk_lane"] == "slow_lane"
 
 
 def test_normalize_pr_forwards_overlap_observation_status_to_shadow() -> None:

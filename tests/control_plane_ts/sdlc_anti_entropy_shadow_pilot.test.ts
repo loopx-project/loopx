@@ -33,6 +33,16 @@ test("rejects invalid file payloads fail-closed", () => {
       }),
     EffectRuntimeRequestError,
   );
+  for (const file of [
+    { path: "lib/plain.py" },
+    { path: "lib/plain.py", additions: 1 },
+    { path: "lib/plain.py", deletions: 0 },
+  ]) {
+    assert.throws(
+      () => evaluateSdlcAntiEntropyShadowPilot({ files: [file] }),
+      EffectRuntimeRequestError,
+    );
+  }
 });
 
 test("splits whole_pr, production_only, test_only, docs_only, and other_only scopes", () => {

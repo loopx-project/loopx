@@ -117,8 +117,8 @@ function decodeDiffFiles(raw: unknown): ShadowDiffFile[] {
       const normPrev = normalizeShadowPath(obj.previous_path);
       if (normPrev !== "") previousPath = normPrev;
     }
-    const additions = obj.additions === undefined ? 0 : requireNonNegativeInt(obj.additions, `files[${idx}].additions`);
-    const deletions = obj.deletions === undefined ? 0 : requireNonNegativeInt(obj.deletions, `files[${idx}].deletions`);
+    const additions = requireNonNegativeInt(obj.additions, `files[${idx}].additions`);
+    const deletions = requireNonNegativeInt(obj.deletions, `files[${idx}].deletions`);
     let status: string | undefined;
     if (obj.status !== undefined && obj.status !== null) {
       if (typeof obj.status !== "string") {

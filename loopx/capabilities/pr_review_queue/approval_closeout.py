@@ -4,6 +4,7 @@ No dismissal executor lives here: candidate age is not finding-resolution proof.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Any, cast
 
 
@@ -138,6 +139,70 @@ def evaluate_anti_entropy_shadow(request: dict[str, Any]) -> dict[str, Any]:
         return unavailable_anti_entropy_shadow(str(error))
 
 
+def _non_negative_int_or_none(value: Any) -> int | None:
+    if type(value) is int and value >= 0:
+        return value
+    return None
+
+
+def evaluate_pr_anti_entropy_shadow(
+    *,
+    files: Sequence[Mapping[str, Any]],
+    raw_files: Any,
+    declared_changed_files: int,
+    pr_additions: Any,
+    pr_deletions: Any,
+    in_flight_overlaps: Sequence[Mapping[str, object]] = (),
+    escalation_texts: Sequence[str] = (),
+    overlap_observation_status: str = "observed",
+) -> dict[str, Any]:
+    """Evaluate shadow evidence from a normalized PR inventory without zero-filling.
+
+    Missing file inventory, missing per-file additions/deletions, or totals that
+    disagree with the known whole-PR totals are reported as unavailable. Explicit
+    zero values stay measurable.
+    """
+    if not isinstance(raw_files, list) or (
+        declared_changed_files > 0 and len(files) < declared_changed_files
+    ):
+        # A failed PR detail read leaves no file inventory; an empty-shadow CLEAN
+        # verdict would falsely claim measurement of the changed files.
+        return unavailable_anti_entropy_shadow("file_inventory_incomplete")
+    shadow_files: list[dict[str, Any]] = []
+    for entry in files:
+        path = str(entry.get("path") or "").strip()
+        if not path:
+            return unavailable_anti_entropy_shadow("file_inventory_incomplete")
+        additions = _non_negative_int_or_none(entry.get("additions"))
+        deletions = _non_negative_int_or_none(entry.get("deletions"))
+        if additions is None or deletions is None:
+            return unavailable_anti_entropy_shadow("file_stats_incomplete")
+        previous_path = entry.get("previous_path") or entry.get("previous_filename")
+        shadow_files.append({
+            "path": path,
+            **({"previous_path": str(previous_path)} if previous_path else {}),
+            "additions": additions,
+            "deletions": deletions,
+        })
+    total_additions = _non_negative_int_or_none(pr_additions)
+    total_deletions = _non_negative_int_or_none(pr_deletions)
+    if total_additions is None or total_deletions is None:
+        return unavailable_anti_entropy_shadow("pr_totals_incomplete")
+    if (
+        sum(entry["additions"] for entry in shadow_files) != total_additions
+        or sum(entry["deletions"] for entry in shadow_files) != total_deletions
+    ):
+        return unavailable_anti_entropy_shadow(
+            "file_stats_inconsistent_with_pr_totals"
+        )
+    return evaluate_anti_entropy_shadow({
+        "files": shadow_files,
+        "in_flight_overlaps": [dict(row) for row in in_flight_overlaps],
+        "escalation_texts": list(escalation_texts),
+        "overlap_observation_status": overlap_observation_status,
+    })
+
+
 def _normalize_git_diff_path(raw: str) -> str:
     normalized = raw.strip().replace("\\", "/")
     while normalized.startswith("./"):
@@ -219,11 +284,13 @@ def evaluate_anti_entropy_shadow_for_git_diff(
         prev_path = prev_path or None
         if norm_path not in allowed:
             continue
+        if not raw_add.isdigit() or not raw_del.isdigit():
+            return unavailable_anti_entropy_shadow("diff_stats_incomplete")
         per_file[norm_path] = {
             "path": norm_path,
             **({"previous_path": prev_path} if prev_path else {}),
-            "additions": int(raw_add) if raw_add.isdigit() else 0,
-            "deletions": int(raw_del) if raw_del.isdigit() else 0,
+            "additions": int(raw_add),
+            "deletions": int(raw_del),
         }
     missing = [path for path in deduped if path not in per_file]
     if missing:

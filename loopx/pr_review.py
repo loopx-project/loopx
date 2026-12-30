@@ -1255,8 +1255,7 @@ def _normalize_pr(
     risk_notes = _risk_notes(pr, files, wait_for_ci=wait_for_ci)
     from .capabilities.pr_review_queue.approval_closeout import (
         classify_risk_lane,
-        evaluate_anti_entropy_shadow,
-        unavailable_anti_entropy_shadow,
+        evaluate_pr_anti_entropy_shadow,
     )
     head_oid_raw = str(pr.get("headRefOid") or pr.get("head_oid") or "").strip()
     escalation_texts = _collect_verified_escalation_texts(
@@ -1283,38 +1282,16 @@ def _normalize_pr(
         "escalation_texts": escalation_texts,
         "anti_entropy_review": anti_entropy_review,
     })
-    shadow_files = [
-        {
-            "path": str(entry.get("path") or ""),
-            **(
-                {"previous_path": str(entry.get("previous_path") or entry.get("previous_filename"))}
-                if entry.get("previous_path") or entry.get("previous_filename")
-                else {}
-            ),
-            "additions": max(0, int(entry.get("additions") or 0)),
-            "deletions": max(0, int(entry.get("deletions") or 0)),
-        }
-        for entry in files
-        if str(entry.get("path") or "").strip()
-    ]
-    raw_files = pr.get("files")
-    declared_changed_files = int(pr.get("changedFiles") or pr.get("changed_files") or 0)
-    files_inventory_complete = isinstance(raw_files, list) and (
-        declared_changed_files <= 0 or len(files) >= declared_changed_files
+    anti_entropy_shadow = evaluate_pr_anti_entropy_shadow(
+        files=files,
+        raw_files=pr.get("files"),
+        declared_changed_files=int(pr.get("changedFiles") or pr.get("changed_files") or 0),
+        pr_additions=pr.get("additions"),
+        pr_deletions=pr.get("deletions"),
+        in_flight_overlaps=overlap_rows,
+        escalation_texts=escalation_texts,
+        overlap_observation_status=overlap_observation_status,
     )
-    if files_inventory_complete:
-        anti_entropy_shadow = evaluate_anti_entropy_shadow({
-            "files": shadow_files,
-            "in_flight_overlaps": overlap_rows,
-            "escalation_texts": escalation_texts,
-            "overlap_observation_status": overlap_observation_status,
-        })
-    else:
-        # A failed PR detail read leaves no file inventory; an empty-shadow CLEAN
-        # verdict would falsely claim measurement of the changed files.
-        anti_entropy_shadow = unavailable_anti_entropy_shadow(
-            "file_inventory_incomplete"
-        )
     if overlap_rows:
         peer_nums = ", ".join(f"#{row.get('number')}" for row in overlap_rows[:5])
         risk_notes.append(
