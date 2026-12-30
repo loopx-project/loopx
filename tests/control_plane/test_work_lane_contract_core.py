@@ -206,6 +206,36 @@ def test_due_monitor_preempts_lower_priority_advancement() -> None:
     assert guard["recommended_action"] == "[P0] Monitor one overdue dependency."
 
 
+@pytest.mark.parametrize("watch_only", [False, True])
+def test_expiry_cannot_redirect_a_poll_to_a_future_monitor(monkeypatch, watch_only):
+    start = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    expires = start + timedelta(seconds=1)
+    due = start + timedelta(hours=1)
+    monitor = dict(_monitor_and_advancement()[0], claimed_by="agent-a", watch_only=watch_only,
+                   last_checked_at="2029-12-01T00:00:00Z")
+    items = [
+        dict(monitor, todo_id="todo_old", target_key="job:old", expires_at=expires.isoformat()),
+        dict(monitor, index=2, todo_id="todo_later", target_key="job:later", next_due_at=due.isoformat()),
+    ]
+
+    def guard(selected, observed):
+        monkeypatch.setattr(quota_selection, "now_utc", lambda: selected)
+        monkeypatch.setattr(monitor_todo, "now_utc", lambda: observed)
+        payload = quota_status_payload(
+            goal_id=GOAL_ID, status="active", agent_todo_items=items, next_action="Observe job results",
+            recommended_action="Observe job results", coordination={"registered_agents": ["agent-a"]},
+        )
+        return build_quota_should_run(payload, goal_id=GOAL_ID, agent_id="agent-a", turn_instance_id="expiry")
+
+    assert guard(start, start)["external_evidence_observation"]["monitor_handle"]["target_key"] == "job:old"
+    expired = guard(start, expires)
+    assert "external_evidence_observation" not in expired
+    assert expired["should_run"] is False
+    assert expired["work_lane_contract"]["must_attempt_work"] is False
+    assert expired["effective_action"] == "monitor_quiet_skip"
+    assert guard(due, due)["external_evidence_observation"]["monitor_handle"]["target_key"] == "job:later"
+
+
 @pytest.mark.parametrize("boundary", [
     {"action_kind": "private_monitor"},
     {"result_hash": "private_boundary_no_authorized_read"},
