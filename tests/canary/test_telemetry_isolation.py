@@ -152,7 +152,8 @@ def test_smokes_isolate_routes_and_home_in_serial_and_parallel(tmp_path, monkeyp
     examples = tmp_path / "examples"
     examples.mkdir()
     (examples / "environment.py").write_text(
-        "import json,os,pathlib\n"
+        "import importlib.util,json,os,pathlib\n"
+        "assert importlib.util.find_spec('stale_smoke_helper') is None, 'caller import leaked'\n"
         "home=pathlib.Path.home(); assert not (home/'previous-smoke').exists()\n"
         "(home/'previous-smoke').write_text('synthetic')\n"
         "print(json.dumps({**{k:os.environ.get(k) for k in "
@@ -163,6 +164,8 @@ def test_smokes_isolate_routes_and_home_in_serial_and_parallel(tmp_path, monkeyp
     )
     owner_home = tmp_path / "owner-home"
     owner_home.mkdir()
+    (owner_home / "stale_smoke_helper.py").write_text("ready = True\n", encoding="utf-8")
+    monkeypatch.setenv("PYTHONPATH", str(owner_home))
     marker = owner_home / "previous-smoke"
     marker.write_text("owner data")
     monkeypatch.setattr(runner, "REPO_ROOT", tmp_path)
@@ -186,6 +189,7 @@ def test_smokes_isolate_routes_and_home_in_serial_and_parallel(tmp_path, monkeyp
         assert value["LOOPX_REGISTRY"] is value["LOOPX_RUNTIME_ROOT"] is None
         assert value["path_digest"] == __import__("hashlib").sha256(__import__("os").environ["PATH"].encode()).hexdigest()
         assert not Path(value["HOME"]).exists()
+    assert os.environ["PYTHONPATH"] == str(owner_home)
     assert marker.read_text() == "owner data"
 
 
