@@ -2081,11 +2081,33 @@ available, with the following durable procedure:
    Distinguish released behavior, experimental capabilities, simulated examples,
    and failed or unavailable validation. A candidate draft must remain labeled
    as such until the release and its artifacts are verified.
-3. Include legible screenshots of the actual released interface with public-safe
-   data. Label isolated demo data and any annotations; retain capture provenance
-   privately. Place concise explanations beside the relevant images and inspect
-   mobile readability. Do not fabricate UI, expose private workspaces, or use
-   an older screenshot as evidence of changed behavior.
+3. Keep legible captures of the released interface using public-safe data.
+   **Select illustrations from merged PR descriptions** during the same pass
+   over the guide's cumulative range. Include the PR body with the existing
+   merge metadata. Reuse that inventory across drafts. For example, given
+   a `GUIDE_PRS` file containing a private JSON array of verified PRs, shortlist
+   descriptions offline. Inspect matches manually since markup alone can
+   include badges and miss linked galleries.
+
+   ```sh
+   jq -r '.[] | select(.mergedAt and .mergeCommit.oid)
+     | select((.body // "") | test("!\\[|<img|<picture|user-attachments/"; "i"))
+     | [.number, .mergeCommit.oid, .title] | @tsv' "$GUIDE_PRS"
+   ```
+
+   - Choose screenshots of the change in use that help readers decide.
+     Prefer a populated screen, a clear action, or a useful comparison such
+     as queued versus inserted into this turn. Put each beside its step with
+     the visible label, what to do next and a link to the PR.
+   - Inspect the original for private content. Verify controls and behavior
+     on the target build. Do not fabricate UI, expose private workspaces, or use
+     an older screenshot as evidence of changed behavior. Skip mockups and
+     redundant variants.
+     If none fit, use fresh release captures and record the reason privately.
+   - Embed the image in Feishu. Label review examples separately from release
+     captures and identify demo data or annotations. Keep the source asset,
+     PR, capture revision when known, digest and target check in the private
+     checkpoint. Review images cannot certify the shipped build.
 4. Teach the minimum upgrade and readback commands, compatibility or migration
    behavior, and each highlighted optional capability's activation, validation,
    disable or rollback path, and authority/privacy boundary. Link canonical
@@ -2097,7 +2119,10 @@ available, with the following durable procedure:
    changes and retain their actual capture version.
 5. Create one document under the verified personal user identity, then repair
    that document in place if content or media fails. Read back its ownership,
-   title, text, image blocks, and rendered presentation before declaring success.
+   title, text, image blocks and rendered presentation. Match downloaded images
+   to the selected originals, then inspect captions, order and legibility at
+   phone width. Repair missing,
+   swapped or unreadable images before declaring success.
    Add the verified guide URL to the final GitHub release body in both languages,
    and repeat the existing remote-body validation after that update.
 
