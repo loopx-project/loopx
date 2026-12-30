@@ -40,6 +40,42 @@ def run():
         (root / "paused").write_text(boundary)
         os.kill(os.getpid(), signal.SIGSTOP)
 
+    if boundary in {"spend_native_prepared", "spend_native_indexed"}:
+        # Only the disposable CLI owns this stdio writer. Crash at the
+        # receipt rename on either side of the business index append.
+        hook = root / "crash.mjs"
+        hook.write_text("""
+import fs from "node:fs/promises";
+import {syncBuiltinESMExports} from "node:module";
+const rename = fs.rename;
+fs.rename = async (from, to) => {
+  const receipt = to.includes("/.transactions/quota-spend/") && to.endsWith(".json");
+  const status = receipt ? JSON.parse(await fs.readFile(from, "utf8")).status : null;
+  const prepared = process.env.FAULT_BOUNDARY === "spend_native_prepared";
+  if (prepared || status !== "committed") await rename(from, to);
+  if (status === (prepared ? "prepared" : "committed")) {
+    await fs.writeFile(process.env.FAULT_ROOT + "/native-cut", to);
+    process.kill(process.pid, "SIGKILL");
+  }
+};
+syncBuiltinESMExports();
+""")
+        os.environ.update(LOOPX_EFFECT_RUNTIME_TRANSPORT="stdio", NODE_OPTIONS=f"--import={hook.as_uri()}")
+
+        from loopx.control_plane.runtime.stdio_transport import EffectRuntimeStdio
+
+        exchange = EffectRuntimeStdio.exchange
+
+        def stop_on_crash(pipe, *args, **kwargs):
+            try:
+                return exchange(pipe, *args, **kwargs)
+            except EOFError:
+                if (root / "native-cut").exists():
+                    pause()  # No automatic transport retry before the parent dies.
+                raise
+
+        EffectRuntimeStdio.exchange = stop_on_crash
+
     def observe_provider(provider, step):
         def observed(*args, **kwargs):
             if kwargs.get("dry_run") or kwargs.get("execute") is False:

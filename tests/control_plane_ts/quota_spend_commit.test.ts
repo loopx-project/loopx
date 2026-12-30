@@ -261,6 +261,32 @@ test("lease and spend replay identities survive a host locale change", () => {
   assert.equal(digest("cs_CZ.UTF-8"), baseline);
 });
 
+test("read-time decision envelopes do not change debit identity", async (t) => {
+  const root = await tempRuntime(t);
+  const observed = (at: string) => preview({
+    before: decision(0, { projection_envelope: { observed_at: at } }),
+    after: decision(1, { projection_envelope: { served_at: at } }),
+  });
+  const original = await evaluateQuotaSpendCommit(request(root, {
+    preview: observed("2026-08-25T12:00:00Z"),
+  }));
+  assert.equal(original.status, "written");
+  const later = observed("2026-08-25T12:01:00Z");
+  const retry = await evaluateQuotaSpendCommit(request(root, { preview: later }));
+  assert.equal(retry.status, "replayed");
+  assert.equal(retry.request_digest, original.request_digest);
+  for (const change of [
+    { source: "adapter" },
+    { preview: { ...later, slots: 2, after: decision(2) }, after: decision(2) },
+    { preview: { ...later, before: decision(0, { checkpoint_required: true }) } },
+    { preview: { ...later, after: decision(1, { allowed_slots: 10 }) } },
+  ]) {
+    const refused = await evaluateQuotaSpendCommit(request(root, { preview: later, ...change }));
+    assert.equal(refused.reason_code, "effect_id_conflict");
+  }
+  assert.equal((await readFile(String(original.payload.index_path), "utf8")).trim().split("\n").length, 1);
+});
+
 test("a pre-upgrade Czech receipt replays only the original spend", async (t) => {
   const runtime = await tempRuntime(t);
   const spend = new URL("../../loopx/control_plane/quota/spend_commit.ts", import.meta.url);
@@ -1963,6 +1989,26 @@ test("verify_committed fails closed on absent, prepared-only, incomplete, or con
   const preparedOnly = await evaluateQuotaSpendCommit({ ...params, operation: "verify_committed" });
   assert.equal(preparedOnly.status, "preview");
   assert.equal(preparedOnly.payload.replay_found, false);
+
+  // The marker alone cannot confirm transport success. The independently
+  // indexed debit can still prove its exact terms without promoting it.
+  const replay = (slots = 1, source = "heartbeat") => evaluateQuotaSpendCommit({
+    ...replayRequest(runtimeRoot, receiptObj.effect_id),
+    read_only: true,
+    spend_request: { slots, source },
+  });
+  assert.equal((await replay()).status, "replayed");
+  assert.equal((await replay(2)).status, "conflict");
+  assert.equal((await replay(1, "adapter")).status, "conflict");
+  assert.equal(await readFile(receiptPath, "utf8"), JSON.stringify(receiptObj));
+  assert.deepEqual((await readFile(indexPath, "utf8")).trim().split("\n"), beforeLines);
+  await unlink(mdPath);
+  assert.equal((await replay()).status, "conflict");
+  await writeFile(mdPath, savedMd, "utf8");
+  await writeFile(String(written.payload.json_path), "{}", "utf8");
+  assert.equal((await replay()).status, "conflict");
+  await unlink(indexPath);
+  assert.equal((await replay()).payload.replay_found, false);
 });
 
 test("stale CAS digest returns index_digest_conflict before malformed_run_index on partial trailing row", async (t) => {
