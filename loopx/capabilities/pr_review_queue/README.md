@@ -1669,3 +1669,25 @@ their existing contracts; the native file reader writes no provider.
 [#5944 判断对照](experiences/pr-5944-review-frame.md)是第一条案例。
 历史 verdict 不进入检索，packet 投递不证明采用或效用。关闭路径、选工和评审权限
 仍遵循现有合同；内置文件 reader 不写 provider。
+
+## Assign open PR lanes
+
+For a split review team, configure the complete assignment in one operation.
+Order still controls traversal within a lane.
+
+```sh
+loopx configure-goal --goal-id example \
+  --pr-review-agent-lane router=fast_lane \
+  --pr-review-agent-lane auditor=slow_lane --execute
+```
+
+Unassigned reviewers see both lanes. Use `--clear-pr-review-agent-lanes` to
+restore that behavior for everyone. The assignment applies before queue limits
+and autonomous selection, including open rows in an all-state scan.
+Direct exact-head inspections and post-merge audits stay independent.
+
+Hard redlines go directly to the slow queue. For a risk discovered during
+review, one trusted PR conversation comment containing a standalone
+`Review-Escalation: gpt` line keeps the PR in that queue across pushes while
+the marker remains. It never counts as a verdict. Formal review evidence stays
+bound to the reviewed commit. Recheck the new head after every push.

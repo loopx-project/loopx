@@ -177,7 +177,7 @@ def test_pr_list_keeps_nested_details_in_bounded_per_pr_reads(monkeypatch) -> No
     assert sorted(args[2] for args in detail_calls) == ["1", "2"]
     assert all(
         args[args.index("--json") + 1]
-        == "headRefOid,baseRefOid,body,files,reviewDecision,mergeStateStatus,mergeable,createdAt,commits,reviews,statusCheckRollup"
+        == "headRefOid,baseRefOid,body,files,reviewDecision,mergeStateStatus,mergeable,createdAt,commits,reviews,statusCheckRollup,comments"
         for args in detail_calls
     )
     assert rows[0]["body"] == "Body for PR 1"
@@ -880,6 +880,7 @@ def _merge_ready_pr(
     author_fallback: bool = False,
 ) -> dict[str, object]:
     return {
+        "comments": [],
         "number": 4110,
         "title": "Fix persisted lease validation",
         "url": "https://github.com/owner/repo/pull/4110",
@@ -2910,3 +2911,23 @@ def test_authorization_routes_only_current_invocation_and_never_repairs_evidence
     assert decide("no")["next_action"] == "follow_repository_policy"
     pr["isDraft"] = True
     assert decide("yes")["next_action"] == "resolve_blockers"
+
+
+def test_read_open_handoff_from_github_details_without_reusing_review_evidence(monkeypatch):
+    def github(args, *, cwd=None):
+        data = _fake_run_gh_json(args, cwd=cwd)
+        if args[:2] == ["pr", "view"]:
+            assert "comments" in args[args.index("--json") + 1].split(",")
+            data["comments"] = [{"author": {"login": "router"}, "authorAssociation": "MEMBER",
+                                 "body": "Review-Escalation: gpt\nHead: " + "f" * 40}]
+        return data
+
+    monkeypatch.setattr(pr_review_module, "_run_gh_json", github)
+    scan = pr_review_module.scan_github_pull_requests(repo="owner/repo", limit=10, state_filter="open")
+    packet = pr_review_module.build_pr_review_packet(pull_requests=scan["pull_requests"], repository="owner/repo",
+        source="github_cli", reviewer_login="router", limit=10, wait_for_ci=False)
+    assert len(packet["pull_requests"]) == 2
+    for row in packet["pull_requests"]:
+        assert row["risk_lane"]["explicit_escalation"] == "gpt"
+        assert row["head_oid"] in {HEAD_1, HEAD_2}
+        assert row["review_action_kind"] == "review_pull_request_exact_head"
