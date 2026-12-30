@@ -475,7 +475,8 @@ def _release_tip(repo: str, branch: str) -> str | None:
 
 
 def release_branch(root: Path, identity: ReleaseIdentity, repo: str, *,
-                   freeze: str | None = None, tagged: bool = False) -> dict[str, object]:
+                   freeze: str | None = None, tagged: bool = False,
+                   fix_head: str | None = None) -> dict[str, object]:
     """Pin once, then check the selected source without advancing any existing ref."""
     branch = f"heads/codex/release-{identity.tag}"
     ref = f"refs/{branch}"
@@ -493,6 +494,8 @@ def release_branch(root: Path, identity: ReleaseIdentity, repo: str, *,
         return sha
 
     head = git("rev-parse", "HEAD")
+    if fix_head is not None and (freeze is not None or tagged):
+        raise ReleaseArtifactError("a fix preview cannot freeze or qualify a release")
     if freeze is not None and freeze != head:
         raise ReleaseArtifactError("freeze requires the full checked-out commit")
     main = remote_commit("main")
@@ -510,7 +513,13 @@ def release_branch(root: Path, identity: ReleaseIdentity, repo: str, *,
         # Create only. A concurrent creator wins. Read back before retrying a failed push.
         gh("api", "--method", "POST", f"repos/{repo}/git/refs", "-f", f"ref={ref}", "-f", f"sha={head}")
         selected = tip()
-    if selected != head:
+    if fix_head is not None:
+        parents = git("show", "-s", "--format=%P", head).split()
+        if not selected or parents != [selected, fix_head] or git("status", "--porcelain"):
+            raise ReleaseArtifactError("expected clean merge preview of current release tip and exact PR head")
+        if git("merge-tree", "--write-tree", selected, fix_head) != git("rev-parse", "HEAD^{tree}"):
+            raise ReleaseArtifactError("fix preview differs from the proposed merge")
+    elif selected != head:
         if selected is None:
             raise ReleaseArtifactError(f"{ref} must point to a frozen commit. Check access and initial freeze.")
         raise ReleaseArtifactError(
@@ -531,7 +540,8 @@ def release_branch(root: Path, identity: ReleaseIdentity, repo: str, *,
                                 cwd=root, capture_output=True, text=True)
         if result.returncode or result.stdout.strip() != tree:
             raise ReleaseArtifactError(f"missing or conflicting release fix {fix} on main {main}")
-    return {"ref": ref, "candidate": head, "main": main, "equivalent_fixes": equivalents}
+    return {"ref": ref, "candidate": head, "main": main, "equivalent_fixes": equivalents,
+            **({"release_base": selected, "fix_head": fix_head} if fix_head is not None else {})}
 
 
 def verify_publication_run(repo: str, run_id: str, tag: str, commit: str) -> None:
@@ -724,6 +734,9 @@ def build_parser() -> argparse.ArgumentParser:
     verify = subparsers.add_parser("verify-branch", help="verify candidate and main synchronization without a push")
     verify.add_argument("--repo", required=True)
     verify.add_argument("--tagged", action="store_true")
+    fix = subparsers.add_parser("verify-fix", help="check a release PR merge preview against main before merging")
+    fix.add_argument("--repo", required=True)
+    fix.add_argument("--head", dest="fix_head", required=True, help="full reviewed PR head commit")
     validate = subparsers.add_parser("validate-tag", help="validate a release tag")
     validate.add_argument("tag")
 
@@ -792,9 +805,10 @@ def main(argv: list[str] | None = None) -> int:
             if selected is None:
                 raise ReleaseArtifactError(f"Missing refs/{branch}. Check access and initial freeze.")
             print(selected)
-        elif args.command in ("freeze-branch", "verify-branch"):
+        elif args.command in ("freeze-branch", "verify-branch", "verify-fix"):
             print(json.dumps(release_branch(args.project_root, identity, args.repo,
                                             freeze=getattr(args, "commit", None),
+                                            fix_head=getattr(args, "fix_head", None),
                                             tagged=getattr(args, "tagged", False))))
         elif args.command == "validate-tag":
             if args.tag != identity.tag:

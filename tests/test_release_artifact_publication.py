@@ -959,6 +959,17 @@ def test_release_branch_freezes_once_and_checks_each_backport(tmp_path):
         fix = commit("source", "fixed")
         with pytest.raises(owner.ReleaseArtifactError, match="must point"):
             check(freeze=fix)
+        # The release tip still points at base. Test the exact merge preview
+        # while the two PRs are open, without mutating either remote branch.
+        git("switch", "-qc", "preview", base)
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+            "-c", "commit.gpgsign=false", "merge", "--no-ff", "-qm", "test merge", fix)
+        preview = git("rev-parse", "HEAD")
+        with pytest.raises(owner.ReleaseArtifactError, match="missing or conflicting"):
+            check(fix_head=fix)
+        with pytest.raises(owner.ReleaseArtifactError, match="must point"):
+            check()
+        git("switch", "-q", "release")
         remote[ref] = fix
         with pytest.raises(owner.ReleaseArtifactError, match="missing or conflicting"):
             check()
@@ -969,6 +980,19 @@ def test_release_branch_freezes_once_and_checks_each_backport(tmp_path):
             check()
         git("switch", "-q", "main")
         main = commit("source", "fixed")
+        git("switch", "-q", "release")
+        git("switch", "-q", "preview")
+        with pytest.raises(owner.ReleaseArtifactError, match="preview"):
+            check(fix_head=fix)  # remote release tip advanced
+        remote[ref] = base
+        with pytest.raises(owner.ReleaseArtifactError, match="preview"):
+            check(fix_head=main)
+        assert check(fix_head=fix) == {
+            "ref": ref, "candidate": preview, "main": main, "equivalent_fixes": [fix, preview],
+            "release_base": base, "fix_head": fix,
+        }
+        assert remote[ref] == base
+        remote[ref] = fix
         git("switch", "-q", "release")
         assert check() == {"ref": ref, "candidate": fix, "main": main, "equivalent_fixes": [fix]}
         with pytest.raises(owner.ReleaseArtifactError, match="branch differ"):
