@@ -159,6 +159,9 @@ if fault == "move":
         git("commit", "--quiet", "-m", "synthetic release source")
         return git("rev-parse", "HEAD")
 
+    (core / "tests").mkdir()
+    case = core / "tests/test_example.py"
+    case.write_text("def test_example(): pass")
     seal(core)
     pin = seal(pack)
 
@@ -167,7 +170,7 @@ if fault == "move":
 
     def run(
         revision: str | None, success: bool, *, attempts: int = 0, logs: Path | None = None,
-        resume: bool | None = None, expected: list[str] | None = None,
+        resume: bool | None = None, expected: list[str] | None = None, retained: bytes | None = None,
     ) -> None:
         invocations.unlink(missing_ok=True)
         outcome = subprocess.run([
@@ -189,7 +192,10 @@ if fault == "move":
         assert receipt.is_file() is success
         if success:
             value = json.loads(receipt.read_text(encoding="utf-8"))
-            assert value["source"] == collect_release_source_identity(core)
+            if retained is not None:
+                assert receipt.read_bytes() == retained
+            else:
+                assert value["source"] == collect_release_source_identity(core)
             assert value["summary"]["pinned_tree_sha"] == revision
             assert str(tmp_path) not in json.dumps(value)
             assert len(value["summary"]["packs"]) == 3
@@ -250,6 +256,13 @@ if fault == "move":
     checkpoint(0).write_text(json.dumps(entry), encoding="utf-8")
     checkpoint(2).write_text("{", encoding="utf-8")
     run(pin, True, resume=True, expected=packs[::2])
+    retained = (output / "receipt-verify-tree.json").read_bytes()
+    case.write_text("def test_example(): assert True")
+    seal(core)
+    run(pin, True, expected=[], retained=retained)
+    # A missing checkpoint cannot be replaced by a pack from another commit.
+    checkpoint(1).unlink()
+    run(pin, True)
     (core / "new-source").touch()
     seal(core)
     run(pin, True, resume=True)
