@@ -26,7 +26,7 @@ def build_merge_readiness(
     item: Mapping[str, Any],
     review_threads: Mapping[str, Any],
     source: str,
-    self_merge_authorization: str = "unknown",
+    self_merge_delegation: str = "unknown",
     wait_for_ci: bool = True,
 ) -> dict[str, Any]:
     """Report readiness; explicit admin bypass can cover policy holds, not evidence."""
@@ -41,7 +41,7 @@ def build_merge_readiness(
         "material_state": material_state,
         "expected_exact_head": expected_exact_head,
         "author_owned": item.get("author_owned") is True,
-        "self_merge_authorization": self_merge_authorization,
+        "self_merge_delegation": self_merge_delegation,
     })
     bypass_eligible = decision.pop("admin_bypass_overrides_this_gate")
     return {

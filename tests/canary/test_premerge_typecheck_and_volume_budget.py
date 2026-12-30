@@ -163,7 +163,7 @@ def test_delegation_assigns_benchmark_review_only_on_a_clean_validated_head(tmp_
     def check(auth="yes", *, execute=True, paths=None):
         return build_premerge_validation_gate(
             repo_root=repo, changed_files=paths or [path], base_ref="base", execute=execute,
-            self_merge_authorization=auth, tier="quick",
+            self_merge_delegation=auth, tier="quick",
         )
 
     for other in (check("no"), check("unknown"), check(execute=False)):

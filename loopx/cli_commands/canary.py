@@ -821,7 +821,7 @@ def handle_canary_command(
             if len(authorization) != 1:
                 raise ValueError("Supply --self-merge-authorization only once")
             payload = build_premerge_validation_gate(
-                self_merge_authorization=authorization[0],
+                self_merge_delegation=authorization[0],
                 catalog_path=catalog_path,
                 changed_files=changed_files,
                 base_ref=str(getattr(args, "git_diff_base", "origin/main") or "origin/main"),

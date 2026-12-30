@@ -547,7 +547,7 @@ def handle_pr_review_command(
             if not repository:
                 raise ValueError("repository is required for merge readiness")
             payload = build_pr_merge_readiness_packet(
-                self_merge_authorization=authorization[0],
+                self_merge_delegation=authorization[0],
                 pull_request=pull_request,
                 repository=repository,
                 expected_exact_head=expected_exact_head,

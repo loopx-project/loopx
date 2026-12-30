@@ -5,7 +5,7 @@ import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {requireInteger, requireBoolean, requireJsonObject, requireNonEmptyString, requireStringLiteral} from "../runtime_decode.ts";
 
 function authorization(request: JsonObject) {
-  return requireStringLiteral(request.self_merge_authorization, ["yes", "no", "unknown"], "self_merge_authorization");
+  return requireStringLiteral(request.self_merge_delegation, ["yes", "no", "unknown"], "self_merge_delegation");
 }
 
 const policyHolds = new Set([
@@ -79,7 +79,7 @@ export function qualifyMergeReadiness(request: JsonObject): JsonObject {
     ready: blocked.length === 0, blocking_reasons: blocked,
     author_owned_commented_approval: fallback, admin_bypass_required: bypass,
     admin_bypass_overrides_this_gate: blocked.every(reason => policyHolds.has(reason)),
-    self_merge_authorization: delegated, next_action: next,
+    self_merge_delegation: delegated, next_action: next,
   };
 }
 

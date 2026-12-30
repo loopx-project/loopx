@@ -2880,13 +2880,13 @@ def test_readiness_requires_one_caller_declaration_before_remote_access(tmp_path
 
 def test_authorization_routes_only_current_invocation_and_never_repairs_evidence():
     pr = _merge_ready_pr()
-    pr["self_merge_authorization"] = "yes"
+    pr["self_merge_delegation"] = "yes"
 
     def decide(value, *, unresolved=0, head=HEAD_1):
         return merge_readiness_module.build_pr_merge_readiness_packet(
             pull_request=pr, repository="owner/repo", expected_exact_head=f"4110@{head}",
             reviewer_login="reviewer", review_threads=_complete_review_threads(unresolved),
-            source="fixture", self_merge_authorization=value,
+            source="fixture", self_merge_delegation=value,
         )
 
     yes, no, unknown = (decide(x) for x in ("yes", "no", "unknown"))

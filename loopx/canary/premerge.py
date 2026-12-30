@@ -988,11 +988,11 @@ def _gate_status(
     boundary_run: dict[str, Any] | None,
     manual_holds: list[dict[str, str]],
     self_review_head: str | None = None,
-    self_merge_authorization: str = "unknown",
+    self_merge_delegation: str = "unknown",
 ) -> dict[str, Any]:
     runs = (catalog_run, risk_profile_run, boundary_run)
     return dict(effect_runtime_result("capabilities.pr_review.premerge", {
-        "self_merge_authorization": self_merge_authorization,
+        "self_merge_delegation": self_merge_delegation,
         "execute": execute, "changed": bool(changed_files),
         "direct_failures": sum(check.get("ok") is not True for check in direct_checks),
         "run_failures": sum(isinstance(run, dict) and run.get("ok") is not True for run in runs),
@@ -1495,7 +1495,7 @@ def _review_scope(root: Path, base: str, files: list[str]) -> tuple[str, str]:
 
 def build_premerge_validation_gate(
     *,
-    self_merge_authorization: str = "unknown",
+    self_merge_delegation: str = "unknown",
     changed_files: list[str] | None = None,
     base_ref: str = "origin/main",
     tier: str = "standard",
@@ -1512,7 +1512,7 @@ def build_premerge_validation_gate(
     target_repo_root = (repo_root or REPO_ROOT).resolve()
     base_ref = (base_ref or "origin/main").strip() or "origin/main"
     files = _dedupe(list(changed_files or []))
-    scope = _review_scope(target_repo_root, base_ref, files) if execute and self_merge_authorization == "yes" else None
+    scope = _review_scope(target_repo_root, base_ref, files) if execute and self_merge_delegation == "yes" else None
     if files:
         catalog_path = resolve_canary_catalog_path(catalog_path, repo_root=target_repo_root)
     classification = dict(classify_premerge_surfaces(files, repo_root=target_repo_root))
@@ -1739,7 +1739,7 @@ def build_premerge_validation_gate(
         raise ValueError("Self-review scope changed during validation")
     gate = _gate_status(
         self_review_head=scope[0] if scope else None,
-        self_merge_authorization=self_merge_authorization,
+        self_merge_delegation=self_merge_delegation,
         execute=execute,
         changed_files=files,
         direct_checks=direct_checks,
