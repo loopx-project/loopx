@@ -28,6 +28,7 @@ const env = { ...process.env, DSH_HOME: join(temp, 'home'), DSH_AGENTS_HOME: joi
 const installedManifest = join(env.DSH_HOME, 'profiles', 'web', 'node_modules', manifest.name, 'package.json')
 let registry
 const requested = new Set()
+const searches = []
 const distTags = { latest: manifest.version }
 const searchObjects = [
   { package: { name: 'unrelated', keywords: ['dsh-plugin'], links: { repository: 'https://github.com/example/unrelated' } } },
@@ -57,6 +58,7 @@ const server = createServer((request, response) => {
     response.setHeader('Content-Type', 'application/json')
     const query = url.searchParams.get('text') ?? ''
     let objects
+    searches.push(query)
     if (query.startsWith('maintainer:')) {
       objects = maintainerSearchObjects
     } else if (delayedRepoSearchAttemptsRemaining > 0) {
@@ -90,6 +92,11 @@ function run(file, argv) {
   })
 }
 
+function verifyDiscovery() {
+  return run(process.execPath, [join(packageRoot, 'scripts', 'verify-distribution.mjs'),
+    '--tarball', tarball, '--registry', registry, '--search-timeout-ms', '0'])
+}
+
 function runDsh(argv) {
   return run(process.execPath, [dshScript, ...argv])
 }
@@ -98,7 +105,26 @@ try {
   await new Promise(resolveListen => server.listen(0, '127.0.0.1', resolveListen))
   registry = `http://127.0.0.1:${server.address().port}/`
   metadata.dist.tarball = `${registry}artifact.tgz`
-  await run(process.execPath, [join(packageRoot, 'scripts', 'verify-distribution.mjs'), '--tarball', tarball, '--registry', registry])
+  // Keep the approved bytes and latest tag fixed. Only search results change.
+  const plugin = searchObjects[2].package
+  const repo = 'https://github.com/loopx-project/loopx'
+  for (const row of [
+    { ...plugin, keywords: [] },
+    { ...plugin, links: { repository: repo + '-legacy' } },
+    { ...plugin, links: { repository: 'https://example.invalid/github.com/loopx-project/loopx' } },
+  ]) {
+    repositorySearchObjects = [{ package: row }]
+    await assert.rejects(verifyDiscovery(), /repository search does not yet select this plugin/u)
+  }
+  repositorySearchObjects = [
+    { package: { ...plugin, name: 'sibling', links: { repository: repo + '-legacy' } } },
+    { package: { ...plugin, name: 'malformed', keywords: 'dsh-plugin' } },
+    { package: { ...plugin, repository: { url: repo.toUpperCase() + '.git/' }, links: {} } },
+  ]
+  searches.length = 0
+  await verifyDiscovery()
+  assert.deepEqual(searches, ['repository:loopx-project/loopx'])
+  repositorySearchObjects = searchObjects
   requested.clear()
   // Install the unversioned name, exactly as repository discovery does.
   // DSH 0.3 preflight reads the single-token `--registry=<url>` form when it
@@ -128,8 +154,7 @@ try {
   // past rank 250; verify the maintainer: fallback finds the package too.
   repositorySearchObjects = [searchObjects[0]]
   maintainerSearchObjects = [searchObjects[2]]
-  await run(process.execPath, [join(packageRoot, 'scripts', 'verify-distribution.mjs'),
-    '--tarball', tarball, '--registry', registry, '--search-timeout-ms', '0'])
+  await verifyDiscovery()
   // Retry until the plugin itself appears even when non-plugin packages under
   // the same repository are already indexed on early search polls.
   delayedRepoSearchAttemptsRemaining = 1
@@ -151,8 +176,7 @@ try {
     '--tarball', tarball, '--registry', registry, '--search-timeout-ms', '0']), /latest must name the qualified release/u)
   distTags.latest = manifest.version
   searchObjects.unshift({ package: { name: 'other-plugin', keywords: ['dsh-plugin'], links: { repository: manifest.repository.url } } })
-  await assert.rejects(run(process.execPath, [join(packageRoot, 'scripts', 'verify-distribution.mjs'),
-    '--tarball', tarball, '--registry', registry, '--search-timeout-ms', '0']), /repository search does not yet select this plugin/u)
+  await assert.rejects(verifyDiscovery(), /repository search does not yet select this plugin/u)
   searchObjects.shift()
   const qualifiedIntegrity = metadata.dist.integrity
   metadata.dist.integrity = 'sha512-unqualified'

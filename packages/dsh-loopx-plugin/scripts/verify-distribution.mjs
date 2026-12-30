@@ -42,8 +42,11 @@ async function json(path, { allowMissing = false } = {}) {
   return response.json()
 }
 
-function repoSlug(url) {
-  return String(url ?? '').replace(/^git\+/u, '').replace(/\.git$/u, '').toLowerCase()
+function repoSlug(value) {
+  if (typeof value !== 'string') return null
+  const url = URL.parse(value.replace(/^git\+/iu, ''))
+  if (url?.host !== 'github.com') return null
+  return url.pathname.slice(1).replace(/\/$/u, '').replace(/\.git$/iu, '').toLowerCase()
 }
 
 // npm can accept a publish before the public package metadata and latest tag
@@ -74,7 +77,8 @@ assert(remote.ok, `registry tarball download failed: HTTP ${remote.status}`)
 assert.equal(`sha512-${createHash('sha512').update(Buffer.from(await remote.arrayBuffer())).digest('base64')}`,
   integrity, 'downloaded registry artifact differs from the approved tarball')
 
-const repo = new URL(manifest.repository.url.replace(/^git\+/u, '').replace(/\.git$/u, '')).pathname.slice(1)
+const repo = repoSlug(manifest.repository.url)
+assert(repo, 'expected a GitHub repository for DSH discovery')
 const maintainers = [...new Set(
   [...(published.maintainers ?? []), ...(version.maintainers ?? [])]
     .map(entry => (typeof entry === 'string' ? entry : entry?.name ?? entry?.username))
@@ -82,26 +86,21 @@ const maintainers = [...new Set(
 )].slice(0, 5)
 const searchQueries = [`repository:${repo}`, ...maintainers.map(name => `maintainer:${name}`)]
 
-async function searchRepositoryCandidates() {
-  const merged = []
+async function discoverPluginName() {
   const seen = new Set()
   for (const query of searchQueries) {
     const search = await json(`-/v1/search?text=${encodeURIComponent(query)}&size=250`)
     for (const item of search.objects ?? []) {
-      const pkgName = item?.package?.name
-      if (typeof pkgName !== 'string' || seen.has(pkgName)) continue
-      seen.add(pkgName)
-      merged.push(item)
+      const pkg = item?.package
+      if (typeof pkg?.name !== 'string' || seen.has(pkg.name)) continue
+      seen.add(pkg.name)
+      if (repoSlug(pkg.repository?.url ?? pkg.links?.repository) !== repo) continue
+      // Preserve search order: an earlier plugin in this repository wins.
+      if (Array.isArray(pkg.keywords) && pkg.keywords.some(
+        keyword => typeof keyword === 'string' && keyword.toLowerCase() === 'dsh-plugin',
+      )) return pkg.name
     }
   }
-  return merged.filter(({ package: pkg }) =>
-    repoSlug(pkg.repository?.url ?? pkg.links?.repository).includes(`github.com/${repo.toLowerCase()}`))
-}
-
-function selectPluginCandidate(candidates) {
-  return candidates.find(({ package: pkg }) =>
-    pkg.keywords?.some(keyword => typeof keyword === 'string' && keyword.toLowerCase() === 'dsh-plugin'))
-    ?? candidates[0]
 }
 
 // Match the market's repository-and-keyword discovery contract while retrying
@@ -109,14 +108,12 @@ function selectPluginCandidate(candidates) {
 // packages are indexed first) and falling back to maintainer queries because
 // npm's public search API does not restrict repository: qualifiers.
 const deadline = Date.now() + searchTimeoutMs
-let candidates = await searchRepositoryCandidates()
-let selected = selectPluginCandidate(candidates)
-while (selected?.package.name !== manifest.name && Date.now() < deadline) {
+let selected = await discoverPluginName()
+while (selected !== manifest.name && Date.now() < deadline) {
   const delayMs = Math.min(searchPollMs, Math.max(0, deadline - Date.now()))
   if (delayMs > 0) await delay(delayMs)
-  candidates = await searchRepositoryCandidates()
-  selected = selectPluginCandidate(candidates)
+  selected = await discoverPluginName()
 }
-assert.equal(selected?.package.name, manifest.name,
+assert.equal(selected, manifest.name,
   'DSH Hub repository search does not yet select this plugin; publication is not marketplace-ready')
 process.stdout.write(`verified ${manifest.name}@${manifest.version}: latest, artifact integrity, repository discovery\n`)
