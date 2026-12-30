@@ -35,6 +35,7 @@ from loopx.control_plane.testing.release_commit_qualification import (  # noqa: 
     EXACT_RELEASE_CHECK_RECEIPT_SCHEMA_VERSION,
     EXPECTED_RESULT_SCHEMA_BY_QUALIFICATION,
     collect_release_source_identity,
+    release_input_delta,
     validate_release_verify_tree,
 )
 from loopx.control_plane.testing.release_metadata import (  # noqa: E402
@@ -824,6 +825,59 @@ def run_preflight(
     return receipt
 
 
+def _ancestor_shards(
+    *, output_dir: Path, repo_root: Path, source: Mapping[str, Any], shards: int,
+    selection_fingerprint: str, python_bin: Path, tool_path: str, runtime_stopper: Any,
+) -> dict[int, tuple[dict[str, Any], str]]:
+    """Keep original provenance. Recollect once to locate affected test ordinals."""
+    reusable: dict[int, tuple[dict[str, Any], str]] = {}
+    changes: dict[str, frozenset[str] | None] = {}
+    collection = None
+    for group in range(1, shards + 1):
+        try:
+            row = read_release_json(output_dir / f"pytest-shard-{group}-process-summary.json")
+        except (OSError, ValueError):
+            continue
+        if (not isinstance(row, dict) or row.get("selection_fingerprint") != selection_fingerprint
+                or row.get("exit_code") != 0 or row.get("groups") != shards):
+            continue
+        prior = row.get("source")
+        if not isinstance(prior, dict) or prior == source:
+            continue
+        key = _canonical_sha256(prior)
+        if key not in changes:
+            changes[key] = release_input_delta(repo_root, source, prior)
+        delta = changes[key]
+        part = row.get("partition")
+        digest = row.get("partition_digest")
+        if delta is None or not isinstance(part, dict) or not isinstance(digest, str):
+            continue
+        if delta:
+            if collection is None:
+                with _PytestNamespace("lxq-collect-", keep_failed=False) as attempt:
+                    try:
+                        result = subprocess.run(
+                            [*attempt.command(python_bin), "--collect-only"], cwd=repo_root,
+                            env=_isolated_env(attempt.root, repo_root=repo_root, tool_path=tool_path),
+                            stdout=subprocess.DEVNULL, check=False,
+                        )
+                        if result.returncode:
+                            raise RuntimeError("cannot verify the release test collection")
+                        nodes = json.loads((attempt.root / "partition.json").read_bytes())
+                    finally:
+                        attempt.shutdown(runtime_stopper)
+                collection = hashlib.sha256(json.dumps(nodes).encode()).hexdigest()
+                modules = [node.partition("::")[0] for node in nodes]
+                present = set(modules)
+            if (part.get("collection_sha256") != collection or not delta <= present
+                    or part.get("size") != len(modules) or not isinstance(part.get("completed"), list)
+                    or any(type(n) is not int or not 0 <= n < len(modules) or modules[n] in delta
+                           for n in part["completed"])):
+                continue
+        reusable[group] = prior, digest
+    return reusable
+
+
 def _run_shard(
     *,
     group: int,
@@ -841,6 +895,7 @@ def _run_shard(
     keep_failed_namespaces: bool,
     runtime_stopper: Any,
     resume: bool,
+    ancestor: tuple[dict[str, Any], str] | None = None,
 ) -> tuple[dict[str, Any], bytes | None]:
     name = f"pytest-shard-{group}"
     summary_path = output_dir / f"{name}-process-summary.json"
@@ -848,10 +903,10 @@ def _run_shard(
     timing_cache = output_dir / f"{name}-durations.json"
     if resume:
         cached = _reusable_shard(
-            summary_path, xml_path, expected_source=source, group=group, groups=shards,
+            summary_path, xml_path, expected_source=ancestor[0] if ancestor else source, group=group, groups=shards,
             selection_fingerprint=selection_fingerprint,
         )
-        if cached is not None:
+        if cached is not None and (ancestor is None or cached["partition_digest"] == ancestor[1]):
             if not store_durations:
                 return cached, None
             # Only reuse measurements from this exact successful attempt.
@@ -1054,9 +1109,15 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
     if not args.only_verify_tree and not args.only_preflight:
         pytest_receipt.unlink(missing_ok=True)
     receipt_path = output_dir / "receipt-verify-tree.json"
+    previous = None
     reviewed_revision = args.verify_tree_revision or ""
     if (args.only_verify_tree or args.verify_tree_repo or args.verify_tree_revision is not None
             or args.verify_tree_diagnostics_dir):
+        if args.resume and not receipt_path.is_symlink() and receipt_path.is_file():
+            try:
+                previous = read_release_json(receipt_path)
+            except (OSError, ValueError, RecursionError):
+                pass
         # Even an omitted release pin must invalidate an older success.
         receipt_path.unlink(missing_ok=True)
         if not args.verify_tree_repo or not reviewed_revision:
@@ -1163,20 +1224,21 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
                         raise ValueError("Keep VerifyTree diagnostics outside both checkouts and release receipts")
                 except (OSError, RuntimeError):
                     raise ValueError("Cannot verify private VerifyTree diagnostics directory") from None
-            summary = run_release_verify_tree(
+            summary, retained = run_release_verify_tree(
                 core=repo_root, source=source, pack_repo=args.verify_tree_repo,
                 expected_revision=reviewed_revision, diagnostics=diagnostics,
-                output_dir=output_dir, resume=args.resume,
+                output_dir=output_dir, resume=args.resume, previous=previous,
             )
             digest = _canonical_sha256(summary)
-            issues = validate_release_verify_tree(summary, commit=source["git_commit"], digest=digest)
+            origin = retained["source"] if retained else source
+            issues = validate_release_verify_tree(summary, commit=origin["git_commit"], digest=digest)
             if issues:
                 raise ValueError("incomplete VerifyTree release evidence")
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
             return 1
         check_branch()
-        evidence = {
+        evidence = retained or {
             "schema_version": EXACT_RELEASE_CHECK_RECEIPT_SCHEMA_VERSION,
             "source": source, "status": "passed",
             "result_schema_version": EXPECTED_RESULT_SCHEMA_BY_QUALIFICATION["verify_tree"],
@@ -1229,6 +1291,11 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
                     shards, workers = previous, min(previous, workers)
                 break
     selection_fp = fingerprint(shards)
+    ancestors = _ancestor_shards(
+        output_dir=output_dir, repo_root=repo_root, source=source, shards=shards,
+        selection_fingerprint=selection_fp, python_bin=python_bin, tool_path=tool_path,
+        runtime_stopper=stopper,
+    ) if resume_shards else {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {
             pool.submit(
@@ -1247,7 +1314,7 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
                 extra_pytest_args=args.pytest_arg,
                 keep_failed_namespaces=not args.no_keep_failed_namespaces,
                 runtime_stopper=stopper,
-                resume=resume_shards,
+                resume=resume_shards, ancestor=ancestors.get(group),
             ): group
             for group in range(1, shards + 1)
         }

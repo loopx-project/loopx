@@ -819,6 +819,73 @@ def _clean_release_repo(tmp_path: Path, tests: dict[str, str]) -> Path:
     return repo
 
 
+def test_release_reuses_only_verified_unchanged_inputs(tmp_path: Path) -> None:
+    repo = _clean_release_repo(tmp_path, {"test_change.py": "def test_value(): pass\n"})
+    old = collect_release_source_identity(repo)
+    checks = _manifest(source=old)["qualifications"]
+    _git(repo, "commit", "--allow-empty", "-m", "same tree")
+    def evaluate():
+        candidate = collect_release_source_identity(repo)
+        return build_exact_release_commit_qualification(
+            {**_manifest(source=candidate), "qualifications": checks},
+            observed_source=candidate, repo_root=repo,
+        )
+
+    assert evaluate()["ready_for_release"]
+    (repo / "tests/test_change.py").write_text("def test_value(): assert True\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "test correction")
+    result = evaluate()
+    reusable = ["doubao_actual_default", "full_public", "install_upgrade_host", "verify_tree"]
+    assert result["reused_qualification_ids"] == reusable
+    assert result["decision"] == "hold_source_mismatch"
+    candidate = collect_release_source_identity(repo)
+    checks.update({k: v for k, v in _manifest(source=candidate)["qualifications"].items() if k not in reusable})
+    result = evaluate()
+    assert result["ready_for_release"]
+    assert result["qualifications"]["verify_tree"]["source"] == old
+    assert not build_exact_release_commit_qualification(
+        {**_manifest(source=candidate), "qualifications": checks}, observed_source=candidate,
+    )["ready_for_release"]
+    key = "install_upgrade_host"
+    checks[key] = {**checks[key], "status": "failed"}
+    assert not evaluate()["ready_for_release"]
+    checks[key] = {**checks[key], "status": "passed", "source": {**old, "git_tree": candidate["git_tree"]}}
+    assert not evaluate()["ready_for_release"]
+    checks[key]["source"] = old
+    (repo / "tests/conftest.py").write_text("# shared fixture\n", encoding="utf-8")
+    _git(repo, "add", "tests/conftest.py")
+    _git(repo, "commit", "-m", "shared inputs")
+    assert not evaluate()["ready_for_release"]
+
+
+def test_release_rechecks_only_affected_partitions(tmp_path: Path) -> None:
+    from scripts.qualify_release_commit import main
+
+    repo = _clean_release_repo(tmp_path, {
+        f"test_{i}.py": f"def test_{i}(): pass\n" for i in range(8)
+    })
+    out = tmp_path / "results"
+    args = ["--repo-root", str(repo), "--output-dir", str(out), "--shards", "4"]
+    def run():
+        assert main(args) == 0
+        return json.loads((out / "pytest-shards-process-summary.json").read_text())["shards"]
+
+    before = run()
+    old = collect_release_source_identity(repo)
+    (repo / "tests/test_0.py").write_text("def test_0(): assert 1\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "single test fix")
+    after = run()
+    assert len(before) == 4 and sum(row["resumed"] for row in after) == 3
+    assert all(row["source"] == old for row in after if row["resumed"])
+    assert all(row["resumed"] for row in run())
+    (repo / "tests/test_0.py").write_text("def test_0(): assert False\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "regression")
+    assert main(args) == 1
+    (repo / "tests/test_0.py").write_text("def test_renamed(): pass\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "changed collection")
+    assert not any(row["resumed"] for row in run())
+
+
 def test_full_release_checks_candidate_oar_before_starting_workers(tmp_path: Path) -> None:
     from scripts.qualify_release_commit import main
 
@@ -880,7 +947,7 @@ def test_release_repairs_run_changed_tests_until_freeze_then_resume_exact_work(
         assert json.loads(shards.read_bytes())["shards"][0]["resumed"] is reused
     _git(repo, "commit", "--allow-empty", "-m", "new candidate")
     assert main(args) == 0
-    assert not json.loads(shards.read_bytes())["shards"][0]["resumed"]
+    assert json.loads(shards.read_bytes())["shards"][0]["resumed"]
 
 
 def test_failed_change_blocks_private_packs_and_pytest_before_launch(
