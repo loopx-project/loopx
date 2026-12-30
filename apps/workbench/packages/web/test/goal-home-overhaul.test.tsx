@@ -1505,3 +1505,38 @@ for (const surface of ['direct', 'overview']) {
     } finally { globalThis.fetch = saved; }
   });
 }
+
+test('the overview keeps member records and outcomes scoped to the current Goal', async () => {
+  const contract = parseContract({ outcome_requirements: { current_lifetime: true, outcomes: [
+    { ...exportOutcome, owner_agent_id: 'editor' },
+    { ...exportOutcome, id: 'archive', owner_agent_id: 'publisher' },
+  ] } })!;
+  const screen = (goalId: string, available = true) => {
+    const current = { ...baseGoal, goalId, registeredAgents: ['editor', 'publisher'],
+      acceptance: { ...observe({ goal_id: goalId }), contract } };
+    const reader = { goal: current, tree: resolveAcceptanceTreeView(contract), agents: [],
+      onOpen() {}, onSelectConversation() {}, onNewConversation() {} };
+    const detail = { ...makeDetail(), goalId, memberDeliveries: [{ agentId: 'editor', todoId: 'review',
+      title: 'Review ' + goalId, recordedAt: ONE_HOUR_AGO, evidenceCount: 1 }] };
+    return <GoalSurfaceOverview reader={reader} detail={available ? detail : undefined}
+      data={{ goal: { ...goal, id: goalId } }}>{null}</GoalSurfaceOverview>;
+  };
+  await withView(screen('first'), async view => {
+    // Inspect rendered output so a detached component cannot hide leftover buttons.
+    const titles = () => JSON.stringify(view.toJSON()).match(/Review (first|second)/g) ?? [];
+    assert.deepEqual(titles(), ['Review first']);
+    const owner = () => view.root.findByProps({ 'data-outcome-owner': 'editor' });
+    await act(async () => owner().props.onClick());
+    assert.equal(owner().props['aria-pressed'], true);
+    await act(async () => view.update(screen('first')));
+    assert.equal(owner().props['aria-pressed'], true);
+    assert.deepEqual(titles(), ['Review first']);
+    await act(async () => view.update(screen('second')));
+    assert.equal(owner().props['aria-pressed'], false);
+    assert.deepEqual(titles(), ['Review second']);
+    await act(async () => view.update(screen('second', false)));
+    assert.deepEqual(titles(), []);
+    await act(async () => view.update(screen('first')));
+    assert.deepEqual(titles(), ['Review first']);
+  });
+});

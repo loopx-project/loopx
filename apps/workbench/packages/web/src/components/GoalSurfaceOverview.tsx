@@ -460,7 +460,7 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
     </section>
     {detail && data.goal.id === goal.goalId && <GoalMemberRecords key={goal.goalId} goal={goal} detail={detail} onOpen={onOpen} />}
     {outcomes.length > 0 && (
-      <GoalOutcomesTree key={goal.goalId}
+      <GoalOutcomesTree key={`outcomes:${goal.goalId}`}
         outcomes={outcomes}
         registeredAgents={goal.registeredAgents}
         compact
