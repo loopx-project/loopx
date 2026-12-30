@@ -716,7 +716,10 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
   checkNoSpendReceipt(blocked);
   assert.equal(history(bound).ok, false);
   assert.deepEqual(history(bound, window).value, {requires_window: true});
-  assert.deepEqual(history(direct, observed).value, {latest: [controllerRequest({operation: "receipt", execution: direct}).value], exhausted: false});
+  const firstWait = {latest: [controllerRequest({operation: "receipt", execution: direct}).value], exhausted: false};
+  assert.deepEqual(history(direct, observed).value, {...firstWait, stop_window: {recheck: true}});
+  assert.deepEqual(history(direct, {...observed, automatic: false}).value, firstWait);
+  assert.deepEqual(history(direct, {...observed, bound_todo: "another"}).value, firstWait);
   assert.equal(history(blocked).ok, false);
   assert.deepEqual(history(blocked, blockedWindow).value, {requires_window: true});
   const after = (next: JsonObject, evidence?: JsonObject) => controllerRequest({
