@@ -157,6 +157,14 @@ Paired diffs do not certify translation accuracy.
     governing task improvement, tree evolution and subtractive refactoring
     without adding a second runtime or state writer.
 
+- [Atomic Kernel Verification v0](atomic-kernel-verification-v0.md)
+  ([中文版](atomic-kernel-verification-v0.zh-CN.md))
+  - **Delivery on `main`:** Lean models and local File/SQLite cases cover
+    selected Turn interruptions and receipt repair.
+  - **Current boundary:** Compare admission, decisions, durable records and
+    independent receipts. Cross-store equivalence and complete isolation of
+    historical reads across Goal lifetimes remain open.
+
 - [Monorepo Distribution and Small-Kernel Runtime Composition v0](monorepo-distribution-split-v0.md)
   ([中文版](monorepo-distribution-split-v0.zh-CN.md))
   - **Delivery on `main`:** Source-built Core runs and recovers checked tasks.
