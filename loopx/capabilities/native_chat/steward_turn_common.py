@@ -217,6 +217,8 @@ class StewardControllerProtocol(Protocol):
     @property
     def codex_home(self) -> Path: ...
 
+    def _session_adapter_lock(self, session_id: str) -> AbstractContextManager[object]: ...
+
     def _ensure_adapter_locked(
         self,
         session: dict[str, object],
@@ -233,8 +235,9 @@ class StewardControllerProtocol(Protocol):
         turn_id: str,
         message: str,
         attachments: list[dict[str, object]],
-        adapter: ChatRuntimeAdapter,
         loopx_execution: bool,
+        adapter: ChatRuntimeAdapter | None = None,
+        prepare_adapter: Callable[[], ChatRuntimeAdapter] | None = None,
     ) -> object: ...
 
     def _fail_queue_preparation(self, session_id: str, turn_id: str, error: Exception) -> None: ...
