@@ -895,11 +895,26 @@ def test_partial_read_coverage_is_not_the_original_report_authorization(steward,
     else:
         replaced = next(row for row in registry["goals"] if row["id"] == unread)
         replaced["goal_instance_id"] = "ginst_" + "a" * 32
-    runtime.registry_path.write_text(json.dumps(registry))
+    # Count physical requests before the synthetic provider deduplicates them.
+    attempts = []
+    changed = json.dumps(registry).encode()
+    stop_after = expected["revoke_after_part"]
+
+    def send(args, *a, **kw):
+        posting = ("+messages-send" in args or "+messages-reply" in args) and "--dry-run" not in args
+        if posting:
+            attempts.append(args[args.index("--idempotency-key") + 1])
+        result = bot(args, *a, **kw)
+        if posting and len(attempts) == stop_after:
+            runtime.registry_path.write_bytes(changed)
+        return result
+
+    monkeypatch.setattr(transport, "runner", send)
+    runtime.registry_path.write_bytes(changed)
     try:
         assert reports.delivery_current(binding["binding_id"], window) is expected["during_change"]
         assert transport.steward_reports.reconcile() == expected["blocked_publications"]
-        assert bot.writes == writes and capture.read_bytes() == calls
+        assert not attempts and bot.writes == writes and capture.read_bytes() == calls
         assert not (folder / "private-delivery.json").exists()
         assert path.read_bytes() == journal
     finally:
@@ -912,12 +927,30 @@ def test_partial_read_coverage_is_not_the_original_report_authorization(steward,
     assert [(folder / name).read_bytes() for name in ["report.md", "source.json", "editorial-request.json"]] == frozen
     recovered = json.loads(path.read_text())
     assert recovered["status"] == "committed" and recovered["turn_key"] == key
+    scope = dict(runtime_root=reports.root, goal_id=actor["goal_id"], agent_id=actor["agent_id"])
+    if stop_after is not None:
+        try:
+            # Lose the grant just after a successful part. A poll while it
+            # remains revoked cannot dispatch a suffix or advance the cursor.
+            for _ in range(2):
+                assert transport.steward_reports.reconcile() == expected["blocked_publications"]
+                assert len(attempts) == len(bot.writes) - len(writes) == stop_after
+                assert read_periodic_report_publication_cursor(**scope) is None
+                assert path.read_bytes() == journal and capture.read_bytes() == calls
+        finally:
+            runtime.registry_path.write_bytes(before)
+
     assert transport.steward_reports.reconcile() == expected["publications"]
+    cursor = read_periodic_report_publication_cursor(**scope)
+    assert cursor["generation_id"] == validate_private_generation(folder)["generation_id"]
+    assert cursor["covered_until"] == window["due_at"]
     assert reports.health(binding["binding_id"])["publication_verified"]
     sent = list(bot.writes)
-    assert len(sent) > len(writes)
+    assert len(sent) - len(writes) > (stop_after or 0)
     assert transport.steward_reports.reconcile() == expected["replay_publications"]
     assert bot.writes == sent and capture.read_bytes() == calls
+    assert len(attempts) == len(set(attempts)) == len(sent) - len(writes)
+    assert read_periodic_report_publication_cursor(**scope) == cursor
 
 
 @pytest.mark.parametrize("provider", ["sqlite"])
