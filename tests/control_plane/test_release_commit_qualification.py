@@ -819,6 +819,36 @@ def _clean_release_repo(tmp_path: Path, tests: dict[str, str]) -> Path:
     return repo
 
 
+def test_full_release_checks_candidate_oar_before_starting_workers(tmp_path: Path) -> None:
+    from scripts.qualify_release_commit import main
+
+    repo = _clean_release_repo(tmp_path, {"test_ok.py": "def test_ok(): pass\n"})
+    (repo / "package.json").write_text('{"dependencies":{"@botiverse/oar":"1.2.3"}}')
+    with (repo / ".gitignore").open("a") as ignore:
+        ignore.write("node_modules/\n")
+    host = repo / "loopx/control_plane/oar/session_host_server.ts"
+    host.parent.mkdir(parents=True)
+    host.touch()
+    _git(repo, "add", "package.json", ".gitignore", str(host))
+    _git(repo, "commit", "-m", "Pin adapter")
+    out = tmp_path / "qualification"
+    args = ["--repo-root", str(repo), "--output-dir", str(out), "--shards", "1"]
+    assert main([*args, "--preflight-since", "HEAD"]) == 0
+    installed = repo / "node_modules/@botiverse/oar/package.json"
+    installed.parent.mkdir(parents=True)
+    for options in ([], ["--preflight-since", "HEAD", "--finalize"]):
+        with pytest.raises(RuntimeError, match="@botiverse/oar"):
+            main([*args, *options])
+        assert not list(out.glob("pytest-shard-*"))
+        installed.write_text('{"version":"1.2.2"}')
+    installed.write_text('{"version":"1.2.3"}')
+    assert main(args) == 0
+    installed.unlink()
+    with pytest.raises(RuntimeError, match="@botiverse/oar"):
+        main(args)
+    assert not (out / "receipt-pytest.json").exists()
+
+
 def test_release_repairs_run_changed_tests_until_freeze_then_resume_exact_work(
     tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:

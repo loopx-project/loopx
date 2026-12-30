@@ -1103,6 +1103,14 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
         if checked["candidate"] != source["git_commit"]:
             parser.error("release checkout changed during qualification")
 
+    if full_run and (repo_root / "loopx/control_plane/oar/session_host_server.ts").is_file():
+        # The tool and the product may be separate checkouts. Chat installs
+        # dashboard dependencies only, while Turn tests use the root adapter.
+        from loopx.hosts.oar_client import oar_dependency
+
+        _, error = oar_dependency(checkout=repo_root)
+        if error:
+            raise RuntimeError(error)
     check_branch()
     if args.ensure_chat_bundle or (full_run and _packages_chat_bundle(repo_root)):
         _ensure_chat_bundle(
