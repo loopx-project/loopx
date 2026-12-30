@@ -39,7 +39,7 @@ export function GoalChatCanvas({
   modelsByAgent?: Record<string, ModelOption[]>;
   onNeedModels?: (agent: string, refresh?: boolean) => void;
   token?: string;
-  goal: Pick<LoopxGoal, 'goalId' | 'title' | 'registeredAgents'>;
+  goal: Pick<LoopxGoal, 'goalId' | 'goalInstanceId' | 'title' | 'registeredAgents'>;
   directoryError?: GoalDirectoryError;
   ownerView?: boolean;
   recent: Thread | null;
@@ -91,7 +91,10 @@ export function GoalChatCanvas({
     ? busy ? 'loopx.newChat.opening' : 'loopx.newChat.retryOpen'
     : busy ? 'loopx.newChat.creating' : 'loopx.newChat.submit';
   const models = modelsByAgent?.[choice ?? ''] ?? [];
-  const key = (api.host ? 'host:' + api.host + ':' : '') + 'new:goal:' + goalId;
+  // A replacement must not restore an earlier instance's unsent text or attachments.
+  const key = (api.host ? 'host:' + api.host + ':' : '') + (goal.goalInstanceId
+    ? 'new:goal-instance:' + JSON.stringify([goalId, goal.goalInstanceId])
+    : 'new:goal:' + goalId);
   const submit: React.ComponentProps<typeof Composer>['onSend'] = async (text, images, _mentions, videos = []) => {
     const media = images.length > 0 || videos.length > 0;
     if (!canSubmit) throw new SendCancelled();

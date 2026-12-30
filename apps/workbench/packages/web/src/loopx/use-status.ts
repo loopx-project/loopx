@@ -57,12 +57,13 @@ export interface GoalDirectoryError {
 export function useGoalDialogs(read: Pick<ReturnType<typeof useLoopxStatus>, 'status' | 'failure' | 'reload'>,
   token: string | undefined, hostId: string | null, canNewChat: boolean, canRename: boolean) {
   const scope = useMemo(() => ({ token, hostId }), [token, hostId]);
-  const [target, setTarget] = useState<{ scope: typeof scope; goalId: string; title: string; rename: boolean }>();
+  const [target, setTarget] = useState<{ scope: typeof scope; goalId: string; goalInstanceId?: string; title: string; rename: boolean }>();
   const { failure, status } = read;
   const paused = failure?.kind === 'unavailable' && failure.retryable;
   const current = target && status?.goals.find(goal => goal.goalId === target.goalId);
   const keep = target && target.scope === scope && (target.rename ? canRename : canNewChat)
-    && (paused || (!failure && current && (target.rename || current.activationState === 'active')));
+    && (paused || (!failure && current && current.goalInstanceId === target.goalInstanceId
+      && (target.rename || current.activationState === 'active')));
   useEffect(() => {
     if (target && !keep) setTarget(undefined);
   }, [target, keep]);
@@ -70,14 +71,17 @@ export function useGoalDialogs(read: Pick<ReturnType<typeof useLoopxStatus>, 'st
   const openNewChat = (goalId: string) => {
     const goal = status?.goals.find(row => row.goalId === goalId);
     if (canNewChat && !failure && goal?.activationState === 'active') {
-      setTarget({ scope, goalId, title: goal.title, rename: false });
+      setTarget({ scope, goalId, goalInstanceId: goal.goalInstanceId, title: goal.title, rename: false });
     }
   };
   const openRenameGoal = canRename && !failure ? (goalId: string, title: string) => {
-    if (status?.goals.some(goal => goal.goalId === goalId)) setTarget({ scope, goalId, title, rename: true });
+    const goal = status?.goals.find(row => row.goalId === goalId);
+    if (goal) setTarget({ scope, goalId, goalInstanceId: goal.goalInstanceId, title, rename: true });
   } : undefined;
   return {
-    newChatGoal: keep && !target.rename ? current ?? { goalId: target.goalId, title: target.title } : undefined,
+    newChatGoal: keep && !target.rename ? current ?? {
+      goalId: target.goalId, goalInstanceId: target.goalInstanceId, title: target.title,
+    } : undefined,
     renameTarget: keep && target.rename ? { goalId: target.goalId, title: target.title } : undefined,
     directoryError: paused ? { failure, retry: read.reload } : undefined,
     openRenameGoal, openNewChat, closeGoalDialog: () => setTarget(previous => previous === target ? undefined : previous),
@@ -106,7 +110,8 @@ function sameDirectory(previous: LoopxStatus, next: LoopxStatus) {
     a === b || (a !== undefined && a.length === b?.length && a.every((id, i) => id === b[i]));
   return previous.goals.length === next.goals.length && previous.goals.every((goal, i) => {
     const row = next.goals[i];
-    return goal.goalId === row.goalId && goal.title === row.title && goal.status === row.status
+    return goal.goalId === row.goalId && goal.goalInstanceId === row.goalInstanceId
+      && goal.title === row.title && goal.status === row.status
       && goal.activationState === row.activationState && goal.lifecyclePhase === row.lifecyclePhase
       && sameIds(goal.agents, row.agents) && sameIds(goal.registeredAgents, row.registeredAgents);
   });
