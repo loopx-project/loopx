@@ -2106,13 +2106,13 @@ export async function readQuotaSettlement(value: unknown): Promise<JsonObject> {
         ), {matchedSpend});
       const identity = jsonObject(jsonObject(jsonObject(result.identity)?.result)?.value);
       const receipt = spendReceiptTerms(matchedSpend.receipt);
-      // Only exact readback opens its matched debit artifact. Check its
-      // identity even when the receipt is missing or omits billing terms.
-      // Snapshot readers for history and guard discovery use the bounded index.
-      const retained = matchedSpend.run !== null
-        ? await readQuotaSpendEventFromRun(join(request.runtime_root, "goals", request.goal_id, "runs"),
-          matchedSpend.run, request.goal_id)
-        : null;
+      // Only exact reads open debit artifacts. A missing rollout receipt
+      // requires checking the native transaction before certifying its terms.
+      const forReceiptRepair = spendRequest !== null && matchedSpend.receipt === null;
+      const retained = matchedSpend.run && await readQuotaSpendEventFromRun(
+        join(request.runtime_root, "goals", request.goal_id, "runs"), matchedSpend.run, request.goal_id,
+        { forReceiptRepair },
+      );
       const ledger = {slots: retained?.slots ?? undefined, source: retained?.source ?? undefined};
       // A delayed Turn confirmation must be at least as strict about durable
       // artifacts as the immediate lost-reply probe. Historical index-only
