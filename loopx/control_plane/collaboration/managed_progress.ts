@@ -7,8 +7,9 @@ import type {JsonObject} from "../runtime_decode.ts";
 import {jsonObject} from "../runtime_decode.ts";
 import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 import {
-  awaitingScheduler, beforeSpend, interruptedTurnSpend, interruptedSchedulerRead, pendingReviewWrite, recoverableWrite, unpreparedWrite,
-  matchesOriginalTask, preparedSpend, preparedWriteback, reachedSpend, reachedWriteback,
+  awaitingScheduler, beforeSpend, contendedReviewWrite, interruptedInvocation, interruptedSchedulerRead, interruptedTurnSpend,
+  matchesOriginalTask, pendingReviewWrite, preparedSpend, preparedWriteback, reachedSpend, reachedWriteback,
+  recoverableWrite, unpreparedWrite,
 } from "../turn_driver/turn_journal_effect_readback.ts";
 import {BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN} from "../content_digest.ts";
 
@@ -41,6 +42,18 @@ function spendConflict(code: unknown): boolean {
   return code === "index_digest_conflict" || code === "quota_canonical_source_changed";
 }
 
+function matchesReviewDebit(receipt: JsonObject | null, key: string, identity: JsonObject): boolean {
+  const source = jsonObject(receipt?.lineage);
+  return receipt?.turn_key === key && receipt.failed_phase === "quota_spend"
+    && receipt.settlement_effect_id === identity.effect_id && source?.replan_obligation_id === identity.replan_obligation_id
+    && source?.todo_id === "" && source.goal_id === identity.goal_id && source.agent_id === identity.agent_id;
+}
+
+function matchesSpendRefusal(refusal: JsonObject | null, ref: string): refusal is JsonObject {
+  return refusal?.kind === "quota_spend_rejected" && refusal.step_kind === "quota_spend"
+    && refusal.effect_ref === ref && spendConflict(refusal.error_code);
+}
+
 /** Chat retains the first failure. Only the latest journal can prove that
  * recovery itself hit a pre-write refusal, rather than a budget or IO failure. */
 function retryableDebit(facts: JsonObject, failure: JsonObject, inspection: JsonObject, ref: string): boolean {
@@ -51,8 +64,7 @@ function retryableDebit(facts: JsonObject, failure: JsonObject, inspection: Json
   if (last === null && failure.error_code === "index_digest_conflict" && refusal?.error_code === undefined) {
     return true; // Original index conflicts predate journalled refusal details.
   }
-  if (refusal?.kind !== "quota_spend_rejected" || refusal.step_kind !== "quota_spend"
-      || refusal.effect_ref !== ref || !spendConflict(refusal.error_code)) return false;
+  if (!matchesSpendRefusal(refusal, ref)) return false;
   if (last === null) return refusal.error_code === failure.error_code;
   const planned = jsonObject(jsonObject(last)?.planned), actual = jsonObject(jsonObject(last)?.actual);
   return planned?.action === "continue" && planned.retry_failed === true
@@ -218,21 +230,37 @@ export function recoverableProgress(
       && facts.pending_spend === true && isDeepStrictEqual(facts.spend_run, {}) && (!replan || facts.settled === false)
       ? {retry_spend: true} : null;
   }
-  if (replan && interrupted) {
+  // The original lock timeout can outlive a successful writeback. Require a
+  // finished recovery and a matching, definitive refusal before a debit retry.
+  const recoveredConflict = replan && interrupted && journal.result_kind === "quota_spend_failed";
+  if (recoveredConflict) {
+    const receipt = jsonObject(facts.journal_receipt), refusal = jsonObject(facts.spend_refusal);
+    const last = jsonObject(inspection.last_recovery);
+    const planned = jsonObject(last?.planned), actual = jsonObject(last?.actual);
+    const first = planned?.resume_from === "durable_writeback" && planned.retry_failed === false
+      && planned.reason === "resolve_prepared_effect";
+    const repeated = planned?.resume_from === "quota_spend" && planned.retry_failed === true;
+    if (!contendedReviewWrite(failure) || !interruptedInvocation(failure) || "agent_selection" in failure
+        || "host_failure" in failure || "scheduler" in failure || !isDeepStrictEqual(facts.receipt, {})
+        || receipt?.status !== "failed" || receipt.result_kind !== journal.result_kind
+        || !matchesReviewDebit(receipt, key, identity) || !rejectedSettlement(journal, inspection)
+        || inspection.replay_legal !== true || facts.attempt !== null
+        || planned?.action !== "continue" || planned.can_continue !== true || planned.reinvoke_host !== false
+        || !(first || repeated) || actual?.status !== "finished" || actual.journal_status !== "failed"
+        || actual.host_invoked !== false || !isDeepStrictEqual(actual.completed_phases, inspection.completed_phases)
+        || !matchesSpendRefusal(refusal, bound.effect_id + "#quota_spend")) return null;
+  } else if (replan && interrupted) {
     if (!interruptedDebit) {
       return currentReview && journal.result_kind === journal.host_result_kind
         && pendingReviewWrite(failure, inspection, facts, bound.effect_id) ? {retry_spend: true} : null;
     }
   } else if (replan) {
     const effects = jsonObject(failure.effects), receipt = jsonObject(facts.receipt);
-    const source = jsonObject(receipt?.lineage);
     if (!spendConflict(failure.error_code)
         || failure.result_kind !== "quota_spend_failed"
         || failure.replayed !== false || failure.quota_slot_spend_count !== 0 || effects?.host_invoked !== true
         || effects.state_written !== true || effects.quota_spent !== false || effects.scheduler_acknowledged !== false
-        || receipt?.turn_key !== key || receipt.failed_phase !== "quota_spend"
-        || receipt.settlement_effect_id !== bound.effect_id || source?.replan_obligation_id !== bound.replan_obligation_id
-        || source.todo_id !== "" || source.goal_id !== actor.goal_id || source.agent_id !== actor.agent_id) return null;
+        || !matchesReviewDebit(receipt, key, identity)) return null;
   }
 
   const schedulerRead = interruptedSchedulerRead(failure);
@@ -251,7 +279,8 @@ export function recoverableProgress(
     && (replan || journal.host_result_kind === "validated_progress" || completionDebit && journal.result_kind === failure.result_kind)
     && rejectedSettlement(journal, inspection) && inspection.replay_legal === true;
   const spendRef = bound.effect_id + "#quota_spend";
-  const debitRace = retry && journal.result_kind === "quota_spend_failed" && retryableDebit(facts, failure, inspection, spendRef);
+  const debitRace = recoveredConflict || (retry && journal.result_kind === "quota_spend_failed"
+    && retryableDebit(facts, failure, inspection, spendRef));
   const staleWrite = facts.pending_writeback === true && facts.later === undefined && (
     (interrupted && unpreparedWrite(failure, inspection, facts) && prior._automatic_continuation === true && journal.result_kind === "validated_progress"
       && journal.host_result_kind === journal.result_kind)
@@ -268,7 +297,7 @@ export function recoverableProgress(
   // Only the scheduler handoff can still be due on that original identity.
   const paidReview = replan && rejected && journal.result_kind === "replan_required" && awaitingScheduler(inspection);
   if (replan) {
-    if (!interruptedDebit && !paidReview && !(debitRace && facts.original_receipt === true)) return null;
+    if (!interruptedDebit && !paidReview && !recoveredConflict && !(debitRace && facts.original_receipt === true)) return null;
   } else if (!debitRace && !staleWrite && !repair && !paidCompletion && (journal.result_kind !== "validated_progress"
       || !(leaseFailure || prepared || schedulerRead || spendInterrupted
         || journal.status === "committed" && rejected && failure.result_kind === "quota_spend_failed"))) return null;

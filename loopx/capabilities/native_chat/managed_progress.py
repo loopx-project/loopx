@@ -557,6 +557,9 @@ def _settlement_facts(
         basis["obligation"] = obligation
         receipt = failure.get("receipt") or {}
         basis["original_receipt"] = receipt == journal.get("receipt")
+        if not receipt:
+            basis["journal_receipt"] = _fields(journal.get("receipt") or {}, "turn_key", "failed_phase",
+                                               "settlement_effect_id", "lineage", "status", "result_kind")
         basis["receipt"] = _fields(receipt, "turn_key", "failed_phase", "settlement_effect_id", "lineage")
         basis["failure"].update(_fields(failure, "effects", "replayed", "quota_slot_spend_count"))
     if post_write or repair_readback or later is not None or not lease_failure:

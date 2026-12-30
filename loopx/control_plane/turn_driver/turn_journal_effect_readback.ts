@@ -143,15 +143,20 @@ export function unpreparedWrite(result: JsonObject, inspection: JsonObject, fact
     && inspection.last_recovery === null && facts.writeback_attempt === null;
 }
 
+/** The Chat envelope describes the interruption, not the current settlement phase. */
+export function contendedReviewWrite(result: JsonObject): boolean {
+  const effects = object(result.effects), hook = turnStartHookMutation(result, true);
+  return result.error_code === "lock_acquire_timeout" && preparedWriteback(object(result.journal_observation))
+    && effects.host_invoked === null && effects.quota_spent === null && effects.scheduler_acknowledged === null
+    && hook !== null && effects.state_written === (hook ? true : null);
+}
+
 /** Both resuming the original review and considering a changed basis need the
  * same proof that the original validated result has no durable effects. */
 export function pendingReviewWrite(result: JsonObject, inspection: JsonObject, facts: JsonObject, effectId: string): boolean {
   const original = object(result.journal_observation);
   const unprepared = unpreparedWrite(result, inspection, facts);
-  const effects = object(result.effects), hook = turnStartHookMutation(result, true);
-  const contended = result.error_code === "lock_acquire_timeout" && preparedWriteback(original)
-    && preparedWriteback(inspection) && effects.host_invoked === null && effects.quota_spent === null
-    && effects.scheduler_acknowledged === null && hook !== null && effects.state_written === (hook ? true : null);
+  const contended = contendedReviewWrite(result) && preparedWriteback(inspection);
   return original.scope === "original_turn" && original.status === "observed"
     && interruptedInvocation(result) && !Object.hasOwn(result, "agent_selection")
     && !Object.hasOwn(result, "host_failure") && !Object.hasOwn(result, "scheduler") && (contended || unprepared)
