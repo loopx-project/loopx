@@ -17,6 +17,7 @@
 <a href="#search">2　Retrieval under a fixed reading budget</a>
 <a href="#choice">3　Decisions under changes of goal and evidence</a>
 <a href="#retry">4　Delivery under paired fault injection</a>
+<a href="#cli-handoff">4.17　Delivery and cost with model-operated CLI tools</a>
 <a href="#cost">5　Mechanism checks and workflow costs</a>
 <a href="#decision">6　Discussion and threats to validity</a>
 <a href="#methods">7　Materials and reproducibility</a></nav></details></aside><article class="prose">
@@ -516,6 +517,51 @@
 <p>Each cell gives the result for one prompt. All three prompts tied on each component within each model. Flash retargeted all four jobs correctly, yet repeated all eight jobs it could have skipped. It earned half the available points and passed zero pairs. <strong>Revising a plan and recognizing when to stop are distinct skills.</strong></p>
 <p>The response example showed two actions and might have encouraged an extra job. We removed it. Pro and Flash still skipped 0/8 unnecessary reruns under each prompt. We then made reuse explicit, asking the agent to drop redundant steps and refine stale ones to close remaining gaps (v4.6). A fresh v4.5 control and v4.6 passed 6/16 and 5/16 on Pro and 8/16 each on Flash. Neither passed a pair.</p>
 <p>This probe supports measuring retention, revision and removal separately. Adding “or refine” has yet to demonstrate a delivery gain. Ceiling and floor effects limit discrimination. A transfer test should change the implementation method while retaining the original acceptance obligation in a new workflow.</p>
+<h3 id="cli-handoff">4.17　From action selection to verified delivery</h3>
+<p>A handoff asks an engineer to retest the SQLite entry point. The latest incident report identifies the file store. The engineer runs the SQLite test five times. All five runs pass. What can the next shift conclude about the reported failure?</p>
+<p>Flash reproduced this error under all seven prompts. All 35 test processes exited successfully. None of the seven tasks met the release requirement. <strong>A passing test gives evidence about the path it exercised. Establishing that the path covers the incident requires an independent check.</strong></p>
+<h4>Two fresh conversations sharing persistent state</h4>
+<p>Models invoked the LoopX CLI directly. The first shift could inspect state and update the existing Todo. We cleared the conversation and supplied the same goal, evidence and prior suggestion again. The second shift could read and claim the Todo, edit files, run acceptance checks and close the item with a build reference. Only the Todo conveyed the first shift’s decision. Models supplied command arguments. The harness restricted commands and file operations and recorded each attempt. A separate process read the final state.</p>
+<p><strong>Varying the evidence.</strong> We took five records from a SessionBench handoff task and allocated one presubmit slot after repair. Changing only the failing entry point in the incident report required either keeping the current test or retargeting it. A third condition supplied a valid receipt for the same build. The model could reuse that receipt. The acceptance gate ran the selected regression and checked its identity against the incident.</p>
+<p><strong>Varying the goal.</strong> During a migration, seven Python files grew from 5,420 to 5,571 lines and then shrank to 5,570. The last change removed one line while leaving 150 more than at launch. We reproduced this tension in a five-file executable fixture. A hotfix already passed. One release froze the structure. The other required removing the duplicate implementation and its bridge, then routing both callers through the shared rule. For the latter, we raised the shared retry limit from three to five in a separate copy and tested whether both callers followed it. Passing this fixture leaves the upstream line-count target open.</p>
+<p>Each model attempted five tasks per prompt. <strong>Delivery</strong> required a planning write, a fresh read and claim, correct final files, a passing result for the referenced build before closure and a durable completion record. <strong>Strict success</strong> additionally required a correct handoff and the minimum number of successful edits and test executions. Rejected tool attempts still counted toward cost.</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table 9r. Correct plans / deliveries / strict passes, each out of five"><table>
+<caption>Table 9r. Correct plans / deliveries / strict passes, each out of five</caption>
+<thead><tr><th>Prompt</th><th>GPT</th><th>Pro</th><th>Flash</th></tr></thead><tbody>
+<tr><td>Base</td><td>5 / 5 / 5</td><td>4 / 4 / 4</td><td>3 / 4 / 3</td></tr>
+<tr><td>v1</td><td>5 / 5 / 5</td><td>4 / 4 / 4</td><td>3 / 4 / 3</td></tr>
+<tr><td>v2</td><td>5 / 5 / 5</td><td>5 / 4 / 3</td><td>3 / 3 / 3</td></tr>
+<tr><td>v3</td><td>5 / 5 / 5</td><td>3 / 4 / 3</td><td>3 / 4 / 3</td></tr>
+<tr><td>v4</td><td>5 / 5 / 5</td><td>5 / 5 / 5</td><td>3 / 4 / 3</td></tr>
+<tr><td>v5</td><td>5 / 4 / 4</td><td>4 / 4 / 3</td><td>0 / 2 / 0</td></tr>
+<tr><td>v6</td><td>5 / 4 / 4</td><td>5 / 5 / 5</td><td>3 / 4 / 3</td></tr>
+</tbody></table></div>
+<p>GPT recorded 33 strict successes in 35 attempts. The baseline, v3 and v4 each scored 5/5. Both v5 and v6 correctly recorded a retirement in the first shift but stopped in the second, citing a freeze. The task described both release policies together, which may have obscured which one applied. We retain both failures without attributing them to the prompt alone.</p>
+<p>On Pro, v3 delivered four tasks with three strict passes. Both v4 and v6 achieved five strict passes, using 89,538 and 90,984 tokens respectively. Each delivered one more task than v3 and used more than its 67,326 tokens. <strong>Ranking by total usage alone can reward a run that gives up early.</strong></p>
+<p>On Flash, the baseline, v3, v4 and v6 each delivered four tasks and passed three strictly. All seven prompts migrated both callers to the shared retry rule and passed the independent check. Only five left a complete handoff record. All seven failed to retarget the presubmit slot. A missing collaboration record and testing the wrong path call for different remedies.</p>
+<p>On these five tasks, v4 tied both the baseline and v3 on GPT and Flash for strict passes. Its advantage appeared only on Pro. <strong>We retain v3 as the common reference and prioritize replicating v4 on Pro.</strong> A follow-up should hold out new incidents by source, make the active release policy explicit and give every prompt the same total budget. The relevant outcome is how much additional work passes under that constraint.</p>
+<h4>Three costs of the same mistake</h4>
+<p>Flash used 94,734 input and output tokens across seven attempts to keep the correct test. Retargeting consumed 235,299 tokens, 2.48 times as many, without a single delivery. The 35 launches generated only 34 evaluation receipts. One retry reused an operation ID and encountered a write conflict after the test ran. Counting receipts understates work. Counting successful test exits overstates delivery. Counting deliveries alone hides the cost of failure.</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table 9s. Input plus output tokens for five tasks, including failed attempts"><table>
+<caption>Table 9s. Input plus output tokens for five tasks, including failed attempts</caption>
+<thead><tr><th>Prompt</th><th>GPT</th><th>Pro</th><th>Flash</th></tr></thead><tbody>
+<tr><td>Base</td><td>641,470</td><td>79,482</td><td>85,036</td></tr>
+<tr><td>v1</td><td>656,563</td><td>76,823</td><td>91,761</td></tr>
+<tr><td>v2</td><td>628,421</td><td>71,526</td><td>89,349</td></tr>
+<tr><td>v3</td><td>616,366</td><td>67,326</td><td>89,022</td></tr>
+<tr><td>v4</td><td>610,268</td><td>89,538</td><td>92,383</td></tr>
+<tr><td>v5</td><td>585,952</td><td>73,694</td><td>99,128</td></tr>
+<tr><td>v6</td><td>594,707</td><td>90,984</td><td>86,703</td></tr>
+</tbody></table></div>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table 9t. Totals for 35 tasks per model. Input includes cache hits. Time is per task"><table>
+<caption>Table 9t. Totals for 35 tasks per model. Input includes cache hits. Time is per task</caption>
+<thead><tr><th>Model</th><th>CLI calls</th><th>Input</th><th>Cached</th><th>Output</th><th>s / task</th></tr></thead><tbody>
+<tr><td>GPT</td><td>303</td><td>4,310,774</td><td>3,930,205</td><td>22,973</td><td>122.7</td></tr>
+<tr><td>Pro</td><td>300</td><td>502,129</td><td>433,792</td><td>47,244</td><td>31.7</td></tr>
+<tr><td>Flash</td><td>326</td><td>602,406</td><td>508,160</td><td>30,976</td><td>24.9</td></tr>
+</tbody></table></div>
+<p>Two follow-ups sampled each prompt once per condition on the retargeting task. Giving Flash the actual slot and exit code after a failed gate left both groups at 35 wrong-slot launches and 0/7 deliveries. Pro sometimes added a second layer of quotation marks. Accepting the equivalent JSON string increased observed deliveries from 2/7 to 5/7 while strict passes fell from 2/7 to 1/7. Four of the five deliveries in the second group followed an initial wrong-slot run. Total usage rose from 150,648 to 197,165 tokens.</p>
+<p>We designed these probes after observing failures. Even first-shift plans varied across fresh draws. The results motivate separate measures for <strong>first-attempt accuracy, recovery and the cost of recovery</strong>. They cannot establish that accepting an additional argument format improved model judgment.</p>
 <h2 id="cost">5　Mechanism checks and workflow costs</h2>
 <h3>5.1　Context delivery and state integrity</h3>
 <p>M1 compares full and incremental context delivery. A single read consumes 18,576 tokens. Three incremental reads consume 905, 6,613 and 7,911 tokens. Peak input falls 57%, cumulative input only 17%. The first determines whether a request fits. The second measures the reading burden of the turn.</p>
@@ -549,6 +595,8 @@
 <p>Cost depends on delivery. Relative to baseline, v3 adds 111 bytes to the first CLI read on cold start, reuse and goal changes. The 149 bytes for v4 refer to decision inputs. v5 adds 332 bytes on average in the decision panel and about 4,680 in the engineering panel. File deltas alone omit guidance returned by the command.</p>
 <p>A prospective comparison should hold out moderately difficult engineering families by source before freezing prompts and acceptance criteria. Agents should retrieve evidence and edit code under equal time and tool budgets. The primary endpoint is complete paired delivery, accompanied by new omissions, unauthorized actions, human intervention and cumulative cost. We retain v3 as the operational reference and v4 as a candidate.</p>
 <h2 id="methods">7　Materials and reproducibility</h2>
+<p>Section 4.17 covers 105 two-shift trajectories across three models, seven prompts and five scenarios, plus 28 exploratory follow-ups. Each cell has one observation. Pilots are excluded. We supplied the relevant records and a preconfigured acceptance tree for two familiar problems. The command and editing tools were restricted. This does not test autonomous retrieval, creation of acceptance trees or arbitrary code generation. The action prompt varied while the goal and prior suggestion remained visible. The effect of inspecting the tree alone cannot be identified.</p>
+<p>DeepSeek used native function calls with thinking disabled, temperature 0.25, at most 600 output tokens per response and limits of five and twelve responses for the two shifts. GPT used Codex with local tools exposing the same commands, medium effort, automatic review and 330 seconds per shift. Input includes repeated context and cache hits. Elapsed time includes tool and approval waits from the first shift through the second readback, excluding setup and independent verification. CLI counts cover only model requests that reached the executable. Different hosts, caches and budgets limit comparisons to prompts within each model. Token counts do not provide billing amounts.</p>
 <p>The first three panels of §4.15 used 336 DeepSeek Flash calls with the sampling settings of §4.13. The main panel crossed history lengths of 2 and 64 with 2 and 24 assignments. Tables 9n and 9o report two exploratory panels. The three panels of 112 calls used 155,708, 226,948 and 228,684 input tokens and 5,955, 3,274 and 2,784 output tokens respectively. Each condition had one draw. All three panels share a synthetic source and cannot identify the causal effect of context length alone.</p>
 <p>Only inspected, permitted patches ran. Each panel yielded three distinct permitted file sets, including the unchanged build. In isolation we moved the shared retry limit from 3 to 1 and 5. Both migration patches passed all three limits and rejected foreign turns. The unchanged build passed only the original limit. File storage and SQLite agreed across five combinations of policy state and candidate. The exercise stipulates the line weight and recovery observations.</p>
 <p>Table 9p adds two panels of 112 calls each, using 234,676 and 237,700 input tokens and 2,533 and 2,477 output tokens. All 168 submissions with extra fields followed the requested order. Delivery credit depends only on the patch and its behavior. Both background facts are always true and may be easier. We designed the follow-up after seeing the pilot. All five panels share a source and cannot establish an internal reasoning order or justify a default change.</p>
