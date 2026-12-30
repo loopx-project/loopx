@@ -167,14 +167,14 @@ if fault == "move":
 
     def run(
         revision: str | None, success: bool, *, attempts: int = 0, logs: Path | None = None,
-        resume: bool = False, expected: list[str] | None = None,
+        resume: bool | None = None, expected: list[str] | None = None,
     ) -> None:
         invocations.unlink(missing_ok=True)
         outcome = subprocess.run([
             sys.executable, str(ROOT / "scripts/qualify_release_commit.py"),
             "--repo-root", str(core), "--output-dir", str(output),
             "--only-verify-tree", "--verify-tree-repo", str(pack),
-            *(["--resume"] if resume else []),
+            *([] if resume is None else ["--resume" if resume else "--no-resume"]),
             *(["--verify-tree-diagnostics-dir", str(logs)] if logs else []),
             *(["--verify-tree-revision", revision] if revision is not None else []),
         ], capture_output=True, text=True,
@@ -213,11 +213,11 @@ if fault == "move":
     # Interrupt the second pack after it emitted an otherwise valid report.
     failure = tmp_path / ("fail-" + packs[1])
     failure.touch()
-    run(pin, False, resume=True, attempts=2)
+    run(pin, False, attempts=2)
     assert checkpoint(0).is_file() and not checkpoint(1).exists()
     previous = checkpoint(0).read_bytes()
     failure.unlink()
-    run(pin, True, resume=True, expected=packs[1:])
+    run(pin, True, expected=packs[1:])
     assert checkpoint(0).read_bytes() == previous
     run(pin, True, resume=True, expected=[])
     # A tooling venv must not certify dependencies of a different candidate venv.
@@ -260,12 +260,12 @@ if fault == "move":
     run(pin, True, resume=True)
     # A fresh retry may never expose a previous success after failing.
     failure.touch()
-    run(pin, False, attempts=2)
+    run(pin, False, resume=False, attempts=2)
     failure.unlink()
     run(pin, True, resume=True, expected=packs[:2])
 
     private = tmp_path / "private"
-    run(pin, True, logs=private)
+    run(pin, True, logs=private, expected=[])
     assert not list(private.iterdir())
     for unsafe in (private, output / "logs", core / "logs", pack / "logs"):
         run(pin, False, logs=unsafe)
@@ -277,7 +277,7 @@ if fault == "move":
     # Never turn whatever is checked out into the reviewed release pin.
     run(None, False)
     run("", False)
-    run(pin, True)
+    run(pin, True, expected=[])
     run("0" * 40, False)
     # A swapped pair of L3 replies still forms a valid set. Bind each one to its invocation.
     for fault, attempts in (("conflict", 1), ("swap", 2), ("interrupt", 1), ("move", 1)):

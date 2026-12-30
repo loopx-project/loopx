@@ -479,10 +479,15 @@ def shard_selection_fingerprint(
     extra_pytest_args: Sequence[str],
 ) -> str:
     """Bind resume to the worker command, search path and frozen partition inputs."""
+    from scripts.qualify_release_verify_tree import release_toolchain
+
     return _canonical_sha256(
         {
             # Keep the launch path: different virtualenvs can symlink the same interpreter.
             "python": str(python_bin),
+            "toolchain": release_toolchain(tool_path, [
+                Path(__file__), REPO_ROOT / "scripts/ci/release_pytest.py",
+            ]),
             "path": tool_path,
             "shards": shards,
             "split_algorithm": split_algorithm,
@@ -991,18 +996,22 @@ def _parser() -> argparse.ArgumentParser:
         help="Limit simultaneous pytest processes. The default respects the macOS performance-core limit "
              "even with --shards. Set both options to override it.",
     )
-    parser.add_argument("--preflight-since", type=str, default=None)
-    parser.add_argument("--only-preflight", action="store_true")
+    parser.add_argument("--preflight-since", metavar="REF",
+                        help="Run changed-path diagnostics only. Use --finalize to continue to full qualification.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--only-preflight", action="store_true")
+    mode.add_argument("--finalize", action="store_true",
+                      help="Run full qualification on the frozen candidate after any requested preflight.")
     parser.add_argument("--verify-tree-repo", type=Path,
                         help="Run the full offline release profile from this trusted, clean Git checkout.")
     parser.add_argument("--verify-tree-revision", help="Required with --verify-tree-repo. Supply the reviewed full commit SHA.")
     parser.add_argument("--verify-tree-diagnostics-dir", type=Path,
                         help="New private directory outside both checkouts and the receipt directory. "
                              "Retain only the last 64 KiB of a failed pack's output locally.")
-    parser.add_argument("--only-verify-tree", action="store_true",
+    mode.add_argument("--only-verify-tree", action="store_true",
                         help="Write only the required VerifyTree release receipt, without running pytest shards.")
-    parser.add_argument("--resume", action="store_true",
-                        help="Resume matching successful pytest shards and complete offline VerifyTree packs.")
+    parser.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True,
+                        help="Reuse verified shards and whole packs by default. --no-resume forces fresh execution.")
     parser.add_argument("--durations-path", type=Path, default=None)
     parser.add_argument("--durations-out", type=Path, default=None)
     parser.add_argument("--no-pytest-split", action="store_true")
@@ -1041,8 +1050,8 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
     # A full retry supersedes its aggregate even if preparation or preflight fails.
     # Keep individual shard evidence for validated resume and standalone checks.
     pytest_receipt = output_dir / "receipt-pytest.json"
-    full_run = not args.only_preflight and not args.only_verify_tree
-    if full_run:
+    full_run = not args.only_verify_tree and (args.preflight_since is None or args.finalize)
+    if not args.only_verify_tree and not args.only_preflight:
         pytest_receipt.unlink(missing_ok=True)
     receipt_path = output_dir / "receipt-verify-tree.json"
     reviewed_revision = args.verify_tree_revision or ""
@@ -1052,8 +1061,13 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
         receipt_path.unlink(missing_ok=True)
         if not args.verify_tree_repo or not reviewed_revision:
             parser.error("VerifyTree requires --verify-tree-repo and a reviewed --verify-tree-revision")
-    if args.verify_tree_repo and args.only_preflight:
-        parser.error("--only-preflight cannot qualify release packs")
+    if args.preflight_since is not None:
+        if not args.preflight_since.strip():
+            parser.error("--preflight-since requires a nonempty revision")
+        if args.only_verify_tree:
+            parser.error("--only-verify-tree cannot run a pytest preflight")
+        if args.verify_tree_repo and not args.finalize:
+            parser.error("Use --finalize to qualify release packs after --preflight-since")
     if args.only_preflight and not args.preflight_since:
         parser.error("--only-preflight requires --preflight-since")
     # Hashing arbitrary argv cannot freeze response files, external ini
@@ -1100,6 +1114,26 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
         post_bundle_source = _require_clean_source(repo_root)
         if post_bundle_source != source:
             raise RuntimeError("candidate source changed while ensuring chat bundle")
+    stopper = None if args.only_verify_tree else _load_runtime_stopper(repo_root)
+
+    if args.preflight_since:
+        preflight = run_preflight(
+            repo_root=repo_root,
+            output_dir=output_dir,
+            python_bin=python_bin,
+            tool_path=tool_path,
+            git_ref=args.preflight_since,
+            keep_failed_namespaces=not args.no_keep_failed_namespaces,
+            runtime_stopper=stopper,
+        )
+        if preflight["exit_code"] == 0:
+            if _require_clean_source(repo_root) != source:
+                raise RuntimeError("candidate source changed during preflight")
+            check_branch()
+        if preflight["exit_code"] != 0 or not full_run:
+            print(json.dumps({"source": source, "preflight": preflight, "diagnostic_only": True}, indent=2))
+            return int(preflight["exit_code"])
+
     (output_dir / "source-identity.json").write_text(
         json.dumps(source, indent=2) + "\n", encoding="utf-8"
     )
@@ -1147,24 +1181,6 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
         if args.only_verify_tree:
             print(json.dumps(evidence, indent=2))
             return 0
-    stopper = _load_runtime_stopper(repo_root)
-
-    if args.preflight_since:
-        preflight = run_preflight(
-            repo_root=repo_root,
-            output_dir=output_dir,
-            python_bin=python_bin,
-            tool_path=tool_path,
-            git_ref=args.preflight_since,
-            keep_failed_namespaces=not args.no_keep_failed_namespaces,
-            runtime_stopper=stopper,
-        )
-        if args.only_preflight and preflight["exit_code"] == 0:
-            check_branch()
-        if preflight["exit_code"] != 0 or args.only_preflight:
-            print(json.dumps({"source": source, "preflight": preflight}, indent=2))
-            return int(preflight["exit_code"])
-
     started = time.perf_counter()
     results: list[dict[str, Any]] = []
     measurements: dict[int, tuple[bool, bytes]] = {}
@@ -1175,14 +1191,20 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
             repo_root, args.durations_path.expanduser() if args.durations_path else None,
             store_durations=store_durations,
         )
-    selection_fp = shard_selection_fingerprint(
-        python_bin=python_bin,
-        tool_path=tool_path,
-        shards=shards,
-        split_algorithm=split_algorithm,
-        seed=seed,
-        extra_pytest_args=args.pytest_arg,
-    )
+
+    def fingerprint() -> str:
+        return shard_selection_fingerprint(
+            python_bin=python_bin,
+            tool_path=tool_path,
+            shards=shards,
+            split_algorithm=split_algorithm,
+            seed=seed,
+            extra_pytest_args=args.pytest_arg,
+        )
+
+    selection_fp = fingerprint()
+    # A different venv can symlink this executable and load different packages.
+    resume_shards = args.resume and python_bin == Path(sys.executable)
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {
             pool.submit(
@@ -1201,7 +1223,7 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
                 extra_pytest_args=args.pytest_arg,
                 keep_failed_namespaces=not args.no_keep_failed_namespaces,
                 runtime_stopper=stopper,
-                resume=args.resume,
+                resume=resume_shards,
             ): group
             for group in range(1, shards + 1)
         }
@@ -1215,11 +1237,13 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
     if final_source != source:
         raise RuntimeError("candidate source changed during qualification")
 
+    if fingerprint() != selection_fp:
+        raise RuntimeError("release tools changed during qualification")
     counts, all_ok = _reduce_shards(output_dir, results)
     if all_ok and not _complete_partition(results):
         print(
             "Pytest partition is incomplete, overlaps or disagrees with JUnit cases. "
-            "Check shard reports and rerun without --resume if collection changed.",
+            "Check shard reports and rerun with --no-resume if collection changed.",
             file=sys.stderr,
         )
         all_ok = False
