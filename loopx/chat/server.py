@@ -1002,7 +1002,7 @@ class ChatRequestHandler(
                     if turn is None:
                         self.close_connection = True
                         break
-                if time.monotonic() - heartbeat_at >= 15.0:
+                if not terminal_sent and time.monotonic() - heartbeat_at >= 15.0:
                     heartbeat = json.dumps({"kind": "heartbeat", "created_at": time.time()})
                     self.wfile.write(f"event: heartbeat\ndata: {heartbeat}\n\n".encode("utf-8"))
                     self.wfile.flush()
