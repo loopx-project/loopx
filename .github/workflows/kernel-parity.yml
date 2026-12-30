@@ -153,3 +153,8 @@ jobs:
         run: >-
           python -m pytest -q tests/control_plane/test_turn_interruption_recovery.py
           -k 'before_effect or spend_run_only or retired or revoked or normal_export'
+      - name: Verify paired measurement identity across workspaces
+        run: |
+          node regression/MeasurementParity.mjs
+          node --test --test-name-pattern="paired measurement|single-arm measurement|two-arm baseline" tests/control_plane_ts/goal_acceptance_tree_runner.test.ts
+          python -m pytest -q tests/control_plane/test_goal_acceptance_tree_cli.py -k high_jitter_baseline
