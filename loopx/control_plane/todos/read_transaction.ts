@@ -3,6 +3,7 @@ import type {JsonObject} from "../effect_program.ts";
 import {requireBoolean, requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {readCanonicalSnapshotInProcess} from "../coordination/canonical_snapshot_page.ts";
+import {evaluateTodoContractDiagnostics} from "./authoring_scope.ts";
 import {leaseIsActive} from "../work_items/task_lease_record.ts";
 import {readLocalCoordinationTodoSource} from "../coordination/local_authority_read.ts";
 import {LOCAL_COORDINATION_TODO_SNAPSHOT_PAGE_REQUEST_SCHEMA,
@@ -36,16 +37,29 @@ const canonicalSourceRows = new Set<string>([...SUMMARY_SOURCES, ...PLANNING_SOU
 
 export async function readCanonicalTodoProjection(input: JsonObject, dependencies: LocalAuthorityProviderDependencies = {}): Promise<JsonObject> {
   const source = requireJsonObject(input.source, "canonical Todo read source");
-  const contractFields: unknown = input.canonical_contract_fields;
-  if (contractFields !== undefined && (
+  const contract = input.canonical_contract === undefined ? null
+    : requireJsonObject(input.canonical_contract, "canonical Todo contract");
+  if (input.canonical_contract_fields !== undefined || (contract && (
     input.kind !== "canonical_fields" || input.query != null || input.read_pipeline !== undefined ||
     input.return_projection === true || source.include_leases === true || source.projection_readback != null ||
-    !Array.isArray(contractFields) || !contractFields.length || new Set(contractFields).size !== contractFields.length ||
-    contractFields.some(key => typeof key !== "string" || !/^[a-z][a-z0-9_]*$/.test(key))
-  )) throw new EffectRuntimeRequestError("Todo contract fields require a read-only canonical summary");
+    source.goal_ref != null || typeof contract.summary !== "boolean"
+  ))) throw new EffectRuntimeRequestError("Todo diagnostics require a read-only canonical summary");
   const observeHolds = input.kind === "query" && input.include_execution_holds === true;
   const canonical = await collectCanonicalTodoSource(observeHolds ? {...source, include_leases: true} : source, dependencies);
   if (canonical.status !== "loaded") return {schema_version: TODO_READ_RESULT, canonical};
+  let canonicalResult = canonical;
+  if (contract) {
+    // Inspect the full checked population before archive, role or display filtering.
+    // Only staged successor lookup needs row identities outside this transaction.
+    const {todos, todo_ids: _ids, ...metadata} = canonical;
+    const rows = originalRecords(todos);
+    const diagnostics = evaluateTodoContractDiagnostics(rows, contract.registered_agents);
+    canonicalResult = {...metadata, todo_contract_diagnostics: {...diagnostics, population: rows.length},
+      todo_contract_rows: contract.summary ? rows.filter(row => row.replan_obligation_id != null).map(
+        ({todo_id, role, status, archive_state, resume_when, replan_obligation_id, claimed_by}) =>
+          ({todo_id, role, status, archive_state, resume_when, replan_obligation_id, claimed_by})) : []};
+    if (!contract.summary) return {schema_version: TODO_READ_RESULT, canonical: canonicalResult};
+  }
   const todos = canonical.todos;
   const guards = canonical.goal_acceptance_work_guards ?? {};
 
@@ -87,14 +101,9 @@ export async function readCanonicalTodoProjection(input: JsonObject, dependencie
     }
   }
   if (input.query == null || projected.rejection) {
-    // Both the summary and contract facts come from the complete checked
-    // population. Only the diagnostic facts need to leave this transaction.
-    let canonicalResult = canonical, replay = {};
-    if (Array.isArray(contractFields)) {
-      const {todos: rows, todo_ids: _ids, ...metadata} = canonical;
-      canonicalResult = {...metadata, todo_contract_rows: originalRecords(rows).map(row =>
-        Object.fromEntries(contractFields.map(key => [key, Object.hasOwn(row, key) ? row[key] : null])))};
-      const {canonical_contract_fields: _contractFields, read_observed_at: _readObserved, ...replayRead} = input;
+    let replay = {};
+    if (contract) {
+      const {canonical_contract: _contract, read_observed_at: _readObserved, ...replayRead} = input;
       replay = {replay_read: replayRead};
     }
     let rolloutLogStat: ReceiptLogStat | undefined;
@@ -163,7 +172,7 @@ function validateCanonicalSource(canonical: JsonObject, expected: JsonObject): v
  * revision is a fast equality test, never a substitute for changed facts. */
 function quotaSource(witness: JsonObject) {
   const read = requireJsonObject(witness.read, "quota source read");
-  if (read.kind !== "canonical_fields" || read.query != null || read.canonical_contract_fields !== undefined) {
+  if (read.kind !== "canonical_fields" || read.query != null || read.canonical_contract !== undefined || read.canonical_contract_fields !== undefined) {
     throw new EffectRuntimeRequestError("quota source requires the original complete canonical read");
   }
   const source = requireJsonObject(read.source, "quota source");

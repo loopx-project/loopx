@@ -164,6 +164,7 @@ function todoItem(value: unknown, label: string): TodoItem {
     "status",
     "task_class",
     "archive_state",
+    "superseded_by",
     "source_section",
     "claimed_by",
     "task_repository",
@@ -599,6 +600,8 @@ function conditionFor(
       condition.target_task_class = target.task_class ?? null;
       if (target.claimed_by) condition.target_claimed_by = target.claimed_by;
     }
+    // A replacement is terminal for scheduling, but cannot prove completion.
+    if (target?.status === "done" && target.superseded_by) return {...condition, invalid_target: true};
     condition.satisfied = target?.status === "done";
     return condition;
   }
@@ -927,6 +930,13 @@ function externalWaitTodo(
   return { todoId: requestedId, todo };
 }
 
+/** New waits require outstanding work. A terminal row can also be a retirement. */
+export function todoDoneTargetRejection(dependency: JsonObject | undefined) {
+  return dependency?.status === "done"
+    ? {reason: "todo_done dependency is already complete", code: "external_wait_dependency_already_complete"}
+    : null;
+}
+
 function externalWaitDependency(
   spec: ResumeSpec,
   waitingTodoId: string,
@@ -958,12 +968,8 @@ function externalWaitDependency(
       "external_wait_monitor_condition_required",
     );
   }
-  if (spec.kind === "todo_done" && dependency.status === "done") {
-    throw new EffectRuntimeRequestError(
-      "todo_done dependency is already complete",
-      "external_wait_dependency_already_complete",
-    );
-  }
+  const retired = spec.kind === "todo_done" && todoDoneTargetRejection(dependency);
+  if (retired) throw new EffectRuntimeRequestError(retired.reason, retired.code);
   if (
     spec.kind === "monitor_changed" &&
     (dependency.status !== "open" || dependency.task_class !== "continuous_monitor")

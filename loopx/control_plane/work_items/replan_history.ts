@@ -1,5 +1,6 @@
 /** Deterministic history-to-replan policy. No IO, writes, or model authority. */
 import type { JsonObject } from "../effect_program.ts";
+import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {
   jsonObject, requireJsonObject, requireBoolean, requireNonEmptyString,
@@ -42,6 +43,7 @@ const EMPTY_MONITOR: Monitor = Object.freeze({
   key: null,
 });
 interface Run {
+  executionDelta: JsonObject | null;
   retryFacts: JsonObject;
   recordedTodo: string | null;
   agent: string | null;
@@ -90,6 +92,7 @@ interface Request {
 
 type Trigger = { run_count: number; threshold: number; agent_id: string | null } & (
   | { kind: "typed_progress_repeat"; schema_version: "typed_progress_observation_v0";
+      stall_observation?: JsonObject;
       progress_baseline: JsonObject; progress_fingerprint: string;
       latest_generated_at: string; oldest_counted_generated_at: string }
   | { kind: "periodic_review_due"; section: "run_history"; text: string; single_todo_id?: string;
@@ -167,6 +170,7 @@ function decode(value: unknown): Request {
         ? null : requireJsonObject(rawMonitor, "monitor");
       const id = jsonObject(row.settlement_identity);
       return {
+        executionDelta: jsonObject(row.execution_delta),
         recordedTodo: row.turn_id && id && id.turn_instance_id === row.turn_id && id.agent_id === row.agent_id
           && id.todo_id === row.todo_id && typeof id.todo_id === "string" ? id.todo_id : null,
         retryFacts: {todo_id: row.todo_id, blocked_retry: row.blocked_retry,
@@ -248,6 +252,43 @@ function sole(values: readonly (string | null)[]): string | null {
   const unique = new Set(values.filter((value): value is string => value !== null));
   return unique.size === 1 ? [...unique][0]! : null;
 }
+// Observe an existing repeat only. Never select a trigger, change cadence or request a gate.
+function observeRepeat(rows: readonly Run[]): JsonObject | null {
+  const latest = rows[0]!;
+  const todo = latest.recordedTodo;
+  const newest = latest.executionDelta;
+  if (!todo || !latest.agent || !newest || typeof newest.todo_revision !== "string" ||
+      !newest.todo_revision || rows.length < 2) return null;
+  let artifact = false, validation = false, unblocked = false;
+  const turns: string[] = [];
+  for (const row of rows) {
+    const delta = row.executionDelta;
+    if (!row.turn || row.agent !== latest.agent || row.recordedTodo !== todo ||
+        row.progress?.payload.work_item_id !== todo || row.monitor.target ||
+        !["bounded_delivery", "validated_progress"].includes(row.classification) ||
+        delta?.activity !== "execution" || delta.todo_revision !== newest.todo_revision ||
+        typeof delta.unblocked_count !== "number" || !Number.isSafeInteger(delta.unblocked_count) ||
+        delta.unblocked_count < 0) return null;
+    const {artifact_before: a, artifact_after: b, validation_before: c, validation_after: d} = delta;
+    if (![a, b, c, d].every(v => typeof v === "string" && BARE_SHA256_PATTERN.test(v))) return null;
+    // A change between two executions also invalidates the zero-delta hypothesis.
+    artifact ||= a !== b || b !== newest.artifact_after;
+    validation ||= c !== d || d !== newest.validation_after;
+    unblocked ||= delta.unblocked_count > 0;
+    turns.push(row.turn);
+  }
+  const wouldPause = !artifact && !validation && !unblocked;
+  return {
+    mode: "observe_only", turn_ids: turns.reverse(), would_pause: wouldPause,
+    artifact_changed: artifact, validation_changed: validation, dependencies_unblocked: unblocked,
+    decision: wouldPause ? {
+      todo_id: todo, todo_revision: newest.todo_revision, agent_id: latest.agent,
+      artifact_digest: newest.artifact_after, validation_digest: newest.validation_after,
+      recommendation: "review_next_attempt", options: ["continue", "replan", "pause"],
+    } : null,
+  };
+}
+
 function progressTrigger(runs: readonly Run[], request: Request): Trigger | null {
   const observed: (Run & { progress: Progress })[] = [];
   for (const run of distinctTurns(runs, row => row.progress !== null)) {
@@ -262,8 +303,10 @@ function progressTrigger(runs: readonly Run[], request: Request): Trigger | null
   const first = observed[0]!;
   if (!sole(observed.map(row => row.progress.fingerprint)) ||
       !["unchanged", "blocked"].includes(first.progress.result)) return null;
+  const observation = runs[0]?.progress === first.progress ? observeRepeat(observed) : null;
   return {
     kind: "typed_progress_repeat", schema_version: "typed_progress_observation_v0",
+    ...(observation ? {stall_observation: observation} : {}),
     agent_id: request.agent, run_count: request.stall, threshold: request.stall,
     progress_fingerprint: first.progress.fingerprint, progress_baseline: first.progress.payload,
     latest_generated_at: first.generatedAt, oldest_counted_generated_at: observed.at(-1)!.generatedAt,

@@ -462,10 +462,14 @@ def test_whole_status_reuses_the_contract_snapshot_and_refreshes_next_request(
     assert len(reads) == 1
     snapshot = reads[0]
     assert "todos" not in snapshot and "todo_ids" not in snapshot
-    rows = snapshot["todo_contract_rows"]
-    assert {row["todo_id"] for row in rows} == {"todo_canonical", "todo_gate"}
-    assert all("text" not in row and "decision_scope" not in row for row in rows)
-    assert next(row for row in rows if row["todo_id"] == "todo_gate")["global_gate"] is True
+    assert snapshot["todo_contract_rows"] == []
+    diagnostics = snapshot["todo_contract_diagnostics"]
+    assert diagnostics["population"] == 2
+    for invalid in (None, {**diagnostics, "population": 1}, {**diagnostics, "checked": True}):
+        with pytest.raises(local_authority.LocalCoordinationAuthorityUnavailable):
+            local_authority.validate_canonical_todo_read(
+                {**snapshot, "todo_contract_diagnostics": invalid}, goal_id=goal["id"], contract_read=True,
+            )
     queue = next(item for item in payload['attention_queue']['items'] if item['goal_id'] == goal['id'])
     assert queue['agent_todos']['items'][0]['todo_id'] == 'todo_canonical'
     assert queue['standing_decision_authority']['entries'][0]['outcome'] == 'reject'

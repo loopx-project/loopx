@@ -11,7 +11,7 @@ import {AuthorityStoreProtocolError, canonicalAuthorityObject, canonicalAuthorit
 import {CoordinationCommandReceipt} from "../coordination/command_receipt.ts";
 import {withCanonicalWriter} from "../coordination/local_authority_write.ts";
 import {openLocalAuthorityStore, localAuthorityOpenFailure} from "../coordination/local_authority_provider.ts";
-import {GOAL_ACCEPTANCE_SCHEMA, clearedGoalAcceptance, acceptanceKeys, acceptanceRequire, acceptanceTask,
+import {GoalAcceptanceRead, GOAL_ACCEPTANCE_SCHEMA, clearedGoalAcceptance, acceptanceKeys, acceptanceRequire, acceptanceTask,
   acceptanceText, acceptanceTodos, acceptanceCompletionRequirements, bindGoalAcceptanceStateOwner,
   goalAcceptanceTodoDigest, goalAcceptanceWorkDigest, normalizeAcceptanceResults,
   resolveGoalAcceptanceDocument, projectGoalAcceptance, readGoalAcceptance, readGoalAcceptanceAuthority,
@@ -652,7 +652,9 @@ export async function inspectGoalAcceptance(
     ...(state ? acceptanceTask(key, todo, state)
       : {todo_id: key, state: "unbound", criterion_ids: [], applicable: false}),
   }));
-  const contract = projectGoalAcceptance(head.head, goalId, registeredAgents);
+  const contract = new GoalAcceptanceRead(head.head, goalId).contract(registeredAgents, {
+    inspectTree: includeWorkDetails && todoId === undefined && contextAgentId === undefined,
+  });
   const context = !includeWorkDetails && contextAgentId !== undefined
     ? outcomeContextNavigation(head.head, goalId, contextAgentId, todoId ?? null, contract) : null;
   if (context && (!Array.isArray(registeredAgents) || !registeredAgents.includes(contextAgentId))) {
@@ -680,7 +682,7 @@ export async function mutateGoalAcceptanceTree(
   acceptanceKeys(
     request,
     [...REQUEST_FIELDS, "tree_operation", "document"],
-    [...LOCAL_FIELDS, "goal_ref", "source_objective"],
+    [...LOCAL_FIELDS, "goal_ref", "source_objective", "run_workspaces"],
   );
   for (const key of ["goal_id", "operation_id", "expected_provider_revision"]) {
     requireAuthorityStoreId(request[key], key);
@@ -716,7 +718,8 @@ export async function mutateGoalAcceptanceTree(
     "dry_run must be boolean",
   );
 
-  const { source_objective: _sourceObj, ...intent } = request;
+  // Local workspace locations are transport context, never receipt content.
+  const { source_objective: _sourceObj, run_workspaces, ...intent } = request;
   const command = receiptFor(intent, "tree");
   const replay = await command.receipt.read(store);
   const goalId = String(request.goal_id);
@@ -804,13 +807,11 @@ export async function mutateGoalAcceptanceTree(
       );
     }
     if (existingTree !== null && actor !== null) {
-      return source(
-        store,
-        failure(
-          "acceptance_tree_already_initialized",
-          "AcceptanceTree is already initialized for this Goal; Agents must use evolve-tree (append-only tightening) rather than re-bootstrapping.",
-        ),
-      );
+      const detail = "AcceptanceTree already exists. Inspect it first. Use evolve-tree with update_gates for an existing gate or append_gates for a new one. Replacing a configured command requires owner approval.";
+      return source(store, {
+        ...failure("acceptance_tree_already_initialized", detail),
+        error_detail: detail,
+      });
     }
     const resolvedObjective = resolveGoalObjectiveText();
     const explicitOwnerDefinition =
@@ -853,10 +854,22 @@ export async function mutateGoalAcceptanceTree(
       existingTree !== null,
       "AcceptanceTree is not initialized; run bootstrap-tree first",
     );
-    nextTree = evaluateAcceptanceTree(
-      existingTree,
-      doc as AcceptanceTreeEvaluationInput,
+    treeAuthorityRequire(
+      !Array.isArray(doc.metric_readings) || !doc.metric_readings.some(row =>
+        row !== null && typeof row === "object" && Object.hasOwn(row, "measurement_program_digest")),
+      "Only run-tree can supply a measurement program digest",
     );
+    const manual = doc as AcceptanceTreeEvaluationInput;
+    const pinnedGates = new Set(existingTree.gates.filter(g => g.validation_files).map(g => g.id));
+    const protectedMetrics = existingTree.metrics.filter(m =>
+      m.validation_files || m.prerequisite_gate_ids.some(id => pinnedGates.has(id)));
+    treeAuthorityRequire(
+      !(Array.isArray(manual.gate_results) && manual.gate_results.some(g => pinnedGates.has(g?.gate_id))) &&
+      !(Array.isArray(manual.metric_readings) && manual.metric_readings.some(r =>
+        protectedMetrics.some(m => m.id === r?.metric_id))),
+      "Use run-tree to evaluate pinned gates and metrics",
+    );
+    nextTree = evaluateAcceptanceTree(existingTree, manual);
   } else if (treeOp === "run_commit") {
     let baseTree = existingTree;
     let autoBootstrapped = false;
@@ -888,9 +901,6 @@ export async function mutateGoalAcceptanceTree(
       (Array.isArray(doc.gate_results) && doc.gate_results.length > 0) ||
       (Array.isArray(doc.metric_readings) && doc.metric_readings.length > 0) ||
       (Array.isArray(doc.external_attestations) && doc.external_attestations.length > 0);
-    nextTree = hasObservations
-      ? evaluateAcceptanceTree(baseTree, doc as AcceptanceTreeEvaluationInput)
-      : baseTree;
     executionReceipt = {
       auto_bootstrapped: autoBootstrapped,
       candidate_ref: typeof doc.candidate_ref === "string" ? doc.candidate_ref : null,
@@ -898,6 +908,29 @@ export async function mutateGoalAcceptanceTree(
       executed_metric_ids: Array.isArray(doc.executed_metric_ids) ? doc.executed_metric_ids : [],
       attested_pack_ids: Array.isArray(doc.attested_pack_ids) ? doc.attested_pack_ids : [],
     };
+    // Every fresh attempt verifies under the writer. Receipt replay above
+    // remains independent of today's workspace and its current version.
+    let evaluation = doc as AcceptanceTreeEvaluationInput;
+    if (baseTree.gates.some(g => g.validation_files) || baseTree.metrics.some(m => m.validation_files)) {
+      const roots = canonicalAuthorityObject(run_workspaces, "run workspaces");
+      const {requireRunFiles} = await import("./acceptance_tree_runner.ts");
+      const {snapshots, inputs} = await requireRunFiles(baseTree, evaluation, roots.candidate, roots.baseline);
+      if (snapshots.length) {
+        const alias = evaluation.candidate_ref;
+        treeAuthorityRequire(typeof alias === "string" && alias.trim() && alias.length <= 160 && !alias.includes("\0") &&
+          [...(evaluation.gate_results ?? []), ...(evaluation.metric_readings ?? [])]
+            .every(row => row.candidate_ref === alias), "Snapshot runs require one candidate");
+        const candidate_ref = "snapshot:" + canonicalAuthoritySha256({alias: alias.trim(), inputs});
+        evaluation = {...evaluation, candidate_ref,
+          gate_results: evaluation.gate_results?.map(row => ({...row, candidate_ref})),
+          metric_readings: evaluation.metric_readings?.map(row => ({...row, candidate_ref}))};
+        executionReceipt.snapshot_candidate_ref = candidate_ref;
+        executionReceipt.input_snapshots = snapshots;
+        executionReceipt.source_tree_digest = baseTree.digest;
+        executionReceipt.source_tree_revision = baseTree.revision;
+      }
+    }
+    nextTree = hasObservations ? evaluateAcceptanceTree(baseTree, evaluation) : baseTree;
   } else {
     treeAuthorityRequire(
       existingTree !== null,

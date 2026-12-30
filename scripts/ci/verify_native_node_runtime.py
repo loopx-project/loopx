@@ -1,5 +1,6 @@
 """Exercise the private Node wheel and installed Core outside the checkout."""
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -9,9 +10,7 @@ import tempfile
 import venv
 
 
-def verify(dist: Path, arch: str, root: Path) -> None:
-    core, = dist.glob("loopx_core-*.whl")
-    source, = dist.glob("loopx_node_runtime-*.tar.gz")
+def verify(dist: Path, arch: str, root: Path, *, candidate: bool) -> None:
     venv.create(root / "env", with_pip=True)
     windows = os.name == "nt"
     scripts = root / "env" / ("Scripts" if windows else "bin")
@@ -19,11 +18,30 @@ def verify(dist: Path, arch: str, root: Path) -> None:
     cli = scripts / ("loopx.exe" if windows else "loopx")
     pip = [python, "-I", "-m", "pip", "--no-cache-dir"]
     wheels = root / "wheels"
-    subprocess.run([*pip, "wheel", "--wheel-dir", wheels, source, core], cwd=root, check=True)
-    runtime, = wheels.glob("loopx_node_runtime-*.whl")
-    print(f"{runtime.name}: {runtime.stat().st_size} bytes", flush=True)
-    subprocess.run([*pip, "install", "--no-index", "--find-links", wheels, core, runtime],
-                   cwd=root, check=True)
+    report = root / "install.json"
+    requirement = "loopx-core[runtime]"
+    if candidate:
+        commit = (dist.parent / "SOURCE_COMMIT").read_text().strip()
+        assert commit == subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        release = [sys.executable, "-I", "scripts/release_artifacts.py"]
+        inventory = ["--dist-dir", dist, "--checksum-file", dist.parent / "SHA256SUMS"]
+        subprocess.run([*release, "verify-checksums", "--split", *inventory], check=True)
+        tag = subprocess.check_output([*release, "expected-tag"], text=True).strip()
+        requirement += "==" + tag.removeprefix("v")
+        # Only third-party dependencies may come from the index.
+        subprocess.run([*pip, "download", "--only-binary=:all:", "--no-deps", "--dest", wheels,
+                        "packaging>=25", "tzdata"], cwd=root, check=True)
+    else:
+        core, = dist.glob("loopx_core-*.whl")
+        source, = dist.glob("loopx_node_runtime-*.tar.gz")
+        subprocess.run([*pip, "wheel", "--wheel-dir", wheels, source, core], cwd=root, check=True)
+        runtime, = wheels.glob("loopx_node_runtime-*.whl")
+        print(f"{runtime.name}: {runtime.stat().st_size} bytes", flush=True)
+    subprocess.run([*pip, "install", "--no-index", "--only-binary=:all:", "--find-links", wheels,
+                    "--find-links", dist, "--report", report, requirement], cwd=root, check=True)
+    if candidate:
+        subprocess.run([*release, "verify-split-install", "--core-runtime", *inventory,
+                        "--report", report], check=True)
     subprocess.run([*pip, "check"], cwd=root, check=True)
     binary = Path(subprocess.check_output(
         [python, "-I", "-m", "loopx_node_runtime"], cwd=root, text=True,
@@ -67,5 +85,10 @@ def verify(dist: Path, arch: str, root: Path) -> None:
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("dist", type=Path)
+    parser.add_argument("arch")
+    parser.add_argument("--candidate", action="store_true")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
-        verify(Path(sys.argv[1]).resolve(), sys.argv[2], Path(temp))
+        verify(args.dist.absolute(), args.arch, Path(temp), candidate=args.candidate)

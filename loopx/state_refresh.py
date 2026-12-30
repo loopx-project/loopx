@@ -719,6 +719,11 @@ def refresh_state_run(
         if goal_ref is not None:
             for projection in (record, index_record, payload):
                 projection["goal_ref"] = dict(goal_ref)
+        elif turn_instance_id and not dry_run:
+            from .control_plane.goals.activation_service import registry_lifetime_facts
+
+            ticket = registry_lifetime_facts(registry, safe_goal_id, registry_path)
+            record["registry_ticket"] = index_record["registry_ticket"] = ticket
         with ExitStack() as usage_booking_guard:
             current_goal: dict[str, object] | None = None
             if normalized_next_action:

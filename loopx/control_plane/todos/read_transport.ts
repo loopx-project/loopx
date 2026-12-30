@@ -61,7 +61,7 @@ export async function readTodoRuntime(value: unknown): Promise<JsonObject> {
   if (decoded.length <= completeBytes) {
     const quota = input.kind === "quota_projection" && decoded.length >= 256 * 1024;
     const fields = input.kind === "canonical_fields" && decoded.length >= 16 * 1024;
-    const status = fields && Array.isArray(input.canonical_contract_fields);
+    const status = fields && input.canonical_contract !== undefined;
     const acceptance = fields ? object(result.canonical).goal_acceptance_contract : null;
     if (quota || status || (acceptance != null && object(object(result.fields).agent_todos).goal_acceptance_contract === acceptance)) {
       // Preserve the existing large-bundle codec and its continuation digest.

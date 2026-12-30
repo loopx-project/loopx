@@ -9,6 +9,7 @@ import {
   quotaAccountingIndexDigest,
   readQuotaAccountingIndex,
   readQuotaSpendEventFromRun,
+  readQuotaVoidEventFromRun,
   renderQuotaSlotMarkdown,
   type QuotaAccountingArtifactPrepareContext,
   type QuotaAccountingArtifactPreparation,
@@ -24,6 +25,7 @@ import {
 import {
   parseQuotaAccountingOwner,
   quotaGoalRef,
+  quotaOwnerOwnsProjection,
   requireQuotaOwnerProjection,
   withQuotaAccountingOwner,
   type QuotaAccountingOwner,
@@ -273,6 +275,12 @@ function legacyInteger(value: unknown, fallback: number): number {
   return fallback;
 }
 
+// A readable zero has no debit to cancel. Raising it to one can cancel
+// another spend with an equivalent timestamp when the ledger is reopened.
+function voidTargetSlots(value: unknown): number {
+  return Math.max(0, legacyInteger(value, 1));
+}
+
 function cloneObject(value: JsonObject): JsonObject {
   return JSON.parse(JSON.stringify(value)) as JsonObject;
 }
@@ -513,19 +521,69 @@ function unresolvedTargetPayload(
   return null;
 }
 
-function previewFor(
+// Independent corrections remain auditable. Only the target's remaining
+// contribution can reduce the Goal total, just as in net_quota_slot_spend.
+async function remainingTargetSlots(
   request: QuotaVoidCommitRequest,
   target: TargetSpend,
-): JsonObject {
-  const slots = Math.max(1, legacyInteger(target.event.slots, 1));
+  slots: number,
+  runsDir: string,
+  records: readonly JsonObject[],
+): Promise<number> {
+  const stamp = target.run.generated_at;
+  const instant = spendInstant(stamp);
+  const now = spendInstant(request.generated_at);
+  const hours = legacyInteger(jsonObject(request.before.quota)?.window_hours, 0);
+  const cutoff = now !== null && hours > 0 ? now - BigInt(hours) * 3600000000n : null;
+  if (cutoff !== null && instant !== null && instant < cutoff) return 0;
+
+  const inScope = (row: JsonObject) =>
+    String(row.goal_id || request.goal_id) === request.goal_id &&
+    quotaOwnerOwnsProjection(request.owner, row.goal_ref);
+  const onlyContributingSpend = async () => {
+    for (const other of records) {
+      if (other === target.run || other.classification !== QUOTA_SLOT_SPENT_CLASSIFICATION ||
+          !inScope(other) || spendInstant(other.generated_at) !== instant) continue;
+      const sibling = await readSpendTarget(runsDir, other, request.goal_id, request.owner);
+      // Only a known zero contribution is absent from the rolling ledger.
+      // Missing evidence cannot establish a unique positive spend.
+      if (!sibling || voidTargetSlots(sibling.event.slots) > 0) return false;
+    }
+    return true;
+  };
+  let uniqueInstant: boolean | undefined;
+  let remaining = slots;
+  for (const row of records) {
+    if (row.classification !== QUOTA_SLOT_VOIDED_CLASSIFICATION || !inScope(row)) continue;
+    const at = spendInstant(row.generated_at);
+    if (cutoff !== null && at !== null && at < cutoff) continue;
+    const prior = await readQuotaVoidEventFromRun(runsDir, row, request.goal_id);
+    if (prior?.event_type !== QUOTA_SLOT_VOIDED_CLASSIFICATION) continue;
+    requireQuotaOwnerProjection(request.owner, prior.goal_ref, "quota void event");
+    if (prior.voided_run_generated_at !== stamp) {
+      if (instant === null || spendInstant(prior.voided_run_generated_at) !== instant) continue;
+      uniqueInstant ??= await onlyContributingSpend();
+      if (!uniqueInstant) continue;
+    }
+    remaining -= Math.max(0, legacyInteger(prior.slots, 0));
+    if (remaining <= 0) return 0;
+  }
+  return remaining;
+}
+
+async function previewFor(
+  request: QuotaVoidCommitRequest,
+  target: TargetSpend,
+  runsDir: string,
+  records: readonly JsonObject[],
+): Promise<JsonObject> {
+  const slots = voidTargetSlots(target.event.slots);
   const before = cloneObject(request.before);
   const beforeQuota = jsonObject(before.quota) ?? {};
   const after = cloneObject(before);
   const afterQuota = { ...beforeQuota };
-  afterQuota.spent_slots = Math.max(
-    0,
-    legacyInteger(beforeQuota.spent_slots, 0) - slots,
-  );
+  const reduction = await remainingTargetSlots(request, target, slots, runsDir, records);
+  afterQuota.spent_slots = Math.max(0, legacyInteger(beforeQuota.spent_slots, 0) - reduction);
   after.quota = afterQuota;
   const preview: JsonObject = {
     ok: true,
@@ -576,7 +634,7 @@ function recordFor(
   const event: JsonObject = {
     event_type: QUOTA_SLOT_VOIDED_CLASSIFICATION,
     source,
-    slots: Math.max(1, legacyInteger(preview.slots, 1)),
+    slots: voidTargetSlots(preview.slots),
     reason_summary: safeReason,
     voided_run_generated_at: preview.voided_run_generated_at ?? null,
     voided_run_classification: preview.voided_run_classification ?? null,
@@ -712,7 +770,7 @@ async function prepareArtifacts(
   return artifactsFor(
     request,
     fingerprint,
-    previewFor(request, target),
+    await previewFor(request, target, runsDir, context.indexRecords),
     context,
   );
 }
@@ -780,7 +838,7 @@ async function previewCommit(
         target === "ambiguous" ? "ambiguous_target" : "target_not_found",
       );
     }
-    const payload = previewFor(request, target);
+    const payload = await previewFor(request, target, runsDir, records);
     return result(
       request.effect_id,
       fingerprint,

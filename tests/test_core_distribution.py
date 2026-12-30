@@ -1734,6 +1734,14 @@ def test_installed_core_backs_up_and_verifies_isolated_recovery(core_python, tmp
 def test_installed_core_recovers_confirmed_result_after_process_loss(
     core_python, tmp_path, monkeypatch, provider, lease_change,
 ):
+    _exercise_confirmed_recovery(
+        core_python, tmp_path, monkeypatch, provider, lease_change, resume_python=core_python,
+    )
+
+
+def _exercise_confirmed_recovery(
+    core_python, tmp_path, monkeypatch, provider, lease_change, *, resume_python,
+):
     workspace, runtime, registry, arguments = _prepare_task(
         tmp_path, monkeypatch, core_python, provider=provider, claim=False,
     )
@@ -1780,6 +1788,13 @@ def test_installed_core_recovers_confirmed_result_after_process_loss(
             process.wait(timeout=10)
         pause.unlink(missing_ok=True)
         process.communicate(timeout=10)
+    if lease_change is None:
+        # A durable result awaiting validation still belongs to the original Turn.
+        fresh = json.loads(_run(core_python, [*arguments, "--turn-instance-id", "replacement"],
+                                workspace, expected=1).stdout)
+        assert fresh["resume_turn_instance_id"] == journal["plan"]["transaction"]["turn_instance_id"]
+        assert not any(fresh["effects"].values())
+        assert (workspace / "host-invocations").read_text().splitlines() == ["called"]
     adapter.unlink()
     assert not journal.get("quota_spend")
     assert _spends(runtime) == 0
@@ -1814,16 +1829,19 @@ def test_installed_core_recovers_confirmed_result_after_process_loss(
     # Supplying the original adapter cannot stand in for the missing validator.
     adapter_arg = arguments[arguments.index("--host-adapter-command-json") + 1]
     for command in (replay, [*replay, "--host-adapter-command-json", adapter_arg]):
-        missing_validator = json.loads(_run(core_python, command, workspace, expected=1).stdout)
+        missing_validator = json.loads(_run(resume_python, command, workspace, expected=1).stdout)
         assert missing_validator["status"] == "unavailable"
         assert "--validation-command-json" in missing_validator["reason"]
         assert all(value is False for value in missing_validator["effects"].values())
         assert journal_path.read_bytes() == before
-    result = json.loads(_run(core_python, resume, workspace).stdout)
-    _assert_committed(core_python, workspace, runtime, result)
+    result = json.loads(_run(resume_python, resume, workspace).stdout)
+    assert _assert_committed(resume_python, workspace, runtime, result) == journal["turn_key"]
     assert result["effects"]["host_invoked"] is False
+    # Replay from the original installation after recovery has committed.
     settled = json.loads(_run(core_python, replay, workspace).stdout)
     assert settled["replayed"] is True and all(value is False for value in settled["effects"].values())
+    assert json.loads(journal_path.read_text())["quota_spend"]["slots"] == 1
+    assert _spends(runtime) == 1
     assert (workspace / "host-invocations").read_text().splitlines() == ["called"]
     assert validator_invocations.read_text().splitlines() == ["called", "called"]
 
@@ -2694,3 +2712,77 @@ def test_installed_core_live_codex_recovery(core_python, tmp_path, monkeypatch):
     readback = _run(core_python, [*args[:args.index("turn")], "todo", "list", "--goal-id", GOAL,
                                   "--todo-id", binding["todo_id"]], workspace)
     assert json.loads(readback.stdout)["todo"]["status"] == "done"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="requires POSIX process signals")
+@pytest.mark.parametrize("effect", [False, True])
+def test_installed_core_refuses_unwitnessed_host_retry(core_python, tmp_path, monkeypatch, effect):
+    """Losing both processes cannot prove that dispatch was harmless."""
+    import fcntl
+
+    workspace, runtime, _, args = _prepare_task(
+        tmp_path, monkeypatch, core_python, provider="sqlite", claim=False,
+    )
+    adapter = workspace / "pending.py"
+    adapter.write_text("""import fcntl, json, os, pathlib, signal, sys, time
+request = json.load(sys.stdin)
+with pathlib.Path("attempts").open("a") as log:
+    print(request["turn_key"], file=log)
+if sys.argv[1] == "True":
+    pathlib.Path("squares.json").write_text("[0,1,4,9,16,25,36,49]")
+with pathlib.Path("pending").open("w") as pending:
+    fcntl.flock(pending, fcntl.LOCK_EX)
+    pathlib.Path("ready").touch()
+    deadline = time.monotonic() + 30
+    while not pathlib.Path("lose-host").exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    os.kill(os.getpid(), signal.SIGKILL)
+""")
+    args[args.index("--host-adapter-command-json") + 1] = json.dumps(
+        [core_python, "-I", str(adapter), str(effect)]
+    )
+    original = [*args, "--turn-instance-id", "original-loss"]
+    process = subprocess.Popen(
+        _command(core_python, original), cwd=workspace, env=_environment(core_python),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        deadline = time.monotonic() + 20
+        while not (workspace / "ready").exists():
+            assert process.poll() is None and time.monotonic() < deadline
+            time.sleep(0.02)
+        assert process.poll() is None
+        process.kill()
+    finally:
+        if process.poll() is None:
+            process.kill()
+        (workspace / "lose-host").touch()
+        process.communicate(timeout=10)
+    assert process.returncode == -signal.SIGKILL
+    # Wait for the host to exit without signalling a PID read from the workspace.
+    with (workspace / "pending").open() as pending:
+        fcntl.flock(pending, fcntl.LOCK_EX)
+    key, = (workspace / "attempts").read_text().splitlines()
+    journal = runtime / "goals" / GOAL / "turns" / f"{key.removeprefix('sha256:')}.json"
+    before = json.loads(journal.read_text())
+    assert before["host_attempt_count"] == 1 and "typed_result" not in before["completed_phases"]
+    for flags in ([], ["--retry-failed-turn"]):
+        response = json.loads(_run(core_python, [*args, "--resume-turn-key", key, *flags],
+                                   workspace, expected=1).stdout)
+        decision = response["recovery_decision"]
+        assert decision["action"] == "blocked" and decision["reason"] == "host_outcome_unknown"
+        assert decision["can_continue"] is False and decision["reinvoke_host"] is False
+        assert json.loads(journal.read_text()) == before
+        assert (workspace / "attempts").read_text().splitlines() == [key]
+        assert _spends(runtime) == 0
+        assert (workspace / "squares.json").exists() is effect
+    selected = before["plan"]["work_contract"]["selected_todo"]["todo_id"]
+    readback = _run(core_python, [*args[:args.index("turn")], "todo", "list", "--goal-id", GOAL,
+                                  "--todo-id", selected], workspace)
+    assert json.loads(readback.stdout)["todo"]["status"] == "open"
+    fresh = json.loads(_run(core_python, [*args, "--turn-instance-id", "new-after-loss"], workspace, expected=1).stdout)
+    assert fresh["resume_turn_instance_id"] == "original-loss"
+    assert fresh["unsettled_host_turn_recovery"]["prior_turn_instance_id"] == "original-loss"
+    assert not any(fresh["effects"].values())
+    assert (workspace / "attempts").read_text().splitlines() == [key]
+    assert _spends(runtime) == 0

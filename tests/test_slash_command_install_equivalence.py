@@ -70,6 +70,24 @@ def _load_baseline_module(
             "`--conversation-id`; if already bound on macOS without a loaded "
             "`com.loopx.agy-watchdog.*` LaunchAgent, rerun that `bind-agent-thread` command immediately; do not create",
         )
+        # Explicit Codex starts and continuations now verify the bound thread.
+        # Keep both CLI interpolations and the rest of each facade under byte comparison.
+        .replace(
+            '"For a Codex App heartbeat, run the returned activation command, require ok=true, and save its '
+            '`LoopX managed heartbeat bootstrap v2` task_body through automation_update. The saved loader fetches '
+            'the current thin contract on every wake; do not persist a raw thin/compact/full execution body. '
+            'Preserve the current goal, registered agent, task binding and existing schedule; '
+            'read back the automation through the same App."',
+            'f"For every explicit Codex App task (new or continued), after binding and planning, before work, '
+            'run `{cli_bin} --format json automation-cadence --goal-id <goal> --agent-id <agent> --check-codex-heartbeat` '
+            'in the same registry/runtime. Follow codex_heartbeat.action. Only on create, with host activation allowed '
+            'and no stop or pause, run the activation command (on continuation: '
+            '`{cli_bin} --format json heartbeat-prompt --bootstrap --thin --codex-app --goal-id <goal> --agent-id <agent>`), '
+            'require ok=true, and save its `LoopX managed heartbeat bootstrap v2` task_body through automation_update '
+            'for this thread at interval_minutes. Never persist a raw thin/compact/full execution body. '
+            'Preserve existing schedules and bindings. View through the same App and repeat the check after creation. '
+            'On hold, failed readback or unavailable checks, report the gap without changing automation or claiming readiness."',
+        )
         # Ark Managed Agent was retired from main.
         .replace(
             ", kiro-cli, deepseek-harness, or ark-managed-agent).",
@@ -269,7 +287,7 @@ def test_host_command_and_entry_skill_rendering_equivalence(tmp_path: Path) -> N
     assert baseline_out == head_out
 
 
-def test_default_surfaces_lifecycle_and_markdown_equivalence(
+def test_static_surfaces_lifecycle_and_markdown_equivalence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def run_lifecycle(mod: ModuleType, idx: int) -> object:
@@ -318,7 +336,8 @@ def test_default_surfaces_lifecycle_and_markdown_equivalence(
                 mod.install_slash_commands(
                     execute=execute,
                     uninstall=uninstall,
-                    surfaces=["codex", "claude-code", "opencode"],
+                    # Compare the static Codex facade. The App also installs context hooks.
+                    surfaces=["codex-cli", "claude-code", "opencode"],
                     codex_home=str(codex),
                     claude_home=str(claude),
                     opencode_home=str(opencode),
@@ -496,7 +515,7 @@ def test_opencode_bridge_jsonc_and_pi_atomic_install_equivalence(
 
         # 1. Blocked bridge without opencode surface.
         no_opencode = mod.install_slash_commands(
-            execute=False, surfaces=["codex"], with_goal_bridge=True, codex_home=str(root / "codex")
+            execute=False, surfaces=["codex-cli"], with_goal_bridge=True, codex_home=str(root / "codex")
         )
 
         # 2. Commented-out JSONC should NOT conflict, trailing comma + string '//' intact.

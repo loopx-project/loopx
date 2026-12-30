@@ -466,7 +466,7 @@ def test_multirepo_target_exact_head_and_merge_readiness_resolution(
                 "pr-review",
                 "--goal-id",
                 "dual",
-                "--check-merge-readiness",
+                "--self-merge-authorization", "unknown", "--check-merge-readiness",
                 f"17@{'d' * 40}",
             ]
         )
@@ -711,7 +711,7 @@ def test_multirepo_target_exact_head_and_merge_readiness_fail_closed_on_repo_rea
 
     # Repo A ready + Repo B timeout -> MUST fail closed (ready=False, rc=1).
     rc = main(
-        [*common, "pr-review", "--goal-id", "dual", "--check-merge-readiness", target_head]
+        [*common, "pr-review", "--goal-id", "dual", "--self-merge-authorization", "unknown", "--check-merge-readiness", target_head]
     )
     timeout_readiness = json.loads(capsys.readouterr().out)
     assert rc == 1
@@ -724,7 +724,7 @@ def test_multirepo_target_exact_head_and_merge_readiness_fail_closed_on_repo_rea
     # Repo A ready + Repo B missing/inaccessible repository -> MUST fail closed (never treated as PR 404).
     gh_mode["loopx"] = "repo_not_found"
     rc = main(
-        [*common, "pr-review", "--goal-id", "dual", "--check-merge-readiness", target_head]
+        [*common, "pr-review", "--goal-id", "dual", "--self-merge-authorization", "unknown", "--check-merge-readiness", target_head]
     )
     missing_repo_readiness = json.loads(capsys.readouterr().out)
     assert rc == 1
@@ -735,7 +735,7 @@ def test_multirepo_target_exact_head_and_merge_readiness_fail_closed_on_repo_rea
     # Repo A ready + Repo B genuine PullRequest 404/NOT_FOUND -> succeeds cleanly!
     gh_mode["loopx"] = "pr_not_found"
     rc = main(
-        [*common, "pr-review", "--goal-id", "dual", "--check-merge-readiness", target_head]
+        [*common, "pr-review", "--goal-id", "dual", "--self-merge-authorization", "unknown", "--check-merge-readiness", target_head]
     )
     pr_not_found_readiness = json.loads(capsys.readouterr().out)
     assert rc == 0
@@ -754,7 +754,7 @@ def test_multirepo_target_exact_head_and_merge_readiness_fail_closed_on_repo_rea
             "dual",
             "--repo",
             "loopx-project/loopx-verify-trees",
-            "--check-merge-readiness",
+            "--self-merge-authorization", "unknown", "--check-merge-readiness",
             target_head,
         ]
     )

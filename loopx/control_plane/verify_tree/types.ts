@@ -31,7 +31,21 @@ export type LeafRunnerKind = (typeof LEAF_RUNNER_KINDS)[number];
 
 export type LeafBindingLifecycle = "active" | "pending_pr_reservation";
 
+export type KernelBindingClass = "production_parity" | "spec_prototype";
+
+export interface KernelCheck {
+  readonly argv: readonly ["lean" | "node" | "python", ...string[]];
+  readonly env?: Readonly<Record<string, string>>;
+  readonly bindingClass?: KernelBindingClass;
+  readonly whenPresent?: string;
+}
+
 export interface VerifierLeafBinding {
+  readonly kernel?: {
+    readonly bindingClass: KernelBindingClass;
+    readonly models?: readonly string[];
+    readonly checks?: readonly KernelCheck[];
+  };
   readonly id: string;
   readonly runner: LeafRunnerKind;
   readonly path: string;
