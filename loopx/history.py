@@ -806,6 +806,11 @@ def collect_history(
             goal_id=current_goal_id,
         )
         if registry_member:
+            from .control_plane.projects.registry_codec import observed_agent_generations
+
+            epochs = observed_agent_generations(resolved_registry, registry_goal_meta[current_goal_id])
+            if epochs:
+                goal_record["registry_agent_generations"] = epochs
             for field in REGISTRY_STATUS_FIELDS:
                 if meta.get(field):
                     goal_record[field] = meta.get(field)

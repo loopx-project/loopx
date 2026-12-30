@@ -28,20 +28,22 @@ QUOTA_SPEND_COMMIT_REQUEST_SCHEMA = "loopx_quota_spend_commit_request_v0"
 QUOTA_SPEND_COMMIT_RESULT_SCHEMA = "loopx_quota_spend_commit_result_v0"
 
 
-def quota_spend_index_basis(status_payload: Mapping[str, object], *, goal_id: str) -> tuple[bool, str | None]:
-    run_history = status_payload.get("run_history")
-    if not isinstance(run_history, Mapping) or not isinstance((goals := run_history.get("goals")), list):
-        return False, None
-    for goal in goals:
-        if not isinstance(goal, Mapping) or str(goal.get("id") or "") != goal_id:
-            continue
-        if "index_digest" not in goal:
-            return False, None
-        digest = goal.get("index_digest")
-        if digest is not None and not isinstance(digest, str):
-            raise ValueError("quota status index digest must be a string or null")
-        return True, digest
-    return False, None
+def quota_spend_index_basis(
+    status_payload: Mapping[str, object], *, goal_id: str,
+) -> tuple[dict[str, int] | None, str | None]:
+    """Keep the original membership observation paired with its index basis."""
+    from ..runtime.run_history import goal_status_row, status_agent_generations
+
+    row = goal_status_row(status_payload, goal_id)
+    if row is None or "index_digest" not in row:
+        return None, None
+    digest = row["index_digest"]
+    if digest is not None and not isinstance(digest, str):
+        raise ValueError("quota status index digest must be a string or null")
+    epochs = status_agent_generations(row)
+    if epochs is None:
+        raise ValueError("invalid Agent generations in quota status")
+    return epochs, digest
 
 
 def quota_spend_index_digest(index_path: Path) -> str | None:

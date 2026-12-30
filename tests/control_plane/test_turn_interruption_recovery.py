@@ -91,6 +91,11 @@ ABA = {
     "revoked_recreate_retry": ("writeback_before_effect", True),
 }
 RECOVERY_CHAIN = "recovery_chain_writeback_then_spend_run_only_then_commit"
+MEMBER_REJOIN = {
+    "revoked_peer_writeback": "writeback_before_effect",
+    "revoked_peer_spend": "spend_before_effect",
+    "revoked_peer_retry": "writeback_before_effect",
+}
 RESTORE_AT = {
     RECOVERY_CHAIN: "writeback_run_only",
     **{case: cut for case, (cut, _) in ABA.items()},
@@ -98,6 +103,7 @@ RESTORE_AT = {
     "revoked_kill_publisher": "spend_before_effect",
     "revoked_missing_generation": "writeback_before_effect",
     **RETIRED,
+    **MEMBER_REJOIN,
     "revoked_retry": "writeback_before_effect",
     "writeback_receipt_only": "writeback",
     "spend_receipt_only": "spend",
@@ -205,6 +211,17 @@ def export_host(tmp_path, monkeypatch):
         yield client
     finally:
         client.terminate_contained_processes()
+
+
+def rejoin_member(registry):
+    original, = json.loads(registry.read_text())["goals"]
+    members = original["coordination"]["registered_agents"]
+    assert len(members) == 1
+    for agents in ([], members):
+        with project_registry_transaction(registry, operation="test_member_rejoin") as tx:
+            payload = tx.payload_copy()
+            payload["goals"][0]["coordination"]["registered_agents"] = agents
+            assert tx.commit(payload)
 
 
 def cycle_authority(registry, runtime, goal_id, *, recreate):
@@ -630,18 +647,22 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
                 original, = json.loads(registry.read_text())["goals"]
             if boundary == "revoked_kill_publisher":
                 stop_during_attempt(running)
-            if boundary in ABA and not boundary.endswith("_retry"):
+            if (boundary in ABA or boundary in MEMBER_REJOIN) and not boundary.endswith("_retry"):
                 _, status = os.waitpid(running.pid, os.WUNTRACED)
                 assert os.WIFSTOPPED(status)
-                cycle_authority(registry, runtime, f.GOAL_ID, recreate=ABA[boundary][1])
+                if boundary in MEMBER_REJOIN:
+                    rejoin_member(registry)
+                else:
+                    cycle_authority(registry, runtime, f.GOAL_ID, recreate=ABA[boundary][1])
                 running.send_signal(signal.SIGCONT)
                 running.wait(timeout=30)
                 assert running.returncode == 1
                 assert json.loads(output.read_text())["error_code"] == "stale_goal_authority"
+                writes = int(boundary == "revoked_peer_spend")
                 assert_turn_observations(
                     settlement_observations(tmp_path, runtime, workspace, f.GOAL_ID),
-                    plan, host=1, writebacks=0, debits=0,
-                    writeback_receipts=0, debit_receipts=0,
+                    plan, host=1, writebacks=writes, debits=0,
+                    writeback_receipts=writes, debit_receipts=0,
                 )
                 return
             if boundary in LIVE_REVOKE:
@@ -724,9 +745,11 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
             returned = False
             assert_turn_observations(observe(), plan, host=1, writebacks=1, debits=1,
                 writeback_receipts=1, debit_receipts=0, instrumented=False)
-        if boundary in ABA or boundary in {"revoked_missing_generation", "revoked_kill_publisher"}:
+        if boundary in ABA or boundary in MEMBER_REJOIN or boundary in {"revoked_missing_generation", "revoked_kill_publisher"}:
             if boundary == "revoked_kill_publisher":
                 recreate_stopped(registry, f.GOAL_ID, original)
+            elif boundary in MEMBER_REJOIN:
+                rejoin_member(registry)
             elif boundary == "revoked_missing_generation":
                 before.pop("goal_authority_generation")
                 journals[0].write_text(json.dumps(before))

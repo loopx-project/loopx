@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 
 import threading
 import time
@@ -684,3 +686,182 @@ def test_turn_effect_admission_prepare_and_release_share_effect_runtime_request_
         assert len(tokens) == 2
         assert all(token is not None for token in tokens)
         assert len({id(token) for token in tokens}) == 1
+
+
+@pytest.mark.parametrize("alias", [False, True])
+@pytest.mark.parametrize("mirror", [False, True])
+def test_member_rejoin_requires_fresh_admission_only_for_removed_peer(tmp_path, alias, mirror):
+    source = tmp_path / "source.json"
+    goal = {"id": "release", "coordination": {"registered_agents": ["alice", "bob"]}}
+    if alias:
+        goal["registered_agents"] = ["alice"]
+    source.write_text(json.dumps({"schema_version": "0.2", "goals": [goal]}))
+    registry = source
+    if mirror:
+        registry = tmp_path / "mirror.json"
+        registry.write_text(json.dumps({"schema_version": "0.2", "goals": [
+            {**goal, "source_registry": str(source)},
+        ]}))
+
+    def plan(agent):
+        return FirstPartyHostGoalAdmission.for_plan(
+            registry_path=registry, goal_id="release", planned_goal_ref=None, agent_id=agent,
+        )
+
+    bob = plan("bob")
+    retired = []
+    changes, checks = [], []
+    for generation in (1, 2):
+        retired.append(plan("alice"))
+        for members in (["bob"], ["alice", "bob"]):
+            with project_registry_transaction(source, operation="fixture_membership") as tx:
+                payload = tx.payload_copy()
+                # A replacement assembled from the original public fields must
+                # not reset the transaction owner's generation.
+                payload["goals"][0] = {**goal, "coordination": {"registered_agents": members}}
+                assert tx.commit(payload)
+            counters = load_project_registry(source)["goal_agent_generations"]["release"]
+            assert counters == {"alice": generation}
+            changes.append("[]" if "alice" in members else "[0]")
+            for peer, name in enumerate(("alice", "bob")):
+                checks.append(
+                    f"example : CrashRecovery.AgentGeneration.history (fun _ => 0) [{', '.join(changes)}] {peer}"
+                    f" = {counters.get(name, 0)} := by decide"
+                )
+            bob.require_running(operation="unrelated_peer")
+        for old in retired:
+            with pytest.raises(FirstPartyHostRuntimeRejected, match="stale_goal_authority"):
+                old.require_running(operation="retired_member")
+        plan("alice").require_running(operation="fresh_member")
+    if os.environ.get("LOOPX_TEST_NATIVE_LEAN") == "1":
+        model = (Path(__file__).resolve().parents[2] / "regression" / "CrashRecovery.lean").read_text()
+        subprocess.run(["lean", "-DwarningAsError=true", "--stdin"], check=True, timeout=90,
+                       input=model + "\nopen CrashRecovery.GoalLifetime\n" + "\n".join(checks), text=True)
+
+
+def test_member_rejoin_then_registry_rebuild_cannot_restore_the_first_grant(tmp_path):
+    from loopx.control_plane.goals.turn_publication import check_turn_publication, turn_publication_scope
+
+    path = tmp_path / "registry.json"
+    goal = {"id": "release", "coordination": {"registered_agents": ["worker"]}}
+    path.write_text(json.dumps({"goals": [goal]}))
+
+    def plan():
+        return FirstPartyHostGoalAdmission.for_plan(
+            registry_path=path, goal_id="release", agent_id="worker", planned_goal_ref=None,
+        )
+
+    def publish(admission):
+        with turn_publication_scope(admission, recovering=False):
+            check_turn_publication("release")
+
+    first = plan()
+    journal = {"status": "prepared", "goal_authority_generation": first.turn_generation}
+    # A configuration rebuild can omit both the row and any derived counters.
+    # Exercise that transaction directly, without relying on a lifecycle stop.
+    removed = {**goal, "coordination": {"registered_agents": []}}
+    for rows in ([removed], [goal], [], [goal]):
+        with project_registry_transaction(path, operation="test_rebuild") as tx:
+            assert tx.commit({"goals": rows})
+    assert load_project_registry(path)["goal_agent_generations"] == {"release": {"worker": 2}}
+    restored = plan()
+    with pytest.raises(FirstPartyHostRuntimeRejected, match="stale_goal_authority"):
+        first.require_running(operation="test_first_grant")
+    with pytest.raises(FirstPartyHostRuntimeRejected, match="stale_goal_authority"):
+        publish(first)
+    with pytest.raises(FirstPartyHostRuntimeRejected, match="stale_goal_authority"):
+        restored.require_turn_recovery(journal)
+    restored.require_running(operation="test_fresh_grant")
+    publish(restored)
+
+
+@pytest.mark.parametrize("value", [False, 0, -1, "1"])
+def test_unobserved_membership_rejects_invalid_counters_at_capture(tmp_path, value):
+    from loopx.control_plane.projects.registry_codec import ProjectRegistryProtocolError
+
+    path = tmp_path / "registry.json"
+    path.write_text(json.dumps({
+        "goals": [{"id": "release", "coordination": {"registered_agents": ["worker"]}}],
+        "goal_agent_generations": {"release": {"worker": value}},
+    }))
+    with pytest.raises(ProjectRegistryProtocolError, match="invalid Agent generations"):
+        FirstPartyHostGoalAdmission.for_plan(
+            registry_path=path, goal_id="release", planned_goal_ref=None, agent_id="worker",
+        )
+
+
+@pytest.mark.parametrize("missing", ["goal", "snapshot"])
+def test_unobserved_membership_is_not_generation_zero(tmp_path, missing):
+    from loopx.control_plane.goals.turn_publication import check_turn_publication, turn_publication_scope
+
+    registry = tmp_path / "registry.json"
+    goal = {"id": "release", "coordination": {"registered_agents": ["worker"]}}
+    registry.write_text(json.dumps({"goals": [] if missing == "goal" else [goal]}))
+    old = FirstPartyHostGoalAdmission.for_plan(
+        registry_path=registry, goal_id="release", planned_goal_ref=None, agent_id="worker",
+        capture_launch_authority=missing != "snapshot",
+    )
+    registry.write_text(json.dumps({"goals": [goal]}))
+    with pytest.raises(FirstPartyHostRuntimeRejected, match="goal_authority_unavailable"):
+        with turn_publication_scope(old, recovering=False):
+            check_turn_publication("release")
+    with pytest.raises(FirstPartyHostRuntimeRejected, match="goal_authority_unavailable"):
+        _ = old.turn_generation
+
+
+def test_turn_generation_parity(tmp_path):
+    """Compare actual Host, storage and journal decisions, including a stale mirror."""
+    from itertools import product
+    from loopx.control_plane.goals.turn_publication import check_turn_publication, turn_publication_scope
+
+    source, mirror = tmp_path / "registry.json", tmp_path / "mirror.json"
+    goal = {"id": "release", "coordination": {"registered_agents": ["worker"]}}
+    mirror.write_text(json.dumps({"goals": [{**goal, "source_registry": str(source)}]}))
+
+    def snapshot(generation, member, stopped=False):
+        row = {**goal, "activation": {"state": "stopped" if stopped else "active"}}
+        data = {"goals": [row], "goal_authority_generations": {"release": generation}}
+        if member:
+            data["goal_agent_generations"] = {"release": {"worker": member}}
+        source.write_text(json.dumps(data))
+
+    def plan(path):
+        return FirstPartyHostGoalAdmission.for_plan(
+            registry_path=path, goal_id="release", planned_goal_ref=None, agent_id="worker",
+        )
+
+    def accepts(action):
+        try:
+            action()
+        except FirstPartyHostRuntimeRejected as exc:
+            assert exc.code in {"stale_goal_authority", "goal_stopped"}
+            return False
+        return True
+
+    checks = ["open CrashRecovery.GoalLifetime"]
+    for path, (g, m) in product((source, mirror), ((0, 0), (1, 1))):
+        snapshot(g, m)
+        original = plan(path)
+        journal = {"status": "prepared", "goal_authority_generation": original.turn_generation}
+
+        def publish():
+            with turn_publication_scope(original, recovering=False):
+                check_turn_publication("release")
+
+        for now, member, stopped in product(range(3), range(3), (False, True)):
+            snapshot(now, member, stopped)
+            current = plan(path)
+            live = accepts(lambda: original.require_running(operation="generation_parity"))
+            write = accepts(publish)
+            resume = accepts(lambda: current.require_turn_recovery(journal))
+            same = now == g and member == m and not stopped
+            assert live == resume == same
+            assert write == (member == m and now == g + int(stopped))
+            checks.append(
+                f"example : turnDecisions {g} {m} {now} {member} {str(stopped).lower()} = "
+                f"({str(live).lower()}, {str(write).lower()}, {str(resume).lower()}) := by decide"
+            )
+    if os.environ.get("LOOPX_TEST_NATIVE_LEAN") == "1":
+        model = (Path(__file__).resolve().parents[2] / "regression" / "CrashRecovery.lean").read_text()
+        subprocess.run(["lean", "-DwarningAsError=true", "--stdin"], check=True, timeout=90,
+                       input=model + "\n" + "\n".join(checks), text=True)
