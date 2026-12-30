@@ -872,35 +872,52 @@ def test_harbor_owns_official_stop_hook_opt_in(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("blocked_method", ["initialize", "hooks/list"])
-def test_official_stop_discovery_spends_the_same_phase_clock(tmp_path, blocked_method):
+def test_official_stop_discovery_spends_the_same_phase_clock(tmp_path, monkeypatch, blocked_method):
+    from loopx.extensions.codex_stdio import StdioNativeGoalTransport
+
+    # Observe the budget at the real transport boundary. A fixed delay in
+    # initialize can consume the time needed to reach hooks/list on busy hosts.
+    deadlines = []
+    request = StdioNativeGoalTransport.request
+
+    def observe(self, method, params, *, deadline=None):
+        deadlines.append((method, deadline))
+        return request(self, method, params, deadline=deadline)
+
+    monkeypatch.setattr(StdioNativeGoalTransport, "request", observe)
     env = worker_env(tmp_path)
     binary = Path(env["CODEX_BIN"])
-    binary.write_text(f"#!{sys.executable}\n" + """
-import json
-import os
-from pathlib import Path
-import sys
-import time
-
-assert "app-server" in sys.argv
-Path("discovery.pid").write_text(str(os.getpid()))
-for line in sys.stdin:
-    request = json.loads(line)
-    if "id" not in request:
-        continue
-    method = request["method"]
-    Path("last-method").write_text(method)
-    if method == os.environ["BLOCKED_METHOD"]:
-        time.sleep(60)
-    time.sleep(.4)
-    print(json.dumps({"id": request["id"], "result": {}}), flush=True)
+    # Keep interpreter imports out of the two-second phase. Record each
+    # frame in the child and decode it in the parent after the timeout.
+    binary.write_text(r"""#!/bin/sh
+set -eu
+case " $* " in
+    *" app-server "*) ;;
+    *) exit 1 ;;
+esac
+printf '%s\n' "$$" > discovery.pid
+IFS= read -r first
+printf '%s\n' "$first" > discovery.jsonl
+if [ "$BLOCKED_METHOD" = hooks/list ]; then
+    printf '%s\n' '{"id":1,"result":{}}'
+fi
+while IFS= read -r frame; do
+    printf '%s\n' "$frame" >> discovery.jsonl
+done
 """)
     env.update(LOOPX_OFFICIAL_STOP_HOOK="1", BLOCKED_METHOD=blocked_method)
     started = time.time()
     env["LOOPX_PHASE_DEADLINE_EPOCH"] = str(started + 2)
     result = run_once(env)
     assert time.time() - started < 5
-    assert (tmp_path / "last-method").read_text() == blocked_method
+    frames = [json.loads(line) for line in (tmp_path / "discovery.jsonl").read_text().splitlines()]
+    assert frames[0]["id"] == 1
+    assert frames[-1]["method"] == blocked_method
+    methods = ["initialize"] if blocked_method == "initialize" else ["initialize", "hooks/list"]
+    assert [frame["method"] for frame in frames if "id" in frame] == methods
+    assert [method for method, _ in deadlines] == methods
+    assert deadlines[0][1] is not None
+    assert len({deadline for _, deadline in deadlines}) == 1
     assert result["budget_exhausted"] and result["timed_out"]
     assert result["host_invoked"] is False and "official_stop_hook_verified" not in result
     assert not (tmp_path / "home" / "sessions").exists()

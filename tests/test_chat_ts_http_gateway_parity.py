@@ -27,6 +27,9 @@ class _StubRuntimeController:
     def recover_exited_turn(self, _session_id: str, _turn_id: str | None = None) -> None:
         return None
 
+    def owns_turn_worker(self, _session_id: str, _turn_id: str) -> bool:
+        return False
+
     def close(self) -> None:
         return None
 

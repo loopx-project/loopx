@@ -103,6 +103,7 @@ interface PreflightRequest {
   agent_id: string;
   exclude_turn_instance_id: string | null;
   progress_todo_id: string | null;
+  execution_turn_instance_id: string | null;
   inspect_current_execution_loss: boolean;
   owner: QuotaAccountingOwner;
   owner_projection: JsonObject;
@@ -140,6 +141,7 @@ function decodePreflightRequest(value: unknown): PreflightRequest {
     inspect_current_execution_loss: request.inspect_current_execution_loss === true,
     goal_id: goalId,
     agent_id: requireNonEmptyString(request.agent_id, "agent_id"),
+    execution_turn_instance_id: optionalHeartbeatString(request.execution_turn_instance_id),
     progress_todo_id: optionalHeartbeatString(request.progress_todo_id),
     exclude_turn_instance_id: optionalHeartbeatString(
       request.exclude_turn_instance_id,
@@ -256,7 +258,7 @@ async function preflightPriorHostTurnCloseoutForOwner(
     request.goal_id,
     request.agent_id,
     request.exclude_turn_instance_id,
-    { progressTodoId: request.progress_todo_id },
+    { progressTodoId: request.progress_todo_id, executionTurnInstanceId: request.execution_turn_instance_id },
   );
   // Ordinary prior-Turn selection excludes the replaying Turn and all its
   // successors. Preserve prior debt precedence, then inspect the replaying

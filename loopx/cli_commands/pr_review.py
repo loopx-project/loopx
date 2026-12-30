@@ -62,7 +62,7 @@ from ..capabilities.pr_review_queue.goal_configuration import resolve_configurat
 from ..capabilities.pr_review_queue.order import configuration as order_configuration
 from ..thread_agent_binding import resolve_thread_agent_binding
 from ._host_thread import ambient_host_thread_id
-from .pr_review_registration import register_review_target_arguments
+from .pr_review_registration import register_merge_authorization, register_review_target_arguments
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
@@ -134,13 +134,14 @@ def register_pr_review_command(
         "--check-approval-closeout", metavar="NUMBER@HEAD_OID",
         help="Read effective blocking reviews after exact-head approval; no GitHub writes or merge authority.",
     )
+    register_merge_authorization(parser)
     parser.add_argument(
         "--check-merge-readiness",
         metavar="NUMBER@HEAD_OID",
         help=(
             "Re-read one open PR and fail closed unless this exact reviewed head, "
             "its configured CI policy, approval, and review threads are ready immediately before merge; "
-            "requires --goal-id and records a compact local Goal readiness observation."
+            "with --goal-id, record a compact local Goal readiness observation."
         ),
     )
     parser.add_argument(
@@ -313,6 +314,10 @@ def handle_pr_review_command(
         target_exact_heads=target_exact_heads,
     )
     try:
+        authorization = getattr(args, "self_merge_authorization", None) or []
+        if len(authorization) != int(bool(args.check_merge_readiness)):
+            raise ValueError("Supply --self-merge-authorization yes|no|unknown exactly once with "
+                             "--check-merge-readiness only. Use unknown to check prior permission.")
         machine_configuration = (read_machine_configuration(
             runtime_root, registry=build_builtin_machine_configuration_registry(),
             namespace_ids=("pull_request_review",),
@@ -542,6 +547,7 @@ def handle_pr_review_command(
             if not repository:
                 raise ValueError("repository is required for merge readiness")
             payload = build_pr_merge_readiness_packet(
+                self_merge_delegation=authorization[0],
                 pull_request=pull_request,
                 repository=repository,
                 expected_exact_head=expected_exact_head,

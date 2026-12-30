@@ -15,6 +15,8 @@ from ..capabilities.machine_configuration.verify_tree_packs import (
     resolve_verify_tree_pack_statuses,
 )
 from ..capabilities.pr_review_queue.visual_assessment import ui_presentation_paths
+from ..capabilities.change_quality.scope import build_change_quality_scope
+from ..control_plane.effect_runtime import effect_runtime_result
 from ..contract import scan_public_boundary
 from ..paths import default_runtime_route
 from .planner import REPO_ROOT, resolve_canary_catalog_path
@@ -25,6 +27,7 @@ from .runner import (
     _coerce_parallel_jobs,
     _run_scoped_node_compile_cache,
     build_canary_smoke_suite_run,
+    canary_timeout_seconds,
     check_output_tail,
     premerge_check_reuse_key,
 )
@@ -506,8 +509,8 @@ def classify_premerge_surfaces(
             {
                 "kind": "benchmark_sensitive",
                 "reason": (
-                    "benchmark adapter, scoring, runner, or evidence paths require "
-                    "explicit maintainer review before self-merge"
+                    "Review benchmark behavior and evidence on this exact head. With explicit "
+                    "self-merge authority, record the authorized self-review. Otherwise seek maintainer review."
                 ),
             }
         )
@@ -985,40 +988,17 @@ def _gate_status(
     risk_profile_run: dict[str, Any] | None,
     boundary_run: dict[str, Any] | None,
     manual_holds: list[dict[str, str]],
+    self_review_head: str | None = None,
+    self_merge_delegation: str = "unknown",
 ) -> dict[str, Any]:
-    direct_failures = [check for check in direct_checks if not check.get("ok")]
-    run_failures = []
-    for run in [catalog_run, risk_profile_run, boundary_run]:
-        if isinstance(run, dict) and not run.get("ok"):
-            run_failures.append(run)
-    if direct_failures or run_failures:
-        status = "failed"
-    elif not changed_files:
-        status = "no_changes"
-    elif manual_holds:
-        status = "manual_review_required"
-    elif not execute:
-        status = "preview_only"
-    else:
-        status = "passed"
-    self_merge_validation_passed = status == "passed" and not manual_holds
-    return {
-        "status": status,
-        "merge_gate_passed": status == "passed",
-        # This gate owns validation, not repository merge authority.  Keep the
-        # historical field fail-closed so a green canary cannot be mistaken for
-        # permission to bypass a repository's independent-maintainer policy.
-        "self_merge_allowed": False,
-        "self_merge_validation_passed": self_merge_validation_passed,
-        "self_merge_authority": {
-            "granted": False,
-            "reason": "repository_policy_required",
-            "next_gate": "apply repository policy and exact-head merge readiness",
-        },
-        "direct_failure_count": len(direct_failures),
-        "run_failure_count": len(run_failures),
-        "manual_hold_count": len(manual_holds),
-    }
+    runs = (catalog_run, risk_profile_run, boundary_run)
+    return dict(effect_runtime_result("capabilities.pr_review.premerge", {
+        "self_merge_delegation": self_merge_delegation,
+        "execute": execute, "changed": bool(changed_files),
+        "direct_failures": sum(check.get("ok") is not True for check in direct_checks),
+        "run_failures": sum(isinstance(run, dict) and run.get("ok") is not True for run in runs),
+        "manual_holds": len(manual_holds), "self_review_head": self_review_head,
+    }))
 
 
 def _check_command(check: dict[str, Any]) -> str:
@@ -1148,10 +1128,12 @@ def apply_change_quality_verification(
     gate["quality_receipt_failure_count"] = 1 if enforced_failure else 0
     summary["policy_failure_count"] = 1 if enforced_failure else 0
     if enforced_failure:
+        gate.pop("self_review_head", None)
         status = str(verification.get("status") or "receipt_invalid")
         gate.update(
             {
                 "status": f"quality_{status}",
+                "automated_checks_passed": False,
                 "merge_gate_passed": False,
                 "self_merge_allowed": False,
                 "self_merge_validation_passed": False,
@@ -1505,13 +1487,21 @@ def _attach_compile_cache_cleanup_failures(
     target_run["ok"] = False
 
 
+def _review_scope(root: Path, base: str, files: list[str]) -> tuple[str, str]:
+    scope = build_change_quality_scope(repo_path=root, base_ref=base, committed_only=True)
+    if set(scope["changed_files"]) != set(files):
+        raise ValueError("Self-review requires the complete committed diff")
+    return scope["head_commit"], scope["scope_fingerprint"]
+
+
 def build_premerge_validation_gate(
     *,
+    self_merge_delegation: str = "unknown",
     changed_files: list[str] | None = None,
     base_ref: str = "origin/main",
     tier: str = "standard",
     execute: bool = True,
-    timeout_seconds: float = 120.0,
+    timeout_seconds: float | None = None,
     fail_fast: bool = False,
     include_deep_checks: bool | None = None,
     parallel_jobs: int | None = None,
@@ -1523,6 +1513,7 @@ def build_premerge_validation_gate(
     target_repo_root = (repo_root or REPO_ROOT).resolve()
     base_ref = (base_ref or "origin/main").strip() or "origin/main"
     files = _dedupe(list(changed_files or []))
+    scope = _review_scope(target_repo_root, base_ref, files) if execute and self_merge_delegation == "yes" else None
     if files:
         catalog_path = resolve_canary_catalog_path(catalog_path, repo_root=target_repo_root)
     classification = dict(classify_premerge_surfaces(files, repo_root=target_repo_root))
@@ -1566,17 +1557,18 @@ def build_premerge_validation_gate(
             }
         )
 
+    direct_timeout = canary_timeout_seconds(timeout_seconds)
     direct_checks = _diff_hygiene_checks(
         base_ref=base_ref,
         execute=execute,
-        timeout_seconds=timeout_seconds,
+        timeout_seconds=direct_timeout,
         progress_callback=progress_callback,
         repo_root=target_repo_root,
     )
     py_compile = _py_compile_check(
         python_files=list(classification["python_files"]),
         execute=execute,
-        timeout_seconds=timeout_seconds,
+        timeout_seconds=direct_timeout,
         progress_callback=progress_callback,
         repo_root=target_repo_root,
     )
@@ -1584,7 +1576,7 @@ def build_premerge_validation_gate(
         direct_checks.append(py_compile)
 
     direct_checks.extend(_typescript_typecheck_checks(
-        changed_files=files, execute=execute, timeout_seconds=timeout_seconds,
+        changed_files=files, execute=execute, timeout_seconds=direct_timeout,
         progress_callback=progress_callback, repo_root=target_repo_root,
     ))
 
@@ -1659,7 +1651,7 @@ def build_premerge_validation_gate(
                     "diff hygiene checks and skips catalog/risk/boundary smokes."
                 ),
                 execute=execute,
-                timeout_seconds=timeout_seconds,
+                timeout_seconds=direct_timeout,
                 repo_root=target_repo_root,
             )
 
@@ -1728,7 +1720,7 @@ def build_premerge_validation_gate(
         boundary_run = _public_boundary_changed_files_run(
             changed_files=files,
             execute=execute,
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=direct_timeout,
             repo_root=target_repo_root,
         )
         _emit_section_progress(
@@ -1745,7 +1737,11 @@ def build_premerge_validation_gate(
             changed_files=files,
         )
 
+    if scope and scope != _review_scope(target_repo_root, base_ref, files):
+        raise ValueError("Self-review scope changed during validation")
     gate = _gate_status(
+        self_review_head=scope[0] if scope else None,
+        self_merge_delegation=self_merge_delegation,
         execute=execute,
         changed_files=files,
         direct_checks=direct_checks,
@@ -1869,7 +1865,9 @@ def render_premerge_validation_gate_markdown(payload: dict[str, Any]) -> str:
         "# Pre-Merge Validation Gate",
         "",
         f"- status: `{gate.get('status')}`",
+        *([f"- self_review_head: `{gate['self_review_head']}`"] if "self_review_head" in gate else []),
         f"- ok: `{str(payload.get('ok')).lower()}`",
+        f"- automated_checks_passed: `{str(gate.get('automated_checks_passed')).lower()}`",
         f"- merge_gate_passed: `{str(gate.get('merge_gate_passed')).lower()}`",
         f"- self_merge_allowed: `{str(gate.get('self_merge_allowed')).lower()}`",
         f"- self_merge_validation_passed: "

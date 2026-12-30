@@ -58,7 +58,7 @@ def test_installed_composed_settlement_uses_core_entrypoint(core_python, tmp_pat
     assert replay["settlement_result"] == first["settlement_result"] and _spend_run_count(runtime) == 1
 
 
-def test_installed_lifecycle_review_recovers_a_late_dependent_successor(core_python, task):
+def test_installed_lifecycle_review_recovers_after_rejecting_a_late_wait(core_python, task):
     workspace, runtime, registry, arguments = task
     initial = json.loads(_run(core_python, arguments, workspace).stdout)
     assert initial["status"] == "committed"
@@ -80,11 +80,18 @@ def test_installed_lifecycle_review_recovers_a_late_dependent_successor(core_pyt
     # is pinned by the replan semantics behavior test. This installed path
     # still qualifies a successor stamped on a later whole second.
     time.sleep(1.05)
-    successor = command("todo", "add", "--goal-id", GOAL, "--role", "agent",
+    add = ["todo", "add", "--goal-id", GOAL, "--role", "agent",
         "--claimed-by", AGENT, "--text", "Independently recheck the retained squares report.",
         "--task-class", "advancement_task", "--action-kind", "validate",
-        "--target-key", "retained-squares-check", "--resume-when", f"todo_done:{original['todo_id']}",
-        "--replan-obligation-id", obligation, "--operation-id", "installed-dependent-successor")
+        "--target-key", "retained-squares-check",
+        "--replan-obligation-id", obligation]
+    # The report is already complete. Reject a new wait without settling the
+    # review, then bind the runnable recheck directly to the same obligation.
+    rejected = json.loads(_run(core_python, [*prefix, *add, "--operation-id", "installed-late-wait",
+        "--resume-when", f"todo_done:{original['todo_id']}"], workspace, expected=1).stdout)
+    assert rejected["error_code"] == "external_wait_dependency_already_complete"
+    assert rejected["added"] is False and _spends(runtime) == 1
+    successor = command(*add, "--operation-id", "installed-successor")
     recovered = command(*admission)
     packet = recovered["autonomous_replan_obligation"]["settlement_action_packet"]
     assert packet["settlement_only"] is True
@@ -92,10 +99,10 @@ def test_installed_lifecycle_review_recovers_a_late_dependent_successor(core_pyt
     assert recovered["heartbeat_receipt"]["settlement_identity"] == guard["heartbeat_receipt"]["settlement_identity"]
     vision = workspace / "recovery-vision.json"
     vision.write_text(json.dumps({"schema_version": "goal_vision_replan_contract_v0", "state": "active",
-        "vision_patch": {"acceptance_summary": "Check the retained squares through the real dependent successor."},
+        "vision_patch": {"acceptance_summary": "Check the retained squares through the review-bound successor."},
         "todo_delta": [f"retain:{successor['todo_id']}"], "path_delta": {
             "schema_version": "goal_path_delta_v0", "outcome": "continue",
-            "prior_assumption": "The completed report still needed a dependent recheck.",
+            "prior_assumption": "The completed report still needed an independent recheck.",
             "observed_reality": "The checked report is retained and a real runnable successor is bound to this review.",
             "retained": ["Original squares, scope and settled work identity."],
             "evidence_refs": ["artifact:squares.json"],

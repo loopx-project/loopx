@@ -223,6 +223,59 @@ function verifyCarrier(raw: JsonObject, root: string, goal: string, operation: s
   return plan;
 }
 
+async function openImportTarget(root: string, goal: string, dependencies: LocalAuthorityProviderDependencies,
+  existingOnly: boolean) {
+  const opened = await openLocalAuthorityStoreHandle(root, goal, dependencies, {existingOnly});
+  if (opened.provider !== "file" && opened.provider !== "sqlite") reject("cold_import_provider_unsupported");
+  const target = await opened.store.storeIdentity();
+  if (target.status !== "available") reject(target.reason_code);
+  return {...opened, storeIdentity: target.store_identity};
+}
+
+// Read the same reviewed plan, target lineage and completion evidence for
+// apply, recovery and diagnostics. Only the original command may publish.
+async function readImportBinding(root: string, goal: string, operation: string,
+  opened: Awaited<ReturnType<typeof openImportTarget>>, expectedPlan: unknown,
+  prior: JsonObject | null, sourceRegistry?: {path: unknown}) {
+  const path = carrierPath(root, goal, operation);
+  const raw = await optionalJson(path);
+  if (raw === null) reject("cold_import_carrier_missing");
+  const plan = verifyCarrier(raw, root, goal, operation, expectedPlan);
+  if (opened.provider !== plan.target_provider || opened.storeIdentity !== plan.target_store_identity) {
+    reject("cold_import_target_identity_changed");
+  }
+  const fence = {schema_version: COLD_SOURCE_IMPORT_WRITER_FENCE_SCHEMA, state: "engaged", goal_id: goal,
+    fence_id: `cold-import:${operation}`, import_operation_id: operation, import_plan_sha256: raw.plan_sha256};
+  if (prior !== null && !same(prior, fence)) reject("cold_import_fence_conflict");
+  const source = plan.source as ShadowRequest;
+  if (sourceRegistry) {
+    // The host resolves the current source before entering the effect.
+    // The immutable plan does not authorize a source the host no longer selects.
+    const registration = requireJsonObject(source.source_snapshot.registry_source, "retained registry source");
+    if (registration.path !== sourceRegistry.path) reject("source_registry_changed_retry");
+  }
+  const projection = requireJsonObject(plan.target_projection, "import target projection");
+  const identity = {operation_id: operation, projection_sha256: canonicalAuthoritySha256(projection),
+    receipt: {schema_version: "loopx_cold_source_import_receipt_v0", goal_id: goal,
+      operation_id: operation, import_plan_sha256: raw.plan_sha256, source_projection_sha256: canonicalAuthoritySha256(source.projection)}};
+  const marker = {operation_id: operation, import_plan_sha256: raw.plan_sha256,
+    target_store_identity: opened.storeIdentity, receipt_sha256: canonicalAuthoritySha256(identity.receipt)};
+  const completed = await optionalJson(`${path}.completed.json`);
+  if (completed !== null && !same(completed, marker)) reject("cold_import_completion_identity_changed");
+  return {path, plan, fence, source, projection, identity, marker, completed};
+}
+
+// The caller may already hold the source locks. Never re-enter maintenance
+// or recover an import to explain a denial. A matching first transaction is
+// durable even if the process exited before writing the completion marker.
+export async function verifiedColdImportSource(root: string, goal: string, fence: JsonObject) {
+  const operation = requireAuthorityStoreId(fence.import_operation_id, "import operation id");
+  const opened = await openImportTarget(root, goal, {}, true);
+  const {identity} = await readImportBinding(root, goal, operation, opened, fence.import_plan_sha256, fence);
+  const original = await readPromotionReceipt(opened.store, identity);
+  return original.matched ? opened.sourceAuthority : null;
+}
+
 /** Prepare persists an immutable reviewed source/target carrier. Apply
  * revalidates it under the primary locks before fencing. Recovery uses only
  * the original durable carrier and fence, never a new Markdown snapshot. */
@@ -250,7 +303,6 @@ export async function executeColdSourceImport(value: unknown,
     const goal = requireAuthorityStoreId(input.goal_id, "goal id");
     if (/[/\\\0]/.test(goal) || goal === "." || goal === "..") reject("cold_import_request_invalid");
     const operation = requireAuthorityStoreId(input.operation_id, "operation id");
-    const path = carrierPath(root, goal, operation);
     if (action === "prepare") {
       if (input.target_provider !== "file" && input.target_provider !== "sqlite") reject("cold_import_provider_unsupported");
       if (input.target_handoff_mode !== "soft_claim" && input.target_handoff_mode !== "hard_lease") reject("cold_import_handoff_mode_invalid");
@@ -268,12 +320,9 @@ export async function executeColdSourceImport(value: unknown,
       const prior = await loadLegacyCoordinationWriterFence(root, goal);
       fenced = prior.status === "loaded" ? true : prior.status === "missing" ? false : null;
       if (prior.status === "failed") reject(prior.reason_code);
-      const opened = await openLocalAuthorityStoreHandle(root, goal, dependencies,
-        {existingOnly: action !== "prepare"});
-      if (opened.provider !== "file" && opened.provider !== "sqlite") reject("cold_import_provider_unsupported");
-      const targetIdentity = await opened.store.storeIdentity();
-      if (targetIdentity.status !== "available") reject(targetIdentity.reason_code);
+      const opened = await openImportTarget(root, goal, dependencies, action !== "prepare");
       if (action === "prepare") {
+        const path = carrierPath(root, goal, operation);
         if (prior.status !== "missing") reject("cold_import_already_fenced");
         if (input.target_handoff_mode !== "soft_claim" && input.target_handoff_mode !== "hard_lease") reject("cold_import_handoff_mode_invalid");
         const targetMode = input.target_handoff_mode;
@@ -290,7 +339,7 @@ export async function executeColdSourceImport(value: unknown,
           await verifySourceBackup(input.source_backup, root, witness);
           const plan = {schema_version: PLAN_SCHEMA, runtime_root: root, goal_id: goal, operation_id: operation,
             source, source_witness: witness, source_backup: input.source_backup, target_projection: migration.target_projection,
-            target_provider: opened.provider, target_store_identity: targetIdentity.store_identity};
+            target_provider: opened.provider, target_store_identity: opened.storeIdentity};
           targetCapacityPreflight = await requireTargetCapacity(root, plan, migration.target_projection);
           const carrier = {plan, plan_sha256: canonicalAuthoritySha256(plan)};
           const existing = await optionalJson(path);
@@ -305,30 +354,9 @@ export async function executeColdSourceImport(value: unknown,
             execution_authority_granted: false, coordination_source_backup_verified: true, complete_goal_backup_verified: false};
         });
       }
-      const raw = await optionalJson(path);
-      if (raw === null) reject("cold_import_carrier_missing");
-      const plan = verifyCarrier(raw, root, goal, operation, input.expected_plan_sha256);
-      if (opened.provider !== plan.target_provider || targetIdentity.store_identity !== plan.target_store_identity) {
-        reject("cold_import_target_identity_changed");
-      }
-      const fence = {schema_version: COLD_SOURCE_IMPORT_WRITER_FENCE_SCHEMA, state: "engaged", goal_id: goal,
-        fence_id: `cold-import:${operation}`, import_operation_id: operation, import_plan_sha256: raw.plan_sha256};
-      if (prior.status === "loaded" && !same(prior.fence, fence)) reject("cold_import_fence_conflict");
-      const source = plan.source as ShadowRequest;
-      if (bindSourceRegistry) {
-        // The host resolves the current source before entering the effect.
-        // The immutable plan does not authorize a source the host no longer selects.
-        const registration = requireJsonObject(source.source_snapshot.registry_source, "retained registry source");
-        if (registration.path !== input.expected_source_registry) reject("source_registry_changed_retry");
-      }
-      const projection = requireJsonObject(plan.target_projection, "import target projection");
-      const identity = {operation_id: operation, projection_sha256: canonicalAuthoritySha256(projection),
-        receipt: {schema_version: "loopx_cold_source_import_receipt_v0", goal_id: goal,
-          operation_id: operation, import_plan_sha256: raw.plan_sha256, source_projection_sha256: canonicalAuthoritySha256(source.projection)}};
-      const marker = {operation_id: operation, import_plan_sha256: raw.plan_sha256,
-        target_store_identity: targetIdentity.store_identity, receipt_sha256: canonicalAuthoritySha256(identity.receipt)};
-      const completed = await optionalJson(`${path}.completed.json`);
-      if (completed !== null && !same(completed, marker)) reject("cold_import_completion_identity_changed");
+      const {path, plan, fence, source, projection, identity, marker, completed} = await readImportBinding(
+        root, goal, operation, opened, input.expected_plan_sha256, prior.status === "loaded" ? prior.fence : null,
+        bindSourceRegistry ? {path: input.expected_source_registry} : undefined);
       if (action === "readback") {
         // Page reload observes the original intent; it never completes a
         // partially committed operation or treats a preview as confirmation.
@@ -340,7 +368,7 @@ export async function executeColdSourceImport(value: unknown,
         }
         return {schema_version: RESULT_SCHEMA, ok: true,
           status: original?.matched ? "replayed" : "prepared",
-          operation_id: operation, plan_sha256: raw.plan_sha256, target_provider: opened.provider,
+          operation_id: operation, plan_sha256: fence.import_plan_sha256, target_provider: opened.provider,
           target_handoff_mode: projection.handoff_mode, source_inventory: sourceInventory(source.projection, goal),
           legacy_writer_fenced: prior.status === "loaded", authority_changed: false,
           execution_authority_granted: false, complete_goal_backup_verified: false};
@@ -348,7 +376,7 @@ export async function executeColdSourceImport(value: unknown,
       // File's selected identity already exists; allow only the first head in
       // that exact identity, never recreation of a lost identity.
       const store = opened.provider === "file" && dependencies.createStore === undefined
-        ? new FileAuthorityStore(localAuthorityProviderPaths(root, goal).file, goal, {expectedIdentity: targetIdentity.store_identity})
+        ? new FileAuthorityStore(localAuthorityProviderPaths(root, goal).file, goal, {expectedIdentity: opened.storeIdentity})
         : opened.store;
       const complete = async () => {
         const original = await readPromotionReceipt(store, identity);
@@ -391,7 +419,7 @@ export async function executeColdSourceImport(value: unknown,
         authority_changed: attempted, target_handoff_mode: projection.handoff_mode,
         source_inventory: sourceInventory(source.projection, goal),
         executed: attempted,
-        plan_sha256: raw.plan_sha256, target_provider: opened.provider, legacy_writer_fenced: true,
+        plan_sha256: fence.import_plan_sha256, target_provider: opened.provider, legacy_writer_fenced: true,
         target_capacity_preflight: targetCapacityPreflight,
         stop_confirmation_source: "operator_attestation", execution_authority_granted: false,
         complete_goal_backup_verified: false, legacy_fallback_used: false};

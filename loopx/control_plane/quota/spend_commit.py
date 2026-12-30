@@ -28,12 +28,34 @@ QUOTA_SPEND_COMMIT_REQUEST_SCHEMA = "loopx_quota_spend_commit_request_v0"
 QUOTA_SPEND_COMMIT_RESULT_SCHEMA = "loopx_quota_spend_commit_result_v0"
 
 
+def quota_spend_index_basis(status_payload: Mapping[str, object], *, goal_id: str) -> tuple[bool, str | None]:
+    run_history = status_payload.get("run_history")
+    if not isinstance(run_history, Mapping) or not isinstance((goals := run_history.get("goals")), list):
+        return False, None
+    for goal in goals:
+        if not isinstance(goal, Mapping) or str(goal.get("id") or "") != goal_id:
+            continue
+        if "index_digest" not in goal:
+            return False, None
+        digest = goal.get("index_digest")
+        if digest is not None and not isinstance(digest, str):
+            raise ValueError("quota status index digest must be a string or null")
+        return True, digest
+    return False, None
+
+
 def quota_spend_index_digest(index_path: Path) -> str | None:
     try:
         with index_path.open("rb") as handle:
             return f"sha256:{hashlib.file_digest(handle, 'sha256').hexdigest()}"
     except FileNotFoundError:
         return None
+
+
+def spend_preview_agent(preview: Mapping[str, Any]) -> str | None:
+    before = preview.get("before")
+    return (normalize_todo_claimed_by(preview.get("agent_id"))
+            or quota_decision_agent_id(before if isinstance(before, dict) else {}))
 
 
 def _quota_spend_commit_request(
@@ -58,12 +80,10 @@ def _quota_spend_commit_request(
     goal_id = validate_goal_id_path_segment(
         str(preview.get("goal_id") or "").strip()
     )
-    resolved_agent_id = (
-        normalize_todo_claimed_by(preview.get("agent_id"))
-        or quota_decision_agent_id(before)
-    )
+    resolved_agent_id = spend_preview_agent(preview)
     request_preview = dict(preview)
     request_preview.pop("expected_index_digest", None)
+    request_preview.pop("expected_agent_generation", None)
     request_preview["after_recommended_action"] = after.get("recommended_action")
     request = {
         "schema_version": QUOTA_SPEND_COMMIT_REQUEST_SCHEMA,
@@ -96,6 +116,7 @@ def _quota_spend_commit_result(
     settlement_identity: SettlementIdentity | None = None,
     goal_ref: Mapping[str, Any] | None = None,
     source_admission: Mapping[str, Any] | None = None,
+    publication_guard: Mapping[str, object] | None = None,
 ) -> Mapping[str, Any]:
     params = _quota_spend_commit_request(
         preview,
@@ -108,6 +129,8 @@ def _quota_spend_commit_result(
         source_admission=source_admission,
     )
     try:
+        if publication_guard is not None:
+            params["publication_guard"] = publication_guard
         # The complete preview participates in the durable request digest. Keep
         # it intact when wide decision context exceeds the inline wire budget.
         result = effect_runtime_result(
@@ -257,7 +280,10 @@ def record_quota_slot_spend_from_preview(
             safe_goal_id,
         )
 
-        def commit(source_admission: Mapping[str, Any] | None) -> Mapping[str, Any]:
+        def commit(
+            source_admission: Mapping[str, Any] | None,
+            publication_guard: Mapping[str, object] | None = None,
+        ) -> Mapping[str, Any]:
             return _quota_spend_commit_result(
                 preview,
                 source=source,
@@ -266,6 +292,7 @@ def record_quota_slot_spend_from_preview(
                 runtime_root=runtime_root,
                 expected_index_digest=expected_index_digest,
                 settlement_identity=settlement_identity,
+                publication_guard=publication_guard,
                 goal_ref=goal_ref,
                 source_admission=source_admission,
             )
@@ -274,13 +301,14 @@ def record_quota_slot_spend_from_preview(
             artifact_target,
             operation="quota_spend_runtime_artifact_guard",
         ):
-            # Legacy commits have no source-lifetime guard, so maintenance must
-            # precede their index lock. Exact commits retain index -> source -> M.
+            # Preserve maintenance-before-index order for alias commits.
             if goal_ref is None:
+                from ..goals.turn_publication import legacy_spend_guard
+
                 with exclusive_cross_runtime_file_lock(
                     maintenance_target,
                     operation="quota_spend_runtime_artifact_commit",
-                ):
+                ), legacy_spend_guard(safe_goal_id) as guard:
                     with quota_accounting_admission(
                         runtime_root=runtime_root,
                         registry_path=registry_path,
@@ -288,7 +316,22 @@ def record_quota_slot_spend_from_preview(
                         goal_ref=None,
                         operation="quota_spend_commit",
                     ) as source_admission:
-                        result = commit(source_admission)
+                        if registry_path is not None:
+                            from ..projects.registry_codec import host_registry_snapshot
+
+                            with host_registry_snapshot(registry_path, operation="quota_spend_commit") as (current, _):
+                                # Hold the registry through append, after the index lock.
+                                agent = spend_preview_agent(preview)
+                                epoch = current.get("goal_agent_generations", {}).get(safe_goal_id, {}).get(agent, 0)
+                                if preview.get("expected_agent_generation", 0) != epoch:
+                                    return {
+                                        "ok": False, "execute": True, "appended": False, "goal_id": safe_goal_id,
+                                        "error_code": "stale_goal_authority",
+                                        "reason": "Agent membership changed. Refresh the original Turn before retrying.",
+                                    }
+                                result = commit(source_admission, guard)
+                        else:
+                            result = commit(source_admission, guard)
             else:
                 with quota_accounting_admission(
                     runtime_root=runtime_root,

@@ -121,8 +121,7 @@ async function readOriginalNativeSnapshot(page, history, capture, language) {
   await page.setViewportSize({width: 1440, height: 900});
 }
 
-async function readUnanalyzedNativeResults(browser, collectCoverage) {
-  const coverageEntries = [];
+async function readUnanalyzedNativeResults(browser) {
   for (const name of ["portfolio", "ad"]) {
     const path = legacyDashboardPath(repoRoot, `src/data/fixtures/edgebench-${name}-native-results.json`);
     const capture = JSON.parse(await readFile(path, "utf8"));
@@ -130,7 +129,6 @@ async function readUnanalyzedNativeResults(browser, collectCoverage) {
     let page;
     try {
       page = await browser.newPage({viewport: {width: 1440, height: 900}});
-      if (collectCoverage) await page.coverage.startJSCoverage({resetOnNavigation: false});
       for (const language of ["zh", "en"]) {
         await page.addInitScript(value => localStorage.setItem("loopx-pw-locale", value), language);
         await page.goto(`${owner.base}/chat/?goalId=${capture.goal_id}&view=research`);
@@ -139,25 +137,21 @@ async function readUnanalyzedNativeResults(browser, collectCoverage) {
       const readback = await (await page.request.get(`${owner.base}/fixture/readback`)).json();
       assert.equal(readback.source_unchanged, true);
       assert.equal(readback.mutation_attempts, 0);
-      if (collectCoverage) coverageEntries.push(...await page.coverage.stopJSCoverage());
     } finally {
       if (page) await page.close();
       await owner.close();
     }
   }
-  return coverageEntries;
 }
 
-async function readSavedGraphAnalysis(browser, collectCoverage) {
+async function readSavedGraphAnalysis(browser) {
   const path = legacyDashboardPath(repoRoot, "src/data/fixtures/edgebench-graph-saved-analysis.json");
   const capture = JSON.parse(await readFile(path, "utf8"));
   const saved = capture.analysis_readbacks.original.response.pack;
   const owner = await startHistoryOwner(path);
   let page;
-  const coverageEntries = [];
   try {
     page = await browser.newPage({viewport: {width: 1440, height: 900}});
-    if (collectCoverage) await page.coverage.startJSCoverage({resetOnNavigation: false});
     for (const language of ["zh", "en"]) {
       await page.addInitScript(value => localStorage.setItem("loopx-pw-locale", value), language);
       await page.goto(`${owner.base}/chat/?goalId=${capture.goal_id}&view=research`);
@@ -255,8 +249,6 @@ async function readSavedGraphAnalysis(browser, collectCoverage) {
     assert.equal(readback.source_unchanged, true);
     assert.equal(readback.mutation_attempts, 0);
     assert(readback.analysis_reads >= 4, "Both interfaces read their cache miss and the same saved original");
-    if (collectCoverage) coverageEntries.push(...await page.coverage.stopJSCoverage());
-    return coverageEntries;
   } finally {
     if (page) await page.close();
     await owner.close();
@@ -267,10 +259,9 @@ async function readSavedGraphAnalysis(browser, collectCoverage) {
 // Synthetic scenarios remain separate boundary/race/overflow tests.
 export const researchRealBenchmarkScenario = {
   id: "research-real-benchmark",
-  async run({browser, collectCoverage}) {
+  async run({browser}) {
     await readRealUsage(browser, {repoRoot, outputDir, startOwner: startHistoryOwner});
-    const coverageEntries = [];
-    coverageEntries.push(...await readUnanalyzedNativeResults(browser, collectCoverage));
+    await readUnanalyzedNativeResults(browser);
     const observations = [];
     for (const [arm, fixture, entries] of [
       ["grid-on", "edgebench-grid-context-on-20261103-history.json", 31],
@@ -284,7 +275,6 @@ export const researchRealBenchmarkScenario = {
       let page;
       try {
         page = await browser.newPage({viewport: {width: 1440, height: 900}, timezoneId: "Asia/Shanghai"});
-        if (collectCoverage) await page.coverage.startJSCoverage({resetOnNavigation: false});
         await page.addInitScript(() => localStorage.setItem("loopx-pw-locale", "en"));
         await page.goto(`${owner.base}/chat/?goalId=${capture.goal_id}&view=research`);
         const history = page.locator(".research-history");
@@ -390,14 +380,13 @@ export const researchRealBenchmarkScenario = {
         assert.equal(readback.source_unchanged, true);
         assert.equal(readback.mutation_attempts, 0, "Reading a real benchmark capture never executes a solver/model or writes source state");
         observations.push({arm, source_run_id: capture.provenance.source_run_id, records: capture.events.length, source_sha256: capture.source_sha256});
-        if (collectCoverage) coverageEntries.push(...await page.coverage.stopJSCoverage());
       } finally {
         if (page) await page.close();
         await owner.close();
       }
     }
     assert.notEqual(observations[0].source_run_id, observations[1].source_run_id);
-    coverageEntries.push(...await readSavedGraphAnalysis(browser, collectCoverage));
-    return {coverageEntries, observations};
+    await readSavedGraphAnalysis(browser);
+    return {coverageEntries: [], observations};
   },
 };

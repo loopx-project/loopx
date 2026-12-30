@@ -705,7 +705,7 @@ def settle_displaced_progress(
     for i, turn in enumerate(history):
         if turn.get("_automatic_continuation") is not True or has_steward_delivery_output(turn):
             break
-        if not i or not (failure := _failure(turn)):
+        if not i or not _failure(turn):
             continue
         if _settle(service, actor, turn, history[:i], revisions=revisions):
             return True
