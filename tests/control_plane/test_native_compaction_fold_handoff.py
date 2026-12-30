@@ -205,6 +205,59 @@ def test_default_off_session_without_folds_emits_no_compaction_handoff(tmp_path:
     assert "compaction_fold_handoff" not in codex_context._state(ctx_dir)
 
 
+def test_rotation_keeps_pending_folds_without_reissuing_delivered_history(tmp_path: Path) -> None:
+    from loopx.control_plane.turn_driver.decision_capture import write_decision_capture
+
+    for stage_second in (False, True):
+        root = tmp_path / str(stage_second)
+        ctx = _seed_session_with_verified_fold(root, with_candidate=False)
+        event = {"session_id": "sess-real-compact", "cwd": str(root)}
+
+        def hook(name: str):
+            return codex_context.codex_context_hook(str(ctx), dict(event, hook_event_name=name, source="compact"))
+
+        first = hook("SessionStart")["hookSpecificOutput"]
+        assert "Verified Todo 1" in first["additionalContext"]
+        state = codex_context._state(ctx)
+        epoch = state["context_epoch"]
+        state["semantic_unit_folds"][f"todo_2:t2:r2:{epoch}"] = {
+            "operator": "FoldToReceipt",
+            "todo_id": "todo_2",
+            "turn_instance_id": "t2",
+            "completion_receipt_id": "r2",
+            "replacement_text": "Todo 2 still owes review",
+            "preserved_open_obligations": ["review"],
+        }
+        if stage_second:
+            codex_context._save(ctx, state)
+            hook("PreCompact")
+            state = codex_context._state(ctx)
+            assert state["compaction_fold_handoff"]["delivered"] is False
+        # Exercise the capture reader and byte verification before rotation.
+        path = ctx / "projection.json"
+        digest = write_decision_capture(path, {"todo_id": "todo_2"})
+        content = path.read_bytes()
+        state["recovery"] = {
+            "path": str(path), "sha256": digest, "total_bytes": len(content),
+            "target": {"context_epoch": epoch},
+        }
+        codex_context._save(ctx, state)
+        page = {
+            "schema_version": "context_capture_page_v1", "ok": True, "sha256": digest,
+            "total_bytes": len(content), "offset": 0, "eof": True, "next_offset": None, "content": content.decode(),
+        }
+        codex_context.codex_context_hook(str(ctx), dict(event, hook_event_name="PostToolUse", tool_response=page))
+        assert codex_context._state(ctx)["candidate"]["capture_bytes_verified"] is True
+        hook("PreCompact")
+        hook("PostCompact")
+        second = hook("SessionStart")["hookSpecificOutput"]
+        assert codex_context._state(ctx)["context_epoch"] != epoch
+        assert "Todo 2 still owes review" in second["additionalContext"]
+        assert "Verified Todo 1" not in second["additionalContext"]
+        assert [r["todo_id"] for r in second["semanticUnitCompactionHandoff"]["folds"]] == ["todo_2"]
+        assert "semanticUnitCompactionHandoff" not in hook("SessionStart").get("hookSpecificOutput", {})
+
+
 def test_same_epoch_multi_round_compaction_never_reemits_earlier_delivered_folds(tmp_path: Path) -> None:
     """Three+ consecutive same-epoch compactions emit A, then B, then nothing, then C (never A -> B -> A)."""
     ctx_dir = _seed_session_with_verified_fold(tmp_path, with_recovery=False, with_candidate=False)

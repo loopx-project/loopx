@@ -138,6 +138,28 @@ function mergedRanges(value: unknown, start: number, end: number): number[][] {
   return merged;
 }
 
+// The source epoch owns the replay decision, even on its final boundary.
+// A staged page has not yet been delivered. Only its prior history is final.
+function stageLiveFolds(state: JsonObject, source: unknown, target: string): JsonObject | null {
+  const page = jsonObject(state.compaction_fold_handoff);
+  const folds = jsonObject(state.semantic_unit_folds);
+  if (!folds || !page || !source || page.target_epoch !== source) {
+    return buildCompactionFoldHandoff(folds, source, target);
+  }
+  const accounted = collectDeliveredFoldTokens(page.delivered === true
+    ? page : {prior_delivered_tokens: page.prior_delivered_tokens});
+  const prior: string[] = [];
+  const unseen = Object.entries(folds).filter(([key, value]) => {
+    const fold = jsonObject(value);
+    if (!fold) return false;
+    const token = foldDeliveryToken(key, fold);
+    if (!accounted.has(token)) return true;
+    if (source === target) prior.push(token);
+    return false;
+  });
+  return buildCompactionFoldHandoff(Object.fromEntries(unseen), source, target, prior);
+}
+
 /** Reduce the existing private native journal. Ordinary tools and turn endings
  * preserve continuity. Failed/incomplete deliveries never create a baseline. */
 export function updateNativeContextLifecycle(request: JsonObject): JsonObject {
@@ -179,7 +201,7 @@ export function updateNativeContextLifecycle(request: JsonObject): JsonObject {
       state.context_epoch = requireNonEmptyString(request.new_epoch, "new native context epoch");
       if (state.context_epoch !== previousEpoch) {
         const handoff = isCompactionBoundary
-          ? buildCompactionFoldHandoff(state.semantic_unit_folds, previousEpoch, String(state.context_epoch))
+          ? stageLiveFolds(state, previousEpoch, String(state.context_epoch))
           : null;
         delete state.epoch_prefetch;
         delete state.quiet_turn;
@@ -191,38 +213,8 @@ export function updateNativeContextLifecycle(request: JsonObject): JsonObject {
     } else if (isCompactionBoundary && typeof state.context_epoch === "string" && state.context_epoch) {
       const existingHandoff = jsonObject(state.compaction_fold_handoff);
       const sameEpochHandoff = existingHandoff?.target_epoch === state.context_epoch;
-      if (!sameEpochHandoff) {
-        const handoff = buildCompactionFoldHandoff(
-          state.semantic_unit_folds,
-          state.context_epoch,
-          state.context_epoch,
-        );
-        if (handoff) state.compaction_fold_handoff = handoff;
-      } else if (existingHandoff?.delivered === true) {
-        const deliveredTokens = collectDeliveredFoldTokens(existingHandoff);
-        const currentFolds = jsonObject(state.semantic_unit_folds);
-        const liveFoldTokens = new Set<string>();
-        const unseenFolds: JsonObject = {};
-        if (currentFolds) {
-          for (const [key, rawValue] of Object.entries(currentFolds)) {
-            const fold = jsonObject(rawValue);
-            if (!fold) continue;
-            const token = foldDeliveryToken(key, fold);
-            liveFoldTokens.add(token);
-            if (!deliveredTokens.has(token)) {
-              unseenFolds[key] = rawValue;
-            }
-          }
-        }
-        const retainedDeliveredTokens = Array.from(deliveredTokens).filter(token => liveFoldTokens.has(token));
-        const nextHandoff = Object.keys(unseenFolds).length > 0
-          ? buildCompactionFoldHandoff(
-              unseenFolds,
-              state.context_epoch,
-              state.context_epoch,
-              retainedDeliveredTokens,
-            )
-          : null;
+      if (!sameEpochHandoff || existingHandoff?.delivered === true) {
+        const nextHandoff = stageLiveFolds(state, state.context_epoch, state.context_epoch);
         if (nextHandoff) state.compaction_fold_handoff = nextHandoff;
       }
     } else if (!isCompactionBoundary) {
