@@ -19,6 +19,24 @@
 3. **L3 Held-Out Evaluation (`L3_private_eval`):**
    - Hosted in `loopx-project/loopx-verify-trees` and referenced in public reviews only via public-safe attestation summaries.
 
+## App messages mirrored to a private Lark conversation
+
+[The public cases](lark_app_projection.json) start after the original Lark
+reply and two completed App turns with identical input and distinct IDs.
+Count send requests before provider deduplication and verified messages
+in the outbox, both cumulatively from this point.
+
+- Hide the first mirrored message from readback for two passes. Restore
+  visibility and verify the same receipt. Disconnect the binding before
+  the remaining messages can be sent.
+- In a fresh session, replace the app identity and restart the delivery
+  worker. The original messages must remain pending without a send.
+
+Neither case may start more model work. Run the HTTP adapter with
+`uv run --extra test python -m pytest tests/test_lark_private_conversations.py -k app_projection`.
+The first case advances the worker clock to exercise discovery on a warm
+cache. It does not measure the real polling interval.
+
 ## Steward report delivery after a partial read
 
 [The public fixture](steward_report_grants.json) starts with two authorized
