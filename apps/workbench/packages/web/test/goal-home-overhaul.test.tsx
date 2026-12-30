@@ -1577,3 +1577,36 @@ test('the overview keeps member records and outcomes scoped to the current Goal'
     assert.deepEqual(titles(), ['Review first']);
   });
 });
+
+test('a later parent read cannot replace the checks of a newer direct tree with an older receipt', async () => {
+  const original = globalThis.fetch;
+  const goal_id = baseGoal.goalId;
+  const read = (revision: number, passed: boolean) => ({
+    acceptance_tree: { schema_version: 'loopx_goal_acceptance_tree_v0', revision, gates: [] },
+    revision, digest: 'report', status: passed ? 'accepted' : 'failed', scope: { kind: 'goal' },
+    criteria: [{ id: 'read', description: 'Read the report', oracle: { state: 'current' } }],
+    verification: { operation_id: 'verify', contract_revision: revision, contract_digest: 'report',
+      results: [{ criterion_id: 'read', passed }] },
+  });
+  const screen = (goal: LoopxGoal) => <GoalDetails goal={goal} goalId={goal_id} directReader readOnlySession
+    token="reader" section="overview" threads={[]} onBrowseFiles={() => {}} />;
+  try {
+    for (const passed of [false, true]) {
+      globalThis.fetch = async url => String(url).includes('/chat/goal-acceptance')
+        ? Response.json({ ok: true, goal_id, provider_revision: 'live', goal_acceptance_contract: read(8, passed) })
+        : Response.json({ goal_filter: goal_id, attention_queue: { items: [{ goal_id }] } });
+      await withView(screen(baseGoal), async view => {
+        const check = (expected: boolean) => {
+          const hero = view.root.findByProps({ 'data-testid': 'goal-distance-hero' });
+          assert.equal(hero.props['data-basis'], 'acceptance_checks');
+          assert.equal(hero.props['data-reached'], String(expected));
+        };
+        check(passed);
+        for (const revision of [7, 9]) {
+          await act(async () => view.update(screen(observed(parseContract(read(revision, !passed))!))));
+          check(revision === 7 ? passed : !passed);
+        }
+      });
+    }
+  } finally { globalThis.fetch = original; }
+});

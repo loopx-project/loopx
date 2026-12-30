@@ -82,7 +82,7 @@ function GoalDetailSection({ label, children, initiallyOpen = false, forceOpenSi
 export interface OverviewLiveTreeSnapshot {
   goalId: string;
   tree: AcceptanceTreeView;
-  outcomes?: Contract['outcomes'];
+  contract?: Contract;
   reader?: AcceptanceTreeReadArbiter;
   readId?: number;
 }
@@ -106,7 +106,7 @@ export function mergeOverviewLiveTreeSnapshot(
   prev: OverviewLiveTreeSnapshot | null,
   targetGoalId: string,
   incoming: AcceptanceTreeView | null,
-  options?: Pick<OverviewLiveTreeSnapshot, 'outcomes' | 'reader' | 'readId'> & { allowClear?: boolean; floorRevision?: number | null },
+  options?: Pick<OverviewLiveTreeSnapshot, 'contract' | 'reader' | 'readId'> & { allowClear?: boolean; floorRevision?: number | null },
 ): OverviewLiveTreeSnapshot | null {
   if (prev?.reader !== options?.reader) prev = null;
   if (!incoming) {
@@ -130,7 +130,7 @@ export function mergeOverviewLiveTreeSnapshot(
     if (prev.tree.revision === incoming.revision && prev.readId !== undefined &&
         options?.readId !== undefined && prev.readId > options.readId) return prev;
   }
-  return { goalId: targetGoalId, tree: incoming, outcomes: options?.outcomes, reader: options?.reader, readId: options?.readId };
+  return { goalId: targetGoalId, tree: incoming, contract: options?.contract, reader: options?.reader, readId: options?.readId };
 }
 
 function GoalOverviewRead({
@@ -218,7 +218,7 @@ function GoalOverviewRead({
     }
     setSnapshot(prev =>
       mergeOverviewLiveTreeSnapshot(prev, targetGoalId, incoming, {
-        reader: readArbiter, readId: attempt.id, outcomes: contract?.outcomes, allowClear: true,
+        reader: readArbiter, readId: attempt.id, contract: contract ?? undefined, allowClear: true,
         floorRevision: parentNativeRevisionRef.current,
       }),
     );
@@ -273,7 +273,8 @@ function GoalOverviewRead({
   const overviewTree = reconcileOverviewAcceptanceTree(goalId, parentTree, parentNativeRevision, liveTree);
   // Navigation shortcuts can share requirement IDs. Render the outcomes from the
   // same read as the selected tree, never count the shortcuts as checks.
-  const outcomes = overviewTree !== parentTree ? liveTree?.outcomes
+  const treeContract = overviewTree !== parentTree ? liveTree?.contract : undefined;
+  const outcomes = treeContract ? treeContract.outcomes
     : parentAcceptance?.coverage === 'unavailable' ? undefined : parentContract?.outcomes;
   const technical = technicalAcceptanceTree(overviewTree);
   const { detail = null, error } = read?.refreshKey === refreshKey && read.reader === treeReadArbiter.current ? read : {};
@@ -322,7 +323,7 @@ function GoalOverviewRead({
       if (nextTree) {
         setSnapshot(prev =>
           mergeOverviewLiveTreeSnapshot(prev, targetGoalId, nextTree, {
-            reader: writeArbiter, outcomes: resolved.contract?.outcomes,
+            reader: writeArbiter, contract: resolved.contract ?? undefined,
             floorRevision: parentNativeRevisionRef.current,
           }),
         );
@@ -357,7 +358,7 @@ function GoalOverviewRead({
       if (nextTree) {
         setSnapshot(prev =>
           mergeOverviewLiveTreeSnapshot(prev, targetGoalId, nextTree, {
-            reader: writeArbiter, outcomes: ran.contract?.outcomes,
+            reader: writeArbiter, contract: ran.contract ?? undefined,
             floorRevision: parentNativeRevisionRef.current,
           }),
         );
@@ -424,7 +425,7 @@ function GoalOverviewRead({
       <button type="button" onClick={handleManualRefresh}>{t('loopx.goal.refresh')}</button>
     </div>
     <div hidden={!progressOpen}>
-    <GoalProgressHero detail={detail} goal={goal} tree={overviewTree} outcomes={outcomes} observation={goal?.acceptance ?? null}
+    <GoalProgressHero detail={detail} goal={goal} tree={overviewTree} treeContract={treeContract} observation={parentAcceptance}
       hideObjective statusLabel={statusText} onOpenAcceptance={onOpenAcceptance} onOpenTasks={() => onOpen('tasks')} />
     {detail.monitors.length > 0 && (
       <p className="goal-detail-monitors">

@@ -166,13 +166,19 @@ export function deriveGoalDistance(input: {
   goal?: LoopxGoal;
   tree?: AcceptanceTreeView | null;
   observation?: Observation | null;
-  outcomes?: readonly Outcome[];
+  treeContract?: Contract;
 }): GoalDistanceSummary {
-  const { detail, goal } = input;
-  const observation = input.observation ?? goal?.acceptance ?? null;
-  const contract = observation?.contract ?? null;
-  const outcomes = input.outcomes ?? contract?.outcomes ?? [];
-  const tree = input.tree ?? contract?.acceptanceTree ?? null;
+  const { detail } = input;
+  const goal = input.goal && input.goal.goalId === detail.goalId ? input.goal : undefined;
+  const rawObservation = input.observation ?? goal?.acceptance ?? null;
+  const observation = rawObservation && rawObservation.goalId === detail.goalId ? rawObservation : null;
+  const parent = observation?.contract ?? null;
+  const parentTree = parent?.acceptanceTree;
+  // A gate-free tree still owns its checks. Never fall back to a different read's receipt.
+  const useParent = !input.tree || (parentTree && parentTree.revision > input.tree.revision);
+  const tree = useParent ? parentTree ?? null : input.tree ?? null;
+  const contract = useParent ? parent : input.treeContract ?? parent;
+  const outcomes = contract?.outcomes ?? [];
 
   const { basis, completed, total, failedChecks, unverifiedChecks } = summarizeBasis(
     detail,

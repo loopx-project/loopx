@@ -149,11 +149,11 @@ export function mergeAcceptanceReadback(
     : !nextTree || nextTree.revision <= previousTree.revision)) {
     return previous;
   }
-  const keepPrevious = Boolean(previousTree) && (
-    (!nextTree && options.allowEmptyTree !== true)
-    || (nextTree !== undefined && previousTree!.revision > nextTree.revision)
-  );
-  if (!keepPrevious) return incoming;
+  // A lower native revision also predates the outcome rows and check receipt in this read.
+  // Equal revisions can carry a fresh verification without changing the tree.
+  if (!previousTree) return incoming;
+  if (nextTree) return nextTree.revision < previousTree.revision ? previous : incoming;
+  if (options.allowEmptyTree) return incoming;
   const base = incoming.contract ?? previous?.contract;
   if (!base || !previousTree) return incoming;
   return {

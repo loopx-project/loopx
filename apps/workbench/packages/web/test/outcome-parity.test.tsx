@@ -128,6 +128,23 @@ test('unavailable reading keeps its warning and does not direct work from cached
   assert.equal(home.directions.some(d => d.title === 'Review print'), false);
 });
 
+test('progress keeps outcome rows with the winning tree across revisions', () => {
+  const { goal, contract, tree } = example();
+  const acceptanceTree = { ...tree, revision: 7, gates: [] };
+  const observation = { ...goal.acceptance!, truncated: false, missingSources: [],
+    contract: { ...contract, acceptanceTree } };
+  const accepted = contract.outcomes.filter(row => row.id === 'web');
+  for (const revision of [6, 7, 8]) {
+    const selected = { ...acceptanceTree, revision };
+    const value = deriveGoalDistance({ detail, observation, tree: selected,
+      treeContract: { ...contract, acceptanceTree: selected, outcomes: accepted } });
+    assert.equal(value.basis, 'acceptance_outcomes');
+    assert.equal(value.completed, 1);
+    assert.equal(value.total, revision < 7 ? 2 : 1);
+    assert.equal(value.reached, revision >= 7);
+  }
+});
+
 test('native checks and linked task completion do not certify an unmet outcome', () => {
   const { goal, tree } = example();
   const native = { ...tree, gates: [tree.gates[0]] };
@@ -450,4 +467,26 @@ test('ambiguous outcome or requirement IDs cannot focus an arbitrary copy', () =
   assert.match(render([print, web]), marked);
   assert.doesNotMatch(render([print, web, { ...web }]), marked);
   assert.doesNotMatch(render([print, { ...web, requirements: [...web.requirements, { ...web.requirements[0] }] }]), marked);
+});
+
+test('a delayed older native tree cannot swap the accepted edition under a newer provider revision', () => {
+  const read = (revision: number, owner: string, status = 'accepted') => {
+    const { contract, tree } = example({ owner, status, covered: status === 'accepted' });
+    return { goalId, providerRevision: 'read-' + revision, contract: {
+      ...contract, acceptanceTree: { ...tree, revision },
+    } };
+  };
+  const old = read(7, 'print');
+  const current = read(8, 'web', 'failed');
+  const recovered = read(8, 'web');
+  const next = read(9, 'print');
+  for (const retained of [current, recovered]) {
+    const late = mergeAcceptanceReadback(retained, old, { allowEmptyTree: true });
+    assert.equal(late.providerRevision, retained.providerRevision);
+    assert.equal(late.contract?.checks?.outcomeId, 'web');
+    assert.equal(late.contract?.checks?.status, retained.contract.checks?.status);
+    assert.deepEqual(late.contract?.outcomes, retained.contract.outcomes);
+    assert.equal(mergeAcceptanceReadback(late, next), next);
+  }
+  assert.equal(mergeAcceptanceReadback(current, recovered), recovered);
 });

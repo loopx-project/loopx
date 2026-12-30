@@ -4,7 +4,7 @@
  * strictly backed by `deriveGoalDistance` without inventing synthetic percentages.
  */
 import { t } from '../i18n';
-import type { AcceptanceTreeView, Observation, Outcome } from '../loopx/acceptance';
+import type { AcceptanceTreeView, Contract, Observation } from '../loopx/acceptance';
 import type { LoopxGoalDetail } from '../loopx/goal-detail';
 import {
   deriveGoalDistance,
@@ -19,7 +19,7 @@ export interface GoalProgressHeroProps {
   goal?: LoopxGoal;
   tree?: AcceptanceTreeView | null;
   observation?: Observation | null;
-  outcomes?: readonly Outcome[];
+  treeContract?: Contract;
   /** Suppresses duplicating the target objective line when an outer sidebar header already renders it. */
   hideObjective?: boolean;
   /** Suppresses duplicating the status word when an outer sidebar header already renders it. */
@@ -110,14 +110,14 @@ export function GoalProgressHero({
   detail,
   goal,
   tree = null,
-  outcomes,
+  treeContract,
   observation = null,
   hideObjective = false,
   statusLabel = null,
   onOpenAcceptance,
   onOpenTasks,
 }: GoalProgressHeroProps) {
-  const summary = deriveGoalDistance({ detail, goal, tree, observation, outcomes });
+  const summary = deriveGoalDistance({ detail, goal, tree, observation, treeContract });
   const barPct = summary.barPercent;
   const pinLeft =
     barPct === null
