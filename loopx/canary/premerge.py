@@ -27,6 +27,7 @@ from .runner import (
     _coerce_parallel_jobs,
     _run_scoped_node_compile_cache,
     build_canary_smoke_suite_run,
+    canary_timeout_seconds,
     check_output_tail,
     premerge_check_reuse_key,
 )
@@ -1500,7 +1501,7 @@ def build_premerge_validation_gate(
     base_ref: str = "origin/main",
     tier: str = "standard",
     execute: bool = True,
-    timeout_seconds: float = 120.0,
+    timeout_seconds: float | None = None,
     fail_fast: bool = False,
     include_deep_checks: bool | None = None,
     parallel_jobs: int | None = None,
@@ -1556,17 +1557,18 @@ def build_premerge_validation_gate(
             }
         )
 
+    direct_timeout = canary_timeout_seconds(timeout_seconds)
     direct_checks = _diff_hygiene_checks(
         base_ref=base_ref,
         execute=execute,
-        timeout_seconds=timeout_seconds,
+        timeout_seconds=direct_timeout,
         progress_callback=progress_callback,
         repo_root=target_repo_root,
     )
     py_compile = _py_compile_check(
         python_files=list(classification["python_files"]),
         execute=execute,
-        timeout_seconds=timeout_seconds,
+        timeout_seconds=direct_timeout,
         progress_callback=progress_callback,
         repo_root=target_repo_root,
     )
@@ -1574,7 +1576,7 @@ def build_premerge_validation_gate(
         direct_checks.append(py_compile)
 
     direct_checks.extend(_typescript_typecheck_checks(
-        changed_files=files, execute=execute, timeout_seconds=timeout_seconds,
+        changed_files=files, execute=execute, timeout_seconds=direct_timeout,
         progress_callback=progress_callback, repo_root=target_repo_root,
     ))
 
@@ -1649,7 +1651,7 @@ def build_premerge_validation_gate(
                     "diff hygiene checks and skips catalog/risk/boundary smokes."
                 ),
                 execute=execute,
-                timeout_seconds=timeout_seconds,
+                timeout_seconds=direct_timeout,
                 repo_root=target_repo_root,
             )
 
@@ -1718,7 +1720,7 @@ def build_premerge_validation_gate(
         boundary_run = _public_boundary_changed_files_run(
             changed_files=files,
             execute=execute,
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=direct_timeout,
             repo_root=target_repo_root,
         )
         _emit_section_progress(

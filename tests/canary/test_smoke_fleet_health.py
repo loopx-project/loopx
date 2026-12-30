@@ -59,6 +59,8 @@ def test_receipts_prove_complete_health_without_copying_raw_output(tmp_path: Pat
     receipt = _passing_receipt(scripts)
     receipt["selected_checks"][0]["stdout_tail"] = "private-looking raw output"
     receipt["selected_checks"][0]["stderr_tail"] = "/tmp/local-path"
+    receipt["selected_checks"][0].update(duration_seconds=150, timeout_seconds=600)
+    receipt["selected_checks"][1].update(duration_seconds=100)
     receipt_path = tmp_path / "full-public-shard.json"
     receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
 
@@ -69,6 +71,8 @@ def test_receipts_prove_complete_health_without_copying_raw_output(tmp_path: Pat
     assert payload["receipt_health"]["observed_script_count"] == len(scripts)
     assert payload["receipt_health"]["missing_script_count"] == 0
     assert payload["receipt_health"]["failure_count"] == 0
+    near, = payload["receipt_health"]["near_timeout_check_examples"]
+    assert near["script"] == scripts[1] and near["timeout_seconds"] == 120
     rendered = json.dumps(payload, ensure_ascii=False)
     assert "private-looking raw output" not in rendered
     assert "/tmp/local-path" not in rendered
