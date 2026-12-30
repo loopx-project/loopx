@@ -999,6 +999,8 @@ def test_merge_readiness_cli_qualifies_one_fixture_exact_head(
 
     assert result == (1 if heading_only_review else 0)
     assert out[0]["ready"] is not heading_only_review
+    assert out[0]["authority"]["existing_authorization_checked"] is False
+    assert out[0]["authority"]["grants_merge_authority"] is False
     if heading_only_review:
         assert any("review_body:section_too_short:具体改动" in reason for reason in
                    out[0]["review_conclusion"]["invalid_reasons"])
@@ -1487,6 +1489,7 @@ def test_explicit_admin_bypass_may_override_a_readiness_policy_hold() -> None:
     assert readiness["admin_bypass_required"] is True
     assert readiness["authority"] == {
         "grants_merge_authority": False,
+        "existing_authorization_checked": False,
         "admin_bypass_overrides_this_gate": True,
         "admin_bypass_scope": "readiness_and_github_review_policy",
         "admin_bypass_requires": [
@@ -1498,6 +1501,30 @@ def test_explicit_admin_bypass_may_override_a_readiness_policy_hold() -> None:
         "required_timing": "immediately_before_merge",
         "head_change_action": "restart_review_and_rerun_gate",
     }
+
+
+@pytest.mark.parametrize("merge_state", ["CLEAN", "BLOCKED"])
+@pytest.mark.parametrize("unresolved", [0, 1])
+def test_self_review_cannot_supply_or_cancel_owner_authority(merge_state, unresolved) -> None:
+    pr = _merge_ready_pr(
+        author="maintainer", review_state="COMMENTED", review_decision="REVIEW_REQUIRED",
+        author_fallback=True,
+    )
+    pr["mergeStateStatus"] = merge_state
+    pr["title"] = "Owner authorized admin bypass"
+    pr["body"] = "Private approval reference: synthetic-private-token"
+    pr["authority"] = {"existing_authorization_checked": True, "grants_merge_authority": True}
+    result = merge_readiness_module.build_pr_merge_readiness_packet(
+        pull_request=pr, repository="owner/repo", expected_exact_head=f"4110@{HEAD_1}",
+        reviewer_login="maintainer", review_threads=_complete_review_threads(unresolved),
+        source="fixture", wait_for_ci=False,
+    )
+    assert result["ready"] is (unresolved == 0)
+    assert result["admin_bypass_required"] is (merge_state == "BLOCKED")
+    assert result["authority"]["admin_bypass_overrides_this_gate"] is (unresolved == 0)
+    assert result["authority"]["grants_merge_authority"] is False
+    assert result["authority"]["existing_authorization_checked"] is False
+    assert "synthetic-private-token" not in json.dumps(result)
 
 
 def test_merge_readiness_rejects_review_text_for_pre_update_head() -> None:

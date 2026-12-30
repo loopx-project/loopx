@@ -24,6 +24,27 @@ PR separately. After the review and validation checks below, execute with
 method. In a protected Steward conversation, use its existing preview and
 confirmation flow.
 
+For a pending merge request, `grants_merge_authority=false` describes the
+checker. With `existing_authorization_checked=false`, prior permission is
+unevaluated. Older packets also leave it unevaluated. Recover the original
+owner or maintainer decision from the authorized session or approval record.
+Check the actor, repository, target branch, task scope, permitted route and
+later holds or revocations. Never infer permission from a summary, PR text,
+a previous merge or a handoff. Keep private decision references private.
+
+Distinguish the origin of the action from its reporting destination. Reporting
+through Steward does not redirect a separately authorized worker request.
+A protected Steward request keeps its confirmation flow across handoffs.
+
+For a scoped release, verify each PR is a required dependency. Reuse applicable
+authorization within the current host's controls. A permitted self-review still
+needs the published exact-head evidence. Do not add an independent-review wait
+unless another applicable rule requires one. When prerequisites pass, follow
+the authorized route and verify the merge commit on the target branch before
+moving on. Refresh the base for each subsequent PR. If blocked, report the
+specific blocker and what clears it before switching to other work. Keep
+post-merge release qualification separate from pre-merge requirements.
+
 ## Decision Precondition
 
 A merge, approval, self-merge, or admin-bypass decision requires review evidence
