@@ -887,33 +887,34 @@ def test_official_stop_discovery_spends_the_same_phase_clock(tmp_path, monkeypat
     monkeypatch.setattr(StdioNativeGoalTransport, "request", observe)
     env = worker_env(tmp_path)
     binary = Path(env["CODEX_BIN"])
-    # The fake server only needs the standard library.
-    binary.write_text(f"#!{sys.executable} -S\n" + """
-import json
-import os
-from pathlib import Path
-import sys
-import time
-
-assert "app-server" in sys.argv
-Path("discovery.pid").write_text(str(os.getpid()))
-for line in sys.stdin:
-    request = json.loads(line)
-    if "id" not in request:
-        continue
-    method = request["method"]
-    Path("last-method").write_text(method)
-    if method == os.environ["BLOCKED_METHOD"]:
-        time.sleep(60)
-    print(json.dumps({"id": request["id"], "result": {}}), flush=True)
+    # Keep interpreter imports out of the two-second phase. Record each
+    # frame in the child and decode it in the parent after the timeout.
+    binary.write_text(r"""#!/bin/sh
+set -eu
+case " $* " in
+    *" app-server "*) ;;
+    *) exit 1 ;;
+esac
+printf '%s\n' "$$" > discovery.pid
+IFS= read -r first
+printf '%s\n' "$first" > discovery.jsonl
+if [ "$BLOCKED_METHOD" = hooks/list ]; then
+    printf '%s\n' '{"id":1,"result":{}}'
+fi
+while IFS= read -r frame; do
+    printf '%s\n' "$frame" >> discovery.jsonl
+done
 """)
     env.update(LOOPX_OFFICIAL_STOP_HOOK="1", BLOCKED_METHOD=blocked_method)
     started = time.time()
     env["LOOPX_PHASE_DEADLINE_EPOCH"] = str(started + 2)
     result = run_once(env)
     assert time.time() - started < 5
-    assert (tmp_path / "last-method").read_text() == blocked_method
+    frames = [json.loads(line) for line in (tmp_path / "discovery.jsonl").read_text().splitlines()]
+    assert frames[0]["id"] == 1
+    assert frames[-1]["method"] == blocked_method
     methods = ["initialize"] if blocked_method == "initialize" else ["initialize", "hooks/list"]
+    assert [frame["method"] for frame in frames if "id" in frame] == methods
     assert [method for method, _ in deadlines] == methods
     assert deadlines[0][1] is not None
     assert len({deadline for _, deadline in deadlines}) == 1
