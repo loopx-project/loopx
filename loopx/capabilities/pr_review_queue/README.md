@@ -1055,6 +1055,15 @@ The `admin_bypass_overrides_this_gate` authority field describes whether every
 blocker on this exact observation is in that override scope; it is false when
 non-bypassable review, thread, head, or mergeability evidence is missing.
 
+The readiness command checks repository evidence only. Its authority block
+reports both `grants_merge_authority=false` and
+`existing_authorization_checked=false`. It neither grants nor evaluates prior
+permission. The caller resolves any pending merge request against the original
+decision and current restrictions using the
+[merge workflow](../../../skills/loopx-pr-merge/SKILL.md#interpret-the-requested-merge-route).
+An unchanged observation suppresses repeated queue work only. It leaves the
+requested merge and its outcome verification with the caller.
+
 `pull_request_merge_readiness_observation_v0` is the Goal-scoped scheduling
 receipt for that gate. It persists only the exact-head material fingerprint and
 compact public-safe readiness result under the local Goal runtime. It excludes

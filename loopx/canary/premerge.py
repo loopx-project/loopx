@@ -506,8 +506,8 @@ def classify_premerge_surfaces(
             {
                 "kind": "benchmark_sensitive",
                 "reason": (
-                    "benchmark adapter, scoring, runner, or evidence paths require "
-                    "explicit maintainer review before self-merge"
+                    "Review benchmark behavior and evidence on this exact head. With explicit "
+                    "self-merge authority, record the authorized self-review. Otherwise seek maintainer review."
                 ),
             }
         )
@@ -986,11 +986,9 @@ def _gate_status(
     boundary_run: dict[str, Any] | None,
     manual_holds: list[dict[str, str]],
 ) -> dict[str, Any]:
-    direct_failures = [check for check in direct_checks if not check.get("ok")]
-    run_failures = []
-    for run in [catalog_run, risk_profile_run, boundary_run]:
-        if isinstance(run, dict) and not run.get("ok"):
-            run_failures.append(run)
+    direct_failures = sum(not check.get("ok") for check in direct_checks)
+    runs = (catalog_run, risk_profile_run, boundary_run)
+    run_failures = sum(isinstance(run, dict) and not run.get("ok") for run in runs)
     if direct_failures or run_failures:
         status = "failed"
     elif not changed_files:
@@ -1001,22 +999,20 @@ def _gate_status(
         status = "preview_only"
     else:
         status = "passed"
-    self_merge_validation_passed = status == "passed" and not manual_holds
     return {
         "status": status,
+        "automated_checks_passed": execute and status in {"passed", "manual_review_required"},
         "merge_gate_passed": status == "passed",
-        # This gate owns validation, not repository merge authority.  Keep the
-        # historical field fail-closed so a green canary cannot be mistaken for
-        # permission to bypass a repository's independent-maintainer policy.
+        # Only the owner can delegate review and merge authority.
         "self_merge_allowed": False,
-        "self_merge_validation_passed": self_merge_validation_passed,
+        "self_merge_validation_passed": status == "passed",
         "self_merge_authority": {
             "granted": False,
             "reason": "repository_policy_required",
             "next_gate": "apply repository policy and exact-head merge readiness",
         },
-        "direct_failure_count": len(direct_failures),
-        "run_failure_count": len(run_failures),
+        "direct_failure_count": direct_failures,
+        "run_failure_count": run_failures,
         "manual_hold_count": len(manual_holds),
     }
 
@@ -1152,6 +1148,7 @@ def apply_change_quality_verification(
         gate.update(
             {
                 "status": f"quality_{status}",
+                "automated_checks_passed": False,
                 "merge_gate_passed": False,
                 "self_merge_allowed": False,
                 "self_merge_validation_passed": False,
@@ -1870,6 +1867,7 @@ def render_premerge_validation_gate_markdown(payload: dict[str, Any]) -> str:
         "",
         f"- status: `{gate.get('status')}`",
         f"- ok: `{str(payload.get('ok')).lower()}`",
+        f"- automated_checks_passed: `{str(gate.get('automated_checks_passed')).lower()}`",
         f"- merge_gate_passed: `{str(gate.get('merge_gate_passed')).lower()}`",
         f"- self_merge_allowed: `{str(gate.get('self_merge_allowed')).lower()}`",
         f"- self_merge_validation_passed: "

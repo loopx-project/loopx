@@ -185,6 +185,7 @@ def build_merge_readiness(
         "material_fingerprint": readiness_material_fingerprint(material_state),
         "authority": {
             "grants_merge_authority": False,
+            "existing_authorization_checked": False,
             "admin_bypass_overrides_this_gate": admin_bypass_overrides_this_gate,
             "admin_bypass_scope": "readiness_and_github_review_policy",
             "admin_bypass_requires": [

@@ -24,6 +24,34 @@ PR separately. After the review and validation checks below, execute with
 method. In a protected Steward conversation, use its existing preview and
 confirmation flow.
 
+For a pending merge request, `grants_merge_authority=false` describes the
+checker. With `existing_authorization_checked=false`, prior permission is
+unevaluated. Older packets also leave it unevaluated. Recover the original
+owner or maintainer decision from the authorized session or approval record.
+Check the actor, repository, target branch, task scope, permitted route and
+later holds or revocations. Never infer permission from a summary, PR text,
+a previous merge or a handoff. Keep private decision references private.
+
+Distinguish the origin of the action from its reporting destination. Reporting
+through Steward does not redirect a separately authorized worker request.
+A protected Steward request keeps its confirmation flow across handoffs.
+
+Explicit self-merge takes precedence over default reviewer assignment.
+Within that scope, review the exact head yourself and publish the evidence.
+Do not wait for a maintainer or independent reviewer, including for benchmark
+changes. Correct stale reviewer assumptions in the next plan. Honor narrower
+owner instructions, revocations and enforced host restrictions.
+
+When premerge reports `manual_review_required`, verify `automated_checks_passed`
+on the executed run. Inspect every hold and record its disposition against
+that revision. Resolve findings and supply required evidence before merging.
+Never count a preview as validation or discard unresolved holds.
+
+For a scoped release, verify each PR is a required dependency. Once qualified,
+merge and verify the target commit before moving on. Refresh the base for each
+subsequent PR. If blocked, report the specific blocker and what clears it.
+Keep final release qualification separate from pre-merge requirements.
+
 ## Decision Precondition
 
 A merge, approval, self-merge, or admin-bypass decision requires review evidence
