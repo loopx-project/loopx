@@ -2267,3 +2267,57 @@ def test_spend_preview_after_agent_rejoin(tmp_path, monkeypatch, provider, remov
     code, replay = _execute(command, project, runtime, registry)
     assert code == 0 and replay["appended"] is False, replay
     assert cli._spend_run_count(runtime) == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_spend_ticket_cannot_cross_goal_recreation(tmp_path, monkeypatch, provider):
+    from loopx.control_plane.goals.activation_service import set_goal_activation_state
+    from loopx.control_plane.goals.deletion_service import delete_stopped_goal
+    from loopx.control_plane.projects.registry_codec import project_registry_transaction
+
+    project, runtime, registry = cli._write_fixture(tmp_path, provider=provider)
+    original = json.loads(registry.read_text())["goals"][0]
+    shared = runtime / "registry.global.json"
+
+    def activate(state):
+        result = set_goal_activation_state(registry_path=registry, goal_id=cli.GOAL_ID,
+            runtime_root_override=str(runtime), actor_kind="owner", state=state, execute=True)
+        assert result["ok"], result
+        row = json.loads(registry.read_text())["goals"][0]
+        return row["provenance"]["goal_instance_id"], row["provenance"]["lifetime"]
+
+    first = activate("stopped")
+    assert first[1] == 0 and first[0].startswith("ginst_")
+    assert activate("active") == first
+    assert _guard(project, runtime, registry)[0] == 0
+    code, refreshed = _refresh(project, runtime, registry)
+    assert code == 0, refreshed
+    command = refreshed["settlement_owed"]["command"]
+    commit = slot_accounting.record_quota_slot_spend_from_preview
+
+    def recreate(preview, status, **kwargs):
+        assert activate("stopped") == first
+        deleted = delete_stopped_goal(registry_path=shared, goal_id=cli.GOAL_ID, execute=True)
+        assert deleted["ok"], deleted
+        with project_registry_transaction(registry, operation="recreate") as tx:
+            payload = tx.payload_copy()
+            assert not payload["goals"] and payload["goal_lifetimes"][cli.GOAL_ID] == 1
+            payload["goals"].append(original)
+            tx.commit(payload)
+        second = activate("stopped")
+        assert second[1] == 1 and second[0] != first[0]
+        assert activate("active") == second
+        # Even a re-read of membership cannot turn a prior Goal's ticket into
+        # an admission for the successor.
+        current = json.loads(registry.read_text())
+        preview["expected_agent_generation"] = current["goal_agent_generations"][cli.GOAL_ID][cli.AGENT_ID]
+        return commit(preview, status, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(slot_accounting, "record_quota_slot_spend_from_preview", recreate)
+        code, result = _execute(command, project, runtime, registry)
+    assert code == 1 and result["error_code"] == "stale_goal_authority", result
+    assert cli._spend_run_count(runtime) == 0
+    code, retry = _execute(command, project, runtime, registry)
+    assert code == 1 and retry["error_code"] == "stale_goal_authority", retry
+    assert cli._spend_run_count(runtime) == 0

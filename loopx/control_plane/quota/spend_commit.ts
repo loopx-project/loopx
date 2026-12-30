@@ -13,6 +13,7 @@ import {
   renderQuotaSlotMarkdown,
   verifyQuotaAccountingArtifacts,
 } from "./accounting_artifact_transaction.ts";
+import {sameRegistryLifetime} from "../goals/registry_lifetime.ts";
 import { parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import {
   jsonObject,
@@ -1074,6 +1075,19 @@ export async function evaluateQuotaSpendCommit(
   }
   const request = requestObject(value);
   const fingerprint = requestDigest(request);
+  // Compare the original preview under the registry snapshot held through
+  // append. Never refresh this ticket when retrying an index CAS.
+  if (request.execute && rawRequest.registry_authority !== undefined) {
+    const gate = requiredObject(rawRequest.registry_authority, "registry authority");
+    const current = requiredObject(gate.current, "current Goal");
+    if (gate.expected_agent !== gate.current_agent ||
+        !sameRegistryLifetime(request.goal_id, gate.ticket, current)) {
+      const reason = "Goal lifetime or Agent membership changed. Refresh the original Turn before retrying.";
+      return result(request, fingerprint, "conflict", null, reason, null,
+        {ok: false, execute: true, appended: false, goal_id: request.goal_id,
+          error_code: "stale_goal_authority", reason}, {reason_code: "stale_goal_authority"});
+    }
+  }
   let record = buildSpendRecord(request, fingerprint);
   if (!request.runtime_root) {
     const payload = payloadFor(request, record, "", "", "", {

@@ -84,6 +84,7 @@ def _quota_spend_commit_request(
     request_preview = dict(preview)
     request_preview.pop("expected_index_digest", None)
     request_preview.pop("expected_agent_generation", None)
+    request_preview.pop("expected_goal_lifetime", None)
     request_preview["after_recommended_action"] = after.get("recommended_action")
     request = {
         "schema_version": QUOTA_SPEND_COMMIT_REQUEST_SCHEMA,
@@ -117,6 +118,7 @@ def _quota_spend_commit_result(
     goal_ref: Mapping[str, Any] | None = None,
     source_admission: Mapping[str, Any] | None = None,
     publication_guard: Mapping[str, object] | None = None,
+    authority: Mapping[str, object] | None = None,
 ) -> Mapping[str, Any]:
     params = _quota_spend_commit_request(
         preview,
@@ -129,6 +131,8 @@ def _quota_spend_commit_result(
         source_admission=source_admission,
     )
     try:
+        if authority is not None:
+            params["registry_authority"] = authority
         if publication_guard is not None:
             params["publication_guard"] = publication_guard
         # The complete preview participates in the durable request digest. Keep
@@ -148,6 +152,8 @@ def _quota_spend_commit_result(
     ):
         raise RuntimeError("TypeScript quota spend commit result shape mismatch")
     if result.get("status") == "conflict":
+        if result.get("reason_code") == "stale_goal_authority":
+            return result
         reason = str(result.get("reason") or "quota spend commit conflict")
         if result.get("reason_code") == QuotaRunIndexConflict.reason_code:
             raise QuotaRunIndexConflict(reason, settlement_identity=settlement_identity)
@@ -271,28 +277,19 @@ def record_quota_slot_spend_from_preview(
         raise ValueError("quota spend preview index basis must be a string or null")
     if execute:
         resolved_runtime_root = runtime_root.resolve()
-        artifact_target = runtime_artifact_lock_target(
-            resolved_runtime_root,
-            safe_goal_id,
-        )
-        maintenance_target = shadow_maintenance_lock_target(
-            resolved_runtime_root,
-            safe_goal_id,
-        )
+        artifact_target = runtime_artifact_lock_target(resolved_runtime_root, safe_goal_id)
+        maintenance_target = shadow_maintenance_lock_target(resolved_runtime_root, safe_goal_id)
 
         def commit(
             source_admission: Mapping[str, Any] | None,
             publication_guard: Mapping[str, object] | None = None,
+            authority: Mapping[str, object] | None = None,
         ) -> Mapping[str, Any]:
             return _quota_spend_commit_result(
-                preview,
-                source=source,
-                generated_at=None,
-                execute=True,
-                runtime_root=runtime_root,
+                preview, source=source, generated_at=None, execute=True, runtime_root=runtime_root,
                 expected_index_digest=expected_index_digest,
                 settlement_identity=settlement_identity,
-                publication_guard=publication_guard,
+                publication_guard=publication_guard, authority=authority,
                 goal_ref=goal_ref,
                 source_admission=source_admission,
             )
@@ -317,19 +314,18 @@ def record_quota_slot_spend_from_preview(
                         operation="quota_spend_commit",
                     ) as source_admission:
                         if registry_path is not None:
+                            from ..goals.activation_service import registry_lifetime_facts
                             from ..projects.registry_codec import host_registry_snapshot
 
                             with host_registry_snapshot(registry_path, operation="quota_spend_commit") as (current, _):
                                 # Hold the registry through append, after the index lock.
-                                agent = spend_preview_agent(preview)
-                                epoch = current.get("goal_agent_generations", {}).get(safe_goal_id, {}).get(agent, 0)
-                                if preview.get("expected_agent_generation", 0) != epoch:
-                                    return {
-                                        "ok": False, "execute": True, "appended": False, "goal_id": safe_goal_id,
-                                        "error_code": "stale_goal_authority",
-                                        "reason": "Agent membership changed. Refresh the original Turn before retrying.",
-                                    }
-                                result = commit(source_admission, guard)
+                                epochs = current.get("goal_agent_generations", {}).get(safe_goal_id, {})
+                                result = commit(source_admission, guard, {
+                                    "ticket": preview.get("expected_goal_lifetime"),
+                                    "current": registry_lifetime_facts(current, safe_goal_id, registry_path),
+                                    "expected_agent": preview.get("expected_agent_generation", 0),
+                                    "current_agent": epochs.get(spend_preview_agent(preview), 0),
+                                })
                         else:
                             result = commit(source_admission, guard)
             else:
@@ -347,14 +343,8 @@ def record_quota_slot_spend_from_preview(
                         result = commit(source_admission)
     else:
         result = _quota_spend_commit_result(
-            preview,
-            source=source,
-            generated_at=None,
-            execute=False,
-            runtime_root=runtime_root,
-            expected_index_digest=expected_index_digest,
-            goal_ref=None,
-            source_admission=None,
+            preview, source=source, generated_at=None, execute=False,
+            runtime_root=runtime_root, expected_index_digest=expected_index_digest,
         )
     payload = result.get("payload")
     if not isinstance(payload, Mapping):
