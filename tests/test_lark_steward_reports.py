@@ -51,6 +51,16 @@ def admit_historical_threaded_lobby(steward, monkeypatch, text):
     return row["session_id"], transport.managed_steward
 
 
+def _assert_single_create_per_part(provider, start, count):
+    # Provider.writes hides repeated requests with the same idempotency key.
+    keys = [
+        call[call.index("--idempotency-key") + 1]
+        for call in provider.calls[start:]
+        if "--dry-run" not in call and ("+messages-send" in call or "+messages-reply" in call)
+    ]
+    assert len(keys) == len(set(keys)) == count
+
+
 @pytest.mark.parametrize(
     ("provider_kind", "legacy"),
     [("file", False), ("sqlite", False), ("sqlite", True)],
@@ -78,6 +88,7 @@ def test_periodic_result_has_its_own_private_message_without_retargeting_history
         record = json.loads(path.read_text())
         record.pop("reply_placement", None)
         path.write_text(json.dumps(record))
+    start = len(provider.calls)
     before = len(provider.writes), len(provider.topic_writes)
     provider.verify_replies = False
     assert transport.steward_reports.reconcile() == 0
@@ -97,6 +108,7 @@ def test_periodic_result_has_its_own_private_message_without_retargeting_history
     writes = list(provider.writes)
     assert LarkStewardReports(transport).reconcile() == 0 and provider.writes == writes
     assert capture.read_bytes() == calls
+    _assert_single_create_per_part(provider, start, len(sent))
     assert frozen == tuple((folder / name).read_bytes() for name in ["report.md", "editorial-request.json", "source.json"])
     assert read_periodic_report_publication_cursor(runtime_root=reports.root,
         goal_id=actor["goal_id"], agent_id=actor["agent_id"])["covered_until"] == window["due_at"]
@@ -376,39 +388,53 @@ def test_late_report_never_escapes_changed_original_authority(steward, tmp_path,
 
 
 @pytest.mark.parametrize("provider_kind", ["file", "sqlite"])
-def test_known_partial_reply_recovers_original_parts_after_provider_adapter_restart(steward, tmp_path, monkeypatch, provider_kind):
-    _, _, provider, transport, _, capture, _ = steward
+def test_known_partial_reply_recovers_original_parts_after_restart(steward, tmp_path, monkeypatch, provider_kind):
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.extensions.lark.private_conversations import LarkPrivateConversations
+
+    store, runtime, provider, transport, _, capture, _ = steward
     actor, reports, window, folder, _ = generated(steward, tmp_path, monkeypatch, provider_kind)
-    calls = capture.read_bytes()
-    provider.verify_replies = False
-    original_count = len(provider.writes)
-    assert transport.steward_reports.reconcile() == 0
-    assert len(provider.writes) > original_count
-    sent = list(provider.writes)
+    cursor = dict(runtime_root=reports.root, goal_id=actor["goal_id"], agent_id=actor["agent_id"])
     path = folder / "private-delivery.json"
-    pending = json.loads(path.read_text())
-    assert pending["delivery_status"] == "unconfirmed"
-    assert read_periodic_report_publication_cursor(runtime_root=reports.root,
-        goal_id=actor["goal_id"], agent_id=actor["agent_id"]) is None
-    # Restoring visibility is a readback change, not authorization to replay
-    # the model or already-created parts. Missing subsequent parts may proceed.
-    provider.verify_replies = True
-    restarted = LarkStewardReports(transport)
-    assert restarted.reconcile() == 1
-    assert provider.writes[:len(sent)] == sent
-    assert len(provider.writes) > len(sent)  # Remaining full-body parts, rather than a truncated first part.
-    writes = list(provider.writes)
-    assert restarted.reconcile() == 0 and provider.writes == writes
-    assert capture.read_bytes() == calls
-    assert json.loads(path.read_text())["delivery_status"] == "delivered"
-    assert read_periodic_report_publication_cursor(
-        runtime_root=reports.root, goal_id=actor["goal_id"], agent_id=actor["agent_id"],
-    )["covered_until"] == window["due_at"]
+    calls = capture.read_bytes()
+    start, before = len(provider.calls), len(provider.writes)
+    provider.verify_replies = False
+    assert transport.steward_reports.reconcile() == 0
+    sent = list(provider.writes)
+    assert len(sent) == before + 1
+    assert json.loads(path.read_text())["delivery_status"] == "unconfirmed"
+    assert read_periodic_report_publication_cursor(**cursor) is None
+
+    runtime.close()
+    restored = ChatRuntimeController(store=store, codex_bin=runtime.codex_bin,
+        project_contexts=runtime.project_contexts, registry_path=runtime.registry_path,
+        manager_scope_resolver=runtime.manager_scope_resolver)
+    try:
+        replies = LarkPrivateConversations(controller=restored, runtime_root=reports.root,
+            runner=provider, cli_bin="lark-cli")
+        # Reopening the host cannot make an unconfirmed part safe to resend.
+        restarted = replies.steward_reports
+        assert restarted.reconcile() == 0 and provider.writes == sent
+        _assert_single_create_per_part(provider, start, 1)
+        assert read_periodic_report_publication_cursor(**cursor) is None
+
+        provider.verify_replies = True
+        assert restarted.reconcile() == 1
+        assert provider.writes[:len(sent)] == sent and len(provider.writes) > len(sent)
+        writes = list(provider.writes)
+        assert restarted.reconcile() == 0 and provider.writes == writes
+        _assert_single_create_per_part(provider, start, len(writes) - before)
+        assert json.loads(path.read_text())["delivery_status"] == "delivered"
+        assert read_periodic_report_publication_cursor(**cursor)["covered_until"] == window["due_at"]
+        assert not pump_steward_monitors(restored) and capture.read_bytes() == calls
+    finally:
+        restored.close()
 
 
 def test_unknown_send_without_locator_is_retained_without_second_create_or_model(steward, tmp_path, monkeypatch):
     _, _, provider, transport, _, capture, _ = steward
     actor, reports, _, folder, _ = generated(steward, tmp_path, monkeypatch)
+    start, before = len(provider.calls), len(provider.writes)
     original = transport._reply_runner
     lost = False
 
@@ -422,6 +448,7 @@ def test_unknown_send_without_locator_is_retained_without_second_create_or_model
 
     monkeypatch.setattr(transport, "_reply_runner", lose_create_response)
     assert transport.steward_reports.reconcile() == 0 and lost
+    assert len(provider.writes) == before + 1
     sent, calls = list(provider.writes), capture.read_bytes()
     for _ in range(2):
         assert LarkStewardReports(transport).reconcile() == 0
@@ -435,6 +462,7 @@ def test_unknown_send_without_locator_is_retained_without_second_create_or_model
     reports.configure(binding["binding_id"], operation="cancel", execute=True, expected_plan_id=plan["plan_id"])
     assert not read_cadence_journal(runtime_root=reports.root, goal_id=actor["goal_id"]).get("retirement")
     assert provider.writes == sent and capture.read_bytes() == calls
+    _assert_single_create_per_part(provider, start, 1)
 
 
 def test_original_production_wake_and_outbound_loops_complete_the_report_without_manual_submit(steward, tmp_path, monkeypatch):
@@ -469,33 +497,6 @@ def test_original_production_wake_and_outbound_loops_complete_the_report_without
         outbound.close()
         delivery.join(5)
     assert not delivery.is_alive()
-
-
-def test_full_host_restart_recovers_frozen_delivery_without_a_second_native_model(steward, tmp_path, monkeypatch):
-    from loopx.chat.runtime import ChatRuntimeController
-    from loopx.extensions.lark.private_conversations import LarkPrivateConversations
-
-    store, runtime, provider, transport, _, capture, _ = steward
-    actor, reports, _, folder, _ = generated(steward, tmp_path, monkeypatch)
-    provider.verify_replies = False
-    assert transport.steward_reports.reconcile() == 0
-    sent, calls = list(provider.writes), capture.read_bytes()
-    runtime.close()
-    restored = ChatRuntimeController(store=store, codex_bin=runtime.codex_bin,
-        project_contexts=runtime.project_contexts, registry_path=runtime.registry_path,
-        manager_scope_resolver=runtime.manager_scope_resolver)
-    try:
-        replies = LarkPrivateConversations(controller=restored, runtime_root=reports.root,
-            runner=provider, cli_bin="lark-cli")
-        provider.verify_replies = True
-        assert replies.steward_reports.reconcile() == 1
-        assert provider.writes[:len(sent)] == sent and capture.read_bytes() == calls
-        assert json.loads((folder / "private-delivery.json").read_text())["delivery_status"] == "delivered"
-        assert not pump_steward_monitors(restored) and capture.read_bytes() == calls
-        assert read_periodic_report_publication_cursor(runtime_root=reports.root,
-            goal_id=actor["goal_id"], agent_id=actor["agent_id"])
-    finally:
-        restored.close()
 
 
 def test_schedule_change_cannot_strand_a_frozen_original_report(steward, tmp_path, monkeypatch):
