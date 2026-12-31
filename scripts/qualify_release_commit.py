@@ -825,6 +825,35 @@ def run_preflight(
     return receipt
 
 
+def _affected_test_modules(
+    repo_root: Path, commit: str, changed: frozenset[str], collected: set[str],
+) -> frozenset[str] | None:
+    """Expand a test-only delta through possible Python consumers in the frozen tree."""
+    affected = pending = changed
+    while pending:
+        # Test modules export helpers, including via local imports and re-exports.
+        # Literal references can only exclude reuse. A consumer without a known
+        # test ordinal (e.g. conftest.py) invalidates the whole prior partition.
+        if not pending <= collected:
+            return None
+        names = {Path(path).stem for path in pending}
+        try:
+            result = subprocess.run(
+                ["git", "grep", "-a", "-l", "-z", "-w", "-F", "-f", "-", commit, "--", "*.py"],
+                cwd=repo_root, input="\n".join(sorted(names)).encode(), capture_output=True,
+            )
+        except OSError:
+            return None
+        if result.stderr or result.returncode not in (0, 1):
+            return None
+        pending = frozenset(
+            os.fsdecode(path).removeprefix(commit + ":")
+            for path in result.stdout.split(b"\0") if path
+        ) - affected
+        affected |= pending
+    return affected
+
+
 def _ancestor_shards(
     *, output_dir: Path, repo_root: Path, source: Mapping[str, Any], shards: int,
     selection_fingerprint: str, python_bin: Path, tool_path: str, runtime_stopper: Any,
@@ -832,6 +861,7 @@ def _ancestor_shards(
     """Keep original provenance. Recollect once to locate affected test ordinals."""
     reusable: dict[int, tuple[dict[str, Any], str]] = {}
     changes: dict[str, frozenset[str] | None] = {}
+    impacts: dict[frozenset[str], frozenset[str] | None] = {}
     collection = None
     for group in range(1, shards + 1):
         try:
@@ -869,9 +899,14 @@ def _ancestor_shards(
                 collection = hashlib.sha256(json.dumps(nodes).encode()).hexdigest()
                 modules = [node.partition("::")[0] for node in nodes]
                 present = set(modules)
-            if (part.get("collection_sha256") != collection or not delta <= present
+            if part.get("collection_sha256") != collection:
+                continue
+            if delta not in impacts:
+                impacts[delta] = _affected_test_modules(repo_root, source["git_commit"], delta, present)
+            affected = impacts[delta]
+            if (affected is None
                     or part.get("size") != len(modules) or not isinstance(part.get("completed"), list)
-                    or any(type(n) is not int or not 0 <= n < len(modules) or modules[n] in delta
+                    or any(type(n) is not int or not 0 <= n < len(modules) or modules[n] in affected
                            for n in part["completed"])):
                 continue
         reusable[group] = prior, digest
