@@ -1832,6 +1832,33 @@ def test_merge_readiness_cli_retains_matrix_checks_without_job_identity(
     assert out[0]["checks"]["failures"] == ([] if ready else [old_label])
 
 
+@pytest.mark.parametrize("author_first", [True, False])
+def test_formal_approval_survives_author_review_handoff(author_first):
+    pr = _merge_ready_pr()
+    pr["commits"] = [{"oid": HEAD_1, "committedDate": "2026-09-09T11:13:59Z"}]
+    formal = pr["reviews"][0]
+    own = _merge_ready_pr(
+        reviewer="contributor", review_state="COMMENTED", author_fallback=True,
+    )["reviews"][0]
+    own["submittedAt"] = "2026-09-09T11:14:00Z" if author_first else "2026-09-09T11:14:02Z"
+
+    def check(*reviews):
+        return merge_readiness_module.build_pr_merge_readiness_packet(
+            pull_request={**pr, "reviews": list(reviews)}, repository="owner/repo",
+            expected_exact_head=f"4110@{HEAD_1}", reviewer_login="contributor",
+            review_threads=_complete_review_threads(), source="fixture", self_merge_delegation="yes",
+        )
+
+    ready = check(own, formal)
+    assert ready["ready"] and ready["review_conclusion"]["state"] == "APPROVED"
+    assert ready["review_conclusion"]["reviewer"] == "maintainer"
+    assert not ready["author_owned_commented_approval"]
+    for stale in ({"commit": {"oid": HEAD_2}}, {"body": "ok"}, {"submittedAt": "2026-09-09T11:13:58Z"}):
+        assert check(own, {**formal, **stale})["author_owned_commented_approval"]
+    objection = _full_review_body(HEAD_1, verdict="REQUEST_CHANGES", author_fallback=True)
+    assert not check({**own, "body": objection}, formal)["ready"]
+
+
 def test_merge_readiness_accepts_titled_author_owned_approval_only_with_bypass() -> (
     None
 ):
