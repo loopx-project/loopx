@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, nullcontext, suppress
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -209,14 +209,11 @@ class _TurnEventBuffer:
             # A missing progress acknowledgement cannot invalidate a host reply.
             # Keep the snapshot dirty, never resend the upstream invocation.
             saved = False
-        if not saved:
-            # The store requeues the original append IDs. Let the existing
-            # flusher catch up without interrupting the provider stream.
-            try:
-                self.store.flush_events(self.session_id, self.turn_id, defer_if_busy=not force)
-            except EffectRuntimeLockTimeout:
-                if force:
-                    raise
+        if not saved and not force:
+            # The store keeps the same append IDs even if the acknowledgement
+            # was lost after publication. Mandatory close still drains the queue.
+            with suppress(EffectRuntimeLockTimeout, EffectRuntimeResponseAmbiguous):
+                self.store.flush_events(self.session_id, self.turn_id, defer_if_busy=True)
         self.metadata_dirty = not saved
         self.last_checkpoint_at = now
 
