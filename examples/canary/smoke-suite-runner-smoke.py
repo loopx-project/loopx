@@ -6,13 +6,16 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+from typing import Any
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
 from loopx.canary import runner as canary_runner  # noqa: E402
+from loopx.canary.smoke_health import _receipt_health  # noqa: E402
 from loopx.canary.runner import (  # noqa: E402
     build_canary_smoke_suite_profiles,
     build_canary_smoke_suite_run,
@@ -420,114 +423,77 @@ def assert_execution_reports_progress_indices() -> None:
     assert events[1]["status"] == "passed", events
 
 
-def assert_parallel_jobs_execute_and_preserve_report_order() -> None:
-    original_run_check = canary_runner._run_check
-    original_tracked_change_paths = canary_runner._tracked_change_paths
-    events: list[dict[str, object]] = []
+def assert_parallel_execution_and_receipt_health() -> None:
+    parallel = ["canary/fast-a-smoke.py", "canary/fast-b-smoke.py"]
+    timed = "benchmark-dual-model-microbench-smoke.py"
+    git_sensitive = "issue-fix-workflow-e2e-smoke.py"
+    inventory = sorted([timed, git_sensitive, *parallel])
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        for name in inventory:
+            script = root / "examples" / name
+            script.parent.mkdir(parents=True, exist_ok=True)
+            script.write_text("print('ok')\n", encoding="utf-8")
 
-    def fake_tracked_change_paths(repo_root: Path | None = None) -> tuple[bool, list[bytes], str]:
-        assert repo_root == REPO_ROOT.resolve(), repo_root
-        return True, [], ""
+        def run(suite: str, names: list[str]) -> dict[str, Any]:
+            events: list[dict[str, Any]] = []
+            payload = build_canary_smoke_suite_run(
+                suite=suite,
+                scripts=names if suite == "default-public" else None,
+                repo_root=root,
+                parallel_jobs=4,
+                progress_callback=events.append,
+            )
+            assert payload["ok"] is True, payload
+            assert payload["parallel_jobs"] == 4 and payload["effective_parallel_jobs"] == 2
+            assert payload["executed_check_count"] == len(names)
+            checks = payload["selected_checks"]
+            assert [row["check_index"] for row in checks] == list(range(1, len(names) + 1))
+            assert [row["normalized"]["script"] for row in checks] == [f"examples/{n}" for n in names]
+            serial_count = len(names) - len(parallel)
+            assert payload["serial_check_count"] == serial_count
+            rendered = canary_runner.render_canary_smoke_suite_run_markdown(payload)
+            assert "- parallel_jobs: `4`" in rendered and "- effective_parallel_jobs: `2`" in rendered
+            assert f"- serial_check_count: `{serial_count}`" in rendered
+            # Report order is independent of execution order. Serial jobs must
+            # start after the ordinary jobs finish and must never overlap.
+            ordinary = {names.index(name) + 1 for name in parallel}
+            for kind in ("check_started", "check_finished"):
+                assert sorted(e["check_index"] for e in events[:4] if e["event"] == kind) == sorted(ordinary)
+            tail = events[4:]
+            assert len(tail) == 2 * serial_count, events
+            for start, finish in zip(tail[::2], tail[1::2], strict=True):
+                assert (start["event"], finish["event"]) == ("check_started", "check_finished")
+                assert start["check_index"] == finish["check_index"]
+            assert {e["check_index"] for e in tail} == set(range(1, len(names) + 1)) - ordinary
+            if serial_count:
+                assert "serial_execution_reason" in rendered
+                assert "temporary git repository" in checks[names.index(git_sensitive)]["serial_execution_reason"]
+            return payload
 
-    try:
-        canary_runner._run_check = _fake_passed_check
-        canary_runner._tracked_change_paths = fake_tracked_change_paths
-        payload = build_canary_smoke_suite_run(
-            suite="default-public",
-            scripts=[
-                "todo-contract-smoke.py",
-                "canary/smoke-suite-subdir-discovery-smoke.py",
-            ],
-            execute=True,
-            timeout_seconds=60,
-            parallel_jobs=4,
-            progress_callback=events.append,
+        assert "temporary git repositories" in canary_runner._serial_smoke_reason(
+            {"command": "python3 examples/issue-fix-acceptance-loop-smoke.py"}
         )
-    finally:
-        canary_runner._run_check = original_run_check
-        canary_runner._tracked_change_paths = original_tracked_change_paths
-
-    assert payload["ok"] is True, payload
-    assert payload["parallel_jobs"] == 4, payload
-    assert payload["effective_parallel_jobs"] == 2, payload
-    assert payload["executed_check_count"] == 2, payload
-    assert [check["check_index"] for check in payload["selected_checks"]] == [1, 2], payload
-    assert [event["event"] for event in events].count("check_started") == 2, events
-    assert [event["event"] for event in events].count("check_finished") == 2, events
-    rendered = canary_runner.render_canary_smoke_suite_run_markdown(payload)
-    assert "- parallel_jobs: `4`" in rendered, rendered
-    assert "- effective_parallel_jobs: `2`" in rendered, rendered
-    assert "- serial_check_count: `0`" in rendered, rendered
-
-
-def assert_parallel_jobs_keep_marked_smokes_serial() -> None:
-    sensitive_scripts = {
-        "issue-fix-acceptance-loop-smoke.py": "temporary git repositories",
-        "issue-fix-workflow-e2e-smoke.py": "temporary git repository",
-    }
-    for script, expected_reason in sensitive_scripts.items():
-        reason = canary_runner._serial_smoke_reason(
-            {"command": f"python3 examples/{script}"}
-        )
-        assert expected_reason in reason, (script, reason)
-    original_run_check = canary_runner._run_check
-    original_tracked_change_paths = canary_runner._tracked_change_paths
-    observed: list[tuple[str, int | None]] = []
-
-    def fake_tracked_change_paths(repo_root: Path | None = None) -> tuple[bool, list[bytes], str]:
-        assert repo_root == REPO_ROOT.resolve(), repo_root
-        return True, [], ""
-
-    def fake_run_check(
-        check: dict[str, object],
-        *,
-        timeout_seconds: float,
-        check_index: int | None = None,
-        check_count: int | None = None,
-        repo_root: Path | None = None,
-    ) -> dict[str, object]:
-        normalized = canary_runner.normalize_canary_command(str(check.get("command") or ""), repo_root=repo_root)
-        observed.append((str(normalized.get("script") or ""), check_index))
-        return _fake_passed_check(
-            check,
-            timeout_seconds=timeout_seconds,
-            check_index=check_index,
-            check_count=check_count,
-        )
-
-    try:
-        canary_runner._run_check = fake_run_check
-        canary_runner._tracked_change_paths = fake_tracked_change_paths
-        payload = build_canary_smoke_suite_run(
-            suite="default-public",
-            scripts=[
-                "issue-fix-workflow-e2e-smoke.py",
-                "todo-contract-smoke.py",
-                "canary/smoke-suite-subdir-discovery-smoke.py",
-            ],
-            execute=True,
-            timeout_seconds=60,
-            parallel_jobs=4,
-        )
-    finally:
-        canary_runner._run_check = original_run_check
-        canary_runner._tracked_change_paths = original_tracked_change_paths
-
-    assert payload["ok"] is True, payload
-    assert payload["parallel_jobs"] == 4, payload
-    assert payload["effective_parallel_jobs"] == 2, payload
-    assert payload["serial_check_count"] == 1, payload
-    assert observed[-1][0] == "examples/issue-fix-workflow-e2e-smoke.py", observed
-    serial_check = next(
-        check
-        for check in payload["selected_checks"]
-        if check.get("serial_execution_required")
-    )
-    assert serial_check["serial_execution_required"] is True, payload
-    assert "temporary git repository" in serial_check["serial_execution_reason"], payload
-    rendered = canary_runner.render_canary_smoke_suite_run_markdown(payload)
-    assert "- serial_check_count: `1`" in rendered, rendered
-    assert "serial_execution_reason" in rendered, rendered
+        run("default-public", parallel)
+        run("default-public", sorted([git_sensitive, *parallel]))
+        payload = run("full-public", inventory)
+        checks = payload["selected_checks"]
+        assert checks[0]["serial_execution_required"] is True
+        assert checks[-1]["serial_execution_required"] is True
+        receipt = root / "full-public.json"
+        for failures in (0, 1):
+            if failures:
+                # A stale successful summary must not hide an individual timeout.
+                checks[0].update(status="timed_out", ok=False)
+            receipt.write_text(json.dumps(payload), encoding="utf-8")
+            health, warnings = _receipt_health(
+                inventory_scripts={f"examples/{name}" for name in inventory},
+                receipt_paths=[receipt], slow_threshold_seconds=30, review_limit=5,
+            )
+            assert not warnings, warnings
+            assert health["observed_script_count"] == len(inventory)
+            assert health["ready"] is (failures == 0), health
+            assert health["failure_count"] == health["timeout_count"] == failures, health
 
 
 def assert_fail_fast_keeps_parallel_jobs_serial() -> None:
@@ -754,8 +720,7 @@ def main() -> int:
     assert_run_smokes_profile_preview_matches_runner_selection()
     assert_run_smokes_help_describes_recursive_discovery()
     assert_execution_reports_progress_indices()
-    assert_parallel_jobs_execute_and_preserve_report_order()
-    assert_parallel_jobs_keep_marked_smokes_serial()
+    assert_parallel_execution_and_receipt_health()
     assert_fail_fast_keeps_parallel_jobs_serial()
     assert_git_probe_contract_is_explicit()
     assert_readonly_run_rejects_and_restores_tracked_side_effects()

@@ -7,6 +7,13 @@ from collections.abc import Mapping
 from .package_profiles import PACKAGE_QUALIFICATION_PROFILES
 
 
+_SMOKE_SUITE_RUNNER_CHECK = {
+    "command": "python3 examples/canary/smoke-suite-runner-smoke.py",
+    "tier": "default",
+    "reason": "guards suite selection, serial isolation and full-public receipt health",
+}
+
+
 WORKFLOW_DOMAIN_PROFILES: tuple[Mapping[str, object], ...] = (
     # Keep the focused reviewer checks ahead of the broader workflow checks under bounded selection.
     {
@@ -575,11 +582,7 @@ WORKFLOW_DOMAIN_PROFILES: tuple[Mapping[str, object], ...] = (
                 "tier": "default",
                 "reason": "guards shell-free no-write canary execution from the selected catalog plan",
             },
-            {
-                "command": "python3 examples/canary/smoke-suite-runner-smoke.py",
-                "tier": "default",
-                "reason": "guards full-public, module-filtered, and catalog-profile smoke-suite selection",
-            },
+            _SMOKE_SUITE_RUNNER_CHECK,
             {
                 "command": "python3 examples/canary/pytest-smoke-suite-facade-smoke.py",
                 "tier": "deep",
@@ -591,6 +594,18 @@ WORKFLOW_DOMAIN_PROFILES: tuple[Mapping[str, object], ...] = (
                 "reason": "guards high-risk surface classification, independent semantic oracles, and explicit quality-layer gaps",
             },
         ],
+    },
+    {
+        "id": "full-public-execution",
+        "title": "Full-public execution and receipts",
+        "purpose": "Verify scheduling and receipt health when only their regression tests change.",
+        "catalog_families": ["State And Boundary"],
+        "trigger_hints": (
+            "tests/canary/test_premerge_parallel_and_dedup.py",
+            "tests/canary/test_smoke_fleet_health.py",
+            "tests/canary/test_full_public_canary_selection.py",
+        ),
+        "checks": [_SMOKE_SUITE_RUNNER_CHECK],
     },
     *PACKAGE_QUALIFICATION_PROFILES,
     {
