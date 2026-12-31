@@ -24,12 +24,12 @@ _GIT_OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
 
 def _project_route_hold(repository: str, number: int, base: object) -> str | None:
-    # The generic gh adapter cannot attest this project's independent approval,
+    # The generic gh adapter cannot attest this project's review route,
     # signed history and readiness checks, even with admin bypass disabled.
     if repository.casefold() == "loopx-project/loopx" and base == "main":
-        return (f"{repository}#{number} → main 仅允许项目专用常规合并流程。"
-                "请由获授权的维护者用 scripts/merge-reviewed-pr.mjs 核验当前提交、独立批准和就绪状态。"
-                "管家未执行合并，依赖合并的升级仍待核验。")
+        return (f"{repository}#{number} → main 需用项目专用工具 scripts/merge-reviewed-pr.mjs "
+                "核验当前提交、评审和就绪状态。默认需要独立批准，明确授权的自合并可走专用自评流程。"
+                "管家通用预览无法执行这些检查，未执行合并或后续升级。")
     return None
 
 
@@ -282,6 +282,7 @@ def preview_reply_block(
     *,
     request_ref: str,
     reply_view: Mapping[str, Any] | None,
+    source_text: str,
     context: Mapping[str, Any],
     audience: Mapping[str, Any],
     created: str,
@@ -296,7 +297,7 @@ def preview_reply_block(
     default_repo = next(iter(authorized_repos.values())) if len(authorized_repos) == 1 else None
     try:
         repository, pr_number = parse_github_pr_target(
-            protected.get("target"), default_repository=default_repo, reply=reply_view,
+            protected.get("target"), default_repository=default_repo, reply=reply_view, source_text=source_text,
         )
         request = {
             "action_kind": "pr.merge",
