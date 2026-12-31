@@ -3904,13 +3904,16 @@ def test_turn_run_once_host_wires_validated_reflection_post_settlement(
         monkeypatch.setenv("DEEPSEEK_BASE_URL", "http://127.0.0.1:1")
         monkeypatch.setattr(host_binding, "dsh_runtime_importable", lambda _probe=None: True)
 
+        dsh_candidate = fake_codex_host({"turn_key": "unused"})
+        dsh_candidate.pop("turn_key", None)
+
         class FixtureOarClient:
             def open_session(self, _params):
                 return {"session_key": "fixture-session", "native_session_id": "fixture-native"}
 
             def prompt_stream(self, payload, *, timeout):
                 submissions.append(payload["input"])
-                return {"outcome": {"kind": "completed"}, "text": json.dumps(fake_codex_host({"turn_key": "unused"}))}
+                return {"outcome": {"kind": "completed"}, "text": json.dumps(dsh_candidate)}
 
             def close_session(self, session_key):
                 assert session_key == "fixture-session"
@@ -3920,6 +3923,7 @@ def test_turn_run_once_host_wires_validated_reflection_post_settlement(
     elif host_kind == "dsh":
         runner = tmp_path / "reflection_runner.py"
         candidate = fake_codex_host({"turn_key": "unused"})
+        candidate.pop("turn_key", None)
         runner.write_text(
             "import json\n"
             "def run_dsh_turn(**kwargs):\n"
