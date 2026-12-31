@@ -751,7 +751,8 @@ def quota_recovery_probe(
 ) -> QuotaRecover:
     """Collect original attempts for delayed recovery. Core owns eligibility and backoff."""
     def probe(slot: str, operation: str, prior: Mapping[str, Any]) -> str | None:
-        from ...control_plane.turn_driver.journal_store import find_loopx_turn_key_by_instance
+        from ...control_plane.turn_driver.journal_store import find_loopx_turn_key_by_instance, turn_journal_path
+        from ...paths import validate_goal_id_path_segment
         from .managed_goal_continuation import record_check
 
         sid = actor["session_id"]
@@ -794,6 +795,8 @@ def quota_recovery_probe(
             source = _retry_observation(first)
         native = native or {}
         key = native.get("resume_turn_key")
+        key = key if isinstance(key, str) and key else None
+        quota_worker = quota and not choices
         inspection = None
         if restart_probe:
             events = service.store.recovery_events(
@@ -813,15 +816,19 @@ def quota_recovery_probe(
                 except (OSError, ValueError, RuntimeError):
                     return None
         else:
-            journal = _inspect_turn_native_journals(
-                # Check both the slot and its retry in one journal lookup.
-                root, actor=actor, turn=prior,
-                attempt_turn_instance_id="managed-session." + slot if source else request["turn_instance_id"],
-                primary_resume_keys=[key] if isinstance(key, str) and key else [],
-                replan_resume_keys=[], exact_attempt=True,
-            )
-            if quota and not choices:
-                if not isinstance(key, str) or not key or journal != "zero_write":
+            # Only a quota worker can retry with an existing journal. A file can
+            # rule out absence, but a miss cannot exclude a sibling or replan.
+            if key and not quota_worker:
+                try:
+                    goal = validate_goal_id_path_segment(actor["goal_id"])
+                    if turn_journal_path(root, goal_id=goal, turn_key=key).is_file():
+                        return None
+                except (OSError, ValueError):
+                    return None
+            attempt = {**request, "turn_instance_id": "managed-session." + slot} if source else request
+            journal = _attempt_journal(root, attempt, prior, key)
+            if quota_worker:
+                if not key or journal != "zero_write":
                     return None
                 inspection = inspect_loopx_turn_journal(
                     root, goal_id=actor["goal_id"], agent_id=actor["agent_id"], turn_key=key, retry_failed=True,
@@ -835,7 +842,7 @@ def quota_recovery_probe(
             )
             selection_trace = (_only_selection_or_preparation(events, native)
                                and events[-1].get("payload") == {"response": prior.get("response")})
-        projected = _retry_result(native, quota_worker=quota and not choices)
+        projected = _retry_result(native, quota_worker=quota_worker)
         if quota or native.get("error_code") == "turn_todo_selection_rejected":
             reset = _quota_reset_seconds(native)
             if reset is not None:
