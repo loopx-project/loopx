@@ -378,6 +378,36 @@ QUALITY_SURFACE_CATALOG: tuple[dict[str, Any], ...] = (
         },
     },
     {
+        "surface_id": "lark-private-reply",
+        "title": "Lark private quote and thread scope",
+        "risk": "high",
+        "canary_profile_id": "lark-private-reply",
+        "owner_paths": [
+            "loopx/extensions/lark/event_collector_runtime.py",
+            "loopx/extensions/lark/private_source_verification.py",
+            "loopx/extensions/lark/private_conversations.py",
+            "loopx/extensions/lark/private_ingress.py",
+            "loopx/control_plane/collaboration/conversation_reply_context.ts",
+        ],
+        "semantic_oracle": {
+            "source_kind": "specification",
+            "refs": ["docs/architecture/rfcs/app-conversation-and-async-inbox-v0.md"],
+            "independence_rationale": (
+                "Only the verified conversation can supply the direct quote and preceding thread history. "
+                "An omitted thread ID permits recovery, while a conflicting ID prevents admission."
+            ),
+        },
+        "layers": {
+            "unit_contract": _covered("tests/test_lark_native_reply_context.py", "tests/test_lark_private_conversations.py",
+                                      "tests/control_plane_ts/conversation_reply_context.test.ts"),
+            "durable_smoke": _covered("examples/lark-private-reply-smoke.py"),
+            "catalog_canary": _covered("lark-private-reply"),
+            "host_upgrade": _not_applicable("The source check uses synthetic provider observations."),
+            "model_behavior": _not_applicable("Quote selection precedes inference."),
+            "release_gate": _covered("loopx canary premerge --changed-file tests/test_lark_native_reply_context.py"),
+        },
+    },
+    {
         "surface_id": "lark-goal-channel-human-gate-delivery",
         "title": "Lark Goal Channel human-gate delivery",
         "risk": "high",
