@@ -375,7 +375,8 @@ def test_thin_static_prefix_and_delta_offload_on_heavy_multisource_goal(tmp_path
     for entry in (inline_prompt, prompt1, worker_prompt, dispatch):
         assert "todo add/update/claim/complete" in entry
         assert "Leave the selected Todo" in entry
-        assert "todo complete" in entry and "refresh-state" in entry
+        assert "project refresh-state" not in entry
+        assert "Do not run todo complete for that Todo or refresh-state" in entry
         assert "spend-slot" in entry and "scheduler ack/fail" in entry
     for delivered in (prompt1, worker_prompt, assessment):
         assert f"total <={vision['total_text_limit']}" in delivered

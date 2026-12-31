@@ -1,4 +1,4 @@
-"""Registration and dispatch for the `project refresh-state` command.
+"""Registration and dispatch for the `loopx refresh-state` command.
 
 Refs GH-C06. This group was carved out of `project_lifecycle.py`, which was
 close to the 1000-line default module budget in
