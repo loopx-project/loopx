@@ -136,13 +136,14 @@ existing conformance family can express the causal sequence.
 ### Test Retention & Batch Performance Discipline / 测试保留依据与批量性能优化纪律
 
 Evaluate every new test on three dimensions: **sufficiency**, **independent
-regression value**, and **ongoing holding cost**. Distinguish three categories
-before committing test files:
+regression value**, and **ongoing holding cost**. Choose the [VerifyTree distribution tier](good-smokes.md#start-with-the-contract--从合同开始)
+before committing test files.
 
 | Category / 类别 | Where it belongs / 归属位置 | Retention bar / 保留与停止依据 |
 | --- | --- | --- |
 | Temporary PR verification / PR 生命周期临时验证 | PR description & review evidence (not committed) / PR 说明与评审证据（不入库） | One-off before/after timings, cold-import module counts, equivalence probes, or migration checks. A PR with sufficient verification evidence does **not** need a new permanent unit test. / 一次性前后耗时、模块计数、等价性探针或迁移检查；有充分验证证据的 PR 无需为了“补测”新增永久单测。 |
-| Permanent regression & boundary tests / 永久回归与边界测试 | Existing suite or shared boundary harness in `tests/` / `examples/` | Must catch an independently detectable failure that existing suites miss. Always preserve independent positive/negative coverage for permissions, privacy, money/quota spend, persistence, concurrency, idempotency, irreversible operations, data corruption, and necessary cold-start process isolation; avoid copy-pasted subprocess harnesses, shallow `callable()` checks, or arbitrary internal module-count pins. / 必须能独立检出现有测试漏掉的真实故障；完整保留权限、隐私、资金/额度、持久化、并发、幂等、不可逆操作、数据损坏及必要冷启动进程隔离的正反例，避免复制子进程样板、浅层 `callable()` 检查和脆弱内部模块计数阈值。 |
+| Public L0/L1 regression & boundary tests / 公开回归与边界测试 | Existing suite or shared boundary harness in `tests/` / `examples/` | Must catch an independently detectable failure that existing suites miss. Always preserve independent positive/negative coverage for permissions, privacy, money/quota spend, persistence, concurrency, idempotency, irreversible operations, data corruption, and necessary cold-start process isolation; avoid copy-pasted subprocess harnesses, shallow `callable()` checks, or arbitrary internal module-count pins. / 必须能独立检出现有测试漏掉的真实故障；完整保留权限、隐私、资金/额度、持久化、并发、幂等、不可逆操作、数据损坏及必要冷启动进程隔离的正反例，避免复制子进程样板、浅层 `callable()` 检查和脆弱内部模块计数阈值。 |
+| Private VerifyTree / 私有验证树 | Mounted L2 or held-out L3 pack / 挂载的 L2 或留出的 L3 验证包 | Keep deep combinations and held-out inputs outside the public suite. Prove replacement coverage before removing checks. / 深度组合和留出输入保留在私仓。删减前先证明替代覆盖。 |
 | Dedicated performance & batch optimization series / 专项性能测试与批量性能优化 | Shared benchmark/boundary owner with real-entrypoint baseline / 真实入口基线与共享测试设施 | After the first batch of a multi-PR series (such as lazy-import sweeps), define the real user/CLI entrypoint baseline, measurable latency/resource gain, shared harness owner, and marginal-value stop condition. Internal module counts alone do not prove entrypoint benefit. / 多 PR 系列优化在首批完成后须明确真实用户/CLI 入口基线、实测耗时或资源收益、共享测试设施 owner 及边际收益停止条件；仅降低内部模块计数不足以证明入口收益。 |
 
 评估新增测试时应同时衡量**充分性、独立回归价值和长期持有成本**，避免以“每个 PR
