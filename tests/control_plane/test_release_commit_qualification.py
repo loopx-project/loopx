@@ -1499,7 +1499,13 @@ def test_release_resume_preserves_partition_when_throttling_workers(
 
     assert run("--max-workers", "2") == [False, False]
     summary.unlink()
-    (out / "pytest-shard-1-process-summary.json").write_text("{")
+    first = out / "pytest-shard-1-process-summary.json"
+    stale = json.loads(first.read_bytes())
+    stale["selection_fingerprint"] = "sha256:" + "0" * 64
+    first.write_text(json.dumps(stale))
+    # The second shard still identifies the layout. Only the stale shard reruns.
+    assert run("--max-workers", "1") == [False, True]
+    first.write_text("{")
     assert run("--max-workers", "1") == [False, True]
     assert run() == [True, True]
     assert run("--shards", "1") == [False]
