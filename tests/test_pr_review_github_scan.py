@@ -1917,12 +1917,14 @@ def test_repository_merge_entry_rechecks_live_gates_before_one_pinned_write(tmp_
     ready = dict(ok=True, source="github_cli", repository="loopx-project/loopx",
                  expected_exact_head=f"42@{head}", observed_exact_head=f"42@{head}",
                  material_state={"base_oid": base}, merge_state="CLEAN", review_decision="APPROVED",
+                 mergeability="MERGEABLE", self_merge_delegation="unknown",
+                 review_threads={"complete": True, "unresolved_count": 0},
                  ready=True, admin_bypass_required=False, blocking_reasons=[],
                  review_conclusion={"valid": True, "state": "APPROVED", "verdict": "APPROVE"})
     for name, body in {
         "uv": 'echo "$READY"; exit "$EXIT"',
         "gh": 'case "$1 $2" in "api graphql") echo "$REMOTE";; "pr merge") echo "$*" >> writes;; '
-              '"pr view") echo "$AFTER";; "api repos/"*) echo "$PARENTS";; *) exit 2;; esac',
+              '"pr view") echo "$AFTER";; *"/git/ref/heads/main") echo "$BASE";; "api repos/"*) echo "$PARENTS";; *) exit 2;; esac',
     }.items():
         adapter = tmp_path / name
         adapter.write_text("#!/bin/sh\n" + body + "\n")
@@ -1932,11 +1934,12 @@ def test_repository_merge_entry_rechecks_live_gates_before_one_pinned_write(tmp_
     git_exe = shutil.which("git")
     assert git_exe
     (tmp_path / "git").symlink_to(git_exe)
-    env.update(PATH=str(tmp_path), PARENTS=json.dumps([base, head]),
+    env.update(PATH=str(tmp_path), BASE=base, PARENTS=json.dumps([base, head]),
                AFTER=json.dumps(dict(state="MERGED", headRefOid=head, mergeCommit={"oid": HEAD_2})))
 
     def attempt(*args, remote=None, packet=None, status=0, oid=head):
-        env.update(REMOTE=json.dumps({"data": {"repository": {"pullRequest": pr | (remote or {})}}}),
+        env.update(REMOTE=json.dumps({"data": {"repository": {"ref": {"target": {"oid": env["BASE"]}},
+                                                       "pullRequest": pr | (remote or {})}}}),
                    READY=json.dumps(ready | (packet or {})), EXIT=str(status))
         return subprocess.run([node, str(entry), f"42@{oid}", *args], cwd=tmp_path,
                               env=env, text=True, capture_output=True)
@@ -1973,6 +1976,37 @@ def test_repository_merge_entry_rechecks_live_gates_before_one_pinned_write(tmp_
     assert writes.read_text().splitlines() == [
         f"pr merge 42 --repo loopx-project/loopx --merge --match-head-commit {head}"
     ]
+    delegated = ("--execute", "--self-merge-authorization", "yes")
+    remote = dict(reviewDecision="REVIEW_REQUIRED", mergeStateStatus="BLOCKED",
+                  reviews={"totalCount": 1, "nodes": [{**approval, "state": "COMMENTED", "author": pr["author"]}]})
+    packet = dict(review_decision="REVIEW_REQUIRED", merge_state="BLOCKED", self_merge_delegation="yes",
+                  review_conclusion={"valid": True, "state": "COMMENTED", "verdict": "APPROVE"},
+                  authority={"admin_bypass_overrides_this_gate": True},
+                  admin_bypass_required=True, author_owned_commented_approval=True)
+    assert attempt(*delegated, remote=remote, packet=packet).returncode
+    for decision in ("CHANGES_REQUESTED", "DISMISSED"):
+        assert attempt(*delegated, "--admin", remote=remote | {"reviewDecision": decision},
+                       packet=packet | {"review_decision": decision}).returncode
+    for change in ({"author_owned_commented_approval": False}, {"authority": {}}, {"ready": False},
+                   {"self_merge_delegation": "unknown"}, {"review_threads": {"complete": False}},
+                   {"review_threads": {"complete": True, "unresolved_count": 1}},
+                   {"review_conclusion": {**packet["review_conclusion"], "reapproval_required": True}},
+                   {"blocking_reasons": ["fresh_exact_head_approval_required"]}):
+        assert attempt(*delegated, "--admin", remote=remote, packet=packet | change).returncode
+    assert len(writes.read_text().splitlines()) == 1
+    result = attempt(*delegated, "--admin", remote=remote, packet=packet)
+    assert result.returncode == 0, result.stderr
+    assert writes.read_text().splitlines()[-1].endswith(f"--match-head-commit {head} --admin")
+    newer = git("commit-tree", "HEAD^{tree}", "-p", base, "-m", "advance")
+    env.update(BASE=newer, PARENTS=json.dumps([newer, head]))
+    remote["mergeStateStatus"] = packet["merge_state"] = "BEHIND"
+    tree = git("merge-tree", "--write-tree", newer, head)
+    for extra in ((), ("--validated-merge-tree", base)):
+        assert attempt(*delegated, "--admin", *extra, remote=remote, packet=packet).returncode
+    result = attempt(*delegated, "--admin", "--validated-merge-tree", tree, remote=remote, packet=packet)
+    assert result.returncode == 0, result.stderr
+    assert len(writes.read_text().splitlines()) == 3
+    env["BASE"] = base
     env["PARENTS"] = json.dumps([base])
     assert "unexpected parents" in attempt("--execute").stderr
 
