@@ -379,8 +379,12 @@ def track_stack_writers(tmp_path, *, child_deadline=True):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX pipe/process groups; hosted diagnostic lanes are Linux")
-@pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.parametrize("child_deadline", [True, False], ids=["helper-deadline", "parent-timeout"])
+# With snapshots disabled no writer starts, so the child deadline has no effect.
+@pytest.mark.parametrize("enabled,child_deadline", [
+    pytest.param(False, True, id="disabled"),
+    pytest.param(True, True, id="helper-deadline"),
+    pytest.param(True, False, id="parent-timeout"),
+])
 def test_full_unread_stderr_does_not_block_native_test_results(
     tmp_path, unread_stderr_pipe, enabled, child_deadline,
 ):
@@ -1083,6 +1087,48 @@ def test_session_deadline_flushes_junit_early_and_bounds_uninterruptible_worker(
     diag = json.loads(diag_path.read_text(encoding="utf-8"))
     assert diag["deadline_exceeded"] is True
     assert diag["pytest_exit_code"] == 2
+
+
+def test_progress_ranks_late_phases_against_previous_longest_cases(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from scripts.ci.pytest_timing import TimingObserver
+
+    path = tmp_path / "progress.json"
+    config = SimpleNamespace(
+        getoption=lambda key: str(path) if key == "ci_diagnostics_file" else 0,
+        pluginmanager=SimpleNamespace(get_plugin=lambda name: None),
+    )
+    observer = TimingObserver(config)  # type: ignore[arg-type]
+
+    def phase(index: int, when: str, seconds: float) -> None:
+        observer.pytest_runtest_logreport(SimpleNamespace(
+            nodeid=f"test_job[{index}]", when=when, duration=seconds, outcome="passed", failed=False,
+        ))
+
+    def identity(index: int) -> str:
+        return hashlib.sha256(f"test_job[{index}]".encode()).hexdigest()
+
+    # An interleaved worker starts below the cutoff. Ties at the displayed
+    # precision must use full identity even though all display names match.
+    phase(0, "setup", 0)
+    for index in range(1, 101):
+        phase(index, "setup", 0)
+        phase(index, "call", 1 + (index % 2) * 1e-7)
+        phase(index, "teardown", 0)
+    tied = sorted(map(identity, range(1, 101)))
+    first = json.loads(path.read_text())["longest_cases"]
+    assert [row["test_id"] for row in first] == tied[:25]
+
+    phase(0, "call", 2)
+    phase(0, "teardown", 0)
+    for index in range(101, 200):
+        phase(index, "setup", 0)
+        phase(index, "call", 0)
+        phase(index, "teardown", 0)
+    second = json.loads(path.read_text())["longest_cases"]
+    assert [row["test_id"] for row in second] == [identity(0), *tied[:24]]
+    assert second[0]["measured_seconds"] == 2
+    assert all(row["finished"] and row["display_nodeid"] == "test_job" for row in second)
 
 
 def test_concurrent_progress_and_deadline_diagnostics_never_corrupt_or_regress(
