@@ -983,8 +983,12 @@ test("unclaimed text edits are claim-neutral, including preview and replay", asy
   const {store, request} = await seeded({claimed_by: null});
   const before = await store.loadAuthority();
   for (const actor_agent_id of [null, "unknown"]) {
-    assert.equal((await executeCoordinationTodoUpdate(store, {...request, actor_agent_id})).reason_code,
-      "actor_not_registered");
+    const denied = await executeCoordinationTodoUpdate(store, {...request, actor_agent_id});
+    assert.equal(denied.reason_code, "actor_not_registered");
+    assert.equal(denied.changed, false);
+    assert.equal(String(denied.reason).includes("--agent-id"), actor_agent_id === null);
+    assert.doesNotMatch(String(denied.reason), /agent-a|agent-b|unknown/);
+    assert.equal((await store.readReceipt(request.operation_id)).status, "missing");
   }
   assert.equal((await executeCoordinationTodoUpdate(store, {...request, dry_run: true})).status, "planned");
   assert.deepEqual(await store.loadAuthority(), before);
