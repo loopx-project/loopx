@@ -7,8 +7,9 @@ which runs are in the window.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import replace
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -26,25 +27,20 @@ _LEDGER_RECEIPT_CLASSIFICATIONS = frozenset(
 )
 
 
-def _usage_coverage(
-    records: list[dict[str, Any]],
-    window: str,
-    unit: str,
-    *,
-    now: Any = None,
-) -> tuple[bool, bool]:
-    """Require every subject run in the rule's window to carry the bounded metric.
+def _window_cutoff(current: datetime, window: str) -> datetime:
+    return current - (timedelta(hours=24) if window == "24h" else timedelta(days=7))
 
-    Returns ``(complete, has_subject_runs)`` evaluated against one clock.
-    Aggregates can be non-empty while another run in the same scope and window
-    has no usage row, and a partial aggregate is not a measured upper bound.
+
+def _window_usage(
+    records: Iterable[dict[str, Any]], cutoff: datetime, unit: str,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Keep measurable spend even when another row leaves coverage partial.
+
+    Scope this view before decoding usage. The full snapshot remains available
+    to settle late runs and to measure other windows independently.
     """
-    from datetime import timedelta
-
-    current = now if now is not None else now_utc()
-    cutoff = current - (timedelta(hours=24) if window == "24h" else timedelta(days=7))
+    measured = []
     complete = True
-    has_subject_runs = False
     for record in records:
         generated_at = parse_timestamp(record.get("generated_at"))
         if generated_at is None:
@@ -52,26 +48,19 @@ def _usage_coverage(
             continue
         if generated_at < cutoff:
             continue
-        is_ledger_receipt = (
-            str(record.get("classification") or "") in _LEDGER_RECEIPT_CLASSIFICATIONS
-        )
         try:
             sample = collect_usage_for_run(record)
         except UsageRowError:
             complete = False
             continue
         if sample is None:
-            if not is_ledger_receipt:
-                # Slot spend and void receipts adjust the ledger; without a
-                # usage block they are not measurement subjects. An unclassified
-                # or non-receipt run without usage makes the window partial.
-                has_subject_runs = True
+            # Receipt-only rows adjust the ledger without incurring usage.
+            if str(record.get("classification") or "") not in _LEDGER_RECEIPT_CLASSIFICATIONS:
                 complete = False
-            continue
-        has_subject_runs = True
-        if unit == "usd" and sample.cost_usd is None:
+        elif unit == "usd" and sample.cost_usd is None:
             complete = False
-    return complete, has_subject_runs
+        measured.append(record)
+    return measured, complete
 
 
 _UNREADABLE_SNAPSHOT = object()
@@ -128,56 +117,30 @@ def _observe_scope(
         return {"unit": unit, "observed": 0, "coverage": "unreadable"}
     if snapshot is None:
         return None
-    records = [
-        # The index is already scoped by its directory; pin the Goal id so a
-        # row that omits it cannot fall into the aggregate "unknown-goal" bucket.
-        {**record, "goal_id": record.get("goal_id") or goal_id}
+    current = now_utc() if now is None else now
+    # Pin legacy rows to their index directory rather than "unknown-goal".
+    scoped = (
+        {**record, "goal_id": goal_id}
         for record in snapshot.records
         if agent_id is None or record.get("agent_id") == agent_id
-    ]
-    current = now_utc() if now is None else now
-    partial = bool(snapshot.invalid_count)
+    )
+    records, complete = _window_usage(scoped, _window_cutoff(current, window), unit)
     try:
         summary = build_usage_summary(
             {"runs": records}, parse_timestamp=parse_timestamp,
             runtime_root=runtime_root, now=current,
         )
     except (OSError, ValueError, UsageRowError):
-        # A present but illegal usage row is an unmeasured row, never zero.
+        # Aggregate failures such as overflow still invalidate the total.
         return {"unit": unit, "observed": 0, "coverage": "partial"}
-    complete_usage, has_subject_runs = _usage_coverage(
-        records, window, unit, now=current,
-    )
-    bucket = next(
-        (row for row in summary.get("goals") or []
-         if str(row.get("goal_id")) == goal_id),
-        None,
-    )
-    if bucket is None:
-        return {"unit": unit, "observed": 0,
-                "coverage": "partial" if partial or not complete_usage else "complete"}
-    if partial or not complete_usage or int(bucket.get(f"unreadable_event_count_{window}") or 0):
-        coverage = "partial"
-    else:
-        coverage = "complete"
-    if int(bucket.get(f"runs_{window}") or 0) == 0:
-        # Nothing ran in this scope and window, so zero spend is measured.
-        return {"unit": unit, "observed": 0, "coverage": coverage}
+    totals = summary["totals"]
+    partial = snapshot.invalid_count or not complete or totals.get(f"unreadable_event_count_{window}")
+    observed: int | float
     if unit == "tokens":
-        inputs = bucket.get(f"input_tokens_{window}")
-        outputs = bucket.get(f"output_tokens_{window}")
-        if inputs is None and outputs is None:
-            # Subject runs exist without usage rows, or only ledger receipts fell in this window.
-            return {"unit": unit, "observed": 0,
-                    "coverage": "partial" if has_subject_runs else coverage}
-        return {"unit": unit, "observed": int(inputs or 0) + int(outputs or 0),
-                "coverage": coverage}
-    cost = bucket.get(f"cost_usd_{window}")
-    if cost is None:
-        # Subject runs exist without pricing, or only ledger receipts fell in this window.
-        return {"unit": unit, "observed": 0,
-                "coverage": "partial" if has_subject_runs else coverage}
-    return {"unit": unit, "observed": float(cost), "coverage": coverage}
+        observed = int(totals.get(f"input_tokens_{window}") or 0) + int(totals.get(f"output_tokens_{window}") or 0)
+    else:
+        observed = float(totals.get(f"cost_usd_{window}") or 0)
+    return {"unit": unit, "observed": observed, "coverage": "partial" if partial else "complete"}
 
 
 def _observed_spend(
@@ -263,15 +226,8 @@ def _visible_from_snapshot(
     """
     if not tracked or snapshot is None or snapshot is _UNREADABLE_SNAPSHOT:
         return {}
-    from datetime import timedelta
-
     current = now if now is not None else now_utc()
-    cutoffs = {
-        window: current - (
-            timedelta(hours=24) if window == "24h" else timedelta(days=7)
-        )
-        for window in windows
-    }
+    cutoffs = {window: _window_cutoff(current, window) for window in windows}
     visible: dict[str, dict[str, Any]] = {}
     for record in snapshot.records:
         # State-refresh rows carry the Turn identity as ``turn_instance_id``;
