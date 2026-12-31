@@ -196,6 +196,15 @@ test("only matching current acceptance and work coverage can qualify requirement
   assert.deepEqual(states({...accepted, tasks: []}), ["unverified"]);
   assert.deepEqual(states({...accepted, criteria: [{id: "opening", description: "Unrelated check"}]}), ["unverified"]);
   assert.deepEqual(states({...accepted, criteria: [{...accepted.criteria[0], oracle: {state: "recorded"}}]}), ["unverified"]);
+  const mixed = {...accepted, status: "failed", revision: 3, digest: "tour",
+    criteria: [...accepted.criteria, {id: "order", description: "Check the order"}],
+    verification: {contract_revision: 3, contract_digest: "tour", todo_id: null,
+      results: [{criterion_id: "opening", passed: true}, {criterion_id: "order", passed: false}]}};
+  for (const state of ["current", "recorded", "unavailable", "stale"]) {
+    assert.deepEqual(states({...mixed, criteria: [{...mixed.criteria[0], oracle: {state}}, mixed.criteria[1]]}),
+      [state === "current" ? "accepted" : "unverified"], state);
+  }
+  assert.deepEqual(states({...mixed, digest: "another"}), ["failed"], "unrelated receipts cannot qualify a result");
   head.goal_acceptance_lifecycle = {schema_version: "loopx_goal_acceptance_lifecycle_v0", state: "active", goal_ref: goalRef};
   assert.deepEqual(states(accepted), ["unverified"], "legacy declarations never acquire a successor lifetime");
 });
