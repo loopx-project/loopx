@@ -1,7 +1,7 @@
 """The combined CLI retains exact-Turn authority, recovery and task freedom."""
 from __future__ import annotations
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
 import copy
@@ -22,6 +22,46 @@ from test_quota_settlement_cli import (
 )
 
 pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
+
+def _advance_lock_clock(patch, *, limit, on_poll=None):
+    """Advance a second per poll without changing wall time or lock ownership."""
+    from types import SimpleNamespace
+
+    from loopx import file_lock
+
+    elapsed = 0
+
+    def poll(_interval):
+        nonlocal elapsed
+        elapsed += 1
+        assert elapsed <= limit
+        if on_poll is not None:
+            on_poll(elapsed)
+
+    clock = SimpleNamespace(time=file_lock.time.time, monotonic=lambda: elapsed, sleep=poll)
+    patch.setattr(file_lock, "time", clock)
+    return clock
+
+
+@contextmanager
+def _lock_peer(path: Path, *, run_index: bool = False):
+    writer = """
+import sys
+from pathlib import Path
+from loopx.file_lock import exclusive_mutation_file_lock, exclusive_run_index_lock
+acquire = exclusive_run_index_lock if sys.argv[2] == "index" else exclusive_mutation_file_lock
+with acquire(Path(sys.argv[1]), operation="peer"):
+    print("ready", flush=True)
+    sys.stdin.readline()
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", writer, str(path), "index" if run_index else "maintenance"],
+        cwd=REPO_ROOT, env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    ) as peer:
+        assert peer.stdout and peer.stdout.readline().strip() == "ready"
+        yield peer
 
 
 def _invoke_loopx_entrypoint(argv: list[str], *, cwd: Path) -> tuple[int, str]:
@@ -207,10 +247,6 @@ def test_ready_native_guard_publishes_a_runnable_settlement_plan(tmp_path, monke
         command = command.replace(key, value)
     command += " --no-global-sync --suppress-external-sinks"
     if case.startswith("index_"):
-        from types import SimpleNamespace
-
-        from loopx import file_lock
-
         if case in {"index_committed", "index_owed"}:
             first = command if case == "index_committed" else command.replace("--settle-turn --settlement-receipt", "")
             rc, written = _run_generated_cli(first, registry_path=registry, cwd=project)
@@ -227,26 +263,9 @@ def test_ready_native_guard_publishes_a_runnable_settlement_plan(tmp_path, monke
             assert rc == 0 and changed["renewed" if action == "renew" else "released"], changed
 
         index = runtime / "goals" / GOAL_ID / "runs" / "index.jsonl"
-        writer = """
-import sys
-from pathlib import Path
-from loopx.file_lock import exclusive_run_index_lock
-with exclusive_run_index_lock(Path(sys.argv[1]), operation="peer"):
-    print("ready", flush=True)
-    sys.stdin.readline()
-"""
-        # Only advance the poller's clock. The competing process owns both
-        # real fences through two slow intervals. A late stop must still win.
-        elapsed = 0
-        with subprocess.Popen(
-            [sys.executable, "-c", writer, str(index)], cwd=REPO_ROOT,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-        ) as peer, monkeypatch.context() as clock:
-            assert peer.stdout and peer.stdout.readline().strip() == "ready"
-
-            def poll(_interval):
-                nonlocal elapsed
-                elapsed += 1
+        # Keep the real fences through two slow intervals. A late stop must still win.
+        with _lock_peer(index, run_index=True) as peer, monkeypatch.context() as patch:
+            def release(elapsed):
                 if elapsed == 12:
                     if case == "index_stop":
                         data = json.loads(registry.read_text())
@@ -255,18 +274,15 @@ with exclusive_run_index_lock(Path(sys.argv[1]), operation="peer"):
                     assert peer.stdin
                     peer.stdin.close()
                     assert peer.wait(timeout=10) == 0
-                assert elapsed < 30
 
-            clock.setattr(file_lock, "time", SimpleNamespace(
-                time=file_lock.time.time, monotonic=lambda: elapsed, sleep=poll,
-            ))
+            clock = _advance_lock_clock(patch, limit=29, on_poll=release)
             rc, result = _run_generated_cli(command, registry_path=registry, cwd=project)
             if case == "index_release":
                 assert rc and result["error_code"] == "refresh_task_lease_unavailable", result
                 assert not result["appended"] and _spend_run_count(runtime) == 0
-                assert elapsed < 12 and peer.poll() is None
+                assert clock.monotonic() < 12 and peer.poll() is None
                 return
-        assert elapsed >= 12
+        assert clock.monotonic() >= 12
         if case in {"index_committed", "index_owed"}:
             assert result["idempotent_replay"]
         if case == "index_stop":
@@ -274,10 +290,7 @@ with exclusive_run_index_lock(Path(sys.argv[1]), operation="peer"):
             assert "stopped" in result["error"].lower()
             return
     elif case in {"registry_busy", "registry_stop", "maintenance_busy", "maintenance_stop"}:
-        from contextlib import ExitStack, contextmanager
-        from types import SimpleNamespace
-
-        from loopx import file_lock
+        from contextlib import ExitStack
 
         from loopx.control_plane.quota import execution_preparation as preparation
         from loopx.file_lock import exclusive_mutation_file_lock, exclusive_run_index_lock
@@ -316,19 +329,14 @@ with exclusive_run_index_lock(Path(sys.argv[1]), operation="peer"):
                     attempts.append("released")
                 # Keep a real competing writer through the generic five-second
                 # mutation deadline. Advance only the lock poller's clock.
-                with ExitStack() as writer, monkeypatch.context() as clock:
+                with ExitStack() as writer, monkeypatch.context() as patch:
                     writer.enter_context(acquire(path, operation="native_conversation_turn_launch"))
-                    elapsed = 0
 
-                    def poll(_interval):
-                        nonlocal elapsed
-                        elapsed += 1
+                    def release(elapsed):
                         if elapsed == 8:
                             writer.close()
 
-                    clock.setattr(file_lock, "time", SimpleNamespace(
-                        time=file_lock.time.time, monotonic=lambda: elapsed, sleep=poll,
-                    ))
+                    _advance_lock_clock(patch, limit=30, on_poll=release)
                     with acquire(path, **kwargs) as lock:
                         yield lock
                     return
@@ -1099,7 +1107,7 @@ def test_rejected_writeback_preserves_the_explicit_workspace_for_reentry(
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_rejected_writeback_reenters_original_lease_worktree(tmp_path, monkeypatch, provider):
     from loopx.control_plane.coordination.shadow_management import shadow_maintenance_lock_target
-    from loopx.file_lock import exclusive_mutation_file_lock
+    from loopx.control_plane.effect_runtime import CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS
     from loopx.state_refresh import render_state_refresh_markdown
 
     monkeypatch.setenv("LOOPX_TEST_FORCE_SUBPROCESS_CLI", "1")
@@ -1130,16 +1138,23 @@ def test_rejected_writeback_reenters_original_lease_worktree(tmp_path, monkeypat
         "--format", "json", "--delivery-boundary", "in_flight_continuation", "--no-global-sync",
         "--suppress-external-sinks", "--delivery-workspace-path", str(delivery),
     ])
-    with exclusive_mutation_file_lock(shadow_maintenance_lock_target(runtime, GOAL_ID)):
-        wrong_code, unavailable = _run_generated_cli(
-            closeout, registry_path=registry, cwd=delivery, via_subprocess=True,
-        )
-        retry_code, refused = _run_generated_cli(
-            closeout, registry_path=registry, cwd=lease_workspace, via_subprocess=True,
-        )
-    assert wrong_code == retry_code == 1
-    assert unavailable["appended"] is refused["appended"] is False
-    assert refused["error_code"] == "lock_acquire_timeout"
+    # The peer owns the real lock. Advance only the lock poller's clock
+    # for the two refusals, then recover and replay in fresh processes.
+    target = shadow_maintenance_lock_target(runtime, GOAL_ID)
+    with _lock_peer(target) as peer, monkeypatch.context() as patch:
+        clock = _advance_lock_clock(patch, limit=2 * CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS)
+
+        def blocked(workspace):
+            start = clock.monotonic()
+            code, result = _run_generated_cli(closeout, registry_path=registry, cwd=workspace)
+            assert code == 1 and result["error_code"] == "lock_acquire_timeout", result
+            assert result["appended"] is False and peer.poll() is None
+            assert clock.monotonic() - start == CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS
+            return result
+
+        unavailable = blocked(delivery)
+        refused = blocked(lease_workspace)
+    assert peer.returncode == 0
     recovery = refused["settlement_recovery"]
     assert recovery["settlement_identity"] == identity
     assert Path(recovery["delivery_workspace_path"]).samefile(delivery)
