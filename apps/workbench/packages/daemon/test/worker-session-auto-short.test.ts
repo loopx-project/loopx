@@ -367,3 +367,114 @@ test('replays a pre-upgrade SQLite diagnostic with a broken prefix once', () => 
     assert.deepEqual(store.db.prepare('SELECT total_changes()').get(), before);
   });
 });
+
+test('failed-tool, diagnostic-headline, TAP, and turn.error truncations emit zero U+FFFD under migration v2', () => {
+  const tapError = "error: 'boom'";
+  const tapReason = tapError;
+  const tapFiller = 'q'.repeat(160);
+  const tapAvail = Math.min(150, `TAP version 13 | ${tapFiller}`.length) - tapReason.length - ' | '.length;
+  const tapTitle = `not ok 1 - checksum `.padEnd(tapAvail - 2, 't') + '𠀀恢复TAIL';
+  const tapOutput = [
+    'TAP version 13',
+    tapTitle,
+    '  ---',
+    `  ${tapError}`,
+    "  code: 'ERR_ASSERTION'",
+    "  name: 'AssertionError'",
+    '  ...',
+    tapFiller,
+  ].join('\n');
+
+  const cases: Array<{ name: string; turn: TurnSpec }> = [
+    {
+      name: 'failed-tool-perLineCap-87',
+      turn: {
+        ask: 'Check failed multi-line tool',
+        tools: [{
+          name: 'shell',
+          exitCode: 1,
+          output: [
+            'checksum '.padEnd(86, 'a') + '𠀀恢复_line0',
+            'at runner.ts:12 '.padEnd(100, 'b'),
+            'at worker.ts:34 '.padEnd(100, 'c'),
+            'at cli.ts:56 '.padEnd(100, 'd'),
+            'Error: checksum failed at tail '.padEnd(100, 'e'),
+          ].join('\n'),
+        }],
+      },
+    },
+    {
+      name: 'zero-exit-assertion-headline-perLineCap-87',
+      turn: {
+        ask: 'Check zero-exit AssertionError headline',
+        tools: [{
+          name: 'shell',
+          exitCode: 0,
+          output: [
+            'AssertionError: checksum '.padEnd(86, 'a') + '𠀀恢复_line0',
+            'at spec.ts:10 '.padEnd(100, 'b'),
+            'at spec.ts:20 '.padEnd(100, 'c'),
+            'at spec.ts:30 '.padEnd(100, 'd'),
+            'AssertionError: checksum mismatch '.padEnd(100, 'e'),
+          ].join('\n'),
+        }],
+      },
+    },
+    {
+      name: 'failed-tool-240-and-360-boundaries',
+      turn: {
+        ask: 'Check failed 240 and 360 caps',
+        tools: [{
+          name: 'shell',
+          exitCode: 1,
+          output: [
+            'checksum '.padEnd(239, 'm') + '𠀀恢复',
+            'tail '.padEnd(117, 'n') + '𠀀恢复_360',
+          ].join('\n'),
+        }],
+      },
+    },
+    {
+      name: 'tap-assertion-title-boundary',
+      turn: {
+        ask: 'Check TAP title truncation',
+        tools: [{ name: 'shell', exitCode: 1, output: tapOutput }],
+      },
+    },
+    {
+      name: 'turn-error-300-boundary',
+      turn: {
+        ask: 'Check turn error 300 cap',
+        turnError: 'checksum '.padEnd(299, 'e') + '𠀀恢复_err',
+      },
+    },
+  ];
+
+  for (const tc of cases) {
+    withSqliteProvider(({ store, appendTurn, runAutoShort }) => {
+      const threadId = tc.name;
+      appendTurn(threadId, 't1', tc.turn);
+      const cold = runAutoShort({ threadId, question: 'checksum' });
+      assert.equal(store.hubSetting<number>('migration.workerSessionDiagnosticClipping', 0), 2);
+      const row = store.db
+        .prepare('SELECT turn_input, assistant_conclusion, error_signature FROM worker_session_retrieval_turns WHERE thread_id = ?')
+        .get(threadId) as { turn_input: string; assistant_conclusion: string; error_signature: string };
+      for (const value of [row.turn_input, row.assistant_conclusion, row.error_signature, ...cold.items.map(i => i.text)]) {
+        assert.doesNotMatch(value, /[\uD800-\uDFFF\uFFFD]/u, `${tc.name}: unexpected lone surrogate or U+FFFD`);
+      }
+      // Reopen provider against persisted SQLite rows (warm read) and confirm identical clean output.
+      const warmProvider = new WorkbenchSessionRetrievalProvider(store);
+      const target: WorkerSessionBindingTarget = {
+        threadId, sessionRef: opaqueSessionRef(threadId), role: 'handover_ancestor', targetName: threadId,
+        targetAgentId: threadId, hostObservedState: 'idle', requestIds: [], todoIds: [],
+      };
+      const warmTimeline = warmProvider.timeline([target], { limit: 5 });
+      assert.ok(warmTimeline.items.length >= 1, `${tc.name}: warm timeline should contain turn`);
+      for (const item of warmTimeline.items) {
+        assert.doesNotMatch(item.compact_summary, /[\uD800-\uDFFF\uFFFD]/u, `${tc.name}: warm summary polluted`);
+      }
+      const warm = runAutoShort({ threadId, question: 'checksum' });
+      assert.deepEqual(warm, cold);
+    });
+  }
+});
