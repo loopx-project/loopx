@@ -203,9 +203,13 @@ def _submit_progress(service, runtime, sid, actor, task):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("conflicts", [1, 2])
-@pytest.mark.parametrize("target", ["index", "registry", "maintenance"])
-def test_contended_writeback_rechecks_only_the_original_delivery(steward, tmp_path, monkeypatch, provider, conflicts, target):
+@pytest.mark.parametrize("target,conflicts,debit_race", [
+    *((name, n, False) for name in ("index", "registry", "maintenance") for n in (1, 2)),
+    pytest.param("index", 2, True, id="debit-conflict"),
+])
+def test_contended_writeback_rechecks_only_the_original_delivery(
+    steward, tmp_path, monkeypatch, provider, target, conflicts, debit_race,
+):
     from loopx import file_lock
     from loopx.control_plane.quota import execution_preparation
 
@@ -242,7 +246,29 @@ def test_contended_writeback_rechecks_only_the_original_delivery(steward, tmp_pa
     assert attempts == [capture.read_bytes()] * 2
     if conflicts == 2:
         assert result["error_code"] == "lock_acquire_timeout"
-        assert progress.settle_idle_progress(service, turn["loopx_request"]["actor"])
+        request = turn["loopx_request"]
+        actor = request["actor"]
+        if debit_race:
+            from loopx.control_plane.quota import spend_commit
+            from loopx.control_plane.quota.error_codes import QuotaRunIndexConflict
+
+            def reject(*args, **kwargs):
+                raise QuotaRunIndexConflict("concurrent append", settlement_identity=kwargs["settlement_identity"])
+
+            with monkeypatch.context() as patch:
+                patch.setattr(spend_commit, "_quota_spend_commit_result", reject)
+                assert progress.settle_idle_progress(service, actor)
+            facts = progress._settlement_facts(service, turn, result, root)
+            assert facts["writeback_confirmed"] and facts["pending_spend"]
+            assert facts["journal"]["result_kind"] == "quota_spend_failed"
+            for change in (
+                {"journal_receipt": {**facts["journal_receipt"], "turn_key": "other"}},
+                {"spend_refusal": {**facts["spend_refusal"], "error_code": "quota_exhausted"}},
+                {"writeback_confirmed": False}, {"pending_spend": False}, {"later": []},
+            ):
+                assert not service.admit(request, progress_settlement={**facts, **change})["resume_progress"]
+        assert progress.settle_idle_progress(service, actor)
+        assert not progress.settle_idle_progress(service, actor)
         result = progress.recovered_progress(store, turn)
     assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
     assert capture.read_bytes() == attempts[0]
