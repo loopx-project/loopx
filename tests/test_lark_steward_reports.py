@@ -454,6 +454,8 @@ def test_original_production_wake_and_outbound_loops_complete_the_report_without
     wake = DelegationWakeService(runtime, interval=.02).start()
     outbound = LarkGoalTopicRuntimeService(snapshot_provider=lambda: {}, runtime_root=reports.root,
         runtime_controller=runtime, private_conversations=transport)
+    # A scan can precede generation. Keep the real retry loop without waiting a full production interval.
+    monkeypatch.setattr(outbound, "_REPORT_POLL_SECONDS", 0.1)
     # Run the existing outbound producer, without starting any event listener.
     delivery = threading.Thread(target=outbound._reconcile_private)
     delivery.start()
