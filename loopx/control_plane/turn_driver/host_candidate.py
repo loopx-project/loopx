@@ -883,6 +883,14 @@ def stopped_result_reason(journal: Mapping[str, Any], receipt: Mapping[str, Any]
     return "wait"
 
 
+class HostResultWithSyntheticWait(dict[str, Any]):
+    """Carry non-serialized provenance when build_result downgrades a candidate to wait."""
+
+    def __init__(self, result: Mapping[str, Any], *, fallback_classification: str) -> None:
+        super().__init__(result)
+        self.fallback_classification = fallback_classification
+
+
 def build_result(
     request: Mapping[str, Any],
     candidate: Mapping[str, Any] | None,
@@ -944,23 +952,26 @@ def build_result(
             if field not in candidate
         ]
         if missing_evidence:
-            return {
-                "schema_version": LOOPX_TURN_RESULT_SCHEMA,
-                "turn_key": turn_key,
-                "result_kind": "wait",
-                "completed_phases": list(COMPLETED_PHASES),
-                "classification": "missing_host_execution_evidence",
-                "next_action": _bounded(
-                    f"{host_name} returned a material result without required "
-                    + " and ".join(missing_evidence)
-                    + "; rerun with typed public-safe work evidence.",
-                    limit=TEXT_LIMITS["next_action"],
-                ),
-                "vision_unchanged_reason": _bounded(
-                    "host adapter could not accept material work without typed evidence",
-                    limit=TEXT_LIMITS["vision_unchanged_reason"],
-                ),
-            }
+            return HostResultWithSyntheticWait(
+                {
+                    "schema_version": LOOPX_TURN_RESULT_SCHEMA,
+                    "turn_key": turn_key,
+                    "result_kind": "wait",
+                    "completed_phases": list(COMPLETED_PHASES),
+                    "classification": "missing_host_execution_evidence",
+                    "next_action": _bounded(
+                        f"{host_name} returned a material result without required "
+                        + " and ".join(missing_evidence)
+                        + "; rerun with typed public-safe work evidence.",
+                        limit=TEXT_LIMITS["next_action"],
+                    ),
+                    "vision_unchanged_reason": _bounded(
+                        "host adapter could not accept material work without typed evidence",
+                        limit=TEXT_LIMITS["vision_unchanged_reason"],
+                    ),
+                },
+                fallback_classification="missing_host_execution_evidence",
+            )
     result: dict[str, Any] = {
         "schema_version": LOOPX_TURN_RESULT_SCHEMA,
         "turn_key": turn_key,

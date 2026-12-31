@@ -776,10 +776,12 @@ def _host_request_finalizer(
     )
 
 
-_REMEDIABLE_WAIT_CLASSIFICATIONS = {
-    "unsupported_host_result_kind": RESULT_KIND_GUIDANCE,
-    "missing_host_execution_evidence": MISSING_EXECUTION_EVIDENCE_GUIDANCE,
-}
+def _synthetic_wait_classification(result: Mapping[str, Any]) -> str | None:
+    from .host_candidate import HostResultWithSyntheticWait
+
+    if isinstance(result, HostResultWithSyntheticWait) and result.get("result_kind") == LoopXTurnResultKind.WAIT.value:
+        return result.fallback_classification
+    return None
 
 
 def _host_wait_classification(result: Mapping[str, Any]) -> object:
@@ -795,17 +797,23 @@ def _correct_host_result(
     host_runner: LocalChatHostRunner,
     *,
     completion_lifecycle_configured: bool,
+    synthetic_wait_classification: str | None = None,
 ) -> dict[str, Any]:
     def can_correct(candidate: Mapping[str, Any]) -> bool:
         return candidate.get("turn_key") == request.get("turn_key") and (
             completion_lifecycle_configured or candidate.get("result_kind") != LoopXTurnResultKind.VALIDATED_COMPLETION.value
         )
 
-    wait_classification = _host_wait_classification(result)
+    unsupported_result_kind = _host_wait_classification(result) == "unsupported_host_result_kind"
     wait_guidance = (
-        _REMEDIABLE_WAIT_CLASSIFICATIONS.get(wait_classification)
-        if isinstance(wait_classification, str)
-        else None
+        RESULT_KIND_GUIDANCE
+        if unsupported_result_kind
+        else (
+            MISSING_EXECUTION_EVIDENCE_GUIDANCE
+            if synthetic_wait_classification == "missing_host_execution_evidence"
+            and _host_wait_classification(result) == "missing_host_execution_evidence"
+            else None
+        )
     )
     if (
         (validation.get("ok") and wait_guidance is None)
@@ -841,7 +849,7 @@ def _correct_host_result(
         if corrected_wait in ("unsupported_host_result_kind", "no_typed_host_result"):
             reason = f"Return a complete JSON object. {RESULT_KIND_GUIDANCE}"
             continue
-        if corrected_wait == "missing_host_execution_evidence":
+        if _synthetic_wait_classification(corrected) == "missing_host_execution_evidence":
             reason = f"Return a complete JSON object. {MISSING_EXECUTION_EVIDENCE_GUIDANCE}"
             continue
         revalidated = validate_loopx_turn_host_result(
@@ -928,6 +936,7 @@ def _host_result_stage(
     )
     stored_session_digest = None
     candidate = None
+    synthetic_wait_classification: str | None = None
     checked_role_receipt: tuple[dict[str, Any], dict[str, Any]] | None = None
     if "typed_result" not in completed_phases:
         journal.pop("host_session_candidate", None)
@@ -1042,6 +1051,7 @@ def _host_result_stage(
         if isinstance(value, HostResultWithStoredSession):
             stored_session_digest = value.native_session_sha256
         candidate = value.candidate if isinstance(value, HostResultWithSessionCandidate) else None
+        synthetic_wait_classification = _synthetic_wait_classification(value)
         result = dict(value)
         completed_phases = list(TRANSACTION_PHASES[:2])
 
@@ -1060,6 +1070,7 @@ def _host_result_stage(
         validation = _correct_host_result(
             validation_plan, request, result, validation, host_runner,
             completion_lifecycle_configured=completion_lifecycle_configured,
+            synthetic_wait_classification=synthetic_wait_classification,
         )
     # Keep the bound readback as its own typed fact: the caller that settles
     # the hold needs to know whether this launch proved it applied the bound,
