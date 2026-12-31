@@ -66,7 +66,7 @@ Path(sys.argv[1]).write_text(json.dumps({'goal_id':goal,'display_name':'合成�
 
 export const researchFindingReaderScenario = {
   id: "research-finding-reader",
-  async run({browser, collectCoverage}) {
+  async run({browser}) {
     const temporary = await mkdtemp(resolve(tmpdir(), "loopx-finding-reading-"));
     let owner, page;
     try {
@@ -76,7 +76,6 @@ export const researchFindingReaderScenario = {
       const eventId = id => capture.events.find(event => event.event_kind === "finding" && event.result_id === id).event_id;
       owner = await startHistoryOwner(fixture);
       page = await browser.newPage({viewport: {width: 1440, height: 900}, hasTouch: true});
-      if (collectCoverage) await page.coverage.startJSCoverage({resetOnNavigation: false});
       const url = new URL("/chat/?goalId=synthetic-finding-reading&view=research&research_goal=synthetic-finding-reading&research_node=question&statusUrl=%2Fstatus.json", owner.base).href;
       await page.goto(url, {waitUntil: "domcontentloaded"});
       const history = page.locator(".research-history");
@@ -297,7 +296,7 @@ export const researchFindingReaderScenario = {
 
       const readback = await (await page.request.get(`${owner.base}/fixture/readback`)).json();
       assert(readback.source_unchanged && readback.mutation_attempts === 0, "Reading, switching and recovery have no execution or source-write effect");
-      return {coverageEntries: collectCoverage ? await page.coverage.stopJSCoverage() : [], note: "real-owner dense/small/unavailable finding selection, complete original, negative states and exact reload/Back focus"};
+      return {coverageEntries: [], note: "real-owner dense/small/unavailable finding selection, complete original, negative states and exact reload/Back focus"};
     } catch (error) {
       if (page && !page.isClosed()) await page.screenshot({path: resolve(outputDir, "research-finding-reader-failed.png")});
       throw error;

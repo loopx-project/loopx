@@ -700,7 +700,11 @@ def refresh_state_run(
             classification=workspace.classification, replan_semantic_delta=qualification.replan_semantic_delta,
             runtime_projection_route=goal_context.runtime_projection_route, sync_global=sync_global,
         )
-        runs_dir = runtime_root / "goals" / safe_goal_id / "runs"
+        # The checkpoint commit binds its locks and index to the physical runtime
+        # root. Reserve both new artifacts there, including the not-yet-created
+        # Markdown file. Relocated history lookup only accepts existing files.
+        artifact_root = runtime_root.resolve() if admission.checkpoint_supplement else runtime_root
+        runs_dir = artifact_root / "goals" / safe_goal_id / "runs"
         json_path, markdown_path = unique_run_paths(runs_dir, qualification.generated_at)
         index_path = runs_dir / "index.jsonl"
         index_record, payload = _build_state_refresh_output_projections(
@@ -719,6 +723,11 @@ def refresh_state_run(
         if goal_ref is not None:
             for projection in (record, index_record, payload):
                 projection["goal_ref"] = dict(goal_ref)
+        elif turn_instance_id and not dry_run:
+            from .control_plane.goals.activation_service import registry_lifetime_facts
+
+            ticket = registry_lifetime_facts(registry, safe_goal_id, registry_path)
+            record["registry_ticket"] = index_record["registry_ticket"] = ticket
         with ExitStack() as usage_booking_guard:
             current_goal: dict[str, object] | None = None
             if normalized_next_action:

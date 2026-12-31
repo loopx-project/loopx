@@ -565,7 +565,8 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
 
     def _start_accepted_turn_worker(
         self, *, session_id: str, turn_id: str, message: str,
-        attachments: list[AttachmentPayload], adapter: ChatRuntimeAdapter, loopx_execution: bool,
+        attachments: list[AttachmentPayload], loopx_execution: bool, adapter: ChatRuntimeAdapter | None = None,
+        prepare_adapter: Callable[[], ChatRuntimeAdapter] | None = None,
     ) -> bool:
         key = (session_id, turn_id)
         done_event = threading.Event()
@@ -579,13 +580,23 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             if self.queue_claims:
                 lease.enter_context(session_owner(self, session_id))
                 target = leased_worker(lease, target)
+            if prepare_adapter is not None:
+                # Publish ownership before slow preparation so a concurrent
+                # queue drain cannot claim the same queued Turn.
+                adapter = prepare_adapter()
+            if adapter is None:
+                raise ValueError("accepted Turn requires an adapter")
             worker = threading.Thread(target=target, kwargs={
                 "session_id": session_id, "turn_id": turn_id, "message": message, "attachments": attachments,
                 "adapter": adapter, "loopx_execution": loopx_execution, "done_event": done_event}, daemon=True)
             worker.start()
-        except Exception:
-            lease.close()
-            self._release_done_event(key, done_event, drop_before_notify=True)
+        except Exception as exc:
+            try:
+                if prepare_adapter is not None:
+                    self._fail_queue_preparation(session_id, turn_id, exc)
+            finally:
+                lease.close()
+                self._release_done_event(key, done_event, drop_before_notify=True)
             raise
         return True
 
@@ -1364,7 +1375,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                             error_code="host_gate", gate=None,
                         )
                     retry_binding["sha256"] = binding
-                    if (session.get("project_context") is not None
+                    if ((session.get("project_context") is not None or session.get("steward_context") is not None)
                             and self.project_contexts.conversation_bindings is not None):
                         from ..capabilities.native_chat.external_conversations import ChatExternalConversations
                         message = ChatExternalConversations.for_controller(self).prepare_continuation_input(

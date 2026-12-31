@@ -419,6 +419,26 @@ def test_exact_spend_and_combined_replay_reject_disagreeing_billing_terms(tmp_pa
                      if (record := json.loads(line))["classification"] == "quota_slot_spent")
     artifact = Path(debit_record["json_path"])
     assert artifact.resolve().is_relative_to(runtime.resolve())
+    # A committed transaction must still have both artifacts on replay. An
+    # intact index and a complete event cannot certify a damaged transaction.
+    assert debit_record["quota_spend_commit"]
+    for path in (artifact, Path(debit_record["markdown_path"])):
+        saved = path.rename(tmp_path / path.name)
+        for command in (combined, debit):
+            rc, rejected = _run_cli(registry, runtime, *command, cwd=project)
+            assert rc != 0 and not rejected["ok"], rejected
+            assert rejected.get("error_code") == "malformed_settlement_state", rejected
+            assert rejected.get("settlement_progress", {}).get("state") != "settled"
+            assert not rejected.get("settlement_owed") and not rejected.get("appended")
+            assert log.read_text(encoding="utf-8") == receipt_log and index.read_bytes() == initial_index
+        saved.rename(path)
+        for command in (combined, debit):
+            rc, replay = _run_cli(registry, runtime, *command, cwd=project)
+            assert rc == 0 and replay["ok"] and replay["idempotent_replay"], replay
+            assert replay["settlement_identity"] == original
+            assert not replay.get("appended") and index.read_bytes() == initial_index
+            assert log.read_text(encoding="utf-8") == receipt_log
+
     for field, bad_value in ((None, None), ("slots", 2), ("source", "visible-goal"),
                               ("missing", None), ("legacy_empty", ""), ("legacy_empty", None),
                               ("missing_artifact", None), ("missing", None), ("legacy_empty", None),
@@ -435,6 +455,12 @@ def test_exact_spend_and_combined_replay_reject_disagreeing_billing_terms(tmp_pa
         elif field == "legacy_empty":
             details.update(slots=bad_value, source=bad_value)
         elif field == "missing_artifact":
+            # Model an actual pre-transaction index, not a damaged modern debit.
+            rows_index = [json.loads(line) for line in initial_index.splitlines()]
+            legacy, = (row for row in rows_index if row["classification"] == "quota_slot_spent")
+            legacy.pop("quota_spend_commit")
+            initial_index = "".join(json.dumps(row) + "\n" for row in rows_index).encode()
+            index.write_bytes(initial_index)
             artifact.rename(tmp_path / "legacy-unavailable-spend.json")
         elif field in ("unknown_admission_source", "unknown_legacy_terms"):
             admission, = (row for row in rows if row["event_kind"] == "quota_should_run")
@@ -1762,6 +1788,11 @@ def test_owed_command_checks_child_receipts_or_recovers_without_another_debit(tm
     pytest.param("file", "once", id="one-conflict-file"),
     pytest.param("sqlite", "persistent", id="persistent-conflict-sqlite"),
     pytest.param("file", "other_settles_before_readback", id="concurrent-settlement-file"),
+    pytest.param("sqlite", "lock_once", id="launch-contention-sqlite"),
+    pytest.param("file", "lock_once", id="launch-contention-file"),
+    pytest.param("file", "lock_persistent", id="persistent-lock-file"),
+    pytest.param("sqlite", "lock_other", id="unrelated-lock-sqlite"),
+    pytest.param("sqlite", "lock_paid", id="after-spend-sqlite"),
 ])
 def test_combined_settlement_recovers_only_one_rejected_index_write(
     tmp_path, monkeypatch, provider, interleaving,
@@ -1790,8 +1821,25 @@ def test_combined_settlement_recovers_only_one_rejected_index_write(
     def concurrent_child(argv, **kwargs):
         attempts.append(argv)
         original_argv = argv
-        reject = interleaving != "once" or len(attempts) == 1
-        if reject:
+        lock = interleaving.startswith("lock_")
+        reject = interleaving not in {"once", "lock_once"} or len(attempts) == 1
+        if reject and lock:
+            # Contend inside the actual child after preview, with a zero wait
+            # instead of spending five seconds at each lock boundary.
+            interleave = f"""
+from loopx.control_plane.quota import slot_accounting
+from loopx.file_lock import exclusive_file_lock
+commit = slot_accounting.record_quota_slot_spend_from_preview
+def contend(preview, status, **kwargs):
+    if {interleaving == "lock_paid"}:
+        commit(preview, status, **kwargs)
+    target = kwargs["registry_path"]
+    with exclusive_file_lock(target, operation="native_conversation_turn_launch"):
+        with exclusive_file_lock(target, operation={"other" if interleaving == "lock_other" else "quota_spend_commit"!r}, timeout_seconds=0):
+            raise AssertionError("lock not contested")
+slot_accounting.record_quota_slot_spend_from_preview = contend
+"""
+        elif reject:
             competing = [*argv[:5], *route, "quota", "spend-slot", "--execute",
                          "--source", "controller", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID]
             # Inject another real CLI debit after the original preview.
@@ -1807,13 +1855,17 @@ def commit_after_competitor(preview, status, **kwargs):
     return commit(preview, status, **kwargs)
 slot_accounting.record_quota_slot_spend_from_preview = commit_after_competitor
 """
+        if reject:
             entry = argv[3].replace("import runpy;", interleave + "\nimport runpy;", 1)
             argv = [*argv[:3], entry, *argv[4:]]
         result = subprocess.run(argv, **kwargs)
         if reject:
             failure = json.loads(result.stdout)
             assert result.returncode == 1, failure
-            assert failure["error_code"] == "index_digest_conflict" and not failure["appended"]
+            if lock:
+                assert failure["error_code"] == "lock_acquire_timeout", failure
+            else:
+                assert failure["error_code"] == "index_digest_conflict" and not failure["appended"]
         if interleaving == "other_settles_before_readback" and len(attempts) == 2:
             # The second child has definitively lost its own CAS. A separate
             # invocation now pays the same original Turn before the parent's
@@ -1834,16 +1886,28 @@ slot_accounting.record_quota_slot_spend_from_preview = commit_after_competitor
             run=concurrent_child, TimeoutExpired=subprocess.TimeoutExpired))
         rc = main([*route, *refresh])
     outcome = json.loads(stdout.getvalue())
-    assert len(attempts) == 2 and attempts[0] == attempts[1], outcome
+    expected_attempts = 1 if interleaving in {"lock_other", "lock_paid"} else 2
+    assert attempts == [attempts[0]] * expected_attempts, outcome
     assert outcome["settlement_identity"] == identity and outcome["appended"]
     assert _heartbeat_receipt_count(runtime, TURN_ID) == 1
-    expected_spends = 3 if interleaving == "other_settles_before_readback" else 2
+    expected_spends = {"lock_once": 1, "lock_paid": 1, "lock_other": 0, "lock_persistent": 0,
+                       "other_settles_before_readback": 3}.get(interleaving, 2)
     assert _spend_run_count(runtime) == expected_spends
     receipts = outcome["settlement_result"]["receipts"]
     assert all(row["effect_id"] == identity["effect_id"] for row in receipts)
-    if interleaving == "persistent":
+    if interleaving == "lock_paid":
+        assert rc == 1 and outcome["quota_spend"]["error_code"] == "lock_acquire_timeout"
+        # The index was written but the rollout receipt was not. No automatic
+        # retry: only the original receipt repair can confirm the debit.
+        owed = outcome["settlement_owed"]
+        assert owed["effect_id"] == identity["effect_id"]
+        code, repair = _run_generated_cli(owed["command"], registry_path=registry, cwd=project)
+        assert code == 0 and repair["settlement_progress"]["state"] == "settled", repair
+        assert _spend_run_count(runtime) == 1
+    elif interleaving in {"persistent", "lock_persistent", "lock_other"}:
         assert rc == 1 and outcome["settlement_progress"]["state"] == "spend_required", outcome
-        assert outcome["quota_spend"]["error_code"] == "index_digest_conflict"
+        assert outcome["quota_spend"]["error_code"] == (
+            "index_digest_conflict" if interleaving == "persistent" else "lock_acquire_timeout")
         assert [row["step_kind"] for row in receipts] == ["validation", "durable_writeback"]
         owed = outcome["settlement_owed"]
         assert owed["effect_id"] == identity["effect_id"] and owed["kind"] == "quota_spend"
@@ -1958,3 +2022,50 @@ slot_accounting.record_quota_slot_spend_from_preview = commit_after_competitor
     assert settled["settlement_progress"]["state"] == "settled", settled
     assert settled["settlement_identity"] == identity, settled
     assert _spend_run_count(runtime) == 3
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_paid_checkpoint_recovers_through_original_runtime_alias(tmp_path, monkeypatch, provider):
+    from loopx.cli_commands.refresh_settlement import present_settled_refresh
+    from loopx.control_plane.turn_driver import decision_capture
+
+    project, root, registry = _write_fixture(tmp_path, provider=provider)
+    runtime = tmp_path / "runtime-alias"
+    try:
+        runtime.symlink_to(root, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"directory aliases unavailable: {exc}")
+    binding = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID,
+               "--turn-instance-id", TURN_ID)
+    rc, guard = _run_cli(registry, runtime, "quota", "should-run", "--codex-app", *binding, cwd=project)
+    assert rc == 0 and guard["should_run"], guard
+    identity = guard["heartbeat_receipt"]["settlement_identity"]
+    delivery = ("refresh-state", *binding, "--classification", "verified_slice",
+                "--delivery-batch-scale", "implementation", "--delivery-outcome", "outcome_progress",
+                "--delivery-boundary", "semantic_closeout", "--no-global-sync", "--suppress-external-sinks",
+                "--settle-turn", "--settlement-receipt")
+    rc, paid = _run_cli(registry, runtime, *delivery,
+        "--vision-unchanged-reason", "Keep prior acceptance.", cwd=project)
+    assert rc == 0 and paid["ok"] and paid["settlement_identity"] == identity, paid
+    progress = paid["settlement_progress"]
+    assert progress["state"] == "settled" and progress["checkpoint_recovery_required"] is True
+    assert _spend_run_count(root) == 1
+    rc, context = _run_generated_cli(progress["checkpoint_context_command"], registry_path=registry, cwd=project)
+    assert rc == 0 and context["settlement_identity"] == identity, context
+    supplement = (*delivery, "--checkpoint-read-context", context["read_context_id"],
+                  "--vision-acceptance", "The independently verified slice advances the current route.",
+                  "--vision-summary", "Keep remaining work open.")
+    rc, repaired = _run_cli(registry, runtime, *supplement, cwd=project)
+    assert rc == 0 and repaired["vision_checkpoint"]["satisfied"], repaired.get("error", repaired)
+    assert repaired["settlement_identity"] == identity
+    assert not repaired["settlement_progress"].get("checkpoint_recovery_required")
+    rc, replay = _run_cli(registry, runtime, *supplement, cwd=project)
+    assert rc == 0 and replay["idempotent_replay"] and replay["settlement_identity"] == identity, replay
+    assert _spend_run_count(root) == 1
+    key = "checkpoint_context_command"
+    if decision_capture.private_capture_supported():
+        assert key in paid["instruction"] and key not in repaired["instruction"]
+    with monkeypatch.context() as patch:
+        patch.setattr(decision_capture, "private_capture_supported", lambda: False)
+        view = present_settled_refresh({"ok": True, "settlement_progress": progress}, runtime_root=runtime)
+        assert key in json.dumps(view["result_delivery_error"])

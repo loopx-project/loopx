@@ -14,9 +14,8 @@ from typing import Any, cast
 
 from ..effect_runtime import EffectRuntimeRejected, effect_runtime_projection_result
 from ..work_items.autonomous_replan_ack import (
-    AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK, compact_autonomous_replan_ack, qualify_settlement_history,
+    compact_autonomous_replan_ack, qualify_settlement_history,
 )
-from ..work_items.replan_history_codec import REPLAN_HISTORY_NEUTRAL_CLASSIFICATIONS
 from .run_compaction import RUN_BASE_COMPACT_FIELDS, attach_run_recommendation, compact_replan_ack_feedback
 from .time import now_utc_iso
 
@@ -385,19 +384,18 @@ def latest_runs_with_agent_context(
     if not runs or not agent_lane_id:
         return list(runs[:bounded])
 
-    result = _evaluate(
-        "select_latest_runs_window",
-        {
-            "runs": _wire_runs(runs, _LANE_FIELDS),
-            "limit": bounded,
-            "agent_lane_id": str(agent_lane_id),
-            "periodic_lookback": AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK,
-            "neutral_classifications": sorted(REPLAN_HISTORY_NEUTRAL_CLASSIFICATIONS),
-        },
-    )
+    # Transport probe only. TS decides when the newest-first prefix is
+    # conclusive. Sparse or absent lanes still get the whole snapshot.
+    end = max(1024, bounded)
+    rows = _wire_runs(runs[:end] if end < len(runs) else runs, _LANE_FIELDS)
+    payload = {"runs": rows, "limit": bounded, "agent_lane_id": str(agent_lane_id)}
+    result = _evaluate("select_latest_runs_window", payload)
+    if end < len(runs) and result.get("window_filled") is not True:
+        rows.extend(_wire_runs(runs[end:], _LANE_FIELDS))
+        result = _evaluate("select_latest_runs_window", payload)
     raw_indexes = result.get("selected_indexes")
     return [
         runs[idx]
         for idx in (raw_indexes if isinstance(raw_indexes, list) else [])
-        if isinstance(idx, int) and 0 <= idx < len(runs)
+        if isinstance(idx, int) and 0 <= idx < len(rows)
     ]

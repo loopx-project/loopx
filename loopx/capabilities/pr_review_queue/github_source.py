@@ -720,6 +720,8 @@ def attach_pr_review_details(
     """Attach complete per-PR details after the lightweight list scan."""
 
     detail_fields = DETAIL_FIELDS + (("statusCheckRollup",) if wait_for_ci else ())
+    # Issue comments carry PR-wide routing, distinct from commit-bound reviews.
+    query_fields = detail_fields + (("comments",) if row.get("state") == "OPEN" else ())
     number = str(row.get("number") or "").strip()
     if not number or not repository:
         return False
@@ -730,7 +732,7 @@ def attach_pr_review_details(
                 "view",
                 number,
                 "--json",
-                ",".join(detail_fields),
+                ",".join(query_fields),
                 "--repo",
                 repository,
             ],
@@ -773,7 +775,7 @@ def attach_pr_review_details(
                     "view",
                     number,
                     "--json",
-                    ",".join(detail_fields),
+                    ",".join(query_fields),
                     "--repo",
                     repository,
                 ],
@@ -792,6 +794,10 @@ def attach_pr_review_details(
             ):
                 return False
             details = confirmed
+    if "comments" in details:
+        if not isinstance(details["comments"], list):
+            return False
+        row["comments"] = details["comments"]
     detail_files = details["files"]
     if not isinstance(detail_files, list):
         return False

@@ -163,3 +163,57 @@ def test_archive_help_preview_matches_real_state_readback(tmp_path, capsys):
     assert archived["dry_run"] is False
     assert archived["moved_todo_ids"] == [todo_id]
     assert state.read_bytes() != before
+
+
+def test_todo_index_routes_to_action_grammar_without_expanding_every_description(capsys):
+    parser = build_parser()
+    with pytest.raises(SystemExit) as exited:
+        parser.parse_args(["todo", "--help"])
+    assert exited.value.code == 0
+    parent = capsys.readouterr().out
+    assert len(parent.encode()) < 5_000
+    assert "todo <action> --help" in parent
+    assert "supersede" in parent and "--reason" in parent
+    assert "--task-lease-idempotency-key" not in parent
+    for action, present, absent in [
+        ("update", "--text", "--next-agent-todo"),
+        ("supersede", "--reason", "--text"),
+        ("complete", "--evidence", "--reason"),
+        ("supervise", "--execute", "--evidence"),
+    ]:
+        with pytest.raises(SystemExit):
+            parser.parse_args(["todo", action, "--help"])
+        flags = {line.strip().split()[0] for line in capsys.readouterr().out.splitlines()
+                 if line.startswith("  --")}
+        assert present in flags and absent not in flags
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_wrong_outcome_fields_cannot_close_a_todo(tmp_path, provider):
+    registry, runtime, _ = promoted_create_fixture(tmp_path, provider=provider)
+
+    def cli(*args, expected=0):
+        code, result = run_json_cli_result(
+            "todo", *args, "--goal-id", "goal-a", registry_path=registry, runtime_root=runtime,
+        )
+        assert code == expected, result
+        return result
+
+    tid = cli("add", "--role", "agent", "--text", "Check A", "--claimed-by", "agent-a",
+              "--task-class", "advancement_task", "--action-kind", "test")["todo_id"]
+    target = ("--todo-id", tid, "--agent-id", "agent-a")
+    for action, option, value in [
+        ("complete", "--reason", "Removed"), ("complete", "--reason", ""),
+        ("complete", "--text", "Check B"), ("supersede", "--text", "Check B"),
+        ("supersede", "--evidence", "Passed"),
+    ]:
+        failure = cli(action, *target, option, value, expected=1)
+        assert option in failure["error"] and f"todo {action} --help" in failure["error"]
+        row = cli("list", "--todo-id", tid)["todo"]
+        assert row["todo_id"] == tid and row["status"] == "open" and not row["done"]
+    cli("update", *target, "--text", "Check B")
+    row = cli("list", "--todo-id", tid)["todo"]
+    assert row["todo_id"] == tid and row["text"].endswith("Check B") and not row["done"]
+    cli("supersede", *target, "--reason", "Removed from scope")
+    row = cli("list", "--todo-id", tid)["todo"]
+    assert row["done"] and row["todo_id"] == tid

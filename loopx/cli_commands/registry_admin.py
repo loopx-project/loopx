@@ -62,6 +62,16 @@ from .registry_authority import (
 )
 from .support_control_registry import explicit_global_registry
 
+def _review_lanes(values: list[str]) -> dict[str, str]:
+    lanes: dict[str, str] = {}
+    for value in values:
+        agent, separator, lane = value.partition("=")
+        if not separator or agent in lanes:
+            raise ValueError("--pr-review-agent-lane requires one AGENT=LANE per Agent")
+        lanes[agent] = lane
+    return lanes
+
+
 def _pr_review_agent_order_pair(value: str) -> tuple[str, str | None]:
     agent, separator, direction = value.partition("=")
     if not separator or not agent or direction not in {"forward", "reverse", "inherit"}:
@@ -646,6 +656,8 @@ def handle_registry_admin_command(
                 self_repair_health=args.self_repair_health,
                 self_repair_waiting_projection=args.self_repair_waiting_projection,
                 pull_request_review_configuration=({
+                    **({"agent_lanes": _review_lanes(args.pr_review_agent_lane)} if getattr(args, "pr_review_agent_lane", None)
+                       else {"agent_lanes": {}} if getattr(args, "clear_pr_review_agent_lanes", False) else {}),
                     **({"wait_for_ci": args.pr_review_wait_for_ci} if args.pr_review_wait_for_ci is not None else {}),
                     **({"anti_entropy_review": args.pr_review_anti_entropy_review} if getattr(args, "pr_review_anti_entropy_review", None) is not None else {}),
                     **({"review_order": getattr(args, "pr_review_order", None)} if getattr(args, "pr_review_order", None) is not None else {}),

@@ -34,6 +34,7 @@ def event(
     return {
         "github": SimpleNamespace(
             event_name=name,
+            run_id=1,
             repository="owner/fixture",
             ref=f"refs/pull/{pr}/merge" if name == "pull_request" else "refs/heads/main",
             # Pull-request webhooks expose number at the payload root as well
@@ -91,7 +92,7 @@ def expression(value: str | bool, context: dict) -> str | bool:
     return re.sub(r"\$\{\{(.*?)\}\}", lambda item: str(evaluate(item[1])), value)
 
 
-@pytest.mark.parametrize("name", ["dco", "release-artifacts", "desktop-release-artifacts", "desktop-updater"])
+@pytest.mark.parametrize("name", ["dco", "kernel-parity", "release-artifacts", "desktop-release-artifacts", "desktop-updater"])
 def test_pr_supersession_is_scoped_to_one_pr_and_never_cancels_publication(name: str) -> None:
     concurrency = workflow(name)["concurrency"]
     first, second = event("pull_request", pr=101), event("pull_request", pr=102)
@@ -102,6 +103,14 @@ def test_pr_supersession_is_scoped_to_one_pr_and_never_cancels_publication(name:
         context = event(name, tag="v1.2.4")
         assert expression(concurrency["cancel-in-progress"], context) is False
         assert expression(concurrency["group"], first) != expression(concurrency["group"], context)
+
+
+def test_kernel_parity_supersedes_only_an_earlier_run_of_the_same_pr() -> None:
+    group = workflow("kernel-parity")["concurrency"]["group"]
+    for name in ("pull_request", "workflow_dispatch"):
+        first, second = event(name), event(name)
+        second["github"].run_id = 2
+        assert (expression(group, first) == expression(group, second)) is (name == "pull_request")
 
 
 def test_signed_desktop_prs_do_not_share_either_publication_channel() -> None:
@@ -131,15 +140,14 @@ def test_main_finishes_active_qualification_and_keeps_only_the_latest_pending_su
 @pytest.mark.parametrize("name", ["push", "pull_request", "pull_request_target", "schedule", "workflow_dispatch", "merge_group"])
 @pytest.mark.parametrize("cancelled", [False, True])
 @pytest.mark.parametrize("planned", [False, True])
-def test_cancelled_main_aggregates_stop_while_other_event_gates_remain_required(
+def test_cancelled_prs_keep_only_the_final_gate_and_cancelled_pushes_stop(
     job_id: str, name: str, cancelled: bool, planned: bool,
 ) -> None:
     context = event(name, backend=planned)
-    # always() also models failed upstream work: these jobs must still run
-    # their real rejection commands unless the main push itself is cancelled.
+    # An upstream failure alone still requires the planned aggregate.
     context.update(always=lambda: True, cancelled=lambda: cancelled)
     expected = planned if job_id != "merge-gate" else name != "pull_request_target"
-    if name == "push" and cancelled:
+    if cancelled and (name == "push" or (name == "pull_request" and job_id != "merge-gate")):
         expected = False
     assert expression(workflow("python-tests")["jobs"][job_id]["if"], context) is expected
 
@@ -469,21 +477,46 @@ process.stdout.write(JSON.stringify({clock,calls,notes,error}));
         assert not any("Retired obsolete" in note for note in observed["notes"])
 
 
-def test_dashboard_unit_coverage_runs_once_while_all_browser_shards_remain_required() -> None:
-    job = workflow("python-tests")["jobs"]["dashboard-browser"]
+@pytest.mark.parametrize("name,catalog,shared", [
+    ("dashboard-browser", "personal-workspace-browser-smoke.mjs", (
+        "test:dashboard:coverage", "check-css-custom-properties.test.mjs",
+        "check-css-custom-properties.mjs", "goal-workspace-m2.test.mjs", "server-startup.test.mjs",
+    )),
+    ("chat-bundle-browser", "smoke:personal-workspace-packaged:browser", (
+        "smoke:personal-workspace-packaged:checks", "smoke:chat-turn-acceptance-retry",
+        "smoke:personal-workspace-packaged:team", "smoke:personal-workspace-packaged:craft",
+        "smoke:task-inspector-route:browser", "zcode-persistent-browser-smoke.mjs",
+    )),
+])
+def test_browser_catalog_runs_on_every_shard_and_shared_checks_run_once(name, catalog, shared) -> None:
+    job = workflow("python-tests")["jobs"][name]
     shards = job["strategy"]["matrix"]["shard"]
     assert shards == [1, 2, 3]
     assert job["strategy"]["fail-fast"] is False
-    unit_steps = [step for step in job["steps"] if "npm run test:dashboard:coverage" in step.get("run", "")]
-    assert len(unit_steps) == 1
-    unit = unit_steps[0]
-    assert [shard for shard in shards if expression(unit["if"], {"matrix": SimpleNamespace(shard=shard)})] == [1]
-    browser = next(step for step in job["steps"] if "personal-workspace-browser-smoke.mjs" in step.get("run", ""))
-    assert "if" not in browser
-    assert browser["env"]["LOOPX_PERSONAL_WORKSPACE_SHARD"] == "${{ matrix.shard }}/3"
-    for step in (unit, browser):
-        assert "continue-on-error" not in step
     assert "continue-on-error" not in job
+    runs = {command: [] for command in (*shared, "shard.test.mjs", catalog, "pip")}
+    for step in job["steps"]:
+        script = re.sub(r"\\\n\s*", " ", step.get("run", ""))
+        for line in script.splitlines():
+            argv = shlex.split(line, comments=True)
+            if not argv or argv[0] not in ("node", "npm", "python"):
+                continue
+            for arg in argv:
+                key = Path(arg).name
+                if key not in runs:
+                    continue
+                assert "continue-on-error" not in step
+                if key == catalog:
+                    assert "if" not in step
+                    assert step["env"]["LOOPX_PERSONAL_WORKSPACE_SHARD"] == "${{ matrix.shard }}/3"
+                runs[key].extend(shard for shard in shards
+                    if expression(step.get("if", True), {"matrix": SimpleNamespace(shard=shard)}))
+    assert runs[catalog] == runs["pip"] == shards
+    for command in (*shared, "shard.test.mjs"):
+        assert len(runs[command]) == 1, command
+    if name == "dashboard-browser":
+        # The merger reads the unit LCOV file from this shard.
+        assert runs["test:dashboard:coverage"] == [1]
 
 
 def test_required_merge_gate_workflow_is_not_suppressed_by_path_filters() -> None:
@@ -493,6 +526,24 @@ def test_required_merge_gate_workflow_is_not_suppressed_by_path_filters() -> Non
     assert "pull_request" in triggers
     assert "paths" not in triggers["pull_request"]
     assert "paths-ignore" not in triggers["pull_request"]
+
+
+def test_only_the_bundle_paired_with_full_dashboard_acceptance_can_deduplicate() -> None:
+    jobs = workflow("python-tests")["jobs"]
+    bundle, dashboard = jobs["chat-bundle-browser"], jobs["dashboard-browser"]
+    flag = "LOOPX_PERSONAL_WORKSPACE_PAIRED_BUNDLE"
+    assert bundle["env"][flag] == "1"
+    assert flag not in dashboard.get("env", {})
+    assert bundle["if"] == dashboard["if"]
+    assert bundle["needs"] == dashboard["needs"] == ["changes", "chat-bundle"]
+    for job in (bundle, dashboard):
+        downloads = [step["with"] for step in job["steps"]
+                     if step.get("uses", "").startswith("actions/download-artifact@")]
+        assert any(item.get("name") == "chat-bundle-${{ github.sha }}" and
+                   item.get("path") == "loopx/web/chat/" for item in downloads)
+    assert "dashboard-browser" in jobs["dashboard-acceptance"]["needs"]
+    assert {"dashboard-acceptance", "chat-bundle-browser"} <= set(jobs["checks"]["needs"])
+    assert flag not in json.dumps(workflow("release-artifacts"))
 
 
 @pytest.mark.parametrize("name,paths,expected", [

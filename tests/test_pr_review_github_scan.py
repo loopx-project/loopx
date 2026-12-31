@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import threading
 import time
@@ -177,7 +179,7 @@ def test_pr_list_keeps_nested_details_in_bounded_per_pr_reads(monkeypatch) -> No
     assert sorted(args[2] for args in detail_calls) == ["1", "2"]
     assert all(
         args[args.index("--json") + 1]
-        == "headRefOid,baseRefOid,body,files,reviewDecision,mergeStateStatus,mergeable,createdAt,commits,reviews,statusCheckRollup"
+        == "headRefOid,baseRefOid,body,files,reviewDecision,mergeStateStatus,mergeable,createdAt,commits,reviews,statusCheckRollup,comments"
         for args in detail_calls
     )
     assert rows[0]["body"] == "Body for PR 1"
@@ -880,6 +882,7 @@ def _merge_ready_pr(
     author_fallback: bool = False,
 ) -> dict[str, object]:
     return {
+        "comments": [],
         "number": 4110,
         "title": "Fix persisted lease validation",
         "url": "https://github.com/owner/repo/pull/4110",
@@ -941,6 +944,8 @@ def _merge_readiness_args(**overrides: object) -> SimpleNamespace:
         "review_priority": None,
     }
     values.update(overrides)
+    if values["check_merge_readiness"]:
+        values.setdefault("self_merge_authorization", ["unknown"])
     return SimpleNamespace(**values)
 
 
@@ -999,6 +1004,8 @@ def test_merge_readiness_cli_qualifies_one_fixture_exact_head(
 
     assert result == (1 if heading_only_review else 0)
     assert out[0]["ready"] is not heading_only_review
+    assert out[0]["authority"]["existing_authorization_checked"] is False
+    assert out[0]["authority"]["grants_merge_authority"] is False
     if heading_only_review:
         assert any("review_body:section_too_short:具体改动" in reason for reason in
                    out[0]["review_conclusion"]["invalid_reasons"])
@@ -1487,6 +1494,7 @@ def test_explicit_admin_bypass_may_override_a_readiness_policy_hold() -> None:
     assert readiness["admin_bypass_required"] is True
     assert readiness["authority"] == {
         "grants_merge_authority": False,
+        "existing_authorization_checked": False,
         "admin_bypass_overrides_this_gate": True,
         "admin_bypass_scope": "readiness_and_github_review_policy",
         "admin_bypass_requires": [
@@ -1498,6 +1506,30 @@ def test_explicit_admin_bypass_may_override_a_readiness_policy_hold() -> None:
         "required_timing": "immediately_before_merge",
         "head_change_action": "restart_review_and_rerun_gate",
     }
+
+
+@pytest.mark.parametrize("merge_state", ["CLEAN", "BLOCKED"])
+@pytest.mark.parametrize("unresolved", [0, 1])
+def test_self_review_cannot_supply_or_cancel_owner_authority(merge_state, unresolved) -> None:
+    pr = _merge_ready_pr(
+        author="maintainer", review_state="COMMENTED", review_decision="REVIEW_REQUIRED",
+        author_fallback=True,
+    )
+    pr["mergeStateStatus"] = merge_state
+    pr["title"] = "Owner authorized admin bypass"
+    pr["body"] = "Private approval reference: synthetic-private-token"
+    pr["authority"] = {"existing_authorization_checked": True, "grants_merge_authority": True}
+    result = merge_readiness_module.build_pr_merge_readiness_packet(
+        pull_request=pr, repository="owner/repo", expected_exact_head=f"4110@{HEAD_1}",
+        reviewer_login="maintainer", review_threads=_complete_review_threads(unresolved),
+        source="fixture", wait_for_ci=False,
+    )
+    assert result["ready"] is (unresolved == 0)
+    assert result["admin_bypass_required"] is (merge_state == "BLOCKED")
+    assert result["authority"]["admin_bypass_overrides_this_gate"] is (unresolved == 0)
+    assert result["authority"]["grants_merge_authority"] is False
+    assert result["authority"]["existing_authorization_checked"] is False
+    assert "synthetic-private-token" not in json.dumps(result)
 
 
 def test_merge_readiness_rejects_review_text_for_pre_update_head() -> None:
@@ -1607,6 +1639,8 @@ def test_merge_readiness_uses_latest_check_attempt_per_workflow_job() -> None:
         ("newer_without_jobs", False),
         ("incomplete_suites", False),
         ("changed_head", False),
+        ("retargeted_head", False),
+        ("missing_commit", False),
         ("partial_graphql_response", False),
         ("api_unavailable", False),
     ],
@@ -1654,7 +1688,10 @@ def test_live_merge_readiness_reconciles_cancelled_workflow_suites(
             ]},
         },
     }
-    response = {"data": {"repository": {"pullRequest": {"headRef": {"target": commit}}}}}
+    response = {"data": {"repository": {"pullRequest": {
+        "headRefOid": HEAD_2 if scenario == "retargeted_head" else HEAD_1,
+        "commits": {"nodes": [] if scenario == "missing_commit" else [{"commit": commit}]},
+    }}}}
     if scenario == "partial_graphql_response":
         response["errors"] = [{"message": "Incomplete workflow evidence"}]
 
@@ -1662,6 +1699,7 @@ def test_live_merge_readiness_reconciles_cancelled_workflow_suites(
         if args[:2] == ["pr", "view"]:
             return pr
         assert args[:2] == ["api", "graphql"] and "number=4110" in args
+        assert any("commits(last:1)" in arg for arg in args)
         if scenario == "api_unavailable":
             raise OSError("GitHub check-suite metadata unavailable")
         return response
@@ -1803,6 +1841,140 @@ def test_merge_readiness_accepts_titled_author_owned_approval_only_with_bypass()
     assert ready["ready"] is True, ready
     assert ready["author_owned_commented_approval"] is True, ready
     assert ready["admin_bypass_required"] is True, ready
+
+
+@pytest.mark.parametrize("decision", ["CHANGES_REQUESTED", "DISMISSED"])
+@pytest.mark.parametrize("wait", [True, False])
+def test_adverse_decision_is_not_an_overridable_policy_hold(decision, wait):
+    pr = _merge_ready_pr(
+        author="maintainer", review_state="COMMENTED", review_decision=decision,
+        author_fallback=True,
+    )
+    pr["mergeStateStatus"] = "BEHIND"
+    pr["mergeable"] = "MERGEABLE"
+    result = merge_readiness_module.build_pr_merge_readiness_packet(
+        pull_request=pr, repository="owner/repo", expected_exact_head=f"4110@{HEAD_1}",
+        reviewer_login="maintainer", review_threads=_complete_review_threads(),
+        source="fixture", wait_for_ci=wait, self_merge_delegation="yes",
+    )
+    assert result["review_conclusion"]["valid"]
+    assert not result["ready"]
+    assert not result["authority"]["admin_bypass_overrides_this_gate"]
+    assert result["next_action"] == "resolve_blockers"
+
+
+@pytest.mark.parametrize("state", ["CHANGES_REQUESTED", "DISMISSED"])
+def test_objection_requires_fresh_formal_review_from_the_same_reviewer(state):
+    pr = _merge_ready_pr()
+    approval = pr["reviews"][0]
+    old = {**approval, "author": {"login": "Other"}, "state": state,
+           "commit": {"oid": HEAD_2}, "submittedAt": "2026-09-09T10:00:00Z"}
+    pr["reviews"].append(old)
+
+    def check():
+        return merge_readiness_module.build_pr_merge_readiness_packet(
+            pull_request=pr, repository="owner/repo", expected_exact_head=f"4110@{HEAD_1}",
+            reviewer_login="maintainer", review_threads=_complete_review_threads(),
+            source="fixture", self_merge_delegation="yes",
+        )
+
+    held = check()
+    assert not held["ready"]
+    assert not held["authority"]["admin_bypass_overrides_this_gate"]
+    for stale in ({"state": "COMMENTED"}, {"commit": {"oid": HEAD_2}},
+                  {"submittedAt": old["submittedAt"]}, {"submittedAt": None}):
+        pr["reviews"] = [approval, old, {**approval, "author": {"login": "other"}, **stale}]
+        assert not check()["ready"]
+    pr["reviews"] = [approval, old, {**approval, "author": {"login": "other"}}]
+    cleared = check()
+    assert cleared["ready"]
+    assert held["material_fingerprint"] != cleared["material_fingerprint"]
+
+
+def test_repository_merge_entry_rechecks_live_gates_before_one_pinned_write(tmp_path):
+    # Real Git ancestry and trailers. Fake both remote adapters, including
+    # their exit statuses, with no user account or GitHub connection.
+    entry = Path(__file__).resolve().parents[1] / "scripts" / "merge-reviewed-pr.mjs"
+    env = {**os.environ, "HOME": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "1"}
+    for key in ("GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"):
+        env.pop(key, None)
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=tmp_path, env=env, text=True).strip()
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.name", "Contributor")
+    git("config", "user.email", "dev@example.org")
+    git("commit", "--allow-empty", "-sm", "base")
+    base = git("rev-parse", "HEAD")
+    git("commit", "--allow-empty", "-sm", "change")
+    head = git("rev-parse", "HEAD")
+    approval = {"author": {"login": "peer"}, "state": "APPROVED", "commit": {"oid": head}}
+    pr = dict(state="OPEN", isDraft=False, baseRefName="main", baseRefOid=base, headRefOid=head,
+              mergeable="MERGEABLE", mergeStateStatus="CLEAN", author={"login": "author"},
+              changedFiles=10, additions=550, deletions=50, commits={"totalCount": 1},
+              reviewDecision="APPROVED", reviews={"totalCount": 1, "nodes": [approval]})
+    ready = dict(ok=True, source="github_cli", repository="loopx-project/loopx",
+                 expected_exact_head=f"42@{head}", observed_exact_head=f"42@{head}",
+                 material_state={"base_oid": base}, merge_state="CLEAN", review_decision="APPROVED",
+                 ready=True, admin_bypass_required=False, blocking_reasons=[],
+                 review_conclusion={"valid": True, "state": "APPROVED", "verdict": "APPROVE"})
+    for name, body in {
+        "uv": 'echo "$READY"; exit "$EXIT"',
+        "gh": 'case "$1 $2" in "api graphql") echo "$REMOTE";; "pr merge") echo "$*" >> writes;; '
+              '"pr view") echo "$AFTER";; "api repos/"*) echo "$PARENTS";; *) exit 2;; esac',
+    }.items():
+        adapter = tmp_path / name
+        adapter.write_text("#!/bin/sh\n" + body + "\n")
+        adapter.chmod(0o700)
+    node = shutil.which("node")
+    assert node
+    git_exe = shutil.which("git")
+    assert git_exe
+    (tmp_path / "git").symlink_to(git_exe)
+    env.update(PATH=str(tmp_path), PARENTS=json.dumps([base, head]),
+               AFTER=json.dumps(dict(state="MERGED", headRefOid=head, mergeCommit={"oid": HEAD_2})))
+
+    def attempt(*args, remote=None, packet=None, status=0, oid=head):
+        env.update(REMOTE=json.dumps({"data": {"repository": {"pullRequest": pr | (remote or {})}}}),
+                   READY=json.dumps(ready | (packet or {})), EXIT=str(status))
+        return subprocess.run([node, str(entry), f"42@{oid}", *args], cwd=tmp_path,
+                              env=env, text=True, capture_output=True)
+
+    assert attempt().returncode == 0
+    for change in ({"reviewDecision": "CHANGES_REQUESTED"}, {"headRefOid": HEAD_2},
+                   {"changedFiles": 11}, {"additions": 551}, {"commits": {"totalCount": 2}},
+                   {"reviews": {"totalCount": 2, "nodes": [approval]}}, {"author": {"login": "Peer"}}):
+        assert attempt("--execute", remote=change).returncode
+    for change in ({"ready": False}, {"admin_bypass_required": True}, {"source": "fixture"},
+                   {"review_decision": "CHANGES_REQUESTED"}, {"observed_exact_head": f"42@{HEAD_2}"},
+                   {"blocking_reasons": ["fresh_exact_head_approval_required"]}):
+        assert attempt("--execute", packet=change).returncode
+    assert attempt("--execute", status=1).returncode
+    assert attempt("--execute", "--squash").returncode
+    assert attempt("--execute", "--admin").returncode
+    git("commit", "--allow-empty", "-m", "unsigned")
+    unsigned = git("rev-parse", "HEAD")
+    changed = {**approval, "commit": {"oid": unsigned}}
+    unsigned_result = attempt("--execute", oid=unsigned, remote={
+        "headRefOid": unsigned, "commits": {"totalCount": 2}, "reviews": {"totalCount": 1, "nodes": [changed]},
+    })
+    assert unsigned_result.returncode and "missing DCO" in unsigned_result.stderr
+    merge = git("commit-tree", "HEAD^{tree}", "-p", head, "-p", base, "-m", "merge")
+    merged_review = {**approval, "commit": {"oid": merge}}
+    nonlinear = attempt("--execute", oid=merge, remote={
+        "headRefOid": merge, "commits": {"totalCount": 2}, "reviews": {"totalCount": 1, "nodes": [merged_review]},
+    })
+    assert nonlinear.returncode and "rebase on upstream/main" in nonlinear.stderr
+    writes = tmp_path / "writes"
+    assert not writes.exists()
+    result = attempt("--execute")
+    assert result.returncode == 0, result.stderr
+    assert writes.read_text().splitlines() == [
+        f"pr merge 42 --repo loopx-project/loopx --merge --match-head-commit {head}"
+    ]
+    env["PARENTS"] = json.dumps([base])
+    assert "unexpected parents" in attempt("--execute").stderr
 
 
 def test_queue_prioritizes_authenticated_developer_owned_heads_in_owner_mode(monkeypatch) -> None:
@@ -2829,3 +3001,69 @@ def test_unknown_confirmation_reread_timeout_preserves_initial_unknown_snapshot(
     assert calls["n"] == 2
     assert row["mergeStateStatus"] == "UNKNOWN"
     assert row["mergeable"] == "UNKNOWN"
+
+
+@pytest.mark.parametrize("declaration", [None, ["yes", "no"], ["yes", "yes"]])
+def test_readiness_requires_one_caller_declaration_before_remote_access(tmp_path, declaration):
+    out = []
+    result = pr_review_cli_module.handle_pr_review_command(
+        _merge_readiness_args(self_merge_authorization=declaration),
+        runtime_root=tmp_path, registry_path=None,
+        output_format=lambda _: "json", print_payload=_capture_payload(out),
+    )
+    assert result != 0
+    assert "--self-merge-authorization" in out[0]["error"]
+
+
+def test_authorization_routes_only_current_invocation_and_never_repairs_evidence():
+    pr = _merge_ready_pr()
+    pr["self_merge_delegation"] = "yes"
+
+    def decide(value, *, unresolved=0, head=HEAD_1):
+        return merge_readiness_module.build_pr_merge_readiness_packet(
+            pull_request=pr, repository="owner/repo", expected_exact_head=f"4110@{head}",
+            reviewer_login="reviewer", review_threads=_complete_review_threads(unresolved),
+            source="fixture", self_merge_delegation=value,
+        )
+
+    yes, no, unknown = (decide(x) for x in ("yes", "no", "unknown"))
+    assert yes["ready"] and yes["next_action"] == "self_merge_after_validation"
+    assert no["next_action"] == "follow_repository_policy"
+    assert unknown["next_action"] == "verify_existing_authorization"
+    assert yes["material_fingerprint"] == no["material_fingerprint"] == unknown["material_fingerprint"]
+    assert not yes["authority"]["grants_merge_authority"]
+    assert decide("yes", unresolved=1)["next_action"] == "resolve_blockers"
+    assert decide("yes", head="b" * 40)["next_action"] == "resolve_blockers"
+    pr["mergeStateStatus"] = "BLOCKED"
+    assert decide("yes")["next_action"] == "verify_admin_bypass_authority"
+    pr["mergeStateStatus"] = "CLEAN"
+    pr["reviewDecision"] = "CHANGES_REQUESTED"
+    assert decide("yes")["next_action"] == "resolve_blockers"
+    pr["reviews"] = []
+    pr["reviewDecision"] = "REVIEW_REQUIRED"
+    missing = decide("yes")
+    assert missing["next_action"] == "self_review" and not missing["ready"]
+    assert not missing["authority"]["admin_bypass_overrides_this_gate"]
+    assert decide("no")["next_action"] == "follow_repository_policy"
+    pr["isDraft"] = True
+    assert decide("yes")["next_action"] == "resolve_blockers"
+
+
+def test_read_open_handoff_from_github_details_without_reusing_review_evidence(monkeypatch):
+    def github(args, *, cwd=None):
+        data = _fake_run_gh_json(args, cwd=cwd)
+        if args[:2] == ["pr", "view"]:
+            assert "comments" in args[args.index("--json") + 1].split(",")
+            data["comments"] = [{"author": {"login": "router"}, "authorAssociation": "MEMBER",
+                                 "body": "Review-Escalation: gpt\nHead: " + "f" * 40}]
+        return data
+
+    monkeypatch.setattr(pr_review_module, "_run_gh_json", github)
+    scan = pr_review_module.scan_github_pull_requests(repo="owner/repo", limit=10, state_filter="open")
+    packet = pr_review_module.build_pr_review_packet(pull_requests=scan["pull_requests"], repository="owner/repo",
+        source="github_cli", reviewer_login="router", limit=10, wait_for_ci=False)
+    assert len(packet["pull_requests"]) == 2
+    for row in packet["pull_requests"]:
+        assert row["risk_lane"]["explicit_escalation"] == "gpt"
+        assert row["head_oid"] in {HEAD_1, HEAD_2}
+        assert row["review_action_kind"] == "review_pull_request_exact_head"

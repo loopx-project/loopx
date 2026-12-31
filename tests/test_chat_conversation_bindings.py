@@ -20,6 +20,15 @@ def _module_sqlite_runtime(tmp_path_factory):
         yield
 
 
+def _with_result_inventory(code, inventory):
+    start = code.index('    elif method == "thread/turns/list":')
+    end = code.index('    else:\n        result = {}', start)
+    return code[:start] + f'''    elif method in {{"thread/turns/list", "thread/items/list", "thread/backgroundTerminals/list"}}:
+        data = json.load(open({str(inventory)!r})) if __import__("os").path.exists({str(inventory)!r}) else {{}}
+        result = {{"data": data.get(method, [])}}
+''' + code[end:]
+
+
 @pytest.mark.parametrize("fault", ["revoked", "reservation-crash"])
 def test_original_project_worker_reviews_existing_partial_results_without_business_replay(ordinary, monkeypatch, fault):  # noqa: F811
     from datetime import datetime, timedelta, timezone
@@ -41,16 +50,7 @@ def test_original_project_worker_reviews_existing_partial_results_without_busine
     marker = '        result = {"thread": {"id": "durable-thread"},'
     code = code.replace(marker, '''        permissions = request.get("params", {}).get("permissions")
         result = {**({"activePermissionProfile": {"id": permissions}, "runtimeWorkspaceRoots": [request["params"]["cwd"]]} if permissions else {}), "thread": {"id": "durable-thread"},''')
-    start = code.index('    elif method == "thread/turns/list":')
-    end = code.index('    else:\n        result = {}', start)
-    code = code[:start] + f'''    elif method in {{"thread/turns/list", "thread/items/list", "thread/backgroundTerminals/list"}}:
-        if __import__('os').path.exists({str(inventory)!r}):
-            with open({str(inventory)!r}) as observed:
-                saved = json.load(observed)
-            result = {{"data": saved["turns" if method == "thread/turns/list" else "items" if method == "thread/items/list" else "background"]}}
-        else:
-            result = {{"data": []}}
-''' + code[end:]
+    code = _with_result_inventory(code, inventory)
     fake.write_text(code)
     store, runtime, provider, transport = connect(ordinary)
     with closing(runtime):
@@ -70,11 +70,11 @@ def test_original_project_worker_reviews_existing_partial_results_without_busine
         ended = store.load_turn(sid, original["turn_id"])
         old_bytes = store._turn_path(sid, original["turn_id"]).read_bytes()
         native = ended["upstream_turn_id"]
-        inventory.write_text(json.dumps({"turns": [{"id": native, "status": "completed"}],
-            "items": [{"turnId": native, "item": {"id": "user", "type": "userMessage"}},
+        inventory.write_text(json.dumps({"thread/turns/list": [{"id": native, "status": "completed"}],
+            "thread/items/list": [{"turnId": native, "item": {"id": "user", "type": "userMessage"}},
                 {"turnId": native, "item": {"id": "effect", "type": "commandExecution", "status": "failed", "exitCode": 130}},
                 {"turnId": native, "item": {"id": "answer", "type": "agentMessage", "phase": "final_answer", "text": partial}}],
-            "background": [{"itemId": "effect", "processId": "owned"}] if fault == "background" else []}))
+            "thread/backgroundTerminals/list": [{"itemId": "effect", "processId": "owned"}] if fault == "background" else []}))
         artifact = workspace / "existing-result.md"
         artifact.write_text("Already produced by the original execution.\n")
         retained = artifact.read_bytes()
@@ -1356,7 +1356,7 @@ def test_startup_reconciles_only_an_adopted_steward_executor(steward, monkeypatc
     assert sum(call.get("method") == "turn/start" for call in calls) == 2
 
 
-def test_startup_reconciles_flexible_steward_executor_primary(steward, monkeypatch):  # noqa: F811
+def test_startup_reconciles_flexible_steward_executor_primary(steward, monkeypatch, caplog):  # noqa: F811
     from test_chat_manager_model_adoption import configure
 
     store, runtime, provider, transport, binding, _, _ = steward
@@ -1400,6 +1400,17 @@ def test_startup_reconciles_flexible_steward_executor_primary(steward, monkeypat
         "configured_model": "gpt-6.1-sol",
         "configured_reasoning_effort": "xhigh",
     }
+    # A legacy binding can outlive its transport. Merely changing machine
+    # defaults must not probe a provider before this session adopts them.
+    prior = {**session, "manager_executor_allocation": {
+        **session["manager_executor_allocation"], "selection_policy": "preferred",
+    }}
+    store._session_path(sid).write_text(json.dumps(prior))
+    with monkeypatch.context() as patch:
+        patch.setattr(bindings, "observe", lambda *_: pytest.fail("unadopted session probed a provider"))
+        bindings.reconcile_steward_executors()
+    assert bindings.read() == stale
+    assert store.load_session(sid) == prior
     store._session_path(sid).write_text(json.dumps(session))
 
     # Queued work must hold startup reconciliation until the queue clears.
@@ -1409,6 +1420,32 @@ def test_startup_reconciles_flexible_steward_executor_primary(steward, monkeypat
     bindings.reconcile_steward_executors()
     assert bindings.read() == stale
     store.update_turn(sid, queued_hold["turn_id"], status="interrupted")
+
+    def unavailable(ref):
+        raise ValueError("private provider detail")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bindings, "observe", unavailable)
+        bindings.reconcile_steward_executors()
+    assert "Steward executor reconciliation held (ValueError)" in caplog.text
+    assert "private provider detail" not in caplog.text
+    assert bindings.read() == stale
+
+    # Identity verification can race with new work. Revalidate before
+    # attempting adoption, even when the returned identity is correct.
+    observe = bindings.observe
+
+    def enqueue_during_probe(ref):
+        store.create_queued_turn(sid, client_turn_id="during-probe", message="New work", origin="web")
+        return observe(ref)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bindings, "observe", enqueue_during_probe)
+        patch.setattr(bindings, "_core", lambda *_: pytest.fail("queued work reached adoption"))
+        bindings.reconcile_steward_executors()
+    assert bindings.read() == stale
+    pending, = store.queued_turns(sid)
+    store.update_turn(sid, pending["turn_id"], status="interrupted")
 
     # A private topic is a different thread under the same binding. It must
     # remain usable without voting for the root's executor or losing its work.
@@ -2981,3 +3018,55 @@ def test_bound_open_drops_the_entire_page_if_authority_changes(private_lobby_tai
     monkeypatch.setattr(chat_server, "read_chat_history_selection", change)
     rejected = read(opening=True, status=409)
     assert "history" not in rejected and "After revocation" not in json.dumps(rejected)
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_trusted_steward_resumes_only_settled_work_on_original_queue(steward, stop):  # noqa: F811
+    from datetime import datetime, timedelta, timezone
+    from pathlib import Path
+    from test_chat_manager_context import _apply_manager_runtime_profile
+    from test_native_steward_private import finish
+
+    store, runtime, provider, transport, binding, capture, workspace = steward
+    _apply_manager_runtime_profile(runtime.coordination_runtime_root, "trusted_owner")
+    work = {"remaining": "Read back the update", "dependency": "Source was unavailable", "effects_settled": True}
+    partial = 'Pending readback.\n<loopx-review-json>' + json.dumps({
+        "message": "", "unfinished_work": work}) + '</loopx-review-json>'
+    fake = Path(runtime.codex_bin)
+    inventory = workspace / "inventory.json"
+    code = fake.read_text()
+    start = code.index("        response = 'Visible runtime response.")
+    end = code.index('        print(json.dumps({"method": "item/agentMessage/delta"', start)
+    code = code[:start] + f'''        response = {partial!r} if turn_count == 1 else "Readback complete."
+''' + code[end:]
+    fake.write_text(_with_result_inventory(code, inventory))
+    event = provider.event("steward-app", "recover-once", "Verify the update")
+    transport.admit("steward-app", event)
+    ref = identity_ref(binding["provider_ref"], event["message_id"])
+    original = transport.core.read_request(ref)
+    sid = original["session_id"]
+    ended = finish(runtime, original)
+    assert ended["response"]["unfinished_work"] == work
+    transport.reconcile()
+    store.update_turn(sid, original["turn_id"], completed_at=(datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat())
+    native = ended["upstream_turn_id"]
+    inventory.write_text(json.dumps({"thread/turns/list": [{"id": native, "status": "completed"}],
+        "thread/items/list": [{"turnId": native, "item": {"id": "user", "type": "userMessage"}},
+            {"turnId": native, "item": {"id": "done", "type": "commandExecution", "status": "completed"}},
+            {"turnId": native, "item": {"id": "answer", "type": "agentMessage", "phase": "final_answer", "text": partial}}]}))
+    path = transport.root / f"{ref}.json"
+    if stop:
+        transport.admit("steward-app", provider.event("steward-app", "later-stop", "/stop"))
+        transport.reconcile_request(path)
+        assert not transport.core.read_request(ref).get("context_recovery")
+        return
+    transport.reconcile_request(path)
+    recovered = transport.core.read_request(ref)
+    assert recovered["session_id"] == sid and recovered["turn_id"] != original["turn_id"]
+    assert recovered["context_recovery"]["work_attempt"] == 1
+    assert finish(runtime, recovered)["status"] == "completed"
+    transport.reconcile_request(path)
+    assert not transport.core.context_recovery_candidate(ref)
+    calls = [json.loads(line) for line in capture.read_text().splitlines()]
+    starts = [item for item in calls if item.get("method") == "turn/start"]
+    assert len(starts) == 2 and "Do only the remaining authorized work" in json.dumps(starts[-1])

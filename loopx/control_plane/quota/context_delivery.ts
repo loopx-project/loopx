@@ -256,6 +256,26 @@ const MANAGED_REUSABLE_TASK_KEYS = new Set([
   "task_orchestration_contract", "execution_policy", "todo_backlog_hygiene",
 ]);
 
+const CORE_GOAL_INTENT_FIELDS =
+  ["objective", "objective_missing", "objective_source", "objective_revision", "objective_digest"];
+
+/** When both sources and horizon move to a reader, preserve the same
+ * intent as a Quota delta. Never truncate an objective to fit the budget. */
+export function compactSelectedHorizon(decision: JsonObject, value: unknown, selectedId: string, limit: number): JsonObject | null {
+  const horizon = jsonObject(value);
+  if (!horizon || typeof horizon.goal_id !== "string" || !horizon.goal_id.trim()
+      || typeof horizon.agent_id !== "string" || !horizon.agent_id.trim()
+      || horizon.goal_id !== decision.goal_id || horizon.agent_id !== jsonObject(decision.agent_identity)?.agent_id
+      || horizon.selected_todo_id !== selectedId) return null;
+  const core = jsonObject(horizon.core_goal);
+  if (!core || core.objective_missing !== false || typeof core.objective !== "string" || !core.objective.trim()) return null;
+  const intent = Object.fromEntries(CORE_GOAL_INTENT_FIELDS.filter(key => Object.hasOwn(core, key))
+    .map(key => [key, core[key]]));
+  if (Object.values(intent).some(value => value !== null && typeof value === "object")) return null;
+  const summary = {core_goal: intent, offloaded: true, pointer: "/planning_horizon"};
+  return bytes(summary) <= limit ? summary : null;
+}
+
 /** Keep intent readable without the baseline. Only verified task navigation
  * can select an outcome. Its evidence and peer history stay reusable. */
 function intentPaths(context: JsonObject, surface: Surface): Path[] {
@@ -273,7 +293,7 @@ function intentPaths(context: JsonObject, surface: Surface): Path[] {
   const horizon = surface === "turn_envelope" ? ["action", "planning_horizon"] : ["planning_horizon"];
   for (const carrier of [horizon, ["autonomous_replan_obligation", "replan_context"]]) {
     pin([...prefix, ...carrier, "core_goal"], descend(task, carrier)?.core_goal,
-      ["objective", "objective_missing", "objective_source", "objective_revision", "objective_digest"]);
+      CORE_GOAL_INTENT_FIELDS);
   }
   const work = surface === "work_context" ? [] : surface === "turn_envelope" ? ["work_context"]
     : ["interaction_contract", "agent_channel", "work_context"];

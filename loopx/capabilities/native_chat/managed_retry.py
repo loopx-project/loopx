@@ -848,6 +848,8 @@ def quota_recovery_probe(
             projected["error_code"] = "quota_exhausted"
         observed = _retry_observation(prior, None if (pre_dispatch or restart_probe) else projected)
         if restart_probe:
+            if "_managed_source_thread_id" in prior:
+                observed["accepted_thread_id"] = prior["_managed_source_thread_id"]
             prepared = prior.get("native_context_preparation")
             if isinstance(prepared, Mapping) and prepared.get("planned_method") == "thread/resume":
                 observed["source_thread_id"] = prepared.get("source_thread_id")
@@ -1761,6 +1763,7 @@ def held_choice_ids(
 ) -> set[str]:
     """Only a selected task revision can retain a stop. Chat ordering is irrelevant."""
     from .managed_history import managed_history
+    from .managed_route import reviewed_after_wait
 
     index = index or managed_history(store, actor["session_id"], revisions)
     stopped: list[ScheduledTurnCheck] = []
@@ -1787,6 +1790,9 @@ def held_choice_ids(
             continue
         if execution.get("status") in ("stopped", "failed") or execution.get("result_kind") == "repair_required":
             proof = task_stop_observation(controller, session, owner, turn, execution, latest=True)
+            if (controller is not None and proof and execution.get("result_kind") == "host_failure"
+                    and reviewed_after_wait(store, controller, actor, index, turn, tid)):
+                proof["reviewed_todo"] = tid
             if proof and execution.get("status") == "failed" and (reset := _quota_reset_seconds(execution)):
                 execution = {**execution, "quota_reset_seconds": reset}
             if execution.get("status") == "stopped" and execution.get("result_kind") == "user_action_required":

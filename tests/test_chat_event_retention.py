@@ -117,7 +117,7 @@ def test_event_flush_retry_after_durable_fsync_keeps_distinct_identical_events(
     # This retention test builds a bare server; the events entry point asks the
     # runtime owner to reconcile a dead worker, which is covered separately.
     server.runtime_controller = SimpleNamespace(
-        recover_exited_turn=lambda *args: None, close=lambda: None,
+        recover_exited_turn=lambda *args: None, owns_turn_worker=lambda *_: False, close=lambda: None,
     )
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -649,3 +649,57 @@ def test_quiet_stream_observes_replacement_without_loading_each_tick(tmp_path, m
             server.shutdown()
             serving.join(timeout=5)
             runtime.close()
+
+
+@pytest.mark.parametrize(("query", "finish"), [
+    ("", "during_read"), ("?after=1", "during_read"), ("?after=1&recover=terminal", "during_read"),
+    ("", "after_stream"), ("?after=1", "without_event"),
+])
+def test_stream_drains_failure_published_during_empty_read(tmp_path, monkeypatch, query, finish):
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+    from test_chat_ordinary_project import serving_chat
+
+    path, _ = _write_completed_turn(tmp_path, with_events=False)
+    path.write_text(json.dumps(dict(json.loads(path.read_bytes()), status="failed")))
+    store = ChatSessionStore(tmp_path, startup_maintenance=False, compact_on_init=False)
+    key = ("session", "turn")
+    store.append_event(*key, kind="turn.queued", payload={})
+    runtime = ChatRuntimeController(store=store, codex_bin="unused")
+    done = runtime.turn_done_events[key] = threading.Event()
+    other = runtime.turn_done_events[("session", "other")] = threading.Event()
+    read = store.events_after
+
+    published = False
+
+    def publish_after_snapshot(*args, **kwargs):
+        nonlocal published
+        rows = read(*args, **kwargs)
+        if not rows and not published and not done.is_set():
+            # Interleave the writer between the suffix snapshot and the EOF decision.
+            if finish != "without_event":
+                store.append_event(*key, kind="turn.failed", payload={"error_code": "runtime_error"})
+                published = True
+            if finish != "after_stream":
+                runtime._release_done_event(key, done)
+        return rows
+
+    monkeypatch.setattr(store, "events_after", publish_after_snapshot)
+    server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
+    server.chat_store, server.runtime_controller, server.verbose = store, runtime, False
+    server.runtime_root, server.registry_path = tmp_path, None
+    try:
+        with serving_chat(server):
+            url = f"http://127.0.0.1:{server.server_port}/api/chat/sessions/session/turns/turn/events"
+            with urlopen(url + query, timeout=5) as response:
+                rows = [json.loads(line[6:]) for line in response if line.startswith(b"data: ")]
+            if finish == "without_event":
+                assert not rows  # A status alone cannot supply an event.
+                return
+            expected = [] if query else [("1", "turn.queued")]
+            assert [(row["event_id"], row["kind"]) for row in rows] == [*expected, ("2", "turn.failed")]
+            assert rows[-1]["payload"]["error_code"] == "runtime_error"
+    finally:
+        done.set()
+        other.set()
+        runtime.close()

@@ -509,6 +509,7 @@ function publicChatTurn(turn: JsonObject | null): JsonObject | null {
       k === "_acceptance" ||
       k === "_automatic_continuation" ||
       k === "_managed_wake_id" ||
+      k === "_managed_source_thread_id" ||
       k === "_managed_subscription_slot" ||
       (k === "response" && reserved)
     ) {

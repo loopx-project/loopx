@@ -148,7 +148,7 @@ def test_subscription_observation_is_private_and_bound_to_the_started_invocation
     store, sid = _dedup_store(tmp_path)
     tid = store.accept_managed_turn(
         sid, client_turn_id="observation", message="Start", origin="native_loopx",
-        loopx_execution=True, loopx_request={"operation": "native_turn"},
+        loopx_execution=True, automatic_continuation=True, loopx_request={"operation": "native_turn"},
     ).turn["turn_id"]
     start = {"upstream_turn_id": "invocation", "_managed_subscription_slot": "alternative"}
     store.update_turn(sid, tid, status="starting")
@@ -167,8 +167,13 @@ def test_subscription_observation_is_private_and_bound_to_the_started_invocation
     assert private["_managed_subscription_slot"] == "alternative"
     snapshot = store.session_snapshot(sid)
     assert snapshot["active_turn"]["upstream_turn_id"] == "invocation"
+    assert private["_managed_source_thread_id"] == "thread-one"
+    for public in (snapshot["active_turn"], chat_store.public_chat_turn(private)):
+        assert public["upstream_turn_id"] == "invocation"
+        assert "_managed_source_thread_id" not in public
+        assert "_managed_subscription_slot" not in public
+        assert "alternative" not in json.dumps(public)
     assert "alternative" not in json.dumps(snapshot)
-    assert "alternative" not in json.dumps(chat_store.public_chat_turn(private))
     store.update_turn(sid, tid, upstream_turn_id="next")
     assert "_managed_subscription_slot" not in store.load_turn(sid, tid)
     store.update_turn(sid, tid, status="completed")

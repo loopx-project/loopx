@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     )
 
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "confirm_rollout_replay": ("..rollout_event_log", "confirm_rollout_replay"),
     "turn_rollout_identity_fields": ("..cli_rollout", "turn_rollout_identity_fields"),
     "QuotaSettlementReadback": ("..control_plane.quota.settlement", "QuotaSettlementReadback"),
     "SettlementIdentity": ("..control_plane.quota.settlement", "SettlementIdentity"),
@@ -172,12 +173,15 @@ def read_original_settlement(
     *, runtime_root: Path, registry_path: Path, goal_ref: Mapping[str, object] | None,
     settlement_identity: SettlementIdentity,
     confirm_spend_ref: str | None = None,
+    allow_absent_spend: bool = False,
+    acknowledge_spend: bool = False,
 ) -> QuotaSettlementReadback:
     readback = _resolve("read_heartbeat_settlement")(
         runtime_root, goal_id=settlement_identity.goal_id, agent_id=settlement_identity.agent_id,
         todo_id=settlement_identity.todo_id, turn_instance_id=settlement_identity.turn_instance_id,
         replan_obligation_id=settlement_identity.replan_obligation_id,
         registry_path=registry_path, goal_ref=goal_ref, confirm_spend_ref=confirm_spend_ref,
+        allow_absent_spend=allow_absent_spend, acknowledge_spend=acknowledge_spend,
     )
     if readback is None:
         raise RuntimeError(EXACT_SETTLEMENT_READBACK_NOT_FOUND)
@@ -216,6 +220,11 @@ def build_turn_settlement_resolvers(
     Callable[[str], dict[str, object]],
     Callable[[str], dict[str, object]],
 ]:
+    from ..control_plane.runtime.effect_client_errors import (
+        EffectRuntimeRemoteError,
+        EffectRuntimeResponseAmbiguous,
+    )
+
     def completion_readback() -> dict[str, object] | None:
         todo_id = str(selected_todo.get("todo_id") or "")
         if not todo_id:
@@ -271,6 +280,8 @@ def build_turn_settlement_resolvers(
         return read_original_settlement(
             runtime_root=runtime_root, registry_path=registry_path, goal_ref=goal_ref,
             settlement_identity=settlement_identity, confirm_spend_ref=confirm_spend_ref,
+            acknowledge_spend=confirm_spend_ref is not None,
+            allow_absent_spend=confirm_spend_ref is not None and not spend_confirmation_only,
         )
 
     def writeback_resolver(effect_ref: str) -> dict[str, object]:
@@ -289,6 +300,8 @@ def build_turn_settlement_resolvers(
                     "kind": "unknown",
                     "reason": "refresh-state receipt has no durable run",
                 }
+            if event is not None and not _resolve("confirm_rollout_replay")(runtime_root, goal_id):
+                return {"kind": "unknown", "reason": "writeback receipt sync failed"}
             delivered = finish_explore_delivery(
                 {
                     **run,
@@ -331,18 +344,14 @@ def build_turn_settlement_resolvers(
             return {"kind": "unknown", "reason": "writeback readback failed"}
 
     def spend_resolver(effect_ref: str) -> dict[str, object]:
-        from ..rollout_event_log import confirm_rollout_replay
-
         try:
             require_effect_ref(effect_ref, _resolve("SettlementStepKind").QUOTA_SPEND)
-            readback = original_settlement(confirm_spend_ref=effect_ref if spend_confirmation_only else None)
+            readback = original_settlement(confirm_spend_ref=effect_ref)
             run = readback.spend_run
             event = readback.spend_event
-            if run is not None and run.get("effect_ref") != effect_ref:
-                run = None
-            if run is None and event is None:
+            if run is None and event is None and not spend_confirmation_only:
                 return {"kind": "absent"}
-            if run is None:
+            if run is None or run.get("effect_ref") != effect_ref:
                 return {
                     "kind": "unknown",
                     "reason": "quota receipt has no durable spend run",
@@ -354,7 +363,7 @@ def build_turn_settlement_resolvers(
                     status="receipt_repaired",
                     details={"command": "turn recovery probe"},
                 )
-            elif not confirm_rollout_replay(runtime_root, goal_id):
+            elif not _resolve("confirm_rollout_replay")(runtime_root, goal_id):
                 return {"kind": "unknown", "reason": "quota receipt sync failed"}
             return {
                 "kind": "committed",
@@ -365,7 +374,7 @@ def build_turn_settlement_resolvers(
                     "mode": "spend-slot",
                 },
             }
-        except (OSError, ValueError):
+        except (OSError, ValueError, EffectRuntimeRemoteError, EffectRuntimeResponseAmbiguous):
             return {"kind": "unknown", "reason": "quota readback failed"}
 
     def terminal_closeout_resolver(effect_ref: str) -> dict[str, object]:
@@ -387,6 +396,8 @@ def build_turn_settlement_resolvers(
                     "kind": "unknown",
                     "reason": "Todo state does not prove terminal no-followup",
                 }
+            if event is not None and not _resolve("confirm_rollout_replay")(runtime_root, goal_id):
+                return {"kind": "unknown", "reason": "closeout receipt sync failed"}
             if event is None:
                 append_settlement_event(
                     {"ok": True, "appended": True},

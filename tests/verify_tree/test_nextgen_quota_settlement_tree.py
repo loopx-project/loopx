@@ -654,6 +654,8 @@ def test_vt_quota_settle_02_separate_refresh_spend_recovery_and_lost_response_re
     rc_sp2, spent2, p_sp2 = _run_json(*spend_args, cwd=project_dir, home_dir=home_dir)
     assert rc_sp2 == 0 and spent2["ok"] is True, (spent2, p_sp2.stderr)
     assert spent2["appended"] is False
+    assert spent2["idempotent_replay"] is True
+    assert spent2["settlement_progress"] == spent1["settlement_progress"]
     assert spent2["settlement_identity"] == identity
     assert spent2["settlement_identity"]["turn_instance_id"] == turn_id
     assert spent2["settlement_identity"]["effect_id"] == identity["effect_id"]

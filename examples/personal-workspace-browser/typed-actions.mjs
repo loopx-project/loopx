@@ -2253,6 +2253,9 @@ export const proposalReadbackScopeScenario = {
     let readStarted;
     let delayedRead;
     const ui = await openWorkspacePage(browser, url, {beforeGoto: async (_api, page) => {
+      // Advance only positive polling checks. Absence, read-only and late
+      // response checks below still observe their full real-time windows.
+      await page.clock.install();
       await page.route(/\/api\/actions\/[^/?]+$/, async route => {
         const id = decodeURIComponent(new URL(route.request().url()).pathname.split("/").at(-1));
         if (id === "preview" || route.request().method() !== "GET") return route.fallback();
@@ -2291,17 +2294,20 @@ export const proposalReadbackScopeScenario = {
       await page.waitForTimeout(5500);
       assert.equal(await page.locator(".personal-proposal-row", {hasText: foreign.summary}).count(), 0, "Other manager proposals never join this Goal");
       readFailure = true;
+      await page.clock.fastForward(5_000);
       await drawer.getByText(/提案状态刷新失败/).waitFor({timeout: 10000});
       readFailure = false;
       await drawer.getByRole("button", {name: "重试状态读取", exact: true}).click();
       await drawer.getByText(/提案状态刷新失败/).waitFor({state: "hidden"});
       wrongIdentity = true;
+      await page.clock.fastForward(5_000);
       await drawer.getByText(/提案状态刷新失败/).waitFor({timeout: 10000});
       wrongIdentity = false;
       await drawer.getByRole("button", {name: "重试状态读取", exact: true}).click();
       await drawer.getByText(/提案状态刷新失败/).waitFor({state: "hidden"});
       const saved = page.__loopxRuntime.actionProposals.get(original.proposalId);
       page.__loopxRuntime.actionProposals.delete(original.proposalId);
+      await page.clock.fastForward(5_000);
       await drawer.getByText(/提案状态刷新失败/).waitFor({timeout: 10000});
       page.__loopxRuntime.actionProposals.set(original.proposalId, saved);
       await drawer.getByRole("button", {name: "重试状态读取", exact: true}).click();
@@ -2315,6 +2321,7 @@ export const proposalReadbackScopeScenario = {
       await drawer.getByRole("button", {name: "创建 Goal 并开始首轮", exact: true}).waitFor();
       const started = new Promise(resolve => { readStarted = resolve; });
       delayedRead = new Promise(resolve => { releaseRead = resolve; });
+      await page.clock.fastForward(5_000);
       await Promise.race([started, new Promise((_, reject) => setTimeout(() => reject(new Error("No delayed original read")), 10000))]);
       await drawer.getByRole("button", {name: "创建 Goal 并开始首轮", exact: true}).focus();
       await page.keyboard.press("Enter");

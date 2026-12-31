@@ -363,6 +363,24 @@ function independentReviewEvidence(reviews: readonly ProviderOpinion[],
   return evidence;
 }
 
+// A new head, a dismissal or another reviewer's vote can change GitHub's
+// aggregate without closing the original reviewer's objection. Only a later
+// formal approval of this head by that reviewer establishes re-review.
+function requiresReapproval(reviews: readonly ProviderOpinion[], author: string | null,
+  head: string, headCommitTime: number): boolean {
+  const approvals = new Map<string, number>();
+  for (const row of reviews) {
+    const time = row.submittedTimeMs;
+    if (row.state === "APPROVED" && author && row.login && row.login !== author
+      && time != null && coversHeadCommit(row.head, time, head, headCommitTime)
+      && row.conclusion.valid === true && row.conclusion.verdict === "APPROVE") {
+      approvals.set(row.login, Math.max(approvals.get(row.login) ?? -Infinity, time));
+    }
+  }
+  return reviews.some(row => (row.state === "CHANGES_REQUESTED" || row.state === "DISMISSED")
+    && (row.submittedTimeMs == null || (approvals.get(row.login) ?? -Infinity) <= row.submittedTimeMs));
+}
+
 /** Bodies are qualified by the adapter; history precedence has one typed owner.
  * Queue indices are local positions, never GitHub review identifiers. */
 export function selectPrReviewConclusion(value: unknown): JsonObject {
@@ -415,6 +433,7 @@ export function selectPrReviewConclusion(value: unknown): JsonObject {
   const crossModelReviewNeeded = reviewerFamily !== null && complete && modelApproved !== true && modelDissent !== true
     && (conclusions.get(selected.id)!.valid === true || evidence.independent_review !== undefined);
   return {index: history.length - selected.id, ...evidence,
+    ...(requiresReapproval(reviews, author, head, headCommitTime) ? {reapproval_required: true} : {}),
     ...(crossModelReviewNeeded ? {cross_model_review_needed: true} : {})};
 }
 

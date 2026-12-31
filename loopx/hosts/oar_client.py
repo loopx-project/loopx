@@ -307,19 +307,22 @@ def _read_package_json(path: Path) -> dict[str, object]:
     return package if isinstance(package, dict) else {}
 
 
-def _oar_dependency() -> tuple[str | None, str | None]:
+def oar_dependency(*, checkout: Path | None = None) -> tuple[str | None, str | None]:
     """Source checkouts must run the pinned adapter. Wheels ship their own bundle."""
-    path = oar_package_manifest_path()
+    root = checkout if checkout is not None else _repo_root()
+    installed = root / "node_modules" / "@botiverse" / "oar" / "package.json"
+    path = installed if checkout is not None else oar_package_manifest_path()
     raw = _read_package_json(path).get("version")
     version = raw if isinstance(raw, str) and raw else None
-    root = _repo_root()
-    if path == root / "node_modules" / "@botiverse" / "oar" / "package.json":
+    if path == installed:
         deps = _read_package_json(root / "package.json").get("dependencies")
         pin = deps.get("@botiverse/oar") if isinstance(deps, dict) else None
         if not version or pin != version:
+            remedy = ("Run npm ci --ignore-scripts in the candidate root."
+                      if checkout is not None else "Run npm ci in the checkout before starting a session.")
             return version, (
                 f"@botiverse/oar {version or 'not installed'} does not match the checkout "
-                f"({pin or 'missing pin'}). Run npm ci in the checkout before starting a session."
+                f"({pin or 'missing pin'}). {remedy}"
             )
     return version, None if version else "@botiverse/oar not installed"
 
@@ -883,7 +886,7 @@ class OarSessionClient:
 
     def _ensure_daemon(self, *, deadline: float | None = None) -> OarHostEndpoint:
         self._containment.reap_exited()
-        _, error = _oar_dependency()
+        _, error = oar_dependency()
         if error:
             raise OarHostError("oar_host_unavailable", error, failure_kind="contract_rejected")
         fingerprint = _source_fingerprint()
@@ -1788,7 +1791,7 @@ def collect_oar_runtime_readiness() -> dict[str, object]:
 
 def oar_runtime_readiness(*, node_ready: bool, node_status: str, version: str | None) -> dict[str, object]:
     """Use the caller's Node observation so doctor only probes the runtime once."""
-    oar_version, dependency_error = _oar_dependency()
+    oar_version, dependency_error = oar_dependency()
     legacy_error = legacy_execution_engine_env_error()
     ready = node_ready and dependency_error is None and legacy_error is None
     result: dict[str, object] = {

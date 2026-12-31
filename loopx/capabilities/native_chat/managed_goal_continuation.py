@@ -650,20 +650,13 @@ def _next_advancement(
                 return
             window = retry
             if wake_decision and not choices and candidate_operation and max_turns is None:
-                from .managed_route import reviewed_after_wait
-
                 decision = wake_decision
                 reopened = receipt is not None and superseded_stop(
                     last, owner_wake, index, (proof or {}).get("stop") or final_turn.get("completed_at"),
                 )
                 nominated = (decision.get("selected_todo") or {}).get("todo_id") == final_todo
                 if reopened or retry is None or retry.get("recheck"):
-                    if not nominated and (reopened or (proof and (
-                        receipt is None or retry is not None or (
-                            receipt.result_kind == "wait"
-                            and reviewed_after_wait(store, controller, actor, index, final_turn, final_todo)
-                        )
-                    ))):
+                    if not nominated and (reopened or (proof and (receipt is None or retry is not None))):
                         decision = recheck(final_todo)
                         if not decision:
                             return
@@ -904,13 +897,14 @@ def advance_idle_session(
     cancelled: Callable[[], bool] = lambda: False,
     _after_reopen: bool = False,
 ) -> dict[str, Any] | None:
+    from .managed_progress import settle_idle_progress
+
     owner_wake = bool(getattr(service, "_wake_id", None))
     agent = actor["agent_id"]
     session = actor["session_id"]
     session_row = service.store.load_session(session) or {}
     if session_row.get("continue_goal") and session_row.get("last_activity_at"):
-        from .managed_progress import settle_idle_progress
-        if settle_idle_progress(service, actor):
+        if settle_idle_progress(service, actor, lookup_debit=True):
             record_check(service.controller, session, "checking")
             return None
 
@@ -972,6 +966,8 @@ def advance_idle_session(
                 return delivered
         # Already delivered via steering or enqueue. Recheck once with reply
         # preemption cleared, keeping the same execution context for binding.
+    if action == EffectiveAction.UNSETTLED_HOST_TURN_RECOVERY.value:
+        return None
     if action == AgentScopeFrontierAction.SUCCESSOR_REPLAN_REQUIRED.value:
         return _resume_ready_successor(service, actor, guard, cancelled, already_reopened=_after_reopen)
     drift_facts = _inbox_binding_drift_facts(guard)

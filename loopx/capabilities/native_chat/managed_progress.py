@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ...control_plane.effect_program import ReceiptBoundReplayPhase, SettlementIdentity
+from ...control_plane.effect_program import ReceiptBoundReplayPhase, SettlementFailureKind, SettlementIdentity
 from ...control_plane.quota.error_codes import QuotaRunIndexConflict
 from ...control_plane.quota.settlement import QuotaSettlementReadback
 from ...control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
@@ -290,6 +290,9 @@ def _committed_progress(
         return None
     evidence = read_original_settlement(
         runtime_root=root, registry_path=registry, goal_ref=plan.get("goal_ref"), settlement_identity=identity,
+        # A lost Chat reply has no returned execution to corroborate the
+        # debit. Ask Quota to verify the committed transaction on this read.
+        confirm_spend_ref=f"{identity.effect_id}#quota_spend" if failure is None else None,
     )
     # A pending Vision checkpoint still belongs to Quota. It needs no live
     # executor after a committed receipt and both original effects are proven.
@@ -464,7 +467,7 @@ def writeback_facts(readback: QuotaSettlementReadback, bound: SettlementIdentity
 def _settlement_facts(
     service: Any, turn: dict[str, Any], failure: dict[str, Any], root: Path,
     *, later: list[dict[str, Any]] | None = None, revisions: Mapping[str, str] | None = None,
-    review: Mapping[str, Any] | None = None,
+    review: Mapping[str, Any] | None = None, lookup_debit: bool = False,
 ) -> dict[str, Any] | None:
     from ...control_plane.turn_driver.loop_controller import interrupted_execution_facts, selection_facts
 
@@ -553,6 +556,9 @@ def _settlement_facts(
     post_write = phase in ("quota_spend", "scheduler_apply")
     if obligation and not post_write and review is None:
         return None  # The current review basis comes from the normal Quota preview.
+    if post_write and not failure.get("receipt"):
+        basis["journal_receipt"] = _fields(journal.get("receipt") or {}, "turn_key", "failed_phase",
+                                           "settlement_effect_id", "lineage", "status", "result_kind")
     if obligation and post_write:
         basis["obligation"] = obligation
         receipt = failure.get("receipt") or {}
@@ -583,6 +589,24 @@ def _settlement_facts(
                 basis["attempt"] = attempts.get("quota_spend")
                 basis["writeback_confirmed"] = readback.delivery.failure is None
                 basis["pending_spend"] = readback.pending_spend_for(bound)
+                if lookup_debit and tid and basis["pending_spend"] and "error_code" not in failure:
+                    from ...control_plane.quota.unsettled_host_turn import owed_host_turn_recovery
+
+                    # A portfolio need not select a task that already delivered.
+                    # Ask Quota about the journal's original binding under lock.
+                    if (plan.get("goal_ref") or {}).get("goal_instance_id") != actor.get("goal_instance_id"):
+                        return None
+                    basis["unsettled_host_turn_recovery"] = owed_host_turn_recovery(
+                        registry_path=registry, runtime_root=root, goal_id=goal, agent_id=agent,
+                        goal_ref=plan.get("goal_ref"), progress_todo_id=tid,
+                    )
+                if obligation and readback.spend_run is not None:
+                    basis["spend_receipt_missing"] = (
+                        readback.spend_event is None and readback.spend.failure is not None
+                        and readback.spend.failure.kind is SettlementFailureKind.RECEIPT_MISSING
+                        and readback.spend_run.get("settlement_identity") == identity
+                        and readback.replay_phase is ReceiptBoundReplayPhase.SETTLEMENT_PENDING
+                    )
             basis["spend_run"] = _fields(readback.spend_run or {}, "goal_id", "agent_id", "classification", "effect_ref")
             return basis
         basis.update(writeback_facts(readback, bound, attempts))
@@ -671,6 +695,12 @@ def _intervening(store: Any, turn: dict[str, Any], actor: dict[str, Any]) -> dic
     from .managed_retry import completed_native_execution
     from .steward_followup_reconcile import has_steward_delivery_output
 
+    if "loopx_request" not in turn:
+        return {
+            **_fields(turn, "client_turn_id", "status", "session_id", "origin", "loopx_execution",
+                      "_automatic_continuation", "created_at", "completed_at"),
+            "delivery": has_steward_delivery_output(turn),
+        }
     request = turn["loopx_request"]
     # Only the invocation chose the task. A later confirmation proves
     # settlement for the same Turn but need not repeat agent_selection.
@@ -705,19 +735,31 @@ def settle_displaced_progress(
     for i, turn in enumerate(history):
         if turn.get("_automatic_continuation") is not True or has_steward_delivery_output(turn):
             break
-        if not i or not (failure := _failure(turn)):
+        if not i or not _failure(turn):
             continue
         if _settle(service, actor, turn, history[:i], revisions=revisions):
             return True
     return False
 
 
-def settle_idle_progress(service: Any, actor: dict[str, Any]) -> bool:
+def settle_idle_progress(service: Any, actor: dict[str, Any], *, lookup_debit: bool = False) -> bool:
     """True reserves this check for settlement. Only a committed result wakes the next operation."""
     previous = service.store.previous_reply_turn(actor["session_id"])
-    if not previous or not _failure(previous):
+    later = []
+    if lookup_debit and previous and previous.get("origin") == "web":
+        # Keep the same bounded reply window for the locked recheck. A chat
+        # can obscure a delivered task, but cannot establish its settlement.
+        for previous in service.store.previous_reply_turns(actor["session_id"], limit=64):
+            if previous.get("origin") != "web" or "loopx_request" in previous:
+                break
+            later.append(previous)
+        else:
+            return False
+    if not previous or not (failure := _failure(previous)):
         return False
-    return _settle(service, actor, previous, [])
+    if later and _resume_phase(failure.get("journal_observation")) != "quota_spend":
+        return False
+    return _settle(service, actor, previous, later, lookup_debit=lookup_debit)
 
 
 def settle_interrupted_review(service: Any, actor: dict[str, Any], packet: dict[str, Any], *,
@@ -732,7 +774,8 @@ def settle_interrupted_review(service: Any, actor: dict[str, Any], packet: dict[
 
 
 def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later: list[dict[str, Any]],
-            *, review: Mapping[str, Any] | None = None, revisions: Mapping[str, str] | None = None) -> bool:
+            *, review: Mapping[str, Any] | None = None, revisions: Mapping[str, str] | None = None,
+            lookup_debit: bool = False) -> bool:
     from .codex_context import cold_writer_busy
 
     store, controller = service.store, service.controller
@@ -774,7 +817,10 @@ def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later
                 return False
         registry, root = native_goal_source(controller, actor["goal_id"])
         try:
-            facts = _settlement_facts(service, turn, failure, root, later=later or None, review=review, revisions=revisions)
+            facts = _settlement_facts(
+                service, turn, failure, root, later=later or None, review=review, revisions=revisions,
+                lookup_debit=lookup_debit,
+            )
             if facts is None:
                 return False
             admission = service.admit(turn["loopx_request"], progress_settlement=facts)

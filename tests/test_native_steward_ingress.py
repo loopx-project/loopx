@@ -128,14 +128,29 @@ def test_native_inventory_http_keeps_long_history_and_fresh_provider_checks(stew
             role="agent", text=f"Inspect the retained artifact for {agent}", claimed_by=agent)
         assert created["ok"] is True
         tasks[agent] = created["todo_id"]
-    for number in range(43):
+
+    # Keep real ingress, FIFO claims and delivery for the history. Only the
+    # final two requests need to exercise the model worker and its transcript.
+    def complete_history_turn(*, session_id, **_kwargs):
+        queued = store.claim_next_queued_turn(session_id, host_claim_id="history-fixture")
+        assert queued is not None
+        store.update_turn(session_id, queued["turn_id"], status="completed")
+        assert store.release_active_turn(session_id, queued["turn_id"])
+
+    resume = runtime.resume_session_queue
+    monkeypatch.setattr(runtime, "resume_session_queue", complete_history_turn)
+    expected = {}
+    history_size = 43
+    for number in range(history_size):
+        if number == history_size - 2:
+            monkeypatch.setattr(runtime, "resume_session_queue", resume)
         event = provider.event("steward-app", f"history-{number}",
             f"Record {number}: " + "保留来源身份、当前版本和核验结果。" * 100)
-        transport.admit("steward-app", event)
+        assert transport.admit("steward-app", event)["status"] == "durably_accepted"
         accepted = transport.core.read_request(identity_ref(binding["provider_ref"], event["message_id"]))
-        finish(runtime, accepted)
+        turn = finish(runtime, accepted)
+        assert turn["status"] == "completed"
         session = store.load_session(accepted["session_id"])
-        turn = store.load_turn(accepted["session_id"], accepted["turn_id"])
         if number == 0:
             configure_evidence_scope(root, runtime.registry_path, channel=session["channel_id"], goal_ids=[goal], execute=True)
             for agent in ("worker", "reviewer"):
@@ -144,11 +159,13 @@ def test_native_inventory_http_keeps_long_history_and_fresh_provider_checks(stew
         agent = "reviewer" if number % 2 else "worker"
         delivered = deliver(root, runtime.registry_path, session=session, turn=turn,
             request={"goal_id": goal, "agent_id": agent}, source_store=store)
+        expected[delivered["request_id"]] = agent
         if number < 2:
             link(root, runtime.registry_path, goal, agent, delivered["request_id"], [tasks[agent]], [])
 
     sources = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in _root(root).rglob("*.json")}
-    model_calls = capture.read_bytes() if capture.exists() else b""
+    model_calls = capture.read_bytes()
+    assert sum(json.loads(line)["method"] == "turn/start" for line in model_calls.splitlines()) == 2
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.registry_path, server.runtime_root, server.chat_store = runtime.registry_path, store.root.parent, store
     server.runtime_root_override, server.runtime_controller = str(store.root.parent), runtime
@@ -182,15 +199,16 @@ def test_native_inventory_http_keeps_long_history_and_fresh_provider_checks(stew
             assert all(len(row["source_question"]) > 1000 for row in page["rows"])
             snapshot = snapshot or page["snapshot_digest"]
             assert page["snapshot_digest"] == snapshot
-            ids.extend(row["request_id"] for row in page["rows"])
+            for row in page["rows"]:
+                assert row["agent_id"] == expected[row["request_id"]]
+                ids.append(row["request_id"])
             linked.extend(todo for row in page["rows"] for todo in row["linked_todos"])
             if any(todo["todo_id"] == tasks["worker"] for row in page["rows"] for todo in row["linked_todos"]):
                 worker_page = offset
             offset = page["next_offset"]
-        assert len(ids) == len(set(ids)) == 43
+        assert len(ids) == len(expected) == 43 and set(ids) == set(expected)
         assert {todo["todo_id"] for todo in linked} == set(tasks.values())
         assert all(todo["status"] == "open" and "Inspect the retained artifact" in todo["title"] for todo in linked)
-        assert {row["agent_id"] for row in page["rows"]} <= {"worker", "reviewer"}
         changed = update_goal_todo(registry_path=runtime.registry_path, runtime_root_arg=str(root), goal_id=goal,
             todo_id=tasks["worker"], text="Inspect the corrected artifact for worker", agent_id="worker")
         assert changed["ok"] is True, changed

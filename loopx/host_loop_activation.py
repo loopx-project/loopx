@@ -754,10 +754,10 @@ def _codex_app_activation(commands: dict[str, str]) -> dict[str, Any]:
         },
         "activation_steps": [
             "Run the heartbeat-prompt JSON command after project state and todos are written.",
-            "Require ok=true; save the v2 bootstrap task_body through automation_update.",
-            "Read commands.automation_cadence_json before choosing a schedule; for an existing automation also read its automation-id scope.",
+            "Require ok=true. Run commands.automation_cadence_json with --check-codex-heartbeat for the bound thread.",
+            "Only on create, save the v2 bootstrap task_body through automation_update. On hold or unavailable readback report the gap without mutation.",
             "New heartbeat: use max(3 minutes, configured minimum). Existing: preserve schedule unless it violates the configured minimum; preserve status, prompt and task binding.",
-            "Apply through automation_update, then view the automation and verify its actual RRULE. If the host rejects the required interval, hold the affected automation; never shorten the owner minimum.",
+            "View the automation and verify its actual RRULE, then repeat the check. Require codex_heartbeat.ready before claiming registration. Never shorten the owner minimum.",
             "On later ticks, follow quota should-run scheduler_hint for backoff, reset, and scheduler-ack.",
         ],
         "success_criteria": [

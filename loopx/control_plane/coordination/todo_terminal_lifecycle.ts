@@ -672,7 +672,8 @@ function releasedLease(
 ): JsonObject | null {
   if (decision.next_lease === null) return null;
   const observedAt = input.now.toISOString().replace(/\.\d{3}Z$/u, "Z");
-  if (current !== undefined) {
+  // Auto-acquisition creates a new generation even when a retired row exists.
+  if (current !== undefined && decision.lease_fence !== "auto_acquire") {
     return {
       ...current,
       status: "released",
@@ -1041,9 +1042,10 @@ export async function executeCoordinationTodoTerminalLifecycle(
     // preview instead of guessing from lease expiry or teaching callers to
     // copy internal key/version fields. Explicit stale proof remains rejected.
     let recovery: JsonObject | undefined;
-    if (input.command === "complete" && handoffMode === "hard_lease" && authorityTodo.role === "agent" &&
-        input.actor_agent_id !== null && normalized.claim_operation_id === undefined &&
-        input.lease_idempotency_key === null && input.lease_expected_version === null &&
+    const missingProof = handoffMode === "hard_lease" && authorityTodo.role === "agent" &&
+      normalized.claim_operation_id === undefined && input.lease_idempotency_key === null &&
+      input.lease_expected_version === null;
+    if (missingProof && input.command === "complete" && input.actor_agent_id !== null &&
         ["handoff_mode_requires_lease", "lease_fence_required"].includes(authority.code)) {
       const preview = await executeCoordinationTodoClaim(store, {
         goal_id: input.goal_id, todo_id: input.todo_id, actor_agent_id: input.actor_agent_id,
@@ -1067,11 +1069,11 @@ export async function executeCoordinationTodoTerminalLifecycle(
           reason_code: preview.reason_code, reason: typeof preview.reason === "string"
             ? preview.reason : "Task preparation is not currently available."};
       }
-    } else if ((input.command === "complete" || input.command === "supersede") &&
-        handoffMode === "hard_lease" && authorityTodo.role === "agent" &&
-        input.actor_agent_id === null && normalized.claim_operation_id === undefined &&
-        input.lease_idempotency_key === null && input.lease_expected_version === null &&
-        authority.code === "handoff_mode_requires_lease") {
+    } else if (missingProof && input.actor_agent_id === null &&
+        (input.command === "complete" || input.command === "supersede") &&
+        (authority.code === "handoff_mode_requires_lease" ||
+          (authority.code === "actor_required" && input.registered_agents.length > 0))) {
+      // Owned items can fail the actor check before reaching the lease check.
       recovery = actorlessHardLeaseRecovery(input.registered_agents);
     }
     return terminalFailure(

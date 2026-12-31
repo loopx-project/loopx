@@ -105,3 +105,73 @@ def test_native_readiness_uses_the_selected_codex_bucket(
     assert (
         usage.get("plan_type"), result["accounts"][0]["availability"], result["action"], result["target"],
     ) == expected
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fixture uses a POSIX executable")
+@pytest.mark.parametrize(
+    "used,reset,now,expected",
+    [
+        (100, 2000, 1000, "exhausted"),
+        (100, 1000, 1000, "unknown"),
+        (0, 2000, 1000, "available"),
+    ],
+)
+def test_app_server_usage_observes_capacity_without_starting_turn(
+    tmp_path, used, reset, now, expected,
+) -> None:
+    import json
+
+    trace = tmp_path / "rpc-methods"
+    binary = tmp_path / "fake-codex"
+    binary.write_text(
+        f"#!{sys.executable}\n"
+        + '''
+import json, os, sys
+replies = json.loads(os.environ["FIXTURE_REPLIES"])
+with open(os.environ["FIXTURE_TRACE"], "a") as trace:
+    for line in sys.stdin:
+        request = json.loads(line)
+        method = request["method"]
+        trace.write(method + "\\n")
+        trace.flush()
+        if method == "initialized":
+            continue
+        if method not in replies:
+            raise AssertionError("Unexpected RPC: " + method)
+        print(json.dumps({"id": request["id"], "result": replies[method]}), flush=True)
+'''
+    )
+    binary.chmod(0o700)
+    replies = {
+        "initialize": {},
+        "account/read": {"account": {"planType": "pro", "email": "private@example.com"}},
+        "account/rateLimits/read": {
+            "rateLimitsByLimitId": {
+                "codex": {
+                    "primary": {"usedPercent": used, "resetsAt": reset},
+                    "credits": {"hasCredits": False},
+                    "private": "discard-this",
+                },
+                "review": {"primary": {"usedPercent": 0, "resetsAt": 2000}},
+            },
+        },
+    }
+    usage = native_host.app_server_usage(
+        str(binary),
+        {"FIXTURE_TRACE": str(trace), "FIXTURE_REPLIES": json.dumps(replies)},
+    )
+    assert trace.read_text().splitlines() == [
+        "initialize", "initialized", "account/read", "account/rateLimits/read",
+    ]
+    assert "private@example.com" not in json.dumps(usage)
+    assert "discard-this" not in json.dumps(usage)
+    result = native.policy({
+        "now": now,
+        "policy": {"enabled": False, "slots": ["current"], "cooldown_seconds": 300},
+        "active": "current",
+        "observations": [{"slot": "current", "observed_at": now, "status": "ok", "usage": usage}],
+        "last_switch_at": None,
+        "recovery_required": False,
+        "login_matches": True,
+    })
+    assert result["accounts"][0]["availability"] == expected

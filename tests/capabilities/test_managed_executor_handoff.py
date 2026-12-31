@@ -1108,6 +1108,8 @@ def test_restart_retry_respects_durable_stop_after_handoff(steward, tmp_path, mo
             origin="native_loopx", loopx_execution=True, automatic_continuation=True, loopx_request=request,
         ).turn
         tid = turn["turn_id"]
+        public = store.session_snapshot(sid)["active_turn"]
+        assert public["turn_id"] == tid and "_managed_source_thread_id" not in public
         store.update_turn(sid, tid, status="starting")
         if status == "failed":
             store.update_turn(sid, tid, upstream_turn_id="original")
@@ -1138,8 +1140,20 @@ def test_restart_retry_respects_durable_stop_after_handoff(steward, tmp_path, mo
             wrong = {**events[-1], "payload": {"error_code": "other"}}
             gap.setattr(store, "recovery_events", lambda *a, **kw: [*events[:-1], wrong])
             assert probe(op, op, prior) is None
-        prepared = {"planned_method": "thread/resume",
-                    "source_thread_id": store.load_session(sid)["upstream_thread_id"]}
+        # A replacement thread under the same Session and executor cannot
+        # inherit an interrupted launch, even without a Codex resume record.
+        from loopx.chat.store import public_chat_turn
+
+        original = store.load_session(sid)["upstream_thread_id"]
+        store.update_session(sid, upstream_thread_id="another-thread")
+        assert probe(op, op, prior) is None
+        replacement = {"planned_method": "thread/resume", "source_thread_id": "another-thread"}
+        assert probe(op, op, {**prior, "native_context_preparation": replacement}) is None
+        store.update_session(sid, upstream_thread_id=original)
+        assert probe(op, op, prior) == op + ".precommit-retry"
+        assert prior["_managed_source_thread_id"] == original
+        assert "_managed_source_thread_id" not in public_chat_turn(prior)
+        prepared = {"planned_method": "thread/resume", "source_thread_id": original}
         resumed = {**prior, "native_context_preparation": prepared}
         assert probe(op, op, resumed) == op + ".precommit-retry"
         for source in (None, "", "unrelated"):
