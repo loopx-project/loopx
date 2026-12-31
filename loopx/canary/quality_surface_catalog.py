@@ -6,6 +6,8 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+from .qualification_profiles import LARK_MARKDOWN_RECOVERY_PATHS
+
 
 QUALITY_SURFACE_CATALOG_SCHEMA_VERSION = "quality_surface_catalog_v0"
 QUALITY_SURFACE_AUDIT_SCHEMA_VERSION = "quality_surface_catalog_audit_v0"
@@ -499,6 +501,33 @@ QUALITY_SURFACE_CATALOG: tuple[dict[str, Any], ...] = (
                 "turn_same_agent_continuation",
             ),
             "release_gate": _covered("loopx canary premerge --profile peer-agent-runtime"),
+        },
+    },
+    {
+        "surface_id": "lark-markdown-recovery",
+        "title": "Lark multipart report recovery",
+        "risk": "high",
+        "canary_profile_id": "lark-markdown-recovery",
+        "owner_paths": list(LARK_MARKDOWN_RECOVERY_PATHS),
+        "semantic_oracle": {
+            "source_kind": "metamorphic_rule",
+            "refs": ["examples/lark-markdown-recovery-smoke.py"],
+            "independence_rationale": (
+                "Interrupting readback must preserve the original report in order, "
+                "without duplicate writes or completion while the prefix is unverifiable."
+            ),
+        },
+        "layers": {
+            "unit_contract": _covered(
+                "tests/extensions/test_lark_rich_parts.py",
+                "tests/test_managed_session_report_lark_delivery.py",
+                "tests/control_plane_ts/loopx_lark_package.test.ts",
+            ),
+            "durable_smoke": _covered("examples/lark-markdown-recovery-smoke.py"),
+            "catalog_canary": _covered("lark-markdown-recovery"),
+            "host_upgrade": _not_applicable("Uses the existing delivery journal without migration."),
+            "model_behavior": _not_applicable("Report bytes and provider responses are fixed inputs."),
+            "release_gate": _covered("loopx canary premerge --profile lark-markdown-recovery"),
         },
     },
 )
