@@ -1,5 +1,8 @@
 /** Lexical request/scope codecs. No lease IO, admission or authority reads. */
 export const TODO_WRITE_SCOPE_MAX_CHARS = 160;
+const WINDOWS_DRIVE_PREFIX = /^[A-Za-z]:/u;
+// eslint-disable-next-line no-control-regex
+const FORBIDDEN_WRITE_SCOPE_CHARS = /[\s<>\x00-\x1f\x7f]/u;
 
 function compactString(value: unknown): string {
   if (value === null || value === undefined) return "";
@@ -40,7 +43,7 @@ export function canonicalWriteScope(value: string): string | null {
   if (
     scope.length === 0 || scope.length > TODO_WRITE_SCOPE_MAX_CHARS ||
     scope.startsWith("/") || scope.startsWith("~") || scope.includes("\\") ||
-    /[\s<>]/u.test(scope)
+    WINDOWS_DRIVE_PREFIX.test(scope) || FORBIDDEN_WRITE_SCOPE_CHARS.test(scope)
   ) {
     return null;
   }

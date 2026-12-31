@@ -365,15 +365,52 @@ def merge_todo_id_lists(*values: object) -> list[str]:
     return todo_ids
 
 
+_WRITE_SCOPE_WINDOWS_DRIVE_PREFIX = re.compile(r"^[A-Za-z]:")
+_WRITE_SCOPE_FORBIDDEN_CHARS = re.compile(r"[\s<>\x00-\x1f\x7f]")
+
+
+def _write_scope_character_class_end(pattern: str, start: int) -> int:
+    end = start + 1
+    if end < len(pattern) and pattern[end] == "!":
+        end += 1
+    if end < len(pattern) and pattern[end] == "]":
+        end += 1
+    return pattern.find("]", end)
+
+
 def _normalize_single_write_scope(raw: object) -> str | None:
     scope = compact_todo_text(raw)
     if (
         not scope
         or len(scope) > TODO_WRITE_SCOPE_MAX_CHARS
         or scope.startswith(("/", "~"))
-        or ".." in scope.split("/")
-        or re.search(r"[\s<>]", scope)
+        or "\\" in scope
+        or _WRITE_SCOPE_WINDOWS_DRIVE_PREFIX.match(scope)
+        or _WRITE_SCOPE_FORBIDDEN_CHARS.search(scope)
     ):
+        return None
+    parts: list[str] = []
+    start = 0
+    index = 0
+    while index < len(scope):
+        if scope[index] == "[":
+            closing = _write_scope_character_class_end(scope, index)
+            if closing >= 0:
+                index = closing + 1
+                continue
+        if scope[index] == "/":
+            parts.append(scope[start:index])
+            start = index + 1
+        index += 1
+    parts.append(scope[start:])
+    has_non_dot = False
+    for part in parts:
+        if not part or part == ".":
+            continue
+        if part == "..":
+            return None
+        has_non_dot = True
+    if not has_non_dot and not scope.endswith("/"):
         return None
     return scope
 
