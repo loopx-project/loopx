@@ -926,7 +926,8 @@ def _run_shard(
         env = _isolated_env(root, repo_root=repo_root, tool_path=tool_path)
         timings = root / "durations.json"
         cmd = attempt.command(python_bin)
-        if (repo_root / "scripts" / "ci" / "pytest_timing.py").is_file():
+        observe = (repo_root / "scripts" / "ci" / "pytest_timing.py").is_file()
+        if observe:
             cmd.extend(["-p", "scripts.ci.pytest_timing", "--ci-stall-after", "120"])
         # A child may outlive its runner. Only the parent holding the output
         # lock can publish evidence from this attempt's private directory.
@@ -934,14 +935,22 @@ def _run_shard(
         cmd.extend([*extra_pytest_args, "--junitxml=" + str(attempt_xml)])
         if split_algorithm is not None:
             # Always specify a private path, even when no seed existed at wave start.
-            if store_durations:
+            split_input = timings
+            if store_durations and observe:
+                # pytest-split sums nested reports again inside the parent call.
+                # Use the same finished-case weights as CI. Keep the seed separate
+                # so a missing observer output cannot pass as a fresh measurement.
+                split_input = root / "seed.json"
+                cmd.extend(["--ci-durations-out", str(timings)])
+            elif store_durations:
+                # Minimal candidates without the timing plugin.
                 cmd.extend(["--clean-durations", "--store-durations"])
             if seed is not None:
-                timings.write_bytes(seed)
+                split_input.write_bytes(seed)
             cmd.extend([
                 # Load this test-extra entry point even with ambient plugin discovery off.
                 "-p", "pytest-split", "--splits", str(shards), "--group", str(group),
-                "--splitting-algorithm", split_algorithm, f"--durations-path={timings}",
+                "--splitting-algorithm", split_algorithm, f"--durations-path={split_input}",
             ])
         elif shards > 1:
             cmd.extend(
@@ -1018,7 +1027,9 @@ def _merge_shard_durations(
     *,
     seed: bytes | None,
 ) -> None:
-    baseline = _load_durations_mapping(seed) if seed is not None else {}
+    baseline = {}
+    if seed is not None and any(resumed for resumed, _ in measurements.values()):
+        baseline = _load_durations_mapping(seed)
     merged: dict[str, float] = {}
     for group in sorted(measurements):
         resumed, raw = measurements[group]
