@@ -520,8 +520,8 @@ def check_review_result(
         raise ValueError("review result must match exactly one packet PR head")
     if not str(matches[0].get("review_action_kind") or "").strip():
         raise ValueError(
-            "review result cannot execute an inventory-only exact head; regenerate "
-            "the packet with an explicit fresh-audit request"
+            "review result cannot execute an inventory-only exact head. "
+            "Check review_goal on the matching row before requesting another review."
         )
     # Rebuild policy from this installed capability, not caller-supplied plans.
     packet_plan = matches[0].get("review_plan")

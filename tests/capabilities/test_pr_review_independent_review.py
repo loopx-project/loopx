@@ -22,6 +22,7 @@ def raw_pr(reviews, *, complete=True, head=HEAD, state="OPEN", draft=False):
     return {
         "number": 42, "title": "Preserve the runtime contract", "state": state,
         "body": "Keep the original runtime behavior.", "changedFiles": 1,
+        "comments": [],
         "author": {"login": "author"}, "headRefOid": head, "baseRefOid": "c" * 40,
         "isDraft": draft, "createdAt": "2026-10-01T00:00:00Z",
         "files": [{"path": "src/runtime.py", "additions": 2, "deletions": 1}],

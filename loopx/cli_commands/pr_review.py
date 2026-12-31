@@ -631,14 +631,13 @@ def handle_pr_review_command(
             {"review_order": explicit_review_order} if explicit_review_order is not None else
             {"review_priority": explicit_review_priority} if explicit_review_priority is not None else
             {"review_order": review_configuration["review_order"]}})["review_order"]
-        # Named inspections are independent of queue assignment. An all-state
-        # scan still includes merged audits from both lanes.
-        open_lane = None if target_exact_heads else review_configuration.get("open_risk_lane")
+        # Naming a commit changes visibility, not the assigned review lane.
+        open_lane = review_configuration.get("open_risk_lane")
         risk_lane = getattr(args, "risk_lane", None)
-        if open_lane and resolved_state_filter == "open":
+        if open_lane and not target_exact_heads and resolved_state_filter == "open":
             if risk_lane not in (None, "all", open_lane):
                 raise ValueError("requested --risk-lane conflicts with this Agent's open PR assignment")
-            risk_lane, open_lane = open_lane, None
+            risk_lane = open_lane
         previous_observation = None
         checkpoint_digest = None
         if args.observation_state_file:
