@@ -71,6 +71,48 @@ def test_generate_preserves_goal_selection(options):
     assert args.goal_id == "sample-goal"
 
 
+@pytest.mark.parametrize("command", [["dashboard"], ["dash", "serve"]])
+def test_deprecated_workspace_help_shows_migration(command, capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        entrypoint_main([*command, "--help"])
+    assert exit_info.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "deprecated" in help_text.lower()
+    assert "loopx workbench start --with-core" in help_text
+    assert "--legacy" in help_text
+    if command[0] == "dash":
+        assert "loopx dash generate" in help_text
+
+
+@pytest.mark.parametrize("selector", ["group/goal", r"group\goal", ".", ".."])
+@pytest.mark.parametrize("action", ["generate", "serve"])
+def test_dash_rejects_invalid_goal_before_export_or_legacy_serve(
+    tmp_path: Path, monkeypatch, capsys, selector, action
+):
+    def unexpected(**kwargs):
+        pytest.fail("invalid selector reached status collection or server startup")
+
+    monkeypatch.setattr(dash, "collect_status", unexpected)
+    monkeypatch.setattr(dash, "serve_dash", unexpected)
+    output = tmp_path / "report.html"
+    output.write_text("existing report", encoding="utf-8")
+    options = ["--out", str(output)] if action == "generate" else ["--legacy"]
+    code = entrypoint_main(
+        [
+            "--registry", str(tmp_path / "registry.json"),
+            "--runtime-root", str(tmp_path / "runtime"),
+            "--format", "json", "dash", action, "--goal-id", selector, *options,
+        ]
+    )
+    assert code == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] is False
+    assert result["error_code"] == "invalid_goal_id"
+    if action == "generate":
+        assert result["write_performed"] is False
+        assert output.read_text(encoding="utf-8") == "existing report"
+
+
 def test_cli_serve_defaults_to_deprecation_and_legacy_dispatches_to_server(
     tmp_path: Path, monkeypatch, capsys
 ):

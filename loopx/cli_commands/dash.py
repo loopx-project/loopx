@@ -140,13 +140,11 @@ def register_dash_commands(
     )
     sub = parser.add_subparsers(dest="dash_command")
 
-    serve = sub.add_parser(
-        "serve",
-        help=(
-            "Deprecated live loopback panel; prefer `loopx workbench start --with-core` "
-            "or `loopx dash generate` (pass --legacy to start)."
-        ),
+    serve_help = (
+        "Deprecated live panel. Use `loopx workbench start --with-core` in the full LoopX "
+        "installation or `loopx dash generate` for a snapshot. Pass --legacy for fallback."
     )
+    serve = sub.add_parser("serve", help=serve_help, description=serve_help)
     # Inherit options parsed by `dash`; only explicit child options override them.
     serve.add_argument(
         "--format",

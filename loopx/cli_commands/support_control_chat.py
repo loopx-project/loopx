@@ -223,12 +223,12 @@ def register_chat_and_dashboard_commands(
 
     register_chat_endpoint_command(subparsers, add_subcommand_format)
 
+    dashboard_help = (
+        "Deprecated browser workspace. Use `loopx workbench start --with-core` "
+        "in the full LoopX installation. Pass --legacy only for emergency fallback."
+    )
     dashboard_parser = subparsers.add_parser(
-        "dashboard",
-        help=(
-            "Deprecated legacy browser workspace; use `loopx workbench start --with-core` "
-            "(pass --legacy for emergency fallback)."
-        ),
+        "dashboard", help=dashboard_help, description=dashboard_help
     )
     add_subcommand_format(dashboard_parser)
     dashboard_parser.add_argument(
