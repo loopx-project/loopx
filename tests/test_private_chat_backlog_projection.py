@@ -1,6 +1,5 @@
 """Read-only backlog projection uses bounded RPCs and retains native stop facts."""
 from types import SimpleNamespace
-from copy import deepcopy
 import json
 
 import pytest
@@ -50,20 +49,25 @@ def test_full_history_is_read_once_per_batch_and_control_changes_are_fresh(tmp_p
 
     def observed(method, params, **kwargs):
         if method == "collaboration.conversation.request":
-            calls.append(deepcopy(params))
+            calls.append([item["request"]["request_ref"] for item in params["pending_observations"]])
         return call(method, params, **kwargs)
 
     monkeypatch.setattr(effect_runtime, "effect_runtime_result", observed)
     assert transport.health()["b" * 24] == {"pending_count": 130, "recovery_count": 0}
-    assert [len(item["pending_observations"]) for item in calls] == [64, 64, 2]
+    assert [len(batch) for batch in calls] == [64, 64, 2]
+    assert sorted(ref for batch in calls for ref in batch) == sorted(row["request_ref"] for row in rows)
     assert durable_state(store) == before
     # A later stop affects the next read even though the earlier scan shared IO.
     control = dict(rows[0], request_ref="f" * 24, command="stop", created_at="2026-01-02T00:00:00+00:00")
     _atomic_write_json(core.root / ("f" * 24 + ".json"), control)
     after_stop = durable_state(store)
     assert transport.health()["b" * 24]["pending_count"] == 0
+    # Verify every uncached result with one fresh control snapshot across batches.
+    observe = core.quota_backlog_observer()
+    for start in range(0, len(rows), 64):
+        batch = rows[start:start + 64]
+        assert observe(batch) == [False] * len(batch)
     assert durable_state(store) == after_stop
-    assert all(not core.quota_backlog_pending(row) for row in rows)
 
 
 @pytest.mark.parametrize("size", [600_000, 1_100_000])
@@ -74,20 +78,20 @@ def test_byte_split_and_original_large_single_request_keep_order(tmp_path, monke
     # The third unrelated policy refusal must not acquire a neighbour's flag.
     store = core.controller.store
     store.update_turn(rows[2]["session_id"], rows[2]["turn_id"], error_code="policy")
-    expected = [core.quota_backlog_pending(row) for row in rows]
+    expected = [core.quota_backlog_observer()([row])[0] for row in rows]
     call = effect_runtime.effect_runtime_result
     params_seen = []
 
     def observed(method, params, **kwargs):
         if method == "collaboration.conversation.request":
-            params_seen.append(deepcopy(params))
+            params_seen.append((len(json.dumps(params).encode("utf-8")), "request" in params))
         return call(method, params, **kwargs)
 
     monkeypatch.setattr(effect_runtime, "effect_runtime_result", observed)
     assert core.quota_backlog_observer()(rows) == expected == [True, True, False]
     assert len(params_seen) >= 2
-    assert all(len(json.dumps(p).encode()) < 1_250_000 for p in params_seen)
-    assert any("request" in p for p in params_seen) is (size > 1_048_576)
+    assert all(length < 1_250_000 for length, _ in params_seen)
+    assert any(single for _, single in params_seen) is (size > 1_048_576)
 
 
 @pytest.mark.parametrize("result", [None, {}, {"pending_flags": []}, {"pending_flags": [1]}])
