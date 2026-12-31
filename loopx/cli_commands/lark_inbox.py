@@ -392,6 +392,8 @@ def build_lark_turn_start_inbox_hook(
                 if joined_pending > 0:
                     observation_count += joined_pending
         observation_count = max(0, min(observation_count, 10_000))
+        external_written = result.get("external_writes_performed") is True
+        local_mutated = result.get("local_private_state_mutated") is True
         return {
             "schema_version": TURN_START_HOOK_RESULT_SCHEMA_VERSION,
             "hook_id": "lark.turn_start_inbox_sync",
@@ -405,15 +407,27 @@ def build_lark_turn_start_inbox_hook(
             "external_reads_performed": (
                 result.get("external_reads_performed") is True
             ),
-            "external_writes_performed": (
-                result.get("external_writes_performed") is True
-            ),
-            "local_private_state_mutated": (
-                result.get("local_private_state_mutated") is True
-            ),
+            "external_writes_performed": external_written,
+            "local_private_state_mutated": local_mutated,
             "private_content_returned": False,
             "provider_payload_returned": False,
             "error_code": error_code,
+            **(
+                {
+                    "readback": {
+                        "ok": True,
+                        "state_written": True,
+                        "todo_write_performed": False,
+                    }
+                }
+                if (
+                    status == "observed"
+                    and error_code is None
+                    and local_mutated
+                    and not external_written
+                )
+                else {}
+            ),
         }
 
     return TurnStartHookRegistration(
