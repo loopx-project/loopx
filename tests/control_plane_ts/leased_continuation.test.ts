@@ -605,6 +605,12 @@ for (const provider of ["file", "sqlite"] as const) test(`${provider}: idle hand
   const {handoff} = await handoffCli(f);
   await f.release();
   const committed = await loaded(f.store);
+  const source = await handoff("inspect", "agent-a", "source");
+  assert.equal(source.preview.execution_authority.allowed, false);
+  assert.equal(source.preview.can_adopt, false);
+  assert.match(source.next_step, /--target-agent-id/u);
+  assert.doesNotMatch(source.next_step, /--transfer-claim/u);
+  assert.deepEqual(await loaded(f.store), committed);
   const preview = await handoff("inspect", "agent-a", "source", ["--target-agent-id", "agent-b"]);
   assert.equal(preview.provider_revision, committed.provider_revision);
   assert.equal(preview.target_agent_id, "agent-b");

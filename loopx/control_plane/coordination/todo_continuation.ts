@@ -564,6 +564,9 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
       if (owner && execution.reason_code === "lease_fence_required") {
         return ["inspect_with_proof", "Repeat handoff inspect with your current --task-lease-idempotency-key and --task-lease-expected-version."];
       }
+      if (owner && sameSession && execution.reason_code === "handoff_mode_requires_lease") {
+        return ["resolve_execution", "Execution is blocked. Review reassignment with handoff inspect --target-agent-id. Transfer requires authorization."];
+      }
       return ["resolve_execution", "Resolve execution_authority first. Changing owners requires an authorized task-lease transfer --transfer-claim."];
     }
     if (!environment.ready) return ["restore_inputs", "Restore the missing workspace or artifacts and repeat handoff inspect."];
