@@ -13,6 +13,7 @@ from loopx.configure_goal import configure_goal
 from loopx.capabilities.configuration_inspection import project_goal_configuration
 from loopx.capabilities.pr_review_queue.goal_configuration import apply_change, resolve_configuration
 from loopx.capabilities.pr_review_queue.core import build_pull_request_review_queue_observation
+from loopx.capabilities.pr_review_queue.result_check import check_review_result
 from loopx.pr_review import build_pr_review_packet
 
 
@@ -424,6 +425,9 @@ def test_goal_lane_follows_handoff_across_pushes_before_limit(tmp_path, capsys, 
             assert inspected["review_action_kind"] is inspected["review_plan"] is None
             assert not inspected["evidence_commands"]
             assert inspected["risk_lane"]["risk_lane"] in inspected["review_goal"]
+            with pytest.raises(ValueError, match="inventory-only exact head") as error:
+                check_review_result(mixed, {"target_exact_head": f"{foreign}@{inspected['head_oid']}"})
+            assert "fresh-audit" not in str(error.value)
         assert not _sequence(scan("a", *target, "--state", "open"))
     assert main([*common, "pr-review", "--fixture", str(fixture), "--goal-id", "first",
                  "--agent-id", "a", *target, "--fresh-audit-exact-head", target[1]]) == 1
