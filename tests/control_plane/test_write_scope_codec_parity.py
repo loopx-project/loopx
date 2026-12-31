@@ -34,6 +34,7 @@ VALID_SCOPES = [
     "src/generated/[!\u0000-@B-\U0010ffff].ts",
     "src/[!\u0000-\u001f\u007f].ts",
     "src/foo:bar.ts",
+    "src/~backup.ts",
     "a" * TODO_WRITE_SCOPE_MAX_CHARS,
 ]
 
@@ -43,10 +44,21 @@ REJECTED_SCOPES = [
     "a" * (TODO_WRITE_SCOPE_MAX_CHARS + 1),
     "/etc/passwd",
     "~/secret",
+    "./~",
+    "./~/secret",
+    ".//~user/file.ts",
+    "././~secret",
     "C:/Windows/System32",
     "c:/repo/file.ts",
     "D:secret.txt",
     "z:foo/bar",
+    "./C:/Windows/System32",
+    ".//C:/Windows/System32",
+    "././c:/repo/file.ts",
+    "./D:secret.txt",
+    ".//D:secret.txt",
+    "./z:foo/bar",
+    "./C:",
     "src\\file.ts",
     "..\\..\\etc\\passwd",
     "src\\..\\..\\secret.txt",
@@ -98,9 +110,11 @@ def test_python_and_typescript_write_scope_codecs_match_on_full_corpus() -> None
     script = (
         "const { canonicalWriteScope, normalizeWriteScopes } = await import(process.argv[1]);\n"
         "const corpus = JSON.parse(process.argv[2]);\n"
-        "const perItem = corpus.map((item) => canonicalWriteScope(item) !== null);\n"
+        "const canonical = corpus.map((item) => canonicalWriteScope(item));\n"
+        "const perItem = canonical.map((item) => item !== null);\n"
+        "const idempotent = canonical.every((item) => item === null || canonicalWriteScope(item) === item);\n"
         "const normalized = normalizeWriteScopes(corpus);\n"
-        "process.stdout.write(JSON.stringify({ perItem, normalized }));\n"
+        "process.stdout.write(JSON.stringify({ perItem, idempotent, normalized }));\n"
     )
     proc = subprocess.run(
         [node, "--input-type=module", "-e", script, TS_CODEC.as_uri(), json.dumps(corpus)],
@@ -112,5 +126,6 @@ def test_python_and_typescript_write_scope_codecs_match_on_full_corpus() -> None
     py_per_item = [_normalize_single_write_scope(item) is not None for item in corpus]
     py_normalized = normalize_required_write_scopes(corpus)
 
+    assert ts_result["idempotent"] is True
     assert py_per_item == ts_result["perItem"]
     assert py_normalized == ts_result["normalized"]

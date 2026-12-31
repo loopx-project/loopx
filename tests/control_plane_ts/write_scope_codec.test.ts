@@ -35,6 +35,34 @@ test("canonicalWriteScope accepts repository-relative paths, repo root, and glob
   assert.equal(canonicalWriteScope(maxLenScope), maxLenScope);
 });
 
+test("canonicalWriteScope is idempotent across accepted repository-relative scopes", () => {
+  const accepted = [
+    "src/main.ts",
+    "  ./src//sub/./main.ts  ",
+    "src/",
+    "./",
+    "././",
+    "**",
+    "src/[]/./]x",
+    "src/[!]/./]x",
+    "src/[a/..]/file.ts",
+    "src/generated/[!\u0000-\u{10ffff}].ts",
+    "src/generated/[!\u0000-@B-\u{10ffff}].ts",
+    "src/[!\u0000-\u001f\u007f].ts",
+    "src/foo:bar.ts",
+    "src/~backup.ts",
+  ];
+  for (const raw of accepted) {
+    const canonical = canonicalWriteScope(raw);
+    assert.notEqual(canonical, null, `expected acceptance for ${JSON.stringify(raw)}`);
+    assert.equal(
+      canonicalWriteScope(canonical!),
+      canonical,
+      `expected idempotence for ${JSON.stringify(raw)} -> ${JSON.stringify(canonical)}`,
+    );
+  }
+});
+
 test("canonicalWriteScope rejects drive letters, backslashes, literal control chars, traversal, and dot-only scopes", () => {
   const rejected = [
     "",
@@ -42,10 +70,21 @@ test("canonicalWriteScope rejects drive letters, backslashes, literal control ch
     "a".repeat(TODO_WRITE_SCOPE_MAX_CHARS + 1),
     "/etc/passwd",
     "~/secret",
+    "./~",
+    "./~/secret",
+    ".//~user/file.ts",
+    "././~secret",
     "C:/Windows/System32",
     "c:/repo/file.ts",
     "D:secret.txt",
     "z:foo/bar",
+    "./C:/Windows/System32",
+    ".//C:/Windows/System32",
+    "././c:/repo/file.ts",
+    "./D:secret.txt",
+    ".//D:secret.txt",
+    "./z:foo/bar",
+    "./C:",
     "src\\file.ts",
     "..\\..\\etc\\passwd",
     "src\\..\\..\\secret.txt",
@@ -87,6 +126,10 @@ test("normalizeWriteScopes filters rejected entries while preserving valid spell
     normalizeWriteScopes([
       "C:/Windows/System32",
       "D:secret.txt",
+      "./C:/Windows/System32",
+      ".//D:secret.txt",
+      "./~",
+      "./~/secret",
       "..\\..\\etc\\passwd",
       ".",
       "./.",

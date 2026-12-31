@@ -410,14 +410,17 @@ def _normalize_single_write_scope(raw: object) -> str | None:
             start = index + 1
         index += 1
     parts.append(scope[start:])
-    has_non_dot = False
+    first_non_dot: str | None = None
     for part in parts:
         if not part or part == ".":
             continue
         if part == "..":
             return None
-        has_non_dot = True
-    if not has_non_dot and not scope.endswith("/"):
+        if first_non_dot is None:
+            first_non_dot = part
+    if first_non_dot is None:
+        return scope if scope.endswith("/") else None
+    if first_non_dot.startswith("~") or _WRITE_SCOPE_WINDOWS_DRIVE_PREFIX.match(first_non_dot):
         return None
     return scope
 

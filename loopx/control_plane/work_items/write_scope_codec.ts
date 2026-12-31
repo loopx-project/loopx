@@ -75,6 +75,9 @@ export function canonicalWriteScope(value: string): string | null {
     canonical.push(part);
   }
   if (canonical.length === 0) return trailingSlash ? "./" : null;
+  if (canonical[0].startsWith("~") || WINDOWS_DRIVE_PREFIX.test(canonical[0])) {
+    return null;
+  }
   return `${canonical.join("/")}${trailingSlash ? "/" : ""}`;
 }
 
