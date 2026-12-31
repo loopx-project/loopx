@@ -518,6 +518,40 @@ test('a work placeholder says how long its stretch ran, including events that ar
   } finally { f.close(); }
 });
 
+test('a turn with many tool calls opens cold without rescanning it for every call', async () => {
+  const f = fixture();
+  try {
+    // A fork copies raw rows, so its page is read from events rather than from the projection.
+    const CALLS = 1500;
+    const insert = f.store.db.prepare("INSERT INTO events (thread_id, seq, turn_id, type, ts, data) VALUES ('thread', ?, 'turn', ?, ?, ?)");
+    let seq = 0;
+    const add = (type: EventType, data: Record<string, unknown>) => {
+      const ts = new Date(Date.UTC(2026, 0, 1) + ++seq * 1000).toISOString();
+      insert.run(seq, type, ts, JSON.stringify(data));
+      return ts;
+    };
+    const ended: string[] = [];
+    f.store.transaction(() => {
+      add('turn.started', { text: 'go' });
+      for (let i = 0; i < CALLS; i++) {
+        add('tool.start', { id: `c${i}`, kind: 'execute', title: 'run' });
+        add('tool.update', { id: `c${i}`, output: 'working' });
+        const end = add('tool.end', { id: `c${i}`, status: 'completed' });
+        if ((i + 1) % 500 === 0) {
+          ended.push(end);
+          add('turn.error', { message: 'interrupted', code: 'interrupted' });
+        }
+      }
+    });
+    const started = process.cpuUsage();
+    const page = await f.store.history.page('thread');
+    const { user, system } = process.cpuUsage(started);
+    assert.deepEqual(page.events.filter(e => e.type === 'history.work').map(e => e.data.endedAt), ended);
+    // One pass takes a fraction of a second; a lookup per call took over ten.
+    assert.ok(user + system < 3_000_000, `cold page used ${Math.round((user + system) / 1000)} ms of CPU`);
+  } finally { f.close(); }
+});
+
 test('the cold path also says how long each stretch ran, without waiting for projections', async () => {
   const f = fixture();
   try {
