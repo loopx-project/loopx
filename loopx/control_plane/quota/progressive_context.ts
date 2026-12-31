@@ -1176,7 +1176,7 @@ function managedInboxPlan(context: JsonObject, scope: JsonObject, identity: Retu
     const row = jsonObject(value), brief = jsonObject(row?.brief);
     if (!row || typeof row.request_id !== "string" || !BARE_SHA256_PATTERN.test(row.request_id)
         || brief?.schema_version !== "collaboration_brief_v0"
-        || !known(brief, ["schema_version", "purpose", "context", "constraints", "acceptance", "return_requirement", "inputs"])
+        || !known(brief, ["schema_version", "purpose", "context", "constraints", "acceptance", "return_requirement", "inputs", "repository_delivery"])
         || typeof brief.purpose !== "string" || !brief.purpose.trim() || typeof brief.context !== "string"
         || !Array.isArray(brief.constraints) || !Array.isArray(brief.acceptance)
         || !Array.isArray(brief.inputs) || typeof brief.return_requirement !== "string") return;

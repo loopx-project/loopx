@@ -269,7 +269,7 @@ def test_earlier_receiver_proposals_are_private_even_without_new_mail(steward, t
     assert any(event["kind"] == "agent.phase" for event in events)
 
 
-def _owner_request(root, registry, actor, channel):
+def _owner_request(root, registry, actor, channel, *, repository=None):
     from loopx.capabilities import manager_context
     from loopx.chat.store import ChatSessionStore
 
@@ -302,6 +302,7 @@ def _owner_request(root, registry, actor, channel):
         root, registry, session=source, turn=question, source_store=owner, request={**target, "brief": {
             "schema_version": "collaboration_brief_v0", "purpose": "Check the original signal",
             "context": "Report to this conversation", "constraints": [], "inputs": [],
+            **({"repository_delivery": repository} if repository else {}),
             "acceptance": ["Return actual findings"], "return_requirement": "Return to the original requester",
         }},
     )
@@ -342,8 +343,9 @@ def test_managed_receiver_replies_only_on_the_registered_private_route(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("repository", [None, "example/widget"])
 def test_managed_progress_follows_the_private_decision_until_the_last_delivery(
-    steward, tmp_path, monkeypatch, provider,
+    steward, tmp_path, monkeypatch, provider, repository,
 ):
     from loopx.capabilities.manager_context.roundtrip import drain
     from loopx.capabilities.manager_context.tracking import query
@@ -351,7 +353,7 @@ def test_managed_progress_follows_the_private_decision_until_the_last_delivery(
     _, _, actor, todo, _, _ = managed_fixture(steward, tmp_path, monkeypatch, provider)
     _, runtime, *_ = steward
     root, registry = runtime.coordination_runtime_root, runtime.registry_path
-    owner, _, rid = _owner_request(root, registry, actor, "manager")
+    owner, _, rid = _owner_request(root, registry, actor, "manager", repository=repository)
     identity = {"goal_id": actor["goal_id"], "agent_id": actor["agent_id"], "todo_id": todo}
     hook = {"kind": "operator_inbox", "source": "turn_start_capability_hook", "ordering": "before_work",
             "hook_id": "manager.context_inbox", "capability_id": "manager-context"}
@@ -393,7 +395,11 @@ def test_managed_progress_follows_the_private_decision_until_the_last_delivery(
     compact = inbox.read_inbox(root, registry, actor["goal_id"], actor["agent_id"], attention_only=True)
     assert not compact["items"] and compact["open_request_summaries"][0]["request_id"] == rid
     previous = receive()
-    assert previous.items[rid]["remaining_work"] == milestone["remaining_work"]
+    work = previous.items[rid]["remaining_work"]
+    if repository:
+        assert "PR" in work["summary"] and milestone["remaining_work"]["summary"] in work["summary"]
+    else:
+        assert work == milestone["remaining_work"]
     assert previous.items[rid]["latest_result_key"] == "conclusion"
     assert reply(receive(), **milestone) == {"decisions": 0, "linked": 0, "queued": 0, "unconfirmed": 0}
     assert drain(root, registry, owner, None) == 0
@@ -405,9 +411,23 @@ def test_managed_progress_follows_the_private_decision_until_the_last_delivery(
     assert last.items[rid]["latest_result_key"] == "conclusion-00000001"
     assert reply(last, phase="conclusion", reply_text="Both verified.")["queued"] == 1
     assert drain(root, registry, owner, None) == 1
+    if repository:
+        pending = history()
+        assert pending["inbox_state"] == "awaiting_conclusion"
+        assert "PR" in pending["agenda"]["remaining_work"]["summary"]
+        head = "d" * 40
+
+        def main_tip(lookup):
+            assert lookup == {"repository": repository}
+            return {"url": f"https://github.com/{repository}/commit/{head}", "head": head, "ref": "main"}
+
+        monkeypatch.setattr("loopx.capabilities.manager_context.roundtrip._public_repository_read", main_tip)
+        assert reply(receive(), phase="conclusion", reply_text="Verified on main.",
+                     repository_delivery={"repository": repository, "head": head})["queued"] == 1
+        assert drain(root, registry, owner, None) == 1
     returned = history()
     assert returned["inbox_state"] == "settled" and returned["agenda"] is None
-    assert [reply["status"] for reply in returned["return_replies"]] == ["delivered"] * 4
+    assert [reply["status"] for reply in returned["return_replies"]] == ["delivered"] * (5 if repository else 4)
 
 
 def test_deliberate_observation_wait_can_defer_without_changing_the_todo(steward, tmp_path, monkeypatch):

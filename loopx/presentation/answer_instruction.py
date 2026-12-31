@@ -48,10 +48,17 @@ def conversation_answer_instruction() -> str:
     )
 
 
+REPOSITORY_HANDOFF = (
+    "For engineering work requiring an already authorized public GitHub change, set brief.repository_delivery "
+    "to the exact owner/repo and require a reviewable PR with its submitted head or verified main adoption. "
+    "Omit for advice, read-only, local-only, private, unchanged or unauthorized work. This grants no permissions. "
+)
+
+
 def collaboration_brief_instruction() -> str:
     """Carry the reader contract with the original work, without new authority."""
     return (
-        "When delegating, preserve the complete goal, relevant corrections, intended "
+        REPOSITORY_HANDOFF + "When delegating, preserve the complete goal, relevant corrections, intended "
         "reader, language and original result destination in the collaboration brief. "
         "Require a complete, useful answer for that reader through the original return "
         "path, with the outcome first, explained terms, meaningful comparisons, evidence, "
