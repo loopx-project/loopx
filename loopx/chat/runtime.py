@@ -37,7 +37,7 @@ from ..capabilities.native_chat.turn_release import (
     QueueClaimGate, SteeringWrites, TurnReleaseWakeup, guard_control, guard_submission, leased_worker, session_owner,
 )
 from ..control_plane.collaboration import conversation_scope
-from ..control_plane.runtime.effect_client_errors import EffectRuntimeResponseAmbiguous
+from ..control_plane.runtime.effect_client_errors import EffectRuntimeLockTimeout, EffectRuntimeResponseAmbiguous
 from ..capabilities.manager_runtime import load_bound_manager_runtime_profile
 from ..capabilities.manager_context.team_plan import (
     TeamPlanProjector,
@@ -186,7 +186,7 @@ class _TurnEventBuffer:
     def _flush_loop(self) -> None:
         while not self.stop_event.wait(self.event_flush_interval_sec):
             try:
-                self.store.flush_events(self.session_id, self.turn_id)
+                self.store.flush_events(self.session_id, self.turn_id, defer_if_busy=True)
             except Exception:
                 # Pending rows remain queued; retry after the normal flush interval.
                 continue
@@ -210,7 +210,13 @@ class _TurnEventBuffer:
             # Keep the snapshot dirty, never resend the upstream invocation.
             saved = False
         if not saved:
-            self.store.flush_events(self.session_id, self.turn_id)
+            # The store requeues the original append IDs. Let the existing
+            # flusher catch up without interrupting the provider stream.
+            try:
+                self.store.flush_events(self.session_id, self.turn_id, defer_if_busy=not force)
+            except EffectRuntimeLockTimeout:
+                if force:
+                    raise
         self.metadata_dirty = not saved
         self.last_checkpoint_at = now
 

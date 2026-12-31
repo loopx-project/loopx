@@ -26,7 +26,7 @@ import pytest
 
 @pytest.mark.parametrize("failure", [
     "deferred", "lost-before", "lost-after", "lost-start", "lost-close",
-    "full-at-close", "permission", "stop", "identity-space", "journal-space",
+    "full-at-close", "permission", "stop", "identity-space", "journal-space", "journal-busy",
 ])
 def test_progress_storage_failure_does_not_replay_or_discard_work(tmp_path, monkeypatch, failure):
     from loopx.chat.store import ChatSessionStore
@@ -55,8 +55,11 @@ def test_progress_storage_failure_does_not_replay_or_discard_work(tmp_path, monk
             if failure == "permission" or params["force"]:
                 raise OSError(errno.EACCES if failure == "permission" else errno.ENOSPC, "Synthetic storage failure")
             return {"deferred": True}
-        if pressure and failure == "journal-space" and method == "chat.store.transact" and params["op"] == "event.append_batch":
-            raise OSError(errno.ENOSPC, "Synthetic storage failure")
+        if pressure and method == "chat.store.transact" and params["op"] == "event.append_batch":
+            if failure == "journal-busy":
+                raise effect_runtime.EffectRuntimeLockTimeout("busy", diagnostic_code="mutation_lock_timeout")
+            if failure == "journal-space":
+                raise OSError(errno.ENOSPC, "Synthetic storage failure")
         return execute(method, params, **kwargs)
 
     def initialize_immediately(self, **kwargs):
@@ -112,13 +115,13 @@ def test_progress_storage_failure_does_not_replay_or_discard_work(tmp_path, monk
         result = store.load_turn(sid, first["turn_id"])
         events = store.events_after(sid, first["turn_id"], None)
         assert write_failures
-        if failure in {"deferred", "lost-before", "lost-after"}:
+        if failure in {"deferred", "lost-before", "lost-after", "journal-busy"}:
             assert write_failures == [False] * 3
             assert result["upstream_turn_id"] == "native-1"
             assert result["status"] == "completed"
             assert result["response"]["message"] == "Full original answer."
             assert result["error"] is None
-            assert len([e for e in events if e["kind"] == "agent.phase"]) == 3
+            assert [e["payload"]["label"] for e in events if e["kind"] == "agent.phase"] == [f"Step {i}" for i in range(3)]
             assert not any(e["kind"] == "turn.failed" for e in events)
             independent = ChatSessionStore(tmp_path / "runtime", startup_maintenance=False)
             assert independent.load_turn(sid, first["turn_id"])["response"] == result["response"]

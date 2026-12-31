@@ -711,13 +711,26 @@ def test_prepared_spend_lock_timeout_resumes_original_effect_once(steward, tmp_p
             raise LockAcquireTimeoutError(incident={}, incident_recorded=False, incident_channel="test")
         return commit(method, request, **kwargs)
 
+    # Losing the event acknowledgement must not hide the original debit failure.
+    append = store.append_event
+    published = []
+
+    def lose_ack(*args, **kwargs):
+        if kwargs.get("kind") != "native_loopx.result":
+            return append(*args, **kwargs)
+        published.append(kwargs["payload"])
+        append(*args, **kwargs)
+        raise EffectRuntimeResponseAmbiguous("chat.store.transact", timeout=10)
+
     with monkeypatch.context() as patch:
+        patch.setattr(store, "append_event", lose_ack)
         patch.setattr(spend_commit, "effect_runtime_result", locked)
         submitted, created = service.submit(sid, agent_id=actor["agent_id"], operation_id="spend-lock", todo_id=tid)
         assert created
         turn = runtime.wait_for_turn(session_id=sid, turn_id=submitted["turn_id"], timeout_sec=45)
     failed, req = turn["response"]["native_loopx"], turn["loopx_request"]
     assert failed["error_code"] == "lock_acquire_timeout"
+    assert published == [failed]
     saved = capture.read_bytes()
     facts = progress._settlement_facts(service, turn, failed, root)
     assert facts["writeback_confirmed"] and not facts["spend_run"]
