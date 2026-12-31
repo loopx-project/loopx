@@ -530,10 +530,12 @@ def _settlement_facts(
                      current_obligation=review.get("obligation_id"),
                      current_context=(review.get("stride_control") or {}).get("reference_context_id"))
     if invocation:
+        from .managed_retry import _interruption_trace
+
         events = service.store.recovery_events(
             turn["session_id"], turn["turn_id"], compaction_revision=turn.get("event_compaction_revision"),
         )
-        if not events or events[0].get("kind") != "turn.queued" or events[-1].get("kind") != "turn.failed":
+        if not _interruption_trace(turn, events):
             return None
         basis["prior"].update(_fields(turn, "turn_id", "upstream_turn_id", "error_code"))
         basis["prior"]["interrupt_requested"] = any(e.get("kind") == "turn.interrupt_requested" for e in events)
@@ -762,11 +764,13 @@ def settle_idle_progress(service: Any, actor: dict[str, Any], *, lookup_debit: b
     return _settle(service, actor, previous, later, lookup_debit=lookup_debit)
 
 
-def settle_interrupted_review(service: Any, actor: dict[str, Any], packet: dict[str, Any], *,
-                              restarted: bool = True) -> bool:
-    previous = (next(service.store.previous_reply_turns(actor["session_id"], errors_only=True, limit=1), None)
-                if restarted else service.store.previous_reply_turn(actor["session_id"]))
-    if not restarted and (not previous or not _failure(previous)):
+def settle_interrupted_review(service: Any, actor: dict[str, Any], packet: dict[str, Any]) -> bool:
+    # Both readers stop at the journal tip. Core checks the actual Turn error.
+    sid = actor["session_id"]
+    previous = service.store.previous_reply_turn(sid)
+    if previous is None:
+        previous = next(service.store.previous_reply_turns(sid, errors_only=True, limit=1), None)
+    elif not _failure(previous):
         return False
     if not previous or (previous.get("loopx_request") or {}).get("actor") != actor:
         return False
