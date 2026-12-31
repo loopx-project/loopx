@@ -269,14 +269,15 @@ export async function previewTaskHandoff(token: string, source: ManagedSource, t
   const data = await call<ClaimRead & { target_agent_id: string; review_id?: string }>(token, path, undefined, signal, null);
   checkSource(data, source);
   const { preview } = data;
-  const idleReview = preview?.next_action === 'review_transfer' && preview.note_state === 'current'
-    && preview.source_session_matches === true;
+  const outputs = preview?.recorded_outputs;
+  const idleReview = preview?.note_state === 'current' && preview.source_session_matches === true
+    && (preview.next_action === 'review_transfer'
+      || (preview.next_action === 'restore_inputs' && outputs?.ready === false && outputs.count > 0));
   if (data.target_agent_id !== target || data.provider_revision !== fields.provider_revision
     || preview?.todo_id !== todoId || preview.can_adopt !== false || preview.execution_authority?.allowed !== false
     || (!idleReview && preview.next_action !== 'inspect_with_proof' && preview.next_action !== 'resolve_execution')
     || (preview.note_state === 'current' ? typeof preview.source_session_matches !== 'boolean'
       : preview.source_session_matches !== null)) throw new Error('Unverified task preview');
-  const outputs = preview.recorded_outputs;
   const id = data.review_id;
   if (outputs && (preview.note_state !== 'current' || !preview.source_session_matches ||
       typeof outputs.ready !== 'boolean' || !Number.isSafeInteger(outputs.count) || outputs.count < 0)) {

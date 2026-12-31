@@ -261,11 +261,13 @@ def test_handoff_requires_the_selected_claim_receiver_and_reviewed_source(tmp_pa
         report.unlink()
         incomplete = request(picked)
         assert "review_id" not in incomplete
-        assert incomplete["preview"]["next_action"] == "resolve_execution"
+        assert incomplete["preview"]["next_action"] == "restore_inputs"
+        assert incomplete["preview"]["execution_authority"]["allowed"] is False
         assert incomplete["preview"]["recorded_outputs"] == {"count": 1, "ready": False}
         request(picked, confirm, expected=409)
         report.write_text("First check")
         assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=goal["id"]) == prepared
+        assert request(picked)["review_id"] == confirm["review_id"]
         sent = request(picked, confirm)
         assert sent["claimed_by"] == "agent-b" and sent["review_id"] == confirm["review_id"]
         assert not any(field in json.dumps(sent) for field in ("idempotency_key", detail["note"], report.name))
