@@ -78,7 +78,8 @@ def public_chat_turn(turn: dict[str, Any] | None) -> dict[str, Any] | None:
     reserved = scheduled_task_completion_request(turn) is not None
     return {
         k: v for k, v in turn.items()
-        if k not in ("_acceptance", "_automatic_continuation", "_managed_wake_id") and (k != "response" or not reserved)
+        if k not in ("_acceptance", "_automatic_continuation", "_managed_wake_id", "_managed_source_thread_id")
+        and (k != "response" or not reserved)
     }
 
 

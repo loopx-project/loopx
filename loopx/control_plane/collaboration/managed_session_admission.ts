@@ -657,8 +657,8 @@ function quotaRecoveryAttempt(
   if (restartRecovery) {
     // Stop is durable before Chat changes status. Even server_restarted can mask it.
     if (!sameRequest || !validTarget || prior.interrupt_requested !== false
-        || (prior.source_thread_id !== undefined && (typeof prior.source_thread_id !== "string"
-            || !prior.source_thread_id || prior.source_thread_id !== session.upstream_thread_id))) {
+        || [prior.accepted_thread_id, prior.source_thread_id].some(thread =>
+          thread !== undefined && (typeof thread !== "string" || !thread || thread !== session.upstream_thread_id))) {
       return {retry_allowed: false};
     }
     const inspection = jsonObject(basis.inspection);
