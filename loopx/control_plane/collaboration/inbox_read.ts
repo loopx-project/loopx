@@ -42,7 +42,7 @@ const ATTENTION_GUIDANCE = " Reconcile open_request_summaries together with item
   "Use the existing scoped request status for sent requests and follow next_cursor to reach their summaries. " +
   "An unavailable_count above zero requires receipt recovery.";
 type InboxSource = Readonly<{root: string; goal: string; agent: string; scope: JsonObject; exact: boolean;
-  recipient?: JsonObject; originalChatRoute?: JsonObject;
+  recipient?: JsonObject; originalChatRoute?: JsonObject; privateWorkAnswer?: boolean;
   turnStartCandidates?: {incoming: string[]; outgoing: string[]; returning: string[]}}>;
 type ReturnDelivery = Readonly<{key: string; request: JsonObject; reply: JsonObject}>;
 type PeerReturnPage = Readonly<{scope: string; afterOperation: string; afterResult: string}>;
@@ -616,7 +616,8 @@ async function collectReturns(source: InboxSource, page: PeerReturnPage | null =
         if (conversation) verifyOriginalConversationReturnRoute({entry: row, route});
         if (!(conversation || lifecycle(source, "peer_return_observe", row, route))
             || returnConsumption(source.root, key, row, reply, source.agent)) continue;
-        items.push({request_id: row.request_id, ...(key !== "conclusion" ? {result_key: key} : {}),
+        // A managed disposition must echo the exact key, including the first reply.
+        items.push({request_id: row.request_id, ...(source.privateWorkAnswer || key !== "conclusion" ? {result_key: key} : {}),
           ...(conversation ? {recipient: row.recipient} : {agent_id: row.agent_id}), parent_request_id: row.parent_request_id ?? null,
           brief: inspected.request_brief ?? row.brief,
           ...(Object.hasOwn(inspected, "request_revision") ? {request_revision: inspected.request_revision,
@@ -1157,6 +1158,8 @@ function inboxSource(root: string, params: JsonObject): InboxSource {
   if (scope.profile_id !== null && scope.profile_id !== "source_session_v1" && !conversation) fail("unsupported collaboration profile");
   return {root, goal: conversation ? "" : requireNonEmptyString(params.goal_id, "Goal"),
     agent: conversation ? "" : requireNonEmptyString(params.agent_id, "Agent"), scope, exact: conversation || scope.profile_id === "source_session_v1",
+    privateWorkAnswer: !conversation && params.operation === "receiver_read" && params.turn_instance_id != null
+      && params.private_work_answer === true,
     ...(conversation ? {recipient: normalizeOriginalConversationRecipient(scope.recipient)} : {})};
 }
 

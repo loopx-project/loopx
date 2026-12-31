@@ -41,6 +41,8 @@ function messageVersion(section: string, row: JsonObject): string | null {
     if (typeof row.text !== "string" || !row.text.trim()
         || row.result_key != null && (typeof row.result_key !== "string" || !row.result_key)
         || read_token !== undefined && (typeof read_token !== "string" || !BARE_SHA256_PATTERN.test(read_token))) return null;
+    // A private work answer spells out the initial key omitted by previews.
+    if (content.result_key === "conclusion") delete content.result_key;
     return canonicalAuthoritySha256([section, content]);
   }
   return canonicalAuthoritySha256([section, row]);
