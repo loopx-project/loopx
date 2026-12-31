@@ -664,13 +664,13 @@ function quotaRecoveryAttempt(
     ? request.todo_id === null
     : typeof request.todo_id === "string" && !!request.todo_id;
   if (restartRecovery) {
-    // Stop is durable before Chat changes status. Even server_restarted can mask it.
-    if (!sameRequest || !validTarget || prior.interrupt_requested !== false) {
+    // Neither a missing nor an earlier journal can clear a recorded Stop or upstream launch.
+    if (!sameRequest || !validTarget || prior.interrupt_requested !== false || prior.upstream_turn_id !== null) {
       return {retry_allowed: false};
     }
     const inspection = jsonObject(basis.inspection);
     // A worker can finish externally after Chat restarts. Respect the original Turn decision.
-    const restartable = basis.journal === "absent" ? basis.inspection == null && prior.upstream_turn_id === null : (
+    const restartable = basis.journal === "absent" ? basis.inspection == null : (
       basis.journal === "present" && matchesTurnJournal(inspection)
       && unstartedHost(inspection)
       && isDeepStrictEqual(inspection.effects, [])

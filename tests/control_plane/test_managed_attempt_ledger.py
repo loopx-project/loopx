@@ -195,10 +195,10 @@ const restartPrior = {{
   status: "failed",
   loopx_request: request,
   delta_count: 0,
-  upstream_turn_id: "up-1",
+  upstream_turn_id: null,
   created_at: "2026-12-25T06:22:43.000000Z",
   started_at: "2026-12-25T06:22:43.100000Z",
-  first_event_at: "2026-12-25T06:22:43.200000Z",
+  first_event_at: null,
   completed_at: "2026-12-25T08:17:58.000000Z",
   error_code: "server_restarted",
   interrupt_requested: false,
@@ -248,7 +248,11 @@ const unresolved = {{
   recovery_decision: {{...unstartedInspection.recovery_decision, action: "blocked",
     can_continue: false, reinvoke_host: false, reason: "host_outcome_unknown"}},
 }};
+const launched = {{...restartPrior, upstream_turn_id: "up-1", first_event_at: restartPrior.started_at}};
 const unsafeRestarts = [
+  // Chat saw an upstream launch after the last recoverable journal snapshot.
+  {{prior: launched}},
+  {{prior: launched, journal: "absent", inspection: null}},
   {{inspection: unresolved}},
   {{inspection: {{...unstartedInspection, recovery_decision: unresolved.recovery_decision}}}},
   {{inspection: {{...unstartedInspection, recorded_effects: unresolved.recorded_effects}}}},
@@ -394,7 +398,7 @@ console.log(JSON.stringify({{
     assert out["restartEarly"]["retry_allowed"] is False
     assert out["restartEarly"]["reason"] == "server_restarted"
     assert isinstance(out["restartEarly"].get("next_eligible_at_ms"), int)
-    assert out["unsafeRestarts"] == [{"retry_allowed": False}] * 10
+    assert out["unsafeRestarts"] == [{"retry_allowed": False}] * 12
     assert out["prehostReady"] == {"retry_allowed": True, "retry_operation": f"advancement.{digest}.progress.87.precommit-retry"}
     assert out["prehostRejectsQuota"] == {"retry_allowed": False}
     assert out["noSpendCommittedOk"] == {}
