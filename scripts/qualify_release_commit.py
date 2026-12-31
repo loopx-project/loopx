@@ -515,28 +515,32 @@ def _junit_report(
     try:
         raw = path.read_bytes()
         root = ET.fromstring(raw)
-        suites = [root] if root.tag == "testsuite" else root.findall(".//testsuite")
         cases: list[tuple[str, str, bool]] = []
         passed = failed = skipped = 0
-        for suite in suites:
+        # Include the root and its descendants regardless of the optional wrapper.
+        for suite in root.iter("testsuite"):
             tests, failures, errors, skips = (
                 int(suite.attrib[key]) for key in ("tests", "failures", "errors", "skipped")
             )
             records = suite.findall("testcase")
-            # Check pytest's totals against the same case records on fresh runs and resume.
-            if (
-                tests < failures + errors + skips
-                or tests != len(records)
-                or failures != len(suite.findall("testcase/failure"))
-                or errors != len(suite.findall("testcase/error"))
-                or skips != len(suite.findall("testcase/skipped"))
-            ):
+            if tests < failures + errors + skips or tests != len(records):
                 return None
-            # Keep duplicates and skip outcomes, ignoring report order and timings.
-            cases.extend(
-                (case.get("classname", ""), case.get("name", ""), case.find("skipped") is not None)
-                for case in records
-            )
+            # Count direct outcome elements while collecting case identities.
+            # Keep duplicate names and skip outcomes, ignoring order and timings.
+            seen_failures = seen_errors = seen_skips = 0
+            for case in records:
+                is_skipped = False
+                for child in case:
+                    if child.tag == "failure":
+                        seen_failures += 1
+                    elif child.tag == "error":
+                        seen_errors += 1
+                    elif child.tag == "skipped":
+                        seen_skips += 1
+                        is_skipped = True
+                cases.append((case.get("classname", ""), case.get("name", ""), is_skipped))
+            if (seen_failures, seen_errors, seen_skips) != (failures, errors, skips):
+                return None
             passed += tests - failures - errors - skips
             failed += failures + errors
             skipped += skips
