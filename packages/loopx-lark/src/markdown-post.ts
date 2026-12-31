@@ -164,6 +164,7 @@ function mapProse(lines: string[], rewrite: (line: string) => string): string {
 
 /** Repair paired strong spans at Feishu post renderer punctuation boundaries. */
 export function normalizeLarkMarkdownEmphasis(text: string): string {
+  if (!text.includes("**")) return text;
   return mapProse(splitLinesKeepEnds(text), normalizeStrongLine);
 }
 
@@ -757,8 +758,11 @@ export function splitLarkMarkdownPosts(
       }
     }
     if (current) pieces.push(current);
-    if (pieces.length === total) break;
+    // Only the decimal width of the two counters affects the JSON byte budget.
+    // Keep the actual count for the final labels even when no repacking is needed.
+    const previousWidth = String(total).length;
     total = pieces.length;
+    if (String(total).length === previousWidth) break;
   }
   const parts = pieces.map((part, idx) => `（${idx + 1}/${total}）\n\n${part}`);
   if (parts.some((part) => bytes(part) > maxBytes)) {
