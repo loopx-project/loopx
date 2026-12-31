@@ -483,7 +483,12 @@ CORE_DOMAIN_PROFILES: tuple[Mapping[str, object], ...] = (
         "quality_risk": "high",
         "purpose": "Check local state writes, refresh-state, and todo write paths before touching writer internals.",
         "catalog_families": ["State And Boundary", "Planning Governance", "Human Decision"],
-        "trigger_hints": ("state write", "refresh-state", "todo write", "idempotency", "revision", "lease"),
+        "trigger_hints": (
+            "state write", "refresh-state", "todo write", "idempotency", "revision", "lease",
+            # These release paths also cover session handoff and stale task leases.
+            "loopx/capabilities/native_chat/turn_release.py",
+            "tests/control_plane/test_verify_tree_release_invariants.py",
+        ),
         "checks": [
             {
                 "command": "python3 examples/control_plane/task-lease-runtime-smoke.py",
