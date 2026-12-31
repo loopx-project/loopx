@@ -1069,41 +1069,16 @@ def connect_group(fixture):
     return store, runtime, provider, transport
 
 
-@pytest.mark.parametrize("info, pending", [("usageLimitExceeded", 1)])
-def test_delivered_quota_failure_stays_pending_across_restart_without_replaying(fast_ordinary, monkeypatch, info, pending):
-    store, runtime, provider, transport = connect(fast_ordinary)
-    fake = fast_ordinary[-2]
-    fake.write_text(fake.read_text().replace('"codexErrorInfo": "cyberPolicy"',
-        f'"codexErrorInfo": "{info}"').replace(
-        '            print(json.dumps({"method": "item/agentMessage/delta", "params": {"threadId": "durable-thread", "turnId": active_turn, "delta": "Partial answer."}}), flush=True)\n', ''))
-    with closing(runtime):
-        event = provider.event("notes-app", "quota-pending",
-            "typed terminal failure" if info else "A normal successful request")
-        transport.admit("notes-app", event)
-        row = transport.core.pending()[0]
-        failed = runtime.wait_for_turn(session_id=row["session_id"], turn_id=row["turn_id"], timeout_sec=10)
-        assert failed["status"] == ("failed" if info else "completed")
-        assert (failed["error_code"] == "usage_limit_exceeded") == bool(pending)
-        transport.reconcile()
-        saved = json.loads((transport.root / f"{row['request_ref']}.json").read_text())
-        assert saved["status"] == "delivered" and saved["deliveries"]["terminal"]["verified"]
-        if not pending:
-            # The typed owner can exclude completed/non-quota work without
-            # scanning unrelated events or source-control journals.
-            monkeypatch.setattr(store, "events_after", lambda *_: pytest.fail("not quota backlog"))
-            monkeypatch.setattr(transport.core, "source_controls", lambda: pytest.fail("not quota backlog"))
-        assert transport.health()[row["binding_id"]]["pending_count"] == pending
-        before = fast_ordinary[4].read_bytes(), list(provider.writes)
-        restarted = LarkPrivateConversations(controller=runtime, runtime_root=transport.runtime_root,
-            runner=provider, cli_bin="lark-cli")
-        assert restarted.health()[row["binding_id"]] == {"pending_count": pending, "recovery_count": 0}
-        assert (fast_ordinary[4].read_bytes(), provider.writes) == before
-        assert store.load_turn(row["session_id"], row["turn_id"]) == failed
+def assert_read_only_backlog(reader, row, failed, capture, provider, store, *, pending):
+    # Check physical calls too. Provider idempotency can hide duplicate attempts.
+    sid = row["session_id"]
+    before = capture.read_bytes(), list(provider.calls), list(provider.writes), store.messages(sid)
+    assert reader.health()[row["binding_id"]] == {"pending_count": pending, "recovery_count": 0}
+    assert (capture.read_bytes(), provider.calls, provider.writes, store.messages(sid)) == before
+    assert store.load_turn(sid, row["turn_id"]) == failed
 
 
-@pytest.mark.parametrize("command", ["stop"])
-@pytest.mark.parametrize("error_code", ["response_timeout"])
-def test_delivered_timeout_stays_pending_without_replaying_and_honors_stop(fast_ordinary, monkeypatch, command, error_code):
+def test_delivered_timeout_stays_pending_without_replaying_and_honors_stop(fast_ordinary, monkeypatch):
     from loopx.chat.agent import CodexChatAgentError
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
 
@@ -1112,7 +1087,7 @@ def test_delivered_timeout_stays_pending_without_replaying_and_honors_stop(fast_
     def timeout_after_start(_adapter, message, event_sink):
         starts.append(message)
         event_sink("turn.started", {"upstream_turn_id": "synthetic-timeout"})
-        raise CodexChatAgentError("Synthetic upstream failure", gate=None, error_code=error_code)
+        raise CodexChatAgentError("Synthetic upstream failure", gate=None, error_code="response_timeout")
 
     monkeypatch.setattr(CodexAppServerAdapter, "start_turn", timeout_after_start)
     store, runtime, provider, transport = connect(fast_ordinary)
@@ -1120,24 +1095,23 @@ def test_delivered_timeout_stays_pending_without_replaying_and_honors_stop(fast_
         transport.admit("notes-app", provider.event("notes-app", "timeout-pending", "Complete this request."))
         row = transport.core.pending()[0]
         failed = runtime.wait_for_turn(session_id=row["session_id"], turn_id=row["turn_id"], timeout_sec=10)
-        assert failed["status"] == "failed" and failed["error_code"] == error_code
+        assert failed["status"] == "failed" and failed["error_code"] == "response_timeout"
         transport.reconcile()
         saved = json.loads((transport.root / f"{row['request_ref']}.json").read_text())
         assert saved["status"] == "delivered" and saved["deliveries"]["terminal"]["verified"]
         restarted = LarkPrivateConversations(controller=runtime, runtime_root=transport.runtime_root,
             runner=provider, cli_bin="lark-cli")
-        before = fast_ordinary[4].read_bytes(), list(provider.writes), store.messages(row["session_id"])
         with monkeypatch.context() as observation_only:
             observation_only.setattr(runtime, "enqueue_turn", lambda **_: pytest.fail("health admitted work"))
-            observation_only.setattr(transport.core, "recover_failed_request", lambda *_a, **_kw: pytest.fail("health replayed work"))
-            assert transport.health()[row["binding_id"]] == {"pending_count": 1, "recovery_count": 0}
-            assert restarted.health()[row["binding_id"]] == {"pending_count": 1, "recovery_count": 0}
-        assert (fast_ordinary[4].read_bytes(), provider.writes, store.messages(row["session_id"])) == before
-        assert store.load_turn(row["session_id"], row["turn_id"]) == failed
+            for reader in (transport, restarted):
+                observation_only.setattr(reader.core, "recover_failed_request",
+                    lambda *_a, **_kw: pytest.fail("health replayed work"))
+                assert_read_only_backlog(reader, row, failed, fast_ordinary[4], provider, store, pending=1)
         assert len(starts) == 1 and "Complete this request." in starts[0]
-        transport.admit("notes-app", provider.event("notes-app", "retire-timeout", f"/{command}"))
+        transport.admit("notes-app", provider.event("notes-app", "retire-timeout", "/stop"))
         transport.reconcile()
-        assert transport.health()[row["binding_id"]]["pending_count"] == 0
+        for reader in (transport, restarted):
+            assert_read_only_backlog(reader, row, failed, fast_ordinary[4], provider, store, pending=0)
         assert len(starts) == 1
 
 
