@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 
 from ...extensions.background_runtime import HostedWorker
 
+from ..issue_fix.github_public import read_public_repository_delivery as _public_repository_read
 from . import _root, _read, _write, _hash, authority, target_authority
 from .tracking import _entry, _now
 from ...file_lock import (
@@ -212,31 +213,6 @@ def _check_private_return(root, route, row):
     grant = source_context_target_authority(root, session, turn, target)
     if grant.get("source_id") != row["source_id"] or target not in grant.get("targets", []):
         raise ValueError("original requester no longer authorizes this recipient")
-
-
-def _public_repository_read(lookup):
-    """Bounded, anonymous GitHub observation. Never follow redirects or send local credentials."""
-    from http.client import HTTPException, HTTPSConnection
-
-    repo, pr = lookup["repository"], lookup.get("pr")
-    suffix = f"pulls/{pr}" if pr is not None else "commits/main"
-    connection = HTTPSConnection("api.github.com", timeout=5)
-    try:
-        connection.request("GET", f"/repos/{repo}/{suffix}", headers={"User-Agent": "LoopX"})
-        response = connection.getresponse()
-        if response.status != 200:
-            return None
-        data = json.loads(response.read(2**20))
-        if not isinstance(data, dict):
-            return None
-        if pr is None:
-            return {"url": data.get("html_url"), "head": data.get("sha"), "ref": "main"}
-        return {"url": data.get("html_url"), "head": data["head"]["sha"], "ref": data["base"]["ref"],
-                "pr": data["number"], "state": data["state"], "draft": data["draft"], "merged": data["merged"]}
-    except (OSError, HTTPException, ValueError, KeyError, TypeError):
-        return None
-    finally:
-        connection.close()
 
 
 def report(
