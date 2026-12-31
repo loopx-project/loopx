@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 
 from ...control_plane.effect_program import SettlementIdentity
 from ...control_plane.runtime.effect_client_errors import (
+    EffectRuntimeLockTimeout,
     EffectRuntimeResponseAmbiguous,
     EffectRuntimeTransientIOError,
 )
@@ -580,7 +581,7 @@ def append_native_result(
     """Confirm a lost acknowledgement without submitting another result or rerunning the Turn."""
     try:
         store.append_event(session_id, turn_id, kind="native_loopx.result", payload=dict(result))
-    except (OSError, EffectRuntimeResponseAmbiguous):
+    except (OSError, EffectRuntimeLockTimeout, EffectRuntimeResponseAmbiguous):
         if result.get("ok") is not True or result.get("status") != "committed":
             raise
         # The store drains any pending batch using its original append IDs.
