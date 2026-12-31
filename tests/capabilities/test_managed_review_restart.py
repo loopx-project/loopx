@@ -221,30 +221,6 @@ def test_interrupted_review_finishes_original_write_once(steward, tmp_path, monk
     assert _reviewed_work(runtime, actor, turn) == {retained.removeprefix("retain:")}
 
 
-def _lose_review_debit_reply(service, actor, monkeypatch, *, committed):
-    from loopx.capabilities.native_chat import managed_progress as progress
-    from loopx.control_plane.quota import spend_commit
-
-    commit = spend_commit.effect_runtime_result
-    attempts = []
-
-    def lose_reply(method, request, **kwargs):
-        if method != "quota.spend.commit" or request.get("execute") is not True:
-            return commit(method, request, **kwargs)
-        if request.get("operation") == "verify_committed":
-            raise OSError("readback temporarily unavailable")
-        attempts.append(method)
-        if committed:
-            commit(method, request, **kwargs)
-        raise EffectRuntimeResponseAmbiguous(method, timeout=10)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(spend_commit, "effect_runtime_result", lose_reply)
-        with pytest.raises(ValueError, match="no confirmed receipt"):
-            progress.settle_idle_progress(service, actor)
-    assert attempts == ["quota.spend.commit"]
-
-
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("spend_lock,interruption", [
     (True, None), (False, None), (False, "scheduler"), (False, "lost-receipt"), (False, "unconfirmed"),
@@ -308,7 +284,9 @@ def test_review_write_lock_then_debit_conflict_preserves_both_failures(
 
         _interrupt_scheduler(service, actor, monkeypatch)
     elif interruption:
-        _lose_review_debit_reply(service, actor, monkeypatch, committed=interruption == "lost-receipt")
+        from test_managed_progress_recovery import _lose_debit_reply
+
+        _lose_debit_reply(service, actor, monkeypatch, committed=interruption == "lost-receipt")
         if interruption == "unconfirmed":
             assert not progress.settle_idle_progress(service, actor)
             pending = progress._settlement_facts(service, turn, original, root)
