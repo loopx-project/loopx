@@ -582,8 +582,7 @@ def append_native_result(
     try:
         store.append_event(session_id, turn_id, kind="native_loopx.result", payload=dict(result))
     except (OSError, EffectRuntimeLockTimeout, EffectRuntimeResponseAmbiguous):
-        if result.get("ok") is not True or result.get("status") != "committed":
-            raise
+        # Confirm event delivery only. A failed result must remain available for recovery.
         # The store drains any pending batch using its original append IDs.
         events = store.events_after(session_id, turn_id, None)
         recorded = [row.get("payload") for row in events if row.get("kind") == "native_loopx.result"]
