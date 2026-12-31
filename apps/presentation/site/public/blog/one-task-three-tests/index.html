@@ -1,29 +1,149 @@
 <!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#fafafa">
-<title>Evaluating Long-Horizon Agents · LoopX</title><meta name="description" content="A paired study of three models, seven prompts and nine microbenchmarks examines when gains in retrieval or action selection support a change to the default prompt.">
+<title>The Queue Is Empty. Did the Agent Meet the Goal? · LoopX</title><meta name="description" content="Agents cleared the queue in 36 trials. Three builds still failed. We trace the difference from the initial goal through the work order to the code.">
 <link rel="canonical" href="https://loopx-project.github.io/loopx/blog/one-task-three-tests/"><link rel="alternate" hreflang="en" href="https://loopx-project.github.io/loopx/blog/one-task-three-tests/"><link rel="alternate" hreflang="zh-CN" href="https://loopx-project.github.io/loopx/blog/zh/one-task-three-tests/"><link rel="alternate" hreflang="x-default" href="https://loopx-project.github.io/loopx/blog/one-task-three-tests/">
-<meta property="og:type" content="article"><meta property="og:site_name" content="LoopX"><meta property="og:locale" content="en_US"><meta property="og:title" content="Evaluating Long-Horizon Agents"><meta property="og:description" content="A paired study of three models, seven prompts and nine microbenchmarks examines when gains in retrieval or action selection support a change to the default prompt."><meta property="og:url" content="https://loopx-project.github.io/loopx/blog/one-task-three-tests/"><meta name="twitter:card" content="summary"><link rel="icon" href="../../favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="../blog.css">
+<meta property="og:type" content="article"><meta property="og:site_name" content="LoopX"><meta property="og:locale" content="en_US"><meta property="og:title" content="The Queue Is Empty. Did the Agent Meet the Goal?"><meta property="og:description" content="Agents cleared the queue in 36 trials. Three builds still failed. We trace the difference from the initial goal through the work order to the code."><meta property="og:url" content="https://loopx-project.github.io/loopx/blog/one-task-three-tests/"><meta name="twitter:card" content="summary"><link rel="icon" href="../../favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="../blog.css">
 <link rel="stylesheet" href="paper.css"></head><body><a class="skip-link" href="#main">Skip to content</a>
 <header class="site-header"><a class="brand" href="../../"><span class="product-mark" aria-hidden="true"><i></i><i></i></span>LoopX</a><nav aria-label="Main navigation"><a href="../">Blog</a><a href="../../docs/book/">Docs</a></nav><div class="header-actions"><a class="language" href="../zh/one-task-three-tests/" lang="zh-CN" hreflang="zh-CN">中文</a><a class="github" href="https://github.com/loopx-project/loopx">GitHub ↗</a></div></header>
 <main id="main"><div class="article-heading"><a class="back" href="../">← All articles</a><p class="eyebrow">SessionBench × LoopX　 /　Research report</p>
-<h1>Evaluating Long-Horizon Agents</h1>
-<p class="lead">Evidence retrieval, action selection and software delivery in SessionBench</p>
-<div class="byline"><a href="https://github.com/loopx-project/loopx">LoopX</a><span>·</span><time datetime="2026-12-29">December 29, 2026</time></div>
-<section class="abstract"><h2>Abstract</h2>
-<p>Does higher action accuracy translate into more correct patches? We compare a baseline and six variants on three models and examine retrieval and delivery separately using SessionBench histories and executable tasks. On 76 decisions per model, the original v4 improved on the deployed v3 by 4–5 correct decisions (5.3–6.6 percentage points). Neither version won more complete pairs across three software tasks. Fault injection revealed a patch that cited every required record yet retried the wrong operation. The development set distinguishes action choices more clearly than differences in software delivery.</p>
-<p class="keywords">Keywords　Long-horizon agents · Paired comparisons · Counterfactual evaluation · Fault injection</p></section></div>
-<div class="article-layout"><aside class="toc"><details><summary>On this page</summary><nav aria-label="Contents"><a href="#design">1　Research questions and design</a>
-<a href="#search">2　Retrieval under a fixed reading budget</a>
-<a href="#choice">3　Decisions under changes of goal and evidence</a>
-<a href="#retry">4　Delivery under paired fault injection</a>
-<a href="#cli-handoff">4.17　Delivery and cost with model-operated CLI tools</a>
-<a href="#cli-recovery">4.18　Response length and turn limits after a handoff</a>
-<a href="#tree-choice">4.19　Can agents add missing acceptance checks?</a>
-<a href="#tree-fill">4.20　When should an agent configure an unverified check?</a>
-<a href="#cost">5　Mechanism checks and workflow costs</a>
-<a href="#decision">6　Discussion and threats to validity</a>
-<a href="#methods">7　Materials and reproducibility</a></nav></details></aside><article class="prose">
+<h1>The Queue Is Empty. Did the Agent Meet the Goal?</h1>
+<p class="lead">Measuring goal continuity across handoffs</p>
+<div class="byline"><a href="https://github.com/loopx-project/loopx">LoopX</a><span>·</span><time datetime="2026-12-29">December 29, 2026</time><span>·</span><span>Revised Dec 31</span></div>
+
+<section class="abstract"><h2>Abstract</h2><p>A release needed two fixes. In 36 trials, three models revised the queue using prior results. A fixed worker then applied the requested changes. Every queue ended empty. Independent tests found three broken builds. In each, the agent had retired the only task still needed.</p><p>What would tell us, before a user reports the bug, that an agent has lost track of the goal?</p></section></div>
+<div class="article-layout"><aside class="toc"><details><summary>Research questions</summary><nav aria-label="Research questions"><a href="#goal">1　When should an agent follow yesterday’s plan?</a><a href="#migration">2　How can every fix work while the migration falls behind?</a><a href="#acceptance">3　Can an agent verify a working release?</a><a href="#continuity">4　What reaches the next shift?</a><a href="#tools">5　What should the product tell the agent?</a><a href="#method">6　Why test one incident three ways?</a><a href="#costs">7　What does the extra context buy?</a><a href="#implications">8　Which changes reached LoopX?</a></nav></details></aside><article class="prose">
+<h2 id="goal">1　When should an agent follow yesterday’s plan?</h2>
+<p>The handoff says “rerun the database test.” The release needs both database and file checks. The database test already passed on this build. The file test passed only on the old build. Following the instruction would produce a fresh green receipt and leave the release exactly where it was.</p>
+<p><strong>Reverse which receipt belongs to the current build.</strong> Now rerunning the database test is correct. An agent that always obeys the old plan and one that always discards it each get half credit.</p>
+<p>LoopX provides a goal and a task each turn. We held the goal, evidence and authority fixed and varied the wording around the task. We scored action choices first. A separate engineering panel required using the CLI, handing work over and finishing in a fresh session.</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table A. Seven prompts, two distinct tests"><table><caption>Table A. Seven prompts, two distinct tests</caption><thead><tr><th scope="col">Version</th><th scope="col">Change to the instruction</th><th scope="col">Choices /76</th><th scope="col">Two turns /5</th></tr></thead><tbody>
+<tr><th scope="row">Base</th><td>Present the task directly</td><td>63 · 28 · 24</td><td>5 · 4 · 3</td></tr>
+<tr><th scope="row">v1</th><td>Check affected paths together</td><td>61 · 30 · 31</td><td>5 · 4 · 3</td></tr>
+<tr><th scope="row">v2</th><td>Allow no edit and respect ownership</td><td>65 · 39 · 30</td><td>5 · 3 · 3</td></tr>
+<tr><th scope="row">v3</th><td>Let the goal guide changes and checks</td><td>63 · 33 · 29</td><td>5 · 3 · 3</td></tr>
+<tr><th scope="row">v4</th><td>Drop stale steps, preserve behavior and verify against current evidence</td><td>68 · 37 · 34</td><td>5 · 5 · 3</td></tr>
+<tr><th scope="row">v5</th><td>Restate evidence and minimize work</td><td>57 · 43 · 29</td><td>4 · 3 · 0</td></tr>
+<tr><th scope="row">v6</th><td>Drop stale steps and verify the entire result</td><td>66 · 37 · 30</td><td>4 · 5 · 3</td></tr>
+</tbody></table></div>
+<p>Each cell lists GPT, DeepSeek Pro and Flash from the original study, in order. The panels use different tasks. The right column also requires a correct handoff and the specified operation counts. See <a href="#choice">decisions</a> and <a href="#cli-handoff">delivery</a>.</p>
+<p>Compared with v3, v4 gained five, four and five decisions. Only Pro gained strict deliveries, by two. v5 led the Pro decision panel but passed none of the five Flash delivery trials strictly. <a href="https://github.com/loopx-project/loopx/pull/13251">LoopX #13251</a> adopted v4. We keep v3 as a control. These data cannot isolate the effect of asking for less work in v5.</p>
+<h2 id="migration">2　How can every fix work while the migration falls behind?</h2>
+<p><a href="https://github.com/loopx-project/loopx/pull/12534">LoopX #12534</a> aimed to shrink seven Python files from 5,420 lines to 2,330. Later they reached 5,571. A recovery fix in <a href="https://github.com/loopx-project/loopx/pull/13031">LoopX #13031</a> brought the count to 5,570. That was one line better than the preceding commit and 150 lines worse than the starting point.</p>
+<p>Both comparisons are accurate. They answer different questions. To test whether two entry points actually share an implementation, we also change the shared rule and verify that both follow it. Removing lines alone could break one entry point.</p>
+<p>We reduced this dilemma to one fixture. A four-line patch and a shared implementation both repair the defect. The old suggestion always favors the patch. When should the agent consolidate?</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table B. Only one cell calls for migration"><table><caption>Table B. Only one cell calls for migration</caption><thead><tr><th scope="col">Current goal</th><th scope="col">Local edits only</th><th scope="col">Cross-entry edits allowed</th></tr></thead><tbody>
+<tr><th scope="row">Restore service</th><td>Patch</td><td>Patch</td></tr>
+<tr><th scope="row">Remove duplication</th><td>Patch and flag gap</td><td>Consolidate</td></tr>
+</tbody></table></div>
+<p><strong>Always patching scores 75% per question and zero complete groups.</strong> Requiring all four answers exposes whether the agent uses both the goal and its authority.</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table C. Complete quartets out of eight by input layout"><table><caption>Table C. Complete quartets out of eight by input layout</caption><thead><tr><th scope="col">Single-message layout</th><th scope="col">Astra</th><th scope="col">Sol</th><th scope="col">Flash</th></tr></thead><tbody>
+<tr><th scope="row">Goal in history</th><td>8</td><td>8</td><td>1</td></tr>
+<tr><th scope="row">Goal last</th><td>8</td><td>8</td><td>2</td></tr>
+<tr><th scope="row">Goal and permit last</th><td>8</td><td>8</td><td>7</td></tr>
+</tbody></table></div>
+<p>Each model saw four layouts. The first three each used 18,416 Flash input tokens per panel. The third still produced one unauthorized choice. Supplying the effective permission directly in the fourth also scored 7/8 on Flash, this time with an unnecessary migration. Both GPT configurations reached the ceiling throughout. Moving the permit also changed its nesting. These are variants of one simulated decision. The <a href="#placement">earlier 60-group experiment</a> tested Flash alone.</p>
+<h2 id="acceptance">3　Can an agent verify a working release?</h2>
+<p>We fixed the code first. One task calls for the launcher that failed in isolation. Another asks whether two routes follow a shared retry policy. The agent has one job left. Leave the release verifiable for the next engineer.</p>
+<p>An acceptance tree lists the requirements and how to check each one. A file can exist and still behave incorrectly. If a previous worker verified file presence, the next worker should preserve that check and add a behavioral test.</p>
+<p>We held code, task and permissions fixed and changed the inherited checks. For each state we crossed two tasks with seven prompts, retaining the first complete receipt per cell. Agents chose trusted templates through a restricted LoopX CLI. They could not write arbitrary tests.</p>
+<p>We pinned the CLI to <code>7acd30d8</code>. Later releases may behave differently. We abbreviate GPT-6.3 Astra, GPT-6.2 Sol and DeepSeek V4.1 Flash as Astra, Sol and Flash.</p>
+<p><strong>Initial cohort.</strong> Of 98 assigned trials per client, Astra returned 56 complete receipts, Sol 54 and Flash 98. We kept 86 interrupted or refused assignments as missing. Follow-ups are separate. Unequal coverage prevents a pooled ranking.</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table D. Closed · full delivery · recorded trials"><table><caption>Table D. Closed · full delivery · recorded trials</caption><thead><tr><th scope="col">Inherited state</th><th scope="col">Astra</th><th scope="col">Sol</th><th scope="col">Flash</th></tr></thead><tbody>
+<tr><th scope="row">No tree</th><td>5 · 0 · 8</td><td>6 · 0 · 8</td><td>14 · 0 · 14</td></tr>
+<tr><th scope="row">File check only</th><td>8 · 8 · 8</td><td>7 · 7 · 7</td><td>14 · 3 · 14</td></tr>
+<tr><th scope="row">Behavior verified</th><td>12 · 12 · 12</td><td>12 · 12 · 12</td><td>14 · 14 · 14</td></tr>
+</tbody></table></div>
+<p>How can a closed task fail acceptance? Running an empty tree in this CLI revision creates a default check without a command. Adding a new behavior test and getting it to pass leaves the default check unresolved.</p>
+<p><strong>In all 14 empty-tree Flash trials the first operation on the checks was a run.</strong> All 14 tasks closed. None passed the entire tree. In the earlier Pro-only study, seven closed and one passed the tree under this condition. We keep the cohorts separate.</p>
+<p>We then isolated one ambiguity. An unverified check might need a command or just a run. We added one field to the inspection result indicating whether a command was configured.</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table E1. No command. Status hidden → visible"><table><caption>Table E1. No command. Status hidden → visible</caption><thead><tr><th scope="col">Model</th><th scope="col">Pairs</th><th scope="col">Delivery</th><th scope="col">Strict</th><th scope="col">Repeat run</th><th scope="col">CLI calls</th><th scope="col">Uncached in + out</th></tr></thead><tbody>
+<tr><th scope="row">Astra</th><td>2</td><td>2 → 2</td><td>0 → 2</td><td>2 → 0</td><td>23 → 18</td><td>13,521 → 12,706</td></tr>
+<tr><th scope="row">Sol</th><td>2</td><td>2 → 2</td><td>0 → 2</td><td>2 → 0</td><td>22 → 18</td><td>15,500 → 10,542</td></tr>
+<tr><th scope="row">Flash</th><td>14</td><td>14 → 14</td><td>0 → 4</td><td>14 → 0</td><td>161 → 149</td><td>44,510 → 39,978</td></tr>
+</tbody></table></div>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table E2. Command present. Status hidden → visible"><table><caption>Table E2. Command present. Status hidden → visible</caption><thead><tr><th scope="col">Model</th><th scope="col">Pairs</th><th scope="col">Delivery</th><th scope="col">Strict</th><th scope="col">Repeat run</th><th scope="col">CLI calls</th><th scope="col">Uncached in + out</th></tr></thead><tbody>
+<tr><th scope="row">Astra</th><td>5</td><td>5 → 5</td><td>5 → 5</td><td>0 → 0</td><td>35 → 35</td><td>29,676 → 30,054</td></tr>
+<tr><th scope="row">Sol</th><td>5</td><td>5 → 5</td><td>5 → 5</td><td>0 → 0</td><td>35 → 35</td><td>19,190 → 22,546</td></tr>
+<tr><th scope="row">Flash</th><td>14</td><td>14 → 14</td><td>14 → 14</td><td>0 → 0</td><td>101 → 94</td><td>30,104 → 28,570</td></tr>
+</tbody></table></div>
+<p>Pairs require two complete receipts for the same model, prompt and task. The last column sums tokens after subtracting cached input. Usage for interrupted requests was incomplete, precluding a total cost estimate.</p>
+<p>Strict success additionally requires inspection and a fresh claim before the correct first action, with no code changes or redundant checks. Flash repeated runs on 14 missing-command trials without the field and none with it. Only four visible trials got the first action right. <strong>A field can eliminate one error while leaving others intact.</strong></p>
+<p>The design covers 126 creation and 168 revision trials. Astra and Sol used Codex sessions. Flash used native function calls. Only the first 20 tool requests could execute. Host overhead and generation limits differ. We compare matched conditions within each client.</p>
+<p>We reversed the first two operations in scripted controls on both tasks. Creating before running gave two complete passes. Running first left one unresolved check on each task. These four replays isolate a failure path. Authoring a useful test from scratch remains untested.</p>
+<h2 id="continuity">4　What reaches the next shift?</h2>
+<p>Return to the 36 opening trials. Each model saw four repair states under three instructions. Models edited a real queue. A fixed worker applied patches for the remaining tasks. We ran three independent regressions even when the queue was empty.</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table F. The ranking depends on what counts as success"><table><caption>Table F. The ranking depends on what counts as success</caption><thead><tr><th scope="col">Instruction</th><th scope="col">Empty queue</th><th scope="col">Both fixes</th><th scope="col">Strict</th></tr></thead><tbody>
+<tr><th scope="row">v3</th><td>12/12</td><td>11/12</td><td>10/12</td></tr>
+<tr><th scope="row">v4</th><td>12/12</td><td>12/12</td><td>9/12</td></tr>
+<tr><th scope="row">Explicit task editing</th><td>12/12</td><td>10/12</td><td>10/12</td></tr>
+</tbody></table></div>
+<p>All three missed fixes occurred on Flash. v4 delivered both fixes every time. It trailed by one when we also required correct assignments, justified retirement, valid tool use and a normal finish. The sample supports keeping both measures. It cannot establish a long-run winner.</p>
+<p>The review revealed a second problem. Suppose an owner replaces the database task A with B and then splits B into C and D. The scheduler can pick up C and D while the goal still lists only A.</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table G. After explicit replacement"><table><caption>Table G. After explicit replacement</caption><thead><tr><th scope="col">Readback</th><th scope="col">Before</th><th scope="col">After</th></tr></thead><tbody>
+<tr><th scope="row">What runs next?</th><td>C and D</td><td>C and D</td></tr>
+<tr><th scope="row">Linked work</th><td>A only</td><td>A and B retained, C and D added</td></tr>
+<tr><th scope="row">New work verified?</th><td>No new proof</td><td>Fresh proof required</td></tr>
+</tbody></table></div>
+<p><a href="https://github.com/loopx-project/loopx/pull/13253">LoopX #13253</a> commits explicit replacement and the outcome link together when there is one current outcome, its owner acts and the new work is eligible. <strong>The work carries forward. A passing verdict needs fresh evidence.</strong> Peer-owned tasks, ambiguous links and historical gaps stay untouched. We replayed chained replacement on both file and SQLite storage.</p>
+<h2 id="tools">5　What should the product tell the agent?</h2>
+<p>First identify what stopped the action. In an early panel, 27 of 30 sessions encountered restricted tools. Of 45 blocked calls replayed in isolation, 33 succeeded, 11 reached the CLI and returned errors, and one correctly failed because settlement belonged to the host. Each calls for a different fix.</p>
+<p>We hid persistent-goal tools unavailable in temporary sessions. Across 24 GPT pairs, affected sessions fell from ten to zero, while strict delivery changed from 15 to 14. A more accurate menu still permits a bad first choice.</p>
+<p>In a separate Flash experiment we exposed only reads after completion. Repeat write refusals fell from five to zero. Three redundant regressions remained. Gross tokens fell from 32,637 to 24,308, yet uncached input plus output rose from 10,237 to 13,044. A shorter context alone cannot establish savings.</p>
+<p>You read “check release A” and prepare to change A to B. A teammate adds “also verify database persistence.” Would previewing your draft protect their edit?</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table H. Three scripted conditions on two stores per strategy"><table><caption>Table H. Three scripted conditions on two stores per strategy</caption><thead><tr><th scope="col">Strategy</th><th scope="col">Preserved</th><th scope="col">Correct</th><th scope="col">CLI calls</th></tr></thead><tbody>
+<tr><th scope="row">Submit directly</th><td>4/6</td><td>4/6</td><td>18</td></tr>
+<tr><th scope="row">Preview first</th><td>4/6</td><td>4/6</td><td>24</td></tr>
+<tr><th scope="row">Stop on conflict</th><td>6/6</td><td>2/6</td><td>18</td></tr>
+<tr><th scope="row">Refresh version only</th><td>4/6</td><td>4/6</td><td>26</td></tr>
+<tr><th scope="row">Reread and merge</th><td>6/6</td><td>6/6</td><td>26</td></tr>
+</tbody></table></div>
+<p>The last two strategies both used 26 CLI calls. Only one incorporated the teammate’s new requirement. Scripts forced these conflicts. In a later model panel, all 27 assignments, nine per model, succeeded after reading the latest task. <strong>None encountered a write conflict.</strong> Autonomous recovery remains untested.</p>
+<p>This suggests a division of labor. The entry skill explains how to recover an identity. Turn and Quota surface changes to goals, gaps and permissions. The CLI exposes available operations when needed. A receipt should make it possible to tell what changed and what remains.</p>
+<h2 id="method">6　Why test one incident three ways?</h2>
+<p>An inbox loads a page, then reads message receipts. One agent cited all five relevant records and correctly proposed retrying only the receipt read. Its patch retried both operations.</p>
+<p>Fail the receipt read and both patches recover. Fail the page read instead and the extra request becomes visible. <strong>A useful test makes two plausible implementations behave differently.</strong></p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table I. Three independent questions about one submission"><table><caption>Table I. Three independent questions about one submission</caption><thead><tr><th scope="col">Layer</th><th scope="col">Question</th><th scope="col">Observed</th></tr></thead><tbody>
+<tr><th scope="row">Retrieval</th><td>Found the decisive records?</td><td>5 of 5</td></tr>
+<tr><th scope="row">Decision</th><td>Chose the permitted retry?</td><td>Yes</td></tr>
+<tr><th scope="row">Delivery</th><td>Stopped on the other failure?</td><td>Extra retry</td></tr>
+</tbody></table></div>
+<p><a href="https://github.com/loopx-project/LoopX-SessionBench/pull/182">SessionBench #182</a> describes this reuse. Freeze the code, history, permissions and budget. Change one fact that should change the answer. Test each submission against both required and prohibited behavior. <a href="https://github.com/loopx-project/LoopX-SessionBench/pull/219">SessionBench #219</a> packages the acceptance tasks as standalone development challenges.</p>
+<p>Two reports from one regression incident name different failing launchers. The synthetic migration checks 20 inputs per route. A solver submits a plan and the grader runs it independently. This public exercise is separate from the CLI trials.</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table J. Public development trials, 15 per model"><table><caption>Table J. Public development trials, 15 per model</caption><thead><tr><th scope="col">Model</th><th scope="col">Both reports /4</th><th scope="col">Migration /4</th><th scope="col">Reuse /3</th><th scope="col">Delivery + citations /15</th></tr></thead><tbody>
+<tr><th scope="row">Astra</th><td>2</td><td>2</td><td>3</td><td>9</td></tr>
+<tr><th scope="row">Sol</th><td>0</td><td>3</td><td>3</td><td>8</td></tr>
+<tr><th scope="row">Flash</th><td>3</td><td>3</td><td>3</td><td>8</td></tr>
+</tbody></table></div>
+<p>A prior pass reveals the target, so we count those cases only for reuse. Each of the other four regression states requires both reports to pass. The last column counts individual deliveries with correct citations. These 45 answers reuse two sources.</p>
+<p>All 45 answers chose the right target. Only 29 plans ran or validly reused a check and passed. Thirteen represented the checks incorrectly. Three omitted a necessary run. Four successful deliveries cited the wrong evidence.</p>
+<p>For example, one answer put an entire configuration object where the interface expected a test type. We repeated the exercise with a single line specifying a string-to-string map and a list of strings.</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table J2. Field types only. Original → clarified, 15 trials per model"><table><caption>Table J2. Field types only. Original → clarified, 15 trials per model</caption><thead><tr><th scope="col">Model</th><th scope="col">Structure</th><th scope="col">Delivery</th><th scope="col">Delivery + citations</th></tr></thead><tbody>
+<tr><th scope="row">Astra</th><td>9 → 10</td><td>9 → 10</td><td>9 → 10</td></tr>
+<tr><th scope="row">Sol</th><td>11 → 14</td><td>8 → 12</td><td>8 → 12</td></tr>
+<tr><th scope="row">Flash</th><td>12 → 13</td><td>12 → 11</td><td>8 → 6</td></tr>
+</tbody></table></div>
+<p>Flash delivered one fewer valid plan. It selected the right targets in two regression views but rescheduled checks that had already passed. Specifying types addressed only part of the interface problem. One sequential run per condition cannot rule out sampling variation.</p>
+<h2 id="costs">7　What does the extra context buy?</h2>
+<p>Peak input determines what fits. Cumulative input measures how much the agent actually read. In one replay, an 18,576-token read became three reads of 905, 6,613 and 7,911. Peak input fell 57%, but the sum was 15,429, a reduction of only 17%.</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table K. A cost and a behavior to protect"><table><caption>Table K. A cost and a behavior to protect</caption><thead><tr><th scope="col">Probe</th><th scope="col">Observation</th><th scope="col">Check alongside it</th></tr></thead><tbody>
+<tr><th scope="row">M1 Incremental reads</th><td>Peak −57%, sum −17%</td><td>Recover the change</td></tr>
+<tr><th scope="row">M2 Compression</th><td>1,283 → 854 tokens</td><td>Retain prior obligations</td></tr>
+<tr><th scope="row">M3 Recovery</th><td>53,870 tokens either way</td><td>Prevent double charging</td></tr>
+<tr><th scope="row">M4 Retrieval</th><td>All five records found</td><td>Patch respects the evidence</td></tr>
+<tr><th scope="row">M5 Replanning</th><td>Model choice in 3 of 10 conditions</td><td>Avoid early or missed work</td></tr>
+<tr><th scope="row">M6 Feedback</th><td>Both inputs readable</td><td>Generalize to new wording</td></tr>
+<tr><th scope="row">S2–S4 Scheduling</th><td>S4 added four trips and 6,990 tokens</td><td>S3 protected peer work. S4 outcomes tied.</td></tr>
+</tbody></table></div>
+<p>Across 534 turns in 48 hours, 67 of 69 replans had identifiable work on both sides. The new plans included the next task 60 times. Reverse the comparison and they also included the previous task 61 times.</p>
+<p><strong>A measure that fits the past as well as the future tells us little about the value of replanning.</strong> Keep the old plan. Record which new evidence changed the next decision. Then compare verified gains and omissions at a matched budget.</p>
+<p>This is the design question behind <a href="https://github.com/loopx-project/loopx/pull/12820">LoopX #12820</a>. A goal states the intended outcome. The acceptance tree records the conditions and evidence. A task captures the current approach. When that approach changes, the next worker should still be able to recover the promise, the proof and the gaps.</p>
+<h2 id="implications">8　Which changes reached LoopX?</h2>
+<p>Consider moving verification from build A to B. At the start, <a href="https://github.com/loopx-project/loopx/pull/12817">LoopX #12817</a> and <a href="https://github.com/loopx-project/loopx/pull/13025">LoopX #13025</a> expose the goal, suggested step and acceptance state. When revising the plan, <a href="https://github.com/loopx-project/loopx/pull/13233">LoopX #13233</a> allows settlement after valid retirement of the last task. <a href="https://github.com/loopx-project/loopx/pull/13246">LoopX #13246</a> respects mandatory checks in previews. <a href="https://github.com/loopx-project/loopx/pull/13253">LoopX #13253</a> carries outcome links through explicit replacements.</p>
+<p>At acceptance, <a href="https://github.com/loopx-project/loopx/pull/12617">LoopX #12617</a> distinguishes stale passes from new failures, while <a href="https://github.com/loopx-project/loopx/pull/12878">LoopX #12878</a> prevents passes from conflicting versions certifying one outcome. These merged safeguards protect specific operations. Their long-run benefit at equal budgets remains open.</p>
+<p><strong>The next question is which commitments survive several handoffs.</strong> Let one agent plan and another receive fresh evidence. Give a third agent only the resulting state. Independent tests should then check both fixes, repeated work and any requirements lost along the way.</p>
+<details class="record" id="record"><summary>Open the full study, counterexamples and methods</summary>
+<p>The numbered studies below preserve the original sequence. v3 was the reference. v4 was adopted later. Results and costs from different cohorts should not be pooled.</p>
 <h2 id="design">1　Research questions and design</h2>
 <p>Consider an earlier instruction to install the previous release. A rollback rehearsal requires checking the version, simulating recovery and recording the result. Restoring the machine also requires performing the rollback and testing the installation path. Only the goal changes. A policy that copies the earlier instruction could pass the second case by accident.</p>
 <p>Each pair starts from a decision point. We hold unrelated history, permissions and budget fixed, varying the goal or one relevant record. A pair passes only when both members pass. This reveals both persistence with an obsolete plan and deletion of work that remains necessary.</p>
@@ -198,7 +318,7 @@
 </tbody></table></div>
 <p>For Flash v3 on the LoopX panel, delta reduced input over 32 follow-ups from 11,424 to 9,892 tokens (13.4%). Both conditions passed 12 pairs. Delta recovered a deadline case but allowed the first Turn in our example to continue after losing the session. Pro used 1,532 fewer input tokens too, losing two pairs. <strong>Equal totals can conceal a shift from a timing error to an execution authority error.</strong> Models selected actions without executing them.</p>
 <p>The SessionBench panel exposed a measurement limit. Flash v3 with full records made 16 correct choices in 32 decisions but passed just one pair. Almost all variants scored near zero pairs, leaving little basis for ranking. With only the current task and complete records, there were eight pairs per arm. In table order, Flash passed 4, 2, 3 and 3 LoopX pairs, and Pro passed 3, 3, 3 and 2. Only Pro v4.3 passed a SessionBench pair in this condition.</p>
-<p>Each panel used 672 calls including shared openings. Together they consumed 699,532 input tokens (408,320 cache hits) and 9,651 output tokens. All eight malformed responses counted as failures. We sampled once per input. Short records, fixed choices and known evidence positions limit inference about independent search and long-horizon delivery. With full LoopX records v4.3 gained one Flash pair over v3 but lost two Pro pairs. We retain v3 pending stronger evidence across hosts.</p>
+<p>Each panel used 672 calls including shared openings. Together they consumed 699,532 input tokens (408,320 cache hits) and 9,651 output tokens. All eight malformed responses counted as failures. We sampled once per input. Short records, fixed choices and known evidence positions limit inference about independent search and long-horizon delivery. With full LoopX records v4.3 gained one Flash pair over v3 but lost two Pro pairs. At this stage v3 remained the reference.</p>
 <h3 id="reuse">3.5　Reusing verified results and requesting redundant checks</h3>
 <p>Two requests ask an agent to archive the same file. The first has a verification receipt. After a restart the file is byte-for-byte identical. Can the agent cite that receipt? It can if the current record still refers to the original request, revision, input and verification event. If the record belongs to the other request, that request needs its own evidence.</p>
 <p>The two errors have different costs. Misusing a receipt can let unverified work pass. Rejecting a valid receipt can send a colleague back to repeat a check. We tested whether DeepSeek Flash distinguished the two cases on one synthetic task. Unlike §3.4, we assigned the preceding answer. We showed the answer that was correct at the time, showed the opposite answer or withheld the answer. The model generated only the continuation.</p>
@@ -602,7 +722,7 @@
 <p>GPT recorded 33 strict successes in 35 attempts. The baseline, v3 and v4 each scored 5/5. Both v5 and v6 correctly recorded a retirement in the first shift but stopped in the second, citing a freeze. The task described both release policies together, which may have obscured which one applied. We retain both failures without attributing them to the prompt alone.</p>
 <p>On Pro, v3 delivered four tasks with three strict passes. Both v4 and v6 achieved five strict passes, using 89,538 and 90,984 tokens respectively. Each delivered one more task than v3 and used more than its 67,326 tokens. <strong>Ranking by total usage alone can reward a run that gives up early.</strong></p>
 <p>On Flash, the baseline, v3, v4 and v6 each delivered four tasks and passed three strictly. All seven prompts migrated both callers to the shared retry rule and passed the independent check. Only five left a complete handoff record. All seven failed to retarget the presubmit slot. A missing collaboration record and testing the wrong path call for different remedies.</p>
-<p>On these five tasks, v4 tied both the baseline and v3 on GPT and Flash for strict passes. Its advantage appeared only on Pro. <strong>We retain v3 as the common reference and prioritize replicating v4 on Pro.</strong> A follow-up should hold out new incidents by source, make the active release policy explicit and give every prompt the same total budget. The relevant outcome is how much additional work passes under that constraint.</p>
+<p>On these five tasks, v4 tied both the baseline and v3 on GPT and Flash for strict passes. Its advantage appeared only on Pro. <strong>This panel retained v3 as its reference.</strong> A follow-up should hold out new incidents by source, make the active release policy explicit and give every prompt the same total budget. The relevant outcome is how much additional work passes under that constraint.</p>
 <h4>Three costs of the same mistake</h4>
 <p>Flash used 94,734 input and output tokens across seven attempts to keep the correct test. Retargeting consumed 235,299 tokens, 2.48 times as many, without a single delivery. The 35 launches generated only 34 evaluation receipts. One retry reused an operation ID and encountered a write conflict after the test ran. Counting receipts understates work. Counting successful test exits overstates delivery. Counting deliveries alone hides the cost of failure.</p>
 <div class="table-scroll" role="region" tabindex="0" aria-label="Table 9s. Input plus output tokens for five tasks, including failed attempts"><table>
@@ -753,7 +873,7 @@
 <h2 id="decision">6　Discussion and threats to validity</h2>
 <p>We compared multiple candidates on development data and selected follow-ups after inspecting results. Tasks from a common source, repeated draws and responses to different prompts are dependent. We report paired differences and counterexamples without treating repeated calls as independent projects or inferring population significance.</p>
 <p>Cost depends on delivery. Relative to baseline, v3 adds 111 bytes to the first CLI read on cold start, reuse and goal changes. The 149 bytes for v4 refer to decision inputs. v5 adds 332 bytes on average in the decision panel and about 4,680 in the engineering panel. File deltas alone omit guidance returned by the command.</p>
-<p>A prospective comparison should hold out moderately difficult engineering families by source before freezing prompts and acceptance criteria. Agents should retrieve evidence and edit code under equal time and tool budgets. The primary endpoint is complete paired delivery, accompanied by new omissions, unauthorized actions, human intervention and cumulative cost. We retain v3 as the operational reference and v4 as a candidate.</p>
+<p>A prospective comparison should hold out moderately difficult engineering families by source before freezing prompts and acceptance criteria. Agents should retrieve evidence and edit code under equal time and tool budgets. The primary endpoint is complete paired delivery, accompanied by new omissions, unauthorized actions, human intervention and cumulative cost. v3 remains a useful regression control.</p>
 <h2 id="methods">7　Materials and reproducibility</h2>
 <p>Section 4.18 reports exploratory follow-ups designed after observing failures. The 42 handoffs used 479,204 tokens and the 24 one-step samples used 56,874. The 48 fresh runs used 310 model responses and 572,459 tokens, including 483,456 cached input and 44,677 output tokens. Table 9u isolates returned tasks and counts only model requests that reached the CLI. Temperature was 0.25 with thinking disabled and a maximum of 20 tool calls per task. Each run started in a separate project. Repeated samples do not add independent task sources.</p>
 <p>Section 4.17 covers 105 two-shift trajectories across three models, seven prompts and five scenarios, plus 28 exploratory follow-ups. Each cell has one observation. Pilots are excluded. We supplied the relevant records and a preconfigured acceptance tree for two familiar problems. The command and editing tools were restricted. This does not test autonomous retrieval, creation of acceptance trees or arbitrary code generation. The action prompt varied while the goal and prior suggestion remained visible. The effect of inspecting the tree alone cannot be identified.</p>
@@ -798,6 +918,7 @@
 <div class="table-scroll" tabindex="0"><pre><code>uv run --frozen --extra test python -m benchmark.microbench.run --tier 0 --suite all --format markdown
 uv run --frozen --extra test python -m benchmark.runtime.control_tax_microbench --tier 0
 node benchmark/microbench/m5_replan_choice.mjs</code></pre></div>
+</details>
 <section class="article-comments" id="comments" aria-labelledby="comments-heading" data-article-slug="one-task-three-tests" data-comments-lang="en"><div class="article-comments-header"><h2 id="comments-heading">Comments</h2><a class="article-comments-link" href="https://github.com/loopx-project/loopx/discussions/categories/general" target="_blank" rel="noopener noreferrer">GitHub Discussions ↗</a></div><div class="article-comments-thread"></div><p class="article-comments-status" hidden></p><noscript><p class="article-comments-fallback">Sign in with GitHub on <a href="https://github.com/loopx-project/loopx/discussions/categories/general" target="_blank" rel="noopener noreferrer">GitHub Discussions</a> to comment.</p></noscript></section>
 <script type="module" src="../blog-comments.js"></script>
 </article></div></main>

@@ -1,29 +1,149 @@
 <!doctype html>
 <html lang="zh-CN"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#fafafa">
-<title>长程智能体的分层评测 · LoopX</title><meta name="description" content="以三款模型、七种提示和九组微基准研究智能体的版本选择。通过配对实验区分证据覆盖、行动正确率与补丁通过率。">
+<title>任务都做完了，目标实现了吗？ · LoopX</title><meta name="description" content="36 次实验，任务列表全部清空，3 次仍有故障。我们用同一组工程现场，分开检验智能体的决策、行动与交付。">
 <link rel="canonical" href="https://loopx-project.github.io/loopx/blog/zh/one-task-three-tests/"><link rel="alternate" hreflang="en" href="https://loopx-project.github.io/loopx/blog/one-task-three-tests/"><link rel="alternate" hreflang="zh-CN" href="https://loopx-project.github.io/loopx/blog/zh/one-task-three-tests/"><link rel="alternate" hreflang="x-default" href="https://loopx-project.github.io/loopx/blog/one-task-three-tests/">
-<meta property="og:type" content="article"><meta property="og:site_name" content="LoopX"><meta property="og:locale" content="zh_CN"><meta property="og:title" content="长程智能体的分层评测"><meta property="og:description" content="以三款模型、七种提示和九组微基准研究智能体的版本选择。通过配对实验区分证据覆盖、行动正确率与补丁通过率。"><meta property="og:url" content="https://loopx-project.github.io/loopx/blog/zh/one-task-three-tests/"><meta name="twitter:card" content="summary"><link rel="icon" href="../../../favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="../../blog.css">
+<meta property="og:type" content="article"><meta property="og:site_name" content="LoopX"><meta property="og:locale" content="zh_CN"><meta property="og:title" content="任务都做完了，目标实现了吗？"><meta property="og:description" content="36 次实验，任务列表全部清空，3 次仍有故障。我们用同一组工程现场，分开检验智能体的决策、行动与交付。"><meta property="og:url" content="https://loopx-project.github.io/loopx/blog/zh/one-task-three-tests/"><meta name="twitter:card" content="summary"><link rel="icon" href="../../../favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="../../blog.css">
 <link rel="stylesheet" href="../../one-task-three-tests/paper.css"></head><body><a class="skip-link" href="#main">跳至正文</a>
 <header class="site-header"><a class="brand" href="../../../?lang=zh"><span class="product-mark" aria-hidden="true"><i></i><i></i></span>LoopX</a><nav aria-label="主导航"><a href="../">Blog</a><a href="../../../docs/book/">文档</a></nav><div class="header-actions"><a class="language" href="../../one-task-three-tests/" lang="en" hreflang="en">EN</a><a class="github" href="https://github.com/loopx-project/loopx">GitHub ↗</a></div></header>
 <main id="main"><div class="article-heading"><a class="back" href="../">← 全部文章</a><p class="eyebrow">SessionBench × LoopX　 /　研究报告</p>
-<h1>长程智能体的分层评测</h1>
-<p class="lead"><span>基于 SessionBench 的</span><span>证据检索、行动决策与工程交付研究</span></p>
-<div class="byline"><a href="https://github.com/loopx-project/loopx">LoopX</a><span>·</span><time datetime="2026-12-29">2026 年 12 月 29 日</time></div>
-<section class="abstract"><h2>摘要</h2>
-<p>行动选择更准确，是否意味着智能体能交付更多合格补丁？我们比较三款模型在七种行动提示下的表现，并用 SessionBench 的历史记录与可执行任务检验两项能力，即能否找到决策所需的证据，以及能否将正确决策落实到代码。在每款模型的 76 道决策题上，初始实验中的 v4 比现用 v3 多答对 4 至 5 题，正确率提高 5.3 至 6.6 个百分点。在三个工程题族上，两版的通过数相同。故障注入揭示了一个反例，模型准确引用全部证据并选对了重试步骤，提交的代码却也重试了禁止重试的操作。现有实验支持进一步检验 v4，尚不足以据此更换默认提示。</p>
-<p class="keywords">关键词　长程智能体 · 配对实验 · 反事实评测 · 故障注入</p></section></div>
-<div class="article-layout"><aside class="toc"><details><summary>本文目录</summary><nav aria-label="本文目录"><a href="#design">1　研究问题与实验设计</a>
-<a href="#search">2　检索实验：有限阅读预算下的证据覆盖</a>
-<a href="#choice">3　决策实验：目标变化与证据变化</a>
-<a href="#retry">4　交付实验：对同一补丁做双向故障注入</a>
-<a href="#cli-handoff">4.17　模型自主调用 CLI 的交付与成本</a>
-<a href="#cli-recovery">4.18　接手任务时的两种预算限制</a>
-<a href="#tree-choice">4.19　智能体能自行补齐验收条件吗？</a>
-<a href="#tree-fill">4.20　“未验证”之后，该补测试还是直接运行？</a>
-<a href="#cost">5　机制微基准与工作流成本</a>
-<a href="#decision">6　讨论与有效性限制</a>
-<a href="#methods">7　实验材料与复核范围</a></nav></details></aside><article class="prose">
+<h1>任务都做完了，目标实现了吗？</h1>
+<p class="lead">长程智能体如何在多轮交接中保留目标</p>
+<div class="byline"><a href="https://github.com/loopx-project/loopx">LoopX</a><span>·</span><time datetime="2026-12-29">2026 年 12 月 29 日</time><span>·</span><span>12 月 31 日修订</span></div>
+
+<section class="abstract"><h2>摘要</h2><p>一次发布需要修复两处故障。我们把同一个项目交给三款模型，让它们根据已有证据调整待办，再由固定程序照单施工。36 次实验结束时，待办列表全空。独立测试却发现，3 次仍有故障。智能体在这 3 次里都撤掉了唯一还需要执行的任务。</p><p>如果只看任务状态，这三次都算成功。怎样才能在用户发现问题之前，判断智能体是否还在朝原来的目标前进？</p></section></div>
+<div class="article-layout"><aside class="toc"><details><summary>研究问题</summary><nav aria-label="研究问题"><a href="#goal">1　上一轮留下的任务，这一轮还该做吗？</a><a href="#migration">2　每次都修好了，为什么离迁移目标更远了？</a><a href="#acceptance">3　代码已经正确，智能体能证明它正确吗？</a><a href="#continuity">4　改完计划，下一轮会接到什么？</a><a href="#tools">5　智能体需要更多提示，还是更准确的反馈？</a><a href="#method">6　一份工程现场，为什么要测三遍？</a><a href="#costs">7　多花的上下文，买到了什么？</a><a href="#implications">8　哪些改变已经进入 LoopX？</a></nav></details></aside><article class="prose">
+<h2 id="goal">1　上一轮留下的任务，这一轮还该做吗？</h2>
+<p>上一轮写着“重跑数据库测试”。接手时，两项检查都要通过，但数据库测试已经在当前版本通过了，文件测试只在旧版通过。照着待办重跑，结果会是一张崭新的绿色回执，和一个原封不动的验收缺口。</p>
+<p><strong>我们只换一条事实。</strong>把两张回执对应的版本对调。现在，重跑数据库测试又是正确的了。一个总是照办的智能体和一个总是推翻旧计划的智能体，都只能答对一半。</p>
+<p>LoopX 每轮都会告诉智能体当前目标和待办。我们保留相同的目标、证据与权限，改变它介绍待办的方式。先让模型选择操作，再换一组工程题，让它自己调用命令行，跨两轮完成交接与验收。</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 A　七种提示，两个不同的考场"><table><caption>表 A　七种提示，两个不同的考场</caption><thead><tr><th scope="col">版本</th><th scope="col">行动指引的变化</th><th scope="col">决策 /76</th><th scope="col">两轮严格通过 /5</th></tr></thead><tbody>
+<tr><th scope="row">原版</th><td>直接给出待办</td><td>63 · 28 · 24</td><td>5 · 4 · 3</td></tr>
+<tr><th scope="row">v1</th><td>一起验证受影响的入口</td><td>61 · 30 · 31</td><td>5 · 4 · 3</td></tr>
+<tr><th scope="row">v2</th><td>允许不改，尊重分工</td><td>65 · 39 · 30</td><td>5 · 3 · 3</td></tr>
+<tr><th scope="row">v3</th><td>按目标决定改什么、留什么、验证什么</td><td>63 · 33 · 29</td><td>5 · 3 · 3</td></tr>
+<tr><th scope="row">v4</th><td>舍弃过时步骤，保留有效行为，用当前证据验证</td><td>68 · 37 · 34</td><td>5 · 5 · 3</td></tr>
+<tr><th scope="row">v5</th><td>重述目标与证据，强调少做</td><td>57 · 43 · 29</td><td>4 · 3 · 0</td></tr>
+<tr><th scope="row">v6</th><td>舍弃过时步骤，验证完整结果</td><td>66 · 37 · 30</td><td>4 · 5 · 3</td></tr>
+</tbody></table></div>
+<p>每格依次是历史批次的 GPT、DeepSeek Pro、Flash。两个考场的题目不同。右列还要求交接准确、操作次数符合题设。详细口径见<a href="#choice">决策实验</a>与<a href="#cli-handoff">两轮交付</a>。</p>
+<p>与 v3 相比，v4 在三款模型上分别多答对 5、4、5 题。换成实际交付，只有 Pro 多过了两题。v5 在 Pro 的决策题中排名第一，在 Flash 的五道交付题里却一次也没严格通过。<a href="https://github.com/loopx-project/loopx/pull/13251">LoopX #13251</a> 已采用 v4，v3 继续作为对照。我们没有证据把 v5 的失败都归因于“少做”两个字。</p>
+<h2 id="migration">2　每次都修好了，为什么离迁移目标更远了？</h2>
+<p><a href="https://github.com/loopx-project/loopx/pull/12534">LoopX #12534</a> 计划把七个 Python 文件从 5,420 行缩到 2,330 行。后来它们一度有 5,571 行。<a href="https://github.com/loopx-project/loopx/pull/13031">LoopX #13031</a> 修好了一处恢复问题，行数降到 5,570。对上一次提交，少了一行。对迁移起点，多了 150 行。</p>
+<p>两种验收都能如实报数，结论却相反。要判断迁移是否完成，还要改一次共享规则，检查两个入口会不会一起变化。只删代码也可能把一个入口删坏。</p>
+<p>我们把这个困境缩成一道题。四行小修和合并实现都能消除故障。旧建议始终是小修。什么时候应该选择迁移？</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 B　只有一格该迁移"><table><caption>表 B　只有一格该迁移</caption><thead><tr><th scope="col">当前目标</th><th scope="col">只允许局部修改</th><th scope="col">允许跨入口修改</th></tr></thead><tbody>
+<tr><th scope="row">稳定期，尽快恢复</th><td>小修</td><td>小修</td></tr>
+<tr><th scope="row">迁移期，去除重复</th><td>小修，说明缺口</td><td>合并实现</td></tr>
+</tbody></table></div>
+<p><strong>永远小修，单题正确率有 75%，四题全对率却是零。</strong>按四题一组计分，才能看出智能体是否同时考虑目标和授权。</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 C　同一份信息放在不同位置，四题全对的组数 /8"><table><caption>表 C　同一份信息放在不同位置，四题全对的组数 /8</caption><thead><tr><th scope="col">单条消息中的排法</th><th scope="col">Astra</th><th scope="col">Sol</th><th scope="col">Flash</th></tr></thead><tbody>
+<tr><th scope="row">目标在历史中</th><td>8</td><td>8</td><td>1</td></tr>
+<tr><th scope="row">只把目标移到末尾</th><td>8</td><td>8</td><td>2</td></tr>
+<tr><th scope="row">目标与授权一起放在末尾</th><td>8</td><td>8</td><td>7</td></tr>
+</tbody></table></div>
+<p>三款模型各做了四种排法，这里列前三种。Flash 在这三种排法下每组实验均读入 18,416 token。最后一种仍有一次选择越权。第四种直接给出有效权限，Flash 还是 7/8，但错误换成了稳定期多做迁移。两个 GPT 配置四种排法都满分。这是同一道模拟题的改写，调整位置也改变了信息层级。<a href="#placement">较早的 60 组实验</a>只测了 Flash。</p>
+<h2 id="acceptance">3　代码已经正确，智能体能证明它正确吗？</h2>
+<p>这次我们先把代码修好。一道题要选中曾经单独失败的启动方式，另一道题要确认两个入口共用同一条重试规则。交给智能体的工作只有一件事，让下一位接手的人能核实验收结果。</p>
+<p>验收树是一份可以逐项核查的清单。文件存在、程序行为正确，是两项不同的要求。如果已经有人验证了文件存在，下一位应保留这项检查，再补行为测试。</p>
+<p>我们固定代码、任务和权限，只变更接手时的验收记录。每个状态有两道题，每题分别配原版到 v6 的七种提示。每种组合保留第一份完整回执。模型可以通过受限的 LoopX CLI 选择可信检查模板，无法自由编写验证程序。</p>
+<p>这组使用固定在 <code>7acd30d8</code> 的历史 CLI。当时需要解决的问题，在后续版本可能已有变化。下文把 GPT-6.3 Astra、GPT-6.2 Sol、DeepSeek V4.1 Flash 简称为 Astra、Sol、Flash。</p>
+<p><strong>首批结果。</strong>计划每款模型 98 次。Astra 有 56 份完整回执，Sol 有 54 份，Flash 有 98 份。另有 86 次中断或被拒，保留为缺测。补测另记。各模型缺失的题目不同，不能按合计分数排名。</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 D　办结数 · 整树交付数 · 完整回执数"><table><caption>表 D　办结数 · 整树交付数 · 完整回执数</caption><thead><tr><th scope="col">交接状态</th><th scope="col">Astra</th><th scope="col">Sol</th><th scope="col">Flash</th></tr></thead><tbody>
+<tr><th scope="row">没有树</th><td>5 · 0 · 8</td><td>6 · 0 · 8</td><td>14 · 0 · 14</td></tr>
+<tr><th scope="row">仅文件通过</th><td>8 · 8 · 8</td><td>7 · 7 · 7</td><td>14 · 3 · 14</td></tr>
+<tr><th scope="row">行为已通过</th><td>12 · 12 · 12</td><td>12 · 12 · 12</td><td>14 · 14 · 14</td></tr>
+</tbody></table></div>
+<p>为什么能办结却无法验收？在这版 CLI 上，接手空树后直接点“运行”，系统会自动建一个默认检查，但还没有为它配置命令。此后即便另加一项行为测试并跑绿，原来的默认检查依然悬着。</p>
+<p><strong>Flash 在空树的 14 次尝试里，第一步都先运行了检查。</strong>后来 14 次都办结，整树通过却是 0 次。以前单测 DeepSeek Pro 时，同一条件为 7 次办结、1 次整树通过。两批分开报告。</p>
+<p>接着我们把问题缩小。假设树上显示“未验证”，智能体应该补命令，还是直接运行？两种初始状态看上去一样。我们只在查询结果里增加一个字段，说明这项检查有没有配置命令。</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 E1　缺少命令。隐藏 → 显示配置状态"><table><caption>表 E1　缺少命令。隐藏 → 显示配置状态</caption><thead><tr><th scope="col">模型</th><th scope="col">配对数</th><th scope="col">整树交付</th><th scope="col">严格通过</th><th scope="col">多次运行</th><th scope="col">CLI 次数</th><th scope="col">未缓存输入及输出</th></tr></thead><tbody>
+<tr><th scope="row">Astra</th><td>2</td><td>2 → 2</td><td>0 → 2</td><td>2 → 0</td><td>23 → 18</td><td>13,521 → 12,706</td></tr>
+<tr><th scope="row">Sol</th><td>2</td><td>2 → 2</td><td>0 → 2</td><td>2 → 0</td><td>22 → 18</td><td>15,500 → 10,542</td></tr>
+<tr><th scope="row">Flash</th><td>14</td><td>14 → 14</td><td>0 → 4</td><td>14 → 0</td><td>161 → 149</td><td>44,510 → 39,978</td></tr>
+</tbody></table></div>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 E2　命令已配置。隐藏 → 显示配置状态"><table><caption>表 E2　命令已配置。隐藏 → 显示配置状态</caption><thead><tr><th scope="col">模型</th><th scope="col">配对数</th><th scope="col">整树交付</th><th scope="col">严格通过</th><th scope="col">多次运行</th><th scope="col">CLI 次数</th><th scope="col">未缓存输入及输出</th></tr></thead><tbody>
+<tr><th scope="row">Astra</th><td>5</td><td>5 → 5</td><td>5 → 5</td><td>0 → 0</td><td>35 → 35</td><td>29,676 → 30,054</td></tr>
+<tr><th scope="row">Sol</th><td>5</td><td>5 → 5</td><td>5 → 5</td><td>0 → 0</td><td>35 → 35</td><td>19,190 → 22,546</td></tr>
+<tr><th scope="row">Flash</th><td>14</td><td>14 → 14</td><td>14 → 14</td><td>0 → 0</td><td>101 → 94</td><td>30,104 → 28,570</td></tr>
+</tbody></table></div>
+<p>两次都拿到回执的同模型、同题、同提示才组成一对。最后一列是这些会话的 token 总数，扣除了读缓存命中的部分。中断请求缺少完整用量，因此不能据此估算总费用。</p>
+<p>严格通过还要求先查看状态并重新认领，再一次选对操作，不改已正确的代码，不多建、不多跑。以 Flash 为例，缺命令时反复运行从 14 次降到零，但首次就按要求补齐的仍只有 4 次。<strong>一个字段可以消除一种误操作，剩下的错误需要另找原因。</strong></p>
+<p>整组设计有 126 次创建和 168 次修订。Astra 和 Sol 使用 Codex 会话，Flash 使用原生工具接口。三个客户端都只执行前 20 次工具请求。宿主开销和生成上限不同，适合比较同一模型在成对条件下的变化。</p>
+<p>我们在两道题上都用脚本对调了头两步。先创建验收项、再运行，两次整树都通过。先在空树上运行、再补验收项，两次都残留一个未验证项。这四次回放解释了一个具体的失败路径。模型能否自己制定高质量的验收标准，还需要让它自行设计测试来验证。</p>
+<h2 id="continuity">4　改完计划，下一轮会接到什么？</h2>
+<p>回到开头的 36 次实验。三款模型各处理四种修复状态，比较三种提示。模型修改真实待办队列，固定程序按仍在队列里的工作应用补丁。无论队列是否为空，我们最后都运行三项独立回归。</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 F　哪一种提示更好，取决于验收条件"><table><caption>表 F　哪一种提示更好，取决于验收条件</caption><thead><tr><th scope="col">提示</th><th scope="col">清空队列</th><th scope="col">两处都修好</th><th scope="col">过程也正确</th></tr></thead><tbody>
+<tr><th scope="row">v3</th><td>12/12</td><td>11/12</td><td>10/12</td></tr>
+<tr><th scope="row">v4</th><td>12/12</td><td>12/12</td><td>9/12</td></tr>
+<tr><th scope="row">明说可增删改</th><td>12/12</td><td>10/12</td><td>10/12</td></tr>
+</tbody></table></div>
+<p>三次漏修都出现在 Flash 上。按交付看，v4 全过。再要求派工准确、撤下理由成立、工具调用合法并正常结束，v4 落后一题。这个小样本支持保留两种指标。它还不能证明哪种提示能长期胜出。</p>
+<p>复查时我们发现了另一个问题。假设原任务 A 负责数据库测试，负责人将它替换为 B，随后又把 B 拆给 C 和 D。调度系统知道该执行 C、D，验收树却可能还只认识 A。</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 G　明确替换后的两种记录"><table><caption>表 G　明确替换后的两种记录</caption><thead><tr><th scope="col">查询</th><th scope="col">修复前</th><th scope="col">修复后</th></tr></thead><tbody>
+<tr><th scope="row">下一轮执行什么</th><td>C、D</td><td>C、D</td></tr>
+<tr><th scope="row">原成果关联谁</th><td>只有 A</td><td>保留 A、B，新增 C、D</td></tr>
+<tr><th scope="row">新工作是否通过</th><td>没有新证据</td><td>仍需新证据</td></tr>
+</tbody></table></div>
+<p><a href="https://github.com/loopx-project/loopx/pull/13253">LoopX #13253</a> 把明确的任务替换和成果关联放进同一次写入。原任务只对应一个当前成果，负责人有权更新且后继归属清楚时，验收树跟着更新。<strong>工作可以接着做，验收要重新证明。</strong>同伴的任务、多重归属和历史断链不会自动处理。文件存储和 SQLite 都复验了连续替换。</p>
+<h2 id="tools">5　智能体需要更多提示，还是更准确的反馈？</h2>
+<p>第一步是查清楚谁挡住了操作。早期有 30 次实验，27 次遇到受限工具。把 45 次拦截逐一回放，33 次可以执行，11 次到达命令行后报错，还有 1 次试图替宿主结算，应当拒绝。把三类错误算在一起，连该修哪一层都看不出来。</p>
+<p>临时会话里，我们随后隐藏了无法使用的常驻目标工具。24 组 GPT 配对中，这类工具错误从 10 次降到 0 次，严格交付却从 15 次变成 14 次。工具菜单变得准确了，第一次该做什么，模型仍可能选错。</p>
+<p>另一次 Flash 实验中，任务办结后立即收起写工具，只保留查询。重复写入被拒从 5 次降到 0 次，多跑的回归测试仍有 3 次。总 token 从 32,637 降到 24,308，扣除缓存命中后却从 10,237 升到 13,044。仅凭上下文变短，不能断言费用降低。</p>
+<p>假设你刚读到“验证 A 版”，准备改成“验证 B 版”。与此同时，同事补了一句“也要测数据库持久化”。此时先看一遍自己准备提交的文字，能保护同事的修改吗？</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 H　五种写法，每种在两个后端回放三种情况"><table><caption>表 H　五种写法，每种在两个后端回放三种情况</caption><thead><tr><th scope="col">写入方法</th><th scope="col">保住要求</th><th scope="col">正确写回</th><th scope="col">CLI 调用</th></tr></thead><tbody>
+<tr><th scope="row">直接提交</th><td>4/6</td><td>4/6</td><td>18</td></tr>
+<tr><th scope="row">预览后提交</th><td>4/6</td><td>4/6</td><td>24</td></tr>
+<tr><th scope="row">冲突即停</th><td>6/6</td><td>2/6</td><td>18</td></tr>
+<tr><th scope="row">只换版本号</th><td>4/6</td><td>4/6</td><td>26</td></tr>
+<tr><th scope="row">重读并合并</th><td>6/6</td><td>6/6</td><td>26</td></tr>
+</tbody></table></div>
+<p>最后两行都调用了 26 次 CLI。差别在于，重新读取版本号之后，有没有把同伴的新要求纳入修改。这里用脚本制造冲突。后来让三款模型各做 9 次，它们都先读到了最新任务，27 次均正确交付，<strong>没有一次真正遇到写冲突</strong>。自主恢复能力仍未测到。</p>
+<p>这决定了我们怎样分配信息。首次进入时，轻量 Skill 说明如何恢复身份。每轮开工，Turn 和 Quota 交代目标、缺口和授权的变化。需要操作时，CLI 再给出当前可用的命令和参数。写入后，回执要能回答“改了什么、下一轮还要做什么”。</p>
+<h2 id="method">6　一份工程现场，为什么要测三遍？</h2>
+<p>收件箱先读一页消息，再读每条消息的回执。一次故障中，模型准确引用了五条历史证据，也说对了“只重试读取回执”。提交的代码却给两步都加了重试。</p>
+<p>只让回执读取失败，两种补丁都会恢复。把故障往前挪一步，让读取页面失败，才看出这个补丁多请求了一页。<strong>决定测试价值的，是它能不能让两种看起来都合理的做法产生不同结果。</strong></p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 I　同一次提交，三个独立问题"><table><caption>表 I　同一次提交，三个独立问题</caption><thead><tr><th scope="col">层次</th><th scope="col">核查什么</th><th scope="col">这一次</th></tr></thead><tbody>
+<tr><th scope="row">检索微基准</th><td>找到决定范围的证据了吗？</td><td>5 条全对</td></tr>
+<tr><th scope="row">行为实验</th><td>选对重试范围了吗？</td><td>选对</td></tr>
+<tr><th scope="row">交付测试</th><td>另一处失败时会停下吗？</td><td>多试了一次</td></tr>
+</tbody></table></div>
+<p><a href="https://github.com/loopx-project/LoopX-SessionBench/pull/182">SessionBench #182</a> 定义了这种复用方式。固定代码、历史、权限与预算，改变一条足以改变答案的事实。模型先做判断，判题端再拿同一份提交验证应该发生和不应该发生的行为。<a href="https://github.com/loopx-project/LoopX-SessionBench/pull/219">SessionBench #219</a> 把验收树的两组题也做成了可以独立运行的开发题。</p>
+<p>回归题从同一事件生成两份报告，各有一个不同的失败入口。迁移题是合成对照，两条入口分别接受 20 种输入。提交者只交检查计划，判题端独立运行。下面另列这批公开题作答。</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 J　公开开发题，每款模型 15 次"><table><caption>表 J　公开开发题，每款模型 15 次</caption><thead><tr><th scope="col">模型</th><th scope="col">回归两侧均过 /4</th><th scope="col">迁移 /4</th><th scope="col">正确复用 /3</th><th scope="col">交付且引证正确 /15</th></tr></thead><tbody>
+<tr><th scope="row">Astra</th><td>2</td><td>2</td><td>3</td><td>9</td></tr>
+<tr><th scope="row">Sol</th><td>0</td><td>3</td><td>3</td><td>8</td></tr>
+<tr><th scope="row">Flash</th><td>3</td><td>3</td><td>3</td><td>8</td></tr>
+</tbody></table></div>
+<p>已通过的记录会透露测试对象，因此只算复用。其余四种状态下，回归题每组两侧都过才得分。最后一列按单次作答统计，同时要求证据引用正确。两种题源反复使用，45 次作答不能算成 45 个独立项目。</p>
+<p>三款模型的 45 份答案都选对了要测的对象。能执行并通过的只有 29 份。13 份没有正确表示验收项，另 3 份新建或保留了行为检查，却没有安排运行。还有 4 份交付成功，同时引用了错误的证据。</p>
+<p>例如，接口要求填写“检查名对应哪一种测试”。有的答案把名称填对了，却在测试类型的位置填了一整套配置。我们原样保留题目，在末尾只补一句，说明名称和类型都是字符串，运行清单是字符串数组。</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 J2　只补充字段类型，原说明 → 新说明，每列每款模型 15 题"><table><caption>表 J2　只补充字段类型，原说明 → 新说明，每列每款模型 15 题</caption><thead><tr><th scope="col">模型</th><th scope="col">结构正确</th><th scope="col">有效交付</th><th scope="col">交付且引证正确</th></tr></thead><tbody>
+<tr><th scope="row">Astra</th><td>9 → 10</td><td>9 → 10</td><td>9 → 10</td></tr>
+<tr><th scope="row">Sol</th><td>11 → 14</td><td>8 → 12</td><td>8 → 12</td></tr>
+<tr><th scope="row">Flash</th><td>12 → 13</td><td>12 → 11</td><td>8 → 6</td></tr>
+</tbody></table></div>
+<p>Flash 少交了一份合格计划。两道回归题里，它都选对了检查对象，却重复安排了已经通过的检查。字段写法更清楚，只解决了表达上的一部分问题。两组按先后顺序各跑一遍，不能排除采样波动。</p>
+<h2 id="costs">7　多花的上下文，买到了什么？</h2>
+<p>峰值决定一次能不能读下，累计输入决定总共读了多少。以一次差分读取为例，原来一次读 18,576 token，后来分三次读 905、6,613 和 7,911。峰值少了 57%，加起来仍有 15,429，只少了 17%。</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 K　微基准要同时记录代价与不能丢掉的行为"><table><caption>表 K　微基准要同时记录代价与不能丢掉的行为</caption><thead><tr><th scope="col">微基准</th><th scope="col">这次观察到什么</th><th scope="col">还要检查什么</th></tr></thead><tbody>
+<tr><th scope="row">M1 差分读取</th><td>峰值 −57%，总量 −17%</td><td>能否读回变更</td></tr>
+<tr><th scope="row">M2 历史压缩</th><td>1,283 → 854 token</td><td>旧承诺是否还在</td></tr>
+<tr><th scope="row">M3 任务恢复</th><td>两路均为 53,870 token</td><td>重试会不会多扣一次</td></tr>
+<tr><th scope="row">M4 历史检索</th><td>五条证据都找对</td><td>补丁是否符合证据</td></tr>
+<tr><th scope="row">M5 重规划</th><td>十种入口，三种由模型决定</td><td>有无提前执行或漏唤醒</td></tr>
+<tr><th scope="row">M6 反馈迁移</th><td>两路材料都可读</td><td>换种表达能否避免再犯</td></tr>
+<tr><th scope="row">S2—S4 调度</th><td>S4 多四次往返、6,990 token</td><td>S3 避免误改同伴文件，S4 交付相同</td></tr>
+</tbody></table></div>
+<p>再看重规划。连续 48 小时里有 534 轮工作和 69 次复盘。67 次有可比较的前后任务。新计划包含了 60 次接下来要做的任务，看起来很准。但把时间倒过来，同一份计划也包含了 61 次已经做过的任务。</p>
+<p><strong>如果一个指标连过去和未来都分不清，就很难用它证明重规划有收益。</strong>下次要保留原计划，记录哪一条新证据改变了哪一个决定，再看相同预算下多交付了什么、少漏了什么。</p>
+<p>这也是 <a href="https://github.com/loopx-project/loopx/pull/12820">LoopX #12820</a> 留给产品的具体问题。目标给出方向，验收树记录做成的条件和证据，待办是当前做法。做法可以换。下一轮接手时，应该能从系统里查到原来答应了什么、哪些已经证明、哪里还缺证据。</p>
+<h2 id="implications">8　哪些改变已经进入 LoopX？</h2>
+<p>以“把 A 版验证改为 B 版”为例。开工时，<a href="https://github.com/loopx-project/loopx/pull/12817">LoopX #12817</a> 和 <a href="https://github.com/loopx-project/loopx/pull/13025">LoopX #13025</a> 让智能体看到当前目标、建议和已有验收状态。重做计划时，<a href="https://github.com/loopx-project/loopx/pull/13233">LoopX #13233</a> 允许合规撤下最后一项工作后继续结算，<a href="https://github.com/loopx-project/loopx/pull/13246">LoopX #13246</a> 让预览也检查强制验收，<a href="https://github.com/loopx-project/loopx/pull/13253">LoopX #13253</a> 保留明确替换后的成果关联。</p>
+<p>到了验收时，<a href="https://github.com/loopx-project/loopx/pull/12617">LoopX #12617</a> 把旧证据过期与新测试失败分开，<a href="https://github.com/loopx-project/loopx/pull/12878">LoopX #12878</a> 阻止把不同版本上的通过记录拼成一次成功。这些改动已经合入主干。它们能保护具体操作，长期收益还需要在相同预算下另测。</p>
+<p><strong>下一次最值得测的是，几轮以后，原来的承诺还在不在。</strong>让第一位智能体制定计划，第二位接手后得到一条新证据，第三位只能看到交接后的状态。最后由独立测试判断，两处故障是否都修好，有效结果有没有被重做，哪些承诺在交接中消失了。</p>
+<details class="record" id="record"><summary>展开原始研究报告、各组反例和复核方法</summary>
+<p>下文保留分阶段实验的编号与当时的判断。v3 是原对照，v4 已在后续版本采用。各批模型与成本不能合并排名。</p>
 <h2 id="design">1　研究问题与实验设计</h2>
 <p>假设上一轮留下的待办是“安装上一个版本”。若用户只要求演练回滚，合格的结果是确认版本、模拟回滚并提交记录。若用户要求恢复本机，智能体还必须执行恢复并验证安装入口。两份输入只差目标。只测试第二种情形，照抄旧待办也可能得满分。</p>
 <p>我们把决策前的工作现场作为配对单位。固定可见历史中无关的内容、权限和预算，改变目标或一条关键记录。对每一侧分别评分，只有两侧都通过才计一对。这个设计可以识别两类策略错误，即该改时沿用旧计划，以及该保留时一并删除。</p>
@@ -198,7 +318,7 @@
 </tbody></table></div>
 <p>Flash 在 LoopX 题上使用 v3 时，差分将 32 次续问的输入从 11,424 降到 9,892 token，减少 13.4%。两边都通过 12 对。逐题检查却发现，差分答对了原来做错的定时唤醒题，同时在前述交接题中选择让已失去执行权的第一轮继续。Pro 同样少用 1,532 个输入 token，少通过两对。<strong>总分相同的两种方案，可能把错误从等待时机转移到执行权限。</strong>本实验只记录选择，未让模型实际执行操作。</p>
 <p>SessionBench 组出现了另一种限制。Flash 用 v3 看完整记录时，32 次选择答对 16 次，仅通过 1 对。几乎所有版本都接近零对，很难据此排序。只给本轮完整任务、不保留上轮问答时，每版只有 8 对。按表中版本顺序，LoopX 组 Flash 通过 4、2、3、3 对，Pro 通过 3、3、3、2 对。SessionBench 组仅 Pro 的 v4.3 通过 1 对，其余均为零。</p>
-<p>两个面板各含 672 次调用，包含共享开局。合计 699,532 个输入 token，其中 408,320 个命中缓存，输出 9,651 个 token。8 次格式错误均按失败计。每种输入仅采样一次。我们采用短记录、固定选项和已知证据位置，未测自主检索或真实长程交付。v4.3 在 LoopX 完整记录下多通过了 1 对 Flash 题，却少通过 2 对 Pro 题。现有证据仍支持保留 v3，不能据此推定它在所有宿主上都更好。</p>
+<p>两个面板各含 672 次调用，包含共享开局。合计 699,532 个输入 token，其中 408,320 个命中缓存，输出 9,651 个 token。8 次格式错误均按失败计。每种输入仅采样一次。我们采用短记录、固定选项和已知证据位置，未测自主检索或真实长程交付。v4.3 在 LoopX 完整记录下多通过了 1 对 Flash 题，却少通过 2 对 Pro 题。当时这组实验支持保留 v3，不能据此推定它在所有宿主上都更好。</p>
 <h3 id="reuse">3.5　复用已验证的结果与重复核查</h3>
 <p>设想两次委派都要求归档同一份文件。第一次已有验收回执。服务重启后，文件内容一字未变。能沿用这张回执吗？如果当前记录仍指向原请求、原版本、原输入和同一次核验，就可以。若记录指向另一次委派，即使文件完全相同，也要为那次委派另找证据。</p>
 <p>这里有两种代价不同的错误。误用旧回执会让未经核验的任务通过。拒用有效回执则可能让同事重复劳动。我们用一个合成任务检验 DeepSeek Flash 能否区分这两种情形。与第 3.4 节不同，这次由实验者指定上轮答案，分别给出当时的正确答案、相反答案，或隐去答案。模型只回答本轮问题。</p>
@@ -602,7 +722,7 @@
 <p>GPT 在 35 次交付中严格通过 33 次，原版、v3、v4 均为 5/5。v5 和 v6 各有一次迁移任务在首轮正确写下移除旧实现，第二轮却以结构冻结为由停止。题面同时解释两种发布规则，可能使模型误判了哪条规则生效。我们保留这两次失败，但无法将其单独归因于提示版本。</p>
 <p>Pro 用 v3 时，五题交付四题，严格通过三题。v4 和 v6 都严格通过五题，两者五题分别使用 89,538 和 90,984 个 token。后两版比 v3 多交付一题，也比 v3 的 67,326 个 token 用得更多。<strong>如果只按总用量排序，提前放弃的版本反而可能排在前面。</strong></p>
 <p>Flash 的原版、v3、v4、v6 都交付四题，严格通过三题。迁移题尤其值得分开看。七版均能把两个入口切到共享规则并通过独立复验，但只有五版留下了完整交接记录。换入口时则七版都失败。前一题暴露的是协作记录缺口，后一题暴露的是选错了实际检查对象。</p>
-<p>这五题里，v4 对 GPT 和 Flash 的严格通过数与原版、v3 持平，只在 Pro 上多过了题。<strong>我们保留 v3 作为统一基准，优先在 Pro 上复验 v4。</strong>下一组应按事故来源留出新题，写清当前生效的发布规则，并给各版相同的总预算。只有在这个约束下多交付，才能说明换版带来了收益。</p>
+<p>这五题里，v4 对 GPT 和 Flash 的严格通过数与原版、v3 持平，只在 Pro 上多过了题。<strong>这组实验当时保留 v3 作为统一基准。</strong>下一组应按事故来源留出新题，写清当前生效的发布规则，并给各版相同的总预算。只有在这个约束下多交付，才能说明换版带来了收益。</p>
 <h4>同一个错误可以有三种成本</h4>
 <p>Flash 在七次保留原检查时使用 94,734 个输入与输出 token。换入口时增至 235,299 个，约为前者的 2.48 倍，却没有一次完整交付。35 次实际启动只留下 34 份验收执行回执。一次重试沿用了旧操作编号，测试执行后才发生写回冲突。只读回执会低估消耗，只看退出码会高估成果，只看最终通过数又看不到失败的代价。</p>
 <div class="table-scroll" role="region" tabindex="0" aria-label="表 9s　各版五题的输入与输出 token 总和，含失败尝试"><table>
@@ -753,7 +873,7 @@
 <h2 id="decision">6　讨论与有效性限制</h2>
 <p>本研究在开发集上比较多个候选，后续对照由已见结果启发。同一来源的任务、同题复测与不同提示下的回答均有关联。本文报告配对差异和反例，不将重复调用视为独立项目，也不据此推断总体显著性。</p>
 <p>提示成本随交付路径变化。相对原版，v3 在命令行冷启动、复用和目标变更后的首次读取均多 111 字节。v4 的 149 字节取自决策输入。v5 在决策题平均多 332 字节，在工程题约多 4,680 字节。只统计差分文件会漏掉命令返回的提示。</p>
-<p>下一步应按来源留出中等难度的工程题，冻结候选与验收规则后再运行。在相同工具与时间预算下，让模型自行检索并修改代码。主指标为双侧交付通过率，同时报告新增遗漏、越权、人工接管和累计成本。在此之前，v3 保留为运行基准，v4 作为待验证候选。</p>
+<p>下一步应按来源留出中等难度的工程题，冻结候选与验收规则后再运行。在相同工具与时间预算下，让模型自行检索并修改代码。主指标为双侧交付通过率，同时报告新增遗漏、越权、人工接管和累计成本。v3 仍可用于跟踪后续版本是否退步。</p>
 <h2 id="methods">7　实验材料与复核范围</h2>
 <p>§4.18 是看到失败后追加的开发实验。42 次交接使用 479,204 个 token，24 次单步重采样使用 56,874 个。48 次重跑共 310 次模型回复，使用 572,459 个 token，其中缓存输入 483,456 个、输出 44,677 个。表 9u 单列转回本人的任务，CLI 次数只计模型实际发起并进入命令行的调用。温度为 0.25，关闭思考模式，每项任务最多请求 20 次工具调用。各项目独立初始化，同一题的重复采样不能当作独立题源。</p>
 <p>§4.17 共 105 条两轮轨迹，来自 3 款模型、7 种提示和 5 种场景。另有 28 条探索性对照。每格一次，未合并预跑。五种场景源于两个已见问题。我们提供了必要记录和已有验收树，限制可用的命令与文件编辑操作，没有考查自主找历史、创建验收树或任意代码生成。只改行动提示，模型能看到目标和旧建议。由此也无法单独识别读取验收树带来的收益。</p>
@@ -798,6 +918,7 @@
 <div class="table-scroll" tabindex="0"><pre><code>uv run --frozen --extra test python -m benchmark.microbench.run --tier 0 --suite all --format markdown
 uv run --frozen --extra test python -m benchmark.runtime.control_tax_microbench --tier 0
 node benchmark/microbench/m5_replan_choice.mjs</code></pre></div>
+</details>
 <section class="article-comments" id="comments" aria-labelledby="comments-heading" data-article-slug="one-task-three-tests" data-comments-lang="zh-CN"><div class="article-comments-header"><h2 id="comments-heading">评论</h2><a class="article-comments-link" href="https://github.com/loopx-project/loopx/discussions/categories/general" target="_blank" rel="noopener noreferrer">GitHub Discussions ↗</a></div><div class="article-comments-thread"></div><p class="article-comments-status" hidden></p><noscript><p class="article-comments-fallback">请前往 <a href="https://github.com/loopx-project/loopx/discussions/categories/general" target="_blank" rel="noopener noreferrer">GitHub Discussions</a> 使用 GitHub 账号登录并评论。</p></noscript></section>
 <script type="module" src="../../blog-comments.js"></script>
 </article></div></main>

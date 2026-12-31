@@ -50,3 +50,11 @@ main {
   .prose th, .prose td { font-size: 13px; min-width: 54px; padding: 6px 4px; }
 }
 @media (max-width: 560px) { .article-heading .lead span { display: block; } }
+
+.abstract p + p { margin-top: .7em; }
+.prose tbody th[scope] { border: 0; font-weight: 500; text-align: left; }
+.prose tbody tr + tr th[scope] { border-top: 1px solid var(--border); }
+.prose .record { margin: 40px 0; border-block: 1px solid var(--rule); }
+.record > summary { cursor: pointer; padding: 16px 0; font-weight: 600; color: var(--ink); }
+.prose > .table-scroll td { white-space: normal; min-width: 6ch; }
+@media print { .record > summary { display: none; } }
