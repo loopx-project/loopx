@@ -75,6 +75,26 @@ function retryableDebit(facts: JsonObject, failure: JsonObject, inspection: Json
     && actual.host_invoked === false;
 }
 
+/** Chat remembers the refusal even if the retry stopped before its reply.
+ * The prepared marker authorizes a locked probe, never an unchecked debit. */
+function interruptedDebitRetry(facts: JsonObject, inspection: JsonObject, original: JsonObject, ref: string): boolean {
+  const last = jsonObject(inspection.last_recovery);
+  const planned = jsonObject(last?.planned), actual = jsonObject(last?.actual);
+  if (planned?.action !== "continue" || planned.can_continue !== true || planned.reinvoke_host !== false
+      || actual?.status !== "started" || actual.host_invoked !== null) return false;
+  if (planned.resume_from === "scheduler_apply") {
+    return awaitingScheduler(inspection) && planned.reason === "resume_in_progress"
+      && actual.journal_status === "in_progress" && isDeepStrictEqual(actual.completed_phases, inspection.completed_phases);
+  }
+  const first = planned.reason === "retry_failed_phase" && planned.retry_failed === true && actual.journal_status === "failed";
+  const probe = planned.reason === "resolve_prepared_effect" && planned.retry_failed === false && actual.journal_status === "in_progress";
+  if (planned.resume_from !== "quota_spend" || !(first || probe)
+      || !isDeepStrictEqual(actual.completed_phases, original.completed_phases)) return false;
+  if (awaitingScheduler(inspection)) return true;
+  return preparedSpend(inspection)
+    && matchesSpendRefusal(jsonObject(facts.spend_refusal), ref);
+}
+
 /** A later reply is a boundary unless its receipt proves another binding.
  * Candidate membership is not selection. A replan is bound to its obligation. */
 function independentReplies(
@@ -315,6 +335,10 @@ export function recoverableProgress(
     && (replan || journal.host_result_kind === "validated_progress" || completionDebit && journal.result_kind === failure.result_kind)
     && rejectedSettlement(journal, inspection) && inspection.replay_legal === true;
   const spendRef = bound.effect_id + "#quota_spend";
+  const interruptedRetry = rejected && !replan && !displaced && prior._automatic_continuation === true
+    && failure.result_kind === "quota_spend_failed" && spendConflict(failure.error_code)
+    && journal.host_result_kind === "validated_progress" && journal.result_kind === journal.host_result_kind
+    && interruptedDebitRetry(facts, inspection, original, spendRef);
   const debitRace = recoveredConflict || (retry && journal.result_kind === "quota_spend_failed"
     && retryableDebit(facts, failure, inspection, spendRef));
   const staleWrite = facts.pending_writeback === true && facts.later === undefined && (
@@ -335,7 +359,7 @@ export function recoverableProgress(
   if (replan) {
     if (!interruptedSettlement && !paidReview && !recoveredConflict && !(debitRace && facts.original_receipt === true)) return null;
   } else if (!debitRace && !staleWrite && !repair && !paidCompletion && (journal.result_kind !== "validated_progress"
-      || !(leaseFailure || prepared || schedulerRead || spendInterrupted
+      || !(leaseFailure || prepared || schedulerRead || spendInterrupted || interruptedRetry
         || journal.status === "committed" && rejected && failure.result_kind === "quota_spend_failed"))) return null;
 
   if (displaced && request.advancement_choices !== undefined && !schedulerRead && !completionDebit && !paidCompletion) return null;
@@ -357,7 +381,7 @@ export function recoverableProgress(
   // Recovery can itself stop after the debit. The original observation
   // identifies the interruption, the current journal owns the remaining work.
   if (awaitingScheduler(inspection)) {
-    return (schedulerRead || lockTimeout || repair || paidReview)
+    return (schedulerRead || lockTimeout || repair || paidReview || interruptedRetry)
       && facts.settled === true && paid && journal.scheduler === undefined
       && journal.effect_attempts === undefined ? {} : null;
   }
@@ -379,7 +403,7 @@ export function recoverableProgress(
     if (paid) return {};
     // Never retry an ambiguous invocation on a missing receipt alone. A
     // fresh same-Turn closeout goes through Turn's locked provider probe.
-    return spendInterrupted && pending && (lockTimeout || owed) ? {retry_spend: true} : null;
+    return pending && (interruptedRetry || spendInterrupted && (lockTimeout || owed)) ? {retry_spend: true} : null;
   }
   if ((prepared || repair || staleWrite || displaced) && !recoverableWrite(facts, bound.effect_id, {
     unprepared: staleWrite,
