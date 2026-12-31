@@ -46,6 +46,29 @@ def _register_peer_goal(runtime, workspace: Path, goal_id: str = "peer-project",
     runtime.registry_path.write_text(json.dumps(payload), encoding="utf-8")
 
 
+def test_owner_report_preserves_one_bounded_ordered_document():
+    from loopx.capabilities.native_chat.steward_turn_context import normalize_steward_actions
+
+    def check(report):
+        return normalize_steward_actions({"steward_owner_report": report}, {})
+
+    limit = "文" * 24000
+    assert check(None)["validation_error"] is None
+    assert check(limit)["owner_report"] == limit
+    assert check({"markdown": "  ok  "})["owner_report"] == "ok"
+    assert check({"markdown_parts": [limit, "  后续"]})["owner_report"] == limit + "\n  后续"
+    for invalid, reason in (
+        ("   ", "blank"), ({"markdown": limit + "!"}, "exceeds"), ({}, "string"),
+        ({"markdown_parts": []}, "1..8"), ({"markdown_parts": ["x"] * 9}, "1..8"),
+        ({"markdown_parts": "x"}, "1..8"), ({"markdown_parts": ["ok", None]}, "string"),
+        ({"markdown_parts": ["ok", "  "]}, "blank"), ({"markdown_parts": [limit + "!"]}, "exceeds"),
+        ({"markdown_parts": ["x"], "markdown": "y"}, "only"),
+    ):
+        state = check(invalid)
+        assert state["owner_report"] is None
+        assert reason in state["validation_error"]
+
+
 def _configure_codex_response(runtime, session_id: str, response_payload: dict) -> None:
     fake = Path(runtime.codex_bin)
     encoded = json.dumps(json.dumps(response_payload, ensure_ascii=False))
@@ -427,13 +450,6 @@ def test_scoped_signal_monitor_queues_aggregated_owner_report_without_user_todos
     _mark_watch_due(runtime, actor, created_todo_id)
 
     import loopx.capabilities.native_chat.steward_monitor as monitor_mod
-    from loopx.capabilities.native_chat.steward_turn import StewardTurnHost
-
-    host = StewardTurnHost(runtime)
-    assert host._normalize_steward_actions({"steward_owner_report": "   "}, {"context_delegation": {"targets": []}})["validation_error"]
-    assert host._normalize_steward_actions({"steward_owner_report": {"markdown": "x" * 24001}}, {"context_delegation": {"targets": []}})["validation_error"]
-    assert host._normalize_steward_actions({"steward_owner_report": {}}, {"context_delegation": {"targets": []}})["validation_error"]
-
     repo_payload = {
         "status": "ok",
         "repository": "acme/widgets",
@@ -1028,7 +1044,7 @@ def route(params):
         "validation_evidence": ["steward_monitor_snapshot_v0 scoped cleanly"],
         "path_delta_mode": "unchanged",
         "vision_unchanged_reason": "Scoped steward monitor report.",
-        "steward_owner_report": "## 可直接合并 PR\\n- #9102 Mergeable PR (GPT-5.4 APPROVE)",
+        "steward_owner_report": {{"markdown_parts": ["## 可直接合并 PR", "- #9102 Mergeable PR (GPT-5.4 APPROVE)"]}},
     }})
 """,
         encoding="utf-8",
