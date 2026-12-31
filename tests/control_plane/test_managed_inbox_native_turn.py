@@ -1019,6 +1019,7 @@ def test_lark_turn_start_inbox_hook_emits_repeatable_readback_only_for_local_obs
 
     # Local-only cursor/inbox mutation emits repeatable readback proving todo_write_performed=False.
     fake_sync_result.update({
+        "ok": True,
         "status": "observed",
         "observation_count": 2,
         "agent_read_required": True,
