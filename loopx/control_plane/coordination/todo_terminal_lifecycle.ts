@@ -70,6 +70,7 @@ import {
 } from "../work_items/task_lease_acquire.ts";
 import {prepareCoordinationTodoTerminalSuccessors, successorPathReturnsTo} from "./todo_successor_derivation.ts";
 import { BARE_SHA256_PATTERN } from "../content_digest.ts";
+import {localTodoCompletionIdentity} from "../todos/completion_fence.ts";
 import {todoDoneResumeTargetId} from "../todos/resume_condition.ts";
 import {todoExecutionDependencyRejection} from "./todo_execution_dependency.ts";
 import {parseIsoTimestamp} from "../runtime_timestamp.ts";
@@ -726,7 +727,13 @@ function terminalTarget(
     // leaves the Goal itself active. Keep that durable continuation marker so
     // status/quota consumers do not infer an unclassified terminal record.
     next.completion_continuation = "active_goal";
-    if (successorIds.length > 0) next.superseded_by = successorIds[0];
+    if (successorIds.length > 0) {
+      next.superseded_by = successorIds[0];
+    } else if (next.role === "agent" && next.task_class === "advancement_task") {
+      // Bind the same local identity that lifecycle closeout will require,
+      // before admission hashes the trigger. Retirement supplies no evidence.
+      next.completion_turn_key ??= localTodoCompletionIdentity(input.goal_id, input.todo_id);
+    }
   }
   if (completion?.decision === "commit") {
     Object.assign(next, completion.metadata_updates);
