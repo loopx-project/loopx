@@ -860,7 +860,19 @@ def test_required_review_history_recovers_without_inventing_coverage(
     if recovered:
         assert item["review_conclusion"]["valid"] is True
         assert item["review_action_kind"] == ("qualify_pull_request_merge_readiness" if approved else None)
-        if not approved:
+        other = pr_review_module.build_pr_review_packet(
+            pull_requests=scan["pull_requests"], repository="owner/repo", limit=10,
+            source="fixture", source_scan=scan, reviewer_login=author,
+            reviewer_model_family="gemini", wait_for_ci=False,
+        )
+        entry = other["summary"]["recommended_first_pr"]
+        assert entry["review_action_kind"] == "rereview_pull_request_exact_head"
+        assert "review coverage" in entry["why_now"]
+        assert "merge readiness" not in entry["why_now"]
+        assert other["review_groups"]["unmerged"]["review_sequence"] == [entry]
+        if approved:
+            assert "merge readiness" in packet["review_sequence"][0]["why_now"]
+        else:
             assert item["review_plan"] is None
             assert item["evidence_commands"] == []
             assert "retry" not in item["review_goal"]

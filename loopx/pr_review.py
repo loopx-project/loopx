@@ -1773,41 +1773,29 @@ def build_pr_review_packet(
 
 
 def _review_why_now(item: dict[str, Any]) -> str:
-    if item.get("fresh_audit_requested") is True:
+    # Only actionable rows are ranked. Prior verdicts can cover a different
+    # model family, so explain the selected action without re-deciding it.
+    action = item["review_action_kind"]
+    if action == "audit_pull_request_exact_head":
         return "A caller explicitly requested evidence for this exact head."
-    if item.get("independent_review") and not item.get("review_action_kind"):
-        return "The current exact head has a submitted independent review; skip duplicate full review."
-    state = str(item.get("state") or "").upper()
-    if state == "MERGED":
-        return "Merged exact head lacks a valid conclusion; audit outcome, validation, and follow-up quality."
-    if state == "CLOSED":
-        return "Closed without a merge signal; check whether a replacement or cleanup is needed."
-    if item.get("is_draft"):
-        return "Draft PR; skim for early direction but do not treat as merge-ready."
-    conclusion = _as_dict(item.get("review_conclusion"))
-    if conclusion.get("valid") is True:
-        if str(conclusion.get("verdict") or "").upper() == "APPROVE":
-            return "The current exact head has a complete approval; qualify merge readiness."
-        return "The current exact head already has a complete standalone conclusion."
+    if action == "audit_merged_pull_request_exact_head":
+        return "Audit the merged commit for regressions and follow-up work."
+    if action == "qualify_pull_request_merge_readiness":
+        return "Check merge readiness for the reviewed commit."
+    if action == "rereview_pull_request_exact_head":
+        if item.get("community_feedback_ready"):
+            return "A community contributor pushed a new commit after changes were requested."
+        return "The current commit still needs review coverage from this reviewer."
     if item.get("author_owned"):
         return "Authenticated-developer-owned PR awaits an independent exact-head review."
     if is_owner_authored(item):
         return "Configured-owner-authored PR awaits an independent exact-head review."
-    if item.get("community_feedback_ready"):
-        return "A community contributor pushed a new exact head after an independent request-changes review."
     if (
         item.get("scheduling_lane")
         == PullRequestSchedulingLane.COMMUNITY_AGED_BACKLOG.value
     ):
         return "Community exact head has waited at least 24 hours and is in the aged-backlog tier."
-    decision = str(item.get("review_decision") or "").upper()
-    if decision in {"REVIEW_REQUIRED", "UNKNOWN", ""}:
-        return "Open and awaiting reviewer decision."
-    if decision == "CHANGES_REQUESTED":
-        return "Changes were requested; verify whether the latest diff addresses them."
-    if decision == "APPROVED":
-        return "Approved but still open; check merge state and final validation."
-    return "Open PR; confirm current merge readiness."
+    return "Open and awaiting reviewer decision."
 
 
 def render_pr_review_markdown(payload: dict[str, Any]) -> str:
