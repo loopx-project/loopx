@@ -19,8 +19,8 @@ GOAL = "goal-acceptance"
 AGENT = "agent-a"
 
 
-def _decision(run, *, turn=None):
-    args = ["quota", "should-run", "--goal-id", GOAL, "--agent-id", AGENT]
+def _decision(run, *, turn=None, agent=AGENT):
+    args = ["quota", "should-run", "--goal-id", GOAL, "--agent-id", agent]
     if turn:
         args.extend(["--codex-app", "--turn-instance-id", turn,
             "--codex-app-current-rrule", "FREQ=MINUTELY;INTERVAL=3"])
@@ -113,20 +113,25 @@ def test_settled_outcome_blocker_preserves_requirements_and_rearms_material_work
     assert changed["goal_frontier_projection"]["replan_required"] is True
 
 
-def test_next_stale_artifact_rearms_the_original_outcome_review(acceptance_goal):
-    project, document, cli, run = acceptance_goal
-    patch = refinement([{"id": "opening", "description": "Retain the introduction"}], "message:initial")
-    assert record(project, cli, patch, "initial-outcome")[0][0] == 0
+def _configure_opening_check(project, document, cli, *other_checks):
     checker, artifact = project / "check.py", project / "tour.txt"
     checker.write_text("from pathlib import Path\nassert Path('tour.txt').read_text() == 'Introduction'\n")
     artifact.write_text("Introduction")
     document.write_text(json.dumps({"outcome_id": "tour", "criteria": [{"id": "opening",
         "validation_argv": [sys.executable, "check.py"],
         "validation_files": [{"path": "check.py", "sha256": hashlib.sha256(checker.read_bytes()).hexdigest()}],
-        "oracle": {"kind": "owner_pinned_oracle", "source_id": "tour-checker", "input_refs": [], "output_refs": ["tour.txt"]}}]}))
+        "oracle": {"kind": "owner_pinned_oracle", "source_id": "tour-checker", "input_refs": [], "output_refs": ["tour.txt"]}}, *other_checks]}))
     code, configured = cli("configure", "--document", str(document), "--operation-id", "checks",
         "--expected-provider-revision", cli("inspect")[1]["provider_revision"], "--execute")
     assert code == 0, configured
+
+
+def test_next_stale_artifact_rearms_the_original_outcome_review(acceptance_goal):
+    project, document, cli, run = acceptance_goal
+    patch = refinement([{"id": "opening", "description": "Retain the introduction"}], "message:initial")
+    assert record(project, cli, patch, "initial-outcome")[0][0] == 0
+    _configure_opening_check(project, document, cli)
+    artifact = project / "tour.txt"
     _complete(run)
     code, verified = cli("verify", "--execute")
     assert code == 0, verified
@@ -150,6 +155,64 @@ def test_next_stale_artifact_rearms_the_original_outcome_review(acceptance_goal)
     assert requirement["status"] == "unverified" and not requirement["planning_satisfied"]
 
 
+def test_handoff_keeps_mixed_check_evidence_and_reopens_only_changed_gaps(acceptance_goal):
+    project, document, cli, run = acceptance_goal
+    patch = refinement([{"id": "opening", "description": "Retain the introduction"},
+                        {"id": "order", "description": "Show delegation first"}], "message:initial")
+    assert record(project, cli, patch, "initial-outcome")[0][0] == 0
+    _complete(run)
+    _configure_opening_check(project, document, cli,
+        {"id": "order", "validation_argv": [sys.executable, "-c", "raise SystemExit(1)"]})
+    artifact = project / "tour.txt"
+    code, verified = cli("verify", "--execute")
+    assert code == 1 and not verified["checks_passed"], verified
+    first = _decision(run, turn="mixed-checks")
+    assert _gaps(first)[0]["requirement_ids"] == ["order"]
+    _record_blocker(project, run, first, turn="mixed-checks")
+    assert _decision(run).get("autonomous_replan_obligation") is None
+
+    before = cli("inspect")[1]
+    contract = before["goal_acceptance_contract"]
+    [outcome] = contract["outcome_requirements"]["outcomes"]
+    registry_path = project.parent / "registry.json"
+    registry = json.loads(registry_path.read_text())
+    registry["goals"][0]["coordination"]["registered_agents"] = ["receiver"]
+    registry_path.write_text(json.dumps(registry))
+    document.write_text(json.dumps({"from_agent_id": AGENT, "to_agent_id": "receiver",
+        "outcomes": [{"id": "tour", "revision": outcome["revision"]}]}))
+    code, moved = cli("handoff", "--document", str(document), "--expected-provider-revision",
+        before["provider_revision"], "--operation-id", "transfer", "--execute")
+    assert code == 0, moved
+
+    def receiver_gap():
+        decision = _decision(run, agent="receiver")
+        [gap] = _gaps(decision)
+        assert gap["agent_id"] == "receiver" and gap["outcome_id"] == "tour"
+        assert decision.get("autonomous_replan_obligation"), "the sender's blocker cannot settle the receiver's review"
+        return gap
+
+    inherited = receiver_gap()
+    assert inherited["requirement_ids"] == ["order"]
+    current = cli("inspect")[1]
+    [received] = current["goal_acceptance_contract"]["outcome_requirements"]["outcomes"]
+    assert received["requirements"] == outcome["requirements"]
+    assert [row["status"] for row in received["requirements"]] == ["accepted", "failed"]
+
+    artifact.write_text("Unverified replacement")
+    changed = receiver_gap()
+    assert set(changed["requirement_ids"]) == {"opening", "order"}
+    assert changed["frontier_revision"] != inherited["frontier_revision"]
+    after = cli("inspect")[1]
+    assert after["provider_revision"] == current["provider_revision"]
+    observed = after["goal_acceptance_contract"]
+    assert observed["verification"] == contract["verification"]
+    assert observed["status"] == "failed"
+    assert observed["criteria"][0]["oracle"]["state"] == "stale"
+    [updated] = observed["outcome_requirements"]["outcomes"]
+    assert [row["status"] for row in updated["requirements"]] == ["unverified", "failed"]
+    assert not any(row["planning_satisfied"] for row in updated["requirements"])
+
+
 def test_shared_manager_observes_the_source_goal_workspace(acceptance_goal, monkeypatch):
     from loopx.status import active_state_todo_fields
     import loopx.state_refresh as refresh
@@ -157,16 +220,8 @@ def test_shared_manager_observes_the_source_goal_workspace(acceptance_goal, monk
     project, document, cli, run = acceptance_goal
     assert record(project, cli, refinement([{"id": "opening", "description": "Retain the introduction"}],
         "message:initial"), "initial-outcome")[0][0] == 0
-    checker, artifact = project / "check.py", project / "tour.txt"
-    checker.write_text("from pathlib import Path\nassert Path('tour.txt').read_text() == 'Introduction'\n")
-    artifact.write_text("Introduction")
-    document.write_text(json.dumps({"outcome_id": "tour", "criteria": [{"id": "opening",
-        "validation_argv": [sys.executable, "check.py"],
-        "validation_files": [{"path": "check.py", "sha256": hashlib.sha256(checker.read_bytes()).hexdigest()}],
-        "oracle": {"kind": "owner_pinned_oracle", "source_id": "tour-checker", "input_refs": [], "output_refs": ["tour.txt"]}}]}))
-    code, configured = cli("configure", "--document", str(document), "--operation-id", "checks",
-        "--expected-provider-revision", cli("inspect")[1]["provider_revision"], "--execute")
-    assert code == 0, configured
+    _configure_opening_check(project, document, cli)
+    checker = project / "check.py"
     _complete(run)
     code, verified = cli("verify", "--execute")
     assert code == 0, verified

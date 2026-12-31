@@ -322,6 +322,37 @@ export function refineGoalOutcome(head: JsonObject, goalId: string, goalRef: Wir
   return readState({...head, goal_outcomes: serializeGoalOutcomes(state)}, goalId)!;
 }
 
+function currentOutcomeLifetime(head: JsonObject, goalId: string, state: OutcomeState): boolean {
+  const lifecycle = readGoalAcceptanceLifecycle(head, goalId);
+  return lifecycle === null ? state.goal_ref === null
+    : lifecycle.state === "active" && state.goal_ref !== null && sameExactGoalRef(lifecycle.goal_ref, state.goal_ref);
+}
+
+/** Only explicit replacement carries planning coverage. Keep the old work as
+ * history. Executable bindings and evidence remain scoped to their original IDs. */
+export function linkReplacementWork(head: JsonObject, goalId: string, actor: string,
+  predecessorId: string, successors: readonly string[]) {
+  const state = readState(head, goalId);
+  if (!state || !currentOutcomeLifetime(head, goalId, state)) return null;
+  const sources = state.outcomes.filter(o => o.todo_ids.includes(predecessorId));
+  if (sources.length !== 1 || sources[0].owner_agent_id !== actor) return null;
+  const work = indexCoordinationProjectionTodos(head, goalId).todos;
+  const previous = work.get(predecessorId);
+  if (previous?.role !== "agent" || !isAdvancementClass(previous.task_class) ||
+      (previous.claimed_by && previous.claimed_by !== actor)) return null;
+  const linked = new Set(state.outcomes.flatMap(o => o.todo_ids));
+  const todo_ids = successors.filter(id => {
+    const item = work.get(id);
+    return !linked.has(id) && item?.role === "agent" && isAdvancementClass(item.task_class)
+      && item.archive_state === "active" && item.status !== "done" && !item.done
+      && (!item.claimed_by || item.claimed_by === actor);
+  });
+  if (!todo_ids.length) return null;
+  const refinement = {outcome_id: sources[0].id, todo_ids};
+  const next = refineGoalOutcome(head, goalId, state.goal_ref, actor, refinement);
+  return {goal_outcomes: serializeGoalOutcomes(next), refinement};
+}
+
 /** Only the trusted owner adapter can transfer explicitly selected orphaned outcomes.
  * Source and destination registration are current host observations. All rows share
  * one provider CAS. Refinement, independent verification and work ownership stay separate. */
@@ -433,9 +464,7 @@ export function observeOutcomePrWaits(acceptance: JsonObject, items: JsonObject[
  * description alone is not evidence; work coverage and freshness also matter. */
 export function projectGoalOutcomes(head: JsonObject, goalId: string, acceptance: JsonObject, registeredAgents?: unknown): JsonObject | null {
   const state = readState(head, goalId); if (!state) return null;
-  const lifecycle = readGoalAcceptanceLifecycle(head, goalId);
-  const current = lifecycle === null ? state.goal_ref === null
-    : lifecycle.state === "active" && state.goal_ref !== null && sameExactGoalRef(lifecycle.goal_ref, state.goal_ref);
+  const current = currentOutcomeLifetime(head, goalId, state);
   // A receipt replay may lack a roster, and a later Goal lifetime has a different
   // roster. Neither observation can establish that an outcome owner is missing.
   const roster = current && Array.isArray(registeredAgents) && registeredAgents.every(agent => typeof agent === "string")
@@ -622,13 +651,15 @@ export function observeOutcomeRequirements(declaration: JsonObject, acceptance: 
       const ownResult = (receipt?.results as JsonObject[] | undefined)?.find(result => result.criterion_id === r.id);
       const passed = acceptance.status === "accepted" || acceptance.status === "failed" && receipt?.todo_id === null
         && receipt.contract_revision === acceptance.revision && receipt.contract_digest === acceptance.digest && ownResult?.passed === true;
+      // A passing result still needs fresh evidence. Its sibling's failure
+      // cannot turn a missing or stale observation into a failed check.
       const checked = current && criterion && covered && passed && (!oracle || oracle.state === "current");
       const review = o.review?.items.find(item => item.id === r.id) ?? r.agent_review as (ReviewItem & {basis_current?: boolean}) | undefined;
       const reviewCurrent = current && ((review as (ReviewItem & {basis_current?: boolean}) | undefined)?.basis_current ?? o.review_basis_current ?? false);
       const configured = criteria.some(c => c.id === r.id);
       return {...r, ...(review ? {agent_review: {...review, basis_current: reviewCurrent, independently_verified: false}} : {}),
         planning_satisfied: !!checked || (!configured && reviewCurrent && review?.conclusion === "met"),
-        status: checked ? "accepted" : current && criterion && covered && acceptance.status !== "accepted" ? acceptance.status : "unverified"};
+        status: checked ? "accepted" : current && criterion && covered && !passed ? acceptance.status : "unverified"};
     }),
   }));
   const uncovered = current ? outcomes.flatMap(outcome => {

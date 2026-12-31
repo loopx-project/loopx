@@ -230,7 +230,8 @@ def register_todo_linkage_arguments(
         help=(
             "For todo update/complete, or canonical supersede, link an existing "
             "successor todo to the current todo. Supersede links and retires "
-            "atomically. Repeat for multiple successors."
+            "atomically. Repeat for multiple successors. Eligible replacements "
+            "also link to the acting Agent's single source outcome without inheriting check results."
         ),
     )
     todo_parser.add_argument(
@@ -421,8 +422,6 @@ def validate_todo_plan_batch_options(args: argparse.Namespace) -> None:
         raise ValueError("todo plan-batch requires --goal-id (or pass --schema)")
     if not args.agent_id or getattr(args, "document", None) is None:
         raise ValueError("todo plan-batch requires --document and a registered --agent-id (or pass --schema)")
-    if args.dry_run and args.execute:
-        raise ValueError("todo plan-batch accepts either --dry-run or --execute, not both")
 
 
 def validate_todo_project_markdown_options(args: argparse.Namespace) -> None:
@@ -763,6 +762,8 @@ def validate_todo_archive_completed_options(args: argparse.Namespace) -> None:
 
 
 def validate_shared_todo_options(args: argparse.Namespace) -> None:
+    if args.dry_run and args.execute:
+        raise ValueError(f"todo {args.todo_command} accepts either --dry-run or --execute, not both")
     if getattr(args, "operation_id", None) and args.todo_command not in {"receipt", "add", "plan-batch"}:
         raise ValueError("--operation-id is supported only by todo receipt, canonical todo add, and todo plan-batch")
     if getattr(args, "document", None) is not None and args.todo_command != "plan-batch":

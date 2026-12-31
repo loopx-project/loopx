@@ -312,17 +312,14 @@ def register_collaboration_tools(server: FastMCP, root: Path, registry: Path, go
         "Neither a blocker nor a returned result certifies completion of the work. "
         "For a partial result, supply remaining_work with summary and resume_when; "
         "it stays visible for the receiver without creating a Todo or wakeup. "
+        "For a brief requiring repository_delivery, report the matching repository, full head "
+        "and pr number (omit pr for current main) or the private patch handoff described in the request. "
         + conversation_answer_instruction()
     ))
     def return_result(request_id: str, text: str, update_id: str | None = None,
                       attachment_refs: list[str] | None = None, request_revision: int | None = None,
-                      remaining_work: dict[str, str] | None = None) -> dict:
-        """Return a conclusion to the original requester. For a later changed fact,
-        append an update with a stable update_id; retry with the same id and text.
-
-        For a partial result, remaining_work contains summary and resume_when;
-        the receiving Agent still owns this remainder. It creates no Todo or wakeup.
-        """
+                      remaining_work: dict[str, str] | None = None,
+                      repository_delivery: dict | None = None) -> dict:
         check_scope()
         # The host adapter selects Chat/Lark transport; the shared collaboration
         # owner never depends on presentation or manager capabilities.
@@ -332,6 +329,7 @@ def register_collaboration_tools(server: FastMCP, root: Path, registry: Path, go
             root, goal_id, agent_id, request_id, "conclusion", text,
             update_id=update_id, attachment_refs=attachment_refs,
             request_revision=request_revision, remaining_work=remaining_work,
+            repository_delivery=repository_delivery,
             workspace=workspace, registry=registry, caller_goal_ref=caller_goal_ref,
         )
 

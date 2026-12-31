@@ -158,7 +158,7 @@ function isEffectiveCommentedOpinion(
  * retire an earned conclusion, while qualified current-head COMMENTED
  * REQUEST_CHANGES objections remain active per (login, declaration) actor. */
 function effectiveOpinions<T extends Opinion>(reviews: readonly T[], author: string | null,
-  conclusions: ReadonlyMap<number, JsonObject>, head: string, headCommitTime: number): T[] {
+  conclusions: ReadonlyMap<number, JsonObject>, head: string, headCommitTime: number) {
   const latest = new Map<string, T>();
   for (const row of [...reviews].sort((a, b) => a.time - b.time || a.id - b.id)) {
     if (row.state === "PENDING") continue;
@@ -188,7 +188,15 @@ function effectiveOpinions<T extends Opinion>(reviews: readonly T[], author: str
     latest.delete(`${actorKey}\0commented`);
     latest.set(actorKey, row);
   }
-  return [...latest.values()];
+  const effective = [...latest.values()].sort((a, b) => b.time - a.time || b.id - a.id);
+  // A later author review can cover another model, but it cannot replace the
+  // formal approval needed at merge. Both callers retain all live objections.
+  const approvals = effective.filter(row => row.head === head
+    && conclusions.get(row.id)!.valid === true && conclusions.get(row.id)!.verdict === "APPROVE");
+  const approval = approvals.find(row => row.state === "APPROVED" && row.login
+    && row.login.toLowerCase() !== author && coversHeadCommit(row.head, row.submittedTimeMs ?? null, head, headCommitTime))
+    ?? approvals.find(row => row.state === "COMMENTED" && row.login.toLowerCase() === author);
+  return {effective, approval};
 }
 
 /** Submitted review activity establishes account-level evidence. Model coverage
@@ -413,15 +421,14 @@ export function selectPrReviewConclusion(value: unknown): JsonObject {
   const author = typeof request.author === "string" ? request.author.toLowerCase() : null;
   const head = requireNonEmptyString(request.head, "current head").toLowerCase();
   const headCommitTime = parseHeadCommitTime(request.head_committed_at);
-  const effective = effectiveOpinions(reviews, author, conclusions, head, headCommitTime)
-    .sort((a, b) => b.time - a.time || b.id - a.id);
+  const {effective, approval} = effectiveOpinions(reviews, author, conclusions, head, headCommitTime);
   // Unformatted dissent remains dissent. A different reviewer's later approval
   // cannot erase it; complete closeout still reconciles blockers on older heads.
   const requestsChanges = (row: ProviderOpinion) => row.state === "CHANGES_REQUESTED"
     || isEffectiveCommentedOpinion(row, author, conclusions.get(row.id)!, head, headCommitTime).isRequestChangesObjection
     || (conclusions.get(row.id)!.valid === true && conclusions.get(row.id)!.verdict === "REQUEST_CHANGES");
   const selected = effective.find(row => row.head === head && requestsChanges(row))
-    ?? effective.find(row => row.head === head && conclusions.get(row.id)!.valid === true)
+    ?? approval
     ?? effective[0] ?? reviews[0];
   const reviewerFamily = typeof request.reviewer_model_family === "string" && request.reviewer_model_family
     ? request.reviewer_model_family : null;
@@ -489,11 +496,7 @@ export function planPrReviewApprovalCloseout(value: unknown): JsonObject {
   const author = typeof pr.author === "object" && pr.author !== null
     ? requireNonEmptyString(requireJsonObject(pr.author, "PR author").login, "PR author login").toLowerCase() : null;
   const headCommitTime = parseHeadCommitTime(request.head_committed_at, pr, match[2]);
-  const effective = effectiveOpinions(reviews, author, conclusions, match[2], headCommitTime);
-  const approvalReview = effective.filter(row => row.head === match[2]
-    && conclusions.get(row.id)!.valid === true && conclusions.get(row.id)!.verdict === "APPROVE"
-    && (row.state === "APPROVED" || (row.state === "COMMENTED" && row.login.toLowerCase() === author)))
-    .sort((a, b) => b.time - a.time || b.id - a.id)[0];
+  const {effective, approval: approvalReview} = effectiveOpinions(reviews, author, conclusions, match[2], headCommitTime);
   if (!approvalReview) holds.push("exact_head_approval_missing");
   const isBlocker = (row: Review) => row.state === "CHANGES_REQUESTED"
     || (row.head === match[2]

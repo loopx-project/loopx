@@ -2706,7 +2706,11 @@ def test_observe_github_repository_prs_retries_transient_transport_errors_and_fa
 
 
 @pytest.mark.parametrize(("scenario", "expected", "deliveries"), [
-    ("ready", "待确认受保护合并：https://github.com/org/repo/pull/42", ("fresh", "legacy")),
+    (
+        "ready",
+        "待确认受保护合并：https://github.com/org/repo/pull/42",
+        ("fresh", "legacy", "qualified", "alias"),
+    ),
     ("ambiguous", "无法仅凭 PR #42 确定仓库", ("fresh",)),
     ("conflict", "PR #42 has merge conflicts", ("fresh", "legacy", "unmatched", "started")),
     ("unreviewed", "lacks a verified exact-head APPROVE review", ("fresh",)),
@@ -2719,10 +2723,6 @@ def test_steward_delivers_host_merge_preview_outcome(
 
     _, runtime, provider, transport, binding, _, _ = _steward_with_repo(steward, tmp_path)
     actions = transport.core.actions
-    if scenario == "ambiguous":
-        registry = json.loads(runtime.registry_path.read_text())
-        registry["goals"][0]["github_repository"] = "git:github.com/org/another"
-        runtime.registry_path.write_text(json.dumps(registry))
     if scenario == "unavailable":
         transport.core.actions = None
 
@@ -2730,7 +2730,7 @@ def test_steward_delivers_host_merge_preview_outcome(
 
     def inspect_pr(repository, number, *, runner):
         inspections.append((repository, number))
-        assert (repository, number) == ("org/repo", 42)
+        assert (repository.casefold(), number) == ("org/repo", 42)
         assert scenario not in {"ambiguous", "unavailable"}
         return {
             "state": "OPEN", "headRefOid": "a" * 40, "baseRefName": "main",
@@ -2743,16 +2743,34 @@ def test_steward_delivers_host_merge_preview_outcome(
 
     monkeypatch.setattr("loopx.capabilities.native_chat.steward_pr_merge.inspect_github_pull_request", inspect_pr)
     premature = "我已生成合并预览，请发送 /confirm guessed-id。"
-    response = {
-        "schema_version": "loopx_chat_agent_response_v0", "message": premature, "proposals": [],
-        "protected_action": {"operation": "merge", "target": "42", "admin_bypass": True, "summary": "合并 PR 42"},
-        "gate": None,
-    }
-    monkeypatch.setattr("loopx.chat.runtime.CodexAppServerAdapter.start_turn", lambda *_a, **_kw: response)
 
     # Share the owner and registry, but exercise a distinct native turn and
     # delivery journal for every fault. A prior preview must remain untouched.
     for delivery in deliveries:
+        if scenario == "ambiguous" or delivery in {"qualified", "alias"}:
+            registry = json.loads(runtime.registry_path.read_text())
+            registry["goals"][0]["github_repository"] = (
+                "git:github.com/Org/Repo" if delivery == "alias" else "git:github.com/org/another"
+            )
+            runtime.registry_path.write_text(json.dumps(registry))
+        response = {
+            "schema_version": "loopx_chat_agent_response_v0",
+            "message": premature,
+            "proposals": [],
+            "protected_action": {
+                "operation": "merge",
+                "target": "42",
+                "admin_bypass": True,
+                "summary": "合并 PR 42",
+            },
+            "gate": None,
+        }
+        if delivery == "qualified":
+            response["protected_action"]["target"] = "org/repo#42"
+        monkeypatch.setattr(
+            "loopx.chat.runtime.CodexAppServerAdapter.start_turn",
+            lambda *_a, _response=response, **_kw: _response,
+        )
         start = len(provider.writes)
         before = actions.store.list()
         inspections.clear()
@@ -2763,7 +2781,7 @@ def test_steward_delivers_host_merge_preview_outcome(
         assert finish(runtime, row)["status"] == "completed"
         native_path = transport.core.root / f"{request_ref}.json"
         delivery_path = transport.root / f"{request_ref}.json"
-        if delivery != "fresh":
+        if delivery in {"legacy", "started", "unmatched"}:
             host_reply = transport.core.todo_confirmation_reply(request_ref, response)
             original_previews = actions.store.list()
             legacy_reply = f"{premature}\n\n{host_reply}"
@@ -2782,7 +2800,7 @@ def test_steward_delivers_host_merge_preview_outcome(
         calls = len(provider.calls)
         transport.reconcile()
         previews = actions.store.list()
-        if delivery != "fresh":
+        if delivery in {"legacy", "started", "unmatched"}:
             recovered = json.loads(native_path.read_text())
             assert recovered["todo_confirmation_created_at"] == original_created_at
             assert previews == original_previews

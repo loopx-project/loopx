@@ -18,6 +18,7 @@ import {COORDINATION_TODO_CLAIM_RECEIPT_SCHEMA} from "./todo_claim.ts";
 import {completionTurnOperationId,
   COORDINATION_TODO_TERMINAL_LIFECYCLE_RECEIPT_SCHEMA} from "./todo_terminal_lifecycle.ts";
 import {leaseAcquireOperationId} from "./task_lease_acquire.ts";
+import {CANONICAL_TASK_LEASE_TRANSFER_RECEIPT_SCHEMA} from "./task_lease_lifecycle.ts";
 import {COORDINATION_TODO_UPDATE_RECEIPT_SCHEMA} from "./todo_update.ts";
 
 /** Shared admission for full and paged collection reads. Pagination changes
@@ -477,21 +478,38 @@ function receiptProvesWatchedFieldsUntouched(
     }
     return !(receipt.written_fields as string[]).some((field) => watchedSet.has(field));
   }
-  if (
-    receipt.schema_version === COORDINATION_TODO_CLAIM_RECEIPT_SCHEMA &&
-    receipt.todo_id === todoId
-  ) {
-    return !watchedSet.has("claimed_by");
-  }
   const nested = receipt.result;
-  if (
-    nested &&
-    typeof nested === "object" &&
-    !Array.isArray(nested) &&
-    (nested as JsonObject).transfer_claim === true &&
-    (nested as JsonObject).todo_id === todoId
-  ) {
-    return !watchedSet.has("claimed_by");
+  if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+    const nestedObj = nested as JsonObject;
+    if (
+      receipt.schema_version === COORDINATION_TODO_CLAIM_RECEIPT_SCHEMA &&
+      nestedObj.todo_id === todoId
+    ) {
+      if (watchedSet.has("claimed_by")) return false;
+      if (
+        nestedObj.replan_obligation_id !== undefined &&
+        watchedSet.has("replan_obligation_id")
+      ) {
+        return false;
+      }
+      const todoMutated = nestedObj.todo_changed !== false && nestedObj.changed !== false;
+      if (todoMutated && watchedSet.has("updated_at")) return false;
+      return true;
+    }
+    if (
+      receipt.schema_version === CANONICAL_TASK_LEASE_TRANSFER_RECEIPT_SCHEMA &&
+      nestedObj.transfer_claim === true &&
+      nestedObj.todo_id === todoId
+    ) {
+      if (watchedSet.has("claimed_by")) return false;
+      if (
+        nestedObj.todo_changed !== false &&
+        (watchedSet.has("updated_at") || watchedSet.has("last_actor_agent_id"))
+      ) {
+        return false;
+      }
+      return true;
+    }
   }
   return false;
 }

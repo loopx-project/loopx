@@ -16,7 +16,7 @@ import { atomicWriteJson, withFileMutationLock } from "../effect_runtime_io.ts";
 import { parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import { decideCollaborationLifecycle } from "./goal_instance_lifecycle.ts";
 import { resolveConversationScope } from "./conversation_scope.ts";
-import { planCollaborationResult, collaborationResultDeliveryReady, returnMessageId, returnTranscriptText } from "./result_publication.ts";
+import { planCollaborationResult, reportedDelivery, collaborationResultDeliveryReady, returnMessageId, returnTranscriptText } from "./result_publication.ts";
 import {confirmedTerminalReturn, observeTerminalReturn, terminalReturnIdentityConflict,
   TERMINAL_RETURN_READBACK_SUFFIX} from "./terminal_return_readback.ts";
 
@@ -414,7 +414,7 @@ async function inspectReturnPublication(command: ReturnCommand): Promise<{ reply
   catch { /* The shared historical-revision decoder rejects unavailable assessment evidence. */ }
   const inspected = planCollaborationResult({ request: entry, phase: reply.phase, text: reply.text,
     decision: reply.decision, update_id: reply.update_id, attachments: reply.attachments,
-    remaining_work: reply.remaining_work,
+    ...reportedDelivery(reply),
     request_revision: reply.request_revision, legacy_assessment: legacy, results });
   if ((reply.result_key ?? reply.phase) !== command.key || entry.request_id !== command.request.request_id) {
     throw new EffectRuntimeRequestError("return reply identity mismatch");

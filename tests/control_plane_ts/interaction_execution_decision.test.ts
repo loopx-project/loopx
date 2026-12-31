@@ -308,8 +308,8 @@ test("a selected work lead leaves scope to current outcomes without changing exe
     assert.equal(plain.primary_action, lead);
     const {primary_action, ...rights} = project(selected);
     assert.deepEqual({...rights, primary_action: lead}, plain);
-    assert.equal(primary_action, "Use the current Goal to decide what to change, preserve and verify within authority. "
-      + `Report gaps.\nSuggestion: ${lead}`);
+    assert.equal(primary_action, "Keep only actions needed for the current Goal. Drop stale steps, protect unchanged behavior "
+      + `and verify against current evidence. Earlier suggestion: ${lead}`);
     assert.equal(project({selected_todo: {todo_id: "other"}}).primary_action, lead);
     for (const patch of [{replan_required: true}, {effective_action: EffectiveAction.MONITOR_QUIET_SKIP},
       {user_required: true}, {canonical_execution: {must_attempt_work: false, delivery_allowed: false}}]) {

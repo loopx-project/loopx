@@ -26,9 +26,12 @@ Goals. Only one yields readable evidence. Freeze the report and the identities
 of both Goals. In the replacement case, also authorize a third Goal after
 generation. Check delivery eligibility before the change, then remove the
 unread Goal or replace it with a different instance under the same name.
-Neither change permits a send. Restore the original grant and verify one
-publication to the original audience and no additional publication on replay.
-Count complete reports across all message parts.
+Neither change permits a send. Restore the original grant. In the replacement
+case, repeat the substitution immediately after the first part succeeds.
+The next poll must leave the remaining parts unsent and the cursor unset.
+Restore the grant again and resume only the missing parts. For both cases,
+count requests before provider deduplication. Require one request per part,
+one complete publication to the original audience and a stable cursor on replay.
 
 The native adapter uses SQLite and synthetic model and message transports.
 Run it with `uv run --extra test python -m pytest tests/test_native_steward_reports.py -k partial_read_coverage`.

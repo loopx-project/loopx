@@ -1124,12 +1124,13 @@ def test_phase5c_live_recovery_invariants(tmp_path: Path, monkeypatch: pytest.Mo
     assert admit_retry(slot + ".precommit-retry", {}, {"pre_dispatch_recovery": True, "journal": "zero_write"})["retry_allowed"] is False
 
     # 2b. Missing evidence or an explicit Stop cannot become restart authority.
-    silent = {"status": "interrupted", "error_code": None, "upstream_turn_id": "u-1"}
+    silent = {"status": "interrupted", "error_code": None, "upstream_turn_id": None}
     assert admit_retry(slot, silent, {})["retry_allowed"] is False
     for intent in (True, None, 0, "false"):
         assert admit_retry(slot, {**silent, "interrupt_requested": intent}, {})["retry_allowed"] is False
     silent["interrupt_requested"] = False
     assert admit_retry(slot, silent, {})["retry_operation"] == slot + ".precommit-retry"
+    assert admit_retry(slot, {**silent, "upstream_turn_id": "u-1"}, {})["retry_allowed"] is False
     assert admit_retry(slot, {**silent, "delta_count": 1}, {})["retry_allowed"] is False
 
     # 2c. lock_acquire_timeout with null effects and absent journal recovers; state_written=True fails closed.
@@ -1202,3 +1203,40 @@ def test_phase5c_live_recovery_invariants(tmp_path: Path, monkeypatch: pytest.Mo
     assert seen_allows and seen_allows[0]["automation_cadence_readback"] == pre_cad
     assert returned["automation_cadence_readback"] == wait_cad
     assert _interrupted_facts(lock_nl)["interrupted"]["error_code"] == "lock_acquire_timeout"
+
+
+def test_only_a_known_journal_can_rule_out_absence_without_discovery(tmp_path: Path) -> None:
+    from loopx.control_plane.turn_driver import journal_store
+
+    actor = {"session_id": "session", "goal_id": "goal", "agent_id": "worker"}
+    service = Mock()
+    service._request.return_value = {"actor": actor, "turn_instance_id": "slot"}
+    probe = mr.quota_recovery_probe(service, actor, todo_id="task")
+    key = "sha256:" + "a" * 64
+    native = {"ok": False, "error_code": "lock_acquire_timeout", "resume_turn_key": key}
+    prior = {"turn_id": "prior", "status": "completed", "completed_at": "2026-01-01T00:00:00Z",
+             "response": {"native_loopx": native}}
+    path = journal_store.turn_journal_path(tmp_path, goal_id="goal", turn_key=key)
+    path.parent.mkdir(parents=True)
+    path.write_text("{}", encoding="utf-8")  # Even an unreadable result cannot establish absence.
+    with patch.object(mr, "native_goal_source", return_value=(None, tmp_path)), patch.object(
+        journal_store, "find_loopx_turn_keys_by_instance", return_value={"slot": None, "slot.replan": key},
+    ) as discover:
+        assert probe("slot", "slot", prior) is None
+        discover.assert_not_called()
+        # An exhausted worker needs the full zero-write proof, including competing replans.
+        native["error_code"] = "quota_exhausted"
+        assert probe("slot", "slot", prior) is None
+        discover.assert_called_once()
+        discover.reset_mock()
+        native["error_code"] = "lock_acquire_timeout"
+        path.unlink()
+        assert probe("slot", "slot", prior) is None
+        discover.assert_called_once_with(tmp_path, goal_id="goal", agent_id="worker",
+                                         turn_instance_ids=["slot", "slot.replan"])
+        service.admit.assert_not_called()
+        discover.return_value = {"slot": None, "slot.replan": None}
+        service.admit.return_value = {"retry_allowed": False}
+        assert probe("slot", "slot", prior) is None
+        service.admit.assert_called_once()
+        assert service.admit.call_args.kwargs["continuation_retry"]["journal"] == "absent"
