@@ -674,6 +674,7 @@ def test_github_profile_loader_pins_base_ref_deduplicates_and_handles_404() -> N
                 "deletions": 0,
                 "commits": [{"messageHeadline": "Add case", "committedDate": "2026-12-08T10:30:00Z"}],
                 "reviews": [],
+                "comments": [],
                 "body": "Suite change",
                 "reviewDecision": "REVIEW_REQUIRED",
                 "mergeStateStatus": "CLEAN",

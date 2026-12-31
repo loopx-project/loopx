@@ -119,6 +119,7 @@ def _fake_run_gh_json(args: list[str], *, cwd: Path | None = None):
             "headRefOid": HEAD_1 if number == "1" else HEAD_2,
             "baseRefOid": "c" * 40,
             "body": f"Body for PR {number}",
+            "comments": [],
             "files": [
                 {
                     "path": f"src/pr_{number}.py",
@@ -3067,3 +3068,32 @@ def test_read_open_handoff_from_github_details_without_reusing_review_evidence(m
         assert row["risk_lane"]["explicit_escalation"] == "gpt"
         assert row["head_oid"] in {HEAD_1, HEAD_2}
         assert row["review_action_kind"] == "review_pull_request_exact_head"
+
+
+def test_open_handoff_never_returns_to_fast_lane_during_partial_scan(monkeypatch):
+    def github(args, *, cwd=None):
+        if args[:3] == ["pr", "view", "1"]:
+            if outage == "missing":
+                details = _fake_run_gh_json(args)
+                del details["comments"]
+                return details
+            if outage:
+                raise RuntimeError("detail unavailable")
+            return _fake_run_gh_json(args) | {"comments": [{
+                "author": {"login": "router"}, "body": "Review-Escalation: gpt\nHead: " + "f" * 40,
+            }]}
+        return _fake_run_gh_json(args)
+
+    monkeypatch.setattr(pr_review_module, "_run_gh_json", github)
+    for outage in (False, True, "missing", False):
+        scan = pr_review_module.scan_github_pull_requests(repo="owner/repo", limit=10, wait_for_ci=False)
+        assert scan["complete"] is (not outage)
+        assert scan["states"][0]["detail_read_failures"] == int(bool(outage))
+        for lane, expected in (("fast_lane", {2}), ("slow_lane", set() if outage else {1}),
+                               (None, {2} if outage else {1, 2})):
+            packet = pr_review_module.build_pr_review_packet(
+                pull_requests=scan["pull_requests"], repository="owner/repo", source="github_cli",
+                source_scan=scan, reviewer_login="router", limit=10, wait_for_ci=False, open_risk_lane=lane,
+            )
+            assert packet["result_completeness"]["complete"] is (not outage)
+            assert {row["number"] for row in packet["pull_requests"] if row["review_plan"]} == expected

@@ -1456,6 +1456,7 @@ def build_pr_review_packet(
     generated_at = _parse_timestamp(generated_at_text) or datetime.now(timezone.utc)
     requested_fresh_audits = normalize_fresh_audit_exact_heads(fresh_audit_exact_heads)
     requested_targets = normalize_fresh_audit_exact_heads(target_exact_heads)
+    pull_requests = [row for row in pull_requests if row.get("source_read_valid") is not False]
     owner_identity = None
     if owner_logins:
         from .capabilities.pr_review_queue.order import configuration
