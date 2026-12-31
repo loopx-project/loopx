@@ -278,29 +278,33 @@ def assert_scoped_monitor_generation_ignores_unrelated_case_changes() -> None:
     assert selected_todo_id(matched_quota) == MATERIAL_WAIT_ID, matched_quota
 
 
+def ready_deferred_todos(*, priority: str, with_fallback: bool) -> dict:
+    items = [
+        quota_todo_item(
+            todo_id=BLOCKING_TODO_ID,
+            index=1,
+            text="[P0] Complete the release prerequisite.",
+            status="done",
+            claimed_by=PRIMARY_AGENT,
+        ),
+        quota_todo_item(
+            todo_id=READY_DEFERRED_ID,
+            index=2,
+            title="Resume the validated release successor.",
+            priority=priority,
+            status="deferred",
+            done=True,
+            claimed_by=AGENT_ID,
+            resume_when=f"todo_done:{BLOCKING_TODO_ID}",
+        ),
+    ]
+    if with_fallback:
+        items.append(_fallback_shell_todo())
+    return quota_todo_summary(items)
+
+
 def assert_ready_deferred_p0_preempts_open_p1_for_successor_replan() -> None:
-    deferred_action = "[P0] Resume the validated release successor."
-    agent_todos = quota_todo_summary(
-        [
-            quota_todo_item(
-                todo_id=BLOCKING_TODO_ID,
-                index=1,
-                text="[P0] Complete the release prerequisite.",
-                status="done",
-                claimed_by=PRIMARY_AGENT,
-            ),
-            quota_todo_item(
-                todo_id=READY_DEFERRED_ID,
-                index=2,
-                text=deferred_action,
-                status="deferred",
-                claimed_by=AGENT_ID,
-                resume_when=f"todo_done:{BLOCKING_TODO_ID}",
-            ),
-            _fallback_shell_todo(),
-        ],
-        role="agent",
-    )
+    agent_todos = ready_deferred_todos(priority="P0", with_fallback=True)
     quota_payload = build_quota_should_run(
         status_payload(agent_todos, next_action=FALLBACK_ACTION),
         goal_id=GOAL_ID,
@@ -320,13 +324,11 @@ def assert_ready_deferred_p0_preempts_open_p1_for_successor_replan() -> None:
         "top_ready_todo_id"
     ] == READY_DEFERRED_ID, quota_payload
 
-    # The bounded display lane and the lossless candidate lane are two
-    # projections of the same canonical Todo, and the explicit candidate lane
-    # owns the row when both carry it. Move the priority in every projection so
-    # the fixture still models one real Todo instead of two different ones.
+    # Change the source Todo and rebuild every projection, including the lossless lane.
+    agent_todos = ready_deferred_todos(priority="P1", with_fallback=True)
     for lane in ("deferred_items", "deferred_resume_candidates"):
-        for item in agent_todos.get(lane, []):
-            item["priority"] = "P1"
+        candidate = agent_todos[lane][0]
+        assert candidate["todo_id"] == READY_DEFERRED_ID and candidate["priority"] == "P1", candidate
     equal_priority = build_quota_should_run(
         status_payload(agent_todos, next_action=FALLBACK_ACTION),
         goal_id=GOAL_ID,
@@ -337,27 +339,7 @@ def assert_ready_deferred_p0_preempts_open_p1_for_successor_replan() -> None:
 
 
 def assert_nonblocking_user_action_preserves_successor_replan() -> None:
-    deferred_action = "[P0] Resume the validated release successor."
-    agent_todos = quota_todo_summary(
-        [
-            quota_todo_item(
-                todo_id=BLOCKING_TODO_ID,
-                index=1,
-                text="[P0] Complete the release prerequisite.",
-                status="done",
-                claimed_by=PRIMARY_AGENT,
-            ),
-            quota_todo_item(
-                todo_id=READY_DEFERRED_ID,
-                index=2,
-                text=deferred_action,
-                status="deferred",
-                claimed_by=AGENT_ID,
-                resume_when=f"todo_done:{BLOCKING_TODO_ID}",
-            ),
-        ],
-        role="agent",
-    )
+    agent_todos = ready_deferred_todos(priority="P0", with_fallback=False)
     user_todos = quota_todo_summary(
         [
             quota_todo_item(
@@ -374,7 +356,7 @@ def assert_nonblocking_user_action_preserves_successor_replan() -> None:
     quota_payload = build_quota_should_run(
         status_payload(
             agent_todos,
-            next_action=deferred_action,
+            next_action=agent_todos["deferred_items"][0]["text"],
             user_todos=user_todos,
         ),
         goal_id=GOAL_ID,

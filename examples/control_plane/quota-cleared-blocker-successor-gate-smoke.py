@@ -15,9 +15,12 @@ from loopx.quota import build_quota_should_run  # noqa: E402
 from loopx.control_plane.scheduler.execution_context import (  # noqa: E402
     scheduler_execution_context_for_runtime_profile,
 )
-from loopx.status import compact_todo_group  # noqa: E402
+from loopx.control_plane.testing.quota_fixtures import (  # noqa: E402
+    quota_status_payload,
+    quota_todo_item,
+    quota_todo_summary,
+)
 from loopx.control_plane.todos.handoff_gate import (  # noqa: E402
-    build_todo_handoff_gate_states,
     handoff_ready_successor_todo_ids,
 )
 from loopx.control_plane.todos.quota_selection import project_quota_planning  # noqa: E402
@@ -31,72 +34,8 @@ APP_SCHEDULER_CONTEXT = scheduler_execution_context_for_runtime_profile(
 )
 
 
-def todo_item(
-    *,
-    todo_id: str,
-    text: str,
-    claimed_by: str | None = None,
-    status: str = "open",
-    action_kind: str | None = None,
-    excluded_agents: list[str] | None = None,
-    unblocks_todo_id: str | None = None,
-    resume_when: str | None = None,
-    superseded_by: str | None = None,
-    no_followup: bool = False,
-) -> dict:
-    item = {
-        "todo_id": todo_id,
-        "index": 1,
-        "status": status,
-        "done": status == "done",
-        "role": "agent",
-        "task_class": "advancement_task",
-        "text": text,
-    }
-    if claimed_by:
-        item["claimed_by"] = claimed_by
-    if action_kind:
-        item["action_kind"] = action_kind
-    if excluded_agents:
-        item["excluded_agents"] = excluded_agents
-    if unblocks_todo_id:
-        item["unblocks_todo_id"] = unblocks_todo_id
-    if resume_when:
-        item["resume_when"] = resume_when
-    if superseded_by:
-        item["superseded_by"] = superseded_by
-    if no_followup:
-        item["no_followup"] = True
-    return item
-
-
-def agent_todo_summary(items: list[dict]) -> dict:
-    open_items = [item for item in items if not item["done"]]
-    executable = [
-        item
-        for item in open_items
-        if item.get("task_class") == "advancement_task"
-        and item.get("status") == "open"
-    ]
-    summary = {
-        "schema_version": "todo_summary_v0",
-        "source_section": "Agent Todo",
-        "total_count": len(items),
-        "open_count": len(open_items),
-        "done_count": len(items) - len(open_items),
-        "first_open_items": open_items[:3],
-        "first_executable_items": executable[:3],
-        "executable_backlog_items": executable,
-        "items": items,
-    }
-    handoff_gates = build_todo_handoff_gate_states(items)
-    if handoff_gates:
-        summary["handoff_gates"] = handoff_gates
-    return summary
-
-
 def assert_handoff_gate_lanes_and_ready_successors_are_todo_context_helpers() -> None:
-    review_gate = todo_item(
+    review_gate = quota_todo_item(
         todo_id="todo_review_gate",
         text="[P0] Review the completed launch slice.",
         claimed_by=PRIMARY_AGENT,
@@ -104,14 +43,15 @@ def assert_handoff_gate_lanes_and_ready_successors_are_todo_context_helpers() ->
         excluded_agents=[BLOCKED_AGENT],
         unblocks_todo_id="todo_launch_slice",
     )
-    successor = todo_item(
+    successor = quota_todo_item(
         todo_id="todo_followup_slice",
         text="[P1] Continue the follow-up slice.",
+        priority="P1",
         claimed_by=BLOCKED_AGENT,
         status="open",
         unblocks_todo_id="todo_review_gate",
     )
-    blocked_gate = todo_item(
+    blocked_gate = quota_todo_item(
         todo_id="todo_unresolved_gate",
         text="[P0] Still blocking the value explorer.",
         claimed_by=PRIMARY_AGENT,
@@ -119,14 +59,14 @@ def assert_handoff_gate_lanes_and_ready_successors_are_todo_context_helpers() ->
         excluded_agents=[BLOCKED_AGENT],
         unblocks_todo_id="todo_unresolved_slice",
     )
-    summary = agent_todo_summary([review_gate, successor, blocked_gate])
+    summary = quota_todo_summary([review_gate, successor, blocked_gate])
 
     assert handoff_ready_successor_todo_ids(summary) == {"todo_followup_slice"}, summary
     open_items = [item for item in summary["items"] if not item["done"]]
     lanes = project_quota_planning(
         summary,
         all_open_items=open_items,
-        source_open_count=len(open_items),
+        source_open_count=summary["open_count"],
         agent_identity={"agent_id": BLOCKED_AGENT},
         filter_user_gate_blocks_agent=False,
         available_capabilities=[],
@@ -141,62 +81,25 @@ def assert_handoff_gate_lanes_and_ready_successors_are_todo_context_helpers() ->
 
 
 def status_payload(items: list[dict], *, recommended_action: str) -> dict:
-    return {
-        "ok": True,
-        "goal_count": 1,
-        "run_count": 0,
-        "attention_queue": {
-            "items": [
-                {
-                    "goal_id": GOAL_ID,
-                    "status": "active",
-                    "waiting_on": "",
-                    "severity": "active",
-                    "source": "active_state",
-                    "recommended_action": recommended_action,
-                    "quota": {
-                        "compute": 1.0,
-                        "window_hours": 24,
-                        "slot_minutes": 1,
-                        "allowed_slots": 1440,
-                        "spent_slots": 0,
-                        "state": "eligible",
-                        "reason": "eligible",
-                    },
-                    "user_todos": {
-                        "schema_version": "todo_summary_v0",
-                        "source_section": "User Todo",
-                        "total_count": 0,
-                        "open_count": 0,
-                        "done_count": 0,
-                        "first_open_items": [],
-                        "items": [],
-                    },
-                    "agent_todos": agent_todo_summary(items),
-                }
-            ]
+    payload = quota_status_payload(
+        goal_id=GOAL_ID,
+        status="active",
+        source="active_state",
+        recommended_action=recommended_action,
+        agent_todo_items=items,
+        quota_extra={"allowed_slots": 1440},
+        coordination={
+            "agent_model": "peer_v1",
+            "registered_agents": [PRIMARY_AGENT, BLOCKED_AGENT],
         },
-        "run_history": {
-            "goals": [
-                {
-                    "id": GOAL_ID,
-                    "registry_member": True,
-                    "status": "active",
-                    "adapter_kind": "fixture_adapter_v0",
-                    "adapter_status": "connected",
-                    "coordination": {
-                        "agent_model": "peer_v1",
-                        "registered_agents": [PRIMARY_AGENT, BLOCKED_AGENT],
-                    },
-                    "latest_runs": [],
-                }
-            ]
-        },
-    }
+    )
+    # Keep the active-state path independent of any project asset fallback.
+    del payload["attention_queue"]["items"][0]["project_asset"]
+    return payload
 
 
 def primary_owned_todo() -> dict:
-    return todo_item(
+    return quota_todo_item(
         todo_id="todo_primary_followup",
         text="[P0] Main-control validates the public handoff contract.",
         claimed_by=PRIMARY_AGENT,
@@ -204,27 +107,17 @@ def primary_owned_todo() -> dict:
 
 
 def handoff_review(*, status: str = "open", superseded_by: str | None = None) -> dict:
-    return todo_item(
+    item = quota_todo_item(
         todo_id="todo_review_gate",
         text="[P0-review] Review value explorer handoff and decide next work.",
         claimed_by=PRIMARY_AGENT,
         status=status,
         excluded_agents=[BLOCKED_AGENT],
         unblocks_todo_id="todo_value_explorer_slice",
-        superseded_by=superseded_by,
     )
-
-
-def no_followup_handoff_review() -> dict:
-    return todo_item(
-        todo_id="todo_review_gate",
-        text="[P0-review] Review value explorer handoff and decide next work.",
-        claimed_by=PRIMARY_AGENT,
-        status="done",
-        excluded_agents=[BLOCKED_AGENT],
-        unblocks_todo_id="todo_value_explorer_slice",
-        no_followup=True,
-    )
+    if superseded_by:
+        item["superseded_by"] = superseded_by
+    return item
 
 
 def archived_handoff_review() -> dict:
@@ -234,7 +127,7 @@ def archived_handoff_review() -> dict:
 
 
 def value_successor() -> dict:
-    return todo_item(
+    return quota_todo_item(
         todo_id="todo_value_successor",
         text="[P0] Continue value exploration with the reviewed connector scope.",
         claimed_by=BLOCKED_AGENT,
@@ -243,7 +136,7 @@ def value_successor() -> dict:
 
 
 def completed_value_successor() -> dict:
-    return todo_item(
+    return quota_todo_item(
         todo_id="todo_value_successor",
         text="[P0] Completed value exploration successor for the reviewed scope.",
         claimed_by=BLOCKED_AGENT,
@@ -253,13 +146,14 @@ def completed_value_successor() -> dict:
 
 
 def stale_handoff_closeout() -> dict:
-    return todo_item(
+    return quota_todo_item(
         todo_id="todo_stale_review_closeout",
         text=(
             "[P2] Close or supersede the stale PR review handoff now that the "
             "blocked slice is complete."
         ),
         claimed_by=PRIMARY_AGENT,
+        priority="P2",
         action_kind="stale_pr_review_closeout",
         excluded_agents=[BLOCKED_AGENT],
         unblocks_todo_id="todo_value_explorer_slice",
@@ -267,7 +161,7 @@ def stale_handoff_closeout() -> dict:
 
 
 def followup_review_gate() -> dict:
-    return todo_item(
+    return quota_todo_item(
         todo_id="todo_followup_review_gate",
         text="[P0-review] Review the follow-up value connector PR.",
         claimed_by=PRIMARY_AGENT,
@@ -372,12 +266,7 @@ def assert_stale_handoff_closeout_stays_with_its_executor() -> None:
 
 
 def assert_status_summary_projects_handoff_gate_state() -> None:
-    summary = compact_todo_group(
-        [handoff_review(status="done")],
-        source_section="Agent Todo",
-        role="agent",
-    )
-    assert summary is not None
+    summary = quota_todo_summary([handoff_review(status="done")])
     gate = summary["handoff_gates"][0]
     assert gate["schema_version"] == "todo_handoff_gate_v1", gate
     assert gate["gate_state"] == "cleared_without_successor", gate
@@ -385,12 +274,7 @@ def assert_status_summary_projects_handoff_gate_state() -> None:
 
 
 def assert_archived_completed_blocker_does_not_wake_agent() -> None:
-    summary = compact_todo_group(
-        [archived_handoff_review()],
-        source_section="Agent Todo",
-        role="agent",
-    )
-    assert summary is not None
+    summary = quota_todo_summary([archived_handoff_review()])
     assert "handoff_gates" not in summary, summary
 
     payload = build_quota_should_run(
@@ -466,8 +350,12 @@ def assert_resolved_supersession_does_not_wake_agent() -> None:
             [
                 primary_owned_todo(),
                 handoff_review(status="done", superseded_by="todo_value_successor"),
-                todo_item(todo_id="todo_value_successor", text="Verified replacement",
-                          status="done", no_followup=True),
+                quota_todo_item(
+                    todo_id="todo_value_successor",
+                    text="Verified replacement",
+                    status="done",
+                    no_followup=True,
+                ),
             ],
             recommended_action="Wait for main-control after superseded handoff.",
         ),
@@ -485,7 +373,7 @@ def assert_resolved_supersession_does_not_wake_agent() -> None:
 def assert_no_followup_completed_blocker_does_not_wake_agent() -> None:
     payload = build_quota_should_run(
         status_payload(
-            [primary_owned_todo(), no_followup_handoff_review()],
+            [primary_owned_todo(), dict(handoff_review(status="done"), no_followup=True)],
             recommended_action="No follow-up is required after the review gate.",
         ),
         goal_id=GOAL_ID,
