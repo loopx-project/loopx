@@ -205,6 +205,22 @@ def repository_slugs_for_goals(
     return slugs
 
 
+def steward_repositories(
+    registry_path: Path,
+    steward_context: Mapping[str, Any],
+    *,
+    runtime_root: Path | None = None,
+) -> dict[str, str]:
+    """One scoped inventory per decision, preserving GitHub display spelling."""
+    goal_ids = steward_context.get("goal_ids") or []
+    if not isinstance(goal_ids, Sequence) or isinstance(goal_ids, (str, bytes)):
+        return {}
+    allowed = repository_slugs_for_goals(
+        registry_path, [str(gid) for gid in goal_ids if gid], runtime_root=runtime_root
+    )
+    return {slug.casefold(): slug for slug in sorted(allowed)}
+
+
 def is_steward_repository_authorized(
     registry_path: Path,
     steward_context: Mapping[str, Any],
@@ -215,13 +231,9 @@ def is_steward_repository_authorized(
     """Return True when `repository` belongs to an authorized Goal in `steward_context`."""
     if not _REPO_SLUG_RE.fullmatch(repository):
         return False
-    goal_ids = steward_context.get("goal_ids") or []
-    if not isinstance(goal_ids, Sequence) or isinstance(goal_ids, (str, bytes)):
-        return False
-    allowed = repository_slugs_for_goals(
-        registry_path, [str(gid) for gid in goal_ids], runtime_root=runtime_root
+    return repository.casefold() in steward_repositories(
+        registry_path, steward_context, runtime_root=runtime_root
     )
-    return repository.casefold() in {slug.casefold() for slug in allowed}
 
 
 def _summarize_checks(rollup: Any, *, truncated: bool = False) -> dict[str, Any]:
