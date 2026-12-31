@@ -274,12 +274,14 @@ export class LocalSessions {
       }
     }
     const key = (s: ExternalSession) => `${s.updatedAt ?? ''}|${s.agent}/${s.sessionId}`;
-    all.sort((a, b) => key(b).localeCompare(key(a)));
+    // Distinct session ids can collate equally. Keep the cursor order strict in that case.
+    const compare = (a: string, b: string) => a.localeCompare(b) || (a < b ? -1 : a > b ? 1 : 0);
+    all.sort((a, b) => compare(key(b), key(a)));
     let start = 0;
     if (cursor !== null) {
-      start = all.findIndex((s) => key(s) === cursor);
+      // Importing the last row removes it from the list. Resume strictly after its key.
+      start = all.findIndex((s) => compare(key(s), cursor) < 0);
       if (start < 0) return { sessions: [], nextCursor: null, scannedAt };
-      start += 1;
     }
     const rows = all.slice(start, start + limit);
     const nextCursor = start + limit < all.length && rows.length ? key(rows.at(-1)!) : null;
