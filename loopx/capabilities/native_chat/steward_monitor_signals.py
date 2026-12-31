@@ -12,7 +12,7 @@ from ...chat.store import _atomic_write_json
 from ...control_plane.runtime.time import now_utc
 from ..issue_fix.github_public import _REPO_PATTERN
 from .steward_commands import NativeStewardCommandError, native_command
-from .steward_followup_reconcile import resolve_followup_journal_runtime_root
+from .steward_followup_reconcile import rejected_followup_after_replan, resolve_followup_journal_runtime_root
 from .steward_monitor_turns import (
     FOLLOWUP_TARGET_PREFIX,
     StewardAcquireLeaseFn,
@@ -541,8 +541,9 @@ def rearm_exhausted_followup_if_needed(
     release_lease: StewardReleaseLeaseFn,
     run_command: StewardNativeCommandFn = native_command,
     allow_terminal_rearm: bool = False,
+    fresh_signal_hash: str | None = None,
 ) -> bool:
-    """Re-arm the same proven zero-write attempt under its current task lease."""
+    """Fence a zero-write retry or a new observation under the current follow-up lease."""
     monitor_id = monitor_todo["todo_id"]
     followup_key = f"{FOLLOWUP_TARGET_PREFIX}{monitor_id}"
 
@@ -569,8 +570,12 @@ def rearm_exhausted_followup_if_needed(
     journal_root, journal_root_failed = resolve_followup_journal_runtime_root(controller, actor)
     if journal_root_failed:
         return False
-    if not is_exhausted_zero_write_followup_todo(
+    zero_write = is_exhausted_zero_write_followup_todo(
         controller.store, actor, followup, runtime_root=journal_root, allow_terminal_rearm=allow_terminal_rearm,
+    )
+    if not zero_write and not (
+        fresh_signal_hash and journal_root and allow_terminal_rearm
+        and rejected_followup_after_replan(controller, actor, followup, journal_root)
     ):
         return False
     rearm_key = f"rearm-followup.{poll_turn_instance_id}"
@@ -589,6 +594,17 @@ def rearm_exhausted_followup_if_needed(
         current = open_followup()
         if current is None or advancement_turn_id(current) != checked_attempt:
             return False
+        if not zero_write:
+            # New poll only. The old attempt and both journal entries remain terminal.
+            if not journal_root or not rejected_followup_after_replan(controller, actor, current, journal_root):
+                return False
+            sources = [row for row in read_todos(actor) if row.get("todo_id") == monitor_id]
+            if (len(sources) != 1 or sources[0].get("status") != "open"
+                    or sources[0].get("task_class") != "continuous_monitor"
+                    or sources[0].get("claimed_by") != actor["agent_id"]
+                    or sources[0].get("target_key") != monitor_todo.get("target_key")
+                    or sources[0].get("result_hash") != fresh_signal_hash):
+                return False
         run_command(
             controller,
             [
