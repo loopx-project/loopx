@@ -427,31 +427,12 @@ def resolve_turn_execution_wiring(
         goal_admission=goal_admission,
     )
 
-    request_locator = payload.get("delegation_operation_locator")
-
-    def on_managed_start_admitted() -> None:
-        if settlement_identity.request_subject is not None:
-            from ..control_plane.collaboration.delegation_context import (
-                require_current_request_operation,
-            )
-            assert isinstance(request_locator, dict)
-            require_current_request_operation(
-                request_locator, settlement_identity,
-                registry_path=registry_path, runtime_root=runtime_root, workspace=project,
-            )
-        # A Host retry is new work: retain the recorded preparation so the
-        # shared launch/requalification owner can reject a replaced lease.
-        # Only a validated settlement effect may resolve and bind a
-        # recovery lease for an existing frozen result.
-        bind_heartbeat_settlement_receipt()
-
     managed_cadence = run_once_module.managed_cadence_start(
         runtime_root=runtime_root,
         goal_id=args.goal_id,
         agent_id=args.agent_id,
         automation_id=args.automation_id,
         manual_reason=args.manual_interval_bypass_reason,
-        on_admitted=on_managed_start_admitted,
         **(managed_start_requests(args, settlement_identity) if (
             getattr(args, "_agent_choice", None) or getattr(args, "_bound_selection", None)
             or uses_effect_bound_start_identity(
@@ -480,7 +461,27 @@ def resolve_turn_execution_wiring(
                 operation=dispatch_operation,
             ):
                 pass
-        return cast(dict[str, Any], managed_cadence.admit(identity))
+        request_locator = payload.get("delegation_operation_locator")
+        if settlement_identity.request_subject is not None:
+            from ..control_plane.collaboration.delegation_context import (
+                require_current_request_operation,
+            )
+            assert isinstance(request_locator, dict)
+            require_current_request_operation(
+                request_locator, settlement_identity,
+                registry_path=registry_path, runtime_root=runtime_root, workspace=project,
+            )
+
+        # Keep operation and lease checks outside the receipt lock. Only
+        # reserve cadence once this attempt can actually bind its receipt.
+        admission_result: dict[str, Any] = {}
+
+        def reserve() -> bool:
+            admission_result.update(managed_cadence.admit(identity))
+            return admission_result["admitted"] is True
+
+        bind_heartbeat_settlement_receipt(before_bind=reserve)
+        return admission_result
 
     quiet_turn_option: bool | dict[str, Any] = False
     if getattr(args, "quiet_turn", False):
@@ -698,6 +699,8 @@ def build_turn_settlement_callbacks(
     Callable[..., None],
 ]:
     """Build spend, scheduler, and heartbeat-receipt callbacks bound to turn_run_once seams."""
+    from ..control_plane.goals.turn_publication import publication_constraints
+
     # A later native Turn may already have settled when this one is repaired.
     # Bind the admission and debit to the original work even on an explicit retry.
     work = settlement_identity
@@ -741,6 +744,7 @@ def build_turn_settlement_callbacks(
                 debit_source = host_source
         spent: dict[str, object] = run_once_module.spend_quota_slot(
             current_status(),
+            **publication_constraints(),
             goal_id=args.goal_id,
             slots=1,
             execute=True,
@@ -760,25 +764,20 @@ def build_turn_settlement_callbacks(
         return spent
 
     def spend(*, effect_ref: str) -> dict[str, object]:
+        retry = True
         try:
             spent = spend_once(effect_ref)
         except LockAcquireTimeoutError as timeout:
-            # The index/source lock is taken before the debit writer. A
-            # timeout alone says nothing about another writer or a lost reply.
-            if (not todo or not timeout.waited_for("quota_spend_commit")
-                    or effect_ref != work.effect_id + "#quota_spend"):
+            # A task and a no-Todo review both carry an exact debit identity.
+            # A lock miss proves neither absence nor ownership of the debit.
+            if (not (todo or work.replan_obligation_id) or not timeout.waited_for("quota_spend_commit")
+                    or effect_ref != work.effect_id + "#quota_spend"
+                    or not original_settlement().pending_spend_for(work)):
                 raise
-            original = original_settlement()
-            if not original.pending_spend_for(work):
-                raise
-            retry = True
         except QuotaRunIndexConflict as conflict:
             if conflict.settlement_identity is not None and conflict.settlement_identity != work:
                 raise
-            retry = True
         else:
-            # Quota can also reject the snapshot before entering the debit
-            # writer. Require its exact typed refusal for this original effect.
             retry = native_task and stale_spend_preview(spent, work.as_dict(), effect_ref)
         if retry:
             # One shared budget across refusal kinds. Rebuild status and
@@ -819,6 +818,8 @@ def build_turn_settlement_callbacks(
 
     def bind_heartbeat_settlement_receipt(
         *, host_dispatch_turn_key: str | None = None, progress_writeback_only: bool = False,
+        host_attempt_turn_key: str | None = None,
+        before_bind: Callable[[], bool] | None = None,
     ) -> None:
         replan_packet = execution_context["replan_action_packet"]
         capability_guard = (
@@ -843,7 +844,9 @@ def build_turn_settlement_callbacks(
             decision_at_admission=decision,
             agent_lane_at_admission=decision.get("agent_lane_next_action") if decision is not None else None,
             host_dispatch_turn_key=host_dispatch_turn_key,
+            host_attempt_turn_key=host_attempt_turn_key,
             progress_writeback_only=progress_writeback_only,
+            before_bind=before_bind,
         )
 
     return spend, scheduler, bind_heartbeat_settlement_receipt

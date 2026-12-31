@@ -977,3 +977,69 @@ def test_turn_work_host_failure_preserves_cooldown_across_restart_and_isolates_o
     assert sum(delays) == pytest.approx(expected_total_wait - 1.0)
     final_state = json.loads(state_file.read_text(encoding="utf-8"))
     assert "turn_work_backoff" not in final_state
+
+
+@pytest.mark.parametrize("mismatch", [
+    None, "pending", "effect", "obligation", "attempt", "replayed", "missing", "prior", "wake", "boolean",
+])
+def test_quota_replan_keeps_only_original_settlement_locator(tmp_path, monkeypatch, mismatch):
+    from loopx.control_plane.turn_driver.journal_store import turn_journal_path
+    from loopx.extensions.process_runtime import CappedProcessResult
+    from tests.test_external_scheduler_worker import _args
+
+    root = tmp_path / "runtime"
+    args = _args(fake_cli=tmp_path / "unused", state_file=tmp_path / "state.json", wake_cmd="unused")
+    args.runtime_root = str(root)
+    payload = _replan(root)
+    obligation = payload["autonomous_replan_obligation"]["obligation_id"]
+    identity = worker.SettlementIdentity("goal", "agent", None, "wake-1", obligation)
+    data = json.loads(_write_uncommitted_replan_host_failure_artifacts(
+        root, failure_kind="quota_exhausted", reason="codex_cli_quota_exhausted",
+    ))
+    turn = data["turn_execution"]
+    turn.update(replayed=mismatch == "replayed", dry_run=False)
+    path = turn_journal_path(root, goal_id="goal", turn_key=turn["resume_turn_key"])
+    journal = json.loads(path.read_bytes())
+    turn["receipt"]["settlement_effect_id"] = identity.effect_id
+    journal["receipt"] = deepcopy(turn["receipt"])
+    original = identity.as_dict()
+    journal["plan"] = {"transaction": {"turn_instance_id": "wake-1", "settlement_plan": {"identity": original}}}
+    if mismatch == "pending":
+        pending = root / "benchmark-pending-turn.json"
+        pending.write_text(json.dumps({**json.loads(pending.read_bytes()), "turn_instance_id": "other"}))
+    elif mismatch == "effect":
+        turn["receipt"]["settlement_effect_id"] = "other"
+    elif mismatch == "obligation":
+        original["replan_obligation_id"] = "replan-2222222222222222"
+    elif mismatch == "attempt":
+        journal["host_attempt_count"] = 2
+    elif mismatch == "wake":
+        data["turn_instance_id"] = "other"
+    elif mismatch == "boolean":
+        journal["host_attempt_count"] = True
+    elif mismatch == "prior":
+        prior = worker.SettlementIdentity("goal", "agent", None, "wake-2", obligation).as_dict()
+        payload["heartbeat_receipt"] = {"settlement_identity": prior}
+    if mismatch == "missing":
+        path.unlink()
+    else:
+        path.write_text(json.dumps(journal))
+
+    wakes = []
+
+    def wake(*args, **kwargs):
+        wakes.append(True)
+        return CappedProcessResult(returncode=1, stdout=json.dumps(data).encode(), failure_kind=None)
+
+    monkeypatch.setattr(worker, "_run_wake", wake)
+    monkeypatch.setattr(worker, "run_quota_should_run", lambda *a, **kw: payload)
+    monkeypatch.setattr(worker, "_observe_worker_replan", lambda *a: None)
+    monkeypatch.setattr(worker, "read_heartbeat_settlement", lambda *a, **kw: None)
+    assert worker.run_worker(args) == 1
+    saved, = worker._load_state(Path(args.state_file))["replan_attempts"]
+    assert saved["status"] == "unknown" and "resume_turn_key" not in saved
+    assert saved.get("settlement_identity") == (
+        prior if mismatch == "prior" else identity.as_dict() if mismatch is None else None
+    )
+    assert worker.run_worker(args) == 2
+    assert wakes == [True]

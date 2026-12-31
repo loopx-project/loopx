@@ -458,7 +458,7 @@
         "monitor_quiet_skip": "A monitor poll that is not due. The scheduler maps it to a monitor wait, and it spends no quota.",
         "normal_run": "Normal delivery is allowed; the first branch of quotaEffectiveAction. With delivery_allowed and must_attempt set it routes to ready_for_host.",
         "operator_gate_notify": "Existing result of quotaEffectiveAction; previously missed because the literal scan did not inspect declared return functions.",
-        "operator_inbox_material_review_due": "Captured operator-inbox material is pending bounded review, and normal delivery is allowed for that review.",
+        "operator_inbox_material_review_due": "Historical Turn envelopes retain this action for their original material-review obligation. New admissions treat unaddressed material as context.",
         "outcome_floor_recovery": "Normal delivery is refused but recovery delivery is allowed, through the quota safe bypass of kind outcome_floor_recovery.",
         "peer_coordination_blocked": "Peer coordination blocks this lane. The scheduler keeps a no-spend observer alive with bounded stateful backoff because peer readiness, coordinator configuration, reassignment, or local work can change asynchronously.",
         "quota_skip": "The final fallback of quotaEffectiveAction: no delivery is allowed, no repair applies, and no more specific blocked state matched.",

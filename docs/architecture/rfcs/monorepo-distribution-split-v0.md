@@ -857,6 +857,33 @@ Codex profile directory, explicitly set
 This uses real model capacity and requires POSIX, authenticated Codex and
 write access to the temporary workspace.
 
+**Installed R1 recovery cost sample.** The live test above passed on Core 2.4.10
+at `d1b3aed33b` and `037a4a49ea`. The separate local comparison below excludes model execution.
+Both wheels ran the same `test_installed_core_recovers_confirmed_result_after_process_loss[None-sqlite]`
+fixture from `d1b3aed33b`. Kill the CLI after the synthetic host result is
+durable, remove the adapter, verify rejection without the validator, then time
+the successful original-key retry and replay separately around each `_run`.
+Include process startup, validation where required, storage and stdout capture.
+Require one host call, one settlement and no replay effects for every pair.
+
+On Apple M3 Pro, macOS 27.3, Python 3.12.16 and Node 24.24.0, alternate
+wheel order in separate environments with fresh processes, warm filesystem
+caches and fresh task state per trial. Drop one warm-up pair. Values are ms
+over 30 pairs, median / nearest-rank p95. The last column is the median of
+within-pair differences (candidate minus baseline).
+
+| Operation | fdb6b660f3 | d1b3aed33b | Paired delta |
+| --- | ---: | ---: | ---: |
+| import | 16.7 / 18.3 | 16.6 / 21.2 | -0.1 |
+| help | 63.6 / 78.9 | 63.6 / 67.8 | -1.1 |
+| turn_help | 92.8 / 103.8 | 94.1 / 104.1 | -0.4 |
+| resume | 657.7 / 765.4 | 648.7 / 762.0 | -2.7 |
+| replay | 268.3 / 319.5 | 271.7 / 305.4 | +2.8 |
+
+The first three rows time isolated Python importing `loopx`, top-level
+`--help` and `turn run-once --help`. This small uncontended SQLite sample
+cannot establish a speedup, provider costs, large-state tails or a D6 budget.
+
 | Claim | Test or evidence | Required result | Boundary / exclusions |
 | --- | --- | --- | --- |
 | Top-level module count never grows | `tests/architecture/test_top_level_module_budget.py` | fails when `len(loopx/*.py) > max_top_level_modules` | Does not judge module quality |
@@ -1173,7 +1200,7 @@ diaries in this RFC.
    [artifact verifier](../../../scripts/release_artifacts.py)
 
    **D1 evidence and proposal for review.** The current Core wheel exposes
-   only the `standard` extra. It contains no Node executable. The
+   the `standard` and `runtime` extras. It contains no Node executable. The
    [resolver](../../../loopx/control_plane/runtime/node_probe.py) honors
    `LOOPX_NODE_BIN` first and fails closed on an invalid explicit path.
    Otherwise it checks PATH, then the interpreter's scripts directory.
@@ -1269,9 +1296,20 @@ diaries in this RFC.
    ownership and missing/duplicate/symlink license rejection; only macOS arm64
    has real execution evidence here. macOS wheels conservatively require 14+
    because wheel tags cannot express Node's 13.5 floor. Bare Core and Meta
-   retain their existing dependencies. Core's `runtime` extra, optional-package
-   production in the candidate workflow, other native platforms and public
-   release qualification remain open; this producer does not close D1.
+   retain their existing default dependencies. Core's `runtime` extra now pins
+   the same-release companion. The candidate workflow builds its source archive
+   and all six platform wheels from the Desktop target inventory before the
+   existing checksum gate. Bare Core and Meta must omit the companion.
+   The [native matrix](../../../.github/workflows/native-node-runtime.yml)
+   checks out the recorded source commit and reuses the same candidate on
+   Linux, macOS and Windows (x64 and arm64). Each runner verifies the inventory,
+   installs only the pinned Core extra as the requested root offline, checks
+   the pip report against the verified wheels, and probes the actual Node
+   architecture and SQLite through deep Doctor. Removing the companion must
+   leave the explicit path missing. The Ubuntu journey also preserves a
+   pre-existing command. PRs build one untagged candidate for all six runners. Manual native
+   runs still exercise builds from the source archive. D1 still needs a successful
+   tagged run and public release qualification.
 
 2. **D2 — Which capabilities remain in core.** Owner: kernel + capability
    maintainers. Refresh the Section 2 import inventory on the target revision. Recommendation: keep

@@ -99,6 +99,7 @@ def deliver_post_parts(*, receipt, intent_digest, template, parts, arguments, re
                 "intent_digest": intent_digest,
                 "provider_receipt": receipt,
                 "delivery_parts": parts,
+                "split_version": 2,
                 "request_template": dict(template),
                 "content_format": "markdown",
             }
@@ -240,11 +241,15 @@ def _check_post_prefix(state, receipt, arguments, *, resume, direct):
     if (not isinstance(parts, list) or not isinstance(state.get("request_template"), dict)
             or not isinstance(attempts, dict) or not all(isinstance(v, dict) for v in attempts.values())):
         return conflict
+    # Never change the boundaries of a batch that already has provider receipts.
+    if "split_version" in state and state["split_version"] != 2:
+        return conflict
     fresh = direct and not attempts and "delivery_part_count" not in state and "delivery_parts_sent" not in state
     sent = 0 if fresh else state.get("delivery_parts_sent")
     cursor = recorded_part_attempt(state, sent)
     plan = _call_ts_outbound({
         "text": arguments["text"], "template": state["request_template"],
+        "legacySplit": "split_version" not in state,
         "count": len(parts) if fresh else state.get("delivery_part_count"), "sent": sent,
         "positions": list(attempts), "cursor": PART_ATTEMPT_KEY in state,
         "matches": cursor is not None and cursor == attempts.get(str(sent)),

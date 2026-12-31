@@ -178,6 +178,41 @@ def todo_error_payload(
     return payload
 
 
+def _authority_details(command: str, decision: object) -> dict[str, object]:
+    """Project the TS terminal receipt before generic scalar compaction."""
+    if command not in ("complete", "supersede"):
+        return {"mutation_authority": decision}
+    if not isinstance(decision, Mapping) or decision.get("schema_version") != (
+        "loopx_coordination_todo_terminal_decision_result_v0"
+    ):
+        return {"mutation_authority": None}
+
+    # Only owner-defined labels and bounded counters belong in diagnostic logs.
+    # Do not serialize reasons, scopes, lease keys or arbitrary future fields.
+    from ..control_plane.coordination.authority_core import DecisionOutcome, LeaseFence, OwnershipGate
+
+    result: dict[str, object] = {"mutation_authority": decision["schema_version"]}
+    for field, labels in (
+        ("authority_mode", ("single_agent_compatibility", "registered_peer_actor",
+                            "exact_user_gate_decision_scope_override", "delegated_orchestration_override",
+                            "owner_confirmed_unclaimed_override")),
+        ("lease_fence", tuple(LeaseFence)),
+        ("ownership_gate", tuple(OwnershipGate)),
+        ("code", ("terminal_transition", "terminal_replay")),
+        ("outcome", tuple(DecisionOutcome)),
+    ):
+        if decision.get(field) in labels:
+            result["authority_" + field.removeprefix("authority_")] = decision[field]
+    lease = decision.get("next_lease")
+    if isinstance(lease, Mapping):
+        for field in ("version", "lease_epoch"):
+            value = lease.get(field)
+            if type(value) is int and 0 < value < 2**53:
+                result["authority_lease_version" if field == "version" else "authority_lease_epoch"] = value
+        result["authority_released"] = lease.get("status") == "released" and lease.get("active") is False
+    return result
+
+
 def append_todo_rollout_event(
     payload: dict[str, object],
     *,
@@ -258,7 +293,7 @@ def append_todo_rollout_event(
             "no_followup": bool(getattr(args, "no_follow_up", False)),
             "completion_continuation": payload.get("completion_continuation"),
             "completion_recovery": payload.get("completion_recovery"),
-            "mutation_authority": payload.get("mutation_authority"),
+            **_authority_details(args.todo_command, payload.get("mutation_authority")),
             "replan_transition": payload.get("replan_transition"),
             "settlement_effect_id": (
                 identity.get("effect_id")
@@ -268,6 +303,12 @@ def append_todo_rollout_event(
         },
         idempotency_fields=idempotency_fields,
     )
+    if turn_instance_id and args.todo_command == "complete" and payload.get("rollout_event_log_error"):
+        payload.update(
+            ok=False, receipt_repair_required=True,
+            error="Could not confirm the Todo receipt. Retry the same Turn completion.",
+        )
+        return
     capability_gap_status = str(
         getattr(args, "capability_gap_status", None) or ""
     ).strip()

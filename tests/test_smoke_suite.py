@@ -31,7 +31,7 @@ def _build_preview(config: Any) -> dict[str, Any]:
         offset=int(config.getoption("loopx_smoke_offset") or 0),
         limit=int(config.getoption("loopx_smoke_limit") or 0),
         execute=False,
-        timeout_seconds=float(config.getoption("loopx_smoke_timeout") or 120.0),
+        timeout_seconds=config.getoption("loopx_smoke_timeout"),
     )
 
 
@@ -117,9 +117,9 @@ def test_smoke_suite_selection_contract(pytestconfig: Any) -> None:
     assert payload["ok"] is True, _format_payload(payload)
 
 
-def test_smoke_suite_script(smoke_check: dict[str, Any], pytestconfig: Any) -> None:
+def test_smoke_suite_script(smoke_check: dict[str, Any]) -> None:
     result = run_canary_smoke_check(
         smoke_check,
-        timeout_seconds=float(pytestconfig.getoption("loopx_smoke_timeout") or 120.0),
+        timeout_seconds=smoke_check["timeout_seconds"],
     )
     assert result.get("ok") is True, _format_result(result)

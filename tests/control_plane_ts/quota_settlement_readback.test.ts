@@ -335,7 +335,7 @@ async function fixture(options: {
    */
   guardDeferred?: boolean;
   writeback?: boolean;
-  spend?: boolean;
+  spend?: boolean | "native";
   completion?: boolean;
   noFollowup?: boolean;
   workspace?: boolean;
@@ -447,6 +447,7 @@ async function fixture(options: {
     });
   }
   if (options.spend) {
+    const effectRef = `${fixtureIdentity.effect_id}#quota_spend`;
     events.push({
       schema_version: "loopx_rollout_event_v0",
       event_id: "event-spend",
@@ -464,6 +465,10 @@ async function fixture(options: {
       todo_id: todoId,
       turn_instance_id: fixtureTurnId,
       settlement_identity: fixtureIdentity,
+      ...(options.spend === "native" ? {
+        effect_ref: effectRef,
+        quota_spend_commit: { effect_id: effectRef },
+      } : {}),
       ...ownerProjection,
     });
   }
@@ -2042,6 +2047,23 @@ test("pairs a native spend row only when both persisted effect identities agree"
   assert.deepEqual(result.spend_run, native);
 });
 
+test("a native debit and a legacy debit for the same Turn cannot confirm settlement", async t => {
+  for (const nativeFirst of [false, true]) {
+    const runtimeRoot = await fixture({ spend: nativeFirst ? "native" : true });
+    t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
+    await appendSpendRun(runtimeRoot, nativeFirst
+      ? { effect_ref: undefined }
+      : { quota_spend_commit: { effect_id: `${identity.effect_id}#quota_spend` } });
+
+    const result = await readQuotaSettlement(request(runtimeRoot));
+
+    assert.equal((result.spend as any).payload.ok, false);
+    assert.equal((result.spend as any).result.failure.kind, "identity_mismatch");
+    assert.equal(result.spend_run, null);
+    assert.equal(result.replay_phase, null);
+  }
+});
+
 test("does not pair a spend row with malformed native effect metadata", async () => {
   const quotaSpendCommit = null;
   const runtimeRoot = await fixture();
@@ -2516,6 +2538,16 @@ test("returns not-found when compatibility inference has no typed run", async ()
 test("rejects malformed request authority at the runtime boundary", async () => {
   const runtimeRoot = await fixture();
 
+  for (const overrides of [
+    {pending_closeout: true}, {infer_turn_instance_id: true}, {turn_instance_id: null},
+    {tolerate_malformed_history: true}, {resolve_original_binding: true}, {allow_unbound_binding: true},
+    {agent_id: null}, {spend_precheck: true}, {confirm_cli_replay: "yes"},
+  ]) {
+    await assert.rejects(
+      readQuotaSettlement(request(runtimeRoot, {confirm_cli_replay: true, ...overrides})),
+      /CLI replay confirmation requires an exact Turn read/,
+    );
+  }
   await assert.rejects(
     readQuotaSettlement(request(runtimeRoot, { agent_id: [agentId] })),
     /agent_id must be a string or null/,
@@ -3026,7 +3058,7 @@ test("readQuotaSettlementSnapshot reuses frozen index maps and rebuilds after ap
     assert.equal(second.runsByTurn, first.runsByTurn);
     assert.equal(second.runsByEffectRef, first.runsByEffectRef);
     assert.equal(second.runPositions, first.runPositions);
-    assert.ok(Object.isFrozen(second.eventsByTurn.get(`${goalId}\u0000${agentId}\u0000${turnId}`)));
+    assert.ok(Object.isFrozen(second.eventsByTurn.get(`${goalId}^@${agentId}^@${turnId}`)));
 
     await appendFile(
       runsPath,
@@ -3093,14 +3125,14 @@ test("shallow-frozen synthetic rolloutSnapshot does not cache stale eventsByTurn
     assert.equal(isDeeplyFrozenReceiptLogRecords(syntheticSnapshot.events), false);
 
     const first = await readQuotaSettlementSnapshot(root, goalId, syntheticSnapshot);
-    assert.deepEqual(first.eventsByTurn.get(`${goalId}\u0000${agentId}\u0000${turnId}`), [mutableEvent]);
+    assert.deepEqual(first.eventsByTurn.get(`${goalId}^@${agentId}^@${turnId}`), [mutableEvent]);
 
     mutableEvent.run_id = "turn-settlement-mutated";
     const second = await readQuotaSettlementSnapshot(root, goalId, syntheticSnapshot);
     assert.notEqual(second.eventsByTurn, first.eventsByTurn);
-    assert.equal(second.eventsByTurn.get(`${goalId}\u0000${agentId}\u0000${turnId}`), undefined);
+    assert.equal(second.eventsByTurn.get(`${goalId}^@${agentId}^@${turnId}`), undefined);
     assert.deepEqual(
-      second.eventsByTurn.get(`${goalId}\u0000${agentId}\u0000turn-settlement-mutated`),
+      second.eventsByTurn.get(`${goalId}^@${agentId}^@turn-settlement-mutated`),
       [mutableEvent],
     );
 

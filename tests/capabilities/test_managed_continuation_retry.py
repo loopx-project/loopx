@@ -10,6 +10,8 @@ from uuid import UUID
 
 import pytest
 
+from tests.control_plane.canonical_authority_fixture import continuation_inventory
+
 from loopx import codex_app_thread_activity
 from loopx.capabilities.native_chat import managed_goal_continuation as continuation, managed_retry
 from loopx.managed_runtime.session_poll import launching_resources
@@ -530,7 +532,7 @@ def test_cold_codex_writer_wait_preserves_first_operation_and_rechecks_quota(tmp
     service.store.turn_for_client.return_value = None
     service.submit.return_value = ({"turn_id": "one"}, True)
     monkeypatch.setattr(continuation, "_should_run_guard", lambda *_a, **_k: guard)
-    monkeypatch.setattr(continuation, "native_agent_todos", lambda *_: [todo])
+    monkeypatch.setattr(continuation, "native_agent_inventory", continuation_inventory([todo]))
     path = tmp_path / "thread-writer-locks" / (thread + ".lock")
     path.parent.mkdir()
     with path.open("xb") as owner:
@@ -1009,7 +1011,6 @@ def test_consecutive_incomplete_result_waits_recheck_after_bounded_cooldown(monk
         )
         monkeypatch.setattr(continuation, "continuation_decision", lambda dec: dec)
         monkeypatch.setattr(continuation, "_progress_after_wait", lambda *_a, **_kw: None)
-        monkeypatch.setattr("loopx.capabilities.native_chat.managed_route.reviewed_after_wait", lambda *_a, **_kw: False)
 
         def dec_for(tid, _turn_id):
             rechecked.append(tid)
@@ -1045,6 +1046,8 @@ def test_consecutive_incomplete_result_waits_recheck_after_bounded_cooldown(monk
     # Genuine waits yield to other work or a Goal review. Even a very
     # long run of unchanged waits must retain a bounded path back.
     assert run(1, 0, dependency=True, nominated="todo_a")[0].endswith(".progress.1")
+    assert run(1, 0, dependency=True)[1] == ["todo_a"]
+    assert run(3, 0, dependency=True, steer=True)[1] == ["todo_a"]
     for count, delay in [(2, 120_000), (3, 240_000), (8, 3_600_000)]:
         assert run(count, delay - 1, dependency=True, nominated="todo_a") == (None, [], [(False, end_ms + delay)])
         assert run(count, delay, dependency=True, nominated="todo_a")[0].endswith(f".progress.{count}")

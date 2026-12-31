@@ -1,6 +1,7 @@
 """End-to-end tests for native PreCompact -> PostCompact -> SessionStart(compact) fold handoff."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from loopx.control_plane.turn_driver import codex_context
@@ -48,6 +49,40 @@ def _seed_session_with_verified_fold(
     }
     codex_context._save(ctx_dir, state)
     return ctx_dir
+
+
+def test_bounded_compaction_exposes_each_retained_obligation(tmp_path: Path) -> None:
+    for rotate in (False, True):
+        root = tmp_path / str(rotate)
+        ctx = _seed_session_with_verified_fold(root, with_candidate=rotate)
+        state = codex_context._state(ctx)
+        state["semantic_unit_folds"] = {
+            f"k{i}": {
+                "operator": "FoldToReceipt",
+                "todo_id": f"todo_{i}",
+                "completion_receipt_id": f"cqr_{i}",
+                "turn_instance_id": f"turn_{i}",
+                "replacement_text": f"UNIT_{i} " + "x" * 1800 + f'\nopen_obligations: ["wait-{i}"]',
+                "preserved_open_obligations": [f"wait-{i}"],
+                "preserved_failure_facts": [f"failure-{i}"],
+            }
+            for i in range(6)
+        }
+        codex_context._save(ctx, state)
+        event = {"session_id": "sess-real-compact", "cwd": str(root)}
+        for name in ("PreCompact", "PostCompact"):
+            codex_context.codex_context_hook(str(ctx), dict(event, hook_event_name=name))
+        start = dict(event, hook_event_name="SessionStart", source="compact")
+        out = codex_context.codex_context_hook(str(ctx), start)["hookSpecificOutput"]
+        folds = out["semanticUnitCompactionHandoff"]["folds"]
+        assert [row["todo_id"] for row in folds] == [f"todo_{i}" for i in range(2, 6)]
+        text = out["additionalContext"]
+        assert all(f"wait-{i}" in text for i in range(2, 6))
+        assert all(f"failure-{i}" in text for i in range(2, 6))
+        assert "2 earlier receipts omitted" in text
+        assert len(codex_context._state(ctx)["compaction_fold_handoff"]["additional_context"]) <= 4096
+        replay = codex_context.codex_context_hook(str(ctx), start)
+        assert "semanticUnitCompactionHandoff" not in replay.get("hookSpecificOutput", {})
 
 
 def test_real_host_precompact_postcompact_sessionstart_compact_delivers_fold_once(tmp_path: Path) -> None:
@@ -117,6 +152,138 @@ def test_real_host_precompact_postcompact_sessionstart_compact_delivers_fold_onc
     assert "compaction_fold_handoff" not in codex_context._state(ctx_dir)
 
 
+def test_reset_preserves_whole_facts_or_the_original_omission_count(tmp_path: Path) -> None:
+    for count, size in ((1, 300), (17, 12), (64, 128)):
+        root = tmp_path / str(count)
+        ctx = _seed_session_with_verified_fold(root)
+        event = {"session_id": "sess-real-compact", "cwd": str(root)}
+        state = codex_context._state(ctx)
+        first = next(iter(state["semantic_unit_folds"].values()))
+        facts = [f"review-{i}-" + "x" * size + "-end" for i in range(count)]
+        first["preserved_open_obligations"] = facts
+        first["replacement_text"] = "r" * 1700 + "\nopen_obligations: " + json.dumps(facts)
+        codex_context._save(ctx, state)
+        codex_context.codex_context_hook(str(ctx), dict(event, hook_event_name="PreCompact"))
+        # Re-render a retained receipt under a smaller share after an interrupted read.
+        state = codex_context._state(ctx)
+        state["pending"] = {"ranges": {}}
+        state["semantic_unit_folds"] = {
+            f"next-{i}": {"operator": "FoldToReceipt", "replacement_text": "n" * 1700}
+            for i in range(3)
+        }
+        codex_context._save(ctx, state)
+        codex_context.codex_context_hook(str(ctx), dict(event, hook_event_name="Interrupt"))
+        start = dict(event, hook_event_name="SessionStart", source="compact")
+        out = codex_context.codex_context_hook(str(ctx), start)["hookSpecificOutput"]
+        text = out["additionalContext"]
+        row = out["semanticUnitCompactionHandoff"]["folds"][0]
+        assert len(text) <= 4096
+        if count == 64:
+            assert "64 omitted; consult canonical state" in text
+            assert row["preserved_open_obligations"] == []
+            assert row["omitted_open_obligations"] == 64
+        else:
+            assert all(fact in text for fact in facts)
+            assert row["preserved_open_obligations"] == facts
+        replay = codex_context.codex_context_hook(str(ctx), start)
+        assert "semanticUnitCompactionHandoff" not in replay.get("hookSpecificOutput", {})
+
+
+
+def test_reset_keeps_unrelated_staged_and_new_receipts_when_history_overlaps(tmp_path: Path) -> None:
+    for transition in ("Interrupt", "PreCompact"):
+        root = tmp_path / transition
+        ctx = _seed_session_with_verified_fold(root, with_candidate=True)
+        event = {"session_id": "sess-real-compact", "cwd": str(root)}
+        state = codex_context._state(ctx)
+        folds = state["semantic_unit_folds"]
+        folds["second"] = {
+            "operator": "FoldToReceipt", "todo_id": "todo_2", "turn_instance_id": "t2",
+            "completion_receipt_id": "r2", "replacement_text": "Earlier review is still owed",
+        }
+        codex_context._save(ctx, state)
+        codex_context.codex_context_hook(str(ctx), dict(event, hook_event_name="PreCompact"))
+        state = codex_context._state(ctx)
+        staged = state["compaction_fold_handoff"]
+        # Simulate overlapping history after recovery. The first row is already
+        # accounted for, but the adjacent receipt and new revision are distinct.
+        staged["prior_delivered_tokens"] = staged["covered_tokens"][:1]
+        state["semantic_unit_folds"] = {"second": {
+            "operator": "FoldToReceipt", "todo_id": "todo_2", "turn_instance_id": "t3",
+            "completion_receipt_id": "r3", "replacement_text": "New review is also owed",
+        }}
+        state["pending"] = {"ranges": {}}
+        codex_context._save(ctx, state)
+        codex_context.codex_context_hook(str(ctx), dict(event, hook_event_name=transition))
+        after = codex_context._state(ctx)
+        assert "semantic_unit_folds" not in after and "pending" not in after
+        start = dict(event, hook_event_name="SessionStart", source="compact")
+        out = codex_context.codex_context_hook(str(ctx), start)["hookSpecificOutput"]
+        rows = out["semanticUnitCompactionHandoff"]["folds"]
+        assert [row["completion_receipt_id"] for row in rows] == ["r2", "r3"]
+        assert "Verified Todo 1" not in out["additionalContext"]
+        assert "Earlier review is still owed" in out["additionalContext"]
+        assert "New review is also owed" in out["additionalContext"]
+        replay = codex_context.codex_context_hook(str(ctx), start)
+        assert "semanticUnitCompactionHandoff" not in replay.get("hookSpecificOutput", {})
+
+
+def test_staged_handoff_survives_partial_read_resets_without_restoring_authority(tmp_path: Path) -> None:
+    from loopx.control_plane.turn_driver.decision_capture import write_decision_capture
+
+    ctx = _seed_session_with_verified_fold(tmp_path, with_candidate=True)
+    event = {"session_id": "sess-real-compact", "cwd": str(tmp_path)}
+
+    def hook(name, **kwargs):
+        return codex_context.codex_context_hook(str(ctx), dict(event, hook_event_name=name, **kwargs))
+
+    hook("PreCompact")
+    staged = codex_context._state(ctx)["compaction_fold_handoff"]
+    path = ctx / "projection.json"
+    digest = write_decision_capture(path, {"todo_id": "todo_1"})
+    raw = path.read_bytes()
+    state = codex_context._state(ctx)
+    state["recovery"] = {
+        "path": str(path), "sha256": digest, "total_bytes": len(raw),
+        "target": {"context_epoch": state["context_epoch"]},
+    }
+    codex_context._save(ctx, state)
+    page = {"schema_version": "context_capture_page_v1", "ok": True, "sha256": digest, "total_bytes": len(raw)}
+    first = dict(page, offset=0, eof=False, content="{", next_offset=1)
+    last = dict(page, offset=1, eof=True, content=raw[1:].decode(), next_offset=None)
+    for failure in ("missing_cursor", "wrong_bytes", "interrupt"):
+        hook("PostToolUse", tool_response=first)
+        before = codex_context._state(ctx)
+        assert before["pending"]
+        if failure == "interrupt":
+            hook("Interrupt")
+        else:
+            bad = dict(last)
+            if failure == "missing_cursor":
+                del bad["next_offset"]
+            else:
+                bad["content"] = "!" + bad["content"][1:]
+            hook("PostToolUse", tool_response=bad)
+        after = codex_context._state(ctx)
+        assert after["context_epoch"] != before["context_epoch"]
+        for key in ("candidate", "pending", "consumed_pointers", "semantic_unit_anchors", "semantic_unit_folds"):
+            assert key not in after
+        assert after["compaction_fold_handoff"]["target_epoch"] == after["context_epoch"]
+        assert after["compaction_fold_handoff"]["additional_context"] == staged["additional_context"]
+
+    # A valid retry must rebuild the baseline from scratch. Its compaction
+    # rotates once more, with no raw folds left to reconstruct the handoff.
+    hook("PostToolUse", tool_response=last)
+    assert "candidate" not in codex_context._state(ctx)
+    hook("PostToolUse", tool_response=first)
+    assert codex_context._state(ctx)["candidate"]["capture_bytes_verified"] is True
+    hook("PostCompact")
+    out = hook("SessionStart", source="compact")["hookSpecificOutput"]
+    assert staged["additional_context"] in out["additionalContext"]
+    assert out["semanticUnitCompactionHandoff"]["folds"] == staged["folds"]
+    assert "semanticUnitCompactionHandoff" not in hook("SessionStart", source="compact").get("hookSpecificOutput", {})
+
+
 def test_real_host_compaction_delivers_standalone_fold_handoff_without_recovery(tmp_path: Path) -> None:
     ctx_dir = _seed_session_with_verified_fold(tmp_path, with_recovery=False, with_candidate=False)
 
@@ -151,6 +318,38 @@ def test_real_host_compaction_delivers_standalone_fold_handoff_without_recovery(
     assert repeat_out == {}
 
 
+def test_missing_terminal_cursor_does_not_erase_staged_handoff(tmp_path: Path) -> None:
+    from loopx.control_plane.turn_driver.decision_capture import write_decision_capture
+
+    ctx = _seed_session_with_verified_fold(tmp_path, with_candidate=False)
+    event = {"session_id": "sess-real-compact", "cwd": str(tmp_path)}
+    codex_context.codex_context_hook(str(ctx), dict(event, hook_event_name="PreCompact"))
+    state = codex_context._state(ctx)
+    assert state["compaction_fold_handoff"]["delivered"] is False
+    path = ctx / "projection.json"
+    digest = write_decision_capture(path, {"todo_id": "todo_1"})
+    content = path.read_bytes()
+    state["recovery"] = {
+        "target": {"context_epoch": state["context_epoch"]},
+        "path": str(path), "sha256": digest, "total_bytes": len(content),
+    }
+    codex_context._save(ctx, state)
+    page = {
+        "schema_version": "context_capture_page_v1", "ok": True, "sha256": digest,
+        "offset": 0, "total_bytes": len(content), "content": content.decode(), "eof": True,
+    }
+    codex_context.codex_context_hook(str(ctx), dict(event, hook_event_name="PostToolUse", tool_response=page))
+    after = codex_context._state(ctx)
+    assert "candidate" not in after
+    start = dict(event, hook_event_name="SessionStart", source="compact")
+    delivered = codex_context.codex_context_hook(str(ctx), start)
+    assert "Verified Todo 1" in delivered["hookSpecificOutput"]["additionalContext"]
+    codex_context.codex_context_hook(str(ctx), dict(event, hook_event_name="PostToolUse", tool_response=page))
+    replay = codex_context.codex_context_hook(str(ctx), start)
+    assert "semanticUnitCompactionHandoff" not in replay.get("hookSpecificOutput", {})
+    assert after.get("compaction_fold_handoff") == state["compaction_fold_handoff"]
+
+
 def test_default_off_session_without_folds_emits_no_compaction_handoff(tmp_path: Path) -> None:
     ctx_dir = tmp_path / "ctx-empty"
     ctx_dir.mkdir(parents=True, exist_ok=True)
@@ -169,6 +368,59 @@ def test_default_off_session_without_folds_emits_no_compaction_handoff(tmp_path:
     )
     assert out == {}
     assert "compaction_fold_handoff" not in codex_context._state(ctx_dir)
+
+
+def test_rotation_keeps_pending_folds_without_reissuing_delivered_history(tmp_path: Path) -> None:
+    from loopx.control_plane.turn_driver.decision_capture import write_decision_capture
+
+    for stage_second in (False, True):
+        root = tmp_path / str(stage_second)
+        ctx = _seed_session_with_verified_fold(root, with_candidate=False)
+        event = {"session_id": "sess-real-compact", "cwd": str(root)}
+
+        def hook(name: str):
+            return codex_context.codex_context_hook(str(ctx), dict(event, hook_event_name=name, source="compact"))
+
+        first = hook("SessionStart")["hookSpecificOutput"]
+        assert "Verified Todo 1" in first["additionalContext"]
+        state = codex_context._state(ctx)
+        epoch = state["context_epoch"]
+        state["semantic_unit_folds"][f"todo_2:t2:r2:{epoch}"] = {
+            "operator": "FoldToReceipt",
+            "todo_id": "todo_2",
+            "turn_instance_id": "t2",
+            "completion_receipt_id": "r2",
+            "replacement_text": "Todo 2 still owes review",
+            "preserved_open_obligations": ["review"],
+        }
+        if stage_second:
+            codex_context._save(ctx, state)
+            hook("PreCompact")
+            state = codex_context._state(ctx)
+            assert state["compaction_fold_handoff"]["delivered"] is False
+        # Exercise the capture reader and byte verification before rotation.
+        path = ctx / "projection.json"
+        digest = write_decision_capture(path, {"todo_id": "todo_2"})
+        content = path.read_bytes()
+        state["recovery"] = {
+            "path": str(path), "sha256": digest, "total_bytes": len(content),
+            "target": {"context_epoch": epoch},
+        }
+        codex_context._save(ctx, state)
+        page = {
+            "schema_version": "context_capture_page_v1", "ok": True, "sha256": digest,
+            "total_bytes": len(content), "offset": 0, "eof": True, "next_offset": None, "content": content.decode(),
+        }
+        codex_context.codex_context_hook(str(ctx), dict(event, hook_event_name="PostToolUse", tool_response=page))
+        assert codex_context._state(ctx)["candidate"]["capture_bytes_verified"] is True
+        hook("PreCompact")
+        hook("PostCompact")
+        second = hook("SessionStart")["hookSpecificOutput"]
+        assert codex_context._state(ctx)["context_epoch"] != epoch
+        assert "Todo 2 still owes review" in second["additionalContext"]
+        assert "Verified Todo 1" not in second["additionalContext"]
+        assert [r["todo_id"] for r in second["semanticUnitCompactionHandoff"]["folds"]] == ["todo_2"]
+        assert "semanticUnitCompactionHandoff" not in hook("SessionStart").get("hookSpecificOutput", {})
 
 
 def test_same_epoch_multi_round_compaction_never_reemits_earlier_delivered_folds(tmp_path: Path) -> None:

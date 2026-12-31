@@ -407,7 +407,7 @@ def attach_goal_todos_to_attention_queue(
 ) -> None:
     """Keep a complete status read intact for the same TS freshness check as automatic selection."""
     from ..todos.list_readback import list_goal_todos
-    from ..todos.quota_selection import collect_quota_authority_checks
+    from ..todos.summary_item import collect_quota_authority_checks
 
     raw_queue = decision_status_payload.get("attention_queue")
     queue = require_mapping(raw_queue, label="attention_queue") if raw_queue else {}

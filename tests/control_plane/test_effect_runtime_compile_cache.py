@@ -48,7 +48,7 @@ def test_original_launcher_serves_and_restarts_with_optional_cache(
     runtime.mkdir(mode=0o700)
     cache = runtime / "compile-cache"
     monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: runtime)
-    for name in ("NODE_COMPILE_CACHE", "NODE_DISABLE_COMPILE_CACHE", "NODE_V8_COVERAGE"):
+    for name in ("LOOPX_EFFECT_RUNTIME_CACHE_ROOT", "NODE_COMPILE_CACHE", "NODE_DISABLE_COMPILE_CACHE", "NODE_V8_COVERAGE"):
         monkeypatch.delenv(name, raising=False)
     if cache_mode == "disabled":
         monkeypatch.setenv("NODE_DISABLE_COMPILE_CACHE", "1")
@@ -118,7 +118,7 @@ def test_shutdown_flushes_compilation_before_retiring_the_locator(
     runtime = tmp_path / "runtime"
     runtime.mkdir(mode=0o700)
     monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: runtime)
-    for name in ("NODE_COMPILE_CACHE", "NODE_DISABLE_COMPILE_CACHE", "NODE_V8_COVERAGE"):
+    for name in ("LOOPX_EFFECT_RUNTIME_CACHE_ROOT", "NODE_COMPILE_CACHE", "NODE_DISABLE_COMPILE_CACHE", "NODE_V8_COVERAGE"):
         monkeypatch.delenv(name, raising=False)
     delay = tmp_path / "hold-exit.mjs"
     release = tmp_path / "release-exit"

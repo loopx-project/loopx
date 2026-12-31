@@ -17,6 +17,8 @@ pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
     ("provider", "candidate_fields", "error"),
     [
         # Dual-provider full E2E boundaries (zero-write refusal, resume refusal, fresh commit, replay idempotence).
+        pytest.param("file", {"turn_key": "sha256:" + "a" * 64}, "turn_key does not match", id="foreign-key-file"),
+        pytest.param("sqlite", {"turn_key": None}, "turn_key does not match", id="null-key-sqlite"),
         pytest.param("file", {"next_action": "Review the evidence. " * 65 + "Stop before publication; approval is still required."},
                      "next_action exceeds 1200 characters", id="overlimit-file"),
         pytest.param("sqlite", {"next_action": "Review the evidence. " * 65 + "Stop before publication; approval is still required."},
@@ -106,6 +108,7 @@ def test_native_turn_rejects_invalid_candidate_before_writeback(
         "next_action": "Stop before publication; approval is still required.",
         "delivery_batch_scale": "implementation", "delivery_outcome": "outcome_progress",
     })
+    candidate.pop("turn_key", None)
     candidate.pop("progress_observation_json", None)
     (workspace / "candidate.json").write_text(json.dumps(candidate))
     code, repeated = f._run_cli([*base, "--resume-turn-key", resume_key, "--execute"])

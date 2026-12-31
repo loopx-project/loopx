@@ -323,6 +323,10 @@ function topLevelMemberOffsets(row: DecodedRow, wanted: ReadonlySet<string>): Me
       index = after;
       continue;
     }
+    if (WHITESPACE.has(character)) {
+      index += 1;
+      continue;
+    }
     if (character === '"') {
       const role: "key" | "value" = expectValue ||
           containers[containers.length - 1] === "array" ? "value" : "key";
@@ -339,7 +343,9 @@ function topLevelMemberOffsets(row: DecodedRow, wanted: ReadonlySet<string>): Me
         }
         const colon = skipWhitespace(row, parsed.next);
         if (row.text[colon] !== ":" || row.damaged.has(colon)) {
-          // This was a value string mistaken for a key; it still ended here.
+          // A string in key position without `:` means container framing is
+          // already out of sync; keep scanning while marking ambiguity.
+          ambiguous = true;
           expectKey = false;
           expectValue = false;
           index = parsed.next;
@@ -360,9 +366,17 @@ function topLevelMemberOffsets(row: DecodedRow, wanted: ReadonlySet<string>): Me
         index += 1;
         continue;
       }
+      const after = skipWhitespace(row, parsed.next);
+      const follower = row.text[after];
+      if (
+        (follower !== "," && follower !== "}" && follower !== "]") ||
+        row.damaged.has(after)
+      ) {
+        ambiguous = true;
+      }
       expectValue = false;
       expectKey = false;
-      index = parsed.next;
+      index = after;
       continue;
     }
     if (character === "{") {
@@ -467,8 +481,18 @@ export function jsonLineMembers(
     const key = parseStringAt(row, offset);
     if (!key.ok || typeof key.value !== "string") continue;
     const colon = skipWhitespace(row, key.next);
+    if (row.text[colon] !== ":" || row.damaged.has(colon)) {
+      unreadable.push(key.value);
+      continue;
+    }
     const value = parseValueAt(row, skipWhitespace(row, colon + 1), 1);
     if (!value.ok) {
+      unreadable.push(key.value);
+      continue;
+    }
+    const after = skipWhitespace(row, value.next);
+    const follower = row.text[after];
+    if ((follower !== "," && follower !== "}") || row.damaged.has(after)) {
       unreadable.push(key.value);
       continue;
     }

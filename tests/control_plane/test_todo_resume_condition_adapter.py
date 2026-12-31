@@ -399,3 +399,13 @@ def test_no_global_merge_budget_can_evict_a_different_exact_dependency():
     assert len(result) == 270
     assert all(condition["satisfied"] for condition in result.values())
     assert result["todo_wait_0"]["matched_event_id"] == "original-0"
+
+
+def test_retained_replacement_marker_survives_compact_resume_read():
+    waiting = {"todo_id": "todo_waiting", "resume_when": "todo_done:todo_target"}
+    target = {"todo_id": "todo_target", "status": "done", "archive_state": "archive"}
+    for marker, satisfied in [({}, True), ({"superseded_by": "todo_next"}, False)]:
+        result = resume_condition.evaluate_todo_resume_conditions(
+            [waiting], source_items=[{**target, **marker}],
+        )
+        assert result["todo_waiting"]["satisfied"] is satisfied

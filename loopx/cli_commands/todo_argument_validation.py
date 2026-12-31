@@ -165,6 +165,7 @@ _TODO_SETTLEMENT_FIELDS = frozenset({
     "goal_instance_id",
 })
 TODO_ACTION_FIELDS = {
+    "supervise": frozenset({"project", "state_file", "agent_id", "execute"}),
     "list": frozenset({"role", "todo_id", "status", "agent_id", "todo_limit", "todo_thin", "todo_summary", "include_archived", "state_file", "project", "dry_run"}),
     "receipt": frozenset({"operation_id"}),
     "result-read": frozenset({"todo_id"}),
@@ -349,7 +350,11 @@ def unsupported_todo_options(
     return [
         flag
         for flag, field in TODO_OPTION_FIELDS
-        if field not in allowed and getattr(args, field, None)
+        # argparse defaults to None or the False singleton. Explicit empty
+        # strings and numeric zero are supplied values, even if falsey.
+        if field not in allowed
+        and (value := getattr(args, field, None)) is not None
+        and value is not False
     ]
 
 
@@ -416,8 +421,6 @@ def validate_todo_plan_batch_options(args: argparse.Namespace) -> None:
         raise ValueError("todo plan-batch requires --goal-id (or pass --schema)")
     if not args.agent_id or getattr(args, "document", None) is None:
         raise ValueError("todo plan-batch requires --document and a registered --agent-id (or pass --schema)")
-    if args.dry_run and args.execute:
-        raise ValueError("todo plan-batch accepts either --dry-run or --execute, not both")
 
 
 def validate_todo_project_markdown_options(args: argparse.Namespace) -> None:
@@ -657,6 +660,10 @@ def validate_todo_complete_options(args: argparse.Namespace) -> None:
     if args.continuation_policy:
         raise ValueError("todo complete does not update --continuation-policy; use todo update first")
     validate_successor_routing_options(args)
+    _validate_todo_option_subset(
+        args, TODO_ACTION_FIELDS["complete"],
+        "See loopx todo complete --help. Unsupported options: ",
+    )
 
 
 def validate_todo_execution_recovery_options(args: argparse.Namespace) -> None:
@@ -731,6 +738,10 @@ def validate_todo_supersede_options(args: argparse.Namespace) -> None:
         raise ValueError("--successor-todo-id links existing work and cannot be combined with --next-agent-todo or --next-user-todo")
     if any(getattr(args, field) for field in ("monitor_target_key", "cadence", "next_due_at", "expires_at")):
         raise ValueError("todo supersede does not update target or monitor schedule metadata; use todo update before supersede")
+    _validate_todo_option_subset(
+        args, TODO_ACTION_FIELDS["supersede"],
+        "See loopx todo supersede --help. Unsupported options: ",
+    )
 
 
 def validate_todo_archive_completed_options(args: argparse.Namespace) -> None:
@@ -750,6 +761,8 @@ def validate_todo_archive_completed_options(args: argparse.Namespace) -> None:
 
 
 def validate_shared_todo_options(args: argparse.Namespace) -> None:
+    if args.dry_run and args.execute:
+        raise ValueError(f"todo {args.todo_command} accepts either --dry-run or --execute, not both")
     if getattr(args, "operation_id", None) and args.todo_command not in {"receipt", "add", "plan-batch"}:
         raise ValueError("--operation-id is supported only by todo receipt, canonical todo add, and todo plan-batch")
     if getattr(args, "document", None) is not None and args.todo_command != "plan-batch":

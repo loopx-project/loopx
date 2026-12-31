@@ -21,6 +21,7 @@ from ..pr_review_queue.review_body import (
     english_review_verdict,
     reviewer_declaration_lines,
 )
+from ...control_plane.effect_runtime import effect_runtime_result
 from ...control_plane.runtime.time import chronology_key, parse_timestamp
 from ...control_plane.todos.list_readback import list_goal_todos
 from ...registry import load_registry, registry_goals
@@ -30,7 +31,7 @@ GITHUB_PR_LIST_FIELDS = (
     "isDraft,author,reviewDecision,mergeStateStatus,mergeable,updatedAt,"
     "reviews,statusCheckRollup"
 )
-GITHUB_PR_VIEW_FIELDS = GITHUB_PR_LIST_FIELDS + ",state,mergedAt,mergeCommit"
+GITHUB_PR_VIEW_FIELDS = GITHUB_PR_LIST_FIELDS + ",state,mergedAt,mergeCommit,commits"
 
 _GITHUB_URL_TARGET_RE = re.compile(
     r"^https://github\.com/([^/]+/[^/]+)/pull/([1-9][0-9]*)(?:[/?#].*)?$"
@@ -204,6 +205,22 @@ def repository_slugs_for_goals(
     return slugs
 
 
+def steward_repositories(
+    registry_path: Path,
+    steward_context: Mapping[str, Any],
+    *,
+    runtime_root: Path | None = None,
+) -> dict[str, str]:
+    """One scoped inventory per decision, preserving GitHub display spelling."""
+    goal_ids = steward_context.get("goal_ids") or []
+    if not isinstance(goal_ids, Sequence) or isinstance(goal_ids, (str, bytes)):
+        return {}
+    allowed = repository_slugs_for_goals(
+        registry_path, [str(gid) for gid in goal_ids if gid], runtime_root=runtime_root
+    )
+    return {slug.casefold(): slug for slug in sorted(allowed)}
+
+
 def is_steward_repository_authorized(
     registry_path: Path,
     steward_context: Mapping[str, Any],
@@ -214,13 +231,9 @@ def is_steward_repository_authorized(
     """Return True when `repository` belongs to an authorized Goal in `steward_context`."""
     if not _REPO_SLUG_RE.fullmatch(repository):
         return False
-    goal_ids = steward_context.get("goal_ids") or []
-    if not isinstance(goal_ids, Sequence) or isinstance(goal_ids, (str, bytes)):
-        return False
-    allowed = repository_slugs_for_goals(
-        registry_path, [str(gid) for gid in goal_ids], runtime_root=runtime_root
+    return repository.casefold() in steward_repositories(
+        registry_path, steward_context, runtime_root=runtime_root
     )
-    return repository.casefold() in {slug.casefold() for slug in allowed}
 
 
 def _summarize_checks(rollup: Any, *, truncated: bool = False) -> dict[str, Any]:
@@ -573,7 +586,7 @@ def _summarize_request_changes_stall(
     return latest_rc_review_id, stalled_since, author_replied, not comments_coverage_complete
 
 
-def summarize_github_pr_signal(row: Mapping[str, Any]) -> dict[str, Any]:
+def summarize_github_pr_signal(row: Mapping[str, Any], *, for_merge: bool = False) -> dict[str, Any]:
     """Project compact, deterministic exact-head review, check, and gate facts."""
     head_oid = str(row.get("headRefOid") or "").strip()
     head_committed_at = _resolve_head_committed_at(row, head_oid=head_oid)
@@ -584,22 +597,26 @@ def summarize_github_pr_signal(row: Mapping[str, Any]) -> dict[str, Any]:
     raw_reviews = [item for item in (row.get("reviews") or []) if isinstance(item, Mapping)]
     stale_count = 0
     exact_reviews: list[dict[str, Any]] = []
+    history: list[dict[str, Any]] = []
     for review in raw_reviews:
-        raw_commit = review.get("commit")
-        commit_oid = str(
-            raw_commit.get("oid") if isinstance(raw_commit, Mapping) else (review.get("commit_id") or "")
-        ).strip()
-        if not head_oid or commit_oid.casefold() != head_oid.casefold():
+        commit_oid = _review_commit_oid(review)
+        current = bool(head_oid and commit_oid.casefold() == head_oid.casefold())
+        if not current:
             stale_count += 1
-            continue
-        exact_reviews.append(
-            _extract_review_record(
-                review,
-                head_oid=head_oid,
-                pr_author=pr_author,
-                head_committed_at=head_committed_at,
-            )
+            if not for_merge:
+                continue
+        record = _extract_review_record(
+            review, head_oid=head_oid, pr_author=pr_author, head_committed_at=head_committed_at,
         )
+        if current:
+            exact_reviews.append(record)
+        if for_merge:
+            instant = parse_timestamp(record["submitted_at"])
+            history.append({
+                "state": record["state"], "login": record["author_login"] or "", "head": commit_oid,
+                "time": instant.timestamp() if instant else 0, "submitted_at": record["submitted_at"],
+                "conclusion": {"valid": record["valid_verdict_review"], "verdict": record["verdict"]},
+            })
     timed_reviews = [(chronology_key(review["submitted_at"]), review) for review in exact_reviews]
     # An undated verdict could supersede a dated one. Preserve the legacy
     # decision order when the evidence cannot establish their chronology.
@@ -754,6 +771,14 @@ def summarize_github_pr_signal(row: Mapping[str, Any]) -> dict[str, Any]:
             summary[optional_key] = row.get(optional_key)
     if "mergeCommit" in row:
         summary["merge_commit_oid"] = merge_commit_oid
+    if history and head_oid:
+        # Steward ships without the optional PR-review CLI. Share the typed
+        # history owner and keep raw review text out of the runtime request.
+        selection = effect_runtime_result("capabilities.pr_review.conclusion.select", {
+            "head": head_oid, "author": pr_author, "head_committed_at": head_committed_at,
+            "reviews": sorted(history, key=lambda entry: entry["time"], reverse=True),
+        })
+        summary["reapproval_required"] = selection.get("reapproval_required") is True
     return summary
 
 
@@ -1474,6 +1499,6 @@ def inspect_github_pull_request(
         if not isinstance(row, dict) or not row.get("number"):
             return None
         _enrich_review_urls(row, repo_slug, pr_number, runner=runner)
-        return summarize_github_pr_signal(row)
+        return summarize_github_pr_signal(row, for_merge=row.get("state") == "OPEN")
     except (OSError, ValueError, TypeError, subprocess.TimeoutExpired):
         return None

@@ -60,3 +60,22 @@ test("desktop uncertainty isolates only the unverified subscription", () => {
     assert.deepEqual(route(change), {slots: []});
   }
 });
+
+test("desktop contention does not suspend verified saved conversations", () => {
+  const spent = {...account("primary"), availability: "exhausted", reset_at: now + 60};
+  const peer = {...account("shared"), primary_used: 20};
+  for (const action of ["client_changed", "waiting_for_idle"]) {
+    const base = {...native, active_slot: "primary", action, accounts: [spent, peer]};
+    const route = (preferred?: string, change = {}) =>
+      conversationSubscriptions({native: {...base, ...change}, now, preferred});
+    assert.deepEqual(route("shared"), {slots: ["shared"]});
+    assert.deepEqual(route("primary"), {slots: ["shared"]});
+    assert.equal(route("primary", {policy: {...native.policy, managed_subscription_failover: true}}).fallback, "shared");
+    for (const change of [{login_matches: false}, {api_active: true}, {recovery_required: true},
+        {observer: {state: "stale"}}, {accounts: [spent, {...peer, observed_at: 79}]},
+        {action: "restarting"}, {action: "handoff_interrupted"}, {action: "client_quit_refused"}]) {
+      assert.deepEqual(route("shared", change), {slots: []});
+    }
+    assert.deepEqual(route(), {slots: []});
+  }
+});

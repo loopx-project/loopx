@@ -712,6 +712,7 @@ def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapt
         def _admit(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
             return {
                 "actor": req["actor"],
+                "session_permission_mode": "workspace_write",
                 "observation_only": False,
                 "workspace_path": str(tmp_path),
                 "goal_workspace_path": str(tmp_path),

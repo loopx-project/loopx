@@ -652,11 +652,11 @@ def test_restart_before_observation_recovers_the_original_due_watch_once(
 
 @pytest.mark.parametrize("provider", ["sqlite"])
 @pytest.mark.parametrize("audience", ["steward"])
-@pytest.mark.parametrize("fault", ["unknown_error", "native_started", "queued"])
+@pytest.mark.parametrize("fault", ["unknown_error", "native_started", "queued", "worker_busy", "marker_busy"])
 def test_stopped_watch_recovery_preserves_unknown_effects_user_priority_and_one_attempt(steward, tmp_path, monkeypatch, provider, audience, fault):
     from contextlib import nullcontext
     from loopx.control_plane.quota.monitor_poll import _monitor_poll_effect_id, _monitor_poll_receipt_path
-    from loopx.file_lock import exclusive_file_lock
+    from loopx.file_lock import exclusive_file_lock, exclusive_mutation_file_lock
     store, runtime, _, transport, _, capture, _ = steward
     foreground_sid, actor, todo_id, original_turn = stopped_watch(steward, tmp_path, monkeypatch, provider, audience)
     sid = original_turn["session_id"]
@@ -702,8 +702,8 @@ def test_stopped_watch_recovery_preserves_unknown_effects_user_priority_and_one_
     original = store.load_turn(sid, original_turn["turn_id"])
     watch, calls, writes = local_watch_row(runtime, actor, todo_id), capture.read_bytes(), list(steward[2].writes)
     runtime._steward_monitor_next_check.clear()
-    guard = (exclusive_file_lock(store.turn_execution_lock_path(sid, original_turn["turn_id"]), timeout_seconds=0)
-        if fault == "worker_busy" else nullcontext())
+    lock = {"worker_busy": exclusive_file_lock, "marker_busy": exclusive_mutation_file_lock}.get(fault)
+    guard = lock(store.turn_execution_lock_path(sid, original_turn["turn_id"]), timeout_seconds=0) if lock else nullcontext()
     with guard:
         recovered = pump_steward_monitors(runtime)
     background_recovered = fault == "queued" and audience == "steward"
@@ -739,6 +739,12 @@ def test_stopped_watch_recovery_preserves_unknown_effects_user_priority_and_one_
     transport.reconcile()
     transport.reconcile()
     assert capture.read_bytes() == calls and steward[2].writes == writes
+    if lock:
+        runtime._steward_monitor_next_check.clear()
+        resumed, = pump_steward_monitors(runtime)
+        assert finish(runtime, resumed)["status"] == "completed"
+        assert local_watch_row(runtime, actor, todo_id)["next_due_at"] != watch["next_due_at"]
+        assert capture.read_bytes() == calls
 
 
 def wait_for_next_observation_tick(todo):

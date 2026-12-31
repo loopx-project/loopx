@@ -256,8 +256,8 @@ def test_selected_goal_health_matches_raw_id_before_display_projection(
         def read(self, **_kwargs: object) -> dict[str, list[object]]:
             return {"todo_contract_rows": []}
 
-        def read_contract_rows(self, **_kwargs: object) -> dict[str, list[object]]:
-            return {"todo_contract_rows": []}
+        def diagnostics(self, **_kwargs: object) -> dict[str, object]:
+            return {"checked": 0, "diagnostics": []}
 
     contract = check_contract(
         registry_path=registry_path,
