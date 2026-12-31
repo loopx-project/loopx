@@ -96,7 +96,13 @@ Unified Goal AcceptanceTree (deterministic, zero-regex):
      To attach an authorized test to the existing bare gate, use {"update_gates":[{"id":"gate.correctness_invariants","check_argv":["pytest","-q"]}]}. Replacing a configured command requires owner approval.
      Allowed evolve-tree fields: append_gates, update_gates, remove_gate_ids, upsert_metrics, remove_metric_ids, sealed_holdout_ref, reason, requested_at.
      Rightward tightening & unpinned Turn-0 draft metric finalization apply automatically; gate relaxation or post-measurement/Owner-pinned metric switches escalate to Owner Gate.
-  3. run-tree --goal-id GOAL [--agent-id AGENT] --expected-provider-revision REV --operation-id ID [--candidate-ref SHA] [--baseline-cwd DIR] [--run-mounted-packs] --execute
+  3. run-tree --goal-id GOAL [--agent-id AGENT] --expected-provider-revision REV --operation-id ID [--candidate-ref SHA] [--baseline-cwd DIR] [--run-mounted-packs] [--document selection.json] [--execute]
+     Use inspect to check existing evidence. run-tree --execute reruns selected checks even after a pass.
+     If the current requirements are already met, skip run-tree. Include any required fresh checks.
+     To rerun only the configured correctness gate, omit --run-mounted-packs and --pack-id. Use selection.json:
+     {"gate_ids":["gate.correctness_invariants"],"metric_ids":[]}
+     Gate and metric filters are independent. Omit a list to leave it unfiltered, use [] to select none.
+     Without --execute, the IDs in tree_execution_receipt describe the plan only.
   4. resolve-tree-gate --goal-id GOAL --document decision.json --expected-provider-revision REV --operation-id ID --execute
      decision.json (local Goal owner only): {"decision":"approve"} or {"decision":"reject"}''',
     )

@@ -143,12 +143,18 @@ export function unpreparedWrite(result: JsonObject, inspection: JsonObject, fact
     && inspection.last_recovery === null && facts.writeback_attempt === null;
 }
 
-/** The Chat envelope describes the interruption, not the current settlement phase. */
+/** Only a confirmed local start hook can explain a write in an otherwise
+ * unknown invocation. The journal independently proves the remaining phase. */
+export function interruptedInvocationEffects(result: JsonObject): boolean {
+  const hook = turnStartHookMutation(result, true);
+  return hook !== null && isDeepStrictEqual(result.effects, {
+    host_invoked: null, state_written: hook ? true : null, quota_spent: null, scheduler_acknowledged: null,
+  });
+}
+
 export function contendedReviewWrite(result: JsonObject): boolean {
-  const effects = object(result.effects), hook = turnStartHookMutation(result, true);
   return result.error_code === "lock_acquire_timeout" && preparedWriteback(object(result.journal_observation))
-    && effects.host_invoked === null && effects.quota_spent === null && effects.scheduler_acknowledged === null
-    && hook !== null && effects.state_written === (hook ? true : null);
+    && interruptedInvocationEffects(result);
 }
 
 /** Both resuming the original review and considering a changed basis need the

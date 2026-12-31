@@ -560,7 +560,7 @@ def test_real_cli_stale_binding_is_projected_for_agent_replan(acceptance_goal):
 
 def test_preview_discloses_the_criteria_the_real_call_will_run(acceptance_goal):
     """A preview that hid this showed an unconditional close the real call gates."""
-    _, document, cli, run = acceptance_goal
+    project, document, cli, run = acceptance_goal
     configured = _configure(cli, document)
     common = ("--todo-id", "todo_export", "--goal-id", "goal-acceptance", "--agent-id", "agent-a")
     code, preview = run("todo", "complete", *common, "--dry-run")
@@ -572,6 +572,19 @@ def test_preview_discloses_the_criteria_the_real_call_will_run(acceptance_goal):
     }
     assert "validation_argv" not in json.dumps(preview)
     assert cli("inspect")[1]["goal_acceptance_contract"]["verification"] is None
+
+    # A previous pass still cannot make supersede run the bound checks.
+    (project / "artifact.txt").write_text("accepted")
+    code, checked = cli("verify", "--execute")
+    assert code == 0 and checked["checks_passed"], checked
+    before = cli("inspect")[1]
+    for flags in (("--dry-run",), ()):
+        code, refused = run("todo", "supersede", *common, "--reason", "covered", *flags)
+        assert code == 1 and refused["reason_code"] == "goal_acceptance_validation_required", refused
+        assert "goal_acceptance_pending" not in refused and "validation_argv" not in json.dumps(refused)
+    after = cli("inspect")[1]
+    assert after["provider_revision"] == before["provider_revision"]
+    assert after["goal_acceptance_contract"] == before["goal_acceptance_contract"]
 
 
 def test_unbound_work_projects_recovery_without_changing_acceptance(acceptance_goal):

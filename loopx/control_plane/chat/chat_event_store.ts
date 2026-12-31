@@ -583,7 +583,8 @@ export async function appendEventsBatch(params: JsonObject): Promise<JsonObject>
         ),
       };
     },
-    { heldLocks, timeoutMs: STREAM_WRITE_LOCK_MS },
+    // Only buffered progress has an owner that can retain a busy batch.
+    { heldLocks, timeoutMs: params.defer_if_busy === true ? 0 : STREAM_WRITE_LOCK_MS },
   );
 }
 

@@ -109,10 +109,11 @@ def materialize_review_execution(
     review_threads: Mapping[str, Any] | None = None,
     cross_model_review_needed: bool = False,
     review_history_incomplete: bool = False,
+    outside_lane: bool = False,
     private_verify_tree_mount: Mapping[str, Any] | None = None,
     prior_review_body: str | None = None,
 ) -> dict[str, Any]:
-    action_kind = None if review_history_incomplete else review_action_kind(
+    action_kind = None if outside_lane or review_history_incomplete else review_action_kind(
         item, cross_model_review_needed=cross_model_review_needed
     )
     key = exact_head_key(item)
@@ -186,6 +187,8 @@ def materialize_review_execution(
             if matched or deferred_unknown_fields:
                 action_kind = None
     if fresh_audit_requested:
+        if outside_lane:
+            raise ValueError(f"fresh audit exact head {key} is outside the assigned review lane")
         if action_kind not in {None, "qualify_pull_request_merge_readiness"}:
             raise ValueError(f"fresh audit exact head {key} is already actionable")
         peer_coverage = _independently_reviewed(item) and item.get("is_draft") is not True \
@@ -202,7 +205,9 @@ def materialize_review_execution(
     }
     if not action_kind:
         # Keep the explanation beside selection without granting another action.
-        if review_history_incomplete:
+        if outside_lane:
+            instruction = f"Read back this commit. Review belongs to {item['risk_lane']['risk_lane']}"
+        elif review_history_incomplete:
             instruction = "Exact-head review history is incomplete; retry this head"
         elif item.get("is_draft") is True:
             instruction = "Draft PR: read back submission state and any recorded conclusion."

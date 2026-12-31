@@ -2121,6 +2121,16 @@ def test_followup_rearm_reconciles_persisted_native_effects_before_terminal_rear
         },
         "schema_version": "loopx_turn_execution_v0",
     }
+    # A rejected report does not erase the separate replan write or its charge.
+    mixed = FakeStore(interrupted_turn, events=[
+        {"kind": "native_loopx.replan_result", "payload": {
+            **committed_without_chat_delivery["response"]["native_loopx"], "result_kind": "replan_required",
+        }},
+        {"kind": "native_loopx.result", "payload": zero_write_failed_payload},
+    ])
+    assert is_terminal_rearmable_followup_todo(mixed, actor, todo, now=after_cooldown) is False
+    assert _run_rearm(mixed, allow_terminal_rearm=True) == (False, [])
+
     zero_write_event_store = FakeStore(
         interrupted_turn,
         events=[{"kind": "native_loopx.result", "payload": zero_write_failed_payload}],

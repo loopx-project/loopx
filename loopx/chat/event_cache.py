@@ -122,7 +122,7 @@ class ChatEventStreamMixin:
             self.flush_events(session_id, turn_id)
         return event
 
-    def _flush_pending_events_under_lock(self, session_id: str, turn_id: str) -> int:
+    def _flush_pending_events_under_lock(self, session_id: str, turn_id: str, *, defer_if_busy: bool = False) -> int:
         key, path = (session_id, turn_id), self._event_path(session_id, turn_id)
         flushed = 0
         while True:
@@ -134,7 +134,7 @@ class ChatEventStreamMixin:
             try:
                 resp = chat_store_transact(
                     self.root.parent, "event.append_batch",
-                    {"session_id": session_id, "turn_id": turn_id, "events": wire},
+                    {"session_id": session_id, "turn_id": turn_id, "events": wire, "defer_if_busy": defer_if_busy},
                     held_lock_paths=(path,), number_source={"events": wire},
                 )
             except Exception:
@@ -153,14 +153,14 @@ class ChatEventStreamMixin:
             raw_appended = resp.get("appended_count")
             flushed += int(raw_appended) if type(raw_appended) is int else len(pending)
 
-    def flush_events(self, session_id: str, turn_id: str) -> int:
+    def flush_events(self, session_id: str, turn_id: str, *, defer_if_busy: bool = False) -> int:
         """Persist queued events in one ordered TypeScript append transaction."""
         key = (session_id, turn_id)
         with self._event_flush_lock(key):
             with self._event_lock:
                 if not self._event_pending.get(key):
                     return 0
-            return self._flush_pending_events_under_lock(session_id, turn_id)
+            return self._flush_pending_events_under_lock(session_id, turn_id, defer_if_busy=defer_if_busy)
 
     @contextmanager
     def locked_turn_events(self, session_id: str, turn_id: str) -> Iterator[Path]:

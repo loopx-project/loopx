@@ -363,11 +363,11 @@ def test_frozen_report_evidence_must_match_before_delivery(steward, tmp_path, mo
     assert transport.steward_reports.reconcile() == 0 and provider.writes == sent
 
 
-@pytest.mark.parametrize("fault", ["pause", "cancel", "revoked", "scope"])
+@pytest.mark.parametrize("fault", ["cancel", "revoked", "scope"])
 def test_late_report_never_escapes_changed_original_authority(steward, tmp_path, monkeypatch, fault):
     _, runtime, provider, transport, _, capture, _ = steward
     actor, reports, window, _, binding = generated(steward, tmp_path, monkeypatch)
-    if fault in {"pause", "cancel"}:
+    if fault == "cancel":
         preview = reports.configure(binding["binding_id"], operation=fault)["plan"]
         reports.configure(binding["binding_id"], operation=fault, execute=True, expected_plan_id=preview["plan_id"])
     elif fault == "revoked":
@@ -454,6 +454,8 @@ def test_original_production_wake_and_outbound_loops_complete_the_report_without
     wake = DelegationWakeService(runtime, interval=.02).start()
     outbound = LarkGoalTopicRuntimeService(snapshot_provider=lambda: {}, runtime_root=reports.root,
         runtime_controller=runtime, private_conversations=transport)
+    # A scan can precede generation. Keep the real retry loop without waiting a full production interval.
+    monkeypatch.setattr(outbound, "_REPORT_POLL_SECONDS", 0.1)
     # Run the existing outbound producer, without starting any event listener.
     delivery = threading.Thread(target=outbound._reconcile_private)
     delivery.start()
@@ -503,27 +505,49 @@ def test_full_host_restart_recovers_frozen_delivery_without_a_second_native_mode
 
 def test_schedule_change_cannot_strand_a_frozen_original_report(steward, tmp_path, monkeypatch):
     from loopx.capabilities.native_chat.steward_reports import PendingStewardReportError
-    _, runtime, _, transport, _, capture, _ = steward
-    _, reports, _, _, binding = generated(steward, tmp_path, monkeypatch)
-    schedule = reports.health(binding["binding_id"])["schedule"]
+
+    _, runtime, provider, transport, _, capture, _ = steward
+    actor, reports, window, _, binding = generated(steward, tmp_path, monkeypatch)
+    binding_id = binding["binding_id"]
+    cursor = dict(runtime_root=reports.root, goal_id=actor["goal_id"], agent_id=actor["agent_id"])
+    schedule = reports.health(binding_id)["schedule"]
     changed = {**schedule, "start_date": "2099-05-01"}
-    before = runtime.registry_path.read_bytes(), capture.read_bytes()
+    registry, calls, writes = runtime.registry_path.read_bytes(), capture.read_bytes(), list(provider.writes)
     with pytest.raises(PendingStewardReportError):
-        reports.configure(binding["binding_id"], operation="enable", schedule=changed)
-    assert before == (runtime.registry_path.read_bytes(), capture.read_bytes())
-    pause = reports.configure(binding["binding_id"], operation="pause")["plan"]
-    reports.configure(binding["binding_id"], operation="pause", execute=True, expected_plan_id=pause["plan_id"])
-    resume = reports.configure(binding["binding_id"], operation="enable", schedule=schedule)["plan"]
-    reports.configure(binding["binding_id"], operation="enable", schedule=schedule, execute=True, expected_plan_id=resume["plan_id"])
+        reports.configure(binding_id, operation="enable", schedule=changed)
+    assert runtime.registry_path.read_bytes() == registry and capture.read_bytes() == calls
+    assert reports.delivery_current(binding_id, window)
+
+    pause = reports.configure(binding_id, operation="pause")["plan"]
+    reports.configure(binding_id, operation="pause", execute=True, expected_plan_id=pause["plan_id"])
+    assert transport.steward_reports.reconcile() == 0
+    assert provider.writes == writes and capture.read_bytes() == calls
+    assert read_periodic_report_publication_cursor(**cursor) is None
+
+    resume = reports.configure(binding_id, operation="enable", schedule=schedule)["plan"]
+    reports.configure(binding_id, operation="enable", schedule=schedule, execute=True, expected_plan_id=resume["plan_id"])
     assert transport.steward_reports.reconcile() == 1
-    assert reports.health(binding["binding_id"])["publication_verified"]
-    preview = reports.configure(binding["binding_id"], operation="enable", schedule=changed)["plan"]
-    result = reports.configure(binding["binding_id"], operation="enable", schedule=changed,
+    assert reports.health(binding_id)["publication_verified"]
+    assert read_periodic_report_publication_cursor(**cursor)["covered_until"] == window["due_at"]
+    sent = list(provider.writes)
+    assert len(sent) > len(writes)
+    assert transport.steward_reports.reconcile() == 0
+    assert provider.writes == sent and capture.read_bytes() == calls
+
+    # Publication changes the preview basis even though the schedule is identical again.
+    with pytest.raises(ValueError):
+        reports.configure(binding_id, operation="pause", execute=True, expected_plan_id=pause["plan_id"])
+    assert reports.delivery_current(binding_id, window)
+    preview = reports.configure(binding_id, operation="enable", schedule=changed)["plan"]
+    result = reports.configure(binding_id, operation="enable", schedule=changed,
         execute=True, expected_plan_id=preview["plan_id"])
     assert result["applied"] and result["report"]["schedule"] == changed
 
 
-def test_monitor_report_reconciles_to_chat_root_without_periodic_subscription(steward, tmp_path, monkeypatch):
+@pytest.mark.parametrize("provider_kind, long_report", [("sqlite", False), ("file", True), ("sqlite", True)])
+def test_monitor_report_reconciles_to_chat_root_without_periodic_subscription(
+    steward, tmp_path, monkeypatch, provider_kind, long_report,
+):
     from datetime import datetime, timedelta, timezone
     import loopx.capabilities.native_chat.steward_monitor as monitor_mod
     from loopx.capabilities.native_chat.steward_monitor import StewardMonitor, steward_monitor_delivery_dir
@@ -533,7 +557,7 @@ def test_monitor_report_reconciles_to_chat_root_without_periodic_subscription(st
     from test_steward_generic_monitor_todo import _configure_codex_response
 
     _, runtime, provider, transport, binding, _, _ = steward
-    storage(runtime, "sqlite")
+    storage(runtime, provider_kind)
 
     sid, _ = admit_historical_threaded_lobby(steward, monkeypatch, "Keep steward monitor reports on chat root")
 
@@ -602,6 +626,14 @@ def test_monitor_report_reconciles_to_chat_root_without_periodic_subscription(st
     assert finish(runtime, poll_turns[0])["status"] == "completed"
 
     report_md = "## 合并候选\n- PR #42 Ready PR"
+    if long_report:
+        rows = [
+            f"- https://github.com/acme/widgets/pull/{i} — wave {i // 10}: " + "先核验依赖和冲突，再按顺序逐项合并。" * 5
+            for i in range(1, 213)
+        ]
+        sections = ["\n".join(rows[:106]), "\n".join(rows[106:])]
+        report_md = "\n".join(sections)
+        assert len(report_md) > 24000
     _configure_codex_response(runtime, sid, {
         "result_kind": "validated_completion",
         "classification": "steward_scoped_pr_report",
@@ -614,7 +646,7 @@ def test_monitor_report_reconciles_to_chat_root_without_periodic_subscription(st
         "validation_evidence": ["Scoped snapshot confirmed"],
         "path_delta_mode": "unchanged",
         "vision_unchanged_reason": "Monitor report delivery.",
-        "steward_owner_report": report_md,
+        "steward_owner_report": {"markdown_parts": sections} if long_report else report_md,
     })
 
     runtime._steward_monitor_next_check.clear()
@@ -627,18 +659,69 @@ def test_monitor_report_reconciles_to_chat_root_without_periodic_subscription(st
     assert transport.steward_reports.pending() is True
     before_writes = len(provider.writes)
     before_topic = len(provider.topic_writes)
-    assert transport.steward_reports.reconcile() == 1
-    assert len(provider.writes) == before_writes + 1
-    assert len(provider.topic_writes) == before_topic
-    sent_message = provider.messages[f"om_out_{before_writes}"]
-    assert sent_message["chat_id"] == "oc_steward_app"
-    assert not sent_message.get("parent_id")
-    assert report_md in json.loads(sent_message["body"]["content"])["zh_cn"]["content"][0][0]["text"]
-
     delivery_path = steward_monitor_delivery_dir(runtime.coordination_runtime_root, actor["goal_id"]) / f"{adv_turns[0]['turn_id']}.json"
+    assert adv_done["response"]["message"] == report_md
+    queued = json.loads(delivery_path.read_text())
+    assert queued["markdown"] == report_md
+    if long_report:
+        for change in ({"markdown": "altered"}, {"turn_instance_id": "another-turn"}, {"session_id": "other"}):
+            delivery_path.write_text(json.dumps({**queued, **change}))
+            assert transport.steward_reports.reconcile() == 0
+            assert len(provider.writes) == before_writes
+        delivery_path.write_text(json.dumps(queued))
+        provider.verify_replies = False
+        assert transport.steward_reports.reconcile() == 0
+        assert len(provider.writes) == before_writes + 1
+        assert json.loads(delivery_path.read_text())["delivery_status"] == "unconfirmed"
+        provider.verify_replies = True
+        with monkeypatch.context() as paused:
+            paused.setattr(transport.steward_reports.reports, "selected", lambda *_: {"binding": {"enabled": False}})
+            assert transport.steward_reports.reconcile() == 0
+            assert len(provider.writes) == before_writes + 1
+        assert LarkStewardReports(transport).reconcile() == 1
+        assert len(provider.writes) > before_writes + 1
+    else:
+        assert transport.steward_reports.reconcile() == 1
+        assert len(provider.writes) == before_writes + 1
+    assert len(provider.topic_writes) == before_topic
+    received = []
+    for n in range(before_writes, len(provider.writes)):
+        sent_message = provider.messages[f"om_out_{n}"]
+        assert sent_message["chat_id"] == "oc_steward_app"
+        assert not sent_message.get("parent_id")
+        text = json.loads(sent_message["body"]["content"])["zh_cn"]["content"][0][0]["text"]
+        if long_report:
+            header = f"（{n - before_writes + 1}/{len(provider.writes) - before_writes}）\n\n"
+            assert text.startswith(header)
+            text = text.removeprefix(header)
+            assert text.startswith("- https://github.com/acme/widgets/pull/")
+        received.append(text)
+    # The provider strips the trailing newline at each message boundary.
+    assert "\n".join(received) == report_md
     record = json.loads(delivery_path.read_text(encoding="utf-8"))
     assert record["delivery_status"] == "delivered"
     assert transport.steward_reports.pending() is False
     writes_snapshot = list(provider.writes)
     assert LarkStewardReports(transport).reconcile() == 0
     assert provider.writes == writes_snapshot
+
+    if long_report:
+        # A distinct committed Turn may legitimately produce identical Markdown.
+        # Body-only deduplication would silently drop this second delivery.
+        from test_steward_generic_monitor_todo import _mark_watch_due
+
+        _mark_watch_due(runtime, actor, created_todo_id)
+        monkeypatch.setattr(monitor_mod, "_observe_github_repository_prs", lambda repo: {
+            "status": "ok", "repository": repo,
+            "items": [{"number": 43, "title": "New PR", "isDraft": False, "updatedAt": "2026-11-21T00:00:00Z"}],
+        })
+        runtime._steward_monitor_next_check.clear()
+        assert finish(runtime, pump_steward_monitors(runtime)[0])["status"] == "completed"
+        runtime._steward_monitor_next_check.clear()
+        next_turn, = pump_steward_monitors(runtime)
+        assert next_turn["turn_id"] != adv_turns[0]["turn_id"]
+        assert finish(runtime, next_turn)["response"]["message"] == report_md
+        assert transport.steward_reports.reconcile() == 1
+        assert len(provider.writes) - len(writes_snapshot) == len(received)
+        assert transport.steward_reports.reconcile() == 0
+        assert len(provider.writes) - len(writes_snapshot) == len(received)

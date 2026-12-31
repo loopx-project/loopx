@@ -119,6 +119,7 @@ def _fake_run_gh_json(args: list[str], *, cwd: Path | None = None):
             "headRefOid": HEAD_1 if number == "1" else HEAD_2,
             "baseRefOid": "c" * 40,
             "body": f"Body for PR {number}",
+            "comments": [],
             "files": [
                 {
                     "path": f"src/pr_{number}.py",
@@ -859,7 +860,19 @@ def test_required_review_history_recovers_without_inventing_coverage(
     if recovered:
         assert item["review_conclusion"]["valid"] is True
         assert item["review_action_kind"] == ("qualify_pull_request_merge_readiness" if approved else None)
-        if not approved:
+        other = pr_review_module.build_pr_review_packet(
+            pull_requests=scan["pull_requests"], repository="owner/repo", limit=10,
+            source="fixture", source_scan=scan, reviewer_login=author,
+            reviewer_model_family="gemini", wait_for_ci=False,
+        )
+        entry = other["summary"]["recommended_first_pr"]
+        assert entry["review_action_kind"] == "rereview_pull_request_exact_head"
+        assert "review coverage" in entry["why_now"]
+        assert "merge readiness" not in entry["why_now"]
+        assert other["review_groups"]["unmerged"]["review_sequence"] == [entry]
+        if approved:
+            assert "merge readiness" in packet["review_sequence"][0]["why_now"]
+        else:
             assert item["review_plan"] is None
             assert item["evidence_commands"] == []
             assert "retry" not in item["review_goal"]
@@ -1819,6 +1832,33 @@ def test_merge_readiness_cli_retains_matrix_checks_without_job_identity(
     assert out[0]["checks"]["failures"] == ([] if ready else [old_label])
 
 
+@pytest.mark.parametrize("author_first", [True, False])
+def test_formal_approval_survives_author_review_handoff(author_first):
+    pr = _merge_ready_pr()
+    pr["commits"] = [{"oid": HEAD_1, "committedDate": "2026-09-09T11:13:59Z"}]
+    formal = pr["reviews"][0]
+    own = _merge_ready_pr(
+        reviewer="contributor", review_state="COMMENTED", author_fallback=True,
+    )["reviews"][0]
+    own["submittedAt"] = "2026-09-09T11:14:00Z" if author_first else "2026-09-09T11:14:02Z"
+
+    def check(*reviews):
+        return merge_readiness_module.build_pr_merge_readiness_packet(
+            pull_request={**pr, "reviews": list(reviews)}, repository="owner/repo",
+            expected_exact_head=f"4110@{HEAD_1}", reviewer_login="contributor",
+            review_threads=_complete_review_threads(), source="fixture", self_merge_delegation="yes",
+        )
+
+    ready = check(own, formal)
+    assert ready["ready"] and ready["review_conclusion"]["state"] == "APPROVED"
+    assert ready["review_conclusion"]["reviewer"] == "maintainer"
+    assert not ready["author_owned_commented_approval"]
+    for stale in ({"commit": {"oid": HEAD_2}}, {"body": "ok"}, {"submittedAt": "2026-09-09T11:13:58Z"}):
+        assert check(own, {**formal, **stale})["author_owned_commented_approval"]
+    objection = _full_review_body(HEAD_1, verdict="REQUEST_CHANGES", author_fallback=True)
+    assert not check({**own, "body": objection}, formal)["ready"]
+
+
 def test_merge_readiness_accepts_titled_author_owned_approval_only_with_bypass() -> (
     None
 ):
@@ -1917,12 +1957,14 @@ def test_repository_merge_entry_rechecks_live_gates_before_one_pinned_write(tmp_
     ready = dict(ok=True, source="github_cli", repository="loopx-project/loopx",
                  expected_exact_head=f"42@{head}", observed_exact_head=f"42@{head}",
                  material_state={"base_oid": base}, merge_state="CLEAN", review_decision="APPROVED",
+                 mergeability="MERGEABLE", self_merge_delegation="unknown",
+                 review_threads={"complete": True, "unresolved_count": 0},
                  ready=True, admin_bypass_required=False, blocking_reasons=[],
                  review_conclusion={"valid": True, "state": "APPROVED", "verdict": "APPROVE"})
     for name, body in {
         "uv": 'echo "$READY"; exit "$EXIT"',
         "gh": 'case "$1 $2" in "api graphql") echo "$REMOTE";; "pr merge") echo "$*" >> writes;; '
-              '"pr view") echo "$AFTER";; "api repos/"*) echo "$PARENTS";; *) exit 2;; esac',
+              '"pr view") echo "$AFTER";; *"/git/ref/heads/main") echo "$BASE";; "api repos/"*) echo "$PARENTS";; *) exit 2;; esac',
     }.items():
         adapter = tmp_path / name
         adapter.write_text("#!/bin/sh\n" + body + "\n")
@@ -1932,11 +1974,12 @@ def test_repository_merge_entry_rechecks_live_gates_before_one_pinned_write(tmp_
     git_exe = shutil.which("git")
     assert git_exe
     (tmp_path / "git").symlink_to(git_exe)
-    env.update(PATH=str(tmp_path), PARENTS=json.dumps([base, head]),
+    env.update(PATH=str(tmp_path), BASE=base, PARENTS=json.dumps([base, head]),
                AFTER=json.dumps(dict(state="MERGED", headRefOid=head, mergeCommit={"oid": HEAD_2})))
 
     def attempt(*args, remote=None, packet=None, status=0, oid=head):
-        env.update(REMOTE=json.dumps({"data": {"repository": {"pullRequest": pr | (remote or {})}}}),
+        env.update(REMOTE=json.dumps({"data": {"repository": {"ref": {"target": {"oid": env["BASE"]}},
+                                                       "pullRequest": pr | (remote or {})}}}),
                    READY=json.dumps(ready | (packet or {})), EXIT=str(status))
         return subprocess.run([node, str(entry), f"42@{oid}", *args], cwd=tmp_path,
                               env=env, text=True, capture_output=True)
@@ -1973,6 +2016,37 @@ def test_repository_merge_entry_rechecks_live_gates_before_one_pinned_write(tmp_
     assert writes.read_text().splitlines() == [
         f"pr merge 42 --repo loopx-project/loopx --merge --match-head-commit {head}"
     ]
+    delegated = ("--execute", "--self-merge-authorization", "yes")
+    remote = dict(reviewDecision="REVIEW_REQUIRED", mergeStateStatus="BLOCKED",
+                  reviews={"totalCount": 1, "nodes": [{**approval, "state": "COMMENTED", "author": pr["author"]}]})
+    packet = dict(review_decision="REVIEW_REQUIRED", merge_state="BLOCKED", self_merge_delegation="yes",
+                  review_conclusion={"valid": True, "state": "COMMENTED", "verdict": "APPROVE"},
+                  authority={"admin_bypass_overrides_this_gate": True},
+                  admin_bypass_required=True, author_owned_commented_approval=True)
+    assert attempt(*delegated, remote=remote, packet=packet).returncode
+    for decision in ("CHANGES_REQUESTED", "DISMISSED"):
+        assert attempt(*delegated, "--admin", remote=remote | {"reviewDecision": decision},
+                       packet=packet | {"review_decision": decision}).returncode
+    for change in ({"author_owned_commented_approval": False}, {"authority": {}}, {"ready": False},
+                   {"self_merge_delegation": "unknown"}, {"review_threads": {"complete": False}},
+                   {"review_threads": {"complete": True, "unresolved_count": 1}},
+                   {"review_conclusion": {**packet["review_conclusion"], "reapproval_required": True}},
+                   {"blocking_reasons": ["fresh_exact_head_approval_required"]}):
+        assert attempt(*delegated, "--admin", remote=remote, packet=packet | change).returncode
+    assert len(writes.read_text().splitlines()) == 1
+    result = attempt(*delegated, "--admin", remote=remote, packet=packet)
+    assert result.returncode == 0, result.stderr
+    assert writes.read_text().splitlines()[-1].endswith(f"--match-head-commit {head} --admin")
+    newer = git("commit-tree", "HEAD^{tree}", "-p", base, "-m", "advance")
+    env.update(BASE=newer, PARENTS=json.dumps([newer, head]))
+    remote["mergeStateStatus"] = packet["merge_state"] = "BEHIND"
+    tree = git("merge-tree", "--write-tree", newer, head)
+    for extra in ((), ("--validated-merge-tree", base)):
+        assert attempt(*delegated, "--admin", *extra, remote=remote, packet=packet).returncode
+    result = attempt(*delegated, "--admin", "--validated-merge-tree", tree, remote=remote, packet=packet)
+    assert result.returncode == 0, result.stderr
+    assert len(writes.read_text().splitlines()) == 3
+    env["BASE"] = base
     env["PARENTS"] = json.dumps([base])
     assert "unexpected parents" in attempt("--execute").stderr
 
@@ -3067,3 +3141,32 @@ def test_read_open_handoff_from_github_details_without_reusing_review_evidence(m
         assert row["risk_lane"]["explicit_escalation"] == "gpt"
         assert row["head_oid"] in {HEAD_1, HEAD_2}
         assert row["review_action_kind"] == "review_pull_request_exact_head"
+
+
+def test_open_handoff_never_returns_to_fast_lane_during_partial_scan(monkeypatch):
+    def github(args, *, cwd=None):
+        if args[:3] == ["pr", "view", "1"]:
+            if outage == "missing":
+                details = _fake_run_gh_json(args)
+                del details["comments"]
+                return details
+            if outage:
+                raise RuntimeError("detail unavailable")
+            return _fake_run_gh_json(args) | {"comments": [{
+                "author": {"login": "router"}, "body": "Review-Escalation: gpt\nHead: " + "f" * 40,
+            }]}
+        return _fake_run_gh_json(args)
+
+    monkeypatch.setattr(pr_review_module, "_run_gh_json", github)
+    for outage in (False, True, "missing", False):
+        scan = pr_review_module.scan_github_pull_requests(repo="owner/repo", limit=10, wait_for_ci=False)
+        assert scan["complete"] is (not outage)
+        assert scan["states"][0]["detail_read_failures"] == int(bool(outage))
+        for lane, expected in (("fast_lane", {2}), ("slow_lane", set() if outage else {1}),
+                               (None, {2} if outage else {1, 2})):
+            packet = pr_review_module.build_pr_review_packet(
+                pull_requests=scan["pull_requests"], repository="owner/repo", source="github_cli",
+                source_scan=scan, reviewer_login="router", limit=10, wait_for_ci=False, open_risk_lane=lane,
+            )
+            assert packet["result_completeness"]["complete"] is (not outage)
+            assert {row["number"] for row in packet["pull_requests"] if row["review_plan"]} == expected

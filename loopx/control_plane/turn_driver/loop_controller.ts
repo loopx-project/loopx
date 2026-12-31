@@ -16,8 +16,8 @@ import { pythonFieldText } from "../todos/read_codec.ts";
 import { reviewedPathTodos } from "../work_items/replan_context.ts";
 import { interpretTurnJournal } from "./turn_journal.ts";
 import {
-  interruptedInvocation, interruptedTurnSpend, interruptedTurnWrite, interruptedSchedulerRead, matchesOriginalTask,
-  pendingReviewWrite, preparedSpend, preparedWriteback, selectedOriginalTask, unresolvedHostStart, unstartedHost,
+  interruptedInvocation, interruptedInvocationEffects, interruptedTurnSpend, interruptedTurnWrite, interruptedSchedulerRead,
+  matchesOriginalTask, pendingReviewWrite, preparedSpend, preparedWriteback, selectedOriginalTask, unresolvedHostStart, unstartedHost,
 } from "./turn_journal_effect_readback.ts";
 import {
   blockedNoSpendWriteback, completionOutcome, ControllerTypeError, isUnspentAttempt, isValidatedWork,
@@ -683,8 +683,7 @@ function automaticReview(actor: JsonObject, proof: JsonObject, obligation: unkno
 
 // A lost response gives no authority to run the original host again.
 function interruptedManagedInvocation(result: JsonObject, proof: JsonObject, attempt: 0 | 1): boolean {
-  const observed = object(result.journal_observation), effects = object(result.effects);
-  const hook = turnStartHookMutation(result, true);
+  const observed = object(result.journal_observation);
   return proof.attempt === attempt
     && object(proof.host).kind === proof.source && object(proof.host).executable === "built-in"
     && proof.has_attempted_effect === false && proof.settlement_matches === false
@@ -692,8 +691,7 @@ function interruptedManagedInvocation(result: JsonObject, proof: JsonObject, att
     && !!text(proof.turn_key) && result.resume_turn_key === proof.turn_key
     && result.schema_version === "loopx_turn_execution_v0" && result.ok === false && interruptedInvocation(result)
     && !has(result, "agent_selection") && !has(result, "scheduler") && !has(result, "host_failure")
-    && effects.host_invoked === null && effects.quota_spent === null && effects.scheduler_acknowledged === null
-    && hook !== null && effects.state_written === (hook ? true : null)
+    && interruptedInvocationEffects(result)
     && observed.scope === "original_turn" && observed.status === "observed";
 }
 

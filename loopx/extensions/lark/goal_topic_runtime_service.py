@@ -113,6 +113,7 @@ class LarkGoalTopicRuntimeService:
     """Own one event-consumer worker per reusable Lark App profile."""
 
     _LISTENER_SNAPSHOT_TTL_SECONDS = 5.0
+    _REPORT_POLL_SECONDS = 30
 
     def __init__(
         self,
@@ -215,7 +216,9 @@ class LarkGoalTopicRuntimeService:
                 # wake the following wait, rather than disappear in that gap.
                 self._delivery_wakeup.clear()
                 feedback, feedback_due = finish_job(feedback, feedback_due, 5, "App input reaction reconciliation is pending")
-                reports, reports_due = finish_job(reports, reports_due, 30, "Original private report delivery is pending")
+                reports, reports_due = finish_job(
+                    reports, reports_due, self._REPORT_POLL_SECONDS, "Original private report delivery is pending"
+                )
                 if ingress is not None and ingress.done():
                     try:
                         for profile in ingress.result():
@@ -279,7 +282,7 @@ class LarkGoalTopicRuntimeService:
                     reports_ready = (report_provider is not None and reports is None
                         and time.monotonic() >= reports_due and report_provider.pending())
                     if report_provider is not None and reports is None and time.monotonic() >= reports_due:
-                        reports_due = time.monotonic() + 30
+                        reports_due = time.monotonic() + self._REPORT_POLL_SECONDS
                     recovery_path = getattr(transport, "is_recovery_path", lambda path: False)
                     # Fresh bodies take the next released slot ahead of old
                     # recovery probes, including discoveries retained while

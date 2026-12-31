@@ -691,3 +691,64 @@ test("repeatableTurnStart allows cadence-only state_written strictly when explic
     },
   }, true, true), false);
 });
+
+test("repeatableTurnStart admits purely local lark inbox cursor and observation readbacks and rejects invalid ones", () => {
+  const baseRow = {
+    schema_version: TURN_START_HOOK_RESULT_SCHEMA_VERSION,
+    hook_id: "lark.turn_start_inbox_sync",
+    capability_id: "lark-event-inbox",
+    phase: "turn_start",
+    status: "observed",
+    observation_count: 1,
+    agent_read_required: true,
+    external_reads_performed: true,
+    external_writes_performed: false,
+    local_private_state_mutated: true,
+    private_content_returned: false,
+    provider_payload_returned: false,
+    error_code: null,
+    readback: { ok: true, state_written: true, todo_write_performed: false },
+  };
+  const makeResult = (rowOverrides: Record<string, unknown>, dispatchOverrides: Record<string, unknown> = {}) => ({
+    effects: {
+      host_invoked: false,
+      state_written: true,
+      quota_spent: false,
+      scheduler_acknowledged: false,
+    },
+    turn_start_capability_hook_dispatch: {
+      schema_version: "loopx_turn_start_capability_hook_dispatch_v1",
+      phase: "turn_start",
+      registered_count: 1,
+      invoked_count: 1,
+      failures: [],
+      results: [{ ...baseRow, ...rowOverrides }],
+      ...dispatchOverrides,
+    },
+  });
+
+  // Purely local observed inbox sync and cursor-only empty sync with readback are repeatable.
+  assert.equal(repeatableTurnStart(makeResult({}), true), true);
+  assert.equal(
+    repeatableTurnStart(makeResult({ status: "empty", observation_count: 0, agent_read_required: false }), true),
+    true,
+  );
+  // Missing readback, Todo writes, external writes, errors, or contradictory empty read requirements fail closed.
+  for (const badRow of [
+    { readback: undefined },
+    { status: "empty", observation_count: 1, agent_read_required: false },
+    { status: "empty", observation_count: 0, agent_read_required: undefined },
+    { status: "empty", observation_count: 0, agent_read_required: false, has_error: true },
+    { status: "empty", observation_count: 0, agent_read_required: true },
+    { readback: { ok: true, state_written: true, todo_write_performed: true } },
+    { readback: { ok: false, state_written: true, todo_write_performed: false } },
+    { readback: { ok: true, state_written: false, todo_write_performed: false } },
+    { external_writes_performed: true },
+    { error_code: "route_sync_partial" },
+    { status: "failed", error_code: "cursor_readback_failed" },
+  ]) {
+    assert.equal(repeatableTurnStart(makeResult(badRow), true), false);
+  }
+  assert.equal(repeatableTurnStart(makeResult({}, { uncertain_local_effects: true }), true), false);
+  assert.equal(repeatableTurnStart(makeResult({}, { failures: [{ hook_id: "other" }] }), true), false);
+});

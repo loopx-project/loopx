@@ -115,8 +115,11 @@ def test_full_result_can_be_deferred_then_consumed_once_in_a_later_turn(steward,
     preview, = pending()
     assert preview["request_id"] == rid and "read_token" not in preview
     item = _peer_item(prompt)
-    action = {"request_id": rid, "result_key": "conclusion", "read_token": item["read_token"],
-              "disposition": "accepted"}
+    assert item["result_key"] == "conclusion" and "result_key" not in preview
+    action = {field: item[field] for field in ("request_id", "result_key", "read_token")}
+    action["disposition"] = "accepted"
+    missing_key = {field: value for field, value in action.items() if field != "result_key"}
+    assert submit(current, key, missing_key)["unconfirmed"] == 1
     assert submit(current, key, action, invoked=False) is None
     assert submit(current, key, action, kind="replan_required")["unconfirmed"] == 1
     assert submit(current, "foreign", action)["unconfirmed"] == 1

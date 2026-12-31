@@ -1099,6 +1099,29 @@ def test_cli_run_tree_auto_bootstrap_executable_leaves_mounted_pack_attestation_
     )
     assert obs_healthy["acceptance_gaps"] == []
 
+    # Follow the CLI example when only the already-passing correctness gate needs a fresh run.
+    help_text = subprocess.run(
+        [sys.executable, "-m", "loopx.cli", "goal-acceptance", "--help"],
+        cwd=repo_root, env={**os.environ, "HOME": str(home)}, check=True,
+        capture_output=True, text=True, timeout=60,
+    ).stdout
+    selection = tmp_path / "selection.json"
+    example = next(line.strip() for line in help_text.splitlines() if '"gate_ids"' in line)
+    selection.write_text(example, encoding="utf-8")
+    rerun = (
+        *base_opts, "goal-acceptance", "run-tree", "--goal-id", "run-tree-goal", "--agent-id", "solver",
+        "--expected-provider-revision", str(ran["provider_revision"]), "--operation-id", "op-rerun-one",
+        "--candidate-ref", "cand-verified-1", "--document", str(selection),
+    )
+    for execute in (False, True):
+        code, result = _run_cli(repo_root, home, *rerun, *(["--execute"] if execute else []))
+        assert code == 0 and result["executed"] is execute, result
+        receipt = result["tree_execution_receipt"]
+        assert isinstance(receipt, dict)
+        assert receipt["executed_gate_ids"] == ["gate.correctness_invariants"]
+        assert receipt["executed_metric_ids"] == []
+        assert receipt["attested_pack_ids"] == []
+
     # 3. Agent attempting to rewrite measure_argv is intercepted behind Owner Gate and surfaces guard observation
     tamper_doc = tmp_path / "tamper_measure.json"
     tamper_doc.write_text(
@@ -1119,7 +1142,7 @@ def test_cli_run_tree_auto_bootstrap_executable_leaves_mounted_pack_attestation_
     code, blocked = _run_cli(
         repo_root, home, *base_opts, "goal-acceptance", "evolve-tree",
         "--goal-id", "run-tree-goal", "--agent-id", "solver", "--document", str(tamper_doc),
-        "--expected-provider-revision", str(ran["provider_revision"]),
+        "--expected-provider-revision", str(result["provider_revision"]),
         "--operation-id", "op-tamper-measure", "--execute",
     )
     assert code == 0, blocked

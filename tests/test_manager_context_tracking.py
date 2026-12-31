@@ -1124,6 +1124,43 @@ def _write_tracking_entry(
     return rid, row
 
 
+def test_monitor_reads_beyond_ten_pages_once_without_widening_interactive_reads(tmp_path, monkeypatch):
+    from loopx.capabilities.manager_context import tracking
+
+    root, registry = tmp_path / "runtime", tmp_path / "registry.json"
+    instance = "ginst_" + "a" * 32
+    _write_source_registry(registry, [("goal-a", instance)])
+    for idx in range(122):
+        _write_tracking_entry(root, gid="goal-a", inst_id=instance, idx=idx)
+    # Other tests exercise real route registration. Keep one unrelated
+    # conversation among the candidates and count actual receipt reads.
+    monkeypatch.setattr(tracking, "_original_route", lambda root, row, *args: row["request_id"] != "0" * 64)
+    reads, scans = [], []
+    transaction, paths = tracking.read_inbox_transaction, tracking.entry_paths
+
+    def counted(root, params, **kwargs):
+        reads.append(len(params["rows"]))
+        return transaction(root, params, **kwargs)
+
+    def inventory(*args):
+        scans.append(1)
+        return paths(*args)
+
+    monkeypatch.setattr(tracking, "read_inbox_transaction", counted)
+    monkeypatch.setattr(tracking, "entry_paths", inventory)
+    scope = dict(goal_ids=["goal-a"], owner_scope=True, source_session_id="original", channel_id="manager")
+    result = query(root, registry, **scope, monitor_goals=[])
+    assert scans == [1] and reads == [12] * 10 + [1]
+    assert result["coverage"]["scan_complete"] and result["coverage"]["unreadable"] == 0
+    assert [r["request_id"] for r in result["items"]] == [f"{i:064x}" for i in range(121, 0, -1)]
+    assert all("brief" not in r and "message" not in r for r in result["items"])
+    with pytest.raises(ValueError, match="original session"):
+        query(root, registry, goal_ids=["goal-a"], owner_scope=True, monitor_goals=[])
+    with pytest.raises(ValueError, match="invalid context page"):
+        query(root, registry, **scope, limit=13)
+    assert len(query(root, registry, **scope, limit=12)["rows"]) == 12
+
+
 def test_query_bounds_registry_loads_and_lifecycle_rpcs_across_many_entries(tmp_path, monkeypatch):
     from loopx.capabilities.manager_context import tracking
     from loopx.control_plane.collaboration import goal_instance_scope as gis
