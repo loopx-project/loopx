@@ -20,6 +20,7 @@ export type TodoTerminalEvidenceGuard = (context: {
 }) => Promise<JsonObject>;
 import {todoUpdateAdmissionRejection} from "./todo_update_admission.ts";
 import { createHash } from "node:crypto";
+import {GoalOutcomeValidationError, linkReplacementWork} from "../goals/outcome_requirements.ts";
 import {acceptanceWorkGuard, acceptanceCompletionRequirements, acceptanceCompletionEvidence,
   acceptanceCriterionFailure, acceptanceSourceBinding, acceptedCompletionResult,
   acceptanceValidationEffects, selectedWorkCompletionVerification,
@@ -572,17 +573,12 @@ async function commitTerminalResult(
 ): Promise<CoordinationTodoTerminalLifecycleResult> {
   if (!await authoritySourcesCurrent()) return terminalFailure(AUTHORITY_SOURCE_CHANGED.code,
     AUTHORITY_SOURCE_CHANGED.reason, {}, "decision_rejection");
-  if (input.dry_run) {
-    return {
-      ...result,
-      schema_version: COORDINATION_TODO_TERMINAL_LIFECYCLE_RESULT_SCHEMA,
-      status: result.changed === true ? "planned" : "no_change",
-      dry_run: true,
-      provider_revision: head.provider_revision,
-      cursor: head.cursor,
-    };
-  }
-  const commit: AuthorityStoreCommit = mutations.length > 0
+  const replacements = result.changed === true && input.command === "supersede" &&
+    input.actor_agent_id !== null && input.registered_agents.includes(input.actor_agent_id) &&
+    head.head.goal_outcomes !== undefined && Array.isArray(result.successor_todo_ids)
+    ? result.successor_todo_ids as string[] : [];
+  // A preview needs the prospective index only when resolving replacement IDs.
+  const commit: AuthorityStoreCommit = mutations.length > 0 && (!input.dry_run || replacements.length > 0)
     ? prepareCoordinationProjectionCommit({
       goal_id: input.goal_id,
       operation_id: input.operation_id,
@@ -597,14 +593,37 @@ async function commitTerminalResult(
       events: [],
       receipts: [],
     };
+  const next = commit.next_projection;
+  if (replacements.length && input.actor_agent_id !== null) {
+    try {
+      const update = linkReplacementWork(next, input.goal_id, input.actor_agent_id, input.todo_id, replacements);
+      if (update) {
+        commit.next_projection = {...next, goal_outcomes: update.goal_outcomes};
+        result = {...result, outcome_work_link: update.refinement};
+      }
+    } catch (error) {
+      if (!(error instanceof GoalOutcomeValidationError)) throw error;
+      return terminalFailure("goal_outcome_refinement_failed", error.message, {}, "decision_rejection");
+    }
+  }
+  if (input.dry_run) {
+    return {
+      ...result,
+      schema_version: COORDINATION_TODO_TERMINAL_LIFECYCLE_RESULT_SCHEMA,
+      status: result.changed === true ? "planned" : "no_change",
+      dry_run: true,
+      provider_revision: head.provider_revision,
+      cursor: head.cursor,
+    };
+  }
   if (result.changed === true && result.goal_acceptance_completion !== undefined) {
     const verified = selectedWorkCompletionVerification(commit.next_projection, input.goal_id, input.todo_id,
       input.operation_id, canonicalAuthorityObject(result.goal_acceptance_completion, "task acceptance evidence"));
-    if (verified !== null) {
-      commit.next_projection = {...commit.next_projection, goal_acceptance: verified};
-      const projectionDigest = canonicalAuthoritySha256(commit.next_projection);
-      commit.events = commit.events.map(event => ({...event, next_projection_sha256: projectionDigest}));
-    }
+    if (verified !== null) commit.next_projection = {...commit.next_projection, goal_acceptance: verified};
+  }
+  if (commit.next_projection !== next) {
+    const projectionDigest = canonicalAuthoritySha256(commit.next_projection);
+    commit.events = commit.events.map(event => ({...event, next_projection_sha256: projectionDigest}));
   }
   commit.receipts = [{
     schema_version: COORDINATION_TODO_TERMINAL_LIFECYCLE_RECEIPT_SCHEMA,
