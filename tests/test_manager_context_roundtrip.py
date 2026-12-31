@@ -3444,6 +3444,41 @@ def test_visible_manager_tail_skips_history_until_messages_or_active_turn_change
     assert settled["manager_tail"] != running["manager_tail"]
 
 
+def test_public_delivery_read_is_bounded_and_does_not_follow_redirects(monkeypatch):
+    from loopx.capabilities.issue_fix.github_public import read_public_repository_delivery
+
+    calls = []
+
+    class Connection:
+        status = 302
+
+        def __init__(self, host, timeout):
+            assert host == "api.github.com" and timeout == 5
+
+        def request(self, method, path, headers):
+            assert method == "GET" and set(headers) == {"User-Agent"}
+            calls.append(path)
+
+        def getresponse(self):
+            return self
+
+        def read(self, limit):
+            assert self.status == 200 and limit == 2**20 + 1
+            return b'{"html_url":"url","sha":"head"}'.ljust(limit, b" ")
+
+        def close(self):
+            calls.append("closed")
+
+    monkeypatch.setattr("http.client.HTTPSConnection", Connection)
+    for lookup in [{"repository": "example/.."}, {"repository": "example/widget", "pr": True}]:
+        assert read_public_repository_delivery(lookup) is None
+    assert not calls
+    for status in (302, 200):
+        Connection.status = status
+        assert read_public_repository_delivery({"repository": "example/widget"}) is None
+    assert calls == ["/repos/example/widget/commits/main", "closed"] * 2
+
+
 def test_repository_submission_survives_local_results_until_public_head_readback(flow, monkeypatch, capsys):
     from loopx.capabilities.manager_context.inspection import ManagerInspection, TOOL_NAME
     from loopx.cli import main

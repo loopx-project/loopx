@@ -49,8 +49,9 @@ def conversation_answer_instruction() -> str:
 
 
 REPOSITORY_HANDOFF = (
-    "For engineering work requiring an already authorized public GitHub change, set brief.repository_delivery "
-    "to the exact owner/repo and require a reviewable PR with its submitted head or verified main adoption. "
+    "For an authorized public GitHub change, set brief.repository_delivery to the exact owner/repo on first handoff. "
+    "Acceptance text alone cannot retain that obligation. Require a reviewable PR and head or verified main adoption. "
+    "Check the actual change against the task before claiming success. "
     "Omit for advice, read-only, local-only, private, unchanged or unauthorized work. This grants no permissions. "
 )
 

@@ -101,6 +101,30 @@ def test_shared_intake_guidance_precedes_handoff_without_widening_runtime():
     assert CONVERSATION_INTENT_RESOLUTION_INSTRUCTION not in _turn_prompt("Execute.", execution_mode=True)
 
 
+def test_first_and_resumed_handoffs_keep_the_repository_obligation():
+    from loopx.chat import _turn_prompt
+    from loopx.presentation.answer_instruction import REPOSITORY_HANDOFF
+
+    for primed in (False, True):
+        prompt = _turn_prompt("Delegate this authorized public fix.", session_primed=primed,
+                              runtime_profile="trusted_owner", workspace_instructions_loaded=True)
+        assert REPOSITORY_HANDOFF in prompt
+        if not primed:
+            assert "return_requirement,repository_delivery?" in prompt
+    for target in ("example/widget", None):
+        brief = {"schema_version": "collaboration_brief_v0", "purpose": "Check the build",
+                 "context": "Public example", "constraints": [], "inputs": [],
+                 "acceptance": ["Return findings"], "return_requirement": "Return evidence"}
+        if target:
+            brief["repository_delivery"] = target
+        handoff = {"goal_id": "sample", "agent_id": "worker", "brief": brief}
+        raw = {"message": "Checking.", "context_handoff": handoff}
+        parsed = evaluation.parse_agent_response(
+            evaluation.CHAT_REVIEW_OPEN_TAG + json.dumps(raw) + evaluation.CHAT_REVIEW_CLOSE_TAG
+        )
+        assert parsed["context_handoff"]["brief"] == brief
+
+
 @pytest.mark.parametrize("primed", [False, True])
 def test_owner_self_merge_uses_protected_preview(primed):
     from loopx.chat import _turn_prompt

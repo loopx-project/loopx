@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 from urllib.parse import unquote
 
+from .presentation.answer_instruction import REPOSITORY_HANDOFF
 from .presentation.local_path_redaction import (
     _local_path_pattern,
     _protected_path_replacements,
@@ -1384,7 +1385,7 @@ def _turn_prompt(
             + documents_guidance
             + public_source_read_context
             + image_guidance
-            + (protected_action_contract if direct_work and not managed_member else "")
+            + (protected_action_contract + REPOSITORY_HANDOFF if direct_work and not managed_member else "")
             + execution_guidance
             + ("Use unfinished_work only for settled, authorized work blocked temporarily. " if continuation else "")
             + (
@@ -1488,8 +1489,9 @@ def _turn_prompt(
         "one exact catalog recipient, proposals=[] and no confirmation gate. Otherwise context_handoff=null. "
         "For multiple Agents use up to 32 independent entries. Respect each audience and verify each delivery. "
         "Reuse receipts, sending only remaining work or corrections. The host retains the original message. "
-        "brief is {schema_version:'collaboration_brief_v0',purpose,context,constraints:[],inputs:[],acceptance:[],return_requirement}. "
+        "brief is {schema_version:'collaboration_brief_v0',purpose,context,constraints:[],inputs:[],acceptance:[],return_requirement,repository_delivery?}. "
         "Give the recipient selection evidence, request, corrections, rejected approaches and owed result without private reasoning. "
+        + REPOSITORY_HANDOFF
         + COLLABORATION_INPUTS_GUIDANCE
         + "The envelope requests submission; claim delivery only after a host receipt. A brief is context, not a priority, task edit or new authority. "
         + ("" if workspace_instructions_loaded and direct_work else (
