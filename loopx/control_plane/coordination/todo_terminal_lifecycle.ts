@@ -1407,7 +1407,10 @@ export async function executeCoordinationTodoTerminalLifecycle(
     }, [], authoritySourcesCurrent);
   }
 
-  if (acceptanceRequirements !== null && !input.dry_run && acceptanceEvidence === null) {
+  // Only complete can run pending checks. A supersede preview must report
+  // the same refusal as the write, even after a passing Goal verification.
+  if (acceptanceRequirements !== null && acceptanceEvidence === null &&
+      !(input.command === "complete" && input.dry_run)) {
     return terminalFailure("goal_acceptance_validation_required",
       input.command === "complete"
         ? "Completion requires fresh execution of the owner-configured acceptance criteria."
