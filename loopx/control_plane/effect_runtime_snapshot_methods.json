@@ -49,6 +49,7 @@
   "runtime.checkpoint_artifacts",
   "runtime.reward_rendering.project",
   "runtime.run_context_retention.project",
+  "runtime.decision_freshness.project",
   "explore.yardstick_fidelity.evaluate",
   "explore.counterfactual_continuation.evaluate",
   "explore.evolutionary_population.evaluate",
