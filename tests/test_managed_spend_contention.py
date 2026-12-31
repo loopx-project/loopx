@@ -15,7 +15,7 @@ steward = steward_fixture
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("contention", ["once", "persistent", "mutation", "after_commit", "other_lock", "publication", "publication_busy", "publication_race"])
+@pytest.mark.parametrize("contention", ["once", "persistent", "mutation", "mutation_local", "after_commit", "other_lock", "publication", "publication_busy", "publication_race"])
 def test_automatic_task_rechecks_only_an_unspent_original(steward, tmp_path, monkeypatch, provider, contention):
     service, sid, actor, tid, _ = _managed_progress(steward, tmp_path, monkeypatch, provider, checkpoint=True)
     _, runtime, *_ = steward
@@ -24,6 +24,21 @@ def test_automatic_task_rechecks_only_an_unspent_original(steward, tmp_path, mon
     index = root / "goals" / actor["goal_id"] / "runs" / "index.jsonl"
     record = slot_accounting.record_quota_slot_spend_from_preview
     attempts = []
+
+    mutation = contention in {"mutation", "mutation_local"}
+    if contention == "mutation_local":
+        from loopx.capabilities import turn_start
+
+        attach = turn_start.attach_turn_start_effects
+
+        def attach_local(payload, dispatch):
+            if payload.get("error_code") != "mutation_lock_timeout":
+                return attach(payload, dispatch)
+            row = {"local_private_state_mutated": True, "external_writes_performed": False}
+            attach(payload, {**dispatch, "registered_count": dispatch["registered_count"] + 1,
+                             "results": [*dispatch["results"], row]})
+
+        monkeypatch.setattr(turn_start, "attach_turn_start_effects", attach_local)
 
     def contend(preview, status, **kwargs):
         attempts.append(preview["effect_ref"])
@@ -39,7 +54,7 @@ def test_automatic_task_rechecks_only_an_unspent_original(steward, tmp_path, mon
                     assert cli(runtime, "quota", "spend-slot", "--execute", "--source", "controller",
                                "--goal-id", actor["goal_id"], "--agent-id", actor["agent_id"])["appended"]
             return record(preview, status, **kwargs)
-        if contention == "mutation" and len(attempts) == 1:
+        if mutation and len(attempts) == 1:
             from loopx.control_plane.effect_runtime import EffectRuntimeLockTimeout
             raise EffectRuntimeLockTimeout("busy", diagnostic_code="mutation_lock_timeout")
         if contention == "after_commit":
@@ -72,7 +87,7 @@ def test_automatic_task_rechecks_only_an_unspent_original(steward, tmp_path, mon
         assert result["status"] == "committed" and result["result_kind"] == "validated_progress"
         assert result["quota_slot_spend_count"] == 1 and result["scheduler"]["completed"]
     else:
-        assert result["error_code"] == ("mutation_lock_timeout" if contention == "mutation" else "lock_acquire_timeout")
+        assert result["error_code"] == ("mutation_lock_timeout" if mutation else "lock_acquire_timeout")
 
     if contention == "publication_race":
         for expected in (4, 6):
@@ -88,13 +103,31 @@ def test_automatic_task_rechecks_only_an_unspent_original(steward, tmp_path, mon
                 {"pending_spend": False}, {"writeback_confirmed": False}, {"later": []},
             ):
                 assert not service.admit(turn["loopx_request"], progress_settlement={**facts, **change})["resume_progress"]
-    if contention in {"publication_busy", "publication_race", "mutation"}:
+    if contention == "mutation_local":
+        facts = managed_progress._settlement_facts(service, turn, result, root)
+        failure = facts["failure"]
+        dispatch = failure["turn_start_capability_hook_dispatch"]
+        assert failure["effects"]["state_written"] is True
+
+        def admitted(**changes):
+            evidence = {**facts, "failure": {**failure, **changes}}
+            return service.admit(turn["loopx_request"], progress_settlement=evidence)["resume_progress"]
+
+        assert admitted()
+        for invalid in (None, {**dispatch, "uncertain_local_effects": True},
+                        {**dispatch, "results": [{"local_private_state_mutated": True, "external_writes_performed": True}]},
+                        {**dispatch, "results": [{"local_private_state_mutated": True}]}):
+            assert not admitted(turn_start_capability_hook_dispatch=invalid)
+        for change in ({"state_written": None}, {"quota_spent": True}, {"host_invoked": True}):
+            assert not admitted(effects={**failure["effects"], **change})
+    if mutation or contention in {"publication_busy", "publication_race"}:
         assert managed_progress.settle_idle_progress(service, actor)
         assert not managed_progress.settle_idle_progress(service, actor)
         assert managed_progress.recovered_progress(service.store, turn, controller=runtime)
         rows = [json.loads(line) for line in index.read_text().splitlines()]
         assert [row["settlement_identity"] for row in rows if row.get("effect_ref") == ref] == [identity]
-        assert attempts == [ref] * {"publication_race": 7, "publication_busy": 3, "mutation": 2}[contention]
+        expected = {"publication_race": 7, "publication_busy": 3}.get(contention, 2)
+        assert attempts == [ref] * expected
         assert [row for row in rows if row.get("settlement_identity") == identity
                 and row["classification"] != "quota_slot_spent"] == work
 

@@ -8,7 +8,8 @@ import type {JsonObject} from "../runtime_decode.ts";
 import {jsonObject} from "../runtime_decode.ts";
 import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 import {
-  awaitingScheduler, beforeSpend, contendedReviewWrite, interruptedInvocation, interruptedSchedulerRead, interruptedTurnSpend,
+  awaitingScheduler, beforeSpend, contendedReviewWrite, interruptedInvocation, interruptedInvocationEffects,
+  interruptedSchedulerRead, interruptedTurnSpend,
   matchesOriginalTask, pendingReviewWrite, preparedSpend, preparedWriteback, reachedSpend, reachedWriteback,
   recoverableWrite, unpreparedWrite,
 } from "../turn_driver/turn_journal_effect_readback.ts";
@@ -207,9 +208,7 @@ export function recoverableProgress(
     if (prior._automatic_continuation !== true || (runtimeLock && facts.later !== undefined) || !interrupted
         || !spendInterrupted || !interruptedInvocation(failure) || "agent_selection" in failure
         || "host_failure" in failure || "scheduler" in failure
-        || !isDeepStrictEqual(failure.effects, {
-          host_invoked: null, state_written: null, quota_spent: null, scheduler_acknowledged: null,
-        })) return null;
+        || !interruptedInvocationEffects(failure)) return null;
   }
   if (facts.unsettled_host_turn_recovery !== undefined) {
     // Quota may name a prior delivery even when its original interruption
