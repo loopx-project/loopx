@@ -8,7 +8,7 @@ import type {JsonObject} from "../runtime_decode.ts";
 import {jsonObject} from "../runtime_decode.ts";
 import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 import {
-  awaitingScheduler, beforeSpend, contendedReviewWrite, interruptedInvocation, interruptedInvocationEffects,
+  awaitingScheduler, beforeSpend, contendedWriteback, interruptedInvocation, interruptedInvocationEffects,
   interruptedSchedulerRead, interruptedTurnSpend,
   matchesOriginalTask, pendingReviewWrite, preparedSpend, preparedWriteback, reachedSpend, reachedWriteback,
   recoverableWrite, unpreparedWrite,
@@ -246,9 +246,9 @@ export function recoverableProgress(
   }
   // After writeback the original effect owns settlement. A fresh review
   // preview cannot authorize or replace that debit.
-  const reviewWrite = replan && interrupted && contendedReviewWrite(failure) && interruptedInvocation(failure)
-    && !("agent_selection" in failure || "host_failure" in failure || "scheduler" in failure)
-    && isDeepStrictEqual(facts.receipt, {});
+  const writeInterrupted = interrupted && contendedWriteback(failure) && interruptedInvocation(failure)
+    && !("agent_selection" in failure || "host_failure" in failure || "scheduler" in failure);
+  const reviewWrite = replan && writeInterrupted && isDeepStrictEqual(facts.receipt, {});
   const interruptedSettlement = replan && lockTimeout && journal.result_kind === journal.host_result_kind
     && (spendInterrupted || reviewWrite) && (preparedSpend(inspection) || awaitingScheduler(inspection));
   if (replan && validation.validator_kind !== "callback") return null;
@@ -292,13 +292,16 @@ export function recoverableProgress(
     const receipt = jsonObject(facts.journal_receipt), refusal = jsonObject(facts.spend_refusal);
     const last = jsonObject(inspection.last_recovery);
     const planned = jsonObject(last?.planned), actual = jsonObject(last?.actual);
+    const automaticProgress = prior._automatic_continuation === true && !displaced
+      && journal.host_result_kind === "validated_progress";
     const interruptedDebit = lockTimeout && spendInterrupted && interruptedInvocation(failure)
       && !("host_failure" in failure || "scheduler" in failure)
-      && prior._automatic_continuation === true && !displaced && (replan || journal.host_result_kind === "validated_progress");
-    const first = planned?.resume_from === (reviewWrite ? "durable_writeback" : "quota_spend") && planned.retry_failed === false
+      && (replan || automaticProgress);
+    const fromWrite = replan ? reviewWrite : writeInterrupted && automaticProgress;
+    const first = planned?.resume_from === (fromWrite ? "durable_writeback" : "quota_spend") && planned.retry_failed === false
       && planned.reason === "resolve_prepared_effect";
     const repeated = planned?.resume_from === "quota_spend" && planned.retry_failed === true;
-    if (!(reviewWrite || interruptedDebit)
+    if (!(fromWrite || interruptedDebit)
         || receipt?.status !== "failed" || receipt.result_kind !== journal.result_kind
         || !matchesDebitReceipt(receipt, key, identity) || !rejectedSettlement(journal, inspection)
         || inspection.replay_legal !== true || facts.attempt !== null

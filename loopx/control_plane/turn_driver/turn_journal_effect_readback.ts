@@ -152,7 +152,7 @@ export function interruptedInvocationEffects(result: JsonObject): boolean {
   });
 }
 
-export function contendedReviewWrite(result: JsonObject): boolean {
+export function contendedWriteback(result: JsonObject): boolean {
   return result.error_code === "lock_acquire_timeout" && preparedWriteback(object(result.journal_observation))
     && interruptedInvocationEffects(result);
 }
@@ -162,7 +162,7 @@ export function contendedReviewWrite(result: JsonObject): boolean {
 export function pendingReviewWrite(result: JsonObject, inspection: JsonObject, facts: JsonObject, effectId: string): boolean {
   const original = object(result.journal_observation);
   const unprepared = unpreparedWrite(result, inspection, facts);
-  const contended = contendedReviewWrite(result) && preparedWriteback(inspection);
+  const contended = contendedWriteback(result) && preparedWriteback(inspection);
   return original.scope === "original_turn" && original.status === "observed"
     && interruptedInvocation(result) && !Object.hasOwn(result, "agent_selection")
     && !Object.hasOwn(result, "host_failure") && !Object.hasOwn(result, "scheduler") && (contended || unprepared)
