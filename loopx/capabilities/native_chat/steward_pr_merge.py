@@ -15,8 +15,10 @@ from .github_pr_evidence import (
 )
 
 
-def _normal_merge_ready(live: Mapping[str, Any]) -> bool:
-    return (
+def _merge_ready(live: Mapping[str, Any], *, admin_bypass: bool) -> bool:
+    if live.get("reapproval_required") or live.get("reviewDecision") in {"CHANGES_REQUESTED", "DISMISSED"}:
+        return False
+    return admin_bypass or (
         live.get("mergeStateStatus") in {"CLEAN", "HAS_HOOKS"}
         and not live.get("bypassed_gates")
     )
@@ -56,7 +58,9 @@ def pr_merge_preview(
     )
     if best_review is None:
         raise ValueError(f"PR #{pr_number} has no identifiable exact-head APPROVE review")
-    if not admin_bypass and not _normal_merge_ready(live):
+    if not _merge_ready(live, admin_bypass=admin_bypass):
+        if live.get("reapproval_required") or admin_bypass:
+            raise ValueError(f"PR #{pr_number} requires fresh exact-head approval")
         raise ValueError(f"PR #{pr_number} is not ready for a normal merge")
     head_oid = str(live.get("headRefOid") or "").strip()
     base_ref = str(live.get("baseRefName") or "").strip()
@@ -182,7 +186,7 @@ def apply_pr_merge(
         live.get("state") == "OPEN"
         and live.get("isDraft") is not True
         and live.get("mergeable") == "MERGEABLE"
-        and (admin_bypass or _normal_merge_ready(live))
+        and _merge_ready(live, admin_bypass=admin_bypass)
         and live.get("headRefOid") == parameters.get("head_oid")
         and live.get("baseRefName") == parameters.get("base_ref")
         and not review_summary.get("has_review_conflict")

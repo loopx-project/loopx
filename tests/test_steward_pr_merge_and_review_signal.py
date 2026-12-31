@@ -705,6 +705,8 @@ def _steward_with_repo(steward_comp, tmp_path):
     ("confirm", True, True),
     ("reject", False, True),
     ("stale", False, False),
+    ("dismissed", True, True),
+    ("dismissed", False, False),
     ("cancel", True, True),
 ])
 def test_steward_protected_merge_confirm_and_private_chat_report(
@@ -831,11 +833,16 @@ def test_steward_protected_merge_confirm_and_private_chat_report(
 
     if decision == "stale":
         pr_open["mergeStateStatus"] = "BLOCKED"
+    if decision == "dismissed":
+        pr_open["reviews"].append({
+            "id": "earlier-review", "author": {"login": "other"}, "state": "DISMISSED",
+            "commit": {"oid": "a" * 40}, "submittedAt": "2030-01-01T08:00:00Z",
+        })
 
     cmd = f"/confirm {preview['proposal_id']}"
     transport.admit("steward-app", provider.event("steward-app", "confirm-merge", cmd))
     transport.reconcile()
-    if decision == "stale":
+    if decision in {"stale", "dismissed"}:
         assert transport.core.actions.load(preview["proposal_id"])["status"] == "stale"
         assert state_box["merge_calls"] == []
         return
