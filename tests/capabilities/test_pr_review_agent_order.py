@@ -413,8 +413,23 @@ def test_goal_lane_follows_handoff_across_pushes_before_limit(tmp_path, capsys, 
         assert packet["pull_requests"][0]["head_oid"] == head
         assert packet["autonomous_review"]["candidate"]["number"] == 1
         assert packet["autonomous_review"]["risk_lane"] == "slow_lane"
-    assert _sequence(scan("a", "--target-exact-head", "1@" + "b" * 40)) == [1]
+        target = ("--target-exact-head", "1@" + head)
+        other = ("--target-exact-head", "2@" + rows[1]["headRefOid"])
+        for agent, own, foreign in (("a", 2, 1), ("b", 1, 2)):
+            mixed = scan(agent, *target, *other)
+            assert _sequence(mixed) == [own]
+            visible = {row["number"]: row for row in mixed["pull_requests"]}
+            assert visible[own]["review_plan"]
+            inspected = visible[foreign]
+            assert inspected["review_action_kind"] is inspected["review_plan"] is None
+            assert not inspected["evidence_commands"]
+            assert inspected["risk_lane"]["risk_lane"] in inspected["review_goal"]
+        assert not _sequence(scan("a", *target, "--state", "open"))
+    assert main([*common, "pr-review", "--fixture", str(fixture), "--goal-id", "first",
+                 "--agent-id", "a", *target, "--fresh-audit-exact-head", target[1]]) == 1
+    assert "outside the assigned review lane" in json.loads(capsys.readouterr().out)["error"]
     rows[0]["state"] = "MERGED"
+    assert _sequence(scan("a", *target)) == [1]
     assert 1 in [row["number"] for row in scan("a", "--state", "all")["pull_requests"]]
     rows[0]["state"] = "OPEN"
     assert main([*configure, "--pr-review-agent-lane", "unknown=slow_lane"]) == 1
@@ -423,3 +438,4 @@ def test_goal_lane_follows_handoff_across_pushes_before_limit(tmp_path, capsys, 
     assert main([*configure, "--clear-pr-review-agent-lanes"]) == 0
     capsys.readouterr()
     assert _sequence(scan("a")) == [1, 2, 3]
+    assert _sequence(scan("a", *target)) == [1]

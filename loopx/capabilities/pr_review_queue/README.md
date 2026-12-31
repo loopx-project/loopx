@@ -1684,7 +1684,10 @@ loopx configure-goal --goal-id example \
 Unassigned reviewers see both lanes. Use `--clear-pr-review-agent-lanes` to
 restore that behavior for everyone. The assignment applies before queue limits
 and autonomous selection, including open rows in an all-state scan.
-Direct exact-head inspections and post-merge audits stay independent.
+A named commit outside the assigned open lane stays visible for inspection.
+It carries no review plan and does not enter the review sequence, even after
+a push. Request a fresh audit from the assigned lane. Unassigned reviewers
+and post-merge audits retain their existing scope.
 
 Hard redlines go directly to the slow queue. For a risk discovered during
 review, one trusted PR conversation comment containing a standalone

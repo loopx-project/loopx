@@ -1203,7 +1203,9 @@ def _normalize_pr(
     in_flight_overlaps: Sequence[Mapping[str, object]] = (),
     overlap_observation_status: str = "observed",
     anti_entropy_review: bool = False,
-) -> dict[str, Any]:
+    open_risk_lane: str | None = None,
+    named_targets: bool = False,
+) -> dict[str, Any] | None:
     repository_profile = resolve_pr_base_review_profile(
         pr,
         repository=repository,
@@ -1281,6 +1283,10 @@ def _normalize_pr(
         "escalation_texts": escalation_texts,
         "anti_entropy_review": anti_entropy_review,
     })
+    outside_lane = (raw_state == "OPEN" and open_risk_lane is not None
+                    and risk_lane_info["risk_lane"] != open_risk_lane)
+    if outside_lane and not named_targets:
+        return None
     if overlap_rows:
         peer_nums = ", ".join(f"#{row.get('number')}" for row in overlap_rows[:5])
         risk_notes.append(
@@ -1382,7 +1388,7 @@ def _normalize_pr(
     if merge_comparison is not None:
         item["merge_comparison"] = merge_comparison
     rebase_comparison = None
-    if (prior_approval and compare_local_rebase and effective_repository and raw_state == "OPEN"
+    if (not outside_lane and prior_approval and compare_local_rebase and effective_repository and raw_state == "OPEN"
             and not item["is_draft"]
             and item["main_regression_analysis"]["risk_level"] != "high"
             and not cross_model_review_needed and exact_head_key(item) not in fresh_audit_exact_heads):
@@ -1393,6 +1399,7 @@ def _normalize_pr(
     item.update(
         materialize_review_execution(
             item,
+            outside_lane=outside_lane,
             rebase_comparison=rebase_comparison,
             fresh_audit_exact_heads=fresh_audit_exact_heads,
             readiness_observations=readiness_observations or {},
@@ -1475,7 +1482,7 @@ def build_pr_review_packet(
     effective_owner_logins: Sequence[str] = (
         owner_identity["owner_logins"] if owner_identity else owner_logins
     )
-    normalized_all = [
+    candidates = (
         _normalize_pr(
             item,
             compare_local_rebase=source in {"github_cli", "github_cli_exact_targets"},
@@ -1493,6 +1500,8 @@ def build_pr_review_packet(
             repository_profiles=repository_profiles,
             anti_entropy_review=anti_entropy_review,
             overlap_observation_status=overlap_observation_status,
+            open_risk_lane=open_risk_lane,
+            named_targets=bool(requested_targets),
             in_flight_overlaps=overlaps_by_pr.get(
                 (
                     str(item.get("repository") or repository or "").strip().casefold(),
@@ -1502,20 +1511,13 @@ def build_pr_review_packet(
             ),
         )
         for index, item in enumerate(pull_requests)
-    ]
+    )
     normalized_lane = str(risk_lane_filter or "").strip().lower()
-    if normalized_lane in {"fast_lane", "slow_lane"}:
-        normalized_all = [
-            item
-            for item in normalized_all
-            if _as_dict(item.get("risk_lane")).get("risk_lane") == normalized_lane
-        ]
     normalized_all = [
-        item
-        for item in normalized_all
-        if (normalized_state_filter == "all" or str(item.get("state") or "").lower() == normalized_state_filter)
-        and (not open_risk_lane or item.get("state") != "OPEN"
-             or _as_dict(item.get("risk_lane")).get("risk_lane") == open_risk_lane)
+        item for item in candidates
+        if item is not None
+        and (normalized_state_filter == "all" or str(item.get("state") or "").lower() == normalized_state_filter)
+        and (normalized_lane not in {"fast_lane", "slow_lane"} or item["risk_lane"]["risk_lane"] == normalized_lane)
         and _include_pr_in_window(item, since=since)
     ]
     normalized_all.sort(
