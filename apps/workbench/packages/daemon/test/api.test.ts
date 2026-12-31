@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { get, type Server } from 'node:http';
+import { get, request, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { setImmediate } from 'node:timers/promises';
 import { gunzipSync } from 'node:zlib';
@@ -109,6 +109,49 @@ test('static files: hashed assets cache immutably, everything else revalidates',
     // A deep link falls back to index.html, which must revalidate like the root does.
     assert.equal((await fetch(root + '/thread/abc')).headers.get('cache-control'), revalidate);
     assert.equal((await fetch(root + '/assets/index-abc123.js')).headers.get('cache-control'), immutable);
+  } finally {
+    staticServer.close();
+    rmSync(webDir, { recursive: true, force: true });
+  }
+});
+
+test('static files: scripts and styles are gzipped for a browser that accepts it, images are not', async () => {
+  const webDir = mkdtempSync(join(tmpdir(), 'loochat-test-web-'));
+  mkdirSync(join(webDir, 'assets'));
+  const script = 'export const label = "大象自行车";\n'.repeat(5000);
+  writeFileSync(join(webDir, 'index.html'), '<!doctype html>');
+  writeFileSync(join(webDir, 'assets', 'index-abc123.js'), script);
+  writeFileSync(join(webDir, 'assets', 'logo-abc123.png'), Buffer.alloc(4096));
+  const staticServer = createHttpServer({ manager, token: TOKEN, webDir, version: 'test' });
+  await new Promise<void>((r) => staticServer.listen(0, '127.0.0.1', () => r()));
+  const port = (staticServer.address() as AddressInfo).port;
+  // `fetch` unpacks the body itself, so read what actually crossed the wire.
+  const raw = (path: string, encoding?: string, method = 'GET') => new Promise<{ headers: Record<string, unknown>; body: Buffer }>((done, fail) => {
+    request({ port, path, method, headers: encoding ? { 'Accept-Encoding': encoding } : {} }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer) => chunks.push(chunk)).on('end', () => done({ headers: res.headers, body: Buffer.concat(chunks) })).on('error', fail);
+    }).on('error', fail).end();
+  });
+  try {
+    const packed = await raw('/assets/index-abc123.js', 'gzip, deflate, br');
+    assert.equal(packed.headers['content-encoding'], 'gzip');
+    assert.equal(packed.headers.vary, 'Accept-Encoding');
+    assert.equal(packed.headers['content-type'], 'text/javascript; charset=utf-8');
+    assert.equal(packed.headers['cache-control'], 'public, max-age=31536000, immutable');
+    assert.equal(gunzipSync(packed.body).toString('utf8'), script);
+    assert.ok(packed.body.length < Buffer.byteLength(script) / 5, `${packed.body.length} bytes sent`);
+
+    const plain = await raw('/assets/index-abc123.js');
+    assert.equal(plain.headers['content-encoding'], undefined);
+    assert.equal(plain.headers.vary, 'Accept-Encoding');
+    assert.equal(plain.body.toString('utf8'), script);
+
+    const image = await raw('/assets/logo-abc123.png', 'gzip');
+    assert.equal(image.headers['content-encoding'], undefined);
+    assert.equal(image.body.length, 4096);
+    const head = await raw('/assets/index-abc123.js', 'gzip', 'HEAD');
+    assert.equal(head.headers['content-encoding'], 'gzip');
+    assert.equal(head.body.length, 0);
   } finally {
     staticServer.close();
     rmSync(webDir, { recursive: true, force: true });
