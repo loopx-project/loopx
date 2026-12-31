@@ -446,3 +446,36 @@ def test_due_deferred_supersede_settles_original_turn_without_execution_lease(
     assert after["effective_action"] == "heartbeat_settled_skip"
     assert after["heartbeat_receipt"]["settlement_identity"] == identity
     assert call("todo", "list", "--goal-id", GOAL, "--todo-id", successor_id)["todo"]["status"] == "open"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_standalone_supersede_preserves_lifecycle_guard_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    call, _, index = _fixture(tmp_path, monkeypatch, provider, handoff_mode="hard_lease")
+    index.write_text("")
+    todo_id = call("todo", "add", "--goal-id", GOAL, "--role", "agent", "--claimed-by", AGENT,
+                   "--text", "Validate the obsolete build.", "--task-class", "advancement_task",
+                   "--action-kind", "validate")["todo_id"]
+    scope = ("--goal-id", GOAL, "--agent-id", AGENT, "--todo-id", todo_id)
+    claim = call("todo", "claim", *scope, "--claimed-by", AGENT)
+    call("todo", "supersede", *scope, "--claim-operation-id", claim["claim_operation_id"],
+         "--reason", "The build was withdrawn.")
+
+    turn = "turn-review-retired-build"
+    admitted = _guard(call, turn)
+    actions = admitted["interaction_contract"]["cli_channel"]["next_cli_actions"]
+    closeout = shlex.split(actions[0].partition(": ")[2])[1:]
+    key_index = closeout.index("--completion-identity-key") + 1
+    wrong = closeout.copy()
+    wrong[key_index] = "local_completion_" + "0" * 32
+    assert call(*wrong, expected_code=1)["ok"] is False
+    assert call(*closeout)["completion_recovery"] == "lifecycle_reentry_terminal_closeout"
+    recovered = call(*shlex.split(actions[-1])[1:], "--context-delivery", "off")
+    assert recovered["heartbeat_receipt"]["settlement_identity"] == admitted["heartbeat_receipt"]["settlement_identity"]
+    assert recovered["replan_action_packet"]["decision"] == "vision_outcome_checkpoint_required"
+    saved = call("todo", "list", "--goal-id", GOAL, "--todo-id", todo_id)["todo"]
+    assert saved["completion_turn_key"] == closeout[key_index]
+    assert saved["note"] == "superseded" and saved["reason"] == "The build was withdrawn."
+    assert not saved.get("evidence")
+    assert not index.read_text()
