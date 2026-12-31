@@ -179,8 +179,8 @@ def heartbeat_body(env: dict[str, str], turn_id: str, *, native_goal: bool,
     )
 
 
-class _TurnLaunchBudgetExhausted(Exception):
-    """Raised right before Popen when post-pending phase budget is exhausted."""
+class _LaunchBudgetExhausted(Exception):
+    """Raised right before Popen when the work budget is exhausted."""
 
 
 @contextmanager
@@ -843,7 +843,7 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
                             receipt["session_log_unverified"] = True
                 receipt.update(ok=True, budget_exhausted=True, host_invoked=False)
                 return receipt
-            if execution.mode == "heartbeat" or execution.official_stop_hook or codex_controller_worker_preview is not None:
+            if execution.mode in {"heartbeat", "plain"} or execution.official_stop_hook or codex_controller_worker_preview is not None:
                 phase_work_deadline = phase_deadline - reserve
             elif execution.mode == "turn" and math.isfinite(phase_deadline):
                 # Do not clamp outer communicate at phase_deadline: keep the
@@ -995,11 +995,11 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
                         created_new_pending = True
                     receipt["turn_instance_id"] = pending["turn_instance_id"]
 
-                def _abort_turn_launch_on_budget() -> dict:
+                def _abort_launch_on_budget() -> dict:
                     if created_new_pending:
                         pending_path.unlink(missing_ok=True)
                         receipt.pop("turn_instance_id", None)
-                    else:
+                    elif pending:
                         receipt["turn_instance_id"] = pending["turn_instance_id"]
                     receipt.update(ok=True, budget_exhausted=True, host_invoked=False)
                     return receipt
@@ -1046,7 +1046,7 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
                             if _turn_phase_work_budget_exhausted(
                                 remaining_at_dispatch, turn_phase_reserve
                             ):
-                                return _abort_turn_launch_on_budget()
+                                return _abort_launch_on_budget()
                             command = _apply_turn_phase_budget(remaining_at_dispatch)
                         else:
                             command = _turn_command_for_current_execution()
@@ -1079,13 +1079,18 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
                             work_wall_seconds += max(0.0, time.monotonic() - work_started)
                         receipt["ok"] = receipt["return_code"] == 0
                     else:
-                        def _turn_before_popen_guard() -> list[str]:
+                        def _before_popen_guard() -> list[str] | None:
                             nonlocal timeout
+                            if execution.mode == "plain":
+                                # Preparation and launch admission share the original work window.
+                                if time.time() >= phase_work_deadline:
+                                    raise _LaunchBudgetExhausted()
+                                return None
                             remaining_at_popen = turn_phase_deadline - time.time()
                             if _turn_phase_work_budget_exhausted(
                                 remaining_at_popen, turn_phase_reserve
                             ):
-                                raise _TurnLaunchBudgetExhausted()
+                                raise _LaunchBudgetExhausted()
                             rebuilt_command = _apply_turn_phase_budget(remaining_at_popen)
                             timeout = execution.timeout_seconds + allowance
                             return rebuilt_command
@@ -1096,8 +1101,9 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
                                 with native_child_process(command, env=env, stdout=stdout, stderr=stderr,
                                         session_wake=session_wake, receipt=receipt, wake=wake,
                                         timeout=timeout,
-                                        **({"before_popen_guard": _turn_before_popen_guard}
-                                           if execution.mode == "turn" and stage == "execute" and turn_phase_deadline is not None
+                                        **({"before_popen_guard": _before_popen_guard}
+                                           if turn_phase_deadline is not None or (
+                                               execution.mode == "plain" and phase_work_deadline is not None)
                                            else {})) as process:
                                     if session_wake is not None:
                                         receipt["host_invoked"] = True
@@ -1112,8 +1118,8 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
                                         raise
                                     receipt["return_code"] = process.returncode
                                     receipt["ok"] = process.returncode == 0
-                            except _TurnLaunchBudgetExhausted:
-                                return _abort_turn_launch_on_budget()
+                            except _LaunchBudgetExhausted:
+                                return _abort_launch_on_budget()
                         finally:
                             work_wall_seconds += max(0.0, time.monotonic() - work_started)
                 if stage == "plan" and receipt["ok"]:
