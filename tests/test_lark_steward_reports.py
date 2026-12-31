@@ -363,11 +363,11 @@ def test_frozen_report_evidence_must_match_before_delivery(steward, tmp_path, mo
     assert transport.steward_reports.reconcile() == 0 and provider.writes == sent
 
 
-@pytest.mark.parametrize("fault", ["pause", "cancel", "revoked", "scope"])
+@pytest.mark.parametrize("fault", ["cancel", "revoked", "scope"])
 def test_late_report_never_escapes_changed_original_authority(steward, tmp_path, monkeypatch, fault):
     _, runtime, provider, transport, _, capture, _ = steward
     actor, reports, window, _, binding = generated(steward, tmp_path, monkeypatch)
-    if fault in {"pause", "cancel"}:
+    if fault == "cancel":
         preview = reports.configure(binding["binding_id"], operation=fault)["plan"]
         reports.configure(binding["binding_id"], operation=fault, execute=True, expected_plan_id=preview["plan_id"])
     elif fault == "revoked":
@@ -505,22 +505,41 @@ def test_full_host_restart_recovers_frozen_delivery_without_a_second_native_mode
 
 def test_schedule_change_cannot_strand_a_frozen_original_report(steward, tmp_path, monkeypatch):
     from loopx.capabilities.native_chat.steward_reports import PendingStewardReportError
-    _, runtime, _, transport, _, capture, _ = steward
-    _, reports, _, _, binding = generated(steward, tmp_path, monkeypatch)
-    schedule = reports.health(binding["binding_id"])["schedule"]
+
+    _, runtime, provider, transport, _, capture, _ = steward
+    actor, reports, window, _, binding = generated(steward, tmp_path, monkeypatch)
+    binding_id = binding["binding_id"]
+    cursor = dict(runtime_root=reports.root, goal_id=actor["goal_id"], agent_id=actor["agent_id"])
+    schedule = reports.health(binding_id)["schedule"]
     changed = {**schedule, "start_date": "2099-05-01"}
-    before = runtime.registry_path.read_bytes(), capture.read_bytes()
+    registry, calls, writes = runtime.registry_path.read_bytes(), capture.read_bytes(), list(provider.writes)
     with pytest.raises(PendingStewardReportError):
-        reports.configure(binding["binding_id"], operation="enable", schedule=changed)
-    assert before == (runtime.registry_path.read_bytes(), capture.read_bytes())
-    pause = reports.configure(binding["binding_id"], operation="pause")["plan"]
-    reports.configure(binding["binding_id"], operation="pause", execute=True, expected_plan_id=pause["plan_id"])
-    resume = reports.configure(binding["binding_id"], operation="enable", schedule=schedule)["plan"]
-    reports.configure(binding["binding_id"], operation="enable", schedule=schedule, execute=True, expected_plan_id=resume["plan_id"])
+        reports.configure(binding_id, operation="enable", schedule=changed)
+    assert runtime.registry_path.read_bytes() == registry and capture.read_bytes() == calls
+    assert reports.delivery_current(binding_id, window)
+
+    pause = reports.configure(binding_id, operation="pause")["plan"]
+    reports.configure(binding_id, operation="pause", execute=True, expected_plan_id=pause["plan_id"])
+    assert transport.steward_reports.reconcile() == 0
+    assert provider.writes == writes and capture.read_bytes() == calls
+    assert read_periodic_report_publication_cursor(**cursor) is None
+
+    resume = reports.configure(binding_id, operation="enable", schedule=schedule)["plan"]
+    reports.configure(binding_id, operation="enable", schedule=schedule, execute=True, expected_plan_id=resume["plan_id"])
     assert transport.steward_reports.reconcile() == 1
-    assert reports.health(binding["binding_id"])["publication_verified"]
-    preview = reports.configure(binding["binding_id"], operation="enable", schedule=changed)["plan"]
-    result = reports.configure(binding["binding_id"], operation="enable", schedule=changed,
+    assert reports.health(binding_id)["publication_verified"]
+    assert read_periodic_report_publication_cursor(**cursor)["covered_until"] == window["due_at"]
+    sent = list(provider.writes)
+    assert len(sent) > len(writes)
+    assert transport.steward_reports.reconcile() == 0
+    assert provider.writes == sent and capture.read_bytes() == calls
+
+    # Publication changes the preview basis even though the schedule is identical again.
+    with pytest.raises(ValueError):
+        reports.configure(binding_id, operation="pause", execute=True, expected_plan_id=pause["plan_id"])
+    assert reports.delivery_current(binding_id, window)
+    preview = reports.configure(binding_id, operation="enable", schedule=changed)["plan"]
+    result = reports.configure(binding_id, operation="enable", schedule=changed,
         execute=True, expected_plan_id=preview["plan_id"])
     assert result["applied"] and result["report"]["schedule"] == changed
 
