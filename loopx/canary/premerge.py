@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -29,6 +30,7 @@ from .runner import (
     build_canary_smoke_suite_run,
     canary_timeout_seconds,
     check_output_tail,
+    normalize_canary_command,
     premerge_check_reuse_key,
 )
 
@@ -431,14 +433,7 @@ def _path_matches(path: str, tokens: tuple[str, ...]) -> bool:
 
 def _dedupe(values: list[str]) -> list[str]:
     """Deduplicate path identities without rewriting Git-provided values."""
-    seen: set[str] = set()
-    deduped: list[str] = []
-    for value in values:
-        if not value or value in seen:
-            continue
-        seen.add(value)
-        deduped.append(value)
-    return deduped
+    return list(dict.fromkeys(value for value in values if value))
 
 
 def classify_premerge_surfaces(
@@ -1013,38 +1008,24 @@ def _check_command(check: dict[str, Any]) -> str:
 def _run_summary(run: dict[str, Any] | None) -> dict[str, Any] | None:
     if not isinstance(run, dict):
         return None
-    selected_checks = [
-        check for check in run.get("selected_checks", [])
-        if isinstance(check, dict)
-    ]
-    executed_checks = [
-        check for check in selected_checks
-        if str(check.get("status") or "") not in {"", "ready", "skipped"}
-        and not check.get("reused")
-    ]
-    reused_checks = [check for check in selected_checks if check.get("reused")]
-    failures = [check for check in selected_checks if check.get("ok") is False]
-    executed_count = (
-        int(run["executed_check_count"])
-        if run.get("executed_check_count") is not None
-        else len(executed_checks)
-    )
-    reused_count = (
-        int(run["reused_check_count"])
-        if run.get("reused_check_count") is not None
-        else len(reused_checks)
-    )
-    failure_count = (
-        int(run["failure_count"])
-        if run.get("failure_count") is not None
-        else len(failures)
-    )
+    selected_checks = [c for c in run.get("selected_checks", []) if isinstance(c, dict)]
+    failures = [c for c in selected_checks if c.get("ok") is False]
+    executed = run.get("executed_check_count")
+    if executed is None:
+        executed = sum(
+            1 for c in selected_checks
+            if not c.get("reused") and str(c.get("status") or "") not in {"", "ready", "skipped"}
+        )
+    reused = run.get("reused_check_count")
+    if reused is None:
+        reused = sum(1 for c in selected_checks if c.get("reused"))
+    failed = run.get("failure_count")
     return {
         "ok": bool(run.get("ok")),
         "selected_check_count": int(run.get("selected_check_count") or len(selected_checks)),
-        "executed_check_count": executed_count,
-        "reused_check_count": reused_count,
-        "failure_count": failure_count,
+        "executed_check_count": int(executed),
+        "reused_check_count": int(reused),
+        "failure_count": int(failed) if failed is not None else len(failures),
         "warning_count": int(run.get("warning_count") or 0),
         "advisory_failure_count": int(run.get("advisory_failure_count") or 0),
         "selected_commands": [_check_command(check) for check in selected_checks],
@@ -1067,42 +1048,57 @@ def build_validation_summary(
         "risk_profile_run": _run_summary(risk_profile_run),
         "boundary_run": _run_summary(boundary_run),
     }
-    active_run_summaries = [
-        summary for summary in run_summaries.values()
-        if isinstance(summary, dict)
-    ]
-    selected_commands: list[str] = []
-    failed_commands: list[str] = []
-    for summary in active_run_summaries:
-        selected_commands.extend(summary["selected_commands"])
-        failed_commands.extend(summary["failed_commands"])
+    active = [run for run in run_summaries.values() if run is not None]
+    selected_commands = [cmd for run in active for cmd in run["selected_commands"]]
+    failed_commands = [cmd for run in active for cmd in run["failed_commands"]]
     failed_commands.extend(str(check.get("command") or "") for check in direct_failures)
-    reused_check_count = sum(
-        int(summary.get("reused_check_count") or 0) for summary in active_run_summaries
-    )
+
+    def total(field: str) -> int:
+        return sum(int(run[field]) for run in active)
+
     summary_payload: dict[str, Any] = {
         "schema_version": PREMERGE_VALIDATION_SUMMARY_SCHEMA_VERSION,
         "direct_check_count": len(direct_checks),
         "direct_failure_count": len(direct_failures),
-        "selected_check_count": sum(
-            int(summary["selected_check_count"]) for summary in active_run_summaries
-        ),
-        "executed_check_count": sum(
-            int(summary["executed_check_count"]) for summary in active_run_summaries
-        ),
-        "reused_check_count": reused_check_count,
-        "failure_count": len(direct_failures)
-        + sum(int(summary["failure_count"]) for summary in active_run_summaries),
-        "warning_count": sum(int(summary["warning_count"]) for summary in active_run_summaries),
-        "advisory_failure_count": sum(
-            int(summary["advisory_failure_count"]) for summary in active_run_summaries
-        ),
+        "selected_check_count": total("selected_check_count"),
+        "executed_check_count": total("executed_check_count"),
+        "reused_check_count": total("reused_check_count"),
+        "failure_count": len(direct_failures) + total("failure_count"),
+        "warning_count": total("warning_count"),
+        "advisory_failure_count": total("advisory_failure_count"),
         "direct_commands": [command for command in direct_commands if command],
         "selected_commands": selected_commands,
         "all_commands": [command for command in [*direct_commands, *selected_commands] if command],
         "failed_commands": [command for command in failed_commands if command],
         "runs": run_summaries,
     }
+    limited_out = (catalog_run.get("catalog_plan") or {}).get("limited_out_commands")
+    if limited_out:
+        # Sections share the same checkout and base. Compare argv, never display
+        # strings or script names. Selection alone says nothing about success.
+        selected_keys = {
+            premerge_check_reuse_key(norm)
+            for run in (catalog_run, risk_profile_run, boundary_run) if run
+            for check in run.get("selected_checks", [])
+            if isinstance(check, dict) and (norm := check.get("normalized")) and norm.get("ok")
+        }
+        unselected = []
+        for command in limited_out:
+            try:
+                normalized = normalize_canary_command(command, repo_root=Path(catalog_run["repo_root"]))
+            except (ValueError, OSError, RuntimeError):
+                # An unselected path may be malformed or a symlink loop.
+                normalized = {}
+            if not normalized.get("ok"):
+                unselected.append("<invalid catalog command>")
+            elif premerge_check_reuse_key(normalized) not in selected_keys:
+                unselected.append(shlex.join(normalized["display_argv"]))
+        summary_payload["catalog_overflow"] = {
+            "limit": catalog_run["limit"],
+            "matched_check_count": catalog_run["matched_check_count"],
+            "unselected_check_count": len(unselected),
+            "unselected_commands": unselected[:12],
+        }
     if parallel_jobs is not None:
         summary_payload["parallel_jobs"] = _coerce_parallel_jobs(parallel_jobs)
     return summary_payload
@@ -1919,15 +1915,20 @@ def render_premerge_validation_gate_markdown(payload: dict[str, Any]) -> str:
         for check in run.get("selected_checks", [])[:12]:
             if not isinstance(check, dict):
                 continue
-            normalized_value = check.get('normalized')
-            normalized = normalized_value if isinstance(normalized_value, dict) else {}
-            command = " ".join(str(part) for part in normalized.get("display_argv") or [])
             reused_suffix = " (reused)" if check.get("reused") else ""
-            lines.append(f"- `{check.get('status') or 'ready'}` {command or check.get('command')}{reused_suffix}")
+            lines.append(f"- `{check.get('status') or 'ready'}` {_check_command(check)}{reused_suffix}")
             if check.get("advisory_reason"):
                 lines.append(f"  advisory_reason: {check.get('advisory_reason')}")
 
     append_run("Catalog Canaries", payload.get("catalog_run"))
+    overflow = (payload.get("validation_summary") or {}).get("catalog_overflow")
+    if overflow:
+        lines.append(
+            f"- Catalog limit {overflow['limit']} of {overflow['matched_check_count']} matched. "
+            f"Unselected across smoke sections: {overflow['unselected_check_count']}."
+        )
+        for command in overflow["unselected_commands"]:
+            lines.append(f"  - Unselected: `{command}`")
     append_run("Risk Profile Smokes", payload.get("risk_profile_run"))
     append_run("Public Boundary", payload.get("boundary_run"))
 
@@ -1938,12 +1939,8 @@ def render_premerge_validation_gate_markdown(payload: dict[str, Any]) -> str:
             if isinstance(failure, dict):
                 lines.append(f"- {failure.get('reason')}")
 
-    quality = (
-        payload.get("change_quality_qualification")
-        if isinstance(payload.get("change_quality_qualification"), dict)
-        else None
-    )
-    if quality is not None:
+    quality = payload.get("change_quality_qualification")
+    if isinstance(quality, dict):
         evidence_value = quality.get('pr_evidence')
         evidence = evidence_value if isinstance(evidence_value, dict) else {}
         lines.extend(

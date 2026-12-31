@@ -251,6 +251,7 @@ def test_premerge_dedups_shared_check_pass_and_fail_and_shares_compile_cache(
         parallel_jobs=2,
     )
 
+    assert "catalog_overflow" not in payload["validation_summary"]
     expected_ok = shared_exit_code == 0
     assert payload["ok"] is expected_ok, payload
     assert payload["gate"]["merge_gate_passed"] is expected_ok
@@ -849,3 +850,34 @@ def test_failed_git_diff_does_not_identify_an_archive(tmp_path: Path, monkeypatc
     assert runner._tracked_change_paths(tmp_path)[:2] == (None, [])
     (tmp_path / ".git").write_text("gitdir: unavailable\n", encoding="utf-8")
     assert runner._tracked_change_paths(tmp_path)[:2] == (False, [])
+
+
+@pytest.mark.parametrize(("execute", "extra"), [(False, False), (False, True), (True, True)])
+def test_catalog_overflow_distinguishes_risk_selection_from_other_arguments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execute: bool, extra: bool,
+) -> None:
+    repo, counter = _write_repo_fixture(tmp_path)
+    shared = "examples/canary/catalog-planner-smoke.py"
+    unique = "examples/canary/smoke-suite-runner-smoke.py"
+    scripts = [shared, f"./{unique}"]
+    if extra:
+        scripts.append(f"{unique} --extra")
+    _wire_catalog_and_risk_scripts(monkeypatch, catalog_scripts=scripts)
+    monkeypatch.setattr(
+        premerge, "_tier_limits", lambda tier: {"catalog_limit": 1, "profile_limit": 8, "deep": False},
+    )
+    payload = build_premerge_validation_gate(
+        repo_root=repo, changed_files=["tracked.txt"], base_ref="HEAD", execute=execute,
+    )
+    summary = payload["validation_summary"]
+    assert payload["ok"] and summary["selected_check_count"] == 3
+    assert summary["executed_check_count"] == (2 if execute else 0)
+    assert summary["reused_check_count"] == int(execute)
+    assert int(counter.read_text()) == int(execute)
+    assert summary["catalog_overflow"] == {
+        "limit": 1, "matched_check_count": len(scripts), "unselected_check_count": int(extra),
+        "unselected_commands": [f"python3 {unique} --extra"] if extra else [],
+    }
+    markdown = render_premerge_validation_gate_markdown(payload)
+    assert f"Unselected across smoke sections: {int(extra)}." in markdown
+    assert (f"python3 {unique} --extra" in markdown) is extra
