@@ -52,7 +52,7 @@ from .private_delivery_discovery import (
 )
 from .private_images import private_message_caption, private_message_images
 from .private_ingress import (
-    PrivateSourceUnavailable, history_post_text, private_source_text,
+    PrivateSourceUnavailable, history_post_text, native_reply_context, private_source_text,
     project_private_reply_history as project_private_reply_history, steward_source_preflight,
 )
 from .private_progress import (
@@ -1573,9 +1573,18 @@ class LarkPrivateConversations(
         if turn["status"] == "completed":
             turn_response = _mapping(turn.get("response"))
             terminal = _mapping(_mapping(record["deliveries"]).get(presentation_phase(record, "terminal")))
+            reply_view = None
+            if turn_response.get("protected_action") and _mapping(record.get("event")).get("parent_id"):
+                # An unmatched reply must not fall back to the only registered repository.
+                reply_view = {}
+                session = store.load_session(sid)
+                if session and turn.get("client_turn_id") == f"external-{record['request_ref']}":
+                    reply = native_reply_context(store, session, turn, _str_field(native, "message"))
+                    if reply:
+                        reply_view = reply.view
             response = self.core.todo_confirmation_reply(
                 _str_field(record, "request_ref"),
-                dict(turn_response),
+                dict(turn_response), reply_view=reply_view,
                 terminal_delivery_started=bool(
                     terminal.get("started") or terminal.get("attempt") is not None or terminal.get("verified")
                     or _mapping(record.get("answer_images")).get("answer_sha256")
