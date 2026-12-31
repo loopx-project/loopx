@@ -2,11 +2,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   bindStewardManagedActor,
+  planStewardMonitor,
+} from "../../loopx/control_plane/collaboration/steward_managed_mode.ts";
+import {
   normalizeStewardSignalMonitorScope,
   observeStewardSignalMonitor,
-  planStewardMonitor,
+} from "../../loopx/control_plane/collaboration/steward_signal_monitor.ts";
+import {
   projectStewardMonitorPresets,
-} from "../../loopx/control_plane/collaboration/steward_managed_mode.ts";
+} from "../../loopx/control_plane/collaboration/steward_monitor_presets.ts";
 
 function stewardFixture() {
   const id = "a".repeat(24);
@@ -341,6 +345,24 @@ test("observeStewardSignalMonitor delegation_filter buckets 4 states, stabilizes
     },
   });
   assert.equal((agedOut.delegation_summary as Record<string, unknown>).total_tracked, 0);
+
+  // Complete history includes older open requests. Do not wake them merely
+  // because the scan grew, or lose a fresh correction on an older delivery.
+  const window = observeStewardSignalMonitor({
+    signal_scope: scope, previous_hash: null, observed_at: "2026-12-12T00:00:00Z",
+    delegation_snapshot: {
+      status: "ok", coverage: {scan_complete: true, unreadable: 0},
+      items: [
+        baseDelivery, {...adopted, request_id: "2".repeat(64)},
+        {...baseDelivery, request_id: "3".repeat(64), request_revision: 2,
+          request_control: {revision_created_at: "2026-12-09T00:00:00Z"}},
+        {...adopted, request_id: "4".repeat(64), linked_activity: ["2026-12-11T14:00:00Z"]},
+      ],
+    },
+  });
+  const buckets = window.delegation_buckets as Record<string, Record<string, unknown>[]>;
+  assert.deepEqual(buckets.stalled_unacknowledged.map(row => row.request_id), ["3".repeat(64)]);
+  assert.deepEqual(buckets.stalled_in_flight.map(row => row.request_id), ["4".repeat(64)]);
 });
 
 test("observeStewardSignalMonitor fails closed on transient delegation snapshot errors", () => {

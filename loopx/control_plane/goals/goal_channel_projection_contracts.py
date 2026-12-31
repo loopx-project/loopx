@@ -97,19 +97,6 @@ def _text(value: object, *, limit: int = 180) -> str | None:
     return compact_goal_channel_text(value, limit=limit)
 
 
-def _copy_compact_text_fields(
-    target: dict[str, object],
-    source: Mapping[str, object],
-    keys: tuple[str, ...],
-    *,
-    limit: int,
-) -> None:
-    for key in keys:
-        value = _text(source.get(key), limit=limit)
-        if value is not None:
-            target[key] = value
-
-
 def _raw_material_keys(*values: object) -> list[str]:
     keys: set[str] = set()
 
@@ -141,10 +128,3 @@ def _first_text(*values: object, limit: int = 180) -> str | None:
 def _project_asset(status_item: Mapping[str, object]) -> Mapping[str, object]:
     asset = status_item.get("project_asset")
     return asset if isinstance(asset, Mapping) else {}
-
-
-def _interaction_channel(interaction: object, key: str) -> Mapping[str, object]:
-    if not isinstance(interaction, Mapping):
-        return {}
-    channel = interaction.get(key)
-    return channel if isinstance(channel, Mapping) else {}

@@ -414,6 +414,7 @@ def test_native_shell_closes_real_cli_turn_without_command_rituals(tmp_path: Pat
     ("evidence-permission-config", "budget"),
     ("fixture/permission-config.json", "budget"),
     ("evidence-permission-config", "missing_stride"),
+    ("evidence-permission-config", "foreign_context"),
 ])
 def test_cli_validation_errors_are_correctable_in_the_same_draft(tmp_path: Path, evidence: str, failure: str) -> None:
     fixture = _build_fixture(tmp_path / "oracle", required_vision=True)
@@ -425,16 +426,25 @@ def test_cli_validation_errors_are_correctable_in_the_same_draft(tmp_path: Path,
                 "Reader is default; writing requires an explicit grant.", "x" * 700))
         lines = action.command.splitlines()
         draft = json.loads("\n".join(lines[1:-1]))
-        del draft["stride_decision"]
+        if failure == "foreign_context":
+            draft["stride_decision"]["reference_context_id"] = "replan-context-" + "0" * 24
+        else:
+            del draft["stride_decision"]
         return ScriptedExecToolAction(lines[0] + "\n" + json.dumps(draft) + "\nJSON")
 
     def correct(request: Mapping[str, Any]) -> ScriptedExecToolAction:
         response = QuotaToolContext.from_output(request["messages"][-1]["content"]).packet
         assert response["exit_code"] != 0
-        if failure == "missing_stride":
+        if failure != "budget":
             refusal = json.loads(response["output"])
             assert refusal["appended"] is False
-            assert refusal["replan_transition"]["reason_code"] == "stride_decision_required"
+            transition = refusal["replan_transition"]
+            if failure == "foreign_context":
+                assert transition["reason_code"] == "stride_review_basis_mismatch"
+                assert transition["host_action"] == "read_current_replan_context"
+                assert transition["context_recovery"] and not transition["next_cli_actions"]
+            else:
+                assert transition["reason_code"] == "stride_decision_required"
         else:
             assert "vision_budget_exceeded" in response["output"]
         return ScriptedExecToolAction(vision_patch_action(request).command.replace("evidence-permission-config", evidence))

@@ -93,12 +93,15 @@ def apply_action_selection_agent_gate(
         if isinstance(portfolio, Mapping)
         else None
     )
+    policy = portfolio.get("selection_policy") if isinstance(portfolio, Mapping) else None
     channel.update(
         {
             "selection_required": True,
             "delivery_allowed": False,
             "primary_action": (
-                "choose any current eligible Todo; recommendations are non-binding"
+                payload["recommended_action"]
+                if isinstance(policy, Mapping) and policy.get("recommendation_role") == "none"
+                else "choose any current eligible Todo; recommendations are non-binding"
             ),
             "suggested_action_count": (
                 len(suggested_actions)

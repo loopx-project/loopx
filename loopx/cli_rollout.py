@@ -2,16 +2,51 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Any
 
-from .control_plane.projects.registry_codec import load_registry
-from .paths import resolve_runtime_root
-from .rollout_event_log import (
-    RolloutAppendPreconditionChanged,
-    append_rollout_event,
-    append_rollout_event_once,
-    build_rollout_event,
-    rollout_event_log_path,
-)
+
+def load_registry(*args: Any, **kwargs: Any) -> Any:
+    from .control_plane.projects.registry_codec import load_registry as _load_registry
+
+    return _load_registry(*args, **kwargs)
+
+
+def resolve_runtime_root(*args: Any, **kwargs: Any) -> Any:
+    from .paths import resolve_runtime_root as _resolve_runtime_root
+
+    return _resolve_runtime_root(*args, **kwargs)
+
+
+def append_rollout_event(*args: Any, **kwargs: Any) -> Any:
+    from .rollout_event_log import append_rollout_event as _append_rollout_event
+
+    return _append_rollout_event(*args, **kwargs)
+
+
+def append_rollout_event_once(*args: Any, **kwargs: Any) -> Any:
+    from .rollout_event_log import append_rollout_event_once as _append_rollout_event_once
+
+    return _append_rollout_event_once(*args, **kwargs)
+
+
+def build_rollout_event(*args: Any, **kwargs: Any) -> Any:
+    from .rollout_event_log import build_rollout_event as _build_rollout_event
+
+    return _build_rollout_event(*args, **kwargs)
+
+
+def rollout_event_log_path(*args: Any, **kwargs: Any) -> Any:
+    from .rollout_event_log import rollout_event_log_path as _rollout_event_log_path
+
+    return _rollout_event_log_path(*args, **kwargs)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "RolloutAppendPreconditionChanged":
+        from .rollout_event_log import RolloutAppendPreconditionChanged
+
+        return RolloutAppendPreconditionChanged
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def turn_rollout_identity_fields(
@@ -68,6 +103,8 @@ def append_cli_rollout_event(
     goal_id = str(payload.get("goal_id") or "").strip()
     if not goal_id:
         return payload
+    from .rollout_event_log import RolloutAppendPreconditionChanged
+
     try:
         runtime_root_value = payload.get("runtime_root")
         if runtime_root_value:

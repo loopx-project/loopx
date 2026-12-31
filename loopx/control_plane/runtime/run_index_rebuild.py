@@ -3,8 +3,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from ...file_lock import exclusive_run_index_lock
 from .run_artifacts import run_file_stem
@@ -56,6 +58,94 @@ def split_index_lines(text: str) -> list[str]:
     return lines
 
 
+def _iter_physical_index_lines_from_handle(
+    handle: BinaryIO,
+) -> Iterator[tuple[int, int, int, bytes]]:
+    offset = 0
+    line_number = 0
+    for raw in handle:
+        line_number += 1
+        line_bytes = raw[:-1] if raw.endswith(b"\n") else raw
+        yield line_number, offset, len(line_bytes), line_bytes
+        offset += len(raw)
+
+
+def iter_physical_index_lines_with_offsets(
+    index_path: Path,
+) -> Iterator[tuple[int, int, int, bytes]]:
+    """Stream physical LF-delimited records with exact byte offsets and lengths.
+
+    Matches ``split_index_lines`` record framing without reading the full file
+    into memory: records are split strictly on LF (0x0A), so U+0085, U+2028
+    and U+2029 stay verbatim inside JSON values, and a trailing LF terminates
+    the last record without synthesizing a trailing blank line.
+    """
+
+    with index_path.open("rb") as handle:
+        yield from _iter_physical_index_lines_from_handle(handle)
+
+
+def stream_duplicate_index_groups(
+    index_path: Path,
+) -> tuple[int, dict[tuple[str, str, str], list[tuple[int, dict[str, Any]]]]]:
+    """Stream a run-index file and materialize only duplicate identity groups.
+
+    Pass 1 tracks only ``(line_number, byte_offset, byte_length)`` per identity
+    so single-occurrence records are freed immediately. Pass 2 seeks back on
+    the same open file handle (preserving snapshot consistency across atomic
+    replacements) and parses duplicate identities in first-seen line order.
+    """
+
+    raw_count = 0
+    first_seen: dict[tuple[str, str, str], tuple[int, int, int]] = {}
+    duplicate_locations: dict[tuple[str, str, str], list[tuple[int, int, int]]] = {}
+    with index_path.open("rb") as handle:
+        for (
+            line_number,
+            offset,
+            length,
+            line_bytes,
+        ) in _iter_physical_index_lines_from_handle(handle):
+            if not line_bytes:
+                continue
+            line = line_bytes.decode("utf-8")
+            if not line.strip():
+                continue
+            raw_count += 1
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(item, dict):
+                continue
+            key = index_identity(item)
+            location = (line_number, offset, length)
+            if key in duplicate_locations:
+                duplicate_locations[key].append(location)
+            elif key in first_seen:
+                duplicate_locations[key] = [first_seen[key], location]
+            else:
+                first_seen[key] = location
+
+        if not duplicate_locations:
+            return raw_count, {}
+
+        grouped: dict[tuple[str, str, str], list[tuple[int, dict[str, Any]]]] = {}
+        for key, locations in sorted(
+            duplicate_locations.items(), key=lambda item: item[1][0][0]
+        ):
+            records: list[tuple[int, dict[str, Any]]] = []
+            for line_number, offset, length in locations:
+                handle.seek(offset)
+                raw_record = handle.read(length).decode("utf-8")
+                item = json.loads(raw_record)
+                if isinstance(item, dict):
+                    records.append((line_number, item))
+            if len(records) > 1:
+                grouped[key] = records
+    return raw_count, grouped
+
+
 def read_index_rows(index_path: Path) -> tuple[list[str], list[tuple[int, dict[str, Any]]]]:
     raw_lines = split_index_lines(index_path.read_text(encoding="utf-8"))
     rows: list[tuple[int, dict[str, Any]]] = []
@@ -72,10 +162,7 @@ def read_index_rows(index_path: Path) -> tuple[list[str], list[tuple[int, dict[s
 
 
 def collision_review_groups(index_path: Path, goal_id: str) -> list[dict[str, Any]]:
-    _, rows = read_index_rows(index_path)
-    grouped: dict[tuple[str, str, str], list[tuple[int, dict[str, Any]]]] = {}
-    for line_number, record in rows:
-        grouped.setdefault(index_identity(record), []).append((line_number, record))
+    _, grouped = stream_duplicate_index_groups(index_path)
 
     groups: list[dict[str, Any]] = []
     for identity, records in grouped.items():
@@ -164,7 +251,15 @@ def validate_reviewed_collision_plan(
     return reviewed_digest
 
 
-def _write_new_or_verify(path: Path, content: str) -> None:
+@dataclass(frozen=True)
+class _StreamedIndexBackup:
+    index_path: Path
+
+
+def _write_new_or_verify(path: Path, content: str | _StreamedIndexBackup) -> None:
+    if isinstance(content, _StreamedIndexBackup):
+        _write_new_or_verify_streamed_backup(content.index_path, path)
+        return
     encoded = content.encode("utf-8")
     try:
         fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -196,6 +291,28 @@ def _recovery_markdown(record: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _write_new_or_verify_streamed_backup(index_path: Path, backup_path: Path) -> None:
+    try:
+        fd = os.open(backup_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        with backup_path.open("rb") as existing:
+            for _, _, _, line_bytes in iter_physical_index_lines_with_offsets(index_path):
+                expected_line = line_bytes + b"\n"
+                if existing.read(len(expected_line)) != expected_line:
+                    raise ValueError(
+                        f"rebuild artifact already exists with different content: {backup_path}"
+                    )
+            if existing.read(1):
+                raise ValueError(
+                    f"rebuild artifact already exists with different content: {backup_path}"
+                )
+        return
+    with os.fdopen(fd, "wb") as stream:
+        for _, _, _, line_bytes in iter_physical_index_lines_with_offsets(index_path):
+            stream.write(line_bytes)
+            stream.write(b"\n")
+
+
 def apply_reviewed_collision_rebuild(
     current_plan: dict[str, Any],
     *,
@@ -213,8 +330,27 @@ def apply_reviewed_collision_rebuild(
             index_path,
             operation="history_index_collision_rebuild",
         ):
-            raw_lines, parsed_rows = read_index_rows(index_path)
-            rows_by_line = dict(parsed_rows)
+            target_lines = {
+                int(row_spec["line_number"])
+                for group in groups
+                for row_spec in (group.get("rows") or [])
+            }
+            rows_by_line: dict[int, dict[str, Any]] = {}
+            if target_lines:
+                for line_number, _, _, line_bytes in iter_physical_index_lines_with_offsets(
+                    index_path
+                ):
+                    if line_number not in target_lines:
+                        continue
+                    line = line_bytes.decode("utf-8")
+                    if not line.strip():
+                        continue
+                    try:
+                        item = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(item, dict):
+                        rows_by_line[line_number] = item
             replacements: dict[int, dict[str, Any]] = {}
             recovery_paths: list[str] = []
 
@@ -265,21 +401,23 @@ def apply_reviewed_collision_rebuild(
             backup_path = index_path.with_name(
                 f"index.pre-collision-rebuild-{digest_prefix}.jsonl"
             )
-            original_content = "".join(line + "\n" for line in raw_lines)
-            _write_new_or_verify(backup_path, original_content)
-            rebuilt_lines = [
-                json.dumps(replacements[line_number], ensure_ascii=False)
-                if line_number in replacements
-                else line
-                for line_number, line in enumerate(raw_lines, start=1)
-            ]
+            _write_new_or_verify(backup_path, _StreamedIndexBackup(index_path))
             tmp_path = index_path.with_name(
                 f"index.collision-rebuild-{digest_prefix}.tmp"
             )
-            tmp_path.write_text(
-                "".join(line + "\n" for line in rebuilt_lines),
-                encoding="utf-8",
-            )
+            with tmp_path.open("wb") as out_stream:
+                for line_number, _, _, line_bytes in iter_physical_index_lines_with_offsets(
+                    index_path
+                ):
+                    if line_number in replacements:
+                        out_stream.write(
+                            json.dumps(
+                                replacements[line_number], ensure_ascii=False
+                            ).encode("utf-8")
+                        )
+                    else:
+                        out_stream.write(line_bytes)
+                    out_stream.write(b"\n")
             tmp_path.replace(index_path)
             rebuilt_indexes.append(
                 {

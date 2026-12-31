@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import managed_module_sqlite_runtime
 from loopx.cli import main as cli_main
 from loopx.control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
@@ -30,11 +29,7 @@ from monitor_poll_canonical_fixture import (
     _poll_events,
 )
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="monitor-target-replay-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 _NULL_TODO_WRAPPER = """

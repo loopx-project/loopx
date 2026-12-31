@@ -199,9 +199,10 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
 
     assert CODEX_APP_HOST_CAPABILITIES.integration_tier == "orchestrated_app"
     assert CODEX_APP_HOST_CAPABILITIES.supported_capabilities == (
-        "local_file_pointer_read", "session_identity_binding", "delta_captured_file",
+        "compact_hook", "local_file_pointer_read", "session_identity_binding",
+        "delta_captured_file", "delta_lifecycle_hook",
     )
-    assert CODEX_APP_HOST_CAPABILITIES.hook_events == ()
+    assert CODEX_APP_HOST_CAPABILITIES.hook_events == ("SessionStart", "PreCompact", "PostCompact")
     assert CODEX_APP_HOST_CAPABILITIES.requires_utf8_stdio is True
     assert CODEX_APP_HOST_CAPABILITIES.native_goal_primitive is False
     assert CODEX_APP_HOST_CAPABILITIES.native_scheduler_primitive is True
@@ -338,7 +339,7 @@ def test_runtime_aliases_keep_file_and_hook_continuity_independent() -> None:
     assert trae is not None and trae.host_id == "trae-app"
     assert get_host_capabilities("claude-code") == get_host_capabilities("claude")
     assert host_supports_capability("codex_app", "delta_captured_file") is True
-    assert host_supports_capability("codex_app", "delta_lifecycle_hook") is False
+    assert host_supports_capability("codex_app", "delta_lifecycle_hook") is True
     assert host_supports_capability("codex-cli-hooks", "delta_lifecycle_hook") is True
     assert host_supports_capability("codex-cli-hooks", "delta_captured_file") is False
     assert host_supports_capability("trae_app", "session_identity_binding") is True

@@ -5,7 +5,6 @@ from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime
 from test_goal_amendment_proposal import _stall_runs
 from loopx.cli import main
 from loopx.control_plane.coordination.local_authority import (
@@ -40,11 +39,11 @@ def _monitor_repeat_runs(*, goal_ref: dict, count: int = 6) -> list[dict]:
         for offset in range(count)
     ]
 
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
 
 @pytest.fixture(params=["file", "sqlite"])
-def source_goal(request, tmp_path, monkeypatch, capsys):
-    if request.param == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
+def source_goal(request, tmp_path, capsys):
     project = tmp_path / "project"
     registry = project / ".loopx" / "registry.json"
     runtime = tmp_path / "runtime"

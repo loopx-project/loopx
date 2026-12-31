@@ -105,7 +105,9 @@ def test_even_intact_attestations_need_full_success_on_both_revisions(
     assert result["qualification_failures"] == [failure]
 
 
-def test_runner_binds_both_clean_sources_and_invalidates_old_success(tmp_path: Path) -> None:
+def test_runner_binds_both_clean_sources_and_invalidates_old_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     core, pack, output = (tmp_path / name for name in ("candidate", "external", "results"))
     for root in (core, pack):
         root.mkdir()
@@ -140,7 +142,7 @@ if fault == "conflict":
     raw = raw.replace('"failed_count": 0', '"failed_count": 1, "failed_count": 0')
 Path(args.release_evidence_out).write_text(raw)
 print("private-output", file=sys.stderr)
-if fault == "interrupt":
+if fault == "interrupt" or (root.parent / ("fail-" + args.pack)).exists():
     print("private-output" * 6000)
     raise SystemExit(1)
 if fault == "move":
@@ -157,18 +159,25 @@ if fault == "move":
         git("commit", "--quiet", "-m", "synthetic release source")
         return git("rev-parse", "HEAD")
 
+    (core / "tests").mkdir()
+    case = core / "tests/test_example.py"
+    case.write_text("def test_example(): pass")
     seal(core)
     pin = seal(pack)
 
     invocations = tmp_path / "invocations"
     packs = ["loopx-core-deep", "loopx-held-out-eval", "loopx-held-out-bench"]
 
-    def run(revision: str | None, success: bool, *, attempts: int = 0, logs: Path | None = None) -> None:
+    def run(
+        revision: str | None, success: bool, *, attempts: int = 0, logs: Path | None = None,
+        resume: bool | None = None, expected: list[str] | None = None, retained: bytes | None = None,
+    ) -> None:
         invocations.unlink(missing_ok=True)
         outcome = subprocess.run([
             sys.executable, str(ROOT / "scripts/qualify_release_commit.py"),
             "--repo-root", str(core), "--output-dir", str(output),
             "--only-verify-tree", "--verify-tree-repo", str(pack),
+            *([] if resume is None else ["--resume" if resume else "--no-resume"]),
             *(["--verify-tree-diagnostics-dir", str(logs)] if logs else []),
             *(["--verify-tree-revision", revision] if revision is not None else []),
         ], capture_output=True, text=True,
@@ -178,12 +187,15 @@ if fault == "move":
             assert "--verify-tree-revision" in outcome.stderr
         assert (outcome.returncode == 0) is success, outcome.stderr
         launched = invocations.read_text(encoding="utf-8").splitlines() if invocations.exists() else []
-        assert launched == (packs if success else packs[:attempts])
+        assert launched == (expected if expected is not None else packs if success else packs[:attempts])
         receipt = output / "receipt-verify-tree.json"
         assert receipt.is_file() is success
         if success:
             value = json.loads(receipt.read_text(encoding="utf-8"))
-            assert value["source"] == collect_release_source_identity(core)
+            if retained is not None:
+                assert receipt.read_bytes() == retained
+            else:
+                assert value["source"] == collect_release_source_identity(core)
             assert value["summary"]["pinned_tree_sha"] == revision
             assert str(tmp_path) not in json.dumps(value)
             assert len(value["summary"]["packs"]) == 3
@@ -195,8 +207,78 @@ if fault == "move":
             assert "verify_tree" in checked["completed_qualification_ids"]
             assert not checked["ready_for_release"]  # Other release evidence is still required.
 
+    cache = tmp_path / "tokenizer"
+    cache.mkdir()
+    data = cache / "vocab"
+    data.write_bytes(b"first")
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(cache))
+
+    def checkpoint(index: int) -> Path:
+        return output / f"verify-tree-{packs[index]}.checkpoint.json"
+
+    # Interrupt the second pack after it emitted an otherwise valid report.
+    failure = tmp_path / ("fail-" + packs[1])
+    failure.touch()
+    run(pin, False, attempts=2)
+    assert checkpoint(0).is_file() and not checkpoint(1).exists()
+    previous = checkpoint(0).read_bytes()
+    failure.unlink()
+    run(pin, True, expected=packs[1:])
+    assert checkpoint(0).read_bytes() == previous
+    run(pin, True, resume=True, expected=[])
+    # A tooling venv must not certify dependencies of a different candidate venv.
+    (core / ".git/info/exclude").write_text("/.venv/\n", encoding="utf-8")
+    other = core / ".venv/bin/python"
+    other.parent.mkdir(parents=True)
+    other.touch()
+    run(pin, True, resume=True)
+    assert not any(checkpoint(i).exists() for i in range(len(packs)))
+    other.unlink()
+    other.parent.rmdir()
+    other.parent.parent.rmdir()
+    run(pin, True, resume=True)
+    run(pin, True, resume=True, expected=[])
+    # Same length and timestamp are insufficient when input bytes changed.
+    before = data.stat()
+    data.write_bytes(b"other")
+    os.utime(data, ns=(before.st_atime_ns, before.st_mtime_ns))
+    run(pin, True, resume=True)
+    # Copying a prior result under a new input key does not bind the two.
+    mixed = json.loads(previous)
+    mixed["inputs"] = json.loads(checkpoint(0).read_bytes())["inputs"]
+    checkpoint(0).write_text(json.dumps(mixed), encoding="utf-8")
+    run(pin, True, resume=True, expected=packs[:1])
+    # Both L3 receipts pass the same tier check. Their identities still matter.
+    checkpoint(1).write_bytes(checkpoint(2).read_bytes())
+    run(pin, True, resume=True, expected=packs[1:2])
+    entry = json.loads(checkpoint(0).read_bytes())
+    entry["report"]["executed_suite_count"] += 1
+    checkpoint(0).write_text(json.dumps(entry), encoding="utf-8")
+    checkpoint(2).write_text("{", encoding="utf-8")
+    run(pin, True, resume=True, expected=packs[::2])
+    retained = (output / "receipt-verify-tree.json").read_bytes()
+    case.write_text("def test_example(): assert True")
+    seal(core)
+    run(pin, True, expected=[], retained=retained)
+    # A missing checkpoint cannot be replaced by a pack from another commit.
+    checkpoint(1).unlink()
+    run(pin, True)
+    (core / "new-source").touch()
+    seal(core)
+    run(pin, True, resume=True)
+    (pack / "new-pin").touch()
+    new_pin = seal(pack)
+    run(pin, False, resume=True)
+    pin = new_pin
+    run(pin, True, resume=True)
+    # A fresh retry may never expose a previous success after failing.
+    failure.touch()
+    run(pin, False, resume=False, attempts=2)
+    failure.unlink()
+    run(pin, True, resume=True, expected=packs[:2])
+
     private = tmp_path / "private"
-    run(pin, True, logs=private)
+    run(pin, True, logs=private, expected=[])
     assert not list(private.iterdir())
     for unsafe in (private, output / "logs", core / "logs", pack / "logs"):
         run(pin, False, logs=unsafe)
@@ -208,7 +290,7 @@ if fault == "move":
     # Never turn whatever is checked out into the reviewed release pin.
     run(None, False)
     run("", False)
-    run(pin, True)
+    run(pin, True, expected=[])
     run("0" * 40, False)
     # A swapped pair of L3 replies still forms a valid set. Bind each one to its invocation.
     for fault, attempts in (("conflict", 1), ("swap", 2), ("interrupt", 1), ("move", 1)):
@@ -225,3 +307,28 @@ if fault == "move":
             assert log.stat().st_size == 65536 and b"private-output" in log.read_bytes()
             if os.name == "posix":
                 assert (logs.stat().st_mode | log.stat().st_mode) & 0o077 == 0
+
+
+def test_verify_tree_pack_command_restores_sigint_only_under_sig_ign(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import signal
+    from scripts import qualify_release_verify_tree as vt_runner
+
+    core = tmp_path / "core"
+    runner = tmp_path / "run_verify_tree_pack.py"
+    output = tmp_path / "evidence.json"
+
+    monkeypatch.setattr(vt_runner.signal, "getsignal", lambda _sig: signal.SIG_DFL)
+    plain = vt_runner._pack_command(core, runner, "loopx-core-deep", output)
+    assert plain == [
+        sys.executable, str(runner), "--core-repo", str(core), "--pack", "loopx-core-deep",
+        "--release-evidence-out", str(output),
+    ]
+
+    if os.name == "posix":
+        monkeypatch.setattr(vt_runner.signal, "getsignal", lambda _sig: signal.SIG_IGN)
+        wrapped = vt_runner._pack_command(core, runner, "loopx-core-deep", output)
+        assert wrapped[:2] == [sys.executable, "-c"]
+        assert "SIG_DFL" in wrapped[2]
+        assert wrapped[3:] == plain[1:]

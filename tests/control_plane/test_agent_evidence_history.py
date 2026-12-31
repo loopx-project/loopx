@@ -182,3 +182,187 @@ def test_chronology_normalizes_offsets_for_receipts_ledger_and_frontier() -> Non
     assert payload["other_agent_frontier"]["items"][0]["classification"] == (
         "other-late"
     )
+
+
+def test_build_agent_scoped_evidence_log_sanitizes_only_selected_rows_and_preserves_ties(
+    monkeypatch,
+) -> None:
+    from loopx.control_plane.runtime import agent_evidence_history as history_mod
+
+    safe_event_calls = 0
+    safe_run_calls = 0
+    orig_safe_event = history_mod._safe_rollout_event_row
+    orig_safe_run = history_mod._safe_run_history_row
+
+    def count_event(event):
+        nonlocal safe_event_calls
+        safe_event_calls += 1
+        return orig_safe_event(event)
+
+    def count_run(run):
+        nonlocal safe_run_calls
+        safe_run_calls += 1
+        return orig_safe_run(run)
+
+    monkeypatch.setattr(history_mod, "_safe_rollout_event_row", count_event)
+    monkeypatch.setattr(history_mod, "_safe_run_history_row", count_run)
+
+    rollout_events = [
+        {
+            "event_id": f"old-ev-{index}",
+            "event_kind": "quota_spend",
+            "agent_id": "codex-agent",
+            "recorded_at": f"2026-08-01T00:{index:02d}:00Z",
+            "summary": f"old event {index}",
+        }
+        for index in range(30)
+    ] + [
+        {
+            "event_id": "tie-ev-first",
+            "event_kind": "quota_spend",
+            "agent_id": "codex-agent",
+            "recorded_at": "2026-08-20T12:00:00Z",
+            "summary": "first tied event",
+        },
+        {
+            "event_id": "tie-ev-second",
+            "event_kind": "quota_spend",
+            "agent_id": "codex-agent",
+            "recorded_at": "2026-08-20T12:00:00Z",
+            "summary": "second tied event",
+        },
+    ]
+    history_runs = (
+        row
+        for row in [
+            *[
+                {
+                    "goal_id": "public-goal",
+                    "agent_id": "codex-agent",
+                    "generated_at": f"2026-08-02T00:{index:02d}:00Z",
+                    "classification": f"old-run-{index}",
+                }
+                for index in range(20)
+            ],
+            {
+                "goal_id": "public-goal",
+                "agent_id": "codex-agent",
+                "generated_at": "2026-08-20T12:00:00Z",
+                "classification": "tie-run-first",
+            },
+            {
+                "goal_id": "public-goal",
+                "agent_id": "codex-agent",
+                "generated_at": "2026-08-20T12:00:00Z",
+                "classification": "tie-run-second",
+            },
+            *[
+                {
+                    "goal_id": "public-goal",
+                    "agent_id": f"peer-{index % 5}",
+                    "generated_at": f"2026-08-10T00:{index:02d}:00Z",
+                    "classification": f"peer-run-{index}",
+                }
+                for index in range(25)
+            ],
+        ]
+    )
+
+    payload = build_agent_scoped_evidence_log(
+        goal_id="public-goal",
+        agent_id="codex-agent",
+        rollout_events=rollout_events,
+        history_runs=history_runs,
+        limit=3,
+    )
+
+    assert payload["matched_count"] == 54
+    assert payload["rollout_event_count"] == 32
+    assert payload["run_history_ref_count"] == 22
+    assert payload["ledger_count"] == 3
+    assert payload["truncated"] is True
+    # For equal timestamps, "run_history" sorts before "rollout_event_log" under
+    # reverse=True, and within the same source earlier rows win stably.
+    assert [
+        (row["source"], row.get("classification") or row.get("event_id"))
+        for row in payload["ledger"]
+    ] == [
+        ("run_history", "tie-run-first"),
+        ("run_history", "tie-run-second"),
+        ("rollout_event_log", "tie-ev-first"),
+    ]
+    assert payload["other_agent_frontier"]["item_count"] == 3
+    assert [item["agent_id"] for item in payload["other_agent_frontier"]["items"]] == [
+        "peer-4",
+        "peer-3",
+        "peer-2",
+    ]
+    # Only the 1 winning event and 2 winning runs + 3 frontier winners were sanitized.
+    assert safe_event_calls == 1
+    assert safe_run_calls == 5
+
+    safe_event_calls = 0
+    safe_run_calls = 0
+    zero_limit = build_agent_scoped_evidence_log(
+        goal_id="public-goal",
+        agent_id="codex-agent",
+        rollout_events=rollout_events,
+        history_runs=[],
+        limit=0,
+    )
+    assert zero_limit["matched_count"] == 32
+    assert zero_limit["ledger"] == []
+    assert zero_limit["truncated"] is True
+    assert safe_event_calls == 0
+    assert safe_run_calls == 0
+
+
+@pytest.mark.parametrize("history_runs", [True, False])
+def test_build_agent_scoped_evidence_log_snapshots_reused_stream_rows(
+    history_runs: bool,
+) -> None:
+    def reused_event_rows():
+        row = {
+            "event_id": "event-2",
+            "event_kind": "quota_spend",
+            "agent_id": "codex-agent",
+            "recorded_at": "2026-08-20T00:00:00Z",
+            "summary": "second event",
+        }
+        yield row
+        row.update(
+            event_id="event-1",
+            recorded_at="2026-08-19T00:00:00Z",
+            summary="first event",
+        )
+        yield row
+
+    def reused_run_rows():
+        row = {
+            "goal_id": "public-goal",
+            "agent_id": "codex-agent",
+            "generated_at": "2026-08-20T00:00:00Z",
+            "classification": "run-2",
+        }
+        yield row
+        row.update(
+            generated_at="2026-08-19T00:00:00Z",
+            classification="run-1",
+        )
+        yield row
+
+    payload = build_agent_scoped_evidence_log(
+        goal_id="public-goal",
+        agent_id="codex-agent",
+        rollout_events=[] if history_runs else reused_event_rows(),
+        history_runs=reused_run_rows() if history_runs else [],
+        limit=2,
+    )
+
+    assert [
+        row.get("classification") or row.get("event_id") for row in payload["ledger"]
+    ] == (["run-2", "run-1"] if history_runs else ["event-2", "event-1"])
+    assert [row["recorded_at"] for row in payload["ledger"]] == [
+        "2026-08-20T00:00:00Z",
+        "2026-08-19T00:00:00Z",
+    ]

@@ -5,14 +5,15 @@ import {readFile} from "node:fs/promises";
 import {createHash} from "node:crypto";
 import {resolve} from "node:path";
 import {createInterface} from "node:readline";
-import {resolveTestPython} from "../../scripts/test-python.mjs";
+import {testPythonScript} from "../../scripts/test-python.mjs";
 import {outputDir, repoRoot} from "./fixture.mjs";
 import {fetchWorkspaceBackend, openWorkspacePage} from "./scenario-context.mjs";
 
 export const reportDownloadScenario = {
   id: "report-download",
   async run({browser, collectCoverage, url}) {
-    const backend = spawn(resolveTestPython({repoRoot}), ["-u", resolve(repoRoot, "examples/personal-workspace-browser/report_download_fixture.py")], {
+    const plan = testPythonScript("examples/personal-workspace-browser/report_download_fixture.py", [], {repoRoot});
+    const backend = spawn(plan.command, plan.args, {
       cwd: repoRoot, env: {...process.env, PYTHONPATH: "", NODE_OPTIONS: "--experimental-sqlite"}, stdio: ["pipe", "pipe", "pipe"],
     });
     const closed = once(backend, "close");

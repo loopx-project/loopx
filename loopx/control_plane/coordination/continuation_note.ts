@@ -116,7 +116,7 @@ function isApproachTried(value: unknown): value is ContinuationNoteApproachTried
   const v = value as Record<string, unknown>;
   if (!hasOnlyKeys(v, APPROACH_KEYS)) return false;
   return boundedString(v.approach, "approach", FIELD_MAX.approach) &&
-    ["success", "partial", "failed"].includes(String(v.outcome)) &&
+    typeof v.outcome === "string" && ["success", "partial", "failed"].includes(v.outcome) &&
     boundedString(v.reason, "reason", FIELD_MAX.reason);
 }
 
@@ -200,18 +200,21 @@ export function validateRawContext(input: JsonObject): asserts input is JsonObje
   }
 }
 
+/** Decode only. Freshness and admissibility require validateContinuationNote. */
+export function parseContinuationNote(rawNote: unknown): JsonObject | null {
+  if (typeof rawNote !== "string" || !rawNote.trimStart().startsWith("{")) return null;
+  try {
+    return canonicalAuthorityObject(JSON.parse(rawNote), "continuation note");
+  } catch {
+    return null;
+  }
+}
+
 export function validateContinuationNote(
   rawNote: unknown,
   currentTodoFacts: string,
 ): ContinuationNoteValidation {
-  let parsed: JsonObject | null = null;
-  try {
-    if (typeof rawNote === "string" && rawNote.length > 0) {
-      parsed = canonicalAuthorityObject(JSON.parse(rawNote), "continuation note");
-    }
-  } catch {
-    return { valid: false, note: null, noteFacts: "" };
-  }
+  const parsed = parseContinuationNote(rawNote);
   if (parsed === null) {
     return { valid: false, note: null, noteFacts: "" };
   }

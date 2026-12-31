@@ -14,7 +14,8 @@ class _TransientFlushStore:
     def load_turn(self, _session_id: str, _turn_id: str) -> dict[str, object]:
         return {}
 
-    def flush_events(self, _session_id: str, _turn_id: str) -> None:
+    def flush_events(self, _session_id: str, _turn_id: str, *, defer_if_busy: bool) -> None:
+        assert defer_if_busy
         self.flush_calls += 1
         if self.flush_calls == 1:
             self.first_attempt.set()

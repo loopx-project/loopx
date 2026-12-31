@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Smoke-test quota guard for required write scopes on executable todos."""
+"""Smoke-test quota delivery with coordination-only write scopes."""
 
 from __future__ import annotations
 
@@ -45,14 +45,13 @@ def status_payload(
         goal_id=GOAL_ID,
         status="active",
         recommended_action=(
-            "Execute the first agent todo only if its required scope is inside goal_boundary."
+            "Execute the first runnable agent todo."
         ),
         agent_todos=agent_todos,
         source="latest_run",
         registry_status="active",
         coordination={
             "write_scope": allowed_scopes,
-            "requires_parent_approval": ["publish", "production-action"],
             "checkpointed_boundary_authority": checkpointed_boundary_authority or [],
         },
         latest_runs=[],
@@ -61,31 +60,6 @@ def status_payload(
             "adapter_status": "connected",
         },
     )
-
-
-def assert_missing_scope_repairs_boundary() -> None:
-    payload = build_quota_should_run(
-        status_payload(allowed_scopes=["docs/**"]),
-        goal_id=GOAL_ID,
-    )
-    assert payload["should_run"] is True, payload
-    assert payload["normal_delivery_allowed"] is False, payload
-    assert payload["self_repair_allowed"] is True, payload
-    assert payload["effective_action"] == "boundary_projection_repair", payload
-    assert payload["blocked_action_scope"] == "boundary_projection", payload
-    gap = payload["boundary_projection_gap"]
-    assert gap["missing_write_scopes"] == ["runners/openviking/**"], gap
-    assert gap["allowed_write_scopes"] == ["docs/**"], gap
-    assert payload["heartbeat_recommendation"]["recommended_mode"] == "repair_boundary_projection", payload
-    assert payload["execution_obligation"]["kind"] == "boundary_projection_repair", payload
-    assert payload["execution_obligation"]["delivery_allowed"] is False, payload
-    contract = payload["interaction_contract"]
-    assert contract["mode"] == "boundary_projection_repair", contract
-    assert contract["agent_channel"]["delivery_allowed"] is False, contract
-    assert "goal_boundary.write_scope" in contract["agent_channel"]["primary_action"], contract
-    markdown = render_quota_should_run_markdown(payload)
-    assert "boundary_missing_write_scopes: runners/openviking/**" in markdown, markdown
-    assert "blocked_action_scope: `boundary_projection`" in markdown, markdown
 
 
 def assert_required_write_scope_metadata_roundtrip() -> None:
@@ -122,17 +96,16 @@ def assert_required_write_scope_metadata_roundtrip() -> None:
     ], asset_summary
 
 
-def assert_allowed_scope_remains_runnable() -> None:
-    payload = build_quota_should_run(
-        status_payload(allowed_scopes=["runners/**", "docs/**"]),
-        goal_id=GOAL_ID,
-    )
-    assert payload["should_run"] is True, payload
-    assert payload["normal_delivery_allowed"] is True, payload
-    assert payload["self_repair_allowed"] is False, payload
-    assert payload["effective_action"] == "normal_run", payload
-    assert "boundary_projection_gap" not in payload, payload
-    assert payload["goal_boundary"]["write_scope"] == ["runners/**", "docs/**"], payload
+def assert_delivery_independent_of_scope() -> None:
+    for scopes in ([], ["docs/**"], ["runners/**", "docs/**"]):
+        payload = build_quota_should_run(status_payload(allowed_scopes=scopes), goal_id=GOAL_ID)
+        assert payload["should_run"] is True, payload
+        assert payload["normal_delivery_allowed"] is True, payload
+        assert payload["self_repair_allowed"] is False, payload
+        assert payload["effective_action"] == "normal_run", payload
+        assert "boundary_projection_gap" not in payload, payload
+        assert payload["goal_boundary"].get("write_scope", []) == scopes, payload
+        assert "boundary_missing_write_scopes" not in render_quota_should_run_markdown(payload)
 
 
 def assert_blocked_candidate_does_not_trigger_boundary_repair() -> None:
@@ -201,7 +174,7 @@ def assert_checkpointed_authority_compiles_into_goal_boundary() -> None:
     assert "boundary_projection_gap" not in payload, payload
 
 
-def assert_expired_checkpointed_authority_does_not_authorize_write() -> None:
+def assert_expired_scope_stays_inactive() -> None:
     expired_authority = build_checkpointed_boundary_authority_entry(
         write_scopes=["runners/**"],
         source="operator_gate_resume_contract_v0:expired-fixture",
@@ -216,23 +189,18 @@ def assert_expired_checkpointed_authority_does_not_authorize_write() -> None:
         ),
         goal_id=GOAL_ID,
     )
-    assert payload["normal_delivery_allowed"] is False, payload
-    assert payload["effective_action"] == "boundary_projection_repair", payload
-    gap = payload["boundary_projection_gap"]
-    assert gap["missing_write_scopes"] == ["runners/openviking/**"], gap
-    assert gap["checkpointed_boundary_authority"]["inactive_count"] == 1, gap
-    candidates = gap["inactive_authority_candidates"]
-    assert candidates[0]["decision_id"] == "gate-expired-1", candidates
-    assert "expired" in candidates[0]["inactive_reasons"], candidates
+    assert payload["normal_delivery_allowed"] is True, payload
+    assert "boundary_projection_gap" not in payload
+    assert payload["goal_boundary"]["write_scope"] == ["docs/**"]
+    assert payload["goal_boundary"]["checkpointed_boundary_authority"]["inactive_count"] == 1
 
 
 def main() -> int:
     assert_required_write_scope_metadata_roundtrip()
-    assert_missing_scope_repairs_boundary()
-    assert_allowed_scope_remains_runnable()
+    assert_delivery_independent_of_scope()
     assert_blocked_candidate_does_not_trigger_boundary_repair()
     assert_checkpointed_authority_compiles_into_goal_boundary()
-    assert_expired_checkpointed_authority_does_not_authorize_write()
+    assert_expired_scope_stays_inactive()
     print("quota-action-scope-guard-smoke ok")
     return 0
 

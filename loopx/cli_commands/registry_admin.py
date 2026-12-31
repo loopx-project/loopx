@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from ..agent_registry import agent_registration_tokens, normalize_registered_agents
@@ -11,6 +11,7 @@ from ..capabilities.multi_subagent import (
     plan_codex_subagent_capacity,
 )
 from ..configure_goal import configure_goal, render_configure_goal_markdown
+from ..control_plane.effect_runtime import effect_runtime_result
 from ..control_plane.goals.activation import goal_is_stopped
 from ..control_plane.goals.configure_goal_service import (
     configure_goal_with_global_sync,
@@ -40,11 +41,17 @@ from .registry_admin_lifecycle import (
     handle_registry_lifecycle_command,
     register_registry_lifecycle_commands,
 )
-from .registry_admin_peer import render_register_agent_markdown
-
+from .registry_admin_peer import (
+    empty_agent_request_payload,
+    fresh_agent_collision_payload,
+    invalid_agent_identity_payload,
+    render_register_agent_markdown,
+)
 
 from .registry_admin_thread_resolution import (
     REGISTRY_THREAD_RESOLUTION_COMMANDS,
+    BindingRouteError,
+    resolve_thread_binding_target,
     handle_registry_thread_resolution_command,
     register_registry_thread_resolution_command,
 )
@@ -54,6 +61,16 @@ from .registry_authority import (
     register_registry_authority_commands,
 )
 from .support_control_registry import explicit_global_registry
+
+def _review_lanes(values: list[str]) -> dict[str, str]:
+    lanes: dict[str, str] = {}
+    for value in values:
+        agent, separator, lane = value.partition("=")
+        if not separator or agent in lanes:
+            raise ValueError("--pr-review-agent-lane requires one AGENT=LANE per Agent")
+        lanes[agent] = lane
+    return lanes
+
 
 def _pr_review_agent_order_pair(value: str) -> tuple[str, str | None]:
     agent, separator, direction = value.partition("=")
@@ -91,127 +108,6 @@ def _goal_registered_agents(goal: dict[str, object]) -> list[str]:
     return normalize_registered_agents(coordination.get("registered_agents"))
 
 
-def _fresh_agent_collision_payload(
-    *,
-    execute: bool,
-    goal_id: str,
-    global_path: Path,
-    source_registry_path: Path,
-    existing_agents: list[str],
-    requested_agents: list[str],
-    collisions: list[str],
-) -> dict[str, object]:
-    return {
-        "ok": False,
-        "dry_run": not execute,
-        "execute": execute,
-        "goal_id": goal_id,
-        "global_registry": str(global_path),
-        "source_registry": str(source_registry_path),
-        "existing_agents": existing_agents,
-        "requested_agents": requested_agents,
-        "registered_agents": existing_agents,
-        "changed": False,
-        "written": False,
-        "error_kind": "agent_identity_already_registered",
-        "error": (
-            "fresh agent registration requires an unused agent id; already "
-            f"registered: {', '.join(collisions)}"
-        ),
-        "recommended_action": (
-            "choose a different public-safe agent id and rerun the preview; continue "
-            "only after the execute result reports ok=true, changed=true, and written=true"
-        ),
-    }
-
-
-_AGENT_REGISTRATION_CONTINUATION = (
-    "continue when the execute result reports ok=true and every requested id "
-    "appears in registered_agents; an already-registered id is an idempotent "
-    "success with changed=false and written=false, while a newly added id also "
-    "requires changed=true, written=true and registration_readback.verified=true"
-)
-
-
-def _empty_agent_request_payload(
-    *,
-    execute: bool,
-    goal_id: str,
-    global_path: Path,
-    source_registry_path: Path,
-    existing_agents: list[str],
-) -> dict[str, object]:
-    return {
-        "ok": False,
-        "dry_run": not execute,
-        "execute": execute,
-        "goal_id": goal_id,
-        "global_registry": str(global_path),
-        "source_registry": str(source_registry_path),
-        "existing_agents": existing_agents,
-        "requested_agents": [],
-        "rejected_agents": [],
-        "registered_agents": existing_agents,
-        "changed": False,
-        "written": False,
-        "error_kind": "agent_identity_empty",
-        "error": (
-            "register-agent requires at least one agent id; --agent-id contained "
-            "only empty or delimiter-only values"
-        ),
-        "recommended_action": (
-            "rerun with at least one lowercase public-safe agent id per token "
-            "(letters, digits, dot, underscore, colon, at-sign or hyphen); use "
-            "configure-goal --registered-agent to replace or clear an existing roster; "
-            "drop --require-new when the corrected id is already registered; "
-            f"{_AGENT_REGISTRATION_CONTINUATION}"
-        ),
-    }
-
-
-def _rejected_agent_preview(value: str, limit: int = 80) -> str:
-    """Keep one rejected token readable on one CLI line."""
-    return value[:limit].replace("\r", "\\r").replace("\n", "\\n")
-
-
-def _invalid_agent_identity_payload(
-    *,
-    execute: bool,
-    goal_id: str,
-    global_path: Path,
-    source_registry_path: Path,
-    existing_agents: list[str],
-    requested_agents: list[str],
-    rejected_agents: list[str],
-) -> dict[str, object]:
-    previews = ", ".join(repr(_rejected_agent_preview(value)) for value in rejected_agents)
-    return {
-        "ok": False,
-        "dry_run": not execute,
-        "execute": execute,
-        "goal_id": goal_id,
-        "global_registry": str(global_path),
-        "source_registry": str(source_registry_path),
-        "existing_agents": existing_agents,
-        "requested_agents": requested_agents,
-        "rejected_agents": rejected_agents,
-        "registered_agents": existing_agents,
-        "changed": False,
-        "written": False,
-        "error_kind": "agent_identity_invalid",
-        "error": (
-            "registered agents must be public-safe tokens such as "
-            f"codex-main-control; rejected: {previews}"
-        ),
-        "recommended_action": (
-            "rerun with one lowercase public-safe agent id per token (letters, "
-            "digits, dot, underscore, colon, at-sign or hyphen) and inspect "
-            "rejected_agents; drop --require-new when the corrected id is already "
-            f"registered; {_AGENT_REGISTRATION_CONTINUATION}"
-        ),
-    }
-
-
 def _agent_registration_readback(
     *,
     source_registry_path: Path,
@@ -235,6 +131,33 @@ def _agent_registration_readback(
     }
 
 
+def _goal_is_synced_projection(goal: Mapping[str, object] | None) -> bool:
+    if not isinstance(goal, Mapping):
+        return False
+    return "synced_at" in goal or "authority_source_count" in goal
+
+
+def _repo_project_registry_has_goal(
+    goal: Mapping[str, object] | None,
+    *,
+    goal_id: str,
+    invoked_registry_path: Path,
+) -> bool:
+    if not isinstance(goal, Mapping):
+        return False
+    raw_repo = str(goal.get("repo") or "").strip()
+    if not raw_repo:
+        return False
+    project_registry = (Path(raw_repo).expanduser() / ".loopx" / "registry.json").resolve()
+    if project_registry == invoked_registry_path.expanduser().resolve() or not project_registry.exists():
+        return False
+    try:
+        payload = load_registry(project_registry)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return True
+    return any(str(item.get("id") or "") == goal_id for item in registry_goals(payload))
+
+
 def register_agent_via_source_registry(
     *,
     runtime_root_arg: str | None,
@@ -255,26 +178,63 @@ def register_agent_via_source_registry(
         goal_id=goal_id,
         undeclared_runtime_root=global_path.parent,
     )
-    if route["status"] == "source_registry":
-        # Chat may keep its sessions under a different runtime. Refresh the
-        # projection that supplied the Goal, never a sibling Chat registry.
-        global_path = Path(route["invoked_registry"])
-        if global_path != global_registry_path(global_path.parent):
-            raise ValueError("agent registration requires the canonical shared registry")
-    source_registry_path = Path(route["source_registry"])
-    if route["status"] == "global_runtime" or source_registry_path == global_path.resolve():
+    invoked_path = Path(str(route["invoked_registry"])).expanduser().resolve()
+    candidate_source_path = Path(str(route["source_registry"])).expanduser().resolve()
+    global_resolved = global_path.expanduser().resolve()
+    route_status = str(route["status"])
+    needs_global_ownership_probe = (
+        route_status == "global_runtime"
+        or candidate_source_path == invoked_path
+        or candidate_source_path == global_resolved
+    )
+    inspected_global_path = invoked_path if route_status == "global_runtime" else global_resolved
+    inspected_goal = (
+        _registry_goal(inspected_global_path, goal_id)
+        if needs_global_ownership_probe and inspected_global_path.exists()
+        else None
+    )
+    route_decision = effect_runtime_result(
+        "goal.agent_registration.route.decide",
+        {
+            "goal_id": goal_id,
+            "route_status": route_status,
+            "invoked_registry_path": str(invoked_path),
+            "source_registry_path": str(candidate_source_path),
+            "global_registry_path": str(global_resolved),
+            "canonical_invoked_global_registry_path": str(
+                global_registry_path(invoked_path.parent).expanduser().resolve()
+            ),
+            "canonical_global_registry_path": str(
+                global_registry_path(global_resolved.parent).expanduser().resolve()
+            ),
+            "invoked_registry_exists": invoked_path.exists(),
+            "global_registry_exists": global_resolved.exists(),
+            "global_goal_is_projection": _goal_is_synced_projection(inspected_goal),
+            "repo_project_registry_has_goal": _repo_project_registry_has_goal(
+                inspected_goal,
+                goal_id=goal_id,
+                invoked_registry_path=inspected_global_path,
+            ),
+        },
+    )
+    if route_decision.get("kind") != "route":
         raise ValueError(
-            f"{goal_id}: global registry entry has no source_registry; "
-            "use configure-goal with an explicit --registry instead of connect"
+            str(
+                route_decision.get("error")
+                or f"{goal_id}: unable to resolve agent registration registry"
+            )
         )
-    sync_global = global_path.exists()
+    source_registry_path = Path(str(route_decision["target_registry"]))
+    global_path = Path(str(route_decision["global_registry"]))
+    sync_global = bool(route_decision.get("sync_to_global"))
+    direct_global_owner = source_registry_path.resolve() == global_path.resolve()
     source_goal = _registry_goal(source_registry_path, goal_id)
     existing_agents = _goal_registered_agents(source_goal)
     requested_agents, rejected_agents = agent_registration_tokens(agent_ids)
     if not requested_agents and not rejected_agents:
         # An empty parsed request would otherwise configure the Goal with an empty
         # roster (and peer_v1) and report written=true from no usable input.
-        return _empty_agent_request_payload(
+        return empty_agent_request_payload(
             execute=execute,
             goal_id=goal_id,
             global_path=global_path,
@@ -282,7 +242,7 @@ def register_agent_via_source_registry(
             existing_agents=existing_agents,
         )
     if rejected_agents:
-        return _invalid_agent_identity_payload(
+        return invalid_agent_identity_payload(
             execute=execute,
             goal_id=goal_id,
             global_path=global_path,
@@ -293,7 +253,7 @@ def register_agent_via_source_registry(
         )
     collisions = [agent_id for agent_id in requested_agents if agent_id in existing_agents]
     if require_new and collisions:
-        return _fresh_agent_collision_payload(
+        return fresh_agent_collision_payload(
             execute=execute,
             goal_id=goal_id,
             global_path=global_path,
@@ -362,6 +322,25 @@ def register_agent_via_source_registry(
                     f"{goal_id}: registry does not contain the goal: "
                     f"{source_registry_path}"
                 )
+            if direct_global_owner:
+                locked_source = str(source_goal.get("source_registry") or "").strip()
+                if (
+                    (
+                        locked_source
+                        and Path(locked_source).expanduser().resolve()
+                        != global_path.resolve()
+                    )
+                    or _goal_is_synced_projection(source_goal)
+                    or _repo_project_registry_has_goal(
+                        source_goal,
+                        goal_id=goal_id,
+                        invoked_registry_path=global_path,
+                    )
+                ):
+                    raise ValueError(
+                        f"{goal_id}: global registry entry has no source_registry; "
+                        "use configure-goal with an explicit --registry instead of connect"
+                    )
             existing_agents = _goal_registered_agents(source_goal)
             # Interactive enrollment must still be allowed at the source write,
             # even when a global projection or an open form predates a stop.
@@ -379,7 +358,7 @@ def register_agent_via_source_registry(
                 agent_id for agent_id in requested_agents if agent_id in existing_agents
             ]
             if require_new and collisions:
-                return _fresh_agent_collision_payload(
+                return fresh_agent_collision_payload(
                     execute=True,
                     goal_id=goal_id,
                     global_path=global_path,
@@ -412,7 +391,7 @@ def register_agent_via_source_registry(
                     )
                 readback_payload = _agent_registration_readback(
                     source_registry_path=source_registry_path,
-                    global_path=global_path if sync_global else None,
+                    global_path=global_path if (sync_global or direct_global_owner) else None,
                     goal_id=goal_id,
                     requested_agents=requested_agents,
                 )
@@ -615,6 +594,7 @@ def handle_registry_admin_command(
     *,
     registry_path: Path,
     print_payload: PrintPayload,
+    registry_was_supplied: bool = False,
 ) -> int | None:
     if args.command not in REGISTRY_ADMIN_COMMANDS:
         return None
@@ -676,7 +656,10 @@ def handle_registry_admin_command(
                 self_repair_health=args.self_repair_health,
                 self_repair_waiting_projection=args.self_repair_waiting_projection,
                 pull_request_review_configuration=({
+                    **({"agent_lanes": _review_lanes(args.pr_review_agent_lane)} if getattr(args, "pr_review_agent_lane", None)
+                       else {"agent_lanes": {}} if getattr(args, "clear_pr_review_agent_lanes", False) else {}),
                     **({"wait_for_ci": args.pr_review_wait_for_ci} if args.pr_review_wait_for_ci is not None else {}),
+                    **({"anti_entropy_review": args.pr_review_anti_entropy_review} if getattr(args, "pr_review_anti_entropy_review", None) is not None else {}),
                     **({"review_order": getattr(args, "pr_review_order", None)} if getattr(args, "pr_review_order", None) is not None else {}),
                     **({"owner_logins": getattr(args, "pr_review_owner_login", None)} if getattr(args, "pr_review_owner_login", None) is not None else
                        {"owner_logins": []} if getattr(args, "clear_pr_review_owner_logins", False) else {}),
@@ -855,27 +838,22 @@ def handle_registry_admin_command(
                 raise ValueError(
                     "--with-agy-watchdog requires --host-surface agy or antigravity-app"
                 )
-            global_path = explicit_global_registry(args.runtime_root)
-            global_goal = _registry_goal(global_path, args.goal_id)
-            source_registry = global_goal.get("source_registry")
-            if not source_registry:
-                raise ValueError(f"{args.goal_id}: global registry entry has no source_registry")
-            source_path = Path(str(source_registry)).expanduser()
-            source_path_resolved = source_path.resolve()
-            goal_repo = global_goal.get("repo")
-            if not goal_repo:
-                raise ValueError(f"{args.goal_id}: global registry entry has no repo")
-            repo_path = Path(str(goal_repo)).expanduser().resolve()
-            if source_path_resolved.name != "registry.json" or source_path_resolved.parent.name != ".loopx":
-                raise ValueError("source_registry must point to a project .loopx/registry.json")
-            try:
-                source_path_resolved.relative_to(repo_path)
-            except ValueError as exc:
-                raise ValueError("source_registry is outside the goal repository") from exc
-            source_path = source_path_resolved
+            source_path, global_path, sync_to_global = resolve_thread_binding_target(
+                args=args,
+                registry_path=registry_path,
+                registry_was_supplied=registry_was_supplied,
+            )
             if args.execute:
-                writability = probe_registry_write_path(global_path, create_parent=True)
+                write_target = global_path if sync_to_global else source_path
+                writability = probe_registry_write_path(
+                    write_target, create_parent=sync_to_global
+                )
                 if not writability.get("ok"):
+                    denied_kind = (
+                        "global_registry_write_denied"
+                        if sync_to_global or source_path == global_path.expanduser().resolve()
+                        else "registry_write_denied"
+                    )
                     payload = {
                         "ok": False,
                         "dry_run": False,
@@ -883,7 +861,7 @@ def handle_registry_admin_command(
                         "goal_id": args.goal_id,
                         "changed": False,
                         "written": False,
-                        "error_kind": "global_registry_write_denied",
+                        "error_kind": denied_kind,
                         "global_registry_writability": writability,
                         "recommended_action": writability.get("recommended_action"),
                     }
@@ -905,51 +883,50 @@ def handle_registry_admin_command(
             payload["global_registry"] = str(global_path)
             payload["source_registry"] = str(source_path)
             if args.execute and payload.get("ok"):
-                payload["global_sync"] = sync_project_registry_to_global(
-                    registry_path=source_path,
-                    runtime_root_override=str(global_path.parent),
-                    goal_id=args.goal_id,
-                    dry_run=False,
-                )
-                source_binding = resolve_thread_agent_binding(
-                    _registry_goal(source_path, args.goal_id),
-                    host_surface=args.host_surface,
-                    thread_id=args.thread_id,
-                    exact_surface=True,
-                )
-                global_binding = resolve_thread_agent_binding(
-                    _registry_goal(global_path, args.goal_id),
-                    host_surface=args.host_surface,
-                    thread_id=args.thread_id,
-                    exact_surface=True,
-                )
+                if sync_to_global:
+                    payload["global_sync"] = sync_project_registry_to_global(
+                        registry_path=source_path,
+                        runtime_root_override=str(global_path.parent),
+                        goal_id=args.goal_id,
+                        dry_run=False,
+                    )
+                    readback_targets = (source_path, global_path)
+                else:
+                    payload["global_sync"] = {
+                        "enabled": False,
+                        "ok": True,
+                        "wrote": False,
+                    }
+                    readback_targets = (source_path,)
+                bindings_readback = [
+                    resolve_thread_agent_binding(
+                        _registry_goal(target, args.goal_id),
+                        host_surface=args.host_surface,
+                        thread_id=args.thread_id,
+                        exact_surface=True,
+                    )
+                    for target in readback_targets
+                ]
                 if args.command == "bind-agent-thread":
                     readback_verified = all(
                         binding.get("status") == "bound"
                         and binding.get("agent_id") == args.agent_id
-                        for binding in (source_binding, global_binding)
+                        for binding in bindings_readback
                     )
                 else:
-                    source_agents = _goal_registered_agents(
-                        _registry_goal(source_path, args.goal_id)
-                    )
-                    global_agents = _goal_registered_agents(
-                        _registry_goal(global_path, args.goal_id)
-                    )
-                    readback_verified = (
-                        all(
-                            binding.get("status") == "missing"
-                            for binding in (source_binding, global_binding)
-                        )
-                        and args.agent_id in source_agents
-                        and args.agent_id in global_agents
+                    readback_verified = all(
+                        binding.get("status") == "missing"
+                        for binding in bindings_readback
+                    ) and all(
+                        args.agent_id in _goal_registered_agents(_registry_goal(target, args.goal_id))
+                        for target in readback_targets
                     )
                 payload["registration_readback"] = {"verified": readback_verified}
                 payload["ok"] = bool(payload["global_sync"].get("ok")) and readback_verified
                 if not payload["ok"]:
                     payload["error_kind"] = "thread_agent_binding_readback_failed"
             else:
-                payload["global_sync"] = {"enabled": bool(args.execute), "wrote": False}
+                payload["global_sync"] = {"enabled": bool(args.execute and sync_to_global), "wrote": False}
             if with_agy_hooks or with_agy_watchdog:
                 from ..hosts.agy.hooks_sync import sync_antigravity_thread_binding
 
@@ -973,7 +950,7 @@ def handle_registry_admin_command(
                 "error": str(exc),
                 **lock_timeout_error_fields(exc),
             }
-            if isinstance(exc, AgentNotRegisteredError):
+            if isinstance(exc, (AgentNotRegisteredError, BindingRouteError)):
                 payload["error_kind"] = exc.error_kind
         print_payload(payload, args.format, render_register_agent_markdown)
         return 0 if payload.get("ok") else 1

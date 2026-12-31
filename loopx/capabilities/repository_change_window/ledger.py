@@ -364,40 +364,6 @@ def _commit_locator_payload(path: Path, payload: dict[str, Any]) -> None:
     os.chmod(path, 0o600)
 
 
-def _write_locator(
-    runtime_root: Path,
-    *,
-    change_id: str,
-    repository_id: str,
-    repo_path: Path,
-    checkout_kind: str,
-    checkout_id: str,
-    head_oid: str,
-    changed_paths: Sequence[str],
-    recorded_at: str,
-) -> None:
-    path, updated = _prepare_locator_write(
-        runtime_root,
-        change_id=change_id,
-        repository_id=repository_id,
-        repo_path=repo_path,
-        checkout_kind=checkout_kind,
-        checkout_id=checkout_id,
-        head_oid=head_oid,
-        changed_paths=changed_paths,
-        recorded_at=recorded_at,
-    )
-    _commit_locator_payload(path, updated)
-
-
-def _remove_locator(runtime_root: Path, *, change_id: str) -> None:
-    prepared = _prepare_locator_removal(runtime_root, change_id=change_id)
-    if prepared is None:
-        return
-    path, updated = prepared
-    _commit_locator_payload(path, updated)
-
-
 def _derived_change_id(
     *,
     repository_id: str,

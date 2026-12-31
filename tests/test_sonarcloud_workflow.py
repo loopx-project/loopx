@@ -126,7 +126,8 @@ def test_separate_trusted_cleanup_does_not_activate_analysis() -> None:
     caller = yaml.load(WORKFLOW.with_name("python-tests.yml").read_text(), Loader=yaml.BaseLoader)
     maintenance = yaml.load(WORKFLOW.with_name("ci-maintenance.yml").read_text(), Loader=yaml.BaseLoader)
     assert "pull_request_target" not in caller["on"]
-    assert set(maintenance["on"]["pull_request_target"]["types"]) == {
+    assert "pull_request_target" not in maintenance["on"]
+    assert set(maintenance["on"]["pull_request"]["types"]) == {
         "closed", "synchronize", "opened", "reopened", "edited",
     }
     for job in maintenance["jobs"].values():

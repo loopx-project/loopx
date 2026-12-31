@@ -4,6 +4,7 @@ import argparse
 import sys
 import time
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -17,6 +18,7 @@ from ..control_plane.quota.error_codes import (
     QuotaActionSelectionConflictError,
     QuotaCommandValidationError,
 )
+from ..control_plane.runtime.startup_timing import turn_stage, turn_timing
 from ..usage_goal import observe_quota_result as observe_quota_result  # noqa: PLC0414
 from .quota_capture import handle_native_context_command, prepare_quota_capture
 from .quota_presentation import (
@@ -231,9 +233,11 @@ def _dispatch_quota_turn_start_hooks(
     )
 
 
+@turn_stage("quota_context")
 def _prepare_quota_command_execution(
     args: argparse.Namespace,
     *,
+    scope: ExitStack,
     registry_path: Path,
     runtime_root_arg: str | None,
     operator_inbox_urgency_projector: Callable[..., dict[str, object]] | None = None,
@@ -243,6 +247,12 @@ def _prepare_quota_command_execution(
     QuotaCommandContext,
 ]:
     goal_ref = _quota_goal_ref(args, registry_path=registry_path)
+    admission = None
+    if args.quota_command == "spend-slot" and args.execute and args.goal_id:
+        from ..control_plane.goals.turn_publication import standalone_spend_admission, turn_publication_scope
+
+        # The status read and its index digest belong to this admission, even on retry.
+        admission = standalone_spend_admission(registry_path, args.goal_id, args.agent_id, goal_ref)
     turn_start_hook_dispatch: dict[str, object] | None = None
 
     def observe_turn_start(turn_instance_id: str | None) -> bool:
@@ -267,6 +277,13 @@ def _prepare_quota_command_execution(
         ),
         before_status_collection=observe_turn_start,
     )
+    if admission is not None:
+        from ..control_plane.quota.spend_sources import TURN_SCOPED_SLOT_SPEND_SOURCES
+
+        scope.enter_context(turn_publication_scope(
+            admission, recovering=False, revalidate_spend=True,
+            pin_receipt=args.source is None or args.source in TURN_SCOPED_SLOT_SPEND_SOURCES,
+        ))
     return goal_ref, turn_start_hook_dispatch, context
 
 
@@ -386,6 +403,13 @@ def _record_non_guard_quota_event(
     )
     if args.quota_command == "spend-slot" and spend_turn_instance_id:
         assert context is not None  # A settlement requires a prepared authority context.
+        if payload.get("rollout_event_log_error"):
+            # A visible row is insufficient evidence after a failed write or sync.
+            payload.update(
+                ok=False, receipt_repair_required=True,
+                reason="quota receipt write failed; retry the same Turn settlement",
+            )
+            return
         readback = _export("attach_spend_settlement_result")(
             payload,
             runtime_root=context.runtime_root,
@@ -407,12 +431,15 @@ def _record_non_guard_quota_event(
 
 
 def _quota_goal_source(
-    registry_path: Path, runtime_root_arg: str | None, goal_id: str | None,
+    registry_path: Path, runtime_root_arg: str | None, args: argparse.Namespace,
 ) -> tuple[Path, str | None]:
     from ..control_plane.runtime.runtime_projection_route import resolve_goal_command_source
 
     try:
-        return resolve_goal_command_source(registry_path, runtime_root_arg, goal_id)
+        return resolve_goal_command_source(
+            registry_path, runtime_root_arg, getattr(args, "goal_id", None),
+            bind_matching_source=args.quota_command == "spend-slot",
+        )
     except ValueError as exc:
         raise QuotaCommandValidationError(str(exc)) from exc
 
@@ -434,7 +461,7 @@ def handle_quota_command(
 
         try:
             registry_path, runtime_root_arg = _quota_goal_source(
-                registry_path, runtime_root_arg, getattr(args, "goal_id", None),
+                registry_path, runtime_root_arg, args,
             )
         except QuotaCommandValidationError as exc:
             payload = {"ok": False, "schema_version": QUOTA_RECEIPT_READBACK_SCHEMA, "error": str(exc)}
@@ -471,7 +498,7 @@ def handle_quota_command(
     def execute() -> int:
         try:
             source_registry, source_runtime = _quota_goal_source(
-                registry_path, runtime_root_arg, getattr(args, "goal_id", None),
+                registry_path, runtime_root_arg, args,
             )
         except QuotaCommandValidationError as exc:
             blocked = _export("quota_validation_failure_payload")(
@@ -481,30 +508,22 @@ def handle_quota_command(
             if blocked:
                 print_payload(blocked, args.format, _quota_renderer(args, failure=True))
             return 1
-        if is_guard:
-            with effect_runtime_request_scope():
-                return _execute_quota_command(
-                    args,
-                    guard_workspace=guard_workspace,
-                    registry_path=source_registry,
-                    runtime_root_arg=source_runtime,
-                    print_payload=print_payload,
-                    append_cli_rollout_event=append_cli_rollout_event,
-                    capture_directory=capture_directory,
-                    retained_action_selection_todo_id=retained_action_selection_todo_id,
-                    operator_inbox_urgency_projector=operator_inbox_urgency_projector,
-                )
-        return _execute_quota_command(
-            args,
-            guard_workspace=guard_workspace,
-            registry_path=source_registry,
-            runtime_root_arg=source_runtime,
-            print_payload=print_payload,
-            append_cli_rollout_event=append_cli_rollout_event,
-            capture_directory=capture_directory,
-            retained_action_selection_todo_id=retained_action_selection_todo_id,
-            operator_inbox_urgency_projector=operator_inbox_urgency_projector,
-        )
+        with ExitStack() as scope:
+            if is_guard:
+                scope.enter_context(turn_timing("quota"))
+                scope.enter_context(effect_runtime_request_scope())
+            return _execute_quota_command(
+                args,
+                scope=scope,
+                guard_workspace=guard_workspace,
+                registry_path=source_registry,
+                runtime_root_arg=source_runtime,
+                print_payload=print_payload,
+                append_cli_rollout_event=append_cli_rollout_event,
+                capture_directory=capture_directory,
+                retained_action_selection_todo_id=retained_action_selection_todo_id,
+                operator_inbox_urgency_projector=operator_inbox_urgency_projector,
+            )
 
     if not is_guard or limit is None:
         return execute()
@@ -516,6 +535,7 @@ def handle_quota_command(
 def _execute_quota_command(
     args: argparse.Namespace,
     *,
+    scope: ExitStack,
     registry_path: Path,
     runtime_root_arg: str | None,
     print_payload: PrintPayload,
@@ -551,6 +571,7 @@ def _execute_quota_command(
         goal_ref, turn_start_hook_dispatch, context = (
             _prepare_quota_command_execution(
                 args,
+                scope=scope,
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
                 operator_inbox_urgency_projector=operator_inbox_urgency_projector,
@@ -741,6 +762,7 @@ def _execute_quota_command(
         reentry_args, retained_todo_id = reentry
         return _execute_quota_command(
             reentry_args,
+            scope=scope,
             guard_workspace=guard_workspace,
             registry_path=registry_path,
             runtime_root_arg=runtime_root_arg,
@@ -798,6 +820,7 @@ def _execute_quota_command(
             if retry_execution:
                 return _execute_quota_command(
                     args,
+                    scope=scope,
                     guard_workspace=guard_workspace,
                     registry_path=registry_path,
                     runtime_root_arg=runtime_root_arg,

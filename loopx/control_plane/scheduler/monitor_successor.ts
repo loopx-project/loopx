@@ -136,6 +136,20 @@ export function monitorSuccessorRoute(intent: MonitorSuccessorIntent, todoId: st
     claimed_by: intent.next_claimed_by};
 }
 
+/** Reused Todos can carry a claim or repository omitted from the new intent.
+ * Validate the exact route both before committing and when settling the receipt. */
+export function requireCanonicalSuccessorRoute(value: JsonObject, expected: JsonObject, label: string): void {
+  for (const field of ["task_repository", "continuation_policy", "target_key", "claimed_by"] as const) {
+    const actual = optionalNonEmptyString(value[field], `${label} ${field}`)?.trim() ?? null;
+    if (actual !== expected[field]) throw new EffectRuntimeRequestError(`${label} ${field} must match provider plan`);
+  }
+  const actual = normalizeTodoCapabilities(value.required_capabilities, `${label} required_capabilities`);
+  const required = normalizeTodoCapabilities(expected.required_capabilities, "expected capabilities");
+  if (actual.length !== required.length || actual.some((capability, i) => capability !== required[i])) {
+    throw new EffectRuntimeRequestError(`${label} required_capabilities must match provider plan`);
+  }
+}
+
 export function planMonitorSuccessor(value: unknown): JsonObject {
   const request = requireJsonObject(value, "monitor successor plan");
   if (request.schema_version !== MONITOR_SUCCESSOR_REQUEST_SCHEMA) throw new EffectRuntimeRequestError("monitor successor plan schema mismatch");

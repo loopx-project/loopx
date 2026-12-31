@@ -6,6 +6,7 @@ reuse inbox request and exact Goal-instance admission, never Todo authority.
 
 from __future__ import annotations
 
+from functools import partial
 
 from ...control_plane.todos.list_readback import list_goal_todos
 from ..runtime.public_safety import public_safe_compact_text
@@ -47,10 +48,12 @@ def _request_todos(scope, root, original, todo_ids, *, cached_todos=None):
 
 
 def _core_todos(registry_path, root, goal_id, *, todo_ids=(), cached_todos=None):
+    # Link readers need ownership, status and presentation, not a new
+    # acceptance or rollout evaluation for each page and completed link.
+    read = partial(list_goal_todos, registry_path=registry_path, runtime_root_arg=str(root),
+                   goal_id=goal_id, include_acceptance=False, include_rollout_events=False)
     if cached_todos is None:
-        result = list_goal_todos(
-            registry_path=registry_path, runtime_root_arg=str(root), goal_id=goal_id
-        )
+        result = read()
         if result.get("ok") is not True:
             raise ValueError("Core Todo authority unavailable")
         cached_todos = {r["todo_id"]: r for r in result.get("todos", []) if r.get("todo_id")}
@@ -60,10 +63,7 @@ def _core_todos(registry_path, root, goal_id, *, todo_ids=(), cached_todos=None)
         # The queue omits completed history. Resolve only the explicit missing
         # links through Core's existing exact read, without exporting history.
         try:
-            result = list_goal_todos(
-                registry_path=registry_path, runtime_root_arg=str(root),
-                goal_id=goal_id, todo_id=tid,
-            )
+            result = read(todo_id=tid)
             todo = result.get("todo") if result.get("ok") is True else None
             cached_todos[tid] = todo if isinstance(todo, dict) and todo.get("todo_id") == tid else None
         except (OSError, ValueError, RuntimeError):
@@ -72,7 +72,7 @@ def _core_todos(registry_path, root, goal_id, *, todo_ids=(), cached_todos=None)
 
 
 def read_linked_work(
-    root, registry_path, item, todos_cache, *, include_core_details, observe_peer_handoffs=False,
+    root, registry_path, item, todos_cache, *, include_core_details, observe_handoffs=False,
 ):
     """Read explicit links and current Core facts under the caller's projection scope."""
     links, error = _receipt(root, "links", item)
@@ -108,15 +108,19 @@ def read_linked_work(
     linked = []
     # Keep receipt times separate from the receiver's existing compact Todo view.
     activity = [links.get("updated_at")]
-    observe_peer_handoffs = observe_peer_handoffs and item.get("source_kind") == "peer"
+    # link() verified receiver ownership when the link was made. A later
+    # takeover is visible to that receiver regardless of the request route.
     for tid in tids:
         todo = core.get(tid) if core is not None else None
         belongs = todo and aid in (todo.get("claimed_by"), todo.get("bound_agent"))
         if belongs:
             activity.append(todo.get("updated_at"))
-        if (observe_peer_handoffs and todo and not belongs and todo.get("status") in {"open", "done"}
+        if (observe_handoffs and todo and not belongs and todo.get("status") in {"open", "done"}
                 and (todo.get("claimed_by") or todo.get("bound_agent"))):
-            linked.append({"todo_id": tid, "status": todo["status"], "handoff_confirmed": True})
+            # A conversation request establishes the transfer only. It cannot
+            # disclose the new owner's work status, name or title.
+            status = todo["status"] if item.get("source_kind") == "peer" else "unknown"
+            linked.append({"todo_id": tid, "status": status, "handoff_confirmed": True})
             continue
         linked.append({
             "todo_id": tid,
@@ -129,7 +133,9 @@ def read_linked_work(
         "linked_activity": [stamp for stamp in activity if isinstance(stamp, str)],
         "evidence_refs": links.get("evidence_ids", []),
         "warnings": [error] if error else [],
-        "evidence_unavailable": bool(error) or any(t["status"] == "unknown" for t in linked),
+        "evidence_unavailable": bool(error) or any(
+            t["status"] == "unknown" and not t.get("handoff_confirmed") for t in linked
+        ),
     }
 
 
@@ -138,15 +144,13 @@ def receiver_work_observations(root, registry_path, items):
     todos_cache, observations = {}, []
     for item in items:
         work = read_linked_work(root, registry_path, item, todos_cache,
-                                include_core_details=True, observe_peer_handoffs=True)
+                                include_core_details=True, observe_handoffs=True)
         observations.append({
             "kind": item["inbox_state"], "recorded_decision": item["recorded_decision"],
             "linked_todos": work["linked_todos"], "evidence_refs": work["evidence_refs"],
             "evidence_unavailable": work["evidence_unavailable"],
-            "peer_input_unavailable": item.get("source_kind") == "peer" and any(
-                observed["status"] in {"changed", "unavailable", "outside_workspace"}
-                for observed in item.get("input_readiness", [])
-            ),
+            "source_kind": item.get("source_kind"),
+            "input_statuses": [row["status"] for row in item.get("input_readiness", [])],
         })
         if work["warnings"]:
             item.setdefault("warnings", []).extend(work["warnings"])

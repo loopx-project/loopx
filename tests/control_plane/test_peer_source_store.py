@@ -11,7 +11,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+from tests.control_plane.canonical_authority_fixture import (
+    promoted_create_fixture,
+)
 from loopx.capabilities.manager_context import POLICY_SCHEMA, _hash, _root, _write, register_ingress
 from loopx.chat.coordination import apply_context_handoff
 from loopx.chat.store import ChatSessionStore
@@ -20,10 +22,7 @@ from loopx.capabilities.manager_context.roundtrip import (
     ReturnService, drain, project_chat_session_snapshot, recover_source_chat_provenance,
 )
 
-
-@pytest.fixture(autouse=True)
-def isolated_runtime(tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def source_request(tmp_path, monkeypatch, *, provider="file", colocated=False):

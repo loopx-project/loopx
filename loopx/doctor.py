@@ -1442,14 +1442,6 @@ def collect_doctor(
         )
     if deep_validation:
         payload["release_candidate"] = deep_validation
-    from .control_plane.agents.write_scope_doctor import build_autonomous_write_scope_doctor_check
-
-    write_scope_check = build_autonomous_write_scope_doctor_check(
-        registry_path=registry_path,
-        runtime_root=selected_runtime_root,
-    )
-    if write_scope_check is not None:
-        checks.append(write_scope_check)
     from .control_plane.agents.lark_inbox_binding_doctor import (
         build_lark_inbox_binding_doctor_check,
     )

@@ -2,16 +2,18 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createConnection, createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { ResumeCwdError, utcInstantFromDate } from "@botiverse/oar";
 import { scriptedRuntime } from "@botiverse/oar/testing";
 import { resolveTestPython } from "../../scripts/test-python.mjs";
 
 import { SqliteAuthorityStore } from "../../loopx/control_plane/coordination/sqlite_authority_store.ts";
+import { effectRuntimeErrorPayload } from "../../loopx/control_plane/effect_runtime_errors.ts";
 import {
   buildStdioMcpServerSpec,
   createLoopbackCallbackTool,
@@ -40,6 +42,7 @@ import {
 import { nodeTypescriptFlags } from "../../loopx/control_plane/runtime/node_version.ts";
 import {
   OarSessionHub,
+  codexChatAnswerFromTextParts,
   decodeAnswerQuestionParams,
   decodeOpenSessionParams,
   decodeSendPromptParams,
@@ -294,6 +297,81 @@ test("error_mapping converts typed OAR errors and FailureClass outcomes into Loo
   const cwdMismatch = Object.assign(new Error("cwd"), { name: "ResumeCwdError" });
   assert.equal(normalizeOarError(cwdMismatch).code, "oar_resume_cwd_mismatch");
 
+  // @botiverse/oar keeps the UnsupportedOptionError name and exposes the
+  // discriminator only through option/reason. Preserve it over the RPC payload.
+  for (const reason of ["not_listed", "other_cwd", "cwd_unreported", "listing_unavailable"]) {
+    const typed = Object.assign(new Error(`cwd ${reason}`), {
+      name: "UnsupportedOptionError", option: "cwd", reason,
+    });
+    const normalized = normalizeOarError(typed);
+    const expectedCode = reason === "not_listed"
+      ? "oar_resume_cwd_unlisted"
+      : reason === "listing_unavailable" || reason === "cwd_unreported"
+        ? "oar_resume_cwd_unverified"
+        : "oar_resume_cwd_mismatch";
+    assert.equal(normalized.code, expectedCode);
+    assert.equal(normalized.reason, reason);
+    assert.equal(effectRuntimeErrorPayload(normalized).reason, reason);
+  }
+  const withPaths = normalizeOarError(Object.assign(new Error("cwd mismatch"), {
+    name: "UnsupportedOptionError",
+    option: "cwd",
+    reason: "other_cwd",
+    savedCwd: "/workspace/original",
+    requestedCwd: "/workspace/worktree",
+  }));
+  assert.equal(withPaths.code, "oar_resume_cwd_mismatch");
+  assert.equal(withPaths.saved_cwd, "/workspace/original");
+  assert.equal(withPaths.requested_cwd, "/workspace/worktree");
+  assert.equal(effectRuntimeErrorPayload(withPaths).saved_cwd, "/workspace/original");
+  assert.equal(effectRuntimeErrorPayload(withPaths).requested_cwd, "/workspace/worktree");
+  for (const savedCwd of ["/workspace/original ", "/workspace/original\n"]) {
+    const error = Object.assign(new Error("cwd"), { name: "ResumeCwdError", reason: "other_cwd", savedCwd });
+    assert.notEqual(effectRuntimeErrorPayload(normalizeOarError(error)).saved_cwd, "/workspace/original");
+  }
+  const native = new ResumeCwdError("cwd", {
+    sessionId: "thread", reason: "other_cwd", savedCwd: "/workspace", requestedCwd: "/checkout",
+  });
+  for (const open of [
+    { resume: "other", cwd: "/checkout" }, { resume: "thread", cwd: "/other" },
+    { resume: "thread", cwd: "/checkout", fork: {} }, { cwd: "/checkout" },
+  ]) {
+    const refused = normalizeOarError(native, open);
+    assert.equal(refused.code, "oar_resume_cwd_unverified");
+    assert.equal(refused.saved_cwd, undefined);
+  }
+  const conflictingPaths = normalizeOarError(Object.assign(new Error("cwd conflict"), {
+    name: "UnsupportedOptionError",
+    option: "cwd",
+    reason: "other_cwd",
+    savedCwd: "/workspace/a",
+    details: { saved_cwd: "/workspace/b" },
+  }));
+  assert.equal(conflictingPaths.saved_cwd, undefined);
+  assert.equal(effectRuntimeErrorPayload(conflictingPaths).saved_cwd, undefined);
+  const nonOtherCwdDropsSaved = normalizeOarError(Object.assign(new Error("not listed"), {
+    name: "UnsupportedOptionError",
+    option: "cwd",
+    reason: "not_listed",
+    savedCwd: "/workspace/ignored",
+  }));
+  assert.equal(nonOtherCwdDropsSaved.saved_cwd, undefined);
+  const nestedReason = normalizeOarError(Object.assign(new Error("cwd"), {
+    name: "UnsupportedOptionError", option: "cwd", details: { reason: "not_listed" },
+  }));
+  assert.equal(nestedReason.reason, "not_listed");
+  const conflicting = normalizeOarError(Object.assign(new Error("cwd"), {
+    name: "UnsupportedOptionError", option: "cwd", reason: "not_listed", details: { reason: "other_cwd" },
+  }));
+  assert.equal(conflicting.code, "oar_resume_cwd_unverified");
+  assert.notEqual(normalizeOarError(Object.assign(new Error("cwd"), {
+    option: "cwd", reason: "not_listed",
+  })).code, "oar_resume_cwd_unlisted");
+  const genericCwdOption = Object.assign(new Error("cwd"), {
+    name: "UnsupportedOptionError", option: "cwd",
+  });
+  assert.equal(normalizeOarError(genericCwdOption).code, "oar_unsupported_session_option");
+
   const unsupported = Object.assign(new Error("nope"), { name: "UnsupportedOptionError", option: "fork" });
   assert.equal(normalizeOarError(unsupported).code, "oar_unsupported_session_option");
 
@@ -338,6 +416,35 @@ test("error_mapping converts typed OAR errors and FailureClass outcomes into Loo
   assert.equal(schemaFail.failure_kind, "contract_rejected");
   assert.equal(schemaFail.session_invalidated, true);
   assert.equal(schemaFail.recovery_kind, "invalidate_session");
+});
+
+test("OAR transports quota reset hints without scheduling retries", () => {
+  const now = Date.UTC(2030, 0, 1);
+  const quota = { kind: "failed", failure: "quota", reason: "retry after 2s" } as const;
+  const reset = utcInstantFromDate(new Date(now + 3_600_001));
+  assert.ok(reset);
+  const failure = mapOarTurnOutcomeToLoopxFailure({ ...quota, resetsAt: reset }, now);
+  assert.equal(failure?.resets_at, reset);
+  assert.equal(failure?.quota_reset_seconds, 3601);
+  assert.equal(failure?.recovery_kind, null);
+  assert.equal(mapOarTurnOutcomeToLoopxFailure({
+    ...quota, resetsAt: "2030-01-01T01:00:00Z" as never,
+  }, now)?.quota_reset_seconds, 3600);
+  for (const delta of [1, 1000, 18_001_000]) {
+    const resetsAt = utcInstantFromDate(new Date(now + delta));
+    assert.ok(resetsAt);
+    assert.equal(mapOarTurnOutcomeToLoopxFailure({ ...quota, resetsAt }, now)?.quota_reset_seconds,
+      Math.ceil(delta / 1000));
+  }
+
+  // Exercise malformed wire values outside the provider's branded type.
+  for (const resetsAt of [undefined, "2030-01-01T00:00:00.000Z", "2029-12-31T23:59:59.999Z",
+    "2030-02-30T01:00:00.000Z", "2030-01-01T01:00:00", "invalid"]) {
+    const mapped = mapOarTurnOutcomeToLoopxFailure({ ...quota, resetsAt: resetsAt as never }, now);
+    assert.ok(mapped && !Object.hasOwn(mapped, "quota_reset_seconds"));
+  }
+  const other = { ...quota, failure: "rate_limited" as const, resetsAt: reset };
+  assert.equal(mapOarTurnOutcomeToLoopxFailure(other, now)?.quota_reset_seconds, undefined);
 });
 
 test("LoopxControlPlaneMcpBridge serves SQLite authority tools, loopback callbacks, and enforces grant revocation", async () => {
@@ -475,6 +582,122 @@ test("LoopxControlPlaneMcpBridge serves SQLite authority tools, loopback callbac
     await bridge.close();
     await new Promise<void>((resolve) => callbackServer.close(() => resolve()));
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Antigravity resume can confirm a pin without the model menu", { skip: process.platform === "win32" }, async t => {
+  const cwd = await realpath(await tempDir(t));
+  const executablePath = path.join(cwd, "agy.mjs");
+  const resume = "00000000-0000-4000-8000-000000000001";
+  const requestLog = path.join(cwd, "requests");
+  const hub = new OarSessionHub();
+  t.after(() => hub.disposeAll());
+  await writeFile(executablePath, `#!${process.execPath}
+import { createInterface } from "node:readline";
+import { appendFileSync, readFileSync } from "node:fs";
+if (!process.argv.includes("acp")) {
+  console.log(process.argv.includes("--help") ? "Usage of antigravity-cli" : "1.9.0");
+  process.exit(0);
+}
+const sessionId = ${JSON.stringify(resume)}, log = ${JSON.stringify(requestLog)};
+const lists = readFileSync(log, "utf8").split("session/list").length - 1;
+const { first, next, last, directory } = JSON.parse(readFileSync("scenario", "utf8"));
+const attempts = readFileSync(log, "utf8").split("session/resume").length - 1;
+const configOptions = [first, next, last][attempts] ?? last ?? next;
+for await (const line of createInterface({input: process.stdin})) {
+  const {id, method, params} = JSON.parse(line);
+  if (id == null) continue;
+  appendFileSync(log, method + "\\n");
+  let result;
+  if (method === "initialize") result = {protocolVersion:1, agentCapabilities:{sessionCapabilities:{resume:{},list:{}}}};
+  else if (method === "session/list") {
+    const cwd = directory === "other" ? process.cwd() + "/other"
+      : directory === "transient" && !lists ? null : process.cwd();
+    result = directory === "unavailable" ? {} : {sessions:directory === "absent" ? [] : [{sessionId, cwd}]};
+  }
+  else if (params.sessionId !== sessionId) process.exit(2);
+  else if (method === "session/resume") result = {sessionId, configOptions};
+  else if (method === "session/set_config_option") {
+    const {configId, value} = params;
+    if (value !== (configId === "model" ? "carbon" : "high")) process.exit(4);
+    configOptions.find(o => o.id === configId).currentValue = value;
+    const update = {sessionUpdate:"config_option_update", configOptions};
+    console.log(JSON.stringify({jsonrpc:"2.0", method:"session/update", params:{sessionId, update}}));
+    result = {configOptions};
+  }
+  else if (method === "session/prompt") result = {stopReason:"end_turn"};
+  else process.exit(3);
+  console.log(JSON.stringify({jsonrpc:"2.0", id, result}));
+}
+`, { mode: 0o700 });
+  const option = (id: string, currentValue: string, options: object[] = []) =>
+    ({ id, name: id, type: "select", category: id, currentValue, options });
+  const model = option("model", "carbon"), effort = option("thought_level", "high");
+  const live = [model, effort];
+  const other = option("model", "other");
+  const request = decodeOpenSessionParams({
+    runtimeId: "antigravity", cwd, executablePath, resume, permissionMode: "unrestricted_explicit",
+    model: "carbon", effort: "high", sessionKey: "pin",
+  });
+  // A recovered catalog can advertise a different default. Both requested
+  // settings must be applied and reported before the only prompt.
+  const restored = [
+    option("model", "other", [{value: "carbon", name: "carbon"}]),
+    option("thought_level", "low", [{value: "high", name: "high"}]),
+  ];
+  for (const { first, next, last, attempts, allowed, configure = false } of [
+    { first: [], next: restored, attempts: 2, allowed: true, configure: true },
+    { first: [], next: [], last: restored, attempts: 3, allowed: true, configure: true },
+    { first: [], next: live, attempts: 3, allowed: true },
+    { first: [], next: [], last: live, attempts: 4, allowed: true },
+    { first: [], next: [], last: [], attempts: 3, allowed: false },
+    { first: [], next: [], last: [other, effort], attempts: 3, allowed: false },
+    { first: [], next: [model], attempts: 3, allowed: false },
+    { first: [], next: [other, effort], attempts: 2, allowed: false },
+    { first: [], next: [model, option("thought_level", "low")], attempts: 3, allowed: false },
+    { first: live, next: [], last: live, attempts: 3, allowed: true },
+    { first: [], next: [option("model", "other", [{value: "other", name: "other"}])], attempts: 2, allowed: false },
+    { first: live, next: [model], attempts: 2, allowed: false },
+    { first: live, next: [model, option("thought_level", "low")], attempts: 2, allowed: false },
+    { first: [other], next: live, attempts: 1, allowed: false },
+    { first: [option("model", "carbon", [{ value: "other", name: "other" }])], next: live, attempts: 1, allowed: false },
+    { first: live, next: live, attempts: 2, allowed: true },
+  ]) {
+    await writeFile(requestLog, "");
+    await writeFile(path.join(cwd, "scenario"), JSON.stringify({ first, next, last }));
+    if (allowed) {
+      const opened = await hub.openSession(request);
+      assert.equal(opened.native_session_id, resume);
+      assert.equal(opened.model, "carbon");
+      assert.equal(opened.effort, "high");
+      await hub.sendPrompt({ sessionKey: "pin", input: "work", expectedModel: "carbon", expectedEffort: "high" });
+      await hub.closeSession("pin");
+    } else {
+      await assert.rejects(hub.openSession(request), { code: "oar_model_confirmation_failed" });
+    }
+    const calls = (await readFile(requestLog, "utf8")).trim().split("\n").filter(m => m !== "initialize" && m !== "session/list");
+    assert.deepEqual(calls, [...Array(attempts).fill("session/resume"),
+      ...(configure ? ["session/set_config_option", "session/set_config_option"] : []), ...(allowed ? ["session/prompt"] : [])]);
+  }
+  const retry = { ...request, model: undefined, effort: undefined };
+  for (const directory of ["transient", "unavailable", "other", "absent"]) {
+    await writeFile(requestLog, "");
+    await writeFile(path.join(cwd, "scenario"), JSON.stringify({ directory, first: live }));
+    if (directory === "transient") {
+      const opened = await hub.openSession(retry);
+      assert.equal(opened.native_session_id, resume);
+      await hub.sendPrompt({ sessionKey: "pin", input: "work" });
+      await hub.closeSession("pin");
+    } else {
+      const reason = directory === "other" ? "other_cwd"
+        : directory === "absent" ? "not_listed" : "listing_unavailable";
+      await assert.rejects(hub.openSession(retry), directory === "other"
+        ? { reason, saved_cwd: cwd + "/other", requested_cwd: cwd } : { reason });
+    }
+    const calls = (await readFile(requestLog, "utf8")).trim().split("\n").filter(m => m !== "initialize");
+    assert.deepEqual(calls, directory === "transient"
+      ? ["session/list", "session/list", "session/resume", "session/prompt"]
+      : directory === "unavailable" ? ["session/list", "session/list"] : ["session/list"], directory);
   }
 });
 
@@ -2639,4 +2862,135 @@ test("normalizeOarError maps ResumeCwdError and cwd UnsupportedOptionError reaso
     option: "sandbox",
   });
   assert.equal(normalizeOarError(nonCwdUnsupported).code, "oar_unsupported_session_option");
+});
+
+test("codexChatAnswerFromTextParts filters commentary and unknown phases from public textParts", () => {
+  assert.equal(codexChatAnswerFromTextParts([]), undefined);
+  assert.equal(
+    codexChatAnswerFromTextParts([
+      { messageId: "m1", phase: "commentary", text: "Thinking out loud." },
+    ]),
+    "",
+  );
+  assert.equal(
+    codexChatAnswerFromTextParts([
+      { messageId: "m1", phase: "commentary", text: "Plan." },
+      { messageId: "m2", phase: "final_answer", text: "Ready." },
+    ]),
+    "Ready.",
+  );
+  assert.equal(
+    codexChatAnswerFromTextParts([
+      { messageId: "m1", phase: "commentary", text: "Plan." },
+      { messageId: "m2", text: "Unphased final." },
+    ]),
+    "Unphased final.",
+  );
+  assert.equal(
+    codexChatAnswerFromTextParts([
+      { messageId: "m1", phase: "final_answer", text: "Primary answer." },
+      { messageId: "m2", phase: "commentary", text: "Trailing note." },
+    ]),
+    "Primary answer.",
+  );
+  assert.equal(
+    codexChatAnswerFromTextParts([
+      { messageId: "m1", phase: "commentary", text: "Plan." },
+      { messageId: "m2", phase: "status", text: "Noise." },
+    ]),
+    "",
+  );
+});
+
+test("OarSessionHub passes native maxTokens to dsh and maps maxTokens refusal to oar_dsh_output_token_limit_unsupported", async (t) => {
+  const cwd = await tempDir(t, "oar-dsh-max-tokens-");
+  const seenOptions: Record<string, unknown>[] = [];
+  const baseRuntime = scriptedRuntime({ turn() {} });
+  const fakeDsh = {
+    ...baseRuntime,
+    id: "dsh" as const,
+    execution: "process" as const,
+    refusedSessionOptions: {},
+    detect: async () => ({
+      kind: "available" as const,
+      via: "executable" as const,
+      command: process.execPath,
+      version: "0.2.1-rc.5",
+    }),
+    session: async (_installation: unknown, options: Record<string, unknown>) => {
+      seenOptions.push(options);
+      return baseRuntime.session(
+        { kind: "available", via: "in_process", description: "fixture" } as never,
+        options as never,
+      );
+    },
+  };
+  const hub = new OarSessionHub({
+    runtimeResolver: async () => fakeDsh as never,
+  });
+  try {
+    const opened = await hub.openSession({
+      sessionKey: "dsh-native-budget",
+      runtimeId: "dsh",
+      cwd,
+      maxTokens: 1024,
+      permissionMode: "workspace_write",
+    });
+    assert.equal(opened.runtime_id, "dsh");
+    assert.equal(seenOptions.length, 1);
+    assert.equal(seenOptions[0]?.maxTokens, 1024);
+  } finally {
+    await hub.disposeAll();
+  }
+
+  const refusingDsh = {
+    ...fakeDsh,
+    refusedSessionOptions: { maxTokens: "DSH version lacks maxTokens" },
+  };
+  const refusingHub = new OarSessionHub({
+    runtimeResolver: async () => refusingDsh as never,
+  });
+  try {
+    await assert.rejects(
+      refusingHub.openSession({
+        sessionKey: "dsh-refused-budget",
+        runtimeId: "dsh",
+        cwd,
+        maxTokens: 1024,
+        permissionMode: "workspace_write",
+      }),
+      (err: unknown) =>
+        (err as { code?: string }).code === "oar_dsh_output_token_limit_unsupported",
+    );
+  } finally {
+    await refusingHub.disposeAll();
+  }
+
+  const sessionErrorDsh = {
+    ...fakeDsh,
+    session: async () => {
+      throw Object.assign(new Error("DSH did not apply maxTokens 1024"), {
+        name: "UnsupportedOptionError",
+        option: "maxTokens",
+      });
+    },
+  };
+  const errorHub = new OarSessionHub({
+    runtimeResolver: async () => sessionErrorDsh as never,
+  });
+  try {
+    await assert.rejects(
+      errorHub.openSession({
+        sessionKey: "dsh-session-refused-budget",
+        runtimeId: "dsh",
+        cwd,
+        maxTokens: 1024,
+        permissionMode: "workspace_write",
+      }),
+      (err: unknown) =>
+        (err as { code?: string }).code === "oar_dsh_output_token_limit_unsupported",
+    );
+  } finally {
+    await errorHub.disposeAll();
+  }
 });

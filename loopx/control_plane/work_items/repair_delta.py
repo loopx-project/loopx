@@ -28,24 +28,11 @@ from ..todos.todo_semantics import (
     todo_item_next_due_at,
     todo_item_task_class,
 )
-from ..todos.todo_summary import todo_successor_todo_ids
-
-REPAIR_DELTA_KIND_CHOICES = (
-    "effective_action",
-    "interaction_contract",
-    "runnable_todo_set",
-    "user_gate",
-    "blocker",
-    "successor_or_supersede",
-    "capability_gate",
-    "monitor_target",
-    "active_state_next_action",
-    "goal_vision_patch",
-    "goal_boundary_projection",
-    "no_followup",
-    "watch_lane_continuation",
-    "exploration_exhausted",
+from ..todos.succession_warning import project_succession
+from .refresh_cli_constants import (
+    REPAIR_DELTA_KIND_CHOICES as REPAIR_DELTA_KIND_CHOICES,
 )
+
 REPAIR_DELTA_CONTRACT_SCHEMA_VERSION = "repair_delta_contract_v0"
 
 FRONTIER_REPLAN_ACK_DELTA_KINDS = frozenset(
@@ -414,12 +401,14 @@ def _successor_transition_todo_ids(
         for item in items
         if (todo_id := normalize_todo_id(item.get("todo_id")))
     }
-    evidence_ids: list[str] = []
-    for source in items:
+    if not any(_todo_is_done(item) and normalize_todo_id(item.get("todo_id")) for item in items):
+        return []
+    evidence_ids: dict[str, None] = {}
+    for source, links in zip(items, project_succession(items), strict=True):
         source_id = normalize_todo_id(source.get("todo_id"))
         if not source_id or not _todo_is_done(source):
             continue
-        for successor_id in todo_successor_todo_ids(source, items=items):
+        for successor_id in links["successor_todo_ids"]:
             successor = by_id.get(successor_id)
             if not successor or not (
                 todo_item_claimed_by_agent_or_unclaimed(
@@ -430,10 +419,8 @@ def _successor_transition_todo_ids(
                 and todo_item_task_class(successor) == TODO_TASK_CLASS_ADVANCEMENT
             ):
                 continue
-            for todo_id in (source_id, successor_id):
-                if todo_id not in evidence_ids:
-                    evidence_ids.append(todo_id)
-    return evidence_ids
+            evidence_ids[source_id] = evidence_ids[successor_id] = None
+    return list(evidence_ids)
 
 
 def validate_repair_delta_claims(
@@ -467,20 +454,6 @@ def validate_repair_delta_claims(
             agent_id=normalized_agent_id,
         )
     ]
-    runnable_ids = [
-        todo_id
-        for item in scoped
-        if todo_item_is_actionable_open(item)
-        and todo_item_task_class(item) == TODO_TASK_CLASS_ADVANCEMENT
-        and (todo_id := normalize_todo_id(item.get("todo_id")))
-    ]
-    blocker_ids = [
-        todo_id
-        for item in scoped
-        if _todo_is_open_or_blocked(item)
-        and todo_item_task_class(item) == TODO_TASK_CLASS_BLOCKER
-        and (todo_id := normalize_todo_id(item.get("todo_id")))
-    ]
     (
         runnable_items,
         blocker_items,
@@ -493,6 +466,8 @@ def validate_repair_delta_claims(
         newest_first_runs=newest_first_runs,
         agent_id=normalized_agent_id,
     )
+    runnable_ids = [tid for item in runnable_items if (tid := normalize_todo_id(item.get("todo_id")))]
+    blocker_ids = [tid for item in blocker_items if (tid := normalize_todo_id(item.get("todo_id")))]
     bounded_watch_ids = _bounded_watch_todo_ids(
         scoped,
         observed_at=observed_at or now_utc(),

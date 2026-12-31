@@ -3,7 +3,7 @@
 // position to the user until they jump back.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { startDaemon, openUi, api, launchBrowser } from '../harness.mjs';
+import { startDaemon, openConversationUi, api, launchBrowser } from '../harness.mjs';
 
 let daemon;
 let browser;
@@ -39,7 +39,7 @@ const openThreadByTitle = async (title) => {
 };
 
 test('a slow turn keeps stream order and stays pinned to the bottom', async () => {
-  await openUi(page, daemon);
+  await openConversationUi(page, daemon);
   const made = await (await api(daemon, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: daemon.workdir }) })).json();
   threadId = made.id;
   await openThreadByTitle('New thread');
@@ -49,15 +49,15 @@ test('a slow turn keeps stream order and stays pinned to the bottom', async () =
 
   // The turn goes tool → text → tool. Its work block must keep that order, newest at the end:
   // what the agent said on the way sits between the two calls, not hoisted out or left behind.
-  await page.locator('.thread .work-body .step', { hasText: 'npm test' }).waitFor({ timeout: 20_000 });
+  await page.locator('.thread .work-body .run-head').nth(1).filter({ hasText: '运行中' }).waitFor({ timeout: 20_000 });
   const order = await page.evaluate(() => {
     const kids = Array.from(document.querySelector('.thread .work-body').children);
     const at = (pick) => kids.findIndex(pick);
     return {
       blocks: document.querySelectorAll('.thread .work').length,
-      first: at((k) => k.classList.contains('step') && k.textContent.includes('ls')),
+      first: at((k) => k.classList.contains('step-run') && k.textContent.includes('已运行')),
       text: at((k) => k.classList.contains('work-note') && k.textContent.includes('hi there slowthink one')),
-      last: at((k) => k.classList.contains('step') && k.textContent.includes('npm test')),
+      last: at((k) => k.classList.contains('step-run') && k.textContent.includes('运行中')),
     };
   });
   assert.equal(order.blocks, 1, 'one work block for the turn');
@@ -74,7 +74,7 @@ test('a slow turn keeps stream order and stays pinned to the bottom', async () =
   // Done: the block folds to one line with the turn's duration, and the last thing said stands
   // below it as the answer.
   await page.locator('.thread .work-toggle', { hasText: '用时' }).waitFor({ timeout: 20_000 });
-  assert.match(await page.locator('.thread .work-toggle').first().innerText(), /2 步/);
+  assert.doesNotMatch(await page.locator('.thread .work-toggle').first().innerText(), /步/);
   assert.equal(await page.locator('.thread .work-body').count(), 0, 'a finished block is folded');
   await page.locator('.thread .row.assistant', { hasText: 'hi there slowthink one' }).waitFor({ timeout: 5000 });
 });

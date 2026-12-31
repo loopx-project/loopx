@@ -4122,3 +4122,38 @@ def test_codex_observed_completion_requires_independent_acceptance_before_checkp
         ["host_execute", "typed_result"], ["host_execute", "typed_result", "validation"],
     ]
     assert journal["host_attempt_count"] == 1 and journal["task_validation"]["ok"]
+
+
+def test_fresh_wait_preserves_the_whole_condition_and_pins_only_optional_prose(tmp_path: Path) -> None:
+    from hashlib import sha256
+
+    from loopx.capabilities.native_chat.steward_turn_execution import _managed_answer
+    from loopx.control_plane.turn_driver.host_candidate import normalize_turn_evidence_candidate
+
+    key = "sha256:" + "a" * 64
+    detail = "x" * 400 + " Do not submit the order."
+    action = "a" * 1180 + " until verified."
+    original = {"result_kind": "wait", "summary": detail, "next_action": action}
+
+    def normalize(**changes: str) -> dict[str, object]:
+        return normalize_turn_evidence_candidate(
+            {**original, **changes}, turn_key=key, runtime_root_resolver=lambda: tmp_path,
+        )
+
+    for change in (
+        {"summary": "x" * 400}, {"summary": detail + " " + str(tmp_path / "private.data")},
+        {"next_action": " "}, {"next_action": "a" * 1201}, {"turn_key": "sha256:" + "b" * 64},
+        {"result_kind": "user_action_required"}, {"result_kind": "iteration_failed"},
+        {"result_kind": "validated_progress"},
+    ):
+        assert normalize(**change) == {**original, **change}
+    assert not (tmp_path / "context-delivery").exists()
+    assert normalize_turn_evidence_candidate(original, turn_key=key) == original
+    assert normalize_turn_evidence_candidate(original, runtime_root_resolver=lambda: tmp_path) == original
+    repaired = normalize()
+    capture, = (tmp_path / "context-delivery").glob("recovery-*/required-context.json")
+    data = capture.read_bytes()
+    assert json.loads(data) == {"turn_key": key, "evidence": {"summary": [detail]}}
+    assert repaired == {**original, "summary": "sha256:" + sha256(data).hexdigest()}
+    assert _managed_answer(repaired) == action
+    assert _managed_answer(original) == detail

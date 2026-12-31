@@ -729,7 +729,7 @@ def attach_base_review_profiles_from_github(
     """Attach each trusted Base profile using a matching local tree or GitHub."""
     if not pull_requests:
         return
-    from .github_source import _github_origin, absent_base_profiles, run_gh_json as default_runner
+    from .github_source import _origin_matches_repository, absent_base_profiles, run_gh_json as default_runner
 
     repo = (repository or "").strip().casefold()
     pending: dict[tuple[str, str], list[dict[str, Any]]] = {}
@@ -742,13 +742,13 @@ def attach_base_review_profiles_from_github(
             pending.setdefault((row_repo.casefold(), trusted_ref), []).append(row)
 
     checkout = cwd if cwd is not None else Path.cwd()
-    try:
-        origin = _github_origin(checkout)
-    except (OSError, subprocess.SubprocessError, UnicodeError):
-        origin = None
     # Only unresolved refs need the existing batched GitHub lookup.
     for (key, ref), rows in list(pending.items()):
-        if key != origin or ref not in (rows[0].get("baseRefOid"), rows[0].get("base_oid")):
+        try:
+            origin_matches = _origin_matches_repository(key, checkout)
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            origin_matches = False
+        if not origin_matches or ref not in (rows[0].get("baseRefOid"), rows[0].get("base_oid")):
             continue
         proven, raw = _read_local_pinned_profile(checkout, ref)
         if not proven:

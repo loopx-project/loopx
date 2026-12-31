@@ -28,10 +28,10 @@ from ..todos.contract import (
 )
 from ..todos.user_gate import build_gate_prompt as _build_gate_prompt
 from ..work_items.action_portfolio import build_quota_planning_packet
+from .effective_action import EffectiveAction
 from ..work_items.interaction_contract import (
     user_channel_action_required as _user_channel_action_required,
 )
-from .effective_action import EffectiveAction
 from .goal_boundary import (
     quota_execution_profile_summary as _quota_execution_profile_summary,
 )
@@ -537,14 +537,12 @@ def _planning_projections(
     *,
     include_detail: bool,
     turn_instance_id: str | None,
+    automatic_todo_ids: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     selection_available = route.normal_delivery_allowed or bool(
         route.workspace_repair_allowed
         and prepared.workspace_guard
         and prepared.normal_delivery_allowed
-    ) or bool(
-        route.effective_action == EffectiveAction.BOUNDARY_PROJECTION_REPAIR.value
-        and prepared.boundary_projection_repair
     )
     projection_enabled = bool(
         route.should_run
@@ -556,6 +554,13 @@ def _planning_projections(
     )
     return build_quota_planning_packet(
         projection_enabled=projection_enabled,
+        automatic_todo_ids=automatic_todo_ids,
+        advancement_choice=(
+            (prepared.agent_todo_summary or {}).get("advancement_choice")
+            if projection_enabled and route.effective_action == EffectiveAction.NORMAL_RUN
+            and not route.replan_decision_allowed
+            and (route.agent_lane_next_action or {}).get("source") != "authoritative_agent_todo" else None
+        ),
         include_detail=include_detail,
         goal_id=prepared.safe_goal_id,
         selected=route.agent_lane_next_action,
@@ -624,9 +629,7 @@ def _quota_payload_context(prepared: _QuotaDecisionPreparation, route: _QuotaDec
         "goal_state_file": prepared.goal_state_file,
         "quota": route.quota,
         "state": route.state,
-        "blocked_action_scope": prepared.boundary_projection_repair.get("blocked_action_scope")
-            if prepared.boundary_projection_repair
-            else stall_repair_blocked_action_scope(prepared.stall_self_repair)
+        "blocked_action_scope": stall_repair_blocked_action_scope(prepared.stall_self_repair)
             or route.quota.get("blocked_action_scope"),
         "safe_bypass_allowed": bool(route.quota.get("safe_bypass_allowed")),
         "safe_bypass_kind": route.quota.get("safe_bypass_kind"),

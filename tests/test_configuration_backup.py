@@ -8,7 +8,6 @@ import http.client
 import hashlib
 from datetime import datetime
 from pathlib import Path
-import venv
 
 import pytest
 
@@ -24,6 +23,7 @@ from loopx.control_plane.effect_runtime import (
     restart_effect_runtime,
 )
 from loopx.state_backup import build_state_backup_plan, execute_state_backup_plan
+from tests.browser_backend_fixture import browser_environment, create_bare_python
 from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
 
@@ -447,11 +447,7 @@ def test_live_http_download_recovery_and_negative_digest(environment):
 
 
 def test_browser_backup_rejects_selected_environment_without_loopx(tmp_path):
-    selected = tmp_path / "empty-environment"
-    # uv's macOS Python resolves libpython relative to its real executable.
-    # A copied binary is not a runnable empty environment on that host.
-    venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt").create(selected)
-    python = selected / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    python = create_bare_python(tmp_path)
     temporary = tmp_path / "servers"
     temporary.mkdir()
     result = subprocess.run(
@@ -463,8 +459,7 @@ await assert.rejects(configurationBackupScenario.run({
 }), /No module named ['"]loopx['"]/);
 """],
         cwd=Path(__file__).resolve().parents[1],
-        env={**os.environ, "LOOPX_TEST_PYTHON": str(python), "LOOPX_PYTHON_BIN": str(python),
-             "TMPDIR": str(temporary), "TMP": str(temporary), "TEMP": str(temporary)},
+        env=browser_environment(python, temporary, installed=True),
         capture_output=True, text=True, timeout=45,
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -484,8 +479,8 @@ await assert.rejects(configurationBackupScenario.run({
 }), /selected backend reached UI/);
 """],
         cwd=Path(__file__).resolve().parents[1],
-        env={**os.environ, "LOOPX_TEST_PYTHON": sys.executable, "LOOPX_PYTHON_BIN": sys.executable,
-             "PYTHONPATH": str(shadow)}, capture_output=True, text=True, timeout=45,
+        env={**browser_environment(Path(sys.executable), tmp_path), "PYTHONPATH": str(shadow)},
+        capture_output=True, text=True, timeout=45,
     )
     assert result.returncode == 0, result.stdout + result.stderr
 

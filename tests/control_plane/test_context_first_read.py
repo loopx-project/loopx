@@ -2208,6 +2208,50 @@ def test_ready_quota_cli_opening_bounds_suggested_outcomes_and_discloses_parents
     assert len(evidence[f"{first}/sources"]) == 3
 
 
+@pytest.mark.parametrize("navigation", ["linked", "unbound", "stale", "missing", "conflict"])
+def test_opening_keeps_current_goal_and_owner_hold_independent_of_navigation(
+    tmp_path, navigated_decision, navigation,
+):
+    content = navigated_decision["interaction_contract"]["agent_channel"]["work_context"]["sources"][0]["content"]
+    contract = content["goal_acceptance_contract"]
+    contract["goal_objective"] = {
+        "revision": 3, "digest": "b" * 64,
+        "objective": "Review the draft. Stop before publishing.",
+        "original_objective": "Publish the draft.",
+        "peer_adoption": [{"agent_id": "peer", "current": True, "revision": 3},
+                          {"agent_id": "author", "current": False, "revision": 2}],
+        "acceptance_gaps": [{"acceptance_summary": "Unrelated peer history. " * 5000}],
+    }
+    contract["acceptance_tree"] = {"pending_owner_gate": {"reason": "Owner approval required."}}
+    nav = content["outcome_context"]
+    if navigation == "unbound":
+        nav.update(coverage_complete=False, limitations=["selected_work_unbound"],
+                   suggested_outcome_ids=["current", "dependency", "independent"])
+    elif navigation == "stale":
+        nav["provider_revision"] = "older"
+    elif navigation == "missing":
+        del content["outcome_context"]
+    elif navigation == "conflict":
+        navigated_decision["agent_id"] = "peer"
+
+    view = native_context_capture_view(navigated_decision, tmp_path)
+    page, values = read_selection(view["first_read_command"])
+    base = "/interaction_contract/agent_channel/work_context/sources/0/content/goal_acceptance_contract"
+    for key in ("objective", "revision", "digest"):
+        assert values[f"{base}/goal_objective/{key}"] == contract["goal_objective"][key]
+    assert f"{base}/goal_objective/peer_adoption/0" not in values
+    if navigation == "conflict":
+        assert f"{base}/goal_objective/peer_adoption/1" not in values
+    else:
+        assert values[f"{base}/goal_objective/peer_adoption/1"]["current"] is False
+    assert values[f"{base}/acceptance_tree/pending_owner_gate"] == contract["acceptance_tree"]["pending_owner_gate"]
+    assert "Unrelated peer history." not in page["content"]
+    assert "Publish the draft." not in page["content"]
+    assert (f"{base}/outcome_requirements/outcomes/0" in values) == (navigation == "linked")
+    assert f"{base}/outcome_requirements/outcomes/2/requirements" not in values
+    assert json.loads(Path(view["recovery"]["path"]).read_bytes()) == navigated_decision
+
+
 def test_initial_read_does_not_expand_unbound_navigation(tmp_path, navigated_decision):
     prefix = "/interaction_contract/agent_channel/work_context/sources/0/content/goal_acceptance_contract/outcome_requirements/outcomes"
     for field, value in (("goal_id", "other-goal"), ("outcome_revision", 6), ("coverage_complete", False)):
@@ -2315,6 +2359,34 @@ def test_pinned_value_pages_replay_the_resolved_paths(tmp_path, monkeypatch):
         {"pointer": "/array/0/number", "value": payload["array"][0]["number"]},
         {"pointer": "/a~1~0/0", "value": payload["a/~"]["0"]},
     ]
+
+
+def test_initial_selection_that_fits_raw_still_needs_room_for_the_reader_page(tmp_path):
+    from loopx.control_plane.turn_driver.decision_capture import (
+        write_decision_capture, write_initial_context_read_reference,
+    )
+    from loopx.control_plane.turn_driver.native_selection_layout import native_opening_prefix_threshold
+
+    parent = "acceptance_checks_for_the_current_shift"
+    checks = {f"check-{i}": {"verdict": "passed"} for i in range(60)}
+    payload = {parent: checks}
+    capture = tmp_path / "decision.json"
+    digest = write_decision_capture(capture, payload)
+    rows = [{"pointer": f"/{parent}/{key}", "path": [parent, key]} for key in checks]
+    flat_ref, flat = write_initial_context_read_reference(capture, digest, payload, rows)
+    limit = len(flat) + 1
+    threshold = native_opening_prefix_threshold({"initial": True}, limit)
+    ref, raw = write_initial_context_read_reference(
+        capture, digest, payload, rows, prefix_layout_minimum_bytes=threshold)
+
+    def page(reference):
+        return read_context_capture(Namespace(reference_file=str(reference), format="json",
+            offset=0, page_bytes=limit, max_page_output_bytes=limit))
+
+    assert page(flat_ref)["eof"] is False
+    current = page(ref)
+    assert current["eof"] and current["content"].encode() == raw
+    assert selected_context_rows(raw) == json.loads(flat)["selections"]
 
 
 def test_native_packed_selection_keeps_exact_order_values_and_original_recovery(tmp_path):

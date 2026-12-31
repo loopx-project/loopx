@@ -206,6 +206,14 @@ def non_negative_int(value: object) -> int:
     )
 
 
+def require_str_list(value: object, message: str) -> list[str]:
+    """Validate a list of strings or fail closed with RuntimeError."""
+
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return cast(list[str], value)
+    raise RuntimeError(message)
+
+
 def resolve_root_pair(registry_path: Path, runtime_root: Path) -> tuple[str, str]:
     """Resolve registry and runtime-root paths once per route-binding pass."""
 

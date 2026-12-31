@@ -6,8 +6,8 @@
     "strict": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
+    "rootDir": "../../../..",
     "outDir": "dist",
-    "baseUrl": ".",
     "paths": {
       "@loopx/lark": ["../../../../packages/loopx-lark/src/index.ts"],
       "@loopx/lark/*": ["../../../../packages/loopx-lark/src/*.ts", "../../../../packages/loopx-lark/src/*"]

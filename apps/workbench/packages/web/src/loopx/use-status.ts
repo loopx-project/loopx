@@ -3,17 +3,17 @@ import type { Api, StewardLedgerSnapshot } from '../api';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   fetchLoopxStatus, loopxFailureOf,
-  type LoopxStatus, type LoopxStatusFailure,
+  type LoopxStatus, type LoopxStatusFailure, type LoopxGoal,
 } from './status';
-import { fetchGoalCapabilities, loopDefaultsChanged, type GoalAgentCapability } from './launch';
+import { fetchGoalCapabilities, fetchJoinOptions, loopDefaultsChanged, type GoalAgentCapability } from './launch';
 
 const noCapabilities: GoalAgentCapability[] = [];
 
 /** Keep pending, failed and empty capability reads distinct, even across A → B → A. */
-export function useGoalCapabilities(token: string | undefined, hostId: string | null) {
+export function useGoalCapabilities(token: string | undefined, hostId: string | null, joinGoalId?: string) {
   const [attempt, retry] = useState(0);
   useEffect(() => {
-    if (hostId || !token || typeof window === 'undefined') return;
+    if (joinGoalId || hostId || !token || typeof window === 'undefined') return;
     const refresh = () => retry(value => value + 1);
     window.addEventListener(loopDefaultsChanged, refresh);
     const onStorage = (event: StorageEvent) => { if (event.key === loopDefaultsChanged) refresh(); };
@@ -22,25 +22,28 @@ export function useGoalCapabilities(token: string | undefined, hostId: string | 
       window.removeEventListener(loopDefaultsChanged, refresh);
       window.removeEventListener('storage', onStorage);
     };
-  }, [token, hostId]);
-  const scope = useMemo(() => ({ token, hostId, attempt }), [token, hostId, attempt]);
-  const [result, setResult] = useState<{ scope: typeof scope; agents: GoalAgentCapability[] | null }>();
+  }, [token, hostId, joinGoalId]);
+  const scope = useMemo(() => ({ token, hostId, attempt, joinGoalId }), [token, hostId, attempt, joinGoalId]);
+  const [result, setResult] = useState<{ scope: typeof scope; agents: GoalAgentCapability[] | null; workspace?: string }>();
   useEffect(() => {
     if (!scope.token) return;
     const controller = new AbortController();
-    const publish = (agents: GoalAgentCapability[] | null) => {
-      if (!controller.signal.aborted) setResult({ scope, agents });
+    const publish = (agents: GoalAgentCapability[] | null, workspace?: string) => {
+      if (!controller.signal.aborted) setResult({ scope, agents, workspace });
     };
-    void fetchGoalCapabilities(scope.token, controller.signal, scope.hostId).then(
-      agents => publish(Array.isArray(agents) && agents.every(cap =>
+    const read: Promise<{ agents: GoalAgentCapability[]; workspace?: string }> = scope.joinGoalId
+      ? fetchJoinOptions(scope.token, scope.joinGoalId, AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]), scope.hostId)
+      : fetchGoalCapabilities(scope.token, controller.signal, scope.hostId).then(agents => ({ agents }));
+    void read.then(
+      ({ agents, workspace }) => publish(Array.isArray(agents) && agents.every(cap =>
         typeof cap?.agent === 'string' && cap.agent.trim() && typeof cap.available === 'boolean' && Array.isArray(cap.permissions)
-      ) ? agents : null),
+      ) ? agents : null, workspace),
       () => publish(null),
     );
     return () => controller.abort();
   }, [scope]);
   const agents = result?.scope === scope ? result.agents : undefined;
-  return { agents: agents ?? noCapabilities, pending: Boolean(token) && agents === undefined,
+  return { agents: agents ?? noCapabilities, workspace: agents ? result?.workspace : undefined, pending: Boolean(token) && agents === undefined,
     failed: agents === null, retry: () => retry(value => value + 1) };
 }
 
@@ -107,6 +110,41 @@ function sameDirectory(previous: LoopxStatus, next: LoopxStatus) {
       && goal.activationState === row.activationState && goal.lifecyclePhase === row.lifecyclePhase
       && sameIds(goal.agents, row.agents) && sameIds(goal.registeredAgents, row.registeredAgents);
   });
+}
+
+/** Registry discovery can paint names while history is pending. Never pass
+ * these rows to execution, attention, registration or notification consumers. */
+export function useDirectoryPreview(token: string | undefined) {
+  const scope = useMemo(() => ({ token }), [token]);
+  const [preview, setPreview] = useState<{ scope: typeof scope; rows: LoopxGoal[] }>();
+  useEffect(() => {
+    if (!token) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void fetch('/api/loopx/status.json?view=workspace-directory', {
+      headers: { Authorization: `Bearer ${token}` }, signal,
+    }).then(async response => {
+      if (!response.ok) return;
+      const data = await response.json();
+      if (signal.aborted || data?.ok !== true || data.schema_version !== 'loopx_workspace_directory_v1'
+        || !Array.isArray(data.goals)) return;
+      const ids = new Set<string>();
+      const rows: LoopxGoal[] = [];
+      for (const goal of data.goals) {
+        if (goal?.source_access) continue;
+        if (goal?.registry_member !== true || typeof goal.id !== 'string' || !goal.id.trim()
+          || ids.has(goal.id) || typeof goal.display_name !== 'string') return;
+        ids.add(goal.id);
+        rows.push({ goalId: goal.id, title: goal.display_name.trim() || goal.id,
+          parentId: typeof goal.parent_goal_id === 'string' ? goal.parent_goal_id : null,
+          status: 'unknown', activationState: 'unknown', agents: [], objective: null,
+          updatedAt: null, lifecyclePhase: null });
+      }
+      setPreview({ scope, rows });
+    }).catch(() => { /* The full read owns errors and recovery. */ });
+    return () => controller.abort();
+  }, [scope]);
+  return preview?.scope === scope ? preview.rows : undefined;
 }
 
 /** One shared status read for the board metadata and conversation overviews. */

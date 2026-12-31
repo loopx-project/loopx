@@ -17,8 +17,6 @@ def queue_input_body(action="edit", revision=0, operation="input-1", message="Co
 @pytest.mark.parametrize("delivery", [None, "queue"])
 @pytest.mark.parametrize("warm", [False, True])
 def test_http_replay_read_failure_preserves_one_dispatch(ordinary, monkeypatch, delivery, warm):  # noqa: F811
-    import errno
-    from loopx.chat import ingress_discovery
     from loopx.chat.store import ChatSessionStore
 
     store, runtime, contexts, request, capture, *_ = ordinary
@@ -43,23 +41,29 @@ def test_http_replay_read_failure_preserves_one_dispatch(ordinary, monkeypatch, 
             store.__dict__.pop("_terminal_turn_discovery", None)
         store._forget_client_turn_hint(sid, body["client_turn_id"])
         path, messages = store._turn_path(sid, first["turn_id"]), store.messages(sid)
-        original_read, count = ingress_discovery.read_strict_turn_state, 0
-        # Hit the replay readback for a warm managed request; otherwise
-        # hit the first strict verification of the existing Turn.
-        fail_at = 2 if warm and delivery is None else 1
+        original_bytes = path.read_bytes()
+        original_accept = store.accept_managed_turn
+        original_create_queued = store.create_queued_turn
+        count = 0
 
-        def fail_once(candidate, *, session_id):
-            nonlocal count
-            if candidate == path:
+        def fail_readback_once(original_fn):
+            def wrapped(*args, **kwargs):
+                nonlocal count
                 count += 1
-                if count == fail_at:
-                    raise OSError(errno.EIO, "synthetic transient read failure")
-            return original_read(candidate, session_id=session_id)
+                if count == 1:
+                    path.write_bytes(b"{")
+                    try:
+                        return original_fn(*args, **kwargs)
+                    finally:
+                        path.write_bytes(original_bytes)
+                return original_fn(*args, **kwargs)
+            return wrapped
 
         with monkeypatch.context() as patch:
-            patch.setattr(ingress_discovery, "read_strict_turn_state", fail_once)
+            patch.setattr(store, "accept_managed_turn", fail_readback_once(original_accept))
+            patch.setattr(store, "create_queued_turn", fail_readback_once(original_create_queued))
             code, response = request(endpoint, body)
-            assert count == fail_at
+            assert count == 1
             assert code == 503, response
             assert response["error_code"] == "chat_turn_acceptance_unavailable"
             assert response["turn_replay_safe"] is True
@@ -91,19 +95,22 @@ def test_edit_cancel_and_admission_retries_keep_exact_input_history_and_active_t
     assert request(path, queue_input_body(operation="stale"))[1]["error_code"] == "queue_input_revision_conflict"
     # A lost original admission ACK cannot overwrite the explicit edit.
     assert request(f"/api/chat/sessions/{sid}/turns", original)[1]["turn_id"] == queued
-    assert store.load_turn(sid, queued)["message"] == body["message"]
-    transcript = next(m for m in store.messages(sid) if m.get("turn_id") == queued)
-    assert transcript["text"] == body["message"]
-    assert transcript["queue_edit_history"] == [{"text": original["message"], "input_revision": 0, "operation_id": "input-1"}]
+    edited_turn = store.load_turn(sid, queued)
+    assert edited_turn["message"] == body["message"]
+    assert edited_turn["_queue_original_message"] == original["message"]
+    assert [op["operation_id"] for op in edited_turn["_queue_operations"]] == ["input-1"]
+    assert not any(m.get("turn_id") == queued for m in store.messages(sid))
+    queued_page = request(f"/api/chat/sessions/{sid}?turn_id={queued}&message_limit=200")[1]["messages"]
+    assert queued_page[0]["text"] == body["message"]
+    assert queued_page[0]["queue_input_revision"] == 1
     cancel = queue_input_body("cancel", 1, "cancel-1")
     result = request(path, cancel)
     assert result[0] == 200 and request(path, cancel) == result
     assert request(path, body) == (code, edited)  # receipt replay, not another edit
     assert store.load_turn(sid, queued)["status"] == "interrupted"
     snapshot = request(f"/api/chat/sessions/{sid}")[1]
-    cancelled = next(row for row in snapshot["messages"] if row.get("turn_id") == queued)
-    assert cancelled["text"] == body["message"] and cancelled["queue_input_cancelled"] is True
-    assert cancelled["queue_input_revision"] == 2
+    assert not any(row.get("turn_id") == queued for row in snapshot["messages"])
+    assert not any(row.get("turn_id") == queued for row in store.messages(sid))
     assert store.load_session(sid)["active_turn_id"] == active
     assert request(f"/api/chat/sessions/{sid}/queue")[1]["turns"] == []
     assert len([e for e in store.events_after(sid, queued, None) if e["kind"] == "turn.interrupted"]) == 1
@@ -111,30 +118,33 @@ def test_edit_cancel_and_admission_retries_keep_exact_input_history_and_active_t
 
 
 def test_partial_edit_is_reserved_and_recovers_the_same_operation_after_reopening(ordinary, monkeypatch):  # noqa: F811
-    import loopx.chat.store as store_io
+    import os
     from loopx.chat.store import ChatSessionStore
     store, runtime, contexts, request, capture, *_ = ordinary
     sid, active, queued, _ = held_queue(ordinary)
     path = f"/api/chat/sessions/{sid}/queue/{queued}/input"
     body = queue_input_body()
-    write = store_io._atomic_write_json
-
-    def fail_commit(path, value, **kwargs):
-        if value.get("_queue_operations") and not value.get("_queue_mutation"):
-            raise OSError("lost commit")
-        return write(path, value, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(store_io, "_atomic_write_json", fail_commit)
+    events_path = store._event_path(sid, queued)
+    hardlink = events_path.with_name(f"{events_path.name}.hardlink")
+    os.link(events_path, hardlink)
+    try:
         assert request(path, body)[0] == 503
+    finally:
+        if hardlink.exists():
+            hardlink.unlink()
     reopened = ChatSessionStore(store.root.parent)
     assert reopened.queued_turns(sid) == []
     assert reopened.queued_turns(sid, include_reserved=True)[0]["_queue_mutation"]["operation_id"] == "input-1"
+    partial_row = request(f"/api/chat/sessions/{sid}/queue")[1]["turns"][0]
+    assert partial_row["turn_id"] == queued and partial_row["input_mutation_allowed"] is False
     assert request(path, queue_input_body(operation="replacement"))[1]["error_code"] == "queue_mutation_in_progress"
     assert request(f"/api/chat/sessions/{sid}/queue/{queued}/steer", {
         "target_turn_id": active, "client_ingress_id": "do-not-send"})[1]["error_code"] == "queue_mutation_in_progress"
     assert request(path, body)[0] == 200
-    assert len(next(m for m in store.messages(sid) if m.get("turn_id") == queued)["queue_edit_history"]) == 1
+    repaired = store.load_turn(sid, queued)
+    assert repaired["message"] == body["message"] and repaired["input_revision"] == 1
+    assert [op["operation_id"] for op in repaired["_queue_operations"]] == ["input-1"]
+    assert not any(m.get("turn_id") == queued for m in store.messages(sid))
     assert len([e for e in store.events_after(sid, queued, None) if e["kind"] == "turn.input_edited"]) == 1
 
 
@@ -142,7 +152,7 @@ def test_partial_edit_is_reserved_and_recovers_the_same_operation_after_reopenin
 def test_input_change_and_queue_claim_have_both_serial_orders(ordinary, monkeypatch, action):  # noqa: F811
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
-    import loopx.chat.store as store_io
+    from loopx.chat import ingress_queue as iq_mod
     store, runtime, contexts, request, capture, *_ = ordinary
     monkeypatch.setattr(runtime, "resume_session_queue", lambda **_: None)
     sid, active, queued, _ = held_queue(ordinary)
@@ -151,16 +161,18 @@ def test_input_change_and_queue_claim_have_both_serial_orders(ordinary, monkeypa
     runtime.interrupt_turn(session_id=sid, turn_id=active)
     runtime.wait_for_turn(session_id=sid, turn_id=active, timeout_sec=10)
     entered, proceed = Event(), Event()
-    write = store_io._atomic_write_json
+    real_transact = iq_mod.chat_store_transact
 
-    def pause(path, value, **kwargs):
-        if value.get("_queue_mutation"):
-            entered.set()
-            assert proceed.wait(5)
-        return write(path, value, **kwargs)
+    def pause(runtime_root, op, params=None, **kwargs):
+        if op == "queue.mutate":
+            with store._locked_session_path(sid, "pause_queue_mutate") as session_path:
+                entered.set()
+                assert proceed.wait(5)
+                return real_transact(runtime_root, op, params, **kwargs, held_lock_paths=(session_path,))
+        return real_transact(runtime_root, op, params, **kwargs)
 
     with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as pool:
-        patch.setattr(store_io, "_atomic_write_json", pause)
+        patch.setattr(iq_mod, "chat_store_transact", pause)
         changing = pool.submit(request, f"/api/chat/sessions/{sid}/queue/{queued}/input", queue_input_body(action))
         assert entered.wait(5)
         claiming = pool.submit(store.claim_next_queued_turn, sid, host_claim_id="test-host")
@@ -407,7 +419,9 @@ def test_unknown_native_delivery_stays_reserved_across_reload_retry_and_queue_cl
         client_ingress_id="release-active", message="Complete this check.")
     runtime.wait_for_turn(session_id=sid, turn_id=active, timeout_sec=10)
     assert fresh.claim_next_queued_turn(sid) is None
-    assert request(f"/api/chat/sessions/{sid}/queue")[1]["turns"][0]["steering"]["status"] == "pending"
+    pending_row = request(f"/api/chat/sessions/{sid}/queue")[1]["turns"][0]
+    assert pending_row["steering"]["status"] == "pending"
+    assert pending_row["input_mutation_allowed"] is False
 
 
 def _lost_steering_ack(runtime, evidence):
@@ -604,6 +618,309 @@ def test_queue_steering_revoked_scope_and_wrong_turn_leave_original_unchanged(or
     assert store.load_turn(sid, queued) == original and capture.read_bytes() == before
 
 
+def test_managed_owner_instruction_queue_allows_edit_cancel_and_steer_while_non_owner_stays_blocked(ordinary, tmp_path, monkeypatch):  # noqa: F811
+    from pathlib import Path
+    from loopx.chat.store import _atomic_write_json
+    from tests.control_plane.canonical_authority_fixture import promoted_create_fixture, isolate_sqlite_runtime
+
+    (tmp_path / "provider").mkdir()
+    isolate_sqlite_runtime(tmp_path / "provider", monkeypatch)
+    registry, root, _ = promoted_create_fixture(tmp_path / "goal-source", provider="file")
+    reg_payload = json.loads(Path(registry).read_text(encoding="utf-8"))
+    goal_entry = next(g for g in reg_payload["goals"] if g["id"] == "goal-a")
+    goal_entry.setdefault("coordination", {})["registered_agents"] = ["writer"]
+    goal_entry["goal_instance_id"] = "inst-1"
+    goal_entry["creation_operation_id"] = "create-1"
+    goal_entry["status"] = "active"
+    Path(registry).write_text(json.dumps(reg_payload), encoding="utf-8")
+    workspace = str(Path(goal_entry["repo"]).resolve())
+    store, runtime, contexts, request, capture, *_ = ordinary
+    server = next(c.cell_contents for c in request.__closure__ if hasattr(c.cell_contents, "serve_forever"))
+    server.registry_path, runtime.registry_path = registry, registry
+    server.runtime_root_override = str(root)
+    monkeypatch.setattr(runtime, "resume_session_queue", lambda **_: None)
+    sid, active, initial_queued, _ = held_queue(ordinary)
+    # Upgrade fixture session JSON to match a real managed_runtime Session binding so
+    # GET /queue, POST /input, and POST /steer exercise full actor/executor/permission verification.
+    from loopx.capabilities.native_chat.steward_managed_mode import managed_session_identity
+    identity = managed_session_identity(runtime, goal_id="goal-a", agent_id="writer", workspace=Path(workspace))
+    managed_session = {
+        **store.load_session(sid),
+        **identity,
+        "session_mode": "managed_runtime",
+        "goal_id": "goal-a",
+        "managed_workspace_path": workspace,
+        "agent_id": "codex",
+        "executor_endpoint_id": "codex",
+        "adapter_kind": "codex_app_server",
+        "upstream_mode": "chat",
+        "managed_permission_mode": "workspace_write",
+    }
+    managed_session.pop("project_context", None)
+    _atomic_write_json(store._session_path(sid), managed_session, preserve_mode=True)
+
+    def owner_req(op: str, **overrides) -> dict:
+        actor = {
+            "schema_version": "loopx_managed_session_actor_v0",
+            "goal_id": "goal-a",
+            "goal_instance_id": "inst-1",
+            "session_id": sid,
+            "agent_id": "writer",
+            "workspace_path": workspace,
+        }
+        actor.update(overrides.pop("actor_overrides", {}))
+        req = {
+            "operation": "native_turn",
+            "host": "codex-app-server",
+            "work_kind": "owner_instruction",
+            "turn_instance_id": f"managed-session.{op}",
+            "todo_id": None,
+            "validation_command": None,
+            "executor_id": "codex",
+            "permission_mode": "workspace_write",
+            "actor": actor,
+        }
+        req.update(overrides)
+        return req
+
+    req_edit = owner_req("edit-1")
+    turn_edit, created = store.create_queued_turn(
+        sid,
+        client_turn_id="managed.input.edit-1",
+        origin="web",
+        message="Original owner instruction.",
+        managed_instruction=req_edit,
+    )
+    assert created
+
+    req_cancel = owner_req("cancel-1")
+    turn_cancel, _ = store.create_queued_turn(
+        sid,
+        client_turn_id="managed.input.cancel-1",
+        origin="web",
+        message="Cancel this owner instruction.",
+        managed_instruction=req_cancel,
+    )
+
+    req_steer = owner_req("steer-1")
+    turn_steer, _ = store.create_queued_turn(
+        sid,
+        client_turn_id="managed.input.steer-1",
+        origin="web",
+        message="Steer this owner instruction.",
+        managed_instruction=req_steer,
+    )
+
+    # Drifted owner_instruction bindings must be rejected on steer.
+    drift_cases = [
+        ("drift-ws", "managed.input.drift-ws", owner_req("drift-ws", actor_overrides={"workspace_path": "/tmp/ws"})),
+        ("drift-inst", "managed.input.drift-inst", owner_req("drift-inst", actor_overrides={"goal_instance_id": "inst-old"})),
+        ("drift-goal", "managed.input.drift-goal", owner_req("drift-goal", actor_overrides={"goal_id": "goal-other"})),
+        ("drift-agent", "managed.input.drift-agent", owner_req("drift-agent", actor_overrides={"agent_id": "other-agent"})),
+        ("drift-sess", "managed.input.drift-sess", owner_req("drift-sess", actor_overrides={"session_id": "other-session"})),
+        ("drift-exec", "managed.input.drift-exec", owner_req("drift-exec", executor_id="claude-code")),
+        ("drift-perm", "managed.input.drift-perm", owner_req("drift-perm", permission_mode="unrestricted_explicit")),
+        ("drift-extra-req", "managed.input.drift-extra-req", owner_req("drift-extra-req", extra_key="unexpected")),
+        ("drift-extra-actor", "managed.input.drift-extra-actor", owner_req("drift-extra-actor", actor_overrides={"extra": "x"})),
+        ("bad-cid", "plain.input.bad-cid", owner_req("bad-cid")),
+    ]
+    drifted_turns = []
+    for label, client_id, drifted_req in drift_cases:
+        drifted, _ = store.create_queued_turn(
+            sid, client_turn_id=client_id, origin="web", message=f"Drifted {label}", managed_instruction=drifted_req,
+        )
+        drifted_turns.append((label, drifted))
+    collab_null_turn, _ = store.create_queued_turn(
+        sid, client_turn_id="managed.input.collab-null", origin="web",
+        message="Drifted collab null", managed_instruction=owner_req("collab-null"),
+    )
+    _atomic_write_json(
+        store._turn_path(sid, collab_null_turn["turn_id"]),
+        {**collab_null_turn, "collaboration_request": None},
+        preserve_mode=True,
+    )
+    drifted_turns.append(("drift-collab-null", collab_null_turn))
+
+    # Non-owner loopx_execution items must remain non-mutable and non-steerable.
+    turn_advance, _ = store.create_queued_turn(sid, client_turn_id="auto-advance", origin="web", message="Auto advance.")
+    store.update_turn(
+        sid,
+        turn_advance["turn_id"],
+        loopx_execution=True,
+        loopx_request={"operation": "native_turn", "work_kind": "native_turn"},
+    )
+    turn_scheduled, _ = store.create_queued_turn(sid, client_turn_id="sched-1", origin="web", message="Scheduled task.")
+    store.update_turn(
+        sid,
+        turn_scheduled["turn_id"],
+        loopx_execution=True,
+        loopx_request={"operation": "native_turn", "work_kind": "scheduled_task"},
+    )
+    turn_plain_loopx, _ = store.create_queued_turn(sid, client_turn_id="plain-loopx", origin="web", message="Loopx exec.")
+    store.update_turn(sid, turn_plain_loopx["turn_id"], loopx_execution=True)
+
+    # Verify GET /queue projection matches TS authority exactly.
+    code, queue = request(f"/api/chat/sessions/{sid}/queue")
+    assert code == 200
+    allowed_by_id = {row["turn_id"]: row["input_mutation_allowed"] for row in queue["turns"]}
+    assert allowed_by_id == {
+        initial_queued: True,
+        turn_edit["turn_id"]: True,
+        turn_cancel["turn_id"]: True,
+        turn_steer["turn_id"]: True,
+        **{d["turn_id"]: True for _, d in drifted_turns},
+        turn_advance["turn_id"]: False,
+        turn_scheduled["turn_id"]: False,
+        turn_plain_loopx["turn_id"]: False,
+    }
+
+    # Edit owner_instruction succeeds, updates queued turn record & turn-scoped view, preserves replay check.
+    edit_path = f"/api/chat/sessions/{sid}/queue/{turn_edit['turn_id']}/input"
+    edit_body = queue_input_body("edit", 0, "owner-edit-op", "Edited owner instruction.")
+    code, edited = request(edit_path, edit_body)
+    assert code == 200 and edited["input_revision"] == 1
+    edited_turn = store.load_turn(sid, turn_edit["turn_id"])
+    assert edited_turn["message"] == "Edited owner instruction."
+    assert edited_turn["_queue_original_message"] == "Original owner instruction."
+    assert not any(m.get("turn_id") == turn_edit["turn_id"] for m in store.messages(sid))
+    queued_page = request(f"/api/chat/sessions/{sid}?turn_id={turn_edit['turn_id']}&message_limit=200")[1]["messages"]
+    assert queued_page[0]["text"] == "Edited owner instruction."
+    assert queued_page[0]["queue_input_revision"] == 1
+    replayed, replay_created = store.create_queued_turn(
+        sid,
+        client_turn_id="managed.input.edit-1",
+        origin="web",
+        message="Original owner instruction.",
+        managed_instruction=req_edit,
+    )
+    assert not replay_created and replayed["turn_id"] == turn_edit["turn_id"]
+
+    # Cancel owner_instruction succeeds, marks interrupted, and removes from queue.
+    cancel_path = f"/api/chat/sessions/{sid}/queue/{turn_cancel['turn_id']}/input"
+    code, cancelled = request(cancel_path, queue_input_body("cancel", 0, "owner-cancel-op"))
+    assert code == 200 and cancelled["input_revision"] == 1
+    assert store.load_turn(sid, turn_cancel["turn_id"])["status"] == "interrupted"
+
+    # Non-owner loopx_execution turns are strictly rejected with 409 for edit, cancel, and steer.
+    for blocked_turn in (turn_advance, turn_scheduled, turn_plain_loopx):
+        blocked_id = blocked_turn["turn_id"]
+        code, err = request(f"/api/chat/sessions/{sid}/queue/{blocked_id}/input", queue_input_body("edit", 0, f"blk-e-{blocked_id}"))
+        assert code == 409 and err["error_code"] == "queue_mutation_source_unavailable"
+        code, err = request(f"/api/chat/sessions/{sid}/queue/{blocked_id}/input", queue_input_body("cancel", 0, f"blk-c-{blocked_id}"))
+        assert code == 409 and err["error_code"] == "queue_mutation_source_unavailable"
+        code, err = request(f"/api/chat/sessions/{sid}/queue/{blocked_id}/steer", {
+            "target_turn_id": active, "client_ingress_id": f"blk-s-{blocked_id}",
+        })
+        assert code == 409 and err["error_code"] == "queue_steering_source_unavailable"
+
+    # Drifted owner_instruction bindings are strictly rejected with 409 on steer.
+    for label, drifted in drifted_turns:
+        code, err = request(f"/api/chat/sessions/{sid}/queue/{drifted['turn_id']}/steer", {
+            "target_turn_id": active, "client_ingress_id": f"drift-s-{label}",
+        })
+        assert code == 409 and err["error_code"] == "queue_steering_source_unavailable", (label, code, err)
+
+    # Compare drift with a dispatchable instruction while the target is still live.
+    from loopx.control_plane import chat_turn_acceptance as cta_mod
+    live_session = store.load_session(sid)
+    live_turn = store.load_turn(sid, active)
+    for label, session_patch in (
+        ("original", {}),
+        ("loopx_tools", {"loopx_tools": True}),
+        ("loopx_mode", {"loopx_mode": {"enabled": True}}),
+        ("upstream_mode", {"upstream_mode": "goal"}),
+        ("missing_agent", {"agent_id": None}),
+        ("missing_goal", {"goal_id": None}),
+        ("missing_managed_agent", {"managed_agent_id": None}),
+    ):
+        plan = cta_mod.plan_queued_chat_steering(
+            {**live_session, **session_patch},
+            edited_turn,
+            live_turn,
+            None,
+            ingress_id=f"ing-{label}",
+            operation_id=f"op-{label}",
+            target=active,
+            phase="prepare",
+        )
+        if session_patch:
+            assert plan == {"action": "reject", "error_code": "queue_steering_source_unavailable"}, label
+        else:
+            assert plan["action"] == "dispatch"
+
+    path = f"/api/chat/sessions/{sid}/queue/{turn_steer['turn_id']}/steer"
+    attempt = {"target_turn_id": active, "client_ingress_id": "owner-steer-op"}
+    code, steered = request(path, attempt)
+    assert code == 200 and steered["status"] == "delivered"
+    assert store.load_turn(sid, turn_steer["turn_id"])["status"] == "completed"
+
+    # Exercise replay only after release. Permission drift is fixture-only,
+    # so patch just that field under the same fence as other session writers.
+    assert runtime.wait_for_turn(session_id=sid, turn_id=active, timeout_sec=10)["status"] == "completed"
+    with store._locked_session_path(sid, "test_permission_drift") as session_path:
+        released = store.load_session(sid)
+        assert released.get("active_turn_id") is None
+        _atomic_write_json(session_path, {**released, "managed_permission_mode": "unrestricted_explicit"},
+                           preserve_mode=True)
+    assert request(path, attempt) == (code, steered)
+
+    # A close committed during the replay window must survive permission restoration.
+    store.update_session(sid, status="closed")
+    with store._locked_session_path(sid, "test_permission_restore") as session_path:
+        current = store.load_session(sid)
+        assert current["status"] == "closed"
+        assert current["managed_permission_mode"] == "unrestricted_explicit"
+        _atomic_write_json(session_path, {**current, "managed_permission_mode": released["managed_permission_mode"]},
+                           preserve_mode=True)
+    restored = store.load_session(sid)
+    assert restored["status"] == "closed" and restored["managed_permission_mode"] == released["managed_permission_mode"]
+    assert sum(json.loads(line)["method"] == "turn/steer" for line in capture.read_text().splitlines()) == 1
+
+    # Strict Python facade decode rejects empty, duplicate, non-list, non-string, and non-subset outputs.
+    from loopx.chat import ingress_queue as iq_mod
+    for bad_payload in (
+        {"turns": [{"turn_id": "t1"}], "input_mutation_allowed_ids": [""]},
+        {"turns": [{"turn_id": "t1"}], "input_mutation_allowed_ids": ["t1", "t1"]},
+        {"turns": [{"turn_id": "t1"}], "input_mutation_allowed_ids": ["other"]},
+        {"turns": [{"turn_id": "t1"}, {"turn_id": "t1"}], "input_mutation_allowed_ids": []},
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(iq_mod, "chat_store_transact", lambda *_a, _p=bad_payload, **_kw: _p)
+            with pytest.raises(ValueError, match="chat queue selection result has invalid"):
+                iq_mod.queued_turns_with_mutation_allowed(store, sid)
+
+    for bad_select in (
+        "not-a-mapping",
+        {"turn_ids": "t1", "input_mutation_allowed_ids": []},
+        {"turn_ids": [""], "input_mutation_allowed_ids": []},
+        {"turn_ids": ["t1", "t1"], "input_mutation_allowed_ids": []},
+        {"turn_ids": ["t1"], "input_mutation_allowed_ids": "t1"},
+        {"turn_ids": ["t1"], "input_mutation_allowed_ids": [123]},
+        {"turn_ids": ["t1"], "input_mutation_allowed_ids": [""]},
+        {"turn_ids": ["t1"], "input_mutation_allowed_ids": ["t1", "t1"]},
+        {"turn_ids": ["t1"], "input_mutation_allowed_ids": ["other"]},
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(cta_mod, "effect_runtime_result", lambda *_a, _p=bad_select, **_kw: _p)
+            with pytest.raises(ValueError, match="chat queue selection result has invalid"):
+                cta_mod.select_queued_chat_turns((), None)
+
+    # Closed session reports input_mutation_allowed: False from the TS queue selector.
+    code, closed_queue = request(f"/api/chat/sessions/{sid}/queue")
+    assert code == 200
+    assert closed_queue["turns"] and all(row["input_mutation_allowed"] is False for row in closed_queue["turns"])
+    store.update_session(sid, status=released["status"])
+
+    claimed_turns = []
+    while (next_turn := store.claim_next_queued_turn(sid, host_claim_id="test-owner-claim")) is not None:
+        claimed_turns.append((next_turn["turn_id"], next_turn["message"]))
+        store.release_active_turn(sid, next_turn["turn_id"])
+    claimed_by_id = dict(claimed_turns)
+    assert claimed_by_id.get(turn_edit["turn_id"]) == "Edited owner instruction."
+    assert turn_cancel["turn_id"] not in claimed_by_id
+    assert turn_steer["turn_id"] not in claimed_by_id
+
+
 def test_local_queued_image_is_steered_once_without_losing_its_original_message(ordinary):  # noqa: F811
     store, _, _, request, capture, *_ = ordinary
     image = {"id": "one", "name": "one.png", "mime_type": "image/png",
@@ -622,7 +939,17 @@ def test_local_queued_image_is_steered_once_without_losing_its_original_message(
     assert steer["input"] == [{"type": "text", "text": original["message"]},
                               {"type": "image", "detail": "auto", "url": image["data_url"]}]
     assert store.load_turn(sid, queued)["status"] == "completed"
-    assert [m["attachments"] for m in store.messages(sid) if m.get("attachments")] == [[image]]
+    attachment_messages = [m for m in store.messages(sid) if m.get("attachments")]
+    assert len(attachment_messages) == 1
+    assert attachment_messages[0]["turn_id"] == active
+    assert [
+        {k: v for k, v in item.items() if k != "id"}
+        for item in attachment_messages[0]["attachments"]
+    ] == [{k: v for k, v in image.items() if k != "id"}]
+    steered_events = [e for e in store.events_after(sid, active, None) if e["kind"] == "turn.steered"]
+    assert len(steered_events) == 1
+    assert steered_events[0]["payload"]["queued_turn_id"] == queued
+    assert steered_events[0]["payload"]["message_id"] == attachment_messages[0]["message_id"]
 
 
 def test_document_queue_is_preserved_when_native_steering_accepts_only_images(ordinary):  # noqa: F811
@@ -665,15 +992,17 @@ def test_queue_steering_reservation_fences_concurrent_automatic_claim(ordinary, 
         return native(**kwargs)
 
     monkeypatch.setattr(runtime, "steer_active_turn", pause)
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=3) as pool:
         steering = pool.submit(request, f"/api/chat/sessions/{sid}/queue/{queued}/steer",
             {"target_turn_id": active, "client_ingress_id": "concurrent"})
         assert entered.wait(5)
         consumer = pool.submit(store.claim_next_queued_turn, sid)
-        assert not consumer.done()
+        release = pool.submit(store.release_active_turn, sid, "stale-turn")
+        assert not consumer.done() and not release.done()
         proceed.set()
         assert steering.result(timeout=10)[0] == 200
         assert consumer.result(timeout=10) is None
+        assert release.result(timeout=10) is False
     runtime.wait_for_turn(session_id=sid, turn_id=active, timeout_sec=10)
     assert store.load_turn(sid, queued)["status"] == "completed"
     starts = [json.loads(line) for line in capture.read_text().splitlines() if json.loads(line)["method"] == "turn/start"]
@@ -721,6 +1050,10 @@ def test_browser_queue_preserves_active_turn_then_delivers_fifo_once(ordinary): 
     assert replay["turn_id"] == queued["turn_id"] and not replay["created"]
     third = request(path, {"message": "Check the third source.", "client_turn_id": "third", "delivery": "queue"})[1]
     assert third["status"] == "queued"
+    assert [row["text"] for row in store.messages(sid) if row["role"] == "user"] == ["wait for steer"]
+    assert [row["turn_id"] for row in request(f"/api/chat/sessions/{sid}/queue")[1]["turns"]] == [
+        queued["turn_id"], third["turn_id"],
+    ]
     # Release only the synthetic first worker, then observe the real FIFO owner.
     runtime.steer_active_turn(session_id=sid, expected_turn_id=first["turn_id"],
                               client_ingress_id="release-fixture", message="Complete this check.")
@@ -734,7 +1067,16 @@ def test_browser_queue_preserves_active_turn_then_delivers_fifo_once(ordinary): 
     assert starts[1]["params"]["input"][0]["text"].endswith(body["message"] + CHAT_RESPONSE_EXAMPLE_SUFFIX)
     assert starts[2]["params"]["input"][0]["text"].endswith("Check the third source." + CHAT_RESPONSE_EXAMPLE_SUFFIX)
     assert [row["text"] for row in store.messages(sid) if row["role"] == "user"] == [
-        "wait for steer", body["message"], "Check the third source.", "Complete this check.",
+        "wait for steer", "Complete this check.", body["message"], "Check the third source.",
+    ]
+    assert [(row["role"], row["turn_id"]) for row in store.messages(sid)] == [
+        ("user", first["turn_id"]),
+        ("user", first["turn_id"]),
+        ("agent", first["turn_id"]),
+        ("user", queued["turn_id"]),
+        ("agent", queued["turn_id"]),
+        ("user", third["turn_id"]),
+        ("agent", third["turn_id"]),
     ]
     assert len(store.list_sessions()) == 1
 

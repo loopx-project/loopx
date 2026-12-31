@@ -14,17 +14,17 @@ from ..control_plane.agents.delivery_workspace import (
     qualify_delivery_workspace_isolation,
 )
 from ..control_plane.coordination.local_authority import local_authority_is_promoted
-from ..control_plane.goals.goal_frontier import latest_agent_vision_from_runs
 from ..control_plane.goals.vision_checkpoint import (
     build_vision_checkpoint,
     prepare_vision_refresh,
+    vision_writeback_history,
 )
 from ..control_plane.quota.blocked_retry import require_blocked_retry_wait
 from ..control_plane.quota.settlement import QuotaSettlementReadback, SettlementIdentity
 from ..control_plane.quota.settlement_workspace_causality import (
     uses_registered_verification_workspace,
 )
-from ..control_plane.runtime.time import chronology_key, now_local_iso
+from ..control_plane.runtime.time import now_local_iso
 from ..control_plane.todos.active_state_todo_parser import parse_active_state_todos
 from ..control_plane.todos.completion_validation_accountability import (
     require_accountable_completion_validation,
@@ -119,23 +119,9 @@ def qualify_vision_replan_and_completion(
             runtime_root / "goals" / goal_id / "runs" / "index.jsonl",
             include_artifact_status=False,
         ).records
-        newest_first_runs = [
-            dict(run)
-            for _, run in sorted(
-                enumerate(existing_runs),
-                key=lambda item: (
-                    *chronology_key(item[1].get("generated_at")),
-                    item[0],
-                ),
-                reverse=True,
-            )
-        ]
-        raw_existing_vision: object = latest_agent_vision_from_runs(
-            newest_first_runs,
-            goal_id=goal_id,
-            agent_id=normalized_agent_id,
+        newest_first_runs, existing_agent_vision = vision_writeback_history(
+            existing_runs, goal_id=goal_id, agent_id=normalized_agent_id, goal_ref=goal_ref,
         )
-        existing_agent_vision = _dict_or_none(raw_existing_vision)
     effective_replan_goal = resolve_todo_replan_cadence_goal(
         goal_context.registry_goal or {"id": goal_id},
         runtime_root,
@@ -220,6 +206,7 @@ def qualify_vision_replan_and_completion(
             goal_id=read_goal_id,
             agent_id=read_agent_id,
             review_pages=explore_review.get("result_pages"),
+            review_admitted_at=settlement_readback.admission_recorded_at if settlement_readback else None,
             preferred_yardstick_todo_id=settlement_identity.todo_id if settlement_identity else None,
         )
 

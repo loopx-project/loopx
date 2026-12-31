@@ -21,6 +21,8 @@ export interface HostTurnThread {
 
 export interface HostTurnObservation {
   observedAt: string;
+  /** All bindings were observed, even if a retained binding has an unknown Turn state. */
+  bindingsComplete?: boolean;
   complete: boolean;
   threads: HostTurnThread[];
 }
@@ -372,10 +374,12 @@ export function parseHostTurns(activityRaw: unknown): HostTurnObservation | null
       ...('last_turn_ended_at' in row && { lastTurnEndedAt: timestamp(row.last_turn_ended_at) }),
     });
   }
+  const bindingsComplete = activity.completeness === 'complete' && threads.length === activity.threads.length;
   return {
     observedAt: activity.observed_at,
     threads,
-    complete: activity.completeness === 'complete' && threads.length === activity.threads.length && threads.every(row => row.state !== 'unknown'),
+    bindingsComplete,
+    complete: bindingsComplete && threads.every(row => row.state !== 'unknown'),
   };
 }
 
@@ -548,10 +552,21 @@ export async function fetchLoopxStatus(options: {
     if (error instanceof TypeError) throw new LoopxStatusError('unavailable', error.message, true);
     throw error;
   };
-  const response = await fetch(options.url ?? loopxApiPath('/api/loopx/status.json', options.hostId), {
+  const directoryUrl = options.url ?? loopxApiPath('/api/loopx/status.json', options.hostId);
+  const readDirectory = () => fetch(directoryUrl, {
     headers: options.directoryRead ? { ...headers, 'X-LoopX-Directory-Read': options.directoryRead } : headers,
     signal: options.signal, priority: 'low',
-  }).catch(readFailed);
+  });
+  // A hub restart can drop a live directory GET before it has headers.
+  // Reconnect once to the same local endpoint. Never replay a write,
+  // an HTTP refusal, a user cancellation or a request for a different host.
+  const response = await readDirectory().catch(error => {
+    options.signal?.throwIfAborted();
+    if (error instanceof TypeError && options.directoryRead && directoryUrl === '/api/loopx/status.json' && !options.url) {
+      return readDirectory().catch(readFailed);
+    }
+    return readFailed(error);
+  });
   if (response.status === 404) throw new LoopxStatusError('not-connected', 'the LoopX core is not proxied');
   if (response.status === 401) throw new LoopxStatusError('unavailable', 'the LoopX core rejected the token');
   if (response.status === 502) {

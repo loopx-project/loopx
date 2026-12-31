@@ -22,13 +22,14 @@ from .control_plane.quota.heartbeat_recommendation import (
     HEARTBEAT_POST_HANDOFF_RUN_COMPACT_FIELDS as POST_HANDOFF_RUN_COMPACT_FIELDS,
 )
 from .control_plane.quota.ledger_readback import (
+    _resolve_runs_dir,
     QUOTA_EVENT_UNREADABLE_EVENT_INVALID,
     QUOTA_EVENT_UNREADABLE_REASONS,
     QUOTA_SLOT_SPENT_CLASSIFICATION,
     QUOTA_SLOT_VOIDED_CLASSIFICATION,
     net_quota_slot_spend,
     quota_slot_contribution,  # noqa: F401
-    quota_slot_observation,
+    quota_slot_observation, note_unparseable_quota_stamp as _note_unparseable_quota_stamp,
 )
 from .control_plane.quota.monitor_poll import (
     build_quota_monitor_poll_event as build_quota_monitor_poll_event,
@@ -64,7 +65,7 @@ from .control_plane.quota.states import AutomaticTurnPauseCause, QUOTA_STATE_ORD
 from .control_plane.runtime.time import now_utc_iso, parse_timestamp as _parse_timestamp
 from .control_plane.scheduler.execution_context import SchedulerExecutionContextResolution
 from .control_plane.scheduler.state import CODEX_APP_SURFACE
-from .control_plane.status.diagnose_projection import _is_synthetic_contract_item
+from .control_plane.status.diagnose_projection import _synthetic_contract_mask
 from .control_plane.todos.contract import normalize_todo_claimed_by, normalize_todo_id
 from .control_plane.todos.todo_semantics import (
     todo_projection_sort_key as _todo_projection_sort_key,  # noqa: F401
@@ -389,6 +390,7 @@ def goal_quota_with_spend_ledger(
     contributions: list[tuple[str, str, int]] = []
     spend_event_count = void_event_count = unreadable_event_count = 0
     unreadable_reasons: set[str] = set()
+    resolved_runs_dir = _resolve_runs_dir(runs_dir) if runs_dir is not None else None
 
     for run in runs:
         if not isinstance(run, dict) or str(run.get("goal_id") or goal_id) != goal_id:
@@ -405,9 +407,15 @@ def goal_quota_with_spend_ledger(
         elif run_goal_ref is not None:
             continue
         generated_at = _parse_timestamp(run.get("generated_at"))
-        if generated_at is None or generated_at < window_start or generated_at > current_time:
+        unreadable_event_count += _note_unparseable_quota_stamp(run, generated_at, unreadable_reasons, runs_dir=runs_dir, goal_id=goal_id)
+        if generated_at is None or generated_at < window_start:
             continue
-        contribution, unreadable_reason = quota_slot_observation(run, runs_dir=runs_dir, goal_id=goal_id)
+        contribution, unreadable_reason = quota_slot_observation(
+            run,
+            runs_dir=runs_dir,
+            goal_id=goal_id,
+            runs_real=resolved_runs_dir,
+        )
         if unreadable_reason is not None:
             # The index row claims a spend or a void that cannot be read back.
             # Counting it as no spend would silently hand the Goal fresh quota,
@@ -464,19 +472,19 @@ def quota_status(
     status: object = None,
 ) -> dict[str, object]:
     payload = goal_quota_config(goal)
+    raw_quota = _as_dict(goal.get("quota")) if goal else {}
     compute = _number(payload.get("compute"), default=DEFAULT_COMPUTE_QUOTA)
     spent_slots = _int_number(payload.get("spent_slots"), default=0)
     allowed_slots = _int_number(payload.get("allowed_slots"), default=0)
     unreadable_count = _int_number(payload.get("unreadable_event_count"), default=0)
-
     if goal_is_stopped(goal):
         state = "paused"
         reason = "goal is stopped by owner; automatic agent turns are paused"
-        # Stopping is an owner lifecycle decision.
-        # Project zero *effective* allocation while retaining the configured
-        # values so an explicit Goal resume restores the prior quota policy.
+        # Retain configured values even when re-projecting an already-stopped Goal row.
+        cfg_compute = _clamp_compute(_number(raw_quota.get("configured_compute"), default=compute)) if "configured_compute" in raw_quota else compute
+        cfg_slots = max(0, _int_number(raw_quota.get("configured_allowed_slots"), default=allowed_slots)) if "configured_allowed_slots" in raw_quota else allowed_slots
         payload.update(
-            configured_compute=compute, configured_allowed_slots=allowed_slots,
+            configured_compute=cfg_compute, configured_allowed_slots=cfg_slots,
             compute=0.0, allowed_slots=0, blocked_action_scope="automatic_agent_turns",
             goal_activation_state="stopped", pause_cause=AutomaticTurnPauseCause.GOAL_STOPPED.value,
         )
@@ -665,10 +673,10 @@ def build_quota_plan(
 ) -> dict[str, object]:
     queue_items = _dict_items(_as_dict(status_payload.get("attention_queue")).get("items"))
     queue_by_goal: dict[str, dict[str, object]] = {}
-    for queue_item in queue_items:
+    for queue_item, synthetic in zip(queue_items, _synthetic_contract_mask(queue_items), strict=True):
         item_goal_id = str(queue_item.get("goal_id") or "")
         # The synthetic alert stays in health_items, outside the registered Goal namespace.
-        if not item_goal_id or _is_synthetic_contract_item(queue_item):
+        if not item_goal_id or synthetic:
             continue
         existing = queue_by_goal.get(item_goal_id)
         if existing is not None and _is_health_blocker_attention(existing) and not _is_health_blocker_attention(queue_item):
@@ -813,13 +821,14 @@ def build_quota_should_run(
     available_capabilities: object = None,
     include_scheduler_detail: bool = False,
     include_agent_todo_detail: bool = False,
+    automatic_todo_ids: tuple[str, ...] = (),
     codex_app_current_rrule: object = None,
     codex_app_automation_id: object = None,
     scheduler_execution_context: Mapping[str, object] | SchedulerExecutionContextResolution | None = None,
     operator_inbox_urgency_projector: Callable[..., dict[str, object]] | None = None,
     receipt_bound_todo_id: str | None = None,
     requested_action_todo_id: str | None = None,
-    requires_separate_replan: bool = False,
+    native_validation_scope: str | None = None,
     retained_action_selection_todo_id: str | None = None,
     receipt_bound_monitor_phase: ReceiptBoundMonitorPhase | None = None,
     receipt_bound_replay_phase: ReceiptBoundReplayPhase | None = None,
@@ -845,28 +854,26 @@ def build_quota_should_run(
 ) -> dict[str, object]:
     from .control_plane.quota.should_run import build_quota_should_run as _build_quota_should_run
 
-    # Inline reentry can retain an explicit choice before creating a receipt.
-    # This only orders the agent's eligible cards within the existing read cap.
-    preferred_yardstick_todo_id = (
-        receipt_bound_todo_id or requested_action_todo_id or retained_action_selection_todo_id
-    )
-
     def read_explore_context(read_goal_id: str, read_agent_id: str | None) -> dict[str, object] | None:
         from .capabilities.explore.turn_context import read_replan_explore_context
 
         return read_replan_explore_context(
             source_status=status_payload, goal_id=read_goal_id, agent_id=read_agent_id,
-            preferred_yardstick_todo_id=preferred_yardstick_todo_id,
+            # A retained choice can order Explore cards before receipt creation.
+            preferred_yardstick_todo_id=(
+                receipt_bound_todo_id or requested_action_todo_id or retained_action_selection_todo_id
+            ),
         )
 
     return _build_quota_should_run(
         status_payload, goal_id=goal_id, agent_id=agent_id,
         available_capabilities=available_capabilities, include_scheduler_detail=include_scheduler_detail,
+        automatic_todo_ids=automatic_todo_ids,
         include_agent_todo_detail=include_agent_todo_detail, codex_app_current_rrule=codex_app_current_rrule,
         codex_app_automation_id=codex_app_automation_id, scheduler_execution_context=scheduler_execution_context,
         operator_inbox_urgency_projector=operator_inbox_urgency_projector,
         receipt_bound_todo_id=receipt_bound_todo_id, requested_action_todo_id=requested_action_todo_id,
-        requires_separate_replan=requires_separate_replan,
+        native_validation_scope=native_validation_scope,
         retained_action_selection_todo_id=retained_action_selection_todo_id,
         receipt_bound_monitor_phase=receipt_bound_monitor_phase,
         receipt_bound_replay_phase=receipt_bound_replay_phase,
@@ -889,22 +896,6 @@ def build_quota_should_run(
     )
 
 
-def _quota_spend_index_basis(status_payload: Mapping[str, object], *, goal_id: str) -> tuple[bool, str | None]:
-    run_history = status_payload.get("run_history")
-    if not isinstance(run_history, Mapping) or not isinstance((goals := run_history.get("goals")), list):
-        return False, None
-    for goal in goals:
-        if not isinstance(goal, Mapping) or str(goal.get("id") or "") != goal_id:
-            continue
-        if "index_digest" not in goal:
-            return False, None
-        digest = goal.get("index_digest")
-        if digest is not None and not isinstance(digest, str):
-            raise ValueError("quota status index digest must be a string or null")
-        return True, digest
-    return False, None
-
-
 def build_quota_slot_preview(
     status_payload: dict[str, object],
     *,
@@ -923,10 +914,20 @@ def build_quota_slot_preview(
     registry_path: Path | None = None,
     goal_ref: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
-    from .control_plane.quota.slot_accounting import build_quota_slot_preview_for_decision
+    from .control_plane.quota import slot_accounting, spend_commit
 
     safe_goal_id = _validate_goal_id_path_segment(str(goal_id or ""))
-    basis_available, expected_index_digest = _quota_spend_index_basis(status_payload, goal_id=safe_goal_id)
+    legacy = registry_path is not None and goal_ref is None
+    epochs, basis = spend_commit.quota_spend_index_basis(
+        status_payload, goal_id=safe_goal_id, legacy=legacy,
+    )
+    registry = None
+    if legacy:
+        from .control_plane.goals.activation_service import registry_lifetime_facts
+        from .control_plane.projects.registry_codec import load_project_registry, require_runtime_compatible_project_registry
+
+        registry = load_project_registry(registry_path)
+        require_runtime_compatible_project_registry(registry, operation="quota slot preview")
 
     def _decision(payload: dict[str, object]) -> dict[str, object]:
         return build_quota_should_run(
@@ -936,15 +937,21 @@ def build_quota_slot_preview(
             operator_inbox_urgency_projector=operator_inbox_urgency_projector,
         )
 
-    preview: dict[str, object] = build_quota_slot_preview_for_decision(
+    preview: dict[str, object] = slot_accounting.build_quota_slot_preview_for_decision(
         status_payload, goal_id=safe_goal_id, slots=slots, agent_id=agent_id,
         workspace_path=workspace_path, before=_decision(status_payload), after_decision=_decision,
         quota_status_builder=quota_status, self_repair_spend_actions=SELF_REPAIR_SPEND_ACTIONS,
         todo_id=todo_id, replan_obligation_id=replan_obligation_id, turn_instance_id=turn_instance_id,
         source=source, registry_path=registry_path, goal_ref=goal_ref,
     )
-    if preview.get("ok") and basis_available:
-        preview["expected_index_digest"] = expected_index_digest
+    if preview.get("ok") and epochs is not None:
+        preview.update(basis)
+        if registry is not None and registry_path is not None:
+            if "expected_goal_lifetime" not in preview:
+                preview["expected_goal_lifetime"] = registry_lifetime_facts(registry, safe_goal_id, registry_path)
+            # Only the original observation can supply the membership epoch.
+            if (agent := spend_commit.spend_preview_agent(preview)) and (epoch := epochs.get(agent)):
+                preview["expected_agent_generation"] = epoch
     return preview if not effect_ref else {**preview, "effect_ref": str(effect_ref).strip()}
 
 
@@ -1215,33 +1222,21 @@ def _spend_slot_reply(
         )
     if settlement_result is not None:
         payload["settlement_result"] = settlement_result_payload(settlement_result)
+        if not ok and settlement_result.failure is not None:
+            payload["reason"] = settlement_result.failure.reason
     if goal_ref is not None:
         payload["goal_ref"] = dict(goal_ref)
     return payload
 
 
-def _settlement_identity_failure(
-    result: SettlementResult[SettlementIdentity],
-    *,
-    execute: bool,
-    goal_id: str,
-    fallback_reason: str,
-) -> dict[str, object] | None:
-    if result.failure is None and result.value is not None:
-        return None
-    return _spend_slot_reply(
-        ok=False, execute=execute, goal_id=goal_id, settlement_result=result,
-        reason=result.failure.reason if result.failure is not None else fallback_reason,
-    )
-
-
 def spend_quota_slot(
     status_payload: dict[str, object],
     *,
+    _publication_binding: object | None = None,
     goal_id: str,
     slots: int = 1,
     execute: bool = False,
-    source: str = DEFAULT_SLOT_SPEND_SOURCE,
+    source: str | None = None,
     agent_id: str | None = None,
     workspace_path: Path | None = None,
     available_capabilities: object = None,
@@ -1254,40 +1249,41 @@ def spend_quota_slot(
     registry_path: Path | None = None,
     goal_ref: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
-    from .control_plane.quota.slot_accounting import record_quota_slot_spend_from_preview
-    from .control_plane.quota.spend_commit import replay_quota_spend_by_effect_ref
+    from .control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
+    from .control_plane.goals import turn_publication
+    from .control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
+    from .control_plane.quota import slot_accounting, spend_commit
     from .control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
+    from .rollout_event_log import confirm_rollout_replay
 
+    turn_publication.require_publication_binding(_publication_binding)
     safe_goal_id = _validate_goal_id_path_segment(str(goal_id or ""))
     normalized_effect_ref = str(effect_ref or "").strip()
     raw_runtime_root = status_payload.get("runtime_root")
     runtime_root = Path(str(raw_runtime_root)).expanduser() if raw_runtime_root else None
     if effect_ref is not None and not normalized_effect_ref:
-        return _spend_slot_reply(
-            ok=False, execute=execute, goal_id=safe_goal_id,
-            reason="effect_ref must be a non-empty string when provided",
-        )
+        return _spend_slot_reply(ok=False, execute=execute, goal_id=safe_goal_id,
+                                 reason="effect_ref must be a non-empty string when provided")
     if normalized_effect_ref and not turn_instance_id:
         if runtime_root is None:
             return _spend_slot_reply(
                 ok=False, execute=execute, goal_id=safe_goal_id, effect_ref=normalized_effect_ref,
                 reason="effect-bound quota spend requires runtime_root",
             )
-        replay = replay_quota_spend_by_effect_ref(
+        replay = spend_commit.replay_quota_spend_by_effect_ref(
             runtime_root, goal_id=safe_goal_id, effect_ref=normalized_effect_ref,
             agent_id=agent_id, read_only=not execute, registry_path=registry_path, goal_ref=goal_ref,
+            spend_request={"slots": slots, "source": source, "todo_id": todo_id,
+                           "replan_obligation_id": replan_obligation_id},
         )
         if replay.get("replay_found"):
-            if not replay.get("ok"):
-                return _spend_slot_reply(
-                    ok=False, execute=execute, goal_id=safe_goal_id, effect_ref=normalized_effect_ref,
-                    reason="effect_ref replay requires the same valid agent identity",
-                )
+            accepted = replay.get("ok") is True
             return _spend_slot_reply(
-                ok=True, execute=execute, goal_id=safe_goal_id, goal_ref=goal_ref,
-                idempotent_replay=True, agent_id=replay.get("agent_id"),
-                effect_ref=normalized_effect_ref, reason="quota spend replayed for the same provider effect",
+                ok=accepted, execute=execute, goal_id=safe_goal_id, effect_ref=normalized_effect_ref,
+                reason=str(replay["reason"]), goal_ref=goal_ref if accepted else None,
+                **({"idempotent_replay": True, "agent_id": replay.get("agent_id")} if accepted else {}),
             )
+    source = DEFAULT_SLOT_SPEND_SOURCE if source is None else source
     if turn_instance_id and source not in TURN_SCOPED_SLOT_SPEND_SOURCES:
         return _spend_slot_reply(
             ok=False, execute=execute, goal_id=safe_goal_id,
@@ -1296,53 +1292,43 @@ def spend_quota_slot(
     recover_unbound_visible_goal = (
         source == VISIBLE_GOAL_SLOT_SPEND_SOURCE and not todo_id and not replan_obligation_id
     )
+    infer_turn = not turn_instance_id and (
+        source == DEFAULT_SLOT_SPEND_SOURCE or recover_unbound_visible_goal
+    )
+    identity = None
     settlement_readback = None
     spend_request: dict[str, object] = {"slots": slots, "source": source}
-    if (
-        not turn_instance_id
-        and runtime_root is not None
-        and (source == DEFAULT_SLOT_SPEND_SOURCE or recover_unbound_visible_goal)
-    ):
+    if runtime_root is not None and (turn_instance_id or infer_turn):
         settlement_readback = read_quota_spend_precheck(
             runtime_root, goal_id=safe_goal_id, agent_id=agent_id, todo_id=todo_id,
-            turn_instance_id=None, infer_turn_instance_id=True,
-            allow_unbound_binding=recover_unbound_visible_goal,
-            registry_path=registry_path, goal_ref=goal_ref, spend_request=spend_request,
+            turn_instance_id=None if infer_turn else turn_instance_id,
+            replan_obligation_id=None if infer_turn else replan_obligation_id,
+            infer_turn_instance_id=infer_turn,
+            allow_unbound_binding=infer_turn and recover_unbound_visible_goal,
+            registry_path=registry_path, goal_ref=goal_ref, spend_request={**spend_request, "execute": execute},
         )
-        inferred_result = settlement_readback.identity if settlement_readback is not None else None
-        if inferred_result is not None:
-            if failure_reply := _settlement_identity_failure(
-                inferred_result, execute=execute, goal_id=safe_goal_id,
-                fallback_reason="persisted heartbeat settlement has no identity",
-            ):
-                return failure_reply
-            identity = inferred_result.value
-            assert identity is not None
+        if not infer_turn and settlement_readback is None:
+            raise RuntimeError("exact settlement readback unexpectedly returned not-found")
+    if settlement_readback is not None:
+        result = settlement_readback.identity
+        identity = result.value
+        if result.failure is not None or identity is None:
+            missing = ("persisted heartbeat settlement has no identity" if infer_turn
+                       else "turn-scoped spend has no settlement identity")
+            return _spend_slot_reply(
+                ok=False, execute=execute, goal_id=safe_goal_id, settlement_result=result,
+                reason=missing,
+            )
+        if infer_turn:
             turn_instance_id = identity.turn_instance_id
             if recover_unbound_visible_goal:
                 todo_id = identity.todo_id
                 replan_obligation_id = identity.replan_obligation_id
-    if turn_instance_id and runtime_root is not None:
-        if settlement_readback is None:
-            settlement_readback = read_quota_spend_precheck(
-                runtime_root, goal_id=safe_goal_id, agent_id=agent_id, todo_id=todo_id,
-                turn_instance_id=turn_instance_id, replan_obligation_id=replan_obligation_id,
-                registry_path=registry_path, goal_ref=goal_ref, spend_request=spend_request,
-            )
-        if settlement_readback is None:
-            raise RuntimeError("exact settlement readback unexpectedly returned not-found")
-        if failure_reply := _settlement_identity_failure(
-            settlement_readback.identity, execute=execute, goal_id=safe_goal_id,
-            fallback_reason="turn-scoped spend has no settlement identity",
-        ):
-            return failure_reply
-        identity = settlement_readback.identity.value
-        assert identity is not None
         if (refusal := settlement_readback.spend_request_rejection) is not None:
             return _spend_slot_reply(
                 ok=False, execute=execute, goal_id=safe_goal_id,
                 settlement_identity=identity.as_dict(), settlement_result=refusal,
-                reason=refusal.failure.reason if refusal.failure else "invalid original Turn spend",
+                reason="invalid original Turn spend",
             )
         spent_result = settlement_readback.settlement
         if spent_result.failure is None:
@@ -1350,6 +1336,12 @@ def spend_quota_slot(
             no_spend = progress.get("no_spend") is True or (
                 progress.get("closeout_kind") == "capability_duty_retired_no_spend"
             )
+            if execute and not no_spend and not confirm_rollout_replay(runtime_root, safe_goal_id):
+                return _spend_slot_reply(
+                    ok=False, execute=execute, goal_id=safe_goal_id, goal_ref=goal_ref,
+                    identity=identity, receipt_repair_required=True,
+                    reason="quota receipt sync failed; retry the same Turn settlement",
+                )
             return _spend_slot_reply(
                 ok=True, execute=execute, goal_id=safe_goal_id, goal_ref=goal_ref,
                 identity=identity, settlement_result=spent_result, idempotent_replay=True,
@@ -1358,7 +1350,7 @@ def spend_quota_slot(
                     if no_spend
                     else "quota spend receipt replayed for the same settlement identity"
                 ),
-                **({"settlement_progress": settlement_readback.progress} if no_spend else {}),
+                settlement_progress=settlement_readback.progress,
             )
         if settlement_readback.spend_run_present:
             # The precheck verified these terms against the retained debit.
@@ -1369,8 +1361,10 @@ def spend_quota_slot(
                 receipt_repair_required=bool(execute), **spend_request,
                 reason="quota spend run exists; repair its missing settlement receipt",
             )
-    identity = settlement_readback.identity.value if settlement_readback else None
     try:
+        admission = None
+        if execute and identity is not None:
+            admission = turn_publication.standalone_spend_admission(registry_path, safe_goal_id, agent_id, goal_ref)
         preview = build_quota_slot_preview(
             status_payload, goal_id=safe_goal_id, slots=slots, agent_id=agent_id,
             workspace_path=workspace_path, available_capabilities=available_capabilities,
@@ -1392,28 +1386,35 @@ def spend_quota_slot(
         if normalized_effect_ref:
             reply["effect_ref"] = normalized_effect_ref
         return reply
-    from .control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
-    from .control_plane.quota.spend_commit import (
-        verify_committed_quota_spend_from_preview,
-    )
-
+    # A different writer can leave a visible writeback before syncing it.
+    # Confirm the matched Turn log before publishing a new debit.
+    if execute and preview.get("ok") and preview.get("settlement_identity") is not None:
+        if runtime_root is None or not confirm_rollout_replay(runtime_root, safe_goal_id):
+            return _spend_slot_reply(
+                ok=False, execute=execute, goal_id=safe_goal_id, goal_ref=goal_ref,
+                identity=identity, receipt_repair_required=True,
+                reason="writeback receipt sync failed; retry the same Turn settlement",
+            )
     try:
-        return record_quota_slot_spend_from_preview(
-            preview, status_payload, goal_id=safe_goal_id, execute=execute,
-            source=source, registry_path=registry_path, goal_ref=goal_ref,
-            settlement_identity=identity,
+        with turn_publication.turn_publication_scope(admission, recovering=False, revalidate_spend=True):
+            return slot_accounting.record_quota_slot_spend_from_preview(
+                preview, status_payload, goal_id=safe_goal_id, execute=execute,
+                source=source, registry_path=registry_path, goal_ref=goal_ref, settlement_identity=identity,
+            )
+    except FirstPartyHostRuntimeRejected as error:
+        if _publication_binding is not None:
+            raise  # The Turn executor owns its original admission failure.
+        return _spend_slot_reply(
+            ok=False, execute=execute, goal_id=safe_goal_id, identity=identity,
+            reason=str(error), error_code=error.code,
         )
     except EffectRuntimeResponseAmbiguous as ambiguous:
         if not execute:
             raise
         try:
-            recovered = verify_committed_quota_spend_from_preview(
-                preview,
-                status_payload,
-                goal_id=safe_goal_id,
-                source=source,
-                registry_path=registry_path,
-                goal_ref=goal_ref,
+            recovered = spend_commit.verify_committed_quota_spend_from_preview(
+                preview, status_payload, goal_id=safe_goal_id,
+                source=source, registry_path=registry_path, goal_ref=goal_ref,
             )
         except ValueError:
             raise

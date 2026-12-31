@@ -90,6 +90,17 @@ test("receiver advice keeps assessment, linked work and return distinct", () => 
     assert.equal(project({ recorded_decision: decision, kind: "awaiting_conclusion" })[0].step, "return_answer");
   }
   assert.equal(project({ evidence_unavailable: true })[0].step, "recover_evidence");
+  const handoff = {kind: "awaiting_conclusion", recorded_decision: "adopt",
+    linked_todos: [{todo_id: "todo_delivery", status: "open", handoff_confirmed: true}]};
+  for (const source of [{}, {source_kind: "peer"}]) {
+    for (const status of ["changed", "unavailable", "outside_workspace", "unknown"]) {
+      const blocked = project({...handoff, ...source, input_statuses: [status]})[0];
+      assert.equal(blocked.step, "recover_evidence");
+      assert.equal(blocked.answer_owed, true);
+    }
+    assert.equal(project({...handoff, ...source, input_statuses: ["available", "too_large"]})[0].step, "review_request_work");
+  }
+  assert.equal(project({...handoff, input_statuses: null})[0].step, "recover_evidence");
   const evidence = "sha256:" + "a".repeat(64);
   assert.deepEqual(project({ evidence_refs: [evidence] })[0].evidence_refs, [evidence]);
   assert.throws(() => project({ evidence_refs: ["/private/report"] }), /opaque SHA256/);
@@ -153,9 +164,16 @@ for (const late of [false, true]) test(
   assert.equal(inspect().kind, "settled");
   assert.equal(inspect().remaining_work, undefined);
   assert.deepEqual((results[0].value as JsonObject).remaining_work, remaining_work);
-  change("revise", {operation_id: "correct-3", brief: {...brief, purpose: "Check the new export"}, reason: "New requirement"});
+  change("revise", {operation_id: "correct-3", brief: {...brief, purpose: "Check the new export", repository_delivery: "example/widget"}, reason: "New requirement"});
   assert.equal(inspect().kind, "pending");
   assert.equal(inspect().remaining_work, undefined);
+  const third = requestControlView(entry, legacy);
+  change("assess", {operation_id: "adopt-3", revision: third.revision, revision_digest: third.revision_digest,
+    decision: "adopt", reason: "Submit the new version"}, "receiver");
+  publish("local-only", null, 3);
+  publish("older-verified", null, 2);
+  assert.equal(inspect().kind, "awaiting_conclusion");
+  assert.match(String((inspect().remaining_work as JsonObject).summary), /PR/);
   change("cancel", {operation_id: "cancel-3", reason: "Stop only this request"});
   assert.equal(inspect().kind, "settled");
 });

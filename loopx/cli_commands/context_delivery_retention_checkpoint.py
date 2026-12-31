@@ -1,8 +1,9 @@
 """Atomic checkpoint persistence for resumable context-delivery reference scans."""
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from itertools import chain
 import json
 import os
 from pathlib import Path
@@ -812,7 +813,7 @@ def _scan_surviving_reader_file(
 
 
 def _scan_surviving_sibling_tree_for_needles(
-    surviving_paths: Sequence[Path], *, pending_needles: tuple[bytes, ...],
+    surviving_paths: Iterable[Path], *, pending_needles: tuple[bytes, ...],
     uid: int | None, budget_remaining: int, read_json: _JsonObjectReader | None = None,
 ) -> tuple[bool, set[bytes], int]:
     """Stream regular files under surviving directories for candidate names and SHA-256 digests."""
@@ -824,7 +825,7 @@ def _scan_surviving_sibling_tree_for_needles(
         _scan_file_for_needle_matches,
     )
 
-    if not pending_needles or not surviving_paths:
+    if not pending_needles:
         return True, set(), 0
     if budget_remaining < 0:
         return False, set(), 0
@@ -901,7 +902,7 @@ def _scan_surviving_sibling_tree_for_needles(
 def _run_unified_cross_dir_closure(
     cand_by_key: Mapping[str, _CandidateDirectory],
     *,
-    surviving_roots: Sequence[Path],
+    surviving_roots: Iterable[Path],
     active_digests: set[str],
     uid: int | None,
     ref_scan_remaining: int,
@@ -943,13 +944,18 @@ def _run_unified_cross_dir_closure(
 
     ref_used = 0
     scanned_roots: set[Path] = set()
-    pending_roots: list[Path] = [*surviving_roots, *_propagate()]
-    while pending_roots:
-        batch = [p for p in pending_roots if p not in scanned_roots]
-        scanned_roots.update(batch)
-        pending_roots = []
+
+    def unseen(paths: Iterable[Path]) -> Iterable[Path]:
+        for path in paths:
+            if path not in scanned_roots:
+                scanned_roots.add(path)
+                yield path
+
+    batch: Iterable[Path] = chain(surviving_roots, _propagate())
+    while True:
+        pending_roots: list[Path] = []
         unprot_cands = [cand for ckey, cand in cand_by_key.items() if ckey not in protected_keys]
-        if not unprot_cands or not batch:
+        if not unprot_cands:
             break
         name_bytes_map = {cand.name.encode("utf-8"): cand.name for cand in unprot_cands}
         dig_bytes_map = {
@@ -959,7 +965,7 @@ def _run_unified_cross_dir_closure(
         }
         needles = tuple(sorted(set(name_bytes_map) | set(dig_bytes_map)))
         scan_ok, matched_raw, scan_bytes = _scan_surviving_sibling_tree_for_needles(
-            batch, pending_needles=needles, uid=uid,
+            unseen(batch), pending_needles=needles, uid=uid,
             budget_remaining=ref_scan_remaining - ref_used, read_json=read_json,
         )
         ref_used += scan_bytes
@@ -978,4 +984,7 @@ def _run_unified_cross_dir_closure(
                         protected_keys.add(tkey)
                         pending_roots.append(cand_by_key[tkey].path)
         pending_roots.extend(_propagate())
+        if not pending_roots:
+            break
+        batch = pending_roots
     return True, protected_keys, ref_used

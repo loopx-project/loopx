@@ -142,7 +142,7 @@ def _read_journal(path: Path, goal_id: str) -> dict[str, Any] | None:
         raise ValueError("cadence blocker digest delivery reference is invalid")
     if retirement is not None and (publication is not None or completion is not None or digest_delivery is not None or not isinstance(retirement, dict)
             or set(retirement) != {"reason", "source_receipt_id", "retired_at"}
-            or retirement["reason"] not in {"owner_cancelled_failed_generation", "owner_cancelled_failed_task"}
+            or retirement["reason"] not in FAILED_CADENCE_WINDOW_RETIREMENT_REASONS
             or any(not isinstance(item, str) or not item for item in retirement.values())):
         raise ValueError("cadence journal retirement reference is invalid")
     return value
@@ -385,14 +385,25 @@ def record_cadence_task_completion(*, runtime_root: Path, goal_id: str,
         return proposed
 
 
+# One closed vocabulary for retired failed windows: the owner cancel routes,
+# plus the bounded settlement-recovery advance for a terminally wedged window
+# whose frozen generation can never publish (its Turn needs a model again).
+FAILED_CADENCE_WINDOW_RETIREMENT_REASONS = {
+    "owner_cancelled_failed_generation", "owner_cancelled_failed_task",
+    "recovery_retired_failed_generation",
+}
+
+
 def retire_failed_cadence_window(*, runtime_root: Path, goal_id: str,
                                 expected_window_id: str, source_receipt_id: str,
                                 reason: str = "owner_cancelled_failed_generation") -> dict[str, Any]:
     """Retain an explicitly cancelled known failure; never invent publication.
 
     The original execution owner must prove a terminal failed generation with
-    no generated report or delivery attempt before calling this transition.
-    This retires admission only.
+    no generated report or delivery attempt before calling this transition;
+    the bounded settlement-recovery advance may also retire one terminally
+    wedged window whose frozen generation can never publish. This retires
+    admission only.
     """
     path = cadence_journal_path(runtime_root, goal_id)
     with exclusive_file_lock(path, policy=LockAcquisitionPolicy.MUTATION,
@@ -406,7 +417,7 @@ def _retire_failed_cadence_window_locked(*, runtime_root: Path, goal_id: str,
                                        reason: str = "owner_cancelled_failed_generation") -> dict[str, Any]:
     """Reuse the transition while the settings owner holds the cadence lock."""
     if (not isinstance(source_receipt_id, str) or not source_receipt_id
-            or reason not in {"owner_cancelled_failed_generation", "owner_cancelled_failed_task"}):
+            or reason not in FAILED_CADENCE_WINDOW_RETIREMENT_REASONS):
         raise ValueError("failed cadence retirement requires its original receipt")
     current = read_cadence_journal(runtime_root=runtime_root, goal_id=goal_id)
     if not current or current["window"]["window_id"] != expected_window_id or current["publication"] is not None or current.get("task_completion") or current.get("blocker_digest_delivery"):

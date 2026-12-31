@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from copy import deepcopy
+from ..runtime.json_clone import clone_json_mapping
 from pathlib import Path
 
 from ...agent_registry import registered_agent_ids_from_registry
@@ -546,7 +546,7 @@ def record_quota_monitor_poll_for_decision(
                 goal_ref=goal_ref, source_admission=source_admission,
             )
 
-        after_status = deepcopy(_mapping(status_payload))
+        after_status = clone_json_mapping(_mapping(status_payload))
         if not (safe_todo_id or safe_target_key):
             return _native_result(request_for("commit")), after_status
 

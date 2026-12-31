@@ -5,7 +5,7 @@ import {
   EffectRuntimeRequestError,
 } from "../effect_runtime_errors.ts";
 import { requireJsonObject } from "../runtime_decode.ts";
-import { isSupportedNodeVersion } from "../runtime/node_version.ts";
+import { isSupportedNodeVersion, unsupportedNodeVersionMessage } from "../runtime/node_version.ts";
 import {
   evaluateSchedulerHeartbeatFollowup,
   renderSchedulerHeartbeatFollowupMarkdown,
@@ -346,7 +346,7 @@ async function main(): Promise<number> {
   try {
     if (!isSupportedNodeVersion(process.versions.node)) {
       throw new EffectRuntimeRequestError(
-        "native scheduler follow-up requires Node.js 24.21.0 or newer",
+        unsupportedNodeVersionMessage("native scheduler follow-up"),
         "node_unsupported",
       );
     }

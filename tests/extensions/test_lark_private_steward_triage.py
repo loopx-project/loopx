@@ -23,6 +23,13 @@ from loopx.extensions.lark.conversation_identity import identity_ref
 from loopx.extensions.lark.goal_topic_runtime import stream_lark_goal_topic_profile
 from loopx.extensions.lark.goal_topic_runtime_service import LarkGoalTopicRuntimeService
 from loopx.file_lock import try_exclusive_file_lock
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="lark-steward-triage-rt-"):
+        yield
 
 
 def fixture_card_provider(provider, transport, monkeypatch, *, opaque_callback_values=False):
@@ -557,12 +564,11 @@ def test_chat_callback_service_preserves_operation_owner_and_private_session(ste
 @pytest.mark.parametrize("authority_provider", ["file", "sqlite"])
 def test_triage_reads_declared_source_before_shared_runtime(steward, monkeypatch, authority_provider):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "control_plane"))
-    from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+    from canonical_authority_fixture import initialize_canonical_authority
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from loopx.control_plane.testing.canary_harness import write_fixture_registry
 
     store, runtime, provider, transport, binding, capture, workspace = steward
-    isolate_sqlite_runtime(workspace.parent, monkeypatch)
     shared_root = runtime.coordination_runtime_root
     source_root, source_registry = workspace / "source-runtime", workspace / "registry.json"
     state = workspace / "STATE.md"
@@ -663,12 +669,11 @@ def test_private_callback_recovers_without_restarting_messages(steward, monkeypa
     from loopx.extensions.lark.goal_channel_targets import read_goal_channel_targets
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "control_plane"))
-    from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+    from canonical_authority_fixture import initialize_canonical_authority
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from loopx.control_plane.testing.canary_harness import write_fixture_registry
 
     store, runtime, provider, transport, binding, capture, workspace = steward
-    isolate_sqlite_runtime(workspace.parent, monkeypatch)
     authority = runtime.coordination_runtime_root
     state = workspace / "STATE.md"
     state.write_text("# Synthetic Goal\n\n## User Todo\n\n## Agent Todo\n")

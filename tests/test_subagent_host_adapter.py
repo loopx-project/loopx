@@ -69,6 +69,7 @@ def test_host_child_context_adapter_exposes_only_supported_modes() -> None:
         "forked_snapshot",
     )
     assert supported_child_context_modes("claude-code") == ("fresh",)
+    assert supported_child_context_modes("agy-cli") == ("fresh",)
     assert supported_child_context_modes("generic-cli") == ()
     assert (
         project_child_context_adapter(
@@ -77,6 +78,44 @@ def test_host_child_context_adapter_exposes_only_supported_modes() -> None:
         )
         is None
     )
+    assert (
+        project_child_context_adapter(
+            host="agy-cli",
+            context_mode="forked_snapshot",
+        )
+        is None
+    )
+    assert (
+        project_child_context_adapter(
+            host="agy-cli",
+            context_mode="resume",
+        )
+        is None
+    )
+
+
+def test_agy_cli_child_context_adapter_maps_fresh_only() -> None:
+    adapter = project_child_context_adapter(
+        host="agy-cli",
+        context_mode="fresh",
+    )
+    assert adapter == {
+        "host": "agy-cli",
+        "native_operation": "invoke_subagent",
+        "arguments": {},
+        "requires_session": False,
+    }
+    assert adapter is not None
+    adapter["arguments"]["mutated"] = True
+    assert project_child_context_adapter(
+        host="agy-cli",
+        context_mode="fresh",
+    ) == {
+        "host": "agy-cli",
+        "native_operation": "invoke_subagent",
+        "arguments": {},
+        "requires_session": False,
+    }
 
 
 def test_child_context_adapter_returns_isolated_native_arguments() -> None:

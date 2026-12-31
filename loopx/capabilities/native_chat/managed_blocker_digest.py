@@ -35,7 +35,7 @@ from ..periodic_report.goal_configuration import managed_session_report_destinat
 from ..periodic_report.machine_defaults import resolve_active_goal_periodic_report_subscription
 from ..periodic_report.machine_store import read_periodic_report_machine_defaults
 from .managed_worktree import admit_idle_request
-from .steward_commands import native_goal_source
+from .project_context import native_goal_source
 from .steward_managed_mode import ManagedSessionTurn
 from .steward_monitor_turns import StewardControllerProtocol
 

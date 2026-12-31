@@ -275,7 +275,7 @@ def resolve_quota_run_decision(
     replan_obligation: dict[str, Any] | None,
     goal_health_ok: bool,
     inbox_reply_due: bool,
-    inbox_material_review_due: bool,
+    inbox_material_review_due: bool = False,
     agent_frontier_id: str | None,
     registered_agent_ids: list[str],
     goal_frontier_projection: dict[str, Any] | None,
@@ -293,7 +293,7 @@ def resolve_quota_run_decision(
     scope = autonomous_replan_scope_decision(
         replan_obligation, agent_id=agent_frontier_id,
         registered_agent_ids=registered_agent_ids,
-    ) if replan_required and not (inbox_reply_due or inbox_material_review_due) else {}
+    ) if replan_required and not inbox_reply_due else {}
     repair_action = (stall_self_repair.get("effective_action")
         if isinstance(stall_self_repair, dict) else None)
     task_orchestration_lane_count = 0
@@ -333,13 +333,16 @@ def resolve_quota_run_decision(
             **periodic_replan_work,
             "replan_obligation_id": replan_obligation.get("obligation_id"),
             "binding": replan_obligation.get("selection_binding"),
-            "triggers": [row.get("kind") if isinstance(row, Mapping) else None
+            "triggers": [{"kind": row.get("kind")} if isinstance(row, Mapping) else None
                          for row in replan_obligation.get("triggers") or ()],
+            **{key: replan_obligation[key] for key in ("trigger_count", "omitted_trigger_kind_counts")
+               if key in replan_obligation},
         } if periodic_replan_work and replan_obligation else None,
         "vision_initialization_context": vision_initialization_context,
         "goal_health_ok": goal_health_ok,
         "inbox_reply_due": inbox_reply_due,
-        "inbox_material_review_due": inbox_material_review_due,
+        # Keep legacy inputs subject to the TypeScript decoder, including malformed falsey values.
+        **({"inbox_material_review_due": inbox_material_review_due} if inbox_material_review_due is not False else {}),
         "terminal_no_followup": goal_frontier_is_terminal_no_followup(
             projection=goal_frontier_projection),
         "task_orchestration_lane_count": task_orchestration_lane_count,

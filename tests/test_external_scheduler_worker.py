@@ -347,6 +347,69 @@ def test_default_invocation_persists_backoff_state(
     assert state["unchanged_count"] == 2
 
 
+def test_compact_observation_caps_idle_sleep_at_the_earliest_deadline(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    from loopx.cli_commands.quota_presentation import project_scheduler_observation
+    from loopx.control_plane.scheduler import scheduler_hint
+    from loopx.control_plane.scheduler.arbitration import SchedulerArbitration, SchedulerDisposition
+    from loopx.control_plane.scheduler.execution_context import scheduler_execution_context_for_runtime_profile
+
+    monkeypatch.setattr(scheduler_hint, "now_utc", lambda: datetime(2026, 10, 1, tzinfo=timezone.utc))
+    payload = {
+        "ok": True, "should_run": False,
+        "interaction_contract": {"agent_channel": {"must_attempt": False}},
+        "user_todo_summary": {"frontier_deadline": {
+            "schema_version": "todo_frontier_deadline_v0", "next_due_at": "2026-10-01T00:01:30Z",
+            "identity": "private-gate", "source": "user_gate", "candidate_count": 1,
+        }},
+    }
+    payload["scheduler_hint"] = scheduler_hint.build_scheduler_hint(
+        payload, arbitration=SchedulerArbitration(SchedulerDisposition.QUIET_WAIT, "quiet_wait", "quiet_wait"),
+        scheduler_execution_context=scheduler_execution_context_for_runtime_profile("generic_cli"),
+        include_detail=True,
+    )
+    observation = project_scheduler_observation(payload)
+    assert "private-gate" not in json.dumps(observation)
+    ticks = iter([observation, observation, _hint_payload(should_run=False, local_scheduler_directive="stop")])
+    monkeypatch.setattr(worker, "run_quota_should_run", lambda *a, **kw: next(ticks))
+    args = _args(fake_cli=tmp_path / "unused", state_file=tmp_path / "state.json")
+    args.once = False
+    sleeps = []
+    assert worker.run_worker(args, sleep=sleeps.append) == 0
+    assert sleeps == [90, 90]
+
+
+def test_changed_quiet_final_probe_restarts_backoff_without_polling_again(tmp_path, monkeypatch):
+    # A new selection may share the same cadence reset token. It still changes
+    # the worker's contract identity and gets its own first wait.
+    initial = _waiting_payload(limit=2, final_probe_enabled=True)
+    changed = {**initial, "selected_todo": {"todo_id": "todo_changed"}}
+    ticks = iter([initial, initial, changed, changed, changed])
+    calls = []
+
+    def probe(*args, **kwargs):
+        calls.append("poll")
+        return next(ticks)
+
+    monkeypatch.setattr(worker, "run_quota_should_run", probe)
+    args = _args(fake_cli=tmp_path / "unused", state_file=tmp_path / "state.json")
+    args.once = False
+    assert worker.run_worker(args, sleep=calls.append) == 0
+    assert calls == ["poll", 60, "poll", "poll", 60, "poll", "poll"]
+    assert json.loads(Path(args.state_file).read_text())["unchanged_count"] == 2
+
+
+def test_one_shot_worker_cannot_chain_final_probes_on_changing_selections(tmp_path, monkeypatch):
+    quiet = _waiting_payload(limit=1, final_probe_enabled=True)
+    ticks = iter([{**quiet, "selected_todo": {"todo_id": name}} for name in ("todo_a", "todo_b")])
+    monkeypatch.setattr(worker, "run_quota_should_run", lambda *a, **kw: next(ticks))
+    args = _args(fake_cli=tmp_path / "unused", state_file=tmp_path / "state.json")
+    assert worker.run_worker(args, sleep=lambda _: pytest.fail("one-shot worker slept")) == 0
+    assert next(ticks, None) is None
+    assert json.loads(Path(args.state_file).read_text())["unchanged_count"] == 1
+
+
 def test_unchanged_limit_runs_final_quota_probe_before_stop(
     tmp_path: Path,
 ) -> None:

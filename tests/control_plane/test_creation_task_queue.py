@@ -105,7 +105,8 @@ def test_workbench_creation_retains_only_confirmed_writes(environment, cart_host
     todo = task_row(runtime, receipt["resource_ids"]["todo_ids"][0])
     assert (todo.get("required_write_scopes") or []) == expected
 
-    # Exercise External runs against the original, undeclared Todo without configure-goal.
+    # Separate Loop, opened after Goal creation. Its own session permission applies.
+    # Explicit read-only launch through managed-handoff is covered by the HTTP launch suite.
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
     answer = json.dumps({"result_kind": "wait", "classification": "observation",
         "summary": "Reviewed cart.py.", "next_action": "Verify the checks."})
@@ -126,11 +127,11 @@ def test_workbench_creation_retains_only_confirmed_writes(environment, cart_host
     done = controller.wait_for_turn(session_id=sid, turn_id=ack["turn"]["turn_id"], timeout_sec=20)
     assert done["status"] == "completed" and done["response"]["native_loopx"]["result_kind"] == "wait", done
     if agent == "codex":
-        assert [policy["type"] for policy in policies] == ["workspaceWrite" if expected else "readOnly"]
+        assert [policy["type"] for policy in policies] == ["workspaceWrite"]
     else:
         events = controller.store.events_after(sid, done["turn_id"], None)
         policy, = [evt["payload"]["sandbox_policy"] for evt in events if evt["kind"] == "turn.started"]
-        assert policy["admittedWriteScope"] == ("workspace_write" if expected else "read_only_advisory")
+        assert policy["admittedWriteScope"] == "workspace_write"
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -387,9 +388,20 @@ from loopx.chat.store import ChatSessionStore
 from loopx.capabilities.native_chat.creation_queue import consume_creation_request, resume_creation_requests
 store = ChatSessionStore(Path(sys.argv[1]), startup_maintenance=False)
 actions = ChatActionStore(Path(sys.argv[2]))
+# Session loads now use the same runtime as creation admission. Observe
+# operations instead of treating any transport import as admission.
+from loopx.control_plane import effect_runtime
+dispatch = effect_runtime.effect_runtime_result
+operations = []
+def read_only_dispatch(method, payload, **kwargs):
+    operation = (method, payload.get("op"))
+    operations.append(operation)
+    assert operation == ("chat.store.transact", "session.load"), operation
+    return dispatch(method, payload, **kwargs)
+effect_runtime.effect_runtime_result = read_only_dispatch
 original_import = builtins.__import__
 def feature_off_import(name, *args, **kwargs):
-    if name.endswith(("steward_managed_mode", "control_plane.effect_runtime", "control_plane.goals.acceptance")):
+    if name.endswith(("steward_managed_mode", "control_plane.goals.acceptance")):
         raise AssertionError("feature-off queue imported a new creation admission owner: " + name)
     return original_import(name, *args, **kwargs)
 def unexpected_wake(**kwargs):
@@ -399,6 +411,7 @@ controller = SimpleNamespace(store=store, original_task_action_store=actions,
     closed=threading.Event(), resume_session_queue=unexpected_wake)
 assert consume_creation_request(controller, sys.argv[3]) is False
 resume_creation_requests(controller)
+assert operations
 ''', str(controller.store.root.parent), str(controller.original_task_action_store.root), ids["session_id"]],
         capture_output=True, text=True, timeout=15)
     assert cold_read.returncode == 0, cold_read.stdout + cold_read.stderr

@@ -37,6 +37,8 @@ def observed_tick():
     with (root / "ticks").open("a") as stream:
         stream.write(str(os.getpid()) + "\n")
     value = tick()
+    with (root / "completed").open("a") as stream:
+        stream.write(str(os.getpid()) + "\n")
     value["retry_at"] = time.time() + 5  # Bound the fixture's scheduling wait only.
     return value
 provider.tick = observed_tick
@@ -87,11 +89,15 @@ class NativeObserverOwnership(unittest.TestCase):
         path = root / "ticks"
         return path.read_text().splitlines() if path.exists() else []
 
-    def wait_for_ticks(self, root, count):
+    def wait_for_ticks(self, root, count, *, completed=False):
+        path = root / ("completed" if completed else "ticks")
         deadline = time.monotonic() + 9
-        while len(self.ticks(root)) < count and time.monotonic() < deadline:
+        while True:
+            records = path.read_text() if path.exists() else ""
+            if records.count("\n") >= count or time.monotonic() >= deadline:
+                self.assertEqual(records.count("\n"), count)
+                return
             time.sleep(0.025)
-        self.assertEqual(len(self.ticks(root)), count)
 
     def test_only_one_process_observes_and_owner_exit_allows_takeover(self):
         root, _ = self.policy("shared")
@@ -119,13 +125,12 @@ class NativeObserverOwnership(unittest.TestCase):
     def test_disable_from_another_process_stops_native_observation(self):
         root, provider = self.policy("disable")
         process = self.start(root)
-        deadline = time.monotonic() + 9
         observations = root / "observations"
-        while not observations.exists() and time.monotonic() < deadline:
-            time.sleep(0.025)
+        # Creation precedes the first write. Only a completed tick proves what was observed.
+        self.wait_for_ticks(root, 1, completed=True)
         self.assertEqual(observations.read_text().splitlines(), [str(process.pid)])
         provider.configure(expected_revision=1, enabled=False, slots=["a", "b"])
-        self.wait_for_ticks(root, 2)
+        self.wait_for_ticks(root, 2, completed=True)
         self.assertEqual(observations.read_text().splitlines(), [str(process.pid)])
         self.assertFalse(provider._load()["policy"]["enabled"])
 

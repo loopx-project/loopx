@@ -33,6 +33,9 @@ export interface AcceptanceOracle extends JsonObject {
   input_refs: string[];
   output_refs: string[];
 }
+export function isPythonInterpreterName(executableName: string): boolean {
+  return /^python(?:3(?:\.\d+)?)?(?:\.exe)?$/.test(executableName);
+}
 export function normalizeAcceptanceOracle(value: unknown, criterion: JsonObject): AcceptanceOracle {
   const row = canonicalAuthorityObject(value, "acceptance oracle");
   keys(row, ["kind", "source_id", "input_refs", "output_refs"]);
@@ -52,7 +55,7 @@ export function normalizeAcceptanceOracle(value: unknown, criterion: JsonObject)
   const hostInterpreterPath = executableName === argv[0] || /^(?:\/|[A-Za-z]:[\\/])/.test(argv[0] ?? "");
   const pinnedScript = typeof argv[1] === "string" && !argv[1].startsWith("-")
     && pins.some(pin => pin.path === argv[1]);
-  const pythonScript = hostInterpreterPath && /^python(?:3(?:\.\d+)?)?(?:\.exe)?$/.test(executableName)
+  const pythonScript = hostInterpreterPath && isPythonInterpreterName(executableName)
     && pinnedScript;
   const runtimePythonScript = argv[0] === "loopx:python" && argv.length === 2
     && pinnedScript && argv[1].endsWith(".py");
@@ -88,6 +91,24 @@ export function normalizeOracleEvidence(value: unknown): JsonObject {
     && Number.isFinite(Date.parse(row.checked_at)), "oracle check time required");
   return {...row, input_versions: normalizeOracleVersions(row.input_versions), output_versions: normalizeOracleVersions(row.output_versions)};
 }
+/** A receipt can contain individually valid checks of different versions.
+ * Compare normalized evidence at the decision boundary so old receipts stay readable. */
+export function conflictingOracleVersions(results: readonly JsonObject[]): boolean {
+  const versions = new Map<string, string>();
+  for (const result of results) {
+    if (!result.oracle_evidence) continue;
+    const evidence = result.oracle_evidence as JsonObject;
+    for (const field of ["input_versions", "output_versions"]) {
+      for (const {ref, sha256} of evidence[field] as OracleVersion[]) {
+        const prior = versions.get(ref);
+        if (prior !== undefined && prior !== sha256) return true;
+        versions.set(ref, sha256);
+      }
+    }
+  }
+  return false;
+}
+
 export function validateOracleResults(criteria: JsonObject[], results: JsonObject[]): void {
   for (const result of results) {
     const criterion = criteria.find(row => row.id === result.criterion_id);

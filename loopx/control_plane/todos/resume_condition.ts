@@ -8,6 +8,7 @@ import {
 } from "../runtime/receipt_log_snapshot.ts";
 
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
+import { compactPythonWhitespace } from "../coordination/python_whitespace.ts";
 import { monitorScopeGeneration, normalizeMonitorChangeScope } from "./monitor_scope.ts";
 import {
   jsonObject,
@@ -116,7 +117,8 @@ function resumeTimestamp(value: unknown): ResumeTimestamp | null {
 
 function parsedResumeAt(value: string): ResumeTimestamp | null {
   if (!value.toLowerCase().startsWith("resume_at:")) return null;
-  return resumeTimestamp(value.slice("resume_at:".length));
+  const timestamp = value.slice("resume_at:".length);
+  return timestamp === timestamp.trimStart() ? resumeTimestamp(timestamp) : null;
 }
 
 interface TodoItem extends JsonObject {
@@ -162,6 +164,7 @@ function todoItem(value: unknown, label: string): TodoItem {
     "status",
     "task_class",
     "archive_state",
+    "superseded_by",
     "source_section",
     "claimed_by",
     "task_repository",
@@ -248,8 +251,24 @@ function requireResumeWhen(value: unknown, label: string): ResumeSpec {
 
 /** Project only a typed Todo dependency; a monitor scope is never part of its identity. */
 export function todoResumeDependencyId(value: unknown): string | null {
-  const spec = parseResumeWhen(value);
+  return dependencyId(parseResumeWhen(value));
+}
+
+function dependencyId(spec: ResumeSpec | null): string | null {
   return spec?.kind === "todo_done" || spec?.kind === "monitor_changed" ? spec.target : null;
+}
+
+/** A shareable dependency locator, without monitor scope or ambiguous PR numbers. */
+export function todoResumeDependency(value: unknown): JsonObject | null {
+  const spec = parseResumeWhen(value);
+  if (!spec) return null;
+  if (spec.kind === "pr_merged") {
+    const pr = normalizedPrRef(spec.target);
+    if (!pr?.repo || pr.repo.split("/").some(part => part === "." || part === "..")) return null;
+    return {kind: spec.kind, target: pr.normalized};
+  }
+  const target = dependencyId(spec);
+  return target ? {kind: spec.kind, target} : null;
 }
 
 /** The Todo whose completion this condition awaits, in any stored spelling. */
@@ -269,6 +288,19 @@ export function normalizeTodoResumeWhen(value: unknown): string | null {
 /** Persisted wire tokens, including historical kinds the evaluator does not ship. */
 export function todoResumeWhenMatchesWireGrammar(lowered: string): boolean {
   return Boolean(lowered) && !lowered.startsWith("resume_at:") && RESUME_PATTERN.test(lowered);
+}
+
+/** Normalize a persisted public-safe resume token, including historical grammar values. */
+export function normalizePersistedTodoResumeWhen(value: unknown): string | null {
+  if (value === null || value === undefined || value === false) return null;
+  const candidate = compactPythonWhitespace(value === true ? "True" : String(value));
+  const resumeAt = parsedResumeAt(candidate);
+  if (resumeAt) return `resume_at:${resumeAt.iso}`;
+  const lowered = candidate.toLowerCase();
+  if (!lowered || lowered.startsWith("resume_at:")) return null;
+  return PR_RESUME_PATTERN.test(lowered) || todoResumeWhenMatchesWireGrammar(lowered)
+    ? lowered
+    : null;
 }
 
 interface PrRef {
@@ -568,6 +600,8 @@ function conditionFor(
       condition.target_task_class = target.task_class ?? null;
       if (target.claimed_by) condition.target_claimed_by = target.claimed_by;
     }
+    // A replacement is terminal for scheduling, but cannot prove completion.
+    if (target?.status === "done" && target.superseded_by) return {...condition, invalid_target: true};
     condition.satisfied = target?.status === "done";
     return condition;
   }
@@ -896,6 +930,13 @@ function externalWaitTodo(
   return { todoId: requestedId, todo };
 }
 
+/** New waits require outstanding work. A terminal row can also be a retirement. */
+export function todoDoneTargetRejection(dependency: JsonObject | undefined) {
+  return dependency?.status === "done"
+    ? {reason: "todo_done dependency is already complete", code: "external_wait_dependency_already_complete"}
+    : null;
+}
+
 function externalWaitDependency(
   spec: ResumeSpec,
   waitingTodoId: string,
@@ -927,12 +968,8 @@ function externalWaitDependency(
       "external_wait_monitor_condition_required",
     );
   }
-  if (spec.kind === "todo_done" && dependency.status === "done") {
-    throw new EffectRuntimeRequestError(
-      "todo_done dependency is already complete",
-      "external_wait_dependency_already_complete",
-    );
-  }
+  const retired = spec.kind === "todo_done" && todoDoneTargetRejection(dependency);
+  if (retired) throw new EffectRuntimeRequestError(retired.reason, retired.code);
   if (
     spec.kind === "monitor_changed" &&
     (dependency.status !== "open" || dependency.task_class !== "continuous_monitor")

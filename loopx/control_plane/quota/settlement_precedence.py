@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-import json
 from typing import TYPE_CHECKING, Any, cast
 
 from .. import compact_control_plane_policy
@@ -33,6 +32,9 @@ from .stall_repair import stall_repair_payload
 if TYPE_CHECKING:
     from .should_run_packet import _QuotaDecisionRoute
     from .should_run_prepare import _QuotaDecisionPreparation
+
+# The fallback and its legacy mirror must reach the same typed projection.
+FALLBACK_PROJECTION_ROOTS = ("blocked_priority_fallback", "heartbeat_recommendation")
 
 
 
@@ -182,27 +184,6 @@ def apply_settled_monitor_precedence(payload: dict[str, Any]) -> None:
     )
     if selected_todo is not None:
         payload["selected_todo"] = selected_todo
-
-
-def reference_duplicate_fallback_guidance(payload: dict[str, Any]) -> dict[str, Any]:
-    """Reference a CLI-only mirror through the existing legacy packet owner."""
-    fallback = payload.get("blocked_priority_fallback")
-    recommendation = payload.get("heartbeat_recommendation")
-    if not isinstance(fallback, dict) or not isinstance(recommendation, dict):
-        return payload
-    mirror = recommendation.get("blocked_priority_fallback")
-    if not isinstance(mirror, dict):
-        return payload
-    # Compare JSON types too: Python equality conflates False with 0.
-    if mirror is not fallback and (
-        json.dumps(mirror, sort_keys=True, ensure_ascii=False)
-        != json.dumps(fallback, sort_keys=True, ensure_ascii=False)
-    ):
-        return payload
-    recommendation = dict(recommendation)
-    recommendation.pop("blocked_priority_fallback")
-    recommendation["blocked_priority_fallback_ref"] = "$.blocked_priority_fallback"
-    return {**payload, "heartbeat_recommendation": recommendation}
 
 
 def _execution_obligation(

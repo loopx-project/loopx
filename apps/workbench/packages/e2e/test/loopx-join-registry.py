@@ -46,7 +46,7 @@ def write_registry(registry, payload, encoding):
 def join_http(tmp_path, registry, allowed, requests):
     result = subprocess.run(
         ["node", "--import", "tsx", str(Path(__file__).with_name("loopx-join-http.mjs"))],
-        cwd=ROOT / "apps/workbench", input=json.dumps({
+        cwd=Path(__file__).resolve().parents[1], input=json.dumps({
             "dataDir": str(tmp_path / "daemon"), "allowed": [str(p) for p in allowed],
             "cli": {"command": [sys.executable, "-m", "loopx.cli"],
                     "cwd": str(ROOT), "registry": str(registry)},

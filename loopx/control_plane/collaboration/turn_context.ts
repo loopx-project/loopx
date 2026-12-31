@@ -212,13 +212,31 @@ function planningRank(item: JsonObject): number {
   return item.unsupplied === true ? 0 : 1;
 }
 
+// Ordinary planning still picks one request. A refused periodic review needs
+// all unsupplied revisions, including those outside the display window.
+function selectPlanningRequest(candidates: JsonObject[]): JsonObject | undefined {
+  let selected: JsonObject | undefined;
+  const pending: string[] = [];
+  for (const item of candidates) {
+    if (!selected || planningRank(item) < planningRank(selected)) selected = item;
+    if (item.unsupplied !== true) continue;
+    const extra = item.other_unsupplied === undefined ? [] : item.other_unsupplied;
+    if (item.agent_id !== selected.agent_id || !Array.isArray(extra) || extra.length >= 128
+        || !extra.every(v => typeof v === "string"))
+      throw new EffectRuntimeRequestError("invalid delegation planning batch");
+    pending.push(`${item.request_id}:${item.request_revision}`, ...extra);
+  }
+  if (!selected || !pending.length) return selected;
+  return pending.length === 1 ? selected : {...selected, other_unsupplied: pending.slice(1)};
+}
+
 /** Input is already scope-checked by the existing inbox and result owners. */
 export function projectDelegationTurnItems(params: JsonObject): JsonObject {
   if (!Array.isArray(params.observations) || params.observations.length > 128) {
     throw new EffectRuntimeRequestError("delegation observation batch must contain at most 128 requests");
   }
   const rows: JsonObject[] = [];
-  let planning: JsonObject | undefined;
+  const candidates: JsonObject[] = [];
   for (const raw of params.observations) {
     const item = projectDelegationTurnItem(raw);
     if (!item) continue;
@@ -227,9 +245,9 @@ export function projectDelegationTurnItems(params: JsonObject): JsonObject {
     if (item.direction !== "incoming" || typeof agent_id !== "string" || item.todo_ids !== undefined
         || !(step === "assess_request" || step === "review_request_work" && item.remaining_work === undefined)) continue;
     const unsupplied = step === "assess_request" && item.receipt_state === "pending" && raw.unsupplied === true;
-    const candidate = {request_id, request_revision, agent_id, step, unsupplied};
-    if (!planning || planningRank(candidate) < planningRank(planning)) planning = candidate;
+    candidates.push({request_id, request_revision, agent_id, step, unsupplied});
   }
+  const planning = selectPlanningRequest(candidates);
   return {...(planning ? {planning_request: planning} : {}), items: visibleRows(rows, params.prioritize_assessments === true),
     incoming_count: rows.filter(row => row.direction === "incoming").length,
     outgoing_count: rows.filter(row => row.direction === "outgoing").length,
@@ -253,7 +271,7 @@ export function projectDelegationTurnContext(params: JsonObject): JsonObject {
     }
     return sum + count;
   }, 0);
-  let planning: JsonObject | undefined;
+  const candidates: JsonObject[] = [];
   for (const batch of batches) {
     if (batch.planning_request === undefined) continue;
     const item = requireJsonObject(batch.planning_request, "delegation planning request");
@@ -265,10 +283,11 @@ export function projectDelegationTurnContext(params: JsonObject): JsonObject {
         || typeof request_revision !== "number" || !Number.isSafeInteger(request_revision) || request_revision < 1) {
       throw new EffectRuntimeRequestError("invalid delegation planning request");
     }
-    const candidate = {agent_id, request_id, request_revision, step,
-      unsupplied: step === "assess_request" && item.unsupplied === true};
-    if (!planning || planningRank(candidate) < planningRank(planning)) planning = candidate;
+    candidates.push({agent_id, request_id, request_revision, step, other_unsupplied: item.other_unsupplied,
+      unsupplied: step === "assess_request" && item.unsupplied === true});
   }
+  const planning = selectPlanningRequest(candidates);
+  const complete = params.scan_complete === true && params.unavailable_count === 0;
   const incoming = total("incoming_count"), outgoing = total("outgoing_count");
   const visible = visibleRows(rows, params.prioritize_assessments === true);
   const incomingAttention = batches.map(batch => requireIncomingAttention(batch.incoming_attention));
@@ -283,14 +302,16 @@ export function projectDelegationTurnContext(params: JsonObject): JsonObject {
   return {ok: true, read_complete: false, unfinished_delegations: {
     ...(planning ? {planning_request: {agent_id: planning.agent_id,
       request_id: planning.request_id, request_revision: planning.request_revision,
-      ...(planning.unsupplied && params.scan_complete === true && params.unavailable_count === 0 ? {unsupplied: true} : {})}} : {}),
+      ...(planning.unsupplied && complete ? {
+        unsupplied: true, ...(planning.other_unsupplied ? {other_unsupplied: planning.other_unsupplied} : {}),
+      } : {})}} : {}),
     count_unit: "request", items: visible, incoming_count: incoming, outgoing_count: outgoing,
     omitted_count: incoming + outgoing - visible.length,
     incoming_attention: {count: incomingAttentionCount, items: incomingAttentionItems,
       omitted_count: incomingAttentionCount - incomingAttentionItems.length},
     return_attention: {count: attentionCount, items: attentionItems,
       omitted_count: attentionCount - attentionItems.length},
-    scan_complete: params.scan_complete === true && params.unavailable_count === 0,
+    scan_complete: complete,
     unavailable_count: params.unavailable_count, observed_at: params.observed_at,
     read_command: params.read_command,
     instruction: "Reconcile unfinished incoming and sent requests every Turn, including already-read or adopted work. " +

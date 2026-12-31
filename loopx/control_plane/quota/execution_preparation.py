@@ -5,11 +5,11 @@ import json
 import shlex
 import stat
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import ExitStack, nullcontext, contextmanager
+from contextlib import AbstractContextManager, ExitStack, nullcontext, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ...file_lock import exclusive_cross_runtime_file_lock, exclusive_mutation_file_lock
+from ...file_lock import LockAcquireTimeoutError, exclusive_cross_runtime_file_lock, exclusive_mutation_file_lock
 from ..agents.agent_scope import AgentScopeFrontierAction
 from ..coordination.local_authority import (
     local_authority_is_promoted,
@@ -31,10 +31,10 @@ from ..work_items.action_selection_contract import (
     action_portfolio_requires_explicit_selection,
 )
 from ..work_items.task_lease import lease_is_active
-from ..work_items.recommendation_source_io import load_recommendation_source_goal
+from .states import AutomaticTurnPauseCause
 
 if TYPE_CHECKING:
-    from .settlement import QuotaSettlementReadback
+    from .settlement import QuotaSettlementReadback, SettlementIdentity
 
 
 def native_preparation_workspace(path: Path) -> dict[str, str | int]:
@@ -106,6 +106,7 @@ def project_selected_todo_execution_preparation(
 
 def _read_execution_snapshot(
     runtime_root: str | Path, goal_id: str, todo_id: str, *, include_takeover_basis: bool = False,
+    progress_after_version: int | None = None,
     workspace_path: Path | None = None,
 ) -> dict[str, Any] | None:
     response = effect_runtime_result(
@@ -114,7 +115,8 @@ def _read_execution_snapshot(
          "source": {"runtime_root": str(Path(runtime_root).expanduser().resolve(strict=False)),
                     "goal_id": goal_id,
                     **({"workspace_path": str(workspace_path.absolute())} if workspace_path is not None else {})},
-         "todo_id": todo_id, **({"include_takeover_basis": True} if include_takeover_basis else {})},
+         "todo_id": todo_id, **({"progress_after_version": progress_after_version} if progress_after_version is not None else {}),
+         **({"include_takeover_basis": True} if include_takeover_basis else {})},
         timeout=LOCAL_COORDINATION_TODO_LIST_TIMEOUT_SECONDS,
     )
     snapshot = (
@@ -141,15 +143,29 @@ def _writeback_source_digest(source: Mapping[str, Any]) -> str:
     return hashlib.sha256(json.dumps(source, sort_keys=True, allow_nan=False).encode("ascii")).hexdigest()
 
 
-def progress_writeback_source(runtime_root: Path, goal_id: str, todo_id: str) -> tuple[dict[str, Any], str]:
-    """Capture a comparison witness only. Authority is checked again under the write lock."""
+def progress_writeback_source(
+    runtime_root: Path, goal_id: str, todo_id: str, original_version: int,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return the task, its retry identity and the full per-attempt write fence."""
     from ..todos.summary_item import todo_text_content_revision
 
-    snapshot = _read_execution_snapshot(runtime_root, goal_id, todo_id, include_takeover_basis=True)
-    source = (snapshot or {}).get("takeover_basis") or {}
+    snapshot = _read_execution_snapshot(
+        runtime_root, goal_id, todo_id, include_takeover_basis=True, progress_after_version=original_version,
+    )
+    if not snapshot or not snapshot.get("progress_source_sha256"):
+        raise RefreshTaskLeaseUnavailable("The selected Todo has no recovery identity.")
+    source = snapshot.get("takeover_basis") or {}
     digest = _writeback_source_digest(source)
     todo = source["todo"]
-    return {**todo, "content_revision": todo_text_content_revision(todo.get("text"))}, digest
+    row = {**todo, "content_revision": todo_text_content_revision(todo.get("text"))}
+    facts = dict(lease=snapshot.get("lease"), lease_active=snapshot.get("lease_active"),
+                 progress_source=snapshot["progress_source_sha256"], writeback_source=digest)
+    if snapshot.get("acquisition"):
+        facts["acquisition_source"] = {
+            "progress_source": facts["progress_source"],
+            "writeback_source": _writeback_source_digest({**source, "acceptance_sha256": snapshot["acquisition"]}),
+        }
+    return row, facts
 
 
 def _execution_facts(
@@ -625,7 +641,13 @@ def _hard_lease_execution_bound(
     """Check whether hard-lease execution or recovery authority binds this writeback."""
     prepared_lease = settlement.prepared_lease
     prepared_required = settlement.prepared_lease_required or prepared_lease is not None
-    todo_open = snapshot["todo"].get("status") == "open"
+    todo_status = snapshot["todo"].get("status")
+    if (
+        todo_status == "done" and settlement.successor_supersede_writeback
+        and not prepared_required and requested_proof is None
+    ):
+        return True
+    todo_open = todo_status == "open"
     facts = _execution_facts(dict(snapshot), goal_id, todo_id, agent_id)
     current = _project_execution_facts({**facts, "include_retired_lease_for_writeback": not todo_open})
     current_proof = (
@@ -715,6 +737,73 @@ def _todo_superseded_for_turn(
     )
 
 
+def check_waiting_execution(
+    *, runtime_root: Path, registry_path: Path, goal_id: str, agent_id: str,
+    todo_id: str, turn_instance_id: str, requested_proof: Mapping[str, Any],
+    allow_same_generation_lease_renewal: bool,
+) -> None:
+    """Cancel a stale first write only. Never authorize a write from a poll."""
+    from .settlement import SettlementIdentity, read_heartbeat_settlement
+
+    snapshot = _read_execution_snapshot(runtime_root, goal_id, todo_id)
+    if not snapshot or snapshot["todo"].get("status") != "open" or snapshot.get("handoff_mode") != "hard_lease":
+        return
+    current = _project_execution_facts(_execution_facts(snapshot, goal_id, todo_id, agent_id))
+    if current.get("state") == "ready" and current.get("lease_proof") == requested_proof:
+        return
+    # A previous attempt can already have committed. Only inspect the ledger
+    # when the requested proof changed, and leave all replay to locked admission.
+    prior = read_heartbeat_settlement(
+        runtime_root, registry_path=registry_path, goal_id=goal_id,
+        agent_id=agent_id, todo_id=todo_id, turn_instance_id=turn_instance_id, include_record_bodies=False,
+    )
+    if not prior or not prior.pending_writeback_for(SettlementIdentity(goal_id, agent_id, todo_id, turn_instance_id)):
+        return
+    if not _hard_lease_execution_bound(
+        snapshot=snapshot, goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
+        requested_proof=dict(requested_proof), settlement=prior,
+        allow_same_generation_lease_renewal=allow_same_generation_lease_renewal,
+        validation_recovery_turn_instance_id=None,
+    ):
+        raise RefreshTaskLeaseUnavailable("Execution lease changed while waiting for Turn writeback.")
+
+
+class WritebackLockBusy(LockAcquireTimeoutError):
+    """A pending writeback lost a nonblocking acquisition before any append."""
+
+    def __init__(self, error: LockAcquireTimeoutError, identity: SettlementIdentity,
+                 wait_lock: Callable[[], AbstractContextManager[Path]]):
+        super().__init__(incident=error.incident, incident_recorded=error.incident_recorded,
+                         incident_channel=error.incident_channel)
+        self.identity = identity
+        self._wait_lock = wait_lock
+
+    def wait_for_release(self) -> None:
+        # Outside accounting admission. Never hold this lock into the next read.
+        with self._wait_lock():
+            pass
+
+
+def _enter_writeback_lock(
+    locks: ExitStack, settlement: QuotaSettlementReadback,
+    acquire: Callable[..., AbstractContextManager[Path]], target: Path, operation: str,
+) -> None:
+    # Other writers can acquire these locks before the run index. Never wait
+    # in reverse order. Only acquisition, not the guarded body, is retryable.
+    try:
+        locks.enter_context(acquire(target, timeout_seconds=0, operation=operation))
+    except LockAcquireTimeoutError as error:
+        identity = settlement.identity.value
+        if identity is None or not settlement.pending_writeback_for(identity):
+            raise
+        # Once outside the index, allow a canonical writer to finish. The
+        # generic mutation wait can expire during a single launch recheck.
+        def wait_lock() -> AbstractContextManager[Path]:
+            return acquire(target, operation=operation, timeout_seconds=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS)
+
+        raise WritebackLockBusy(error, identity, wait_lock) from error
+
+
 @contextmanager
 def guard_first_writeback_execution(
     *, runtime_root: Path, registry_path: Path, goal_id: str,
@@ -741,14 +830,11 @@ def guard_first_writeback_execution(
         planning_only = (getattr(settlement, "replan_execution_pending", False)
                          and not prepared_required and requested_proof is None)
 
-        # Legacy spend acquires maintenance before the run index. Try maintenance
-        # once here so this order cannot block a competing accounting process.
         with ExitStack() as locks:
-            locks.enter_context(exclusive_mutation_file_lock(
-                shadow_maintenance_lock_target(runtime_root, goal_id),
-                timeout_seconds=0,
-                operation="refresh-state-execution",
-            ))
+            _enter_writeback_lock(
+                locks, settlement, exclusive_mutation_file_lock,
+                shadow_maintenance_lock_target(runtime_root, goal_id), "refresh-state-execution",
+            )
             require_shadow_primary_write_allowed(runtime_root, goal_id)
             snapshot = None
             if not planning_only:
@@ -784,20 +870,24 @@ def guard_first_writeback_execution(
                         and not _todo_superseded_for_turn(settlement, todo_id=todo_id, agent_id=agent_id)
                     ):
                         raise RefreshTaskLeaseUnavailable("The completed Todo is missing this Turn's completion receipt.")
-            if planning_only or (snapshot is not None and snapshot.get("handoff_mode") == "hard_lease"):
-                goal = locked_goal
-                if goal is None:
-                    source, _ = load_recommendation_source_goal(registry_path, goal_id)
-                    invoked = registry_path.resolve()
-                    for registry in dict.fromkeys((source, invoked)):
-                        locks.enter_context(exclusive_cross_runtime_file_lock(
-                            registry, timeout_seconds=0, operation="refresh-state-execution",
-                        ))
-                    current_source, goal = load_recommendation_source_goal(registry_path, goal_id)
-                    if current_source != source or goal is None:
-                        raise RefreshTaskLeaseUnavailable("The Goal source changed before this writeback committed.")
-                if goal_is_stopped(goal):
-                    raise RefreshTaskLeaseUnavailable("The Goal was stopped before this writeback committed.")
+            # Stop governs the Goal, independently of the Todo claim mode.
+            goal = locked_goal
+            if goal is None:
+                from ..work_items.recommendation_source_io import load_recommendation_source_goal
+
+                source, _ = load_recommendation_source_goal(registry_path, goal_id)
+                invoked = registry_path.resolve()
+                for registry in dict.fromkeys((source, invoked)):
+                    _enter_writeback_lock(
+                        locks, settlement, exclusive_cross_runtime_file_lock, registry, "refresh-state-registry",
+                    )
+                current_source, goal = load_recommendation_source_goal(registry_path, goal_id)
+                if current_source != source or goal is None:
+                    raise RefreshTaskLeaseUnavailable("The Goal source changed before this writeback committed.")
+            if goal_is_stopped(goal):
+                error = RefreshTaskLeaseUnavailable("The Goal was stopped before this writeback committed.")
+                error.code = AutomaticTurnPauseCause.GOAL_STOPPED.value
+                raise error
             yield
 
 

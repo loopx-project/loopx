@@ -12,15 +12,10 @@ import sys
 
 import pytest
 
-from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 import research_comparison_fixture as actor
 import test_quota_settlement_cli as fixture
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="stride-comparison-cli-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -150,7 +145,7 @@ def test_current_source_replay_and_different_successor_do_not_certify_selected_w
     next_packet.update(stride_decision=next_decision, todo_delta=["retain:" + fixture.TODO_ID])
     before = index.read_bytes()
     refused = review(next_packet, next_turn, expected=1)
-    assert "declared work" in refused["error"] and not refused.get("appended"), refused
+    assert "bound Todo" in refused["error"] and not refused.get("appended"), refused
     assert index.read_bytes() == before
 
 

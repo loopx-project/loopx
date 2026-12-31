@@ -18,7 +18,7 @@ from loopx.capabilities.periodic_report.post_writeback_hook import (
 from loopx.cli import main as cli_main
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from tests.control_plane.canonical_authority_fixture import (
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
 )
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 from tests.test_loopx_turn_driver import _write_live_fixture
@@ -37,9 +37,13 @@ def _cli(args: list[str]) -> dict:
     return result
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "periodic-rpt-rep-rt-"):
+        yield
+
+
 def _fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str):
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(
         tmp_path, todo_metadata_extra="no_followup=true", provider=provider
     )

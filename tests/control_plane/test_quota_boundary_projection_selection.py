@@ -376,7 +376,7 @@ def test_explicit_eligible_selection_checks_only_its_workspace_guard(
     assert guarded_ids == [alternative["todo_id"]]
 
 
-def test_boundary_projection_preserves_a_guarded_continuation_selection() -> None:
+def test_scope_mismatch_preserves_in_flight_delivery_and_selection() -> None:
     queue_head = quota_todo_item(
         todo_id="todo_research001",
         index=1,
@@ -424,9 +424,10 @@ def test_boundary_projection_preserves_a_guarded_continuation_selection() -> Non
 
     assert packet["selected_todo"]["todo_id"] == in_flight["todo_id"]
     assert packet["agent_lane_next_action"]["selected_by"] == "in_flight_todo"
-    assert packet["effective_action"] == "boundary_projection_repair"
-    assert packet["normal_delivery_allowed"] is False
-    assert packet["self_repair_allowed"] is True
+    assert packet["effective_action"] == "normal_run"
+    assert packet["normal_delivery_allowed"] is True
+    assert packet["self_repair_allowed"] is False
+    assert "boundary_projection_gap" not in packet
     assert packet["action_portfolio"]["selection_policy"][
         "requires_explicit_turn_binding"
     ] is True
@@ -436,8 +437,3 @@ def test_boundary_projection_preserves_a_guarded_continuation_selection() -> Non
     envelope = build_turn_envelope(packet)
     assert envelope["action"]["action_portfolio"] == packet["action_portfolio"]
     assert envelope["writeback"]["selection_required"] is True
-    assert (
-        packet["boundary_projection_gap"]["selected_todo"]["todo_id"]
-        == (in_flight["todo_id"])
-    )
-    assert packet["boundary_projection_gap"]["missing_write_scopes"] == ["skills/**"]

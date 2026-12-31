@@ -738,7 +738,14 @@ Global pages without `todo_id` keep their existing contract. Task focus changes
 read relevance, never task admission or an enforced choice of experiment.
 
 The typed owner validates shape, references and declared provenance before the
-fresh Vision path exit. When an enabled Goal reaches a periodic review or an
+fresh Vision path exit. For `required_agent_vision_missing`, a fresh path
+establishes the first baseline. When the review has a context ID, the stride
+decision must match that context as well as the admitted obligation. On a
+mismatch, read `context_recovery`, reassess and retry the same Turn without a
+second admission or debit. Existing Vision gap reviews keep their original
+obligation binding across shared-pool changes.
+
+When an enabled Goal reaches a periodic review or an
 existing observed-stall review (`typed_progress_repeat`, `no_progress_streak`,
 `repeated_action_loop`, `external_progress_review_drift`), every
 accepted exit must also record a current `agent_vision.stride_decision`: a new
@@ -1404,6 +1411,19 @@ The basis covers the selected Todo, its dependency closure and recorded results,
 shared Goal prose and User Todos, the owner acceptance document/revision when
 configured, the current agent vision, and the local source binding. A replan
 obligation covers the full Todo frontier. Archived dependencies remain inputs.
+A current failed verification contributes only the failed criterion IDs bound
+by the owner to applicable, ready work in that scope. A Todo-specific receipt
+cannot implicate a sibling sharing a criterion. Failed checks appearing or
+clearing require fresh judgment. Unbound, held or stale verification never
+assigns responsibility or authorizes acceptance, retry or spend.
+
+Read and writeback select the same Agent and Goal lifetime in timestamp order
+(with index order breaking ties). Use `--vision-unchanged-reason` only when
+the evidence still supports that route. Keep its revision and evidence intact.
+The decision basis excludes the original writer's per-field limits on successful
+v0 Vision budgets. It retains usage and all rejected or unknown diagnostics.
+A pending receipt that included those limits may require one fresh read.
+
 Large local bases use digest-checked private files across the Python/TypeScript
 runtime boundary, including the response; the CLI still returns the complete
 basis. Other effects retain the shared [8 MiB RPC guard](../canonical-snapshot-pagination.md#shared-rpc-byte-budget). File size is

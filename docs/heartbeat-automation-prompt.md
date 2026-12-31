@@ -265,6 +265,12 @@ setting, and read back the result. The offline adapter requires the App closed;
 while running, its cached scheduler can overwrite direct database/file changes.
 Installing a binary or changing a TOML file alone does not prove migration.
 
+Runtime updates leave paused heartbeats untouched when the App database and
+manifest agree. The update reports them as `paused` and skips their prompts
+and reminders. Active prompts and conflicting records still need reconciliation.
+To inspect a paused prompt before resuming, use `loopx automation-prompts plan`.
+The next update checks resumed heartbeats against their current settings.
+
 When multiple agents share the same project control plane, first register the
 public-safe agent ids on the goal, then give each automation an explicit
 identity and natural-language scope:
@@ -431,10 +437,12 @@ the recurring Agent hot path. Human-readable Markdown and non-thin JSON modes
 retain the richer generator packet, including `char_count` and `line_count`.
 The recurring Codex App JSON loader can reuse standing instructions in the same
 native session and workspace. A successful shell hook supplies a private
-transcript cursor. At the next wake the loader checks at most 128 KiB from the
-cursor and stops at the next Turn. Later output beyond that window does not
-discard an already matched packet. Successful structured shell results can
-supply the complete packet and matching body digest. An exit code alone, a
+transcript cursor. The loader checks up to 128 KiB before the cursor for
+evidence that the hook arrived after its Turn ended, even in the original
+workspace. At the next wake it rechecks that prefix and looks up to 128 KiB
+ahead, stopping when the Turn completes, aborts, or a new Turn starts.
+A packet matched before that point still counts. Successful structured shell
+results can supply the complete packet and matching body digest. An exit code alone, a
 failed or truncated result, or a packet outside the window leaves the next wake
 in full. After a workspace move, the new workspace must present its own full
 packet and native root Turn records confirming its current workspace before the

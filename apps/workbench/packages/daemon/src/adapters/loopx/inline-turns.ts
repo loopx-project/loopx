@@ -1,3 +1,4 @@
+import { historyTurnResult, isValidatedWork } from '../../../../../../../loopx/control_plane/turn_driver/turn_result.ts';
 import type { UserQuestion } from '../types.js';
 import type { StewardTaskRecord } from '../../steward-dispatch.js';
 import type { ThreadManager } from '../../threads.js';
@@ -27,6 +28,18 @@ export function approvalReason(kind: unknown, fallback: GoalGateReasonCode = 'to
 }
 
 export type GateDecision = 'approve' | 'defer' | 'reject' | 'answer' | 'cancel';
+export type GoalInlineTurnSource = 'co_create' | 'auto_turn';
+export type GoalInlineTurnStatus =
+  | 'running' | 'queued' | 'completed' | 'verified' | 'repair_required' | 'replan_required'
+  | 'needs_user' | 'paused' | 'idle' | 'user_intervened' | 'cancelled' | 'failed';
+export type GoalInlineTurnGateKind = 'task_plan' | 'tool_approval' | 'input_request' | 'core_proposal';
+
+export interface GoalInlineTurnArtifact {
+  label: string;
+  href?: string;
+  kind?: 'pr' | 'file' | 'link' | 'test' | 'screenshot';
+}
+
 export interface GoalInlineTurnsCoverage {
   scope: 'goal' | 'conversation';
   bounded: boolean;
@@ -39,7 +52,7 @@ export interface GoalInlineTurnsCoverage {
 export interface GoalInlineTurnGate {
   gateId: string;
   prompt: string;
-  kind: 'task_plan' | 'tool_approval' | 'input_request' | 'core_proposal';
+  kind: GoalInlineTurnGateKind;
   supportedActions: GateDecision[];
   questions?: UserQuestion[];
   approvalDeferred?: boolean;
@@ -50,9 +63,9 @@ export interface GoalInlineTurnGate {
 export interface GoalInlineTurnItem {
   id: string;
   turnNumber: number;
-  source: 'co_create' | 'auto_turn';
+  source: GoalInlineTurnSource;
   title: string;
-  status: 'running' | 'queued' | 'completed' | 'verified' | 'needs_user' | 'paused' | 'idle' | 'user_intervened' | 'cancelled' | 'failed';
+  status: GoalInlineTurnStatus;
   startedAt: string;
   updatedAt: string;
   elapsedMs: number | null;
@@ -64,7 +77,7 @@ export interface GoalInlineTurnItem {
   evidenceSummary?: string | null;
   progressRecovered?: true;
   progressRecoveryPhase?: 'durable_writeback' | 'quota_spend' | 'scheduler_apply';
-  artifacts?: { label: string; href?: string; kind?: 'pr' | 'file' | 'link' | 'test' | 'screenshot' }[];
+  artifacts?: GoalInlineTurnArtifact[];
   verifyNodeLabel?: string | null;
   gate?: GoalInlineTurnGate | null;
   threadId?: string | null;
@@ -127,6 +140,7 @@ export function workbenchTurn(task: StewardTaskRecord, manager: ThreadManager, t
   return {
     id: 'co_create:' + task.id, turnNumber: 0, source: 'co_create', title: task.title,
     status: gate || status === 'awaiting_approval' ? 'needs_user' : status === 'queued_workspace' ? 'queued'
+      : status === 'dispatch_unconfirmed' ? 'paused'
       : status,
     phase: status, startedAt, updatedAt: task.updatedAt,
     elapsedMs: task.startedAt ? elapsed(startedAt, task.settledAt ?? new Date().toISOString()) : null,
@@ -153,18 +167,30 @@ export function actionGate(proposal: Row, goalId: string): GoalInlineTurnGate | 
     ...approvalReason(proposal.gate?.kind ?? proposal.reason, 'user_decision') };
 }
 
+const failed = (value: unknown) => value === 'failed' || value === 'error' || value === 'timed_out';
+
+function nativeStatus(native: Row, goal: string, agent?: string): GoalInlineTurnItem['status'] {
+  const kind = historyTurnResult(native, goal, agent);
+  if (isValidatedWork(kind)) return 'verified';
+  if (kind === 'repair_required' || kind === 'replan_required') return kind;
+  if (kind === 'user_action_required') return 'needs_user';
+  return kind === 'wait' || !kind ? 'idle' : 'failed';
+}
+
 /** Keep the original turn identity when a run receipt and its managed transcript overlap. */
 export function coreTurns(goal: Row, attention: Row, snapshots: Row[], proposals: Row[]): GoalInlineTurnItem[] {
   const todos = [...rows(attention.agent_todos?.items), ...rows(attention.user_todos?.items)];
   const result = new Map<string, GoalInlineTurnItem>();
   const byInstance = new Map<string, string>();
   const sessions = new Map<string, string>();
+  const nativeTerminals = new Set<string>();
   const proposalTurns = new Map<string, string>();
   // A recovery is a current Core history projection, never a terminal receipt or a run.
   type Recovery = { at: string; summary?: string; phase?: GoalInlineTurnItem['progressRecoveryPhase'] };
-  function add(row: Row, sid?: string, recovery?: Recovery) {
+  function add(row: Row, sid?: string, recovery?: Recovery, agent?: string) {
     if (row.goal_id && row.goal_id !== goal.id) return;
-    const native = row.response?.native_loopx ?? row.native_loopx ?? {};
+    const execution = row.response?.native_loopx ?? row.native_loopx;
+    const native = execution ?? {};
     const lineage = native.receipt?.lineage;
     if (lineage?.goal_id && lineage.goal_id !== goal.id) return;
     const instance = text(row.turn_instance_id ?? row.loopx_request?.turn_instance_id ?? native.turn_instance_id);
@@ -189,13 +215,22 @@ export function coreTurns(goal: Row, attention: Row, snapshots: Row[], proposals
     const state = native.status ?? row.result_status ?? row.status;
     const phases = native.receipt?.completed_phases;
     const phase = Array.isArray(phases) ? phases.at(-1) : null;
+    // Run summaries can enrich a managed terminal but cannot upgrade its result.
+    const terminal = execution != null && (native.result_kind != null || native.receipt != null
+      || native.ok != null || ['committed', 'verified', 'passed', 'failed', 'stopped'].includes(state));
+    if (sid) {
+      if (terminal) nativeTerminals.add(turnId);
+      else nativeTerminals.delete(turnId);
+    }
     const reported = ['cancelled', 'interrupted'].includes(row.status) || ['cancelled', 'interrupted'].includes(state)
       ? 'cancelled' : native.result_kind === 'user_action_required' || row.operator_gate?.required === true || state === 'needs_user'
-      ? 'needs_user' : ['failed', 'error', 'timed_out'].includes(state) ? 'failed'
-      : ['committed', 'verified', 'passed'].includes(state) ? 'verified'
+      ? 'needs_user' : native.ok === false || failed(state) || failed(row.status) ? 'failed'
+      : !sid && prior && nativeTerminals.has(turnId) ? prior.status
+      : terminal ? nativeStatus(native, goal.id, agent)
+      : !execution && ['verified', 'passed'].includes(state) ? 'verified'
       : ['running', 'starting', 'in_progress'].includes(state) ? 'running'
       : state === 'queued' ? 'queued' : state === 'paused' ? 'paused'
-      : state === 'completed' && native.ok === false ? 'failed' : 'idle';
+      : 'idle';
     const recovered = recovery && (reported === 'idle' || reported === 'failed')
       && (row.status === 'idle' || row.status === 'completed' && native.ok === false);
     const status = recovered ? 'idle' : reported;
@@ -266,7 +301,7 @@ export function coreTurns(goal: Row, attention: Row, snapshots: Row[], proposals
     }
     for (const row of grouped.values()) {
       add({ executor_endpoint_id: session.executor_endpoint_id ?? session.agent_id, ...row },
-        session.session_id, recovery.get(row.turn_id));
+        session.session_id, recovery.get(row.turn_id), session.managed_agent_id);
     }
   }
   for (const run of rows(goal.latest_runs)) {

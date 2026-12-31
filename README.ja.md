@@ -912,6 +912,8 @@ Workspace は、いずれもその共有のコントロール状態の上に構�
 - **最初のコントリビューションをする：** [コントリビューター向けタスク](docs/development/contributor-tasks.md)から
   公開タスクを選ぶか、自己完結した修正を持ち込んでください。[コントリビューションガイド](CONTRIBUTING.md)では、セットアップ、
   検証、PR のプロセスを説明しています。大きな変更は議論から始めてください。
+- [**LoopX-SessionBench**](https://github.com/loopx-project/LoopX-SessionBench) では、長期タスクでのセッション検索を評価します。
+  生の履歴は手元に保管し、エージェントと一緒に[合成した履歴を投稿するか、既存の問題を検証してください](https://github.com/loopx-project/LoopX-SessionBench/blob/main/CONTRIBUTING.md)。
 - **会話に参加する：** [Discord](https://discord.gg/XmGgQyCFZd) ·
   [Lark](docs/assets/loopx-lark-developer-group.png) ·
   [WeChat](docs/assets/loopx-wechat-contact.png)。

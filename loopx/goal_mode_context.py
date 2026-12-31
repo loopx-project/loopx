@@ -6,10 +6,26 @@ goal contract without reading another host's private state.
 """
 from __future__ import annotations
 
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
-from .history import load_registry
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "load_registry": (".history", "load_registry"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 REGISTRY_DIRS = (".loopx", ".goal-harness")
@@ -68,7 +84,7 @@ def resolve_goal_context(
     if registry is None:
         return None
     try:
-        data = load_registry(registry)
+        data = _resolve("load_registry")(registry)
     except (OSError, ValueError):
         return None
     goals = [goal for goal in data.get("goals") or [] if isinstance(goal, dict)]

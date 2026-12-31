@@ -31,8 +31,8 @@ def register_canary_release_qualification_command(
         type=Path,
         default=Path("."),
         help=(
-            "Clean Git checkout whose HEAD, tree, package version, and tag must match "
-            "every receipt. Defaults to the current directory."
+            "Clean Git checkout used to verify the candidate and eligible ancestor "
+            "receipts. Defaults to the current directory."
         ),
     )
     parser.add_argument(
@@ -60,6 +60,11 @@ def register_canary_release_qualification_command(
         "--verify-git-tags",
         action="store_true",
         help="Verify evaluation tag commit/tree bindings against the Git repository.",
+    )
+    parser.add_argument(
+        "--diagnostic-only",
+        action="store_true",
+        help="Inspect qualification receipts without ever certifying release readiness.",
     )
 
 
@@ -91,8 +96,9 @@ def build_canary_release_qualification_payload(args: argparse.Namespace) -> dict
             evaluations_dir=evaluations_dir,
             prior_stable_version=getattr(args, "prior_stable_version", None),
             evaluation_json=evaluation_json,
-            repo_root=args.repo_root if evaluations_dir is not None else None,
+            repo_root=args.repo_root.expanduser().resolve(),
             verify_git_tags=bool(getattr(args, "verify_git_tags", False)),
+            diagnostic_only=bool(getattr(args, "diagnostic_only", False)),
         )
         payload["ok"] = payload.get("ready_for_release") is True
         return payload

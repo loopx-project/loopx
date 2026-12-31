@@ -133,7 +133,13 @@ def test_retired_optional_lark_route_returns_none_and_preserves_local_publish(
             "capture_scope": "configured_chat_all",
             "inbox_dir": ".loopx/inbox/updates",
             "chat_id": "oc_updates",
-            "reply": {"sender_profile": "bot-profile", "bot_display_name": "Bot", "chat_id": "oc_updates"},
+            "reply": {
+                "enabled": True,
+                "sender_profile": "bot-profile",
+                "sender_identity": "bot",
+                "bot_display_name": "Bot",
+                "chat_id": "oc_updates",
+            },
         }),
         encoding="utf-8",
     )
@@ -738,7 +744,13 @@ def test_resolve_managed_session_report_lark_target_real_extension_activation(
             "capture_scope": "configured_chat_all",
             "inbox_dir": ".loopx/inbox/updates",
             "chat_id": "oc_updates",
-            "reply": {"sender_profile": "bot-profile", "bot_display_name": "Bot", "chat_id": "oc_updates"},
+            "reply": {
+                "enabled": True,
+                "sender_profile": "bot-profile",
+                "sender_identity": "bot",
+                "bot_display_name": "Bot",
+                "chat_id": "oc_updates",
+            },
         }),
         encoding="utf-8",
     )
@@ -911,3 +923,210 @@ def test_deliver_managed_session_report_degrades_unresolved_literal_mentions_wit
     )
     assert clean_res["ok"] is True
     assert delivered_texts[-1] == clean_body
+
+
+def test_resolve_managed_session_report_lark_target_skips_read_only_reply_disabled_route(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """A read-only inbox route with reply.enabled=False must return None instead of failing outbound mirror."""
+    project = tmp_path / "project"
+    cfg_dir = project / ".loopx" / "config"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "intake.json").write_text(
+        json.dumps({
+            "schema_version": "lark_event_inbox_config_v0",
+            "enabled": True,
+            "capture_scope": "configured_chat_all",
+            "inbox_dir": ".loopx/inbox/intake",
+            "reply": {"enabled": False, "received_reaction_emoji": "", "processing_reaction_emoji": ""},
+        }),
+        encoding="utf-8",
+    )
+    (cfg_dir / "collector.json").write_text(
+        json.dumps({
+            "schema_version": "lark_event_collector_config_v1",
+            "enabled": True,
+            "identity": "bot",
+            "profile": "bot-profile",
+            "supervisor": "systemd",
+            "service_name": "loopx-test-collector",
+            "routes": [
+                {
+                    "route_key": "intake",
+                    "chat_id": "oc_intake",
+                    "event_inbox_config": ".loopx/config/intake.json",
+                }
+            ],
+        }),
+        encoding="utf-8",
+    )
+    registry_path = project / ".loopx" / "registry.json"
+    registry_path.write_text(
+        json.dumps({
+            "schema_version": "loopx_goal_registry_v1",
+            "goals": [
+                {
+                    "id": "demo-goal",
+                    "repo": str(project),
+                    "control_plane": {
+                        "lark_event_inboxes": {
+                            "a1": {"enabled": True, "config_path": ".loopx/config/collector.json"}
+                        }
+                    },
+                }
+            ],
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "loopx.extensions.runtime.resolve_extension_activation",
+        lambda *_a, **_kw: {
+            "schema_version": "loopx_extension_activation_v0",
+            "extension_id": "loopx-lark",
+            "enabled": True,
+            "doctor_verified": True,
+            "required_permissions": ["lark.inbox.read", "lark.reply.send"],
+        },
+    )
+    resolved = resolve_managed_session_report_lark_target(
+        registry_path=registry_path,
+        runtime_root=tmp_path / "runtime",
+        goal_id="demo-goal",
+        agent_id="a1",
+        session={"session_id": "s1", "continuation_reply_route": "intake"},
+    )
+    assert resolved is None
+
+
+def test_failed_lark_delivery_does_not_wedge_real_store_finalize_on_message_id_conflict(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Failed Lark mirroring must not pre-occupy managed.<turn_id>.completed in ChatSessionStore."""
+    from contextlib import nullcontext
+    from loopx.capabilities.native_chat.steward_reports import ManagedSessionReports
+    from loopx.chat.store import ChatSessionStore
+
+    store = ChatSessionStore(tmp_path / "runtime")
+    session = store.create_session(
+        goal_id="demo-goal",
+        agent_id="codex",
+        adapter_kind="codex",
+        upstream_thread_id="thread-1",
+    )
+    sid = str(session["session_id"])
+    accepted = store.accept_managed_turn(
+        sid,
+        client_turn_id="report-turn-1",
+        message="generate report",
+        origin="native_loopx",
+        loopx_execution=True,
+        loopx_request={
+            "actor": {"goal_id": "demo-goal", "agent_id": "a1", "session_id": sid},
+            "report_window_id": "win-1",
+            "report_subscription_revision": "rev-1",
+        },
+    )
+    turn_id = str(accepted.turn["turn_id"])
+    folder = tmp_path / "attempt"
+    folder.mkdir()
+    body = "# Periodic Report\n\n- Verified progress."
+    (folder / "report.md").write_text(body, encoding="utf-8")
+    (folder / "publication-candidate.json").write_text(json.dumps({"goal_id": "demo-goal"}), encoding="utf-8")
+
+    class _Controller:
+        def __init__(self) -> None:
+            self.lock = threading.Lock()
+            self.store = store
+            self.coordination_runtime_root = tmp_path / "runtime"
+            self.registry_path = tmp_path / "registry.json"
+            self.project_contexts = type("PC", (), {"conversation_bindings": object()})()
+
+    class _FakeAdmission:
+        def launch_lifetime(self, **_kw: Any):
+            return nullcontext()
+
+    actor = {"goal_id": "demo-goal", "agent_id": "a1", "session_id": sid}
+    window = {
+        "goal_id": "demo-goal",
+        "agent_id": "a1",
+        "window_id": "win-1",
+        "due_at": "2026-12-21T10:00:00Z",
+        "subscription_revision": "rev-1",
+    }
+    reports = ManagedSessionReports(_Controller())  # type: ignore[arg-type]
+    committed_cursors: list[dict[str, object]] = []
+    monkeypatch.setattr(reports, "selected", lambda _sid: {"actor": actor, "session": session})
+    monkeypatch.setattr(reports, "delivery_current", lambda _sid, _win: True)
+    monkeypatch.setattr(
+        "loopx.capabilities.native_chat.steward_reports.native_goal_source",
+        lambda _ctrl, _gid: (tmp_path / "registry.json", tmp_path / "runtime"),
+    )
+    monkeypatch.setattr(
+        "loopx.capabilities.native_chat.steward_reports.load_goal_from_registry",
+        lambda _reg, _gid: {"id": "demo-goal", "control_plane": {}},
+    )
+    monkeypatch.setattr(
+        "loopx.capabilities.native_chat.steward_reports.attempt_directory",
+        lambda _root, _win: folder,
+    )
+    monkeypatch.setattr(
+        "loopx.capabilities.native_chat.steward_reports.has_committed_steward_result",
+        lambda *_a, **_kw: True,
+    )
+    monkeypatch.setattr(
+        "loopx.capabilities.native_chat.steward_turn.report_turn",
+        lambda *_a, **_kw: store.load_turn(sid, turn_id),
+    )
+    monkeypatch.setattr(
+        "loopx.control_plane.goals.first_party_host_admission.capture_first_party_host_goal_ref",
+        lambda **_kw: {"goal_id": "demo-goal"},
+    )
+    monkeypatch.setattr(
+        "loopx.control_plane.goals.first_party_host_admission.FirstPartyHostGoalAdmission.for_plan",
+        classmethod(lambda cls, **_kw: _FakeAdmission()),
+    )
+    monkeypatch.setattr(
+        "loopx.capabilities.periodic_report.private_generation.validate_private_generation",
+        lambda _folder: {"generation_id": "gen-1", "body_sha256": "sha256:" + "d" * 64},
+    )
+    monkeypatch.setattr(
+        "loopx.capabilities.periodic_report.incremental.commit_periodic_report_publication_cursor",
+        lambda **kw: committed_cursors.append(kw),
+    )
+    monkeypatch.setattr(
+        "loopx.extensions.lark.managed_session_reports.resolve_managed_session_report_lark_target",
+        lambda **_kw: {"project": tmp_path, "config_path": "cfg.json", "route_key": "updates"},
+    )
+    attempts = {"count": 0}
+
+    def fake_send(**_kw: Any) -> dict[str, Any]:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            return {"ok": False, "status": "gate_required", "blocker": "lark_inbox_reply_sender_unconfigured"}
+        return {"ok": True, "status": "sent_verified", "idempotency_key": "sha256:" + "e" * 64}
+
+    monkeypatch.setattr("loopx.extensions.lark.inbox_reply.send_lark_inbox_message", fake_send)
+
+    # First publish fails Lark send -> returns False without occupying managed.<turn_id>.completed.
+    assert reports.publish(sid, window) is False
+    assert committed_cursors == []
+    assert [row for row in store.messages(sid) if row.get("role") == "agent"] == []
+
+    # Outer turn completion with the fallback notice must NOT conflict on message_id or wedge the turn.
+    fallback = "Report generated; original delivery pending verification."
+    store.append_message(
+        sid,
+        role="agent",
+        text=fallback,
+        turn_id=turn_id,
+        message_id=f"managed.{turn_id}.completed",
+    )
+
+    # Retry after Lark succeeds appends the full report cleanly under report.<window_id> and commits cursor.
+    assert reports.publish(sid, window) is True
+    assert len(committed_cursors) == 1
+    ids = {row["message_id"]: row["text"] for row in store.messages(sid)}
+    assert ids[f"managed.{turn_id}.completed"] == fallback
+    assert ids["report.win-1"] == body

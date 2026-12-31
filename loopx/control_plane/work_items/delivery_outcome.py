@@ -239,10 +239,3 @@ def normalize_delivery_turn_kind(value: Any) -> DeliveryTurnKind | None:
         return DeliveryTurnKind(text)
     except ValueError:
         return None
-
-
-def require_delivery_turn_kind(value: Any) -> DeliveryTurnKind:
-    kind = normalize_delivery_turn_kind(value)
-    if kind is None:
-        raise ValueError("delivery_turn_kind must be one of: " + ", ".join(DELIVERY_TURN_KIND_CHOICES))
-    return kind

@@ -49,9 +49,48 @@ async function change(store: FileAuthorityStore, patch: Record<string, unknown>)
     mutations: [{kind: "todo_upsert", todo: {...todo, ...patch}}]}));
 }
 
+test("an owner preview counts all open claims but never picks among them or writes", async t => {
+  const {store, base, inspect, prepare} = await fixture(t);
+  const {todo_id, ...lane} = base;
+  const query = {...lane, action: "inspect", inspect_claims: true};
+  assert.equal((await executeTodoContinuation(store, {...prepare, context: {
+    work_summary: "Check the partial result", approaches_tried: [
+      {approach: "Private draft", outcome: "failed", reason: "Missing"},
+      {approach: "Next attempt", outcome: "partial", reason: "Pending"}]}})).ok, true);
+  const exact = await inspect();
+  const head = await store.loadAuthority();
+  if (head.status !== "loaded") throw new Error("missing fixture");
+  const empty = await executeTodoContinuation(store, {...query, agent_id: "agent-b"});
+  assert.equal(empty.claimed_count, 0);
+  assert.equal(empty.preview, null);
+  const single = await executeTodoContinuation(store, query);
+  assert.deepEqual(single.preview, exact.preview);
+  assert.equal((single.preview as Record<string, unknown>).failed_attempt_count, 1);
+  assert.equal((single.preview as Record<string, unknown>).source_session_matches, true);
+  assert.ok(!JSON.stringify(single).includes("Private draft"));
+  assert.equal(single.claimed_count, 1);
+  assert.deepEqual(Object.keys(single).sort(), ["agent_id", "claimed_count", "goal_id", "ok", "preview", "provider_revision"]);
+  for (const patch of [{action: "prepare"}, {action: "adopt"}, {todo_id}, {lease_proof: {}}, {target_agent_id: "agent-b"}]) {
+    assert.equal((await executeTodoContinuation(store, {...query, ...patch})).ok, false);
+  }
+  assert.deepEqual(await store.loadAuthority(), head);
+  const first = indexCoordinationProjection(head.head, base.goal_id).todos.get(todo_id)!;
+  await store.commitAuthority(prepareCoordinationProjectionCommit({goal_id: base.goal_id, operation_id: "second",
+    expected_provider_revision: head.provider_revision, projection: head.head,
+    mutations: [{kind: "todo_upsert", todo: {...first, todo_id: "todo_b", text: "Independent", note: null}}]}));
+  const many = await executeTodoContinuation(store, query);
+  assert.equal(many.claimed_count, 2);
+  assert.equal(many.preview, null);
+  assert.notEqual(many.provider_revision, single.provider_revision);
+});
+
 test("prepare survives restart; target uses current stable Todo and replayed claim readback", async t => {
   const f = await fixture(t);
   assert.equal((await f.inspect()).note_state, "missing");
+  const peer = await executeTodoContinuation(f.store, {...f.base, agent_id: "agent-b",
+    action: "inspect", session_id: "target-session"});
+  assert.equal((peer.preview as Record<string, unknown>).next_action, "request_note");
+  assert.equal((peer.preview as Record<string, unknown>).execution_authority, null);
   assert.equal((await executeTodoContinuation(f.store, f.prepare)).ok, true);
   // Lost prepare response: same operation returns its durable result.
   assert.equal((await executeTodoContinuation(f.store, f.prepare)).ok, true);
@@ -136,6 +175,8 @@ test("real Python CLI source/target processes use the file backend and do not au
   assert.equal(saved.ok, true, JSON.stringify(saved));
   const target = cli("inspect", "target");
   assert.equal(target.can_adopt, true);
+  assert.equal(target.preview.next_action, "review_adoption");
+  assert.equal(target.preview.execution_authority, null);
   const adopted = cli("adopt", "target", ["--operation-id", "adopt-cli", "--expected-revision", target.provider_revision]);
   assert.equal(adopted.ok, true, JSON.stringify(adopted));
   assert.equal(adopted.current_authority_verified, true);
@@ -677,6 +718,29 @@ test("rich context with invalid approach outcome is rejected", async t => {
   };
   await assert.rejects(() => executeTodoContinuation(f.store, prepare),
     /approaches_tried must be an array of at most 20 objects with approach\/outcome\/reason/);
+  await assert.rejects(() => executeTodoContinuation(f.store, {...prepare,
+    approaches_tried: [{approach: "x", outcome: ["failed"], reason: "y"}]}), /approaches_tried/);
+  assert.equal((await f.inspect()).provider_revision, initial.provider_revision);
+});
+
+test("malformed recorded failures cannot appear as zero failures in a current note", async t => {
+  const f = await fixture(t);
+  assert.equal((await executeTodoContinuation(f.store, f.prepare)).ok, true);
+  const head = await f.store.loadAuthority();
+  if (head.status !== "loaded") throw new Error("missing fixture");
+  const todo = indexCoordinationProjection(head.head, "goal-a").todos.get(f.base.todo_id)!;
+  const note = {...JSON.parse(String(todo.note)), approaches_tried: [
+    {approach: "Build", outcome: ["failed"], reason: "Missing input"}]};
+  await change(f.store, {note: JSON.stringify(note)});
+  const receiver = {...f.base, session_id: "next"};
+  const packet = await executeTodoContinuation(f.store, {...receiver, action: "inspect"});
+  assert.equal(packet.note_state, "stale");
+  assert.equal((packet.preview as Record<string, unknown>).failed_attempt_count, null);
+  assert.equal(packet.can_adopt, false);
+  const adoption = await executeTodoContinuation(f.store, {...receiver, action: "adopt",
+    operation_id: "invalid-adoption", expected_provider_revision: packet.provider_revision});
+  assert.equal(adoption.reason_code, "continuation_not_ready");
+  assert.equal((await f.inspect()).provider_revision, packet.provider_revision);
 });
 
 test("rich context with invalid file action is rejected", async t => {

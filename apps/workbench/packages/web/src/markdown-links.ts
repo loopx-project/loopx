@@ -1,5 +1,5 @@
 import type { Root, Content, PhrasingContent } from 'mdast';
-import { findPathRefs, splitAtRefs } from './path-refs';
+import { findInlineFileRef, findPathRefs, splitAtRefs } from './path-refs';
 
 /**
  * Punctuation that closes a URL in prose but never belongs to one: full-width marks (this
@@ -9,6 +9,16 @@ import { findPathRefs, splitAtRefs } from './path-refs';
 const CJK_STOP = '\uff08\uff09\uff3b\uff3d\u3010\u3011\u300a\u300b\u3008\u3009\u300c\u300d\u300e\u300f'
   + '\uff1a\uff0c\u3002\uff1b\uff01\uff1f\u3001\u00b7\u2026\u2014\uff5e\u201c\u201d\u2018\u2019';
 const TRAILING_JUNK = new Set([...'()[]{}<>,;:!?']);
+const OPENERS: Record<string, string> = { ')': '(', ']': '[', '}': '{' };
+const count = (value: string, mark: string) => value.split(mark).length - 1;
+
+/** A closing bracket ends prose only when the address has no opener left for it: `Foo_(bar)` keeps its own. */
+function isTrailingJunk(value: string): boolean {
+  const last = value[value.length - 1]!;
+  if (!TRAILING_JUNK.has(last)) return false;
+  const opener = OPENERS[last];
+  return !opener || count(value, last) > count(value, opener);
+}
 
 type TextNode = Extract<PhrasingContent, { type: 'text' }>;
 
@@ -30,7 +40,7 @@ function splitAddress(value: string): [string, string] {
   if (star > 0) kept = kept.slice(0, star);
   const stop = firstStop(kept);
   if (stop > 0 && stop < kept.length) kept = kept.slice(0, stop);
-  while (kept.length > 1 && TRAILING_JUNK.has(kept[kept.length - 1]!)) kept = kept.slice(0, -1);
+  while (kept.length > 1 && isTrailingJunk(kept)) kept = kept.slice(0, -1);
   return [kept, value.slice(kept.length)];
 }
 
@@ -206,7 +216,7 @@ function walkPaths(node: Content | Root, linkable: (path: string) => boolean): v
       if (replaced) { next.push(...(replaced as Content[])); changed = true; continue; }
     }
     if (child.type === 'inlineCode') {
-      const ref = findPathRefs(child.value)[0];
+      const ref = findPathRefs(child.value)[0] ?? findInlineFileRef(child.value);
       if (ref && ref.start === 0 && ref.end === child.value.length && linkable(ref.path)) {
         next.push({ type: 'link', url: `file://${ref.path}`, children: [child] } as Content);
         changed = true;

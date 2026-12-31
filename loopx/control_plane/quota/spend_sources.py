@@ -10,7 +10,6 @@ from ..scheduler.execution_context import (
     VISIBLE_GOAL_SETTLEMENT_RUNTIME_PROFILES,
     scheduler_runtime_profile_for_execution_context,
 )
-from ..todos.contract import normalize_todo_id, normalize_todo_replan_obligation_id
 
 DEFAULT_SLOT_SPEND_SOURCE = "heartbeat"
 VISIBLE_GOAL_SLOT_SPEND_SOURCE = "visible-goal"
@@ -57,6 +56,8 @@ def host_goal_turn_reentry_required(
         not in VISIBLE_GOAL_SETTLEMENT_RUNTIME_PROFILES
     ):
         return False
+    from ..todos.contract import normalize_todo_id, normalize_todo_replan_obligation_id
+
     selected_value = payload.get("selected_todo")
     selected = selected_value if isinstance(selected_value, Mapping) else {}
     replan_value = payload.get("replan_action_packet")
@@ -113,6 +114,7 @@ def build_quota_spend_action(
     ) = None,
 ) -> str:
     from .effect_program import SettlementStepKind, settlement_step_command
+    from ..todos.contract import normalize_todo_id
 
     source = quota_spend_source_for_execution_context(scheduler_execution_context)
     typed_command = settlement_step_command(

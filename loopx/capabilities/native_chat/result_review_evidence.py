@@ -1,9 +1,13 @@
 """Canonical result-review facts; eligibility remains in the typed Core owner."""
+from collections.abc import Callable
 from copy import deepcopy
 from datetime import datetime
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
+
+if TYPE_CHECKING:
+    from ...chat.store import ChatSessionStore
 
 
 def format_link_metadata_review(handoffs: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -56,6 +60,33 @@ def related_review_basis(value: dict[str, Any]) -> dict[str, Any]:
     basis["turn"].pop("event_compaction_revision", None)
     basis["request"]["context_recovery"]["original_turn"].pop("event_compaction_revision", None)
     return basis
+
+
+def delivered_reply_matcher(
+    store: "ChatSessionStore", session: dict[str, Any], original: dict[str, Any],
+) -> Callable[[str, str], bool]:
+    """Compare the admitted request, excluding only verified thread excerpts."""
+    from ...extensions.managed_delivery import native_reply_context
+
+    message = original["message"]
+    context = native_reply_context(store, session, original, message)
+
+    def matches(turn_id: str, request_ref: str) -> bool:
+        later = store.load_turn(session["session_id"], turn_id)
+        if (not later or later.get("session_id") != session["session_id"] or later.get("turn_id") != turn_id
+                or later.get("client_turn_id") != f"external-{request_ref}"
+                or later.get("origin") != original.get("origin") or later.get("status") != "completed"
+                or later.get("attachments") or later.get("external_agent_target") or later.get("collaboration_request")):
+            return False
+        response = later.get("response") or {}
+        answer = response.get("message")
+        if not isinstance(answer, str) or not answer.strip() or response.get("gate") or response.get("unfinished_work"):
+            return False
+        if context is None:
+            return later.get("message") == message
+        return context.same_request(native_reply_context(store, session, later, later.get("message") or ""))
+
+    return matches
 
 
 def collect_related_result_review(core: Any, row: dict[str, Any], original: dict[str, Any], *,

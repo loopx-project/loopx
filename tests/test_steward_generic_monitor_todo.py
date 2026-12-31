@@ -46,6 +46,48 @@ def _register_peer_goal(runtime, workspace: Path, goal_id: str = "peer-project",
     runtime.registry_path.write_text(json.dumps(payload), encoding="utf-8")
 
 
+def test_owner_report_preserves_one_bounded_ordered_document():
+    from loopx.capabilities.native_chat.steward_turn_context import normalize_steward_actions
+
+    def check(report):
+        return normalize_steward_actions({"steward_owner_report": report}, {})
+
+    limit = "文" * 24000
+    assert check(None)["validation_error"] is None
+    assert check(limit)["owner_report"] == limit
+    assert check({"markdown": "  ok  "})["owner_report"] == "ok"
+    assert check({"markdown_parts": [limit, "  后续"]})["owner_report"] == limit + "\n  后续"
+    for invalid, reason in (
+        ("   ", "blank"), ({"markdown": limit + "!"}, "exceeds"), ({}, "string"),
+        ({"markdown_parts": []}, "1..8"), ({"markdown_parts": ["x"] * 9}, "1..8"),
+        ({"markdown_parts": "x"}, "1..8"), ({"markdown_parts": ["ok", None]}, "string"),
+        ({"markdown_parts": ["ok", "  "]}, "blank"), ({"markdown_parts": [limit + "!"]}, "exceeds"),
+        ({"markdown_parts": ["x"], "markdown": "y"}, "only"),
+    ):
+        state = check(invalid)
+        assert state["owner_report"] is None
+        assert reason in state["validation_error"]
+
+
+def test_monitor_report_sectioning_is_lossless_bounded_and_report_only():
+    from loopx.capabilities.native_chat.steward_turn_context import normalize_steward_actions, section_monitor_report
+
+    line = "汉" * 24000
+    body = "\n".join([line] * 8)
+    for raw in (body, {"markdown": body}):
+        candidate = {"result_kind": "validated_completion", "steward_owner_report": raw}
+        section_monitor_report(candidate)
+        assert normalize_steward_actions(candidate, {})["owner_report"] == body
+    for bad in (line + "!", body + "\n!", {"markdown": body, "extra": True}, {"markdown_parts": [body]}):
+        candidate = {"result_kind": "validated_completion", "steward_owner_report": bad}
+        section_monitor_report(candidate)
+        assert normalize_steward_actions(candidate, {})["owner_report"] is None
+    for extra in ({"context_handoff": {}}, {"inbox_actions": []}, {"steward_user_actions": []}, {"result_kind": "wait"}):
+        candidate = {"result_kind": "validated_completion", "steward_owner_report": body, **extra}
+        section_monitor_report(candidate)
+        assert candidate["steward_owner_report"] == body
+
+
 def _configure_codex_response(runtime, session_id: str, response_payload: dict) -> None:
     fake = Path(runtime.codex_bin)
     encoded = json.dumps(json.dumps(response_payload, ensure_ascii=False))
@@ -72,6 +114,19 @@ def _set_signal_source_policy(runtime, session: dict, binding: dict, *, goal_id:
             },
         },
     })
+
+
+def _make_next_poll_due(runtime, actor, monitor_todo_id) -> str:
+    # The fixture advances an hourly cadence immediately. Let the next
+    # distinct observation use a later clock second than the persisted one.
+    previous = datetime.fromisoformat(local_watch_row(runtime, actor, monitor_todo_id)["last_checked_at"])
+    next_second = previous + timedelta(seconds=1)
+    delay = (next_second - datetime.now(timezone.utc)).total_seconds()
+    if delay > 0:
+        sleep(delay)
+    due = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
+    edit_local_watch(runtime, actor, monitor_todo_id, "--next-due-at", due)
+    return due
 
 
 def _mark_watch_due(runtime, actor, created_todo_id):
@@ -427,13 +482,6 @@ def test_scoped_signal_monitor_queues_aggregated_owner_report_without_user_todos
     _mark_watch_due(runtime, actor, created_todo_id)
 
     import loopx.capabilities.native_chat.steward_monitor as monitor_mod
-    from loopx.capabilities.native_chat.steward_turn import StewardTurnHost
-
-    host = StewardTurnHost(runtime)
-    assert host._normalize_steward_actions({"steward_owner_report": "   "}, {"context_delegation": {"targets": []}})["validation_error"]
-    assert host._normalize_steward_actions({"steward_owner_report": {"markdown": "x" * 24001}}, {"context_delegation": {"targets": []}})["validation_error"]
-    assert host._normalize_steward_actions({"steward_owner_report": {}}, {"context_delegation": {"targets": []}})["validation_error"]
-
     repo_payload = {
         "status": "ok",
         "repository": "acme/widgets",
@@ -546,6 +594,11 @@ def test_normalize_steward_advancement_kernel_candidate_splits_overlong_evidence
         _normalize_steward_advancement_kernel_candidate,
     )
 
+    from loopx.control_plane.turn_driver.host_candidate import normalize_turn_evidence_candidate
+
+    def prepare(candidate):
+        return _normalize_steward_advancement_kernel_candidate(normalize_turn_evidence_candidate(candidate))
+
     long_item_a = (
         "Evaluated filtered signal_snapshot.repository_snapshot.items covering 7 non-conflicting "
         "open PRs (#9051, #9127, #9136, #9146, #9171, #9175, #9181) with GPT/OpenAI exact-head "
@@ -556,7 +609,7 @@ def test_normalize_steward_advancement_kernel_candidate_splits_overlong_evidence
         "Cross-checked review blockers; confirmed read-only boundary; emitted single aggregated report "
         "without per-PR user actions; verified mergeable state and exact head SHA across all items."
     )
-    normalized = _normalize_steward_advancement_kernel_candidate({
+    normalized = prepare({
         "result_kind": "validated_completion",
         "delivery_batch_scale": "multi_surface_or_implementation",
         "work_evidence": [long_item_a, long_item_b],
@@ -571,7 +624,8 @@ def test_normalize_steward_advancement_kernel_candidate_splits_overlong_evidence
         assert sum(len(item) for item in items) <= 1200
 
     # Overflow >1200 chars / >8 items compacts strictly inside kernel limits.
-    huge = _normalize_steward_advancement_kernel_candidate({
+    huge = prepare({
+        "result_kind": "validated_progress",
         "work_evidence": [" ".join(["segment"] * 60) for _ in range(6)],
     })
     assert 1 <= len(huge["work_evidence"]) <= 8
@@ -579,9 +633,12 @@ def test_normalize_steward_advancement_kernel_candidate_splits_overlong_evidence
     assert sum(len(item) for item in huge["work_evidence"]) <= 1200
 
     # Malformed shapes must remain unmasked for kernel rejection.
-    assert _normalize_steward_advancement_kernel_candidate({"work_evidence": []})["work_evidence"] == []
-    assert _normalize_steward_advancement_kernel_candidate({"work_evidence": [""]})["work_evidence"] == [""]
-    assert _normalize_steward_advancement_kernel_candidate({"work_evidence": "not-a-list"})["work_evidence"] == "not-a-list"
+    for bad in ([], [""], "  ", ["valid", 1], {"summary": "invalid"}, "word " * 300):
+        assert prepare({"result_kind": "validated_progress", "work_evidence": bad})["work_evidence"] == bad
+    assert prepare({"work_evidence": "not-a-list"})["work_evidence"] == "not-a-list"
+    assert prepare({"result_kind": "wait", "work_evidence": "ignored"})["work_evidence"] == "ignored"
+    for kind in ("validated_progress", "replan_required", "repair_required"):
+        assert prepare({"result_kind": kind, "work_evidence": "a check"})["work_evidence"] == ["a check"]
 
 
 def _pull_request_watch(actor):
@@ -884,12 +941,15 @@ def test_resolve_advancement_turn_id_handles_selection_deferral_and_precommit_re
     assert resolve_advancement_turn_id(store_after_exhausted, actor, todo, now=now_after_cooldown) is None
 
 
+@pytest.mark.parametrize(("backend", "scenario"), [
+    ("file", "long"), ("sqlite", "long"), ("file", "blank"), ("sqlite", "blank"), ("sqlite", "legacy"), ("sqlite", "action"),
+])
 def test_scoped_signal_monitor_settles_autonomous_replan_inline_and_commits_followup(
-    steward, tmp_path, monkeypatch,
+    steward, tmp_path, monkeypatch, backend, scenario,
 ) -> None:
     store, runtime, _, transport, binding, _, _ = steward
     sid, managed = original(steward)
-    storage(runtime, "sqlite")
+    storage(runtime, backend)
     plan = managed.prepare(binding["binding_id"], session_id=sid)["plan"]
     actor = _prepare_session_binding(managed, binding, sid, plan)["actor"]
     store.load_session(sid)
@@ -937,6 +997,11 @@ def test_scoped_signal_monitor_settles_autonomous_replan_inline_and_commits_foll
         }
 
     # Route governance replan vs advancement responses in fake_codex via a clean helper module.
+    report = "\n".join(
+        f"- https://github.com/acme/widgets/pull/{i} " + "核对依赖" * 24 for i in range(9102, 9314)
+    )
+    assert len(report) > 24000
+    repair = tmp_path / "new-observation"
     prompt_log = tmp_path / "captured_gov_prompt.txt"
     router_file = tmp_path / "codex_router.py"
     router_file.write_text(
@@ -1008,6 +1073,7 @@ def route(params):
             "path_delta_mode": "material_replan",
             "agent_vision_json": json.dumps(vision),
         }})
+    report = "  " if {scenario in ("blank", "legacy")!r} and not Path({str(repair)!r}).exists() else {report!r}
     return json.dumps({{
         "result_kind": "validated_completion",
         "classification": "steward_scoped_pr_report",
@@ -1019,7 +1085,8 @@ def route(params):
         "validation_evidence": ["steward_monitor_snapshot_v0 scoped cleanly"],
         "path_delta_mode": "unchanged",
         "vision_unchanged_reason": "Scoped steward monitor report.",
-        "steward_owner_report": "## 可直接合并 PR\\n- #9102 Mergeable PR (GPT-5.4 APPROVE)",
+        **({{"steward_user_actions": [0]}} if {scenario == "action"!r} and Path({str(prompt_log)!r}).exists() else {{}}),
+        "steward_owner_report": report if Path({str(prompt_log)!r}).exists() else {{"markdown_parts": ["## 可直接合并 PR", "- #9102 Mergeable PR (GPT-5.4 APPROVE)"]}},
     }})
 """,
         encoding="utf-8",
@@ -1057,12 +1124,25 @@ def route(params):
     assert finish(runtime, pump_steward_monitors(runtime)[0])["status"] == "completed"
 
     runtime._steward_monitor_next_check.clear()
+    if scenario == "legacy":
+        # Produce an old callback receipt through the real validator and journal writer.
+        import loopx.capabilities.native_chat.steward_turn as host
+        normalize = host.normalize_steward_actions
+
+        def legacy(candidate, context):
+            state = normalize(candidate, context)
+            if state.pop("report_failure", None):
+                state["validation_error"] = "steward_owner_report markdown must be 1..24000 characters"
+            return state
+
+        monkeypatch.setattr(host, "normalize_steward_actions", legacy)
     second_adv_turns = pump_steward_monitors(runtime)
     assert len(second_adv_turns) == 1
     second_done = finish(runtime, second_adv_turns[0])
     assert second_done["status"] == "completed", second_done
-    assert second_done["response"]["native_loopx"]["status"] == "committed", second_done
-    assert second_done["response"]["steward_owner_report_queued"] is True
+    response = second_done["response"]
+    primary = response["native_loopx"]
+    delivery = steward_monitor_delivery_dir(runtime.coordination_runtime_root, actor["goal_id"]) / f"{second_done['turn_id']}.json"
 
     replan_events = [
         row["payload"] for row in store.events_after(sid, second_done["turn_id"], None)
@@ -1071,6 +1151,104 @@ def route(params):
     assert len(replan_events) == 1
     assert replan_events[0]["status"] == "committed"
     assert replan_events[0]["result_kind"] == "replan_required"
+
+    assert replan_events[0]["effects"]["state_written"] is True
+    assert replan_events[0]["effects"]["quota_spent"] is True
+    if scenario != "long":
+        assert primary["result_kind"] == "validation_failed"
+        assert primary["effects"]["state_written"] is primary["effects"]["quota_spent"] is False
+        assert "steward_owner_report_queued" not in response and not delivery.exists()
+        # A new signal must advance under a new admission, without rerunning the failed turn.
+        from loopx.capabilities.native_chat.steward_monitor import advancement_turn_id
+
+        def followup():
+            return next(row for row in monitor.todos(actor) if row["todo_id"] == second_done["loopx_request"]["todo_id"])
+
+        original_attempt = advancement_turn_id(followup())
+        assert original_attempt == second_done["loopx_request"]["turn_instance_id"]
+        from loopx.capabilities.native_chat.steward_followup_reconcile import (
+            rejected_followup_after_replan, resolve_followup_journal_runtime_root, terminal_followup_outcome,
+        )
+        root, failed = resolve_followup_journal_runtime_root(runtime, actor)
+        assert root and not failed
+        assert terminal_followup_outcome(store, actor, original_attempt, second_done, runtime_root=root, pre_dispatch_zero_write=False) == "committed"
+        if scenario == "action":
+            assert primary["validation"]["validator_kind"] == "callback"
+            assert not rejected_followup_after_replan(runtime, actor, followup(), root)
+            return
+        if scenario == "legacy":
+            assert primary["validation"]["validator_kind"] == "callback"
+        else:
+            assert primary["validation"]["validator_kind"] == "steward_monitor_report"
+            assert "重规划已提交" in response["message"] and "正文为空" in response["message"]
+        assert rejected_followup_after_replan(runtime, actor, followup(), root)
+        from loopx.control_plane.turn_driver.journal_store import turn_journal_path
+        journals = [
+            turn_journal_path(root, goal_id=actor["goal_id"], turn_key=r["resume_turn_key"])
+            for r in (primary, replan_events[0])
+        ]
+        original_journals = [path.read_bytes() for path in journals]
+        # Even unreadable evidence of a possible send must block a second attempt.
+        with monkeypatch.context() as changed:
+            uncertain = tmp_path / "unknown-delivery"
+            uncertain.mkdir()
+            (uncertain / delivery.name).write_text("{")
+            changed.setattr("loopx.capabilities.native_chat.steward_monitor_scope.steward_monitor_delivery_dir",
+                            lambda *_: uncertain)
+            assert not rejected_followup_after_replan(runtime, actor, followup(), root)
+        events = store.events_after(sid, second_done["turn_id"], None)
+        replan = next(e for e in events if e["kind"] == "native_loopx.replan_result")
+        for altered in (
+            [e for e in events if e["kind"] != "native_loopx.replan_result"],
+            [*events, replan],
+            [{**e, "session_id": "other-session"} if e is replan else e for e in events],
+            [{**e, "payload": {**e["payload"], "effects": {}}} if e is replan else e for e in events],
+            [{**e, "payload": {**e["payload"], "resume_turn_key": primary["resume_turn_key"]}}
+             if e is replan else e for e in events],
+        ):
+            with monkeypatch.context() as changed:
+                changed.setattr(store, "events_after", lambda *_: altered)
+                assert not rejected_followup_after_replan(runtime, actor, followup(), root)
+        assert not rejected_followup_after_replan(runtime, actor, followup(), tmp_path / "missing-journal")
+        with monkeypatch.context() as changed:
+            lookup = store.turn_for_client
+
+            def delivered(session, client):
+                turn = lookup(session, client)
+                if turn and turn["turn_id"] == second_done["turn_id"]:
+                    return {**turn, "response": {**response, "steward_owner_report_queued": True}}
+                return turn
+
+            changed.setattr(store, "turn_for_client", delivered)
+            assert not rejected_followup_after_replan(runtime, actor, followup(), root)
+        for number in (9102, 9103):
+            _make_next_poll_due(runtime, actor, created_todo_id)
+            monkeypatch.setattr(monitor_mod, "_observe_github_repository_prs", lambda repo: {
+                "status": "ok", "repository": repo, "items": [_pr_item(number)],
+            })
+            runtime._steward_monitor_next_check.clear()
+            poll = finish(runtime, pump_steward_monitors(runtime)[0])
+            assert poll["status"] == "completed", (poll.get("error_code"), poll.get("error"))
+            observed = poll["response"]["native_loopx"]["monitor"]
+            assert observed["material_change"] is (number == 9103)
+            assert (advancement_turn_id(followup()) != original_attempt) is (number == 9103)
+        repair.touch()
+        runtime._steward_monitor_next_check.clear()
+        fresh = finish(runtime, pump_steward_monitors(runtime)[0])
+        assert fresh["turn_id"] != second_done["turn_id"]
+        assert fresh["response"]["native_loopx"]["status"] == "committed"
+        assert fresh["loopx_request"]["turn_instance_id"] != original_attempt
+        assert fresh["loopx_request"]["todo_id"] == second_done["loopx_request"]["todo_id"]
+        assert not any(e["kind"] == "native_loopx.replan_result" for e in store.events_after(sid, fresh["turn_id"], None))
+        assert fresh["response"]["message"] == report
+        assert fresh["response"]["steward_owner_report_queued"] is True
+        assert store.load_turn(sid, second_done["turn_id"])["response"] == response
+        assert [path.read_bytes() for path in journals] == original_journals
+        assert not delivery.exists()
+    else:
+        assert primary["status"] == "committed", primary["result_kind"]
+        assert response["steward_owner_report_queued"] is True
+        assert response["message"] == json.loads(delivery.read_text())["markdown"] == report
 
     captured_prompt = prompt_log.read_text(encoding="utf-8")
     assert "Steward governance replan context (data):" in captured_prompt
@@ -1576,20 +1754,8 @@ def test_exhausted_zero_write_monitor_followup_rearms_on_next_due_poll(
             return native(controller, argv)
 
         monkeypatch.setattr(monitor_mod, "native_command", contend)
-    def make_next_poll_due() -> str:
-        # The fixture advances an hourly cadence immediately. Let the next
-        # distinct observation use a later clock second than the persisted one.
-        previous = datetime.fromisoformat(local_watch_row(runtime, actor, monitor_todo_id)["last_checked_at"])
-        next_second = previous + timedelta(seconds=1)
-        delay = (next_second - datetime.now(timezone.utc)).total_seconds()
-        if delay > 0:
-            sleep(delay)
-        due = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
-        edit_local_watch(runtime, actor, monitor_todo_id, "--next-due-at", due)
-        return due
-
     try:
-        due = make_next_poll_due()
+        due = _make_next_poll_due(runtime, actor, monitor_todo_id)
         watched, = pump_steward_monitors(runtime)
         observed = finish(runtime, watched)
         assert observed["status"] == "completed", observed.get("error")
@@ -1612,7 +1778,7 @@ def test_exhausted_zero_write_monitor_followup_rearms_on_next_due_poll(
 
     # A committed update already enabled advancement. An uncommitted one retries at its next cadence.
     if conflict_at != "release":
-        make_next_poll_due()
+        _make_next_poll_due(runtime, actor, monitor_todo_id)
         next_poll, = pump_steward_monitors(runtime)
         assert next_poll["loopx_request"]["work_kind"] == "monitor"
         assert finish(runtime, next_poll)["status"] == "completed"

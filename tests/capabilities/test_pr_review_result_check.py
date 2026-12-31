@@ -15,14 +15,15 @@ from loopx.capabilities.pr_review_queue.review_contract import (
 from loopx.cli import main
 
 
-def _review(*, area="product_runtime"):
+def _review(*, area="product_runtime", areas=None):
     item = {
         "number": 42,
         "head_oid": "a" * 40,
-        "areas": {area: 1},
+        "areas": dict(areas) if areas is not None else {area: 1},
         "review_action_kind": "review_pull_request_exact_head",
     }
-    result = build_review_plan(item)["result_template"]
+    plan = build_review_plan(item)
+    result = plan["result_template"]
     requirements = {
         row["evidence_id"]: row
         for row in build_review_execution_contract()["evidence_requirements"]
@@ -37,6 +38,12 @@ def _review(*, area="product_runtime"):
                 for field in requirement.get("fields", [])
             },
         )
+        if (
+            key == "durable_smoke_value"
+            and plan["applicability"].get("repeat_offender_escalation_required") is True
+        ):
+            for field in requirement.get("smoke_only_fields", []):
+                row[field] = "Synthetic consistency fixture, not a real review."
         if "verdict_values" in requirement:
             row["verdict"] = requirement["verdict_values"][0]
         if key == "problem_context":
@@ -1710,3 +1717,260 @@ def test_a_published_mapping_must_carry_its_immutable_revision():
     # Publishing the same mapping with its revision closes the gap.
     result["review_body"] += "Spec revision: " + revision + "\n"
     assert check_review_result(packet, result)["ok"]
+
+
+def test_mixed_production_and_test_pr_requires_durable_test_value_without_repeat_offender_escalation():
+    packet, result = _review(areas={"product_runtime": 3, "test_or_example": 1})
+    plan = build_review_plan(packet["pull_requests"][0])
+    assert plan["applicability"]["mixed_test_change"] is True
+    assert plan["applicability"]["smoke_or_example_only"] is False
+    assert plan["applicability"]["durable_smoke_value_required"] is True
+    assert plan["applicability"]["duplication_scan_required"] is True
+    assert plan["applicability"]["batch_pattern_scan_required"] is True
+    assert plan["applicability"]["repeat_offender_escalation_required"] is False
+    # Necessary security/regression test passes APPROVE without repeat_offender_escalation.
+    assert "repeat_offender_escalation" not in result["evidence"]["durable_smoke_value"]
+    result["evidence"]["durable_smoke_value"].update(
+        shipped_behavior_or_boundary_guarded=(
+            "Permission and persistence boundary: rejects unauthorized writeback and duplicate spend."
+        ),
+        existing_coverage_scan="Checked nearby tests/capabilities/ suites; no negative writeback case existed.",
+        duplication_verdict="unique_regression_guard",
+        same_author_batch_scan="Single security fix PR; no sibling batch inflation.",
+        real_product_or_repo_value_verdict="Guards irreversible writeback invariant at low runtime cost.",
+        verdict="durable_value",
+    )
+    assert check_review_result(packet, result)["ok"]
+
+    # Missing durable_smoke_value or missing scan fields cannot slip through APPROVE.
+    missing_scan = copy.deepcopy(result)
+    missing_scan["evidence"]["durable_smoke_value"]["existing_coverage_scan"] = ""
+    checked_scan = check_review_result(packet, missing_scan)
+    assert "durable_smoke_value:missing_field:existing_coverage_scan" in checked_scan["approval_blockers"]
+    assert not checked_scan["approval_consistent"]
+
+    missing_batch = copy.deepcopy(result)
+    missing_batch["evidence"]["durable_smoke_value"]["same_author_batch_scan"] = ""
+    checked_batch = check_review_result(packet, missing_batch)
+    assert "durable_smoke_value:missing_field:same_author_batch_scan" in checked_batch["approval_blockers"]
+    assert not checked_batch["approval_consistent"]
+
+    missing_entry = copy.deepcopy(result)
+    del missing_entry["evidence"]["durable_smoke_value"]
+    checked_missing = check_review_result(packet, missing_entry)
+    assert "durable_smoke_value:missing" in checked_missing["approval_blockers"]
+    assert not checked_missing["approval_consistent"]
+
+
+@pytest.mark.parametrize("blocking_verdict", ["redundant_or_avoidable", "not_yet_proven"])
+def test_mixed_pr_blocking_test_value_verdict_blocks_approve_and_allows_request_changes(
+    blocking_verdict: str,
+):
+    packet, result = _review(areas={"product_runtime": 3, "test_or_example": 1})
+    result["evidence"]["durable_smoke_value"]["verdict"] = blocking_verdict
+    blocked = check_review_result(packet, result)
+    assert "durable_smoke_value:blocking_verdict" in blocked["approval_blockers"]
+    assert "approval_contradicts_evidence" in blocked["errors"]
+    assert not blocked["ok"]
+
+    result["verdict"] = "REQUEST_CHANGES"
+    result["review_body"] = result["review_body"].replace(
+        "English verdict: APPROVE", "English verdict: REQUEST_CHANGES"
+    )
+    assert check_review_result(packet, result)["ok"]
+
+
+def test_smoke_only_pr_retains_repeat_offender_escalation_and_pure_non_test_prs_stay_unaffected():
+    smoke_packet, smoke_result = _review(area="test_or_example")
+    assert check_review_result(smoke_packet, smoke_result)["ok"]
+    del smoke_result["evidence"]["durable_smoke_value"]["repeat_offender_escalation"]
+    checked_smoke = check_review_result(smoke_packet, smoke_result)
+    assert (
+        "durable_smoke_value:missing_field:repeat_offender_escalation"
+        in checked_smoke["approval_blockers"]
+    )
+    assert not checked_smoke["approval_consistent"]
+
+    for non_test_area in ("product_runtime", "public_docs", "agent_instruction_surface"):
+        packet, result = _review(area=non_test_area)
+        assert "durable_smoke_value" not in result["evidence"]
+        assert check_review_result(packet, result)["ok"]
+
+
+def test_review_seat_self_report_and_non_seat_privacy():
+    from loopx.capabilities.pr_review_queue.review_body import review_agent_header
+
+    packet, result = _review()
+    role = "gpt-red-line-and-post-merge-sweeper"
+    packet["request"] = {"agent_id": "review-b", "reviewer_role": role}
+    reviewer = result["reviewer"]
+    reviewer["declared_review_role"] = role
+    head = "a" * 40
+    assert not review_agent_header("other", role, head, reviewer)
+    assert not review_agent_header("review-b", None, head, reviewer)
+    assert not review_agent_header("review-b", "bad\nrole", head, reviewer)
+    assert not review_agent_header("review-b", role, head, {"actor_kind": "human_operator"})
+    original = result["review_body"]
+    for model, provider in (("Example Model 1", "Example Provider"), ("MODEL", "PROVIDER")):
+        reviewer.update(declared_model=model, declared_provider=provider)
+        header = review_agent_header("review-b", role, head, reviewer)
+        assert header.startswith(f"Reviewer: model_agent · {model} · {provider} · self_reported · role={role}")
+        result["review_body"] = original.replace(REVIEWER_LINE, header)
+        check = check_review_result(packet, result)
+        if model == "MODEL":
+            assert "reviewer:unfilled_agent_header" in check["errors"]
+        else:
+            assert check["ok"], check
+
+
+def test_goal_bound_reviewer_role_and_antigravity_cli_execution_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from loopx.capabilities.pr_review_queue.model_coverage import published_review_model
+    from loopx.hosts.agy.thread_activity import current_antigravity_execution_identity
+
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    monkeypatch.delenv("CODEX_SESSION_ID", raising=False)
+    monkeypatch.delenv("LOOPX_ANTIGRAVITY_BRAIN_ROOT", raising=False)
+
+    app_data = tmp_path / "antigravity-cli"
+    conv_dir = app_data / "brain" / "conv-review-a" / ".system_generated" / "logs"
+    conv_dir.mkdir(parents=True)
+    (conv_dir / "transcript.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "step_index": 0,
+                        "source": "USER_EXPLICIT",
+                        "type": "USER_INPUT",
+                        "status": "DONE",
+                        "created_at": "2026-12-27T05:00:00Z",
+                        "content": "review prompt",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "step_index": 1,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "status": "DONE",
+                        "created_at": "2026-12-27T05:00:05Z",
+                        "model": "gemini-4-carbon-low",
+                        "tool_calls": [{"name": "run_command", "args": {}}],
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ANTIGRAVITY_APP_DATA_DIR", str(app_data))
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "conv-review-a")
+
+    observed = current_antigravity_execution_identity()
+    assert observed["status"] == "runtime_reported"
+    assert observed["model"] == "gemini-4-carbon-low"
+    assert observed["provider"] == "Google"
+    assert observed["reasoning_effort"] == "low"
+    assert observed["active_turn_verified"] is True
+
+    # Subsequent tool steps advancing last_event_at within the same Turn must keep observation_id stable
+    with (conv_dir / "transcript.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "step_index": 2,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "created_at": "2026-12-27T05:01:00Z",
+                }
+            )
+            + "\n"
+        )
+    observed_later = current_antigravity_execution_identity()
+    assert observed_later["observation_id"] == observed["observation_id"]
+
+    packet, result = _review()
+    packet["request"] = {
+        "source": "github_cli_exact_targets",
+        "goal_id": "g-maint",
+        "agent_id": "review-a",
+        "reviewer_role": "gemini-fast-lane-reviewer-and-router",
+    }
+    packet["reviewer_execution"] = observed
+    result["reviewer"] = {
+        "actor_kind": "model_agent",
+        "declaration_source": "runtime_reported",
+        "declared_model": observed["model"],
+        "declared_provider": observed["provider"],
+        "declared_reasoning_effort": observed["reasoning_effort"],
+        "execution_observation_id": observed["observation_id"],
+        "declared_review_role": "gemini-fast-lane-reviewer-and-router",
+    }
+    missing_role_body = result["review_body"].replace(
+        REVIEWER_LINE,
+        "Reviewer: model_agent · gemini-4-carbon-low · Google · runtime_reported · low",
+    )
+    result["review_body"] = missing_role_body
+    missing_check = check_review_result(packet, result, current_execution=observed_later)
+    assert "reviewer:review_role_not_published" in missing_check["errors"]
+    assert not missing_check["ok"]
+
+    with_role_line = (
+        "Reviewer: model_agent · gemini-4-carbon-low · Google · runtime_reported · low "
+        "· role=gemini-fast-lane-reviewer-and-router"
+    )
+    result["review_body"] = result["review_body"].replace(
+        "Reviewer: model_agent · gemini-4-carbon-low · Google · runtime_reported · low",
+        with_role_line,
+    )
+    header = with_role_line + "  \nReviewer-Role: review_agent  \nReview-Agent: review-a  \nHead: " + "a" * 40
+    original = result["review_body"]
+    for invalid in (
+        with_role_line,
+        header.replace("review-a", "review-b"),
+        header.replace("review_agent", "author"),
+        header.replace("a" * 40, "b" * 40),
+        header + "\nReview-Agent: review-b",
+        header.replace("Review-Agent: review-a", "<!-- Review-Agent: review-a -->"),
+    ):
+        bad = dict(result, review_body=original.replace(with_role_line, invalid))
+        assert "reviewer:invalid_agent_header" in check_review_result(
+            packet, bad, current_execution=observed_later
+        )["errors"]
+    result["review_body"] = original.replace(with_role_line, header)
+    ok_check = check_review_result(packet, result, current_execution=observed_later)
+    assert ok_check["ok"] is True, ok_check
+    assert ok_check["reviewer_execution_current_checked"] is True
+    assert published_review_model(result["review_body"]) == ("gemini", "runtime_reported")
+
+    # CLI end-to-end check-result rereads live Antigravity execution identity and validates role
+    packet_path = tmp_path / "packet.json"
+    result_path = tmp_path / "result.json"
+    packet_path.write_text(json.dumps(packet), encoding="utf-8")
+    result_path.write_text(json.dumps(result), encoding="utf-8")
+    assert (
+        main(
+            [
+                "--format",
+                "json",
+                "pr-review",
+                "--check-result",
+                str(result_path),
+                "--packet",
+                str(packet_path),
+            ]
+        )
+        == 0
+    )
+    cli_checked = json.loads(capsys.readouterr().out)
+    assert cli_checked["ok"] is True
+    assert cli_checked["reviewer_execution_current_checked"] is True
+
+    # Dropping declared_review_role from result JSON fails closed when packet.request.reviewer_role is set
+    bad_result = copy.deepcopy(result)
+    del bad_result["reviewer"]["declared_review_role"]
+    bad_check = check_review_result(packet, bad_result, current_execution=observed_later)
+    assert "reviewer:missing_or_mismatched_review_role" in bad_check["errors"]

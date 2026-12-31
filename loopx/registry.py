@@ -10,16 +10,97 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from .authority import authority_registry_summary
-from .control_plane import compact_control_plane_policy, control_plane_policy_summary
-from .control_plane.goals.activation import goal_activation_state
-from .control_plane.goals.contract_health import contract_error_diagnostic
-from .control_plane.projects.registry_codec import load_registry
-from .execution_profile import compact_execution_profile, execution_profile_summary
-from .file_lock import write_json_atomic
-from .explore_graph import compact_explore_graph_policy
-from .orchestration import compact_orchestration_policy, orchestration_policy_summary
-from .presentation.markdown import markdown_code, markdown_table_row, markdown_table_separator
+
+def authority_registry_summary(*args: Any, **kwargs: Any) -> Any:
+    from .authority import authority_registry_summary as _authority_registry_summary
+
+    return _authority_registry_summary(*args, **kwargs)
+
+
+def compact_control_plane_policy(*args: Any, **kwargs: Any) -> Any:
+    from .control_plane import compact_control_plane_policy as _compact_control_plane_policy
+
+    return _compact_control_plane_policy(*args, **kwargs)
+
+
+def control_plane_policy_summary(*args: Any, **kwargs: Any) -> Any:
+    from .control_plane import control_plane_policy_summary as _control_plane_policy_summary
+
+    return _control_plane_policy_summary(*args, **kwargs)
+
+
+def goal_activation_state(*args: Any, **kwargs: Any) -> Any:
+    from .control_plane.goals.activation import goal_activation_state as _goal_activation_state
+
+    return _goal_activation_state(*args, **kwargs)
+
+
+def contract_error_diagnostic(*args: Any, **kwargs: Any) -> Any:
+    from .control_plane.goals.contract_health import (
+        contract_error_diagnostic as _contract_error_diagnostic,
+    )
+
+    return _contract_error_diagnostic(*args, **kwargs)
+
+
+def load_registry(*args: Any, **kwargs: Any) -> Any:
+    from .control_plane.projects.registry_codec import load_registry as _load_registry
+
+    return _load_registry(*args, **kwargs)
+
+
+def compact_execution_profile(*args: Any, **kwargs: Any) -> Any:
+    from .execution_profile import compact_execution_profile as _compact_execution_profile
+
+    return _compact_execution_profile(*args, **kwargs)
+
+
+def execution_profile_summary(*args: Any, **kwargs: Any) -> Any:
+    from .execution_profile import execution_profile_summary as _execution_profile_summary
+
+    return _execution_profile_summary(*args, **kwargs)
+
+
+def write_json_atomic(*args: Any, **kwargs: Any) -> Any:
+    from .file_lock import write_json_atomic as _write_json_atomic
+
+    return _write_json_atomic(*args, **kwargs)
+
+
+def compact_explore_graph_policy(*args: Any, **kwargs: Any) -> Any:
+    from .explore_graph import compact_explore_graph_policy as _compact_explore_graph_policy
+
+    return _compact_explore_graph_policy(*args, **kwargs)
+
+
+def compact_orchestration_policy(*args: Any, **kwargs: Any) -> Any:
+    from .orchestration import compact_orchestration_policy as _compact_orchestration_policy
+
+    return _compact_orchestration_policy(*args, **kwargs)
+
+
+def orchestration_policy_summary(*args: Any, **kwargs: Any) -> Any:
+    from .orchestration import orchestration_policy_summary as _orchestration_policy_summary
+
+    return _orchestration_policy_summary(*args, **kwargs)
+
+
+def markdown_code(*args: Any, **kwargs: Any) -> Any:
+    from .presentation.markdown import markdown_code as _markdown_code
+
+    return _markdown_code(*args, **kwargs)
+
+
+def markdown_table_row(*args: Any, **kwargs: Any) -> Any:
+    from .presentation.markdown import markdown_table_row as _markdown_table_row
+
+    return _markdown_table_row(*args, **kwargs)
+
+
+def markdown_table_separator(*args: Any, **kwargs: Any) -> Any:
+    from .presentation.markdown import markdown_table_separator as _markdown_table_separator
+
+    return _markdown_table_separator(*args, **kwargs)
 
 
 def read_json(path: Path) -> dict[str, Any]:

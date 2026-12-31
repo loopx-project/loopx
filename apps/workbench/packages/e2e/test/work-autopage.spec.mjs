@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { startDaemon, openUi, api, launchBrowser } from '../harness.mjs';
+import { startDaemon, openConversationUi, api, launchBrowser } from '../harness.mjs';
 
 // A turn with more work entries than one page holds (100): while it runs, the work panel pages
 // by itself — no Load more button, content past the first page arrives on its own. Once the
@@ -28,10 +28,11 @@ test('running work panels page by themselves; finished ones keep the manual Load
     try {
       page = await context.newPage();
       page.on('request', req => requests.push(req.url()));
-      await openUi(page, daemon);
+      await openConversationUi(page, daemon);
       await page.locator('.thread-item').filter({ hasText: '长跑自动翻页' }).first().click();
       await page.locator('.work-body').waitFor();
       // Content from the last page arrived without a click: the panel followed the cursor itself.
+      await page.locator('.run-head').nth(139).click();
       await page.locator('.step').filter({ hasText: 'scan-140' }).waitFor();
       assert.equal(await page.locator('.work-body .history-more').count(), 0, 'no Load more while the turn runs');
       assert.ok(requests.filter(u => u.includes('/history/work') && u.includes('cursor=')).length >= 1, 'continuation pages were followed automatically');
@@ -48,15 +49,17 @@ test('running work panels page by themselves; finished ones keep the manual Load
     const done = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
     try {
       const view = await done.newPage();
-      await openUi(view, daemon);
+      await openConversationUi(view, daemon);
       await view.locator('.thread-item').filter({ hasText: '长跑自动翻页' }).first().click();
       const work = view.locator('.work').last();
       await work.locator('.work-toggle').click();
       await work.locator('.work-body .history-more').waitFor();
       // Two clicks carry the two remaining pages; then the button is gone and the end is there.
       await work.locator('.work-body .history-more').click();
+      await work.locator('.run-head').nth(50).click();
       await work.locator('.step').filter({ hasText: 'scan-51' }).waitFor();
       await work.locator('.work-body .history-more').click();
+      await work.locator('.run-head').nth(139).click();
       await work.locator('.step').filter({ hasText: 'scan-140' }).waitFor();
       await work.locator('.work-body .history-more').waitFor({ state: 'detached' });
     } finally { await done.close(); }

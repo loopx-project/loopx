@@ -280,3 +280,97 @@ def test_the_owner_reason_renders_one_notice_while_the_payload_keeps_every_one()
     assert "Confirm the production rollout window" not in reason
     # The payload keeps the full set for whoever needs to read it.
     assert len(payload["blocked_transition_notices"]) == 2
+
+
+def test_python_facade_matches_independent_sha256_and_redacts_private_paths() -> None:
+    import hashlib
+    import json
+    from loopx.control_plane.quota.blocked_transition_notice import (
+        blocked_transition_notice_identity,
+        collect_blocked_transition_notices,
+    )
+
+    blocker = {
+        **_agent_owned_blocker(reason="等待外部接口 — retry 1"),
+        "claimed_by": "agent-a",
+        "priority": "P0",
+    }
+    notice = build_blocked_transition_notice(blocker, selected_executable=_fallback())
+    assert notice is not None
+
+    expected_payload = {
+        "blocker_identity": notice["blocker_identity"],
+        "cause": notice["cause"],
+        "evidence": notice["evidence"],
+        "recovery_condition": notice["recovery_condition"],
+        "responsible_party": notice["responsible_party"],
+        "owner_must_act": notice["owner_must_act"],
+        "superseded_by": notice["superseded_by"],
+    }
+    expected_digest = (
+        "sha256:"
+        + hashlib.sha256(
+            json.dumps(
+                expected_payload,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+    )
+    assert notice["blocker_revision"] == expected_digest
+
+    # Private local paths are stripped by public_safe_compact_text before TS policy runs.
+    unsafe = {
+        **_agent_owned_blocker(reason="/" + "Users/private/secret.txt"),
+        "todo_id": "/" + "Users/private/id",
+    }
+    assert blocked_transition_notice_identity(unsafe) is not None
+    assert blocked_transition_notice_identity(unsafe).startswith("text:")
+    unsafe_notice = build_blocked_transition_notice(unsafe)
+    assert unsafe_notice is not None
+    assert "Users" not in str(unsafe_notice)
+    assert unsafe_notice["cause"] == "the todo is marked blocked without a recorded reason"
+
+    # collect_blocked_transition_notices supersedes stale notices and preserves raw observed rows.
+    raw_updated = {
+        **_agent_owned_blocker(reason="Canonical updated cause"),
+        "custom_extra": "kept-in-observed",
+    }
+    notices, observed = collect_blocked_transition_notices(
+        status={
+            "attention_queue": {
+                "items": [
+                    {
+                        "goal_id": "goal-1",
+                        "agent_todos": {"items": [raw_updated]},
+                        "user_todos": {"items": []},
+                    }
+                ]
+            }
+        },
+        goal_id="goal-1",
+        quota_packet={
+            "blocked_priority_fallback": {
+                "selected_executable": _fallback(),
+                "blocked_transition_notices": [notice],
+            }
+        },
+    )
+    assert len(notices) == 1
+    assert notices[0]["cause"] == "Canonical updated cause"
+    assert observed[f"todo:{BLOCKED_TODO_ID}"]["custom_extra"] == "kept-in-observed"
+
+    # Historical custom resume_when tokens accepted by coordination_state_contract stay supported.
+    custom_wait = build_blocked_transition_notice(
+        _advancement_item(
+            BLOCKED_TODO_ID,
+            "Waiting on custom token",
+            status="open",
+            resume_when="other:foo/bar",
+            resume_ready=False,
+        )
+    )
+    assert custom_wait is not None
+    assert custom_wait["recovery_condition"]["kind"] == "other"
+    assert custom_wait["recovery_condition"]["resume_when"] == "other:foo/bar"

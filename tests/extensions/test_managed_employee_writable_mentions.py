@@ -310,13 +310,14 @@ def test_format_mention_steering_message_includes_direct_execution_and_todo_regi
         agent_scoped=True,
     )
     assert "execute requested deliverables" in text
+    assert "session permissions" in text and "Goal write scope" not in text
     assert "todo add --goal-id demo-goal --role agent --claimed-by worker-a" in text
     assert "lark-inbox reply" in text
     assert "lark-inbox ack" in text
 
 
-def test_oar_chat_adapter_uses_idle_timeout_without_hard_wall_clock_guillotine(tmp_path: Path):
-    """OarChatAdapter disables hard wall-clock timeouts by default, uses idle_timeout_sec=600.0, and preserves session health on timeout."""
+def test_oar_chat_adapter_only_applies_explicit_turn_limits(tmp_path: Path):
+    """Quiet tools may run without events. Only configured limits interrupt a live turn."""
     client = _FakeOarClient()
     adapter = OarChatAdapter.start(
         runtime_id="antigravity",
@@ -326,7 +327,7 @@ def test_oar_chat_adapter_uses_idle_timeout_without_hard_wall_clock_guillotine(t
         oar_client=client,  # type: ignore[arg-type]
     )
     adapter.start_turn("Run a long-horizon engineering turn.")
-    assert client.calls == [{"timeout": None, "idle_timeout": 600.0}]
+    assert client.calls == [{"timeout": None, "idle_timeout": None}]
     assert adapter._unhealthy is False
 
     # Inactivity timeout raises CodexChatTimeoutError(error_code="idle_timeout") without marking session unhealthy.
@@ -338,12 +339,14 @@ def test_oar_chat_adapter_uses_idle_timeout_without_hard_wall_clock_guillotine(t
         display_name="Antigravity",
         work_dir=tmp_path,
         permission_mode="unrestricted_explicit",
+        idle_timeout_sec=12.5,
         oar_client=idle_client,  # type: ignore[arg-type]
     )
     with pytest.raises(CodexChatTimeoutError) as idle_exc:
         idle_adapter.start_turn("Stalled turn.")
+    assert idle_client.calls == [{"timeout": None, "idle_timeout": 12.5}]
     assert idle_exc.value.error_code == "idle_timeout"
-    assert idle_adapter._unhealthy is False
+    assert idle_adapter._unhealthy is True
 
     # Explicit hard_timeout_sec forwards timeout and raises CodexChatTimeoutError(error_code="hard_timeout") without poisoning session.
     hard_client = _FakeOarClient(
@@ -362,7 +365,7 @@ def test_oar_chat_adapter_uses_idle_timeout_without_hard_wall_clock_guillotine(t
         hard_adapter.start_turn("Hard-capped turn.")
     assert hard_client.calls == [{"timeout": 45.0, "idle_timeout": 120.0}]
     assert hard_exc.value.error_code == "hard_timeout"
-    assert hard_adapter._unhealthy is False
+    assert hard_adapter._unhealthy is True
 
     # Non-timeout OAR host errors still mark the adapter unhealthy and raise CodexChatAgentError.
     lost_client = _FakeOarClient(

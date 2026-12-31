@@ -9,6 +9,36 @@ from queue import SimpleQueue
 import threading
 
 
+class SteeringWrites:
+    """Join local native sends before publishing the same Turn's final answer."""
+
+    def __init__(self) -> None:
+        self._pending: dict[tuple[str, str], int] = {}
+        self._condition = threading.Condition()
+
+    @contextmanager
+    def track(self, session_id: str, turn_id: str) -> Iterator[None]:
+        key = (session_id, turn_id)
+        with self._condition:
+            self._pending[key] = self._pending.get(key, 0) + 1
+        try:
+            yield
+        finally:
+            with self._condition:
+                remaining = self._pending[key] - 1
+                if remaining > 0:
+                    self._pending[key] = remaining
+                else:
+                    self._pending.pop(key, None)
+                self._condition.notify_all()
+
+    def wait(self, session_id: str, turn_id: str) -> None:
+        # A caller timeout cannot settle a native write. The sender releases
+        # its slot in finally on both delivery and rejection.
+        with self._condition:
+            self._condition.wait_for(lambda: (session_id, turn_id) not in self._pending)
+
+
 class TurnReleaseWakeup:
     def __init__(self) -> None:
         self._lock = threading.Lock()

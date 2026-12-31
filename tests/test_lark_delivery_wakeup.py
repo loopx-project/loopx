@@ -1,5 +1,5 @@
 """Durable File/Core journeys with polling held behind an explicit barrier."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 import json
 from pathlib import Path
@@ -235,23 +235,56 @@ def test_no_private_transport_registers_no_runtime_wakeup(tmp_path):
     service.close()
 
 
+class CompletedPool:
+    def __init__(self, **_kwargs): pass
+    def __enter__(self): return self
+    def __exit__(self, *_args): pass
+    def submit(self, operation, *args):
+        future = Future()
+        future.set_result(operation(*args))
+        return future
+
+
+def test_report_poll_waits_thirty_seconds_after_empty_scan_and_finished_job(tmp_path, monkeypatch):
+    import loopx.extensions.lark.goal_topic_runtime_service as service_module
+
+    scans, deliveries = [], []
+
+    class Reports:
+        def pending(self):
+            scans.append(now)
+            return len(scans) > 1
+
+        def reconcile(self):
+            deliveries.append(now)
+            return 0
+
+    transport = SimpleNamespace(pending_delivery_paths=lambda: [], steward_reports=Reports())
+    service = LarkGoalTopicRuntimeService(snapshot_provider=lambda: {}, runtime_root=tmp_path,
+        runtime_controller=None, private_conversations=transport)
+    now = 0
+
+    def drive(step, **_kwargs):
+        nonlocal now
+        # The scan at 31 observes the completed job and starts the next cooldown.
+        for now in (0, 29, 30, 31, 60, 61):
+            step()
+
+    monkeypatch.setattr(service_module, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(service_module, "ThreadPoolExecutor", CompletedPool)
+    monkeypatch.setattr(service._delivery_worker, "repeat", drive)
+    service._reconcile_private()
+    assert scans == [0, 30, 61]
+    assert deliveries == [30, 61]
+
+
 def test_temporary_discovery_backoff_does_not_starve_later_durable_request(tmp_path, monkeypatch):
-    from concurrent.futures import Future
     import loopx.extensions.lark.goal_topic_runtime_service as service_module
 
     paths = [tmp_path / str(index) for index in range(5)]
     for path in paths:
         path.write_text("durable original request")
     seen, batches = [], []
-
-    class CompletedPool:
-        def __init__(self, **_kwargs): pass
-        def __enter__(self): return self
-        def __exit__(self, *_args): pass
-        def submit(self, operation, path):
-            future = Future()
-            future.set_result(operation(path))
-            return future
 
     class BackoffTransport:
         polls = 0

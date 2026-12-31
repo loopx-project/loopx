@@ -20,6 +20,7 @@ if str(ROOT) not in sys.path:
 from loopx.semantics.inventory import load_sources  # noqa: E402
 from loopx.semantics.python_production import enum_members  # noqa: E402
 from loopx.semantics.production import quota_action_domain  # noqa: E402
+from scripts.generate_semantic_inventory import load_semantic_registry  # noqa: E402
 
 REGISTRY = ROOT / 'loopx/semantics/vocabulary_v0.json'
 BINDING = ROOT / 'loopx/control_plane/quota/effective_action.generated.ts'
@@ -116,7 +117,7 @@ def verified_generated_paths():
 
 
 def build_artifacts() -> dict[Path, str]:
-    registry = json.loads(REGISTRY.read_text(encoding='utf-8'))
+    registry = load_semantic_registry(REGISTRY)
     sources = {source.path: source for source in load_sources(ROOT)}
     artifacts = {}
     for name, path, array in (

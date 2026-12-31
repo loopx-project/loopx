@@ -1,3 +1,5 @@
+import {SQLITE_HARDENED_BUSY_TIMEOUT_MS} from "./sqlite_file_hardening.ts";
+import {setTimeout as wait} from "node:timers/promises";
 import {AuthorityJournalScan} from "./authority_journal_scan.ts";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -9,6 +11,10 @@ import {
   closeSqliteAuthorityHandles,
   type SqliteAuthorityPooledHandle,
 } from "./sqlite_authority_pool.ts";
+import {
+  matchVerifiedSqliteHead,
+  recordVerifiedSqliteHead,
+} from "./sqlite_authority_head_cache.ts";
 import { dirname, join, resolve } from "node:path";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 
@@ -157,6 +163,13 @@ export function sqliteAuthorityPath(directory: string, goalId: string): string {
 }
 
 function protocol(message: string): never { throw new AuthorityStoreProtocolError(message); }
+
+function writeFailure(error: unknown): AuthorityStoreCommitResult {
+  return {status: "failed", reason_code: error instanceof AuthorityStoreProtocolError || error instanceof SyntaxError
+    ? "provider_protocol_violation" : "provider_transaction_failed",
+  reason: error instanceof AuthorityStoreProtocolError || error instanceof SyntaxError || error instanceof SqliteAuthorityPermissionError
+    ? error.message : "SQLite transaction failed before COMMIT"};
+}
 
 function readFailure(error: unknown): AuthorityStoreReadFailure {
   if (error instanceof AuthorityStoreProtocolError || error instanceof SyntaxError) {
@@ -919,7 +932,7 @@ export class SqliteAuthorityStore implements AuthorityStore {
   }
 
   /**
-   * Open a write handle, optionally keeping its `BEGIN IMMEDIATE` transaction open.
+   * Wait only before BEGIN. Run the callback synchronously through transaction close.
    *
    * On an existing v2 store this avoids opening a redundant initialization
    * transaction before the caller's write. Uninitialized stores (`user_version === 0`)
@@ -927,13 +940,14 @@ export class SqliteAuthorityStore implements AuthorityStore {
    * transaction so a rolled-back or conflicting first write never leaves an
    * unversioned file on disk.
    */
-  private openWriteTransaction(
+  private async withWriteTransaction<T>(
     keepTransactionOpen: boolean,
-  ): {handle: SqliteAuthorityPooledHandle; identity: string} {
+    use: (handle: SqliteAuthorityPooledHandle, identity: string) => T,
+  ): Promise<T> {
     const configureWriteHandle = (db: DatabaseSync, preOpen: PreOpenTargetCheck | null): DatabaseSync => {
       try {
         db.exec(
-          "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL; " +
+          `PRAGMA busy_timeout = ${SQLITE_HARDENED_BUSY_TIMEOUT_MS}; PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL; ` +
           "PRAGMA temp_store = MEMORY;",
         );
         ensureJournalSizeLimit(db, this.journalSizeLimitBytes);
@@ -991,10 +1005,26 @@ export class SqliteAuthorityStore implements AuthorityStore {
     })!;
     const db = handle.db;
     let inTransaction = false;
+    let identity: string;
     try {
       ensureJournalSizeLimit(db, this.journalSizeLimitBytes);
-      db.exec("BEGIN IMMEDIATE");
-      inTransaction = true;
+      // Only acquisition may wait. Never retry SQL in a transaction.
+      db.exec("PRAGMA busy_timeout = 0");
+      const deadline = performance.now() + SQLITE_HARDENED_BUSY_TIMEOUT_MS;
+      for (let pause = 2; ; pause = Math.min(pause * 2, 50)) {
+        try {
+          db.exec("BEGIN IMMEDIATE");
+          inTransaction = true;
+          break;
+        } catch (error) {
+          const remaining = deadline - performance.now();
+          if ((error as {errcode?: number})?.errcode !== 5 || remaining <= 0 || db.isTransaction) throw error;
+          await wait(Math.min(remaining, pause));
+          if (performance.now() >= deadline) throw error;
+          assertConfirmedTargetUnchanged(db);
+        }
+      }
+      db.exec(`PRAGMA busy_timeout = ${SQLITE_HARDENED_BUSY_TIMEOUT_MS}`);
       const version = Number(cachedPrepare(db, "PRAGMA user_version").get()?.user_version ?? 0);
       let initialized = false;
       if (version === 0) {
@@ -1010,7 +1040,7 @@ export class SqliteAuthorityStore implements AuthorityStore {
           SQLITE_AUTHORITY_STORE_SCHEMA, this.goalId, `sqlite:${randomUUID().replaceAll("-", "")}`);
         initialized = true;
       }
-      const identity = this.identity(db, initialized ? 2 : version);
+      identity = this.identity(db, initialized ? 2 : version);
       if (initialized) {
         // Re-verify target and sidecar modes immediately before COMMIT.
         ensurePrivateAuthorityModes(db, true);
@@ -1033,7 +1063,6 @@ export class SqliteAuthorityStore implements AuthorityStore {
           );
         }
       }
-      return {handle, identity};
     } catch (error) {
       if (inTransaction) {
         try { db.exec("ROLLBACK"); } catch { /* close abandons active transaction */ }
@@ -1046,6 +1075,7 @@ export class SqliteAuthorityStore implements AuthorityStore {
       }
       throw error;
     }
+    return use(handle, identity);
   }
 
   private identity(db: DatabaseSync, knownVersion?: number): string {
@@ -1207,8 +1237,25 @@ export class SqliteAuthorityStore implements AuthorityStore {
         (bounds?.first !== "1" || bounds.last !== bounds.count || bounds.last !== row.sequence)) {
       protocol("SQLite authority store is not a contiguous committed lineage");
     }
+    const retained = cachedPrepare(db, `SELECT ${COMMIT_COLUMNS} FROM commits WHERE cursor = ?`).get(row.sequence) as
+      | Record<string, unknown>
+      | undefined;
+    if (matchVerifiedSqliteHead(this.path, identity, row.sequence, row.state_digest, row.projection, retained)) {
+      const parent = cursor === 1n ? null : cachedPrepare(db, "SELECT state_digest FROM commits WHERE cursor = ?")
+        .get((cursor - 1n).toString());
+      const parentMatches = cursor === 1n
+        ? retained!.parent_state_digest === null
+        : retained!.parent_state_digest === parent?.state_digest;
+      if (parentMatches && cachedPrepare(db, "SELECT 1 FROM checkpoints WHERE cursor = ?")
+        .get(authorityStateCheckpointCursor(cursor).toString())) {
+        const digest = row.state_digest as string;
+        const projection = JSON.parse(row.projection as string) as JsonObject;
+        return {state: {cursor, projection, digest}, provider_revision: `${identity}:${cursor}`, identity};
+      }
+    }
     const parsedProjection = this.parseJson(row.projection, "SQLite head projection");
-    const projection = isAuthorityJsonObject(parsedProjection) && isCanonicalParsedAuthorityJson(parsedProjection)
+    const isCanonicalParsed = isAuthorityJsonObject(parsedProjection) && isCanonicalParsedAuthorityJson(parsedProjection);
+    const projection = isCanonicalParsed
       ? parsedProjection
       : canonicalAuthorityObject(parsedProjection, "SQLite head projection");
     const projectionBytes = Buffer.from(JSON.stringify(projection), "utf8");
@@ -1216,7 +1263,6 @@ export class SqliteAuthorityStore implements AuthorityStore {
     if (createHash("sha256").update(projectionBytes).digest("hex") !== digest) {
       protocol("SQLite authority head digest mismatch");
     }
-    const retained = cachedPrepare(db, `SELECT ${COMMIT_COLUMNS} FROM commits WHERE cursor = ?`).get(row.sequence);
     if (!retained) protocol("SQLite authority head has no retained transaction");
     const newest = this.decodeCommitRow(retained as unknown as Record<string, unknown>);
     if (newest.state_digest !== digest) protocol("SQLite authority head state digest is not retained");
@@ -1240,6 +1286,26 @@ export class SqliteAuthorityStore implements AuthorityStore {
       .get(authorityStateCheckpointCursor(cursor).toString())) {
       protocol("SQLite authority checkpoint is missing for the live window");
     }
+    if (
+      isCanonicalParsed &&
+      typeof row.projection === "string" &&
+      typeof retained.delta === "string" &&
+      typeof retained.events === "string" &&
+      typeof retained.receipts === "string"
+    ) {
+      recordVerifiedSqliteHead(this.path, {
+        identity,
+        sequence: row.sequence,
+        stateDigest: digest,
+        rawProjection: row.projection,
+        operationId: newest.operation_id,
+        commitDigest: newest.commit_digest,
+        parentStateDigest: newest.parent_state_digest,
+        rawDelta: retained.delta,
+        rawEvents: retained.events,
+        rawReceipts: retained.receipts,
+      });
+    }
     return {state: {cursor, projection, digest}, provider_revision: `${identity}:${cursor}`, identity};
   }
 
@@ -1255,9 +1321,10 @@ export class SqliteAuthorityStore implements AuthorityStore {
         inTransaction = true;
         return {status: "available", store_identity: this.identity(handle.db)};
       }
-      const opened = this.openWriteTransaction(false);
-      handle = opened.handle;
-      return {status: "available", store_identity: opened.identity};
+      return await this.withWriteTransaction<AuthorityStoreIdentityResult>(false, (opened, identity) => {
+        handle = opened;
+        return {status: "available", store_identity: identity};
+      });
     }
     catch (error) { healthy = false; return readFailure(error); }
     finally { this.releaseReadHandle(handle, inTransaction, healthy); }
@@ -1310,13 +1377,16 @@ export class SqliteAuthorityStore implements AuthorityStore {
    * block this event loop while the transaction holder awaits filesystem I/O.
    * The transaction excludes writers; it cannot roll back external run files. */
   async withCheckpointHead(save: (head: AuthorityStoreHead, identity: string) => JsonObject): Promise<JsonObject> {
-    const opened = this.openWriteTransaction(true);
-    const handle = opened.handle;
+    return this.withWriteTransaction(true, (handle, identity) => this.saveCheckpoint(handle, identity, save));
+  }
+
+  private saveCheckpoint(handle: SqliteAuthorityPooledHandle, identity: string,
+      save: (head: AuthorityStoreHead, identity: string) => JsonObject): JsonObject {
     let healthy = true;
     let detached = false;
     try {
       assertConfirmedTargetUnchanged(handle.db);
-      const current = this.current(handle.db, opened.identity);
+      const current = this.current(handle.db, identity);
       if (!current) throw new Error("checkpoint authority head is missing");
       assertConfirmedTargetUnchanged(handle.db);
       const result = save({head: current.state.projection,
@@ -1350,17 +1420,22 @@ export class SqliteAuthorityStore implements AuthorityStore {
       }
     } catch (error) { return {status: "failed", reason_code: "invalid_commit_request",
       reason: error instanceof Error ? error.message : "Invalid commit"}; }
-    let handle: SqliteAuthorityPooledHandle | null = null;
-    let transactionOpen = false;
+    try {
+      return await this.withWriteTransaction(true, (handle, identity) =>
+        this.commitOpened(normalized, handle, identity));
+    } catch (error) {
+      return writeFailure(error);
+    }
+  }
+
+  private commitOpened(normalized: AuthorityStoreCommit, handle: SqliteAuthorityPooledHandle,
+      identity: string): AuthorityStoreCommitResult {
+    let transactionOpen = true;
     let committing = false;
     let healthy = true;
     let detached = false;
+    const db = handle.db;
     try {
-      const opened = this.openWriteTransaction(true);
-      handle = opened.handle;
-      const db = handle.db;
-      transactionOpen = true;
-      const identity = opened.identity;
       const current = this.current(db, identity);
       const cursor = current?.state.cursor ?? null;
       const revision = current?.provider_revision ?? null;
@@ -1445,23 +1520,18 @@ export class SqliteAuthorityStore implements AuthorityStore {
     } catch (error) {
       healthy = false;
       if (isDetachedPermissionError(error)) detached = true;
-      if (transactionOpen) { try { handle?.db.exec("ROLLBACK"); } catch { /* close also abandons the transaction */ } }
+      if (transactionOpen) { try { handle.db.exec("ROLLBACK"); } catch { /* close also abandons the transaction */ } }
       if (committing) return {status: "ambiguous", reason_code: "commit_outcome_unknown",
         reason: "SQLite COMMIT outcome is unknown; reconcile by operation receipt"};
-      return {status: "failed", reason_code: error instanceof AuthorityStoreProtocolError || error instanceof SyntaxError
-        ? "provider_protocol_violation" : "provider_transaction_failed",
-      reason: error instanceof AuthorityStoreProtocolError || error instanceof SyntaxError || error instanceof SqliteAuthorityPermissionError
-        ? error.message : "SQLite transaction failed before COMMIT"};
+      return writeFailure(error);
     } finally {
-      if (handle) {
-        if (detached) {
-          releaseDetachedWriteHandle(handle, handle.db, this.path);
-          // Evict any idle pooled ro/rw handles that may still be bound to an unlinked WAL
-          // so subsequent receipt reconciliation reads durable state from the live path.
-          closeSqliteAuthorityHandles(this.path);
-        } else {
-          handle.release(healthy && !transactionOpen && !handleHasUnverifiedMetadata(handle.db));
-        }
+      if (detached) {
+        releaseDetachedWriteHandle(handle, handle.db, this.path);
+        // Evict any idle pooled ro/rw handles that may still be bound to an unlinked WAL
+        // so subsequent receipt reconciliation reads durable state from the live path.
+        closeSqliteAuthorityHandles(this.path);
+      } else {
+        handle.release(healthy && !transactionOpen && !handleHasUnverifiedMetadata(handle.db));
       }
     }
   }

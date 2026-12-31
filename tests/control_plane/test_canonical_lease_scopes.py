@@ -10,7 +10,6 @@ from pathlib import Path
 import pytest
 from canonical_authority_fixture import (
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
 )
 
 from loopx.cli import main as cli_main
@@ -20,11 +19,7 @@ from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_s
 REPO = Path(__file__).resolve().parents[2]
 ALIASES = ["src//main.ts", "src/./main.ts"]
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="canonical-lease-scopes-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.fixture(params=["file", "sqlite"])

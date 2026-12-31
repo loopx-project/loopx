@@ -4,13 +4,22 @@ from __future__ import annotations
 
 import errno
 import json
+import select
+import socket
 import subprocess
+import threading
+import zlib
+from collections.abc import Callable
+from functools import lru_cache
+from multiprocessing import get_context
+from multiprocessing.connection import Connection
+from multiprocessing.process import BaseProcess
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from ..capabilities.native_chat.project_context import goal_runtime_root_override
-from ..chat import redact_local_paths
+from ..presentation.local_path_redaction import local_path_redactor, redact_local_paths
 from .goal_subagent_api import goal_subagent_configuration_enabled
 from .workspace_directory import workspace_goal_directory
 from ..codex_app_thread_activity import (
@@ -119,6 +128,27 @@ def _discovery_registry(registry_path: Path) -> dict[str, Any]:
         return {}
 
 
+def _redact_json_value(value: Any, *, protected_paths: list[Path]) -> Any:
+    """Redact local paths per string/key without corrupting JSON escapes."""
+    # Keys repeat across thousands of rows. Never share their values across
+    # requests or protection scopes.
+    redact = lru_cache(maxsize=512)(local_path_redactor(protected_paths))
+
+    def visit(item: Any) -> Any:
+        if isinstance(item, str):
+            return redact(item)
+        if isinstance(item, (list, tuple)):
+            return [visit(child) for child in item]
+        if isinstance(item, dict):
+            return {
+                (redact(key) if isinstance(key, str) else key): visit(child)
+                for key, child in item.items()
+            }
+        return item
+
+    return visit(value)
+
+
 def _discovery_contract(registry_path: Path) -> dict[str, Any]:
     """The source facts a discovery read can state without opening runtime state.
 
@@ -138,6 +168,206 @@ def _discovery_contract(registry_path: Path) -> dict[str, Any]:
         "warnings": warnings,
         "checks": [],
     }
+
+
+def _workspace_projection(options: dict[str, Any]) -> tuple[str | bytes | None, bool]:
+    # Exceptions from providers may require keyword-only constructors or
+    # contain local state. Pass only the refusal distinguished by this route.
+    try:
+        text = json.dumps(collect_status(**options), ensure_ascii=False, separators=(",", ":"))
+        # Large pipe replies yield the interpreter lock on each partial read.
+        # Compress in the isolated worker so a busy Chat process needs fewer
+        # wakeups. The HTTP response and the typed refusal stay unchanged.
+        if len(text) >= 64 * 1024:
+            packed = zlib.compress(text.encode("utf-8", "surrogatepass"), level=1)
+            if len(packed) < len(text):
+                return packed, False
+        return text, False
+    except LocalCoordinationAuthorityUnavailable as exc:
+        return None, exc.code == "canonical_authority_required"
+    except Exception:
+        return None, False
+
+
+def _serve_workspace(pipe: Connection) -> None:
+    from ..control_plane.runtime.run_index_source import workspace_history_sources
+
+    workspace_history_sources.set({})
+    with pipe:
+        while True:
+            try:
+                options = pipe.recv()
+            except EOFError:
+                return
+            pipe.send(_workspace_projection(options))
+
+
+class WorkspaceStatusReader:
+    """Keep history decoding off the Chat interpreter without caching results."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._workers: dict[Connection, BaseProcess] = {}
+        self._idle: list[Connection] = []
+        self._closed = False
+
+    def _acquire(self) -> Connection:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Workspace reader closed")
+            if self._idle:
+                return self._idle.pop()
+            # Permit a second fresh read after a stalled producer. Never
+            # queue more history scans behind two blocked sources.
+            if len(self._workers) >= 2:
+                raise RuntimeError("Workspace readers busy")
+            context = get_context("spawn")
+            pipe, child = context.Pipe()
+            process = context.Process(target=_serve_workspace, args=(child,), daemon=True)
+            try:
+                process.start()
+            except BaseException:
+                pipe.close()
+                raise
+            finally:
+                child.close()
+            self._workers[pipe] = process
+            return pipe
+
+    def __call__(self, **options: Any) -> dict[str, Any]:
+        pipe = self._acquire()
+        try:
+            pipe.send(options)
+            result, upgrade = pipe.recv()
+        except BaseException:
+            with self._lock:
+                process = self._workers.pop(pipe, None)
+            if process is not None:
+                self._stop(pipe, process)
+            raise
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Workspace reader closed")
+            self._idle.append(pipe)
+        if upgrade:
+            raise LocalCoordinationAuthorityUnavailable(
+                "Storage upgrade required", code="canonical_authority_required", payload={},
+            )
+        if result is None:
+            raise RuntimeError("Workspace projection failed")
+        if isinstance(result, bytes):
+            result = zlib.decompress(result).decode("utf-8", "surrogatepass")
+        return json.loads(result)
+
+    @staticmethod
+    def _stop(pipe: Connection, process: BaseProcess) -> None:
+        if process.is_alive():
+            process.terminate()
+        process.join()
+        pipe.close()
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            workers, self._workers = self._workers, {}
+            self._idle.clear()
+        for pipe, process in workers.items():
+            self._stop(pipe, process)
+
+
+_STATUS_SLOTS_LOCK = threading.Lock()
+
+
+def _reader_connected(reader: socket.socket | None) -> bool:
+    """Only detach on observed EOF or reset. Never consume pipelined requests."""
+    if not isinstance(reader, socket.socket):
+        return True
+    if reader.fileno() < 0:
+        return False
+    try:
+        # The handler owns the read side during collection. Leave socket
+        # timeouts unchanged and treat unsupported transports as live.
+        flags = getattr(socket, "MSG_DONTWAIT", 0)
+        if not flags or reader.gettimeout() is not None:
+            if not select.select([reader], [], [], 0)[0]:
+                return True
+        return bool(reader.recv(1, socket.MSG_PEEK | flags))
+    except ConnectionResetError:
+        return False
+    except (ValueError, OSError):
+        return True
+
+
+class _InFlightStatusCall:
+    __slots__ = ("event", "result", "error", "readers", "pending")
+
+    def __init__(self) -> None:
+        self.pending = False
+        self.readers: list[socket.socket | None] = []
+        self.event = threading.Event()
+        self.result: tuple[int, dict[str, Any]] | None = None
+        self.error: BaseException | None = None
+
+
+def _run_status_singleflight(
+    server: Any,
+    key: tuple[object, ...],
+    producer: Callable[[], tuple[int, dict[str, Any]]],
+    *,
+    reader: socket.socket | None = None,
+    fresh: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    """Coalesce concurrent identical status reads on the same server instance.
+
+    Zero TTL staleness: the slot is removed immediately when the leader finishes,
+    so every subsequent sequential request executes a fresh read.
+    """
+    # Serialize first access as well as replacement. Producers and waiters
+    # run outside the lock. A detached producer only signals its own waiters.
+    with _STATUS_SLOTS_LOCK:
+        slots = getattr(server, "_status_singleflight_slots", None)
+        if slots is None:
+            slots = server._status_singleflight_slots = {}
+        call = slots.get(key)
+        # A workspace refresh may follow a mutation. Join only a batch
+        # whose registry and history reads have not started yet.
+        previous = None
+        if fresh:
+            is_leader = call is None or not call.pending
+            if is_leader:
+                previous = call
+        else:
+            is_leader = call is None or not any(map(_reader_connected, call.readers))
+        if is_leader:
+            call = slots[key] = _InFlightStatusCall()
+            call.pending = previous is not None
+        call.readers.append(reader)
+
+    if not is_leader:
+        call.event.wait()
+        if call.error is not None:
+            raise call.error
+        assert call.result is not None
+        return call.result
+
+    try:
+        if previous is not None:
+            # A stalled source must not permanently block future refreshes.
+            # After one polling deadline, allow an independent fresh read.
+            previous.event.wait(timeout=30)
+            with _STATUS_SLOTS_LOCK:
+                call.pending = False
+            previous = None
+        call.result = producer()
+        return call.result
+    except BaseException as exc:
+        call.error = exc
+        raise
+    finally:
+        with _STATUS_SLOTS_LOCK:
+            if slots.get(key) is call:
+                slots.pop(key, None)
+        call.event.set()
 
 
 def _status_access_denied(error: BaseException) -> bool:
@@ -291,7 +521,8 @@ class ChatStatusRequestMixin(StatusSurfaceRequestMixin):
             )
             return
         try:
-            status_runtime_root = goal_read_runtime_root(self.server)
+            workspace = not query and goal_id is None and not delivery_review
+            scoped_root = None if workspace else goal_read_runtime_root(self.server)
             registry = {}
             if views is not None or requested_goals is not None or delivery_review:
                 # Discovery reads only metadata. Full status/runtime reads keep
@@ -307,15 +538,13 @@ class ChatStatusRequestMixin(StatusSurfaceRequestMixin):
                     # Discovery stays metadata-only: redact with the roots this
                     # server knows, without requiring the full runtime wiring.
                     runtime_root = getattr(self.server, "runtime_root", None)
-                    directory = json.loads(
-                        redact_local_paths(
-                            json.dumps(directory, ensure_ascii=False),
-                            protected_paths=[
-                                self.server.registry_path,
-                                *(getattr(self.server, "scan_roots", None) or []),
-                                *([runtime_root] if runtime_root else []),
-                            ],
-                        )
+                    directory = _redact_json_value(
+                        directory,
+                        protected_paths=[
+                            self.server.registry_path,
+                            *(getattr(self.server, "scan_roots", None) or []),
+                            *([runtime_root] if runtime_root else []),
+                        ],
                     )
                     self._send_json(directory)
                     return
@@ -337,128 +566,142 @@ class ChatStatusRequestMixin(StatusSurfaceRequestMixin):
                     self._send_error("The original Goal source is unavailable; its link is preserved.",
                                      status=503, error_code="goal_source_unavailable")
                     return
-            projection = linked if linked is not None else collect_status(
-                registry_path=self.server.registry_path,
-                # The Chat service already starts on an absent registry as an
-                # empty workspace (serve_chat); its status reports the same
-                # fact as a warning, so a fresh install is not a failed source.
-                allow_missing_registry=True,
-                runtime_root_override=status_runtime_root,
-                limit=self.server.limit,
-                goal_id=goal_id,
-                include_zcode_goal_eligibility=not delivery_review,
-                include_task_graph=delivery_review,
-                activation_state_filter=activation_state_filter,
-                include_goal_subagent_configuration=(
-                    goal_subagent_configuration_enabled(self.server)
-                ),
-            )
-            if requested_goals is not None or delivery_review:
-                latest = workspace_goal_directory(
-                    load_registry(self.server.registry_path)
-                )
-                if latest["registry_revision"] != directory["registry_revision"]:
-                    self._send_error(
-                        "Goal directory changed; refresh the workspace.", status=409
-                    )
-                    return
-                projection["workspace_registry_revision"] = directory[
-                    "registry_revision"
-                ]
-            if not delivery_review:
-                reward_write_enabled = bool(getattr(self.server, "reward_write_enabled", False))
-                control_plane_write_enabled = bool(getattr(self.server, "control_plane_write_enabled", False))
-                projection["local_dashboard_api"] = {
-                    **(projection.get("local_dashboard_api") or {}),
-                    "source": "chat",
-                    "status_url": "/status.json",
-                    "review_material_url": DEFAULT_REVIEW_MATERIAL_PATH,
-                    "presentation_surfaces_url": DEFAULT_EXTENSION_PRESENTATION_SURFACES_PATH,
-                    "presentation_detail_url": DEFAULT_EXTENSION_PROJECTION_PATH,
-                    "periodic_report_index_url": DEFAULT_PERIODIC_REPORT_INDEX_PATH,
-                    "periodic_report_detail_url": DEFAULT_PERIODIC_REPORT_PROJECTION_PATH,
-                    "ssh_hosts_url": DEFAULT_SSH_HOSTS_PATH,
-                    "reward_dry_run_url": DEFAULT_REWARD_DRY_RUN_PATH,
-                    "reward_append_url": DEFAULT_REWARD_APPEND_PATH if reward_write_enabled else None,
-                    "reward_write_enabled": reward_write_enabled,
-                    "configure_goal_dry_run_url": DEFAULT_CONFIGURE_GOAL_DRY_RUN_PATH,
-                    "configure_goal_apply_url": DEFAULT_CONFIGURE_GOAL_APPLY_PATH if control_plane_write_enabled else None,
-                    "control_plane_write_enabled": control_plane_write_enabled,
-                }
-                if linked is None:
-                    from collections.abc import Mapping
 
-                    codex_obs = codex_thread_observers(
-                        cache_root=self.server.runtime_root
-                        / "observation-cache"
-                        / "codex-activity",
-                    )
-                    combined_observers = (
-                        {**antigravity_thread_observers(), **dict(codex_obs)}
-                        if isinstance(codex_obs, Mapping)
-                        else codex_obs
-                    )
-                    attach_host_thread_activity(
-                        projection,
-                        observers=combined_observers,
-                    )
-                    attach_host_delivery_windows(
-                        projection,
-                        expectations=lambda scopes: {
-                            **antigravity_delivery_expectations(scopes),
-                            **codex_delivery_expectations(scopes),
-                        },
-                    )
-            if delivery_review:
-                if projection.get("ok") is not True:
-                    self._send_error("Delivery review sources are unavailable.", status=503)
-                    return
-                item = next((row for row in projection.get("attention_queue", {}).get("items", [])
-                             if row.get("goal_id") == goal_id), {})
-                goal = next((row for row in projection.get("run_history", {}).get("goals", [])
-                             if row.get("id") == goal_id), {})
-                goal_map = _goal_task_map(self.server, goal_id)
-                observed_at = now_utc_iso()
-                components = [item.get("task_graph_projection"), goal_map, goal.get("acceptance_observation")]
-                upstream = [value for value in [projection.get("projection_envelope"),
-                    goal_map.get("projection_envelope") if goal_map else None] if isinstance(value, dict)]
-                sources = []
-                if not isinstance(projection.get("projection_envelope"), dict):
-                    sources.append(source_fact("status", read_status="not_read"))
-                if goal_map is None:
-                    sources.append(source_fact("goal_todos", read_status="unreadable"))
-                missing = sum(value is None for value in components)
-                envelope = seal_projection_envelope(
-                    projection="delivery_review", observed_at=observed_at,
-                    sources=sources, upstream=upstream,
-                    coverage={"scope": "selected_goal_delivery", "expected_count": 3,
-                        "included_count": 3 - missing,
-                        "omitted": [{"reason": "unavailable_components", "count": missing}] if missing else []},
+            def produce() -> tuple[int, dict[str, Any]]:
+                status_runtime_root = goal_read_runtime_root(self.server) if workspace else scoped_root
+                collect = getattr(self.server, "workspace_status_reader", None) if workspace else None
+                projection = linked if linked is not None else (collect or collect_status)(
+                    registry_path=self.server.registry_path,
+                    # The Chat service already starts on an absent registry as an
+                    # empty workspace (serve_chat); its status reports the same
+                    # fact as a warning, so a fresh install is not a failed source.
+                    allow_missing_registry=True,
+                    runtime_root_override=status_runtime_root,
+                    limit=self.server.limit,
+                    goal_id=goal_id,
+                    include_zcode_goal_eligibility=not delivery_review,
+                    include_task_graph=delivery_review,
+                    activation_state_filter=activation_state_filter,
+                    include_goal_subagent_configuration=(
+                        goal_subagent_configuration_enabled(self.server)
+                    ),
                 )
-                projection = {
-                    "ok": True,
-                    "goal_id": goal_id,
-                    "observed_at": observed_at,
-                    "projection_envelope": envelope,
-                    "graph": item.get("task_graph_projection"),
-                    "goal_map": goal_map,
-                    "acceptance": goal.get("acceptance_observation"),
-                }
-            protected_paths = [
-                self.server.registry_path,
-                *self.server.scan_roots,
-                self.server.runtime_root,
-                *([status_runtime_root] if status_runtime_root else []),
-            ]
-            projection = json.loads(
-                redact_local_paths(
-                    json.dumps(projection, ensure_ascii=False),
+                if requested_goals is not None or delivery_review:
+                    latest = workspace_goal_directory(
+                        load_registry(self.server.registry_path)
+                    )
+                    if latest["registry_revision"] != directory["registry_revision"]:
+                        return 409, {"error": "Goal directory changed; refresh the workspace."}
+                    projection["workspace_registry_revision"] = directory[
+                        "registry_revision"
+                    ]
+                if not delivery_review:
+                    reward_write_enabled = bool(getattr(self.server, "reward_write_enabled", False))
+                    control_plane_write_enabled = bool(getattr(self.server, "control_plane_write_enabled", False))
+                    projection["local_dashboard_api"] = {
+                        **(projection.get("local_dashboard_api") or {}),
+                        "source": "chat",
+                        "status_url": "/status.json",
+                        "review_material_url": DEFAULT_REVIEW_MATERIAL_PATH,
+                        "presentation_surfaces_url": DEFAULT_EXTENSION_PRESENTATION_SURFACES_PATH,
+                        "presentation_detail_url": DEFAULT_EXTENSION_PROJECTION_PATH,
+                        "periodic_report_index_url": DEFAULT_PERIODIC_REPORT_INDEX_PATH,
+                        "periodic_report_detail_url": DEFAULT_PERIODIC_REPORT_PROJECTION_PATH,
+                        "ssh_hosts_url": DEFAULT_SSH_HOSTS_PATH,
+                        "reward_dry_run_url": DEFAULT_REWARD_DRY_RUN_PATH,
+                        "reward_append_url": DEFAULT_REWARD_APPEND_PATH if reward_write_enabled else None,
+                        "reward_write_enabled": reward_write_enabled,
+                        "configure_goal_dry_run_url": DEFAULT_CONFIGURE_GOAL_DRY_RUN_PATH,
+                        "configure_goal_apply_url": DEFAULT_CONFIGURE_GOAL_APPLY_PATH if control_plane_write_enabled else None,
+                        "control_plane_write_enabled": control_plane_write_enabled,
+                    }
+                    if linked is None:
+                        from collections.abc import Mapping
+
+                        codex_obs = codex_thread_observers(
+                            cache_root=self.server.runtime_root
+                            / "observation-cache"
+                            / "codex-activity",
+                        )
+                        combined_observers = (
+                            {**antigravity_thread_observers(), **dict(codex_obs)}
+                            if isinstance(codex_obs, Mapping)
+                            else codex_obs
+                        )
+                        attach_host_thread_activity(
+                            projection,
+                            observers=combined_observers,
+                        )
+                        attach_host_delivery_windows(
+                            projection,
+                            expectations=lambda scopes: {
+                                **antigravity_delivery_expectations(scopes),
+                                **codex_delivery_expectations(scopes),
+                            },
+                        )
+                if delivery_review:
+                    if projection.get("ok") is not True:
+                        return 503, {"error": "Delivery review sources are unavailable."}
+                    item = next((row for row in projection.get("attention_queue", {}).get("items", [])
+                                 if row.get("goal_id") == goal_id), {})
+                    goal = next((row for row in projection.get("run_history", {}).get("goals", [])
+                                 if row.get("id") == goal_id), {})
+                    goal_map = _goal_task_map(self.server, goal_id)
+                    observed_at = now_utc_iso()
+                    components = [item.get("task_graph_projection"), goal_map, goal.get("acceptance_observation")]
+                    upstream = [value for value in [projection.get("projection_envelope"),
+                        goal_map.get("projection_envelope") if goal_map else None] if isinstance(value, dict)]
+                    sources = []
+                    if not isinstance(projection.get("projection_envelope"), dict):
+                        sources.append(source_fact("status", read_status="not_read"))
+                    if goal_map is None:
+                        sources.append(source_fact("goal_todos", read_status="unreadable"))
+                    missing = sum(value is None for value in components)
+                    envelope = seal_projection_envelope(
+                        projection="delivery_review", observed_at=observed_at,
+                        sources=sources, upstream=upstream,
+                        coverage={"scope": "selected_goal_delivery", "expected_count": 3,
+                            "included_count": 3 - missing,
+                            "omitted": [{"reason": "unavailable_components", "count": missing}] if missing else []},
+                    )
+                    projection = {
+                        "ok": True,
+                        "goal_id": goal_id,
+                        "observed_at": observed_at,
+                        "projection_envelope": envelope,
+                        "graph": item.get("task_graph_projection"),
+                        "goal_map": goal_map,
+                        "acceptance": goal.get("acceptance_observation"),
+                    }
+                protected_paths = [
+                    self.server.registry_path,
+                    *self.server.scan_roots,
+                    self.server.runtime_root,
+                    *([status_runtime_root] if status_runtime_root else []),
+                ]
+                projection = _redact_json_value(
+                    projection,
                     protected_paths=protected_paths,
                 )
-            )
-            if delivery_review:
-                # Validate the outbound view, after removing owner-local paths.
-                validate_public_safe_value(projection)
+                if delivery_review:
+                    # Validate the outbound view, after removing owner-local paths.
+                    validate_public_safe_value(projection)
+                return 200, projection
+
+            if workspace:
+                status_code, projection = _run_status_singleflight(
+                    self.server, (None,), produce, fresh=True,
+                )
+            elif requested_goals is None or delivery_review or linked is not None:
+                status_code, projection = produce()
+            else:
+                key = (goal_id, activation_state_filter, directory["registry_revision"], scoped_root)
+                status_code, projection = _run_status_singleflight(
+                    self.server, key, produce, reader=getattr(self, "connection", None),
+                )
+            if status_code != 200:
+                self._send_error(projection["error"], status=status_code)
+                return
         except Exception as exc:  # noqa: BLE001 - do not expose local projection failures.
             # The storage owner already exposes inspection and reviewed import.
             # Preserve its typed refusal, not private paths or migration payloads.

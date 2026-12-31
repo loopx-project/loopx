@@ -74,6 +74,15 @@ export function workspaceRef(value: unknown): string {
   return ref;
 }
 
+export function repositoryName(repo: unknown): string {
+  if (typeof repo !== "string"
+      || !/^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9_.-]{1,100}$/.test(repo)
+      || [".", ".."].includes(repo.split("/")[1])) {
+    throw new EffectRuntimeRequestError("repository_delivery requires a public GitHub owner/repository");
+  }
+  return repo;
+}
+
 /** Semantic content is context, never a Todo edit, execution grant or priority. */
 export function normalizeCollaborationBrief(value: unknown): JsonObject {
   const brief = requireJsonObject(value, "brief");
@@ -81,15 +90,17 @@ export function normalizeCollaborationBrief(value: unknown): JsonObject {
     throw new EffectRuntimeRequestError("collaboration brief exceeds 16000 bytes");
   }
   const keys = ["schema_version", "purpose", "context", "constraints", "inputs", "acceptance", "return_requirement"];
-  exactKeys(brief, keys, keys);
+  exactKeys(brief, [...keys, "repository_delivery"], keys);
+  const repo = brief.repository_delivery;
+  if (repo !== undefined) repositoryName(repo);
   if (brief.schema_version !== "collaboration_brief_v0") {
     throw new EffectRuntimeRequestError("unsupported collaboration brief schema");
   }
   if (!Array.isArray(brief.inputs) || brief.inputs.length > 12) {
     throw new EffectRuntimeRequestError("brief.inputs must contain at most 12 items");
   }
-  const inputs = brief.inputs.map((raw) => {
-    const input = requireJsonObject(raw, "brief input");
+  const inputs = brief.inputs.map((raw, index) => {
+    const input = requireJsonObject(raw, `brief.inputs[${index}]`);
     exactKeys(input, ["ref", "description", "sha256", "delegation"], ["ref", "description"]);
     const ref = workspaceRef(input.ref);
     const result: JsonObject = { ref, description: text(input.description, "input.description", 1000) };
@@ -118,6 +129,7 @@ export function normalizeCollaborationBrief(value: unknown): JsonObject {
     context: text(brief.context, "brief.context", 6000),
     constraints: lines(brief.constraints, "brief.constraints"),
     inputs, acceptance,
+    ...(repo === undefined ? {} : {repository_delivery: repo}),
     return_requirement: text(brief.return_requirement, "brief.return_requirement", 2000),
   };
 }

@@ -86,20 +86,28 @@ def current_notice_revision(
                 or current["task"] != blocker["task"]):
             raise ValueError("notification blocker is no longer current")
         witness["blockers"].append({"task": current["task"], "blocker_revision": current["blocker_revision"]})
-    from ...control_plane.todos.summary_item import compact_todo_summary_item
+    from ...control_plane.todos.summary_item import compact_todo_summary_items
 
     continuation = facts.get("continuation") or {}
     related = list(continuation.get("blocked_items") or [])
     if continuation.get("selected_executable"):
         related.append(continuation["selected_executable"])
+    sources = []
     for selected in related:
         record = records.get(selected.get("todo_id"))
         if not record:
+            break
+        sources.extend((dict(selected), record))
+    # Project row-independent pairs through the existing byte-bounded transport.
+    # Stop at the first absent row so an earlier mismatch still wins on replay.
+    projected = compact_todo_summary_items(sources)
+    for index in range(len(related)):
+        offset = 2 * index
+        if offset == len(projected):
             raise ValueError("notification continuation is no longer current")
         # Reuse the quota owner's compact facts and authority fields. Position
         # and observation time do not change the selected work's meaning.
-        expected = compact_todo_summary_item(dict(selected))
-        current = compact_todo_summary_item(record)
+        expected, current = projected[offset:offset + 2]
         for value in (expected, current):
             value.pop("index", None)
             value.pop("updated_at", None)

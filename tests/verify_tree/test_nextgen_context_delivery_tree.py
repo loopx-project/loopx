@@ -18,6 +18,10 @@ Covers the five core context-delivery invariants:
 - VT-CTX-DELIVERY-05: Shared Goal alignment (`shared-goal-alignment` / `goal-alignment`
   aliases) canonical frontier isolation across missing display / corrupt legacy lease
   files, paired with `quota should-run --context-delivery auto` + `quota context-read --select`.
+- VT-CTX-DELIVERY-06: Semantic-unit Context Folding (`FoldToReceipt` at validated Todo
+  completion vs fail-closed `KeepRaw` below `min_net_savings_tokens=4096` or non-terminal
+  progress) paired with `quota should-run --context-delivery auto` + `quota context-read`
+  continuity and `file` vs `sqlite` authority parity.
 
 Zero internal `loopx.*` imports, zero monkeypatches, and zero internal helper
 assertions so the exact suite can run unchanged against a next-gen rewrite
@@ -546,6 +550,7 @@ def _settle_context_turn(
     todo_id: str,
     project_dir: Path,
     home_dir: Path,
+    agent_id: str = "vt-agent",
 ) -> None:
     """Read the current lease just before settlement, including after a Todo update."""
     rc_lease, lease_info, _ = _run_json(
@@ -557,7 +562,7 @@ def _settle_context_turn(
     rc_settle, settled, p_settle = _run_json(
         *base_args,
         "refresh-state",
-        "--goal-id", goal_id, "--agent-id", "vt-agent", "--todo-id", todo_id,
+        "--goal-id", goal_id, "--agent-id", agent_id, "--todo-id", todo_id,
         "--turn-instance-id",
         turn_id,
         "--classification",
@@ -1223,3 +1228,592 @@ def test_vt_ctx_delivery_05_shared_goal_alignment_and_display_isolation(tmp_path
     assert outputs[0]["source_basis"] == outputs[1]["source_basis"]
     assert not state_file.exists()
     assert corrupt_lease.read_bytes() == corrupt_bytes
+
+
+def test_vt_ctx_delivery_06_semantic_unit_fold_stage_swap_and_delta_continuity(
+    tmp_path: Path,
+) -> None:
+    """VT-CTX-DELIVERY-06: Context Folding (FoldToReceipt vs >=4096 KeepRaw gate) + differential context-read parity across sqlite and file."""
+    parity_summary: dict[str, dict[str, Any]] = {}
+
+    for provider in ("sqlite", "file"):
+        root = tmp_path / f"fold-ctx-{provider}"
+        home_dir = root / "home"
+        home_dir.mkdir(parents=True, exist_ok=True)
+        project_dir = root / "project"
+        project_dir.mkdir(parents=True, exist_ok=True)
+        runtime_root = home_dir / ".loopx"
+        registry_path = project_dir / ".loopx" / "registry.json"
+        goal_id = f"vt-ctx-fold-06-{provider}"
+        agent_id = "vt-fold-agent"
+
+        if provider == "file":
+            storage_cfg = root / "goal-storage-file.json"
+            storage_cfg.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "loopx_goal_storage_defaults_v1",
+                        "new_goal_provider": "file",
+                        "canonical_creation": True,
+                        "new_goal_handoff_mode": "hard_lease",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rc_p, prev, proc_p = _run_json(
+                "--runtime-root",
+                str(runtime_root),
+                "machine-config",
+                "preview",
+                "--namespace",
+                "goal_storage",
+                "--config-json",
+                str(storage_cfg),
+                cwd=project_dir,
+                home_dir=home_dir,
+            )
+            assert rc_p == 0 and prev["ok"] is True, (prev, proc_p.stderr)
+            rc_a, applied, proc_a = _run_json(
+                "--runtime-root",
+                str(runtime_root),
+                "machine-config",
+                "apply",
+                "--namespace",
+                "goal_storage",
+                "--config-json",
+                str(storage_cfg),
+                "--expected-plan-revision",
+                str(prev["plan_revision"]),
+                "--execute",
+                cwd=project_dir,
+                home_dir=home_dir,
+            )
+            assert rc_a == 0 and applied["ok"] is True, (applied, proc_a.stderr)
+
+        rc_boot, boot, proc_boot = _run_json(
+            "--runtime-root",
+            str(runtime_root),
+            "bootstrap",
+            "--project",
+            str(project_dir),
+            "--goal-id",
+            goal_id,
+            "--objective",
+            "VerifyTree Context Folding and differential context-read contract",
+            "--no-global-sync",
+            cwd=project_dir,
+            home_dir=home_dir,
+        )
+        assert rc_boot == 0, (boot, proc_boot.stderr)
+        assert boot["storage_selection"]["provider"] == provider, boot
+
+        base_args = ("--registry", str(registry_path), "--runtime-root", str(runtime_root))
+        rc_cfg, cfg, proc_cfg = _run_json(
+            *base_args,
+            "configure-goal",
+            "--goal-id",
+            goal_id,
+            "--quota-compute",
+            "4",
+            "--agent-model",
+            "peer_v1",
+            "--registered-agent",
+            agent_id,
+            "--execute",
+            cwd=project_dir,
+            home_dir=home_dir,
+        )
+        assert rc_cfg == 0 and cfg["ok"] is True, (cfg, proc_cfg.stderr)
+
+        todo_ids: list[str] = []
+        for idx, (prio, desc) in enumerate(
+            (
+                ("P0", "Complete semantic unit one and fold exploratory trace into verified receipt."),
+                ("P1", "Complete unit two under KeepRaw when net savings stay below 4096 cache threshold."),
+                ("P2", "Remain open for post-fold differential context-read verification."),
+            ),
+            start=1,
+        ):
+            rc_add, added, proc_add = _run_json(
+                *base_args,
+                "todo",
+                "add",
+                "--goal-id",
+                goal_id,
+                "--role",
+                "agent",
+                "--priority",
+                prio,
+                "--action-kind",
+                "validate",
+                "--required-capability",
+                "filesystem_read",
+                "--text",
+                desc,
+                "--execute",
+                cwd=project_dir,
+                home_dir=home_dir,
+            )
+            assert rc_add == 0 and added["ok"] is True, (added, proc_add.stderr)
+            tid = str(added["todo_id"])
+            rc_cl, claimed, proc_cl = _run_json(
+                *base_args,
+                "todo",
+                "claim",
+                "--goal-id",
+                goal_id,
+                "--todo-id",
+                tid,
+                "--agent-id",
+                agent_id,
+                "--claimed-by",
+                agent_id,
+                "--task-lease-idempotency-key",
+                f"vt-ctx-fold-lease-{provider}-{idx}",
+                cwd=project_dir,
+                home_dir=home_dir,
+            )
+            assert rc_cl == 0 and claimed["ok"] is True, (claimed, proc_cl.stderr)
+            todo_ids.append(tid)
+
+        todo_1, todo_2, todo_3 = todo_ids
+        captures_dir = root / "captures-auto"
+        captures_dir.mkdir(mode=0o700)
+
+        host_script = root / "vt_generic_host.py"
+        host_script.write_text(
+            f"""#!{sys.executable}
+import json
+import os
+import sys
+
+req = json.loads(sys.stdin.read())
+kind = os.environ.get("VT_FOLD_RESULT_KIND", "validated_progress")
+out = {{
+    "schema_version": "loopx_turn_result_v0",
+    "turn_key": req["turn_key"],
+    "result_kind": kind,
+    "completed_phases": ["host_execute", "typed_result"],
+    "classification": f"vt_ctx_fold_{{kind}}",
+    "recommended_action": "Continue VerifyTree context-fold validation.",
+    "next_action": "Advance next claimed Todo.",
+    "delivery_batch_scale": "implementation",
+    "delivery_outcome": "primary_goal_outcome" if kind == "validated_completion" else "outcome_progress",
+    "vision_unchanged_reason": "VerifyTree fixture goal path unchanged.",
+    "summary": f"Completed {{kind}} for black-box context fold check.",
+    "work_evidence": ["artifact:vt-ctx-fold-host"],
+    "validation_evidence": ["check:vt-ctx-fold-validator"],
+}}
+sys.stdout.write(json.dumps(out) + "\\n")
+""",
+            encoding="utf-8",
+        )
+        host_script.chmod(0o755)
+
+        val_script = root / "vt_fold_validator.py"
+        val_script.write_text(
+            f"""#!{sys.executable}
+import json
+import sys
+
+_ = json.loads(sys.stdin.read())
+sys.stdout.write(json.dumps({{"ok": True, "verified": True}}) + "\\n")
+""",
+            encoding="utf-8",
+        )
+        val_script.chmod(0o755)
+
+        next_obs = root / "next-unit-prefetch.txt"
+        next_obs.write_text("NEXT_UNIT_FRONTIER=ready\n", encoding="utf-8")
+
+        parent_prefix = {"system_contract": "immutable VerifyTree parent prefix", "goal_id": goal_id}
+        large_bloat = "verbose exploratory search trace for todo_1 " * 900
+        exploratory_items = [
+            {"todo_id": todo_1, "probe": idx, "stdout": f"exploratory probe payload {idx} " * 80}
+            for idx in range(8)
+        ]
+
+        # 1) Positive Stage-then-Swap FoldToReceipt at Todo 1 validated_completion.
+        fold_complete_cfg = {
+            "enabled": True,
+            "todo_id": todo_1,
+            "context_epoch": f"vt-fold-epoch-{provider}-1",
+            "parent_prefix": parent_prefix,
+            "exploratory_context": exploratory_items,
+            "baseline_text": large_bloat,
+            "obs_next_cmd": {"command": ["cat", str(next_obs)], "max_output_bytes": 2048},
+            "min_net_savings_tokens": 128,
+        }
+        rc_t1, t1_out, proc_t1 = _run_json(
+            *base_args,
+            "turn",
+            "run-once",
+            "--goal-id",
+            goal_id,
+            "--agent-id",
+            agent_id,
+            "--todo-id",
+            todo_1,
+            "--turn-instance-id",
+            f"vt-ctx-fold-turn-{provider}-1",
+            "--host",
+            "generic-cli",
+            "--host-adapter-request-schema",
+            "loopx_turn_host_request_v1",
+            "--host-adapter-command-json",
+            json.dumps([sys.executable, str(host_script)]),
+            "--project",
+            str(project_dir),
+            "--available-capability",
+            "filesystem_read",
+            "--validation-command-json",
+            json.dumps([sys.executable, str(val_script)]),
+            "--semantic-unit-fold-json",
+            json.dumps(fold_complete_cfg),
+            "--no-global-sync",
+            "--execute",
+            cwd=project_dir,
+            home_dir=home_dir,
+            extra_env={"VT_FOLD_RESULT_KIND": "validated_completion"},
+            # This first turn initializes the disposable backend and folds a
+            # deliberately large exploratory trace before validation; slower
+            # hosts can legitimately exceed the helper's 30 second default.
+            timeout=90,
+        )
+        assert rc_t1 == 0, (t1_out, proc_t1.stderr)
+        assert t1_out["status"] == "committed", t1_out
+        fold_1 = t1_out["semantic_unit_fold"]
+        assert fold_1["operator"] == "FoldToReceipt", fold_1
+
+        # 2a) Non-terminal validated_progress on Todo 2 never folds prematurely.
+        small_trace = "short progress note " * 15
+        fold_subthreshold_cfg = {
+            "enabled": True,
+            "todo_id": todo_2,
+            "context_epoch": f"vt-fold-epoch-{provider}-1",
+            "parent_prefix": parent_prefix,
+            "exploratory_context": [{"todo_id": todo_2, "probe": 0, "stdout": small_trace}],
+            "baseline_text": small_trace,
+            "min_net_savings_tokens": 4096,
+        }
+        rc_t2a, t2a_out, proc_t2a = _run_json(
+            *base_args,
+            "turn",
+            "run-once",
+            "--goal-id",
+            goal_id,
+            "--agent-id",
+            agent_id,
+            "--todo-id",
+            todo_2,
+            "--turn-instance-id",
+            f"vt-ctx-fold-turn-{provider}-2a",
+            "--host",
+            "generic-cli",
+            "--host-adapter-request-schema",
+            "loopx_turn_host_request_v1",
+            "--host-adapter-command-json",
+            json.dumps([sys.executable, str(host_script)]),
+            "--project",
+            str(project_dir),
+            "--available-capability",
+            "filesystem_read",
+            "--validation-command-json",
+            json.dumps([sys.executable, str(val_script)]),
+            "--semantic-unit-fold-json",
+            json.dumps(fold_subthreshold_cfg),
+            "--no-global-sync",
+            "--execute",
+            cwd=project_dir,
+            home_dir=home_dir,
+            extra_env={"VT_FOLD_RESULT_KIND": "validated_progress"},
+        )
+        assert rc_t2a == 0, (t2a_out, proc_t2a.stderr)
+        assert t2a_out["status"] == "committed", t2a_out
+        assert "semantic_unit_fold" not in t2a_out, t2a_out
+
+        # 2b) Sub-amortization (<4096 tokens) validated_completion on Todo 2 stays KeepRaw.
+        rc_t2b, t2b_out, proc_t2b = _run_json(
+            *base_args,
+            "turn",
+            "run-once",
+            "--goal-id",
+            goal_id,
+            "--agent-id",
+            agent_id,
+            "--todo-id",
+            todo_2,
+            "--turn-instance-id",
+            f"vt-ctx-fold-turn-{provider}-2b",
+            "--host",
+            "generic-cli",
+            "--host-adapter-request-schema",
+            "loopx_turn_host_request_v1",
+            "--host-adapter-command-json",
+            json.dumps([sys.executable, str(host_script)]),
+            "--project",
+            str(project_dir),
+            "--available-capability",
+            "filesystem_read",
+            "--validation-command-json",
+            json.dumps([sys.executable, str(val_script)]),
+            "--semantic-unit-fold-json",
+            json.dumps(fold_subthreshold_cfg),
+            "--no-global-sync",
+            "--execute",
+            cwd=project_dir,
+            home_dir=home_dir,
+            extra_env={"VT_FOLD_RESULT_KIND": "validated_completion"},
+        )
+        assert rc_t2b == 0, (t2b_out, proc_t2b.stderr)
+        assert t2b_out["status"] == "committed", t2b_out
+        fold_2 = t2b_out["semantic_unit_fold"]
+        assert fold_2["operator"] == "KeepRaw", fold_2
+
+        # 3) Post-fold native context: cold switch is full, same-task next Turn
+        # reuses observed fields as delta, and PostCompact restores full fallback.
+        journal_dir = root / "fold-native-journal"
+        journal_dir.mkdir(mode=0o700)
+        thread_id = f"vt-ctx-fold-06-{provider}-session"
+        native_env = {"CODEX_THREAD_ID": thread_id}
+        session_event = {
+            "session_id": thread_id,
+            "cwd": str(project_dir),
+            "hook_event_name": "SessionStart",
+            "source": "startup",
+        }
+        proc_start = _run_cli(
+            *base_args,
+            "quota",
+            "context-hook",
+            "--codex-app",
+            "--context-delivery",
+            "auto",
+            "--codex-context-dir",
+            str(journal_dir),
+            cwd=project_dir,
+            home_dir=home_dir,
+            extra_env=native_env,
+            stdin_text=json.dumps(session_event),
+        )
+        assert proc_start.returncode == 0, proc_start.stderr
+
+        turn3_id = f"vt-ctx-fold-nav-{provider}-3"
+        rc_nav2, nav2, proc_nav2 = _run_json(
+            *base_args,
+            "quota",
+            "should-run",
+            "--codex-app",
+            "--context-delivery",
+            "auto",
+            "--delta-delivery",
+            "auto",
+            "--goal-id",
+            goal_id,
+            "--agent-id",
+            agent_id,
+            "--todo-id",
+            todo_3,
+            "--available-capability",
+            "filesystem_read",
+            "--turn-instance-id",
+            turn3_id,
+            "--codex-context-dir",
+            str(journal_dir),
+            "--decision-output-root",
+            str(captures_dir),
+            cwd=project_dir,
+            home_dir=home_dir,
+            extra_env=native_env,
+        )
+        assert rc_nav2 == 0 and nav2["ok"] is True, (nav2, proc_nav2.stderr)
+        assert nav2["mode"] == "full", nav2
+        cold_pages, _ = _follow_pages(
+            base_args,
+            nav2["first_read_command"],
+            cwd=project_dir,
+            home_dir=home_dir,
+            extra_env=native_env,
+        )
+        nav_meta = json.loads(Path(str(nav2["reference_file"])).read_text(encoding="utf-8"))["navigation"]
+        full_delivery_cmd = (
+            f"loopx quota context-read --capture-file {shlex.quote(str(nav_meta['path']))} "
+            f"--capture-sha256 {nav_meta['sha256']}"
+        )
+        full_pages, _ = _follow_pages(
+            base_args,
+            full_delivery_cmd,
+            cwd=project_dir,
+            home_dir=home_dir,
+            extra_env=native_env,
+        )
+        for idx, page in enumerate([*full_pages, *cold_pages]):
+            proc_hook = _run_cli(
+                *base_args,
+                "quota",
+                "context-hook",
+                "--codex-app",
+                "--context-delivery",
+                "auto",
+                "--codex-context-dir",
+                str(journal_dir),
+                cwd=project_dir,
+                home_dir=home_dir,
+                extra_env=native_env,
+                stdin_text=json.dumps(
+                    {
+                        **session_event,
+                        "hook_event_name": "PostToolUse",
+                        "tool_use_id": f"vt-fold-page-{provider}-{idx}",
+                        "tool_response": json.dumps(page),
+                    }
+                ),
+            )
+            assert proc_hook.returncode == 0, proc_hook.stderr
+
+        _settle_context_turn(
+            base_args,
+            turn3_id,
+            goal_id=goal_id,
+            todo_id=todo_3,
+            project_dir=project_dir,
+            home_dir=home_dir,
+            agent_id=agent_id,
+        )
+        rc_warm, warm_view, proc_warm = _run_json(
+            *base_args,
+            "quota",
+            "should-run",
+            "--codex-app",
+            "--context-delivery",
+            "auto",
+            "--delta-delivery",
+            "auto",
+            "--goal-id",
+            goal_id,
+            "--agent-id",
+            agent_id,
+            "--todo-id",
+            todo_3,
+            "--available-capability",
+            "filesystem_read",
+            "--turn-instance-id",
+            f"vt-ctx-fold-nav-{provider}-4",
+            "--codex-context-dir",
+            str(journal_dir),
+            "--decision-output-root",
+            str(captures_dir),
+            cwd=project_dir,
+            home_dir=home_dir,
+            extra_env=native_env,
+        )
+        assert rc_warm == 0 and warm_view["ok"] is True, (warm_view, proc_warm.stderr)
+        assert warm_view["mode"] == "delta", warm_view
+        warm_pages, warm_bytes = _follow_pages(
+            base_args,
+            warm_view["first_read_command"],
+            cwd=project_dir,
+            home_dir=home_dir,
+            extra_env=native_env,
+        )
+        assert warm_pages[0].get("previously_delivered_fields"), warm_pages[0]
+
+        proc_compact = _run_cli(
+            *base_args,
+            "quota",
+            "context-hook",
+            "--codex-app",
+            "--context-delivery",
+            "auto",
+            "--codex-context-dir",
+            str(journal_dir),
+            cwd=project_dir,
+            home_dir=home_dir,
+            extra_env=native_env,
+            stdin_text=json.dumps({**session_event, "hook_event_name": "PostCompact"}),
+        )
+        assert proc_compact.returncode == 0, proc_compact.stderr
+        recovered_pages, recovered_bytes = _follow_pages(
+            base_args,
+            warm_view["first_read_command"],
+            cwd=project_dir,
+            home_dir=home_dir,
+            extra_env=native_env,
+        )
+        assert "previously_delivered_fields" not in recovered_pages[0]
+        assert len(recovered_bytes) > len(warm_bytes)
+
+        ref_file_2 = str((nav2.get("recovery") or {})["reference_file"])
+        rc_sel2, sel2, proc_sel2 = _run_json(
+            "quota",
+            "context-read",
+            "--reference-file",
+            ref_file_2,
+            "--select",
+            "/selected_todo/todo_id",
+            cwd=project_dir,
+            home_dir=home_dir,
+        )
+        assert rc_sel2 == 0 and sel2["ok"] is True, (sel2, proc_sel2.stderr)
+        assert _decode_selected_values(sel2["content"])["/selected_todo/todo_id"] == todo_3
+
+        ref_doc = json.loads(Path(ref_file_2).read_text(encoding="utf-8"))
+        cap_file_2 = str(ref_doc.get("capture_file") or ref_doc.get("path"))
+        bad_proc = _run_cli(
+            "--format",
+            "json",
+            "quota",
+            "context-read",
+            "--capture-file",
+            cap_file_2,
+            "--capture-sha256",
+            "0" * 64,
+            "--select",
+            "/selected_todo/todo_id",
+            cwd=project_dir,
+            home_dir=home_dir,
+        )
+        assert bad_proc.returncode != 0, (bad_proc.stdout, bad_proc.stderr)
+
+        rc_list, listed, proc_list = _run_json(
+            *base_args,
+            "todo",
+            "list",
+            "--goal-id",
+            goal_id,
+            cwd=project_dir,
+            home_dir=home_dir,
+        )
+        assert rc_list == 0 and listed["ok"] is True, (listed, proc_list.stderr)
+        statuses = {row["todo_id"]: row["status"] for row in listed["todos"]}
+        assert statuses[todo_1] == "done"
+        assert statuses[todo_2] == "done"
+        assert statuses[todo_3] == "open"
+
+        parity_summary[provider] = {
+            "fold_1_operator": fold_1["operator"],
+            "progress_folded": "semantic_unit_fold" in t2a_out,
+            "fold_2_operator": fold_2["operator"],
+            "post_fold_cold_full": nav2["mode"] == "full",
+            "post_fold_warm_delta": warm_view["mode"] == "delta"
+            and bool(warm_pages[0].get("previously_delivered_fields")),
+            "invalidated_baseline_full": "previously_delivered_fields"
+            not in recovered_pages[0]
+            and len(recovered_bytes) > len(warm_bytes),
+            "todo_1_done": statuses[todo_1] == "done",
+            "todo_2_done": statuses[todo_2] == "done",
+            "todo_3_open": statuses[todo_3] == "open",
+        }
+
+    assert parity_summary["sqlite"] == parity_summary["file"] == {
+        "fold_1_operator": "FoldToReceipt",
+        "progress_folded": False,
+        "fold_2_operator": "KeepRaw",
+        "post_fold_cold_full": True,
+        "post_fold_warm_delta": True,
+        "invalidated_baseline_full": True,
+        "todo_1_done": True,
+        "todo_2_done": True,
+        "todo_3_open": True,
+    }

@@ -10,14 +10,19 @@ they never create an execution or a passing acceptance result.
 """
 import json
 from pathlib import Path
+import runpy
 import sys
 
 from loopx.chat.server import serve_chat
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
-from loopx.control_plane.testing.canary_harness import run_json_cli_result, write_fixture_registry
+# Load only the checkout's test helper; product imports keep the selected package.
+fixture = runpy.run_path(str(Path(__file__).resolve().parents[2] / "loopx/control_plane/testing/canary_harness.py"))
+write_fixture_registry = fixture["write_fixture_registry"]
+run_cli = fixture["_run_json_cli_in_process"]
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests" / "control_plane"))
-from canonical_authority_fixture import initialize_canonical_authority
+initialize_canonical_authority = runpy.run_path(
+    str(Path(__file__).resolve().parents[2] / "tests/control_plane/canonical_authority_fixture.py")
+)["initialize_canonical_authority"]
 
 root = Path(sys.argv[1])
 readability = "--overview-readability" in sys.argv[3:]
@@ -47,11 +52,9 @@ initialize_canonical_authority(runtime, "product-launch", build_todo_runtime_sha
     goal_id="product-launch", todos=[] if empty else [todo], handoff_mode="soft_claim"), state_path=state, provider="sqlite")
 
 def cli(*args):
-    code, value = run_json_cli_result("goal-acceptance", *args, "--goal-id", "product-launch",
-        registry_path=registry, runtime_root=runtime)
-    if code:
-        raise RuntimeError(value)
-    return value
+    # Reuse the real entrypoint on the already selected package, including setup.
+    return run_cli("goal-acceptance", *args, "--goal-id", "product-launch",
+        registry_path=registry, runtime_root=runtime, include_returncode=False)
 
 if not (empty or sparse):
     for index, (criterion, description) in enumerate([

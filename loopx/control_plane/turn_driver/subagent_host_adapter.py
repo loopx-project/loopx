@@ -23,6 +23,13 @@ _HOST_CHILD_CONTEXT_ADAPTERS: dict[str, dict[str, dict[str, Any]]] = {
             "requires_session": False,
         },
     },
+    "agy-cli": {
+        "fresh": {
+            "native_operation": "invoke_subagent",
+            "arguments": {},
+            "requires_session": False,
+        },
+    },
 }
 
 

@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import copy_context
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from ...agent_registry import registered_agent_ids_for_goal
 from ...registry import registry_goals
 from ...rollout_event_log import RolloutEventSnapshot
 from ..agents.execution_facts import collect_agent_execution_facts
 from ..coordination.local_authority import (
     CanonicalTodoSnapshot,
-    LocalCoordinationAuthorityUnavailable,
 )
 from ..goals.acceptance_observation import attach_goal_acceptance_observations
 from ..goals.artifact_lifecycle import attach_goal_artifact_lifecycle_projections
@@ -24,15 +28,22 @@ from ..goals.activation import (
     normalize_goal_activation_state,
 )
 from ..runtime.effect_client_errors import EffectRuntimeNodeProbeError, node_probe_diagnostic_fields
-from ..runtime.run_index_source import RunIndexSnapshot, RunIndexSourceRevision
+from ..runtime.promotion_readiness import ReadinessObservation, observe_legacy_readiness
+from ..runtime.run_index_source import (
+    RunIndexSnapshot,
+    RunIndexSourceRevision,
+    TurnHistorySource,
+    turn_history_source,
+    workspace_history_sources,
+)
 from ..runtime.runtime_projection_route import (
     collect_runtime_projection_route_diagnostics,
-    resolve_goal_source_runtime_route,
 )
 from ..projection_envelope_facts import seal_projection_envelope, source_fact
 from ..quota.blocked_retry import overlay_status_turn_retries
 from ..runtime.time import now_utc_iso, parse_timestamp, utc_isoformat
 from ..todos.todo_index import MAX_TODO_INDEX_ROLLOUT_EVENTS_PER_GOAL
+from ..work_items.recommendation_source_io import RecommendationHistory
 from ..work_items.replan_context_codec import ReplanRunHistory, ScopedReplanIndex
 
 
@@ -77,6 +88,92 @@ class StatusCollectionContext:
     tolerate_malformed_settlement_history: bool = False
 
 
+def _status_read_limits(
+    *,
+    limit: int,
+    recent_run_limit: int | None,
+    context_limit: int,
+) -> tuple[int, int]:
+    display_limit = max(0, limit)
+    control_plane_limit = max(
+        display_limit,
+        context_limit,
+        max(0, recent_run_limit) if recent_run_limit is not None else 0,
+    )
+    return display_limit, control_plane_limit
+
+
+def _status_goal_scope(
+    *,
+    goal_id: str | None,
+    activation_state_filter: GoalActivationState | str | None,
+) -> tuple[str | None, GoalActivationState | None]:
+    goal_filter = str(goal_id or "").strip() or None
+    activation_filter = (
+        normalize_goal_activation_state(activation_state_filter)
+        if activation_state_filter is not None
+        else None
+    )
+    return goal_filter, activation_filter
+
+
+def _step_goals_for_status(registry: dict[str, Any], *, include_task_graph: bool) -> set[str]:
+    # Default directory reads only need recommendations for single-agent
+    # Goals. The registry is a cost hint here. The source roster still
+    # decides whether to read, with a strict fallback if it has changed.
+    return {
+        str(goal.get("id") or "")
+        for goal in registry_goals(registry)
+        if include_task_graph or len(registered_agent_ids_for_goal(goal)) == 1
+    }
+
+
+def _recommendations_for_status_history(
+    history: dict[str, Any],
+    step_sources: dict[str, tuple[Path, RunIndexSourceRevision, str]],
+) -> dict[str, RecommendationHistory]:
+    return {
+        row["id"]: RecommendationHistory(
+            *step_sources[row["id"]],
+            steps=[
+                agent["latest_lane_step_run"]
+                for agent in row["semantic_history"]["agents"]
+                if "latest_lane_step_run" in agent
+            ],
+        )
+        for row in history.get("goals", [])
+        if row["id"] in step_sources
+    }
+
+
+@contextmanager
+def _workspace_todo_reads(
+    snapshot: CanonicalTodoSnapshot,
+    runtime_root: Path,
+    registry: dict[str, Any],
+    *,
+    goal_filter: str | None,
+    activation_filter: GoalActivationState | None,
+    agent_lane_id: str | None,
+) -> Iterator[None]:
+    """Overlap only the isolated workspace's two independent full reads."""
+    if (
+        workspace_history_sources.get() is None or goal_filter is not None
+        or activation_filter is not None or agent_lane_id is not None
+    ):
+        yield
+        return
+    members = [str(goal["id"]) for goal in registry_goals(registry) if goal.get("id")]
+    if not members:
+        yield
+        return
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="workspace-todos") as pool:
+        pending = pool.submit(copy_context().run, snapshot.prefetch, runtime_root, members)
+        yield
+        # Join the only producer before contract and attention consume the snapshot.
+        pending.result()
+
+
 def collect_status(
     *,
     registry_path: Path,
@@ -103,17 +200,14 @@ def collect_status(
     ``promotion_gate`` and per-item ``goal_channel_projection``, which only the
     status/dashboard presentations read; decision callers such as quota use it.
     """
-    display_limit = max(0, limit)
-    control_plane_limit = max(
-        display_limit,
-        context.status_control_plane_context_limit,
-        max(0, recent_run_limit) if recent_run_limit is not None else 0,
+    display_limit, control_plane_limit = _status_read_limits(
+        limit=limit,
+        recent_run_limit=recent_run_limit,
+        context_limit=context.status_control_plane_context_limit,
     )
-    goal_filter = str(goal_id or "").strip() or None
-    activation_filter = (
-        normalize_goal_activation_state(activation_state_filter)
-        if activation_state_filter is not None
-        else None
+    goal_filter, activation_filter = _status_goal_scope(
+        goal_id=goal_id,
+        activation_state_filter=activation_state_filter,
     )
     registry = context.load_registry(registry_path)
     registry_read_at = now_utc_iso()
@@ -135,49 +229,62 @@ def collect_status(
     global_registry_read_at = now_utc_iso()
     include_runtime_goals = bool(global_registry.get("current_registry_is_global"))
     scoped_index: ScopedReplanIndex | None = None
+    replan_agent = agent_lane_id if goal_filter and not include_presentation_projections else None
+    step_goals = _step_goals_for_status(registry, include_task_graph=include_task_graph)
+    step_sources: dict[str, tuple[Path, RunIndexSourceRevision, str]] = {}
+    legacy_observations: dict[Path, ReadinessObservation] = {}
 
     def observe_goal_index(
         current_goal_id: str, path: Path, revision: RunIndexSourceRevision, snapshot: RunIndexSnapshot,
     ) -> None:
         nonlocal scoped_index
-        if current_goal_id == goal_filter and agent_lane_id:
+        if include_presentation_projections and snapshot.rows_preserved:
+            legacy_observations[path] = observe_legacy_readiness(revision, snapshot.records)
+        # Capture the source before history fills in legacy Goal IDs for
+        # display. A normalized identity must never bind a journal decision.
+        if current_goal_id in step_goals and snapshot.digest and not snapshot.invalid_count and not any(
+            "recommended_action_resolution" in row and row.get("goal_id") != current_goal_id
+            for row in snapshot.records
+        ):
+            step_sources[current_goal_id] = (path, revision, snapshot.digest)
+        # During selection the strict Turn source owns the decode. Only a
+        # standalone status needs a detached lane view for subsequent reads.
+        if source is None and current_goal_id == goal_filter and replan_agent:
             scoped_index = ScopedReplanIndex.from_index(
-                current_goal_id, agent_lane_id, path, revision, snapshot,
+                current_goal_id, replan_agent, path, revision, snapshot,
             )
 
-    history_collection = context.collect_status_history(
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        goal_id=goal_filter,
-        limit=control_plane_limit,
-        status_include_runtime_goals=include_runtime_goals,
-        activation_state_filter=activation_filter,
-        agent_lane_id=agent_lane_id,
-        registry=registry,
-        **({"index_observer": observe_goal_index}
-           if goal_filter and agent_lane_id and not include_presentation_projections else {}),
+    source = turn_history_source.get() if replan_agent else None
+    observe_index = include_presentation_projections or replan_agent
+    from ...contract import canonical_todo_contract_source
+
+    todo_snapshot = CanonicalTodoSnapshot(
+        contract_source=canonical_todo_contract_source(registry_path, runtime_root_override, registry),
     )
+
+    with _workspace_todo_reads(
+        todo_snapshot, runtime_root, registry, goal_filter=goal_filter,
+        activation_filter=activation_filter, agent_lane_id=agent_lane_id,
+    ):
+        # A standalone scoped read detaches the same reduced output as a Turn.
+        # Keep its local replan view independent of the shared input.
+        history_collection = context.collect_status_history(
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id=goal_filter,
+            limit=control_plane_limit,
+            status_include_runtime_goals=include_runtime_goals,
+            activation_state_filter=activation_filter,
+            agent_lane_id=agent_lane_id,
+            registry=registry,
+            **({"_turn_source": source or TurnHistorySource()} if goal_filter and observe_index else {}),
+            **({"index_observer": observe_goal_index} if observe_index else {}),
+        )
+        history_read_at = now_utc_iso()
     history = history_collection.status_history
-    history_read_at = now_utc_iso()
-    source_snapshots: dict[Path, bytes | None] = {}
-
-    def canonical_runtime_for_goal(current_goal_id: str) -> Path:
-        try:
-            route = resolve_goal_source_runtime_route(
-                registry_path=registry_path, goal_id=current_goal_id,
-                runtime_root_override=runtime_root_override, registry=registry,
-                source_snapshots=source_snapshots,
-            )
-        except (OSError, ValueError) as error:
-            raise LocalCoordinationAuthorityUnavailable(
-                "Canonical Todo source route is unavailable",
-                code="canonical_todo_contract_diagnostics_unavailable",
-                payload={"goal_id": current_goal_id, "write_admitted": False,
-                         "legacy_fallback_used": False},
-            ) from error
-        return Path(route["source_runtime_root"])
-
-    todo_snapshot = CanonicalTodoSnapshot(runtime_root_for_goal=canonical_runtime_for_goal)
+    # Semantic history already selected the latest decision for each
+    # agent over the entire index, before the recent-run display limit.
+    recommendations = _recommendations_for_status_history(history, step_sources)
     contract = context.check_contract(
         registry_path=registry_path,
         runtime_root_override=runtime_root_override,
@@ -194,6 +301,7 @@ def collect_status(
     contract_read_at = now_utc_iso()
     contract = project_contract_health_for_goal(contract, goal_id=goal_filter)
     queue = context.build_attention_queue(
+        recommendations=recommendations,
         todo_snapshot=todo_snapshot,
         contract=contract,
         history=history,
@@ -222,13 +330,15 @@ def collect_status(
             registry_path=registry_path,
             runtime_root_override=str(runtime_root),
             registry=registry,
+            legacy_observations=legacy_observations,
         )
         if include_presentation_projections
         else None
     )
-    # The global summary and gate read the same promotion ledger, including
-    # its full legacy fallback. A Goal-scoped summary has a different fallback.
+    # Only a global summary can use the gate's winner. A scoped summary
+    # rechecks the runtime ledger and its own Goal's source revision.
     runtime_summaries = context.build_runtime_summaries(
+        legacy_observations=legacy_observations,
         global_readiness=promotion_gate.get("readiness") if promotion_gate and not goal_filter else None,
         history=history,
         queue=queue,
@@ -241,6 +351,7 @@ def collect_status(
             include_goal_subagent_configuration
         ),
         events_for_goal=rollout_events.events_for_goal,
+        agent_lane_id=agent_lane_id,
     )
     if scoped_index is not None:
         runtime_summaries["run_history"] = ReplanRunHistory(

@@ -12,7 +12,7 @@ test('editing the calendar preserves profile, destination, disabled state, revie
   assert.deepEqual(config, before);
 });
 test('unsupported calendars and task calendars are not silently rewritten', () => {
-  for (const rrule of ['FREQ=MONTHLY;BYHOUR=9', 'FREQ=WEEKLY;BYDAY=MO,TU;BYHOUR=9', 'FREQ=DAILY;BYHOUR=24', 'FREQ=DAILY;BYHOUR=9;COUNT=5', 'FREQ=DAILY;BYHOUR=9;BYHOUR=10', 'FREQ=DAILY;BYHOUR=9;INTERVAL=2']) {
+  for (const rrule of ['FREQ=MONTHLY;BYHOUR=9', 'FREQ=WEEKLY;BYDAY=MO,MO;BYHOUR=9', 'FREQ=DAILY;BYHOUR=24', 'FREQ=DAILY;BYHOUR=9;COUNT=5', 'FREQ=DAILY;BYHOUR=9;BYHOUR=10', 'FREQ=DAILY;BYHOUR=9;INTERVAL=2']) {
     assert.equal(scheduleFields({ ...config, schedule: { ...config.schedule, rrule } }), null);
   }
   assert.equal(scheduleFields({ ...config, profile_preset: 'session-task', task: { source_todo_id: 'todo' } }), null);
@@ -85,4 +85,30 @@ test('a late receipt after switching machines is not accepted and does not cance
       (error:unknown) => error instanceof ReportScheduleError && error.sourceWritten && /original target/.test(error.message));
     assert.equal(calls,1);
   } finally { globalThis.fetch=original; setLoopxHostId(null); }
+});
+
+test('weekly selections preserve identity and normalize unique weekdays without hiding malformed rules', () => {
+  const multi = {...config, schedule:{...config.schedule, rrule:'FREQ=WEEKLY;BYDAY=FR,MO,TU,WE,TH;BYHOUR=15;BYMINUTE=0'}};
+  const fields = scheduleFields(multi)!;
+  assert.equal(fields.day, 'MO,TU,WE,TH,FR');
+  assert.equal(changeReportSchedule(multi, fields).schedule && (changeReportSchedule(multi, fields).schedule as {rrule:string}).rrule,'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=15;BYMINUTE=0');
+  for (const day of ['', 'MO,MO', 'MO,XX', ',MO', 'MO,', 'MO, TU']) {
+    assert.equal(scheduleFields({...multi,schedule:{...multi.schedule,rrule:`FREQ=WEEKLY;BYDAY=${day};BYHOUR=15`}}), null);
+    assert.throws(() => changeReportSchedule(multi,{...fields,day}));
+  }
+  const changed = changeReportSchedule(multi,{...fields,day:'WE'});
+  assert.deepEqual({...changed,schedule:undefined},{...multi,schedule:undefined});
+  assert.deepEqual({...changed.schedule as object,rrule:undefined},{...multi.schedule,rrule:undefined});
+  assert.equal((changed.schedule as {rrule:string}).rrule,'FREQ=WEEKLY;BYDAY=WE;BYHOUR=15;BYMINUTE=0');
+});
+
+test('older Core rejection stays explicit and does not send an apply', async () => {
+  const original = globalThis.fetch; const methods: string[] = [];
+  try {
+    globalThis.fetch = async () => Response.json(inspection());
+    const read = await readReportSchedule(undefined, 'g');
+    globalThis.fetch = async url => { methods.push(String(url)); return Response.json({ok:false,error:'weekly report cadence requires one BYDAY, MO through SU'}, {status:400}); };
+    await assert.rejects(previewReportSchedule(undefined, 'g', read, changeReportSchedule(config,{...read.fields!,day:'MO,TU,WE,TH,FR'})), /requires one BYDAY/);
+    assert.equal(methods.length,1); assert(methods[0].endsWith('/preview'));
+  } finally { globalThis.fetch = original; }
 });

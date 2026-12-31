@@ -15,6 +15,7 @@ import pytest
 from benchmark.runtime.codex import Execution
 from benchmark.runtime.worker import heartbeat_body
 from loopx.heartbeat_prompt import build_heartbeat_prompt
+from tests.control_plane.test_quota_settlement_cli import _module_sqlite_runtime  # noqa: F401
 from tests.control_plane.cli_output_fixture import stable_budget_fixture_root
 from tests.control_plane.test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, TODO_ID, TURN_ID, ALTERNATIVE_TODO_ID, REPO_ROOT,
@@ -114,9 +115,6 @@ def test_capture_preserves_full_dispatcher(tmp_path):
 def test_captured_scheduler_ack_is_inline_and_failure_detail_stays_on_original_source(
     tmp_path, monkeypatch, provider,
 ):
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
-
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_fixture_authority(project, runtime, provider=provider)
     capture = tmp_path / 'capture'
@@ -141,9 +139,6 @@ def test_captured_scheduler_ack_is_inline_and_failure_detail_stays_on_original_s
 def test_bound_captured_prompt_fits_budget_without_reward_memory(
     tmp_path, monkeypatch, provider, scope_chars,
 ):
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
-
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     # Match the public budget workload independently of pytest/runner path length.
     # Both runtime and capture routes remain present and count toward the body.
     with stable_budget_fixture_root(tmp_path) as base:
@@ -226,9 +221,6 @@ def private_handoff(request):
 def test_real_worker_generated_guard_selection_reentry_and_settle_once(
     tmp_path, monkeypatch, provider, private_handoff, context_delivery,
 ):
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
-
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _configure_selectable_alternative(project)
     state = project / f'.codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md'

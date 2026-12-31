@@ -201,7 +201,9 @@ def test_missing_outer_record_does_not_settle_live_leased_cli(service, monkeypat
     context = runner._delegated_lease_context(_read(path), runner.binding("analysis"))
     marker, finish = root / "outer-live", root / "finish-outer"
     source = ("import os,sys,time;from pathlib import Path;"
-              "Path(sys.argv[1]).write_text(str(os.getpid()));\n"
+              # Existence signals readiness, so publish only the closed PID file.
+              "marker=Path(sys.argv[1]);pending=marker.with_suffix('.pending');"
+              "pending.write_text(str(os.getpid()));pending.replace(marker)\n"
               "while not Path(sys.argv[2]).exists():time.sleep(.02)")
     with ThreadPoolExecutor(max_workers=1) as pool:
         # The normal transport writes both records and runs under the real
@@ -217,8 +219,9 @@ def test_missing_outer_record_does_not_settle_live_leased_cli(service, monkeypat
             assert not process_gone(pid)
             outer = host_process_supervisor_record(record)
             assert until(lambda: json.loads(outer.read_text())["phase"] == "spawned")
-            evidence = outer.read_bytes()
             owned_evidence = record.read_bytes()
+            evidence = outer.read_bytes()
+            assert json.loads(evidence)["host_pid"] == pid
             outer.unlink()
             if missing_records == "both":
                 record.unlink()

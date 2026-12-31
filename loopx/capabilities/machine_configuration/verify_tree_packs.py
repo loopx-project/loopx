@@ -922,7 +922,7 @@ def _run_mounted_external_pack_attestation(
     pack_id: str,
     core_repo_root: Path,
     suite: str | None = None,
-    timeout_seconds: float = 1200.0,
+    timeout_seconds: float | None = None,
 ) -> dict[str, Any]:
     """Invoke ``scripts/run_verify_tree_pack.py`` and return its public-safe attestation receipt."""
     import sys
@@ -946,6 +946,7 @@ def _run_mounted_external_pack_attestation(
         ]
         if suite:
             cmd.extend(["--suite", suite])
+        # One child runs the entire pack. Only apply a deadline requested by the caller.
         subprocess.run(
             cmd,
             cwd=tmpdir,
@@ -1051,10 +1052,12 @@ def run_goal_acceptance_tree(
         if not isinstance(planned_tree, Mapping):
             raise RuntimeError("Failed to materialize cold-start AcceptanceTree plan")
         resolved_tree = planned_tree
-        expected_tree_digest = None
     else:
         resolved_tree = basis_tree
-        expected_tree_digest = str(resolved_tree.get("digest") or "")
+
+    # Keep the exact plan across provider retries, including cold start.
+    expected_tree_digest = resolved_tree["digest"]
+    expected_tree_revision = resolved_tree["revision"]
 
     raw_cand = opts.get("candidate_ref")
     if isinstance(raw_cand, str) and raw_cand.strip():
@@ -1178,6 +1181,9 @@ def run_goal_acceptance_tree(
 
     commit_doc: dict[str, Any] = {
         "auto_bootstrap": auto_bootstrap,
+        "expected_tree_digest": expected_tree_digest,
+        "expected_tree_revision": expected_tree_revision,
+        "expected_goal_instance_id": goal.get("goal_instance_id"),
         "candidate_ref": candidate_ref,
         "gate_results": runner_out.get("gate_results") or [],
         "metric_readings": runner_out.get("metric_readings") or [],
@@ -1186,8 +1192,6 @@ def run_goal_acceptance_tree(
         "executed_metric_ids": runner_out.get("executed_metric_ids") or [],
         "attested_pack_ids": attested_pack_ids,
     }
-    if expected_tree_digest:
-        commit_doc["expected_tree_digest"] = expected_tree_digest
 
     commit_revision = expected_provider_revision
     committed_raw: dict[str, Any] | None = None
@@ -1198,6 +1202,7 @@ def run_goal_acceptance_tree(
                 agent_id=agent_id,
                 tree_operation="run_commit",
                 document=commit_doc,
+                run_workspaces={"candidate": str(workspace_root), "baseline": baseline_workspace_root},
                 expected_provider_revision=commit_revision,
                 operation_id=operation_id,
                 execute=True,
@@ -1218,7 +1223,8 @@ def run_goal_acceptance_tree(
                     raise
             elif (
                 not isinstance(refreshed_tree, Mapping)
-                or str(refreshed_tree.get("digest") or "") != expected_tree_digest
+                or refreshed_tree.get("digest") != expected_tree_digest
+                or refreshed_tree.get("revision") != expected_tree_revision
             ):
                 raise
             next_revision = str(refreshed.get("provider_revision") or "")

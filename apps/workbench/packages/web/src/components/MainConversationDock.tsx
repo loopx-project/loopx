@@ -27,6 +27,7 @@ import {
   CoreActionProposalCard,
   EscalationApprovalCard,
   EscalationReceiptBar,
+  useStewardPlanDetails,
   formatEscalationPermissionMode,
   type EscalationApprovalCardData,
   type EscalationResolvedReceipt,
@@ -40,6 +41,13 @@ export { filterMainDockApprovalCards };
 
 export type MainDockTab = 'approvals' | 'done';
 export type MainDockInlinePanel = 'approvals' | 'in_progress' | 'unseen_done' | 'done' | null;
+
+export interface MainDockTodoMergeHost {
+  onPillsSlot: (el: HTMLDivElement | null, goalId: string) => void;
+  onPanelSlot: (el: HTMLDivElement | null, goalId: string) => void;
+  onSupPanelOpened: () => void;
+  closePanelRef: { current: (() => void) | null };
+}
 
 export interface MainConversationDockProps {
   api: Api;
@@ -61,6 +69,7 @@ export interface MainConversationDockProps {
   onOpenTabChange?: (tab: MainDockTab | null) => void;
   /** Called whenever the active inline panel changes so the conversation stream can avoid duplicating visible task cards. */
   onActivePanelChange?: (panel: MainDockInlinePanel) => void;
+  todoMergeHost?: MainDockTodoMergeHost;
   inlineGateIds?: readonly string[];
   onOpenOverview?: () => void;
   onOpenThread: (threadId: string) => void;
@@ -127,6 +136,7 @@ export function MainConversationDock({
   openTab,
   onOpenTabChange: setOpenTab,
   onActivePanelChange,
+  todoMergeHost,
   inlineGateIds,
   onOpenOverview,
   onOpenThread,
@@ -259,13 +269,21 @@ export function MainConversationDock({
 
   useEffect(() => {
     onActivePanelChange?.(activeSupPanel);
-  }, [activeSupPanel, onActivePanelChange]);
+    if (activeSupPanel) {
+      todoMergeHost?.onSupPanelOpened();
+    }
+  }, [activeSupPanel, onActivePanelChange, todoMergeHost]);
 
   const rawSelectedCardId = selectedCardIdByScope[scopeKey] ?? null;
   const activeDecisionCard = useMemo(
     () => (rawSelectedCardId ? approvalCards.find((c) => c.id === rawSelectedCardId) ?? null : null),
     [rawSelectedCardId, approvalCards],
   );
+
+  const selectedPlan = activeSupPanel === 'approvals' && activeDecisionCard?.kind === 'plan_approval'
+    ? activeDecisionCard : null;
+  const { ready: planDetail, decide: decidePlan, error: planReadError, retry: retryPlan } =
+    useStewardPlanDetails(api, selectedPlan, !!selectedPlan, reloadNow, { goalId, parentThreadId: thread.id });
 
   const closeSupPanel = useCallback(() => {
     setDismissedIdsByScope((prev) => ({
@@ -360,6 +378,24 @@ export function MainConversationDock({
     setSelectedCardIdByScope((prev) => ({ ...prev, [scopeKey]: null }));
     if (openTab) setOpenTab?.(null);
   }, [activeSupPanel, closeSupPanel, approvalCards, scopeKey, setOpenTab]);
+
+  useEffect(() => {
+    if (!todoMergeHost) return;
+    todoMergeHost.closePanelRef.current = closeSupPanel;
+    return () => {
+      if (todoMergeHost.closePanelRef.current === closeSupPanel) {
+        todoMergeHost.closePanelRef.current = null;
+      }
+    };
+  }, [todoMergeHost, closeSupPanel]);
+
+  const handlePanelSlotRef = useCallback((el: HTMLDivElement | null) => {
+    todoMergeHost?.onPanelSlot(el, goalId);
+  }, [todoMergeHost, goalId]);
+
+  const handlePillsSlotRef = useCallback((el: HTMLDivElement | null) => {
+    todoMergeHost?.onPillsSlot(el, goalId);
+  }, [todoMergeHost, goalId]);
 
   const clearSelectedCard = useCallback(() => {
     setSelectedCardIdByScope((prev) => ({ ...prev, [scopeKey]: null }));
@@ -554,29 +590,33 @@ export function MainConversationDock({
       };
     }
     if (card.kind === 'plan_approval') {
+      const display = planDetail ?? card;
       const busyKey = `plan:${card.planId}`;
       const busy = approvalBusySet.has(busyKey);
+      const submit = (decision: 'approve' | 'reject') => void runScopedApprovalAction(busyKey, async () => {
+        if (await decidePlan(decision)) clearSelectedCard();
+      });
       return {
-        title: cleanCardDisplayText(card.title) || t('mainConv.decision.proceedTitle'),
-        sourceLabel: card.ownerSteps.join(' · ') || t('mainConv.dock.status.waiting'),
+        title: cleanCardDisplayText(display.title) || t('mainConv.decision.proceedTitle'),
+        sourceLabel: display.ownerSteps.join(' · ') || t('mainConv.dock.status.waiting'),
         sourceThreadId: null as string | null,
-        preview: card.tasks.map(planTaskSummary).join('\n\n'),
-        options: [
+        preview: planDetail?.tasks.map(planTaskSummary).join('\n\n') ?? null,
+        options: planDetail ? [
           {
             keyNum: 1,
             label: t('mainConv.dock.approve'),
             primary: true,
             disabled: busy,
-            onSelect: () => void runDetailApprovalAction(busyKey, () => api.stewardApprovePlan(card.planId)),
+            onSelect: () => submit('approve'),
           },
           {
             keyNum: 2,
             label: t('mainConv.decision.rejectEsc', t('common.cancel')),
             isEsc: true,
             disabled: busy,
-            onSelect: () => void runDetailApprovalAction(busyKey, () => api.stewardRejectPlan(card.planId)),
+            onSelect: () => submit('reject'),
           },
-        ],
+        ] : [],
         coreProposal: null,
         escalationCard: null,
       };
@@ -682,7 +722,8 @@ export function MainConversationDock({
       };
     }
     return null;
-  }, [activeDecisionCard, approvalBusySet, api, thread.id, handleOpenCardThread, runDetailApprovalAction]);
+  }, [activeDecisionCard, planDetail, decidePlan, clearSelectedCard, approvalBusySet, api, thread.id, handleOpenCardThread,
+    runDetailApprovalAction, runScopedApprovalAction]);
 
   const showDetailCard = Boolean(activeSupPanel === 'approvals' && inlineDecisionMeta);
   const decisionOptsRef = useRef<InlineDecisionOption[]>([]);
@@ -879,6 +920,10 @@ export function MainConversationDock({
               ) : (
                 <div className="wb-sup-detail-body">
                   <div className="wb-decision-title">{inlineDecisionMeta.title}</div>
+                  {selectedPlan && !planDetail && (planReadError ? <>
+                    <p role="alert">{planReadError}</p>
+                    <button type="button" className="wb-sup-pill-btn" onClick={retryPlan}>{t('common.retry')}</button>
+                  </> : <span role="status">{t('common.loading')}</span>)}
                   {inlineDecisionMeta.preview && (
                     <div className="wb-decision-preview">{inlineDecisionMeta.preview}</div>
                   )}
@@ -1308,6 +1353,8 @@ export function MainConversationDock({
         </article>
       )}
 
+      {todoMergeHost && <div ref={handlePanelSlotRef} className="wb-sup-merged-panel" />}
+
       <div className="wb-sup-pills" data-testid="wb-sup-pills" role="tablist" aria-label={t('mainConv.dock.label')}>
         {approvalCards.length > 0 && (
           <button
@@ -1361,6 +1408,7 @@ export function MainConversationDock({
             {failedSettledCount > 0 && <span className="wb-sup-pill-fail">{t('mainConv.sup.pillFailed', failedSettledCount)}</span>}
           </button>
         )}
+        {todoMergeHost && <div ref={handlePillsSlotRef} className="wb-sup-merged-pills" role="presentation" />}
       </div>
     </section>
   );

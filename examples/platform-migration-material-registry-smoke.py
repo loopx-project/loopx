@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
 import sys
 import tempfile
+from html import escape
 from pathlib import Path
 
 
@@ -175,7 +177,14 @@ def run_cli(root: Path, registry_path: Path, *args: str) -> subprocess.Completed
     )
 
 
-def assert_public_safe(text: str) -> None:
+def assert_public_safe(text: str, *, local_lines: tuple[str, ...] = ()) -> None:
+    # Only the local CLI diagnostics and owner command may echo their own
+    # input paths, once each. Check the fixture prefix on every platform.
+    lines = text.splitlines()
+    for line in local_lines:
+        if line in lines:
+            lines.remove(line)
+    text = "\n".join(lines)
     forbidden = [
         "byte" + "dance",
         "lark" + "office",
@@ -183,6 +192,7 @@ def assert_public_safe(text: str) -> None:
         "token",
         "AKIA",
         "/" + "Users/",
+        "loopx-platform-migration-",
     ]
     lowered = text.lower()
     for marker in forbidden:
@@ -268,7 +278,9 @@ def assert_no_evidence_handoff_readiness(readiness: dict[str, object]) -> None:
     assert_public_safe(json.dumps(readiness, ensure_ascii=False))
 
 
-def assert_status_markdown_no_evidence_projection(status_markdown: str) -> None:
+def assert_status_markdown_no_evidence_projection(
+    status_markdown: str, root: Path, registry_path: Path
+) -> None:
     expected_lines = [
         "project_asset_source: project_asset",
         f"project_asset: owner=controller gate=active_state_user_gate stop={EXPECTED_STOP_CONDITION}",
@@ -293,10 +305,15 @@ def assert_status_markdown_no_evidence_projection(status_markdown: str) -> None:
     ]
     for line in expected_lines:
         assert line in status_markdown, (line, status_markdown)
-    assert_public_safe(status_markdown)
+    runtime = root / "runtime"
+    assert_public_safe(status_markdown, local_lines=(
+        f"- registry: `{registry_path}`",
+        f"- runtime_root: `{runtime}`",
+        f"- runtime root resolved: {runtime}",
+    ))
 
 
-def assert_review_packet_no_evidence_projection(packet: str) -> None:
+def assert_review_packet_no_evidence_projection(packet: str, root: Path, registry_path: Path) -> None:
     expected_lines = [
         "来源：project_asset（owner/gate/next/stop 来自 attention_queue.project_asset）",
         "项目资产来源：project_asset（owner/gate/next/stop 来自 attention_queue.project_asset）",
@@ -307,7 +324,10 @@ def assert_review_packet_no_evidence_projection(packet: str) -> None:
     ]
     for line in expected_lines:
         assert line in packet, (line, packet)
-    assert_public_safe(packet)
+    assert_public_safe(packet, local_lines=(
+        f"  --registry {shlex.quote(str(registry_path))} \\",
+        f"  --runtime-root {shlex.quote(str(root / 'runtime'))} \\",
+    ))
 
 
 def assert_handoff_only_no_evidence_projection(handoff: str) -> None:
@@ -381,10 +401,10 @@ def main() -> int:
         assert_no_evidence_handoff_readiness(queue_item["handoff_readiness"])
 
         status_markdown = run_cli(root, registry_path, "status", "--limit", "20").stdout
-        assert_status_markdown_no_evidence_projection(status_markdown)
+        assert_status_markdown_no_evidence_projection(status_markdown, root, registry_path)
 
         packet = run_cli(root, registry_path, "review-packet", "--goal-id", GOAL_ID).stdout
-        assert_review_packet_no_evidence_projection(packet)
+        assert_review_packet_no_evidence_projection(packet, root, registry_path)
 
         handoff = run_cli(root, registry_path, "review-packet", "--goal-id", GOAL_ID, "--handoff-only").stdout
         assert_handoff_only_no_evidence_projection(handoff)
@@ -430,7 +450,12 @@ def main() -> int:
         assert "<b>Failed checks</b> codex_ready" in html, html
         assert "<b>Handoff state</b> status ready_waiting_for_run; post_handoff_run_seen False; ready_at" in html, html
         assert f"<b>Probe</b> loopx review-packet --goal-id {GOAL_ID} --handoff-only" in html, html
-        assert_public_safe(html)
+        runtime = escape(str(root / "runtime"))
+        assert_public_safe(html, local_lines=(
+            f'        <p class="meta">Registry: {escape(str(registry_path))}</p>',
+            f'        <p class="meta">Runtime: {runtime}</p>',
+            f"<li>runtime root resolved: {runtime}</li>",
+        ))
 
     print("platform-migration-material-registry-smoke ok")
     return 0

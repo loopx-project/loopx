@@ -282,7 +282,7 @@ def validate_rendered_site(site_dir: Path) -> None:
             "/loopx/docs/development/control-plane-course/06-quota-decision-kernel/",
         ),
         "chapters/workspace-v1/index.html": (
-            "操作 LoopX 1.0 Workspace",
+            "使用 LoopX Workbench",
             "typed preview",
             "live_steering",
         ),
@@ -318,7 +318,7 @@ def validate_rendered_site(site_dir: Path) -> None:
             "/loopx/docs/development/control-plane-course/06-quota-decision-kernel/",
         ),
         "chapters/workspace-v1/index.html": (
-            "Operate the LoopX 1.0 Workspace",
+            "Using LoopX Workbench",
             "typed preview",
             "live_steering",
         ),
@@ -448,6 +448,7 @@ def main() -> int:
     zh_config = read(MKDOCS_ZH)
     en_config = read(MKDOCS_EN)
     for config in (zh_config, en_config):
+        assert "LoopX Workbench: chapters/workspace-v1.md" in config
         assert "INHERIT: ../../mkdocs.yaml" in config
         assert config.index("scheme: slate") < config.index("scheme: default")
         assert "navigation.sections" in config
@@ -544,9 +545,9 @@ def main() -> int:
         "chapters/workspace-v1.md",
         "en/chapters/workspace-v1.md",
         (
-            ("Personal Workspace milestone", "Personal Workspace milestone"),
+            ("loopx workbench start --with-core", "loopx workbench start --with-core"),
             ("Workspace 是观察和发起动作的入口", "the Workspace is where you observe and initiate"),
-            ("loopx dashboard --no-open", "loopx dashboard --no-open"),
+            ("loopx dashboard --legacy --no-open", "loopx dashboard --legacy --no-open"),
             ("typed preview -> human or policy review -> governed apply -> verified receipt -> refreshed projection", "typed preview -> human or policy review -> governed apply -> verified receipt -> refreshed projection"),
             ("loopx machine-config inspect --format json", "loopx machine-config inspect --format json"),
             ("`live_steering`", "`live_steering`"),

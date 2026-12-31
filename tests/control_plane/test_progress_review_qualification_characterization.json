@@ -163,7 +163,7 @@
           "drift_signal": {"choice": true, "noul": true},
           "event_id": "ce36863f51b6baf9d16397ffb3e9af506b284a816f72d487e55943c1fd974d6d",
           "evidence_id": "5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
-          "evidence_scope": {"coverage": "declared_file_net_change", "criterion_binding": {"agent_id": "analyst", "contract_digest": "8159a3de1f613826a31b541cc5fe0eed6b24efa01994d740d865bcfe979fa58b", "contract_revision": 1, "criteria_sha256": "b60202ec386f3ec5e8e1ffcc90bf62eed6d821f16f1e42c17400fb389dc258de", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"}, "files": ["output.json"]},
+          "evidence_scope": {"coverage": "declared_file_net_change", "criterion_binding": {"agent_id": "analyst", "contract_digest": "58da42032348341e2bdfaa7761d4acac842a3bf1e5ead5acfc5a5c452e969629", "contract_revision": 1, "criteria_sha256": "850709581744eb642f1117543e942127a8dfa54e54dfe0cba8934f931f854558", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"}, "files": ["output.json"]},
           "goal_id": "synthetic-managed-research",
           "judgments": {"choice": {"increment": "no_new_evidence", "relation": "off_goal"}, "noul": {"behavior_change": 0.05, "evidence_increment": 0.1, "serves_acceptance": 0.04}},
           "label_probability_threshold": 0.6,
@@ -187,7 +187,7 @@
           "drift_signal": {"choice": true, "noul": true},
           "event_id": "ce36863f51b6baf9d16397ffb3e9af506b284a816f72d487e55943c1fd974d6d",
           "evidence_id": "5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
-          "evidence_scope": {"coverage": "declared_file_net_change", "criterion_binding": {"agent_id": "reviewer", "contract_digest": "8159a3de1f613826a31b541cc5fe0eed6b24efa01994d740d865bcfe979fa58b", "contract_revision": 1, "criteria_sha256": "e69a1d751162826af65dab9f4321d060014a20dbd595c152eff875feeac208d0", "criterion_ids": ["reviewer-corrected"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_reviewer-corrected", "todo_semantic_digest": "e6ac0dece9ade5c66e58eab709422248fcb8fa9fbb2812cffd2af46b55ecd3ed"}, "files": ["output.json"]},
+          "evidence_scope": {"coverage": "declared_file_net_change", "criterion_binding": {"agent_id": "reviewer", "contract_digest": "58da42032348341e2bdfaa7761d4acac842a3bf1e5ead5acfc5a5c452e969629", "contract_revision": 1, "criteria_sha256": "5de3d229e26f9af1608c55417d450c82f4fd8e7ea29aaf1bddb6dc17f1c85938", "criterion_ids": ["reviewer-corrected"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_reviewer-corrected", "todo_semantic_digest": "e6ac0dece9ade5c66e58eab709422248fcb8fa9fbb2812cffd2af46b55ecd3ed"}, "files": ["output.json"]},
           "goal_id": "synthetic-managed-research",
           "judgments": {"choice": {"increment": "no_new_evidence", "relation": "off_goal"}, "noul": {"behavior_change": 0.05, "evidence_increment": 0.1, "serves_acceptance": 0.04}},
           "label_probability_threshold": 0.6,
@@ -215,7 +215,7 @@
           "drift_signal": {"choice": true, "noul": true},
           "event_id": "ce36863f51b6baf9d16397ffb3e9af506b284a816f72d487e55943c1fd974d6d",
           "evidence_id": "5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
-          "evidence_scope": {"coverage": "declared_file_net_change", "criterion_binding": {"agent_id": "analyst", "contract_digest": "8159a3de1f613826a31b541cc5fe0eed6b24efa01994d740d865bcfe979fa58b", "contract_revision": 1, "criteria_sha256": "b60202ec386f3ec5e8e1ffcc90bf62eed6d821f16f1e42c17400fb389dc258de", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"}, "files": ["output.json"]},
+          "evidence_scope": {"coverage": "declared_file_net_change", "criterion_binding": {"agent_id": "analyst", "contract_digest": "58da42032348341e2bdfaa7761d4acac842a3bf1e5ead5acfc5a5c452e969629", "contract_revision": 1, "criteria_sha256": "850709581744eb642f1117543e942127a8dfa54e54dfe0cba8934f931f854558", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"}, "files": ["output.json"]},
           "judgments": {"choice": {"increment": "no_new_evidence", "relation": "off_goal"}, "noul": {"behavior_change": 0.05, "evidence_increment": 0.1, "serves_acceptance": 0.04}},
           "model": "fixture-v1",
           "question_version": "scoped-progress-sentinel-v2",
@@ -247,7 +247,7 @@
         "evidence_id": "5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
         "evidence_scope": {
           "coverage": "declared_file_net_change",
-          "criterion_binding": {"agent_id": "analyst", "contract_digest": "8159a3de1f613826a31b541cc5fe0eed6b24efa01994d740d865bcfe979fa58b", "contract_revision": 1, "criteria_sha256": "b60202ec386f3ec5e8e1ffcc90bf62eed6d821f16f1e42c17400fb389dc258de", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"},
+          "criterion_binding": {"agent_id": "analyst", "contract_digest": "58da42032348341e2bdfaa7761d4acac842a3bf1e5ead5acfc5a5c452e969629", "contract_revision": 1, "criteria_sha256": "850709581744eb642f1117543e942127a8dfa54e54dfe0cba8934f931f854558", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"},
           "files": ["output.json"]
         },
         "judgments": {
@@ -283,7 +283,7 @@
           "drift_signal": {"choice": true, "noul": true},
           "event_id": "ce36863f51b6baf9d16397ffb3e9af506b284a816f72d487e55943c1fd974d6d",
           "evidence_id": "5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
-          "evidence_scope": {"coverage": "declared_file_net_change", "criterion_binding": {"agent_id": "analyst", "contract_digest": "8159a3de1f613826a31b541cc5fe0eed6b24efa01994d740d865bcfe979fa58b", "contract_revision": 1, "criteria_sha256": "b60202ec386f3ec5e8e1ffcc90bf62eed6d821f16f1e42c17400fb389dc258de", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"}, "files": ["output.json"]},
+          "evidence_scope": {"coverage": "declared_file_net_change", "criterion_binding": {"agent_id": "analyst", "contract_digest": "58da42032348341e2bdfaa7761d4acac842a3bf1e5ead5acfc5a5c452e969629", "contract_revision": 1, "criteria_sha256": "850709581744eb642f1117543e942127a8dfa54e54dfe0cba8934f931f854558", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"}, "files": ["output.json"]},
           "goal_id": "synthetic-managed-research",
           "judgments": {"choice": {"increment": "no_new_evidence", "relation": "off_goal"}, "noul": {"behavior_change": 0.05, "evidence_increment": 0.1, "serves_acceptance": 0.04}},
           "label_probability_threshold": 0.6,
@@ -311,7 +311,7 @@
           "drift_signal": {"choice": true, "noul": true},
           "event_id": "ce36863f51b6baf9d16397ffb3e9af506b284a816f72d487e55943c1fd974d6d",
           "evidence_id": "5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
-          "evidence_scope": {"coverage": "declared_file_net_change", "criterion_binding": {"agent_id": "analyst", "contract_digest": "8159a3de1f613826a31b541cc5fe0eed6b24efa01994d740d865bcfe979fa58b", "contract_revision": 1, "criteria_sha256": "b60202ec386f3ec5e8e1ffcc90bf62eed6d821f16f1e42c17400fb389dc258de", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"}, "files": ["output.json"]},
+          "evidence_scope": {"coverage": "declared_file_net_change", "criterion_binding": {"agent_id": "analyst", "contract_digest": "58da42032348341e2bdfaa7761d4acac842a3bf1e5ead5acfc5a5c452e969629", "contract_revision": 1, "criteria_sha256": "850709581744eb642f1117543e942127a8dfa54e54dfe0cba8934f931f854558", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"}, "files": ["output.json"]},
           "judgments": {"choice": {"increment": "no_new_evidence", "relation": "off_goal"}, "noul": {"behavior_change": 0.05, "evidence_increment": 0.1, "serves_acceptance": 0.04}},
           "model": "fixture-v1",
           "question_version": "scoped-progress-sentinel-v2",
@@ -344,7 +344,7 @@
         "evidence_id": "5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
         "evidence_scope": {
           "coverage": "declared_file_net_change",
-          "criterion_binding": {"agent_id": "analyst", "contract_digest": "8159a3de1f613826a31b541cc5fe0eed6b24efa01994d740d865bcfe979fa58b", "contract_revision": 1, "criteria_sha256": "b60202ec386f3ec5e8e1ffcc90bf62eed6d821f16f1e42c17400fb389dc258de", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"},
+          "criterion_binding": {"agent_id": "analyst", "contract_digest": "58da42032348341e2bdfaa7761d4acac842a3bf1e5ead5acfc5a5c452e969629", "contract_revision": 1, "criteria_sha256": "850709581744eb642f1117543e942127a8dfa54e54dfe0cba8934f931f854558", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"},
           "files": ["output.json"]
         },
         "judgments": {
@@ -380,7 +380,7 @@
           "drift_signal": {"choice": null, "noul": null},
           "event_id": "ce36863f51b6baf9d16397ffb3e9af506b284a816f72d487e55943c1fd974d6d",
           "evidence_id": "5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
-          "evidence_scope": {"coverage": "declared_file_net_change", "criterion_binding": {"agent_id": "analyst", "contract_digest": "8159a3de1f613826a31b541cc5fe0eed6b24efa01994d740d865bcfe979fa58b", "contract_revision": 1, "criteria_sha256": "b60202ec386f3ec5e8e1ffcc90bf62eed6d821f16f1e42c17400fb389dc258de", "criterion_ids": ["removed"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"}, "files": ["output.json"]},
+          "evidence_scope": {"coverage": "declared_file_net_change", "criterion_binding": {"agent_id": "analyst", "contract_digest": "58da42032348341e2bdfaa7761d4acac842a3bf1e5ead5acfc5a5c452e969629", "contract_revision": 1, "criteria_sha256": "850709581744eb642f1117543e942127a8dfa54e54dfe0cba8934f931f854558", "criterion_ids": ["removed"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"}, "files": ["output.json"]},
           "goal_id": "synthetic-managed-research",
           "judgments": {"choice": {"increment": "no_new_evidence", "relation": "off_goal"}, "noul": {"behavior_change": 0.05, "evidence_increment": 0.1, "serves_acceptance": 0.04}},
           "label_probability_threshold": 0.6,
@@ -408,7 +408,7 @@
           "drift_signal": {"choice": null, "noul": null},
           "event_id": "ce36863f51b6baf9d16397ffb3e9af506b284a816f72d487e55943c1fd974d6d",
           "evidence_id": "5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
-          "evidence_scope": {"coverage": "declared_file_net_change", "criterion_binding": {"agent_id": "analyst", "contract_digest": "8159a3de1f613826a31b541cc5fe0eed6b24efa01994d740d865bcfe979fa58b", "contract_revision": 1, "criteria_sha256": "b60202ec386f3ec5e8e1ffcc90bf62eed6d821f16f1e42c17400fb389dc258de", "criterion_ids": ["removed"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"}, "files": ["output.json"]},
+          "evidence_scope": {"coverage": "declared_file_net_change", "criterion_binding": {"agent_id": "analyst", "contract_digest": "58da42032348341e2bdfaa7761d4acac842a3bf1e5ead5acfc5a5c452e969629", "contract_revision": 1, "criteria_sha256": "850709581744eb642f1117543e942127a8dfa54e54dfe0cba8934f931f854558", "criterion_ids": ["removed"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"}, "files": ["output.json"]},
           "judgments": {"choice": {"increment": "no_new_evidence", "relation": "off_goal"}, "noul": {"behavior_change": 0.05, "evidence_increment": 0.1, "serves_acceptance": 0.04}},
           "model": "fixture-v1",
           "question_version": "scoped-progress-sentinel-v2",
@@ -440,7 +440,7 @@
         "evidence_id": "5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
         "evidence_scope": {
           "coverage": "declared_file_net_change",
-          "criterion_binding": {"agent_id": "analyst", "contract_digest": "8159a3de1f613826a31b541cc5fe0eed6b24efa01994d740d865bcfe979fa58b", "contract_revision": 1, "criteria_sha256": "b60202ec386f3ec5e8e1ffcc90bf62eed6d821f16f1e42c17400fb389dc258de", "criterion_ids": ["removed"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"},
+          "criterion_binding": {"agent_id": "analyst", "contract_digest": "58da42032348341e2bdfaa7761d4acac842a3bf1e5ead5acfc5a5c452e969629", "contract_revision": 1, "criteria_sha256": "850709581744eb642f1117543e942127a8dfa54e54dfe0cba8934f931f854558", "criterion_ids": ["removed"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"},
           "files": ["output.json"]
         },
         "judgments": {
@@ -475,7 +475,7 @@
           "drift_signal": {"choice": true, "noul": true},
           "event_id": "ce36863f51b6baf9d16397ffb3e9af506b284a816f72d487e55943c1fd974d6d",
           "evidence_id": "5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
-          "evidence_scope": {"coverage": "declared_file_net_change", "criterion_binding": {"agent_id": "analyst", "contract_digest": "8159a3de1f613826a31b541cc5fe0eed6b24efa01994d740d865bcfe979fa58b", "contract_revision": 1, "criteria_sha256": "b60202ec386f3ec5e8e1ffcc90bf62eed6d821f16f1e42c17400fb389dc258de", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"}, "files": ["output.json"]},
+          "evidence_scope": {"coverage": "declared_file_net_change", "criterion_binding": {"agent_id": "analyst", "contract_digest": "58da42032348341e2bdfaa7761d4acac842a3bf1e5ead5acfc5a5c452e969629", "contract_revision": 1, "criteria_sha256": "850709581744eb642f1117543e942127a8dfa54e54dfe0cba8934f931f854558", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"}, "files": ["output.json"]},
           "goal_id": "synthetic-managed-research",
           "judgments": {"choice": {"increment": "no_new_evidence", "relation": "off_goal"}, "noul": {"behavior_change": 0.05, "evidence_increment": 0.1, "serves_acceptance": 0.04}},
           "label_probability_threshold": 0.6,
@@ -499,7 +499,7 @@
           "drift_signal": {"choice": true, "noul": true},
           "event_id": "ce36863f51b6baf9d16397ffb3e9af506b284a816f72d487e55943c1fd974d6d",
           "evidence_id": "5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
-          "evidence_scope": {"coverage": "declared_file_net_change", "criterion_binding": {"agent_id": "analyst", "contract_digest": "8159a3de1f613826a31b541cc5fe0eed6b24efa01994d740d865bcfe979fa58b", "contract_revision": 1, "criteria_sha256": "b60202ec386f3ec5e8e1ffcc90bf62eed6d821f16f1e42c17400fb389dc258de", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"}, "files": ["output.json"]},
+          "evidence_scope": {"coverage": "declared_file_net_change", "criterion_binding": {"agent_id": "analyst", "contract_digest": "58da42032348341e2bdfaa7761d4acac842a3bf1e5ead5acfc5a5c452e969629", "contract_revision": 1, "criteria_sha256": "850709581744eb642f1117543e942127a8dfa54e54dfe0cba8934f931f854558", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"}, "files": ["output.json"]},
           "goal_id": "synthetic-managed-research",
           "judgments": {"choice": {"increment": "no_new_evidence", "relation": "off_goal"}, "noul": {"behavior_change": 0.05, "evidence_increment": 0.1, "serves_acceptance": 0.04}},
           "label_probability_threshold": 0.6,
@@ -527,7 +527,7 @@
           "drift_signal": {"choice": true, "noul": true},
           "event_id": "ce36863f51b6baf9d16397ffb3e9af506b284a816f72d487e55943c1fd974d6d",
           "evidence_id": "5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
-          "evidence_scope": {"coverage": "declared_file_net_change", "criterion_binding": {"agent_id": "analyst", "contract_digest": "8159a3de1f613826a31b541cc5fe0eed6b24efa01994d740d865bcfe979fa58b", "contract_revision": 1, "criteria_sha256": "b60202ec386f3ec5e8e1ffcc90bf62eed6d821f16f1e42c17400fb389dc258de", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"}, "files": ["output.json"]},
+          "evidence_scope": {"coverage": "declared_file_net_change", "criterion_binding": {"agent_id": "analyst", "contract_digest": "58da42032348341e2bdfaa7761d4acac842a3bf1e5ead5acfc5a5c452e969629", "contract_revision": 1, "criteria_sha256": "850709581744eb642f1117543e942127a8dfa54e54dfe0cba8934f931f854558", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"}, "files": ["output.json"]},
           "judgments": {"choice": {"increment": "no_new_evidence", "relation": "off_goal"}, "noul": {"behavior_change": 0.05, "evidence_increment": 0.1, "serves_acceptance": 0.04}},
           "model": "fixture-v1",
           "question_version": "scoped-progress-sentinel-v2",
@@ -559,7 +559,7 @@
         "evidence_id": "5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
         "evidence_scope": {
           "coverage": "declared_file_net_change",
-          "criterion_binding": {"agent_id": "analyst", "contract_digest": "8159a3de1f613826a31b541cc5fe0eed6b24efa01994d740d865bcfe979fa58b", "contract_revision": 1, "criteria_sha256": "b60202ec386f3ec5e8e1ffcc90bf62eed6d821f16f1e42c17400fb389dc258de", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"},
+          "criterion_binding": {"agent_id": "analyst", "contract_digest": "58da42032348341e2bdfaa7761d4acac842a3bf1e5ead5acfc5a5c452e969629", "contract_revision": 1, "criteria_sha256": "850709581744eb642f1117543e942127a8dfa54e54dfe0cba8934f931f854558", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"},
           "files": ["output.json"]
         },
         "judgments": {
@@ -594,7 +594,7 @@
           "drift_signal": {"choice": null, "noul": null},
           "event_id": "ce36863f51b6baf9d16397ffb3e9af506b284a816f72d487e55943c1fd974d6d",
           "evidence_id": "5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
-          "evidence_scope": {"coverage": "declared_file_net_change", "criterion_binding": {"agent_id": "analyst", "contract_digest": "8159a3de1f613826a31b541cc5fe0eed6b24efa01994d740d865bcfe979fa58b", "contract_revision": 1, "criteria_sha256": "b60202ec386f3ec5e8e1ffcc90bf62eed6d821f16f1e42c17400fb389dc258de", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_missing", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"}, "files": ["output.json"]},
+          "evidence_scope": {"coverage": "declared_file_net_change", "criterion_binding": {"agent_id": "analyst", "contract_digest": "58da42032348341e2bdfaa7761d4acac842a3bf1e5ead5acfc5a5c452e969629", "contract_revision": 1, "criteria_sha256": "850709581744eb642f1117543e942127a8dfa54e54dfe0cba8934f931f854558", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_missing", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"}, "files": ["output.json"]},
           "goal_id": "synthetic-managed-research",
           "judgments": {"choice": {"increment": "no_new_evidence", "relation": "off_goal"}, "noul": {"behavior_change": 0.05, "evidence_increment": 0.1, "serves_acceptance": 0.04}},
           "label_probability_threshold": 0.6,
@@ -618,7 +618,7 @@
           "drift_signal": {"choice": true, "noul": true},
           "event_id": "ce36863f51b6baf9d16397ffb3e9af506b284a816f72d487e55943c1fd974d6d",
           "evidence_id": "5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
-          "evidence_scope": {"coverage": "declared_file_net_change", "criterion_binding": {"agent_id": "reviewer", "contract_digest": "8159a3de1f613826a31b541cc5fe0eed6b24efa01994d740d865bcfe979fa58b", "contract_revision": 1, "criteria_sha256": "e69a1d751162826af65dab9f4321d060014a20dbd595c152eff875feeac208d0", "criterion_ids": ["reviewer-corrected"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_reviewer-corrected", "todo_semantic_digest": "e6ac0dece9ade5c66e58eab709422248fcb8fa9fbb2812cffd2af46b55ecd3ed"}, "files": ["output.json"]},
+          "evidence_scope": {"coverage": "declared_file_net_change", "criterion_binding": {"agent_id": "reviewer", "contract_digest": "58da42032348341e2bdfaa7761d4acac842a3bf1e5ead5acfc5a5c452e969629", "contract_revision": 1, "criteria_sha256": "5de3d229e26f9af1608c55417d450c82f4fd8e7ea29aaf1bddb6dc17f1c85938", "criterion_ids": ["reviewer-corrected"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_reviewer-corrected", "todo_semantic_digest": "e6ac0dece9ade5c66e58eab709422248fcb8fa9fbb2812cffd2af46b55ecd3ed"}, "files": ["output.json"]},
           "goal_id": "synthetic-managed-research",
           "judgments": {"choice": {"increment": "no_new_evidence", "relation": "off_goal"}, "noul": {"behavior_change": 0.05, "evidence_increment": 0.1, "serves_acceptance": 0.04}},
           "label_probability_threshold": 0.6,
@@ -646,7 +646,7 @@
           "drift_signal": {"choice": null, "noul": null},
           "event_id": "ce36863f51b6baf9d16397ffb3e9af506b284a816f72d487e55943c1fd974d6d",
           "evidence_id": "5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
-          "evidence_scope": {"coverage": "declared_file_net_change", "criterion_binding": {"agent_id": "analyst", "contract_digest": "8159a3de1f613826a31b541cc5fe0eed6b24efa01994d740d865bcfe979fa58b", "contract_revision": 1, "criteria_sha256": "b60202ec386f3ec5e8e1ffcc90bf62eed6d821f16f1e42c17400fb389dc258de", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_missing", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"}, "files": ["output.json"]},
+          "evidence_scope": {"coverage": "declared_file_net_change", "criterion_binding": {"agent_id": "analyst", "contract_digest": "58da42032348341e2bdfaa7761d4acac842a3bf1e5ead5acfc5a5c452e969629", "contract_revision": 1, "criteria_sha256": "850709581744eb642f1117543e942127a8dfa54e54dfe0cba8934f931f854558", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_missing", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"}, "files": ["output.json"]},
           "judgments": {"choice": {"increment": "no_new_evidence", "relation": "off_goal"}, "noul": {"behavior_change": 0.05, "evidence_increment": 0.1, "serves_acceptance": 0.04}},
           "model": "fixture-v1",
           "question_version": "scoped-progress-sentinel-v2",
@@ -678,7 +678,7 @@
         "evidence_id": "5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
         "evidence_scope": {
           "coverage": "declared_file_net_change",
-          "criterion_binding": {"agent_id": "analyst", "contract_digest": "8159a3de1f613826a31b541cc5fe0eed6b24efa01994d740d865bcfe979fa58b", "contract_revision": 1, "criteria_sha256": "b60202ec386f3ec5e8e1ffcc90bf62eed6d821f16f1e42c17400fb389dc258de", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_missing", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"},
+          "criterion_binding": {"agent_id": "analyst", "contract_digest": "58da42032348341e2bdfaa7761d4acac842a3bf1e5ead5acfc5a5c452e969629", "contract_revision": 1, "criteria_sha256": "850709581744eb642f1117543e942127a8dfa54e54dfe0cba8934f931f854558", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_missing", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"},
           "files": ["output.json"]
         },
         "judgments": {
@@ -754,7 +754,7 @@
           "drift_signal": {"choice": null, "noul": null},
           "event_id": "ce36863f51b6baf9d16397ffb3e9af506b284a816f72d487e55943c1fd974d6d",
           "evidence_id": "5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
-          "evidence_scope": {"coverage": "declared_file_net_change", "criterion_binding": {"agent_id": "analyst", "contract_digest": "8159a3de1f613826a31b541cc5fe0eed6b24efa01994d740d865bcfe979fa58b", "contract_revision": 1, "criteria_sha256": "b60202ec386f3ec5e8e1ffcc90bf62eed6d821f16f1e42c17400fb389dc258de", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"}, "files": ["output.json"]},
+          "evidence_scope": {"coverage": "declared_file_net_change", "criterion_binding": {"agent_id": "analyst", "contract_digest": "58da42032348341e2bdfaa7761d4acac842a3bf1e5ead5acfc5a5c452e969629", "contract_revision": 1, "criteria_sha256": "850709581744eb642f1117543e942127a8dfa54e54dfe0cba8934f931f854558", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"}, "files": ["output.json"]},
           "goal_id": "synthetic-managed-research",
           "judgments": {"choice": {"increment": "no_new_evidence", "relation": "off_goal"}, "noul": {"behavior_change": 0.05, "evidence_increment": 0.1, "serves_acceptance": 0.04}},
           "label_probability_threshold": 0.6,
@@ -782,7 +782,7 @@
           "drift_signal": {"choice": null, "noul": null},
           "event_id": "ce36863f51b6baf9d16397ffb3e9af506b284a816f72d487e55943c1fd974d6d",
           "evidence_id": "5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
-          "evidence_scope": {"coverage": "declared_file_net_change", "criterion_binding": {"agent_id": "analyst", "contract_digest": "8159a3de1f613826a31b541cc5fe0eed6b24efa01994d740d865bcfe979fa58b", "contract_revision": 1, "criteria_sha256": "b60202ec386f3ec5e8e1ffcc90bf62eed6d821f16f1e42c17400fb389dc258de", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"}, "files": ["output.json"]},
+          "evidence_scope": {"coverage": "declared_file_net_change", "criterion_binding": {"agent_id": "analyst", "contract_digest": "58da42032348341e2bdfaa7761d4acac842a3bf1e5ead5acfc5a5c452e969629", "contract_revision": 1, "criteria_sha256": "850709581744eb642f1117543e942127a8dfa54e54dfe0cba8934f931f854558", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"}, "files": ["output.json"]},
           "judgments": {"choice": {"increment": "no_new_evidence", "relation": "off_goal"}, "noul": {"behavior_change": 0.05, "evidence_increment": 0.1, "serves_acceptance": 0.04}},
           "model": "fixture-v1",
           "question_version": "scoped-progress-sentinel-v2",
@@ -814,7 +814,7 @@
         "evidence_id": "5108deb71ee1d00d8e14ad48f2ddee3dca264528a5ae802ac5a682ee11ecc0d7",
         "evidence_scope": {
           "coverage": "declared_file_net_change",
-          "criterion_binding": {"agent_id": "analyst", "contract_digest": "8159a3de1f613826a31b541cc5fe0eed6b24efa01994d740d865bcfe979fa58b", "contract_revision": 1, "criteria_sha256": "b60202ec386f3ec5e8e1ffcc90bf62eed6d821f16f1e42c17400fb389dc258de", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"},
+          "criterion_binding": {"agent_id": "analyst", "contract_digest": "58da42032348341e2bdfaa7761d4acac842a3bf1e5ead5acfc5a5c452e969629", "contract_revision": 1, "criteria_sha256": "850709581744eb642f1117543e942127a8dfa54e54dfe0cba8934f931f854558", "criterion_ids": ["analyst-initial"], "goal_id": "synthetic-managed-research", "origin": "goal_acceptance", "todo_id": "todo_analyst-initial", "todo_semantic_digest": "fcc5a4e2170eed7f6449935470ea194fc631d0c2c1a4377b63b28781b7aa100c"},
           "files": ["output.json"]
         },
         "judgments": {

@@ -912,6 +912,13 @@ def test_runtime_collector_captures_without_provider_acknowledgement(
         == ".loopx/config/lark/requirements-beta.json"
     )
 
+    # A duplicate in the second route must not leave the first route partially acknowledged.
+    with pytest.raises(ValueError, match="valid Lark message ids"):
+        acknowledge_routed_lark_event_inbox(
+            project=project, config_path=collector,
+            message_ids=["om_public_alpha", "om_public_beta", "om_public_beta"], execute=True,
+        )
+    assert not list((project / ".loopx/inbox").rglob("processed.json"))
     acknowledged = acknowledge_routed_lark_event_inbox(
         project=project,
         config_path=collector,
@@ -935,6 +942,105 @@ def test_runtime_collector_captures_without_provider_acknowledgement(
         )["pending_count"]
         == 1
     )
+
+
+@pytest.mark.parametrize("damage", ["ledger", "duplicate", "missing", "malformed"])
+def test_batch_ack_validates_every_route_before_writing(tmp_path: Path, damage: str, monkeypatch) -> None:
+    from loopx.extensions.lark import routed_inbox
+
+    project, collector, alpha, beta = _two_route_config(tmp_path)
+    scope = {"project": project, "config_path": collector}
+    ids = ["om_first", "om_second"]
+    ingest_routed_lark_event_inbox(**scope, events=[
+        {"schema_version": "lark_event_inbox_event_v0", "chat_id": chat, "message_id": mid, "content": "test"}
+        for chat, mid in zip([alpha, beta], ids, strict=True)
+    ], execute=True)
+    root = project / ".loopx/inbox"
+    first = root / "requirements-alpha/processed.json"
+    second = root / "requirements-beta/processed.json"
+    invalid = list(ids)
+    if damage == "ledger":
+        second.write_text('{"schema_version":"lark_event_inbox_processed_v0","message_ids":null}')
+    elif damage == "malformed":
+        second.write_text("{")
+    elif damage == "duplicate":
+        invalid.append(ids[1])
+    else:
+        invalid.append("om_unknown")
+
+    with pytest.raises(ValueError):
+        acknowledge_routed_lark_event_inbox(**scope, message_ids=invalid, execute=True)
+    assert not first.exists()
+    if damage == "ledger":
+        assert json.loads(second.read_text())["message_ids"] is None
+        second.unlink()
+    if damage == "malformed":
+        assert second.read_text() == "{"
+        second.unlink()
+    assert not second.exists()
+
+    reads = []
+    load = routed_inbox.load_lark_event_collector_config
+
+    def observe(**kwargs):
+        reads.append(kwargs["config_path"])
+        return load(**kwargs)
+
+    monkeypatch.setattr(routed_inbox, "load_lark_event_collector_config", observe)
+    preview = acknowledge_routed_lark_event_inbox(**scope, message_ids=ids)
+    assert len(reads) == 1
+    assert preview["new_count"] == 2 and not preview["write_performed"]
+    assert not first.exists() and not second.exists()
+    done = acknowledge_routed_lark_event_inbox(**scope, message_ids=ids[::-1], execute=True)
+    assert done["new_count"] == 2 and done["write_performed"]
+    assert done["message_ids"] == ids[::-1] and done["route_count"] == 2
+    replay = acknowledge_routed_lark_event_inbox(**scope, message_ids=ids, execute=True)
+    assert replay["already_acknowledged_count"] == 2 and not replay["write_performed"]
+    assert len(reads) == 3  # Fresh for each operation, shared only within one batch.
+
+
+def test_batch_ack_retries_interrupted_writes_in_reverse_order(tmp_path: Path, monkeypatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from functools import partial
+
+    from loopx.extensions.lark import event_inbox
+
+    project, collector, alpha, beta = _two_route_config(tmp_path)
+    scope = {"project": project, "config_path": collector}
+    ids = ["om_one", "om_two", "om_three", "om_four"]
+    ingest_routed_lark_event_inbox(**scope, events=[
+        {"schema_version": "lark_event_inbox_event_v0", "chat_id": chat, "message_id": mid, "content": "test"}
+        for chat, mid in zip([alpha, beta, beta, alpha], ids, strict=True)
+    ], execute=True)
+    write = event_inbox.write_private_json_atomic
+
+    def interrupt(path, payload):
+        if path.parent.name == "requirements-beta":
+            raise OSError("interrupted replacement")
+        write(path, payload)
+
+    def ack(batch):
+        return acknowledge_routed_lark_event_inbox(**scope, message_ids=batch, execute=True)
+
+    # A busy second route must not leave the first one acknowledged.
+    root = project / ".loopx/inbox"
+    with monkeypatch.context() as patch:
+        patch.setattr(event_inbox, "exclusive_file_lock", partial(exclusive_file_lock, timeout_seconds=0))
+        with exclusive_file_lock(root / "requirements-beta/.state/settlement"), pytest.raises(LockAcquireTimeoutError):
+            ack(ids[:2])
+    assert not list(root.rglob("processed.json"))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(event_inbox, "write_private_json_atomic", interrupt)
+        with pytest.raises(OSError, match="interrupted replacement"):
+            ack(ids[:2])
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        retry = pool.submit(ack, ids[:2])
+        other = pool.submit(ack, ids[2:])
+        assert retry.result(timeout=10)["new_count"] == 1
+        assert other.result(timeout=10)["new_count"] == 2
+    assert ack(ids)["already_acknowledged_count"] == 4
 
 
 def test_runtime_excludes_only_verified_profile_self_messages(tmp_path: Path) -> None:
@@ -1091,6 +1197,86 @@ def test_disabled_route_inbox_message_resolution_fails_closed(
             config_path=collector,
             message_id="om_public_fixture_disabled",
         )
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_material_recovery_requires_an_unambiguous_ack_even_outside_page(tmp_path, monkeypatch, limit):
+    from types import SimpleNamespace
+
+    from loopx.capabilities.native_chat import managed_goal_continuation as continuation
+    from loopx.extensions.lark import routed_inbox
+    from loopx.extensions.lark.event_inbox import load_lark_event_inbox_config
+    from loopx.extensions.lark.inbox_reply import record_verified_reply_receipt
+
+    project, collector, alpha, beta = _two_route_config(tmp_path)
+    scope = {"project": project, "config_path": collector}
+    for name in ("alpha", "beta"):
+        path = collector.parent / f"requirements-{name}.json"
+        config = json.loads(path.read_text())
+        config["material_review"] = {"enabled": True, "drain_limit": 10}
+        path.write_text(json.dumps(config))
+    event = {"schema_version": "lark_event_inbox_event_v0", "message_id": "om_shared",
+             "content": "fixture", "create_time": "1796000000000"}
+    ingest_routed_lark_event_inbox(**scope, events=[
+        dict(event, chat_id=alpha, event_id="evt_alpha"),
+        dict(event, chat_id=beta, event_id="evt_beta", create_time="1796000000001"),
+    ], execute=True)
+    source = load_lark_event_inbox_config(project=project, config_path=collector.parent / "requirements-alpha.json")
+    assert record_verified_reply_receipt(
+        source, "om_shared", event_id="evt_alpha", provider_receipt="sha256:" + "a" * 64,
+        reply_message_id="om_sent",
+    )
+    monkeypatch.setattr(lark_inbox, "resolve_goal_lark_inbox_scope", lambda **_: (project, collector))
+    monkeypatch.setattr(continuation, "native_goal_source", lambda *_: (project / "registry.json", project))
+    page = routed_inbox.material_review_page(**scope, limit=limit)
+    assert len(page["items"]) == limit and page["items"][0]["event_id"] == "evt_alpha"
+    ref = page["material_review_page_ref"]
+    args = dict(registry_path=project / "registry.json", goal_id="demo", agent_id="agent", page_ref=ref, limit=limit)
+    with pytest.raises(ValueError, match="exactly one"):
+        acknowledge_routed_lark_event_inbox(**scope, message_ids=["om_shared"], execute=True)
+    blocked = lark_inbox.capture_material_review_work_lane(**args)
+    assert "error" in blocked and "recovery_note" not in blocked and "unacked" not in blocked
+    assert "om_shared" not in blocked["error"] and "requirements-" not in blocked["error"]
+    messages = []
+    service = SimpleNamespace(
+        store=SimpleNamespace(append_message=lambda _, **kw: messages.append(kw["text"])),
+        controller=SimpleNamespace(registry_path=args["registry_path"]),
+    )
+    continuation._record_material_review_recovery_exhausted_notice(
+        service, {"goal_id": "demo", "agent_id": "agent"}, session="demo", page_ref=ref, drain_limit=limit,
+    )
+    assert "--expect-material-page" in messages[0] and "lark-inbox ack" not in messages[0]
+    assert "om_shared" not in messages[0]
+    assert not list((project / ".loopx/inbox").rglob("processed.json"))
+
+    # A malformed off-page capture is not proof the conflict is gone.
+    shadow = project / ".loopx/inbox/requirements-beta/om_shared.json"
+    other = shadow.read_bytes()
+    shadow.write_text("{")
+    single = routed_inbox.material_review_page(**scope, limit=1)
+    with pytest.raises(ValueError, match="receipt"):
+        routed_inbox.material_review_page_existing_receipts(**scope, page=single)
+    shadow.unlink()
+    invoke = routed_inbox.invoke_ts_module_export
+
+    def concurrent_capture(*args):
+        proof = invoke(*args)
+        shadow.write_bytes(other)
+        return proof
+
+    with monkeypatch.context() as patch:
+        patch.setattr(routed_inbox, "invoke_ts_module_export", concurrent_capture)
+        with pytest.raises(ValueError, match="state changed"):
+            routed_inbox.material_review_page_existing_receipts(**scope, page=single)
+    shadow.unlink()
+    recovered = lark_inbox.capture_material_review_work_lane(
+        **dict(args, limit=1, page_ref=single["material_review_page_ref"]),
+    )
+    assert recovered["unacked"] == [{"message_id": "om_shared", "receipt_kind": "reply", "acknowledged": False}]
+    assert "without re-sending" in recovered["recovery_note"]
+    for expected in (1, 0):
+        assert acknowledge_routed_lark_event_inbox(**scope, message_ids=["om_shared"], execute=True)["new_count"] == expected
+    assert not (shadow.parent / "processed.json").exists()
 
 
 def test_read_material_disposition_obeys_explicit_source_and_ambiguous_identity(tmp_path: Path) -> None:
@@ -2280,8 +2466,10 @@ def test_routed_selection_batches_complete_routes_without_disclosing_messages(mo
         assert set(payload) == {"rows", "limit"}
         assert all(
             type(rank) is int and (route is None or type(route) is int) and type(allowed) is bool
-            for rank, route, allowed in payload["rows"]
+            and (facts is None or (len(facts) == 3 and all(type(flag) is bool for flag in facts)))
+            for rank, route, allowed, facts in payload["rows"]
         )
+        assert len(json.dumps(payload).encode()) < 1_000_000
         sizes.append(len(payload["rows"]))
         return invoke(module, export, payload)
 
@@ -2295,6 +2483,391 @@ def test_routed_selection_batches_complete_routes_without_disclosing_messages(mo
         for i in range(201) for j in range(100)
     ]
     observed[-1]["outbound_reply_allowed"] = True
-    selected = select(primary, observed, limit=4)
+    for item in observed:
+        item["joined_chat_speak_policy"] = "observe_only"
+    selected = select(primary, [
+        (item, None if item.get("outbound_reply_allowed") else (False, False, False))
+        for item in observed
+    ], limit=4)
+    assert selected[0]["reply_guidance"]["speak_request_allowed"] is False
+    assert "reply_guidance" not in observed[1]
     assert selected == [observed[0], observed[100], observed[-1], primary[0]]
     assert len(sizes) == 2
+
+
+def test_event_drain_urgency_ranks_explicit_mentions_above_direct_replies_and_human_sidetalk():
+    from loopx.extensions.lark.event_inbox import event_drain_urgency
+
+    explicit_mention = {
+        "addressed_to_bot": True,
+        "reply_to_bot": True,
+        "reply_context_verified": True,
+        "provider_mention_count": 1,
+        "target_mention_count": 1,
+    }
+    direct_reply = {
+        "addressed_to_bot": True,
+        "reply_to_bot": True,
+        "reply_context_verified": True,
+        "provider_mention_count": 0,
+        "target_mention_count": 0,
+    }
+    human_sidetalk_in_bot_thread = {
+        "addressed_to_bot": True,
+        "reply_to_bot": True,
+        "reply_context_verified": True,
+        "provider_mention_count": 1,
+        "target_mention_count": 0,
+    }
+    ambient = {
+        "addressed_to_bot": False,
+        "reply_to_bot": False,
+        "provider_mention_count": 0,
+        "target_mention_count": 0,
+    }
+    historical = {
+        "addressed_to_bot": True,
+        "target_mention_count": 1,
+        "historical_context_only": True,
+    }
+
+    assert event_drain_urgency(explicit_mention) == 2
+    assert event_drain_urgency(direct_reply) == 1
+    assert event_drain_urgency(human_sidetalk_in_bot_thread) == 0
+    assert event_drain_urgency(ambient) == 0
+    assert event_drain_urgency(historical) == 0
+
+
+def test_single_inbox_drain_surfaces_explicit_mention_past_cached_ambient_backlog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    from loopx.extensions.lark import event_inbox
+    from loopx.extensions.lark.inbox_index import CaptureFiles
+
+    project = tmp_path / "project"
+    project.mkdir()
+    cfg_rel = _write_inbox(project, name="backlog-route", chat_id="oc_backlog001")
+    cfg_path = project / cfg_rel
+    cfg_payload = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg_payload["material_review"] = {"enabled": True, "drain_limit": 20}
+    cfg_path.write_text(json.dumps(cfg_payload), encoding="utf-8")
+    loaded = event_inbox.load_lark_event_inbox_config(project=project, config_path=cfg_rel)
+    inbox_dir = Path(loaded["inbox_path"])
+    inbox_dir.mkdir(parents=True, exist_ok=True)
+    (inbox_dir / ".state").mkdir(exist_ok=True)
+
+    cache_writer = CaptureFiles(inbox_dir, Path(loaded["config_file_path"]))
+    for index in range(110):
+        mid = f"om_ambient_{index:04d}"
+        payload = {
+            "schema_version": "lark_event_inbox_event_v0",
+            "event_id": mid,
+            "message_id": mid,
+            "route_key": "backlog-route",
+            "create_time": f"{1700000000000 + index}",
+            "content": f"ambient chatter {index}",
+            "attachment_count": 0,
+            "sender_type": "user",
+            "addressed_to_bot": False,
+            "reply_to_bot": False,
+            "provider_mention_count": 0,
+            "target_mention_count": 0,
+        }
+        target = inbox_dir / f"{mid}.json"
+        target.write_text(json.dumps(payload), encoding="utf-8")
+        cache_writer.record_write(target, payload)
+
+    urgent_id = "om_urgent_mention"
+    urgent_payload = {
+        "schema_version": "lark_event_inbox_event_v0",
+        "event_id": urgent_id,
+        "message_id": urgent_id,
+        "route_key": "backlog-route",
+        "create_time": "1700000999999",
+        "content": "@Bot please check this thread",
+        "attachment_count": 0,
+        "sender_type": "user",
+        "addressed_to_bot": True,
+        "reply_to_bot": True,
+        "reply_context_verified": True,
+        "provider_mention_count": 1,
+        "target_mention_count": 1,
+    }
+    urgent_path = inbox_dir / f"{urgent_id}.json"
+    urgent_path.write_text(json.dumps(urgent_payload), encoding="utf-8")
+    cache_writer.record_write(urgent_path, urgent_payload)
+    cache_writer.save()
+
+    read_paths: list[str] = []
+    real_reader = event_inbox._event_from_file
+
+    def tracked_reader(path: Path):
+        read_paths.append(path.name)
+        return real_reader(path)
+
+    monkeypatch.setattr(event_inbox, "_event_from_file", tracked_reader)
+    drained = event_inbox.inspect_loaded_inbox(loaded, limit=5)
+    assert drained["pending_count"] == 111
+    assert drained["returned_count"] == 5
+    assert drained["items"][0]["message_id"] == urgent_id
+    assert [row["message_id"] for row in drained["items"][1:]] == [
+        "om_ambient_0000", "om_ambient_0001", "om_ambient_0002", "om_ambient_0003",
+    ]
+    # Only the 1 uncached urgent event plus 4 ambient items filling limit=5 were decoded.
+    assert len(read_paths) == 5
+
+    # material_only=True continues to exclude explicit bot mentions.
+    material = event_inbox.inspect_loaded_inbox(loaded, limit=3, material_only=True)
+    assert [row["message_id"] for row in material["items"]] == [
+        "om_ambient_0000", "om_ambient_0001", "om_ambient_0002",
+    ]
+
+
+def test_routed_drain_prioritizes_explicit_mention_across_routes_and_joined_chats():
+    from loopx.extensions.lark import routed_inbox
+
+    select = routed_inbox._select_bounded_routed_items
+    static_items = [
+        {
+            "route_key": "route-old-chatter",
+            "message_id": f"om_old_{idx:02d}",
+            "create_time": f"{100 + idx}",
+            "addressed_to_bot": False,
+            "reply_to_bot": False,
+        }
+        for idx in range(25)
+    ] + [
+        {
+            "route_key": "route-human-thread",
+            "message_id": "om_sidetalk",
+            "create_time": "200",
+            "addressed_to_bot": True,
+            "reply_to_bot": True,
+            "reply_context_verified": True,
+            "provider_mention_count": 1,
+            "target_mention_count": 0,
+        },
+        {
+            "route_key": "route-direct-reply",
+            "message_id": "om_direct_reply",
+            "create_time": "300",
+            "addressed_to_bot": True,
+            "reply_to_bot": True,
+            "reply_context_verified": True,
+            "provider_mention_count": 0,
+            "target_mention_count": 0,
+        },
+        {
+            "route_key": "route-explicit-mention",
+            "message_id": "om_explicit_mention",
+            "create_time": "400",
+            "addressed_to_bot": True,
+            "reply_to_bot": True,
+            "reply_context_verified": True,
+            "provider_mention_count": 1,
+            "target_mention_count": 1,
+        },
+    ]
+    joined_alert = {
+        "route_key": "joined-alert",
+        "message_id": "om_alert_00",
+        "create_time": "050",
+        "addressed_to_bot": False,
+        "reply_to_bot": False,
+        "outbound_reply_allowed": False,
+        "joined_chat_speak_policy": "read_only_alert",
+    }
+
+    selected_static_only = select(static_items, [], limit=3)
+    assert [item["message_id"] for item in selected_static_only] == [
+        "om_explicit_mention", "om_direct_reply", "om_old_00",
+    ]
+
+    selected_with_joined = select(static_items, [(joined_alert, (True, False, False))], limit=3)
+    assert [item["message_id"] for item in selected_with_joined] == [
+        "om_explicit_mention", "om_direct_reply", "om_old_00",
+    ]
+
+
+@pytest.mark.parametrize("context_flag", ["bot_loop_guarded", "worker_co_addressed"])
+def test_context_only_degraded_mentions_cannot_displace_live_mention_in_routed_or_single_drain(
+    tmp_path: Path, context_flag: str,
+):
+    from loopx.extensions.lark import event_inbox, routed_inbox
+
+    degraded_route_items = [
+        {
+            "route_key": "route-degraded-context",
+            "message_id": f"om_ctx_{idx:02d}",
+            "create_time": f"{1000 + idx}",
+            "addressed_to_bot": False,
+            "reply_to_bot": False,
+            "provider_mention_count": 1,
+            "target_mention_count": 1,
+            context_flag: True,
+        }
+        for idx in range(20)
+    ]
+    live_mention = {
+        "route_key": "route-live-mention",
+        "message_id": "om_live_mention",
+        "create_time": "2000",
+        "addressed_to_bot": True,
+        "addressing_source": "provider_mention",
+        "reply_to_bot": False,
+        "provider_mention_count": 1,
+        "target_mention_count": 1,
+    }
+
+    for row in degraded_route_items:
+        assert event_inbox.event_drain_urgency(row) == 0
+    assert event_inbox.event_drain_urgency(live_mention) == 2
+
+    selected = routed_inbox._select_bounded_routed_items(
+        [*degraded_route_items, live_mention], [], limit=20,
+    )
+    assert len(selected) == 20
+    assert selected[0]["message_id"] == "om_live_mention"
+    assert selected[1]["message_id"] == "om_ctx_00"
+
+    # Single-inbox read and material_only=True behavior remain consistent.
+    project = tmp_path / "project"
+    project.mkdir()
+    cfg_rel = _write_inbox(project, name="ctx-guard-route", chat_id="oc_ctxguard01")
+    cfg_path = project / cfg_rel
+    cfg_payload = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg_payload["material_review"] = {"enabled": True, "drain_limit": 20}
+    cfg_path.write_text(json.dumps(cfg_payload), encoding="utf-8")
+    loaded = event_inbox.load_lark_event_inbox_config(project=project, config_path=cfg_rel)
+    inbox_dir = Path(loaded["inbox_path"])
+    inbox_dir.mkdir(parents=True, exist_ok=True)
+    (inbox_dir / ".state").mkdir(exist_ok=True)
+    for idx, row in enumerate(degraded_route_items):
+        payload = {
+            "schema_version": "lark_event_inbox_event_v0",
+            "event_id": row["message_id"],
+            "message_id": row["message_id"],
+            "route_key": "ctx-guard-route",
+            "create_time": row["create_time"],
+            "content": f"degraded context {idx}",
+            "attachment_count": 0,
+            "sender_type": "user",
+            "addressed_to_bot": False,
+            "reply_to_bot": False,
+            "provider_mention_count": 1,
+            "target_mention_count": 1,
+            context_flag: True,
+        }
+        (inbox_dir / f"{row['message_id']}.json").write_text(json.dumps(payload), encoding="utf-8")
+    live_payload = {
+        "schema_version": "lark_event_inbox_event_v0",
+        "event_id": "om_live_mention",
+        "message_id": "om_live_mention",
+        "route_key": "ctx-guard-route",
+        "create_time": "2000",
+        "content": "@bot live request",
+        "attachment_count": 0,
+        "sender_type": "user",
+        "addressed_to_bot": True,
+        "addressing_source": "provider_mention",
+        "reply_to_bot": False,
+        "provider_mention_count": 1,
+        "target_mention_count": 1,
+    }
+    (inbox_dir / "om_live_mention.json").write_text(json.dumps(live_payload), encoding="utf-8")
+
+    drained = event_inbox.inspect_loaded_inbox(loaded, limit=20)
+    assert drained["returned_count"] == 20
+    assert drained["items"][0]["message_id"] == "om_live_mention"
+    assert drained["items"][1]["message_id"] == "om_ctx_00"
+
+    material = event_inbox.inspect_loaded_inbox(loaded, limit=20, material_only=True)
+    assert material["returned_count"] == 20
+    assert [item["message_id"] for item in material["items"]] == [
+        f"om_ctx_{idx:02d}" for idx in range(20)
+    ]
+
+
+def test_legacy_text_mention_outranks_verified_replies_in_single_and_routed_drain(tmp_path: Path):
+    from loopx.extensions.lark import event_inbox, routed_inbox
+
+    project = tmp_path / "project"
+    project.mkdir()
+    cfg_rel = _write_inbox(project, name="legacy-mention-route", chat_id="oc_legacymention01")
+    cfg_path = project / cfg_rel
+    cfg_payload = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg_payload["capture_scope"] = "addressed_only"
+    cfg_path.write_text(json.dumps(cfg_payload), encoding="utf-8")
+
+    ingested_events = [
+        {
+            "schema_version": "lark_event_inbox_event_v0",
+            "event_id": f"ev_reply_{idx:02d}",
+            "message_id": f"om_reply_{idx:02d}",
+            "chat_id": "oc_legacymention01",
+            "parent_id": "om_bot_root",
+            "reply_context_verified": True,
+            "reply_to_bot": True,
+            "create_time": f"{1700000000000 + idx}",
+            "content": f"follow-up reply {idx}",
+            "sender_type": "user",
+            "sender_id": "ou_sender_1",
+        }
+        for idx in range(20)
+    ] + [
+        {
+            "schema_version": "lark_event_inbox_event_v0",
+            "event_id": "ev_legacy_mention",
+            "message_id": "om_legacy_mention",
+            "chat_id": "oc_legacymention01",
+            "create_time": "1700000099999",
+            "content": "@Shared Context Bot please check",
+            "sender_type": "user",
+            "sender_id": "ou_sender_1",
+        },
+        {
+            "schema_version": "lark_event_inbox_event_v0",
+            "event_id": "ev_negative_not_mentioned",
+            "message_id": "om_negative_not_mentioned",
+            "chat_id": "oc_legacymention01",
+            "create_time": "1700000099998",
+            "content": "regular message",
+            "mentioned": False,
+            "sender_type": "user",
+            "sender_id": "ou_sender_1",
+        },
+    ]
+
+    receipt = event_inbox.ingest_lark_event_inbox(
+        project=project,
+        config_path=cfg_rel,
+        events=ingested_events,
+        execute=True,
+    )
+    assert receipt["ok"] is True
+
+    full = event_inbox.inspect_lark_event_inbox(project=project, config_path=cfg_rel, limit=25)
+    by_id = {item["message_id"]: item for item in full["items"]}
+    negative_item = by_id["om_negative_not_mentioned"]
+    assert negative_item["addressed_to_bot"] is False
+    assert event_inbox.event_drain_urgency(negative_item) == 0
+    legacy_item = by_id["om_legacy_mention"]
+    assert legacy_item["addressed_to_bot"] is True
+    assert legacy_item["addressing_source"] == "legacy_text"
+    assert event_inbox.event_drain_urgency(legacy_item) == 2
+    assert event_inbox.event_drain_urgency(by_id["om_reply_00"]) == 1
+
+    bounded = event_inbox.inspect_lark_event_inbox(project=project, config_path=cfg_rel, limit=20)
+    assert bounded["returned_count"] == 20
+    assert bounded["items"][0]["message_id"] == "om_legacy_mention"
+    assert bounded["items"][1]["message_id"] == "om_reply_00"
+    assert all(item["message_id"] != "om_negative_not_mentioned" for item in bounded["items"])
+
+    routed_items = [
+        {**by_id[f"om_reply_{idx:02d}"], "route_key": "route-replies"}
+        for idx in range(20)
+    ] + [{**legacy_item, "route_key": "route-legacy-mention"}]
+    selected = routed_inbox._select_bounded_routed_items(routed_items, [], limit=20)
+    assert len(selected) == 20
+    assert selected[0]["message_id"] == "om_legacy_mention"
+    assert selected[1]["message_id"] == "om_reply_00"

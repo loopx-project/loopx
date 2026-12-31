@@ -178,7 +178,12 @@ def test_shared_acceptance_survives_delta_and_lost_baseline_recovery():
     changed = packet()
     changed["reason"] = "New feedback retains original requirements and publication stops."
     current = share_acceptance(changed)
-    scope = dict(goal_id="fixture", agent_id="worker", session_id="session", context_epoch="one")
+    scope = dict(
+        goal_id=initial["goal_id"],
+        agent_id=initial["agent_identity"]["agent_id"],
+        session_id="session",
+        context_epoch="one",
+    )
     baseline = prepare_context_delivery(initial, scope=scope, capture_id="one", surface="quota_packet")
     full = prepare_context_delivery(current, scope=scope, capture_id="two", surface="quota_packet")
     delta = prepare_context_delivery(current, scope=scope, capture_id="two", surface="quota_packet",

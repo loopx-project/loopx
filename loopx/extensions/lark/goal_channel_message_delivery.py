@@ -190,20 +190,6 @@ def _history_is_complete(value: Mapping[str, Any]) -> bool:
     return bool(completeness) and all(completeness)
 
 
-def _message_card(value: Mapping[str, Any]) -> Mapping[str, Any] | None:
-    body = value.get("body")
-    content = body.get("content") if isinstance(body, Mapping) else None
-    if isinstance(content, Mapping):
-        return content
-    if not isinstance(content, str):
-        return None
-    try:
-        parsed = json.loads(content)
-    except json.JSONDecodeError:
-        return None
-    return parsed if isinstance(parsed, Mapping) else None
-
-
 _TS_CARD_CALLBACK_MODULE = "packages/loopx-lark/src/card-callback.ts"
 
 

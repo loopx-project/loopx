@@ -1,0 +1,4 @@
+{
+  "values": ["positive", "negative", "mixed", "neutral"],
+  "lesson_kinds": ["route", "priority", "benchmark_protocol", "safety_boundary", "operating_rule"]
+}

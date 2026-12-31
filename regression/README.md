@@ -7,6 +7,37 @@ Fast deterministic examples stay under `examples/`. Files here may exercise
 real local tools such as Codex CLI when explicitly requested, so they should be
 run deliberately during release or major control-plane changes.
 
+## Kernel parity
+
+From a checkout with Node 24, the root npm dependencies, Python's test extra
+and Lean 4.22.0 on PATH, run the same public checks as the Kernel parity job.
+Sparse checkouts need the active VerifyTree paths, including `benchmark/microbench`.
+
+```bash
+uv run --extra test python regression/run-kernel-parity.py
+```
+
+Register each top-level Lean proof and deterministic `*Parity.mjs` or
+`*Parity.py` adapter on an active system invariant in
+[`pack_loopx.ts`](../loopx/control_plane/verify_tree/pack_loopx.ts).
+The drift guard rejects unbound files, pending-only bindings and missing
+models before emitting the plan. Directory discovery never authorizes a run.
+Other regressions can launch real hosts and remain opt-in.
+
+Use `production_parity` for adapters that exercise production code. A Lean
+proof or a `spec_prototype` such as `LifetimeParity.mjs` cannot establish
+production storage migration. Bind each adapter to every model it uses and
+attach provider checks and environment flags to the relevant proof.
+Inspect the plan from the repository root with
+`node loopx/control_plane/verify_tree/drift_guard.ts --kernel-plan`.
+
+State the law in Lean independently. Check actual results after reopening the
+store and show a counterexample that the law rejects. For example,
+`SettlementReplay.lean` covers arbitrary debit amounts and source identities.
+The native quota test compares a finite set of verified replays against that
+law, including an omitted source and a changed amount. This does not prove
+equivalence for every TypeScript input or atomicity across stores.
+
 ## Current Regressions
 
 Run all default contract-only regressions:

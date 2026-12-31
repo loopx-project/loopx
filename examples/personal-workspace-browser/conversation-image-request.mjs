@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {execFileSync} from "node:child_process";
 import {resolve} from "node:path";
-import {resolveTestPython} from "../../scripts/test-python.mjs";
+import {testPythonScript} from "../../scripts/test-python.mjs";
 import {outputDir, repoRoot} from "./fixture.mjs";
 import {openWorkspacePage} from "./scenario-context.mjs";
 
@@ -11,9 +11,8 @@ import {openWorkspacePage} from "./scenario-context.mjs";
 export const conversationImageRequestScenario = {
   id: "conversation-image-request",
   async run({browser, url}) {
-    const fixtures = JSON.parse(execFileSync(resolveTestPython(), [
-      resolve(repoRoot, "examples/personal-workspace-browser/confirmed-operation-fixtures.py"),
-    ], {cwd: repoRoot, env: {...process.env, PYTHONPATH: repoRoot}, encoding: "utf8"}));
+    const plan = testPythonScript(resolve(repoRoot, "examples/personal-workspace-browser/confirmed-operation-fixtures.py"), [], {repoRoot});
+    const fixtures = JSON.parse(execFileSync(plan.command, plan.args, {cwd: repoRoot, env: process.env, encoding: "utf8"}));
     const oldCards = [fixtures.prepared, fixtures.reconciled].map((proposal, index) => ({
       ...proposal, proposal_id: `older-operation-${index}`,
       created_at: "2026-08-12T01:00:00Z", updated_at: "2027-01-01T00:00:00Z",

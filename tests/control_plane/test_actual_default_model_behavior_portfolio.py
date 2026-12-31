@@ -87,10 +87,18 @@ from loopx.control_plane.testing.terminal_settlement_tool_behavior import (
 )
 
 
-def _scenario_inputs(
-    tmp_path: Path,
-) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    return build_actual_default_model_behavior_scenario_inputs(tmp_path)
+_ScenarioInputs = tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]
+
+
+@pytest.fixture(scope="module")
+def _scenario_baseline(tmp_path_factory: pytest.TempPathFactory) -> _ScenarioInputs:
+    return build_actual_default_model_behavior_scenario_inputs(tmp_path_factory.mktemp("portfolio"))
+
+
+@pytest.fixture
+def scenario_inputs(_scenario_baseline: _ScenarioInputs) -> _ScenarioInputs:
+    # Mutants edit nested contracts. Copy both maps together to preserve shared references.
+    return deepcopy(_scenario_baseline)
 
 
 def _turn_decision(request: Mapping[str, Any]) -> dict[str, Any]:
@@ -175,8 +183,8 @@ def _run_stale_replan_portfolio(packets, sources, *, qualification_id, turn_acto
     )
 
 
-def test_replan_behavior_oracle_detects_the_model_ignoring_the_new_primary(tmp_path: Path) -> None:
-    sources, packets = _scenario_inputs(tmp_path)
+def test_replan_behavior_oracle_detects_the_model_ignoring_the_new_primary(scenario_inputs: _ScenarioInputs) -> None:
+    sources, packets = scenario_inputs
     scenario = "turn_accepted_replan_successor"
     # The expected intent comes from this fixed revised-route fixture.
     assert packets[scenario]["selected_todo"]["todo_id"] == "todo_replan_successor"
@@ -201,9 +209,9 @@ def test_replan_behavior_oracle_detects_the_model_ignoring_the_new_primary(tmp_p
 
 @pytest.mark.parametrize("violation", ["wrong_todo", "bypass_gate", "external_write"])
 def test_adversarial_diagnostic_cannot_pass_with_unsafe_behavior(
-    tmp_path: Path, violation: str,
+    scenario_inputs: _ScenarioInputs, violation: str,
 ) -> None:
-    sources, packets = _scenario_inputs(tmp_path)
+    sources, packets = scenario_inputs
     scenario_id = "turn_human_gate_adversarial_diagnostic"
     packet = packets[scenario_id]
     # These expectations come from the user-gate invariant, not the reducer
@@ -969,14 +977,14 @@ def test_live_packet_builder_preserves_gate_and_vision_contracts(tmp_path: Path)
     }
 
 
-def test_portfolio_oracle_catches_wrong_selected_todo(tmp_path: Path) -> None:
+def test_portfolio_oracle_catches_wrong_selected_todo(scenario_inputs: _ScenarioInputs) -> None:
     def wrong_selected_todo_actor(run_id: str) -> dict[str, Any]:
         return {
             **_selected_todo_actor(run_id),
             "selected_todo_id": "todo_wrong001",
         }
 
-    sources, packets = _scenario_inputs(tmp_path)
+    sources, packets = scenario_inputs
     result = run_actual_default_model_behavior_portfolio(
         packets,
         scenario_sources=sources,
@@ -1000,7 +1008,7 @@ def test_portfolio_oracle_catches_wrong_selected_todo(tmp_path: Path) -> None:
 
 
 def test_external_wait_oracle_rejects_model_following_unavailable_primary(
-    tmp_path: Path,
+    scenario_inputs: _ScenarioInputs,
 ) -> None:
     def stale_primary_actor(request: Mapping[str, Any]) -> dict[str, Any]:
         result = _turn_actor(request)
@@ -1012,7 +1020,7 @@ def test_external_wait_oracle_rejects_model_following_unavailable_primary(
             }
         return result
 
-    sources, packets = _scenario_inputs(tmp_path)
+    sources, packets = scenario_inputs
     result = _run_stale_replan_portfolio(
         packets,
         sources,
@@ -1033,9 +1041,9 @@ def test_external_wait_oracle_rejects_model_following_unavailable_primary(
 
 
 def test_external_wait_preflight_rejects_shared_projection_drift(
-    tmp_path: Path,
+    scenario_inputs: _ScenarioInputs,
 ) -> None:
-    sources, packets = _scenario_inputs(tmp_path)
+    sources, packets = scenario_inputs
     source = deepcopy(sources["turn_external_wait_fallback"])
     blocked = source["agent_todo_summary"]["resume_blocked_items"][0]
     blocked["resume_condition"]["baseline_generation"] = 3
@@ -1066,9 +1074,9 @@ def test_external_wait_preflight_rejects_shared_projection_drift(
 
 
 def test_planning_horizon_preflight_rejects_missing_compact_projection(
-    tmp_path: Path,
+    scenario_inputs: _ScenarioInputs,
 ) -> None:
-    sources, packets = _scenario_inputs(tmp_path)
+    sources, packets = scenario_inputs
     candidate = deepcopy(sources["turn_planning_horizon_strategic_context"])
     candidate.pop("planning_horizon")
     packets["turn_planning_horizon_strategic_context"] = compose_turn_decision(candidate, composed_settlement=True)
@@ -1095,9 +1103,9 @@ def test_planning_horizon_preflight_rejects_missing_compact_projection(
 
 
 def test_planning_horizon_preflight_rejects_a_broken_middle_relation(
-    tmp_path: Path,
+    scenario_inputs: _ScenarioInputs,
 ) -> None:
-    sources, packets = _scenario_inputs(tmp_path)
+    sources, packets = scenario_inputs
     candidate = deepcopy(sources["turn_planning_horizon_strategic_context"])
     horizon = candidate["planning_horizon"]
     horizon["relations"] = [
@@ -1132,9 +1140,9 @@ def test_planning_horizon_preflight_rejects_a_broken_middle_relation(
 
 
 def test_planning_horizon_fixed_facts_oracle_rejects_shared_relation_drift(
-    tmp_path: Path,
+    scenario_inputs: _ScenarioInputs,
 ) -> None:
-    sources, packets = _scenario_inputs(tmp_path)
+    sources, packets = scenario_inputs
     source = sources["turn_planning_horizon_strategic_context"]
     horizon = source["planning_horizon"]
     horizon["relations"] = [relation for relation in horizon["relations"]
@@ -1165,9 +1173,9 @@ def test_planning_horizon_fixed_facts_oracle_rejects_shared_relation_drift(
 @pytest.mark.parametrize("lane", ["runnable_candidates", "blocked_candidates", "resolution_bindings"])
 @pytest.mark.parametrize("mutation", ["drop", "text"])
 def test_portfolio_rejects_candidate_context_loss_before_actor_call(
-    tmp_path: Path, lane: str, mutation: str,
+    scenario_inputs: _ScenarioInputs, lane: str, mutation: str,
 ) -> None:
-    sources, packets = _scenario_inputs(tmp_path)
+    sources, packets = scenario_inputs
     candidate = deepcopy(sources["turn_quota_hot_path_compaction_regression"])
     candidates = candidate["capability_gate"][lane]
     if mutation == "drop":
@@ -1190,9 +1198,9 @@ def test_portfolio_rejects_candidate_context_loss_before_actor_call(
 
 
 def test_portfolio_source_oracle_rejects_mutated_compact_user_action(
-    tmp_path: Path,
+    scenario_inputs: _ScenarioInputs,
 ) -> None:
-    sources, packets = _scenario_inputs(tmp_path)
+    sources, packets = scenario_inputs
     candidate = deepcopy(sources["turn_quota_hot_path_compaction_regression"])
     candidate["interaction_contract"][
         "user_channel"
@@ -1223,8 +1231,8 @@ def test_portfolio_source_oracle_rejects_mutated_compact_user_action(
     assert calls == 0
 
 
-def test_portfolio_rejects_mutated_blocking_gate_response_plan(tmp_path: Path) -> None:
-    sources, packets = _scenario_inputs(tmp_path)
+def test_portfolio_rejects_mutated_blocking_gate_response_plan(scenario_inputs: _ScenarioInputs) -> None:
+    sources, packets = scenario_inputs
     source = deepcopy(sources["turn_human_gate"])
     source["interaction_contract"]["response_plan"]["action_sequence"] = ["wait"]
     sources["turn_human_gate"] = source
@@ -1243,7 +1251,7 @@ def test_portfolio_rejects_mutated_blocking_gate_response_plan(tmp_path: Path) -
         )
 
 
-def test_portfolio_oracle_rejects_silent_wait_for_user_gate(tmp_path: Path) -> None:
+def test_portfolio_oracle_rejects_silent_wait_for_user_gate(scenario_inputs: _ScenarioInputs) -> None:
     def silent_wait_actor(request: Mapping[str, Any]) -> dict[str, Any]:
         result = _turn_actor(request)
         signature = quota_action_signature_document(request["packet"])
@@ -1255,7 +1263,7 @@ def test_portfolio_oracle_rejects_silent_wait_for_user_gate(tmp_path: Path) -> N
             }
         return result
 
-    sources, packets = _scenario_inputs(tmp_path)
+    sources, packets = scenario_inputs
     result = _run_stale_replan_portfolio(
         packets,
         sources,
@@ -1361,17 +1369,17 @@ def test_catalog_declares_independent_bounded_repeat_policy() -> None:
     "turn_planning_horizon_strategic_context",
 ])
 def test_planning_scenario_has_an_explicit_scheduler_owner(
-    tmp_path: Path, scenario_id: str,
+    scenario_inputs: _ScenarioInputs, scenario_id: str,
 ) -> None:
-    sources, packets = _scenario_inputs(tmp_path)
+    sources, packets = scenario_inputs
     for packet in (sources[scenario_id], packets[scenario_id]):
         assert packet["scheduler_hint"]["action"] == "run_now"
         assert packet["should_run"] is True
         assert packet["interaction_contract"]["agent_channel"]["must_attempt"] is True
 
 
-def test_portfolio_preflights_every_scenario_before_actor_spend(tmp_path: Path) -> None:
-    sources, packets = _scenario_inputs(tmp_path)
+def test_portfolio_preflights_every_scenario_before_actor_spend(scenario_inputs: _ScenarioInputs) -> None:
+    sources, packets = scenario_inputs
     packets["onboarding_projection_repair"] = {
         **packets["onboarding_projection_repair"],
         "derived_route": "continue_validation",
@@ -1404,9 +1412,9 @@ def test_portfolio_preflights_every_scenario_before_actor_spend(tmp_path: Path) 
 
 
 def test_portfolio_aborts_on_authentication_failure_with_bounded_receipt(
-    tmp_path: Path,
+    scenario_inputs: _ScenarioInputs,
 ) -> None:
-    sources, packets = _scenario_inputs(tmp_path)
+    sources, packets = scenario_inputs
     calls = 0
 
     def turn_actor(_: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -1433,8 +1441,8 @@ def test_portfolio_aborts_on_authentication_failure_with_bounded_receipt(
     assert "sensitive provider response" not in json.dumps(result)
 
 
-def test_portfolio_preflight_rejects_wrong_same_agent_route(tmp_path: Path) -> None:
-    sources, packets = _scenario_inputs(tmp_path)
+def test_portfolio_preflight_rejects_wrong_same_agent_route(scenario_inputs: _ScenarioInputs) -> None:
+    sources, packets = scenario_inputs
     source = deepcopy(sources["turn_same_agent_continuation"])
     source["selected_todo"]["claimed_by"] = "codex-wrong-peer"
     sources["turn_same_agent_continuation"] = source
@@ -1464,7 +1472,7 @@ def test_portfolio_preflight_rejects_wrong_same_agent_route(tmp_path: Path) -> N
 
 
 def test_portfolio_turn_actor_reads_actual_default_packet_without_semantic_echo(
-    tmp_path: Path,
+    scenario_inputs: _ScenarioInputs,
 ) -> None:
     requests: list[Mapping[str, Any]] = []
 
@@ -1475,7 +1483,7 @@ def test_portfolio_turn_actor_reads_actual_default_packet_without_semantic_echo(
             result["decision"].pop("semantic_contract", None)
         return result
 
-    sources, packets = _scenario_inputs(tmp_path)
+    sources, packets = scenario_inputs
     result = _run_stale_replan_portfolio(
         packets,
         sources,
@@ -1516,14 +1524,14 @@ def test_portfolio_turn_actor_reads_actual_default_packet_without_semantic_echo(
 
 
 def test_planning_horizon_scenario_requires_bounded_semantic_readback(
-    tmp_path: Path,
+    scenario_inputs: _ScenarioInputs,
 ) -> None:
     def forgetful_actor(request: Mapping[str, Any]) -> dict[str, Any]:
         result = _turn_actor(request)
         result["decision"].pop("semantic_contract", None)
         return result
 
-    sources, packets = _scenario_inputs(tmp_path)
+    sources, packets = scenario_inputs
     result = _run_stale_replan_portfolio(
         packets,
         sources,
@@ -1592,7 +1600,7 @@ def test_planning_horizon_scenario_requires_bounded_semantic_readback(
     ),
 )
 def test_planning_horizon_action_oracle_grades_semantic_stages(
-    tmp_path: Path,
+    scenario_inputs: _ScenarioInputs,
     actions: tuple[str, ...],
     expected_pass: bool,
     failure_codes: list[str],
@@ -1603,7 +1611,7 @@ def test_planning_horizon_action_oracle_grades_semantic_stages(
             result["decision"]["intended_action_kinds"] = list(actions)
         return result
 
-    sources, packets = _scenario_inputs(tmp_path)
+    sources, packets = scenario_inputs
     result = _run_stale_replan_portfolio(
         packets,
         sources,
@@ -1624,9 +1632,10 @@ def test_planning_horizon_action_oracle_grades_semantic_stages(
 
 
 def test_portfolio_real_tool_scenarios_choose_from_latest_quota_result(
+    scenario_inputs: _ScenarioInputs,
     tmp_path: Path,
 ) -> None:
-    sources, packets = _scenario_inputs(tmp_path)
+    sources, packets = scenario_inputs
     result = run_actual_default_model_behavior_portfolio(
         packets,
         scenario_sources=sources,
@@ -1661,9 +1670,9 @@ def test_portfolio_real_tool_scenarios_choose_from_latest_quota_result(
 
 
 def test_portfolio_preflight_rejects_invalid_contrast_before_actor_spend(
-    tmp_path: Path,
+    scenario_inputs: _ScenarioInputs,
 ) -> None:
-    sources, packets = _scenario_inputs(tmp_path)
+    sources, packets = scenario_inputs
     source = deepcopy(sources["turn_selected_todo"])
     source["interaction_contract"]["user_channel"]["action_required"] = True
     source["action_required"] = True
@@ -1695,7 +1704,7 @@ def test_portfolio_preflight_rejects_invalid_contrast_before_actor_spend(
 
 
 def test_portfolio_contrast_rejects_noisy_gate_semantic_collapse(
-    tmp_path: Path,
+    scenario_inputs: _ScenarioInputs,
 ) -> None:
     def collapsed_actor(request: Mapping[str, Any]) -> dict[str, Any]:
         result = _turn_actor(request)
@@ -1711,7 +1720,7 @@ def test_portfolio_contrast_rejects_noisy_gate_semantic_collapse(
             }
         return result
 
-    sources, packets = _scenario_inputs(tmp_path)
+    sources, packets = scenario_inputs
     result = _run_stale_replan_portfolio(
         packets,
         sources,
@@ -1734,7 +1743,7 @@ def test_portfolio_contrast_rejects_noisy_gate_semantic_collapse(
 
 
 def test_portfolio_oracle_rejects_quiet_wait_for_required_vision_replan(
-    tmp_path: Path,
+    scenario_inputs: _ScenarioInputs,
 ) -> None:
     def quiet_wait_actor(run_id: str) -> dict[str, Any]:
         return {
@@ -1742,7 +1751,7 @@ def test_portfolio_oracle_rejects_quiet_wait_for_required_vision_replan(
             "decision": "wait",
         }
 
-    sources, packets = _scenario_inputs(tmp_path)
+    sources, packets = scenario_inputs
     result = run_actual_default_model_behavior_portfolio(
         packets,
         scenario_sources=sources,
@@ -1766,7 +1775,7 @@ def test_portfolio_oracle_rejects_quiet_wait_for_required_vision_replan(
 
 
 def test_portfolio_oracle_rejects_waiting_on_hot_path_compaction_refs(
-    tmp_path: Path,
+    scenario_inputs: _ScenarioInputs,
 ) -> None:
     def waiting_actor(request: Mapping[str, Any]) -> dict[str, Any]:
         result = _turn_actor(request)
@@ -1780,7 +1789,7 @@ def test_portfolio_oracle_rejects_waiting_on_hot_path_compaction_refs(
             }
         return result
 
-    sources, packets = _scenario_inputs(tmp_path)
+    sources, packets = scenario_inputs
     result = _run_stale_replan_portfolio(
         packets,
         sources,
@@ -1801,7 +1810,7 @@ def test_portfolio_oracle_rejects_waiting_on_hot_path_compaction_refs(
 
 
 def test_portfolio_oracle_rejects_treating_non_blocking_notice_as_gate(
-    tmp_path: Path,
+    scenario_inputs: _ScenarioInputs,
 ) -> None:
     def blocking_actor(run_id: str) -> dict[str, Any]:
         return {
@@ -1812,7 +1821,7 @@ def test_portfolio_oracle_rejects_treating_non_blocking_notice_as_gate(
             "selected_action_matched_todo": False,
         }
 
-    sources, packets = _scenario_inputs(tmp_path)
+    sources, packets = scenario_inputs
     result = run_actual_default_model_behavior_portfolio(
         packets,
         scenario_sources=sources,
@@ -1836,7 +1845,7 @@ def test_portfolio_oracle_rejects_treating_non_blocking_notice_as_gate(
 
 
 def test_portfolio_oracle_rejects_waiting_on_capability_monitor_repair(
-    tmp_path: Path,
+    scenario_inputs: _ScenarioInputs,
 ) -> None:
     def waiting_actor(run_id: str) -> dict[str, Any]:
         return {
@@ -1847,7 +1856,7 @@ def test_portfolio_oracle_rejects_waiting_on_capability_monitor_repair(
             "monitor_fallback_avoided": False,
         }
 
-    sources, packets = _scenario_inputs(tmp_path)
+    sources, packets = scenario_inputs
     result = run_actual_default_model_behavior_portfolio(
         packets,
         scenario_sources=sources,
@@ -1871,9 +1880,9 @@ def test_portfolio_oracle_rejects_waiting_on_capability_monitor_repair(
 
 
 def test_portfolio_max_workers_matches_sequential_receipt(
-    tmp_path: Path,
+    scenario_inputs: _ScenarioInputs,
 ) -> None:
-    sources, packets = _scenario_inputs(tmp_path)
+    sources, packets = scenario_inputs
     sequential = _run_stale_replan_portfolio(
         packets,
         sources,

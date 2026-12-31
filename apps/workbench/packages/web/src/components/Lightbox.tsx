@@ -88,6 +88,7 @@ export function Lightbox({ url = '', svg, name, images, initialIndex = 0, quoteI
   const drawingRef = useRef<HTMLDivElement>(null);
   const natural = useRef({ width: 0, height: 0 });
   const isSvg = activeUrl.startsWith('data:image/svg+xml');
+  const isVector = Boolean(svg) || isSvg;
 
   // The size the picture rests at, worked out from its shape and the room above the bar. Left to
   // the stylesheet, a drawing that names no size would come out small, or taller than the screen.
@@ -97,30 +98,47 @@ export function Lightbox({ url = '', svg, name, images, initialIndex = 0, quoteI
   const fit = () => {
     const img = imgRef.current;
     const stage = stageRef.current;
-    const vector = drawingRef.current?.querySelector('svg')?.viewBox.baseVal;
-    const size = vector ? { width: vector.width, height: vector.height } : { width: img?.naturalWidth ?? 0, height: img?.naturalHeight ?? 0 };
-    if (!stage || !size.width) return;
+    const svgEl = drawingRef.current?.querySelector('svg');
+    const vb = svgEl?.viewBox?.baseVal;
+    let size = { width: img?.naturalWidth ?? 0, height: img?.naturalHeight ?? 0 };
+    if (svgEl) {
+      if (vb && vb.width > 0 && vb.height > 0) size = { width: vb.width, height: vb.height };
+      else {
+        const rect = svgEl.getBoundingClientRect?.();
+        size = { width: rect?.width ?? 0, height: rect?.height ?? 0 };
+      }
+    }
+    if (!stage || stage.clientWidth <= 0 || stage.clientHeight <= 0 || size.width <= 0 || size.height <= 0) return;
     natural.current = size;
-    setRest(fitted(size, { width: stage.clientWidth, height: stage.clientHeight }, isSvg));
+    const next = fitted(size, { width: stage.clientWidth, height: stage.clientHeight }, isVector);
+    if (next.width > 0 && next.height > 0) setRest(next);
   };
   const fitRef = useRef(fit);
   fitRef.current = fit;
 
-  // Reset zoom and refit whenever switching gallery slides.
-  useEffect(() => {
+  // Reset zoom and refit together before paint; a post-paint effect clearing `rest` would
+  // overwrite the inline SVG measurement and leave `.lightbox-vector` permanently hidden.
+  useLayoutEffect(() => {
     setView(REST);
     setSwipeOffset(0);
     setRest(null);
-  }, [safeIndex, activeUrl]);
-
-  useLayoutEffect(() => { fitRef.current(); }, [svg, activeUrl]);
+    fitRef.current();
+  }, [svg, safeIndex, activeUrl]);
   useEffect(() => {
     const onResize = () => {
       fitRef.current();
       setView(REST);
     };
     window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
+    const stage = stageRef.current;
+    const observer = stage && typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(() => fitRef.current())
+      : null;
+    observer?.observe(stage!);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      observer?.disconnect();
+    };
   }, []);
 
   const goPrev = useCallback(() => {

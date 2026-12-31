@@ -10,16 +10,11 @@ import pytest
 
 from canonical_authority_fixture import (
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
 )
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.testing.canary_harness import write_fixture_registry
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="canonical-handoff-mode-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def _invoke_loopx_module(module: str, argv: list[str]) -> tuple[int, str, str]:
@@ -104,6 +99,9 @@ def test_handoff_prepare_adopt_and_replay_keep_the_original_todo(canonical_mode)
         "--source-ref", "artifact:validation", family="handoff",
     )
     assert code == 0 and prepared["ok"] is True, prepared
+    code, source = cli("inspect", *args, "--session-id", "source-session", family="handoff")
+    assert code == 0 and source["note_state"] == "current" and source["can_adopt"] is False
+    assert "source session" in source["next_step"].lower()
     code, inspected = cli("inspect", *args, "--session-id", "target-session", family="handoff")
     assert code == 0 and inspected["can_adopt"] is True and inspected["todo_id"] == todo_id, inspected
     adoption = ["adopt", *args, "--session-id", "target-session", "--operation-id", "adopt-source",

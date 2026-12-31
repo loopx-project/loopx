@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import errno
+from functools import wraps
 import hashlib
+from importlib import import_module
 import json
 import math
 import re
@@ -11,37 +13,98 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from .control_plane.effect_runtime import effect_runtime_request_scope
-from .control_plane.goals.configure_goal_service import (
-    configure_goal_with_global_sync,
-)
-from .capabilities.multi_subagent import (
-    apply_codex_subagent_capacity,
-    plan_codex_subagent_capacity,
-    public_codex_host_capacity,
-)
-from .capabilities.periodic_report.workspace import (
-    DEFAULT_WORKSPACE_INDEX_LIMIT,
-    MAX_WORKSPACE_INDEX_LIMIT,
-    MAX_WORKSPACE_INDEX_OFFSET,
-    collect_periodic_report_workspace_index,
-    read_published_periodic_report_workspace_projection,
-)
-from .control_plane.status.ssh_host_catalog import (
-    SSH_HOST_CATALOG_PATH,
-    ssh_host_catalog_payload,
-)
-from .extensions.presentation import (
-    collect_active_extension_presentation_surfaces,
-    read_extension_projection,
-)
-from .extensions.runtime import default_extension_state_file
-from .feedback import append_human_reward, compact_reward, validate_goal_id
-from .history import load_registry
-from .materials import read_review_material
-from .paths import resolve_runtime_root
-from .release_manifest import release_runtime_identity
-from .status import collect_status
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "effect_runtime_request_scope": (
+        ".control_plane.effect_runtime",
+        "effect_runtime_request_scope",
+    ),
+    "configure_goal_with_global_sync": (
+        ".control_plane.goals.configure_goal_service",
+        "configure_goal_with_global_sync",
+    ),
+    "apply_codex_subagent_capacity": (
+        ".capabilities.multi_subagent",
+        "apply_codex_subagent_capacity",
+    ),
+    "plan_codex_subagent_capacity": (
+        ".capabilities.multi_subagent",
+        "plan_codex_subagent_capacity",
+    ),
+    "public_codex_host_capacity": (
+        ".capabilities.multi_subagent",
+        "public_codex_host_capacity",
+    ),
+    "DEFAULT_WORKSPACE_INDEX_LIMIT": (
+        ".capabilities.periodic_report.workspace",
+        "DEFAULT_WORKSPACE_INDEX_LIMIT",
+    ),
+    "MAX_WORKSPACE_INDEX_LIMIT": (
+        ".capabilities.periodic_report.workspace",
+        "MAX_WORKSPACE_INDEX_LIMIT",
+    ),
+    "MAX_WORKSPACE_INDEX_OFFSET": (
+        ".capabilities.periodic_report.workspace",
+        "MAX_WORKSPACE_INDEX_OFFSET",
+    ),
+    "collect_periodic_report_workspace_index": (
+        ".capabilities.periodic_report.workspace",
+        "collect_periodic_report_workspace_index",
+    ),
+    "read_published_periodic_report_workspace_projection": (
+        ".capabilities.periodic_report.workspace",
+        "read_published_periodic_report_workspace_projection",
+    ),
+    "SSH_HOST_CATALOG_PATH": (
+        ".control_plane.status.ssh_host_catalog",
+        "SSH_HOST_CATALOG_PATH",
+    ),
+    "ssh_host_catalog_payload": (
+        ".control_plane.status.ssh_host_catalog",
+        "ssh_host_catalog_payload",
+    ),
+    "collect_active_extension_presentation_surfaces": (
+        ".extensions.presentation",
+        "collect_active_extension_presentation_surfaces",
+    ),
+    "read_extension_projection": (
+        ".extensions.presentation",
+        "read_extension_projection",
+    ),
+    "default_extension_state_file": (
+        ".extensions.runtime",
+        "default_extension_state_file",
+    ),
+    "append_human_reward": (".feedback", "append_human_reward"),
+    "compact_reward": (".feedback", "compact_reward"),
+    "validate_goal_id": (".feedback", "validate_goal_id"),
+    "load_registry": (".history", "load_registry"),
+    "read_review_material": (".materials", "read_review_material"),
+    "resolve_runtime_root": (".paths", "resolve_runtime_root"),
+    "release_runtime_identity": (".release_manifest", "release_runtime_identity"),
+    "collect_status": (".status", "collect_status"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def _lazy_effect_runtime_request_scope(method: Any) -> Any:
+    @wraps(method)
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        with _resolve("effect_runtime_request_scope")():
+            return method(*args, **kwargs)
+
+    return wrapped
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 DEFAULT_STATUS_HOST = "127.0.0.1"
@@ -56,7 +119,7 @@ DEFAULT_EXTENSION_PRESENTATION_SURFACES_PATH = "/extension-presentation-surfaces
 DEFAULT_EXTENSION_PROJECTION_PATH = "/extension-projection"
 DEFAULT_PERIODIC_REPORT_INDEX_PATH = "/periodic-report-workspace"
 DEFAULT_PERIODIC_REPORT_PROJECTION_PATH = "/periodic-report-workspace-projection"
-DEFAULT_SSH_HOSTS_PATH = SSH_HOST_CATALOG_PATH
+DEFAULT_SSH_HOSTS_PATH = "/ssh-hosts"
 
 REWARD_REQUEST_FIELDS = {
     "goal_id",
@@ -313,7 +376,7 @@ class StatusHTTPServer(DisconnectSafeHTTPServer):
     verbose: bool
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        self.runtime_identity = release_runtime_identity()
+        self.runtime_identity = _resolve("release_runtime_identity")()
         super().__init__(*args, **kwargs)
 
 
@@ -361,14 +424,14 @@ class ExtensionPresentationRequestMixin:
             )
             return
         try:
-            registry = load_registry(self.server.registry_path)
-            runtime_root = resolve_runtime_root(
+            registry = _resolve("load_registry")(self.server.registry_path)
+            runtime_root = _resolve("resolve_runtime_root")(
                 registry,
                 getattr(self.server, "runtime_root_override", None),
                 registry_path=self.server.registry_path,
             )
-            envelope = read_extension_projection(
-                state_file=default_extension_state_file(runtime_root),
+            envelope = _resolve("read_extension_projection")(
+                state_file=_resolve("default_extension_state_file")(runtime_root),
                 extension_id=extension_id,
                 surface_id=surface_id,
                 extension_revision=extension_revision,
@@ -413,14 +476,14 @@ class ExtensionPresentationRequestMixin:
             )
             return
         try:
-            registry = load_registry(self.server.registry_path)
-            runtime_root = resolve_runtime_root(
+            registry = _resolve("load_registry")(self.server.registry_path)
+            runtime_root = _resolve("resolve_runtime_root")(
                 registry,
                 getattr(self.server, "runtime_root_override", None),
                 registry_path=self.server.registry_path,
             )
-            surfaces = collect_active_extension_presentation_surfaces(
-                state_file=default_extension_state_file(runtime_root),
+            surfaces = _resolve("collect_active_extension_presentation_surfaces")(
+                state_file=_resolve("default_extension_state_file")(runtime_root),
             )
         except Exception as exc:  # noqa: BLE001 - local UI needs the read failure.
             self._send_json(
@@ -454,7 +517,7 @@ class StatusSurfaceRequestMixin(ExtensionPresentationRequestMixin):
             raise ValueError(f"unknown reward field(s): {', '.join(unknown)}")
 
         goal_id = str(body.get("goal_id") or "").strip()
-        validate_goal_id(goal_id)
+        _resolve("validate_goal_id")(goal_id)
         decision = str(body.get("decision") or "").strip()
         reward_value = str(body.get("reward") or "").strip()
         reason_summary = str(body.get("reason_summary") or "").strip()
@@ -480,7 +543,7 @@ class StatusSurfaceRequestMixin(ExtensionPresentationRequestMixin):
         if not reason_summary:
             raise ValueError("reason_summary is required")
 
-        reward = compact_reward(
+        reward = _resolve("compact_reward")(
             recorded_at=str(body.get("recorded_at")).strip() if body.get("recorded_at") else None,
             decision=decision,
             reward=reward_value,
@@ -523,7 +586,7 @@ class StatusSurfaceRequestMixin(ExtensionPresentationRequestMixin):
 
     def _reward_dry_run_payload(self, body: dict[str, Any], *, append: bool = False) -> dict[str, Any]:
         goal_id, run_generated_at, reward = self._parse_reward_body(body, append=append)
-        return append_human_reward(
+        return _resolve("append_human_reward")(
             registry_path=self.server.registry_path,
             runtime_root_override=getattr(self.server, "runtime_root_override", None),
             goal_id=goal_id,
@@ -617,7 +680,7 @@ class StatusSurfaceRequestMixin(ExtensionPresentationRequestMixin):
                 )
                 return
             goal_id, run_generated_at, reward = self._parse_reward_body(body, append=True)
-            payload = append_human_reward(
+            payload = _resolve("append_human_reward")(
                 registry_path=self.server.registry_path,
                 runtime_root_override=getattr(self.server, "runtime_root_override", None),
                 goal_id=goal_id,
@@ -650,7 +713,7 @@ class StatusSurfaceRequestMixin(ExtensionPresentationRequestMixin):
         if unknown:
             raise ValueError(f"unknown configure-goal field(s): {', '.join(unknown)}")
         goal_id = str(body.get("goal_id") or "").strip()
-        validate_goal_id(goal_id)
+        _resolve("validate_goal_id")(goal_id)
         if not goal_id:
             raise ValueError("goal_id is required")
         allowed_domains = body.get("allowed_domains")
@@ -765,7 +828,7 @@ class StatusSurfaceRequestMixin(ExtensionPresentationRequestMixin):
 
     def _configure_goal_payload(self, body: dict[str, Any], *, apply: bool, execute: bool) -> dict[str, Any]:
         values = self._parse_configure_goal_body(body, apply=apply)
-        return configure_goal_with_global_sync(
+        return _resolve("configure_goal_with_global_sync")(
             registry_path=self.server.registry_path,
             goal_id=values["goal_id"],
             runtime_root_override=getattr(self.server, "runtime_root_override", None),
@@ -781,8 +844,8 @@ class StatusSurfaceRequestMixin(ExtensionPresentationRequestMixin):
             align_codex_subagent_capacity=values[
                 "align_codex_subagent_capacity"
             ],
-            codex_host_capacity_planner=plan_codex_subagent_capacity,
-            codex_host_capacity_applier=apply_codex_subagent_capacity,
+            codex_host_capacity_planner=_resolve("plan_codex_subagent_capacity"),
+            codex_host_capacity_applier=_resolve("apply_codex_subagent_capacity"),
             allowed_domains=values["allowed_domains"],
             clear_allowed_domains=values["clear_allowed_domains"],
             registered_agents=values["registered_agents"],
@@ -833,7 +896,7 @@ class StatusSurfaceRequestMixin(ExtensionPresentationRequestMixin):
             "goal_configuration_changed": payload.get(
                 "goal_configuration_changed"
             ),
-            "codex_host_capacity": public_codex_host_capacity(payload),
+            "codex_host_capacity": _resolve("public_codex_host_capacity")(payload),
             "heartbeat_prompt_migration": payload.get("heartbeat_prompt_migration"),
             "supervisor_prompt": payload.get("supervisor_prompt"),
             "global_sync": payload.get("global_sync"),
@@ -960,10 +1023,10 @@ class StatusSurfaceRequestMixin(ExtensionPresentationRequestMixin):
             )
             return
         try:
-            registry = load_registry(self.server.registry_path)
-            payload = read_review_material(
+            registry = _resolve("load_registry")(self.server.registry_path)
+            payload = _resolve("read_review_material")(
                 registry=registry,
-                runtime_root=resolve_runtime_root(
+                runtime_root=_resolve("resolve_runtime_root")(
                     registry,
                     getattr(self.server, "runtime_root_override", None),
                     registry_path=self.server.registry_path,
@@ -994,8 +1057,8 @@ class StatusSurfaceRequestMixin(ExtensionPresentationRequestMixin):
             )
             return
         try:
-            registry = load_registry(self.server.registry_path)
-            runtime_root = resolve_runtime_root(
+            registry = _resolve("load_registry")(self.server.registry_path)
+            runtime_root = _resolve("resolve_runtime_root")(
                 registry,
                 getattr(self.server, "runtime_root_override", None),
                 registry_path=self.server.registry_path,
@@ -1004,19 +1067,22 @@ class StatusSurfaceRequestMixin(ExtensionPresentationRequestMixin):
             limit_text = (query.get("limit") or [""])[0].strip()
             offset_text = (query.get("offset") or [""])[0].strip()
             window_requested = "limit" in query or "offset" in query
-            limit = DEFAULT_WORKSPACE_INDEX_LIMIT if not limit_text else int(limit_text)
+            default_limit = _resolve("DEFAULT_WORKSPACE_INDEX_LIMIT")
+            max_limit = _resolve("MAX_WORKSPACE_INDEX_LIMIT")
+            max_offset = _resolve("MAX_WORKSPACE_INDEX_OFFSET")
+            limit = default_limit if not limit_text else int(limit_text)
             offset = 0 if not offset_text else int(offset_text)
-            if limit < 0 or limit > MAX_WORKSPACE_INDEX_LIMIT:
+            if limit < 0 or limit > max_limit:
                 raise ValueError(
                     "periodic report index limit must be between 0 and "
-                    f"{MAX_WORKSPACE_INDEX_LIMIT}"
+                    f"{max_limit}"
                 )
-            if offset < 0 or offset > MAX_WORKSPACE_INDEX_OFFSET:
+            if offset < 0 or offset > max_offset:
                 raise ValueError(
                     "periodic report index offset must be between 0 and "
-                    f"{MAX_WORKSPACE_INDEX_OFFSET}"
+                    f"{max_offset}"
                 )
-            index = collect_periodic_report_workspace_index(
+            index = _resolve("collect_periodic_report_workspace_index")(
                 runtime_root=runtime_root,
                 goal_id=goal_id,
                 limit=limit,
@@ -1058,9 +1124,9 @@ class StatusSurfaceRequestMixin(ExtensionPresentationRequestMixin):
             )
             return
         try:
-            registry = load_registry(self.server.registry_path)
-            projection = read_published_periodic_report_workspace_projection(
-                runtime_root=resolve_runtime_root(
+            registry = _resolve("load_registry")(self.server.registry_path)
+            projection = _resolve("read_published_periodic_report_workspace_projection")(
+                runtime_root=_resolve("resolve_runtime_root")(
                     registry,
                     getattr(self.server, "runtime_root_override", None),
                     registry_path=self.server.registry_path,
@@ -1136,7 +1202,9 @@ class StatusRequestHandler(StatusSurfaceRequestMixin, BaseHTTPRequestHandler):
             )
             return
         self._send_json(
-            ssh_host_catalog_payload(getattr(self.server, "ssh_config_path", None))
+            _resolve("ssh_host_catalog_payload")(
+                getattr(self.server, "ssh_config_path", None)
+            )
         )
 
     def _local_dashboard_api_payload(self) -> dict[str, Any]:
@@ -1170,7 +1238,7 @@ class StatusRequestHandler(StatusSurfaceRequestMixin, BaseHTTPRequestHandler):
         # empty installation under load_registry's existing contract.
         reason = "registry_readable"
         try:
-            registry = load_registry(self.server.registry_path)
+            registry = _resolve("load_registry")(self.server.registry_path)
             if not isinstance(registry, dict):
                 reason = "registry_invalid"
         except (ValueError, UnicodeError):
@@ -1183,7 +1251,7 @@ class StatusRequestHandler(StatusSurfaceRequestMixin, BaseHTTPRequestHandler):
             "reason": reason,
         }
 
-    @effect_runtime_request_scope()
+    @_lazy_effect_runtime_request_scope
     def do_GET(self) -> None:
         parsed_url = urlparse(self.path)
         path = parsed_url.path
@@ -1278,7 +1346,7 @@ class StatusRequestHandler(StatusSurfaceRequestMixin, BaseHTTPRequestHandler):
             return
 
         try:
-            payload = collect_status(
+            payload = _resolve("collect_status")(
                 registry_path=self.server.registry_path,
                 runtime_root_override=self.server.runtime_root_override,
                 limit=self.server.limit,
@@ -1309,7 +1377,7 @@ class StatusRequestHandler(StatusSurfaceRequestMixin, BaseHTTPRequestHandler):
 
         self._send_json(payload)
 
-    @effect_runtime_request_scope()
+    @_lazy_effect_runtime_request_scope
     def do_POST(self) -> None:
         path = urlparse(self.path).path
         if path == self.server.reward_dry_run_path:

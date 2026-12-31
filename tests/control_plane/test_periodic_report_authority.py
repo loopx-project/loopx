@@ -6,7 +6,6 @@ import pytest
 
 from canonical_authority_fixture import (
     initialize_canonical_authority,
-    isolate_sqlite_runtime,
 )
 from loopx.capabilities.periodic_report.project_progress_snapshot import (
     build_project_progress_snapshot,
@@ -19,10 +18,10 @@ from loopx.control_plane.todos.active_state_todo_parser import parse_active_stat
 GOAL = "report-authority"
 STAGE = "2026-09-21T12:00:00Z"
 
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
 
 def workspace(tmp_path, monkeypatch, provider, *, empty=False, decision=False):
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     state = tmp_path / "state.md"
     text = (
         "# Report fixture\n\n## Agent Todo\n"

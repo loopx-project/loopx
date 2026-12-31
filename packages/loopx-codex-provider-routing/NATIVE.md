@@ -164,13 +164,36 @@ next input. The saved label stays the preference. The original identity is
 checked every time and is preferred again when available. A disabled,
 replaced or unverified account stops work. No desktop login change, API
 fallback, in-flight switch or automatic replay is authorized by this setting.
+From 0.15.13, if only the desktop subscription's quota is unknown, other
+approved subscriptions with fresh, verified availability remain usable.
+Unknown quota never triggers a switch. A login mismatch or an interrupted
+handoff still blocks the entire owner.
+From 0.15.15, desktop process contention does not block saved conversations
+with a verified identity and fresh allowance. When process ownership changes
+exhaust the desktop retry budget, the observer keeps checking allowances
+without retrying shutdown. A pending handoff still blocks admission.
+
+桌面进程被占用或发生变化时，已有会话可凭原身份和最新可用额度继续。
+进程变化耗尽桌面重试次数后，仍会刷新额度，不再自动尝试关闭客户端。
+交接尚未完成时仍暂停派单。
+
+From 0.15.16, an existing conversation waiting for the account lock can keep
+waiting during the same healthy allowance check. After acquiring the lock it
+rechecks the current policy, identity and allowance. New selections keep
+their original wait limit.
+
+已有会话等待账号锁时，如果同一次额度检查仍在正常进行，会继续等待。
+拿到锁后重新核对当前策略、身份和额度。新选择账号时的等待上限保持不变。
+
 Check the last accepted Turn before retrying. Stop continuation before
 rolling back to an older Chat host that cannot enforce pins.
 
 托管 Codex 会话默认固定使用选定订阅。可通过本机账号配置
 `managed_subscription_failover: true` 开启自动切换。仅当近期观测确认首选订阅
 额度耗尽且尚未重置时，下一轮才借用获准且余量最多的订阅。原绑定保持不变，
-恢复后优先使用原订阅。认证异常、账号替换或额度不明时停止。此选项不会切换
+恢复后优先使用原订阅。从 0.15.13 起，桌面订阅的额度暂时未知时，其他刚刚确认
+可用的获准订阅仍可使用。额度未知的订阅会暂停，不触发切换。登录身份不匹配或
+交接中断时，所有订阅仍须等待核验。此选项不会切换
 桌面登录、启用付费 API 或重放已执行的请求。设为 false 可恢复固定订阅。
 
 ## The user task

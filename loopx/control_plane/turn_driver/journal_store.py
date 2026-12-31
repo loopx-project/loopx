@@ -20,6 +20,7 @@ from ..coordination.shadow_management import (
     shadow_maintenance_lock_target,
 )
 from ..effect_runtime import (
+    CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
     EffectRuntimeConflict,
     EffectRuntimeRejected,
     effect_runtime_request_scope,
@@ -258,7 +259,9 @@ def _turn_journal_goal_route(path: Path) -> tuple[Path, str] | None:
 
 
 @contextmanager
-def turn_runtime_artifact_mutation(path: Path, *, source_admitted: bool = False) -> Iterator[None]:
+def turn_runtime_artifact_mutation(
+    path: Path, *, source_admitted: bool = False, guard_timeout_seconds: float | None = None,
+) -> Iterator[None]:
     route = _turn_journal_goal_route(path)
     if route is None:
         yield
@@ -266,6 +269,7 @@ def turn_runtime_artifact_mutation(path: Path, *, source_admitted: bool = False)
     runtime_root, goal_id = route
     guard = nullcontext() if source_admitted else exclusive_cross_runtime_file_lock(
         runtime_artifact_lock_target(runtime_root, goal_id), operation="turn_journal_runtime_artifact_guard",
+        timeout_seconds=guard_timeout_seconds,
     )
     with guard, exclusive_cross_runtime_file_lock(
         shadow_maintenance_lock_target(runtime_root, goal_id), operation="turn_journal_runtime_artifact_commit",
@@ -276,7 +280,12 @@ def turn_runtime_artifact_mutation(path: Path, *, source_admitted: bool = False)
 def write_turn_journal_checkpoint(
     path: Path, journal: Mapping[str, Any], *, source_admission: Mapping[str, Any] | None = None,
 ) -> None:
-    with effect_runtime_request_scope(), turn_runtime_artifact_mutation(path, source_admitted=source_admission is not None):
+    # A peer can hold the artifact guard throughout a canonical write. Wait
+    # before entering maintenance, while the only copy of a reply may be in hand.
+    with effect_runtime_request_scope(), turn_runtime_artifact_mutation(
+        path, source_admitted=source_admission is not None,
+        guard_timeout_seconds=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
+    ):
         write_turn_journal(
             str(path),
             journal,

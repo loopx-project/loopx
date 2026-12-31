@@ -40,7 +40,43 @@
     "d_when_default_off_max": 12.0,
     "b_when_dual_stack_or_ci_over_budget_max": 16.0,
     "c_when_kv_cache_or_control_tax_regression_max": 12.0,
-    "enforcement_rule": "Any battleline lacking reproducible paired public baseline evidence is capped at C <= 15/25; any capability shipped behind an opt-in or default-off flag (including unretired dual stacks) is capped at D <= 12/25; any battleline carrying unretired Python/TS dual-stack twins or exceeding two-tier VerifyTree CI budgets (>8m PR or >40m Nightly) is capped at B <= 16/25; any battleline exhibiting measured KV-cache prefix destruction, >5% control-plane tax, or unresolved wall-clock regression is capped at C <= 12/25; future rubrics enabling require_held_out_verify_tree_attestation or b_held_out_verify_tree_cap cap B <= 16/25 when a candidate lacks a valid passing held_out_verify_tree_attestation_v0 receipt matching its commit SHA (historical v0.1.3..v2.4.0 series remain untouched)."
+    "enforcement_rule": "Any battleline lacking reproducible paired public baseline evidence is capped at C <= 15/25 (from v2.5.0 and rolling_main_context onward, C > 15 requires a structured verifiable paired_evidence record rather than a bare boolean); any capability shipped behind an opt-in or default-off flag (including unretired dual stacks) is capped at D <= 12/25; any battleline carrying unretired Python/TS dual-stack twins or exceeding two-tier VerifyTree CI budgets (>8m PR or >40m Nightly) is capped at B <= 16/25; any battleline exhibiting measured KV-cache prefix destruction, >5% control-plane tax, or unresolved wall-clock regression is capped at C <= 12/25; future rubrics enabling require_held_out_verify_tree_attestation or b_held_out_verify_tree_cap cap B <= 16/25 when a candidate lacks a valid passing held_out_verify_tree_attestation_v0 receipt matching its commit SHA (historical v0.1.3..v2.4.0 series remain untouched)."
+  },
+  "minor_release_guardrails": {
+    "schema_version": "loopx_minor_release_guardrails_v0",
+    "effective_from_series": "2.5.0",
+    "target_scores": {
+      "a_scale_target": 60.0,
+      "b_scale_target": 70.0
+    },
+    "admission_floor": {
+      "a_scale_min": 59.0,
+      "b_scale_min": 68.0,
+      "b_domain_min_d1_to_d6": 65.0,
+      "b_domain_min_d7": 60.0
+    },
+    "engineering_benchmarks": {
+      "ci_window_valid_runs": 20,
+      "ci_pr_p90_minutes_admission_max": 12.0,
+      "ci_pr_p90_minutes_target": 8.0,
+      "ci_nightly_p90_minutes_admission_max": 50.0,
+      "ci_nightly_p90_minutes_target": 40.0,
+      "dual_stack_twins_admission_max": 20,
+      "dual_stack_twins_target": 0,
+      "control_tax_claim_requires_measured_complete_cost": true,
+      "require_module_debt_exception_remediation": true
+    },
+    "non_offsettable_guardrails": [
+      "zero_state_loss_and_duplicate_side_effects",
+      "zero_authority_bypass_and_cross_session_leak",
+      "zero_unresolved_p0_and_core_path_p1",
+      "upgrade_rollback_and_consecutive_upgrade_from_v245",
+      "differential_context_correction_auth_and_raw_recovery",
+      "real_multi_agent_steward_closure",
+      "independent_workbench_packaged_verification",
+      "same_commit_nine_qualifications_and_multi_surface_parity"
+    ],
+    "rule": "Effective from v2.5.0, Major/Minor formal release qualification requires candidate exact git_commit/git_tree, prior stable version, verifiable paired_evidence for any C > 15 claim, default score admission floors (60/70 target, 59/68 floor, D1-D6 core >= 65, D7 core >= 60; owner-approved admission_exception may waive only score floors with remediation_ref and expires_at_version), and all 8 non-offsettable safety/upgrade/multi-agent/packaged-workbench guardrails with zero unresolved P0/core-path P1 blockers. Patch releases inherit and re-validate their parent series."
   },
   "archived_rubrics": {
     "rubric_v0": {

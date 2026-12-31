@@ -14,7 +14,7 @@ import {
 
 export const TODO_AUTHORING_SCOPE_REQUEST_SCHEMA = "todo_authoring_scope_request_v0";
 export const TODO_AUTHORING_SCOPE_RESULT_SCHEMA = "todo_authoring_scope_result_v0";
-export const TODO_CONTRACT_DIAGNOSTICS_REQUEST_SCHEMA = "todo_contract_diagnostics_request_v0";
+const CONTRACT_TERMINAL = new Set(["done", "deferred", "completed", "closed", "archived"]);
 export const TODO_CONTRACT_DIAGNOSTICS_RESULT_SCHEMA = "todo_contract_diagnostics_result_v0";
 export const USER_TODO_TASK_CLASSES: ReadonlySet<string> = new Set(["user_action", "user_gate"]);
 export const AGENT_TODO_TASK_CLASSES: ReadonlySet<string> = new Set(["advancement_task", "continuous_monitor", "blocker"]);
@@ -203,24 +203,15 @@ function userTodoContractDiagnostic(row: JsonObject, registeredAgents: readonly 
 }
 
 /** Evaluate canonical read-model rows without reading Markdown or writing state. */
-export function evaluateTodoContractDiagnostics(value: unknown): JsonObject {
-  const request = requireJsonObject(value, "Todo contract diagnostics request");
-  if (request.schema_version !== TODO_CONTRACT_DIAGNOSTICS_REQUEST_SCHEMA) {
-    fail("Todo contract diagnostics schema mismatch");
-  }
-  if (!Array.isArray(request.todos)) fail("todos must be an array");
-  if (!Array.isArray(request.registered_agents)) fail("registered_agents must be an array");
-  if (!Array.isArray(request.terminal_statuses)) fail("terminal_statuses must be an array");
-  const agents = normalizeRegisteredTodoAgents(request.registered_agents);
-  const terminal = new Set(request.terminal_statuses.map(
-    entry => stripPythonWhitespace(String(entry)).toLowerCase()));
+export function evaluateTodoContractDiagnostics(todos: readonly JsonObject[], registeredAgents: unknown): JsonObject {
+  if (!Array.isArray(registeredAgents)) fail("registered_agents must be an array");
+  const agents = normalizeRegisteredTodoAgents(registeredAgents);
   const diagnostics: JsonObject[] = [];
   let checked = 0;
-  for (const raw of request.todos) {
-    const row = requireJsonObject(raw, "Todo contract row");
+  for (const row of todos) {
     const status = stripPythonWhitespace(String(row.status ?? "")).toLowerCase();
-    const codes = todoMetadataDiagnostics(row, status, terminal, agents);
-    if (row.role === "user" && !terminal.has(status)) {
+    const codes = todoMetadataDiagnostics(row, status, CONTRACT_TERMINAL, agents);
+    if (row.role === "user" && !CONTRACT_TERMINAL.has(status)) {
       checked += 1;
       const code = userTodoContractDiagnostic(row, agents);
       if (code) codes.push(code);

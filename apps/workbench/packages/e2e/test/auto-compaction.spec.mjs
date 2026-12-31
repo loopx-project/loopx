@@ -2,7 +2,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { startDaemon, openUi, api, launchBrowser, repoRoot } from '../harness.mjs';
+import { startDaemon, openConversationUi, api, launchBrowser, repoRoot } from '../harness.mjs';
 
 let daemon, browser;
 const shots = process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR;
@@ -24,7 +24,7 @@ test('native compaction renders in order and survives reload for five agents in 
       const page = await context.newPage();
       const errors = [];
       page.on('pageerror', error => errors.push(String(error)));
-      await openUi(page, daemon);
+      await openConversationUi(page, daemon);
       for (const agent of ['codex', 'traex', 'claude', 'pi', 'zcode']) {
         const title = `自动压缩 ${agent} ${mobile} ${colorScheme}`;
         const created = await api(daemon, '/api/threads', { method: 'POST', body: JSON.stringify({ agent, title, cwd: daemon.workdir }) });
@@ -62,7 +62,7 @@ test('stopping an unfinished compaction never reports success', async () => {
     const page = await context.newPage();
     const title = '压缩中停止';
     await api(daemon, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'codex', title, cwd: daemon.workdir }) });
-    await openUi(page, daemon);
+    await openConversationUi(page, daemon);
     await page.locator('.thread-title', { hasText: title }).click();
     await page.getByRole('textbox', { name: '消息', exact: true }).fill('auto-compact pending');
     await page.getByRole('button', { name: '发送', exact: true }).click();

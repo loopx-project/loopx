@@ -15,14 +15,17 @@
 
 [English](STATUS.md) 与本文互为语义镜像。
 
-## 已接受 (62)
+## 已接受 (65)
 
 | RFC | 头部状态 | 替代 / 关闭 | Ledger |
 | --- | --- | --- | --- |
+| [RFC：可执行建议队列与轨迹驱动自改进闭环（v0）](actionable-suggestions-and-rsi-loop-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC: Agent IM, LoopX, And OpenViking Collaboration v0](agent-im-openviking-collaboration-v0.md) | 已接受 | none | — |
 | [RFC：Agent Loop Effect Interpreter（v0）](agent-loop-effect-interpreter-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：Agent 会话执行模式（v0）](agent-session-execution-modes-v0.zh-CN.md) | 已接受 | 无 | — |
+| [RFC：LoopX 反熵增治理——通用 TypeScript SDLC Capability 与统一收敛路线（v0）](anti-entropy-governance-v0.zh-CN.md) | 已接受 | 无 | — |
 | [App 会话与可复用的异步工作投递](app-conversation-and-async-inbox-v0.zh-CN.md) | 已接受 | none | — |
+| [RFC：原子内核验证（v0）](atomic-kernel-verification-v0.zh-CN.md) | 已接受 | 无 | [1 条](ledger/atomic-kernel-verification-v0/) |
 | [RFC：自动执行准入（v0）](automatic-execution-admission-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC: Benchmark Study Upload and Dashboard Projection v0](benchmark-study-upload-dashboard-v0.md) | 已接受 | none | — |
 | [RFC：强能力 Agent 管家与语义工作交接（v0）](capable-manager-semantic-handoff-v0.zh-CN.md) | 已接受 | [个人事项持续跟进独立提案](personal-follow-through-v0.zh-CN.md) | [2 条](ledger/capable-manager-semantic-handoff-v0/) |
@@ -36,6 +39,7 @@
 | [RFC: Goal Channel 协作模型 v0](goal-channel-collaboration-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：Goal 契约演化与有界工作上下文（v0）](goal-contract-evolution-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：Goal Direction Baseline（目标方向基线）v0](goal-direction-baseline-v0.zh-CN.md) | 已接受 | 无 | — |
+| [RFC：以 Goal 决定每轮交付范围，贯通 Vision、Replan、验收树与行为验证（v0）](goal-frontier-evidence-and-vision-v0.zh-CN.md) | 已接受 | 无 | — |
 | [后续设计：重启与实例替换中的 Goal 连续性](goal-immutability-coherence-defense-v0.zh-CN.md) | 已接受 | none | — |
 | [Goal 实例身份与孤儿状态恢复（v0）](goal-instance-identity-and-orphan-recovery-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：面向目标的多 Agent 自主协同协议（v0）](goal-oriented-multi-agent-coordination-v0.zh-CN.md) | 已接受 | 无 | — |
@@ -46,7 +50,6 @@
 | [DSH / Pi：L1 观察与 Managed Runtime 选型](harness-selection-dsh-pi-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：长程 Agent 分层步幅控制 v0](hierarchical-agent-stride-control-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC: 参考 billion-context 的可回读历史工作集与上下文策略插件化（v0）](history-working-set-context-policy-v0.zh-CN.md) | 已接受 | 无 | — |
-| [RFC：人工注意力反馈的离线评测 v0](human-attention-feedback-evaluation-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：Human Attention Wishlist v0](human-attention-wishlist-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：用户确认的垂域操作（v0）](human-confirmed-domain-operations-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：智能化审阅与动态展示面 v0](intelligent-review-presentation-surfaces-v0.zh-CN.md) | 已接受 | 无 | — |
@@ -58,7 +61,7 @@
 | [Manager runtime profile v0 / 管家运行模式 v0](manager-runtime-profile-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：按实测花费准入（v0）](measured-spend-admission-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：机制收敛与经验复用闭环（v0）](mechanism-convergence-and-learning-loop-v0.zh-CN.md) | 已接受 | 无 | — |
-| [RFC：Monorepo 发行拆分与小内核运行时装配（v0）](monorepo-distribution-split-v0.zh-CN.md) | 已接受 | 无 | [1 条](ledger/monorepo-distribution-split-v0/) |
+| [RFC：Monorepo 发行拆分与小内核运行时装配（v0）](monorepo-distribution-split-v0.zh-CN.md) | 已接受 | 无 | [3 条](ledger/monorepo-distribution-split-v0/) |
 | [RFC：Obelisk Session Evidence Provider v0](obelisk-session-evidence-provider-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：Open Stitch Loop × A2UI Goal 展示面 v0](open-stitch-loop-a2ui-goal-surfaces-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：Agent 判断与可选独立评估——以 Jev 为候选方案（v0）](optional-semantic-assistance-jev-v0.zh-CN.md) | 已接受 | 无 | — |
@@ -89,8 +92,9 @@
 | [RFC：个人事项持续跟进（v0）](personal-follow-through-v0.zh-CN.md) | 已被替代 | 无; superseded by [Capable Agent Manager and Semantic Work Handoff](capable-manager-semantic-handoff-v0.md) | [1 条](ledger/personal-follow-through-v0/) |
 | [RFC：面向单一工作台收敛的 L0 会话与额度底座（v0）](session-and-quota-fabric-v0.zh-CN.md) | 已被替代 | 无; superseded by [Issue #9852](https://github.com/loopx-project/loopx/issues/9852) — P0-1 Single-Workbench Convergence | — |
 
-## 已退役（Retired 或 Rejected） (1)
+## 已退役（Retired 或 Rejected） (2)
 
 | RFC | 头部状态 | 替代 / 关闭 | Ledger |
 | --- | --- | --- | --- |
+| [RFC：人工注意力反馈的离线评测 v0](human-attention-feedback-evaluation-v0.zh-CN.md) | 已退役 | 无 | — |
 | [RFC：上下文压缩时的稀疏工作记忆（v0）](sparse-compaction-working-memory-v0.zh-CN.md) | 已退役 | 无 | [2 条](ledger/sparse-compaction-working-memory-v0/) |

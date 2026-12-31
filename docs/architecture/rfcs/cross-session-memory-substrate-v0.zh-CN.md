@@ -176,6 +176,12 @@ node --experimental-strip-types --test tests/control_plane_ts/todo_continuation.
 - 带租约 adopt 记录绑定 Agent、session、note、revision 和执行证明的 receipt，
   不申请、续期或转移租约。返回 `adoption.changed=false`；无租约路径保留 `claim`。
   当前权限必须重新读回，历史回执不能越过过期/释放的租约、换主、任务变化或验收 hold。
+- 租约绑定工作树时，当前负责人提供有效执行证明后，inspect 和 adopt 都返回
+  `availability.workspace_matches`，inspect 的 `preview` 也带有同名字段。
+  false 表示工作树不同或无法核实，字段缺失表示未比较。在另一工作树中，文件仍可能
+  可读，`can_adopt` 仍可为 true，也能收到上下文回执。此时 inspect 提示
+  `resolve_execution`。转交任务保留原工作树绑定。请在原工作树继续，或先结束原执行，
+  再到新工作树认领。执行入口仍会核对当前租约。
 - prepare/adopt 将当前 canonical Todo 投递至既有 Markdown 投影。显示失败保留
   已提交结果，返回 `projection_delivery=pending`、`retry_business_mutation=false`。
   修复本地显示输入后可重试同一操作，或运行 `todo project-markdown`；inspect 不写投影。

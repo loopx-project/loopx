@@ -541,7 +541,13 @@ def test_legacy_launcher_rebuilds_old_daemon_once(workbench_tmp_path):
     (app / "scripts").mkdir(parents=True)
     shutil.copy(APP / "scripts/workbench.sh", app / "scripts")
     shutil.copy(APP / "package.json", app)
-    shutil.copytree(APP / "packages/daemon/src", daemon / "src")
+    # Keep shared TypeScript imports at their repository-relative paths.
+    for source in ("packages/loopx-lark/src", "loopx/control_plane"):
+        shared = root / "checkout" / source
+        shared.parent.mkdir(parents=True)
+        shared.symlink_to(ROOT / source, target_is_directory=True)
+    for directory in ("src", "scripts"):
+        shutil.copytree(APP / "packages/daemon" / directory, daemon / directory)
     for name in ("package.json", "tsconfig.json"):
         shutil.copy(APP / "packages/daemon" / name, daemon)
     (app / "node_modules").symlink_to(APP / "node_modules", target_is_directory=True)

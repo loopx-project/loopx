@@ -8,11 +8,10 @@ import {mkdtemp, mkdir, rm, writeFile} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {fileURLToPath} from "node:url";
 import {resolve} from "node:path";
-import {resolveTestPython} from "../../scripts/test-python.mjs";
+import {testPythonCommand, testPythonScript} from "../../scripts/test-python.mjs";
 import {launchBrowser, loadPlaywright, waitForHttp} from "../dashboard-browser-smoke-support.mjs";
 
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
-const python = resolveTestPython();
 const root = await mkdtemp(resolve(tmpdir(), "loopx-outcome-recovery-"));
 const environment = {...process.env, LOOPX_USAGE_PING: "0", TMPDIR: root, TEMP: root, TMP: root};
 const output = resolve(repoRoot, "output/playwright/goal-outcome-recovery");
@@ -20,8 +19,9 @@ const reservation = createServer();
 await new Promise(accept => reservation.listen(0, "127.0.0.1", accept));
 const port = reservation.address().port;
 await new Promise(accept => reservation.close(accept));
-const child = spawn(python, ["-u", "examples/personal-workspace-browser/goal-outcome-backend.py", root, String(port), "--without-check-plan", "--overview-readability",
-  ...(process.env.LOOPX_GOAL_OUTCOME_ASSETS ? ["--assets-dir", process.env.LOOPX_GOAL_OUTCOME_ASSETS] : [])],
+const backendPlan = testPythonScript("examples/personal-workspace-browser/goal-outcome-backend.py", [root, String(port), "--without-check-plan", "--overview-readability",
+  ...(process.env.LOOPX_GOAL_OUTCOME_ASSETS ? ["--assets-dir", process.env.LOOPX_GOAL_OUTCOME_ASSETS] : [])], {repoRoot, env: environment});
+const child = spawn(backendPlan.command, backendPlan.args,
   {cwd: repoRoot, env: environment, stdio: ["ignore", "pipe", "pipe"]});
 let diagnostic = "", browser, page, releaseDelivery;
 child.stderr.on("data", chunk => diagnostic = (diagnostic + chunk).slice(-4000));
@@ -34,7 +34,8 @@ try {
     child.once("exit", () => {clearTimeout(timer); reject(Error(`Outcome fixture exited: ${diagnostic}`));});
     lines.once("line", line => {clearTimeout(timer); accept(JSON.parse(line));});
   });
-  const cli = (...args) => JSON.parse(execFileSync(python, ["-m", "loopx.cli", "--format", "json",
+  const cliPlan = testPythonCommand("from loopx.entrypoint import main; main()", {repoRoot, env: environment});
+  const cli = (...args) => JSON.parse(execFileSync(cliPlan.command, [...cliPlan.args, "--format", "json",
     "--registry", authority.registry, "--runtime-root", authority.runtime, "goal-acceptance", ...args,
     "--goal-id", "product-launch"], {cwd: repoRoot, env: environment, encoding: "utf8"}));
   const outcomeId = "handoff-guide";
@@ -386,7 +387,8 @@ try {
   await page?.close(); await browser?.close();
   lines.close(); child.kill("SIGTERM");
   await new Promise(accept => {if (child.exitCode !== null) accept(); else child.once("exit", accept);});
-  execFileSync(python, ["-c", "from loopx.control_plane.effect_runtime import restart_effect_runtime; restart_effect_runtime(wait_for_exit=True)"],
+  const cleanupPlan = testPythonCommand("from loopx.control_plane.effect_runtime import restart_effect_runtime; restart_effect_runtime(wait_for_exit=True)", {repoRoot, env: environment});
+  execFileSync(cleanupPlan.command, cleanupPlan.args,
     {cwd: repoRoot, env: environment, timeout: 15000, stdio: "pipe"});
   await rm(root, {recursive: true, force: true});
 }

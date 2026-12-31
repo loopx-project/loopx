@@ -1,5 +1,6 @@
 /** Durable WAL/transaction commit engine and public entrypoint for quota monitor-poll. */
-import { access, readFile, rm } from "node:fs/promises";
+import { createHash, type Hash } from "node:crypto";
+import { access, open, readFile, rm } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
@@ -113,9 +114,24 @@ const transactionPath = (runsDir: string, effectId: string): string =>
 
 const committedReceiptStagePath = (receiptPath: string): string => `${receiptPath}.committed`;
 
+const INDEX_STREAM_CHUNK_BYTES = 256 * 1024;
+
 export async function quotaMonitorPollIndexDigest(indexPath: string): Promise<string | null> {
-  const content = await readOptionalBytes(indexPath);
-  return content === null ? null : sha256(content);
+  let handle;
+  try { handle = await open(indexPath, "r"); }
+  catch (error) { if (isNodeErrorCode(error, "ENOENT")) return null; throw error; }
+  const hasher = createHash("sha256");
+  const buffer = Buffer.allocUnsafe(INDEX_STREAM_CHUNK_BYTES);
+  try {
+    while (true) {
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      hasher.update(buffer.subarray(0, bytesRead));
+    }
+  } finally {
+    await handle.close();
+  }
+  return `sha256:${hasher.digest("hex")}`;
 }
 
 function indexRecords(content: string | null): JsonObject[] {
@@ -131,20 +147,181 @@ function indexRecords(content: string | null): JsonObject[] {
   return records;
 }
 
-function matchingIndexRecord(records: readonly JsonObject[], effectId: string): JsonObject | null {
-  for (const record of [...records].reverse()) {
-    if (jsonObject(record.quota_monitor_poll_commit)?.effect_id === effectId) return record;
-  }
-  return null;
+interface MonitorIndexScanOptions {
+  effectId: string;
+  prefixCheckBytes?: number;
+  deferParseError?: boolean;
 }
 
-function pendingIndexHistoryIntact(pending: PendingMonitorReceipt, current: Buffer | null): boolean {
+interface MonitorIndexScanResult {
+  exists: boolean;
+  byteLength: number;
+  endsWithNewline: boolean;
+  indexDigest: string | null;
+  prefixDigestAtCheckBytes: string | null;
+  hasher: Hash | null;
+  matchedRecord: JsonObject | null;
+  parseError: unknown;
+}
+
+async function scanMonitorIndex(
+  indexPath: string,
+  options: MonitorIndexScanOptions,
+): Promise<MonitorIndexScanResult> {
+  let handle;
+  try { handle = await open(indexPath, "r"); }
+  catch (error) {
+    if (isNodeErrorCode(error, "ENOENT")) {
+      return {
+        exists: false,
+        byteLength: 0,
+        endsWithNewline: false,
+        indexDigest: null,
+        prefixDigestAtCheckBytes: null,
+        hasher: null,
+        matchedRecord: null,
+        parseError: null,
+      };
+    }
+    throw error;
+  }
+  const checkBytes = options.prefixCheckBytes;
+  const hasher = createHash("sha256");
+  const chunkBuf = Buffer.allocUnsafe(INDEX_STREAM_CHUNK_BYTES);
+  let matchedRecord: JsonObject | null = null;
+  let byteLength = 0;
+  let lastByte = -1;
+  let lineNumber = 0;
+  let prefixDigestAtCheckBytes: string | null =
+    checkBytes === 0 ? `sha256:${hasher.copy().digest("hex")}` : null;
+  let pending: Buffer[] = [];
+  let parseError: unknown = null;
+
+  const processLine = (lineBuf: Buffer): void => {
+    if (parseError !== null) return;
+    lineNumber += 1;
+    const trimmedBuf =
+      lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0d
+        ? lineBuf.subarray(0, lineBuf.length - 1)
+        : lineBuf;
+    if (trimmedBuf.length === 0) return;
+    const lineText = trimmedBuf.toString("utf8");
+    if (!lineText.trim()) return;
+    let value: unknown;
+    try { value = JSON.parse(lineText); }
+    catch {
+      const error = new EffectRuntimeRequestError(`quota run index line ${lineNumber} is malformed`, "malformed_run_index");
+      if (options.deferParseError) {
+        parseError = error;
+        return;
+      }
+      throw error;
+    }
+    let record: JsonObject;
+    try { record = requiredObject(value, `quota run index line ${lineNumber}`); }
+    catch (error) {
+      if (options.deferParseError) {
+        parseError = error;
+        return;
+      }
+      throw error;
+    }
+    if (jsonObject(record.quota_monitor_poll_commit)?.effect_id === options.effectId) {
+      matchedRecord = record;
+    }
+  };
+
+  try {
+    while (true) {
+      const { bytesRead } = await handle.read(chunkBuf, 0, chunkBuf.length, null);
+      if (bytesRead === 0) break;
+      const slice = chunkBuf.subarray(0, bytesRead);
+      const chunkStart = byteLength;
+      byteLength += bytesRead;
+      lastByte = slice[bytesRead - 1] ?? lastByte;
+      if (
+        checkBytes !== undefined &&
+        checkBytes > 0 &&
+        chunkStart < checkBytes &&
+        byteLength >= checkBytes
+      ) {
+        const split = checkBytes - chunkStart;
+        hasher.update(slice.subarray(0, split));
+        prefixDigestAtCheckBytes = `sha256:${hasher.copy().digest("hex")}`;
+        if (split < bytesRead) hasher.update(slice.subarray(split));
+      } else {
+        hasher.update(slice);
+      }
+      if (parseError !== null) {
+        pending = [];
+        continue;
+      }
+      let cursor = 0;
+      while (cursor < bytesRead) {
+        const nl = slice.indexOf(0x0a, cursor);
+        if (nl === -1) {
+          pending.push(Buffer.from(slice.subarray(cursor)));
+          break;
+        }
+        const segment = slice.subarray(cursor, nl);
+        if (pending.length === 0) {
+          processLine(segment);
+        } else {
+          if (segment.length > 0) pending.push(Buffer.from(segment));
+          processLine(Buffer.concat(pending));
+          pending = [];
+        }
+        if (parseError !== null) {
+          pending = [];
+          break;
+        }
+        cursor = nl + 1;
+      }
+    }
+    if (parseError === null && pending.length > 0) {
+      processLine(pending.length === 1 ? pending[0]! : Buffer.concat(pending));
+      pending = [];
+    }
+  } finally {
+    await handle.close();
+  }
+  return {
+    exists: true,
+    byteLength,
+    endsWithNewline: lastByte === 0x0a,
+    indexDigest: `sha256:${hasher.copy().digest("hex")}`,
+    prefixDigestAtCheckBytes,
+    hasher,
+    matchedRecord,
+    parseError,
+  };
+}
+
+interface FreshMonitorAppendState {
+  byteLength: number;
+  endsWithNewline: boolean;
+  hasher: Hash | null;
+}
+
+function appendedMonitorIndexDigest(
+  state: FreshMonitorAppendState,
+  indexRecord: JsonObject,
+): string {
+  const hasher = state.hasher ? state.hasher.copy() : createHash("sha256");
+  if (state.byteLength > 0 && !state.endsWithNewline) {
+    hasher.update("\n", "utf8");
+  }
+  hasher.update(`${JSON.stringify(indexRecord)}\n`, "utf8");
+  return `sha256:${hasher.digest("hex")}`;
+}
+
+function pendingIndexHistoryIntact(pending: PendingMonitorReceipt, scan: MonitorIndexScanResult): boolean {
   const expectedBytes = pending.expected_index_bytes;
-  if (!Number.isSafeInteger(expectedBytes) || expectedBytes < 0 || (current?.length ?? 0) < expectedBytes) {
+  if (!Number.isSafeInteger(expectedBytes) || expectedBytes < 0 || scan.byteLength < expectedBytes) {
     return false;
   }
   if (pending.expected_index_digest === null) return expectedBytes === 0;
-  return sha256((current ?? Buffer.alloc(0)).subarray(0, expectedBytes)) === pending.expected_index_digest;
+  return scan.exists && scan.prefixDigestAtCheckBytes === pending.expected_index_digest;
 }
 
 async function readReceipt(path: string, runsDir: string): Promise<MonitorReceipt | null> {
@@ -281,14 +458,21 @@ async function ensureIndexArtifact(
   receipt: DurableMonitorReceipt,
   contentRepaired: boolean,
   runsDir: string,
-): Promise<boolean> {
+  freshAppend?: FreshMonitorAppendState,
+): Promise<{ repaired: boolean; indexDigest: string | null }> {
+  if (freshAppend !== undefined) {
+    await appendJsonLine(receipt.index_path, receipt.index_record);
+    return {
+      repaired: true,
+      indexDigest: appendedMonitorIndexDigest(freshAppend, receipt.index_record),
+    };
+  }
   let repaired = contentRepaired;
-  const bytes = await readOptionalBytes(receipt.index_path);
-  let content = bytes?.toString("utf8") ?? null;
-  let records: JsonObject[];
+  let scan: MonitorIndexScanResult;
   try {
-    records = indexRecords(content);
+    scan = await scanMonitorIndex(receipt.index_path, { effectId: receipt.effect_id });
   } catch (error) {
+    const bytes = await readOptionalBytes(receipt.index_path);
     const recovered = bytes
       ? repairedTruncatedTail(bytes, {
         ...receipt,
@@ -297,11 +481,10 @@ async function ensureIndexArtifact(
       : null;
     if (recovered === null) throw error;
     await atomicWriteText(receipt.index_path, recovered);
-    content = recovered;
-    records = indexRecords(content);
+    scan = await scanMonitorIndex(receipt.index_path, { effectId: receipt.effect_id });
     repaired = true;
   }
-  const match = matchingIndexRecord(records, receipt.effect_id);
+  const match = scan.matchedRecord;
   if (match) {
     const metadata = requiredObject(match.quota_monitor_poll_commit, "index quota_monitor_poll_commit");
     if (metadata.request_digest !== receipt.request_digest) {
@@ -311,24 +494,22 @@ async function ensureIndexArtifact(
     if (pythonJson(aligned) !== pythonJson(receipt.index_record)) {
       throw new EffectRuntimeRequestError("quota monitor-poll index record conflicts with its transaction receipt", "artifact_conflict");
     }
-  } else {
-    const currentBytes = bytes ?? Buffer.alloc(0);
-    const currentDigest = bytes === null ? null : sha256(bytes);
-    if (currentBytes.length !== receipt.expected_index_bytes || currentDigest !== receipt.expected_index_digest) {
-      throw new EffectRuntimeRequestError("quota monitor-poll index history conflicts with its transaction receipt", "artifact_conflict");
-    }
-    const prefix = content ?? "";
-    if (prefix && !prefix.endsWith("\n")) {
-      await atomicWriteText(receipt.index_path, `${prefix}\n${JSON.stringify(receipt.index_record)}\n`);
-    } else {
-      await appendJsonLine(receipt.index_path, receipt.index_record);
-    }
-    repaired = true;
+    return { repaired, indexDigest: scan.indexDigest };
   }
-  return repaired;
+  if (scan.byteLength !== receipt.expected_index_bytes || scan.indexDigest !== receipt.expected_index_digest) {
+    throw new EffectRuntimeRequestError("quota monitor-poll index history conflicts with its transaction receipt", "artifact_conflict");
+  }
+  await appendJsonLine(receipt.index_path, receipt.index_record);
+  return {
+    repaired: true,
+    indexDigest: appendedMonitorIndexDigest(scan, receipt.index_record),
+  };
 }
 
-async function ensureArtifacts(receipt: DurableMonitorReceipt, runsDir: string): Promise<boolean> {
+async function ensureArtifacts(
+  receipt: DurableMonitorReceipt,
+  runsDir: string,
+): Promise<{ repaired: boolean; indexDigest: string | null }> {
   return await ensureIndexArtifact(receipt, await ensureContentArtifacts(receipt), runsDir);
 }
 
@@ -366,7 +547,7 @@ async function replayDurableReceipt(
   receipt: DurableMonitorReceipt,
   runsDir: string,
 ): Promise<QuotaMonitorPollCommitResult> {
-  const repaired = await ensureArtifacts(receipt, runsDir);
+  const { repaired, indexDigest } = await ensureArtifacts(receipt, runsDir);
   if (receipt.status === "prepared") await rm(committedReceiptStagePath(receiptPath), { force: true });
   const replayPayload: JsonObject = {
     ...receipt.payload,
@@ -381,7 +562,7 @@ async function replayDurableReceipt(
   await projectAuxiliaryContinuation(request, replayPayload);
   return monitorResult(
     request, fingerprint, repaired ? "repaired" : "replayed", receipt.record, replayPayload,
-    String(replayPayload.reason), await quotaMonitorPollIndexDigest(receipt.index_path), null, receipt.index_record,
+    String(replayPayload.reason), indexDigest, null, receipt.index_record,
   );
 }
 
@@ -467,8 +648,11 @@ async function evaluateQuotaMonitorPollRequest(
         throw new EffectRuntimeRequestError("provider rejection recovery requires an exact pending Monitor receipt");
       }
       validateNoEffect(request.provider_receipt, providerPlanObject(existing.provider_plan));
-      const bytes = await readOptionalBytes(indexPath);
-      if (!pendingIndexHistoryIntact(existing, bytes) || matchingIndexRecord(indexRecords(bytes?.toString("utf8") ?? null), request.effect_id)) {
+      const scan = await scanMonitorIndex(indexPath, {
+        effectId: request.effect_id,
+        prefixCheckBytes: existing.expected_index_bytes,
+      });
+      if (!pendingIndexHistoryIntact(existing, scan) || scan.matchedRecord !== null) {
         throw new EffectRuntimeRequestError("cannot abort Monitor effect with conflicting index history");
       }
       // Remove only this proven uncommitted reservation under the effect lock.
@@ -508,12 +692,19 @@ async function evaluateQuotaMonitorPollRequest(
       throw error;
     }
 
-    const indexBytes = await readOptionalBytes(indexPath);
-    const currentDigest = indexBytes ? sha256(indexBytes) : null;
+    const scan = await scanMonitorIndex(indexPath, {
+      effectId: request.effect_id,
+      prefixCheckBytes: existing?.status === "provider_pending" ? existing.expected_index_bytes : undefined,
+      deferParseError: !existing,
+    });
+    const currentDigest = scan.indexDigest;
     if (!existing && request.expected_index_digest !== currentDigest) {
       return conflictResult(request, fingerprint, "quota run index compare-and-swap precondition failed", currentDigest, "index_digest_conflict");
     }
-    if (matchingIndexRecord(indexRecords(indexBytes?.toString("utf8") ?? null), request.effect_id)) {
+    if (scan.parseError !== null) {
+      throw scan.parseError;
+    }
+    if (scan.matchedRecord !== null) {
       const reason = existing?.status === "provider_pending"
         ? "quota monitor-poll effect identity exists while its provider receipt is pending"
         : "quota monitor-poll effect identity exists without a transaction receipt";
@@ -521,7 +712,7 @@ async function evaluateQuotaMonitorPollRequest(
     }
 
     if (request.phase === "preflight") {
-      if (existing && !pendingIndexHistoryIntact(existing, indexBytes)) {
+      if (existing && !pendingIndexHistoryIntact(existing, scan)) {
         return conflictResult(request, fingerprint, "quota run index changed after monitor Todo provider preflight", currentDigest, "index_digest_conflict");
       }
       const plan = verifiedProviderPlan(existing, request);
@@ -533,7 +724,7 @@ async function evaluateQuotaMonitorPollRequest(
           status: "provider_pending",
           index_path: indexPath,
           expected_index_digest: currentDigest,
-          expected_index_bytes: indexBytes?.length ?? 0,
+          expected_index_bytes: scan.byteLength,
           provider_plan: plan,
           admitted_decision: request.decision,
           ...(quotaGoalRef(request.owner) === null ? {} : { goal_ref: quotaGoalRef(request.owner) }),
@@ -548,7 +739,7 @@ async function evaluateQuotaMonitorPollRequest(
 
     let effectiveRequest = admittedRequest;
     const expectedDigest = currentDigest;
-    const expectedBytes = indexBytes?.length ?? 0;
+    const expectedBytes = scan.byteLength;
     if (providerNeeded) {
       if (!existing || existing.status !== "provider_pending") {
         throw new EffectRuntimeRequestError("quota monitor-poll Todo commit requires a durable provider preflight");
@@ -557,7 +748,7 @@ async function evaluateQuotaMonitorPollRequest(
         throw new EffectRuntimeRequestError("quota monitor-poll Todo commit requires a provider receipt");
       }
       const plan = verifiedProviderPlan(existing, request);
-      if (!pendingIndexHistoryIntact(existing, indexBytes)) {
+      if (!pendingIndexHistoryIntact(existing, scan)) {
         return conflictResult(request, fingerprint, "quota run index changed after monitor Todo provider preflight", currentDigest, "index_digest_conflict");
       }
       effectiveRequest = requestWithProvider(admittedRequest, plan, validatedProviderReceipt(request.provider_receipt, plan));
@@ -591,11 +782,11 @@ async function evaluateQuotaMonitorPollRequest(
     // authority; the public index remains the commit proof. Keeping the WAL in
     // that state avoids a second full-receipt fsync without ever publishing a
     // committed receipt before the index append succeeds.
-    await ensureIndexArtifact(prepared, contentRepaired, runsDir);
+    const ensured = await ensureIndexArtifact(prepared, contentRepaired, runsDir, scan);
     return monitorResult(
       effectiveRequest, fingerprint, "written", record, payload,
       "quota monitor-poll transaction committed by TypeScript",
-      await quotaMonitorPollIndexDigest(indexPath), null, indexRecord,
+      ensured.indexDigest, null, indexRecord,
     );
   };
   return indexLockHeld ? await commit() : await withFileMutationLock(indexPath, commit);

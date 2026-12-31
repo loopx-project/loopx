@@ -20,6 +20,7 @@ from ..coordination.local_authority import (
     LocalCoordinationAuthorityUnavailable,
     ambiguous_todo_write,
     claim_worktree_candidate,
+    read_canonical_todo,
     read_canonical_todos_if_promoted,
     require_canonical_authority,
     raise_canonical_write_failure,
@@ -235,15 +236,6 @@ def route_terminal_call(command: str, call: Mapping[str, Any]) -> dict[str, Any]
     return result
 
 
-def _todo_by_id(
-    todos: Iterable[Mapping[str, Any]], todo_id: str
-) -> dict[str, Any] | None:
-    return next(
-        (dict(todo) for todo in todos if str(todo.get("todo_id") or "") == todo_id),
-        None,
-    )
-
-
 def _projection_payload(value: Any) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise LocalCoordinationAuthorityUnavailable(
@@ -430,9 +422,9 @@ def terminal_canonical_todo_if_promoted(
     state_file: Path | None = None,
 ) -> dict[str, Any] | None:
     try:
-        canonical = read_canonical_todos_if_promoted(
-            runtime_root=runtime_root, goal_id=goal_id
-        )
+        target = read_canonical_todo(
+            runtime_root=runtime_root, goal_id=goal_id, todo_id=todo_id,
+        ) or {}
     except LocalCoordinationAuthorityUnavailable as exc:
         payload = dict(exc.payload)
         if exc.code == "local_authority_todo_list_unavailable" and payload.get(
@@ -451,11 +443,8 @@ def terminal_canonical_todo_if_promoted(
         raise LocalCoordinationAuthorityUnavailable(
             str(exc), code=exc.code, payload=payload
         ) from exc
-    if canonical is None:
-        return None
     # The canonical transaction owns missing/role/archive lifecycle decisions.
     # Keep only the optional local validation facts needed by the host adapter.
-    target = _todo_by_id(canonical["todos"], todo_id) or {}
     result_descriptor = None
     if completion_result_file is not None:
         try:

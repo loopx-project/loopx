@@ -17,7 +17,6 @@ from typing import Any
 import pytest
 from canonical_authority_fixture import (
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
     read_fixture_todos,
 )
 
@@ -26,11 +25,7 @@ from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.control_plane.todos.contract import format_todo_metadata_line
 from loopx.todos import list_goal_todos, update_goal_todo
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="native-todo-planning-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def source_fixture(tmp_path: Path) -> tuple[Path, Path]:

@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 from importlib import import_module
+import logging
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Protocol
 
 from ...control_plane.content_digest import BARE_SHA256_PATTERN
+from ...hosts.errors import CodexChatAgentError
 
 if TYPE_CHECKING:
-    from ...chat.agent import CodexChatAgentError, CodexChatAgentSession
+    from ...chat.agent import CodexChatAgentSession
 
 
 class ModelSubscription(Protocol):
@@ -50,8 +52,6 @@ def available_slots(controller: Any) -> list[str]:
 
 
 def resolve(runtime: Path, home: Path, slot: object, *, expected: str | None = None) -> ModelSubscription:
-    from ...hosts.errors import CodexChatAgentError
-
     if not valid_slot(slot):
         raise ValueError("Select an approved native subscription.")
     try:
@@ -75,8 +75,6 @@ def resolve_saved(runtime: Path, home: Path, session: Mapping[str, Any]) -> Mode
 
 
 def prepare(environment: dict[str, str], config: dict[str, Any], *, eligible: bool) -> dict[str, Any]:
-    from ...hosts.errors import CodexChatAgentError
-
     if not eligible or config.get("model_provider") or config.get("model_providers") or config.get("openai_base_url"):
         raise CodexChatAgentError("A selected subscription requires the native Codex transport.",
                                   error_code="model_auth_unavailable", gate=None)
@@ -104,21 +102,48 @@ def _native_configuration(result: Mapping[str, Any]) -> bool:
 def authenticate(session: CodexChatAgentSession, broker: ModelSubscription,
                  config: Mapping[str, Any], model: str | None, effort: str | None) -> Mapping[str, Any]:
     """Use only a new ephemeral process and the native model-only login RPC."""
+    # Keep each stage with its public explanation. Never reflect RPC or broker data.
+    stage = "configuration"
+    message = "Check the native configuration for the selected subscription."
     try:
         if not _native_configuration(config):
             raise ValueError()
+        stage = "account_check"
+        message = "Could not verify the initial account state for the selected subscription."
         if session._request("account/read", {"refreshToken": False}, request_id=40).get("account") is not None:
             raise ValueError()
-        login = session._request("account/login/start", {"type": "chatgptAuthTokens", **broker.read()}, request_id=41)
+        stage = "subscription_read"
+        message = "Could not read the selected subscription."
+        credentials = broker.read()
+        stage = "login"
+        message = "Could not log in with the selected subscription."
+        try:
+            login = session._request("account/login/start", {"type": "chatgptAuthTokens", **credentials}, request_id=41)
+        finally:
+            del credentials
         if login.get("type") != "chatgptAuthTokens":
             raise ValueError()
         session._host_model_auth = broker
-        observed = session._request("account/read", {"refreshToken": False}, request_id=42)
+        stage = "account_confirmation"
+        message = "Could not confirm the account after subscription login."
+        try:
+            observed = session._request("account/read", {"refreshToken": False}, request_id=42)
+        except CodexChatAgentError as exc:
+            if not exc.native_routing_timeout:
+                raise
+            # Recheck only the route in this pinned process, before any thread or Turn.
+            stage = "account_route_recheck"
+            message = "Could not confirm the subscription account after rechecking workspace routing."
+            observed = session._request("account/read", {"refreshToken": False}, request_id=44)
         if (observed.get("account") or {}).get("type") != "chatgpt":
             raise ValueError()
+        stage = "model_list"
+        message = "Could not read the model catalog for the selected subscription."
         catalog = session._request("model/list", {"includeHidden": False, "limit": 100}, request_id=43)
     except Exception:
-        raise _unavailable() from None
+        # Never log RPC details, provider exceptions or account identifiers.
+        logging.getLogger(__name__).warning("Managed subscription preparation failed stage=%s", stage)
+        raise _unavailable(message) from None
     if model is not None:
         require_available(catalog, model, effort)
     return catalog
@@ -127,20 +152,23 @@ def authenticate(session: CodexChatAgentSession, broker: ModelSubscription,
 def require_available(catalog: Mapping[str, Any], model: str | None, effort: str | None) -> None:
     """Validate the resolved selection against this process's subscription before inference."""
     rows = catalog.get("data") if isinstance(catalog, Mapping) else None
-    if model and isinstance(rows, list):
+    if not isinstance(rows, list):
+        raise _unavailable("The subscription returned an invalid model catalog.")
+    matched = False
+    if model:
         for row in rows:
             if not isinstance(row, Mapping) or model not in (row.get("model"), row.get("id")):
                 continue
+            matched = True
             options = row.get("supportedReasoningEfforts")
             if effort is None or (isinstance(options, list) and any(
                 isinstance(option, Mapping) and option.get("reasoningEffort") == effort for option in options
             )):
                 return
-    raise _unavailable()
+    if matched:
+        raise _unavailable("The subscription catalog did not confirm the requested reasoning effort.")
+    raise _unavailable("The subscription catalog did not confirm the selected model.")
 
 
-def _unavailable() -> CodexChatAgentError:
-    from ...hosts.errors import CodexChatAgentError
-    return CodexChatAgentError(
-        "The selected subscription or model is unavailable. Check the original subscription and model.",
-        error_code="model_auth_unavailable", gate=None)
+def _unavailable(message: str) -> CodexChatAgentError:
+    return CodexChatAgentError(message, error_code="model_auth_unavailable", gate=None)

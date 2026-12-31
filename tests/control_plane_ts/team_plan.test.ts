@@ -128,6 +128,38 @@ for (const provider of providers) {
     })).status, "replayed");
     assert.deepEqual(await store.loadAuthority(), committed);
   });
+  test(`${provider}: lanes with whitespace-normalized identity fields commit, recover, and replay cleanly`, options, async t => {
+    const store = await fixture(t, provider); await seed(store);
+    const input = request();
+    const lanes = (input.plan as JsonObject).lanes as JsonObject[];
+    lanes[0] = {...lanes[0]!, lane_id: "  lane-alpha  ", agent_id: "  alpha  ",
+      acceptance: "Verify tests pass\n  without regressions  "};
+    lanes[1] = {...lanes[1]!, acceptance: "Evidence\treturned   by beta"};
+
+    const applied = await commitTeamPlan(store, input);
+    assert.equal(applied.status, "applied", JSON.stringify(applied));
+    const appliedResult = applied.result as JsonObject;
+    const settlements = appliedResult.lane_settlements as JsonObject[];
+    assert.equal(settlements[0]!.lane_id, "lane-alpha");
+    assert.equal(settlements[0]!.agent_id, "alpha");
+    assert.equal(settlements[0]!.acceptance, "Verify tests pass without regressions");
+    assert.equal(settlements[1]!.acceptance, "Evidence returned by beta");
+
+    const replayed = await commitTeamPlan(store, input);
+    assert.equal(replayed.status, "replayed", JSON.stringify(replayed));
+    const replayedResult = replayed.result as JsonObject;
+    assert.equal(replayedResult.action, "reused");
+    assert.deepEqual(replayedResult.lane_todo_ids, appliedResult.lane_todo_ids);
+
+    const recoveredInput = structuredClone(input);
+    (recoveredInput.plan as JsonObject).proposal_id = "whitespace-recovery";
+    const original = store.commitAuthority.bind(store);
+    store.commitAuthority = async commit => {await original(commit); throw new Error("response lost");};
+    const recovered = await commitTeamPlan(store, recoveredInput);
+    store.commitAuthority = original;
+    assert.equal(recovered.status, "recovered", JSON.stringify(recovered));
+    assert.equal((recovered.result as JsonObject).action, "reused");
+  });
 }
 
 test("preview stays inert and rejects unenforced policy claims", () => {
@@ -190,4 +222,30 @@ test("a plan whose every lane is a gap is refused before any lane is planned", (
   const planned = planTeamTransaction(partial);
   assert.equal((planned.result as JsonObject).action, "created");
   assert.deepEqual((planned.result as JsonObject).gap_lanes, [{lane_id: "lane-beta", agent_id: "beta", reason_code: "agent_not_registered"}]);
+});
+
+test("replay normalizes lane identity fields like preview and still rejects tampered receipts", () => {
+  const input = request();
+  const lanes = (input.plan as JsonObject).lanes as JsonObject[];
+  lanes[0] = {...lanes[0]!, lane_id: "  lane-alpha  ", agent_id: "  alpha  ",
+    acceptance: "Verify tests pass\n  without regressions  "};
+  const planned = planTeamTransaction(input);
+  const replay = planTeamTransaction({...input, current_state_fingerprint: null, previous_receipt: planned.receipt});
+  assert.equal(replay.replayed, true);
+  assert.deepEqual((replay.result as JsonObject).lane_todo_ids, (planned.result as JsonObject).lane_todo_ids);
+
+  for (const mutate of [
+    (s: JsonObject) => { s.acceptance = "Verify tests pass\n  without regressions  "; },
+    (s: JsonObject) => { s.acceptance = "Tampered acceptance"; },
+    (s: JsonObject) => { s.agent_id = "beta"; },
+    (s: JsonObject) => { s.lane_id = "lane-other"; },
+    (s: JsonObject) => { s.todo_id = "todo_tampered"; },
+  ]) {
+    const tampered = structuredClone(planned.receipt) as JsonObject;
+    mutate(((tampered.result as JsonObject).lane_settlements as JsonObject[])[0]!);
+    assert.throws(
+      () => planTeamTransaction({...input, current_state_fingerprint: null, previous_receipt: tampered}),
+      /lane identity mismatch/u,
+    );
+  }
 });

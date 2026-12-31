@@ -308,9 +308,11 @@ def read_task_validation_source(
             state_file=state_file, runtime_root=runtime_root, registry_path=registry_path,
             goal_id=goal_id, todo_id=todo_id, role=todo.get("role"), persist_if_resolved=False)
         plan = effect_runtime_result("goal.task.validation_plan", {
-            "todo_id": todo_id, "basis": basis, "declaration": declaration})
+            "todo_id": todo_id, "basis": basis, "declaration": declaration, "agent_id": agent_id})
         if allow_observation and plan["state"] == "unbound" and plan.get("reason") == "no_declaration":
-            return {**todo, "plan": plan}
+            # Progress may edit the Todo. Only completion pins its work and claim.
+            work_basis = plan.pop("task_basis_sha256", None)
+            return {**todo, "plan": plan, "task_basis_sha256": work_basis}
         if plan["state"] != "ready":
             raise TaskValidationUnavailable("the selected task needs its existing independent argv validation declaration")
         if not validation_effect_files_current(effects=plan["effects"], registry_path=registry_path,
@@ -323,6 +325,7 @@ def mutate_goal_acceptance_tree(
     *, registry_path: Path, goal_id: str, tree_operation: str, expected_provider_revision: str,
     document: PayloadView | None = None, runtime_root: str | None = None,
     agent_id: str | None = None, operation_id: str | None = None, execute: bool = False,
+    run_workspaces: PayloadView | None = None,
 ) -> Payload:
     """Delegate Goal AcceptanceTree mutations to the TypeScript authority."""
     _, goal, route = _routing(registry_path, goal_id, runtime_root, agent_id)
@@ -335,6 +338,8 @@ def mutate_goal_acceptance_tree(
         "tree_operation": tree_operation, "document": dict(document) if document is not None else {},
         "dry_run": not execute, "operation_id": operation_id or f"goal-acceptance-tree:{tree_operation}:{uuid4().hex}",
     }
+    if run_workspaces is not None:
+        request["run_workspaces"] = dict(run_workspaces)
     raw_objective = goal.get("objective") or goal.get("goal_objective") or goal.get("display_name")
     if isinstance(raw_objective, str) and raw_objective.strip():
         request["source_objective"] = raw_objective.strip()

@@ -1,6 +1,25 @@
-# 操作 LoopX 1.0 Workspace
+# 使用 LoopX Workbench
 
-`v1.0.0` 是 **Personal Workspace milestone**：它把跨会话、跨 Agent 的长程工作收拢到一个可检查、可操作的本地 operator surface。本章说明这个操作面和控制面事实源的关系，以及为什么界面上的动作必须走受治理的路径。
+桌面版打开 **LoopX.app**，默认进入仍在实验阶段的 Workbench。macOS 或 Linux 上使用 CLI 时，
+如有需要先[单独安装工作台](../welcome-wagon.md#for-human)，再运行：
+
+```bash
+loopx workbench start --with-core
+```
+
+在本机打开命令输出的私密登录链接。不要把链接放进截图或报告。
+
+## 从主对话跟进到交付
+
+1. 在项目目录运行 `loopx status`，在 Workbench 选择同一个 Goal。侧栏将管家和普通会话分区显示，
+   打开目标主对话，核对最近一条要求。
+2. 有多条追问排队时，拖动调整顺序。消息出队后才写入对话记录。使用 Antigravity 子 Agent 时，
+   可以先在 Loop 里查看执行进展，再决定是否需要重跑。
+3. 在 Loop 或 Goal 里查看本轮 Git 差异，对照待办的交付报告。如果跑过测试，检查命令、测试名和结果。
+   [试做一次验收练习](../welcome-wagon.md#for-agent)。
+
+界面与 CLI 不一致时，先核对目标、数据来源和操作回执，再决定是否重试。
+以下案例使用**旧版 Personal Workspace**，其中的 Manager 总览和 Agent 车道属于旧界面。
 
 ## 一个界面看起来正常的下午 {#pause-readback}
 
@@ -34,14 +53,15 @@ Workspace 呈现和发起受治理的动作，但 Goal、Todo、Gate、事件、
 
 所以本章的全部内容可以压成一句：**Workspace 是观察和发起动作的入口。**
 
-## 先确认运行时，再看页面
+## 应急回退到 Personal Workspace
 
-先核对版本和诊断，再启动或复用服务；`dashboard --no-open` 不是纯粹的状态查询：
+`loopx dashboard` 只显示迁移提示。旧版浏览器界面已弃用，仅在临时恢复时使用。
+最后一条命令会启动服务。
 
 ```bash
 loopx --version
 loopx doctor
-loopx dashboard --no-open
+loopx dashboard --legacy --no-open
 ```
 
 命令会打印实际 loopback URL。默认页面和状态投影可以这样读回：
@@ -51,7 +71,7 @@ curl -fsS http://127.0.0.1:8767/chat/ >/dev/null
 curl -fsS http://127.0.0.1:8767/status.json
 ```
 
-`loopx dashboard` 同时提供打包后的 Workspace、状态投影和 Agent Chat。若相同版本的桌面壳已经启动了服务，它会复用通过 capability fingerprint 验证的进程。**端口只是默认值**；自动化检查应读取命令输出，不要把默认 URL 当成永久合同。
+**端口只是默认值**；自动化检查应读取命令输出，不要把默认 URL 当成永久合同。
 
 打开 Workspace 后，先做三项对应检查：
 
@@ -108,7 +128,7 @@ loopx quota status --goal-id <goal-id>
 
 ## 四种"已启用"必须分开
 
-1.0 Workspace 能展示 Goal capability 与 typed machine policy，但四种事实必须分开判断：
+Personal Workspace 能展示 Goal capability 与 typed machine policy，但四种事实必须分开判断：
 
 | 事实 | 读取入口 | 不代表什么 |
 |---|---|---|
@@ -172,7 +192,7 @@ loopx periodic-report inspect-profile --preset weekly --format json
 
 **边界三：CLI 更新不能修复原生壳缺陷。** 浏览器 / PWA 用户继续使用 CLI update 流程；桌面壳的启动器或 updater 问题需要桌面侧处理。
 
-## 1.0 操作验收表
+## Personal Workspace 操作验收表
 
 完成一次 Workspace 验收时，至少确认：
 

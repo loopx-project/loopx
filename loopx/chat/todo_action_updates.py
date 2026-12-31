@@ -60,40 +60,18 @@ def _maybe_claim_for_reassign(
         runtime_root=source.runtime_root,
         goal_id=goal_id,
     )
-    canonical_todo_id = normalize_todo_id(todo_id) or todo_id
-    target_todo = (
-        next(
-            (
-                row
-                for row in (snapshot.get("todos") or [])
-                if isinstance(row, Mapping) and row.get("todo_id") in {todo_id, canonical_todo_id}
-            ),
-            None,
-        )
-        if isinstance(snapshot, Mapping)
-        else None
-    )
-    current_claimed_by = (
-        as_optional_str(target_todo.get("claimed_by"))
-        if isinstance(target_todo, Mapping)
-        else None
-    )
-    current_status = (
-        as_optional_str(target_todo.get("status"))
-        if isinstance(target_todo, Mapping)
-        else None
-    )
-    handoff_mode = (
-        as_optional_str(snapshot.get("handoff_mode"))
-        if isinstance(snapshot, Mapping)
-        else None
-    )
-    if snapshot is not None and not (
-        isinstance(target_todo, Mapping)
-        and current_claimed_by in {None, agent_id}
-        and (current_status == "open" or handoff_mode == "hard_lease")
-    ):
-        return None
+    if snapshot is not None:
+        if not isinstance(snapshot, Mapping):
+            return None
+        canonical_todo_id = normalize_todo_id(todo_id) or todo_id
+        target = next((
+            row for row in snapshot.get("todos") or []
+            if isinstance(row, Mapping) and row.get("todo_id") in {todo_id, canonical_todo_id}
+        ), None)
+        if target is None or as_optional_str(target.get("claimed_by")) not in {None, agent_id}:
+            return None
+        if as_optional_str(target.get("status")) != "open" and as_optional_str(snapshot.get("handoff_mode")) != "hard_lease":
+            return None
     return update_goal_todo(
         registry_path=source.registry_path,
         runtime_root_arg=str(source.runtime_root),
@@ -277,16 +255,11 @@ def run_todo_update(
         source.require_review(dict(basis))
     # Transport only caller-supplied proof. The terminal owner revalidates
     # the execution; a lease read or a Todo claim is never substitute proof.
-    lease_key = (
-        as_optional_str(parameters.get("task_lease_idempotency_key"))
-        if operation == "complete" and "task_lease_idempotency_key" in parameters
-        else None
-    )
-    lease_version = (
-        as_optional_int(parameters.get("task_lease_expected_version"), field="task_lease_expected_version")
-        if operation == "complete" and "task_lease_expected_version" in parameters
-        else None
-    )
+    lease_key = None
+    lease_version = None
+    if operation == "complete":
+        lease_key = as_optional_str(parameters.get("task_lease_idempotency_key"))
+        lease_version = as_optional_int(parameters.get("task_lease_expected_version"), field="task_lease_expected_version")
     successors = as_optional_str_list(parameters.get("successor_todo_ids"), field="successor_todo_ids")
     agent_id = as_optional_str(parameters.get("agent_id"))
     note = as_optional_str(parameters.get("note"))

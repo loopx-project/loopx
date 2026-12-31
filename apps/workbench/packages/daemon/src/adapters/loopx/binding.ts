@@ -59,9 +59,29 @@ export interface LoopxBinding {
   attachedAgentId?: string | null;
 }
 
+/** A handoff keeps the registered member even when the executor changes. */
+export function managedReceiver(binding: LoopxBinding) {
+  const { handoff, managedLaunch, managedAgentId, goalId, goalInstanceId } = binding;
+  if (handoff) {
+    const { source, sessionId, phase } = handoff;
+    if (phase !== 'completed' || !sessionId || !source?.agentId || source.goalId !== goalId
+      // A native import has no instance until handoff pins it. An existing pin must agree.
+      || (goalInstanceId != null && source.goalInstanceId !== goalInstanceId)
+      || (managedAgentId && source.agentId !== managedAgentId)
+      || (managedLaunch?.sessionId && managedLaunch.sessionId !== sessionId)) return null;
+    return { source, sessionId };
+  }
+  return managedLaunch?.sessionId && managedAgentId
+    ? { source: { goalId, goalInstanceId, agentId: managedAgentId }, sessionId: managedLaunch.sessionId } : null;
+}
+
 /** Bindings live in their own file, so removing this adapter leaves the thread store untouched. */
 export class LoopxBindings {
   private map = new Map<string, LoopxBinding>();
+  private generation = Symbol();
+
+  /** Changes only when the replacement map becomes visible, including a same-size rebind. */
+  get revision(): symbol { return this.generation; }
 
   constructor(private readonly file: string) {
     if (!existsSync(file)) return;
@@ -100,8 +120,10 @@ export class LoopxBindings {
     }
     const permission = matches.reduce((level, b) =>
       exceedsGoalPermission(level, b.permission) ? b.permission : level, first.permission);
-    const sameAgent = matches.every(b => b.goalAgentId === first.goalAgentId && b.managedAgentId === first.managedAgentId);
-    return { workspace: first.workspace, goalInstanceId: first.goalInstanceId, permission, goalAgentId: first.goalAgentId,
+    const sameGoalAgent = matches.every(b => b.goalAgentId === first.goalAgentId);
+    const sameAgent = sameGoalAgent && matches.every(b => b.managedAgentId === first.managedAgentId);
+    return { workspace: first.workspace, goalInstanceId: first.goalInstanceId, permission,
+      goalAgentId: sameGoalAgent ? first.goalAgentId : null,
       managedAgentId: sameAgent ? first.managedAgentId : null };
   }
 
@@ -149,6 +171,7 @@ export class LoopxBindings {
     writeFileSync(tmp, JSON.stringify(Object.fromEntries(next), null, 1));
     renameSync(tmp, this.file);
     this.map = next;
+    this.generation = Symbol();
   }
 }
 

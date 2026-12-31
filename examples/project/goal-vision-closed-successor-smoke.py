@@ -105,6 +105,8 @@ with tempfile.TemporaryDirectory(prefix="loopx-closed-vision-successor-") as raw
         registry,
         runtime,
         "refresh-state",
+        "--delivery-workspace-path",
+        str(project),
         "--goal-id",
         GOAL_ID,
         "--agent-id",

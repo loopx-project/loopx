@@ -209,6 +209,8 @@ async function main(): Promise<void> {
   });
   const stewardSocketServer = stewardServer(stewardLedger);
   if (!await listenPrivate(stewardSocketServer, stewardLedger.socketPath)) throw new Error('Steward socket is already in use');
+  manager.references.workerSessionReader = (threadId, goalId, input) =>
+    stewardLedger.retrieveSession({ role: 'main_conversation', threadId, goalId }, input);
   manager.mainConversationEnv = (threadId) => stewardLedger.mainConversationEnvironment(threadId);
   // Queue and reconcile any human queries interrupted by the daemon restart so every query receives a closing reply.
   stewardLedger.replyRecovery.enqueueInterrupted(interruptedTurns);
@@ -251,8 +253,8 @@ async function main(): Promise<void> {
     });
   }
   const terminals = new TerminalManager({ workdirs: () => dirs.all(), shell: config.termShell ?? undefined });
-  // Other machines connect out to this hub through their relay clients.
-  const hosts = new HostRegistry({ file: join(config.dataDir, 'hosts.json') });
+  // Other machines connect out to this hub through their relay clients (directly or over a hub-managed SSH reverse tunnel).
+  const hosts = new HostRegistry({ file: join(config.dataDir, 'hosts.json'), hubPort: config.port });
   // Collaboration can then run members on the machines the hub reaches.
   coordination.hosts = hosts;
   // Catch-up runs need all thread-scoped sockets and runtime services to be ready.

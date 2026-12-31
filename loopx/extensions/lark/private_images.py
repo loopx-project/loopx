@@ -13,7 +13,12 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from ...chat.attachments import (
-    CHAT_IMAGE_MAX_BYTES, CHAT_IMAGE_MAX_COUNT, CHAT_IMAGE_MAX_TOTAL_BYTES, normalize_chat_image_attachments,
+    CHAT_IMAGE_MAX_BYTES,
+    CHAT_IMAGE_MAX_COUNT,
+    CHAT_IMAGE_MAX_MB,
+    CHAT_IMAGE_MAX_TOTAL_BYTES,
+    CHAT_IMAGE_MAX_TOTAL_MB,
+    normalize_chat_image_attachments,
 )
 from .goal_channel_transport import call, json_payload, lark_args
 
@@ -35,7 +40,7 @@ def private_message_images(*, content: str, message_type: str, message_id: str,
     if message_type == "image" and not keys:
         raise ValueError("未能读取这张图片的资源信息，尚未提交执行。请重新发送图片。")
     if len(keys) > CHAT_IMAGE_MAX_COUNT:
-        raise ValueError("一次最多支持 4 张图片，尚未提交执行。请分开发送。")
+        raise ValueError(f"一次最多支持 {CHAT_IMAGE_MAX_COUNT} 张图片，尚未提交执行。请分开发送。")
     attachments = []
     total = 0
     with TemporaryDirectory(prefix="loopx-lark-images-") as temporary:
@@ -57,16 +62,16 @@ def private_message_images(*, content: str, message_type: str, message_id: str,
                 raise ValueError("图片下载结果不可用，尚未提交执行。请重新发送。")
             try:
                 if path.stat().st_size > CHAT_IMAGE_MAX_BYTES:
-                    raise ValueError("单张图片最多支持 5 MB，尚未提交执行。请压缩后重发。")
+                    raise ValueError(f"单张图片最多支持 {CHAT_IMAGE_MAX_MB} MB，尚未提交执行。请压缩后重发。")
                 with path.open("rb") as stream:
                     raw = stream.read(CHAT_IMAGE_MAX_BYTES + 1)
             except OSError as exc:
                 raise ValueError("图片下载结果不可读取，尚未提交执行。请重新发送。") from exc
             if len(raw) > CHAT_IMAGE_MAX_BYTES:
-                raise ValueError("单张图片最多支持 5 MB，尚未提交执行。请压缩后重发。")
+                raise ValueError(f"单张图片最多支持 {CHAT_IMAGE_MAX_MB} MB，尚未提交执行。请压缩后重发。")
             total += len(raw)
             if total > CHAT_IMAGE_MAX_TOTAL_BYTES:
-                raise ValueError("图片总量超过限制（最多 12 MB），尚未提交执行。请分开发送。")
+                raise ValueError(f"图片总量超过限制（最多 {CHAT_IMAGE_MAX_TOTAL_MB} MB），尚未提交执行。请分开发送。")
             if raw.startswith(b"\x89PNG\r\n\x1a\n"):
                 mime = "image/png"
             elif raw.startswith(b"\xff\xd8\xff"):
@@ -82,6 +87,13 @@ def private_message_images(*, content: str, message_type: str, message_id: str,
     try:
         attachments = normalize_chat_image_attachments(attachments)
     except ValueError as exc:
-        raise ValueError("图片总量超过限制（最多 12 MB），尚未提交执行。请分开发送。") from exc
+        message = str(exc)
+        if "total limit" in message:
+            raise ValueError(f"图片总量超过限制（最多 {CHAT_IMAGE_MAX_TOTAL_MB} MB），尚未提交执行。请分开发送。") from exc
+        if "at most" in message:
+            raise ValueError(f"一次最多支持 {CHAT_IMAGE_MAX_COUNT} 张图片，尚未提交执行。请分开发送。") from exc
+        if f"{CHAT_IMAGE_MAX_MB}MB limit" in message:
+            raise ValueError(f"单张图片最多支持 {CHAT_IMAGE_MAX_MB} MB，尚未提交执行。请压缩后重发。") from exc
+        raise ValueError("图片格式或内容校验未通过，尚未提交执行。请重新发送。") from exc
     text = _IMAGE.sub(lambda match: f"[图片 {keys.index(match[1]) + 1}]", content).strip()
     return text or "请查看这张图片。", attachments

@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from canonical_authority_fixture import initialize_canonical_authority
 from test_goal_acceptance_cli import _configure
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.testing.canary_harness import run_json_cli_result, write_fixture_registry
@@ -17,10 +17,10 @@ GOAL, AGENT = "canonical-text-requirement", "proof-agent"
 ORIGINAL_TEXT = "Check that x*x is nonnegative for the finite samples -2,-1,0,1,2."
 REVISED_TEXT = "Prove that x*x is nonnegative for every integer, beyond the finite tested samples."
 
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
 
 def _fixture(tmp_path, monkeypatch, provider, enabled_uncovered):
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = tmp_path / "project", tmp_path / "runtime", tmp_path / "registry.json"
     project.mkdir()
     state = project / "state.md"

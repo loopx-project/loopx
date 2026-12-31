@@ -179,6 +179,23 @@ on the checkpoint and both continuations.
   `complete_marginal_costs` across `wall_seconds`, `total_tokens`,
   `evaluator_runs`, `control_plane_requests`, and `recovery_events`.
 
+To try the read-only comparison, find Explore with `loopx capability list --outcomes`
+and check the provider with `loopx capability show explore`. With the provider
+ready, run the [synthetic pair](../../../examples/explore-checkpoint-pair.example.json)
+from the repository root. Keep the same CLI and any explicit `--registry`
+and `--runtime-root` arguments before the subcommand on every call.
+
+```sh
+loopx explore counterfactual-eval --document examples/explore-checkpoint-pair.example.json --strict-identification --format json
+```
+
+The candidate passes two more checks in three fewer seconds. Both runs report
+zero recoveries. Only the control reports tokens, so the token difference is
+unknown. Read `complete_marginal_costs.observed_pair_counts` and
+`missing_pair_counts` alongside `observed_delta_sums`. A sum of zero with no
+observed pairs gives no evidence of equal costs. The explicit strict flag
+rejects mismatched inputs even when the document requests audit mode.
+
 ### 4. `evolutionary_population_plan_v0` (`explore evolutionary-plan`)
 
 Performs mechanism-diverse evolutionary selection over confirmed Explore Graph

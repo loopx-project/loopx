@@ -6,6 +6,7 @@ import ast
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from datetime import datetime, timedelta, timezone
+import errno
 import hashlib
 import json
 import os
@@ -200,8 +201,8 @@ class _CountingTurnLookupStore:
         loaded = self._inner.load_turn(session_id, turn_id)
         return dict(loaded) if loaded is not None else None
 
-    def queued_turns(self, session_id: str) -> list[dict[str, object]]:
-        return [dict(row) for row in self._inner.queued_turns(session_id)]
+    def queued_turns(self, session_id: str, *, strict: bool = False) -> list[dict[str, object]]:
+        return [dict(row) for row in self._inner.queued_turns(session_id, strict=strict)]
 
     def list_sessions(self) -> list[dict[str, object]]:
         return [dict(row) for row in self._inner.list_sessions()]
@@ -549,7 +550,12 @@ def test_advancement_retry_exhaustion_and_lookup_cache_efficiency(tmp_path: Path
     todo = MappingProxyType({"todo_id": "todo-adv-1", "status": "open", "task_class": "advancement_task",
                              "target_key": f"{FOLLOWUP_TARGET_PREFIX}mon-1", "updated_at": "2026-11-26T00:00:00+00:00"})
     base_token = advancement_turn_id(todo)
-    assert monitor_turn_id({"todo_id": "m1", "next_due_at": "2026-11-26T00:00:00+00:00"}).startswith("monitor.")
+    # Persisted attempts created before a restart must still resolve to the same keys.
+    scheduled = {"todo_id": "m1", "next_due_at": "2026-11-26T00:00:00+00:00", "created_at": "stamp"}
+    assert monitor_turn_id(scheduled) == "monitor.a82351be85cd79923f191974d6d1fcd85b958d3a"
+    assert advancement_turn_id(scheduled) == "advancement.3bfdb4f0a23cd733b78d1fb1c7ae8c72440d70e2"
+    rearmed = {**scheduled, "note": "rearm-followup:second"}
+    assert advancement_turn_id(rearmed) == "advancement.df444915ac05e14644786236e8c915be9ed185ba"
 
     def _record(token: str, completed_at: str, response: dict[str, object]) -> None:
         turn, _ = store.create_turn(str(fg["session_id"]), client_turn_id=native_steward_client_id(actor, token),
@@ -1361,6 +1367,7 @@ def test_steward_pump_monitor_outer_and_managed_session_backoff(
         steward_reports as reports_mod,
         steward_turn as turn_mod,
     )
+    from loopx.managed_runtime import scheduler as managed_session_scheduler
 
     clock = {"now": 2000.0}
     monkeypatch.setattr(steward_monitor_pump.time, "monotonic", lambda: clock["now"])
@@ -1433,19 +1440,18 @@ def test_steward_pump_monitor_outer_and_managed_session_backoff(
             return {"turn_id": f"turn-{todo_id}", "status": "queued"}, True
 
     monkeypatch.setattr(StewardMonitor, "todos", fake_todos)
-    monkeypatch.setattr(steward_monitor_pump, "native_agent_todos", fake_todos)
+    monkeypatch.setattr(managed_session_scheduler, "native_agent_todos", fake_todos)
     monkeypatch.setattr(StewardMonitor, "due_monitors", lambda _self, _actor, *, todos=None: [due_fail, due_ok])
     monkeypatch.setattr(StewardMonitor, "runnable_advancement_todos", lambda _self, _actor, *, todos=None: [])
     monkeypatch.setattr(turn_mod, "StewardTurnHost", FakeHost)
 
-    monkeypatch.setattr(
-        steward_monitor_pump,
-        "native_goal_periodic_report_config",
-        lambda _ctrl, gid: (
-            {"enabled": True, "profile_preset": "weekly-progress", "route_ref": f"managed-session:{s_managed['session_id']}"}
-            if gid == "goal-managed-1" else {}
-        ),
-    )
+    def report_cfg_stub(_ctrl: object, gid: str) -> dict[str, object]:
+        if gid == "goal-managed-1":
+            return {"enabled": True, "profile_preset": "weekly-progress", "route_ref": f"managed-session:{s_managed['session_id']}"}
+        return {}
+
+    monkeypatch.setattr(steward_monitor_pump, "native_goal_periodic_report_config", report_cfg_stub)
+    monkeypatch.setattr(managed_session_scheduler, "native_goal_periodic_report_config", report_cfg_stub)
 
     class FakeManagedTurn:
         def __init__(self, _ctrl: object) -> None:
@@ -1470,7 +1476,7 @@ def test_steward_pump_monitor_outer_and_managed_session_backoff(
     monkeypatch.setattr(managed_mod, "ManagedSessionTurn", FakeManagedTurn)
     monkeypatch.setattr(reports_mod, "ManagedSessionReports", FakeManagedReports)
     monkeypatch.setattr(cal_mod, "SessionCalendarTasks", FakeManagedReports)
-    monkeypatch.setattr(steward_monitor_pump, "monitor_todo_is_due", lambda _todo: False)
+    monkeypatch.setattr(managed_session_scheduler, "monitor_todo_is_due", lambda _todo: False)
 
     caplog.set_level(logging.WARNING, logger=steward_monitor_pump.__name__)
     out = steward_monitor_pump.pump_steward_monitors(_as_controller(controller))
@@ -1509,6 +1515,7 @@ def test_managed_session_watch_failure_does_not_starve_report_and_witness_recove
         steward_managed_mode as managed_mod,
         steward_reports as reports_mod,
     )
+    from loopx.managed_runtime import scheduler as managed_session_scheduler
 
     clock = {"now": 1000.0}
     monkeypatch.setattr(steward_monitor_pump.time, "monotonic", lambda: clock["now"])
@@ -1528,7 +1535,7 @@ def test_managed_session_watch_failure_does_not_starve_report_and_witness_recove
     controller.store = store
 
     monkeypatch.setattr(
-        steward_monitor_pump,
+        managed_session_scheduler,
         "native_goal_periodic_report_config",
         lambda _ctrl, _gid: {
             "enabled": True,
@@ -1542,8 +1549,8 @@ def test_managed_session_watch_failure_does_not_starve_report_and_witness_recove
         "target_key": f"managed-session-watch.{s_managed['session_id']}",
         "next_due_at": "2020-01-01T00:00:00Z",
     }
-    monkeypatch.setattr(steward_monitor_pump, "native_agent_todos", lambda _self, _actor: [watch_todo])
-    monkeypatch.setattr(steward_monitor_pump, "monitor_todo_is_due", lambda _todo: True)
+    monkeypatch.setattr(managed_session_scheduler, "native_agent_todos", lambda _self, _actor: [watch_todo])
+    monkeypatch.setattr(managed_session_scheduler, "monitor_todo_is_due", lambda _todo: True)
 
     watch_calls: list[float] = []
     report_calls: list[float] = []
@@ -1627,6 +1634,9 @@ def test_managed_session_watch_failure_does_not_starve_report_and_witness_recove
 
     def tracked_load(sid: str) -> dict[str, object] | None:
         load_calls.append(sid)
+        session_file = store._session_path(sid)
+        if session_file.exists() and session_file.read_bytes() == b"\xff":
+            raise OSError(errno.EIO, "corrupt session", str(session_file))
         return orig_load(sid)
 
     monkeypatch.setattr(store, "load_session", tracked_load)
@@ -1707,6 +1717,14 @@ def test_witness_backoff_stat_count_stays_o1_across_historical_turns(
             return cast("dict[str, object] | None", orig_load(target_sid))
 
         monkeypatch.setattr(store, "load_session", tracked_load)
+        orig_queued = store.queued_turns
+
+        def tracked_queued(target_sid: str, *, strict: bool = False) -> list[dict[str, object]]:
+            if target_sid == sid and q_path.exists() and q_path.read_bytes() == b"\xff":
+                raise OSError(errno.EIO, "corrupt queued turn", str(q_path))
+            return cast("list[dict[str, object]]", orig_queued(target_sid, strict=strict))
+
+        monkeypatch.setattr(store, "queued_turns", tracked_queued)
 
         # Initial failure populates O(1) witness (no scandir of historical turns).
         steward_monitor_pump.pump_steward_monitors(_as_controller(ctrl))
@@ -1877,6 +1895,9 @@ def test_registry_goal_witness_cache_reuses_snapshot_across_four_bindings(
 
     def tracked_load(target_sid: str) -> dict[str, object] | None:
         load_calls.append(target_sid)
+        session_file = store._session_path(target_sid)
+        if session_file.exists() and session_file.read_bytes() == b"\xff":
+            raise OSError(errno.EIO, "corrupt session", str(session_file))
         return cast("dict[str, object] | None", orig_load(target_sid))
 
     monkeypatch.setattr(store, "load_session", tracked_load)

@@ -35,7 +35,7 @@ export function prReviewOrder(value: unknown): PrReviewOrder {
 /** v0 persisted preferences remain readable; new writes use only review_order. */
 export function normalizePrReviewConfiguration(value: unknown, allowAgents: boolean): JsonObject {
   const raw = requireJsonObject(value, "PR review configuration");
-  const allowed = new Set(["wait_for_ci", "review_order", "review_priority", "owner_logins", "repositories", ...(allowAgents ? ["agent_orders"] : [])]);
+  const allowed = new Set(["wait_for_ci", "review_order", "review_priority", "owner_logins", "repositories", "anti_entropy_review", ...(allowAgents ? ["agent_orders", "agent_lanes"] : [])]);
   for (const key of Object.keys(raw)) if (!allowed.has(key)) fail(`unsupported pull_request_review field: ${key}`);
   const result: JsonObject = {};
   if (Object.hasOwn(raw, "owner_logins")) result.owner_logins = ownerLogins(raw.owner_logins);
@@ -44,11 +44,23 @@ export function normalizePrReviewConfiguration(value: unknown, allowAgents: bool
     if (typeof raw.wait_for_ci !== "boolean") throw new EffectRuntimeRequestError("wait_for_ci must be a boolean", "pr_review_configuration_type");
     result.wait_for_ci = raw.wait_for_ci;
   }
+  if (Object.hasOwn(raw, "anti_entropy_review")) {
+    if (typeof raw.anti_entropy_review !== "boolean") throw new EffectRuntimeRequestError("anti_entropy_review must be a boolean", "pr_review_configuration_type");
+    result.anti_entropy_review = raw.anti_entropy_review;
+  }
   if (Object.hasOwn(raw, "review_priority")) {
     if (Object.hasOwn(raw, "review_order")) fail("review_order and legacy review_priority cannot be combined");
     if (raw.review_priority !== "other-developers-first" && raw.review_priority !== "owner-first") fail("invalid legacy review_priority");
     result.review_order = raw.review_priority === "owner-first" ? "reverse" : "forward";
   } else if (Object.hasOwn(raw, "review_order")) result.review_order = prReviewOrder(raw.review_order);
+  if (Object.hasOwn(raw, "agent_lanes")) {
+    const lanes = requireJsonObject(raw.agent_lanes, "agent_lanes");
+    for (const [id, lane] of Object.entries(lanes)) {
+      if (!id.trim() || id !== id.trim()) fail("agent_lanes requires registered Agent ids");
+      if (lane !== "fast_lane" && lane !== "slow_lane") fail("expected fast_lane or slow_lane");
+    }
+    result.agent_lanes = {...lanes};
+  }
   if (Object.hasOwn(raw, "agent_orders")) {
     const orders = requireJsonObject(raw.agent_orders, "agent_orders");
     result.agent_orders = Object.fromEntries(Object.entries(orders).map(([id, order]) => {
@@ -83,10 +95,13 @@ export function prReviewConfiguration(request: JsonObject): JsonObject {
       }
       result.agent_orders = Object.fromEntries(orders);
     }
-    if (request.reconcile_agents === true && result.agent_orders != null) {
+    if (request.reconcile_agents === true) {
       if (!Array.isArray(request.registered_agents)) fail("complete registered_agents required");
       const registered = new Set(request.registered_agents);
-      result.agent_orders = Object.fromEntries(Object.entries(requireJsonObject(result.agent_orders, "agent_orders")).filter(([id]) => registered.has(id)));
+      for (const key of ["agent_orders", "agent_lanes"]) {
+        if (result[key] != null) result[key] = Object.fromEntries(
+          Object.entries(requireJsonObject(result[key], key)).filter(([id]) => registered.has(id)));
+      }
     }
     prReviewConfiguration({...request, action: "resolve", goal: result, agent_id: null});
     return result;
@@ -107,15 +122,24 @@ export function prReviewConfiguration(request: JsonObject): JsonObject {
   if (Object.hasOwn(goal ?? {}, "repositories") || Object.hasOwn(machine, "repositories")) {
     config.repositories = goal?.repositories ?? machine.repositories;
   }
+  // Anti-entropy review toggle is independent of legacy direction/CI overrides.
+  // An omitted Goal toggle continues to inherit the live machine setting.
+  if (Object.hasOwn(goal ?? {}, "anti_entropy_review") || Object.hasOwn(machine, "anti_entropy_review")) {
+    config.anti_entropy_review = Object.hasOwn(goal ?? {}, "anti_entropy_review")
+      ? goal!.anti_entropy_review
+      : machine.anti_entropy_review;
+  }
   const orders = requireJsonObject(config.agent_orders ?? {}, "agent_orders");
   if (!Array.isArray(request.registered_agents) || request.registered_agents.some(id => typeof id !== "string")) return fail("complete registered_agents required");
   const registered = new Set(request.registered_agents as string[]);
-  for (const id of Object.keys(orders)) if (!registered.has(id)) fail(`PR review Agent is not registered: ${id}`);
+  const lanes = requireJsonObject(config.agent_lanes ?? {}, "agent_lanes");
+  for (const id of [...Object.keys(orders), ...Object.keys(lanes)]) if (!registered.has(id)) fail(`PR review Agent is not registered: ${id}`);
   const agent = request.agent_id;
   if (agent != null && (typeof agent !== "string" || !registered.has(agent))) return fail("PR review agent_id must name a registered Goal Agent");
   const selected = typeof agent === "string" && Object.hasOwn(orders, agent) ? orders[agent] : undefined;
   const source: PrReviewOrderSource = selected !== undefined ? "agent_override" : globalOverride ? "goal_override" : request.machine != null ? "machine_default" : "capability_default";
   return {...config, review_order: selected ?? config.review_order,
+    ...(typeof agent === "string" && Object.hasOwn(lanes, agent) ? {open_risk_lane: lanes[agent]} : {}),
     order_source: source,
     agent_id: agent ?? null};
 }

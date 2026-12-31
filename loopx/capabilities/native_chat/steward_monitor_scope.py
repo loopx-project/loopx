@@ -1,9 +1,10 @@
-"""Locked persistence and conditional CAS writes for Steward monitor signal scopes."""
+"""Stable Steward monitor identities, storage paths and conditional scope writes."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -11,7 +12,69 @@ import re
 from ...control_plane.effect_runtime import effect_runtime_result
 from ...file_lock import exclusive_file_lock, write_json_atomic
 
+STEWARD_BACKGROUND_SESSION_PREFIX = "steward.background."
+STEWARD_BACKGROUND_CHANNEL_PREFIX = "manager.external.steward.background."
 _MONITOR_TARGET_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$")
+
+
+def steward_background_session_id(binding_id: str) -> str:
+    return f"{STEWARD_BACKGROUND_SESSION_PREFIX}{binding_id}"
+
+
+def steward_background_channel_id(binding_id: str) -> str:
+    return f"{STEWARD_BACKGROUND_CHANNEL_PREFIX}{binding_id}"
+
+
+def actor_steward_binding_id(actor: Mapping[str, object]) -> str | None:
+    if actor.get("schema_version") != "loopx_steward_managed_actor_v0":
+        return None
+    goal_id = str(actor.get("goal_id") or "")
+    if not goal_id.startswith("steward-agent-"):
+        return None
+    return goal_id.removeprefix("steward-agent-") or None
+
+
+def _attempt_digest(basis: list[object]) -> str:
+    return hashlib.sha256(json.dumps(basis, sort_keys=True).encode()).hexdigest()[:40]
+
+
+def monitor_turn_id(todo: Mapping[str, object]) -> str:
+    # The native deadline, not a wall-clock tick, names this attempt. Restart
+    # observes its original Core request; it never replays an unknown attempt.
+    return "monitor." + _attempt_digest([todo["todo_id"], todo["next_due_at"]])
+
+
+def advancement_turn_id(todo: Mapping[str, object]) -> str:
+    """Stable Turn instance identity per Todo revision for Steward follow-ups."""
+    stamp = todo.get("updated_at") or todo.get("created_at") or "0"
+    note = str(todo.get("note") or "")
+    basis: list[object] = [todo["todo_id"], stamp]
+    if note.startswith("rearm-followup:"):
+        basis.append(note)
+    return "advancement." + _attempt_digest(basis)
+
+
+def steward_monitor_snapshot_path(
+    runtime_root: Path, goal_id: str, todo_id: str
+) -> Path:
+    return (
+        Path(runtime_root).expanduser().resolve()
+        / "steward-monitors"
+        / goal_id
+        / f"{todo_id}.latest.json"
+    )
+
+
+def steward_monitor_delivery_dir(runtime_root: Path, goal_id: str) -> Path:
+    safe_goal = str(goal_id or "").strip()
+    if not safe_goal or "/" in safe_goal or "\\" in safe_goal or ".." in safe_goal:
+        raise ValueError("invalid monitor delivery goal_id")
+    return (
+        Path(runtime_root).expanduser().resolve()
+        / "steward-monitors"
+        / safe_goal
+        / "deliveries"
+    )
 
 
 def steward_monitor_scope_path(

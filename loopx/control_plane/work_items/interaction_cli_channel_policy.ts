@@ -633,7 +633,8 @@ function buildAuxiliaryMonitorPollProjection(request: JsonObject): JsonObject | 
       `${asString(request.result_hash_env_arg)}` +
       `${asString(request.goal_ref_arg)}`;
     auxiliaryProjection.availability = "ready";
-    auxiliaryProjection.next_step = MONITOR_RESULT_HASH_INSTRUCTION;
+    auxiliaryProjection.next_step = MONITOR_RESULT_HASH_INSTRUCTION + (monitor.cadence ? "" :
+      " Without a cadence, add --next-due-at with an authorized future ISO timestamp for an unchanged poll.");
     auxiliaryProjection.turn_instance_id = safeTurnInstanceId;
     auxiliaryProjection.command = `${command} --execute`;
     auxiliaryProjection.material_change_command = `${command} --material-change --execute`;

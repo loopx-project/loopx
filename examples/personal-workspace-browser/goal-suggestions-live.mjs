@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
-import { resolveTestPython } from "../../scripts/test-python.mjs";
+import { testPythonScript, testPythonCommand } from "../../scripts/test-python.mjs";
 import { outputDir, repoRoot } from "./fixture.mjs";
 import { fetchWorkspaceBackend, openWorkspacePage } from "./scenario-context.mjs";
 
@@ -24,13 +24,14 @@ export const goalSuggestionsLiveScenario = {
   id: "goal-suggestions-live",
   async run({ browser, collectCoverage, url }) {
     const root = await mkdtemp(join(tmpdir(), "loopx-suggest-live-"));
-    const python = resolveTestPython({ repoRoot });
-    const child = spawn(python, ["-u", resolve(repoRoot, "examples/personal-workspace-browser/goal-workspace-todo-backend.py"), root], { cwd: repoRoot, env: { ...process.env, PYTHONPATH: repoRoot }, stdio: ["ignore", "pipe", "pipe"] });
+    const plan = testPythonScript(resolve(repoRoot, "examples/personal-workspace-browser/goal-workspace-todo-backend.py"), [root], { repoRoot });
+    const cliPlan = testPythonCommand("from loopx.entrypoint import main; main()", { repoRoot });
+    const child = spawn(plan.command, plan.args, { cwd: repoRoot, env: process.env, stdio: ["ignore", "pipe", "pipe"] });
     const closed = once(child, "close");
     const lines = createInterface({ input: child.stdout });
     let diagnostics = "", ready, session;
     child.stderr.on("data", (chunk) => { diagnostics = (diagnostics + chunk).slice(-4000); });
-    const cli = (...args) => promisify(execFile)(python, ["-c", "from loopx.entrypoint import main; main()", "--format", "json", "--registry", ready.registry, "todo", ...args], { cwd: repoRoot, env: { ...process.env, PYTHONPATH: repoRoot } }).then(({ stdout }) => JSON.parse(stdout));
+    const cli = (...args) => promisify(execFile)(cliPlan.command, [...cliPlan.args, "--format", "json", "--registry", ready.registry, "todo", ...args], { cwd: repoRoot, env: process.env }).then(({ stdout }) => JSON.parse(stdout));
     try {
       ready = await Promise.race([once(lines, "line").then(([line]) => JSON.parse(line)), closed.then(() => { throw new Error(`todo backend exited: ${diagnostics}`); })]);
       const backend = `http://127.0.0.1:${ready.port}`;

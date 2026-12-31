@@ -63,7 +63,6 @@ from .executor import (
 )
 from ..quota.execution_prompt_rules import (
     ADMITTED_TASK_SCOPE_RULE,
-    CHECKPOINTED_WRITE_APPROVAL_RULE,
     HOST_RESULT_VISION_DELTA_GUIDANCE,
     TURN_EXECUTION_BOUNDARY_RULE,
     WORKFLOW_SKILLS_ROUTING_RULE as WORKFLOW_SKILLS_ROUTING_RULE,
@@ -83,6 +82,7 @@ from .host_failure import (
     HOST_FAILURE_KINDS,
     BuiltInHostError,
     bind_recovery_native_session,
+    failure_quota_reset_seconds,
 )
 from .host_process_transport import HostRequestFinalizer
 from .session_recovery import HostResultWithStoredSession
@@ -514,10 +514,6 @@ def _render_prompt(
             _mapping(model_request.get("detail_ref")), packet_path="detail_ref.replan_action_packet"))
     instructions.append(HOST_RESULT_VISION_DELTA_GUIDANCE)
     instructions.extend(request.get("capability_instructions") or ())
-    checkpointed_approval = (checked["checkpointed_write_approval"] if checked is not None
-        else _mapping(envelope.get("boundary")).get("checkpointed_boundary_authority"))
-    if checkpointed_approval:
-        instructions.append(CHECKPOINTED_WRITE_APPROVAL_RULE)
     if not controller_dispatch and _has_subagent_topology(request):
         instructions.extend([
             "When subagent_execution_topology is present, return one compact child_execution_receipts item for each observed child, including the actual context_mode. Never copy prompts, transcripts, tool output, credentials, private links, or local absolute paths into a receipt. If no child was observed, return an empty list.",
@@ -868,7 +864,7 @@ def _run_codex_via_oar(
             with launch_guard():
                 if verify_oar_binary:
                     _prepare_local_codex_launch(resolved, runtime_id, deadline, oar_client)
-                opened = deadline.open(oar_client, open_params, startup_timeout=65.0)
+                opened = deadline.open(oar_client, open_params)
         except OarHostError as exc:
             if exc.failure_kind == "executor_timeout" or exc.code in {
                 "oar_prompt_timeout",
@@ -1009,6 +1005,9 @@ def _run_codex_via_oar(
             f"codex_cli_{failure_kind}",
             failure_kind=failure_kind,
             native_session_id=stored_id if recovery == "resume_session" else None,
+            quota_reset_seconds=failure_quota_reset_seconds(
+                loopx_failure, reason=outcome.get("reason"), failure_kind=failure_kind,
+            ),
         )
     stored_id = store_session(native_id)
     if on_usage_observed is not None:

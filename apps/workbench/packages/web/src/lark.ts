@@ -1,5 +1,13 @@
+import type { LarkBotEventConflict } from '@loopx/lark';
 import type { LarkChannelSettings, LarkChannelStatus, LarkRealtime, MatterSignal } from './api';
+import { larkBotOwnerLabel } from './feishu';
 import { t } from './i18n';
+
+/** Explains why `im.message.receive_v1 --as bot` yielded to a sibling owner while user-identity signals keep working. */
+export function larkBotConflictText(conflict?: LarkBotEventConflict | null): string | null {
+  if (!conflict) return null;
+  return t('lark.botConflictNotice', larkBotOwnerLabel(conflict.conflictingOwner));
+}
 
 /** How the channel looks from the page, once what the hub reports is read together. */
 export type LarkHealth = 'off' | 'no-cli' | 'no-login' | 'no-agent' | 'failed' | 'ok';

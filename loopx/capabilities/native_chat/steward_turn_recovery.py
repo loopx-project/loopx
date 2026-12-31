@@ -9,7 +9,7 @@ import time
 from typing import Protocol, cast
 
 from ...control_plane.runtime.time import timestamp_age_at_least
-from ...file_lock import LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, exclusive_file_lock
+from ...file_lock import LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, try_execution_file_lock
 from .steward_monitor import (
     actor_steward_binding_id,
     load_steward_monitor_turn_by_id,
@@ -26,7 +26,6 @@ from .steward_turn_common import (
     as_mapping,
     as_optional_dict,
     as_optional_str,
-    is_post_context_watch_error,
     monitor_store_for,
     native_steward_client_id,
     steward_monitor_for,
@@ -94,11 +93,12 @@ def monitor_restart_basis(
     agent_id = str(actor["agent_id"])
     todo_id = request["todo_id"]
     turn_instance_id = str(request["turn_instance_id"])
-    with exclusive_file_lock(
+    with try_execution_file_lock(
         host.store.turn_execution_lock_path(original_session_id, original_turn_id),
-        timeout_seconds=0,
-        operation="observe_stopped_native_watch",
-    ):
+        preserve_holder=True, operation="observe_stopped_native_watch",
+    ) as ownership:
+        if ownership is None:
+            raise ValueError("the original stopped watch is busy")
         # Strict reads are essential: an unreadable/compacted journal is
         # unknown, never an empty observation or proof that work did not run.
         events = as_dict_list(
@@ -187,13 +187,8 @@ def monitor_restart_request(
     ):
         return None
     if prior.get("monitor_restart_recovery") is not None and error != "server_restarted":
-        msg = original.get("error")
-        post_context_error = is_post_context_watch_error(
-            error,
-            msg,
-            lock_timeout_code=LOCK_ACQUIRE_TIMEOUT_ERROR_CODE,
-        )
-        if not post_context_error or not timestamp_age_at_least(
+        # Limit probes here. Only Core classifies failures against durable evidence.
+        if not timestamp_age_at_least(
             original.get("completed_at"), MONITOR_RECOVERY_RETRY_COOLDOWN_SECONDS, now=now,
         ):
             return None
@@ -751,6 +746,32 @@ def settle_stopped_report_candidate(
     return result
 
 
+def retire_unrecoverable_report_window(
+    host: StewardTurnHostProtocol,
+    *,
+    actor: Mapping[str, object],
+    window: Mapping[str, object],
+    original: Mapping[str, object],
+    root: Path,
+) -> dict[str, object]:
+    """Retire admission for one terminally unrecoverable failed report window.
+
+    The caller has already proven a frozen validated generation, a terminal
+    failed Turn journal that only a new host attempt could repair, no
+    replayable saved candidate, and a closed generation Todo. This records the
+    retirement receipt on the existing cadence journal without inventing
+    publication, so the next due window can be admitted.
+    """
+    from ..periodic_report.cadence_journal import retire_failed_cadence_window
+
+    return as_dict(retire_failed_cadence_window(
+        runtime_root=root, goal_id=str(actor["goal_id"]),
+        expected_window_id=str(window["window_id"]),
+        source_receipt_id=str(original["turn_id"]),
+        reason="recovery_retired_failed_generation",
+    ))
+
+
 def recover_report_settlement(
     host: StewardTurnHostProtocol,
     actor: dict[str, object],
@@ -841,6 +862,7 @@ def recover_report_settlement(
         inspection = as_dict(
             inspect_loopx_turn_journal(root, goal_id=goal_id, agent_id=agent_id, turn_key=str(key), retry_failed=True)
         )
+        recovery_decision = as_mapping(inspection.get("recovery_decision"))
         contract_recovery = (
             host._frozen_report_contract_recovery(
                 actor,
@@ -850,9 +872,27 @@ def recover_report_settlement(
                 generation=generation,
                 root=root,
             )
-            if as_mapping(inspection.get("recovery_decision")).get("reinvoke_host") is True
+            if recovery_decision.get("reinvoke_host") is True
             else None
         )
+        if (
+            contract_recovery is None
+            and saved_key is None
+            and recovery_decision.get("reinvoke_host") is True
+            and inspection.get("journal_status") == "failed"
+            and todo.get("status") == "done"
+        ):
+            # The frozen generation is complete and independently validated, but
+            # its Turn failed a host-result contract that only a new model
+            # attempt could repair. Settlement recovery must never invoke a
+            # model and no saved candidate can be replayed, so this window can
+            # never publish and its generation Todo cannot reopen. Retire the
+            # window's admission instead of mutating the journal with a doomed
+            # retry on every pump; the frozen artifacts remain counterevidence.
+            retire_unrecoverable_report_window(
+                host, actor=actor, window=window, original=original, root=root,
+            )
+            return
         admitted = host._admit(
             request,
             observed=observed,
