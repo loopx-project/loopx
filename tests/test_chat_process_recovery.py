@@ -841,3 +841,35 @@ def test_try_execution_file_lock_propagates_body_timeout_and_releases_on_content
             operation="execute_chat_turn",
         ):
             pass
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_startup_recovers_released_managed_worker_once(tmp_path, partial):
+    from loopx.chat.runtime import WORKER_EXITED_CODE, WORKER_EXITED_MESSAGE
+    from loopx.file_lock import try_execution_file_lock
+
+    store = ChatSessionStore(tmp_path / "chat")
+    runtime = ChatRuntimeController(store=store, codex_bin="must-not-execute")
+    sid, tid = _create_managed_running_orphan(
+        store, workspace=tmp_path, agent_id="worker", client_turn_id="unfinished",
+    )
+    path = store.turn_execution_lock_path(sid, tid)
+    try:
+        with try_execution_file_lock(path, agent_id="loopx-chat", operation="execute_chat_turn") as held:
+            assert held is not None
+            assert runtime.recover_dead_execution_turns() == 0
+        assert lock_holder_liveness(path)[0] == "released"
+        if partial:
+            # Failure persisted, but the worker lost its event and session release.
+            store.update_turn(sid, tid, status="failed", error_code=WORKER_EXITED_CODE,
+                              error=WORKER_EXITED_MESSAGE, completed_at=store.load_turn(sid, tid)["created_at"])
+        assert runtime.recover_dead_execution_turns() == 1
+        assert runtime.recover_dead_execution_turns() == 0
+        assert store.load_session(sid)["active_turn_id"] is None
+        turn = store.load_turn(sid, tid)
+        assert turn["status"] == "failed" and turn["error_code"] == WORKER_EXITED_CODE
+        assert turn["upstream_turn_id"] == "up-worker"
+        assert sum(e["kind"] == "turn.failed" for e in store.events_after(sid, tid, None)) == 1
+        assert not runtime.adapters
+    finally:
+        runtime.close()
