@@ -670,7 +670,7 @@ function quotaRecoveryAttempt(
     }
     const inspection = jsonObject(basis.inspection);
     // A worker can finish externally after Chat restarts. Respect the original Turn decision.
-    const restartable = basis.journal === "absent" ? basis.inspection == null : (
+    const restartable = basis.journal === "absent" ? basis.inspection == null && prior.upstream_turn_id === null : (
       basis.journal === "present" && matchesTurnJournal(inspection)
       && unstartedHost(inspection)
       && isDeepStrictEqual(inspection.effects, [])

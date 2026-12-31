@@ -1104,8 +1104,9 @@ def test_restart_retry_respects_durable_stop_after_handoff(steward, tmp_path, mo
     assert post()[0] == 200
     agent = store.load_session(sid)["managed_agent_id"]
     store.update_session(sid, continue_goal=True)
-    for index, (status, stopped) in enumerate([
-        ("interrupted", True), ("failed", True), ("failed", False), ("interrupted", False),
+    for index, (status, stopped, launched) in enumerate([
+        ("interrupted", True, False), ("failed", True, True), ("failed", False, True),
+        ("failed", False, False), ("interrupted", False, False), ("failed", True, False),
     ]):
         op = "advancement." + str(index) * 40
         request = service._request(sid, agent, op, todo)
@@ -1117,7 +1118,7 @@ def test_restart_retry_respects_durable_stop_after_handoff(steward, tmp_path, mo
         public = store.session_snapshot(sid)["active_turn"]
         assert public["turn_id"] == tid and "_managed_source_thread_id" not in public
         store.update_turn(sid, tid, status="starting")
-        if status == "failed":
+        if launched:
             store.update_turn(sid, tid, upstream_turn_id="original")
             store.append_event(sid, tid, kind="turn.started", payload={"upstream_turn_id": "original"})
         if stopped:
@@ -1129,7 +1130,8 @@ def test_restart_retry_respects_durable_stop_after_handoff(steward, tmp_path, mo
         store.update_session(sid, status="ready", active_turn_id=None)
         prior = store.turn_for_client(sid, "managed." + op)
         probe = retry.quota_recovery_probe(service, request["actor"], todo_id=todo)
-        assert probe(op, op, prior) == (None if stopped else op + ".precommit-retry")
+        # A missing journal cannot refute an observed upstream start.
+        assert probe(op, op, prior) == (None if stopped or launched else op + ".precommit-retry")
         assert probe(op, op, {**prior, "event_compaction_revision": [-1, -1, -1]}) is None
         events = store.recovery_events(sid, tid)
         if stopped:
@@ -1146,6 +1148,9 @@ def test_restart_retry_respects_durable_stop_after_handoff(steward, tmp_path, mo
             wrong = {**events[-1], "payload": {"error_code": "other"}}
             gap.setattr(store, "recovery_events", lambda *a, **kw: [*events[:-1], wrong])
             assert probe(op, op, prior) is None
+        if launched:
+            assert probe(op, op, {**prior, "upstream_turn_id": None}) is None
+            continue
         # A replacement thread under the same Session and executor cannot
         # inherit an interrupted launch, even without a Codex resume record.
         from loopx.chat.store import public_chat_turn
