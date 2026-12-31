@@ -538,8 +538,8 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
   // sender cannot execute now, but transferIdleTodo can acquire execution.
   // Check the same head without claiming or forwarding the proposed lease.
   let outputs;
-  let idleTransfer = false;
-  if (input.action === "inspect" && otherTarget && sameSession && note && environment.ready &&
+  let idleAction: InspectionAction | undefined;
+  if (input.action === "inspect" && otherTarget && sameSession && note && environment.workspace_available &&
       !proof && execution.reason_code === "handoff_mode_requires_lease" && observeWorkspace &&
       !goalObjectiveWorkGuard(head.head, agentId) && !todoExecutionDependencyRejection(projection.todos, todoId, common.now)) {
     const lease = projection.leases.get(todoId);
@@ -547,15 +547,19 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
       const plan = await prepareClaimExecution(head.head, {...common, claimed_by: agentId,
         operation_id: "handoff-preview"}, observeWorkspace).catch(() => null);
       if (plan && "lease" in plan) {
-        if (input.review_outputs === true) outputs = await recordedOutputs(String(input.workspace), note);
-        idleTransfer = !outputs || outputs.ready;
+        // An explicit artifact can disappear without a change to the task or lease.
+        if (!environment.ready) idleAction = "restore_inputs";
+        else {
+          if (input.review_outputs === true) outputs = await recordedOutputs(String(input.workspace), note);
+          if (!outputs || outputs.ready) idleAction = "review_transfer";
+        }
       }
     }
   }
   // Keep localized displays independent of both recovery prose and task text.
   // These are inspection hints only. Writes still validate the current head.
   const inspectionStep = (): [InspectionAction, unknown] => {
-    if (idleTransfer) return ["review_transfer", null]; // Targeted previews expose the action only.
+    if (idleAction) return [idleAction, null]; // Targeted previews expose the action only.
     if (canAdopt && environment.workspace_matches === false) {
       return ["resolve_execution", `You can adopt the context here. ${LEASE_WORKSPACE_DIVERGENCE.reason}`];
     }
