@@ -40,6 +40,32 @@ CONTROL_PLANE_QUALIFICATION_PROFILES: tuple[dict[str, Any], ...] = (
         ],
     },
     {
+        "id": "lark-private-backlog",
+        "title": "Lark private quota backlog",
+        "quality_risk": "high",
+        "purpose": "Keep failed requests visible until a later stop from the same binding and source.",
+        "catalog_families": ["Evidence Lifecycle", "State And Boundary"],
+        "trigger_hints": (
+            "loopx/control_plane/collaboration/conversation_binding.ts",
+            "loopx/capabilities/native_chat/external_conversations.py",
+            "loopx/capabilities/native_chat/file_discovery_backlog.py",
+            "loopx/extensions/lark/private_conversations.py",
+            "tests/control_plane_ts/conversation_binding.test.ts",
+            "tests/test_lark_private_conversations.py",
+            "tests/test_chat_conversation_bindings.py",
+            "tests/test_private_chat_backlog_projection.py",
+            "examples/lark-private-backlog-smoke.py",
+            "tests/canary/test_lark_private_backlog_selection.py",
+        ),
+        "checks": [
+            {
+                "command": "python3 examples/lark-private-backlog-smoke.py",
+                "tier": "default",
+                "reason": "Verify read-only health and stop isolation on repeated and reopened reads.",
+            },
+        ],
+    },
+    {
         "id": "change-quality-exact-receipt",
         "title": "Change-quality exact-scope receipt integrity",
         "quality_risk": "high",

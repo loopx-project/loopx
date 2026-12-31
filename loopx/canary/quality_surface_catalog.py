@@ -423,6 +423,36 @@ QUALITY_SURFACE_CATALOG: tuple[dict[str, Any], ...] = (
         },
     },
     {
+        "surface_id": "lark-private-backlog",
+        "title": "Lark private quota backlog",
+        "risk": "high",
+        "canary_profile_id": "lark-private-backlog",
+        "owner_paths": [
+            "loopx/control_plane/collaboration/conversation_binding.ts",
+            "loopx/capabilities/native_chat/external_conversations.py",
+            "loopx/capabilities/native_chat/file_discovery_backlog.py",
+            "loopx/extensions/lark/private_conversations.py",
+        ],
+        "semantic_oracle": {
+            "source_kind": "specification",
+            "refs": ["docs/architecture/rfcs/app-conversation-and-async-inbox-v0.md"],
+            "independence_rationale": (
+                "A delivered quota notice leaves work pending. Stop targets the original source "
+                "and observing health grants no authority to retry or deliver."
+            ),
+        },
+        "layers": {
+            "unit_contract": _covered("tests/test_private_chat_backlog_projection.py"),
+            "durable_smoke": _covered("examples/lark-private-backlog-smoke.py"),
+            "catalog_canary": _covered("lark-private-backlog"),
+            "host_upgrade": _not_applicable("These reads use isolated journals without installation."),
+            "model_behavior": _not_applicable("Fixed failure and stop records require no model inference."),
+            "release_gate": _covered(
+                "loopx canary premerge --changed-file tests/test_lark_private_conversations.py"
+            ),
+        },
+    },
+    {
         "surface_id": "first-connect",
         "title": "First-connect state and host activation",
         "risk": "high",
