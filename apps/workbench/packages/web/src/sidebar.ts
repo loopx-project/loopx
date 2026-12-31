@@ -360,6 +360,7 @@ export interface LoopGoalGroup {
 export function groupLoopsByGoal(items: readonly HostedLoop[], goals: readonly { goalId: string; title: string }[] = [], managedGoals: ReadonlyMap<string, string> = new Map()): LoopGoalGroup[] {
   const directory = new Map(goals.map(goal => [goal.goalId, goal.title.trim() || goal.goalId]));
   const groups = new Map<string, LoopGoalGroup>();
+  const currentKey = (hostId: string | null, goalId: string) => JSON.stringify(['goal', hostId, goalId, false]);
   for (const item of items) {
     const { thread, hostId } = item;
     const { binding, goalId, goalTitle, isolated } = sidebarGoalLink(thread);
@@ -368,7 +369,7 @@ export function groupLoopsByGoal(items: readonly HostedLoop[], goals: readonly {
     const instance = binding?.goalInstanceId;
     const key = isolated
       ? JSON.stringify(['goal', hostId, goalId, true, instance || null, instance ? null : thread.id])
-      : JSON.stringify(['goal', hostId, goalId, false]);
+      : currentKey(hostId, goalId);
     const name = !isolated && directory.get(goalId);
     let group = groups.get(key);
     if (!group) {
@@ -383,14 +384,20 @@ export function groupLoopsByGoal(items: readonly HostedLoop[], goals: readonly {
     group.items.push(item);
   }
   for (const [goalId, label] of managedGoals) {
-    const key = JSON.stringify(['goal', null, goalId, false]);
+    const key = currentKey(null, goalId);
     if (groups.has(key)) continue;
     const title = goalDisplayTitle(directory.get(goalId) || label || goalId);
     groups.set(key, { key, goalId, hostId: null, available: directory.has(goalId),
       isolated: false, hasOriginals: true, title, editableTitle: title, items: [] });
   }
   const counts = new Map<string, number>();
-  for (const { title } of groups.values()) counts.set(title, (counts.get(title) ?? 0) + 1);
+  for (const group of groups.values()) {
+    // A reused ID cannot distinguish saved chats from the current Goal. Keep the cue before any truncation.
+    if (group.isolated && groups.get(currentKey(group.hostId, group.goalId))?.editableTitle === group.title) {
+      group.title = t('sidebar.savedGoalChats', group.title);
+    }
+    counts.set(group.title, (counts.get(group.title) ?? 0) + 1);
+  }
   for (const group of groups.values()) {
     if (counts.get(group.title)! > 1 && group.title !== group.goalId) group.title += ' · ' + group.goalId;
   }

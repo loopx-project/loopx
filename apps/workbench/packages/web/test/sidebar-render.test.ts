@@ -354,6 +354,19 @@ test('managed Goal leaves expose running, automatic continuation, and neutral id
       assert.equal(missingGroup.props['aria-label'], 'Earlier');
       const add = { 'data-testid': `loop-goal-new-chat-${threadGoal}` };
       assert.equal(missingGroup.findByProps(add).props['aria-disabled'], true);
+      const namesake = { ...historical, id: 'saved', loopx: { ...historical.loopx, goalTitle: 'Thread states' } };
+      await act(async () => renderer.update(createElement(Sidebar, { ...actions, threads: [namesake, threads[1]!] })));
+      const twins = renderer.root.findAllByProps({ 'data-loop-goal': threadGoal });
+      assert.equal(twins.length, 2);
+      const saved = twins.find(row => row.findByProps(add).props['aria-disabled'])!;
+      const current = twins.find(row => row !== saved)!;
+      assert.notEqual(saved.props['aria-label'], current.props['aria-label']);
+      assert.equal(current.props['aria-label'], 'Thread states');
+      for (const row of twins) {
+        const label = row.props['aria-label'];
+        assert.equal(row.findByProps({ className: 'loop-goal-title' }).props.title, label);
+        assert.equal(row.findByProps(add).props['aria-label'], t('sidebar.newInGoal', label));
+      }
       await act(async () => renderer.update(createElement(Sidebar, { ...actions, threads: [threads[1]!] })));
       const recovered = group(threadGoal);
       assert.equal(recovered.props['aria-label'], 'Thread states');

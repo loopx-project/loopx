@@ -2309,6 +2309,7 @@ export const zh = {
   'sidebar.goalInactive': '目标未处于活跃状态',
   'sidebar.agentsPending': '正在检查执行器',
   'sidebar.agentsFailed': '无法读取执行器能力',
+  'sidebar.savedGoalChats': (title: string) => `历史会话 · ${title}`,
   'sidebar.newInGoal': (title: string) => `在「${title}」下新建对话`,
   'sidebar.newInProject': (name: string) => `在 ${name} 新建对话`,
   'sidebar.newScratch': '新建不在项目中的对话',

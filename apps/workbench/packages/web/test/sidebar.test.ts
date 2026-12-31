@@ -660,6 +660,23 @@ test('missing conversations keep their own Goal instance when an ID is reused', 
       Willow: { available: false, originals: false, threads: ['a', 'c'] },
     });
   }
+  // A saved chat and a replacement can have both the same display name and the same ID.
+  for (const title of ['Willow', goalId]) {
+    const saved = item('old', 'first', title);
+    const live = item('live', 'second', title, false);
+    for (const rows of [[saved, live], [live, saved], [saved]]) {
+      const groups = groupLoopsByGoal(rows, [{ goalId, title }], originals);
+      const prior = groups.find(g => g.isolated)!;
+      const current = groups.find(g => !g.isolated)!;
+      assert.notEqual(prior.title, current.title);
+      assert.equal(current.title, title);
+      assert.ok(prior.title.endsWith(title));
+      assert.equal(prior.editableTitle, title);
+      assert.equal(current.editableTitle, title);
+      assert.equal(prior.available, false);
+      assert.equal(current.hasOriginals, true);
+    }
+  }
   const unknown = groupLoopsByGoal([item('first', null, 'Willow'), item('y', null, 'Willow'), first]);
   assert.equal(unknown.length, 3, 'neither a title nor an absent instance proves a shared historical binding');
 });

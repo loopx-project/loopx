@@ -2307,6 +2307,7 @@ export const ja: Messages = {
   'sidebar.goalInactive': '目標はアクティブではありません',
   'sidebar.agentsPending': 'エージェントを確認中',
   'sidebar.agentsFailed': 'エージェントの機能を取得できませんでした',
+  'sidebar.savedGoalChats': (title: string) => `保存済みの会話 · ${title}`,
   'sidebar.newInGoal': (title: string) => `「${title}」に新しいチャットを作成`,
   'sidebar.newInProject': (name: string) => `${name} に新しいスレッド`,
   'sidebar.newScratch': 'プロジェクト外の新しいスレッド',
