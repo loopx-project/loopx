@@ -221,8 +221,8 @@ export function selectPrimaryActionInstruction(
     if (laneText) {
       const lead = addressed(lane, laneText);
       if (!selectedWork?.todo_id || selectedWork.todo_id !== lane.todo_id) return lead;
-      return "Use the current Goal to decide what to change, preserve and verify within authority. "
-        + `Report gaps.\nSuggestion: ${lead}`;
+      return "Keep only actions needed for the current Goal. Drop stale steps, protect unchanged behavior "
+        + `and verify against current evidence. Earlier suggestion: ${lead}`;
     }
     if (work.monitor_kind === "todo_monitor_due") {
       for (const item of rows(work, "monitor_due_items")) {
