@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.test_quota_settlement_cli import _module_sqlite_runtime  # noqa: F401
 from loopx.control_plane.goals.goal_vision_policy import (
     DEFAULT_EFFECTIVE_TURN_REPLAN_THRESHOLD,
 )
@@ -181,9 +181,6 @@ def test_status_derivation_forwards_effective_turn_cadence_for_completed_todo_an
     monkeypatch: pytest.MonkeyPatch,
     provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
-
     # Mode 1: explicit replan_after_completed_todos preserves completed-Todo mode
     # (effective_turn_cadence=None) and derives periodic_review_due at 6 durable runs.
     completed_root = tmp_path / "completed_mode"
@@ -299,9 +296,6 @@ def test_periodic_replan_rejects_unaccounted_overdue_deferred_todo_and_accepts_a
     provider: str,
     resolution_mode: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
-
     project, runtime, registry = _write_fixture(tmp_path, provider=provider)
     registry_data = json.loads(registry.read_text(encoding="utf-8"))
     registry_data["goals"][0]["quota"]["allowed_slots"] = 10
@@ -560,9 +554,6 @@ def test_periodic_replan_enforces_overdue_deferred_gate_with_512_older_other_age
     monkeypatch: pytest.MonkeyPatch,
     provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
-
     peer_agent = "codex-peer-backlog"
     overdue_todo_id = "todo_self_overdue_513"
     project, runtime, registry = _write_fixture(tmp_path, provider=None)

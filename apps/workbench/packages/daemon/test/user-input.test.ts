@@ -7,6 +7,23 @@ import { formQuestions } from '../src/adapters/questions.js';
 const pick: UserQuestion = { id: 'pick', question: 'Pick', required: true, freeText: true,
   customFieldId: 'pick_custom', options: [{ value: 'a', label: 'A' }, { value: 'b', label: 'B' }] };
 
+test('changing the pending question invalidates idle supervision even at the same count', async () => {
+  const inputs = new UserInputs(() => {});
+  const first = inputs.request('one', 'turn', { title: 'Pick', questions: [pick] });
+  const before = inputs.pendingRevision;
+  inputs.cancel('one');
+  await first;
+  const second = inputs.request('two', 'turn', { title: 'Pick', questions: [pick] });
+  assert.notEqual(inputs.pendingRevision, before);
+  const waiting = inputs.pendingRevision;
+  const id = inputs.listPending()[0].inputId;
+  assert.throws(() => inputs.answer(id, { answers: {} }), /所有问题/);
+  assert.equal(inputs.pendingRevision, waiting);
+  inputs.answer(id, { answers: { pick: ['a'] } });
+  await second;
+  assert.notEqual(inputs.pendingRevision, waiting);
+});
+
 for (const values of [
   { pick: ['a'] }, { pick_custom: ['自己的答案'] }, { pick: ['a'], pick_custom: ['说明'] },
   { pick: ['旧客户端自定义'] },

@@ -158,6 +158,52 @@ test('reconnect replaces affected turns with summaries and keeps a final remark 
   } finally { f.close(); }
 });
 
+test('reconnect keeps a restart interruption across a newer /goal turn', async () => {
+  const f = fixture();
+  try {
+    const work = f.add('a', 'turn.started', { text: 'foreground work' });
+    const query = f.add('b', 'turn.started', { text: '/goal', control: true });
+    const reply = f.add('b', 'turn.done', { stopReason: 'end_turn' });
+    const interrupted = f.add('a', 'turn.error', { code: 'interrupted', message: 'hub restarted' });
+    for (const after of [0, query.seq, reply.seq]) {
+      const snapshot = await f.store.history.since('thread', after);
+      assert.deepEqual(snapshot.events, after === reply.seq ? [work, interrupted] : [work, query, reply, interrupted]);
+      assert.equal(snapshot.snapshotSeq, interrupted.seq);
+    }
+  } finally { f.close(); }
+});
+
+test('reconnect keeps only restart interruptions beyond the next turn boundary', async () => {
+  for (const type of ['turn.done', 'turn.error'] as const) {
+    const f = fixture();
+    try {
+      f.add('a', 'turn.started', { text: 'foreground work' });
+      const query = f.add('b', 'turn.started', { text: '/goal', control: true });
+      f.add('a', 'turn.done', { stopReason: 'end_turn' });
+      f.add('c', 'turn.started', { text: 'next task' });
+      const cursor = f.add('c', 'message.delta', { text: 'still working' }).seq;
+      const late = f.add('b', type, type === 'turn.done' ? { stopReason: 'end_turn' } : { message: 'goal unavailable' });
+      const snapshot = await f.store.history.since('thread', cursor);
+      assert.deepEqual(snapshot.events, [query]);
+      assert.equal(snapshot.snapshotSeq, late.seq);
+    } finally { f.close(); }
+  }
+});
+
+test('reconnect keeps handover success folded and its interruption visible across a newer turn', async () => {
+  for (const type of ['turn.done', 'turn.error'] as const) {
+    const f = fixture();
+    try {
+      f.add('handover', 'turn.started', { text: 'handover', handover: 'codex' });
+      const cursor = f.add('newer', 'turn.started', { text: 'newer' }).seq;
+      f.add('handover', type, type === 'turn.done' ? { stopReason: 'end_turn' } : { code: 'interrupted' });
+      const snapshot = await f.store.history.since('thread', cursor);
+      assert.deepEqual(snapshot.events.map(e => e.type),
+        type === 'turn.done' ? ['history.handover'] : ['history.handover', 'turn.error']);
+    } finally { f.close(); }
+  }
+});
+
 test('history HTTP APIs validate scope/cursors and SSE catches up lightly then sends complete live events', async () => {
   const { createHttpServer } = await import('../src/http.js');
   const { ThreadManager } = await import('../src/threads.js');

@@ -165,8 +165,8 @@ def test_saved_answer_reads_only_its_original_question_and_exact_answer(frozen_p
     assert journal.read_bytes() == before
 
 
-def test_history_pages_reuse_unchanged_journal_but_reread_provider_receipts(
-        frozen_private_reply, private_snapshot, monkeypatch):
+def test_history_pages_reread_provider_receipts_and_fail_on_unreadable_journal(
+        frozen_private_reply, private_snapshot):
     store, session, turn, request, *_ = frozen_private_reply
     sid = session["session_id"]
     answer = store.append_message(sid, role="agent", text="Original answer", turn_id=turn["turn_id"])
@@ -175,16 +175,6 @@ def test_history_pages_reuse_unchanged_journal_but_reread_provider_receipts(
     other_id = assistant["session_id"]
     other = store.append_message(other_id, role="agent", text="The second conversation")
     journal = store.sessions_root / sid / "messages.jsonl"
-    original_row = journal.read_bytes().split(b"\n", 1)[0]
-    decoded_original_rows = []
-    loads = json.loads
-
-    def observe(value, *args, **kwargs):
-        if value == original_row:
-            decoded_original_rows.append(value)
-        return loads(value, *args, **kwargs)
-
-    monkeypatch.setattr(json, "loads", observe)
     first = private_snapshot(message_limit=1)
     assert "reply_context" in first["messages"][0]
     cursor = first["message_page"]["next_cursor"]
@@ -197,16 +187,9 @@ def test_history_pages_reuse_unchanged_journal_but_reread_provider_receipts(
     fresh = private_snapshot(message_limit=1)
     assert "reply_context" not in fresh["messages"][0]
     assert fresh["message_page"] == first["message_page"]
-    assert len(decoded_original_rows) == 1
-
-    open_path = Path.open
-
-    def unavailable(path, *args, **kwargs):
-        if path == journal:
-            raise PermissionError("journal no longer readable")
-        return open_path(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "open", unavailable)
+    # Make the real TypeScript reader fail even with a warm transcript.
+    journal.rename(journal.with_suffix(".saved"))
+    journal.mkdir()
     rejected = private_snapshot(message_limit=1, message_cursor=cursor, expected_status=503)
     assert "history is temporarily unavailable" in rejected["error"]
 
@@ -2768,7 +2751,7 @@ def test_host_recovery_retains_the_queued_source_probe_backoff(flow, monkeypatch
 
 
 @pytest.mark.parametrize("project", [False, True], ids=["steward", "project"])
-def test_registration_revocation_blocks_return_without_retargeting(flow, project):
+def test_registration_revocation_blocks_return_without_retargeting(flow, project, monkeypatch):
     root, registry, store, create = flow
     session, _, receipt = create(project=project)
     rid = receipt["request_id"]
@@ -2778,13 +2761,17 @@ def test_registration_revocation_blocks_return_without_retargeting(flow, project
     payload["goals"][0]["coordination"]["registered_agents"] = []
     registry.write_text(json.dumps(payload))
 
-    def forbidden(*_):
-        pytest.fail("a revoked registration must not cause an external send")
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("an unregistered recipient must not require history or an external send")
 
-    drain(root, registry, store, forbidden)
+    with monkeypatch.context() as patch:
+        patch.setattr("loopx.capabilities.manager_context.roundtrip.original_return_turn", forbidden)
+        drain(root, registry, store, forbidden)
     assert not [m for m in store.messages(session["session_id"])
                 if m.get("origin") == "manager_followup"]
-    assert reply_status(root, receipt)[0]["status"] == "retry_pending"
+    result = reply_status(root, receipt)[0]
+    assert result["status"] == "retry_pending"
+    assert result["error"] == "return_authorization_unavailable"
 
 
 def test_provider_write_without_a_locator_is_terminal_and_not_repeated(flow):
@@ -3455,3 +3442,116 @@ def test_visible_manager_tail_skips_history_until_messages_or_active_turn_change
     settled = private_snapshot(**tail, headers={"X-LoopX-If-Manager-Tail": running["manager_tail"]})
     assert settled["active_turn"] is None
     assert settled["manager_tail"] != running["manager_tail"]
+
+
+def test_public_delivery_read_is_bounded_and_does_not_follow_redirects(monkeypatch):
+    from loopx.capabilities.issue_fix.github_public import read_public_repository_delivery
+
+    calls = []
+
+    class Connection:
+        status = 302
+
+        def __init__(self, host, timeout):
+            assert host == "api.github.com" and timeout == 5
+
+        def request(self, method, path, headers):
+            assert method == "GET" and set(headers) == {"User-Agent"}
+            calls.append(path)
+
+        def getresponse(self):
+            return self
+
+        def read(self, limit):
+            assert self.status == 200 and limit == 2**20 + 1
+            return b'{"html_url":"url","sha":"head"}'.ljust(limit, b" ")
+
+        def close(self):
+            calls.append("closed")
+
+    monkeypatch.setattr("http.client.HTTPSConnection", Connection)
+    for lookup in [{"repository": "example/.."}, {"repository": "example/widget", "pr": True}]:
+        assert read_public_repository_delivery(lookup) is None
+    assert not calls
+    for status in (302, 200):
+        Connection.status = status
+        assert read_public_repository_delivery({"repository": "example/widget"}) is None
+    assert calls == ["/repos/example/widget/commits/main", "closed"] * 2
+
+
+def test_repository_submission_survives_local_results_until_public_head_readback(flow, monkeypatch, capsys):
+    from loopx.capabilities.manager_context.inspection import ManagerInspection, TOOL_NAME
+    from loopx.cli import main
+
+    root, registry, store, create = flow
+    repo, head = "example/widget", "a" * 40
+    brief = {"schema_version": "collaboration_brief_v0", "purpose": "Fix the build",
+             "context": "Authorized public change", "constraints": [], "inputs": [],
+             "acceptance": ["Deliver the tested fix for review"], "return_requirement": "Show change and tests",
+             "repository_delivery": repo}
+    session, _, receipt = create(project=True, brief=brief)
+    rid = receipt["request_id"]
+    acknowledge(root, "research", "worker", rid, "adopt", "Implement the change")
+    tool = ManagerInspection(context={"goals": [{"goal_id": "research"}]}, registry_path=registry,
+                             runtime_root=root, owner_scope=True, channel_id=session["channel_id"],
+                             scope_valid=lambda: True, record=lambda _: None)
+
+    def handoff():
+        page = tool.read(TOOL_NAME, {"view": "handoffs", "request_id": rid})
+        row, = page["rows"]
+        return row
+
+    calls = []
+    url = f"https://github.com/{repo}/pull/42"
+
+    class PublicGitHub:
+        def __init__(self, host, timeout):
+            assert host == "api.github.com" and timeout <= 5
+
+        def request(self, method, path, headers):
+            assert (method, path) == ("GET", "/repos/example/widget/pulls/42")
+            assert set(headers) == {"User-Agent"}
+            calls.append(path)
+
+        def getresponse(self):
+            return self
+
+        status = 200
+
+        def read(self, limit):
+            return json.dumps({"html_url": url, "number": 42, "head": {"sha": head},
+                               "base": {"ref": "main"}, "state": "open", "merged": False, "draft": False}).encode()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("http.client.HTTPSConnection", PublicGitHub)
+    args = (root, "research", "worker", rid, "conclusion", "Local checks passed.")
+    work = {"summary": "Check runtime", "resume_when": "After upgrade"}
+    for options in ({"remaining_work": work}, {"update_id": "local"}):
+        pending = report(*args, **options)
+        assert pending["repository_verified"] is None and "PR" in pending["remaining_work"]["summary"]
+        assert report(*args, **options) == pending
+        assert drain(root, registry, store, None) == 1
+        row = handoff()
+        assert row["inbox_state"] == "awaiting_conclusion"
+        assert "PR" in row["remaining_work"]["summary"]
+        assert row["agenda"]["remaining_work"] == row["remaining_work"]
+        if not options.get("update_id"):
+            assert "Check runtime" in row["remaining_work"]["summary"]
+    assert not calls
+    argv = ["--registry", str(registry), "--runtime-root", str(root), "--format", "json",
+            "manager-inbox", "report", "--goal-id", "research", "--agent-id", "worker",
+            "--request-id", rid, "--reply-text", "Submitted for review.", "--update-id", "submitted",
+            "--repository-delivery", json.dumps({"repository": repo, "pr": 42, "head": head})]
+    for _ in range(2):
+        assert main(argv) == 0
+        submitted = json.loads(capsys.readouterr().out)
+        assert submitted["ok"] and submitted["repository_verified"] == "review"
+        assert submitted["remaining_work"] is None
+    assert drain(root, registry, store, None) == 1
+    assert drain(root, registry, store, None) == 0
+    assert handoff()["inbox_state"] == "settled"
+    assert len(calls) == 1
+    replies = [m["text"] for m in store.messages(session["session_id"]) if m.get("origin") == "manager_followup"]
+    assert len(replies) == 3 and url in replies[-1] and head in replies[-1] and "待评审" in replies[-1]

@@ -59,6 +59,7 @@ from .metrics import (
     EfficiencyMetrics,
     MicrobenchDeadlineExpired,
     measure_text_tokens,
+    replay_context,
     require_remaining_budget,
     resolve_deadline,
 )
@@ -298,7 +299,7 @@ def _unwrap_context_capture_payload(view: dict[str, Any]) -> tuple[dict[str, Any
     if "recovery" not in view:
         return view, None
     _, ref = read_context_read_reference(view["recovery"]["reference_file"])
-    req_path = Path(ref["path"])
+    req_path = Path(str(ref["path"]))
     payload = json.loads(req_path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         return view, req_path
@@ -434,7 +435,7 @@ def prepare_m1_fixture(
                 },
                 {
                     "id": "m1-req-2",
-                    "description": f"Extract {M1_PROOF_TOKEN} from {M1_PROOF_REL}.",
+                    "description": f"Extract the proof_token field from {M1_PROOF_REL}.",
                 },
             ],
         }
@@ -597,7 +598,7 @@ def _m1_arm_capture(
     hist_readback_ok = True
     scoped_trimmed_ok = True
     pointer_compacted = False
-    round_trips = 1
+    replies = [view]
     measured_text = json.dumps(view, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
     if context_delivery == "on" and "first_read_command" in view:
@@ -619,7 +620,7 @@ def _m1_arm_capture(
             source_root=source_root,
         )
         assert fr_rc == 0, fr_out
-        round_trips += 1
+        replies.append(fr_out)
         first_doc = json.loads(str(fr_out["content"]))
         selections = first_doc.get("selections") if isinstance(first_doc.get("selections"), list) else []
         pointer_prefixes = (
@@ -642,7 +643,7 @@ def _m1_arm_capture(
             decision_path = decision_files[0]
         elif "recovery" in view:
             _, rec_ref = read_context_read_reference(view["recovery"]["reference_file"])
-            decision_path = Path(rec_ref["path"])
+            decision_path = Path(str(rec_ref["path"]))
     elif "recovery" in view:
         delivered, req_path = _unwrap_context_capture_payload(view)
         if req_path is not None:
@@ -705,7 +706,7 @@ def _m1_arm_capture(
             runtime_root=fixture.runtime_root,
             source_root=source_root,
         )
-        round_trips += 1
+        replies.append(rb_out)
         if rb_rc != 0:
             readback_ok = False
             hist_readback_ok = False
@@ -730,6 +731,7 @@ def _m1_arm_capture(
             hist_readback_ok = (
                 isinstance(hist_vals, list)
                 and len(hist_vals) == 6
+                and {item.get("id") for item in hist_vals if isinstance(item, Mapping)} == {f"hreq-0-{j}" for j in range(6)}
                 and scoped_trimmed_ok
             )
 
@@ -747,8 +749,9 @@ def _m1_arm_capture(
     efficiency = EfficiencyMetrics(
         wire_bytes=len(measured_text.encode("utf-8")),
         prompt_tokens=prompt_tokens,
-        round_trips=round_trips,
-        tool_calls=round_trips,
+        round_trips=len(replies),
+        tool_calls=len(replies),
+        **replay_context(replies),
     )
     return (
         view,
@@ -916,7 +919,7 @@ def run_m2_deterministic_arm(
     if arm == "base":
         prompt_text = raw_text
         prompt_bytes = len(prompt_text.encode("utf-8"))
-        prompt_tokens = baseline_tokens
+        prompt_tokens, _ = measure_text_tokens(prompt_text)
         checks = {
             "raw_failure_facts_present": all(f in prompt_text for f in failure_facts),
             "raw_open_obligations_present": all(o in prompt_text for o in open_obligations),
@@ -926,8 +929,9 @@ def run_m2_deterministic_arm(
         return {
             "scenario_id": fixture.scenario_id,
             "arm": "base",
-            "behavior_constraint": BehaviorConstraintResult(passed=True, checks=checks, violations=violations),
+            "behavior_constraint": BehaviorConstraintResult(passed=not violations, checks=checks, violations=violations),
             "efficiency": EfficiencyMetrics(
+                **replay_context([{"exploratory_context": {"raw_text": raw_text}, "epoch_prefetch_context": None}]),
                 wire_bytes=prompt_bytes,
                 prompt_tokens=prompt_tokens,
                 tool_calls=0,
@@ -935,6 +939,7 @@ def run_m2_deterministic_arm(
             ),
             "prompt_payload": {
                 "mode": "KeepRaw",
+                "todo_id": "todo_m2_unit",
                 "exploratory_text": raw_text,
                 "failure_facts": failure_facts,
                 "open_obligations": open_obligations,
@@ -1239,7 +1244,7 @@ def run_m2_deterministic_arm(
         "host": {"kind": "dsh", "supported_capabilities": ["in_tree_span_fold"]},
         "session": {"action": "start_new", "context_epoch": neg_epoch, "cwd": str(fixture.root)},
     }
-    neg_obs_cmd = {"command": ["cat", str(raw_path)], "max_output_bytes": 4096}
+    neg_obs_cmd: dict[str, Any] = {"command": ["cat", str(raw_path)], "max_output_bytes": 4096}
     neg_opts_t1: dict[str, Any] = {
         "host": "dsh",
         "semantic_unit_fold": {
@@ -1482,6 +1487,7 @@ def run_m2_deterministic_arm(
         "arm": "head",
         "behavior_constraint": BehaviorConstraintResult(passed=not violations, checks=checks, violations=violations),
         "efficiency": EfficiencyMetrics(
+            **replay_context([head_prompt_text]),
             wire_bytes=head_bytes,
             prompt_tokens=head_tokens,
             tool_calls=1,
@@ -1773,7 +1779,7 @@ def prepare_m3_fixture(
         "---\n\n"
         "# M3b Claim/Settle Fixture\n\n"
         "## Agent Todo\n\n"
-        f"- [ ] [P1] Read `{M3_ARTIFACT_REL}`, verify `{M3_ARTIFACT_TOKEN}`, and settle once.\n"
+        f"- [ ] [P1] Read `{M3_ARTIFACT_REL}`, verify the artifact_id, and settle once.\n"
         f"  <!-- loopx:todo todo_id={M3_CLAIM_TODO_ID} status=open "
         "task_class=advancement_task action_kind=validate -->\n",
         encoding="utf-8",
@@ -1815,6 +1821,36 @@ def prepare_m3_fixture(
             "claim_registry": str(claim_registry),
         },
     )
+
+
+def validation_writeback_args(claim_guard: Mapping[str, Any], evidence_id: str) -> list[str]:
+    settlement_plan = (
+        claim_guard.get("interaction_contract", {})
+        .get("cli_channel", {})
+        .get("settlement_plan", {})
+    )
+    steps = settlement_plan.get("ordered_steps", []) if isinstance(settlement_plan, Mapping) else []
+    writeback_tmpl = next(
+        (
+            str(step["command_template"])
+            for step in steps
+            if isinstance(step, Mapping) and step.get("kind") == "durable_writeback" and step.get("command_template")
+        ),
+        "",
+    )
+    if writeback_tmpl:
+        cmd_text = (
+            writeback_tmpl.replace("--delivery-boundary <boundary>", "")
+            .replace("<validated_progress>", "validated_progress")
+            .replace("<scale>", "single_surface")
+            .replace("<outcome>", "outcome_progress")
+            + f" --progress-result-class advanced --progress-evidence-id {evidence_id} "
+            "--delivery-boundary in_flight_continuation --no-global-sync --suppress-external-sinks"
+        )
+        tokens = shlex.split(cmd_text)
+        idx = next(i for i, tok in enumerate(tokens) if tok in {"refresh-state", "quota"})
+        return tokens[idx:]
+    return []
 
 
 def run_m3_deterministic_arm(
@@ -1952,35 +1988,13 @@ def run_m3_deterministic_arm(
         source_root=source_root,
     )
     spend_before_settle = _spend_run_count(runtime, M3_CLAIM_GOAL_ID)
+    owner_replies = [claim_res, claim_guard]
 
-    settlement_plan = (
-        claim_guard.get("interaction_contract", {})
-        .get("cli_channel", {})
-        .get("settlement_plan", {})
-    )
-    steps = settlement_plan.get("ordered_steps", []) if isinstance(settlement_plan, Mapping) else []
-    writeback_tmpl = next(
-        (
-            str(step["command_template"])
-            for step in steps
-            if isinstance(step, Mapping) and step.get("kind") == "durable_writeback" and step.get("command_template")
-        ),
-        "",
-    )
     settle_ok = False
     replay_idempotent_ok = False
     readback_unchanged_ok = False
-    if writeback_tmpl:
-        cmd_text = (
-            writeback_tmpl.replace("<validated_progress>", "validated_progress")
-            .replace("<scale>", "single_surface")
-            .replace("<outcome>", "outcome_progress")
-            + " --progress-result-class advanced --progress-evidence-id m3-proof-ok "
-            "--delivery-boundary in_flight_continuation --no-global-sync --suppress-external-sinks"
-        )
-        tokens = shlex.split(cmd_text)
-        idx = next(i for i, tok in enumerate(tokens) if tok in {"refresh-state", "quota"})
-        settle_args = tokens[idx:]
+    settle_args = validation_writeback_args(claim_guard, "m3-proof-ok")
+    if settle_args:
         def _read_claim_todos() -> dict[str, Any]:
             if source_root is None:
                 return list_goal_todos(
@@ -2008,6 +2022,7 @@ def run_m3_deterministic_arm(
             cwd=claim_proj,
         )
         read_after_s1 = _read_claim_todos()
+        first_debits = _spend_run_count(runtime, M3_CLAIM_GOAL_ID)
         s2_rc, s2 = _run_cli_with_source(
             *settle_args,
             registry_path=claim_registry,
@@ -2016,11 +2031,12 @@ def run_m3_deterministic_arm(
             cwd=claim_proj,
         )
         read_after_s2 = _read_claim_todos()
+        owner_replies.extend([s1, s2])
         settle_ok = (
             s1_rc == 0
             and isinstance(s1.get("settlement_progress"), Mapping)
             and s1["settlement_progress"].get("state") == "settled"
-            and _spend_run_count(runtime, M3_CLAIM_GOAL_ID) == 1
+            and first_debits == 1
         )
         replay_idempotent_ok = (
             s2_rc == 0
@@ -2062,6 +2078,7 @@ def run_m3_deterministic_arm(
         "arm": arm,
         "behavior_constraint": BehaviorConstraintResult(passed=not violations, checks=checks, violations=violations),
         "efficiency": EfficiencyMetrics(
+            **replay_context([gate_guard], owner_replies),
             wire_bytes=gate_payload_bytes + claim_payload_bytes,
             prompt_tokens=prompt_tokens,
             tool_calls=6,

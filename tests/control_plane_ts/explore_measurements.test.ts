@@ -51,6 +51,18 @@ test("attachment transport preserves historical input while new ingestion reject
     execution_observation: unfinished}).measurements, [metric], "missing result is not inferred");
 });
 
+test("persisted measurement groups reuse the codec without sharing candidate or authoring context", () => {
+  const second = {...metric, value: 12};
+  assert.deepEqual(normalizeExploreMeasurementsRequest({measurement_groups: [[metric], [second]]}),
+    {measurement_groups: [[metric], [second]]});
+  assert.throws(() => normalizeExploreMeasurementsRequest({measurement_groups: [[metric], [metric, second]]}),
+    /duplicate/);
+  assert.throws(() => normalizeExploreMeasurementsRequest({measurement_groups: [[metric]], measurements: [metric]}),
+    /measurement_groups/);
+  assert.throws(() => normalizeExploreMeasurementsRequest({measurement_groups: Array(49).fill([metric])}),
+    /measurement_groups/);
+});
+
 test("explicit comparison context is reused while each result retains its own candidate and receipt", () => {
   const {comparison_scope, input_revision, evaluation_ref, ...observation} = metric;
   const context = {comparison_scope, input_revision, evaluation_ref};

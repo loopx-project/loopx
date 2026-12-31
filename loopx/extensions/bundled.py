@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from importlib import resources
 from pathlib import Path
 
 
@@ -17,6 +16,8 @@ BUNDLED_EXTENSION_IDS = tuple(BUNDLED_EXTENSION_PACKAGES)
 
 
 def bundled_extension_manifest(extension_id: str) -> Path:
+    from importlib import resources
+
     wanted = str(extension_id or "").strip()
     package = BUNDLED_EXTENSION_PACKAGES.get(wanted)
     if package is None:

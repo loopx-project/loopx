@@ -56,10 +56,6 @@ def partition_directory(runtime_root: Path, goal_id: str, partition: str) -> Pat
         )
     return outbox_root(runtime_root, goal_id) / partition
 
-def lease_directory(runtime_root: Path, goal_id: str) -> Path:
-    return runtime_root / "goals" / goal_id / "task-leases"
-
-
 def entry_identity(
     *,
     goal_id: str,
@@ -137,15 +133,6 @@ class OutboxEntry:
             if isinstance(record, dict) and isinstance(record.get("projection"), dict):
                 return dict(record["projection"])
         return None
-
-    def recorded_partition_digest(self) -> str | None:
-        for record in (self.committed, self.prepared):
-            if isinstance(record, dict) and isinstance(
-                record.get("partition_digest"), str
-            ):
-                return str(record["partition_digest"])
-        return None
-
 
 _EntryKey = tuple[int, str]
 

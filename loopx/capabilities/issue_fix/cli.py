@@ -4,10 +4,7 @@ import argparse
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
-from ...agent_registry import load_goal_from_registry
-from ...boundary_authority import checkpointed_boundary_authority_summary
 from ...control_plane.runtime.time import now_utc_iso
-from ...control_plane.todos.mutation_api import add_goal_todo
 from ...domain_packs.issue_fix import (
     default_issue_fix_candidate_preflight_ledger_path,
     default_issue_fix_domain_state_ledger_path,
@@ -33,12 +30,6 @@ from .cli_input import (
     load_json_object as _load_json_object,
     load_jsonl_row as _load_jsonl_row,
     load_jsonl_rows as _load_jsonl_rows,
-)
-from .correction_settlement import (
-    _correction_todo_readback_receipt,
-    _require_origin_registry,
-    _resolve_origin_request_identity,
-    _settle_maintainer_correction_entries,
 )
 from .discovered_issue_promotion import (
     build_discovered_issue_promotion_from_cli_args,
@@ -69,11 +60,6 @@ from .pr_lifecycle import (
     render_issue_fix_pr_lifecycle_monitor_markdown,
     validate_issue_fix_pr_lifecycle_monitor_packet,
 )
-from .pr_lifecycle_rollout import append_pr_merge_rollout_event
-from .pr_monitor_materialization import (
-    DEFAULT_ISSUE_FIX_MONITOR_CADENCE,
-    materialize_issue_fix_grouped_monitors,
-)
 from .provider_hooks import IssueFixReviewerProviderHooksFactory
 from .repository_commit_evidence import verify_issue_fix_repository_commit_evidence
 from .repository_memory import SUPPORT_ASPECTS
@@ -90,17 +76,20 @@ from .repository_snapshot import (
     render_repository_snapshot_markdown,
     repository_snapshot_record,
 )
-from .reviewer_cli import (
-    REVIEWER_COMMANDS,
-    _materialize_goal_reviewer_notification_lifecycle as _materialize_goal_reviewer_notification_lifecycle,
-    handle_issue_fix_reviewer_command,
-    register_issue_fix_reviewer_commands,
-    reviewer_renderer,
-)
+
 from .workflow_plan import (
     build_issue_fix_workflow_plan_packet,
     render_issue_fix_workflow_plan_markdown,
 )
+
+
+def __getattr__(name: str) -> object:
+    if name == "_materialize_goal_reviewer_notification_lifecycle":
+        from .reviewer_cli import _materialize_goal_reviewer_notification_lifecycle
+
+        globals()[name] = _materialize_goal_reviewer_notification_lifecycle
+        return _materialize_goal_reviewer_notification_lifecycle
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 Payload = dict[str, object]
@@ -301,6 +290,9 @@ def _goal_boundary_authority_projection(
 ) -> tuple[list[str], bool]:
     if registry_path is None or not goal_id:
         return [], False
+    from ...agent_registry import load_goal_from_registry
+    from ...boundary_authority import checkpointed_boundary_authority_summary
+
     goal = load_goal_from_registry(registry_path, goal_id)
     if not isinstance(goal, dict):
         return [], False
@@ -592,6 +584,8 @@ def register_issue_fix_commands(
         default=None,
         help="Registered agent that claims an actionable patch successor or is blocked by the generated concrete user gate.",
     )
+    from .pr_monitor_materialization import DEFAULT_ISSUE_FIX_MONITOR_CADENCE
+
     pr_lifecycle_parser.add_argument(
         "--monitor-cadence",
         default=DEFAULT_ISSUE_FIX_MONITOR_CADENCE,
@@ -733,6 +727,8 @@ def register_issue_fix_commands(
     )
     snapshot_parser.add_argument("--fetch-timeout-seconds", type=int, default=30)
     _add_generated_at_arg(snapshot_parser, artifact="the repository snapshot")
+
+    from .reviewer_cli import register_issue_fix_reviewer_commands
 
     register_issue_fix_reviewer_commands(
         issue_fix_sub,
@@ -978,6 +974,11 @@ def _resolve_origin_request(
         raise ValueError("origin_request_conflict")
     if not origin_registry.is_file() or not origin_runtime.is_dir():
         raise ValueError("origin registry and runtime root must exist")
+    from .correction_settlement import (
+        _require_origin_registry,
+        _resolve_origin_request_identity,
+    )
+
     _require_origin_registry(origin_registry)
     candidate: Payload = {
         "request_id": args.origin_request_id,
@@ -1004,6 +1005,13 @@ def _execute_pr_lifecycle_transition(
     transition = payload.get("transition")
     if not isinstance(transition, dict):
         raise ValueError("PR lifecycle transition is missing")
+    from ...control_plane.todos.mutation_api import add_goal_todo
+    from .correction_settlement import (
+        _correction_todo_readback_receipt,
+        _settle_maintainer_correction_entries,
+    )
+    from .pr_monitor_materialization import materialize_issue_fix_grouped_monitors
+
     project = Path(args.project).expanduser()
     grouped_monitor_writeback = materialize_issue_fix_grouped_monitors(
         registry_path=registry_path,
@@ -1122,6 +1130,8 @@ def _handle_pr_lifecycle(
             raise ValueError("--execute-transition requires --goal-id")
         if not args.claimed_by:
             raise ValueError("--execute-transition requires --claimed-by")
+        from ...agent_registry import load_goal_from_registry
+
         if args.maintainer_correction_json and load_goal_from_registry(registry_path, args.goal_id) is None:
             # Resolve the Goal before any ledger write so a missing Goal
             # cannot leave a pending correction entry behind.
@@ -1211,6 +1221,8 @@ def _handle_pr_lifecycle(
         upsert_issue_fix_pr_lifecycle_ledger_jsonl(ledger_path, payload)
         observation = payload.get("observation")
         if args.goal_id and isinstance(observation, dict) and str(observation.get("state") or "").upper() == "MERGED":
+            from .pr_lifecycle_rollout import append_pr_merge_rollout_event
+
             payload["rollout_event"] = append_pr_merge_rollout_event(
                 payload=payload,
                 goal_id=args.goal_id,
@@ -1550,6 +1562,8 @@ _ERROR_RENDERERS: dict[str, Renderer] = {
 
 def _failure_renderer(command: str | None) -> Renderer:
     """Failures reuse a command renderer, which may print only its own fields; keep the reason."""
+    from .reviewer_cli import REVIEWER_COMMANDS, reviewer_renderer
+
     renderer = (
         reviewer_renderer(command)
         if command in REVIEWER_COMMANDS
@@ -1586,6 +1600,8 @@ def handle_issue_fix_command(
             generated_at = generated_at_text.strip()
         else:
             generated_at = invocation_at
+        from .reviewer_cli import handle_issue_fix_reviewer_command
+
         reviewer_result = handle_issue_fix_reviewer_command(
             args,
             registry_path=registry_path,

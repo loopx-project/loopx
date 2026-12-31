@@ -335,43 +335,77 @@ function resultRows(rows: ObservedHostSubagent[]): ObservedHostSubagent[] {
     (Date.parse(b.updatedAt ?? '') || 0) - (Date.parse(a.updatedAt ?? '') || 0));
 }
 
+function formatAgySubagentRow(row: ObservedHostSubagent): ObservedHostSubagent {
+  return {
+    callId: row.callId,
+    ...(row.conversationId ? { conversationId: row.conversationId } : {}),
+    ...(row.role ? { role: row.role } : {}),
+    ...(row.typeName ? { typeName: row.typeName } : {}),
+    status: row.status,
+    ...(row.startedAt ? { startedAt: row.startedAt } : {}),
+    ...(row.updatedAt ? { updatedAt: row.updatedAt } : {}),
+  };
+}
+
+async function loadAgySubagentRows(
+  storeDirs: readonly string[],
+  sessionId: string,
+): Promise<{ storeDir: string; rows: ObservedHostSubagent[] } | null> {
+  if (typeof sessionId !== 'string' || !sessionId || sessionId === '.' || sessionId === '..' || !AGY_SESSION_ID.test(sessionId)) return null;
+  const found = await findAgyTranscript(storeDirs, sessionId, false);
+  if (!found) return null;
+  const stat = await lstat(found.transcriptPath);
+  if (!stat.isFile()) return null;
+  const cached = transcriptCache.get(found.transcriptPath);
+  let rows: ObservedHostSubagent[];
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    transcriptCache.delete(found.transcriptPath);
+    transcriptCache.set(found.transcriptPath, cached);
+    rows = cached.rows.map(row => ({ ...row }));
+  } else {
+    const key = `${found.transcriptPath}\0${stat.mtimeMs}\0${stat.size}`;
+    let pending = inFlight.get(key);
+    if (!pending) {
+      pending = parseTranscript(found.transcriptPath);
+      inFlight.set(key, pending);
+    }
+    try { rows = (await pending).map(row => ({ ...row })); }
+    finally { if (inFlight.get(key) === pending) inFlight.delete(key); }
+    cacheRows(found.transcriptPath, stat.mtimeMs, stat.size, rows.map(row => ({ ...row })));
+  }
+  return { storeDir: found.storeDir, rows };
+}
+
 /** Read-only, bounded projection of Antigravity's native subagent lifecycle for one parent session. */
 export async function observeAgySubagents(storeDirs: readonly string[], sessionId: string): Promise<ObservedHostSubagent[]> {
-  if (typeof sessionId !== 'string' || !sessionId || sessionId === '.' || sessionId === '..' || !AGY_SESSION_ID.test(sessionId)) return [];
-  const found = await findAgyTranscript(storeDirs, sessionId, false);
-  if (!found) return [];
   try {
-    const stat = await lstat(found.transcriptPath);
-    if (!stat.isFile()) return [];
-    const cached = transcriptCache.get(found.transcriptPath);
-    let rows: ObservedHostSubagent[];
-    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-      transcriptCache.delete(found.transcriptPath);
-      transcriptCache.set(found.transcriptPath, cached);
-      rows = cached.rows.map(row => ({ ...row }));
-    } else {
-      const key = `${found.transcriptPath}\0${stat.mtimeMs}\0${stat.size}`;
-      let pending = inFlight.get(key);
-      if (!pending) {
-        pending = parseTranscript(found.transcriptPath);
-        inFlight.set(key, pending);
-      }
-      try { rows = (await pending).map(row => ({ ...row })); }
-      finally { if (inFlight.get(key) === pending) inFlight.delete(key); }
-      cacheRows(found.transcriptPath, stat.mtimeMs, stat.size, rows.map(row => ({ ...row })));
-    }
-    await applySummaryCrossCheck(found.storeDir, sessionId, rows);
-    return resultRows(rows).map(row => ({
-      callId: row.callId,
-      ...(row.conversationId ? { conversationId: row.conversationId } : {}),
-      ...(row.role ? { role: row.role } : {}),
-      ...(row.typeName ? { typeName: row.typeName } : {}),
-      status: row.status,
-      ...(row.startedAt ? { startedAt: row.startedAt } : {}),
-      ...(row.updatedAt ? { updatedAt: row.updatedAt } : {}),
-    }));
+    const loaded = await loadAgySubagentRows(storeDirs, sessionId);
+    if (!loaded) return [];
+    await applySummaryCrossCheck(loaded.storeDir, sessionId, loaded.rows);
+    return resultRows(loaded.rows).map(formatAgySubagentRow);
   } catch {
     return [];
+  }
+}
+
+/** Read-only ownership lookup across all recorded subagents of a parent session (no 16-terminal cap). */
+export async function findAgySubagent(
+  storeDirs: readonly string[],
+  sessionId: string,
+  conversationId: string,
+): Promise<ObservedHostSubagent | null> {
+  if (typeof conversationId !== 'string' || !conversationId || conversationId === '.' || conversationId === '..' || !AGY_SESSION_ID.test(conversationId)) {
+    return null;
+  }
+  try {
+    const loaded = await loadAgySubagentRows(storeDirs, sessionId);
+    if (!loaded) return null;
+    const match = loaded.rows.find(row => row.conversationId === conversationId);
+    if (!match) return null;
+    await applySummaryCrossCheck(loaded.storeDir, sessionId, [match]);
+    return formatAgySubagentRow(match);
+  } catch {
+    return null;
   }
 }
 

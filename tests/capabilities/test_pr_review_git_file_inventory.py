@@ -249,3 +249,144 @@ def test_real_binary_row_has_unknown_counts_and_verified_text_totals(inventory):
     assert binary == {"path": "binary.bin", "additions": None, "deletions": None,
                       "source": "git"}
     assert row["additions"] == 2 and row["deletions"] == 1
+
+
+@pytest.fixture(scope="module")
+def type_change_inventory(tmp_path_factory):
+    repo = tmp_path_factory.mktemp("type-change-inventory")
+    git(repo, "init", "-q")
+    git(repo, "config", "user.name", "Fixture")
+    git(repo, "config", "user.email", "fixture@example.test")
+    git(repo, "remote", "add", "origin", "https://github.com/owner/repo.git")
+    link = repo / "entrypoint"
+    link.write_text("first\nsecond\n")
+    link.chmod(0o755)
+    notes = repo / "notes.txt"
+    notes.write_text("old\n")
+    git(repo, "add", "entrypoint", "notes.txt")
+    git(repo, "commit", "-qm", "regular file")
+    base = git(repo, "rev-parse", "HEAD")
+    link.unlink()
+    link.symlink_to("current-entrypoint")
+    notes.write_text("new\n")
+    git(repo, "add", "entrypoint", "notes.txt")
+    git(repo, "commit", "-qm", "link replacement")
+    head = git(repo, "rev-parse", "HEAD")
+    snapshot = {"number": 7, "headRefOid": head, "baseRefOid": base,
+                "changedFiles": 2, "additions": 2, "deletions": 3}
+    api = [
+        {"filename": "entrypoint", "status": "removed", "additions": 0, "deletions": 2},
+        {"filename": "notes.txt", "status": "modified", "additions": 1, "deletions": 1},
+        {"filename": "entrypoint", "status": "added", "additions": 1, "deletions": 0},
+    ]
+    return repo, snapshot, api, ""
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_type_change_inventory_verifies_split_rows_against_git(type_change_inventory, reverse):
+    def order(rows):
+        if reverse:
+            rows.reverse()
+
+    ok, row, calls = attach(type_change_inventory, mutate_api=order)
+    assert ok
+    assert row["files"] == [
+        {"path": "entrypoint", "additions": 1, "deletions": 2, "source": "git"},
+        {"path": "notes.txt", "additions": 1, "deletions": 1, "source": "github"},
+    ]
+    assert len(calls) == 4  # details, REST inventory, version fence, version readback
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda rows: rows.append(dict(rows[0])),
+    lambda rows: rows[2].update(status="modified"),
+    lambda rows: rows[2].update(additions=2),
+    lambda rows: rows[2].update(deletions=1),
+    lambda rows: rows[2].update(additions=True),
+    lambda rows: rows[0].update(previous_filename="other"),
+    lambda rows: rows.pop(1),
+], ids=["third-row", "wrong-status", "wrong-count", "mixed-stats", "bool-count",
+        "rename-metadata", "missing-path"])
+def test_split_type_change_rejects_ambiguous_api_rows(type_change_inventory, mutation):
+    assert not attach(type_change_inventory, mutate_api=mutation)[0]
+
+
+def test_split_type_change_rejects_added_removed_pair_without_a_git_type_change(type_change_inventory):
+    def replace_ordinary(rows):
+        rows.pop(1)
+        rows.extend([
+            {"filename": "notes.txt", "status": "removed", "additions": 0, "deletions": 1},
+            {"filename": "notes.txt", "status": "added", "additions": 1, "deletions": 0},
+        ])
+
+    assert not attach(type_change_inventory, mutate_api=replace_ordinary)[0]
+
+
+@pytest.mark.parametrize("fence", [1, 2])
+def test_split_type_change_rejects_snapshot_drift(type_change_inventory, fence):
+    assert not attach(type_change_inventory, drift=(fence, "baseRefOid", "f" * 40))[0]
+
+
+@pytest.fixture(scope="module")
+def capped_type_change_inventory(tmp_path_factory):
+    repo = tmp_path_factory.mktemp("capped-type-change-inventory")
+    git(repo, "init", "-q")
+    git(repo, "config", "user.name", "Fixture")
+    git(repo, "config", "user.email", "fixture@example.test")
+    git(repo, "remote", "add", "origin", "https://github.com/owner/repo.git")
+    link = repo / "entrypoint"
+    link.write_text("first\nsecond\n")
+    link.chmod(0o755)
+    git(repo, "add", "entrypoint")
+    git(repo, "commit", "-qm", "base")
+    base = git(repo, "rev-parse", "HEAD")
+    link.unlink()
+    link.symlink_to("current-entrypoint")
+    for index in range(3000):
+        (repo / f"file-{index:04d}.txt").write_bytes(b"")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "capped split head")
+    head = git(repo, "rev-parse", "HEAD")
+    # 3,001 changed paths total: 1 file->symlink type change + 3,000 empty files.
+    # GitHub REST caps at 3,000 rows, so including both split rows yields 2,999 unique paths.
+    snapshot = {"number": 7, "headRefOid": head, "baseRefOid": base,
+                "changedFiles": 3001, "additions": 1, "deletions": 2}
+    api = [
+        {"filename": "entrypoint", "status": "removed", "additions": 0, "deletions": 2},
+        {"filename": "entrypoint", "status": "added", "additions": 1, "deletions": 0},
+        *[
+            {"filename": f"file-{index:04d}.txt", "status": "added", "additions": 0, "deletions": 0}
+            for index in range(2998)
+        ],
+    ]
+    assert len(api) == 3000
+    return repo, snapshot, api, ""
+
+
+def test_capped_inventory_with_split_type_change_recovers_all_git_paths(capped_type_change_inventory):
+    ok, row, calls = attach(capped_type_change_inventory)
+    assert ok
+    files = {entry["path"]: entry for entry in row["files"]}
+    assert len(files) == 3001
+    assert files["entrypoint"] == {"path": "entrypoint", "additions": 1, "deletions": 2, "source": "git"}
+    assert files["file-0000.txt"] == {"path": "file-0000.txt", "additions": 0, "deletions": 0, "source": "github"}
+    assert files["file-2999.txt"] == {"path": "file-2999.txt", "additions": 0, "deletions": 0, "source": "git"}
+    assert len(calls) == 4  # details, version fence, REST inventory, version readback
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda rows: rows[1].update(additions=2),
+    lambda rows: rows[0].update(deletions=1),
+    lambda rows: rows[1].update(status="modified"),
+], ids=["wrong-added-count", "wrong-removed-count", "wrong-status"])
+def test_capped_inventory_with_split_type_change_rejects_bad_split_stats(
+    capped_type_change_inventory, mutation,
+):
+    assert not attach(capped_type_change_inventory, mutate_api=mutation)[0]
+
+
+@pytest.mark.parametrize("fence", [1, 2])
+def test_capped_inventory_with_split_type_change_rejects_snapshot_drift(
+    capped_type_change_inventory, fence,
+):
+    assert not attach(capped_type_change_inventory, drift=(fence, "headRefOid", "e" * 40))[0]

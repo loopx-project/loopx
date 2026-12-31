@@ -8,7 +8,7 @@ import {FileAuthorityStore} from "../../loopx/control_plane/coordination/file_au
 import {SqliteAuthorityStore} from "../../loopx/control_plane/coordination/sqlite_authority_store.ts";
 import {readCanonicalSnapshotFromStore, CANONICAL_SNAPSHOT_PAGE_REQUEST} from "../../loopx/control_plane/coordination/canonical_snapshot_page.ts";
 import {authorityProjectionFixture} from "./authority_projection_fixture.ts";
-import {refineGoalOutcome, projectGoalOutcomes, observeOutcomePrWaits} from "../../loopx/control_plane/goals/outcome_requirements.ts";
+import {linkReplacementWork, refineGoalOutcome, projectGoalOutcomes, observeOutcomePrWaits} from "../../loopx/control_plane/goals/outcome_requirements.ts";
 import {refineGoalAcceptanceOutcome, inspectGoalAcceptance, configureGoalAcceptance, transitionGoalAcceptanceLifecycle} from "../../loopx/control_plane/goals/acceptance_authority.ts";
 import {observeAcceptanceOracles} from "../../loopx/control_plane/goals/acceptance_oracle.ts";
 import {projectGoalAcceptance} from "../../loopx/control_plane/goals/acceptance_contract.ts";
@@ -196,6 +196,15 @@ test("only matching current acceptance and work coverage can qualify requirement
   assert.deepEqual(states({...accepted, tasks: []}), ["unverified"]);
   assert.deepEqual(states({...accepted, criteria: [{id: "opening", description: "Unrelated check"}]}), ["unverified"]);
   assert.deepEqual(states({...accepted, criteria: [{...accepted.criteria[0], oracle: {state: "recorded"}}]}), ["unverified"]);
+  const mixed = {...accepted, status: "failed", revision: 3, digest: "tour",
+    criteria: [...accepted.criteria, {id: "order", description: "Check the order"}],
+    verification: {contract_revision: 3, contract_digest: "tour", todo_id: null,
+      results: [{criterion_id: "opening", passed: true}, {criterion_id: "order", passed: false}]}};
+  for (const state of ["current", "recorded", "unavailable", "stale"]) {
+    assert.deepEqual(states({...mixed, criteria: [{...mixed.criteria[0], oracle: {state}}, mixed.criteria[1]]}),
+      [state === "current" ? "accepted" : "unverified"], state);
+  }
+  assert.deepEqual(states({...mixed, digest: "another"}), ["failed"], "unrelated receipts cannot qualify a result");
   head.goal_acceptance_lifecycle = {schema_version: "loopx_goal_acceptance_lifecycle_v0", state: "active", goal_ref: goalRef};
   assert.deepEqual(states(accepted), ["unverified"], "legacy declarations never acquire a successor lifetime");
 });
@@ -674,4 +683,30 @@ test("outcome validation errors report exact limits, missing keys and opaque-id 
   ] as const) {
     assert.throws(() => refineGoalOutcome(head, goal, null, "author", patch(overflow)), expected);
   }
+});
+
+test("replacement work stays within one current outcome and the acting Agent's authority", () => {
+  const task = {role: "agent", task_class: "advancement_task", status: "open",
+    done: false, archive_state: "active", text: "Produce the tour", claimed_by: "author"};
+  const base = authorityProjectionFixture(goal, [
+    {...task, todo_id: "todo_tour", status: "done", done: true},
+    {...task, todo_id: "todo_new"}, {...task, todo_id: "todo_other"},
+    {...task, todo_id: "todo_peer", claimed_by: "peer"},
+    {...task, todo_id: "todo_done", status: "done", done: true},
+    {...task, todo_id: "todo_monitor", task_class: "continuous_monitor"},
+    {...task, todo_id: "todo_user", role: "user", task_class: "user_action"},
+  ]);
+  const head = {...base, goal_outcomes: refineGoalOutcome(base, goal, null, "author", patch())};
+  const other = {...head, goal_outcomes: refineGoalOutcome(head, goal, null, "author",
+    patch({outcome_id: "other", todo_ids: ["todo_other"]}))};
+  const link = (current: JsonObject, actor = "author") => linkReplacementWork(current, goal, actor,
+    "todo_tour", ["todo_peer", "todo_user", "todo_monitor", "todo_done", "todo_other", "todo_new"]);
+  const updated = link(other)!;
+  assert.deepEqual(updated.refinement, {outcome_id: "tour", todo_ids: ["todo_new"]});
+  assert.equal(link({...other, goal_outcomes: updated.goal_outcomes}), null);
+  assert.equal(link(other, "peer"), null);
+  assert.equal(link({...other, goal_acceptance_lifecycle: {schema_version: "loopx_goal_acceptance_lifecycle_v0",
+    state: "active", goal_ref: goalRef}}), null);
+  const ambiguous = refineGoalOutcome(other, goal, null, "author", {outcome_id: "other", todo_ids: ["todo_tour"]});
+  assert.equal(link({...other, goal_outcomes: ambiguous}), null);
 });

@@ -129,16 +129,20 @@ export function planCapabilityImprovement(policyValue: unknown, observationValue
   return none("missing_applicability_or_trial_basis");
 }
 
+// Goal IDs can repeat across registries. Name the route without copying local paths.
+const turnCli = "this Turn's CLI, keeping --registry and --runtime-root when present";
+
 // Shared with read-only replanning even when improvement advice is off.
 export const CAPABILITY_DISCOVERY_GUIDANCE =
-  "try capability list --outcomes then capability show <id>. For Goal settings use " +
-  "capability inspect --goal-id <goal> --setting <setting-id> --format json (use the ID from show or omit it to list IDs).";
+  `reuse ${turnCli}. Try capability list --outcomes then capability show <id>. ` +
+  "Run capability inspect --goal-id <goal> --setting <setting-id> --format json (ID from show, omit to list IDs).";
 
 function planningGuidance(plan: JsonObject, replan: boolean, scope: JsonObject): string[] {
   if (replan && scope.todo_id != null && plan.reason_code === "no_goal_gap") {
     return [
-      "Keep working. If evidence shows a missing method, reuse this scope and a stable public-safe ref. Read-only advice grants no authority.",
-      "loopx agent-context --goal-id <goal> --agent-id <agent> --todo-id <todo> --phase before_plan --capability-planning-trigger replan --capability-gap-ref <gap-ref>",
+      "Keep working. If evidence shows a missing method, reuse this scope and a stable public-safe ref. " +
+        `<turn-cli> means ${turnCli}. Read-only advice grants no authority.`,
+      "<turn-cli> agent-context --goal-id <goal> --agent-id <agent> --todo-id <todo> --phase before_plan --capability-planning-trigger replan --capability-gap-ref <gap-ref>",
     ];
   }
   if (plan.recommendation === "bounded_discovery") {

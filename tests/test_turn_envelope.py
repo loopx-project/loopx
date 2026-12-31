@@ -953,7 +953,8 @@ def test_ordinary_host_preserves_signed_surrounding_turn_policies() -> None:
     assert 'Do not write LoopX state' not in prompt
     assert 'do not execute state writeback, quota or scheduler commands' not in prompt
     assert 'aligned with loopx quota mode' in prompt
-    assert 'reconciles Turn settlement' in prompt
+    assert "Leave the selected Todo's commit to the outer Turn executor." in prompt
+    assert 'outer Turn executor can reconcile settlement' in prompt
     assert 'writeback' not in authority
 
 

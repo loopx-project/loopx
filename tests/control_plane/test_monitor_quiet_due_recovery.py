@@ -12,7 +12,6 @@ import shlex
 
 import pytest
 
-from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.control_plane.test_monitor_followthrough_contract import (
     AGENT_ID,
     GOAL_ID,
@@ -23,11 +22,7 @@ from tests.control_plane.test_native_monitor_poll import _canonical
 from loopx.control_plane.testing.canary_harness import run_json_cli, run_json_cli_result
 from loopx.todos import add_goal_todo
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="monitor-quiet-due-recovery-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.mark.parametrize(

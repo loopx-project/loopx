@@ -14,6 +14,7 @@ from typing import Protocol, TypedDict
 from ..projects.registry_codec import (
     ProjectRegistryTransaction,
     decode_registry_snapshot,
+    project_registry_commit_postimage,
 )
 from ...file_lock import exclusive_cross_runtime_file_lock
 from ...history import load_registry
@@ -24,6 +25,7 @@ from .activation_service import (
     _same_path,
     _source_status,
 )
+from .turn_publication import deletion_barrier
 from .deletion_basis import (
     GOAL_DELETION_RECOVERY_SCHEMA_VERSION,
     GOAL_DELETION_SCHEMA_VERSION,
@@ -422,6 +424,10 @@ def _recovery_states(
             record["goal_id"],
             updated_at=current.get("updated_at"),
         )
+        # Only a distinct project source goes through ProjectRegistryTransaction.
+        # Reconstruct its revocations from the backup, never from the live epochs.
+        if not record["same_registry"] and path == Path(record["source_registry"]):
+            postimage = project_registry_commit_postimage(preimage, postimage)
         if not changed or current != postimage:
             raise ValueError(
                 "Goal deletion recovery conflicts with current registry state"
@@ -564,6 +570,7 @@ def _execute_recovery(
         source_registry if source_available else declared_source_registry
     )
     with ExitStack() as stack:
+        stack.enter_context(deletion_barrier(locked_source_registry, record["goal_id"]))
         stack.enter_context(
             exclusive_cross_runtime_file_lock(
                 _canonical_writer_guard_path(target_registry, record["goal_id"]),

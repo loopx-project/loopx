@@ -4,7 +4,7 @@
 - Supersedes / closes: none
 - Proposed by: LoopX maintainers
 - Date: 2026-08-15
-- Last revised: 2026-12-19
+- Last revised: 2026-12-20
 - Scope: an incremental, replacement-first migration of the LoopX control-plane
   core from Python to TypeScript without maintaining two semantic
   implementations
@@ -14,6 +14,23 @@
   English version are semantic mirrors. A difference between them is a defect.
 
 ---
+
+### Todo Markdown confirmation omits repeated rows (2026-12-20)
+
+After durable Markdown readback, the existing canonical snapshot request opts
+into `omit_confirmed_todos`. The TypeScript snapshot owner still validates the
+complete provider source and reuses `confirmProjectionReadback`; only matching
+`delivered`/`current` results omit transported Todo rows. Source identity,
+revision, cursor and full read-model population remain. Every `pending` result
+retains the complete retry source, including pinned and attempt-bound finishes.
+Python validates this explicit proof without adding a confirmation policy.
+Ordinary reads, Markdown content, transaction ownership and retry bounds stay
+unchanged; no RPC, cache, dependency or persisted format is added. The private
+request extension requires matching Python/TS versions and rejects old owners
+without fallback. File/SQLite production RPC, CLI replay, concurrent revision
+advance and malformed-source tests cover the slice. Provider reads and complete
+source validation still run twice; reduced transport does not establish lower
+whole-task cost, latency, installed-platform or real-model qualification.
 
 ### Primary-action instruction selection converges in TypeScript (2026-10-27)
 
@@ -41,6 +58,10 @@ The existing `todo.context.page` owns standalone summary/planning source
 selection, display normalization and handoff composition. Quota planning
 composes display in process; Python retains JSON/Python-value compatibility,
 bounded transport, mutable-row attachment and the text-revision codec.
+Notification freshness uses that same bounded batch for expected/current Todo
+pairs: the continuation display portion takes one request per byte-bounded batch
+instead of two per related Todo. Canonical reads, audience checks and stale-fact
+rejection remain; this does not qualify model execution or whole-notice latency.
 Completion and display share the registered scoped-decision receipt version;
 no persisted format or authority boundary changes. Both planning decisions
 remain. The [original source checkpoint](ledger/typescript-control-plane-migration-v0/2026-10-26-todo-summary-display-projection.md)
@@ -249,6 +270,21 @@ remain. This implements one R3/T1–T2 return transaction cutover, not Inbox acc
 source-grant migration, installed adoption or live-provider qualification.
 
 ### Todo read transaction source checkpoint
+
+Todo mutation preparation now reuses the existing
+`coordination.local_authority.todo_read` owner for completion/supersession preflight,
+validation-revision CAS inputs, create-replay declaration recovery, update publication
+recovery and external-wait diagnostics.
+Python receives the full selected record instead of all Todo records; TS still
+loads and validates the complete provider snapshot. The adapter checks the source,
+target and revision envelope, distinguishes a missing target from unavailable
+authority, and uses the existing private snapshot transport for large records.
+No RPC, business-rule owner or write transaction is added. Revision receipts,
+expected digests, lease admission and replay semantics remain with their existing
+owners. Complete Markdown delivery and archive revision reads still use full
+snapshots. File/SQLite source checks cover selected-record transport and records above
+the ordinary 8 MiB response limit; this is a transport reduction, not indexed
+provider access, installed qualification or an end-to-end latency claim.
 
 `todo.read` now composes canonical provider reads, full-source resume and
 succession evidence, standing decisions, both role summaries, selection and the
@@ -2294,14 +2330,19 @@ Subsequent candidates must name a remaining transaction and its deletion
 leverage; remaining quota settlement readback is eligible only when it can
 retire or materially shrink the facade rather than add another leaf handler.
 
-The prior-host-Turn recovery boundary remains a transaction-level follow-up:
-receipt selection, exact Todo lifecycle observation, settlement validation, and
-recovery/continuation selection must move together before its Python coordinator
-can be retired. The current source-boundary repair reuses `todo list --todo-id`
-for lifecycle evidence so display truncation cannot keep a closed Turn in
-recovery. It preserves closeout policy and adds no leaf RPC; it is not a completed
-Stage 2B cutover. Future migration must retain crowded-inventory, provider-failure,
-identity-conflict, and same-Turn no-spend recovery coverage.
+Prior-host-Turn recovery now composes the canonical exact Todo read and recovery
+reduction in TypeScript, replacing the standalone reducer RPC and Python binding
+fact conversion. Receipt selection and settlement validation retain their existing
+TS owner. The crowded 36-Todo File/SQLite characterization reduces a debt query
+from three cross-runtime requests to two; an empty query remains one. Python's
+registry/source resolver stays between preflight and native recovery so missing
+Goals, strict registries and no-candidate short circuits retain their behavior.
+The full coordinator is not retired: source resolution, admission/append fencing,
+bounded archival and public projections still have Python callers. Its exit needs
+a shared typed source provider and migration of those remaining callers, without
+adding another recovery-only registry implementation. Preserve provider failures,
+identity conflicts, exact lifecycle reads and same-Turn no-spend recovery in that
+follow-up; this bounded composition does not close Stage 2B.
 
 For each completed transaction, replace migration-only characterization workers
 and Python implementation fixtures with native TS semantic/invariant tests plus

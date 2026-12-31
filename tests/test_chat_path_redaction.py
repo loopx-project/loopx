@@ -631,6 +631,91 @@ def test_status_http_hides_the_selected_custom_runtime_root(monkeypatch):
         server.server_close()
 
 
+def test_status_http_redacts_paths_adjacent_to_quotes_without_breaking_json(
+    monkeypatch, tmp_path
+):
+    root = Path("/custom-volume/private-state")
+    monkeypatch.setattr(
+        "loopx.chat.status_api.collect_status",
+        lambda **kwargs: {
+            "ok": True,
+            "evidence": 'Quoted "/Users/alice/project" and "C:\\Users\\bob\\file.txt"',
+            "nested": [
+                {"note": f'tail "{root}/gate.json"'},
+                {"num": 42, "flag": True, "empty": None},
+            ],
+            "map": {f'key "{root}/nested"': f'{root}/secret"'},
+        },
+    )
+    monkeypatch.setattr(
+        "loopx.chat.status_api.attach_host_thread_activity",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        "loopx.chat.status_api.attach_host_delivery_windows",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        "loopx.chat.status_api.codex_thread_observers",
+        lambda **kwargs: [],
+    )
+    monkeypatch.setattr(
+        "loopx.chat.status_api.workspace_goal_directory",
+        lambda *args, **kwargs: {
+            "ok": True,
+            "goals": [{"id": "alpha", "note": 'Goal "/Users/alice/repo"'}],
+        },
+    )
+
+    class Handler(ChatStatusRequestMixin, BaseHTTPRequestHandler):
+        def do_GET(self):
+            self._status()
+
+        def _send_json(self, payload, *, status=200):
+            self.send_response(status)
+            self.end_headers()
+            self.wfile.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+        def _send_error(self, message, **kwargs):
+            self._send_json({"error": message}, status=kwargs.get("status", 500))
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    server.selected_goal_id = None
+    server.registry_path = tmp_path / "registry.json"
+    server.scan_roots = [Path("/custom-project")]
+    server.runtime_root = root
+    server.runtime_root_override = root
+    server.limit = 80
+    server.goal_subagent_configuration_enabled = False
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with urlopen(
+            f"http://127.0.0.1:{server.server_port}/status.json", timeout=5
+        ) as response:
+            assert response.status == 200
+            payload = json.load(response)
+            assert payload["evidence"] == 'Quoted "[local-path]" and "[local-path]"'
+            assert payload["nested"][0]["note"] == 'tail "[local-path]"'
+            assert payload["nested"][1] == {"num": 42, "flag": True, "empty": None}
+            assert payload["map"] == {'key "[local-path]"': '[local-path]"'}
+
+        with urlopen(
+            f"http://127.0.0.1:{server.server_port}/status.json?view=workspace-directory",
+            timeout=5,
+        ) as response:
+            assert response.status == 200
+            directory = json.load(response)
+            assert directory["goals"][0]["note"] == 'Goal "[local-path]"'
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+
 @pytest.mark.parametrize(
     ("path", "expected"),
     [
@@ -744,3 +829,26 @@ def test_redact_local_paths_preserves_bare_root_examples():
             assert stream.feed(sample[:12]) + stream.feed(sample[12:]) + stream.finish() == sample
     assert redact_local_paths(r"Real path C:\Users\alice\repo") == "Real path [local-path]"
     assert redact_local_paths("Real path /Users/alice/repo") == "Real path [local-path]"
+
+
+def test_status_reuses_only_the_current_responses_roots(monkeypatch):
+    from loopx.chat.status_api import _redact_json_value
+    from loopx.presentation import local_path_redaction as paths
+
+    calls = []
+    prepare = paths._protected_path_replacements
+
+    def observe(roots):
+        calls.append(tuple(roots))
+        return prepare(roots)
+
+    monkeypatch.setattr(paths, "_protected_path_replacements", observe)
+    first, second = Path("/custom-a"), Path("/custom-b")
+    data = [{"/custom-a/file": ("/custom-b/name", None, 4)}] * 100
+    assert _redact_json_value(data, protected_paths=[first]) == [
+        {"[project]": ["/custom-b/name", None, 4]}
+    ] * 100
+    assert _redact_json_value(data, protected_paths=[second]) == [
+        {"/custom-a/file": ["[project]", None, 4]}
+    ] * 100
+    assert calls == [(first,), (second,)]

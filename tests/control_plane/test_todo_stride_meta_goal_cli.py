@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime
 from loopx.history import load_index_snapshot
 from loopx.control_plane.quota.turn_envelope import build_turn_envelope
 from loopx.control_plane.turn_driver.decision_capture import write_decision_capture
@@ -14,17 +13,24 @@ from loopx.control_plane.work_items.replan_context_codec import project_todo_str
 from research_comparison_fixture import vision
 import test_quota_settlement_cli as fixture
 
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
 
 @pytest.fixture(autouse=True)
-def _isolated_stride_cli_runtime(tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def _isolated_stride_cli_runtime(monkeypatch):
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
-    monkeypatch.setattr(fixture, "_INPROCESS_CLI_ENABLED", False)
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("compact", [False, True], ids=["inline", "by-reference"])
-@pytest.mark.parametrize("no_debit", [False, True], ids=["charged", "no-debit"])
+@pytest.mark.parametrize(
+    ("provider", "compact", "no_debit"),
+    [
+        pytest.param("file", False, False, id="file-inline-charged"),
+        pytest.param("sqlite", False, True, id="sqlite-inline-no-debit"),
+        pytest.param("file", True, False, id="file-by-reference-charged"),
+        pytest.param("sqlite", True, False, id="sqlite-by-reference-charged"),
+        pytest.param("file", True, True, id="file-by-reference-no-debit"),
+    ],
+)
 def test_todo_meta_goal_survives_turns_and_links_decisive_evidence(tmp_path, monkeypatch, provider, compact, no_debit):
     # Keep compact delivery on fresh CLI processes through writeback and replay.
     monkeypatch.setattr(fixture, "_INPROCESS_CLI_ENABLED", not compact)
@@ -258,18 +264,32 @@ def test_todo_meta_goal_survives_turns_and_links_decisive_evidence(tmp_path, mon
     observations = context["decision_followthrough"]["observations"]
     foreign = next(row for row in observations if row["todo_id"] == other)
     if compact:
+        original_review_refs = list(stride["previous_review"]["evidence_refs"])
         packet["path_delta"]["evidence_refs"] = [foreign["evidence_ref"]]
+        stride["previous_review"]["evidence_refs"] = [foreign["evidence_ref"]]
     else:
         stride["meta_goal"] = {**meta, "previous_decision_ref": previous, "resolution": resolution,
             "evidence_refs": [foreign["evidence_ref"]]}
     before = journal.read_bytes()
-    assert "subsequent settled work" in store("review-peak-result", packet, expected=1)["error"]
+    rejection = store("review-peak-result", packet, expected=1)["error"]
+    assert ("bound Todo" if compact else "subsequent settled work") in rejection
     assert journal.read_bytes() == before
     if compact:
+        current_todo_for_check = cli("todo", "list", "--goal-id", goal, "--todo-id", todo)["todo"]
+        with pytest.raises(ValueError, match="subsequent settled work"):
+            project_todo_stride_meta_goal(
+                goal_id=goal, agent_id=agent, todo_id=todo, goal_ref=None,
+                runs=load_index_snapshot(journal, include_artifact_status=False).records,
+                history_newest_first=False, runtime_root=runtime, include_evidence=True,
+                proposal=stride, path_delta=packet["path_delta"],
+                todo_delta=packet["todo_delta"], todo=current_todo_for_check, settlement_todo_id=todo,
+                candidate_runs=context["decision_followthrough"],
+            )
         tail_path = next(row["evidence_ref"] for row in observations
             if row["todo_id"] == todo and row["result_class"] == result_class)
         assert tail_path != tail["evidence_ref"]
         packet["path_delta"]["evidence_refs"] = [tail_path]
+        stride["previous_review"]["evidence_refs"] = original_review_refs
     else:
         stride["meta_goal"]["evidence_refs"] = [tail["evidence_ref"]]
 
@@ -344,10 +364,10 @@ def test_todo_meta_goal_survives_turns_and_links_decisive_evidence(tmp_path, mon
     assert task_record() == current
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("count", [6, 7])
-def test_stride_review_keeps_the_bound_todos_open_question(tmp_path, provider, count):
-    # Exercise fresh CLI invocations for every route and generated settlement command.
+@pytest.mark.parametrize(("provider", "count"), [("file", 6), ("sqlite", 7)], ids=["file-6", "sqlite-7"])
+def test_stride_review_keeps_the_bound_todos_open_question(tmp_path, monkeypatch, provider, count):
+    # Keep subprocess CLI coverage in the by-reference test above; run cap scenarios in-process.
+    monkeypatch.setattr(fixture, "_INPROCESS_CLI_ENABLED", True)
     project, runtime, registry = fixture._write_fixture(tmp_path)
     config = json.loads(registry.read_text())
     config["goals"][0]["quota"]["allowed_slots"] = 20

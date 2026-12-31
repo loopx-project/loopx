@@ -178,11 +178,10 @@ def run_codex_operation_host(
             dynamic_tools=[operations.OPERATION_TOOL],
             host_config=host_config,
             managed_context_reader=worker is None,
-            **({"worker_identity": worker} if worker is not None else {}),
+            worker_identity=worker,
             launch_guard=_guarded_operation_launch,
-            response_timeout_sec=30 if timeout_seconds is None else min(timeout_seconds, 30),
+            response_timeout_sec=timeout_seconds,
             hard_timeout_sec=timeout_seconds,
-            idle_timeout_sec=180 if timeout_seconds is None else min(timeout_seconds, 180),
         )
 
         if binding is None:

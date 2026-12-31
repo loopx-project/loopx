@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import cached_property, partial
 import hashlib
@@ -23,7 +24,7 @@ from ...capabilities.native_chat.external_conversations import (
 )
 from ...capabilities.native_chat.file_discovery import FileChatDiscovery
 from ...chat.store import TERMINAL_TURN_STATES, ChatSessionStore, _atomic_write_json, _read_json
-from ...control_plane.effect_runtime import effect_runtime_request_scope
+from ...control_plane.effect_runtime import EffectRuntimeResponseAmbiguous, effect_runtime_request_scope
 from ...file_lock import exclusive_file_lock
 from . import private_mention_topics, private_steward_triage as triage
 from .cli_transport import CommandRunner
@@ -44,15 +45,15 @@ from .private_answer_images import (
     PrivateAnswerImageMixin,
 )
 from .private_delivery_discovery import (
-    PrivateDeliveryDiscovery, answer_image_retry_waits, answer_image_source_matches, answer_media_dispatch,
-    context_recovery_backoff_valid, context_recovery_fingerprints, failure_notice_receipt_unknown,
-    is_answer_image_followup, prepared_steward_binding_waits, record_context_recovery_noop_backoff,
+    PrivateDeliveryDiscovery, PrivateDeliveryHint, answer_image_source_matches, answer_media_dispatch,
+    context_recovery_backoff_valid, context_recovery_fingerprints, pending_terminal, private_delivery_hint,
+    prepared_steward_binding_waits, record_context_recovery_noop_backoff,
     resumable_answer_image_session as resumable_answer_image_session,
 )
 from .private_images import private_message_caption, private_message_images
 from .private_ingress import (
-    PrivateSourceUnavailable, private_source_text, project_private_reply_history as project_private_reply_history,
-    steward_source_preflight,
+    PrivateSourceUnavailable, history_post_text, native_reply_context, private_source_text,
+    project_private_reply_history as project_private_reply_history, steward_source_preflight,
 )
 from .private_progress import (
     PROGRESS_EDIT_BUDGET as PROGRESS_EDIT_BUDGET, PrivateProgressMixin, presentation_phase, presentation_stream,
@@ -442,6 +443,8 @@ class LarkPrivateConversations(
 
     @staticmethod
     def _reject_command(path: Path, record: Payload, binding: PayloadView) -> dict[str, str]:
+        if record["status"] == "delivered":
+            return {"status": "command_rejected"}
         record.update(
             status="rejected",
             response=(
@@ -454,7 +457,7 @@ class LarkPrivateConversations(
         return {"status": "command_rejected"}
 
     @staticmethod
-    def _record_admission(path: Path, record: Payload, admitted: PayloadView) -> dict[str, str]:
+    def _persist_admission(path: Path, record: Payload, admitted: PayloadView) -> None:
         record.update(
             status="captured" if admitted["status"] == "prepared" else admitted["status"],
             session_id=admitted["session_id"], turn_id=admitted["turn_id"],
@@ -465,6 +468,12 @@ class LarkPrivateConversations(
         if admitted.get("mention_delivery"):
             record["mention_delivery"] = admitted["mention_delivery"]
         _atomic_write_json(path, record)
+
+    def _record_admission(self, path: Path, record: Payload, admitted: PayloadView) -> dict[str, str]:
+        # Core revalidates the source and returns the original admission on
+        # redelivery. Its status predates the transport's delivery receipt.
+        if record["status"] != "delivered":
+            self._persist_admission(path, record, admitted)
         if admitted["status"] == "prepared" and (
                 admitted.get("response_code") == STEWARD_BINDING_ADOPTION_PENDING
                 or _mapping(admitted.get("mention_delivery")).get("action") == "unresolved"):
@@ -572,6 +581,16 @@ class LarkPrivateConversations(
         self, path: Path, record: Payload, selected: Payload, source_message: PayloadView,
         message_type: str, *, history_review: bool,
     ) -> tuple[str, list[Payload], dict[str, str] | None]:
+        if history_review and message_type != "text":
+            # Never download a resource or transcribe a historical input.
+            content = source_message.get("content")
+            plain = history_post_text(source_message) if message_type == "post" else None
+            if (not plain or plain.startswith("/") or _msg_type(source_message) != "post"
+                    or not isinstance(content, str) or not content.strip() or content.strip().startswith("/")
+                    or record.get("source_content", content) != content or record.get("attachments")):
+                return "", [], {"status": "history_answer_held"}
+            record.update(source_content=content, message=content.strip(), attachments=[])
+            return content.strip(), [], None
         if message_type == "text":
             if _msg_type(source_message) != "text":
                 return "", [], {"status": "source_conflict"}
@@ -621,7 +640,10 @@ class LarkPrivateConversations(
             body = value.get("body") if value else None
             if (value is None
                     or not _valid_user_sender(value, chat_id, event["sender_id"],
-                                               msg_type="text", not_deleted=True, message_id=message_id)
+                                               msg_type=event["message_type"], not_deleted=True, message_id=message_id)
+                    or (event["message_type"] == "post" and (not history_post_text(value)
+                        or body != source_message.get("body")
+                        or not _same_fields(value, event, "create_time", "root_id", "parent_id", "thread_id")))
                     or not str(value.get("create_time", "")).isdigit()
                     or not isinstance(body, Mapping) or not isinstance(body.get("content"), str)):
                 return None
@@ -658,6 +680,11 @@ class LarkPrivateConversations(
             binding_id=_str_field(binding, "binding_id"), source=source,
             request_ref=request, message=text, source_created_at=created, source_preflight=verify_history,
         )
+        # A first history pickup can wait behind another Turn. Only acknowledge
+        # after Core has verified both provider reads and the original binding.
+        if (record["status"] == "captured" and record.get("context_recovery") is None
+                and (admitted["status"] == "accepted" or admitted.get("history_answer_hold") == "session_busy")):
+            self._acknowledge_input(path, record, selected)
         if admitted["status"] == "prepared":
             record["history_answer_hold"] = admitted.get("history_answer_hold", "original_reservation_unavailable")
             _atomic_write_json(path, record)
@@ -700,19 +727,43 @@ class LarkPrivateConversations(
         with exclusive_file_lock(path, operation="capture_private_chat_request"):
             record_event_timing(profile, message_id, "capture_lock_acquired")
             fresh_capture = not path.exists()
-            source, auto_topic_lane = resolve_private_steward_lane(
-                controller=self.core.controller, binding=binding, base_source=base_source,
-                event=event, existing_record=None if fresh_capture else _read_json(path),
-                history_review=history_review, allow_auto_fork=False,
-            )
-            if (fresh_capture and binding.get("enabled") is True and binding.get("audience", "owner") == "owner"
-                    and source.get("private_human_message") is True and source["sender_ref"] == binding["operator_ref"]):
-                _atomic_write_json(path, new_capture(source, auto_topic_lane))
-            mention_capture = self.core.capture_native_mention(binding, source) if fresh_capture else None
-            if fresh_capture and path.exists():
-                captured_row = _read_json(path)
-                captured_row["mention_capture"] = mention_capture
-                _atomic_write_json(path, captured_row)
+            existing = None if fresh_capture else _read_json(path)
+            owner = (binding.get("enabled") is True and binding.get("audience", "owner") == "owner"
+                     and source.get("private_human_message") is True and source["sender_ref"] == binding["operator_ref"])
+            pending = existing is not None and existing.get("topic_lane_pending") is True
+            if existing is not None and pending:
+                if history_review:
+                    return {"status": "history_answer_held"}
+                if (not owner or binding.get("context_kind") != "steward" or existing.get("binding_id") != binding_id
+                        or existing.get("profile") != profile or existing.get("request_ref") != request
+                        or existing.get("event") != event or existing.get("status") != "captured"
+                        or existing.get("capture_origin") or (self.core.root / path.name).exists()):
+                    return {"status": "source_conflict"}
+
+            def retain_topic(topic: Payload) -> None:
+                # Session discovery is fallible. Keep the original live event
+                # before that read, but do not freeze a speculative lane.
+                _atomic_write_json(path, {**new_capture(topic, False), "topic_lane_pending": True})
+
+            try:
+                source, auto_topic_lane = resolve_private_steward_lane(
+                    controller=self.core.controller, binding=binding, base_source=base_source,
+                    event=event, existing_record=None if pending else existing,
+                    history_review=history_review, allow_auto_fork=False,
+                    before_lobby_probe=retain_topic if fresh_capture and owner else None,
+                )
+                if fresh_capture and owner and not path.exists():
+                    _atomic_write_json(path, new_capture(source, auto_topic_lane))
+                # Never retarget a delayed mention to a newly active Turn.
+                mention_capture = self.core.capture_native_mention(binding, source) if fresh_capture else None
+            except EffectRuntimeResponseAmbiguous:
+                # Only pre-admission reads. Leave the durable worker to retry
+                # under the original binding without disconnecting the stream.
+                if (fresh_capture or pending) and owner and path.exists():
+                    return {"status": "captured"}
+                raise
+            if (fresh_capture and owner) or pending:
+                _atomic_write_json(path, {**new_capture(source, auto_topic_lane), "mention_capture": mention_capture})
             try:
                 selected = None if control_root else self._resolve_binding(binding_id, source, include_observation=True)
             except LarkOwnerIdentityUnavailable as exc:
@@ -732,6 +783,7 @@ class LarkPrivateConversations(
                 record: Payload = _read_json(path)
                 if history_review and record.get("capture_origin") != "provider_history":
                     return {"status": "history_answer_held"}
+                history_review = record.get("capture_origin") == "provider_history"
                 saved_event = _mapping(record["event"])
                 omitted_private_thread = (
                     event["chat_type"] == "p2p" and not event.get("thread_id") and "reply_context_message" in record
@@ -745,8 +797,12 @@ class LarkPrivateConversations(
                 record = new_capture(source, auto_topic_lane)
                 if binding.get("audience") != "group":
                     _atomic_write_json(path, record)
-            if record["status"] == "delivered" and not {"session_id", "turn_id"}.intersection(record):
-                return {"status": "triage_delivered" if "triage" in record else "command_rejected"}
+            if record["status"] == "delivered":
+                if not {"session_id", "turn_id"}.intersection(record):
+                    return {"status": "triage_delivered" if "triage" in record else "command_rejected"}
+                # Missing Core evidence must not turn a duplicate into new work.
+                if not (self.core.root / path.name).is_file():
+                    return {"status": "source_verification_failed"}
             if control_root:
                 result = self._admit_group_control(path, record, binding, control_root, defer_background_stop=defer_background_stop)
                 if result is not None:
@@ -765,7 +821,7 @@ class LarkPrivateConversations(
                 return {"status": "source_verification_failed"}
             if record.get("capture_origin") == "provider_history" and source_message.get("content") != event.get("content"):
                 return {"status": "history_answer_held"}
-            if binding.get("audience") == "group":
+            if binding.get("audience") == "group" and record["status"] != "delivered":
                 _atomic_write_json(path, record)
             message_type = str(event.get("message_type") or "")
             if message_type == "audio" and record["status"] == "delivered" and not record.get("voice_started"):
@@ -804,7 +860,7 @@ class LarkPrivateConversations(
             try:
                 record_event_timing(profile, message_id, "core_admission_started")
                 if record.get("capture_origin") == "provider_history":
-                    if message_type != "text" or command is not None or attachments:
+                    if message_type not in {"text", "post"} or command is not None or attachments:
                         return {"status": "history_answer_held"}
                     return self._admit_history_answer(
                         path, record, binding, source, request, selected, source_message, text,
@@ -853,12 +909,19 @@ class LarkPrivateConversations(
                     native_mention = private_mention_topics.steer_in_topic(self, path, record, binding)
                 raw_capture = record.get("mention_capture")
                 mention_arg = dict(raw_capture) if isinstance(raw_capture, Mapping) else None
-                admitted = self.core.admit(
-                    binding_id=binding_id, source=source, request_ref=request, message=text,
-                    command=command, attachments=attachments, defer_background_stop=defer_background_stop,
-                    source_preflight=preflight, native_mention=native_mention,
-                    native_mention_capture=mention_arg,
+                # Receipt acknowledges verified durable input, never a queued or running Turn.
+                early_receipt = (
+                    owner and binding.get("context_kind") == "steward" and event.get("chat_type") == "p2p"
+                    and command is None and not native_mention and message_type == "text" and not attachments
+                    and source_message.get("content") == event.get("content")
                 )
+                with self._capture_receipt(path, record, selected, enabled=early_receipt):
+                    admitted = self.core.admit(
+                        binding_id=binding_id, source=source, request_ref=request, message=text,
+                        command=command, attachments=attachments, defer_background_stop=defer_background_stop,
+                        source_preflight=preflight, native_mention=native_mention,
+                        native_mention_capture=mention_arg,
+                    )
                 record_event_timing(profile, message_id, "core_admission_returned")
             except PrivateSourceUnavailable:
                 return {"status": "source_verification_failed"}
@@ -869,8 +932,9 @@ class LarkPrivateConversations(
             except RuntimeError as exc:
                 if str(exc) != "session_queue_full":
                     raise
-                record.update(status="rejected", response="队列已满，本条没有被受理；请稍后重试。")
-                _atomic_write_json(path, record)
+                if record["status"] != "delivered":
+                    record.update(status="rejected", response="队列已满，本条没有被受理；请稍后重试。")
+                    _atomic_write_json(path, record)
                 return {"status": "queue_rejected"}
             return self._record_admission(path, record, admitted)
 
@@ -915,8 +979,39 @@ class LarkPrivateConversations(
             raise ValueError("original private return source changed")
         return self._inbox(record), record
 
+    def _acknowledge_input(self, path: Path, record: Payload, selected: PayloadView) -> None:
+        try:
+            # Provider reads can outlive a grant. Check the current local binding
+            # in the worker, including when a history probe waited for Core.
+            binding = self._binding_row(_str_field(record, "binding_id"))
+            source = _mapping(record["source"])
+            if (binding is None or binding != selected["binding"] or binding.get("enabled") is not True
+                    or binding.get("transport_ref") != record["profile"] or binding.get("context_kind") != "steward"
+                    or binding.get("audience", "owner") != "owner" or source.get("private_human_message") is not True
+                    or binding.get("operator_ref") != source["sender_ref"]):
+                return
+            self._feedback(path, record, inbox=lambda: self._inbox(
+                record, observation=_mapping(selected["observation"])))
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+            # Accepted requests still reconcile against the same Inbox reaction journal.
+            pass
+
+    @contextmanager
+    def _capture_receipt(
+        self, path: Path, record: Payload, selected: PayloadView, *, enabled: bool,
+    ) -> Iterator[None]:
+        if (not enabled or not self.reaction_feedback or record.get("status") != "captured"
+                or _mapping(_mapping(record.get("feedback")).get("received")).get("ok")):
+            yield
+            return
+        # Only the receipt worker touches the delivery record. Join before the
+        # admission result (including rejection) can replace that same file.
+        with ThreadPoolExecutor(max_workers=1) as feedback:
+            feedback.submit(self._acknowledge_input, path, record, selected)
+            yield
+
     def _feedback(self, path: Path, record: Payload, *, inbox: Callable[[], Path], processing: bool = False) -> None:
-        """Render observed Core admission/execution through the shared Inbox owner."""
+        """Render verified receipt or observed execution through the shared Inbox owner."""
         if not self.reaction_feedback or record.get("context_recovery"):
             return
         phase = "processing" if processing else "received"
@@ -1112,7 +1207,7 @@ class LarkPrivateConversations(
                 project=self.runtime_root, config_path=config, attempt=phase_state["attempt"], text=text,
             )
             verified = cast(Callable[..., Payload], verify_chat_images)(
-                profile=profile, message_id=_str_field(image_attempt, "message_ref"),
+                profile=profile, chat_id=chat_id, message_id=_str_field(image_attempt, "message_ref"),
                 text=image_text, attachments=list(image_attachments), keys=image_keys,
                 private_transport=self, before_read=image_authorized,
             )
@@ -1130,7 +1225,7 @@ class LarkPrivateConversations(
         paths = [
             path for path, row, _ in self._body_discovery.rows()
             if row["status"] != "delivered" and triage.pending(row)
-            and not is_answer_image_followup(row) and not failure_notice_receipt_unknown(row)
+            and not private_delivery_hint(row).recovery
         ]
         return [*paths, *self._pending_web_projection_paths()]
 
@@ -1183,10 +1278,10 @@ class LarkPrivateConversations(
         )
         for path, row, repairs, path_fp in entries:
             scanned_rows.append((path, row, repairs))
-            receipt_unknown = failure_notice_receipt_unknown(row)
+            hint = private_delivery_hint(row, now)
             due_at = row.get("historical_images_due_at")
-            if row["status"] != "delivered" and not receipt_unknown:
-                if triage.pending(row) and not answer_image_retry_waits(row, now):
+            if row["status"] != "delivered" and not hint.receipt_unknown:
+                if triage.pending(row) and not hint.wait:
                     paths.append(path)
             elif isinstance(due_at, (int, float)) and due_at <= now:
                 paths.append(path)
@@ -1210,10 +1305,7 @@ class LarkPrivateConversations(
                     now_mono = time.monotonic()
                     stagger = zlib.crc32(path.name.encode("utf-8")) % 60
                     self._context_recovery_probe_at[path] = now_mono + 60 + stagger
-                    candidate = (
-                        recovery_candidate(request_ref, failure_notice_receipt_unknown=True)
-                        if receipt_unknown else recovery_candidate(request_ref)
-                    )
+                    candidate = recovery_candidate(request_ref, **hint.recovery_options)
                     if repairs or candidate:
                         self._context_recovery_probe_at[path] = now_mono + 60
                         ts_ms = _recovery_timestamp_ms(row)
@@ -1251,8 +1343,7 @@ class LarkPrivateConversations(
         row = _read_json(path)
         card = _mapping(row.get("triage"))
         return (
-            row.get("status") == "delivered" or is_answer_image_followup(row)
-            or failure_notice_receipt_unknown(row)
+            row.get("status") == "delivered" or private_delivery_hint(row).recovery
             or bool(card.get("send_started_at") or card.get("message_id"))
         )
 
@@ -1341,26 +1432,26 @@ class LarkPrivateConversations(
         self.core.recover(request_ref=_str_field(row, "request_ref"))
         record_event_timing(profile, message_id, "core_recovery_returned")
 
-    def _reconcile_context_recovery(self, path: Path, row: Payload) -> tuple[Payload, int | None]:
-        receipt_unknown = failure_notice_receipt_unknown(row)
+    def _reconcile_context_recovery(
+        self, path: Path, row: Payload, hint: PrivateDeliveryHint,
+    ) -> tuple[Payload, int | None]:
         request_ref = _str_field(row, "request_ref")
+        options = hint.recovery_options
         eligible = (
             row.get("session_id") and row.get("turn_id")
-            and (row["status"] == "delivered" or (row["status"] == "accepted" and (
-                self.core.context_recovery_candidate(request_ref, failure_notice_receipt_unknown=True)
-                if receipt_unknown else self.core.context_recovery_candidate(request_ref))))
+            and (row["status"] == "delivered" or (row["status"] == "accepted"
+                 and self.core.context_recovery_candidate(request_ref, **options)))
         )
         if not eligible:
-            if receipt_unknown:
+            if hint.receipt_unknown:
                 self._record_context_recovery_noop_backoff(path, row)
                 return row, 0
             return row, None
+
         def obs(selected: Payload) -> Payload | None:
             return self._recovery_source_observation(row, selected)
-        recovered = (
-            self.core.recover_failed_request(request_ref, source_observation=obs, failure_notice_receipt_unknown=True)
-            if receipt_unknown else self.core.recover_failed_request(request_ref, source_observation=obs)
-        )
+
+        recovered = self.core.recover_failed_request(request_ref, source_observation=obs, **options)
         native_rec = _mapping(recovered.get("native_result_recovery"))
         if row["status"] == "delivered" and native_rec and native_rec.get("turn_id") == recovered.get("turn_id"):
             delivered_native = self._reconcile_native_result(path, recovered)
@@ -1378,7 +1469,7 @@ class LarkPrivateConversations(
                 row.update(status="accepted", turn_id=recovered["turn_id"], context_recovery=recovered["context_recovery"])
                 _atomic_write_json(path, row)
             return row, None
-        if receipt_unknown:
+        if hint.receipt_unknown:
             self._record_context_recovery_noop_backoff(path, row)
             return row, 0
         if row["status"] == "delivered":
@@ -1408,7 +1499,9 @@ class LarkPrivateConversations(
                         row.update(**{key: native.get(key) for key in ("status", "session_id", "turn_id", "response", "response_code")})
                         _atomic_write_json(path, row)
         if row["status"] == "captured":
-            self.admit(_str_field(row, "profile"), _req_dict(row, "event"))
+            self.admit(_str_field(row, "profile"), _req_dict(row, "event"),
+                       history_review=row.get("capture_origin") == "provider_history",
+                       expected_binding_id=_str_field(row, "binding_id"))
             row = _read_json(path)
             if row["status"] == "captured" and row.get("response_code") == STEWARD_BINDING_ADOPTION_PENDING:
                 return row, 0
@@ -1492,7 +1585,24 @@ class LarkPrivateConversations(
             return manager_failure_reply(turn, phase_events=events, preparation_recovery=preparation_recovery)[1] + " 原会话已保留。", False, None
         if turn["status"] == "completed":
             turn_response = _mapping(turn.get("response"))
-            response = self.core.todo_confirmation_reply(_str_field(record, "request_ref"), dict(turn_response))
+            terminal = _mapping(_mapping(record["deliveries"]).get(presentation_phase(record, "terminal")))
+            reply_view = None
+            if turn_response.get("protected_action") and _mapping(record.get("event")).get("parent_id"):
+                # An unmatched reply must not fall back to the only registered repository.
+                reply_view = {}
+                session = store.load_session(sid)
+                if session and turn.get("client_turn_id") == f"external-{record['request_ref']}":
+                    reply = native_reply_context(store, session, turn, _str_field(native, "message"))
+                    if reply:
+                        reply_view = reply.view
+            response = self.core.todo_confirmation_reply(
+                _str_field(record, "request_ref"),
+                dict(turn_response), reply_view=reply_view,
+                terminal_delivery_started=bool(
+                    terminal.get("started") or terminal.get("attempt") is not None or terminal.get("verified")
+                    or _mapping(record.get("answer_images")).get("answer_sha256")
+                ),
+            )
             raw_plan = turn_response.get("answer_image_plan")
             plan = cast("Sequence[str | PayloadView | None] | None", raw_plan if isinstance(raw_plan, list) else None)
             return response, True, plan
@@ -1532,6 +1642,7 @@ class LarkPrivateConversations(
         if path.parent == self.root / "web-projections":
             return self._reconcile_web_projection(path)
         row = _read_json(path)
+        hint = private_delivery_hint(row, datetime.now(timezone.utc).timestamp())
         if "triage" in row:
             return triage.reconcile(self, path)
         if private_mention_topics.reconcile_rejection(self, path, row):
@@ -1543,7 +1654,7 @@ class LarkPrivateConversations(
             if row.get("historical_answer_images") is None:
                 self._historical_image_probe_at[path] = time.monotonic() + 60
             return self._reconcile_historical_answer_images(path)
-        if answer_image_retry_waits(row, datetime.now(timezone.utc).timestamp()):
+        if hint.wait:
             return 0
         record_event_timing(_str_field(row, "profile"), _str_field(_mapping(row["event"]), "message_id"), "reconciliation_started")
         if row["status"] == "delivered" and row.get("session_id") and row.get("turn_id"):
@@ -1552,7 +1663,7 @@ class LarkPrivateConversations(
             self._repair_recovery_presentation(path)
             if not self.core.context_recovery_candidate(_str_field(row, "request_ref")):
                 return 0
-        row, early = self._reconcile_context_recovery(path, row)
+        row, early = self._reconcile_context_recovery(path, row, hint)
         if early is not None:
             return early
         if row["status"] == "captured":
@@ -1566,6 +1677,7 @@ class LarkPrivateConversations(
             record = _read_json(path)
             if record["status"] in {"captured", "delivered"}:
                 return 0
+            pending_terminal(record)
             config: Path | None = None
             selected: Payload | None = None
             control_receipt_first = False

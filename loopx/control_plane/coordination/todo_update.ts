@@ -5,6 +5,9 @@ import {ClaimWorkspaceMismatch, claimExecutionProof, maintainClaimExecution, typ
 import {LEASE_WORKSPACE_DIVERGENCE} from "../work_items/task_lease_record.ts";
 import {claimExecutionRecovery} from "./claim_execution_recovery.ts";
 import {canonicalTaskLease} from "./task_lease_state.ts";
+import {executeCoordinationTodoClaim} from "./todo_claim.ts";
+import {leaseIsActive, leaseVersion} from "../work_items/task_lease_acquire.ts";
+import {releasedTaskLeaseRecord} from "../work_items/task_lease_lifecycle_decision.ts";
 import {AUTHORITY_SOURCE_CHANGED, uncheckedAuthoritySource, type AuthoritySourceCheck} from "./authority_source.ts";
 import type { JsonObject } from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
@@ -121,6 +124,9 @@ function updateRequestSha(input: CoordinationTodoUpdateInput): string {
     ...(input.expected_registry_sha256 === undefined ? {} :
       {expected_registry_sha256: input.expected_registry_sha256}),
     ...(input.authority_reason == null ? {} : {authority_reason: input.authority_reason}),
+    // An ordinary replacement receipt cannot attest to preserving the source note.
+    ...(input.idle_continuation ? {idle_continuation: true} : {}),
+    ...(input.continuation_draft_id === undefined ? {} : {continuation_draft_id: input.continuation_draft_id}),
     clear_fields: input.clear_fields, dry_run: input.dry_run,
     ...(input.monitor_observation === undefined ? {} : {monitor_observation: input.monitor_observation}),
     ...(input.completion_validation_revision === undefined ? {} :
@@ -151,6 +157,11 @@ function loadUpdateTarget(
   }
 }
 
+/** Shared by the one-shot claim plan and the released-generation readback. */
+export function idleDraftOperation(draftId: string): string {
+  return "handoff-draft:" + draftId;
+}
+
 /** Update mutable Todo metadata from the canonical provider head. */
 export async function executeCoordinationTodoUpdate(
   store: AuthorityStore, rawInput: CoordinationTodoUpdateInput,
@@ -161,6 +172,14 @@ export async function executeCoordinationTodoUpdate(
   try { input = normalizeTodoUpdateEnvelope(rawInput); } catch (error) {
     return rejection("invalid_coordination_todo_update",
       error instanceof Error ? error.message : "invalid Todo update");
+  }
+  if (input.idle_continuation && (!input.continuation_draft_id || !input.expected_provider_revision ||
+      !input.expected_registry_sha256 || !observeWorkspace || authoritySourcesCurrent === uncheckedAuthoritySource ||
+      input.expected_role !== "agent" || input.claim_operation_id != null || input.lease_idempotency_key != null ||
+      input.lease_expected_version != null || input.completion || input.monitor_observation ||
+      input.completion_validation_revision || Object.keys(input.planning_intent ?? {}).length ||
+      input.clear_fields.length || Object.keys(input.patch).length !== 1 || typeof input.patch.note !== "string")) {
+    return rejection("invalid_continuation_request", "An idle draft can only save the reviewed note");
   }
   if (input.completion !== undefined) {
     const completion = input.completion;
@@ -251,6 +270,30 @@ export async function executeCoordinationTodoUpdate(
   const target = loadUpdateTarget(head.head, input);
   if (isFailure(target)) return target;
   const currentLease = target.leases.get(input.todo_id);
+  // Plan the ordinary claim at the same pinned head. No active grant escapes
+  // this transaction, even if the client disappears between save and readback.
+  // Receipt replay above never acquires a second generation.
+  let nextLease: JsonObject | null = null;
+  if (input.idle_continuation) {
+    const owner = input.actor_agent_id;
+    if (!owner || target.todo.claimed_by !== owner || target.todo.status !== "open" ||
+        (currentLease && leaseIsActive(currentLease, input.now))) {
+      return rejection("todo_lease_conflict", "Review an idle task still assigned to you");
+    }
+    const plan = await executeCoordinationTodoClaim(store, {
+      goal_id: input.goal_id, todo_id: input.todo_id, actor_agent_id: owner, claimed_by: owner,
+      expected_role: "agent", registered_agents: input.registered_agents, now: input.now,
+      expected_provider_revision: head.provider_revision, operation_id: idleDraftOperation(input.continuation_draft_id!),
+      dry_run: true, required_handoff_mode: "hard_lease", manage_execution: true,
+    }, authoritySourcesCurrent, observeWorkspace);
+    if (plan.status !== "planned" || plan.todo_changed !== false || plan.lease_changed !== true) {
+      return rejection(String(plan.reason_code ?? "continuation_not_ready"), "Cannot obtain a new execution for this task");
+    }
+    const lease = canonicalTaskLease(canonicalAuthorityObject(plan.lease, "draft execution"), input.goal_id, input.todo_id);
+    target.leases = new Map(target.leases).set(input.todo_id, lease);
+    input = {...input, lease_idempotency_key: String(lease.idempotency_key), lease_expected_version: leaseVersion(lease)};
+    nextLease = releasedTaskLeaseRecord(lease, input.now);
+  }
   const claimReference = input.claim_operation_id;
   if (claimReference !== undefined) {
     try { input = {...input, ...await claimExecutionProof(store, head.head, input, claimReference, observeWorkspace), claim_operation_id: undefined}; }
@@ -396,21 +439,20 @@ export async function executeCoordinationTodoUpdate(
   const workRequirementsTransition = workRequirements?.transition == null ? {} : {
     work_requirements_transition: workRequirements.transition,
   };
-  let maintainedLease: JsonObject | null = null;
   if (claimReference !== undefined && target.todo.status === "open" && next.status === "open" &&
       input.lease_idempotency_key != null &&
       ![...cycle.mutations, ...(deferredCycle?.mutations ?? []), ...(blockedCycle?.mutations ?? []),
         ...(workRequirements?.mutations ?? [])].some(m => m.kind === "lease_upsert")) {
-    try { maintainedLease = maintainClaimExecution(head.head, input, canonicalTaskLease(target.leases.get(input.todo_id)!, input.goal_id, input.todo_id)); }
+    try { nextLease = maintainClaimExecution(head.head, input, canonicalTaskLease(target.leases.get(input.todo_id)!, input.goal_id, input.todo_id)); }
     catch (error) { return rejection("claim_execution_unavailable", error instanceof Error ? error.message : "Task execution maintenance rejected"); }
   }
   const todoChanged = changed;
-  changed ||= maintainedLease !== null;
+  changed ||= nextLease !== null;
   const commit: AuthorityStoreCommit = changed ? prepareCoordinationProjectionCommit({
     goal_id: input.goal_id, operation_id: input.operation_id,
     expected_provider_revision: head.provider_revision, projection: head.head,
     mutations: [...(todoChanged ? [{kind: "todo_upsert" as const, todo: next, clear_fields: clearFields}] : []),
-      ...(maintainedLease ? [{kind: "lease_upsert" as const, lease: maintainedLease}] : []),
+      ...(nextLease ? [{kind: "lease_upsert" as const, lease: nextLease}] : []),
       ...cycle.mutations, ...(deferredCycle?.mutations ?? []), ...(blockedCycle?.mutations ?? []),
       ...(workRequirements?.mutations ?? [])],
   }) : {operation_id: input.operation_id,

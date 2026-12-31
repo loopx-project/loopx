@@ -495,3 +495,44 @@ test('filenames containing literal backslashes save with matching expectHash acr
     assert.equal(readFileSync(join(w.root, backslashName), 'utf8'), 'via openssl\n');
   } finally { w.done(); }
 });
+
+test('strict offset, limit, and expectHash validation rejects empty/boolean coercions while supporting root "/" scope', async () => {
+  const w = workspace();
+  try {
+    const initial = await writeRemoteText(local, w.root, 'strict.txt', '0123456789abcdef\n');
+    const numericStringPage = await readRemoteText(local, w.root, 'strict.txt', {
+      offset: '4' as unknown as number,
+      limit: '6' as unknown as number,
+    });
+    assert.equal(numericStringPage.text, '456789');
+
+    for (const badOffset of ['', '   ', false, true, [], {}, '1.5', '-1', '10px', NaN]) {
+      await assert.rejects(
+        readRemoteText(local, w.root, 'strict.txt', { offset: badOffset as unknown as number }),
+        (err: any) => err.status === 400,
+      );
+    }
+    for (const badLimit of ['', '   ', false, true, [], {}, '0', '2.5', 'abc', 0, -5, NaN]) {
+      await assert.rejects(
+        readRemoteText(local, w.root, 'strict.txt', { limit: badLimit as unknown as number }),
+        (err: any) => err.status === 400,
+      );
+    }
+    for (const badHash of ['', '   ', 123, true, false, [], {}, 'not-64-hex']) {
+      await assert.rejects(
+        writeRemoteText(local, w.root, 'strict.txt', 'tampered\n', { expectHash: badHash as unknown as string }),
+        (err: any) => err.status === 400,
+      );
+    }
+    assert.equal(readFileSync(join(w.root, 'strict.txt'), 'utf8'), '0123456789abcdef\n');
+
+    // Root "/" workspace containment does not produce a false "//*" mismatch.
+    const relFromSlash = join(w.root, 'strict.txt').replace(/^\/+/, '');
+    const viaSlashRead = await readRemoteText(local, '/', relFromSlash);
+    assert.equal(viaSlashRead.hash, initial.hash);
+    const viaSlashWrite = await writeRemoteText(local, '/', join(w.root, 'slash-root.txt'), 'root ok\n');
+    assert.equal(viaSlashWrite.size, 8);
+    const viaSlashList = await listRemoteDir(local, '/', w.root);
+    assert.ok(viaSlashList.entries.some((e) => e.name === 'slash-root.txt'));
+  } finally { w.done(); }
+});

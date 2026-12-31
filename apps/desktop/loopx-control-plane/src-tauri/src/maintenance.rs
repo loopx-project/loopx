@@ -103,7 +103,7 @@ impl Maintenance {
         } else {
             let mut snapshot = self.snapshot.lock().unwrap().clone();
             if snapshot["phase"] == "service_error"
-                && crate::services::runtime_alignment_error(
+                && crate::services::retry_backoff_service_error(
                     snapshot["details"]["code"].as_str().unwrap_or(""),
                 )
             {
@@ -416,16 +416,35 @@ impl Maintenance {
 
     // Service supervision and maintenance must never replace/start different
     // runtime versions concurrently. A failed connection is not an install.
+    #[cfg(test)]
     fn reconcile_services<T>(
         &self,
         start: impl FnOnce() -> Result<T, String>,
     ) -> Result<Option<T>, String> {
-        self.reconcile_services_with_clock(Instant::now, start)
+        self.reconcile_services_with_clock_and_port(Instant::now, None, start)
     }
 
+    fn reconcile_services_for_port<T>(
+        &self,
+        service_port: Option<u16>,
+        start: impl FnOnce() -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
+        self.reconcile_services_with_clock_and_port(Instant::now, service_port, start)
+    }
+
+    #[cfg(test)]
     fn reconcile_services_with_clock<T>(
         &self,
         now: impl Fn() -> Instant,
+        start: impl FnOnce() -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
+        self.reconcile_services_with_clock_and_port(now, None, start)
+    }
+
+    fn reconcile_services_with_clock_and_port<T>(
+        &self,
+        now: impl Fn() -> Instant,
+        service_port: Option<u16>,
         start: impl FnOnce() -> Result<T, String>,
     ) -> Result<Option<T>, String> {
         if self.busy.load(Ordering::Acquire)
@@ -480,11 +499,16 @@ impl Maintenance {
                     let code = crate::services::activation_error_code(&error)
                         .unwrap_or("service_start_failed");
                     let mut details = json!({"code":code});
+                    if code == "service_port_occupied" {
+                        if let Some(port) = service_port {
+                            details["port"] = json!(port);
+                        }
+                    }
                     if crate::services::terminal_service_error(code) {
                         *self.service_retry.lock().unwrap() = ServiceRetry::default();
                         self.publish("error", details);
                     } else {
-                        if crate::services::runtime_alignment_error(code) {
+                        if crate::services::retry_backoff_service_error(code) {
                             let failed_at = now();
                             let mut retry = self.service_retry.lock().unwrap();
                             retry.failed(failed_at, code);
@@ -1713,7 +1737,9 @@ pub fn start_services(
         .startup_started
         .get_or_init(Instant::now);
     automatic_app_update(app);
-    let result = app.state::<Maintenance>().reconcile_services(|| {
+    let result = app.state::<Maintenance>().reconcile_services_for_port(
+        Some(endpoints.port(crate::services::ServiceKind::Chat)),
+        || {
         let runtime = match resume_runtime(app, endpoints) {
             Ok(runtime) => runtime,
             Err(error) => {
@@ -2924,6 +2950,49 @@ mod tests {
                 "{relabelled}"
             );
         }
+    }
+
+    #[test]
+    fn port_occupied_error_preserves_port_and_recovers_after_backoff() {
+        let state = Maintenance::default();
+        let clock = std::cell::Cell::new(Instant::now());
+        for delay in [2, 4, 8, 16, 32, 60, 60] {
+            assert_eq!(
+                state.reconcile_services_with_clock_and_port::<()>(
+                    || clock.get(),
+                    Some(8767),
+                    || Err("service_port_occupied".into()),
+                ),
+                Err("service_port_occupied".into())
+            );
+            let snapshot = state.snapshot.lock().unwrap();
+            assert_eq!(snapshot["phase"], "service_error");
+            assert_eq!(snapshot["details"]["code"], "service_port_occupied");
+            assert_eq!(snapshot["details"]["port"], 8767);
+            assert_eq!(snapshot["details"]["retry_after_ms"], delay * 1000);
+            assert!(!snapshot["details"]["show_runtime_recovery"]
+                .as_bool()
+                .unwrap_or(false));
+            drop(snapshot);
+            clock.set(clock.get() + Duration::from_secs(delay) - Duration::from_millis(1));
+            assert!(state
+                .reconcile_services_with_clock_and_port::<()>(
+                    || clock.get(),
+                    Some(8767),
+                    || panic!("cooldown must not probe occupied port early"),
+                )
+                .unwrap()
+                .is_none());
+            clock.set(clock.get() + Duration::from_millis(1));
+        }
+        assert_eq!(
+            state
+                .reconcile_services_with_clock_and_port(|| clock.get(), Some(8767), || Ok(7))
+                .unwrap(),
+            Some(7)
+        );
+        assert_eq!(state.startup_snapshot()["phase"], "ready");
+        assert!(state.service_retry.lock().unwrap().next_attempt.is_none());
     }
 
     #[test]

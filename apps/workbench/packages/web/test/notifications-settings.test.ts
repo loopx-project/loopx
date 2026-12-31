@@ -1,3 +1,4 @@
+import { isValidLarkProfileDraft } from '@loopx/lark/profile';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import * as React from 'react';
@@ -154,6 +155,14 @@ test('presets apply cleanly, and a save sends quiet hours only when they were ed
 
   // Untouched legacy settings omit quietHours in the PUT payload; a daemon without them ignores the field.
   assert.equal('quietHours' in buildPushSettingsSavePayload(legacyBase, false), false);
+  assert.equal('profile' in buildPushSettingsSavePayload(legacyBase, false), false);
+  assert.equal(isValidLarkProfileDraft(undefined), true);
+  assert.equal(isValidLarkProfileDraft('  '), true);
+  assert.equal(isValidLarkProfileDraft('loopx-ops.bot_1'), true);
+  assert.equal(isValidLarkProfileDraft('--bad-flag'), false);
+  assert.equal(isValidLarkProfileDraft('a'.repeat(65)), false);
+  assert.equal(buildPushSettingsSavePayload({ ...legacyBase, profile: ' ' }, false).profile, '');
+  assert.equal(buildPushSettingsSavePayload({ ...legacyBase, profile: '  ops-push  ' }, false).profile, 'ops-push');
   const firstQuiet = buildPushSettingsSavePayload(quiet, true);
   assert.equal(firstQuiet.quietHours?.enabled, true);
   assert.equal('timeZone' in firstQuiet.quietHours!, false);

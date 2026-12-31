@@ -107,7 +107,8 @@ test('healthy near-quota turns are never interrupted; only plan_exhausted spawns
 
     // Now actually hit plan_exhausted with a queued follow-up -> instant grouped lightweight fork!
     await h.manager.startTurn(h.thread.id, { text: 'quota-exhausted' });
-    await h.manager.startTurn(h.thread.id, { text: 'queued followup', queue: true });
+    await h.manager.startTurn(h.thread.id, { text: 'queued followup', queue: true, fromUser: true });
+    assert.deepEqual(h.store.listQueuedUserText().map(q => q.threadId), [h.thread.id]);
     await h.done();
 
     const fork = h.manager.listThreads().find(t => t.forkedFrom === h.thread.id)!;
@@ -126,6 +127,7 @@ test('healthy near-quota turns are never interrupted; only plan_exhausted spawns
     assert.match(String(starts[0].data.text), /quota-near/);
     assert.equal(String(starts[0].data.displayText ?? starts[0].data.text), 'quota-exhausted');
     assert.equal(String(starts[1].data.displayText ?? starts[1].data.text), 'queued followup');
+    assert.deepEqual(h.store.listQueuedUserText(), [], 'the fork consumed the source draft');
   } finally { await h.close(); }
 });
 

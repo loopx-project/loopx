@@ -89,3 +89,66 @@ def test_takeover_uses_the_current_validator_and_does_not_inherit_old_acceptance
     code, completed = cli(*completion)
     assert code == 0 and completed["ok"], completed
     assert not (context["project"] / "completion-validator-ran").exists()
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_reclaim_preserves_due_review_and_only_settles_with_fresh_proof(tmp_path, monkeypatch, provider):
+    from tests.control_plane.test_turn_replan_writeback import (
+        AGENT_ID, GOAL_ID, TODO_ID, _classification_count, _periodic_replan_fixture, _run_cli,
+    )
+
+    project, runtime, registry = _periodic_replan_fixture(tmp_path, monkeypatch, provider, hard=True)
+
+    def run(*args):
+        return _run_cli(registry, runtime, *args, cwd=project)
+
+    scope = ("--goal-id", GOAL_ID, "--todo-id", TODO_ID, "--agent-id", AGENT_ID)
+    claim = ("todo", "claim", *scope, "--claimed-by", AGENT_ID)
+    binding = (*scope, "--turn-instance-id", "reclaim-during-review")
+    guard = ("quota", "should-run", "--codex-app", *binding)
+    assert run(*claim)[0] == 0
+    rc, first = run(*guard)
+    assert rc == 0 and first["normal_delivery_allowed"]
+    old = first["execution_preparation"]["lease_proof"]
+    rc, released = run("task-lease", "release", "--goal-id", GOAL_ID, "--todo-id", TODO_ID,
+                       "--owner", AGENT_ID, "--expected-version", str(old["expected_version"]),
+                       "--idempotency-key", old["idempotency_key"])
+    assert rc == 0, released
+    assert run(*claim)[0] == 0
+    rc, ready = run(*guard)
+    assert rc == 0 and ready["normal_delivery_allowed"], ready.get("error_code")
+    fresh = ready["execution_preparation"]["lease_proof"]
+    assert fresh["idempotency_key"] != old["idempotency_key"]
+    identity = first["heartbeat_receipt"]["settlement_identity"]
+    assert ready["heartbeat_receipt"]["settlement_identity"] == identity
+    packet = ready["replan_action_packet"]
+    assert packet["obligation_id"] == first["replan_action_packet"]["obligation_id"]
+    assert run(*guard)[1]["heartbeat_receipt"]["event_id"] == ready["heartbeat_receipt"]["event_id"]
+    offer = packet["writeback_contract"]["periodic_review"]
+    vision = tmp_path / "review.json"
+    vision.write_text(json.dumps({
+        "schema_version": "goal_vision_replan_contract_v0", "state": "active",
+        "vision_patch": {"acceptance_summary": "Revalidate saved work under current ownership."},
+        "todo_delta": ["retain:" + TODO_ID],
+        "periodic_review": {**{k: v for k, v in offer.items() if k != "options"}, "review": False},
+        "path_delta": {"outcome": "continue", "prior_assumption": "Prior work needs current verification.",
+                       "observed_reality": "The current holder verified the saved result.",
+                       "retained": ["Original task"], "evidence_refs": ["evidence:revalidated-result"]},
+    }))
+
+    def settle(proof):
+        return run("refresh-state", *binding, "--classification", "revalidated_result",
+                   "--delivery-batch-scale", "implementation", "--delivery-outcome", "outcome_progress",
+                   "--delivery-boundary", "semantic_closeout", "--agent-vision-json", str(vision),
+                   "--task-lease-expected-version", str(proof["expected_version"]),
+                   "--task-lease-idempotency-key", proof["idempotency_key"],
+                   "--settle-turn", "--settlement-receipt", "--no-global-sync", "--suppress-external-sinks")
+
+    rc, refused = settle(old)
+    assert rc != 0 and not refused.get("appended")
+    assert _classification_count(runtime, "quota_slot_spent") == 1
+    rc, result = settle(fresh)
+    assert rc == 0 and result["settlement_identity"] == identity, result.get("error_code")
+    assert result["settlement_progress"]["state"] == "settled"
+    assert settle(fresh)[1]["idempotent_replay"]
+    assert _classification_count(runtime, "quota_slot_spent") == 2

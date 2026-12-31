@@ -111,12 +111,13 @@ async function saveCapture(directory, name, data) {
 const scope = {goal_id: "synthetic-goal", agent_id: "synthetic-agent"};
 const delta = {mode: "delta", continuity_basis: "captured_file"};
 
-for (const outcome of ["current", "stop", "foreign", "admitted", "stale", "tampered"]) {
+for (const outcome of ["current", "stop", "foreign", "foreignRef", "admitted", "stale", "tampered"]) {
   test(`Pi uses only the pinned current quota decision after a file delta (${outcome})`, async t => {
     const h = await harness(t, {prime: false});
     const current = await saveCapture(h.directory, "current", {
       ok: true, should_run: true, goal_id: scope.goal_id,
       agent_identity: {agent_id: outcome === "foreign" ? "other" : scope.agent_id},
+      ...(outcome === "foreignRef" ? {goal_ref: {goal_id: "other", goal_instance_id: "ginst_" + "b".repeat(32)}} : {}),
       ...(outcome === "admitted" ? {heartbeat_receipt: {turn_instance_id: "prior"}} : {}),
       ...(outcome === "stop" ? {scheduler_hint: {action: "stop_until_explicit_resume"}} : {}),
     });
@@ -131,15 +132,19 @@ for (const outcome of ["current", "stop", "foreign", "admitted", "stale", "tampe
         reference_file: wire.reader, baseline_reference: {reference_file: stale.reader},
         recovery: {reference_file: outcome === "stale" ? stale.reader : current.reader}};
     };
+    const before = await h.read();
     await h.settle();
     assert.equal(calls, 1);
+    if (outcome === "foreignRef") assert.deepEqual(await h.read(), before);
     assert.deepEqual(h.outgoing, outcome === "current" ? ["Synthetic task body"] : []);
   });
 }
 
 for (const transport of ["delta", "reference", "navigation", "direct", "nonzero"]) {
   for (const [identity, target] of Object.entries({
-    current: scope, otherGoal: {...scope, goal_id: "other-goal"}, otherAgent: {...scope, agent_id: "other-agent"},
+    current: {...scope, goal_ref: {goal_id: scope.goal_id, goal_instance_id: "ginst_" + "a".repeat(32)}},
+    conflictingRef: {...scope, goal_ref: {goal_id: "other-goal", goal_instance_id: "ginst_" + "a".repeat(32)}},
+    otherGoal: {...scope, goal_id: "other-goal"}, otherAgent: {...scope, agent_id: "other-agent"},
   })) {
     for (const terminal of [false, true]) {
       test(`Pi stop ownership: ${transport} ${identity} ${terminal ? "terminal" : "pause"}`, async t => {
@@ -157,7 +162,8 @@ for (const transport of ["delta", "reference", "navigation", "direct", "nonzero"
         let reply = {ok: true, should_run: false, ...target, ...stop};
         if (["delta", "reference", "navigation"].includes(transport)) {
           const current = await saveCapture(h.directory, "current", {
-            ok: true, should_run: false, goal_id: target.goal_id, agent_identity: {agent_id: target.agent_id}, ...stop,
+            ok: true, should_run: false, goal_id: target.goal_id, agent_identity: {agent_id: target.agent_id},
+            goal_ref: target.goal_ref, ...stop,
           });
           reply = transport === "navigation"
             ? {schema_version: "context_capture_navigation_v1", ok: true, reference_file: current.reader}
@@ -165,7 +171,8 @@ for (const transport of ["delta", "reference", "navigation", "direct", "nonzero"
           if (transport === "delta") {
             // Both files agree, even when the decision belongs to a different session.
             const wire = await saveCapture(h.directory, "delta", {schema_version: "context_delivery_v1",
-              ...delta, target, recovery: current.ref, changes: {}});
+              ...delta, target: {goal_id: target.goal_id, agent_id: target.agent_id},
+              recovery: current.ref, changes: {}});
             reply = {schema_version: "context_capture_navigation_v1", ...delta, ok: true,
               reference_file: wire.reader, recovery: {reference_file: current.reader}};
           }
@@ -487,4 +494,56 @@ test("explicit /loopx pause during a pending resume survives adapter restart", a
   await h.command("resume");
   assert.equal(h.probes() - probes, 1, "later explicit resume obtains fresh admission");
   assert.equal(h.outgoing.length - messages, 1);
+});
+
+test("Pi /loopx forwards leading --goal-id to start-goal and rejects missing value", async t => {
+  const seen = [];
+  const origReply = cliReply;
+  t.after(() => { cliReply = origReply; });
+  const h = await harness(t, { prime: false });
+  cliReply = args => {
+    seen.push(args);
+    return {
+      goal_id: "existing-goal", project: "synthetic-project",
+      project_connection: { registry: "synthetic-registry", connection_state: "connected" },
+      host_loop_activation: {
+        activation_allowed: true, agent_id: "synthetic-agent",
+        available_capabilities: ["task_lease_v0"],
+      },
+    };
+  };
+  await h.command("--goal-id existing-goal Continue existing goal");
+  assert.equal(seen.length, 1);
+  const idx = seen[0].indexOf("--goal-id");
+  assert.ok(idx !== -1, "expected --goal-id in start-goal argv");
+  assert.equal(seen[0][idx + 1], "existing-goal");
+  assert.equal(seen[0][seen[0].indexOf("--goal-text") + 1], "Continue existing goal");
+
+  await h.command("--goal-id=other-goal Resume work");
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1][seen[1].indexOf("--goal-id") + 1], "other-goal");
+  assert.equal(seen[1][seen[1].indexOf("--goal-text") + 1], "Resume work");
+
+  await h.command("--goal-id\ttab-goal\nMultiline task");
+  assert.equal(seen.length, 3);
+  assert.equal(seen[2][seen[2].indexOf("--goal-id") + 1], "tab-goal");
+  assert.equal(seen[2][seen[2].indexOf("--goal-text") + 1], "Multiline task");
+
+  await h.command("Fresh goal without flag");
+  assert.equal(seen.length, 4);
+  assert.equal(seen[3].includes("--goal-id"), false);
+  assert.equal(seen[3][seen[3].indexOf("--goal-text") + 1], "Fresh goal without flag");
+
+  await h.command("--goal-id-note Keep literal text");
+  assert.equal(seen.length, 5);
+  assert.equal(seen[4].includes("--goal-id"), false);
+  assert.equal(seen[4][seen[4].indexOf("--goal-text") + 1], "--goal-id-note Keep literal text");
+
+  for (const invalid of ["--goal-id", "--goal-id=", "--goal-id= Continue", "--goal-id --new-peer Continue", "--goal-id existing-goal", "--goal-id=existing-goal"]) {
+    const beforeCalls = seen.length;
+    h.notices.length = 0;
+    await h.command(invalid);
+    assert.equal(seen.length, beforeCalls, `${invalid} must not invoke CLI`);
+    assert.equal(h.notices.at(-1)?.kind, "error", `${invalid} must notify error`);
+  }
 });

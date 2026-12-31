@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
-import { startDaemon, openUi, api, launchBrowser } from '../harness.mjs';
+import { startDaemon, openConversationUi, api, launchBrowser } from '../harness.mjs';
 
 test('eight history turns load answers first; work, tool output and diffs load on demand in all viewports', async () => {
   const daemon = await startDaemon();
@@ -54,7 +54,7 @@ test('eight history turns load answers first; work, tool output and diffs load o
         const errors = [];
         page.on('request', req => requests.push(req.url()));
         page.on('pageerror', err => errors.push(String(err)));
-        await openUi(page, daemon);
+        await openConversationUi(page, daemon);
         if (mobile) await page.locator('.menu-btn').click();
         await page.locator('.thread-item', { hasText: '历史按需加载' }).click();
         await page.getByText('历史回答 12：检查已完成，测试通过。', { exact: true }).waitFor();
@@ -122,7 +122,7 @@ test('side chats preserve their fork boundary and expand received live output lo
         const page = await context.newPage();
         const details = [];
         page.on('request', req => { if (req.url().includes('/history/detail')) details.push(req.url()); });
-        await openUi(page, daemon);
+        await openConversationUi(page, daemon);
         if (mobile) await page.locator('.menu-btn').click();
         await page.locator('.thread-item', { hasText: '侧聊历史' }).first().click();
         await page.getByText('hi there history-origin', { exact: true }).waitFor();
@@ -140,7 +140,8 @@ test('side chats preserve their fork boundary and expand received live output lo
         assert.equal(await side.locator('.row.user').count(), 1);
         assert.equal(details.length, 0);
         await side.locator('.work-toggle').click();
-        await side.locator('.step-head').click();
+        await side.locator('.run-head').click();
+        await side.locator('.step .step-head').click();
         await side.locator('.step-detail pre').filter({ hasText: 'a.txt' }).waitFor();
         assert.equal(details.length, 0);
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
@@ -167,7 +168,7 @@ test('uninterrupted live tasks deliver full tool output without any history deta
         const requests = [], errors = [];
         page.on('request', req => requests.push(req.url()));
         page.on('pageerror', err => errors.push(String(err)));
-        await openUi(page, daemon);
+        await openConversationUi(page, daemon);
         const connected = page.waitForResponse(r => r.url().includes(`/threads/${thread.id}/stream?`));
         if (mobile) await page.locator('.menu-btn').click();
         await page.locator(`.thread-item`).filter({ hasText: '实时完整事件' }).first().click();
@@ -201,7 +202,7 @@ test('opening a running task starts with a summary then merges subsequent full l
       const context = await browser.newContext({ viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 1000 }, isMobile: mobile, hasTouch: mobile, colorScheme });
       const page = await context.newPage();
       // Connect the browser before the timed fixture starts; opening the running thread remains the tested action.
-      await openUi(page, daemon);
+      await openConversationUi(page, daemon);
       const thread = await (await api(daemon, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: daemon.workdir, title: '途中打开' }) })).json();
       const started = await (await api(daemon, `/api/threads/${thread.id}/turns`, { method: 'POST', body: JSON.stringify({ text: 'slowthink attach-running' }) })).json();
       const deadline = Date.now() + 5000;

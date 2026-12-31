@@ -202,12 +202,14 @@ def test_execution_contract_owns_deep_review_requirements() -> None:
         "change_proportionality": ["disproportionate", "not_yet_proven"],
         "default_off_isolation": ["not_isolated", "not_yet_proven"],
         "authority_semantics": ["misleading", "not_yet_proven"],
+        "durable_smoke_value": ["redundant_or_avoidable", "not_yet_proven"],
         "semantic_alignment": ["not_yet_proven", "violated"],
     }
     assert contract["finding_contract"]["findings_first"] is True
     verdict = contract["verdict_policy"]
     assert verdict["open_pr_blocking_finding"] == "REQUEST_CHANGES"
     assert "REQUEST_CHANGES" in verdict["open_pr_unresolved_proportionality"]
+    assert "REQUEST_CHANGES" in verdict["open_pr_unresolved_test_value"]
     assert "original problem" in verdict["materially_expanded_rereview"]
     assert verdict["open_pr_non_blocking_finding"] == "APPROVE"
     assert verdict["open_pr_no_finding"] == "APPROVE"
@@ -234,6 +236,12 @@ def test_runtime_plan_requires_symbol_map_and_negative_walkthrough() -> None:
     assert plan["applicability"]["behavior_change_disclosure_required"] is True
     assert plan["applicability"]["domain_neutrality_required"] is True
     assert plan["applicability"]["guidance_vs_obligation_required"] is True
+    assert plan["applicability"]["smoke_or_example_only"] is False
+    assert plan["applicability"]["mixed_test_change"] is True
+    assert plan["applicability"]["durable_smoke_value_required"] is True
+    assert plan["applicability"]["duplication_scan_required"] is True
+    assert plan["applicability"]["batch_pattern_scan_required"] is True
+    assert plan["applicability"]["repeat_offender_escalation_required"] is False
     assert "symbol_map" in plan["required_evidence_ids"]
     assert "scope_fit" in plan["required_evidence_ids"]
     assert "change_proportionality" in plan["required_evidence_ids"]
@@ -243,6 +251,7 @@ def test_runtime_plan_requires_symbol_map_and_negative_walkthrough() -> None:
     assert "behavior_change_disclosure" in plan["required_evidence_ids"]
     assert "domain_neutrality" in plan["required_evidence_ids"]
     assert "guidance_vs_obligation" in plan["required_evidence_ids"]
+    assert "durable_smoke_value" in plan["required_evidence_ids"]
     assert set(plan["result_template"]["evidence"]) == set(
         plan["required_evidence_ids"]
     )
@@ -336,9 +345,11 @@ def test_smoke_only_plan_requires_durable_value_evidence() -> None:
     assert plan["applicability"]["code_change"] is False
     assert plan["applicability"]["docs_only"] is False
     assert plan["applicability"]["smoke_or_example_only"] is True
+    assert plan["applicability"]["mixed_test_change"] is False
     assert plan["applicability"]["durable_smoke_value_required"] is True
     assert plan["applicability"]["duplication_scan_required"] is True
     assert plan["applicability"]["batch_pattern_scan_required"] is True
+    assert plan["applicability"]["repeat_offender_escalation_required"] is True
     assert "durable_smoke_value" in plan["required_evidence_ids"]
     assert set(plan["result_template"]["evidence"]) == set(
         plan["required_evidence_ids"]
@@ -349,7 +360,11 @@ def test_runtime_plan_does_not_require_smoke_durability_gate() -> None:
     plan = build_review_plan(_item(areas={"product_runtime": 1}))
 
     assert plan["applicability"]["smoke_or_example_only"] is False
+    assert plan["applicability"]["mixed_test_change"] is False
     assert plan["applicability"]["durable_smoke_value_required"] is False
+    assert plan["applicability"]["duplication_scan_required"] is False
+    assert plan["applicability"]["batch_pattern_scan_required"] is False
+    assert plan["applicability"]["repeat_offender_escalation_required"] is False
     assert "durable_smoke_value" not in plan["required_evidence_ids"]
 
 
@@ -927,3 +942,175 @@ def test_review_contract_enforces_finding_proportionality_and_wont_fix_dispute_p
     assert "Reproducible ≠" in lenses and "verdict_policy.finding_proportionality" in lenses
     assert "verdict_policy.finding_proportionality" in skill
     assert "verdict_policy.author_wont_fix_dispute" in skill
+
+
+def test_real_cli_nested_test_paths_trigger_mixed_and_test_only_value_gate(
+    tmp_path: Path,
+) -> None:
+    import json
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[2]
+    cases = [
+        (
+            "workbench-mixed",
+            [
+                {"path": "loopx/pr_review.py", "additions": 20, "deletions": 4},
+                {
+                    "path": "apps/workbench/packages/web/test/a2ui-goal-surface.test.ts",
+                    "additions": 35,
+                    "deletions": 0,
+                },
+            ],
+            {"app_or_ui_surface": 1, "product_runtime": 1},
+            True,
+            True,
+            False,
+            False,
+        ),
+        (
+            "extension-mixed",
+            [
+                {"path": "loopx/pr_review.py", "additions": 20, "deletions": 4},
+                {
+                    "path": "packages/loopx-supermemory/tests/test_loopx_supermemory.py",
+                    "additions": 35,
+                    "deletions": 0,
+                },
+            ],
+            {"product_runtime": 2},
+            True,
+            True,
+            False,
+            False,
+        ),
+        (
+            "top-level-mixed",
+            [
+                {"path": "loopx/pr_review.py", "additions": 20, "deletions": 4},
+                {"path": "tests/test_reader.py", "additions": 35, "deletions": 0},
+            ],
+            {"product_runtime": 1, "test_or_example": 1},
+            True,
+            True,
+            False,
+            False,
+        ),
+        (
+            "pure-production-negative",
+            [
+                {"path": "loopx/pr_review.py", "additions": 20, "deletions": 4},
+                {"path": "loopx/cli.py", "additions": 10, "deletions": 2},
+            ],
+            {"product_runtime": 2},
+            False,
+            False,
+            False,
+            False,
+        ),
+        (
+            "nested-test-only",
+            [
+                {
+                    "path": "apps/workbench/packages/web/test/a2ui-goal-surface.test.ts",
+                    "additions": 35,
+                    "deletions": 0,
+                },
+            ],
+            {"app_or_ui_surface": 1},
+            True,
+            False,
+            True,
+            True,
+        ),
+        (
+            "nested-test-beyond-key-files-limit",
+            [
+                *[
+                    {"path": f"loopx/mod_{idx}.py", "additions": 5, "deletions": 1}
+                    for idx in range(11)
+                ],
+                {
+                    "path": "packages/loopx-supermemory/tests/test_loopx_supermemory.py",
+                    "additions": 20,
+                    "deletions": 0,
+                },
+            ],
+            {"product_runtime": 12},
+            True,
+            True,
+            False,
+            False,
+        ),
+    ]
+    for idx, (
+        case_name,
+        files,
+        expected_areas,
+        expect_gate,
+        expect_mixed,
+        expect_test_only,
+        expect_repeat_escalation,
+    ) in enumerate(cases, start=1):
+        fixture_path = tmp_path / f"{case_name}.json"
+        fixture_payload = {
+            "repository": "loopx-project/loopx",
+            "pull_requests": [
+                {
+                    "number": 900 + idx,
+                    "title": f"fix(pr-review): ordinary change for {case_name}",
+                    "url": f"https://github.com/loopx-project/loopx/pull/{900 + idx}",
+                    "state": "OPEN",
+                    "isDraft": False,
+                    "author": {"login": "contributor"},
+                    "baseRefName": "main",
+                    "baseRefOid": "b" * 40,
+                    "headRefName": f"fix/{case_name}",
+                    "headRefOid": f"{idx:040x}",
+                    "mergeable": "MERGEABLE",
+                    "mergeStateStatus": "CLEAN",
+                    "reviewDecision": "REVIEW_REQUIRED",
+                    "changedFiles": len(files),
+                    "additions": sum(int(row["additions"]) for row in files),
+                    "deletions": sum(int(row["deletions"]) for row in files),
+                    "body": "Routine change fixture.",
+                    "files": files,
+                    "commits": [{"messageHeadline": f"fix: {case_name}"}],
+                    "statusCheckRollup": [],
+                    "reviews": [],
+                    "comments": [],
+                }
+            ],
+        }
+        fixture_path.write_text(json.dumps(fixture_payload), encoding="utf-8")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "loopx.cli",
+                "--format",
+                "json",
+                "pr-review",
+                "--fixture",
+                str(fixture_path),
+                "--state",
+                "open",
+            ],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        packet = json.loads(proc.stdout)
+        pr_row = packet["pull_requests"][0]
+        assert pr_row["areas"] == expected_areas, case_name
+        plan = pr_row["review_plan"]
+        app = plan["applicability"]
+        assert app["durable_smoke_value_required"] is expect_gate, case_name
+        assert app["duplication_scan_required"] is expect_gate, case_name
+        assert app["batch_pattern_scan_required"] is expect_gate, case_name
+        assert app["mixed_test_change"] is expect_mixed, case_name
+        assert app["smoke_or_example_only"] is expect_test_only, case_name
+        assert app["repeat_offender_escalation_required"] is expect_repeat_escalation, case_name
+        assert ("durable_smoke_value" in plan["required_evidence_ids"]) is expect_gate, case_name

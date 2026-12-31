@@ -11,16 +11,11 @@ import shutil
 
 import pytest
 
-from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.managed_effect_runtime_fixture import stop_disposable_effect_runtimes
 from tests.control_plane.test_checkpoint_read_context import _missing
 from tests.control_plane.test_quota_settlement_cli import GOAL_ID, _run_cli, _spend_run_count
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="checkpoint-relocated-replay-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.fixture(autouse=True)

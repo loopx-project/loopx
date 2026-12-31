@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import errno
 import math
@@ -205,35 +205,33 @@ _ACTIVE_SWEEP_GUARD = threading.Lock()
 _ACTIVE_SWEEP_ROOTS: set[str] = set()
 
 
-def _open_marker_fd(marker_path: Path) -> tuple[int | None, str | None]:
+def _open_marker_fd(marker_path: Path) -> tuple[int | None, str | None, bool]:
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(marker_path, os.O_RDWR | os.O_CREAT | nofollow, 0o600)
-        return fd, None
-    except PermissionError:
+    modes = ((os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow, True), (os.O_RDWR | nofollow, False), (os.O_RDONLY | nofollow, False))
+    for flags, created in modes:
         try:
-            fd = os.open(marker_path, os.O_RDONLY | nofollow)
-            return fd, None
+            return os.open(marker_path, flags, 0o600), None, created
+        except FileExistsError:
+            continue
+        except PermissionError:
+            if not (flags & os.O_RDWR):
+                return None, "marker_unwritable", False
         except OSError as exc:
-            if getattr(exc, "errno", None) == errno.ELOOP:
-                return None, "unsafe_marker"
-            return None, "marker_unwritable"
-    except OSError as exc:
-        if getattr(exc, "errno", None) == errno.ELOOP:
-            return None, "unsafe_marker"
-        return None, "marker_unwritable"
+            return None, "unsafe_marker" if getattr(exc, "errno", None) == errno.ELOOP else "marker_unwritable", False
+    return None, "marker_unwritable", False
 
 
 def _set_marker_timestamp(fd: int, marker_path: Path, current_now: float) -> None:
-    try:
+    with suppress(OSError):
+        if os.fstat(fd).st_size == 0:
+            os.write(fd, b"1")
+    with suppress(OSError):
         if os.utime in os.supports_fd:
             os.utime(fd, (current_now, current_now))
         elif os.utime in os.supports_follow_symlinks:
             os.utime(marker_path, (current_now, current_now), follow_symlinks=False)
         else:
             os.utime(marker_path, (current_now, current_now))
-    except OSError:
-        pass
 
 
 @contextmanager
@@ -255,7 +253,7 @@ def _acquire_sweep_lock(
     fd: int | None = None
     locked_fd = False
     try:
-        fd, open_error = _open_marker_fd(marker_path)
+        fd, open_error, created_marker = _open_marker_fd(marker_path)
         if fd is None:
             yield open_error or "marker_unwritable"
             return
@@ -289,7 +287,7 @@ def _acquire_sweep_lock(
             except OSError:
                 yield "marker_unreadable"
                 return
-            if min_sweep_interval_seconds > 0.0:
+            if not (created_marker and locked_stat.st_size == 0) and min_sweep_interval_seconds > 0.0:
                 elapsed = current_now - locked_stat.st_mtime
                 interval = effective_sweep_interval(
                     marker_path, checkpoint_name=RETENTION_REFSCAN_CHECKPOINT_NAME,
@@ -567,8 +565,11 @@ def _verify_targets_via_ref_scan(
             max(_REF_SCAN_OVERLAP_MIN_BYTES, max(len(n) for n in round_needles) - 1)
             if round_needles else full_overlap
         )
-        next_round_witnesses: dict[str, tuple[int, int, int, int]] = {}
-        for dir_name in sorted(unscanned_dirs):
+        # Drain pending reads first. A paused sweep cannot reclaim anything,
+        # so carry the old witnesses until we can remeasure them in this round.
+        # A witness only skips a content read after the fresh metadata check.
+        next_round_witnesses = prior_round_witnesses
+        for dir_name in sorted(unscanned_dirs, key=lambda name: (name in prior_round_witnesses, name)):
             shallow = unscanned_dirs[dir_name]
             measured = _measure_candidate_dir(shallow.path, uid=uid)
             if measured is None:
@@ -581,14 +582,7 @@ def _verify_targets_via_ref_scan(
                 _remove_refscan_checkpoint(root, uid=uid)
                 return None
             witness = _dir_witness(shallow.mtime_ns, entries, total_bytes, max_file_mtime_ns)
-            if not seen_frontiers:
-                if round_needles is None or prior_round_witnesses.get(dir_name) == witness:
-                    next_round_witnesses[dir_name] = witness
-                    continue
-                used_full_needles = False
-                scan_needles, scan_overlap = round_needles, round_overlap
-                match_targets = round_frontier
-            elif completed_witnesses.get(dir_name) == witness:
+            if not seen_frontiers or completed_witnesses.get(dir_name) == witness:
                 if round_needles is None or prior_round_witnesses.get(dir_name) == witness:
                     next_round_witnesses[dir_name] = witness
                     continue

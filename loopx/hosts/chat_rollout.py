@@ -44,6 +44,10 @@ def _launcher(releases: Path, identity: Message) -> Path:
     return launcher
 
 
+class RollResponseLost(RuntimeError):
+    """Selection was sent, but the listener's decision is unknown."""
+
+
 def _control(binding: str, request: Message) -> Message:
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(45)
@@ -51,13 +55,15 @@ def _control(binding: str, request: Message) -> Message:
         send(client, request)
         try:
             response = receive(client)
-            if response.get("deferred"):
-                raise RuntimeActivationDeferred("chat_work_pending", ["com.loopx.chat"])
-            return response
-        except TimeoutError as exc:
-            raise RuntimeActivationDeferred("chat_work_pending", ["com.loopx.chat"]) from exc
-        except EOFError as exc:
+        except (TimeoutError, EOFError, ConnectionError) as exc:
+            if "identity" in request:
+                raise RollResponseLost("Chat generation response lost") from exc
+            if isinstance(exc, TimeoutError):
+                raise RuntimeActivationDeferred("chat_work_pending", ["com.loopx.chat"]) from exc
             raise RuntimeError("Chat generation unavailable") from exc
+        if response.get("deferred"):
+            raise RuntimeActivationDeferred("chat_work_pending", ["com.loopx.chat"])
+        return response
 
 
 def check_roll(binding: str, pid: int, identity: Message) -> None:
@@ -137,76 +143,87 @@ class _Listener:
         self.releases, self.args, self.pin = releases, args, pin
         self.lock = threading.Lock()
         self.active = _Generation(releases, initial, args)
-        self.previous: _Generation | None = None
-        self.owned: set[str] = set()
+        # Routing hints only. The queue claim gate still owns each Session.
+        self.draining: dict[_Generation, set[str]] = {}
         self.pending: set[str] = set()
         self.active.command(b"I")
+
+    def _live_active(self) -> _Generation:
+        # The control loop and each route hold the same lock. Replace an
+        # exited worker only before transferring a new connection. A lost
+        # acknowledgement after transfer must never trigger a second dispatch.
+        if self.active.process.poll() is not None:
+            self._replace_active()
+        return self.active
+
+    def _replace_active(self) -> None:
+        self.active.close()
+        replacement = _Generation(self.releases, self.active.identity, self.args)
+        try:
+            replacement.command(b"F" if self.draining else b"I")
+        except (OSError, EOFError, ValueError):
+            replacement.close()
+            raise
+        self.active = replacement
 
     def route(self, conn: socket.socket) -> None:
         with conn:
             with self.lock:
-                if not self.previous:
-                    self.active.dispatch(conn)
+                if not self.draining:
+                    self._live_active().dispatch(conn)
                     return
             sid = _session_route(conn)
             with self.lock:
-                if sid and sid in self.owned:
-                    self._drain()
-                worker = self.previous if self.previous and sid in self.owned else self.active
-                worker.dispatch(conn)
+                # A younger reader can be waiting on the same Session fence.
+                # Prefer the oldest live owner until its worker releases it.
+                for worker, owned in list(self.draining.items()):
+                    if sid in owned and sid in self._drain(worker):
+                        worker.dispatch(conn)
+                        return
+                self._live_active().dispatch(conn)
 
     def accept(self, listener: socket.socket) -> None:
         while True:
             conn, _ = listener.accept()
             threading.Thread(target=self.route, args=(conn,), daemon=True).start()
 
-    def census(self, state: Message) -> None:
+    def _census(self, worker: _Generation, state: Message) -> set[str]:
         owned = set(state["owned"])
-        self.pending.update(self.owned - owned)
+        self.pending.update(self.draining.get(worker, set()) - owned)
         self.pending.update(state["wake"])
-        self.owned = owned
+        self.draining[worker] = owned
+        return owned
 
-    def _drain(self) -> None:
-        if self.previous is None:
-            return
+    def _drain(self, worker: _Generation) -> set[str]:
         try:
-            state = self.previous.command(b"S")
+            state = worker.command(b"S")
         except (EOFError, ConnectionError):
-            # Never tear down the healthy successor with its predecessor.
-            self.pending.update(self.owned)
-            self.owned.clear()
+            # Reconcile only this worker's Sessions through the current owner.
+            self.pending.update(self.draining[worker])
         else:
-            self.census(state)
-            if self.owned or state["busy"]:
-                return
-        self.previous.close()
-        self.previous = None
+            owned = self._census(worker, state)
+            if owned or state["busy"]:
+                return owned
+        del self.draining[worker]
+        worker.close()
+        return set()
 
     def advance(self) -> None:
         with self.lock:
-            self._drain()
-            try:
-                if self.active.process.poll() is not None:
-                    raise EOFError
-                if self.pending:
-                    batch = sorted(self.pending)[:128]
-                    retry = self.active.command(b"W", batch)["retry"]
-                    self.pending.difference_update(batch)
-                    self.pending.update(retry)
-            except (EOFError, ConnectionError):
-                # A worker failure never grants permission to stop the other
-                # generation or replay an accepted Turn.
-                self.active.close()
-                replacement = _Generation(self.releases, self.active.identity, self.args)
-                replacement.command(b"F" if self.previous else b"I")
-                self.active = replacement
-
-    def check(self, identity: Message) -> None:
-        if self.previous and identity != self.active.identity:
-            raise RuntimeActivationDeferred("chat_work_pending", ["com.loopx.chat"])
+            for worker in list(self.draining):
+                self._drain(worker)
+            worker = self._live_active()
+            if self.pending:
+                batch = sorted(self.pending)[:128]
+                try:
+                    retry = worker.command(b"W", batch)["retry"]
+                except (EOFError, ConnectionError):
+                    self._replace_active()
+                    return
+                self.pending.difference_update(batch)
+                self.pending.update(retry)
 
     def switch(self, identity: Message) -> None:
-        self.check(identity)
         if identity == self.active.identity:
             return
         candidate = _Generation(self.releases, identity, self.args)
@@ -221,8 +238,7 @@ class _Listener:
                     state = self.active.command(b"S")
             with self.lock:
                 old = self.active
-                self.census(old.command(b"R"))
-                self.previous = old
+                self._census(old, old.command(b"R"))
                 try:
                     write_json_atomic(self.pin, identity, mode=0o600, fsync_directory=True)
                     candidate.command(b"A")
@@ -273,15 +289,17 @@ def serve_supervised(host: str, port: int, *, root: Path = Path(__file__).resolv
                         if (request.get("pid") != os.getpid() or set(request) != {"pid", key}
                                 or not isinstance(identity, dict)):
                             raise ValueError("unexpected Chat owner")
-                        try:
-                            if probe:
-                                router.check(identity)
+                        if probe:
+                            try:
+                                _launcher(root.parent, identity)
+                            except (OSError, ValueError):
+                                # A legacy ready:null response means "probe unsupported".
+                                send(client, {"checked": None})
                             else:
-                                router.switch(identity)
-                        except RuntimeActivationDeferred:
-                            send(client, {"deferred": True})
+                                send(client, {"checked": identity})
                         else:
-                            send(client, {"checked": identity} if probe else {"ready": router.active.identity})
+                            router.switch(identity)
+                            send(client, {"ready": router.active.identity})
                     except (OSError, EOFError, ValueError):
                         try:
                             send(client, {"ready": None})
@@ -291,5 +309,5 @@ def serve_supervised(host: str, port: int, *, root: Path = Path(__file__).resolv
             raise RuntimeError("Chat listener or generation exited")
         finally:
             router.active.close()
-            if router.previous:
-                router.previous.close()
+            for worker in router.draining:
+                worker.close()

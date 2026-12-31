@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import * as React from 'react';
-import { act, create } from 'react-test-renderer';
+import { act, create, type ReactTestInstance } from 'react-test-renderer';
 import { OriginalConversations } from '../src/components/OriginalConversations';
 import { Popover } from '../src/components/Popover';
 import { t } from '../src/i18n';
 import {
   OriginalSessionUnavailableError, ManagedSubscriptionError, configureManagedContinuation, inspectManagedTurn, fetchManagedExecutors, fetchManagedModels, readOriginalHistory, startManagedSession, type OriginalConversation,
 } from '../src/loopx/original-conversations';
+import { openOriginalTools } from './popover-test-utils';
 
 const session = {
   session_id: 'run', status: 'ready', updated_at: 'created', goal_id: 'site', managed_agent_id: 'writer', channel_id: 'agent.writer',
@@ -22,6 +23,8 @@ const catalog = {
 };
 const directory = { ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'site',
   managed_agent_id: 'writer', goal_instance_id: 'life' };
+const text = (node: ReactTestInstance | string): string =>
+  typeof node === 'string' ? node : node.children.map(text).join('');
 
 test('an ordinary chat endpoint cannot outrank a supported managed host', async ctx => {
   ctx.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true, adapters: [
@@ -237,7 +240,8 @@ test('registration keeps the selected model on retry and only arms a verified se
   assert.deepEqual(writes.map(w => w.path), ['agent-model-options', 'agents', 'sessions', 'sessions', 'native-turn']);
   assert.deepEqual(writes[3]?.body, writes[2]?.body);
   assert.deepEqual(writes[4]?.body, { agent_id: 'writer', continue_goal: true, if_session_updated_at: 'created' });
-  const details = ui.root.findAllByType('details').map(node => node.findAllByType('div').map(d => d.children.join(''))).flat();
+  await openOriginalTools(ui);
+  const details = ui.root.findAllByType('details').map(node => node.findAllByType('div').map(d => text(d))).flat();
   assert.ok(details.some(line => line.includes('beta')));
   assert.ok(!details.some(line => line.includes('team')));
 });
@@ -321,7 +325,8 @@ test('a rejected subscription keeps the member and the pin for an explicit retry
   assert.deepEqual(writes.map(row => row.path), ['agent-model-options', 'agents', 'sessions', 'sessions', 'native-turn']);
   assert.deepEqual(writes[3]?.body, writes[2]?.body);
   assert.deepEqual(writes[4]?.body, { agent_id: 'writer', continue_goal: true, if_session_updated_at: 'created' });
-  const details = ui.root.findByProps({ className: 'original-selection' }).findByType('details').findAllByType('div').map(d => d.children.join(''));
+  await openOriginalTools(ui);
+  const details = ui.root.findByProps({ className: 'original-selection' }).findByType('details').findAllByType('div').map(d => text(d));
   assert.ok(details.some(line => line.includes('team')));
 });
 

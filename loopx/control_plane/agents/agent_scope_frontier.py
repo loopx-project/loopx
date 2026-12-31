@@ -229,3 +229,80 @@ def _agent_scope_route_continuation_replan_candidates(
         "route_continuation_replan_candidates",
         {"agent_todo_summary": summary, "agent_id": agent_id},
     )
+
+
+def _guard_provider_revision(guard: Mapping[str, Any]) -> str:
+    direct = guard.get("provider_revision")
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    frontier = guard.get("agent_scope_frontier")
+    if isinstance(frontier, Mapping):
+        frontier_rev = frontier.get("provider_revision")
+        if isinstance(frontier_rev, str) and frontier_rev.strip():
+            return frontier_rev.strip()
+    interaction = guard.get("interaction_contract")
+    agent_channel = interaction.get("agent_channel") if isinstance(interaction, Mapping) else None
+    work_context = agent_channel.get("work_context") if isinstance(agent_channel, Mapping) else None
+    user_todos = work_context.get("user_todos") if isinstance(work_context, Mapping) else None
+    authority_read = user_todos.get("authority_read") if isinstance(user_todos, Mapping) else None
+    if isinstance(authority_read, Mapping):
+        rev = authority_read.get("provider_revision")
+        if isinstance(rev, str) and rev.strip():
+            return rev.strip()
+    return ""
+
+
+def ready_deferred_successor_reopen_candidate(
+    guard: Mapping[str, Any], *, agent_id: str | None
+) -> dict[str, str] | None:
+    """Return the bounded reopen target when quota requires a deferred-successor replan."""
+    normalized_agent = normalize_todo_claimed_by(agent_id)
+    if (
+        not normalized_agent
+        or guard.get("should_run") is not True
+        or guard.get("effective_action") != AgentScopeFrontierAction.SUCCESSOR_REPLAN_REQUIRED.value
+    ):
+        return None
+    selected = guard.get("selected_todo")
+    if not isinstance(selected, Mapping):
+        return None
+    todo_id = str(selected.get("todo_id") or "").strip()
+    if (
+        not todo_id
+        or selected.get("status") != "deferred"
+        or selected.get("resume_ready") is not True
+        or normalize_todo_claimed_by(selected.get("claimed_by")) != normalized_agent
+        or todo_item_task_class(selected) != TODO_TASK_CLASS_ADVANCEMENT
+    ):
+        return None
+    condition = selected.get("resume_condition")
+    if not isinstance(condition, Mapping) or condition.get("satisfied") is not True:
+        return None
+    resume_when = str(condition.get("resume_when") or selected.get("resume_when") or "").strip()
+    if not resume_when:
+        return None
+    expected_provider_revision = _guard_provider_revision(guard)
+    if not expected_provider_revision:
+        return None
+    frontier = guard.get("agent_scope_frontier")
+    if isinstance(frontier, Mapping):
+        deferred_candidates = frontier.get("deferred_resume_candidates")
+        if not isinstance(deferred_candidates, list) or not any(
+            isinstance(item, Mapping) and str(item.get("todo_id") or "").strip() == todo_id
+            for item in deferred_candidates
+        ):
+            return None
+    receipt = condition.get("resume_receipt")
+    receipt_key = (
+        str(receipt.get("idempotency_key") or "").strip()
+        if isinstance(receipt, Mapping)
+        else ""
+    )
+    condition_kind = str(condition.get("kind") or "resume_condition").strip() or "resume_condition"
+    reason = f"resume_condition_satisfied:{receipt_key}" if receipt_key else f"resume_condition_satisfied:{condition_kind}"
+    return {
+        "todo_id": todo_id,
+        "resume_when": resume_when,
+        "reason": reason,
+        "expected_provider_revision": expected_provider_revision,
+    }

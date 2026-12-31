@@ -7,9 +7,7 @@ import pytest
 
 from loopx.chat.goal_configuration_api import _goal_capability_options
 from loopx.configure_goal import configure_goal
-from loopx.control_plane.goals.goal_frontier.outcome_continuity import (
-    acceptance_gaps_from_todo_completion_checkpoint,
-)
+from tests.control_plane.outcome_fixture import checkpoint_sample
 from loopx.execution_profile import (
     build_execution_profile,
     compact_execution_profile,
@@ -129,10 +127,10 @@ def test_earlier_review_still_requires_scoped_completions_and_qualified_checkpoi
         "completed_todo_threshold": threshold,
     }
     vision = {"state": "active", "vision_patch": {}}
-    assert acceptance_gaps_from_todo_completion_checkpoint(vision, None, **kwargs)
+    assert checkpoint_sample(vision, None, **kwargs)["completion_gaps"]
     # Another Agent's work cannot bring this Agent across the threshold.
     items[-1]["claimed_by"] = "agent-b"
-    assert acceptance_gaps_from_todo_completion_checkpoint(vision, None, **kwargs) == []
+    assert checkpoint_sample(vision, None, **kwargs)["completion_gaps"] == []
     items[-1]["claimed_by"] = "agent-a"
     # A no-op/satisfied receipt without material outcome evidence cannot reset it.
     checkpoint = {
@@ -140,12 +138,12 @@ def test_earlier_review_still_requires_scoped_completions_and_qualified_checkpoi
         "satisfied": True,
         "triggers": [],
     }
-    assert acceptance_gaps_from_todo_completion_checkpoint(vision, checkpoint, **kwargs)
+    assert checkpoint_sample(vision, checkpoint, **kwargs)["completion_gaps"]
     checkpoint["triggers"] = [
         {"kind": "material_delivery_outcome", "delivery_outcome": "outcome_progress"}
     ]
     # Material progress alone still lacks a claim, fresh path decision, and evidence.
-    assert acceptance_gaps_from_todo_completion_checkpoint(vision, checkpoint, **kwargs)
+    assert checkpoint_sample(vision, checkpoint, **kwargs)["completion_gaps"]
     vision["generated_at"] = checkpoint["generated_at"]
     vision["vision_patch"] = {
         "acceptance_summary": "The required output remains valid."
@@ -156,14 +154,14 @@ def test_earlier_review_still_requires_scoped_completions_and_qualified_checkpoi
     }
     checkpoint["decision"] = "patched"
     assert (
-        acceptance_gaps_from_todo_completion_checkpoint(vision, checkpoint, **kwargs)
+        checkpoint_sample(vision, checkpoint, **kwargs)["completion_gaps"]
         == []
     )
     # Only completions after the covering checkpoint enter the next window.
     checkpoint["generated_at"] = "2026-01-01T00:01:00Z"
     vision["generated_at"] = checkpoint["generated_at"]
     assert (
-        acceptance_gaps_from_todo_completion_checkpoint(vision, checkpoint, **kwargs)
+        checkpoint_sample(vision, checkpoint, **kwargs)["completion_gaps"]
         == []
     )
     items.append(
@@ -173,7 +171,7 @@ def test_earlier_review_still_requires_scoped_completions_and_qualified_checkpoi
             "completed_at": "2026-01-01T00:09:00Z",
         }
     )
-    assert acceptance_gaps_from_todo_completion_checkpoint(vision, checkpoint, **kwargs)
+    assert checkpoint_sample(vision, checkpoint, **kwargs)["completion_gaps"]
 
 
 @pytest.mark.parametrize("threshold", [2, 3, 5])

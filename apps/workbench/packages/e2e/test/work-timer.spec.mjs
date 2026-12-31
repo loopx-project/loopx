@@ -2,7 +2,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { startDaemon, openUi, api, launchBrowser, repoRoot } from '../harness.mjs';
+import { startDaemon, openConversationUi, api, launchBrowser, repoRoot } from '../harness.mjs';
 
 let daemon, browser;
 const shots = process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR;
@@ -22,13 +22,13 @@ test('running time ticks without events, survives reload and freezes when stoppe
       const created = await api(daemon, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'codex', title, cwd: daemon.workdir }) });
       assert.equal(created.status, 201);
       const thread = await created.json();
-      await openUi(page, daemon);
+      await openConversationUi(page, daemon);
       if (mobile) await page.locator('.menu-btn').click();
       await page.locator('.thread-title', { hasText: title }).first().click();
       await page.getByRole('textbox', { name: '消息', exact: true }).fill('tool slow');
       await page.getByRole('button', { name: '发送', exact: true }).click();
       const label = page.locator('.work-label').first();
-      await page.locator('.step-title').first().waitFor();
+      await page.locator('.run-head').first().waitFor();
       const events = await (await api(daemon, `/api/threads/${thread.id}/events`)).json();
       const started = Date.parse(events.find(e => e.type === 'turn.started').ts);
       await page.clock.setFixedTime(started + 65000);

@@ -409,7 +409,7 @@ def main() -> int:
         standalone = json.loads(run_cli(
             "--runtime-root", str(runtime_root), "--registry", str(registry_path),
             "--format", "json", "pr-review", "--fixture", str(merge_fixture_path),
-            "--check-merge-readiness", f"4110@{merge_head}",
+            "--self-merge-authorization", "unknown", "--check-merge-readiness", f"4110@{merge_head}",
         ).stdout)
         assert standalone["ready"] is True, standalone
         assert standalone["local_goal_observation_write_performed"] is False, standalone
@@ -428,7 +428,7 @@ def main() -> int:
                 "test-goal",
                 "--fixture",
                 str(merge_fixture_path),
-                "--check-merge-readiness",
+                "--self-merge-authorization", "unknown", "--check-merge-readiness",
                 f"4110@{merge_head}",
             ).stdout
         )
@@ -477,7 +477,7 @@ def main() -> int:
             "test-goal",
             "--fixture",
             str(merge_fixture_path),
-            "--check-merge-readiness",
+            "--self-merge-authorization", "unknown", "--check-merge-readiness",
             f"4110@{merge_head}",
             check=False,
         )
@@ -490,7 +490,7 @@ def main() -> int:
         standalone_blocked = run_cli(
             "--runtime-root", str(runtime_root), "--registry", str(registry_path),
             "--format", "json", "pr-review", "--fixture", str(merge_fixture_path),
-            "--check-merge-readiness", f"4110@{merge_head}", check=False,
+            "--self-merge-authorization", "unknown", "--check-merge-readiness", f"4110@{merge_head}", check=False,
         )
         assert standalone_blocked.returncode == 1, standalone_blocked
         standalone_hold = json.loads(standalone_blocked.stdout)
@@ -622,7 +622,7 @@ def main() -> int:
                     "test-goal",
                     "--fixture",
                     str(approval_fixture_path),
-                    "--check-merge-readiness",
+                    "--self-merge-authorization", "unknown", "--check-merge-readiness",
                     f"{number}@{approval_head}",
                     check=not expected_blockers,
                 ).stdout
@@ -1180,6 +1180,7 @@ def main() -> int:
         "change_proportionality": ["disproportionate", "not_yet_proven"],
         "default_off_isolation": ["not_isolated", "not_yet_proven"],
         "authority_semantics": ["misleading", "not_yet_proven"],
+        "durable_smoke_value": ["redundant_or_avoidable", "not_yet_proven"],
         "semantic_alignment": ["not_yet_proven", "violated"],
     }
     assert execution["finding_contract"]["findings_first"] is True
@@ -1208,6 +1209,18 @@ def main() -> int:
     assert merged_plan["applicability"]["negative_walkthrough_required"] is True, (
         merged_plan
     )
+    if "test_or_example" in merged_plan["applicability"]["areas"]:
+        assert merged_plan["applicability"]["mixed_test_change"] is True, merged_plan
+        assert merged_plan["applicability"]["durable_smoke_value_required"] is True, (
+            merged_plan
+        )
+        assert (
+            merged_plan["applicability"]["repeat_offender_escalation_required"]
+            is False
+        ), merged_plan
+        assert "durable_smoke_value" in merged_plan["required_evidence_ids"], (
+            merged_plan
+        )
     assert merged_plan["applicability"]["typed_state_rule_required"] is True, (
         merged_plan
     )

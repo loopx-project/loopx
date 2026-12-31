@@ -40,7 +40,7 @@ try {
         const page = await context.newPage(); await openUi(page, daemon);
         const panel = page.locator('.goal-cadence');
         const field = panel.locator('input[type=text]');
-        const summary = panel.locator('summary');
+        const summary = panel.locator(':scope > summary');
         const open = panel.getByRole('button').filter({ hasText: '中编辑间隔' });
         const ready = async () => { await panel.getByRole('button', { name: '重新读取', exact: true }).waitFor(); await page.waitForFunction(() => !document.querySelector('.goal-cadence button.ghost')?.disabled); };
         const goalLink = async () => {
@@ -132,6 +132,8 @@ try {
           if (await page.getByTestId('goal-detail-scrim').isVisible()) await page.keyboard.press('Escape');
           await page.goto(`${daemon.base}/#/thread/${thread.id}`);
           await page.getByTestId('thread-open-goal-detail').click();
+          await page.getByTestId('goal-reader-menu').click();
+          await page.getByTestId('managed-goal-surface').click();
           await page.getByTestId('managed-goal-more').click();
           await page.getByTestId('managed-goal-more-governance').click();
           await summary.click(); await ready();

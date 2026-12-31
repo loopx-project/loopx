@@ -141,6 +141,19 @@ def test_ordinary_comment_does_not_retire_approval_or_override_another_blocker()
     assert [row["review_id"] for row in result["blocking_reviews"]] == [1]
 
 
+def test_author_fallback_does_not_replace_formal_closeout_evidence():
+    author = review(51, "COMMENTED", login="contributor", head=HEAD)
+    data = request([author, review(1, "CHANGES_REQUESTED")])
+    data["pull_request"]["author"] = {"login": "contributor"}
+    data["review_conclusions"][0]["valid"] = True
+    for _ in range(2):
+        result = plan_approval_closeout(data)
+        assert result["approval_snapshot"]["review_id"] == 50
+        assert result["status"] == "verification_required"
+        assert [row["review_id"] for row in result["blocking_reviews"]] == [1]
+        data["reviews"].reverse()
+
+
 def test_author_commented_fallback_can_be_read_by_another_operator():
     author = review(1, "COMMENTED", login="contributor", head=HEAD)
     data = request([])

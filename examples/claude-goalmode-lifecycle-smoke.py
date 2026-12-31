@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "loopx" / "hosts" / "claude_goal_mode" / "hooks"))
@@ -51,7 +52,7 @@ def test_goal_context_prefers_armed_goal():
                 {"id": "goal-A", "repo": str(root),
                  "coordination": {"agent_model": "peer_v1", "registered_agents": ["agentA"]}},
                 {"id": "goal-B", "repo": str(root),
-                 "coordination": {"agent_model": "peer_v1", "registered_agents": ["agentB"]}},
+                 "coordination": {"agent_model": "peer_v1", "registered_agents": ["agentB", "cc"]}},
             ],
         }
         (root / ".loopx" / "registry.json").write_text(json.dumps(registry), encoding="utf-8")
@@ -68,6 +69,13 @@ def test_goal_context_prefers_armed_goal():
         ctx = goal_state.goal_context(root)
         assert ctx["goal_id"] == "goal-B", f"armed goal must win, got {ctx['goal_id']}"
         assert ctx["agent_id"] == "cc", f"armed agent must win, got {ctx['agent_id']}"
+
+        # an unregistered agent in the marker must not be adopted -> fall back to goal-B's registered agent
+        unregistered = json.dumps({"goal_id": "goal-B", "agent_id": "unregistered"})
+        (root / ".claude" / "loop.md").write_text(f"<!-- loopx:armed {unregistered} -->\n", encoding="utf-8")
+        ctx = goal_state.goal_context(root)
+        assert ctx["goal_id"] == "goal-B", f"registered armed goal should still resolve, got {ctx['goal_id']}"
+        assert ctx["agent_id"] == "agentB", f"unregistered marker agent must not be adopted, got {ctx['agent_id']}"
 
         # a stale marker (goal not in registry) must not break -> fall back
         bad = json.dumps({"goal_id": "goal-GONE", "agent_id": "cc"})
@@ -152,9 +160,11 @@ def test_mcp_should_run_prefers_profile_and_falls_back_for_old_cli():
             )
         return subprocess.CompletedProcess(command, 0, '{"should_run": true}', "")
 
-    goal_mode_mcp.subprocess.run = capture_run
-
-    assert control.should_run() == '{"should_run": true}'
+    # Mock the MCP CLI call only. Projection also launches Node through subprocess.
+    with patch.object(goal_mode_mcp, "subprocess") as cli:
+        cli.run.side_effect = capture_run
+        output = control.should_run()
+    assert output == '{"should_run": true}'
     assert len(commands) == 2, commands
     assert commands[0][-2:] == ["--runtime-profile", "claude_code"], commands
     assert commands[1][-6:] == [
@@ -174,8 +184,10 @@ def test_mcp_should_run_prefers_profile_and_falls_back_for_old_cli():
             "",
         )
 
-    goal_mode_mcp.subprocess.run = capture_health_failure
-    assert control.should_run().strip() == (
+    with patch.object(goal_mode_mcp, "subprocess") as cli:
+        cli.run.side_effect = capture_health_failure
+        output = control.should_run()
+    assert output.strip() == (
         '{"should_run": false, "status": "quota_collection_failed"}'
     )
     assert len(commands) == 1, commands

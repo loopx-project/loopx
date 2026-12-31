@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -63,6 +64,18 @@ SERIAL_SMOKE_SCRIPTS = {
     "issue-fix-workflow-e2e-smoke.py": (
         "creates a temporary git repository and can race host git cleanup when "
         "run beside other git-heavy smokes"
+    ),
+    "benchmark-dual-model-microbench-smoke.py": (
+        "measures the offline Tier-0 wall time against a 15s budget"
+    ),
+    "status-quota-perf-budget-smoke.py": (
+        "measures status and quota CLI latency against 3.5s budgets on valid and malformed state"
+    ),
+    "macos-dashboard-launchagent-status-smoke.py": (
+        "measures Chat verification deadlines with slow and unresponsive local feeds"
+    ),
+    "traex-turn-host-adapter-smoke.py": (
+        "measures the 4s adapter response budget after a host timeout and checks descendant cleanup"
     ),
     "control-plane-integrated-canary-smoke.py": (
         "enforces a strict <= 60s wall-clock latency budget across real File+SQLite "
@@ -202,11 +215,18 @@ def _display_git_paths(paths: Sequence[bytes | str]) -> list[str]:
     return [_display_git_path(path) for path in paths]
 
 
-def _tracked_change_paths(repo_root: Path | None = None) -> tuple[bool, list[bytes], str]:
+def _tracked_change_paths(repo_root: Path | None = None) -> tuple[bool | None, list[bytes], str]:
+    """None denotes an unpacked tree. False denotes a failed read, even with no paths."""
     repo_root = (repo_root or REPO_ROOT).resolve()
     git_ok, git_detail = _git_worktree_probe(repo_root)
     if not git_ok:
-        return False, [], git_detail
+        for directory in (repo_root, *repo_root.parents):
+            try:
+                (directory / ".git").lstat()
+            except FileNotFoundError:
+                continue
+            return False, [], git_detail
+        return None, [], git_detail
 
     paths: set[bytes] = set()
     stderr_parts: list[str] = []
@@ -288,13 +308,13 @@ def _restore_tracked_paths(
     expected_paths = list(expected_paths or [])
     if not paths:
         readback_ok, remaining, readback_stderr = _tracked_change_paths(repo_root=repo_root)
-        verified = readback_ok and set(remaining) == set(expected_paths)
+        verified = bool(readback_ok) and set(remaining) == set(expected_paths)
         result = {
             "ok": verified,
             "returncode": 0,
             "restored_paths": [],
             "remaining_paths": _display_git_paths(remaining),
-            "git_readback_ok": readback_ok,
+            "git_readback_ok": bool(readback_ok),
             "verified_by_git": verified,
         }
         if readback_stderr:
@@ -344,13 +364,13 @@ def _restore_tracked_paths(
         stderr=subprocess.PIPE,
     )
     readback_ok, remaining, readback_stderr = _tracked_change_paths(repo_root=repo_root)
-    verified = readback_ok and set(remaining) == set(expected_paths)
+    verified = bool(readback_ok) and set(remaining) == set(expected_paths)
     result = {
         "ok": completed.returncode == 0 and verified,
         "returncode": completed.returncode,
         "restored_paths": _display_git_paths(paths) if verified else [],
         "remaining_paths": _display_git_paths(remaining),
-        "git_readback_ok": readback_ok,
+        "git_readback_ok": bool(readback_ok),
         "verified_by_git": verified,
         "stderr_tail": completed.stderr.decode("utf-8", "replace")[-800:],
     }
@@ -490,6 +510,30 @@ def _should_propagate_node_compile_cache() -> bool:
     )
 
 
+def _remove_compile_cache(cache_dir: Path, created: os.stat_result) -> None:
+    # Node can flush bytecode between rmtree's scan and its final rmdir.
+    # Retry that race only, never taking over a replacement directory.
+    delays = iter((0.05, 0.2, 0.8))
+    while True:
+        try:
+            if not os.path.samestat(created, cache_dir.lstat()):
+                raise OSError("compile cache directory changed during cleanup")
+            remove_owned_tree(cache_dir)
+            return
+        except FileNotFoundError:
+            # A missing child alone is not proof the cache is gone.
+            try:
+                cache_dir.lstat()
+            except FileNotFoundError:
+                return
+            raise
+        except OSError as exc:
+            delay = next(delays, None)
+            if exc.errno != errno.ENOTEMPTY or delay is None:
+                raise
+            time.sleep(delay)
+
+
 @contextmanager
 def _run_scoped_node_compile_cache(
     cleanup_failures: list[dict[str, object]], *, enabled: bool,
@@ -503,15 +547,14 @@ def _run_scoped_node_compile_cache(
         return
     cache_dir = Path(tempfile.mkdtemp(prefix="loopx-smoke-compile-cache-"))
     os.chmod(cache_dir, 0o700)
+    created = cache_dir.lstat()
     token = _ACTIVE_NODE_COMPILE_CACHE.set(cache_dir)
     try:
         yield
     finally:
         _ACTIVE_NODE_COMPILE_CACHE.reset(token)
         try:
-            remove_owned_tree(cache_dir)
-        except FileNotFoundError:
-            pass
+            _remove_compile_cache(cache_dir, created)
         except OSError as exc:
             cleanup_failures.append({
                 "ok": False, "status": "failed",
@@ -519,18 +562,36 @@ def _run_scoped_node_compile_cache(
             })
 
 
+CANARY_TIMEOUT_HELP = "Override per-check timeouts (default 600s for local and Codex package installs, 120s otherwise)."
+
+
+def canary_timeout_seconds(override: float | None, script: str | None = None) -> float:
+    if override is not None:
+        return max(1.0, override)
+    # These checks build and install the distribution in a fresh environment.
+    if script in ("examples/install-local-smoke.py", "examples/codex-cli-packaged-install-smoke.py"):
+        return 600.0
+    return 120.0
+
+
+def _planned_check(check: dict[str, Any], repo_root: Path, timeout_seconds: float | None) -> dict[str, Any]:
+    normalized = normalize_canary_command(str(check.get("command") or ""), repo_root=repo_root)
+    timeout = canary_timeout_seconds(timeout_seconds, normalized.get("script"))
+    return {**check, "normalized": normalized, "timeout_seconds": timeout}
+
+
 def _run_check(
     check: dict[str, Any],
     *,
-    timeout_seconds: float,
+    timeout_seconds: float | None,
     check_index: int | None = None,
     check_count: int | None = None,
     repo_root: Path | None = None,
     cli_output_base_ref: str | None = None,
 ) -> dict[str, Any]:
     repo_root = (repo_root or REPO_ROOT).resolve()
-    normalized = normalize_canary_command(str(check.get("command") or ""), repo_root=repo_root)
-    result = {**check, "normalized": normalized}
+    result = _planned_check(check, repo_root, timeout_seconds)
+    normalized = result["normalized"]
     result.pop("maintainability_failure_paths", None)
     if check_index is not None and check_count is not None:
         result.update({"check_index": check_index, "check_count": check_count})
@@ -561,7 +622,8 @@ def _run_check(
                 # base's merge-base with HEAD, even for non-main targets.
                 env["LOOPX_CLI_OUTPUT_BASE_REF"] = cli_output_base_ref
                 env["LOOPX_CLI_OUTPUT_MAIN_REF"] = cli_output_base_ref
-            for name in ("LOOPX_RUNTIME_ROOT", "LOOPX_REGISTRY"):
+            # Python smokes use bare assertions, including in nested processes.
+            for name in ("LOOPX_RUNTIME_ROOT", "LOOPX_REGISTRY", "PYTHONOPTIMIZE"):
                 env.pop(name, None)
             for name in ("TMPDIR", "TEMP", "TMP"):
                 env[name] = str(root)
@@ -585,7 +647,7 @@ def _run_check(
                 launch_error = exc
             else:
                 try:
-                    stdout, stderr = process.communicate(timeout=timeout_seconds)
+                    stdout, stderr = process.communicate(timeout=result["timeout_seconds"])
                 except BaseException as interrupted:
                     # A failed or interrupted shutdown leaves the fixture
                     # available to any children whose exit is still uncertain.
@@ -670,13 +732,13 @@ def _run_check(
 def run_canary_smoke_check(
     check: dict[str, Any],
     *,
-    timeout_seconds: float = 120.0,
+    timeout_seconds: float | None = None,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Execute one normalized canary smoke-suite check through the runner contract."""
     repo_root = (repo_root or REPO_ROOT).resolve()
 
-    return _run_check(check, timeout_seconds=max(1.0, timeout_seconds), repo_root=repo_root)
+    return _run_check(check, timeout_seconds=timeout_seconds, repo_root=repo_root)
 
 
 def _smoke_script_relative(script: Path, repo_root: Path | None = None) -> str:
@@ -934,7 +996,7 @@ def build_canary_smoke_suite_run(
     offset: int = 0,
     limit: int = 0,
     execute: bool = True,
-    timeout_seconds: float = 120.0,
+    timeout_seconds: float | None = None,
     fail_fast: bool = False,
     allow_tracked_side_effects: bool = False,
     parallel_jobs: int = 1,
@@ -1021,10 +1083,7 @@ def build_canary_smoke_suite_run(
         selected = selected[normalized_offset:]
     if limit and limit > 0:
         selected = selected[:limit]
-    normalized = [
-        {**check, "normalized": normalize_canary_command(str(check.get("command") or ""), repo_root=repo_root)}
-        for check in selected
-    ]
+    normalized = [_planned_check(check, repo_root, timeout_seconds) for check in selected]
 
     results: list[dict[str, Any]] = []
     suite_guard_failures: list[dict[str, Any]] = []
@@ -1066,7 +1125,35 @@ def build_canary_smoke_suite_run(
         uncached_indexes = [
             index for index in range(1, len(selected) + 1) if index not in reusable_matches
         ]
-        if selected and not uncached_indexes:
+
+        def read_guard_paths(stage: str) -> tuple[bool, list[bytes], str]:
+            try:
+                ok, paths, detail = _tracked_change_paths(repo_root=repo_root)
+            except OSError as exc:
+                detail = f"{type(exc).__name__} (errno {exc.errno})"
+            else:
+                # An unpacked release can start outside Git. Once the guard is
+                # active, a partial diff cannot authorize restoring any path.
+                if ok or (stage == "initial" and ok is None):
+                    return bool(ok), paths, detail
+            suite_guard_failures.append({
+                "schema_version": CANARY_SMOKE_SUITE_GUARD_FAILURE_SCHEMA_VERSION,
+                "status": "failed",
+                "ok": False,
+                "reason": f"Tracked path check failed ({stage}): {detail[-400:]}",
+            })
+            return False, [], detail
+
+        reuse_all = bool(selected) and not uncached_indexes
+        git_ok, tracked_before, git_stderr = (
+            (False, [], "") if reuse_all else read_guard_paths("initial")
+        )
+        if suite_guard_failures:
+            side_effect_guard.update(
+                git_status_ok=False, enforcement_reason="git_worktree_unavailable",
+                git_status_stderr_tail=git_stderr[-800:],
+            )
+        elif reuse_all:
             side_effect_guard["enforcement_reason"] = "all_checks_reused"
             for index, check in enumerate(selected, start=1):
                 _progress_check_started(
@@ -1089,13 +1176,12 @@ def build_canary_smoke_suite_run(
         else:
             run_check = partial(
                 _run_check,
-                timeout_seconds=max(1.0, timeout_seconds),
+                timeout_seconds=timeout_seconds,
                 check_count=len(selected),
                 repo_root=repo_root,
             )
             if cli_output_base_ref is not None:
                 run_check = partial(run_check, cli_output_base_ref=cli_output_base_ref)
-            git_ok, tracked_before, git_stderr = _tracked_change_paths(repo_root=repo_root)
             clean_start = git_ok and not tracked_before
             if allow_tracked_side_effects:
                 enforcement_reason = "tracked_side_effects_explicitly_allowed"
@@ -1138,7 +1224,7 @@ def build_canary_smoke_suite_run(
                         else:
                             result = run_check(check, check_index=index)
                             if side_effect_guard["enforced"]:
-                                after_ok, tracked_after, after_stderr = _tracked_change_paths(repo_root=repo_root)
+                                after_ok, tracked_after, after_stderr = read_guard_paths(f"after check {index}")
                                 side_effects = sorted(set(tracked_after) - set(tracked_before))
                                 if side_effects:
                                     result.update(
@@ -1168,7 +1254,7 @@ def build_canary_smoke_suite_run(
                             result=result,
                         )
                         results.append(result)
-                        if fail_fast and not result.get("ok"):
+                        if suite_guard_failures or (fail_fast and not result.get("ok")):
                             break
                 else:
                     indexed_results: dict[int, dict[str, Any]] = {}
@@ -1249,7 +1335,7 @@ def build_canary_smoke_suite_run(
                         )
                     results = [indexed_results[index] for index in sorted(indexed_results)]
             if side_effect_guard["enforced"]:
-                final_ok, tracked_after, final_stderr = _tracked_change_paths(repo_root=repo_root)
+                final_ok, tracked_after, final_stderr = read_guard_paths("final")
                 side_effects = sorted(set(tracked_after) - set(tracked_before))
                 side_effect_guard.update(
                     {
@@ -1308,7 +1394,7 @@ def build_canary_smoke_suite_run(
         "executes_checks": execute,
         "writes_evidence": bool(allow_tracked_side_effects),
         "creates_runtime_contract": False,
-        "timeout_seconds": max(1.0, timeout_seconds),
+        "timeout_seconds": canary_timeout_seconds(timeout_seconds),
         "fail_fast": fail_fast,
         "parallel_jobs": requested_parallel_jobs,
         "effective_parallel_jobs": effective_parallel_jobs,
@@ -1381,7 +1467,7 @@ def build_catalog_canary_run(
     max_checks_per_profile: int = 3,
     check_limit: int = 3,
     execute: bool = True,
-    timeout_seconds: float = 120.0,
+    timeout_seconds: float | None = None,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
     repo_root = (repo_root or REPO_ROOT).resolve()
@@ -1397,10 +1483,7 @@ def build_catalog_canary_run(
     )
     planned = flatten_catalog_canary_checks(plan)
     selected = planned[: max(0, check_limit)]
-    normalized = [
-        {**check, "normalized": normalize_canary_command(str(check.get("command") or ""), repo_root=repo_root)}
-        for check in selected
-    ]
+    normalized = [_planned_check(check, repo_root, timeout_seconds) for check in selected]
     results = []
     cleanup_failures: list[dict[str, object]] = []
     if execute:
@@ -1408,7 +1491,7 @@ def build_catalog_canary_run(
             results = [
                 _run_check(
                     check,
-                    timeout_seconds=max(1.0, timeout_seconds),
+                    timeout_seconds=timeout_seconds,
                     repo_root=repo_root,
                 )
                 for check in selected
@@ -1434,7 +1517,7 @@ def build_catalog_canary_run(
         "writes_evidence": False,
         "creates_runtime_contract": False,
         "check_limit": max(0, check_limit),
-        "timeout_seconds": max(1.0, timeout_seconds),
+        "timeout_seconds": canary_timeout_seconds(timeout_seconds),
         "planned_check_count": len(planned),
         "selected_check_count": len(selected),
         "executed_check_count": len(results),

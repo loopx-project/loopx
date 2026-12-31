@@ -50,7 +50,13 @@ not Todo, quota or scheduler authority.
 
 `loopx update apply` now captures an owner-only snapshot **before** replacing
 the runtime and invokes `automation-prompts sync-installed` in the **new**
-runtime afterward. Exact recognized managed bootstraps and byte-identical
+runtime afterward. When both host stores confirm a registered heartbeat is
+paused, the installer reports `paused`. It skips migration and clears any
+pending upgrade reminder for that heartbeat. This counts as reconciled.
+An explicit `automation-prompts plan` still previews the saved prompt.
+After resuming, take a fresh snapshot before migration.
+
+For active heartbeats, exact recognized managed bootstraps and byte-identical
 prompts reproduced by the old installed generator may migrate automatically.
 An automation name, matching prose or Goal id alone never authorizes adoption.
 Custom instructions remain `review_required`; a canary executable, different
@@ -75,7 +81,7 @@ full hexadecimal SHA. If the public API fails, the installer can reuse existing
 it neither logs in nor selects another ref. If both routes fail, retry with an
 independently verified full SHA. Downloads have bounded timeouts and retries.
 
-**Exact managed v1 wrappers upgrade to v2 automatically through this path;
+**Active, exact managed v1 wrappers upgrade to v2 automatically through this path;
 they do not require per-task approval.** `automation-prompts plan` is only a
 read-only preview, not the upgrade executor. Do not infer a manual-only policy
 from its `adoption_required` status. Custom or inconsistent entries still need
@@ -92,7 +98,7 @@ Codex App heartbeat decisions load a fixed, read-only turn-start hook from the
 existing heartbeat lifecycle. It uses the existing typed capability-hook
 observation and required-read contracts, without adding a standalone capability,
 provider package, prompt template or scheduler action. For one unambiguous pending
-entry whose old prompt and thread still match both host stores, the hook inserts
+entry that is still active and whose prompt and thread match both stores, the hook inserts
 an `automation-prompts plan --automation-id ...` read into the existing Agent/CLI
 channel. Read that fresh plan, review the prompt-only adoption through the App,
 and read back the result. Repair alone spends no quota; normal work keeps its

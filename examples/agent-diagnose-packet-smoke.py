@@ -13,12 +13,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from loopx.diagnose import (  # noqa: E402
-    _compact_scheduler_hint,
-    _first_agent_todo_text,
-    _scheduler_hint_line,
-    render_diagnosis_markdown,
-)
+from loopx.diagnose import render_diagnosis_markdown  # noqa: E402
+from loopx.control_plane.status.diagnose_projection import project_goals  # noqa: E402
 
 GOAL_ID = "diagnose-smoke-goal"
 SCOPED_GOAL_ID = "diagnose-smoke-agent-scoped"
@@ -58,16 +54,14 @@ def assert_selected_agent_todo_preferred() -> None:
     selected = "[P0] Run the selected lane-local kernel slice."
     blocked = "[P0] Old blocked item that should not headline diagnose."
     executable = "[P1] Fallback executable item."
-    assert (
-        _first_agent_todo_text(
-            {"agent_lane_next_action": {"text": selected}},
-            {
-                "backlog_items": [{"status": "blocked", "text": blocked}],
-                "first_executable_items": [{"status": "open", "text": executable}],
-            },
-        )
-        == selected
-    )
+    packets, _ = project_goals(True, None, [{"quota": {
+        "agent_lane_next_action": {"text": selected},
+        "agent_todo_summary": {
+            "backlog_items": [{"status": "blocked", "text": blocked}],
+            "first_executable_items": [{"status": "open", "text": executable}],
+        },
+    }}])
+    assert packets[0]["todo_evidence"]["first_agent_todo"] == selected
 
 
 def assert_diagnose_preserves_app_scheduler_identity() -> None:
@@ -82,12 +76,12 @@ def assert_diagnose_preserves_app_scheduler_identity() -> None:
         },
     }
 
-    legacy_compact = _compact_scheduler_hint(legacy)
-    trae_compact = _compact_scheduler_hint(trae)
+    packets, _ = project_goals(True, None, [{"quota": {"scheduler_hint": x}} for x in (legacy, trae)])
+    legacy_compact, trae_compact = (p["quota_signals"]["scheduler_hint"] for p in packets)
     assert "codex_app" in legacy_compact and "app_automation" not in legacy_compact
     assert "app_automation" in trae_compact and "codex_app" not in trae_compact
-    assert "codex_app_apply=none" in (_scheduler_hint_line(legacy) or "")
-    assert "app_automation_apply=none" in (_scheduler_hint_line(trae) or "")
+    assert "codex_app_apply=none" in render_diagnosis_markdown({"selected": packets[0]})
+    assert "app_automation_apply=none" in render_diagnosis_markdown({"selected": packets[1]})
 
 
 def assert_diagnose_markdown_separates_status_and_packet_goal_counts() -> None:

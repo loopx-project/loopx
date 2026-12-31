@@ -1676,3 +1676,49 @@ def test_turn_start_sync_large_ws_backlog_stays_o_page_size_on_empty_history(
     assert result["agent_read_required"] is True
     # Must stay strictly O(page_size) (<= 20 decodes), never scanning all 120 files.
     assert decode_calls <= 20
+
+
+def test_turn_start_inbox_hook_clamps_observation_count_to_contract_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.cli_commands import lark_inbox as lark_inbox_cli
+    from loopx.control_plane.capability_hooks import dispatch_turn_start_hooks
+
+    monkeypatch.setattr(lark_inbox_cli, "_resolve_lark_activation", lambda *_a, **_kw: None)
+
+    def fake_export(name: str):
+        if name == "lark_inbox_config_kind":
+            return lambda **_kw: "collector"
+        if name == "sync_lark_turn_start_inbox":
+            return lambda **_kw: {
+                "status": "observed",
+                "observation_count": 25,
+                "agent_read_required": True,
+                "external_reads_performed": True,
+                "external_writes_performed": False,
+                "local_private_state_mutated": True,
+                "error_code": None,
+            }
+        if name == "project_routed_lark_event_inbox_urgency":
+            return lambda **_kw: {
+                "enabled": True,
+                "pending_count": 17_120,
+                "joined_pending_count": 17_120,
+            }
+        raise AssertionError(f"unexpected export: {name}")
+
+    monkeypatch.setattr(lark_inbox_cli, "_host_export", fake_export)
+    hook = lark_inbox_cli.build_lark_turn_start_inbox_hook(
+        project=tmp_path,
+        config_path=".loopx/config/collector.json",
+        required_read_command="loopx lark-inbox drain --goal-id g-cap --agent-id worker",
+        runtime_root_arg=None,
+    )
+    dispatched = dispatch_turn_start_hooks([hook])
+    assert dispatched["failures"] == []
+    assert not dispatched.get("uncertain_local_effects")
+    assert len(dispatched["results"]) == 1
+    assert dispatched["results"][0]["status"] == "observed"
+    assert dispatched["results"][0]["observation_count"] == 10_000
+    assert len(dispatched["required_reads"]) == 1
+    assert dispatched["required_reads"][0]["kind"] == "operator_inbox"

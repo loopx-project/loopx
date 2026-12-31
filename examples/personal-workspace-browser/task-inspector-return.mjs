@@ -5,7 +5,7 @@ import {spawn, execFile} from "node:child_process";
 import {mkdtemp, rm} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {promisify} from "node:util";
-import {resolveTestPython} from "../../scripts/test-python.mjs";
+import {testPythonCommand, testPythonScript} from "../../scripts/test-python.mjs";
 import { openWorkspacePage, fetchWorkspaceBackend } from "./scenario-context.mjs";
 
 export const taskInspectorReturnScenario = {
@@ -188,8 +188,8 @@ export const taskInspectorReturnScenario = {
     }
     // Shipped editing reaches the same real source and typed write owner.
     const root = await mkdtemp(resolve(tmpdir(), "loopx-task-editor-"));
-    const python = await resolveTestPython();
-    const backend = spawn(python, ["-u", resolve(repoRoot, "examples/personal-workspace-browser/goal-workspace-todo-backend.py"), root, "requirements"], {cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"]});
+    const plan = testPythonScript("examples/personal-workspace-browser/goal-workspace-todo-backend.py", [root, "requirements"], {repoRoot});
+    const backend = spawn(plan.command, plan.args, {cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"]});
     let backendError = "";
     backend.stderr.on("data", bytes => { backendError += bytes; });
     let editing;
@@ -256,7 +256,8 @@ export const taskInspectorReturnScenario = {
       assert.equal(await field.inputValue(), next);
       await field.fill(next + " Preserve this draft after a concurrent update.");
       // Same real CLI and canonical writer, an independent intervening write.
-      const changed = await promisify(execFile)(python, ["-m", "loopx.cli", "--registry", info.registry,
+      const cliPlan = testPythonCommand("from loopx.entrypoint import main; main()", {repoRoot});
+      const changed = await promisify(execFile)(cliPlan.command, [...cliPlan.args, "--registry", info.registry,
         "--format", "json", "todo", "update", "--goal-id", "progress-projection", "--todo-id", "todo_requirements_source",
         "--agent-id", "agent-a", "--note", "Concurrent progress"], {cwd: repoRoot});
       assert.equal(JSON.parse(changed.stdout).ok, true);

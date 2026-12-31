@@ -2,6 +2,16 @@ from __future__ import annotations
 
 from typing import Any
 
+LARK_MARKDOWN_RECOVERY_PATHS = (
+    "packages/loopx-lark/src/markdown-post.ts",
+    "packages/loopx-lark/src/outbound-readback.ts",
+    "loopx/extensions/lark/inbox_reply.py",
+    "loopx/extensions/lark/post_delivery.py",
+    "loopx/extensions/lark/manager_reply_parts.py",
+    "loopx/extensions/lark/managed_session_reports.py",
+    "loopx/extensions/lark/outbound.py",
+)
+
 CONTROL_PLANE_QUALIFICATION_PROFILES: tuple[dict[str, Any], ...] = (
     {
         "id": "lark-goal-channel-human-gate-delivery",
@@ -308,6 +318,27 @@ CONTROL_PLANE_QUALIFICATION_PROFILES: tuple[dict[str, Any], ...] = (
                 "command": "python3 examples/control_plane/hot-path-interface-budget-smoke.py",
                 "tier": "deep",
                 "reason": "pairs emitted stdout qualification with compact in-memory hot-path budgets",
+            },
+        ],
+    },
+    {
+        "id": "lark-markdown-recovery",
+        "title": "Lark multipart report recovery",
+        "quality_risk": "high",
+        "purpose": "Verify complete report delivery across interrupted post readback.",
+        "catalog_families": ["State And Boundary"],
+        "trigger_hints": (
+            *LARK_MARKDOWN_RECOVERY_PATHS,
+            "tests/control_plane_ts/loopx_lark_package.test.ts",
+            "tests/extensions/test_lark_rich_parts.py",
+            "tests/test_managed_session_report_lark_delivery.py",
+            "examples/lark-markdown-recovery-smoke.py",
+        ),
+        "checks": [
+            {
+                "command": "python3 examples/lark-markdown-recovery-smoke.py",
+                "tier": "default",
+                "reason": "checks post byte limits, prefix verification and once-only report delivery",
             },
         ],
     },

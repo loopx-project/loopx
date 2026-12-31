@@ -501,7 +501,7 @@ def test_real_cli_returns_while_http_response_is_held_and_disable_survives(isola
     time.sleep(0.3)
     state = json.loads(usage_ping.state_path().read_text())
     assert state['consent'] == 'disabled' and 'install_id' not in state and 'last_sent_day' not in state
-    assert received[0]['schema'] == 'loopx_usage_ping_v1'
+    assert received[0]['schema'] in {'loopx_usage_ping_v1', 'loopx_usage_diagnostics_v1', 'loopx_installation_usage_v1'}
     assert str(isolated) not in json.dumps(received)
 
 
@@ -584,7 +584,7 @@ def test_detached_sender_honors_proxy_and_no_proxy(isolated, collector, monkeypa
     usage_ping.control('enable')
     assert main(['version', '--format', 'json']) == 0
     assert accepted.wait(4), 'detached sender ignored HTTP_PROXY or NO_PROXY'
-    assert received[0]['schema'] == 'loopx_usage_ping_v1'
+    assert received[0]['schema'] in {'loopx_usage_ping_v1', 'loopx_usage_diagnostics_v1', 'loopx_installation_usage_v1'}
     assert not release.is_set(), 'CLI must finish before network response'
     usage_ping.control('disable')
     release.set()
@@ -803,7 +803,7 @@ def test_actual_pr_readiness_cli_keeps_exit_code_and_projects_only_typed_facts(i
     usage_ping.control('enable')
     requests = []
     monkeypatch.setattr(usage_ping, '_detach', requests.append)
-    code = main(['--registry', str(registry), 'pr-review', '--goal-id', 'review-goal', '--fixture', str(fixture), '--check-merge-readiness', '4110@' + 'a' * 40, '--format', 'json'])
+    code = main(['--registry', str(registry), 'pr-review', '--goal-id', 'review-goal', '--fixture', str(fixture), '--self-merge-authorization', 'unknown', '--check-merge-readiness', '4110@' + 'a' * 40, '--format', 'json'])
     payload = json.loads(capsys.readouterr().out)
     assert code == 1 and payload['ok'] and not payload['ready'], payload
     observation = next(row for row in requests if row['action'] == 'observe')

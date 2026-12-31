@@ -10,7 +10,7 @@ import { rruleForMinutes, schedulerRruleIntervalMinutes,
 import { evaluateSchedulerStateTransition, SCHEDULER_STATE_TRANSITION_REQUEST_SCHEMA,
   type SchedulerBackoffTransitionResult, type SchedulerSettledReplayResult } from "./state_transition_rules.ts";
 import { schedulerAckHint, schedulerFailureHint, schedulerFallbackHint } from "./hint_followup.ts";
-import { applyHintExecutionContext, goalRuntimeContinuation } from "./hint_execution.ts";
+import { applyHintExecutionContext, goalRuntimeContinuation, turnExecutionPhase } from "./hint_execution.ts";
 import { boundedMonitorProfile, hintFrontier, hintPendingRetry, hintTimestamp, type HintProfile } from "./hint_wait.ts";
 
 const FRONTIER_KEYS = ["selected_todo.todo_id", "selected_todo.action_kind", "selected_todo.target_key", "selected_todo.claimed_by", "selected_todo.capability_binding_ref"];
@@ -322,7 +322,8 @@ function completeCadenceProjection(request: CompleteHintRequest, profile: HintPr
   const scheduled = arbitration.scheduled_recheck_after_seconds;
   const recheck = typeof scheduled === "number"
     ? Math.min(scheduled, typeof frontierSeconds === "number" ? frontierSeconds : scheduled) : frontierSeconds;
-  if (typeof scheduled === "number") (loops.local_scheduler as JsonObject).recheck_after_seconds = recheck;
+  // Compact scheduler observations carry the local interval, not frontier identities.
+  if (typeof recheck === "number") (loops.local_scheduler as JsonObject).recheck_after_seconds = recheck;
   if (request.include_detail) hint.cold_path_detail = {schema_version: "scheduler_hint_detail_v0", source: "quota.should-run", ...loops,
     final_quota_replan_check: replan, reset_policy_detail: resetDetail(profile, identity, cadence, keys), stateful_backoff_detail: backoffDetail(profile, cadence, decision),
     ...(profile.detail ? {cadence_context: profile.detail} : {}), ...(frontier ? {frontier_recheck: frontier} : {})};
@@ -546,6 +547,7 @@ export function projectSchedulerHint(raw: JsonObject): JsonObject {
   const operation = requireNonEmptyString(request.operation, "scheduler hint operation");
   let hint: JsonObject;
   switch (operation) {
+    case "turn_phase": hint = turnExecutionPhase(requireJsonObject(request.context, "Turn scheduler context")); break;
     case "hint": hint = completeHint(requireHintFacts(request)); break;
     case "ack": hint = schedulerAckHint(request); break;
     case "failure": hint = schedulerFailureHint(request); break;

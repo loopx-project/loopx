@@ -2,12 +2,15 @@
 
 <!-- welcome-wagon:small-first-outcome -->
 
-> **Complete one real small thing first.** You do not need to finish the Dev
-> Book, understand the entire CLI, or modify the Kernel. Choose one route
-> below, leave a verifiable result, and then decide whether to go deeper.
+Run one test, then check the result from the same Goal. Or [pick another route](#choose-finish-line).
 
-The Chinese and English pages are semantic mirrors. A material difference in sections, actions, commands,
-link targets, or boundaries is a documentation defect.
+!!! tip "Highlights · v2.4.5 → v2.4.9"
+
+    **[For Agent](#for-agent)** · After a managed handoff, check the working directory and reuse verified results.
+
+    **[For Human](#for-human)** · Find Steward chats in their own sidebar section, reorder queued requests and inspect Antigravity subagents.
+
+    **[Review changes](#review-changes)** · Compare the turn’s diff in Loop or Goal with the test report. [Upgrading an existing project?](#install-cli)
 
 <!-- welcome-wagon:four-routes -->
 
@@ -27,7 +30,7 @@ link targets, or boundaries is a documentation defect.
 
 -   :material-source-pull: **Make a contribution**
 
-    Claim one bounded task and complete the smallest change and validation.
+    Choose one bounded task and complete the smallest change and validation.
 
     **About 45–60 minutes · Outcome: a reviewable PR**
 
@@ -45,7 +48,7 @@ link targets, or boundaries is a documentation defect.
 | --- | --- | --- |
 | Decide whether LoopX fits your project | `doctor` passes, project state is readable, and local state stays out of Git | [Route A](#run-once) |
 | Tell maintainers what worked or blocked you | A minimal, public-safe, reproducible report | [Route B](#share-feedback) |
-| Submit your first code or documentation change | Claimed task, bounded diff, validation, and DCO sign-off | [Route C](#first-contribution) |
+| Submit your first code or documentation change | Clear outcome, bounded diff, validation, and DCO sign-off | [Route C](#first-contribution) |
 | Participate in architecture or direction | Separate shipped facts from proposals and identify evidence, risk, or a smallest slice | [Route D](#review-path) |
 
 The routes are independent. A user does not have to become a code contributor, and contributions are not
@@ -56,7 +59,8 @@ design reviews all count.
 
 <!-- welcome-wagon:inspect-before-write -->
 
-Run these commands from the target project root:
+New to the CLI? Start with [installation](#install-cli). Already using the desktop app?
+Go to [Workbench](#for-human). For an existing CLI install, run these in the project root:
 
 ```bash
 loopx --version
@@ -65,7 +69,7 @@ loopx doctor
 git status --short --branch
 ```
 
-This checkout requires Python 3.11+ and Node.js 24.21.0+. If `doctor` fails, repair the installation
+The CLI requires Python 3.11+ and Node.js 24.21.0+. If `doctor` fails, repair the installation
 through [Installing LoopX](/loopx/docs/guides/installing-loopx/) before writing project state in a broken
 environment.
 
@@ -78,23 +82,33 @@ Never put credentials, private project names, internal links, absolute machine p
 
 <!-- welcome-wagon:run-first-goal -->
 
-### 1. Install and inspect
+### 1. Install or upgrade the CLI {#install-cli}
 
 ```bash
 python3 -m pip install --upgrade loopx
 loopx workflow-skills --install
-loopx doctor
+loopx --version
+loopx doctor --deep --installation-only
 ```
 
-Restart the Agent Host after installation so it reloads workflow skills. Run `loopx doctor --deep` when
-you need to exercise the TypeScript Effect runtime. LoopX manages this runtime automatically; you do not
-start a daemon yourself.
+Restart your host to reload the skills. The installation check covers the package and toolchain.
+If `doctor` flags overlapping standard and Core installs, resolve that conflict before connecting.
 
-### 2. Connect a project you understand
+**Upgrading from v2.4.5 to v2.4.9?** You can upgrade directly. In your existing project,
+run `loopx doctor` and `loopx status`. If your Goal and Todos are present, continue there.
+If they are missing, check the project directory and CLI version before creating anything.
+The optional Node.js Chat gateway can stay off.
+
+### 2. Connect a project for the first time
 
 ```bash
 cd /path/to/your-project
 loopx connect --dry-run
+```
+
+Review the proposed writes. If the target and changes are correct, continue:
+
+```bash
 loopx connect
 loopx status
 ```
@@ -105,7 +119,7 @@ If the project has no Goal to continue, ask your current Agent to run:
 $loopx <a cross-session task with a verifiable finish condition>
 ```
 
-When the Host has no native `/loopx` entry, follow the guided route in the
+Use `$loopx` in Codex and `/loopx` in Claude Code. For other hosts, see the
 [Newcomer Command Path](/loopx/docs/guides/newcomer-command-path/).
 
 <!-- welcome-wagon:verify-first-goal -->
@@ -117,13 +131,64 @@ A successful first run should prove at least:
 - `loopx doctor` checks the release, skills, and Effect runtime; for
   Host-specific checks, first use `loopx agent-onboard --list-agent-types` to
   select the exact type, then run `loopx doctor --agent-type <agent-type>`;
-- `loopx status` shows the exact Goal, current Gate, and next Todo;
+- `loopx status` shows the exact Goal, progress, and next action if any;
 - `.loopx/`, `.loopx/goals/`, and `.local/` remain outside Git;
 - the current Host loop driver is active, or the output gives an explicit manual start step;
 - Goal selection, identity takeover, credentials, and external writes stop at a Gate.
 
 See [Connect an existing Git project](chapters/05-connect-existing-project.md) for the complete Agent
 onboarding contract.
+
+### For Agent · Record a result someone can check {#for-agent}
+
+Use the Goal from route A. For a first task, try this in your host:
+
+> Find a documented way to run one test. Run it from the project root
+> and report which test ran. Leave the source and dependencies unchanged.
+
+Check the active Goal with `loopx status`. In the Todo delivery report, include
+the working directory relative to the project, the exact command, the test name
+and the observed result. If the runner selected zero tests, report that gap even
+if it exited successfully. If a dependency is missing, name it and ask before installing.
+
+If you take over a managed session after a [v2.4.9](https://github.com/loopx-project/loopx/releases/tag/v2.4.9)
+handoff, check the active checkout and the last verified turn first. If the test
+already ran and only its name is missing, recover it from the output before rerunning.
+
+### For Human · Review the same Goal in Workbench {#for-human}
+
+**Desktop:** Open **LoopX.app**.
+
+**CLI on macOS or Linux:** [Install Workbench separately](https://github.com/loopx-project/loopx/blob/main/apps/workbench/docs/install-agent.md)
+with `--no-service` if needed. Run `loopx workbench start --with-core` and open
+the private sign-in link locally. Keep it out of screenshots and feedback.
+
+1. Select the project and Goal from route A. If the Goal is missing, compare
+   `loopx status` in the project with the project open in Workbench before creating another Goal.
+2. In the main conversation, check any pending approval against the task.
+   A request to install dependencies goes beyond this exercise.
+3. Open the Todo’s delivery report. Can you identify the test and rerun it?
+   If all you see is “passed”, reply in the same conversation:
+   “Please add the exact command, test name and number of tests run.” Check the updated report.
+
+#### Review changes against the report {#review-changes}
+
+Since [v2.4.8](https://github.com/loopx-project/loopx/releases/tag/v2.4.8),
+both Loop and Goal views show the turn’s Git or worktree diff. For this exercise,
+check for unexpected source or dependency edits. An empty diff alone cannot prove the test ran.
+
+**Follow up while the Agent works.** In [v2.4.9](https://github.com/loopx-project/loopx/releases/tag/v2.4.9),
+the sidebar separates Steward chats from regular sessions. Queued messages enter the conversation history when they leave the queue. Return to the original
+thread. If two requests are queued, drag “Check which test ran” above “Summarize
+the result”. With Antigravity, you can also inspect a subagent in the Loop view.
+
+**Review screenshots together.** If the test fails only in the UI, send the expected and actual
+screenshots together and ask the Steward to identify the first visible difference. Since
+[v2.4.6](https://github.com/loopx-project/loopx/releases/tag/v2.4.6), Steward, Core chat and Lark
+support up to 20 images totaling 40 MiB per message. Redact private details first.
+
+Workbench is experimental. Opening it keeps the current host in charge of its session.
+You can continue in that host if the UI gets stuck.
 
 ## B. Share One Real Experience {#share-feedback}
 
@@ -158,23 +223,26 @@ versioned document.
 
 ### 1. Start from current work
 
-Read these in order:
+A self-contained fix for a reproduced bug, an agreed request or a concrete maintenance task
+can go straight to a PR. Describe who is affected, the gap, the result and how you verified it.
+For a large change or a change in behavior with no agreed outcome, coordinate in an Issue first.
+
+Looking for work? Start here:
 
 1. [Current Technical Directions](/loopx/docs/project/technical-directions/) to identify whether a
-   direction is shipped, incubating, research, draft, or held;
-2. the [Contributor Task Board](/loopx/docs/development/contributor-tasks/) to choose a
-   `Starter / Good First` task or another bounded task with design agreement;
+   direction is shipped, in qualification, under research, accepted but awaiting implementation, or held;
+2. the [Contributor Task Board](/loopx/docs/development/contributor-tasks/) to choose an
+   `Available` task. Discuss `Needs design` items before implementation.
 3. [CONTRIBUTING](https://github.com/loopx-project/loopx/blob/main/CONTRIBUTING.md) for setup, DCO,
    public/private boundaries, and validation.
 
-The task board is a dynamic source of truth. This book does not copy its current rows. If a task has no
-Issue, open one with the
+For a board claim, use the linked Issue. If there is none, use the
 [Contributor task form](https://github.com/loopx-project/loopx/issues/new?template=contributor-task.yml)
 to establish a public coordination boundary.
 
 <!-- welcome-wagon:claim-bounded-slice -->
 
-### 2. Leave a useful claim comment
+### 2. Claim a board task
 
 A useful claim says:
 
@@ -219,14 +287,15 @@ change and the evidence that proves it.
 
 <!-- welcome-wagon:review-by-maturity -->
 
-Start with the [RFC Index](/loopx/docs/architecture/rfcs/) and identify the material's status:
+Use the [RFC Index](/loopx/docs/architecture/rfcs/) to find the design owner.
+Check **Delivery on `main`** and **Current boundary** separately for implementation evidence
+and remaining work. Check the release notes before describing a feature as shipped.
 
-| Status | Useful participation | Do not |
-| --- | --- | --- |
-| Accepted | Check implementation, add negative cases, improve compatibility and docs | Recreate a second semantic owner |
-| Active research | Improve experiment design, fixtures, attribution, and boundaries | Turn experimental results directly into default product claims |
-| Draft | Review the problem, authority, non-goals, smallest slice, and validation | Start a broad implementation before a bounded task exists |
-| Integration proposal | Add parity, characterization, and promotion evidence | Treat an integration branch as `main` truth |
+| Material | What to review |
+| --- | --- |
+| Unmerged proposal (draft or in review) | Clarify the problem, scope and validation before implementation. |
+| Accepted active RFC | Compare the design with the implementation. Identify a missing case or test. |
+| Superseded, Retired or Rejected RFC | Use it for history. Find the current design before claiming work. |
 
 A first review can answer only six questions:
 

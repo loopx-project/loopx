@@ -7,7 +7,7 @@ mutating historical non-threaded request provenance.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from .conversation_identity import identity_ref, lark_private_source
@@ -106,6 +106,7 @@ def resolve_private_steward_lane(
     history_review: bool = False,
     allow_auto_fork: bool = True,
     is_control_or_mention: bool = False,
+    before_lobby_probe: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Resolve ``(source, auto_topic_lane)`` for one p2p Steward admission."""
     if existing_record is not None and isinstance(existing_record.get("source"), Mapping):
@@ -113,8 +114,7 @@ def resolve_private_steward_lane(
         if all(frozen.get(k) == base_source.get(k) for k in ("source_ref", "sender_ref", "private_human_message")):
             return frozen, bool(existing_record.get("auto_topic_lane"))
     if (
-        history_review
-        or binding.get("context_kind") != "steward"
+        binding.get("context_kind") != "steward"
         or binding.get("audience", "owner") != "owner"
         or event.get("chat_type") != "p2p"
         or base_source.get("private_human_message") is not True
@@ -133,6 +133,13 @@ def resolve_private_steward_lane(
 
     if ancestry_root and LARK_MESSAGE_ID_PATTERN.fullmatch(ancestry_root):
         topic_ref = identity_ref(provider_ref, chat_id, ancestry_root)
+        topic = {**base_source, "topic_ref": topic_ref}
+        # A missed reply must not borrow the lobby or create an automatic
+        # fork. Core verifies that the original topic Session already exists.
+        if history_review:
+            return topic, False
+        if not is_slash_command and before_lobby_probe is not None:
+            before_lobby_probe(topic)
         topic_channel = f"manager.external.native.{binding_id}.{base_source['source_ref']}.topic.{topic_ref}"
         lobby_channel = f"manager.external.native.{binding_id}.{base_source['source_ref']}"
         if (
@@ -147,10 +154,11 @@ def resolve_private_steward_lane(
         ):
             return base_source, False
         auto_thread = not bool(event.get("root_id") or event.get("thread_id"))
-        return {**base_source, "topic_ref": topic_ref}, auto_thread
+        return topic, auto_thread
 
     if (
-        not allow_auto_fork
+        history_review
+        or not allow_auto_fork
         or is_control_or_mention
         or is_slash_command
         or has_mentions

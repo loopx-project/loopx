@@ -182,3 +182,28 @@ def test_ts_extension_lifecycle_reuses_persistent_worker_and_invalidates_on_dep_
     assert refreshed["greeting"] == "alpha-v2"
     second = run_standalone_extension("ts-demo-provider", state_file=state_file, request={"schema_version": "demo_req_v0"}, execute=True)["provider_result"]
     assert second["pid"] == refreshed["pid"]
+
+
+@pytest.mark.parametrize("export_name", ["doctor", "doctorProvider", "run", "runCli"])
+@pytest.mark.parametrize("outcome", ["false", "{ok: false}", "1"])
+def test_ts_doctor_refusal_cannot_install_or_retain_readiness(tmp_path, export_name, outcome):
+    manifest = _write_ts_demo_extension(tmp_path / "ext")
+    provider = manifest.parent / "src/provider.ts"
+    marker = tmp_path / "unavailable"
+    provider.write_text(
+        'import {existsSync} from "node:fs";\n'
+        f'export function {export_name}() {{ return existsSync({json.dumps(str(marker))}) ? {outcome} : undefined; }}\n'
+        'export function runStandalone() { return {ok: true}; }\n', encoding="utf-8",
+    )
+    state = tmp_path / "state.json"
+    marker.touch()
+    with pytest.raises(ValueError, match="doctor is not ready"):
+        install_extension(manifest, state_file=state, execute=True)
+    assert not state.exists()
+    marker.unlink()
+    assert install_extension(manifest, state_file=state, execute=True)["doctor"]["verified"] is True
+    marker.touch()  # The source identity is unchanged; only the dependency becomes unavailable.
+    doctor = doctor_installed_extension("ts-demo-provider", state_file=state, execute=True)
+    assert doctor["verified"] is False and doctor["status"] == "provider_unavailable"
+    with pytest.raises(ValueError):
+        run_standalone_extension("ts-demo-provider", state_file=state, request={}, execute=True)

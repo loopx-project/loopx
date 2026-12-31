@@ -3,7 +3,7 @@ import type { AgentInfo, Api, FeishuRecord, FeishuSettings, FeishuStatus } from 
 import { t } from '../i18n';
 import { copyText } from '../clipboard';
 import { useIsCompact } from '../hooks';
-import { feishuLine, feishuLoginPending, feishuReason, feishuResult, feishuSetupCopy, type FeishuSetupKind } from '../feishu';
+import { feishuBotConflictText, feishuLine, feishuLoginPending, feishuReason, feishuResult, feishuSetupCopy, type FeishuSetupKind } from '../feishu';
 import { usePageDraft } from './PageNavigation';
 import { DirectoryPicker } from './DirectoryPicker';
 import { AgentPicker } from './Pickers';
@@ -151,6 +151,7 @@ export function FeishuSettingsDialog({
   };
   const last = status?.records[0];
   const line = feishuLine(status);
+  const conflictNote = feishuBotConflictText(status?.botConflict);
   const loginOut = feishuLoginPending(status);
   const [loginStarting, setLoginStarting] = useState(false);
   const startLogin = useCallback(() => {
@@ -183,7 +184,7 @@ export function FeishuSettingsDialog({
       {value && !configured && <SetupPane api={api} status={status} kind="create" onStatus={onStatus} />}
       {value && configured && <>
         <div className="personal-setting-line">
-          <span>{t('feishu.enabled')}<small className={line?.warn ? 'personal-warning' : ''}>{status ? line?.text ?? '' : t('common.loading')}</small></span>
+          <span>{t('feishu.enabled')}<small className={conflictNote || line?.warn ? 'personal-warning' : ''}>{status ? conflictNote ?? line?.text ?? '' : t('common.loading')}</small></span>
           <button type="button" className="personal-switch" role="switch" aria-label={t('feishu.enabled')} aria-checked={value.enabled} disabled={busy} onClick={() => setValue({ ...value, enabled: !value.enabled })}><span /></button>
         </div>
         <div className="personal-setting-line feishu-owner-line">

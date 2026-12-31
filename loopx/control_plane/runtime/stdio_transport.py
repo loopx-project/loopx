@@ -42,7 +42,9 @@ class EffectRuntimeStdio:
     def alive(self) -> bool:
         return self._owner_pid == os.getpid() and self._process.poll() is None
 
-    def exchange(self, frame: bytes, timeout: float, limit: int) -> bytes:
+    def exchange(
+        self, frame: bytes, timeout: float, limit: int, *, response_timeout: float | None = None,
+    ) -> bytes:
         deadline = time.monotonic() + timeout
         write_fd = self._input.fileno()
         read_fd = self._output.fileno()
@@ -61,6 +63,8 @@ class EffectRuntimeStdio:
 
             selector.unregister(write_fd)
             selector.register(read_fd, selectors.EVENT_READ)
+            if response_timeout is not None:
+                deadline = time.monotonic() + response_timeout
             result = bytearray()
             while True:
                 remaining = deadline - time.monotonic()

@@ -251,26 +251,95 @@ def test_failed_early_receipt_does_not_suppress_recovery_or_duplicate_uncertain_
 def test_steward_receipt_uses_its_saved_audience_before_existing_recovery(steward, monkeypatch):  # noqa: F811
     store, runtime, provider, transport, _, _, _ = steward
     event = provider.event('steward-app', 'steward_receipt', 'ordinary conversation')
-    assert transport.admit('steward-app', event)['status'] == 'durably_accepted'
-    row = transport.core.pending()[0]
-    runtime.wait_for_turn(session_id=row['session_id'], turn_id=row['turn_id'], timeout_sec=10)
-    assert store.load_session(row['session_id'])['goal_id'] == 'loopx-manager'
     received = threading.Event()
+    admit = transport.core.admit
     feedback = transport._feedback
 
     def acknowledged(*args, **kwargs):
         feedback(*args, **kwargs)
         received.set()
 
+    def slow_admission(**kwargs):
+        assert received.wait(10), 'admission blocked the verified receipt'
+        saved = json.loads((transport.root / (kwargs['request_ref'] + '.json')).read_text())
+        assert saved['status'] == 'captured' and saved['feedback']['received']['ok']
+        assert provider.reaction_creates == [('steward-app', event['message_id'], 'Get')]
+        return admit(**kwargs)
+
+    monkeypatch.setattr(transport, '_feedback', acknowledged)
+    monkeypatch.setattr(transport.core, 'admit', slow_admission)
+    assert transport.admit('steward-app', event)['status'] == 'durably_accepted'
+    row = transport.core.pending()[0]
+    runtime.wait_for_turn(session_id=row['session_id'], turn_id=row['turn_id'], timeout_sec=10)
+    assert store.load_session(row['session_id'])['goal_id'] == 'loopx-manager'
+
     def recovery_boundary(**kwargs):
-        assert received.wait(10), 'execution recovery blocked steward receipt'
         assert provider.reaction_creates == [('steward-app', event['message_id'], 'Get')]
         raise RuntimeError('existing steward recovery reached')
 
     monkeypatch.setattr(transport.core, 'recover', recovery_boundary)
-    monkeypatch.setattr(transport, '_feedback', acknowledged)
     with pytest.raises(RuntimeError, match='existing steward recovery reached'):
         transport.reconcile_request(transport.root / f"{row['request_ref']}.json")
+
+
+def test_busy_steward_history_acknowledges_verified_input_once_without_claiming_execution(steward, monkeypatch):  # noqa: F811
+    _, _, provider, transport, _, _, _ = steward
+    event = provider.event('steward-app', 'history_busy', 'Another question')
+
+    def busy(**kwargs):
+        fresh = transport._resolve_binding(kwargs['binding_id'], kwargs['source'], include_observation=True)
+        kwargs['source_preflight'](fresh)
+        return {'status': 'prepared', 'history_answer_hold': 'session_busy'}
+
+    monkeypatch.setattr(transport.core, 'admit_history_answer', busy)
+    for _ in range(2):
+        assert transport.admit('steward-app', event, history_review=True)['status'] == 'history_answer_held'
+    assert provider.reaction_creates == [('steward-app', event['message_id'], 'Get')]
+    assert not provider.writes and not transport.core.pending()
+
+
+@pytest.mark.parametrize('case', ['disabled', 'failure', 'deleted', 'wrong_sender'])
+def test_steward_capture_feedback_has_no_admission_authority(steward, monkeypatch, case):  # noqa: F811
+    _, _, provider, transport, _, _, _ = steward
+    event = provider.event('steward-app', 'receipt_boundary', 'Question')
+    source = provider.messages[event['message_id']]
+    if case == 'deleted':
+        source['deleted'] = True
+    elif case == 'wrong_sender':
+        source['sender'] = {'id': 'ou_another_user', 'sender_type': 'user'}
+    elif case == 'disabled':
+        transport.reaction_feedback = False
+    else:
+        def failed(*args, **kwargs):
+            raise OSError('reaction unavailable')
+        monkeypatch.setattr(transport, '_feedback', failed)
+    result = transport.admit('steward-app', event)
+    assert not provider.reaction_creates
+    if case in {'deleted', 'wrong_sender'}:
+        assert result['status'] == 'source_verification_failed'
+        assert not transport.core.pending()
+    else:
+        assert result['status'] == 'durably_accepted'
+        assert len(transport.core.pending()) == 1
+
+
+def test_steward_capture_rechecks_binding_after_source_read(steward, monkeypatch):  # noqa: F811
+    _, _, provider, transport, binding, _, _ = steward
+    event = provider.event('steward-app', 'revoked_receipt', 'Question')
+    read = transport._source_message
+    revoked = []
+
+    def revoke_after_read(*args, **kwargs):
+        message = read(*args, **kwargs)
+        if not revoked:
+            assert message is not None
+            transport.bindings.disconnect(binding['binding_id'], expected_revision=transport.bindings.read()['revision'])
+            revoked.append(True)
+        return message
+
+    monkeypatch.setattr(transport, '_source_message', revoke_after_read)
+    assert transport.admit('steward-app', event)['status'] != 'durably_accepted'
+    assert revoked and not provider.reaction_creates and not transport.core.pending()
 
 
 def test_slow_receipt_provider_does_not_delay_existing_execution_recovery(ordinary, monkeypatch):  # noqa: F811

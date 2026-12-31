@@ -232,3 +232,12 @@ def test_todo_cli_emits_delegated_override_receipt(
     )
     assert payload["mutation_authority"]["code"] == "terminal_transition"
     assert payload["source_authority"] == "file_v0"
+
+    from loopx.rollout_event_log import iter_rollout_events, rollout_event_log_path
+
+    log = rollout_event_log_path(tmp_path / "runtime", GOAL_ID)
+    [details] = [row["details"] for row in iter_rollout_events(log, strict=True)
+                 if row["event_kind"] == "todo_complete"]
+    assert details["authority_mode"] == "delegated_orchestration_override"
+    assert "Verified the result" not in json.dumps(details)
+    assert "authority_reason" not in json.dumps(details)

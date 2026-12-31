@@ -106,6 +106,55 @@ def executor_handoff_replan_obligation(status: PayloadView, *, agent_id: str | N
     )
 
 
+def held_frontier_bypass_replan_obligation(
+    status: PayloadView, *, agent_id: str | None, items: Sequence[PayloadView] | None,
+) -> Payload | None:
+    """Build one bounded Frontier Bypass Replan obligation when all open agent tasks are retained in wait/user_action_required with no global user_gate."""
+    request = _as_mapping(status.get("held_frontier_bypass_request"))
+    revision = request.get("frontier_revision")
+    if (
+        not agent_id
+        or request.get("agent_id") != agent_id
+        or not isinstance(revision, str)
+        or len(revision) != 64
+        or any(ch not in "0123456789abcdef" for ch in revision)
+        or revision != advancement_snapshot_digest(items, agent_id)
+    ):
+        return None
+    return build_autonomous_replan_obligation_payload(
+        schema_version="autonomous_replan_obligation_v0",
+        stall_threshold=1,
+        trigger_count=1,
+        triggers=[
+            {
+                "kind": "held_frontier_bypass",
+                "section": "held_frontier_bypass",
+                "agent_id": agent_id,
+                "frontier_revision": revision,
+                "text": (
+                    "all open agent advancement tasks are retained in local wait/user_action_required "
+                    "with no global user_gate; split waiting work from orthogonal progress or record evidenced exhaustion"
+                ),
+            }
+        ],
+        guidance_actions=[
+            "split_held_todo_into_waiting_and_orthogonal_tasks",
+            "precompute_decision_evidence_when_safe",
+            "record_evidenced_exhaustion_only_if_100pct_owner_blocked",
+        ],
+        todo_actions=[],
+        stop_condition=AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION,
+        agent_id=agent_id,
+        recommended_action=(
+            "All currently open agent tasks are locally retained in wait/user_action_required while Core confirms "
+            "no global user_gate. Audit Goal outcome_requirements and either: "
+            "(1) split any coarse waiting Todo into a resume_when/waiting item plus independent orthogonal open advancement_task(s); "
+            "(2) pre-compute minimal comparison evidence/prototypes for pending design choices; or "
+            "(3) record an evidence-linked Vision path outcome only if 100% of remaining Goal outcomes strictly require owner input."
+        ),
+    )
+
+
 def acceptance_gaps_from_agent_profile_requirement(
     agent_profile: PayloadView | None,
     *,

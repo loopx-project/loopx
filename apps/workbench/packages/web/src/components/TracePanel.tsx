@@ -39,13 +39,15 @@ const STATUS_LABELS: Record<TurnTrace['status'], string> = { running: t('status.
 
 const ms = (a: string, b: string): number => new Date(b).getTime() - new Date(a).getTime();
 
-/** 850ms, 4.2s, 3m 05s — a duration read at a glance. */
-function durationLabel(value: number): string {
+/** 850ms, 4.2s, 3m 05s — a duration read at a glance. Rounded before splitting units, so a carry never leaves "60.0s" or "1m 60s". */
+export function durationLabel(value: number): string {
   if (!Number.isFinite(value) || value < 0) return '';
   if (value < 1000) return `${Math.round(value)}ms`;
-  if (value < 60_000) return `${(value / 1000).toFixed(1)}s`;
-  const minutes = Math.floor(value / 60_000);
-  const seconds = Math.round((value % 60_000) / 1000);
+  const tenths = Math.round(value / 100);
+  if (tenths < 600) return `${(tenths / 10).toFixed(1)}s`;
+  const secs = Math.round(value / 1000);
+  const minutes = Math.floor(secs / 60);
+  const seconds = secs % 60;
   return minutes < 60 ? `${minutes}m ${String(seconds).padStart(2, '0')}s` : `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
 }
 

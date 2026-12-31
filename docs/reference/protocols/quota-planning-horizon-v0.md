@@ -19,6 +19,35 @@ only the gate, or only two alternative actions, can make a model optimize the
 visible leaf. The planning horizon makes that bounded chain visible. It does
 not silently replace the selected Todo.
 
+## Choosing across priorities / 跨优先级选择
+
+A fresh ordinary Turn can expose a choice without a default. This happens
+when the last three distinct progress Turns belong to currently runnable P1
+or P2 work in the same claim and profile group, the group starts at P1 and
+has an eligible P2, and the source is complete. The guard reserves space
+for both priorities before the display caps. The last P2 to advance acts as
+a cursor for showing another P2. This changes visibility only. The Agent
+may continue urgent P1 work or choose another eligible Todo.
+
+In this case `action_portfolio.selection_policy.recommendation_role` is
+`none`. There is no `primary`, `selection_role` or `selected_todo`.
+Suggestions include `recent_progress_turns` counted from up to twelve
+available same-Agent progress Turns. A zero means no observed progress in
+that window. It says nothing about task age or value. The read-only horizon
+shows runnable work without a selected identity. Use candidate discovery
+when needed and re-enter the guard with an explicit Todo before delivery or
+spend. Binding, replay, preemption and capability checks remain in force.
+
+普通新轮次中，如果最近三个不同的推进轮次都属于同一认领和能力偏好分组内
+当前可执行的 P1 或 P2，队首是 P1、存在可执行的 P2 且来源完整，控制面会
+为两个优先级保留展示位置，取消默认建议。多个 P2 按最近推进的 P2 轮换展示。
+Agent 仍可继续当前 P1，也可通过候选查询选择其他可执行任务。
+
+此时 `recommendation_role` 为 `none`，没有默认任务或已选身份。
+`recent_progress_turns` 只统计当前 Agent 可见的最近至多十二个有效推进轮次。
+零表示窗口内没有观察到推进。只读规划视野不授予执行权。交付或扣额前仍需
+显式选择任务并重新通过准入检查。已绑定回执、重放、抢占和能力门禁保持原语义。
+
 ## Ownership
 
 - Existing Todo, claim, capability, goal-frontier, and event-ledger contracts

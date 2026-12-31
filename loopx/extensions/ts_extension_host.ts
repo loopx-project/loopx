@@ -29,16 +29,16 @@ async function handleDoctor(params: JsonRecord): Promise<JsonRecord> {
   try {
     const mod = await importAtVersion(modulePath, String(params.cacheKey ?? ""));
     const doctorFn = mod.doctor ?? mod.doctorProvider;
-    if (typeof doctorFn === "function") {
-      await doctorFn(args);
+    const probe = typeof doctorFn === "function" ? doctorFn : (mod.run ?? mod.runCli);
+    if (typeof probe === "function") {
+      const result: unknown = await probe(args);
+      if (typeof result === "number" && result !== 0) {
+        return { ok: false, error_type: "RuntimeError", error: "doctor_nonzero_exit" };
+      }
+      if (result === false || asObject(result)?.ok === false) {
+        return { ok: false, error_type: "RuntimeError", error: "doctor_rejected" };
+      }
       return { ok: true, pid: process.pid };
-    }
-    const runFn = mod.run ?? mod.runCli;
-    if (typeof runFn === "function") {
-      const code = await runFn(args);
-      return typeof code === "number" && code !== 0
-        ? { ok: false, error_type: "RuntimeError", error: "doctor_nonzero_exit" }
-        : { ok: true, pid: process.pid };
     }
     return { ok: false, error_type: "RuntimeError", error: "doctor_export_missing" };
   } catch (err) {

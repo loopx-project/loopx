@@ -115,22 +115,6 @@ def _raw_runnable_action_candidates(
     return candidates
 
 
-def quota_runnable_action_candidates(
-    *,
-    agent_id: str,
-    agent_todo_summary: Mapping[str, Any] | None,
-    capability_gate: Mapping[str, Any] | None,
-) -> list[dict[str, Any]]:
-    """Adapt already-gated Python eligibility facts into inventory inputs."""
-    return compact_planning_candidates(
-        _raw_runnable_action_candidates(
-            agent_id=agent_id,
-            agent_todo_summary=agent_todo_summary,
-            capability_gate=capability_gate,
-        )
-    )
-
-
 def _unavailable_reason(candidate: Mapping[str, Any]) -> str:
     condition = candidate.get("resume_condition")
     if candidate.get("resume_when") and candidate.get("resume_ready") is False:

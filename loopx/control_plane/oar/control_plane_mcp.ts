@@ -19,7 +19,8 @@
  * is cancelled.
  */
 import { randomUUID } from "node:crypto";
-import type { HostTool, HostToolResult, McpServer, ServedMcpTools } from "@botiverse/oar";
+import type { McpServer } from "@botiverse/oar";
+import type { HostTool, HostToolResult, ServedMcpTools } from "@botiverse/oar/mcp";
 
 import { SqliteAuthorityStore } from "../coordination/sqlite_authority_store.ts";
 import { executeCanonicalTaskLeaseAcquire } from "../coordination/task_lease_acquire.ts";
@@ -653,7 +654,7 @@ export class LoopxControlPlaneMcpBridge {
 
   async start(): Promise<ServedMcpTools> {
     if (this.served) return this.served;
-    const { serveMcpTools } = await import("@botiverse/oar");
+    const { serveMcpTools } = await import("@botiverse/oar/mcp");
     this.served = await serveMcpTools({
       name: this.serverName,
       instructions:

@@ -369,12 +369,18 @@ async function stopPiProcess(child: import('node:child_process').ChildProcess, o
     denied = error;
   }
   await new Promise(resolve => setTimeout(resolve, 250));
-  if (denied) {
-    try { process.kill(-pid, 0); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') return; }
-    throw denied;
+  if (!denied) {
+    try { signal('SIGKILL'); return; }
+    catch (error) {
+      // The final group member can also exit during escalation.
+      if (process.platform !== 'darwin' || (error as NodeJS.ErrnoException).code !== 'EPERM') throw error;
+      denied = error;
+    }
   }
-  signal('SIGKILL');
+  // Only a verified missing group counts as a successful cleanup.
+  try { process.kill(-pid, 0); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') return; }
+  throw denied;
 }
 
 /**

@@ -508,3 +508,351 @@ def test_peer_request_requires_exact_observed_task_before_inbox_write(
     returned = inbox("builder", "read")["peer_returns"]["items"]
     assert len(returned) == 1
     assert returned[0]["request_id"] == recorded["request_id"]
+
+
+def test_managed_runtime_session_resolves_across_cli_directory_and_inbox(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from loopx.chat.store import ChatSessionStore
+    from tests.control_plane.canonical_authority_fixture import (
+        initialize_canonical_source_fixture,
+    )
+
+    runtime = tmp_path / "runtime"
+    monkeypatch.setenv("LOOPX_CHAT_RUNTIME_ROOTS", str(runtime))
+    state = tmp_path / "ACTIVE_GOAL_STATE.md"
+    state.write_text("# Goal\n\n## Agent Todo\n", encoding="utf-8")
+    registry = _registry(tmp_path, [])
+    config = json.loads(registry.read_text(encoding="utf-8"))
+    config["common_runtime_root"] = str(runtime)
+    config["goals"][0].update(repo=str(tmp_path), state_file=str(state))
+    registry.write_text(json.dumps(config), encoding="utf-8")
+    initialize_canonical_source_fixture(runtime, "goal", state_path=state)
+
+    store = ChatSessionStore(runtime)
+    closed = store.create_session(
+        goal_id="goal",
+        agent_id="agy-cli",
+        adapter_kind="oar_runtime",
+        upstream_thread_id="upstream-closed",
+        managed_agent_id="reviewer",
+        managed_workspace_path=str(tmp_path),
+        channel_id="agent.reviewer",
+    )
+    store.update_session(closed["session_id"], status="closed")
+    active = store.create_session(
+        goal_id="goal",
+        agent_id="agy-cli",
+        adapter_kind="oar_runtime",
+        upstream_thread_id="upstream-active",
+        managed_agent_id="reviewer",
+        managed_workspace_path=str(tmp_path),
+        channel_id="agent.reviewer",
+    )
+    store.update_session(
+        active["session_id"],
+        continue_goal=True,
+        agent_model_id="gemini-4-carbon",
+        agent_reasoning_effort="high",
+    )
+
+    def run_cli(*argv: str) -> tuple[int, dict]:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = cli_main(
+                [
+                    "--registry",
+                    str(registry),
+                    "--runtime-root",
+                    str(runtime),
+                    "--format",
+                    "json",
+                    *argv,
+                ]
+            )
+        return code, json.loads(output.getvalue())
+
+    code, route = run_cli(
+        "resolve-peer-route", "--goal-id", "goal", "--agent-id", "reviewer"
+    )
+    assert code == 0
+    assert route["status"] == "resolved"
+    assert route["candidate_count"] == 1
+    assert route["selected_route"] == {
+        "host_surface": "managed_runtime",
+        "thread_id": active["session_id"],
+    }
+    assert route["host_observation"]["state"] == "idle"
+    assert route["managed_runtime"] == {
+        "session_status": "ready",
+        "continue_goal": True,
+        "active_turn_open": False,
+        "adapter_kind": "oar_runtime",
+        "executor_endpoint_id": "agy-cli",
+        "model": "gemini-4-carbon",
+        "reasoning_effort": "high",
+    }
+
+    code, closed_route = run_cli(
+        "resolve-peer-route",
+        "--goal-id",
+        "goal",
+        "--agent-id",
+        "reviewer",
+        "--thread-link",
+        f"loopx://sessions/{closed['session_id']}",
+    )
+    assert code == 0
+    assert closed_route["status"] == "unavailable"
+    assert closed_route["reason"] == "host_thread_archived"
+
+    code, bound = run_cli(
+        "resolve-agent-thread",
+        "--thread-link",
+        f"loopx://sessions/{active['session_id']}",
+    )
+    assert code == 0
+    assert bound["status"] == "bound"
+    assert bound["goal_id"] == "goal"
+    assert bound["agent_id"] == "reviewer"
+    assert bound["host_family"] == "managed_runtime"
+
+    code, closed_bound = run_cli(
+        "resolve-agent-thread",
+        "--thread-link",
+        f"loopx://sessions/{closed['session_id']}",
+    )
+    assert code == 0
+    assert closed_bound["status"] == "missing"
+
+    # Inventory uses registered addresses only, even with live sessions on disk.
+    with monkeypatch.context() as guard:
+        guard.setattr(
+            "loopx.control_plane.collaboration.managed_peer_sessions._scan_session_metadata",
+            lambda *_: pytest.fail("agent-directory must not scan Chat sessions"),
+        )
+        code, directory = run_cli(
+            "agent-directory", "--goal-id", "goal", "--agent-id", "builder"
+        )
+    assert code == 0
+    rows = {row["agent_id"]: row for row in directory["rows"]}
+    assert rows["reviewer"]["peer_route"]["outcome"] == "no_candidate"
+    assert rows["builder"]["peer_route"]["outcome"] == "no_candidate"
+
+    brief = tmp_path / "brief.json"
+    brief.write_text(
+        json.dumps(
+            {
+                "schema_version": "collaboration_brief_v0",
+                "purpose": "Review managed runtime fusion",
+                "context": "Peer runs in Core managed_runtime.",
+                "constraints": ["Do not merge"],
+                "inputs": [],
+                "acceptance": ["Return review findings"],
+                "return_requirement": "Report to builder",
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, req = run_cli(
+        "manager-inbox",
+        "request",
+        "--goal-id",
+        "goal",
+        "--agent-id",
+        "builder",
+        "--peer-agent-id",
+        "reviewer",
+        "--operation-id",
+        "managed-peer-check",
+        "--brief-file",
+        str(brief),
+        "--require-host-route",
+    )
+    assert code == 0
+    assert req["host_delivery"]["host_surface"] == "managed_runtime"
+    assert req["host_delivery"]["thread_id"] == active["session_id"]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_coexisting_static_codex_binding_and_managed_runtime_session_fail_closed_until_narrowed(
+    tmp_path: Path, legacy: bool,
+) -> None:
+    from loopx.chat.store import ChatSessionStore
+
+    runtime = tmp_path / "runtime"
+    registry = _registry(tmp_path, [_binding("legacy-codex-thread", "reviewer")])
+    store = ChatSessionStore(runtime)
+    managed = store.create_session(
+        goal_id="goal",
+        agent_id="agy-cli",
+        adapter_kind="oar_runtime",
+        upstream_thread_id="upstream-paused",
+        managed_agent_id="reviewer",
+        managed_workspace_path=str(tmp_path),
+        channel_id="agent.reviewer",
+    )
+    store.update_session(managed["session_id"], continue_goal=False)
+    if legacy:
+        path = store.root / "sessions" / managed["session_id"] / "session.json"
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        del payload["session_mode"]
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        assert store.public_session(payload)["session_mode"] == "managed_runtime"
+
+    ambiguous = resolve_peer_host_route(
+        registry,
+        goal_id="goal",
+        agent_id="reviewer",
+        observers=_observer(HostThreadState.IDLE),
+        runtime_root=runtime,
+        chat_runtime_roots=[runtime],
+    )
+    assert ambiguous["status"] == "ambiguous"
+    assert ambiguous["reason"] == "multiple_binding_candidates"
+    assert ambiguous["candidate_count"] == 2
+    assert ambiguous["selected_route"] is None
+
+    narrowed_managed = resolve_peer_host_route(
+        registry,
+        goal_id="goal",
+        agent_id="reviewer",
+        host_surface="managed_runtime",
+        observers=_observer(HostThreadState.IDLE),
+        runtime_root=runtime,
+        chat_runtime_roots=[runtime],
+    )
+    assert narrowed_managed["status"] == "resolved"
+    assert narrowed_managed["selected_route"] == {
+        "host_surface": "managed_runtime",
+        "thread_id": managed["session_id"],
+    }
+    assert narrowed_managed["managed_runtime"]["continue_goal"] is False
+
+    narrowed_link = resolve_peer_host_route(
+        registry,
+        goal_id="goal",
+        agent_id="reviewer",
+        thread_link=f"loopx://sessions/{managed['session_id']}",
+        observers=_observer(HostThreadState.IDLE),
+        runtime_root=runtime,
+        chat_runtime_roots=[runtime],
+    )
+    assert narrowed_link["status"] == "resolved"
+    assert narrowed_link["selected_route"]["thread_id"] == managed["session_id"]
+
+    after_legacy_archive = resolve_peer_host_route(
+        registry,
+        goal_id="goal",
+        agent_id="reviewer",
+        observers=_observer(HostThreadState.ARCHIVED),
+        runtime_root=runtime,
+        chat_runtime_roots=[runtime],
+    )
+    assert after_legacy_archive["status"] == "resolved"
+    assert after_legacy_archive["selected_route"] == {
+        "host_surface": "managed_runtime",
+        "thread_id": managed["session_id"],
+    }
+
+
+def test_split_launchagent_chat_root_bridges_only_linked_source_registry(
+    tmp_path: Path,
+) -> None:
+    import plistlib
+    from loopx.chat.store import ChatSessionStore
+    from loopx.control_plane.collaboration.managed_peer_sessions import (
+        discover_chat_runtime_roots,
+        observe_managed_peer_sessions,
+    )
+
+    project_dir = tmp_path / "project"
+    project_dir.mkdir(parents=True)
+    project_reg = _registry(project_dir, [])
+    unrelated_dir = tmp_path / "unrelated"
+    unrelated_dir.mkdir(parents=True)
+    unrelated_reg = _registry(unrelated_dir, [])
+
+    chat_service_runtime = tmp_path / "service-runtime"
+    store = ChatSessionStore(chat_service_runtime)
+    active = store.create_session(
+        goal_id="goal",
+        agent_id="codex",
+        adapter_kind="codex_app_server",
+        upstream_thread_id="upstream-1",
+        managed_agent_id="reviewer",
+        managed_workspace_path=str(tmp_path),
+        channel_id="agent.reviewer",
+    )
+
+    global_reg = tmp_path / "global" / "registry.global.json"
+    global_reg.parent.mkdir(parents=True)
+    global_reg.write_text(
+        json.dumps(
+            {
+                "registry_role": "global-local",
+                "goals": [
+                    {
+                        "id": "goal",
+                        "repo": str(tmp_path),
+                        "source_registry": str(project_reg),
+                        "coordination": {"registered_agents": ["builder", "reviewer"]},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    fake_home = tmp_path / "home"
+    launch_agents = fake_home / "Library" / "LaunchAgents"
+    launch_agents.mkdir(parents=True)
+    fake_loopx = tmp_path / "bin" / "loopx"
+    fake_loopx.parent.mkdir(parents=True)
+    fake_loopx.write_text("#!/bin/sh\n", encoding="utf-8")
+    (launch_agents / "com.loopx.chat.plist").write_bytes(
+        plistlib.dumps(
+            {
+                "Label": "com.loopx.chat",
+                "ProgramArguments": [
+                    str(fake_loopx),
+                    "--registry",
+                    str(global_reg),
+                    "--runtime-root",
+                    str(chat_service_runtime),
+                    "chat",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    "8767",
+                ],
+            }
+        )
+    )
+
+    linked_roots = discover_chat_runtime_roots(
+        registry_path=project_reg,
+        runtime_root=tmp_path / "cli-runtime",
+        env={},
+        user_home=fake_home,
+    )
+    assert chat_service_runtime.resolve() in linked_roots
+
+    unrelated_roots = discover_chat_runtime_roots(
+        registry_path=unrelated_reg,
+        runtime_root=tmp_path / "cli-runtime",
+        env={},
+        user_home=fake_home,
+    )
+    assert chat_service_runtime.resolve() not in unrelated_roots
+
+    snapshot = observe_managed_peer_sessions(
+        goals=json.loads(project_reg.read_text(encoding="utf-8"))["goals"],
+        registry_path=project_reg,
+        runtime_root=tmp_path / "cli-runtime",
+        env={},
+        user_home=fake_home,
+    )
+    assert [row["thread_id"] for row in snapshot.active_bindings] == [
+        active["session_id"]
+    ]

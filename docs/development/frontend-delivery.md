@@ -622,6 +622,14 @@ mixed/backend PRs pass through this producer. On pull requests the checkout SHA 
 may differ from the branch head. Generated-file Git cleanliness is no longer a
 qualification gate. Browser, integrity and workflow gates remain required.
 
+Both browser matrices download the same verified bundle. A journey that starts
+its own HTTP server and always opens that bundle can register as `fixtureHosted`.
+The full Dashboard catalog records its acceptance and any required backend
+readback. Only the paired `chat-bundle-browser` job omits that duplicate.
+Journeys using the runner URL exercise both Vite and the packaged app. New
+journeys default to both. Standalone and installed-wheel runs keep the full
+catalog.
+
 The `dashboard-browser` source lane waits for its Vite child to confirm that
 it bound the requested port. An HTTP response from a listener already on that
 port cannot qualify the checkout or supply its source coverage. For a local

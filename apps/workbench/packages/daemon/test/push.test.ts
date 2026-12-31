@@ -34,7 +34,7 @@ async function setup(options: { executable?: string; timeoutMs?: number; start?:
   const adapters = new Map([['claude', new ClaudeAcpAdapter([process.execPath, resolve('test/fixtures/fake-acp.mjs')])]]);
   const manager = new ThreadManager(store, adapters, new Workdirs([dir], join(dir, 'dirs')), new AttachmentStore(dir));
   let now = start ?? Date.now();
-  const push = new PushService(store, manager, { executable: resolve('test/fixtures/fake-lark-cli.mjs'), timeoutMs: 1000, retryMs: 1, ...pushOptions,
+  const push = new PushService(store, manager, { executable: resolve('test/fixtures/fake-lark-cli.mjs'), retryMs: 1, ...pushOptions,
     env: { ...process.env, FAKE_LARK_LOG: log, FAKE_LARK_CONFIG: config, LOOPX_WORKBENCH_TOKEN: 'secret', LOOPX_WORKBENCH_TOOLS_KEY: 'secret', LOOCHAT_TOKEN: 'secret', LOOCHAT_TOOLS_KEY: 'secret', LOOCHAT_OTHER: 'secret' }, now: () => now });
   const service = new BorrowingService(store, manager, adapters, dir, join(dir, 'tools.sock'));
   const socket = borrowingServer(service); await listenPrivate(socket, service.socket);
@@ -468,13 +468,13 @@ test('urgent pushes still go out once routine ones have used the whole hourly al
   const h = await setup(); try {
     h.push.putSettings({ enabled: true });
     for (let i = 0; i < 30; i++) h.push.brief('evening', { title: `晚报 ${i}`, lines: [], text: `第 ${i} 份` }, `flood-${i}`);
-    await wait(() => h.sent().length === 30);
+    await h.push.settle(); assert.equal(h.sent().length, 30);
     const over = h.push.brief('evening', { title: '晚报 30', lines: [], text: '第 30 份' }, 'flood-30')!;
     assert.equal(over.result, 'dropped'); assert.equal(over.reason, 'hourly_rate_limit');
     h.emit('turn.started', {}, 'urgent'); h.emit('turn.error', { message: 'private error' }, 'urgent');
     h.emit('turn.started', {}, 'ask'); h.emit('input.request', { inputId: 'q' }, 'ask');
     h.push.test();
-    await wait(() => h.sent().length === 33);
+    await h.push.settle(); assert.equal(h.sent().length, 33);
     assert.deepEqual((await records(h)).slice(0, 3).map(record => [record.kind, record.result]), [['test', 'sent'], ['question', 'sent'], ['failure', 'sent']]);
     assert.equal((await h.push.status()).dropped, 1);
     assert.ok(h.sent().slice(30).every(call => !call.input.includes('private error')));
@@ -858,11 +858,14 @@ test('a failure the chat gives up on long after is news, and costs a newer turn 
     // A newer turn of the same thread is waiting by the time word comes that the chat could not say the old one's failure.
     h.emit('turn.started', {}, 'new'); h.emit('input.request', { inputId: 'r' }, 'new');
     assert.equal(h.sent().length, 0);
-    h.push.coverFailed(h.store.listEventsOfType(h.thread.id, 'turn.error')[0]); await wait(() => h.sent().length === 1);
+    await h.push.coverFailed(h.store.listEventsOfType(h.thread.id, 'turn.error')[0]);
+    await h.push.settle();
+    assert.equal(h.sent().length, 1);
     assert.match(h.sent()[0].input, /一轮失败 · Reminder/);
     // The newer turn's question is the push's after all: what the thread waits for was not cleared with the old turn's news.
-    h.push.coverFailed(h.store.listEventsOfType(h.thread.id, 'input.request').find(e => e.data.inputId === 'r')!);
-    await wait(() => h.sent().length === 2); await wait(async () => (await records(h)).slice(0, 2).every(record => record.result === 'sent'));
+    await h.push.coverFailed(h.store.listEventsOfType(h.thread.id, 'input.request').find(e => e.data.inputId === 'r')!);
+    await h.push.settle();
+    assert.equal(h.sent().length, 2);
     assert.match(h.sent()[1].input, /等你回答 · Reminder/);
     const all = (await records(h));
     assert.deepEqual(all.slice(0, 4).map(({ kind, result, reason }) => [kind, result, reason]), [['question', 'sent', null], ['failure', 'sent', null], ['question', 'dropped', 'covered_by_feishu_chat'], ['failure', 'dropped', 'covered_by_feishu_chat']]);
@@ -874,10 +877,12 @@ test('a failure the chat gives up on long after is news, and costs a newer turn 
 test('a night of urgent pushes is not still the hour\'s count when the held digest goes out at dawn', async () => {
   const h = await setup({ start: night(23, 30) }); try {
     h.push.putSettings({ enabled: true, quietHours: { enabled: true, timeZone: 'UTC' } });
-    for (let i = 0; i < 20; i++) h.push.test(); await wait(() => h.sent().length === 20);
+    for (let i = 0; i < 20; i++) h.push.test();
+    await h.push.settle(); assert.equal(h.sent().length, 20);
     h.manager.notice(h.thread.id, '夜里的一条通知'); await pause();
     assert.equal(h.push.listHeld().count, 1);
-    for (let i = 0; i < 10; i++) h.push.test(); await wait(() => h.sent().length === 30);
+    for (let i = 0; i < 10; i++) h.push.test();
+    await h.push.settle(); assert.equal(h.sent().length, 30);
     // Nine hours on, the hour's allowance is whole again: last night's pushes are not counted against the digest.
     h.advance(night(8, 30, 9) - night(23, 30)); await h.push.settle();
     assert.equal(h.sent().length, 31, 'the digest goes out');
@@ -892,10 +897,12 @@ test('a night of urgent pushes is not still the hour\'s count when the held dige
 test('held pushes are released only by a digest that was queued: what a limit, or a push switched off, took is dropped and does not wait on', async () => {
   const h = await setup({ start: night(7, 45, 9) }); try {
     h.push.putSettings({ enabled: true, quietHours: { enabled: true, timeZone: 'UTC' } });
-    for (let i = 0; i < 20; i++) h.push.test(); await wait(() => h.sent().length === 20);
+    for (let i = 0; i < 20; i++) h.push.test();
+    await h.push.settle(); assert.equal(h.sent().length, 20);
     h.manager.notice(h.thread.id, '黎明前的一条通知'); await pause();
     assert.deepEqual((({ result, reason }) => [result, reason])((await records(h))[0]), ['queued', 'held_quiet_hours']);
-    for (let i = 0; i < 10; i++) h.push.test(); await wait(() => h.sent().length === 30);
+    for (let i = 0; i < 10; i++) h.push.test();
+    await h.push.settle(); assert.equal(h.sent().length, 30);
     // Dawn: the hour's allowance is spent, and a digest is one routine message.
     h.advance(night(8, 30, 9) - night(7, 45, 9)); await h.push.settle();
     assert.equal(h.sent().length, 30, 'nothing more goes out');
@@ -992,7 +999,7 @@ test('every push a digest stands for is settled with it, the earliest ones it on
     j.push.putSettings({ enabled: true });
     for (let i = 0; i < 29; i++) j.push.brief('evening', { title: `晚报 ${i}`, lines: [], text: `第 ${i} 份` }, `flood-${i}`);
     for (let n = 0; n < 10; n++) { j.manager.notice(j.thread.id, `第 ${n} 条`); j.advance(MINUTE); }
-    await wait(() => j.sent().length === 30);
+    await j.push.settle(); assert.equal(j.sent().length, 30);
     j.advance(10 * MINUTE); await j.push.settle();
     assert.equal(j.sent().length, 30, 'one routine message more than the hour allows');
     assert.equal((await j.push.status()).dropped, 9, 'all nine, the one the lines leave out too');
@@ -1030,5 +1037,64 @@ test('a digest too long for one card goes out as a card Feishu takes, cut to fit
     assert.ok(Buffer.byteLength(h.sent()[0].args[7]) <= 28 * 1024, 'within what Feishu takes');
     assert.match(cardOf(h.sent()[0]).body.elements[0].content.split('\n').at(-1), /^- 另有 \d+ 条$/, 'what the card leaves out is counted in it');
     assert.ok((await records(h)).every(record => record.result === 'sent'), 'sent, and no failure recorded');
+  } finally { await h.close(); }
+});
+test('switching push profiles keeps the sender and recipient paired through quiet hours and restart', async () => {
+  let h = await setup({ start: night(23) });
+  try {
+    const quietHours = { enabled: true, start: '22:00', end: '08:00', timeZone: 'UTC' };
+    for (const [i, profile] of ['alpha', 'beta', ''].entries()) {
+      h.push.putSettings({ enabled: true, profile, recipient: 'shared', quietHours });
+      h.manager.notice(h.thread.id, 'notice-' + i);
+      await h.push.settle();
+      h.advance(2 * MINUTE);
+    }
+    assert.equal(h.push.listHeld().count, 3);
+    h.push.putSettings({ profile: 'gamma', recipient: 'new' });
+    const reopen = { dir: h.dir, threadId: h.thread.id };
+    await h.close(true);
+    h = await setup({ start: night(9, 0, 9) }, reopen);
+    await h.push.settle();
+    const calls = h.calls().filter(c => c.args.includes('+messages-send') && c.args.includes('--user-id'));
+    const routes = calls.map(c => [c.args[0] === '--profile' ? c.args[1] : '', c.args[c.args.indexOf('--user-id') + 1]]);
+    assert.deepEqual(routes, [['alpha', 'shared'], ['beta', 'shared'], ['', 'shared']]);
+    calls.forEach((c, i) => assert.deepEqual(c.input.match(/notice-\d/g), ['notice-' + i]));
+  } finally { await h.close(); }
+});
+test('a push accepted under one profile keeps it across a settings change during its identity lookup', async () => {
+  const h = await setup();
+  try {
+    h.push.putSettings({ profile: 'alpha', recipient: 'first' });
+    h.push.test();
+    h.push.putSettings({ profile: 'beta', recipient: 'second' });
+    h.push.test();
+    await h.push.settle();
+    const calls = h.calls().filter(c => c.args.includes('+messages-send') && c.args.includes('--user-id'));
+    assert.deepEqual(calls.map(c => [c.args[1], c.args[c.args.indexOf('--user-id') + 1]]), [['alpha', 'first'], ['beta', 'second']]);
+  } finally { await h.close(); }
+});
+
+test('a legacy held push takes the saved profile once on upgrade, before any settings change', async () => {
+  let h = await setup({ start: night(23) });
+  try {
+    h.push.putSettings({ enabled: true, profile: 'initial', recipient: 'original',
+      quietHours: { enabled: true, start: '22:00', end: '08:00', timeZone: 'UTC' } });
+    h.manager.notice(h.thread.id, 'before-upgrade');
+    await h.push.settle();
+    const pending = h.store.hubSetting<{ held: { delivery: { profile?: string } }[] }>('push.pendingDigests', { held: [] });
+    delete pending.held[0].delivery.profile;
+    h.store.saveHubSetting('push.pendingDigests', pending);
+    const reopen = { dir: h.dir, threadId: h.thread.id };
+    await h.close(true);
+    h = await setup({ start: night(23, 5) }, reopen);
+    h.push.putSettings({ profile: 'other' });
+    await h.push.settle();
+    await h.close(true);
+    h = await setup({ start: night(9, 0, 9) }, reopen);
+    await h.push.settle();
+    const sent = h.calls().filter(c => c.args.includes('+messages-send') && c.args.includes('--user-id'));
+    assert.equal(sent.length, 1);
+    assert.deepEqual(sent[0].args.slice(0, 2), ['--profile', 'initial']);
+    assert.equal(sent[0].args[sent[0].args.indexOf('--user-id') + 1], 'original');
   } finally { await h.close(); }
 });

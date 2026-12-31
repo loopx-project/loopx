@@ -330,17 +330,27 @@ def structured_todo_item(
     return normalized
 
 
+_COMPACT_EXTRA_READ_FIELDS = tuple(
+    key for key in TODO_CANONICAL_READ_RECORD_FIELDS
+    if key not in {"index", "done", "text"}
+)
+
+
 def _compact_todo_item_record(item: PayloadView) -> Payload:
+    get = item.get
     compact: Payload = {
-        "index": item.get("index"), "done": bool(item.get("done")), "text": item.get("text")
+        "index": get("index"), "done": bool(get("done")), "text": get("text")
     }
-    for key in TODO_CANONICAL_READ_RECORD_FIELDS:
-        if key not in compact and item.get(key) is not None:
-            compact[key] = item.get(key)
-    if item.get("content_revision"):
-        compact["content_revision"] = item["content_revision"]
-    if isinstance(item.get("goal_acceptance_guard"), dict):
-        compact["goal_acceptance_guard"] = item["goal_acceptance_guard"]
+    for key in _COMPACT_EXTRA_READ_FIELDS:
+        value = get(key)
+        if value is not None:
+            compact[key] = value
+    content_revision = get("content_revision")
+    if content_revision:
+        compact["content_revision"] = content_revision
+    guard = get("goal_acceptance_guard")
+    if isinstance(guard, dict):
+        compact["goal_acceptance_guard"] = guard
     return compact
 
 
@@ -361,8 +371,13 @@ def canonical_todo_read_record(item: PayloadView, *, reject_unknown: bool = Fals
 
     # Read-policy evaluations are recomputed from a complete source. They must
     # never enter shadow capture, provider records or the durable source digest.
+    source = (
+        {key: value for key, value in item.items() if key != "succession_evaluation"}
+        if "succession_evaluation" in item
+        else item
+    )
     record = canonical_record_fields(
-        {key: value for key, value in item.items() if key != "succession_evaluation"},
+        source,
         fields=TODO_CANONICAL_READ_RECORD_FIELDS,
         required_fields=TODO_CANONICAL_REQUIRED_READ_FIELDS,
         label="canonical Todo read record",
@@ -562,15 +577,6 @@ def active_next_action_todo_ids(value: object) -> set[str]:
         if todo_id:
             todo_ids.add(todo_id)
     return todo_ids
-
-
-def todo_successor_todo_ids(item: PayloadView, *, items: Sequence[Payload]) -> list[str]:
-    """Compatibility call site for repair-delta; the typed graph owns links."""
-    from .succession_warning import evaluate_succession
-
-    selected = dict(item)
-    evaluation = evaluate_succession([selected], list(items))[0]
-    return list(evaluation["successor_todo_ids"])
 
 
 def _structured_todo_group_items(

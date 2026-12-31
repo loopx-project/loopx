@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from canonical_authority_fixture import initialize_canonical_authority, managed_module_sqlite_runtime
+from canonical_authority_fixture import initialize_canonical_authority
 
 from loopx.capabilities.explore.research_evidence import append_research_observation
 from loopx.capabilities.explore.result_log import (
@@ -19,11 +19,7 @@ from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.todos import complete_goal_todo
 from loopx.capabilities.explore.research_frontier import build_research_composition_frontier, prepare_research_replan_evidence
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="research-exec-auth-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def observation(node: str) -> dict:

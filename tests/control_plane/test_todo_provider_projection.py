@@ -79,6 +79,9 @@ def _authority_read(**kwargs) -> dict[str, object]:
             "status": "delivered" if witness["changed"] else "current",
         "next_action": "finish",
         }
+    if kwargs.get("omit_confirmed_todos"):
+        assert "projection_readback" in kwargs
+        result["todos"] = []
     return result
 
 
@@ -303,8 +306,14 @@ def test_canonical_todo_multi_rpc_wrappers_share_effect_runtime_request_scope_an
                 "todos": sample_todos,
                 **({"projection_readback": projection_readback} if projection_readback else {}),
             }
+            if params.get("omit_confirmed_todos"):
+                assert projection_readback is not None
+                read_payload["todos"] = []
             if "snapshot" in method:
                 return single_snapshot_page(read_payload, goal_id="goal-a")
+            if method == "coordination.local_authority.todo_read":
+                return {**read_payload, "schema_version": "loopx_local_coordination_todo_read_result_v0",
+                        "status": "found", "todo_id": "todo_active", "todo": sample_todos[0]}
             return read_payload
         if method in {
             "coordination.local_authority.todo_terminal",

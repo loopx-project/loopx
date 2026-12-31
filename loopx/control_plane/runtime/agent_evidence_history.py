@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from typing import Any, cast
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
+import heapq
+from operator import itemgetter
 
 from ..todos.contract import normalize_todo_id_list
 from .public_safety import public_safe_compact_text
@@ -248,22 +250,44 @@ def _other_agent_frontier(
     agent_id: str,
     limit: int,
 ) -> dict[str, Any]:
-    latest_by_agent: dict[str, dict[str, Any]] = {}
+    max_items = max(0, limit)
+    if max_items == 0:
+        return {
+            "schema_version": "other_agent_frontier_v0",
+            "policy": "goal_frontier_only",
+            "item_count": 0,
+            "items": [],
+        }
+    safe_agent_cache: dict[str, str | None] = {}
+    latest_by_agent: dict[str, tuple[tuple[int, datetime, str], Mapping[str, Any]]] = {}
     for run in runs:
         if str(run.get("goal_id") or goal_id) != goal_id:
             continue
-        other_agent = _compact_text(run.get("agent_id"), limit=120)
+        raw_agent = run.get("agent_id")
+        if isinstance(raw_agent, str):
+            if raw_agent in safe_agent_cache:
+                other_agent = safe_agent_cache[raw_agent]
+            else:
+                other_agent = _compact_text(raw_agent, limit=120)
+                safe_agent_cache[raw_agent] = other_agent
+        else:
+            other_agent = _compact_text(raw_agent, limit=120)
         if not other_agent or other_agent == agent_id:
             continue
+        run_key = chronology_key(run.get("generated_at"))
         current = latest_by_agent.get(other_agent)
-        is_newer = current is None or chronology_key(
-            run.get("generated_at")
-        ) > chronology_key(current.get("recorded_at"))
-        if is_newer:
-            row = _safe_run_history_row(run)
-            row["agent_id"] = other_agent
-            latest_by_agent[other_agent] = row
-    rows = sorted(latest_by_agent.values(), key=_sort_key, reverse=True)[: max(0, limit)]
+        if current is None or run_key > current[0]:
+            latest_by_agent[other_agent] = (run_key, run)
+    winners = sorted(
+        latest_by_agent.items(),
+        key=lambda item: item[1][0],
+        reverse=True,
+    )[:max_items]
+    rows: list[dict[str, Any]] = []
+    for other_agent, (_, run) in winners:
+        row = _safe_run_history_row(run)
+        row["agent_id"] = other_agent
+        rows.append(row)
     return {
         "schema_version": "other_agent_frontier_v0",
         "policy": "goal_frontier_only",
@@ -302,31 +326,69 @@ def build_agent_scoped_evidence_log(
     }
     max_rows = max(0, int(limit))
 
-    event_rows = [
-        _safe_rollout_event_row(event)
-        for event in rollout_events
-        if _event_matches(
+    run_list: Sequence[Mapping[str, Any]] = (
+        history_runs
+        if isinstance(history_runs, Sequence)
+        else [dict(run) for run in history_runs]
+    )
+    rollout_event_list: Sequence[Mapping[str, Any]] = (
+        rollout_events
+        if isinstance(rollout_events, Sequence)
+        else [dict(event) for event in rollout_events]
+    )
+    rollout_event_count = 0
+    run_history_ref_count = 0
+    candidates: list[
+        tuple[tuple[int, datetime, str, str, int], bool, Mapping[str, Any]]
+    ] = []
+    sequence_index = 0
+
+    for event in rollout_event_list:
+        if not _event_matches(
             event,
             agent_id=safe_agent_id,
             todo_id=safe_todo_id,
             event_kinds=normalized_kinds,
             since=since_dt,
-        )
-    ]
-    run_list = [dict(run) for run in history_runs]
-    run_rows = [
-        _safe_run_history_row(run)
-        for run in run_list
-        if _run_matches(
+        ):
+            continue
+        rollout_event_count += 1
+        if max_rows > 0:
+            rank, recorded_at, raw = chronology_key(event.get("recorded_at"))
+            candidates.append(
+                ((rank, recorded_at, raw, "rollout_event_log", -sequence_index), True, event)
+            )
+            sequence_index += 1
+
+    for run in run_list:
+        if not _run_matches(
             run,
             goal_id=safe_goal_id,
             agent_id=safe_agent_id,
             todo_id=safe_todo_id,
             since=since_dt,
-        )
-    ]
-    matched_rows = [*event_rows, *run_rows]
-    ledger_rows = sorted(matched_rows, key=_sort_key, reverse=True)[:max_rows]
+        ):
+            continue
+        run_history_ref_count += 1
+        if max_rows > 0:
+            rank, recorded_at, raw = chronology_key(run.get("generated_at"))
+            candidates.append(
+                ((rank, recorded_at, raw, "run_history", -sequence_index), False, run)
+            )
+            sequence_index += 1
+
+    matched_count = rollout_event_count + run_history_ref_count
+    if max_rows == 0 or not candidates:
+        ledger_rows: list[dict[str, Any]] = []
+    else:
+        if len(candidates) > max_rows:
+            selected = heapq.nlargest(max_rows, candidates, key=itemgetter(0))
+        else:
+            selected = sorted(candidates, key=itemgetter(0), reverse=True)
+        ledger_rows = [
+            _safe_rollout_event_row(record) if is_event else _safe_run_history_row(record)
+            for _, is_event, record in selected
+        ]
 
     return {
         "ok": True,
@@ -338,15 +400,15 @@ def build_agent_scoped_evidence_log(
         "since": since if since_dt else None,
         "event_kinds": sorted(normalized_kinds),
         "limit": max_rows,
-        "matched_count": len(matched_rows),
+        "matched_count": matched_count,
         "ledger_count": len(ledger_rows),
-        "truncated": len(matched_rows) > len(ledger_rows),
+        "truncated": matched_count > len(ledger_rows),
         "source_refs": [
             "rollout_event_log.public_safe_view",
             "compact_run_history.public_refs",
         ],
-        "rollout_event_count": len(event_rows),
-        "run_history_ref_count": len(run_rows),
+        "rollout_event_count": rollout_event_count,
+        "run_history_ref_count": run_history_ref_count,
         "ledger": ledger_rows,
         "other_agent_frontier": _other_agent_frontier(
             run_list,

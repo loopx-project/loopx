@@ -2,7 +2,7 @@ name: Python Tests
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled, closed]
+    types: [opened, synchronize, reopened, edited, ready_for_review, labeled, unlabeled, closed]
   # Inert until the main ruleset enables a merge queue; queue runs are full.
   merge_group:
   workflow_dispatch:
@@ -47,8 +47,12 @@ jobs:
     # Closed events cancel the old lane without starting another qualification.
     if: github.event_name != 'pull_request_target' && (github.event_name != 'pull_request' || github.event.action != 'closed')
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
+      pr_active: ${{ steps.pr_freshness.outputs.active }}
       core_tests: ${{ steps.classify.outputs.core_tests }}
       backend_tests: ${{ steps.classify.outputs.backend_tests }}
       workbench_oar_tests: ${{ steps.classify.outputs.workbench_oar_tests }}
@@ -59,23 +63,65 @@ jobs:
       stage2c_tests: ${{ steps.classify.outputs.stage2c_tests }}
       presentation_tests: ${{ steps.classify.outputs.presentation_tests }}
     steps:
+      - name: Verify pull request is still open and current
+        id: pr_freshness
+        uses: actions/github-script@v8
+        with:
+          script: |
+            if (context.eventName !== 'pull_request') {
+              return core.setOutput('active', 'true');
+            }
+            const pull_number = context.payload.number;
+            const expected = context.payload.pull_request;
+            if (!pull_number || !expected?.head?.sha) {
+              throw new Error('PR event payload has no verifiable pull_number or expected head sha.');
+            }
+            const {data: pr} = await github.rest.pulls.get({...context.repo, pull_number});
+            if (pr.state !== 'open') {
+              core.info(`PR #${pull_number} is ${pr.state}; skip obsolete qualification.`);
+              return core.setOutput('active', 'false');
+            }
+            const sameHead = pr.head?.sha === expected.head.sha &&
+              (!expected.head.ref || pr.head?.ref === expected.head.ref) &&
+              (!expected.head.repo?.id || pr.head?.repo?.id === expected.head.repo.id);
+            if (!expected.base?.ref || !expected.base?.sha || !pr.base?.ref || !pr.base?.sha) {
+              throw new Error('PR comparison requires a verified base branch and revision.');
+            }
+            if (pr.base.ref !== expected.base.ref || pr.base.sha !== expected.base.sha) {
+              core.info('PR comparison base changed. Skip obsolete qualification.');
+              return core.setOutput('active', 'false');
+            }
+            if (!sameHead) {
+              core.info(
+                `PR #${pull_number} moved past expected head ${expected.head.sha} ` +
+                `(current=${pr.head?.sha}); skip obsolete qualification.`
+              );
+              return core.setOutput('active', 'false');
+            }
+            core.setOutput('active', 'true');
       - uses: actions/checkout@v7
+        if: steps.pr_freshness.outputs.active == 'true'
         with:
           fetch-depth: 0
       - uses: actions/setup-python@v6
+        if: steps.pr_freshness.outputs.active == 'true'
         with:
           python-version: "3.11"
       - uses: actions/setup-node@v6
+        if: steps.pr_freshness.outputs.active == 'true'
         with:
           node-version: "24"
       - name: Install workflow contract parser
+        if: steps.pr_freshness.outputs.active == 'true'
         run: python -m pip install --disable-pip-version-check 'pyyaml>=6,<7'
       - name: Validate merge gate semantics
+        if: steps.pr_freshness.outputs.active == 'true'
         run: |
           python -m unittest discover -s scripts/ci -p 'test_*.py'
           node --test scripts/ci/qualification_summary.test.ts
       - name: Classify the exact pull-request change
         id: classify
+        if: steps.pr_freshness.outputs.active == 'true'
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -122,11 +168,17 @@ jobs:
               )
           PY
       - uses: actions/upload-artifact@v7
+        if: steps.pr_freshness.outputs.active == 'true'
         with:
           name: ci-impact-plan
           path: impact-plan.json
           if-no-files-found: error
           retention-days: 7
+      - name: Check public-private boundary
+        if: steps.pr_freshness.outputs.active == 'true'
+        run: |
+          python -m pip install --disable-pip-version-check -e .
+          loopx check --scan-path loopx/ --scan-path tests/ --scan-path examples/ --scan-path docs/
 
   chat-bundle:
     needs: [changes, kernel-static-checks]
@@ -180,9 +232,10 @@ jobs:
     if: needs.changes.outputs.frontend_tests == 'true' && !cancelled() && needs.chat-bundle.result == 'success'
     # Pin to Ubuntu 24.04 until Playwright supports Ubuntu 26.04 (resolute) apt font packages.
     runs-on: ubuntu-24.04
-    # The packaged scenario catalog outgrew one 15-minute runner, so the
-    # catalog is partitioned like dashboard-browser and the companion smokes
-    # are spread across the shards. The aggregate needs every shard to pass.
+    # The required Dashboard shards already exercise this same bundle for
+    # journeys that serve their own pages. All other journeys run in both jobs.
+    env:
+      LOOPX_PERSONAL_WORKSPACE_PAIRED_BUNDLE: "1"
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -215,23 +268,31 @@ jobs:
           node-version: "24"
           cache: npm
           cache-dependency-path: ${{ steps.legacy-dashboard.outputs.dir }}/package-lock.json
+      - name: Install packaged browser dependencies
+        working-directory: ${{ steps.legacy-dashboard.outputs.dir }}
+        run: |
+          npm ci --ignore-scripts
+          ./node_modules/.bin/playwright install --with-deps chromium --only-shell
+      # The catalog is sharded, but its preflight and companions are not.
+      - name: Check the packaged workspace and its shard selection once
+        if: matrix.shard == 3
+        working-directory: ${{ steps.legacy-dashboard.outputs.dir }}
+        run: |
+          node "${{ github.workspace }}/examples/personal-workspace-browser/shard.test.mjs"
+          npm run smoke:personal-workspace-packaged:checks
       - name: Qualify the actual compiled UI
         working-directory: ${{ steps.legacy-dashboard.outputs.dir }}
         env:
           LOOPX_PERSONAL_WORKSPACE_SHARD: "${{ matrix.shard }}/3"
-        run: |
-          npm ci --ignore-scripts
-          ./node_modules/.bin/playwright install --with-deps chromium
-          node "${{ github.workspace }}/examples/personal-workspace-browser/shard.test.mjs"
-          npm run smoke:personal-workspace-packaged:catalog
+        run: npm run smoke:personal-workspace-packaged:browser
       - name: Qualify turn acceptance retry and the upgrade window
-        if: matrix.shard == 1
+        if: matrix.shard == 3
         working-directory: ${{ steps.legacy-dashboard.outputs.dir }}
         run: |
           npm run smoke:chat-turn-acceptance-retry
           npm run smoke:chat-upgrade
           npm run smoke:delegation-search
-          npm run smoke:task-inspector-route
+          npm run smoke:task-inspector-route:browser
           npm run smoke:explore-timeline-scan
           npm run smoke:conversation-find
           node smoke/todo-confirmation-browser-smoke.mjs
@@ -244,9 +305,7 @@ jobs:
         env:
           LOOPX_PLAYWRIGHT_PACKAGE: ${{ github.workspace }}/${{ steps.legacy-dashboard.outputs.dir }}/node_modules/playwright
           LOOPX_USAGE_PING: "0"
-        run: |
-          python -m pip install --disable-pip-version-check -e ".[test]"
-          node "${{ steps.legacy-dashboard.outputs.dir }}/smoke/team-task-revalidation-smoke.mjs"
+        run: node "${{ steps.legacy-dashboard.outputs.dir }}/smoke/team-task-revalidation-smoke.mjs"
       - name: Qualify packaged remote task inspection and recovery
         if: matrix.shard == 2
         working-directory: ${{ steps.legacy-dashboard.outputs.dir }}
@@ -280,7 +339,6 @@ jobs:
           LOOPX_USAGE_PING: "0"
           DO_NOT_TRACK: "1"
         run: |
-          python -m pip install --disable-pip-version-check -e ".[test]"
           npm ci --ignore-scripts
           node examples/zcode-persistent-browser-smoke.mjs
 
@@ -368,13 +426,14 @@ jobs:
           tests/control_plane_ts/local_authority_runtime.test.ts
           tests/control_plane_ts/sqlite_runtime_admission.test.ts
 
-      # `follow-imports=silent` keeps the declared contract set under `strict`
-      # while letting follow-up imports resolve types without reporting on
-      # modules this gate never claimed to qualify. Without it the same run
-      # reports thousands of `strict` findings in legacy modules pulled in by
-      # import traversal, so the gate never reports its own 17 files clean.
+      # `[tool.mypy]` sets `follow_imports = "silent"` so the declared contract
+      # set stays under `strict` while letting follow-up imports resolve types
+      # without reporting on modules this gate never claimed to qualify. Without
+      # it the same run reports thousands of `strict` findings in legacy modules
+      # pulled in by import traversal, so the gate never reports its own 16
+      # files clean.
       - name: Type-check kernel contracts
-        run: python -m mypy --follow-imports=silent
+        run: python -m mypy
 
       # Preserve the kernel gate above, including its import traversal. This
       # additive boundary checks the adapters strictly and analyzes legacy
@@ -567,19 +626,17 @@ jobs:
           npm ci --ignore-scripts
           npm ci --ignore-scripts --prefix "${{ steps.legacy-dashboard.outputs.dir }}"
 
-      - name: Check the CSS custom-property classifier contract
-        run: node scripts/check-css-custom-properties.test.mjs
-
-      - name: Reject undefined CSS custom properties
-        run: node scripts/check-css-custom-properties.mjs dashboard
-
       # The coverage merger consumes the unit report from shard 1 only.
       - name: Check Dashboard startup ownership and measure unit coverage once
         if: matrix.shard == 1
         env:
           LOOPX_DASHBOARD_DIR: ${{ steps.legacy-dashboard.outputs.dir }}
         run: |
-          node --test examples/personal-workspace-browser/server-startup.test.mjs
+          node scripts/check-css-custom-properties.test.mjs
+          node scripts/check-css-custom-properties.mjs dashboard
+          node --test examples/personal-workspace-browser/server-startup.test.mjs \
+            examples/personal-workspace-browser/shard.test.mjs \
+            examples/personal-workspace-browser/goal-workspace-m2.test.mjs
           npm run test:dashboard:coverage
 
       - name: Measure Dashboard browser interactions
@@ -588,9 +645,8 @@ jobs:
           LOOPX_DASHBOARD_COVERAGE: "1"
           LOOPX_PLAYWRIGHT_PACKAGE: ${{ github.workspace }}/${{ steps.legacy-dashboard.outputs.dir }}/node_modules/playwright
         run: |
-          node --test examples/personal-workspace-browser/shard.test.mjs examples/personal-workspace-browser/goal-workspace-m2.test.mjs
           cd "${{ steps.legacy-dashboard.outputs.dir }}"
-          npx playwright install --with-deps chromium --only-shell
+          ./node_modules/.bin/playwright install --with-deps chromium --only-shell
           node "${{ github.workspace }}/examples/personal-workspace-browser-smoke.mjs"
           cp "${{ github.workspace }}/output/playwright/personal-workspace/acceptance-results.json" "${{ github.workspace }}/coverage/dashboard/acceptance-results.json"
 
@@ -641,8 +697,11 @@ jobs:
 
   checks:
     # Preserve the required check name while exposing independent failure lanes.
-    # Cancelled main pushes must not retain runner-backed aggregate work.
-    if: always() && needs.changes.outputs.core_tests == 'true' && (github.event_name != 'push' || !cancelled())
+    # Stop intermediate aggregates on PR or push cancellation. The PR
+    # merge-gate still rejects any required aggregate that did not succeed.
+    if: >-
+      always() && needs.changes.outputs.core_tests == 'true' &&
+      (!cancelled() || (github.event_name != 'push' && github.event_name != 'pull_request'))
     needs: [changes, kernel-static-checks, kernel-contracts, typescript-coverage, dashboard-acceptance, chat-bundle-browser]
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -797,7 +856,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - name: Record job start time
         run: echo "LOOPX_SHARD_JOB_START_EPOCH=$(date -u +%s)" >> "$GITHUB_ENV"
@@ -922,7 +981,7 @@ jobs:
           -p scripts.ci.pytest_timing
           --ci-stall-after 120
           --ci-diagnostics-file ci-shard-diagnostics.json
-          --splits 6 --group ${{ matrix.shard }}
+          --splits 8 --group ${{ matrix.shard }}
           --splitting-algorithm least_duration
           --durations-path .test_durations --ci-durations-out .test_durations.shard
           --durations=25 --durations-min=1
@@ -1008,7 +1067,9 @@ jobs:
 
   pytest:
     # Keep the required check name; a skipped/failed shard must not turn it green.
-    if: always() && needs.changes.outputs.python_tests == 'true' && (github.event_name != 'push' || !cancelled())
+    if: >-
+      always() && needs.changes.outputs.python_tests == 'true' &&
+      (!cancelled() || (github.event_name != 'push' && github.event_name != 'pull_request'))
     needs: [changes, checks, test-shard]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1033,7 +1094,7 @@ jobs:
       - name: Combine complete coverage and enforce the existing floor
         run: |
           shards=()
-          for shard in 1 2 3 4 5 6; do
+          for shard in 1 2 3 4 5 6 7 8; do
             path="coverage-shards/python-coverage-${shard}/.coverage"
             test -s "$path"
             shards+=("$path")
@@ -1145,7 +1206,9 @@ jobs:
 
   stage2c-correctness-e2e:
     # Preserve the public check name and reject failed, cancelled or skipped lanes.
-    if: always() && needs.changes.outputs.stage2c_tests == 'true' && (github.event_name != 'push' || !cancelled())
+    if: >-
+      always() && needs.changes.outputs.stage2c_tests == 'true' &&
+      (!cancelled() || (github.event_name != 'push' && github.event_name != 'pull_request'))
     needs: [changes, stage2c-suite]
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -1573,8 +1636,9 @@ jobs:
     permissions:
       contents: read
       actions: read
-    # Open PRs always receive an outcome; closed PRs only cancel their old lane.
-    if: always() && github.event_name != 'pull_request_target' && (github.event_name != 'pull_request' || github.event.action != 'closed') && (github.event_name != 'push' || !cancelled())
+    # Open current PRs always receive an outcome; closed or superseded PRs skip
+    # qualification rather than running against obsolete heads.
+    if: always() && github.event_name != 'pull_request_target' && (github.event_name != 'pull_request' || (github.event.action != 'closed' && needs.changes.outputs.pr_active != 'false')) && (github.event_name != 'push' || !cancelled())
     needs: [changes, checks, pytest, node-minimum-compatibility, stage2c-correctness-e2e, windows-powershell, presentation]
     runs-on: ubuntu-latest
     timeout-minutes: 3

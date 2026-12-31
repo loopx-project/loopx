@@ -11,8 +11,6 @@ from ...hosts.errors import CodexChatAgentError, UNSUPPORTED_MODEL_ERROR_CODE
 from .session_recovery import build_host_recovery_record, native_session_digest, require_host_recovery_kind
 
 
-QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS = 600
-QUOTA_EXHAUSTED_MAX_COOLDOWN_SECONDS = 18000
 _QUOTA_RESET_DURATION_RE = re.compile(
     r"(?:resets?\s+(?:in|after)|retry[\s-]+after:?|try\s+again\s+in)\s+"
     r"(?=\d)(?:(?P<h>\d{1,3})h\s*)?(?:(?P<m>\d{1,3})m\s*)?(?:(?P<s>\d{1,5})s)?\b",
@@ -20,13 +18,8 @@ _QUOTA_RESET_DURATION_RE = re.compile(
 )
 
 
-def extract_quota_reset_seconds(
-    text: str | None,
-    *,
-    min_seconds: int = QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS,
-    max_seconds: int = QUOTA_EXHAUSTED_MAX_COOLDOWN_SECONDS,
-) -> int | None:
-    """Extract a clamped numeric quota reset duration without leaking provider prose."""
+def extract_quota_reset_seconds(text: str | None) -> int | None:
+    """Transport the numeric hint. quotaCooldownSeconds alone sets the wait."""
     if not text:
         return None
     match = _QUOTA_RESET_DURATION_RE.search(text)
@@ -39,9 +32,7 @@ def extract_quota_reset_seconds(
         + int(match.group("m") or 0) * 60
         + int(match.group("s") or 0)
     )
-    if parsed <= 0:
-        return None
-    return max(min_seconds, min(max_seconds, parsed))
+    return parsed or None
 
 
 PRE_DISPATCH_RE_RAISED_LAUNCH_CODES = frozenset(
@@ -103,6 +94,7 @@ class BuiltInHostError(RuntimeError):
         failure_kind: str = "unknown",
         recovery_kind: str | None = None,
         native_session_id: str | None = None,
+        quota_reset_seconds: int | None = None,
     ) -> None:
         if native_session_id is not None and recovery_kind is None:
             recovery_kind = "resume_session"
@@ -114,6 +106,11 @@ class BuiltInHostError(RuntimeError):
         self.failure_kind = failure_kind
         self.recovery_kind = recovery_kind
         self.native_session_sha256 = native_session_digest(native_session_id) if native_session_id is not None else None
+        self.quota_reset_seconds = (
+            quota_reset_seconds
+            if isinstance(quota_reset_seconds, int) and not isinstance(quota_reset_seconds, bool) and quota_reset_seconds > 0
+            else None
+        )
 
 
 def bind_recovery_native_session(request: Mapping[str, Any], session_id: str | None) -> Mapping[str, Any]:
@@ -302,10 +299,40 @@ def project_host_failure(journal: Mapping[str, Any]) -> dict[str, Any]:
     )
 
 
+def turn_host_error_code(exc: Exception) -> str | None:
+    """Translate the Chat transport code once for both selector and worker."""
+    code = getattr(exc, "error_code", None)
+    if not isinstance(code, str) or not code:
+        return None
+    if isinstance(exc, CodexChatAgentError) and code == "usage_limit_exceeded":
+        return "quota_exhausted"
+    return code
+
+
+def quota_reset_fields(exc: Exception, code: object) -> dict[str, int]:
+    if code != "quota_exhausted":
+        return {}
+    direct = getattr(exc, "quota_reset_seconds", None)
+    if isinstance(direct, int) and not isinstance(direct, bool) and direct > 0:
+        return {"quota_reset_seconds": direct}
+    seconds = extract_quota_reset_seconds(str(exc))
+    if seconds is None and exc.__cause__ is not None:
+        seconds = extract_quota_reset_seconds(str(exc.__cause__))
+    return {"quota_reset_seconds": seconds} if seconds is not None else {}
+
+
+def failure_quota_reset_seconds(loopx_failure: Mapping[str, Any], *, reason: object = None, failure_kind: object = None) -> int | None:
+    if failure_kind != "quota_exhausted":
+        return None
+    raw = loopx_failure.get("quota_reset_seconds")
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    return extract_quota_reset_seconds(reason if isinstance(reason, str) else None)
+
+
 def host_runner_exception_observation(exc: Exception) -> dict[str, Any]:
     """Project a runner failure without copying provider messages or unlisted codes."""
-    raw_code = getattr(exc, "error_code", None)
-    normalized_code = raw_code.strip().lower() if isinstance(raw_code, str) else ""
+    normalized_code = (turn_host_error_code(exc) or "").strip().lower()
     safe_code = normalized_code if normalized_code in _KNOWN_CHAT_ERROR_CODES else None
     exc_name = type(exc).__name__
     observation = {
@@ -314,14 +341,10 @@ def host_runner_exception_observation(exc: Exception) -> dict[str, Any]:
         "returncode": None,
         "failure_kind": _host_runner_failure_kind(exc, safe_code),
     }
-    if isinstance(exc, CodexChatAgentError) and safe_code is not None:
-        observation["error_code"] = safe_code
-    if isinstance(exc, CodexChatAgentError) and observation["failure_kind"] == "quota_exhausted":
-        reset_seconds = extract_quota_reset_seconds(str(exc))
-        if reset_seconds is None and exc.__cause__ is not None:
-            reset_seconds = extract_quota_reset_seconds(str(exc.__cause__))
-        if reset_seconds is not None:
-            observation["quota_reset_seconds"] = reset_seconds
+    if isinstance(exc, CodexChatAgentError):
+        if safe_code is not None:
+            observation["error_code"] = safe_code
+        observation.update(quota_reset_fields(exc, observation["failure_kind"]))
     return observation
 
 

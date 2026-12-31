@@ -83,7 +83,13 @@ function terminalDecision() {
 }
 
 
-function harness(initialDecision, { lockStore = memoryLockStore(), store = memoryBindingStore(), resumeResult = null, beforeHostStop = async () => {} } = {}) {
+function harness(initialDecision, {
+  lockStore = memoryLockStore(),
+  store = memoryBindingStore(),
+  resumeResult = null,
+  beforeHostStop = async () => {},
+  execFileImpl = null,
+} = {}) {
   const calls = { chat: 0, event: 0, complete: 0, dispose: 0, quota: 0, resume: 0, pause: 0 }
   const scheduled = []
   let decision = initialDecision
@@ -163,11 +169,17 @@ function harness(initialDecision, { lockStore = memoryLockStore(), store = memor
     tool: fakeTool,
     bindingStore: store,
     lockStore,
-    quotaProbe: async () => {
-      calls.quota += 1
-      if (decision instanceof Error) throw decision
-      return decision
-    },
+    quotaProbe: execFileImpl
+      ? async (binding, options) => {
+          calls.quota += 1
+          const { probeLoopxQuota } = await import("../loopx/hosts/opencode/goal-bridge-runtime.mjs")
+          return probeLoopxQuota(binding, { ...options, execFileImpl })
+        }
+      : async () => {
+          calls.quota += 1
+          if (decision instanceof Error) throw decision
+          return typeof decision === "function" ? decision(calls.quota) : decision
+        },
     setTimer: (callback, delay) => {
       const timer = { callback, cleared: false, delay, unref() {} }
       scheduled.push(timer)
@@ -231,6 +243,22 @@ test("gates active and quiet idle turns through LoopX quota", async () => {
   await hooks.event({ event: { type: "session.idle", properties: { sessionID: "session-idle" } } })
   assert.equal(fixture.calls.event, 1)
   assert.equal(fixture.scheduled.at(-1).delay, 180_000)
+
+  // A due recheck shortens the next wait without authorizing a turn.
+  fixture.setDecision({
+    should_run: false,
+    scheduler_hint: {
+      reset_policy: { reset_token: "wait-1" },
+      cold_path_detail: {
+        local_scheduler: { example_progression_minutes: [3, 6, 12], recheck_after_seconds: 150 },
+        frontier_recheck: { frontier_recheck_after_seconds: 90 },
+      },
+    },
+  })
+  await fixture.scheduled.at(-1).callback()
+  assert.equal(fixture.scheduled.at(-1).delay, 90_000)
+  assert.equal((await fixture.store.read("session-idle")).unchangedPolls, 2)
+  assert.equal(fixture.calls.event, 1)
 })
 
 
@@ -594,6 +622,94 @@ test("validated closure stops timers and subsequent idle events cannot restart i
 })
 
 
+function quietDecision(token = "idle") {
+  return {
+    ok: true,
+    should_run: false,
+    scheduler_hint: {
+      action: "backoff_until_state_change",
+      reset_policy: { reset_token: token },
+      cold_path_detail: { local_scheduler: { example_progression_minutes: [30, 60, 120] } },
+      unchanged_poll: {
+        limits: { local_scheduler: 3 },
+        after_limits: { local_scheduler: "stop_tick_loop" },
+        final_quota_replan_check_enabled: true,
+        final_quota_replan_check_action: "rerun_quota_should_run_once",
+      },
+    },
+  }
+}
+
+
+test("idle limit probes once more and dispatches only on fresh admission", async () => {
+  const quiet = quietDecision()
+  const run = { ok: true, should_run: true, scheduler_hint: { action: "run_now" } }
+  for (const final of [quiet, run, quietDecision("changed")]) {
+    const fixture = harness(count => count <= 3 ? quiet : final)
+    const hooks = await fixture.plugin({ directory: "/workspace", client: {} })
+    const sessionID = "idle-limit"
+    await hooks.tool.loopx_goal_activate.execute({ goalId: "g", objective: "Task" }, { sessionID })
+    await hooks.event({ event: { type: "session.idle", properties: { sessionID } } })
+    for (const minutes of [30, 60]) {
+      assert.equal(fixture.scheduled.at(-1).delay, minutes * 60_000)
+      await fixture.scheduled.at(-1).callback()
+    }
+    assert.equal(fixture.calls.quota, 4)
+    assert.equal(fixture.calls.event, final === run ? 1 : 0)
+    assert.equal(fixture.calls.pause, final === quiet ? 1 : 0)
+    const binding = await fixture.store.read(sessionID)
+    if (final.scheduler_hint.reset_policy?.reset_token === "changed") {
+      assert.equal(binding.unchangedPolls, 1)
+      assert.equal(binding.schedulerToken, "changed")
+      assert.equal(fixture.scheduled.at(-1).delay, 30 * 60_000)
+    }
+  }
+})
+
+
+test("a pause during the final check wins over a grant or retry", async () => {
+  for (const fail of [false, true]) {
+    const sessionID = "pause-final"
+    const fixture = harness(async count => {
+      if (count < 4) return quietDecision()
+      const binding = await fixture.store.read(sessionID)
+      await fixture.store.write(sessionID, { ...binding, autoResume: false })
+      if (fail) throw new Error("probe lost")
+      return { should_run: true, scheduler_hint: { action: "run_now" } }
+    })
+    const hooks = await fixture.plugin({ directory: "/workspace", client: {} })
+    await hooks.tool.loopx_goal_activate.execute({ goalId: "g", objective: "Task" }, { sessionID })
+    await hooks.event({ event: { type: "session.idle", properties: { sessionID } } })
+    await fixture.scheduled.at(-1).callback()
+    await fixture.scheduled.at(-1).callback()
+    assert.equal(fixture.calls.quota, 4)
+    assert.equal(fixture.calls.event, 0)
+    assert.equal(fixture.scheduled.length, 2)
+    assert.equal((await fixture.store.read(sessionID)).autoResume, false)
+  }
+})
+
+
+test("repeated final probe failures keep their backoff until a successful check", async () => {
+  const fixture = harness(count => {
+    if (count === 4 || count === 6) throw new Error("unavailable")
+    return quietDecision()
+  })
+  const hooks = await fixture.plugin({ directory: "/workspace", client: {} })
+  const sessionID = "retry-limit"
+  await hooks.tool.loopx_goal_activate.execute({ goalId: "g", objective: "Task" }, { sessionID })
+  await hooks.event({ event: { type: "session.idle", properties: { sessionID } } })
+  for (const minutes of [30, 60, 3, 6]) {
+    assert.equal(fixture.scheduled.at(-1).delay, minutes * 60_000)
+    await fixture.scheduled.at(-1).callback()
+  }
+  assert.equal(fixture.calls.quota, 8)
+  assert.equal(fixture.calls.event, 0)
+  assert.equal(fixture.calls.pause, 1)
+  assert.equal((await fixture.store.read(sessionID)).probeRetryCount, 0)
+})
+
+
 test("pauses the OpenCode goal visibly when the unchanged-poll limit stops the timer", async () => {
   const fixture = harness({
     should_run: false,
@@ -713,6 +829,7 @@ test("probeLoopxQuota reads a denied decision that exits non-zero", async () => 
   })
   const execFileImpl = async () => {
     const error = new Error("Command failed: loopx ...")
+    error.code = 1
     error.stdout = denied
     throw error
   }
@@ -729,6 +846,7 @@ test("probeLoopxQuota fails closed when a non-zero exit carries no payload", asy
   const { probeLoopxQuota } = await import("../loopx/hosts/opencode/goal-bridge-runtime.mjs")
   const execFileImpl = async () => {
     const error = new Error("Command failed: loopx ...")
+    error.code = 1
     error.stdout = ""
     throw error
   }
@@ -740,6 +858,89 @@ test("probeLoopxQuota fails closed when a non-zero exit carries no payload", asy
     /Command failed/,
   )
 })
+
+
+test("quota probe accepts normal output and rejects interrupted or contradictory exits", async () => {
+  const { probeLoopxQuota } = await import("../loopx/hosts/opencode/goal-bridge-runtime.mjs")
+  const grant = JSON.stringify({ ok: true, should_run: true, scheduler_hint: { action: "run_now" } })
+  const normal = await probeLoopxQuota(
+    { goalId: "goal-normal", directory: "/workspace" },
+    { directory: "/workspace", execFileImpl: async () => ({ stdout: grant }) },
+  )
+  assert.equal(normal.should_run, true)
+
+  for (const [label, errorShape] of [
+    ["signal", { code: null, signal: "SIGTERM", killed: false }],
+    ["timeout", { code: null, signal: "SIGTERM", killed: true }],
+    ["max-buffer", { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER", killed: true }],
+    ["exit-2", { code: 2 }],
+    ["exit-1-with-grant", { code: 1 }],
+  ]) {
+    await assert.rejects(
+      probeLoopxQuota(
+        { goalId: `goal-${label}`, directory: "/workspace" },
+        {
+          directory: "/workspace",
+          execFileImpl: async () => {
+            const error = new Error(`probe ${label}`)
+            error.stdout = grant
+            Object.assign(error, errorShape)
+            throw error
+          },
+        },
+      ),
+      new RegExp(`probe ${label}`),
+    )
+  }
+})
+
+
+test("an interrupted final grant backs off while a normal final grant dispatches once", async () => {
+  const quiet = quietDecision()
+  const run = { ok: true, should_run: true, scheduler_hint: { action: "run_now" } }
+  for (const interrupted of [true, false]) {
+    let probes = 0
+    const fixture = harness(null, {
+      execFileImpl: async () => {
+        probes += 1
+        if (probes <= 3) return { stdout: JSON.stringify(quiet) }
+        if (probes === 4 && !interrupted) return { stdout: JSON.stringify(run) }
+        if (probes === 4) {
+          const error = new Error("probe terminated after writing a grant")
+          error.code = null
+          error.signal = "SIGTERM"
+          error.killed = true
+          error.stdout = JSON.stringify(run)
+          throw error
+        }
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            should_run: false,
+            scheduler_hint: { action: "stop_until_explicit_resume" },
+          }),
+        }
+      },
+    })
+    const hooks = await fixture.plugin({ directory: "/workspace", client: {} })
+    const sessionID = interrupted ? "final-grant-interrupted" : "final-grant-normal"
+    await hooks.tool.loopx_goal_activate.execute({ goalId: "g", objective: "Task" }, { sessionID })
+    await hooks.event({ event: { type: "session.idle", properties: { sessionID } } })
+    for (let index = 0; index < 2; index += 1) {
+      await fixture.scheduled.at(-1).callback()
+    }
+    assert.equal(fixture.calls.quota, 4)
+    if (interrupted) {
+      assert.equal(fixture.calls.event, 0)
+      assert.equal(fixture.scheduled.at(-1).delay, 3 * 60_000)
+      const binding = await fixture.store.read(sessionID)
+      assert.equal(binding.probeRetryCount, 1)
+    } else {
+      assert.equal(fixture.calls.event, 1)
+    }
+  }
+})
+
 
 test("ordinary user input cannot resume a host before Core admission", async () => {
   const fixture = harness({ should_run: false, scheduler_hint: { action: "stop_until_explicit_resume" } })

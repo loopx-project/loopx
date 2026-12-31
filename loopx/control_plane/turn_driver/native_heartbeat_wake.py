@@ -10,14 +10,15 @@ import uuid
 
 
 _WAKE_WRITER_VERSIONS = ("0.162.0-alpha.2", "0.171.0-alpha.13.2")
+_TURN_END_EVENTS = ("task_complete", "task_completed", "turn_aborted")
 _WAKE_PROOF_BYTES = 128 * 1024
 _MAX_WAKE_OBSERVATION_BYTES = 128 * 1024
 
 
-def observed_root_turn_workdir(
-    stream: BinaryIO, records_start: int, end: int, event: Mapping[str, object],
+def observed_wake_turn(
+    stream: BinaryIO, records_start: int, end: int, event: Mapping[str, object], *, moved: bool,
 ) -> bool:
-    """Prove a moved workspace for this wake from Codex's root Turn records."""
+    """Reject late hooks and require root Turn evidence for a workspace move."""
     from .codex_context_history import _mapping_field, _records
 
     turn, workdir = event.get("turn_id"), event.get("cwd")
@@ -30,21 +31,23 @@ def observed_root_turn_workdir(
             if not stream.readline(end - start).endswith(b"\n"):
                 return False
             start = stream.tell()
-    root_started = matching_workdir = False
+    # With the original cwd, older transcripts need not contain a Turn start.
+    # An explicit boundary in the window still rules out a late hook.
+    turn_open = matching_workdir = not moved
     for _, record in _records(stream, start, end):
         kind = record.get("type")
         payload = _mapping_field(record, "payload")
         if kind == "event_msg" and payload.get("type") == "task_started":
-            root_started = payload.get("turn_id") == payload.get("root_turn_id") == turn
-            matching_workdir = False
-        elif kind == "event_msg" and payload.get("type") in ("task_complete", "turn_aborted"):
-            root_started = matching_workdir = False
-        elif root_started and kind == "turn_context":
+            turn_open = payload.get("turn_id") == turn and (not moved or payload.get("root_turn_id") == turn)
+            matching_workdir = not moved
+        elif kind == "event_msg" and payload.get("type") in _TURN_END_EVENTS:
+            turn_open = False
+        elif moved and turn_open and kind == "turn_context":
             if (payload.get("turn_id") != turn or payload.get("root_turn_id") != turn
                     or payload.get("cwd") != workdir or payload.get("model") != event.get("model")):
                 return False
             matching_workdir = True
-    return root_started and matching_workdir
+    return turn_open and matching_workdir
 
 
 def wake_output_anchor(
@@ -92,7 +95,8 @@ def _presented(state: dict[str, Any], anchor: dict[str, Any]) -> bool:
             payload = record.get("payload")
             if not isinstance(payload, dict):
                 return False
-            if record.get("type") == "event_msg" and payload.get("type") == "task_started":
+            # A late tool result can follow the end of this Turn before the next starts.
+            if record.get("type") == "event_msg" and payload.get("type") in ("task_started", *_TURN_END_EVENTS):
                 break
             if record.get("type") != "response_item" or payload.get("type") not in (
                 "function_call_output", "custom_tool_call_output",

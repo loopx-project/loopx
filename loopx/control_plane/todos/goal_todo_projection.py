@@ -276,8 +276,7 @@ def project_todo_read(params: dict[str, Any]) -> dict[str, Any]:
                     "path": str(source), "byte_count": len(encoded), "sha256": hashlib.sha256(encoded).hexdigest()}}
             consumed = 0
             while True:
-                result = effect_runtime_result("todo.read", request, large_local_snapshot=True,
-                    timeout=15.0 if params.get("kind") in {"query", "canonical_fields", "historical_fields"} else 10.0)
+                result = effect_runtime_result("todo.read", request, large_local_snapshot=True)
                 if not isinstance(result, dict) or result.get("schema_version") != "todo_read_result_v0":
                     raise ValueError("invalid typed Todo read result")
                 piece = result.get("result_piece")

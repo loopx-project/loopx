@@ -4,19 +4,39 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping
+import re
+from subprocess import TimeoutExpired
+from typing import TYPE_CHECKING, Any, Callable, Mapping, NoReturn
 
 from ...control_plane.effect_runtime import effect_runtime_result
 from .github_pr_evidence import (
     inspect_github_pull_request,
     is_steward_repository_authorized,
     parse_github_pr_target,
-    repository_slugs_for_goals,
+    steward_repositories,
 )
 
 
-def _normal_merge_ready(live: Mapping[str, Any]) -> bool:
-    return (
+if TYPE_CHECKING:
+    from ...chat.actions import ProtectedActionGate
+
+_GIT_OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+def _project_route_hold(repository: str, number: int, base: object) -> str | None:
+    # The generic gh adapter cannot attest this project's independent approval,
+    # signed history and readiness checks, even with admin bypass disabled.
+    if repository.casefold() == "loopx-project/loopx" and base == "main":
+        return (f"{repository}#{number} → main 仅允许项目专用常规合并流程。"
+                "请由获授权的维护者用 scripts/merge-reviewed-pr.mjs 核验当前提交、独立批准和就绪状态。"
+                "管家未执行合并，依赖合并的升级仍待核验。")
+    return None
+
+
+def _merge_ready(live: Mapping[str, Any], *, admin_bypass: bool) -> bool:
+    if live.get("reapproval_required") or live.get("reviewDecision") in {"CHANGES_REQUESTED", "DISMISSED"}:
+        return False
+    return admin_bypass or (
         live.get("mergeStateStatus") in {"CLEAN", "HAS_HOOKS"}
         and not live.get("bypassed_gates")
     )
@@ -30,9 +50,11 @@ def pr_merge_preview(
     pr_number = int(normalized["pr_number"])
     live = inspect_github_pull_request(repository, pr_number, runner=runner)
     if live is None:
-        raise ValueError("GitHub PR details are unavailable")
+        raise ValueError(f"无法核验 {repository}#{pr_number}，请检查仓库、PR 编号和 GitHub 连接。")
     if live.get("state") != "OPEN":
         raise ValueError(f"PR #{pr_number} is not open ({live.get('state')})")
+    if hold := _project_route_hold(repository, pr_number, live.get("baseRefName")):
+        raise ValueError(hold)
     if live.get("isDraft") is True:
         raise ValueError(f"PR #{pr_number} is still a Draft")
     if live.get("mergeable") == "CONFLICTING":
@@ -56,11 +78,13 @@ def pr_merge_preview(
     )
     if best_review is None:
         raise ValueError(f"PR #{pr_number} has no identifiable exact-head APPROVE review")
-    if not admin_bypass and not _normal_merge_ready(live):
+    if not _merge_ready(live, admin_bypass=admin_bypass):
+        if live.get("reapproval_required") or admin_bypass:
+            raise ValueError(f"PR #{pr_number} requires fresh exact-head approval")
         raise ValueError(f"PR #{pr_number} is not ready for a normal merge")
     head_oid = str(live.get("headRefOid") or "").strip()
     base_ref = str(live.get("baseRefName") or "").strip()
-    if not head_oid or not base_ref:
+    if not _GIT_OID.fullmatch(head_oid) or not base_ref:
         raise ValueError(f"PR #{pr_number} is missing head commit or base branch")
     pr_url = str(live.get("url") or f"https://github.com/{repository}/pull/{pr_number}")
     bypassed_gates = list(live.get("bypassed_gates") or []) if admin_bypass else []
@@ -108,7 +132,7 @@ def apply_pr_merge(
     parameters: dict[str, Any],
     *,
     digest_fn: Callable[[Any], str],
-    gate_cls: type[Exception],
+    gate_cls: type[ProtectedActionGate],
     runner: Any,
 ) -> dict[str, Any]:
     """Execute or recover an exact-head GitHub PR merge with post-merge verification."""
@@ -117,23 +141,22 @@ def apply_pr_merge(
     method = str(parameters.get("merge_method") or "squash")
     admin_bypass = bool(parameters.get("admin_bypass"))
     steps = ((proposal.get("checkpoint") or {}).get("steps") or {})
-    live = inspect_github_pull_request(repository, pr_number, runner=runner)
-    if live is None:
-        gate = {
-            "kind": "github_pr_unavailable",
-            "summary": f"Could not inspect {repository}#{pr_number} before merge.",
-            "next_action": "Verify gh CLI connectivity and retry confirmation.",
-        }
+
+    def block(kind: str, summary: str, next_action: str) -> NoReturn:
+        gate = {"kind": kind, "summary": summary, "next_action": next_action}
         service.store.mark_gated(proposal_id, gate=gate)
         raise gate_cls("pr.merge", gate=gate)
 
-    def commit_receipt(after: Mapping[str, Any], *, outcome: str) -> dict[str, Any]:
-        merge_commit_oid = str(after.get("merge_commit_oid") or "").strip()
-        bypassed = [
-            str(item)
-            for item in (parameters.get("bypassed_gates") or live.get("bypassed_gates") or [])
-            if item
-        ]
+    def commit_receipt(after: Mapping[str, Any] | None, *, outcome: str) -> dict[str, Any]:
+        merge_commit_oid = str((after or {}).get("merge_commit_oid") or "").strip()
+        if (not after or after.get("state") != "MERGED"
+                or not _GIT_OID.fullmatch(merge_commit_oid)
+                or after.get("headRefOid") != parameters.get("head_oid")
+                or after.get("baseRefName") != parameters.get("base_ref")):
+            block("merge_verification_pending",
+                  f"{repository}#{pr_number} 尚未核实原提交和目标分支的合入结果，依赖操作仍待处理。",
+                  "核对 GitHub 合入提交后重试确认，原预览只会重新读取结果。")
+        bypassed = [str(item) for item in parameters.get("bypassed_gates") or [] if item]
         receipt = {
             "receipt_id": digest_fn({
                 "proposal_id": proposal_id,
@@ -164,16 +187,16 @@ def apply_pr_merge(
         )
         return {"proposal": stored, "turn": None}
 
-    if live.get("state") == "MERGED" and "merge_attempted" in steps:
-        if not str(live.get("merge_commit_oid") or "").strip():
-            gate = {
-                "kind": "merge_verification_pending",
-                "summary": f"PR #{pr_number} shows merged without a readable merge commit OID yet.",
-                "next_action": "Retry confirmation once GitHub reports the merge commit OID.",
-            }
-            service.store.mark_gated(proposal_id, gate=gate)
-            raise gate_cls("pr.merge", gate=gate)
+    live = inspect_github_pull_request(repository, pr_number, runner=runner)
+    if "merge_attempted" in steps:
+        # The process may have stopped after dispatch but before readback.
+        # Even an OPEN observation does not make a second dispatch safe.
         return commit_receipt(live, outcome="pr_merged_recovered")
+    if not live:
+        block("github_pr_unavailable", f"无法核验 {repository}#{pr_number}，未执行合并。",
+              "请检查仓库、PR 编号及 GitHub 连接后重试确认。")
+    if hold := _project_route_hold(repository, pr_number, live.get("baseRefName")):
+        block("protected_action", hold, "请停用这份通用预览。")
 
     review_summary = live.get("review_summary") or {}
     exact_ids = {r.get("id") for r in (review_summary.get("exact_head_reviews") or []) if r.get("id")}
@@ -182,7 +205,7 @@ def apply_pr_merge(
         live.get("state") == "OPEN"
         and live.get("isDraft") is not True
         and live.get("mergeable") == "MERGEABLE"
-        and (admin_bypass or _normal_merge_ready(live))
+        and _merge_ready(live, admin_bypass=admin_bypass)
         and live.get("headRefOid") == parameters.get("head_oid")
         and live.get("baseRefName") == parameters.get("base_ref")
         and not review_summary.get("has_review_conflict")
@@ -221,26 +244,14 @@ def apply_pr_merge(
     ]
     if admin_bypass:
         cmd.append("--admin")
-    completed = runner(cmd, capture_output=True, text=True, check=False, timeout=30)
+    try:
+        completed = runner(cmd, capture_output=True, text=True, check=False, timeout=30)
+    except (OSError, TimeoutExpired):
+        return commit_receipt(None, outcome="pr_merged")
     if completed.returncode != 0:
-        detail = " ".join((completed.stderr or completed.stdout or "").split())[:240]
-        gate = {
-            "kind": "github_merge_failed",
-            "summary": f"GitHub PR merge failed: {detail or 'gh pr merge returned non-zero status'}",
-            "next_action": "Verify repository admin permissions and PR head status before preparing a new preview.",
-        }
-        service.store.mark_gated(proposal_id, gate=gate)
-        raise gate_cls("pr.merge", gate=gate)
-
+        block("github_merge_failed", f"GitHub 未确认 {repository}#{pr_number} 合并成功。",
+              "先核对远端状态，确认未合入后再生成新预览。")
     after = inspect_github_pull_request(repository, pr_number, runner=runner)
-    if not after or after.get("state") != "MERGED" or not str(after.get("merge_commit_oid") or "").strip():
-        gate = {
-            "kind": "merge_verification_pending",
-            "summary": f"gh pr merge exited 0 for {repository}#{pr_number}, but merged commit readback is not confirmed yet.",
-            "next_action": "Retry confirmation once GitHub reflects the merged commit.",
-        }
-        service.store.mark_gated(proposal_id, gate=gate)
-        raise gate_cls("pr.merge", gate=gate)
     return commit_receipt(after, outcome="pr_merged")
 
 
@@ -270,6 +281,7 @@ def preview_reply_block(
     conversations: Any,
     *,
     request_ref: str,
+    reply_view: Mapping[str, Any] | None,
     context: Mapping[str, Any],
     audience: Mapping[str, Any],
     created: str,
@@ -278,17 +290,13 @@ def preview_reply_block(
 ) -> str:
     """Create and format a `pr.merge` confirmation preview for the owner private chat."""
     runtime_root = getattr(conversations.controller, "coordination_runtime_root", None)
-    goal_ids = [str(gid) for gid in (context.get("goal_ids") or []) if gid]
-    authorized_repos = repository_slugs_for_goals(
-        conversations.actions.registry_path, goal_ids, runtime_root=runtime_root
+    authorized_repos = steward_repositories(
+        conversations.actions.registry_path, context, runtime_root=runtime_root
     )
-    default_repo = next(iter(authorized_repos)) if len(authorized_repos) == 1 else None
+    default_repo = next(iter(authorized_repos.values())) if len(authorized_repos) == 1 else None
     try:
         repository, pr_number = parse_github_pr_target(
-            protected.get("target"), default_repository=default_repo
-        )
-        repo_ok = is_steward_repository_authorized(
-            conversations.actions.registry_path, context, repository, runtime_root=runtime_root
+            protected.get("target"), default_repository=default_repo, reply=reply_view,
         )
         request = {
             "action_kind": "pr.merge",
@@ -307,7 +315,7 @@ def preview_reply_block(
             "proposal": {**request, "created_at": created},
             "now": datetime.now(timezone.utc).isoformat(),
             "operation": "preview",
-            "repository_authorized": repo_ok,
+            "repository_authorized": repository.casefold() in authorized_repos,
         })
         proposal = conversations.actions.preview(request)
     except (ValueError, KeyError, RuntimeError) as exc:
@@ -339,7 +347,7 @@ def run_steward_pr_merge_command(
     context: Mapping[str, Any],
     proposal: dict[str, Any],
     write_json: Callable[[Path, Any], None],
-    gate_cls: type[Exception],
+    gate_cls: type[ProtectedActionGate],
 ) -> None:
     """Execute `/confirm` or `/cancel` for a `pr.merge` preview and format private-chat report."""
     argument = str(row["command_argument"]["argument"])
@@ -358,8 +366,12 @@ def run_steward_pr_merge_command(
         row.update(proposal_id=argument, confirmation_recorded=True)
         write_json(path, row)
         if row["command"] == "cancel_commission":
-            conversations.actions.cancel(argument)
-            row["response"] = "已取消受保护合并预览；没有执行 GitHub 合并。"
+            cancelled = conversations.actions.cancel(argument)
+            steps = (cancelled.get("checkpoint") or {}).get("steps") or {}
+            row["response"] = (
+                "已取消后续确认。此前已尝试合并，请核对 GitHub 实际状态，取消预览不能撤销已发出的请求。"
+                if "merge_attempted" in steps else "已取消受保护合并预览；没有执行 GitHub 合并。"
+            )
         else:
             result = conversations.actions.apply(
                 argument, steward_context=context, steward_confirmed_at=row["created_at"]
@@ -384,24 +396,26 @@ def run_steward_pr_merge_command(
             gates = receipt.get("bypassed_gates") or []
             admin_bypass = receipt["admin_bypass_used"]
             mode = "管理员合并（admin bypass）" if admin_bypass else "常规合并"
+            mode_label = "原预览方式" if receipt.get("outcome") == "pr_merged_recovered" else "合并方式"
             gates_text = "、".join(gates) if admin_bypass and gates else "无"
             row.update(
                 merge_receipt=receipt,
                 response=(
                     f"已核实合入 PR：{receipt.get('pr_url')}\n"
                     f"目标分支：{receipt.get('base_ref') or '-'}；合入提交：{resources.get('merge_commit_oid')}\n"
-                    f"合并方式：{mode}\n"
+                    f"{mode_label}：{mode}\n"
                     f"批准评审：{reviewer_label}（{review_ref}）\n"
                     f"记录的绕过门槛：{gates_text}"
                 ),
             )
         row["status"] = "command_completed"
     except gate_cls as exc:
-        summary = exc.gate.get("summary") if hasattr(exc, "gate") else str(exc)
+        gate = getattr(exc, "gate", {})
+        summary = gate.get("summary") or str(exc)
         row.update(
             status="command_completed",
             failure_kind=type(exc).__name__,
-            response=f"受保护操作未完成：{summary or str(exc)}",
+            response=f"受保护操作未完成：{summary} {gate.get('next_action', '')}".strip(),
         )
     except (OSError, ValueError, KeyError, RuntimeError) as exc:
         row.update(

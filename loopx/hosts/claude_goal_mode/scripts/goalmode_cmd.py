@@ -14,8 +14,8 @@ Routing by first token:
   (no args) / on    -> (re)write `.claude/loop.md` for this project's existing
                        goal and show how to drive it with `/loop`.
   status            -> the project's goal detail (objective, state, next, todos).
-  off               -> remove `.claude/loop.md` (native `/loop` then has nothing
-                       to run). Registry/goal are left intact.
+  off               -> disarm the project's LoopX Goal by removing
+                       .claude/loop.md. Claude owns its native timer.
 
 The LoopX registry (`.loopx/registry.json`) is the single source of truth for
 goal_id/agent/scope. The default agent `cc` is registered so the loopx identity
@@ -36,7 +36,7 @@ DEFAULT_AGENT = "cc"
 
 # registry-driven context, shared with the hooks/MCP
 sys.path.insert(0, str(HERE.parent / "hooks"))
-from goal_state import goal_context, find_registry, loop_md_path  # noqa: E402
+from goal_state import find_registry, goal_context, is_armed, loop_md_path  # noqa: E402
 from stdio_utf8 import pin_utf8_stdio  # noqa: E402
 from loopx.control_plane.heartbeat.rules import (  # noqa: E402
     HOST_LOOP_SAFETY_RULE,
@@ -185,7 +185,7 @@ def print_status(ctx):
         if t:
             print(f"   ▸ {t}")
     armed_root = Path(ctx.get("project_root") or Path.cwd())
-    armed = "armed (.claude/loop.md present)" if loop_md_path(armed_root).exists() else "not armed (run /loopx to arm)"
+    armed = "armed (.claude/loop.md present)" if is_armed(armed_root) else "not armed (run /loopx to arm)"
     print(f"loop      : {armed} — drive with native /loop")
 
 
@@ -194,19 +194,15 @@ def main():
     first = args[0] if args else None
     proj = Path.cwd()
 
-    # off: remove the loop protocol; native /loop then has nothing to run.
     if first == "off":
         reg = find_registry(proj)
         target_root = reg.parent.parent if reg is not None else proj
-        lp = loop_md_path(target_root)
-        if not lp.exists():
-            print("goal-mode OFF (no .claude/loop.md here).")
-            return
         try:
-            lp.unlink()
-            print("goal-mode OFF — removed .claude/loop.md. (Press Esc to stop a running /loop.)")
-        except OSError as e:
-            print(f"goal-mode OFF — could not remove {lp} ({e}); remove it manually.")
+            loop_md_path(target_root).unlink(missing_ok=True)
+        except OSError as exc:
+            raise SystemExit(f"Could not turn LoopX Goal mode off. {exc}") from exc
+        print("LoopX Goal mode is OFF. Use /loopx on to re-arm it.")
+        print("Press Esc while a self-paced Claude loop waits. Ask Claude to cancel a fixed-interval job.")
         return
 
     # status: full goal detail.
@@ -226,10 +222,10 @@ def main():
             print("Tell me what to work on and I'll set it up:")
             print("    /loopx <your goal>   e.g.  /loopx 写一个 RTL 模块并跑通仿真")
             return
-        write_loop_md(proj, ctx["goal_id"], ctx.get("agent_id") or DEFAULT_AGENT)
+        write_loop_md(Path(ctx["project_root"]), ctx["goal_id"], ctx.get("agent_id") or DEFAULT_AGENT)
         print(f"goal-mode armed  goal={ctx['goal_id']}  agent={ctx.get('agent_id') or DEFAULT_AGENT}")
         print("Drive it with native /loop:  `/loop` (Claude self-paces)  |  `/loop 10m` (fixed).")
-        print("Stop with Esc; `/loopx off` removes the loop protocol.")
+        print("Use /loopx off to disarm LoopX Goal mode.")
         return
 
     # free-text task -> one-shot setup + write loop.md + first bounded segment.
@@ -273,20 +269,21 @@ def main():
 
     # write the per-iteration protocol; the RUN happens when the user types /loop
     # (this command only SETS UP the goal — it must not do the work itself).
-    write_loop_md(proj, goal_id, DEFAULT_AGENT)
+    armed_root = Path(registry).parent.parent
+    write_loop_md(armed_root, goal_id, DEFAULT_AGENT)
 
     tid = todo_id or "(see should_run output)"
     print("goal set up. loopx is the control plane; Claude Code's native /loop is the runtime.")
     print(f"  goal_id : {goal_id}")
     print(f"  agent   : {DEFAULT_AGENT}")
     print(f"  todo_id : {tid}")
-    print(f"  scope   : {proj}")
+    print(f"  scope   : {armed_root}")
     print(f"  task    : {task}")
     print("  wrote   : .claude/loop.md  (the per-tick protocol)")
     print()
     print("START WORKING — run native `/loop`  (Claude self-paces)  or  `/loop 10m`  (fixed cadence).")
     print("Each /loop tick follows should_run's current contract; complete_task settles only verified, finished work.")
-    print("Stop with Esc or `/loopx off`.")
+    print("Use /loopx off to disarm LoopX Goal mode.")
 
 
 if __name__ == "__main__":

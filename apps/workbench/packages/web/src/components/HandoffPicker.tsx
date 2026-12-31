@@ -109,9 +109,13 @@ export function HandoffPicker({ destinations, reader, ...props }: PickerProps & 
 }) {
   const { selection, change, locked } = props;
   const target = destinations.find(row => row.id === selection.id);
+  const destinationItems = destinations.map(row => ({
+    id: row.id,
+    label: row.inPlace ? t('loopx.switch.inPlaceOption', row.label) : row.label,
+  }));
   return <>
     {(reader || destinations.length > 1) && <Options label={t('loopx.switch.target')} locked={locked}
-      items={[...(reader ? [{ id: reader, label: reader }] : []), ...destinations]}
+      items={[...(reader ? [{ id: reader, label: reader }] : []), ...destinationItems]}
       value={selection.id} placeholder={t('loopx.switch.select')} onChange={id => {
         if (id !== selection.id) change({ id });
       }} />}

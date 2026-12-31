@@ -6,31 +6,67 @@ its exact readback and CLI continuation. It never admits or settles a Turn.
 from __future__ import annotations
 
 import argparse
+import importlib
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ..agent_registry import registered_agent_ids_for_goal
-from ..control_plane.agents.delivery_workspace import qualify_delivery_workspace_isolation
-from ..control_plane.agents.workspace_guard import capture_delivery_workspace
-from ..control_plane.coordination.local_authority import read_canonical_todos_if_promoted
-from ..control_plane.effect_program import SettlementIdentity
-from ..control_plane.goals.state_resolution import resolve_goal_state
-from ..control_plane.quota.settlement import (
-    attach_settlement_progress,
-    read_heartbeat_settlement,
-    receipt_bound_execution_preparation,
-)
-from ..control_plane.quota.settlement_workspace_causality import (
-    resolve_settlement_workspace_requirement,
-    uses_registered_verification_workspace,
-)
-from ..control_plane.todos.contract import normalize_todo_task_repository
-from ..command_invocation import loopx_cli_argv
-from ..install_contract import render_host_cli_command
-from ..history import load_registry
-from ..paths import resolve_runtime_root
+if TYPE_CHECKING:
+    from ..control_plane.effect_program import SettlementIdentity
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "registered_agent_ids_for_goal": ("..agent_registry", "registered_agent_ids_for_goal"),
+    "qualify_delivery_workspace_isolation": (
+        "..control_plane.agents.delivery_workspace",
+        "qualify_delivery_workspace_isolation",
+    ),
+    "capture_delivery_workspace": ("..control_plane.agents.workspace_guard", "capture_delivery_workspace"),
+    "read_canonical_todos_if_promoted": (
+        "..control_plane.coordination.local_authority",
+        "read_canonical_todos_if_promoted",
+    ),
+    "SettlementIdentity": ("..control_plane.effect_program", "SettlementIdentity"),
+    "resolve_goal_state": ("..control_plane.goals.state_resolution", "resolve_goal_state"),
+    "attach_settlement_progress": ("..control_plane.quota.settlement", "attach_settlement_progress"),
+    "read_heartbeat_settlement": ("..control_plane.quota.settlement", "read_heartbeat_settlement"),
+    "receipt_bound_execution_preparation": (
+        "..control_plane.quota.settlement",
+        "receipt_bound_execution_preparation",
+    ),
+    "resolve_settlement_workspace_requirement": (
+        "..control_plane.quota.settlement_workspace_causality",
+        "resolve_settlement_workspace_requirement",
+    ),
+    "uses_registered_verification_workspace": (
+        "..control_plane.quota.settlement_workspace_causality",
+        "uses_registered_verification_workspace",
+    ),
+    "normalize_todo_task_repository": ("..control_plane.todos.contract", "normalize_todo_task_repository"),
+    "loopx_cli_argv": ("..command_invocation", "loopx_cli_argv"),
+    "render_host_cli_command": ("..install_contract", "render_host_cli_command"),
+    "load_registry": ("..history", "load_registry"),
+    "resolve_runtime_root": ("..paths", "resolve_runtime_root"),
+}
+
+
+def _resolve(name: str) -> Any:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    return getattr(importlib.import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 def _resolve_command_path(path: Path, *, strict: bool = False) -> Path:
@@ -56,7 +92,7 @@ def _verified_recovery_delivery_workspace(
         path = Path(workspace).expanduser().resolve(strict=True)
         if not path.is_dir():
             return None
-        registry_goal, resolved_project, _ = resolve_goal_state(
+        registry_goal, resolved_project, _ = _resolve("resolve_goal_state")(
             registry=dict(registry),
             goal_id=identity.goal_id,
             project_override=(
@@ -72,7 +108,7 @@ def _verified_recovery_delivery_workspace(
         )
         task_repository: str | None = None
         if identity.todo_id:
-            canonical = read_canonical_todos_if_promoted(
+            canonical = _resolve("read_canonical_todos_if_promoted")(
                 runtime_root=runtime_root,
                 goal_id=identity.goal_id,
                 include_summary=False,
@@ -90,8 +126,9 @@ def _verified_recovery_delivery_workspace(
                 return None
             raw_task_repo = matched.get("task_repository")
             if isinstance(raw_task_repo, str) and raw_task_repo.strip():
-                task_repository = normalize_todo_task_repository(raw_task_repo)
-        delivery_workspace = capture_delivery_workspace(
+                task_repository = _resolve("normalize_todo_task_repository")(raw_task_repo)
+        capture_ws = _resolve("capture_delivery_workspace")
+        delivery_workspace = capture_ws(
             current_path=path,
             peer_independent_worktree_required=False,
             local_goal_id=(
@@ -114,17 +151,17 @@ def _verified_recovery_delivery_workspace(
             len(
                 {
                     agent
-                    for agent in registered_agent_ids_for_goal(registry_goal)
+                    for agent in _resolve("registered_agent_ids_for_goal")(registry_goal)
                     if agent
                 }
             )
             > 1
         )
-        settlement_workspace_requirement = resolve_settlement_workspace_requirement(
+        settlement_workspace_requirement = _resolve("resolve_settlement_workspace_requirement")(
             workspace_causality,
             settlement_binding_kind=identity.binding_kind.value,
         )
-        registered_verification = uses_registered_verification_workspace(
+        registered_verification = _resolve("uses_registered_verification_workspace")(
             settlement_workspace_requirement,
             task_repository=task_repository,
             explicit_peer_worktree_requirement=explicit_value,
@@ -133,7 +170,7 @@ def _verified_recovery_delivery_workspace(
             if resolved_project is None:
                 return None
             if path != resolved_project.expanduser().resolve():
-                registered = capture_delivery_workspace(
+                registered = capture_ws(
                     current_path=resolved_project,
                     local_goal_id=identity.goal_id,
                     local_project_root=resolved_project,
@@ -145,7 +182,7 @@ def _verified_recovery_delivery_workspace(
                 ):
                     return None
         elif task_repository is None and resolved_project is not None:
-            registered = capture_delivery_workspace(
+            registered = capture_ws(
                 current_path=resolved_project,
                 local_goal_id=identity.goal_id,
                 local_project_root=resolved_project,
@@ -157,7 +194,7 @@ def _verified_recovery_delivery_workspace(
             ):
                 return None
         qualified, peer_independent_worktree_required = (
-            qualify_delivery_workspace_isolation(
+            _resolve("qualify_delivery_workspace_isolation")(
                 delivery_workspace,
                 multi_agent_goal=multi_agent_goal,
                 explicit_peer_worktree_requirement=(
@@ -184,8 +221,8 @@ def original_turn_guard_command(
     """Re-enter the verified original binding so the guard reads its current phase."""
     resolved_registry = _resolve_command_path(registry_path)
     resolved_runtime = _resolve_command_path(runtime_root)
-    return render_host_cli_command([
-        *loopx_cli_argv(), "--registry", str(resolved_registry), "--runtime-root", str(resolved_runtime),
+    return _resolve("render_host_cli_command")([
+        *_resolve("loopx_cli_argv")(), "--registry", str(resolved_registry), "--runtime-root", str(resolved_runtime),
         "--format", "json", "quota", "should-run",
         "--runtime-profile", "generic_cli",
         "--goal-id", identity.goal_id, "--agent-id", identity.agent_id,
@@ -206,13 +243,13 @@ def attach_refresh_settlement_recovery(
         return
     try:
         resolved_registry = _resolve_command_path(registry_path, strict=True)
-        registry = load_registry(resolved_registry)
-        runtime_root = resolve_runtime_root(
+        registry = _resolve("load_registry")(resolved_registry)
+        runtime_root = _resolve("resolve_runtime_root")(
             registry, args.runtime_root, registry_path=resolved_registry,
         ).expanduser().resolve()
         # TS selects persisted debt and validates every caller-supplied binding
         # against one immutable snapshot; Python supplies no latest-Run guess.
-        readback = read_heartbeat_settlement(runtime_root, goal_id=args.goal_id,
+        readback = _resolve("read_heartbeat_settlement")(runtime_root, goal_id=args.goal_id,
             agent_id=args.agent_id, todo_id=args.todo_id,
             replan_obligation_id=args.replan_obligation_id, turn_instance_id=args.turn_instance_id,
             pending_closeout=True, include_record_bodies=False,
@@ -225,7 +262,7 @@ def attach_refresh_settlement_recovery(
         if identity is None:
             raise RuntimeError("original Turn settlement identity is unavailable")
         recovery: dict[str, Any] = {"ok": True}
-        attach_settlement_progress(recovery, readback, registry_path=resolved_registry,
+        _resolve("attach_settlement_progress")(recovery, readback, registry_path=resolved_registry,
             runtime_root=runtime_root, goal_ref=goal_ref)
         recovery.pop("ok")
         owed = recovery.get("settlement_owed")
@@ -255,7 +292,7 @@ def attach_refresh_settlement_recovery(
                 guard_workspace = None
                 with suppress(OSError, RuntimeError, ValueError):
                     caller = Path.cwd().resolve(strict=True)
-                    if receipt_bound_execution_preparation(
+                    if _resolve("receipt_bound_execution_preparation")(
                         readback, runtime_root=runtime_root, workspace_path=caller,
                     ):
                         guard_workspace = str(caller)

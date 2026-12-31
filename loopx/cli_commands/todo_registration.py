@@ -4,8 +4,10 @@ import argparse
 from collections.abc import Callable
 from pathlib import Path
 
-from ..control_plane.todos.contract import TODO_CONTINUATION_POLICY_VALUES
-from ..control_plane.todos.completed_archive import ARCHIVE_COMPLETED_DEFAULT_MAX_ACTIVE_DONE
+from ..control_plane.todos.cli_constants import (
+    ARCHIVE_COMPLETED_DEFAULT_MAX_ACTIVE_DONE,
+    TODO_CONTINUATION_POLICY_VALUES,
+)
 from .todo_argument_validation import (
     TODO_ACTION_FIELDS,
     register_todo_linkage_arguments,
@@ -40,38 +42,21 @@ def register_todo_command(
 ) -> None:
     todo_parser = subparsers.add_parser(
         "todo",
-        help="Add a user or agent todo to a goal's active state.",
+        help="Manage Goal Todos.",
         description=(
-            "Manage goal todos. The options below are the union for every todo "
-            "command; each option's help names the commands that accept it, and "
-            "unsupported combinations fail before state is read or written."
+            "Use loopx todo <action> --help for that action's options. "
+            "List reads the queue. Update changes the same item. Complete records "
+            "a finished result. Supersede retires obsolete work with --reason."
         ),
     )
     add_subcommand_format(todo_parser)
     todo_parser.add_argument(
-        "todo_command",
-        nargs="?",
-        choices=[
-            "add",
-            "list",
-            "receipt",
-            "result-read",
-            "claim",
-            "update",
-            "complete",
-            "supersede",
-            "archive-completed",
-            "plan",
-            "plan-batch",
-            "project-markdown",
-        ],
-        default=None,
+        "todo_command", nargs="?", choices=tuple(TODO_ACTION_FIELDS),
         help=(
-            "Use add to append a checkbox todo, claim to prepare execution by registered "
-            "agent id, list to read projected todos, update/complete/supersede to transition by todo_id, or "
-            "archive-completed to move older completed todos into Completed Work Archive. "
-            "Use plan with --text and --agent-id for the existing Goal's model planning checkpoint, or "
-            "plan-batch with --document and --agent-id to preview/apply one initial outcome + Todo batch."
+            "Use add to append work, claim to prepare execution, and receipt to "
+            "check an earlier operation. Plan with --text and --agent-id starts "
+            "a planning checkpoint. Plan-batch with --document and --agent-id "
+            "previews an initial outcome and Todo batch."
         ),
     )
     todo_parser.add_argument("--goal-id", required=True, help="Goal id whose active state should receive the todo.")
@@ -533,7 +518,8 @@ def register_todo_command(
         "--execute",
         action="store_true",
         help=("For archive-completed, project-markdown, or plan-batch, write the active-state edit. "
-              "For archive-completed, omit --execute to preview without writing."),
+              "For archive-completed and project-markdown, omit --execute to preview without writing. "
+              "Do not combine --execute with --dry-run."),
     )
     todo_parser.add_argument(
         "--provider-revision",
@@ -552,6 +538,6 @@ def register_todo_command(
         action=_PlanBatchSchemaAction,
         help="For todo plan-batch, print the self-contained JSON proposal schema and example.",
     )
-    install_action_help(todo_parser, command_dest="todo_command",
+    install_action_help(todo_parser, command_dest="todo_command", show_index=True,
                         action_fields=TODO_ACTION_FIELDS,
                         common_fields=frozenset({"goal_id", "subcommand_format"}))

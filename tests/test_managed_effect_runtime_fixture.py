@@ -242,10 +242,20 @@ def test_pytest_preserves_the_callers_tokenizer_cache(tmp_path, nested_pytest_en
         import tempfile
 
         from tiktoken import load
+        from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 
         def test_cache_and_runtime_roots(monkeypatch, tmp_path_factory):
             runtime_root = Path(tempfile.gettempdir())
             assert runtime_root.parent == tmp_path_factory.getbasetemp()
+            with monkeypatch.context() as scoped:
+                probe_vocabulary(scoped)
+            with managed_module_sqlite_runtime(tmp_path_factory, prefix="nested-") as nested:
+                assert Path(tempfile.gettempdir()) == nested != runtime_root
+                with monkeypatch.context() as scoped:
+                    probe_vocabulary(scoped)
+            assert Path(tempfile.gettempdir()) == runtime_root
+
+        def probe_vocabulary(monkeypatch):
             blob = {blob!r}
             vocabulary = {vocabulary!r}
 
@@ -636,3 +646,87 @@ def _check_default_routes_without_conftest(tmp_path: Path, nodes: tuple[str, ...
     assert live_registry.read_bytes() == before_bytes
     assert live_registry.stat().st_mtime_ns == before_mtime
     assert not (canary_home / ".codex" / "loopx").exists()
+
+
+def test_conftest_restores_lazy_effect_runtime_bindings_without_clobbering_source_wrappers(
+    tmp_path, nested_pytest_environment,
+):
+    probe = tmp_path / "test_lazy_effect_runtime_isolation.py"
+    probe.write_text(textwrap.dedent('''
+        import importlib
+        import sys
+
+        import pytest
+
+        from loopx.control_plane import effect_runtime
+
+
+        def test_monkeypatch_lazy_import_and_alias_even_on_failure(monkeypatch):
+            sys.modules.pop("loopx.control_plane.todos.decision_scope", None)
+            sys.modules.pop("loopx.control_plane.work_items.progress_observation", None)
+
+            def leaked_stub(*_args, **_kwargs):
+                raise AssertionError("stale test stub leaked across tests")
+
+            monkeypatch.setattr(effect_runtime, "effect_runtime_result", leaked_stub)
+            decision_scope = importlib.import_module("loopx.control_plane.todos.decision_scope")
+            progress_observation = importlib.import_module(
+                "loopx.control_plane.work_items.progress_observation"
+            )
+            assert decision_scope.effect_runtime_result is leaked_stub
+            assert progress_observation._ts_progress_runtime is leaked_stub
+            pytest.fail("intentional failure to verify teardown restoration")
+
+
+        def test_context_monkeypatch_restores_before_teardown_still_repairs_lazy_binding(monkeypatch):
+            sys.modules.pop("loopx.control_plane.todos.decision_scope", None)
+
+            def context_stub(*_args, **_kwargs):
+                raise AssertionError("context stub leaked across tests")
+
+            with monkeypatch.context() as scoped:
+                scoped.setattr(effect_runtime, "effect_runtime_result", context_stub)
+                decision_scope = importlib.import_module("loopx.control_plane.todos.decision_scope")
+                assert decision_scope.effect_runtime_result is context_stub
+
+
+        def test_subsequent_test_sees_canonical_bindings_and_intact_source_wrappers():
+            from loopx.control_plane.coordination import (
+                authority_source_capture,
+                local_authority_shadow_projection,
+                runtime_shadow,
+            )
+            from loopx.control_plane.todos import decision_scope
+            from loopx.control_plane.work_items import progress_observation
+
+            assert decision_scope.effect_runtime_result is effect_runtime.effect_runtime_result
+            assert progress_observation._ts_progress_runtime is effect_runtime.effect_runtime_result
+            assert progress_observation.effect_runtime_result is effect_runtime.effect_runtime_result
+            # Distinct loopx wrapper imports must never be overwritten.
+            assert (
+                authority_source_capture.effect_runtime_result
+                is local_authority_shadow_projection.source_effect_runtime_result
+            )
+            assert (
+                runtime_shadow.effect_runtime_result
+                is local_authority_shadow_projection.source_effect_runtime_result
+            )
+    '''), encoding="utf-8")
+    result = subprocess.run(
+        [
+            sys.executable, "-m", "pytest", "-q", "-p", "conftest",
+            "--basetemp", str(tmp_path / "cases"),
+            str(probe),
+        ],
+        cwd=tmp_path,
+        env=nested_pytest_environment,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+    )
+    # Only the intentional first test fails; the next two must pass cleanly.
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "1 failed, 2 passed" in result.stdout, result.stdout + result.stderr
+    assert "test_monkeypatch_lazy_import_and_alias_even_on_failure" in result.stdout
+    assert "test_subsequent_test_sees_canonical_bindings_and_intact_source_wrappers" not in result.stdout.split("short test summary info")[-1]

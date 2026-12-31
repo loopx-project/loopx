@@ -110,6 +110,8 @@ async function importSettled(browser, url, provider) {
     await panel.getByRole("button", {name: "预览存储变更", exact: true}).waitFor();
     assert.equal(await page.evaluate(() => localStorage.getItem("loopx-storage-preview:multi-agent-projection")), null);
     assert.equal(await readFile(resolve(authority.root, "state.md"), "utf8"), authority.source);
+    await page.setViewportSize({width: 390, height: 844});
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false);
     await panel.scrollIntoViewIfNeeded();
     await page.screenshot({path: resolve(outputDir, `goal-storage-import-${provider}-mobile.png`), animations: "disabled"});
     assert.equal(context.errors.filter(e => !e.includes("ERR_FAILED") && !e.includes("503")).length, 0, context.errors.join("; "));

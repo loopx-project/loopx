@@ -258,3 +258,48 @@ test('proxyToCore forwards configuration-backup JSON and state-recovery binary o
   assert.equal(seen[1]!.transferEncoding, undefined);
   assert.deepEqual(seen[1]!.bytes, binaryPayload);
 });
+
+test('POST /api/chat/goals/<id>/todo-supervise requires localOwner and localCore and attaches X-LoopX-Local-Owner', async (t) => {
+  let seenOwnerHeader: string | string[] | undefined;
+  const core = createServer((req, res) => {
+    seenOwnerHeader = req.headers['x-loopx-local-owner'];
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise<void>((r) => core.listen(0, '127.0.0.1', r));
+  t.after(() => core.close());
+  const localTarget = new URL(`http://127.0.0.1:${(core.address() as AddressInfo).port}`);
+  const remoteTarget = new URL('https://example.invalid');
+
+  const front = createServer((req, res) => {
+    const mapped = corePath(req.url ?? '');
+    if (!mapped) { res.writeHead(404); res.end(); return; }
+    const isRemote = req.headers['x-test-remote'] === '1';
+    const isOwner = req.headers['x-test-owner'] === '1';
+    void proxyToCore(req, res, mapped, '', isRemote ? remoteTarget : localTarget, { localOwner: isOwner });
+  });
+  await new Promise<void>((r) => front.listen(0, '127.0.0.1', r));
+  t.after(() => front.close());
+  const base = `http://127.0.0.1:${(front.address() as AddressInfo).port}/api/loopx/api/chat/goals/goal-1/todo-supervise`;
+
+  // Missing localOwner -> 403 owner_required.
+  const r1 = await fetch(base, { method: 'POST', headers: { 'x-loopx-local-owner': '1' }, body: '{}' });
+  assert.equal(r1.status, 403);
+  assert.equal((await r1.json()).code, 'owner_required');
+
+  // Remote core even with localOwner -> 403 owner_required.
+  const r2 = await fetch(base, { method: 'POST', headers: { 'x-test-owner': '1', 'x-test-remote': '1' }, body: '{}' });
+  assert.equal(r2.status, 403);
+  assert.equal((await r2.json()).code, 'owner_required');
+
+  // Local owner + local core -> 200 with daemon-attached x-loopx-local-owner: 1.
+  const r3 = await fetch(base, { method: 'POST', headers: { 'x-test-owner': '1' }, body: '{}' });
+  assert.equal(r3.status, 200);
+  assert.equal(seenOwnerHeader, '1');
+
+  // Read-only GET plan works without localOwner and does not attach x-loopx-local-owner.
+  seenOwnerHeader = undefined;
+  const r4 = await fetch(base, { method: 'GET' });
+  assert.equal(r4.status, 200);
+  assert.equal(seenOwnerHeader, undefined);
+});

@@ -1,23 +1,60 @@
 """Owner-local collaboration readback in the conversation that delegated it."""
 
 from collections import OrderedDict
+from functools import lru_cache
+from importlib import import_module
 from pathlib import Path
+from stat import S_ISREG
 import sys
 from threading import Lock
+from typing import Any
 
-from . import _read, _root
-from .tracking import _entry, _receipt
-from ...control_plane.collaboration.source_chat_observation import (
-    original_delivery_facts,
-    is_source_chat_host,
-)
-from ...chat import redact_local_paths
-from ...control_plane.collaboration import conversation_scope
-from ...control_plane.collaboration.goal_instance_scope import (
-    collaboration_goal_scope,
-    decide_collaboration_lifecycle,
-)
-from ...control_plane.collaboration.inbox import request_receipt_snapshot
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "_read": ("loopx.capabilities.manager_context", "_read"),
+    "_root": ("loopx.capabilities.manager_context", "_root"),
+    "_entry": ("loopx.capabilities.manager_context.tracking", "_entry"),
+    "_receipt": ("loopx.capabilities.manager_context.tracking", "_receipt"),
+    "original_delivery_facts": (
+        "loopx.control_plane.collaboration.source_chat_observation",
+        "original_delivery_facts",
+    ),
+    "is_source_chat_host": (
+        "loopx.control_plane.collaboration.source_chat_observation",
+        "is_source_chat_host",
+    ),
+    "redact_local_paths": ("loopx.chat", "redact_local_paths"),
+    "conversation_scope": ("loopx.control_plane.collaboration", "conversation_scope"),
+    "collaboration_goal_scope": (
+        "loopx.control_plane.collaboration.goal_instance_scope",
+        "collaboration_goal_scope",
+    ),
+    "decide_collaboration_lifecycle": (
+        "loopx.control_plane.collaboration.goal_instance_scope",
+        "decide_collaboration_lifecycle",
+    ),
+    "request_receipt_snapshot": (
+        "loopx.control_plane.collaboration.inbox",
+        "request_receipt_snapshot",
+    ),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    target = _LAZY_IMPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    return getattr(import_module(module_name), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 _TERMINAL_STATUSES = frozenset({"completed", "interrupted", "timed_out", "failed"})
 _PLAIN_TURN_CACHE_MAX = 16384
@@ -25,55 +62,99 @@ _PLAIN_TURN_LOCK = Lock()
 _PLAIN_TURN_FINGERPRINTS: OrderedDict[Path, tuple[int, int, int, int, int]] = OrderedDict()
 
 
-def _load_collaboration_turn(store, session_id: str, turn_id: str):
-    turn_path_fn = getattr(store, "_turn_path", None)
-    fp: tuple[int, int, int, int, int] | None = None
-    path: Path | None = None
-    if sys.platform != "win32" and callable(turn_path_fn):
-        try:
-            candidate = turn_path_fn(session_id, turn_id)
-            if isinstance(candidate, Path):
-                path = candidate
-                st = path.stat()
-                fp = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
-                with _PLAIN_TURN_LOCK:
-                    if _PLAIN_TURN_FINGERPRINTS.get(path) == fp:
-                        _PLAIN_TURN_FINGERPRINTS.move_to_end(path)
-                        return {"response": {}}
-        except (OSError, ValueError):
-            fp = None
-    load_turn = getattr(store, "load_turn")
-    turn = load_turn(session_id, turn_id) or {}
-    if path is not None and fp is not None and isinstance(turn, dict):
-        response = turn.get("response")
-        if (
-            turn.get("status") in _TERMINAL_STATUSES
-            and isinstance(response, dict)
-            and response.get("context_handoff_receipts") is None
-            and not response.get("context_handoff_receipt")
-        ):
+def _plain_revision(path: Path):
+    st = path.lstat()
+    if not S_ISREG(st.st_mode):
+        raise ValueError("not a regular Turn file")
+    return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size
+
+
+def _collaboration_turns(store, session_id: str, ids: list[str]):
+    turns, revisions, missing = {}, {}, []
+    path_for = getattr(store, "_turn_path", None)
+    for tid in ids:
+        if sys.platform != "win32" and callable(path_for):
             try:
-                st_after = path.stat()
-                if (st_after.st_dev, st_after.st_ino, st_after.st_mtime_ns, st_after.st_ctime_ns, st_after.st_size) == fp:
+                path = path_for(session_id, tid)
+                if isinstance(path, Path):
+                    fp = _plain_revision(path)
+                    with _PLAIN_TURN_LOCK:
+                        if _PLAIN_TURN_FINGERPRINTS.get(path) == fp:
+                            _PLAIN_TURN_FINGERPRINTS.move_to_end(path)
+                            turns[tid] = {"response": {}}
+                            continue
+                    revisions[tid] = path, fp
+            except (OSError, ValueError):
+                pass
+        missing.append(tid)
+    if missing:
+        batch = getattr(store, "collaboration_turns", None)
+        turns.update(batch(session_id, missing) if callable(batch) else {
+            tid: store.load_turn(session_id, tid) or {} for tid in missing
+        })
+    for tid, (path, fp) in revisions.items():
+        turn = turns[tid]
+        response = turn.get("response")
+        if (turn.get("status") in _TERMINAL_STATUSES and isinstance(response, dict)
+                and response.get("context_handoff_receipts") is None
+                and not response.get("context_handoff_receipt")):
+            try:
+                if _plain_revision(path) == fp:
                     with _PLAIN_TURN_LOCK:
                         _PLAIN_TURN_FINGERPRINTS[path] = fp
                         _PLAIN_TURN_FINGERPRINTS.move_to_end(path)
                         while len(_PLAIN_TURN_FINGERPRINTS) > _PLAIN_TURN_CACHE_MAX:
                             _PLAIN_TURN_FINGERPRINTS.popitem(last=False)
-            except OSError:
+            except (OSError, ValueError):
                 pass
-    return turn
+    return turns
+
+
+@lru_cache(maxsize=4)
+def _route_discovery(directory: Path):
+    from ..native_chat.file_discovery import FileChatDiscovery
+
+    return FileChatDiscovery()
+
+
+def _recovery_paths(root, session_id, missing_clients, read):
+    """Cache only locator fields. Always reopen candidates for the source and receipt checks."""
+    if not missing_clients:
+        return
+    directory = _resolve("_root")(root) / "roundtrips"
+
+    def read_hint(path):
+        try:
+            return read(path)
+        except (OSError, ValueError, TypeError):
+            return {}
+
+    def locate(_path, route):
+        if not route:
+            return None  # Retry transient failures even if the fingerprint stays unchanged.
+        sid, client = route.get("session_id"), route.get("client_turn_id")
+        if not isinstance(sid, str) or (client is not None and not isinstance(client, str)):
+            return {}
+        return {"session_id": sid, "client_turn_id": client}
+
+    for path, hint, _ in _route_discovery(directory).rows_with_fingerprints(
+        directory, sorted(directory.glob("*.json"))[:2000],
+        read=read_hint, project=locate, copy_cached=False,
+    ):
+        if hint and hint["session_id"] == session_id and hint["client_turn_id"] in missing_clients:
+            yield path
 
 
 def project_collaboration(
     store, root, session_id, messages, *, registry, context_messages=None
 ):
+    scope_fn = _resolve("conversation_scope")
     session = store.load_session(session_id)
-    if not session or not conversation_scope(session)["private_conversation"]:
+    if not session or not scope_fn(session)["private_conversation"]:
         return messages
     # Prefer the saved answer; when it was lost, keep the commitment on the
     # original user message. Never append a synthetic answer or mutate Chat.
-    carriers, turns = {}, {}
+    carriers = {}
     for message in messages if context_messages is None else context_messages:
         tid = message.get("turn_id")
         if not tid or message.get("origin") == "manager_followup":
@@ -96,10 +177,9 @@ def project_collaboration(
             and carriers.get(message.get("turn_id")) == message.get("message_id")
             and message.get("message_id") not in visible_ids
         ] + messages
-    for message in messages:
-        tid = message.get("turn_id")
-        if tid and carriers.get(tid) == message.get("message_id") and tid not in turns:
-            turns[tid] = _load_collaboration_turn(store, session_id, tid)
+    ids = dict.fromkeys(tid for message in messages if (tid := message.get("turn_id"))
+                        and carriers.get(tid) == message.get("message_id"))
+    turns = _collaboration_turns(store, session_id, list(ids))
     # A private managed Session also carries scheduler Turns. Use the
     # original ingress scope before looking for a lost delegation across
     # other Sessions. Preserve the historical fallback for missing origins.
@@ -111,7 +191,7 @@ def project_collaboration(
         origin = turn.get("origin")
         if session.get("managed_agent_id") and isinstance(origin, str) and origin:
             if origin not in private_origins:
-                private_origins[origin] = conversation_scope(session, origin=origin)["private_conversation"]
+                private_origins[origin] = scope_fn(session, origin=origin)["private_conversation"]
             if not private_origins[origin]:
                 continue
         missing_clients.add(turn.get("client_turn_id"))
@@ -119,18 +199,16 @@ def project_collaboration(
     # Existing route records contain only delivery identity. The original
     # request is read below only after matching this owner-private conversation.
     # Keep the same bounded historical discovery as the existing Inbox readback.
-    for path in (
-        sorted((_root(root) / "roundtrips").glob("*.json"))[:2000]
-        if missing_clients
-        else []
-    ):
+    read_fn = _resolve("_read")
+    is_source_host = _resolve("is_source_chat_host")
+    for path in _recovery_paths(root, session_id, missing_clients, read_fn):
         try:
-            route = _read(path)
+            route = read_fn(path)
             client = route.get("client_turn_id")
             if (
                 route.get("session_id") != session_id
                 or client not in missing_clients
-                or not is_source_chat_host(root, route, store)
+                or not is_source_host(root, route, store)
             ):
                 continue
             request_id = route.get("request_id")
@@ -216,28 +294,28 @@ def _project_receipt(
     # History belongs to the committed request's exact Goal instance, including
     # after the alias is recreated. Reuse the typed history decision;
     # a current alias alone must never redirect this read.
-    with collaboration_goal_scope(
+    with _resolve("collaboration_goal_scope")(
         registry,
         goal_id=receipt["goal_id"],
         agents=(),
         caller_goal_ref=receipt.get("goal_ref"),
     ) as scope:
-        row = _entry(
+        row = _resolve("_entry")(
             root,
             receipt["goal_id"],
             receipt["agent_id"],
             receipt["request_id"],
             scope=scope,
         )
-        route = _read(_root(root) / "roundtrips" / (row["request_id"] + ".json"))
-        if not is_source_chat_host(root, route, store):
+        route = _resolve("_read")(_resolve("_root")(root) / "roundtrips" / (row["request_id"] + ".json"))
+        if not _resolve("is_source_chat_host")(root, route, store):
             return None
-        lifetime = decide_collaboration_lifecycle(
+        lifetime = _resolve("decide_collaboration_lifecycle")(
             scope,
             operation="original_request_inspect",
             record=row,
             route=route,
-            initial_delivery=original_delivery_facts(
+            initial_delivery=_resolve("original_delivery_facts")(
                 row, route, turn, source_id=row["source_id"]
             ),
         )
@@ -249,14 +327,16 @@ def _project_receipt(
         or not row.get("brief")
     ):
         return None
-    decision, error = _receipt(root, "decisions", row)
-    read, read_error = _receipt(root, "reads", row)
+    receipt_fn = _resolve("_receipt")
+    decision, error = receipt_fn(root, "decisions", row)
+    read, read_error = receipt_fn(root, "reads", row)
+    redact_fn = _resolve("redact_local_paths")
 
     # Only display data is redacted. The receiver's immutable original
     # context is retained in the owner-private store.
     def safe(value):
         if isinstance(value, str):
-            return redact_local_paths(value)
+            return redact_fn(value)
         if isinstance(value, list):
             return [safe(item) for item in value]
         if isinstance(value, dict):
@@ -264,7 +344,7 @@ def _project_receipt(
         return value
 
     from .roundtrip import _return_message_id
-    controlled, returns = request_receipt_snapshot(root, row)
+    controlled, returns = _resolve("request_receipt_snapshot")(root, row)
     collaboration = {
         "schema_version": "collaboration_request_readback_v0",
         "request_id": row["request_id"],

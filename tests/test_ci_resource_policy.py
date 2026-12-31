@@ -22,29 +22,52 @@ def workflow(name: str) -> dict:
     return yaml.safe_load((ROOT / f".github/workflows/{name}.yml").read_text())
 
 
-def event(name: str, *, pr: int = 101, tag: str = "", backend: bool = True) -> dict:
+def event(
+    name: str,
+    *,
+    pr: int = 101,
+    tag: str = "",
+    backend: bool = True,
+    head_repo: str | None = "owner/fixture",
+    pr_active: str = "true",
+) -> dict:
     return {
         "github": SimpleNamespace(
             event_name=name,
+            run_id=1,
+            repository="owner/fixture",
             ref=f"refs/pull/{pr}/merge" if name == "pull_request" else "refs/heads/main",
             # Pull-request webhooks expose number at the payload root as well
             # as inside pull_request; the shared concurrency owner uses both.
-            event=SimpleNamespace(action="opened", number=pr, pull_request=SimpleNamespace(number=pr), release=SimpleNamespace(tag_name=tag)),
+            event=SimpleNamespace(
+                action="opened",
+                number=pr,
+                pull_request=SimpleNamespace(
+                    number=pr,
+                    head=SimpleNamespace(
+                        repo=SimpleNamespace(full_name=head_repo) if head_repo is not None else None,
+                    ),
+                ),
+                release=SimpleNamespace(tag_name=tag),
+            ),
         ),
         "inputs": SimpleNamespace(tag=tag),
         "cancelled": lambda: False,
-        "needs": SimpleNamespace(chat_bundle=SimpleNamespace(result="success"), changes=SimpleNamespace(outputs=SimpleNamespace(**{
-            key: str(backend).lower()
-            for key in (
-                "backend_tests",
-                "core_tests",
-                "frontend_tests",
-                "compat_tests",
-                "python_tests",
-                "stage2c_tests",
-                "presentation_tests",
-            )
-        }))),
+        "needs": SimpleNamespace(chat_bundle=SimpleNamespace(result="success"), changes=SimpleNamespace(outputs=SimpleNamespace(
+            pr_active=pr_active,
+            **{
+                key: str(backend).lower()
+                for key in (
+                    "backend_tests",
+                    "core_tests",
+                    "frontend_tests",
+                    "compat_tests",
+                    "python_tests",
+                    "stage2c_tests",
+                    "presentation_tests",
+                )
+            },
+        ))),
     }
 
 
@@ -69,7 +92,7 @@ def expression(value: str | bool, context: dict) -> str | bool:
     return re.sub(r"\$\{\{(.*?)\}\}", lambda item: str(evaluate(item[1])), value)
 
 
-@pytest.mark.parametrize("name", ["dco", "release-artifacts", "desktop-release-artifacts", "desktop-updater"])
+@pytest.mark.parametrize("name", ["dco", "kernel-parity", "release-artifacts", "desktop-release-artifacts", "desktop-updater"])
 def test_pr_supersession_is_scoped_to_one_pr_and_never_cancels_publication(name: str) -> None:
     concurrency = workflow(name)["concurrency"]
     first, second = event("pull_request", pr=101), event("pull_request", pr=102)
@@ -80,6 +103,14 @@ def test_pr_supersession_is_scoped_to_one_pr_and_never_cancels_publication(name:
         context = event(name, tag="v1.2.4")
         assert expression(concurrency["cancel-in-progress"], context) is False
         assert expression(concurrency["group"], first) != expression(concurrency["group"], context)
+
+
+def test_kernel_parity_supersedes_only_an_earlier_run_of_the_same_pr() -> None:
+    group = workflow("kernel-parity")["concurrency"]["group"]
+    for name in ("pull_request", "workflow_dispatch"):
+        first, second = event(name), event(name)
+        second["github"].run_id = 2
+        assert (expression(group, first) == expression(group, second)) is (name == "pull_request")
 
 
 def test_signed_desktop_prs_do_not_share_either_publication_channel() -> None:
@@ -109,27 +140,26 @@ def test_main_finishes_active_qualification_and_keeps_only_the_latest_pending_su
 @pytest.mark.parametrize("name", ["push", "pull_request", "pull_request_target", "schedule", "workflow_dispatch", "merge_group"])
 @pytest.mark.parametrize("cancelled", [False, True])
 @pytest.mark.parametrize("planned", [False, True])
-def test_cancelled_main_aggregates_stop_while_other_event_gates_remain_required(
+def test_cancelled_prs_keep_only_the_final_gate_and_cancelled_pushes_stop(
     job_id: str, name: str, cancelled: bool, planned: bool,
 ) -> None:
     context = event(name, backend=planned)
-    # always() also models failed upstream work: these jobs must still run
-    # their real rejection commands unless the main push itself is cancelled.
+    # An upstream failure alone still requires the planned aggregate.
     context.update(always=lambda: True, cancelled=lambda: cancelled)
     expected = planned if job_id != "merge-gate" else name != "pull_request_target"
-    if name == "push" and cancelled:
+    if cancelled and (name == "push" or (name == "pull_request" and job_id != "merge-gate")):
         expected = False
     assert expression(workflow("python-tests")["jobs"][job_id]["if"], context) is expected
 
 
 @pytest.mark.parametrize("owner,name,prefix", [
     ("python-tests", "pull_request", "python-tests-pull_request"),
-    ("ci-maintenance", "pull_request_target", "ci-maintenance"),
+    ("ci-maintenance", "pull_request", "ci-maintenance"),
 ])
 def test_python_pr_supersession_uses_the_payload_number(owner: str, name: str, prefix: str) -> None:
     concurrency = workflow(owner)["concurrency"]
     first, second = event(name, pr=101), event(name, pr=102)
-    # pull_request_target uses the base ref, so the payload number must keep
+    # Closed PR events use the base ref, so the payload number must keep
     # distinct PRs apart even when their refs match.
     first["github"].ref = second["github"].ref = "refs/heads/main"
     assert expression(concurrency["group"], first) == f"{prefix}-pr-101"
@@ -139,22 +169,185 @@ def test_python_pr_supersession_uses_the_payload_number(owner: str, name: str, p
 
 def test_cleanup_concurrency_cannot_replace_current_qualification() -> None:
     qualification = expression(workflow("python-tests")["concurrency"]["group"], event("pull_request"))
-    cleanup = expression(workflow("ci-maintenance")["concurrency"]["group"], event("pull_request_target"))
+    cleanup = expression(workflow("ci-maintenance")["concurrency"]["group"], event("pull_request"))
     assert qualification != cleanup
 
 
+@pytest.mark.parametrize("head_repo", ["owner/fixture", "fork-contributor/fixture", None])
 @pytest.mark.parametrize("action", ["opened", "reopened", "edited", "synchronize", "closed"])
-def test_diff_inspection_uses_trusted_code_and_read_only_scope(action: str) -> None:
+def test_diff_inspection_and_cleanup_support_external_fork_prs_safely(
+    action: str, head_repo: str | None,
+) -> None:
     policy = workflow("ci-maintenance")
-    job = policy["jobs"]["inspect-pr-diff"]
-    context = event("pull_request_target")
+    inspect_job = policy["jobs"]["inspect-pr-diff"]
+    cleanup_job = policy["jobs"]["cancel-obsolete-pr"]
+    context = event("pull_request", head_repo=head_repo)
     context["github"].event.action = action
-    assert action in policy[True]["pull_request_target"]["types"]
-    assert expression(job["if"], context) is (action != "closed")
+    assert "pull_request_target" not in policy[True]
+    assert action in policy[True]["pull_request"]["types"]
+    assert bool(expression(inspect_job["if"], context)) is (action != "closed")
+    assert bool(expression(cleanup_job["if"], context)) is (
+        action in {"closed", "synchronize"} and head_repo == "owner/fixture"
+    )
     assert policy["permissions"] == {"contents": "read"}
-    assert job["permissions"] == {"contents": "read", "pull-requests": "read"}
-    assert job["timeout-minutes"] <= 2
-    assert all(step["uses"].startswith("actions/github-script@") for step in job["steps"])
+    assert inspect_job["permissions"] == {"contents": "read", "pull-requests": "read"}
+    assert inspect_job["timeout-minutes"] <= 2
+    assert all(step["uses"].startswith("actions/github-script@") for step in inspect_job["steps"])
+
+
+def _run_pr_freshness(
+    *,
+    event_name: str = "pull_request",
+    pr_state: str = "open",
+    pr_head_sha: str = "a" * 40,
+    expected_head_sha: str = "a" * 40,
+    pr_base_ref: str = "main",
+    pr_base_sha: str = "c" * 40,
+    pr_head_ref: str = "fork-branch",
+    expected_head_ref: str = "fork-branch",
+    pr_head_repo_id: int | None = 202,
+    expected_head_repo_id: int | None = 202,
+    api_error: bool = False,
+) -> dict:
+    changes = workflow("python-tests")["jobs"]["changes"]
+    freshness = next(step for step in changes["steps"] if step.get("id") == "pr_freshness")
+    script = freshness["with"]["script"]
+    harness = r'''
+let input = ''; for await (const chunk of process.stdin) input += chunk;
+const cfg = JSON.parse(input);
+const outputs = {}, notes = [];
+let getCalls = 0;
+const context = {
+  eventName: cfg.event_name,
+  repo: {owner: 'owner', repo: 'fixture'},
+  payload: cfg.event_name === 'pull_request' ? {
+    number: 101,
+    pull_request: {
+      base: {ref: 'main', sha: 'c'.repeat(40)},
+      head: {
+        sha: cfg.expected_head_sha,
+        ref: cfg.expected_head_ref,
+        repo: cfg.expected_head_repo_id === null ? null : {id: cfg.expected_head_repo_id},
+      },
+    },
+  } : {},
+};
+const github = {
+  rest: {
+    pulls: {
+      get: async () => {
+        getCalls++;
+        if (cfg.api_error) throw new Error('github api unavailable');
+        return {
+          data: {
+            state: cfg.pr_state,
+            base: {ref: cfg.pr_base_ref, sha: cfg.pr_base_sha},
+            head: {
+              sha: cfg.pr_head_sha,
+              ref: cfg.pr_head_ref,
+              repo: cfg.pr_head_repo_id === null ? null : {id: cfg.pr_head_repo_id},
+            },
+          },
+        };
+      },
+    },
+  },
+};
+let error = null;
+try {
+  await new (Object.getPrototypeOf(async function(){}).constructor)('github', 'context', 'core', cfg.script)(
+    github,
+    context,
+    {setOutput: (k, v) => { outputs[k] = v; }, info: m => notes.push(m)},
+  );
+} catch (e) {
+  error = e.message;
+}
+process.stdout.write(JSON.stringify({outputs, notes, getCalls, error}));
+'''
+    result = subprocess.run(
+        ["node", "--input-type=module", "-e", harness],
+        input=json.dumps({
+            "script": script,
+            "event_name": event_name,
+            "pr_state": pr_state,
+            "pr_head_sha": pr_head_sha,
+            "pr_base_ref": pr_base_ref, "pr_base_sha": pr_base_sha,
+            "expected_head_sha": expected_head_sha,
+            "pr_head_ref": pr_head_ref,
+            "expected_head_ref": expected_head_ref,
+            "pr_head_repo_id": pr_head_repo_id,
+            "expected_head_repo_id": expected_head_repo_id,
+            "api_error": api_error,
+        }),
+        text=True, capture_output=True, check=True, timeout=10,
+    )
+    return json.loads(result.stdout)
+
+
+def test_fork_late_synchronize_after_close_skips_qualification_and_merge_gate() -> None:
+    pt = workflow("python-tests")
+    maint = workflow("ci-maintenance")
+    changes = pt["jobs"]["changes"]
+    assert changes["permissions"] == {"contents": "read", "pull-requests": "read"}
+    assert changes["steps"][0]["id"] == "pr_freshness"
+    assert changes["steps"][0]["uses"].startswith("actions/github-script@")
+    for later_step in changes["steps"][1:]:
+        assert later_step.get("if") == "steps.pr_freshness.outputs.active == 'true'"
+
+    # 1. Fork close event enters concurrency first: skips both changes/merge-gate
+    #    and ci-maintenance's write-privileged cancel-obsolete-pr job.
+    close_ctx = event("pull_request", head_repo="fork-contributor/fixture")
+    close_ctx["github"].event.action = "closed"
+    close_ctx["always"] = lambda: True
+    assert bool(expression(maint["jobs"]["cancel-obsolete-pr"]["if"], close_ctx)) is False
+    assert bool(expression(changes["if"], close_ctx)) is False
+    assert bool(expression(pt["jobs"]["merge-gate"]["if"], close_ctx)) is False
+
+    # 2. Delayed older synchronize for the closed fork PR enters the same concurrency
+    #    lane afterward: changes job starts, runs read-only pr_freshness, sees closed,
+    #    sets active=false, skips checkout/classify, and skips expensive jobs + merge-gate.
+    late_sync_ctx = event("pull_request", head_repo="fork-contributor/fixture", backend=False, pr_active="false")
+    late_sync_ctx["github"].event.action = "synchronize"
+    late_sync_ctx["always"] = lambda: True
+    assert expression(pt["concurrency"]["group"], close_ctx) == expression(pt["concurrency"]["group"], late_sync_ctx)
+    assert bool(expression(changes["if"], late_sync_ctx)) is True
+    closed_result = _run_pr_freshness(pr_state="closed", pr_head_repo_id=None)
+    assert closed_result["error"] is None
+    assert closed_result["outputs"] == {"active": "false"}
+    assert closed_result["getCalls"] == 1
+    assert bool(expression(pt["jobs"]["kernel-static-checks"]["if"], late_sync_ctx)) is False
+    assert bool(expression(pt["jobs"]["merge-gate"]["if"], late_sync_ctx)) is False
+
+    # 3. Superseded head on an open fork PR also sets active=false and skips downstream.
+    stale_result = _run_pr_freshness(pr_state="open", pr_head_sha="b" * 40, expected_head_sha="a" * 40)
+    assert stale_result["error"] is None
+    assert stale_result["outputs"] == {"active": "false"}
+
+    # 4. Active open fork PR at exact head sets active=true and admits qualification + merge-gate.
+    active_result = _run_pr_freshness(pr_state="open", pr_head_sha="a" * 40, expected_head_sha="a" * 40)
+    assert active_result["error"] is None
+    assert active_result["outputs"] == {"active": "true"}
+    active_ctx = event("pull_request", head_repo="fork-contributor/fixture", backend=True, pr_active="true")
+    active_ctx["github"].event.action = "synchronize"
+    active_ctx["always"] = lambda: True
+    assert bool(expression(pt["jobs"]["kernel-static-checks"]["if"], active_ctx)) is True
+    assert bool(expression(pt["jobs"]["merge-gate"]["if"], active_ctx)) is True
+
+    # 5. Non-PR events bypass API lookup and remain active.
+    push_result = _run_pr_freshness(event_name="push")
+    assert push_result["error"] is None
+    assert push_result["outputs"] == {"active": "true"}
+    assert push_result["getCalls"] == 0
+
+    # 6. API error fails closed: pr_active stays empty (!= 'false') so merge-gate still runs and fails.
+    error_result = _run_pr_freshness(api_error=True)
+    assert error_result["error"] == "github api unavailable"
+    assert error_result["outputs"] == {}
+    failed_ctx = event("pull_request", head_repo="fork-contributor/fixture", backend=False, pr_active="")
+    failed_ctx["github"].event.action = "synchronize"
+    failed_ctx["always"] = lambda: True
+    assert bool(expression(pt["jobs"]["merge-gate"]["if"], failed_ctx)) is True
 
 
 def _run_diff_inspection(mode: str, branch: str = "main") -> dict:
@@ -284,21 +477,46 @@ process.stdout.write(JSON.stringify({clock,calls,notes,error}));
         assert not any("Retired obsolete" in note for note in observed["notes"])
 
 
-def test_dashboard_unit_coverage_runs_once_while_all_browser_shards_remain_required() -> None:
-    job = workflow("python-tests")["jobs"]["dashboard-browser"]
+@pytest.mark.parametrize("name,catalog,shared", [
+    ("dashboard-browser", "personal-workspace-browser-smoke.mjs", (
+        "test:dashboard:coverage", "check-css-custom-properties.test.mjs",
+        "check-css-custom-properties.mjs", "goal-workspace-m2.test.mjs", "server-startup.test.mjs",
+    )),
+    ("chat-bundle-browser", "smoke:personal-workspace-packaged:browser", (
+        "smoke:personal-workspace-packaged:checks", "smoke:chat-turn-acceptance-retry",
+        "smoke:personal-workspace-packaged:team", "smoke:personal-workspace-packaged:craft",
+        "smoke:task-inspector-route:browser", "zcode-persistent-browser-smoke.mjs",
+    )),
+])
+def test_browser_catalog_runs_on_every_shard_and_shared_checks_run_once(name, catalog, shared) -> None:
+    job = workflow("python-tests")["jobs"][name]
     shards = job["strategy"]["matrix"]["shard"]
     assert shards == [1, 2, 3]
     assert job["strategy"]["fail-fast"] is False
-    unit_steps = [step for step in job["steps"] if "npm run test:dashboard:coverage" in step.get("run", "")]
-    assert len(unit_steps) == 1
-    unit = unit_steps[0]
-    assert [shard for shard in shards if expression(unit["if"], {"matrix": SimpleNamespace(shard=shard)})] == [1]
-    browser = next(step for step in job["steps"] if "personal-workspace-browser-smoke.mjs" in step.get("run", ""))
-    assert "if" not in browser
-    assert browser["env"]["LOOPX_PERSONAL_WORKSPACE_SHARD"] == "${{ matrix.shard }}/3"
-    for step in (unit, browser):
-        assert "continue-on-error" not in step
     assert "continue-on-error" not in job
+    runs = {command: [] for command in (*shared, "shard.test.mjs", catalog, "pip")}
+    for step in job["steps"]:
+        script = re.sub(r"\\\n\s*", " ", step.get("run", ""))
+        for line in script.splitlines():
+            argv = shlex.split(line, comments=True)
+            if not argv or argv[0] not in ("node", "npm", "python"):
+                continue
+            for arg in argv:
+                key = Path(arg).name
+                if key not in runs:
+                    continue
+                assert "continue-on-error" not in step
+                if key == catalog:
+                    assert "if" not in step
+                    assert step["env"]["LOOPX_PERSONAL_WORKSPACE_SHARD"] == "${{ matrix.shard }}/3"
+                runs[key].extend(shard for shard in shards
+                    if expression(step.get("if", True), {"matrix": SimpleNamespace(shard=shard)}))
+    assert runs[catalog] == runs["pip"] == shards
+    for command in (*shared, "shard.test.mjs"):
+        assert len(runs[command]) == 1, command
+    if name == "dashboard-browser":
+        # The merger reads the unit LCOV file from this shard.
+        assert runs["test:dashboard:coverage"] == [1]
 
 
 def test_required_merge_gate_workflow_is_not_suppressed_by_path_filters() -> None:
@@ -308,6 +526,24 @@ def test_required_merge_gate_workflow_is_not_suppressed_by_path_filters() -> Non
     assert "pull_request" in triggers
     assert "paths" not in triggers["pull_request"]
     assert "paths-ignore" not in triggers["pull_request"]
+
+
+def test_only_the_bundle_paired_with_full_dashboard_acceptance_can_deduplicate() -> None:
+    jobs = workflow("python-tests")["jobs"]
+    bundle, dashboard = jobs["chat-bundle-browser"], jobs["dashboard-browser"]
+    flag = "LOOPX_PERSONAL_WORKSPACE_PAIRED_BUNDLE"
+    assert bundle["env"][flag] == "1"
+    assert flag not in dashboard.get("env", {})
+    assert bundle["if"] == dashboard["if"]
+    assert bundle["needs"] == dashboard["needs"] == ["changes", "chat-bundle"]
+    for job in (bundle, dashboard):
+        downloads = [step["with"] for step in job["steps"]
+                     if step.get("uses", "").startswith("actions/download-artifact@")]
+        assert any(item.get("name") == "chat-bundle-${{ github.sha }}" and
+                   item.get("path") == "loopx/web/chat/" for item in downloads)
+    assert "dashboard-browser" in jobs["dashboard-acceptance"]["needs"]
+    assert {"dashboard-acceptance", "chat-bundle-browser"} <= set(jobs["checks"]["needs"])
+    assert flag not in json.dumps(workflow("release-artifacts"))
 
 
 @pytest.mark.parametrize("name,paths,expected", [
@@ -538,3 +774,11 @@ def test_package_smoke_prepares_each_distribution_output_once_before_workspace()
     assert prepare_outputs.count(benchmark_output) == 1
     assert prepare_outputs.count(workspace_output) == 1
     assert prepare_outputs.index(benchmark_output) < prepare_outputs.index(workspace_output)
+
+
+@pytest.mark.parametrize("overrides", [{"pr_base_ref": "release"}, {"pr_base_sha": "d" * 40}])
+def test_same_head_different_comparison_does_not_qualify(overrides):
+    result = _run_pr_freshness(**overrides)
+    assert result["error"] is None
+    assert result["outputs"] == {"active": "false"}
+    assert _run_pr_freshness(pr_base_sha="")["error"]

@@ -1,0 +1,25 @@
+from __future__ import annotations
+
+SUPPORTED_AGENT_TYPES = [
+    "codex-app",
+    "codex-app-ssh",
+    "codex-ide-plugin",
+    "codex-cli",
+    "trae_app",
+    "claude-code",
+    "kunluncode",
+    "opencode",
+    "opencode2",
+    "traex-cli",
+    "pi",
+    "gemini-cli",
+    "cursor-agent",
+    "zcode",
+    "agy",
+    "antigravity-app",
+    "kiro-cli",
+    "deepseek-harness",
+    "deepseek-harness-native",
+    "manual",
+    "other-agent",
+]

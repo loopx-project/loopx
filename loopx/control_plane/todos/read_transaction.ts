@@ -3,11 +3,14 @@ import type {JsonObject} from "../effect_program.ts";
 import {requireBoolean, requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {readCanonicalSnapshotInProcess} from "../coordination/canonical_snapshot_page.ts";
+import {evaluateTodoContractDiagnostics} from "./authoring_scope.ts";
+import {leaseIsActive} from "../work_items/task_lease_record.ts";
 import {readLocalCoordinationTodoSource} from "../coordination/local_authority_read.ts";
 import {LOCAL_COORDINATION_TODO_SNAPSHOT_PAGE_REQUEST_SCHEMA,
   LOCAL_COORDINATION_TODO_LIST_RESULT_SCHEMA} from "../coordination/coordination_state_contract.generated.ts";
 import {includeTodoAcceptance, projectCompletionEvidence, projectCanonicalTodoFields, selectTodoReadFields, projectTodoReadGroup, TODO_READ_RESULT} from "./read_projection.ts";
 import {id, canonicalTodoReadItems, structureCanonicalTodo} from "./read_codec.ts";
+import {normalizeTodoSuperviseRecommendation} from "./supervise_plan.ts";
 import {compactTodoReadSummary, compactThinTodoRead, compactTodoQueueSummary, todoReadProjectionContract} from "./read_presentation.ts";
 import {projectTodoContextPage, SUMMARY_SOURCES, PLANNING_SOURCES} from "./context_projection.ts";
 import {SOURCE_KEYS as RESUME_SOURCES} from "./resume_planning.ts";
@@ -16,6 +19,7 @@ import {canonicalAuthoritySha256, canonicalAuthorityJson, requireAuthorityStoreI
 import {indexCoordinationProjection} from "../coordination/coordination_projection.ts";
 import {decodeTodoReadSource} from "./read_codec.ts";
 import {projectTodoQuotaPlanning} from "./quota_selection.ts";
+import {continuationInventory} from "../work_items/planning_inventory.ts";
 import {executionHolds} from "../work_items/execution_preparation.ts";
 import {matchesObservedLeaseWorkspace, observeLeaseWorktree} from "../work_items/task_lease_workspace.ts";
 import {authorityStoreSourceAuthority as sourceAuthorityFor, readAuthoritySnapshot} from "../coordination/authority_store.ts";
@@ -33,16 +37,29 @@ const canonicalSourceRows = new Set<string>([...SUMMARY_SOURCES, ...PLANNING_SOU
 
 export async function readCanonicalTodoProjection(input: JsonObject, dependencies: LocalAuthorityProviderDependencies = {}): Promise<JsonObject> {
   const source = requireJsonObject(input.source, "canonical Todo read source");
-  const contractFields: unknown = input.canonical_contract_fields;
-  if (contractFields !== undefined && (
+  const contract = input.canonical_contract === undefined ? null
+    : requireJsonObject(input.canonical_contract, "canonical Todo contract");
+  if (input.canonical_contract_fields !== undefined || (contract && (
     input.kind !== "canonical_fields" || input.query != null || input.read_pipeline !== undefined ||
     input.return_projection === true || source.include_leases === true || source.projection_readback != null ||
-    !Array.isArray(contractFields) || !contractFields.length || new Set(contractFields).size !== contractFields.length ||
-    contractFields.some(key => typeof key !== "string" || !/^[a-z][a-z0-9_]*$/.test(key))
-  )) throw new EffectRuntimeRequestError("Todo contract fields require a read-only canonical summary");
+    source.goal_ref != null || typeof contract.summary !== "boolean"
+  ))) throw new EffectRuntimeRequestError("Todo diagnostics require a read-only canonical summary");
   const observeHolds = input.kind === "query" && input.include_execution_holds === true;
   const canonical = await collectCanonicalTodoSource(observeHolds ? {...source, include_leases: true} : source, dependencies);
   if (canonical.status !== "loaded") return {schema_version: TODO_READ_RESULT, canonical};
+  let canonicalResult = canonical;
+  if (contract) {
+    // Inspect the full checked population before archive, role or display filtering.
+    // Only staged successor lookup needs row identities outside this transaction.
+    const {todos, todo_ids: _ids, ...metadata} = canonical;
+    const rows = originalRecords(todos);
+    const diagnostics = evaluateTodoContractDiagnostics(rows, contract.registered_agents);
+    canonicalResult = {...metadata, todo_contract_diagnostics: {...diagnostics, population: rows.length},
+      todo_contract_rows: contract.summary ? rows.filter(row => row.replan_obligation_id != null).map(
+        ({todo_id, role, status, archive_state, resume_when, replan_obligation_id, claimed_by}) =>
+          ({todo_id, role, status, archive_state, resume_when, replan_obligation_id, claimed_by})) : []};
+    if (!contract.summary) return {schema_version: TODO_READ_RESULT, canonical: canonicalResult};
+  }
   const todos = canonical.todos;
   const guards = canonical.goal_acceptance_work_guards ?? {};
 
@@ -84,14 +101,9 @@ export async function readCanonicalTodoProjection(input: JsonObject, dependencie
     }
   }
   if (input.query == null || projected.rejection) {
-    // Both the summary and contract facts come from the complete checked
-    // population. Only the diagnostic facts need to leave this transaction.
-    let canonicalResult = canonical, replay = {};
-    if (Array.isArray(contractFields)) {
-      const {todos: rows, todo_ids: _ids, ...metadata} = canonical;
-      canonicalResult = {...metadata, todo_contract_rows: originalRecords(rows).map(row =>
-        Object.fromEntries(contractFields.map(key => [key, Object.hasOwn(row, key) ? row[key] : null])))};
-      const {canonical_contract_fields: _contractFields, read_observed_at: _readObserved, ...replayRead} = input;
+    let replay = {};
+    if (contract) {
+      const {canonical_contract: _contract, read_observed_at: _readObserved, ...replayRead} = input;
       replay = {replay_read: replayRead};
     }
     let rolloutLogStat: ReceiptLogStat | undefined;
@@ -108,29 +120,86 @@ export async function readCanonicalTodoProjection(input: JsonObject, dependencie
         rolloutLogStat = preProjectionStat;
       }
     }
+    const digests = projected.fields && !projected.rejection
+      ? Object.fromEntries(Object.entries(requireJsonObject(projected.fields, "Todo fields"))
+          .map(([key, field]) => [key, canonicalAuthoritySha256(field)]))
+      : null;
+    // A receipt append or a new store revision is an invalidation hint. Reuse
+    // requires the same complete inputs, including lifetime, guards and both
+    // roles. Holds are always projected from the current lease snapshot.
+    const {provider_revision, cursor, leases, ...facts} = canonical;
+    const log = input.rollout_event_source as JsonObject | undefined;
+    const quotaBasis = digests && rolloutLogStat && input.kind === "canonical_fields" &&
+        !input.read_pipeline && !source.projection_readback &&
+        log?.runtime_root === source.runtime_root && log?.goal_id === source.goal_id
+      ? canonicalAuthoritySha256([source.goal_id, facts, digests]) : null;
     return {
       ...(input.return_projection === true && projected.projection
         ? {schema_version: TODO_READ_RESULT, projection: projected.projection, field_evaluations: projected.field_evaluations}
         : {...projected, canonical: canonicalResult}),
       ...(rolloutLogStat !== undefined ? {rollout_log_stat: rolloutLogStat} : {}),
-      ...(projected.fields && !projected.rejection ? {source_projection: {source_row_fields: [...canonicalSourceRows],
+      ...(digests ? {source_projection: {source_row_fields: [...canonicalSourceRows],
         source: Object.fromEntries(["source_authority", "store_identity", "provider_revision", "cursor"].map(key => [key, canonical[key]])),
-        ...replay, field_digests: Object.fromEntries(Object.entries(requireJsonObject(projected.fields, "Todo fields"))
-          .map(([key, field]) => [key, canonicalAuthoritySha256(field)]))}} : {})};
+        ...replay, field_digests: digests, quota_basis: quotaBasis}} : {})};
   }
   const result = await todoListPayload(input, originalRecords(canonical.todos), projected, canonical);
-  if (!observeHolds || !result.payload) return result;
+  if (!result.payload || (!observeHolds && input.continuation === undefined)) return result;
   const offered = originalRecords(requireJsonObject(result.payload, "Todo list").todos);
   const agent = requireNonEmptyString(query.agent_id, "agent_id");
   const at = new Date(requireNonEmptyString(input.read_observed_at, "read_observed_at"));
-  return {...result, execution_holds: executionHolds({...canonical, goal_id: source.goal_id}, offered, agent, at)};
+  const holds = observeHolds ? {execution_holds: executionHolds({...canonical, goal_id: source.goal_id}, offered, agent, at)} : {};
+  if (input.continuation === undefined) return {...result, ...holds};
+  const scope = requireJsonObject(input.continuation, "continuation");
+  return {...result, ...holds, payload: continuationInventory(offered, agent, scope)};
+}
+
+function changedSource(): never {
+  throw new EffectRuntimeRequestError("quota canonical source changed; restart the complete guarded read", "quota_canonical_source_changed");
+}
+
+function matchesSource(canonical: JsonObject, expected: JsonObject): boolean {
+  if (canonical.status !== "loaded" || Object.keys(expected).length !== 4 ||
+      expected.source_authority !== canonical.source_authority || expected.store_identity !== canonical.store_identity ||
+      typeof expected.provider_revision !== "string" || typeof expected.cursor !== "string") changedSource();
+  return expected.provider_revision === canonical.provider_revision && expected.cursor === canonical.cursor;
 }
 
 function validateCanonicalSource(canonical: JsonObject, expected: JsonObject): void {
-  if (canonical.status !== "loaded" || Object.keys(expected).length !== 4 ||
-      ["source_authority", "store_identity", "provider_revision", "cursor"].some(field => expected[field] !== canonical[field])) {
-    throw new EffectRuntimeRequestError("quota canonical source changed; restart the complete guarded read", "quota_canonical_source_changed");
+  if (!matchesSource(canonical, expected)) changedSource();
+}
+
+/** Both transport forms re-read the original provider and Goal log. The
+ * revision is a fast equality test, never a substitute for changed facts. */
+function quotaSource(witness: JsonObject) {
+  const read = requireJsonObject(witness.read, "quota source read");
+  if (read.kind !== "canonical_fields" || read.query != null || read.canonical_contract !== undefined || read.canonical_contract_fields !== undefined) {
+    throw new EffectRuntimeRequestError("quota source requires the original complete canonical read");
   }
+  const source = requireJsonObject(read.source, "quota source");
+  const expected = requireJsonObject(witness.expected_source, "quota source identity");
+  const key = JSON.stringify(canonicalAuthorityJson({read, expected,
+    quota_basis: witness.quota_basis ?? null, rollout_log_stat: witness.rollout_log_stat ?? null}));
+
+  async function refresh(dependencies: LocalAuthorityProviderDependencies, needsLeases: boolean) {
+    const projected = await readCanonicalTodoProjection(
+      needsLeases ? {...read, source: {...source, include_leases: true}} : read, dependencies);
+    const canonical = requireJsonObject(projected.canonical, "quota canonical source");
+    const {leases, ...metadata} = canonical;
+    if (canonical.status !== "loaded" || projected.rejection) {
+      return {ok: false as const, error: {...projected, canonical: metadata, schema_version: TODO_READ_RESULT}};
+    }
+    const sameHead = matchesSource(canonical, expected);
+    if (!sameHead || (isReceiptLogStat(witness.rollout_log_stat) &&
+        (!isReceiptLogStat(projected.rollout_log_stat) ||
+        !receiptLogStatsEqual(witness.rollout_log_stat, projected.rollout_log_stat)))) {
+      if (typeof witness.quota_basis !== "string" || !isReceiptLogStat(witness.rollout_log_stat) ||
+          !isReceiptLogStat(projected.rollout_log_stat) ||
+          requireJsonObject(projected.source_projection, "quota projection").quota_basis !== witness.quota_basis) changedSource();
+    }
+    return {ok: true as const, projected,
+      snapshot: {goal_id: source.goal_id, handoff_mode: canonical.handoff_mode, leases}};
+  }
+  return {key, source, expected, refresh};
 }
 
 /** Full-tree transport, with provider facts immutable. Independent additions and
@@ -297,7 +366,8 @@ export async function projectCanonicalQuotaBatch(
   if (!Array.isArray(input.authority_checks) || !input.authority_checks.length || input.authority_checks.length > 2) {
     throw new EffectRuntimeRequestError("quota planning batch requires explicit authority checks");
   }
-  if (input.requests.some(observesExecutionHolds) && input.requests.length !== input.authority_checks.length) {
+  const needsLeases = input.requests.some(observesExecutionHolds);
+  if (needsLeases && input.requests.length !== input.authority_checks.length) {
     throw new EffectRuntimeRequestError("each quota request must have its own authority check");
   }
   // Retain only this request's checked heads. The user and agent summaries
@@ -306,40 +376,33 @@ export async function projectCanonicalQuotaBatch(
   const snapshots: JsonObject[] = [];
   for (const rawCheck of input.authority_checks) {
     const check = requireJsonObject(rawCheck, "quota authority check");
-    const read = requireJsonObject(check.read, "quota source read");
-    if (read.kind !== "canonical_fields" || read.query != null || read.canonical_contract_fields !== undefined) {
-      throw new EffectRuntimeRequestError("quota source requires the original complete canonical read");
-    }
-    const source = requireJsonObject(read.source, "quota source");
-    const expected = requireJsonObject(check.expected_source, "quota source identity");
-    const dedupeKey = JSON.stringify(canonicalAuthorityJson({
-      runtime_root: source.runtime_root, goal_id: source.goal_id, expected,
-      rollout_log_stat: check.rollout_log_stat ?? null,
-    }));
-    const prior = verified.get(dedupeKey);
+    const {key, source, expected, refresh} = quotaSource(check);
+    const prior = verified.get(key);
     if (prior) {
       snapshots.push(prior);
       continue;
     }
     const live = await loadCanonicalAuthorityHeadWitness(source.runtime_root, source.goal_id, dependencies);
     if (!live.ok) return {schema_version: TODO_READ_RESULT, canonical: live.canonical};
-    validateCanonicalSource(live.head, expected);
-    if (!isReceiptLogStat(check.rollout_log_stat)) {
-      throw new EffectRuntimeRequestError("quota canonical source changed; restart the complete guarded read", "quota_canonical_source_changed");
-    }
+    const sameRevision = matchesSource(live.head, expected);
+    if (!isReceiptLogStat(check.rollout_log_stat)) changedSource();
     const currentStat = await statReceiptLog(goalRolloutEventLogPath(String(source.runtime_root), live.goalId));
-    if (!receiptLogStatsEqual(currentStat, check.rollout_log_stat)) {
-      throw new EffectRuntimeRequestError("quota canonical source changed; restart the complete guarded read", "quota_canonical_source_changed");
+    let snapshot = live.snapshot;
+    if (!sameRevision || !receiptLogStatsEqual(currentStat, check.rollout_log_stat)) {
+      const current = await refresh(dependencies, needsLeases);
+      if (!current.ok) return current.error;
+      snapshot = current.snapshot;
+    } else if (needsLeases && snapshot.handoff_mode === "hard_lease") {
+      indexCoordinationProjection(snapshot, live.goalId);
     }
-    verified.set(dedupeKey, live.snapshot);
-    snapshots.push(live.snapshot);
+    verified.set(key, snapshot);
+    snapshots.push(snapshot);
   }
   const wires = input.requests.map((value, index) => {
     const request = requireJsonObject(value, "quota planning request");
     if (!observesExecutionHolds(request)) return projectTodoQuotaPlanning(request);
     const head = snapshots[index];
     if (!head) throw new EffectRuntimeRequestError("quota selection requires its checked source");
-    if (head.handoff_mode === "hard_lease") indexCoordinationProjection(head, requireNonEmptyString(head.goal_id, "goal id"));
     return projectTodoQuotaPlanning(request, head);
   });
   return {schema_version: "todo_quota_planning_batch_result_v0", quota_wires: wires};
@@ -357,7 +420,7 @@ export async function readCanonicalQuotaProjection(input: JsonObject, dependenci
   if (!Array.isArray(input.requests) || !input.requests.length || input.requests.length > 2) {
     throw new EffectRuntimeRequestError("quota projection requires one or two explicit source requests");
   }
-  const reads = new Map<string, JsonObject>();
+  const reads = new Map<string, {projected: JsonObject; snapshot: JsonObject}>();
   const wires: JsonObject[] = [];
   const needsLeases = input.requests.some(observesExecutionHolds);
   for (const value of input.requests) {
@@ -366,30 +429,16 @@ export async function readCanonicalQuotaProjection(input: JsonObject, dependenci
     const summary = requireJsonObject(request.summary_request, "quota summary request");
     if (summary.source_reference !== undefined) {
       const reference = requireJsonObject(summary.source_reference, "quota source reference");
-      const read = requireJsonObject(reference.read, "quota source read");
-      if (read.kind !== "canonical_fields" || read.query != null || read.canonical_contract_fields !== undefined) {
-        throw new EffectRuntimeRequestError("quota source requires the original complete canonical read");
+      const {key, refresh} = quotaSource(reference);
+      let current = reads.get(key);
+      if (!current) {
+        const fresh = await refresh(dependencies, needsLeases);
+        if (!fresh.ok) return fresh.error;
+        current = fresh;
+        reads.set(key, current);
       }
-      const expected = requireJsonObject(reference.expected_source, "quota source identity");
-      const key = JSON.stringify(canonicalAuthorityJson({read, expected}));
-      let projected = reads.get(key);
-      if (projected === undefined) {
-        const source = requireJsonObject(read.source, "quota source");
-        projected = await readCanonicalTodoProjection(
-          needsLeases ? {...read, source: {...source, include_leases: true}} : read, dependencies);
-        const canonical = requireJsonObject(projected.canonical, "quota canonical source");
-        if (canonical.status !== "loaded" || projected.rejection) {
-          const {leases: _, ...metadata} = canonical;
-          return {...projected, canonical: metadata, schema_version: TODO_READ_RESULT};
-        }
-        validateCanonicalSource(canonical, expected);
-        reads.set(key, projected);
-      }
-      if (observesExecutionHolds(request)) {
-        const canonical = requireJsonObject(projected.canonical, "quota canonical source");
-        snapshot = {goal_id: requireJsonObject(read.source, "quota source").goal_id,
-          handoff_mode: canonical.handoff_mode, leases: canonical.leases};
-      }
+      const {projected} = current;
+      if (observesExecutionHolds(request)) snapshot = current.snapshot;
       // These digests were produced with these fields by the fresh read above;
       // no caller-supplied digest or field survives between requests.
       const fieldDigests = requireJsonObject(requireJsonObject(projected.source_projection,
@@ -434,6 +483,11 @@ async function collectCanonicalTodoSource(source: JsonObject, dependencies: Loca
 
 const originalRecords = (value: unknown): JsonObject[] => Array.isArray(value) ? value.map(row => requireJsonObject(row, "Todo source row")) : [];
 
+function progressSource(canonical: JsonObject, todo: JsonObject): string {
+  return canonicalAuthoritySha256([todo,
+    requireJsonObject(canonical.goal_acceptance_work_guards ?? {}, "work guards")[String(todo.todo_id)] ?? null]);
+}
+
 /** Read the selected Todo and lease facts at one checked provider revision.
  * Reuse full collection validation; only the fields used by preparation cross
  * the caller boundary. This read acquires no lease and grants no readiness. */
@@ -453,8 +507,25 @@ export async function readExecutionPreparationSource(input: JsonObject, dependen
   if (!todo) return unavailable;
   const workspace = source.workspace_path;
   const observe = typeof workspace === "string" ? () => observeLeaseWorktree(workspace) : undefined;
-  const leases = await Promise.all(originalRecords(canonical.leases).filter(row => row.todo_id === todoId)
-    .map(async ({todo_id, schema_version, status, owner, acquired_at, updated_at, expires_at,
+  const selected = originalRecords(canonical.leases).filter(row => row.todo_id === todoId);
+  const lease = selected.length === 1 ? selected[0]! : null;
+  const progress = takeover && typeof input.progress_after_version === "number";
+  const digest = takeover ? progressSource(canonical, todo) : null;
+  let acquisition = null;
+  // A retired lease may have been issued against the entire Goal. Only its own
+  // acquisition can identify that fence. Never use it to authorize a new write.
+  if (progress && lease && typeof lease.version === "number" && lease.version > Number(input.progress_after_version)) {
+    const prior = await readLocalCoordinationTodoSource({
+      schema_version: "loopx_local_coordination_todo_source_request_v0",
+      runtime_root: source.runtime_root, goal_id: goalId,
+      source: {source_authority: canonical.source_authority, store_identity: canonical.store_identity},
+    }, dependencies, lease);
+    const original = originalRecords(prior.todos).find(row => row.todo_id === todoId);
+    if (prior.status === "loaded" && original && progressSource(prior, original) === digest) {
+      acquisition = canonicalAuthoritySha256(prior.goal_acceptance_contract ?? null);
+    }
+  }
+  const leases = await Promise.all(selected.map(async ({todo_id, schema_version, status, owner, acquired_at, updated_at, expires_at,
       idempotency_key, version, lease_epoch, write_repository, write_workspace}) =>
       ({todo_id, schema_version, status, owner, expires_at, idempotency_key, version, lease_epoch,
         ...(takeover ? {acquired_at, updated_at, write_repository} : {}),
@@ -466,8 +537,13 @@ export async function readExecutionPreparationSource(input: JsonObject, dependen
     decision_read_from_provider: canonical.decision_read_from_provider,
     legacy_fallback_used: canonical.legacy_fallback_used,
     todo: {todo_id: todoId, status: todo.status, claimed_by: todo.claimed_by}, leases,
-    ...(takeover ? {takeover_basis: {todo,
-      acceptance_sha256: canonicalAuthoritySha256(canonical.goal_acceptance_contract ?? null)}} : {}),
+    ...(takeover ? {
+      // A recovery lease spans attempts. Only the exact task and its bound checks
+      // identify that work. Keep the complete acceptance fence for each write.
+      progress_source_sha256: digest,
+      ...(progress ? {lease, lease_active: leaseIsActive(lease, new Date()), acquisition} : {}),
+      takeover_basis: {todo, acceptance_sha256: canonicalAuthoritySha256(canonical.goal_acceptance_contract ?? null)},
+    } : {}),
   }};
 }
 
@@ -493,8 +569,10 @@ async function todoListPayload(input: JsonObject, original: JsonObject[], fields
   const roles: unknown[] = query.role == null ? ["user", "agent"] : [query.role];
   const select = async (source: JsonObject) => selectTodoReadFields({...input, fields: source.fields,
     field_evaluations: source.field_evaluations, roles, status: query.status ?? null,
-    // The queue formatter applies its own row cap and needs the unshortened titles.
-    todo_id: query.todo_id ?? null, agent_id: query.agent_id ?? null, limit: summary ? null : query.limit ?? null, source_name: sourceName});
+    // Summaries apply their own cap. Exact reads must retain all fields and
+    // detect ambiguity before any list limit can hide another matching row.
+    todo_id: query.todo_id ?? null, agent_id: query.agent_id ?? null,
+    limit: summary || query.todo_id ? null : query.limit ?? null, source_name: sourceName});
   let selected = await select(fields);
   if (selected.rejection) return selected;
   let projection = requireJsonObject(selected.projection, "Todo read projection");
@@ -515,6 +593,13 @@ async function todoListPayload(input: JsonObject, original: JsonObject[], fields
     }
   }
   let todos = projection.todos as JsonObject[];
+  if (input.continuation !== undefined) {
+    if (query.role !== "agent" || query.status != null || query.todo_id != null || query.limit != null ||
+        query.thin || summary || query.json_references || includeArchived || fullText) {
+      throw new EffectRuntimeRequestError("Continuation requires a complete agent Todo read");
+    }
+    return {schema_version: TODO_READ_RESULT, payload: {todos}};
+  }
   // Restore only already-selected bodies. Scope, status, archive and limits
   // remain the existing owner's decisions; all bodies share this source head.
   if (fullText) {
@@ -528,6 +613,15 @@ async function todoListPayload(input: JsonObject, original: JsonObject[], fields
       const source = bodies.get(identity(item));
       if (!source) throw new Error("Todo detail cannot recover an unambiguous full source body");
       item.text = String(source.text ?? "");
+      if (Object.hasOwn(source, "supervise_recommendation") && !Object.hasOwn(item, "supervise_recommendation")) {
+        // read_codec strips malformed supervise_recommendation to avoid leaking raw payloads;
+        // preserve a boolean invalid marker on full_text reads so consumers fail closed.
+        try {
+          normalizeTodoSuperviseRecommendation(source.supervise_recommendation);
+        } catch {
+          item.supervise_recommendation_invalid = true;
+        }
+      }
     }
   } else if (query.todo_id && todos.length === 1) {
     const item = todos[0]!;

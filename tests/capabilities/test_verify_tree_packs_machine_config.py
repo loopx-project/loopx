@@ -24,7 +24,7 @@ from loopx.capabilities.machine_configuration.verify_tree_packs import (
     project_verify_tree_packs_public,
     resolve_verify_tree_pack_statuses,
 )
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.control_plane.test_quota_settlement_cli import (
     AGENT_ID,
     GOAL_ID,
@@ -33,6 +33,12 @@ from tests.control_plane.test_quota_settlement_cli import (
     _run_cli,
     _write_fixture,
 )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "verify-tree-packs-machine-config"):
+        yield
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -310,7 +316,6 @@ def test_quota_should_run_default_off_parity_and_delta_deduplication(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv("CODEX_THREAD_ID", "vt-pack-delta-session")
     monkeypatch.delenv("CODEX_ROLLOUT_TRACE_ROOT", raising=False)
     project, runtime, registry = _write_fixture(tmp_path)
@@ -700,7 +705,6 @@ def test_missing_checkout_vs_mounted_unpinned_vs_verified_across_surfaces(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv("CODEX_THREAD_ID", "vt-missing-vs-mounted-session")
     monkeypatch.delenv("CODEX_ROLLOUT_TRACE_ROOT", raising=False)
     project, runtime, registry = _write_fixture(tmp_path)

@@ -1,21 +1,68 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
+from importlib import import_module
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from .control_plane.runtime.promotion_readiness import (
-    PROMOTION_READINESS_CLASSIFICATION,
-    PROMOTION_READINESS_DELIVERY_BATCH_SCALE,
-    PROMOTION_READINESS_DELIVERY_OUTCOME,
-    PROMOTION_READINESS_RECOMMENDED_ACTION,
-    PROMOTION_READINESS_RECOMMENDED_ACTION_DASHBOARD_SKIPPED,
-    PROMOTION_READINESS_RUNTIME_DIR,
-    add_promotion_readiness_freshness,
-    latest_promotion_readiness_event,
-)
-from .control_plane.runtime.time import now_local_iso
-from .history import load_registry, write_reserved_run_artifacts
-from .paths import resolve_runtime_root
+if TYPE_CHECKING:
+    from .control_plane.runtime.promotion_readiness import ReadinessObservation
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "PROMOTION_READINESS_CLASSIFICATION": (
+        ".control_plane.runtime.promotion_readiness",
+        "PROMOTION_READINESS_CLASSIFICATION",
+    ),
+    "PROMOTION_READINESS_DELIVERY_BATCH_SCALE": (
+        ".control_plane.runtime.promotion_readiness",
+        "PROMOTION_READINESS_DELIVERY_BATCH_SCALE",
+    ),
+    "PROMOTION_READINESS_DELIVERY_OUTCOME": (
+        ".control_plane.runtime.promotion_readiness",
+        "PROMOTION_READINESS_DELIVERY_OUTCOME",
+    ),
+    "PROMOTION_READINESS_RECOMMENDED_ACTION": (
+        ".control_plane.runtime.promotion_readiness",
+        "PROMOTION_READINESS_RECOMMENDED_ACTION",
+    ),
+    "PROMOTION_READINESS_RECOMMENDED_ACTION_DASHBOARD_SKIPPED": (
+        ".control_plane.runtime.promotion_readiness",
+        "PROMOTION_READINESS_RECOMMENDED_ACTION_DASHBOARD_SKIPPED",
+    ),
+    "PROMOTION_READINESS_RUNTIME_DIR": (
+        ".control_plane.runtime.promotion_readiness",
+        "PROMOTION_READINESS_RUNTIME_DIR",
+    ),
+    "ReadinessObservation": (
+        ".control_plane.runtime.promotion_readiness",
+        "ReadinessObservation",
+    ),
+    "add_promotion_readiness_freshness": (
+        ".control_plane.runtime.promotion_readiness",
+        "add_promotion_readiness_freshness",
+    ),
+    "latest_promotion_readiness_event": (
+        ".control_plane.runtime.promotion_readiness",
+        "latest_promotion_readiness_event",
+    ),
+    "now_local_iso": (".control_plane.runtime.time", "now_local_iso"),
+    "load_registry": (".history", "load_registry"),
+    "write_reserved_run_artifacts": (".history", "write_reserved_run_artifacts"),
+    "resolve_runtime_root": (".paths", "resolve_runtime_root"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 PROMOTION_GATE_ACTION = "python3 examples/canary/canary-promotion-readiness-smoke.py"
 
@@ -51,29 +98,29 @@ def record_promotion_readiness(
 
     if dashboard_readiness not in {"passed", "skipped"}:
         raise ValueError("dashboard readiness must be `passed` or `skipped`")
-    registry = load_registry(registry_path)
-    runtime_root = resolve_runtime_root(
+    registry = _resolve("load_registry")(registry_path)
+    runtime_root = _resolve("resolve_runtime_root")(
         registry,
         runtime_root_override,
         registry_path=registry_path,
     )
-    generated_at = now_local_iso()
+    generated_at = _resolve("now_local_iso")()
     recommended_action = (
-        PROMOTION_READINESS_RECOMMENDED_ACTION_DASHBOARD_SKIPPED
+        _resolve("PROMOTION_READINESS_RECOMMENDED_ACTION_DASHBOARD_SKIPPED")
         if dashboard_readiness == "skipped"
-        else PROMOTION_READINESS_RECOMMENDED_ACTION
+        else _resolve("PROMOTION_READINESS_RECOMMENDED_ACTION")
     )
     record = {
         "schema_version": "promotion_readiness_event_v1",
         "generated_at": generated_at,
-        "classification": PROMOTION_READINESS_CLASSIFICATION,
+        "classification": _resolve("PROMOTION_READINESS_CLASSIFICATION"),
         "evidence_scope": "runtime_release",
         "dashboard_readiness": dashboard_readiness,
-        "delivery_batch_scale": PROMOTION_READINESS_DELIVERY_BATCH_SCALE,
-        "delivery_outcome": PROMOTION_READINESS_DELIVERY_OUTCOME,
+        "delivery_batch_scale": _resolve("PROMOTION_READINESS_DELIVERY_BATCH_SCALE"),
+        "delivery_outcome": _resolve("PROMOTION_READINESS_DELIVERY_OUTCOME"),
         "recommended_action": recommended_action,
     }
-    runs_dir = runtime_root / PROMOTION_READINESS_RUNTIME_DIR
+    runs_dir = runtime_root / _resolve("PROMOTION_READINESS_RUNTIME_DIR")
     index_path = runs_dir / "index.jsonl"
     payload = {
         "ok": True,
@@ -87,7 +134,7 @@ def record_promotion_readiness(
     if execute:
         runs_dir.mkdir(parents=True, exist_ok=True)
         index_record = dict(record)
-        write_reserved_run_artifacts(
+        _resolve("write_reserved_run_artifacts")(
             runs_dir=runs_dir,
             generated_at=generated_at,
             record=record,
@@ -145,16 +192,19 @@ def build_promotion_gate(
     registry_path: Path,
     runtime_root_override: str | None,
     registry: dict[str, Any] | None = None,
+    legacy_observations: Mapping[Path, ReadinessObservation] | None = None,
 ) -> dict[str, Any]:
     if registry is None:
-        registry = load_registry(registry_path)
-    runtime_root = resolve_runtime_root(
+        registry = _resolve("load_registry")(registry_path)
+    runtime_root = _resolve("resolve_runtime_root")(
         registry,
         runtime_root_override,
         registry_path=registry_path,
     )
-    readiness = add_promotion_readiness_freshness(
-        latest_promotion_readiness_event(runtime_root)
+    readiness = _resolve("add_promotion_readiness_freshness")(
+        _resolve("latest_promotion_readiness_event")(
+            runtime_root, legacy_observations=legacy_observations
+        )
     )
     should_warn = bool(readiness.get("requires_readiness_run"))
     gate_state = "warning" if should_warn else "ready"

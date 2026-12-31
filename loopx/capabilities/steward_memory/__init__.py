@@ -14,6 +14,7 @@ from .runtime import (
     clear_steward_memory_cache,
     commit_steward_memory_after_turn,
     recall_steward_memory_for_turn,
+    recall_steward_owner_preferences_for_followup,
     scrub_openviking_environment,
 )
 
@@ -28,6 +29,7 @@ __all__ = [
     "load_effective_steward_memory_setting",
     "normalize_steward_memory_configuration",
     "recall_steward_memory_for_turn",
+    "recall_steward_owner_preferences_for_followup",
     "scrub_openviking_environment",
     "steward_memory_machine_configuration_namespace",
 ]

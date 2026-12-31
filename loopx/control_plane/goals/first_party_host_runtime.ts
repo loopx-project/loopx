@@ -178,7 +178,16 @@ function legacyRuntime(facts: JsonObject): FirstPartyHostRuntimeDecision {
     || typeof observed !== "string" || !BARE_SHA256_PATTERN.test(observed)) {
     return {kind: "reject", code: "goal_authority_unavailable"};
   }
-  if (planned !== observed) return {kind: "reject", code: "stale_goal_authority"};
+  if (planned !== observed) {
+    const appended = current.added_materials;
+    if (current.before_append_sha256 !== planned || !Array.isArray(appended)
+        || !appended.length || !appended.every(value => {
+          const row = jsonObject(value);
+          return row?.source_kind === "doc" && row.current_authority === false
+            && row.freshness === "current" && row.owner_status === "proposed"
+            && row.gate_status === "owner_review_pending";
+        })) return {kind: "reject", code: "stale_goal_authority"};
+  }
   if (launch) return launchDecisionRejection(facts) ?? {kind: "legacy"};
   return {kind: "legacy"};
 }

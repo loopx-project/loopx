@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from enum import Enum
 import hashlib
 import json
 from pathlib import Path
@@ -12,6 +11,10 @@ from typing import Any, TypedDict
 
 from ...repository_identity import normalize_repository_identity
 from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from .cli_constants import (
+    TODO_CONTINUATION_POLICY_VALUES as TODO_CONTINUATION_POLICY_VALUES,
+    TodoContinuationPolicy as TodoContinuationPolicy,
+)
 
 
 _READ_LEGACY_CODEC = json.loads(
@@ -110,14 +113,6 @@ TODO_ACTION_KIND_ADVANCEMENT_VALUES = set(_READ_LEGACY_CODEC["advancement_action
 TODO_ACTION_KIND_MONITOR_VALUES = set(_READ_LEGACY_CODEC["monitor_actions"])
 
 
-class TodoContinuationPolicy(str, Enum):
-    INDEPENDENT_HANDOFF = "independent_handoff"
-    SAME_AGENT_NON_DELIVERY = "same_agent_non_delivery"
-
-
-TODO_CONTINUATION_POLICY_VALUES = {
-    policy.value for policy in TodoContinuationPolicy
-}
 TODO_REMOVED_REVIEW_CONTINUATION_POLICY_VALUES = {
     "primary_review",
     "review_handoff",

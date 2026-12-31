@@ -135,6 +135,83 @@ async function startApi(probeValue = { current: 3 }, askOnce?: ThreadManager['as
   return { service, api, base, dataDir, repo, values: probeValue, closed: closed.promise, clock, alpha, models, generator };
 }
 
+async function progressApi(name: string) {
+  const dataDir = join(scratch, name);
+  const store = new Store(dataDir);
+  const bindings = new LoopxBindings(join(dataDir, 'loopx-threads.json'));
+  for (const id of ['main', 'sibling']) {
+    store.createThread({ id, agent: 'test', title: id, cwd: scratch, permissionMode: 'ask', model: null, effort: null });
+  }
+  bindings.set('main', { goalId: 'g', goalAgentId: 'test', managedAgentId: null, goalInstanceId: null, workspace: scratch, permission: 'read_only' });
+  const { api } = await startApi(undefined, undefined, undefined, dataDir, { store, bindings });
+  return { store, api };
+}
+
+test('Goal surfaces show the last valid progress line from the bound answer', async t => {
+  const { store, api } = await progressApi('progress-line');
+  t.after(() => store.close());
+  const answer = store.db.prepare("INSERT INTO turn_text VALUES (?, 'turn', 'assistant', ?, ?)");
+  answer.run('sibling', '03', '[进度] 需要你：来自未绑定线程');
+  answer.run('main', '02', '[进度] 进行中：正在导出\n**[进度] 待验收：成片已导出**\n[进度] 已完成：不是验收事实');
+  const path = '/api/loopx/goal-surfaces';
+  const { goals } = await api(path + '?goal_id=g&goal_id=other');
+  const { dataModel } = await api(path + '/g');
+  for (const model of [goals[0], dataModel]) {
+    assert.equal(model.latestProgress, '待验收：成片已导出');
+    assert.equal(model.progressAt, '02', 'historical answers without events keep their indexed timestamp');
+  }
+  assert.equal(goals[1].latestProgress, undefined);
+  assert.equal(goals[1].progressAt, undefined);
+  const long = 'x'.repeat(4096) + '\n> [进度] 需要你：请看 /' + 'tmp/fixture/report，token' + '=fixture-secret ' + '说明'.repeat(150);
+  store.db.prepare("UPDATE turn_text SET text = ? WHERE thread_id = 'main'").run(long);
+  const bounded = (await api(path + '/g')).dataModel.latestProgress;
+  assert.match(bounded, /^需要你：请看/);
+  assert.equal(bounded.length, 220);
+  assert.doesNotMatch(bounded, /fixture|\/tmp/);
+});
+
+test('long Goal answers preserve both the full protocol and historical excerpt boundaries', async t => {
+  const { store, api } = await progressApi('progress-window');
+  t.after(() => store.close());
+  const write = store.db.prepare("INSERT OR REPLACE INTO turn_text VALUES ('main', 'answer', 'assistant', '02', ?)");
+  const legacy = '\t[进度] 已验证：等待复核\n';
+  const cases = [
+    { name: 'the last protocol line lies between the head and tail', expected: '待验收：最终',
+      answer: '[进度] 进行中：早\n' + 'x'.repeat(2200) + '\n[进度] 待验收：最终\n' + 'y'.repeat(1200) },
+    { name: 'the historical tail starts within the indentation of a free-form line', expected: '已验证：等待复核',
+      answer: 'x'.repeat(3000) + '\n  ' + legacy.padEnd(1024, 'y') },
+  ];
+  for (const row of cases) await t.test(row.name, async () => {
+    write.run(row.answer);
+    assert.equal((await api('/api/loopx/goal-surfaces/g')).dataModel.latestProgress, row.expected);
+  });
+});
+
+test('Goal progress is dated by the last message event for that thread and turn', async t => {
+  const { store, api } = await progressApi('progress-clock');
+  t.after(() => store.close());
+  const event = store.db.prepare('INSERT INTO events (thread_id, seq, turn_id, type, ts, data) VALUES (?, ?, ?, ?, ?, ?)');
+  const at = (minute: string) => '2026-12-18T10:' + minute + ':00Z';
+  event.run('main', 1, 'answer', 'message.delta', at('00'), JSON.stringify({ text: '正在导出' }));
+  event.run('main', 2, 'answer', 'message.replace', at('02'), JSON.stringify({ previous: '正在导出', text: '[进度] 待验收：成片已导出' }));
+  event.run('main', 3, 'answer', 'turn.done', at('03'), '{}');
+  event.run('sibling', 1, 'answer', 'message.delta', at('04'), JSON.stringify({ text: 'unbound' }));
+  event.run('main', 4, 'other', 'message.delta', at('05'), JSON.stringify({ text: 'other turn' }));
+  store.indexText('main', 'answer');
+  const { dataModel } = await api('/api/loopx/goal-surfaces/g');
+  const { goals } = await api('/api/loopx/goal-surfaces?goal_id=g');
+  for (const model of [dataModel, goals[0]]) {
+    assert.equal(model.latestProgress, '待验收：成片已导出');
+    assert.equal(model.progressAt, at('02'));
+  }
+  const { goalPulse } = await import('../../web/src/loopx/goal-home.js');
+  const snapshot = { turns: [{ id: 'auto', turnNumber: 1, source: 'auto_turn', status: 'completed',
+    title: 'Automatic check', evidenceSummary: 'Still exporting', updatedAt: at('01') }], budget: {} };
+  assert.equal(goalPulse(null, snapshot, dataModel.latestProgress, Date.parse(at('06')), dataModel.progressAt).recent,
+    '待验收：成片已导出', 'the intervening automatic check must not displace the final delivery');
+  assert.equal(store.db.prepare("SELECT ts FROM turn_text WHERE role = 'assistant'").get()?.ts, at('00'));
+});
+
 test('live progress reads scoped dispatches and the bound answer with no Core acceptance writes', async t => {
   const dataDir = join(scratch, 'progress');
   const store = new Store(dataDir);
@@ -221,6 +298,89 @@ test('live progress reads scoped dispatches and the bound answer with no Core ac
   const detached = service.buildGoalSurfaceDataModel('g');
   assert.equal(detached.executionTasks?.total, 28);
   assert.equal(detached.latestProgress, undefined);
+});
+
+test('Goal activity and delivery checks follow each Main dispatch across a parent rebind', async t => {
+  const dataDir = join(scratch, 'progress-rebind');
+  const store = new Store(dataDir);
+  const loopx = new LoopxService({ dataDir, dirs: new Workdirs([]), adapters: new Map() });
+  const { bindings } = loopx;
+  const manager = { subscribe: () => () => {} } as unknown as ThreadManager;
+  const dispatch = new StewardDispatchService({ store, manager, loopx });
+  t.after(() => { dispatch.dispose(); store.close(); });
+  const bind = (parent: string, goalInstanceId: string | null) =>
+    bindings.set(parent, { goalId: 'g', goalAgentId: 'test', managedAgentId: null, goalInstanceId,
+      workspace: scratch, permission: 'read_only' });
+  const insert = store.db.prepare(`INSERT INTO steward_tasks
+    (id, title, objective, done_when_json, agent, source_cwd, resolved_cwd, workspace_policy, workspace_resolved_json,
+     parent_goal_id, parent_thread_id, return_route_json, status, result_summary, created_at, updated_at)
+    VALUES (?, ?, '', '[]', 'test', '', '', 'none', '{}', 'g', ?, ?, ?, ?, '00', ?)`);
+  const add = (id: string, parent: string, status: string, instance: string | null) =>
+    insert.run(id, id, parent, JSON.stringify({ channel: 'main_conversation', goalId: 'g', parentThreadId: parent,
+      ...(instance && { goalInstanceId: instance }) }), status, status === 'idle' ? 'Ready' : null, id);
+  const { api } = await startApi(undefined, undefined, undefined, dataDir, { store, bindings });
+  const path = '/api/loopx/goal-surfaces';
+  const prepare = store.db.prepare.bind(store.db);
+  const progressQueries = new Set<string>();
+  const capture = t.mock.method(store.db, 'prepare', (sql: string) => {
+    if (sql.includes('FROM steward_tasks') && sql.includes('$parents')) progressQueries.add(sql);
+    return prepare(sql);
+  });
+  const read = async () => {
+    const summary = (await api(path + '?goal_id=g')).goals[0].executionTasks;
+    const { executionTasks, deliveryChecks } = (await api(path + '/g')).dataModel;
+    const { items, focus, ...counts } = executionTasks ?? {};
+    assert.deepEqual(summary, executionTasks && counts);
+    assert.equal(summary?.total ?? 0, dispatch.goalTasks('g').length);
+    assert.deepEqual(deliveryChecks.map((check: { id: string }) => check.id),
+      (items ?? []).map((item: { id: string }) => item.id));
+    return executionTasks;
+  };
+
+  bind('main', 'old');
+  add('01', 'main', 'failed', 'old');
+  assert.equal((await read()).failed, 1);
+  capture.mock.restore();
+  assert.equal(progressQueries.size, 3, 'counts, recent tasks and focus all use the live parent scope');
+  for (const sql of progressQueries) {
+    const plan = prepare('EXPLAIN QUERY PLAN ' + sql).all({
+      $goal: 'g', $thread: 'main', $parents: JSON.stringify([['main', 'old']]),
+    }).map(row => String(row.detail));
+    assert.ok(!plan.some(line => line.startsWith('SCAN steward_tasks')), plan.join('\n'));
+    assert.ok(plan.some(line => line.includes('idx_steward_goal_recent') || line.includes('idx_steward_parent_recent')),
+      plan.join('\n'));
+  }
+  bind('main', 'new');
+  assert.equal(await read(), undefined);
+  for (const id of ['fenced', 'promoted', 'wrong-parent', 'wrong-goal']) add(id, 'main', 'failed', 'new');
+  store.db.exec(`
+    UPDATE steward_tasks SET supervision_fenced = 1 WHERE id = 'fenced';
+    UPDATE steward_tasks SET promoted_goal_id = 'elsewhere' WHERE id = 'promoted';
+    UPDATE steward_tasks SET return_route_json = json_set(return_route_json, '$.parentThreadId', 'other') WHERE id = 'wrong-parent';
+    UPDATE steward_tasks SET return_route_json = json_set(return_route_json, '$.goalId', 'other') WHERE id = 'wrong-goal';
+  `);
+  assert.equal(await read(), undefined);
+  add('02', 'main', 'idle', 'new');
+  assert.equal((await read()).items[0].awaitingReview, true);
+  bind('sibling', 'new');
+  for (let i = 10; i <= 30; i++) add(String(i), 'sibling', 'completed', 'new');
+  // A late update to an obsolete receipt must not displace a live row or set updatedAt.
+  add('99', 'main', 'running', 'old');
+  const current = await read();
+  assert.deepEqual([current.failed, current.running, current.awaitingReview, current.completed, current.updatedAt],
+    [0, 0, 1, 21, '30']);
+  assert.deepEqual(current.items.map((item: { id: string }) => item.id), Array.from({ length: 20 }, (_, i) => String(30 - i)));
+  assert.equal(current.focus.id, '02', 'the current delivery outranks a failure from a retired instance');
+  assert.equal(dispatch.getTask('01')?.status, 'failed', 'the old receipt is still in history');
+
+  // Each sibling needs its own live parent. A missing instance only matches a legacy binding.
+  bindings.update('sibling', { goalMissing: true });
+  add('03', 'main', 'failed', null);
+  assert.equal((await read()).total, 1);
+  bind('main', null);
+  assert.deepEqual((await read()).items.map((item: { id: string }) => item.id), ['03']);
+  bindings.delete('main');
+  assert.equal(await read(), undefined);
 });
 
 test('Goal surface HTTP roundtrip: synthesized, PUT/GET, actions, validation errors, and DELETE', async () => {

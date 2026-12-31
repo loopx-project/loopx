@@ -365,6 +365,7 @@ def test_replan_guidance_survives_cli_and_host_compaction_without_new_authority(
     # Transport equality, not dated wording, is the invariant here.
     assert guidance and all(isinstance(item, str) and item for item in guidance)
     advice = " ".join(guidance)
+    assert "--registry" in advice and "--runtime-root" in advice
     assert "capability list --outcomes" in advice
     assert "agent-directory --goal-id <goal> --agent-id <self> --routing-for <action-kind>" in advice
     assert "configure-goal" not in advice

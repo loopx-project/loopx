@@ -5,13 +5,22 @@ import type { Note, NoteImage } from './timeline';
 /** The person backed out before sending; the draft remains, with no delivery failure. */
 export class SendCancelled extends Error {}
 
-/** Unsent words in a thread's box, kept on this device so a reload does not lose them. */
-export interface StoredDraft {
+interface DraftBody {
   mentions?: AgentMention[];
   references?: ContextReference[];
   text: string;
   /** Passages noted for this message, in order: they are numbered when sent. */
   notes: Note[];
+}
+
+export type UnconfirmedSend = DraftBody & { sending: Sending };
+
+/** Unsent words in a thread's box, kept on this device so a reload does not lose them. */
+export interface StoredDraft extends DraftBody {
+  /** A queue edit can arrive while the original send still needs its own recovery copy. */
+  followUp?: DraftBody;
+  /** Earlier sends whose responses were lost on reload, separate from any new send. */
+  unconfirmed?: UnconfirmedSend[];
   /** When it was last typed in, so the oldest go first once there are too many. */
   at: number;
   /**
@@ -80,17 +89,35 @@ function readNotes(value: { notes?: unknown; quote?: unknown }): StoredDraft['no
   return typeof value.quote === 'string' ? [{ quote: value.quote, comment: '' }] : [];
 }
 
+function readBody(raw: unknown): DraftBody | undefined {
+  const value = raw as Partial<DraftBody> | null;
+  if (typeof value?.text !== 'string') return undefined;
+  const references = readReferences(value.references);
+  const mentions = Array.isArray(value.mentions) ? value.mentions.filter(m => m && typeof m.id === 'string' && typeof m.label === 'string' && ['agent', 'member'].includes(m.kind) && (m.cwd === undefined || typeof m.cwd === 'string')) : undefined;
+  return { text: value.text, notes: readNotes(value), ...(references.length ? { references } : {}), ...(mentions ? { mentions } : {}) };
+}
+
 export function readDrafts(storage: Storage): Record<string, StoredDraft> {
   try {
     const parsed = JSON.parse(storage.getItem(DRAFTS_KEY) ?? '{}') as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
     const out: Record<string, StoredDraft> = {};
-    for (const [key, value] of Object.entries(parsed as Record<string, { text?: unknown; notes?: unknown; quote?: unknown; at?: unknown; sending?: unknown; mentions?: unknown; references?: unknown }>)) {
-      if (value && typeof value.text === 'string') {
-        const sending = readSending(value.sending);
-        const references = readReferences(value.references);
-        out[key] = { ...(references.length ? { references } : {}), ...(Array.isArray(value.mentions) ? { mentions: value.mentions.filter(m => m && typeof m.id === 'string' && typeof m.label === 'string' && ['agent', 'member'].includes(m.kind) && (m.cwd === undefined || typeof m.cwd === 'string')) } : {}), text: value.text, notes: readNotes(value), at: Number(value.at) || 0, ...(sending ? { sending } : {}) };
-      }
+    for (const [key, value] of Object.entries(parsed as Record<string, Partial<StoredDraft>>)) {
+      const body = readBody(value);
+      if (!body) continue;
+      const sending = readSending(value.sending);
+      const followUp = sending && readBody(value.followUp);
+      const unconfirmed = Array.isArray(value.unconfirmed) ? value.unconfirmed.flatMap(item => {
+        const copy = readBody(item);
+        const mark = readSending(item?.sending);
+        return copy && mark ? [{ ...copy, sending: mark }] : [];
+      }) : [];
+      out[key] = {
+        ...body, at: Number(value.at) || 0,
+        ...(sending ? { sending } : {}),
+        ...(followUp ? { followUp } : {}),
+        ...(unconfirmed.length ? { unconfirmed } : {}),
+      };
     }
     return out;
   } catch {
@@ -121,11 +148,15 @@ export function hasDraftContent(draft: DraftContent | null | undefined): boolean
   );
 }
 
+function hasStoredContent(draft: Omit<StoredDraft, 'at'>): boolean {
+  return !!draft.unconfirmed?.length || hasDraftContent(draft) || (!!draft.sending && hasDraftContent(draft.followUp));
+}
+
 /** Keys of persisted drafts that currently hold unsent content. */
 export function storedDraftKeys(storage: Storage): Set<string> {
   const keys = new Set<string>();
   for (const [key, value] of Object.entries(readDrafts(storage))) {
-    if (hasDraftContent(value)) keys.add(key);
+    if (hasStoredContent(value)) keys.add(key);
   }
   return keys;
 }
@@ -135,16 +166,24 @@ export function threadDraftKey(threadId: string, hostId: string | null = null): 
   return hostId ? `host:${hostId}:${threadId}` : threadId;
 }
 
+function storedBody(draft: DraftBody): DraftBody {
+  return {
+    text: draft.text,
+    ...(draft.references?.length ? { references: draft.references } : {}),
+    ...(draft.mentions?.length ? { mentions: draft.mentions } : {}),
+    notes: draft.notes.map(({ quote, comment, file, image, source, reference }) => ({ quote, comment, ...(file ? { file } : {}), ...(image ? { image } : {}), ...(source ? { source } : {}), ...(reference ? { reference } : {}) })),
+  };
+}
+
 /** Keeps `draft` under `key`, or forgets it when there is nothing left to keep. */
-export function writeDraft(storage: Storage, key: string, draft: { text: string; notes: StoredDraft['notes']; sending?: Sending; mentions?: AgentMention[]; references?: ContextReference[] } | null, now = Date.now()): void {
+export function writeDraft(storage: Storage, key: string, draft: Omit<StoredDraft, 'at'> | null, now = Date.now()): void {
   const all = readDrafts(storage);
-  if (hasDraftContent(draft) && draft) {
+  if (draft && hasStoredContent(draft)) {
     all[key] = {
-      text: draft.text,
-      ...(draft.references?.length ? { references: draft.references } : {}),
-      ...(draft.mentions?.length ? { mentions: draft.mentions } : {}),
-      notes: draft.notes.map(({ quote, comment, file, image, source, reference }) => ({ quote, comment, ...(file ? { file } : {}), ...(image ? { image } : {}), ...(source ? { source } : {}), ...(reference ? { reference } : {}) })),
+      ...storedBody(draft),
       at: now,
+      ...(draft.unconfirmed?.length ? { unconfirmed: draft.unconfirmed.map(item => ({ ...storedBody(item), sending: item.sending })) } : {}),
+      ...(draft.sending && draft.followUp ? { followUp: storedBody(draft.followUp) } : {}),
       ...(draft.sending !== undefined ? { sending: draft.sending } : {}),
     };
   } else if (key in all) delete all[key];

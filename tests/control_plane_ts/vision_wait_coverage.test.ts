@@ -222,3 +222,18 @@ test("canonical goal_acceptance_contract gaps coexist with causal vision waits w
     }), null);
   }
 });
+
+test("fresh and cached wait witnesses cannot park another Agent's Vision", () => {
+  const request = scheduledFrontier();
+  const gap = {...(request.acceptance_gaps as JsonObject[])[0], source: "latest_agent_vision", agent_id: "agent-a"};
+  const wait = projectGoalVisionWaitState({...request, acceptance_gaps: [gap]});
+  assert.ok(wait);
+  for (const agent_todo_summary of [{}, {vision_wait_states: [wait]}]) {
+    const input = {...request, agent_todo_summary};
+    assert.deepEqual(projectGoalVisionWaitState({...input, acceptance_gaps: [gap]}), wait);
+    const peer = {...gap, agent_id: "agent-b"};
+    for (const acceptance_gaps of [[peer], [gap, peer]]) {
+      assert.equal(projectGoalVisionWaitState({...input, acceptance_gaps}), null);
+    }
+  }
+});

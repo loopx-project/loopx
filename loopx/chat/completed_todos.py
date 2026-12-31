@@ -3,15 +3,11 @@
 Snapshots keep concurrent completions from shifting page boundaries. They are
 short-lived and server-local, never a second source of Todo authority.
 """
-from collections import OrderedDict
 from collections.abc import Mapping
 from datetime import datetime
-import json
-from secrets import token_urlsafe
-from threading import Lock
-from time import monotonic
 from urllib.parse import parse_qs, urlparse
 
+from .todo_source import resolve_chat_todo_source
 from ..paths import resolve_runtime_root
 from ..capabilities.native_chat.project_context import coordination_runtime_root
 from ..control_plane.runtime.time import chronology_key
@@ -117,51 +113,6 @@ def completed_todo_rows(payload, *, agent_id="", search=""):
     ]
 
 
-class CompletedTodoPages:
-    page_size = 40
-    max_snapshots = 8
-    ttl_seconds = 300
-    max_cache_bytes = 16 * 1024 * 1024
-
-    def __init__(self) -> None:
-        self._snapshots = OrderedDict()
-        self._lock = Lock()
-
-    def page(self, *, scope, cursor, load):
-        # A slow source must not hold up unrelated cached pages.
-        if not cursor:
-            rows = load()
-            size = len(json.dumps(rows, ensure_ascii=False).encode("utf-8"))
-            if size > self.max_cache_bytes:
-                raise ValueError("history_snapshot_too_large")
-        with self._lock:
-            now = monotonic()
-            for key, (created, _, _, _) in list(self._snapshots.items()):
-                if now - created >= self.ttl_seconds:
-                    del self._snapshots[key]
-            if cursor:
-                try:
-                    key, raw_offset = cursor.split(":")
-                    offset = int(raw_offset)
-                    _, saved_scope, rows, _ = self._snapshots[key]
-                    if saved_scope != scope or offset < 0 or offset % self.page_size or offset >= len(rows):
-                        raise ValueError()
-                except (ValueError, KeyError):
-                    raise ValueError("history_cursor_expired") from None
-            else:
-                key, offset = token_urlsafe(18), 0
-                while self._snapshots and (len(self._snapshots) >= self.max_snapshots or sum(snapshot[3] for snapshot in self._snapshots.values()) + size > self.max_cache_bytes):
-                    self._snapshots.popitem(last=False)
-                self._snapshots[key] = (now, scope, rows, size)
-            end = offset + self.page_size
-            return {
-                "ok": True,
-                "items": rows[offset:end],
-                "total": len(rows),
-                "next_cursor": f"{key}:{end}" if end < len(rows) else None,
-            }
-
-
 class CompletedTodoRequestMixin(ReportReviewsRequestMixin):
     def _dispatch_goal_result_read(self, path: str) -> bool:
         """Route sibling result readers; each retains its own scope and readback."""
@@ -179,11 +130,14 @@ class CompletedTodoRequestMixin(ReportReviewsRequestMixin):
             reader[1](parts[3])
         return True
 
-    def _goal_result_scope(self, goal_id):
+    def _allow_goal_results(self) -> bool:
         if not is_loopback_host(str(self.server.server_address[0])):
             self._send_error("Goal results require a loopback LoopX Chat server.", status=403)
-            return None
-        if not self._require_loopback_origin():
+            return False
+        return self._require_loopback_origin()
+
+    def _goal_result_scope(self, goal_id):
+        if not self._allow_goal_results():
             return None
         registry, _goal = self._registry_and_goal(goal_id)
         return coordination_runtime_root(
@@ -193,21 +147,25 @@ class CompletedTodoRequestMixin(ReportReviewsRequestMixin):
         )
 
     def _goal_results(self) -> None:
-        query = parse_qs(urlparse(self.path).query)
-        goal_id = query.get("goal_id", [""])[0]
-        cursor = query.get("cursor", [""])[0]
+        if not self._allow_goal_results():
+            return
+        query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
         try:
-            runtime_root = self._goal_result_scope(goal_id)
-            if runtime_root is None:
-                return
+            goal_id, = query.get("goal_id", [])
+            cursor, = query.get("cursor", [""])
+            source = resolve_chat_todo_source(self.server, goal_id)
             page = self.server.completed_todo_pages.page(
-                scope=("accepted_goal_results", goal_id), cursor=cursor,
-                load=lambda: _goal_result_candidates(runtime_root=runtime_root, goal_id=goal_id),
+                scope=("accepted_goal_results", goal_id, source.source_identity, source.registry_sha256),
+                cursor=cursor,
+                load=lambda: _goal_result_candidates(runtime_root=source.runtime_root, goal_id=goal_id),
             )
-            self._send_json(_verify_goal_result_page(
-                page=page, registry_path=self.server.registry_path,
-                runtime_root=runtime_root, goal_id=goal_id,
-            ))
+            verified = _verify_goal_result_page(
+                page=page, registry_path=source.registry_path,
+                runtime_root=source.runtime_root, goal_id=goal_id,
+            )
+            if resolve_chat_todo_source(self.server, goal_id) != source:
+                raise ValueError("Goal source changed")
+            self._send_json({**verified, "source_identity": source.source_identity})
         except ValueError as exc:
             expired = str(exc) == "history_cursor_expired"
             self._send_error("history_cursor_expired" if expired else
@@ -218,17 +176,23 @@ class CompletedTodoRequestMixin(ReportReviewsRequestMixin):
     def _goal_result(self, todo_id: str) -> None:
         from ..control_plane.todos.completion_result import read_completion_result
 
-        goal_id = parse_qs(urlparse(self.path).query).get("goal_id", [""])[0]
+        if not self._allow_goal_results():
+            return
+        query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
         try:
-            runtime_root = self._goal_result_scope(goal_id)
-            if runtime_root is None:
-                return
+            goal_id, = query.get("goal_id", [])
+            source = resolve_chat_todo_source(self.server, goal_id)
+            # Direct loopback reads may omit the list identity. A listed row must still match.
+            if query.get("source_identity", [source.source_identity]) != [source.source_identity]:
+                raise ValueError("Goal source changed")
             result = read_completion_result(
-                registry_path=self.server.registry_path, runtime_root=runtime_root,
+                registry_path=source.registry_path, runtime_root=source.runtime_root,
                 goal_id=goal_id, todo_id=todo_id,
             )
+            if resolve_chat_todo_source(self.server, goal_id) != source:
+                raise ValueError("Goal source changed")
             self._send_json({
-                "ok": True, "goal_id": goal_id, "todo_id": todo_id,
+                "ok": True, "goal_id": goal_id, "todo_id": todo_id, "source_identity": source.source_identity,
                 "result": result["result"], "text": result["text"],
             })
         except ValueError:

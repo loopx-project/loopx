@@ -3,19 +3,50 @@
 from __future__ import annotations
 
 import argparse
+from importlib import import_module
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import cast
 
-from ..control_plane.goals.botmux_runtime import (
-    BOTMUX_DEFAULT_ENDPOINT,
-    BOTMUX_DEFAULT_TOKEN_ENV,
-    default_botmux_runtime_binding_path,
-    disable_botmux_runtime,
-    doctor_botmux_runtime,
-    setup_botmux_runtime,
-    status_botmux_runtime,
-    trigger_botmux_runtime,
-)
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "BOTMUX_DEFAULT_ENDPOINT": ("..control_plane.goals.botmux_binding_store", "BOTMUX_DEFAULT_ENDPOINT"),
+    "BOTMUX_DEFAULT_TOKEN_ENV": ("..control_plane.goals.botmux_binding_store", "BOTMUX_DEFAULT_TOKEN_ENV"),
+    "default_botmux_runtime_binding_path": (
+        "..control_plane.goals.botmux_runtime",
+        "default_botmux_runtime_binding_path",
+    ),
+    "disable_botmux_runtime": ("..control_plane.goals.botmux_runtime", "disable_botmux_runtime"),
+    "doctor_botmux_runtime": ("..control_plane.goals.botmux_runtime", "doctor_botmux_runtime"),
+    "setup_botmux_runtime": ("..control_plane.goals.botmux_runtime", "setup_botmux_runtime"),
+    "status_botmux_runtime": ("..control_plane.goals.botmux_runtime", "status_botmux_runtime"),
+    "trigger_botmux_runtime": ("..control_plane.goals.botmux_runtime", "trigger_botmux_runtime"),
+}
+
+
+def __getattr__(name: str) -> object:
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    value = getattr(import_module(module_name, __package__), attr_name)
+    globals()[name] = value
+    return value
+
+
+def _lazy(name: str) -> object:
+    return globals()[name] if name in globals() else __getattr__(name)
+
+
+def _lazy_str(name: str) -> str:
+    return cast(str, _lazy(name))
+
+
+def _lazy_path_fn(name: str) -> Callable[[Path], Path]:
+    return cast(Callable[[Path], Path], _lazy(name))
+
+
+def _lazy_runtime_fn(name: str) -> Callable[..., dict[str, object]]:
+    return cast(Callable[..., dict[str, object]], _lazy(name))
 
 
 def register_goal_channel_runtime_commands(
@@ -36,10 +67,10 @@ def register_goal_channel_runtime_commands(
     )
     add_subcommand_format(runtime_setup)
     _add_runtime_common_args(runtime_setup)
-    runtime_setup.add_argument("--endpoint", default=BOTMUX_DEFAULT_ENDPOINT)
+    runtime_setup.add_argument("--endpoint", default=_lazy_str("BOTMUX_DEFAULT_ENDPOINT"))
     runtime_setup.add_argument("--bot-id", required=True)
     runtime_setup.add_argument("--chat-id", required=True)
-    runtime_setup.add_argument("--token-env", default=BOTMUX_DEFAULT_TOKEN_ENV)
+    runtime_setup.add_argument("--token-env", default=_lazy_str("BOTMUX_DEFAULT_TOKEN_ENV"))
     runtime_setup.add_argument("--execute", action="store_true")
 
     runtime_doctor = runtime_sub.add_parser(
@@ -102,12 +133,12 @@ def run_goal_channel_runtime(
     runtime_binding_path = (
         Path(str(args.runtime_binding_path)).expanduser()
         if getattr(args, "runtime_binding_path", None)
-        else default_botmux_runtime_binding_path(registry_path)
+        else _lazy_path_fn("default_botmux_runtime_binding_path")(registry_path)
     )
     runtime_command = str(args.goal_channel_runtime_command)
     try:
         if runtime_command == "setup":
-            payload = setup_botmux_runtime(
+            payload = _lazy_runtime_fn("setup_botmux_runtime")(
                 registry=registry,
                 registry_path=registry_path,
                 goal_id=goal_id,
@@ -119,12 +150,12 @@ def run_goal_channel_runtime(
                 execute=execute,
             )
         elif runtime_command == "doctor":
-            payload = doctor_botmux_runtime(
+            payload = _lazy_runtime_fn("doctor_botmux_runtime")(
                 goal_id=goal_id,
                 binding_path=runtime_binding_path,
             )
         elif runtime_command == "trigger":
-            payload = trigger_botmux_runtime(
+            payload = _lazy_runtime_fn("trigger_botmux_runtime")(
                 registry=registry,
                 registry_path=registry_path,
                 goal_id=goal_id,
@@ -134,13 +165,13 @@ def run_goal_channel_runtime(
                 execute=execute,
             )
         elif runtime_command == "status":
-            payload = status_botmux_runtime(
+            payload = _lazy_runtime_fn("status_botmux_runtime")(
                 goal_id=goal_id,
                 binding_path=runtime_binding_path,
                 execute=execute,
             )
         elif runtime_command == "disable":
-            payload = disable_botmux_runtime(
+            payload = _lazy_runtime_fn("disable_botmux_runtime")(
                 goal_id=goal_id,
                 binding_path=runtime_binding_path,
                 execute=execute,

@@ -4,7 +4,7 @@ import {createInterface} from "node:readline";
 import {mkdtemp, mkdir, rm, writeFile} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {resolve} from "node:path";
-import {resolveTestPython} from "../../scripts/test-python.mjs";
+import {testPythonCommand} from "../../scripts/test-python.mjs";
 import {repoRoot} from "./fixture.mjs";
 
 export async function startAuthority({unsettled = true} = {}) {
@@ -25,7 +25,7 @@ export async function startAuthority({unsettled = true} = {}) {
     goal_id: "multi-agent-projection", todo_id: "removed", owner: "agent-a", status: "active",
     idempotency_key: "original-private-key", version: 4, lease_epoch: 2,
     expires_at: "2000-01-01T00:00:00Z", write_scopes: []}));
-  const child = spawn(resolveTestPython(), ["-I", "-u", "-c", `
+  const plan = testPythonCommand(`
 from pathlib import Path
 import sys
 from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
@@ -39,7 +39,8 @@ server.limit = 20
 server.verbose = False
 print(server.server_port, flush=True)
 server.serve_forever()
-`, root], {cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"]});
+`, {repoRoot});
+  const child = spawn(plan.command, [...plan.args, root], {cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"]});
   const lines = createInterface({input: child.stdout});
   let diagnostic = "";
   child.stderr.on("data", chunk => { diagnostic = (diagnostic + chunk).slice(-2000); });

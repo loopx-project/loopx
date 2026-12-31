@@ -6,7 +6,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { isSupportedNodeVersion, isSupportedOarNodeVersion } from "../../loopx/control_plane/runtime/node_version.ts";
+import {
+  isSupportedNodeVersion,
+  isSupportedOarNodeVersion,
+  unsupportedNodeVersionMessage,
+} from "../../loopx/control_plane/runtime/node_version.ts";
 
 type CleanupContext = {
   after(callback: () => void | Promise<void>): void;
@@ -58,6 +62,17 @@ test("heartbeat follow-up CLI applies minimum Node prerelease precedence", () =>
     assert.equal(isSupportedNodeVersion(version), expected, `isSupportedNodeVersion(${JSON.stringify(version)})`);
     assert.equal(isSupportedOarNodeVersion(version), expected, `isSupportedOarNodeVersion(${JSON.stringify(version)})`);
   }
+});
+
+test("unsupportedNodeVersionMessage includes detected version and executable path", () => {
+  assert.equal(
+    unsupportedNodeVersionMessage("LoopX Workbench", "22.22.3", "/usr/local/bin/node"),
+    "LoopX Workbench requires Node.js 24.21.0 or newer (found 22.22.3 at /usr/local/bin/node).",
+  );
+  assert.equal(
+    unsupportedNodeVersionMessage("native scheduler follow-up", "24.16.0", ""),
+    "native scheduler follow-up requires Node.js 24.21.0 or newer (found 24.16.0).",
+  );
 });
 
 async function tempRuntime(t: CleanupContext): Promise<string> {

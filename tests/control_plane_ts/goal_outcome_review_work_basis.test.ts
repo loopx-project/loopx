@@ -148,3 +148,32 @@ for (const provider of ["file", "sqlite"] as const) test(`${provider}: exact CAS
   const contract = (await inspectGoalAcceptance(open(), goal)).goal_acceptance_contract as JsonObject;
   assert.equal((contract.outcome_requirements as JsonObject).revision, 2);
 });
+
+for (const provider of ["file", "sqlite"] as const) test(`${provider}: repeating a declaration after restart preserves its revision and review`, async t => {
+  const root = await mkdtemp(join(tmpdir(), "outcome-repeat-"));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const open = () => provider === "file" ? new FileAuthorityStore(root, goal) : new SqliteAuthorityStore(root, goal);
+  const head = fixture();
+  head.goal_outcomes = refineGoalOutcome(head, goal, null, "author", review);
+  await open().commitAuthority({operation_id: "seed", expected_provider_revision: null, next_projection: head, events: [], receipts: []});
+  for (const format of ["inline", "records"]) {
+    const before = await open().loadAuthority();
+    assert.equal(before.status, "loaded");
+    if (before.status !== "loaded") return;
+    const request = {goal_id: goal, actor_agent_id: "author", operation_id: "repeat-" + format,
+      expected_provider_revision: before.provider_revision, refinement: declaration};
+    const preview = await refineGoalAcceptanceOutcome(open(), {...request, dry_run: true});
+    const repeated = await refineGoalAcceptanceOutcome(open(), request);
+    assert.equal(repeated.status, "no_change");
+    assert.equal(repeated.changed, false);
+    assert.deepEqual(preview.goal_acceptance_contract, repeated.goal_acceptance_contract);
+    assert.deepEqual(await open().loadAuthority(), before);
+    await assert.rejects(refineGoalAcceptanceOutcome(open(), {...request, actor_agent_id: "peer"}), /only their own/);
+    const change = {...request, operation_id: "change-" + format, refinement: format === "inline"
+      ? {outcome_id: "export", storage_format: "records"}
+      : {outcome_id: "export", source: {ref: "message:second", summary: "Another explicit origin"}}};
+    assert.equal((await refineGoalAcceptanceOutcome(open(), change)).status, "applied");
+    assert.equal((await refineGoalAcceptanceOutcome(open(), change)).status, "replayed");
+    assert.equal((await refineGoalAcceptanceOutcome(open(), request)).status, "conflict");
+  }
+});

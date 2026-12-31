@@ -305,6 +305,23 @@ export async function engageLegacyCoordinationWriterFence(value: unknown): Promi
   }
 }
 
+// The fence already denies the write. Creation and import have distinct
+// receipts, even when their Goal and operation IDs are identical.
+async function fencedAuthorityMode(root: string, goalId: string, fence: JsonObject): Promise<string> {
+  if (fence.schema_version === LEGACY_COORDINATION_WRITER_FENCE_SCHEMA) return "file_v0";
+  try {
+    if (fence.schema_version === COLD_SOURCE_IMPORT_WRITER_FENCE_SCHEMA) {
+      const {verifiedColdImportSource} = await import("./cold_source_import.ts");
+      return await verifiedColdImportSource(root, goalId, fence) ?? "unknown_fail_closed";
+    }
+    const {verifiedCreationSource} = await import("./new_goal_initialization.ts");
+    return await verifiedCreationSource(root, goalId, fence) ?? "unknown_fail_closed";
+  } catch {
+    // An unavailable selector or store cannot turn a known denial into a failed check.
+  }
+  return "unknown_fail_closed";
+}
+
 /**
  * Shared guard for legacy Todo/task-lease writers. Missing means legacy mode;
  * a valid engaged marker blocks the write; unreadable state fails closed.
@@ -327,7 +344,7 @@ export async function checkLegacyCoordinationWriteAllowed(value: unknown): Promi
       schema_version: LEGACY_COORDINATION_WRITE_CHECK_RESULT_SCHEMA,
       status: "blocked",
       reason_code: "legacy_coordination_writer_fenced",
-      authority_mode: "file_v0",
+      authority_mode: await fencedAuthorityMode(root, goalId, result.fence),
       fence_id: result.fence.fence_id,
     };
     return {

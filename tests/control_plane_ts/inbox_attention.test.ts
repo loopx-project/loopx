@@ -66,6 +66,16 @@ test("a read receipt does not reopen a corrected request, but a decision or corr
   }
 });
 
+test("making the initial peer result key explicit does not invalidate a confirmed read", () => {
+  const original = {request_id: peer.request_id, text: peer.text};
+  const pages = (row: object) => [{ok: true, items: [], peer_returns: {items: [row]}}];
+  const {current} = planInboxAttention({pages: pages(original), confirmed: []});
+  const unread = (result_key: string) => planInboxAttention({confirmed: current,
+    pages: pages({...original, result_key, read_token: peer.read_token})}).unread_count;
+  assert.equal(unread("conclusion"), 0);
+  assert.equal(unread("conclusion-00000001"), 1);
+});
+
 test("independent cursors may repeat a request, summary and return without multiplying them", () => {
   const operations = {items: [{id: "another operation"}]};
   const pages = [page, {...page, operations}];

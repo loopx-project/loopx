@@ -20,10 +20,13 @@ import {leaseEpoch, leaseIsActive, leaseVersion, normalizeGoalId,
 import {taskLeaseOperationIdentity, taskLeaseOperationRequestDigest} from "../work_items/task_lease_operation_identity.ts";
 import {todoExecutionDependencyRejection} from "./todo_execution_dependency.ts";
 
+export const CANONICAL_TASK_LEASE_TRANSFER_RECEIPT_SCHEMA =
+  "loopx_canonical_task_lease_transfer_receipt_v0";
+
 // The shipped renewal receipt namespace and request digest stay unchanged.
 const CONTRACTS = {
   renew: {result: "loopx_canonical_task_lease_renew_result_v0", receipt: "loopx_canonical_task_lease_renew_receipt_v0", field: "renewed"},
-  transfer: {result: "loopx_canonical_task_lease_transfer_result_v0", receipt: "loopx_canonical_task_lease_transfer_receipt_v0", field: "transferred"},
+  transfer: {result: "loopx_canonical_task_lease_transfer_result_v0", receipt: CANONICAL_TASK_LEASE_TRANSFER_RECEIPT_SCHEMA, field: "transferred"},
   release: {result: "loopx_canonical_task_lease_release_result_v0", receipt: "loopx_canonical_task_lease_release_receipt_v0", field: "released"},
 } as const;
 
@@ -40,7 +43,7 @@ export interface CanonicalTaskLeaseLifecycleInput {
   transfer_claim?: boolean;
   /** Admission constraint on the decision and replay, not a new business intent. */
   required_handoff_mode?: ExecutionHandoffMode;
-  /** Provider head already qualified by an enclosing authority transaction. */
+  /** Provider head from an enclosing transaction or a reviewed claim transfer. */
   expected_provider_revision?: string;
   registered_agents: readonly string[];
   now: Date;
@@ -81,7 +84,7 @@ export async function executeCanonicalTaskLeaseLifecycle(store: AuthorityStore, 
       error instanceof Error ? error.message : "invalid canonical lease mutation");
   }
   const identityInput = {...command, goal_id: input.goal_id, todo_id: input.todo_id,
-    ...(input.transfer_claim ? {transfer_claim: true} : {})};
+    ...(input.transfer_claim ? {transfer_claim: true, expected_provider_revision: input.expected_provider_revision} : {})};
   const identity = {schema_version: contract.receipt,
     operation_id: `lease-${input.operation}:${taskLeaseOperationIdentity(identityInput)!}`,
     goal_id: input.goal_id, request_sha256: taskLeaseOperationRequestDigest(identityInput)!};

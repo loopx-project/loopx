@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { MatterSignal } from '../src/api.js';
-import { larkHealth, larkSourceState, meetingEventCoverage, POST_MEETING_EVENTS, realtimeLine, signalDestination, withPostMeetingEvents } from '../src/lark.js';
+import { larkBotConflictText, larkHealth, larkSourceState, meetingEventCoverage, POST_MEETING_EVENTS, realtimeLine, signalDestination, withPostMeetingEvents } from '../src/lark.js';
 
 const channel = { enabled: true, people: [], chats: [], intervalMin: 30 };
 const status = { cli: true, loggedIn: true, lastRunAt: null, nextRunAt: null, lastError: null, lastSignals: 0 };
@@ -21,7 +21,7 @@ test('the channel reads as off, missing, logged out, failing or fine', () => {
 
 test('the realtime line is quiet when live, warns when events are not coming in, and is absent while it settles', () => {
   assert.deepEqual(realtimeLine('live'), { text: '实时', warn: false });
-  assert.deepEqual(realtimeLine('busy-elsewhere'), { text: '事件通道被其他机器占用，10 分钟自动重试', warn: true });
+  assert.deepEqual(realtimeLine('busy-elsewhere'), { text: '事件通道已占用，10 分钟后自动重试', warn: true });
   assert.deepEqual(realtimeLine('console-off'), { text: '飞书后台未开启所需事件', warn: true });
   assert.deepEqual(realtimeLine('unavailable'), { text: 'lark-cli 未登录或缺失', warn: true });
   assert.deepEqual(realtimeLine('error'), { text: '实时通道出错，自动重连中', warn: true });
@@ -84,4 +84,16 @@ test('a signal says where it went, and why it was filtered', () => {
   assert.equal(signalDestination({ outcome: 'filtered', reason: 'not-a-request' }), '被过滤：不是在找你');
   assert.equal(signalDestination({ outcome: 'filtered', reason: 'bot-message' }), '被过滤：bot-message', 'a reason this client has no words for still shows');
   assert.equal(signalDestination({ outcome: 'filtered' }), '被过滤');
+});
+
+test('larkBotConflictText explains why bot message streaming yielded while user-identity signals continue', () => {
+  assert.equal(larkBotConflictText(null), null);
+  const msg = larkBotConflictText({
+    conflictingOwner: 'workbench-feishu-chat',
+    eventKey: 'im.message.receive_v1',
+    matchedBy: 'profile',
+    reasonCode: 'shared_bot_app_event_bus',
+  });
+  assert.ok(msg?.includes('飞书私聊机器人（Workbench）'));
+  assert.ok(msg?.includes('用户身份'));
 });

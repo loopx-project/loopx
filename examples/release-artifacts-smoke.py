@@ -208,22 +208,24 @@ def fixture_recovery_contract(workflow: str, identity: release_artifacts.Release
 def browser_qualification_contract(workflow: str) -> None:
     gate = workflow_run(workflow, "Require exact catalog coverage and common package provenance")
     catalog_probe = """import {scenarioCatalog} from './examples/personal-workspace-browser-smoke.mjs';
-console.log(JSON.stringify(scenarioCatalog.map(scenario => scenario.id)));
+console.log(JSON.stringify(scenarioCatalog.map(({id, requiresBackendReadback}) => [id, !!requiresBackendReadback])));
 """
     # Importing the real catalog must not start a server, require Playwright or
     # apply the caller's scenario filter. The gate needs the complete catalog.
     catalog_command = ["node", "--input-type=module", "-e", catalog_probe]
     catalog_env = {**os.environ, "LOOPX_PERSONAL_WORKSPACE_SCENARIO": "unknown",
                    "LOOPX_PERSONAL_WORKSPACE_SHARD": "invalid", "LOOPX_USAGE_PING": "0"}
-    catalog = json.loads(subprocess.check_output(
+    entries = json.loads(subprocess.check_output(
         catalog_command, cwd=ROOT, env=catalog_env, text=True, timeout=10,
     ))
-    assert catalog and len(catalog) == len(set(catalog))
+    catalog = [name for name, _ in entries]
+    required = {name for name, readback in entries if readback}
+    assert required and len(catalog) == len(set(catalog))
     # A catalog consumer can have a virtual entry name, as with Node stdin.
     virtual_entry_catalog = json.loads(subprocess.check_output(
         [*catalog_command, "-"], cwd=ROOT, env=catalog_env, text=True, timeout=10,
     ))
-    assert virtual_entry_catalog == catalog
+    assert virtual_entry_catalog == entries
     with tempfile.TemporaryDirectory(prefix="loopx-release-browser-gate-") as temporary:
         root = Path(temporary)
         examples = root / "examples"
@@ -266,6 +268,10 @@ console.log(JSON.stringify(scenarioCatalog.map(scenario => scenario.id)));
         }))
         env = {**os.environ, "RELEASE_SOURCES_SHA256": digest(source), "RELEASE_CANDIDATE_ARTIFACT_ID": "fixture-candidate"}
         partition_root = root / "browser-qualification"
+
+        def passed(name: str) -> dict:
+            return {"status": "PASS", "backend_readback_verified": True} if name in required else {"status": "PASS"}
+
         baseline = {}
         for index in (1, 2, 3):
             selected = catalog[index - 1::3]
@@ -275,7 +281,7 @@ console.log(JSON.stringify(scenarioCatalog.map(scenario => scenario.id)));
                                        "companions": ["team"] if index == 1 else ["craft"] if index == 2 else []},
                 "acceptance-results.json": {"shard": f"{index}/3", "release_sources_sha256": digest(source),
                                             "catalog_count": len(catalog), "selected": selected,
-                                            "scenarios": {name: {"status": "PASS"} for name in selected}},
+                                            "scenarios": {name: passed(name) for name in selected}},
             }
 
         def write(receipts: dict) -> None:
@@ -333,6 +339,12 @@ console.log(JSON.stringify(scenarioCatalog.map(scenario => scenario.id)));
                 del results["scenarios"][name]
             else:
                 results["scenarios"]["unknown"] = {"status": "PASS"}
+            negatives.append(changed)
+        name = next(name for name in catalog if name in required)
+        for invalid in (False, "true"):
+            changed = copy.deepcopy(baseline)
+            row = changed[catalog.index(name) % 3 + 1]["acceptance-results.json"]["scenarios"][name]
+            row["backend_readback_verified"] = invalid
             negatives.append(changed)
         for receipts in negatives:
             write(receipts)

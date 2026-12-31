@@ -23,7 +23,7 @@ Covers these Turn Driver & Executor invariants:
 - VT-TURN-DRIVER-06: Delegated `task-lease` renewal version advancement, stale
   expected-version rejection, release invalidation, foreign claim fencing and
   historical replay after same-owner reacquisition on File and SQLite.
-- VT-TURN-DRIVER-07: Managed session scope, independent checkout delivery,
+- VT-TURN-DRIVER-07: Loop access independent of coordination scope, isolated checkout delivery,
   command-validated completion, peer returns after settlement and idempotent replay on SQLite and files.
 - VT-TURN-DRIVER-08: Selection respects an owner interval and distinguishes
   its reservation from task writeback. Quota keeps waiting Todos open and
@@ -1677,6 +1677,12 @@ for line in sys.stdin:
         result = {"thread": {"id": thread}}
     elif method == "turn/start":
         policy = params.get("sandboxPolicy", {})
+        prompt = "\n".join(item.get("text", "") for item in params["input"])
+        _, _, data = prompt.partition("\nSteward governance replan context (data):\n")
+        context = json.JSONDecoder().raw_decode(data)[0] if data else None
+        governance = context is not None
+        if governance:
+            assert context["review"]["obligation_id"]
         choices = Path(__file__).with_suffix(".choices")
         offered = []
         if choices.exists() and policy.get("type") == "readOnly":
@@ -1684,9 +1690,8 @@ for line in sys.stdin:
                 if "automatic_todo_ids" in item.get("text", ""):
                     offered = json.loads(item["text"].split("\n", 1)[1])["automatic_todo_ids"]
         with Path(__file__).with_suffix(".jsonl").open("a") as out:
-            note = "permit ordinary in-scope edits" in json.dumps(params["input"])
-            print(json.dumps(dict(policy=policy, cwd=str(cwd), thread=params["threadId"],
-                                  approval=params["approvalPolicy"], note=note,
+            print(json.dumps(dict(policy=policy, governance=governance, cwd=str(cwd), thread=params["threadId"],
+                                  approval=params["approvalPolicy"],
                                   roots=params.get("runtimeWorkspaceRoots"), offered=offered)), file=out)
         key = "turn-" + str(request["id"])
         event = {"threadId": thread, "turn": {"id": key}}
@@ -1701,9 +1706,7 @@ for line in sys.stdin:
                 outcome = {"result_kind": "wait", "classification": "observation",
                            "summary": "Source material pending.", "next_action": "Check updated material."}
         elif Path(__file__).with_suffix(".progress").exists():
-            if policy.get("type") == "readOnly":
-                prompt = "\n".join(item.get("text", "") for item in params["input"])
-                context = json.JSONDecoder().raw_decode(prompt.split("Steward governance replan context (data):\n", 1)[1])[0]
+            if governance:
                 review = context["review"]
                 expected = Path(__file__).with_suffix(".progress").read_text()
                 assert any(t["kind"] == "periodic_review_due" and t["run_count"] == 6 for t in review["triggers"])
@@ -1735,7 +1738,7 @@ for line in sys.stdin:
                            "delivery_batch_scale": "implementation", "delivery_outcome": "outcome_progress",
                            "path_delta_mode": "unchanged", "agent_vision_json": json.dumps(vision),
                            "work_evidence": ["Checked the introduction."], "validation_evidence": ["Read the section."]}
-        elif policy.get("type") == "workspaceWrite":
+        elif not governance and policy.get("type") == "workspaceWrite":
             (cwd / "README.md").write_text("checked\n")
             if not Path(__file__).with_suffix(".dirty").exists():
                 subprocess.run(["git", "add", "--", "README.md"], check=True, cwd=cwd)
@@ -1841,7 +1844,7 @@ for line in sys.stdin:
             # A request may be delivered by reference even without a peer return.
             item, = [row for page in pages for row in page["items"] if row["request_id"] == rid]
             assert item["brief"]["context"] == "Return the introduction check"
-            if policy.get("type") == "readOnly":
+            if governance:
                 assert item["remaining_work"]["summary"] == "Check the follow-up."
                 assert item["latest_result_key"] == "conclusion"
                 outcome["inbox_actions"] = [{"request_id": rid, "phase": "conclusion",
@@ -1854,7 +1857,7 @@ for line in sys.stdin:
                     action["remaining_work"] = {"summary": "Check the follow-up.", "resume_when": "At review."}
                 outcome["inbox_actions"] = [action]
         if expected.exists():
-            outcome["inbox_actions"].append({"request_id": received["request_id"], "result_key": "conclusion",
+            outcome["inbox_actions"].append({"request_id": received["request_id"], "result_key": received["result_key"],
                 "read_token": received["read_token"], "disposition": "accepted"})
         response = "<loopx-review-json>" + json.dumps({"schema_version": "loopx_chat_agent_response_v0",
             "message": json.dumps(outcome), "proposals": [], "gate": None}) + "</loopx-review-json>"
@@ -1916,14 +1919,14 @@ def _managed_chat(root, home, base):
 
 @pytest.mark.skipif(os.name == "nt", reason="executable script fixture needs a POSIX shebang")
 @pytest.mark.parametrize("provider", ["sqlite", "file"])
-@pytest.mark.parametrize("scope", ["repository", "subtree", "dirty", "replan"])
-def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider: str, scope: str) -> None:
-    """An owner grant follows a verified checkout. Narrow grants cannot expand."""
+@pytest.mark.parametrize("scenario", ["repository", "subtree", "read_only", "dirty", "replan"])
+def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider: str, scenario: str) -> None:
+    """Loop access controls the checkout even when the coordination scope differs."""
     goal_id, owner = "managed-verification", "vt-worker"
     root = tmp_path.resolve()
-    project, home, _, _, base = _bootstrap_goal(
+    project, home, _, runtime, base = _bootstrap_goal(
         root, goal_id=goal_id, agents=(owner, "peer"), init_git=True, provider=provider,
-        write_scopes=(str(root / "project" / "**") if scope != "subtree" else "docs/**",),
+        write_scopes=(str(root / "project" / "**") if scenario != "subtree" else "docs/**",),
     )
     subprocess.run(["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=project, check=True)
     source = project / "README.md"
@@ -1937,22 +1940,34 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
         "--execute", cwd=project, home_dir=home,
     )
     assert code == 0 and todo["ok"], todo
-    if scope == "replan":
+    if scenario == "replan":
         code, configured, _ = _run_json(
             *base, "configure-goal", "--goal-id", goal_id, "--execution-replan-after-turns", "1",
             "--execute", cwd=project, home_dir=home,
         )
         assert code == 0 and configured["ok"], configured
     with _managed_chat(root, home, base) as (request, trace):
-        if scope == "dirty":
+        if scenario == "dirty":
             trace.with_suffix(".dirty").touch()
         opened = request("", {"goal_id": goal_id, "managed_agent_id": owner, "agent_id": "codex", "mode": "new"})
-        sid = opened["session"]["session_id"]
+        session = opened["session"]
+        sid = session["session_id"]
+        assert session["managed_permission"]["required_mode"] == "workspace_write"
         route = f"/{sid}/native-turn"
         checked = request(route, {"agent_id": owner, "prepare_continuation": True})
         assert checked["continuation"]["independent_worktree"] and not trace.exists(), checked
-        if scope in ("repository", "dirty", "replan"):
-            if scope == "replan":
+        if scenario == "read_only":
+            # Bind the permission change to the member version after checkout registration.
+            session = request(f"/{sid}")["session"]
+            changed = request(f"/{sid}/managed-handoff", {
+                "goal_id": goal_id, "goal_instance_id": session["goal_instance_id"], "managed_agent_id": owner,
+                "if_session_updated_at": session["updated_at"], "from_executor": "codex", "executor": "codex",
+                "permission_only": True, "if_permission_mode": "read_only", "confirm_unrestricted": False,
+            })
+            assert changed["session"]["session_id"] == sid
+            assert changed["session"]["managed_permission"]["required_mode"] == "read_only"
+        if scenario in ("repository", "dirty", "replan"):
+            if scenario == "replan":
                 trace.with_suffix(".partial").touch()
             brief = root / "brief.json"
             brief.write_text(json.dumps({
@@ -1968,8 +1983,8 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
             assert code == 0 and receipt["ok"], receipt
             trace.with_suffix(".request").write_text(receipt["request_id"])
             trace.with_suffix(".cli").write_text(json.dumps(_cli_executable()))
-        if scope in ("repository", "dirty"):
-            if scope == "repository":
+        if scenario in ("repository", "dirty"):
+            if scenario == "repository":
                 brief.write_text(json.dumps({**json.loads(brief.read_text()),
                     "context": "Read the introduction and review the evidence. " * 114 + "Check the closing line."}))
             code, asked, _ = _run_json(
@@ -2006,27 +2021,33 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
         assert checkout.is_relative_to(root) and checkout != project
         assert source.read_text() == "local change\n"
         assert record["thread"] == "verify-session" and record["approval"] == "never"
-        assert record["note"] is (scope in {"repository", "dirty", "replan"})
         result = turn["response"]["native_loopx"]
-        if scope == "dirty":
-            assert result["status"] == "failed" and result["result_kind"] == "writeback_failed", result
-            assert result["validation"]["ok"] and not result["effects"]["quota_spent"]
-            assert not result["effects"]["state_written"]
-            assert (checkout / "README.md").read_text() == "checked\n"
-        elif scope in ("repository", "replan"):
-            assert record["roots"] == [str(checkout)]
-            assert result["status"] == "committed" and result["result_kind"] == "validated_completion", result
-            assert result["effects"]["state_written"] is True and "task_read_only" not in result
-            assert record["policy"] == {"type": "workspaceWrite", "writableRoots": [str(checkout)],
-                                        "networkAccess": False, "excludeTmpdirEnvVar": True, "excludeSlashTmp": True}
-            assert (checkout / "README.md").read_text() == "checked\n"
-        else:
+        charges = _spend_run_rows(runtime, goal_id)
+        if scenario == "read_only":
+            assert record["policy"] == {"type": "readOnly", "networkAccess": False}
+            assert record["roots"] is None
             assert result["result_kind"] == "wait" and result["task_read_only"] is True
             assert not result["effects"]["state_written"] and not result["effects"]["quota_spent"]
-            assert record["policy"] == {"type": "readOnly", "networkAccess": False}
+            assert not charges
             assert (checkout / "README.md").read_text() == "VerifyTree turn driver fixture.\n"
+            return
 
-        if scope in ("repository", "dirty", "replan"):
+        assert record["roots"] == [str(checkout)]
+        assert record["policy"] == {"type": "workspaceWrite", "writableRoots": [str(checkout)],
+                                    "networkAccess": False, "excludeTmpdirEnvVar": True, "excludeSlashTmp": True}
+        assert (checkout / "README.md").read_text() == "checked\n"
+        assert result["validation"]["ok"]
+        if scenario == "dirty":
+            assert result["status"] == "failed" and result["result_kind"] == "writeback_failed", result
+            assert not result["effects"]["state_written"] and not result["effects"]["quota_spent"]
+            assert not charges
+        else:
+            assert result["status"] == "committed" and result["result_kind"] == "validated_completion", result
+            assert result["effects"]["state_written"] is True and "task_read_only" not in result
+            assert result["effects"]["quota_spent"] is True
+            assert [row["todo_id"] for row in charges] == [todo["todo_id"]]
+
+        if scenario in ("repository", "dirty", "replan"):
             # The original peer sees the result exactly once on replay. A failed
             # integration must not publish even a model-reported completion.
             code, inbox, _ = _run_json(
@@ -2036,13 +2057,13 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
             assert code == 0 and inbox["ok"], inbox
             returned = inbox.get("peer_returns", {"items": []})
             returns = [(item["request_id"], item["text"]) for item in returned["items"]]
-            if scope != "dirty":
+            if scenario != "dirty":
                 assert returns == [(receipt["request_id"], "Verified the introduction.")]
-                if scope == "replan":
+                if scenario == "replan":
                     assert returned["items"][0]["remaining_work"]["summary"] == "Check the follow-up."
                 assert result["receiver_followthrough"] == {
                     "decisions": 1, "linked": 1, "queued": 1, "unconfirmed": 0,
-                    **({"consumed": 1} if scope == "repository" else {}),
+                    **({"consumed": 1} if scenario == "repository" else {}),
                 }
             else:
                 assert returns == [] and "receiver_followthrough" not in result
@@ -2054,15 +2075,15 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
                 item, = original["items"]
                 assert item["inbox_state"] == "pending" and not item.get("recorded_decision")
             assert "The current check covers the request." not in json.dumps(turn["response"])
-        if scope in ("repository", "dirty"):
+        if scenario in ("repository", "dirty"):
             assert "read_token" not in json.dumps(turn["response"])
             code, check, _ = _run_json(*base, "manager-inbox", "read", "--goal-id", goal_id,
                                         "--agent-id", owner, cwd=project, home_dir=home)
             assert code == 0 and check["ok"], check
             pending = [r["request_id"] for r in check.get("peer_returns", {}).get("items", [])]
-            assert pending == ([asked["request_id"]] if scope == "dirty" else [])
+            assert pending == ([asked["request_id"]] if scenario == "dirty" else [])
 
-        if scope == "replan":
+        if scenario == "replan":
             code, successor, _ = _run_json(
                 *base, "todo", "add", "--goal-id", goal_id, "--role", "agent", "--claimed-by", owner,
                 "--text", "Recheck the introduction.", "--action-kind", "validate",
@@ -2070,7 +2091,7 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
             )
             assert code == 0 and successor["ok"], successor
             _check_managed_replan_wake(request, route, owner, trace)
-            # The read-only review can return a final result on the same
+            # The governance review can return a final result on the same
             # request without replacing the original partial or spending a task.
             code, inbox, _ = _run_json(
                 *base, "manager-inbox", "read", "--goal-id", goal_id, "--agent-id", "peer",
@@ -2107,9 +2128,9 @@ def _check_managed_replan_wake(request, route, owner, trace):
         time.sleep(0.25)
     assert observation["state"] == "scheduled", observation
     assert observation["next_eligible_at_ms"] > time.time() * 1000
-    assert [json.loads(line)["policy"]["type"] for line in trace.read_text().splitlines()] == [
-        "workspaceWrite", "readOnly",
-    ]
+    calls = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert [call["governance"] for call in calls] == [False, True]
+    assert calls[0]["policy"] == calls[1]["policy"]
     assert not request(route, {**settings, "continue_goal": False})["continue_goal"]
 
 
@@ -2245,7 +2266,8 @@ def test_vt_turn_driver_08_waiting_choices_and_quota_reentry(tmp_path: Path, pro
         sent = _request_handbook_review(root, base, project, home, goal, worker)
         assert preview() in [*tasks, glossary]
         review = wake(8)
-        assert review[-1]["policy"]["type"] == "readOnly" and not review[-1]["offered"]
+        assert review[-1]["governance"] and not review[-1]["offered"]
+        assert review[-1]["policy"] == revised[-1]["policy"]
         assert review[-1]["thread"] == revised[-1]["thread"]
         assert wake(8, retained=True) == review
         receipts = [json.loads(p.read_text()) for p in (runtime / "goals" / goal / "turns").glob("*.json")]
@@ -2307,14 +2329,14 @@ def test_vt_turn_driver_09_managed_work_follows_quota_replan_intervals(tmp_path:
             pytest.fail("the follow-up wake did not return to a scheduled wait")
         assert view["state"] == "scheduled" and view["next_eligible_at_ms"] > time.time() * 1000, view
         calls = [json.loads(line) for line in trace.read_text().splitlines()]
-        assert [call["policy"]["type"] for call in calls] == (["workspaceWrite"] * 6 + ["readOnly"]) * 2
+        assert [call["governance"] for call in calls] == ([False] * 6 + [True]) * 2
+        assert all(call["policy"]["type"] == "workspaceWrite" for call in calls)
         assert len({call["thread"] for call in calls}) == 1
-        # Reuse within a work segment. Each policy transition starts cold,
-        # even on the same thread. Every supplied snapshot retained the request.
+        # The role changes without a policy transition. Reuse the same snapshot
+        # until compaction or the confirmed Inbox read changes its basis.
         reads = trace.with_suffix(".continuity").read_text().splitlines()
         # Native compaction after request two retires the old baseline once.
-        assert len(reads) == len(calls) and reads[:4] == ["full", "warm", "full", "warm"], reads
-        assert reads[6:] == ["full", "full"] + ["warm"] * 5 + ["full"], reads
+        assert reads == ["full", "warm", "full"] + ["warm"] * 10 + ["full"], reads
         charges = _spend_run_rows(runtime, goal)
         assert len(charges) == len({row["turn_instance_id"] for row in charges}) == 13
         assert [row.get("todo_id") for row in charges] == [todo] * 6 + [None] + [todo] * 6

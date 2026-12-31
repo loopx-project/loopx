@@ -132,11 +132,12 @@ def _read_split_metadata(artifact: Path, identity: ReleaseIdentity) -> Message:
             # Before Metadata 2.2, an sdist's dependencies have no static guarantee.
             static_version = len(versions) == 1 and re.fullmatch(r"2\.(?:[2-9]|[1-9][0-9]+)", versions[0].strip())
             if not static_version or any(
-                field.strip().lower() == "requires-dist" for field in metadata.get_all("Dynamic", [])
+                field.strip().lower() in {"requires-dist", "requires-python"}
+                for field in metadata.get_all("Dynamic", [])
             ):
                 raise ReleaseArtifactError(
                     f"split sdist must declare static dependencies (Metadata-Version 2.2+, "
-                    f"Requires-Dist cannot be Dynamic): {artifact.name}"
+                    f"Requires-Dist and Requires-Python cannot be Dynamic): {artifact.name}"
                 )
     except (BadZipFile, EOFError, OSError, RuntimeError, tarfile.TarError) as exc:
         raise ReleaseArtifactError(f"cannot read split artifact metadata from {artifact.name}: {exc}") from exc
@@ -145,11 +146,12 @@ def _read_split_metadata(artifact: Path, identity: ReleaseIdentity) -> Message:
         raise ReleaseArtifactError(
             f"split artifact metadata identity does not match {identity.name} {identity.version}: {artifact.name}"
         )
+    if len(metadata.get_all("Requires-Python", [])) > 1:
+        raise ReleaseArtifactError(f"split artifact must declare at most one Requires-Python: {artifact.name}")
     return metadata
 
 
-def _split_dependency_names(artifact: Path, identity: ReleaseIdentity) -> set[str]:
-    metadata = _read_split_metadata(artifact, identity)
+def _split_dependency_names(metadata: Message, artifact: Path, identity: ReleaseIdentity) -> set[str]:
     # The split preparer emits unconditional, exact pins for packages on this release train.
     pin = re.compile(rf"({_DISTRIBUTION_NAME})\s*==\s*{re.escape(identity.version)}")
     names: set[str] = set()
@@ -170,32 +172,51 @@ def _split_dependency_names(artifact: Path, identity: ReleaseIdentity) -> set[st
 
 
 def _split_artifact_release_pins(
-    artifact: Path, identity: ReleaseIdentity, release_names: set[str],
+    metadata: Message, artifact: Path, identity: ReleaseIdentity, release_names: set[str],
 ) -> set[str]:
-    metadata = _read_split_metadata(artifact, identity)
     pins: set[str] = set()
     version = re.escape(identity.version)
     exact_version = re.compile(
-        rf"(?:\[\s*{_DISTRIBUTION_NAME}(?:\s*,\s*{_DISTRIBUTION_NAME})*\s*\]\s*)?"
+        rf"(?:\[(?P<extras>\s*{_DISTRIBUTION_NAME}(?:\s*,\s*{_DISTRIBUTION_NAME})*\s*)\]\s*)?"
         rf"(?:==\s*{version}|\(\s*==\s*{version}\s*\))"
     )
     for requirement in metadata.get_all("Requires-Dist", []):
-        specifier = requirement.partition(";")[0].strip()
+        specifier, separator, marker = requirement.partition(";")
+        specifier = specifier.strip()
         match = re.match(_DISTRIBUTION_NAME, specifier)
         if match is None:
             continue
         name = _canonical_distribution_name(match[0])
         # A Core extra may pin a companion outside Meta's mandatory inventory.
-        # Compare the pin across builds without making the companion mandatory.
+        # Preserve selection across builds; inventory inclusion does not make it a Meta dependency.
         if name not in release_names and not name.startswith("loopx-"):
             continue
-        if exact_version.fullmatch(specifier[match.end():].strip()):
-            pins.add(name)
+        if pin := exact_version.fullmatch(specifier[match.end():].strip()):
+            extras = sorted({
+                _canonical_distribution_name(extra.strip())
+                for extra in (pin["extras"] or "").split(",") if extra.strip()
+            })
+            selection = name + (f"[{','.join(extras)}]" if extras else "")
+            # Static dependency metadata must retain its marker, including on a
+            # platform-specific wheel. Do not evaluate it on the release runner:
+            # that would hide differences affecting other platforms or extras.
+            # Compare marker text conservatively; this stdlib-only verifier is
+            # not a PEP 508 parser or semantic-equivalence solver.
+            pins.add(selection + (f"; {marker.strip()}" if separator else ""))
         elif name in release_names:
             raise ReleaseArtifactError(
                 f"split dependency must pin {name}=={identity.version} in {artifact.name}: {requirement}"
             )
     return pins
+
+
+def _require_matching_python(source: Message, wheel: Message, source_path: Path, wheel_path: Path) -> None:
+    # Compare static metadata, not compatibility with the verifier's interpreter.
+    # Keep absent fields distinct from a declared range; do not solve specifier equivalence.
+    if source.get("Requires-Python") != wheel.get("Requires-Python"):
+        raise ReleaseArtifactError(
+            f"split Requires-Python differs between {wheel_path.name} and {source_path.name}"
+        )
 
 
 def distribution_files(
@@ -209,22 +230,51 @@ def distribution_files(
     wheel, sdist = _distribution_artifacts(dist_dir, identity)
     expected = [wheel, sdist]
     if split:
-        names = _split_dependency_names(wheel, identity)
-        if names != _split_dependency_names(sdist, identity):
+        wheel_metadata = _read_split_metadata(wheel, identity)
+        source_metadata = _read_split_metadata(sdist, identity)
+        names = _split_dependency_names(wheel_metadata, wheel, identity)
+        if names != _split_dependency_names(source_metadata, sdist, identity):
             raise ReleaseArtifactError("split metapackage wheel and sdist declare different dependencies")
+        _require_matching_python(source_metadata, wheel_metadata, sdist, wheel)
         release_names = names | {identity.name}
-        for name in sorted(names):
+        checked_metadata: list[tuple[Message, Path, ReleaseIdentity]] = []
+        pending = set(names)
+        visited = {identity.name}
+        while pending:
+            name = min(pending)
+            pending.remove(name)
+            if name in visited:
+                continue
+            visited.add(name)
             dependency = ReleaseIdentity(name, identity.version)
             *wheels, source = _distribution_artifacts(dist_dir, dependency, allow_wheel_variants=True)
-            source_pins = _split_artifact_release_pins(source, dependency, release_names)
+            source_metadata = _read_split_metadata(source, dependency)
+            checked_metadata.append((source_metadata, source, dependency))
+            source_pins = _split_artifact_release_pins(source_metadata, source, dependency, release_names)
             for variant in wheels:
-                pins = _split_artifact_release_pins(variant, dependency, release_names)
+                metadata = _read_split_metadata(variant, dependency)
+                checked_metadata.append((metadata, variant, dependency))
+                _require_matching_python(source_metadata, metadata, source, variant)
+                pins = _split_artifact_release_pins(metadata, variant, dependency, release_names)
                 if pins != source_pins:
                     differing = ", ".join(sorted(pins ^ source_pins))
                     raise ReleaseArtifactError(
                         f"split release pins differ between {variant.name} and {source.name}: {differing}"
                     )
+            # Include same-release extras and platform dependencies in the verified
+            # artifact inventory without evaluating markers on this build host or
+            # adding them to the metapackage's default installation requirements.
+            # Follow transitive pins once; valid dependency cycles are harmless.
+            for pin in source_pins:
+                companion = re.split(r"[\[;]", pin, maxsplit=1)[0]
+                if companion not in visited:
+                    pending.add(companion)
             expected.extend((*wheels, source))
+        # Discovery may find a companion after an earlier package referenced a
+        # conflicting version. Validate against the complete inventory so the
+        # answer never depends on package traversal order.
+        for metadata, artifact, dependency in checked_metadata:
+            _split_artifact_release_pins(metadata, artifact, dependency, visited)
     unexpected = sorted(
         path.name
         for path in dist_dir.iterdir()
@@ -326,7 +376,7 @@ def write_manifest(
 
 def verify_manifest(
     dist_dir: Path, checksum_file: Path, identity: ReleaseIdentity, *, split: bool = False,
-) -> None:
+) -> str:
     files = distribution_files(dist_dir, identity, split=split)
     expected = render_manifest(files)
     try:
@@ -338,10 +388,160 @@ def verify_manifest(
             f"checksum manifest does not match release distributions: {checksum_file}"
         )
     print(f"verified {checksum_file} for {len(files)} distributions")
+    return expected
+
+
+def verify_split_install(
+    dist_dir: Path, checksum_file: Path, report_path: Path, identity: ReleaseIdentity, *, core_runtime: bool = False,
+) -> None:
+    """Bind a clean Meta or Core runtime installation to verified release artifacts."""
+    manifest = verify_manifest(dist_dir, checksum_file, identity, split=True)
+    meta_wheel, _ = _distribution_artifacts(dist_dir, identity)
+    required = _split_dependency_names(_read_split_metadata(meta_wheel, identity), meta_wheel, identity) | {"loopx"}
+    requested_root = "loopx-core" if core_runtime else "loopx"
+    if core_runtime:
+        required = {"loopx-core", "loopx-node-runtime"}
+    verified_wheels: dict[str, set[str]] = {}
+    for line in manifest.splitlines():
+        digest, filename = line.split("  ", 1)
+        if filename.endswith(".whl"):
+            name = _canonical_distribution_name(filename.split("-", 1)[0])
+            verified_wheels.setdefault(name, set()).add(digest)
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        if report["version"] != "1" or not isinstance(report["install"], list):
+            raise ReleaseArtifactError("unsupported pip installation report")
+        installed: set[str] = set()
+        requested = []
+        requested_extras = []
+        for entry in report["install"]:
+            metadata = entry["metadata"]
+            name = _canonical_distribution_name(metadata["name"])
+            if not isinstance(entry["requested"], bool) or not isinstance(metadata["version"], str):
+                raise ReleaseArtifactError("invalid pip installation report entry")
+            if entry["requested"]:
+                requested.append((name, metadata["version"]))
+                if core_runtime:
+                    extras = entry.get("requested_extras", [])
+                    if not isinstance(extras, list) or not all(isinstance(extra, str) for extra in extras):
+                        raise ReleaseArtifactError("invalid pip installation report requested_extras")
+                    requested_extras.append(tuple(sorted(extras)))
+            if name not in verified_wheels:
+                if name == "loopx" or name.startswith("loopx-"):
+                    raise ReleaseArtifactError(f"unverified LoopX distribution in installation report: {name}")
+                continue
+            digest = entry["download_info"].get("archive_info", {}).get("hashes", {}).get("sha256")
+            if metadata["version"] != identity.version or digest not in verified_wheels[name] or name in installed:
+                raise ReleaseArtifactError(f"offline install did not use a verified wheel for {name}")
+            installed.add(name)
+        if requested != [(requested_root, identity.version)]:
+            raise ReleaseArtifactError(f"expected verified {requested_root} as the only requested distribution")
+        if core_runtime and requested_extras != [("runtime",)]:
+            raise ReleaseArtifactError(
+                "expected loopx-core[runtime] as the requested Core distribution; "
+                "the installation report cannot prove the runtime extra was selected"
+            )
+        if core_runtime and installed - required:
+            raise ReleaseArtifactError("Core runtime installation contains unrelated LoopX distributions")
+        missing = sorted(required - installed)
+        if missing:
+            raise ReleaseArtifactError("offline install omitted required distributions: " + ", ".join(missing))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise ReleaseArtifactError(f"invalid split installation report: {exc}") from exc
+    print(f"verified split installation with {len(installed)} release distributions")
 
 
 def gh(*args: str) -> bytes:
     return subprocess.check_output(["gh", *args])
+
+
+def _release_tip(repo: str, branch: str) -> str | None:
+    try:
+        rows = json.loads(gh("api", f"repos/{repo}/git/matching-refs/{branch}"))
+    except ValueError as exc:
+        raise ReleaseArtifactError("invalid release branch response") from exc
+    if not isinstance(rows, list):
+        raise ReleaseArtifactError("invalid release branch response")
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("ref"), str):
+            raise ReleaseArtifactError("invalid release branch reference")
+        if row["ref"] == f"refs/{branch}":
+            obj = row.get("object")
+            sha = obj.get("sha") if isinstance(obj, dict) else None
+            if not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{40}", sha):
+                raise ReleaseArtifactError("invalid release branch commit")
+            return sha
+    return None
+
+
+def release_branch(root: Path, identity: ReleaseIdentity, repo: str, *,
+                   freeze: str | None = None, tagged: bool = False,
+                   fix_head: str | None = None) -> dict[str, object]:
+    """Pin once, then check the selected source without advancing any existing ref."""
+    branch = f"heads/codex/release-{identity.tag}"
+    ref = f"refs/{branch}"
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+
+    def tip() -> str | None:
+        return _release_tip(repo, branch)
+
+    def remote_commit(name: str) -> str:
+        sha = gh("api", f"repos/{repo}/git/ref/heads/{name}", "--jq", ".object.sha").decode().strip()
+        if not re.fullmatch("[0-9a-f]{40}", sha):
+            raise ReleaseArtifactError(f"missing {name} commit")
+        return sha
+
+    head = git("rev-parse", "HEAD")
+    if fix_head is not None and (freeze is not None or tagged):
+        raise ReleaseArtifactError("a fix preview cannot freeze or qualify a release")
+    if freeze is not None and freeze != head:
+        raise ReleaseArtifactError("freeze requires the full checked-out commit")
+    main = remote_commit("main")
+    # Main can advance after checkout. Fetch only its observed object, never pull it.
+    if subprocess.run(["git", "cat-file", "-e", main + "^{commit}"], cwd=root,
+                      stderr=subprocess.DEVNULL).returncode:
+        git("fetch", "--no-tags", "--no-write-fetch-head", "origin", main)
+    selected = tip()
+    if selected is None and freeze is not None:
+        if git("merge-base", head, main) != head or git("status", "--porcelain"):
+            raise ReleaseArtifactError("freeze requires a clean commit already on main")
+        stable = remote_commit("stable")
+        if subprocess.run(["git", "merge-base", "--is-ancestor", stable, head], cwd=root).returncode:
+            raise ReleaseArtifactError(f"freeze requires stable {stable} in the history of {head}")
+        # Create only. A concurrent creator wins. Read back before retrying a failed push.
+        gh("api", "--method", "POST", f"repos/{repo}/git/refs", "-f", f"ref={ref}", "-f", f"sha={head}")
+        selected = tip()
+    if fix_head is not None:
+        parents = git("show", "-s", "--format=%P", head).split()
+        if not selected or parents != [selected, fix_head] or git("status", "--porcelain"):
+            raise ReleaseArtifactError("expected clean merge preview of current release tip and exact PR head")
+        if git("merge-tree", "--write-tree", selected, fix_head) != git("rev-parse", "HEAD^{tree}"):
+            raise ReleaseArtifactError("fix preview differs from the proposed merge")
+    elif selected != head:
+        if selected is None:
+            raise ReleaseArtifactError(f"{ref} must point to a frozen commit. Check access and initial freeze.")
+        raise ReleaseArtifactError(
+            f"Checkout must point to {ref} at {selected}, observed HEAD {head}. "
+            "Use select-branch and qualify the reviewed tip in a clean checkout. Do not reset the branch."
+        )
+    if tagged:
+        commit = gh("api", f"repos/{repo}/commits/refs/tags/{identity.tag}", "--jq", ".sha").decode().strip()
+        if commit != head:
+            raise ReleaseArtifactError("release tag and frozen branch differ")
+    # Ancestors are already integrated. Check each remaining fix, including merge
+    # resolutions, against the observed main tree without modifying either branch.
+    git("merge-base", head, main)
+    tree = git("rev-parse", main + "^{tree}")
+    equivalents = git("rev-list", "--reverse", f"{main}..{head}").splitlines()
+    for fix in equivalents:
+        result = subprocess.run(["git", "merge-tree", "--write-tree", main, fix],
+                                cwd=root, capture_output=True, text=True)
+        if result.returncode or result.stdout.strip() != tree:
+            raise ReleaseArtifactError(f"missing or conflicting release fix {fix} on main {main}")
+    return {"ref": ref, "candidate": head, "main": main, "equivalent_fixes": equivalents,
+            **({"release_base": selected, "fix_head": fix_head} if fix_head is not None else {})}
 
 
 def verify_publication_run(repo: str, run_id: str, tag: str, commit: str) -> None:
@@ -437,7 +637,7 @@ def require_stable_runtime_publication(dist_dir: Path, identity: ReleaseIdentity
 
 
 def require_release_commit(dist_dir: Path, identity: ReleaseIdentity, repo: str) -> str:
-    commit = gh("api", f"repos/{repo}/commits/{identity.tag}", "--jq", ".sha").decode().strip()
+    commit = gh("api", f"repos/{repo}/commits/refs/tags/{identity.tag}", "--jq", ".sha").decode().strip()
     sources = json.loads((dist_dir / "RELEASE-SOURCES.json").read_text(encoding="utf-8"))
     if sources["product_tag"] != identity.tag or sources["product_commit"] != commit:
         raise ReleaseArtifactError("bundle product identity differs from the release tag")
@@ -477,8 +677,8 @@ def upload_immutable(dist_dir: Path, identity: ReleaseIdentity, repo: str,
                      *, recover: bool = False, dry_run: bool = False) -> None:
     files = publication_files(dist_dir, identity)
     require_stable_runtime_publication(dist_dir, identity)
+    commit = require_release_commit(dist_dir, identity, repo)
     if recover:
-        commit = require_release_commit(dist_dir, identity, repo)
         for path in files:
             gh("attestation", "verify", str(path), "--repo", repo,
                "--signer-workflow", f"{repo}/.github/workflows/release-artifacts.yml",
@@ -526,6 +726,17 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     subparsers.add_parser("expected-tag", help="print the tag required by package metadata")
+    freeze = subparsers.add_parser("freeze-branch", help="create the version branch once at an approved main commit")
+    freeze.add_argument("--repo", required=True)
+    freeze.add_argument("--commit", required=True)
+    select = subparsers.add_parser("select-branch", help="print the existing release tip for a clean checkout")
+    select.add_argument("--repo", required=True)
+    verify = subparsers.add_parser("verify-branch", help="verify candidate and main synchronization without a push")
+    verify.add_argument("--repo", required=True)
+    verify.add_argument("--tagged", action="store_true")
+    fix = subparsers.add_parser("verify-fix", help="check a release PR merge preview against main before merging")
+    fix.add_argument("--repo", required=True)
+    fix.add_argument("--head", dest="fix_head", required=True, help="full reviewed PR head commit")
     validate = subparsers.add_parser("validate-tag", help="validate a release tag")
     validate.add_argument("tag")
 
@@ -546,6 +757,12 @@ def build_parser() -> argparse.ArgumentParser:
             "--split", action="store_true",
             help="require the split loopx metapackage and all of its exact same-version dependencies",
         )
+
+    install = subparsers.add_parser("verify-split-install", help="verify a clean Meta or Core runtime install against split artifacts")
+    install.add_argument("--dist-dir", type=Path, required=True)
+    install.add_argument("--checksum-file", type=Path, required=True)
+    install.add_argument("--report", type=Path, required=True)
+    install.add_argument("--core-runtime", action="store_true", help="require a clean loopx-core[runtime] install")
 
     recovery = subparsers.add_parser("verify-publication-run", help="verify a tagged build for publication recovery")
     recovery.add_argument("--repo", required=True)
@@ -577,8 +794,22 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         identity = load_identity(args.project_root.resolve())
+        # A workflow preflight can go stale while the bundle is downloading.
+        if args.command in ("create-named-release", "upload-immutable", "promote-latest"):
+            release_branch(args.project_root, identity, args.repo, tagged=True)
         if args.command == "expected-tag":
             print(identity.tag)
+        elif args.command == "select-branch":
+            branch = f"heads/codex/release-{identity.tag}"
+            selected = _release_tip(args.repo, branch)
+            if selected is None:
+                raise ReleaseArtifactError(f"Missing refs/{branch}. Check access and initial freeze.")
+            print(selected)
+        elif args.command in ("freeze-branch", "verify-branch", "verify-fix"):
+            print(json.dumps(release_branch(args.project_root, identity, args.repo,
+                                            freeze=getattr(args, "commit", None),
+                                            fix_head=getattr(args, "fix_head", None),
+                                            tagged=getattr(args, "tagged", False))))
         elif args.command == "validate-tag":
             if args.tag != identity.tag:
                 raise ReleaseArtifactError(
@@ -591,6 +822,8 @@ def main(argv: list[str] | None = None) -> int:
             write_manifest(args.dist_dir, args.output, identity, split=args.split)
         elif args.command == "verify-checksums":
             verify_manifest(args.dist_dir, args.checksum_file, identity, split=args.split)
+        elif args.command == "verify-split-install":
+            verify_split_install(args.dist_dir, args.checksum_file, args.report, identity, core_runtime=args.core_runtime)
         elif args.command == "verify-publication-run":
             verify_publication_run(args.repo, args.run_id, identity.tag, args.commit)
         elif args.command == "check-stable-runtime":
@@ -606,7 +839,7 @@ def main(argv: list[str] | None = None) -> int:
             promote_latest(args.dist_dir, identity, args.repo, execute=args.execute)
         else:
             parser.error(f"unsupported command: {args.command}")
-    except ReleaseArtifactError as exc:
+    except (ReleaseArtifactError, subprocess.CalledProcessError) as exc:
         print(f"release artifact error: {exc}", file=sys.stderr)
         return 2
     return 0

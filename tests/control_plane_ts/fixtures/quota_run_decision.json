@@ -301,7 +301,7 @@
       }
     },
     {
-      "name": "terminal inbox exception retains its original source",
+      "name": "terminal no-followup is not preempted by non-reply material review",
       "facts": {
         "normal_delivery_allowed": false,
         "recovery_delivery_allowed": true,
@@ -317,8 +317,15 @@
         "inbox_material_review_due": true
       },
       "expected": {
-        "effective_action": "operator_inbox_material_review_due",
-        "reason": "captured unaddressed operator-inbox material is pending bounded review"
+        "normal_delivery_allowed": false,
+        "should_run": false,
+        "state": "terminal_no_followup",
+        "quota_patch": {
+          "state": "terminal_no_followup",
+          "reason": "derived terminal no-follow-up is confirmed by complete todo sources and an empty frontier"
+        },
+        "effective_action": "terminal_no_followup",
+        "reason": "Closure evidence and complete Todo sources confirm no remaining work in this scope. Stop recurring execution for this scope until explicit resume or newly projected work."
       }
     },
     {
@@ -372,7 +379,7 @@
       "expected": {}
     },
     {
-      "name": "coordinator does not capture inbox work",
+      "name": "material review does not preempt coordinator task bundle",
       "facts": {
         "task_orchestration_contract": {
           "execution_state": "ready",
@@ -381,8 +388,8 @@
         "inbox_material_review_due": true
       },
       "expected": {
-        "effective_action": "operator_inbox_material_review_due",
-        "reason": "captured unaddressed operator-inbox material is pending bounded review",
+        "effective_action": "coordinate_task_bundle",
+        "reason": "the task coordinator may use admitted child lanes before its own worker-lane delivery",
         "goal_route_hint_override": {
           "omit_current_agent_next_action": true,
           "kind": "task_orchestration",

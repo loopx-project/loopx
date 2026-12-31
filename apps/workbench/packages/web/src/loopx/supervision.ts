@@ -14,6 +14,7 @@ export { redactRawPathsInText, formatScopeFolderTail } from './scope-paths';
 export type LoopTaskBucket = 'needs_you' | 'in_progress' | 'unseen_done' | 'done';
 export type LoopTaskStateKey =
   | 'waiting'
+  | 'dispatch_unconfirmed'
   | 'running'
   | 'queued_workspace'
   | 'reviewing'
@@ -154,6 +155,7 @@ export function isTaskSupervisable(task: StewardTaskRecord): boolean {
     task.status !== 'cancelled' &&
     task.status !== 'completed' &&
     task.status !== 'awaiting_approval' &&
+    task.status !== 'dispatch_unconfirmed' &&
     task.status !== 'user_intervened'
   );
 }
@@ -401,6 +403,9 @@ export function classifyLoopTask(
   if (isWaiting) {
     return { task, stateKey: 'waiting', bucket: 'needs_you', tone: 'waiting', isWaiting: true, isReviewing: false, isUnseenDone: false, seenAt };
   }
+  if (task.status === 'dispatch_unconfirmed') {
+    return { task, stateKey: task.status, bucket: 'in_progress', tone: 'muted', isWaiting: false, isReviewing: false, isUnseenDone: false, seenAt };
+  }
   if (task.status === 'running') {
     return { task, stateKey: 'running', bucket: 'in_progress', tone: 'running', isWaiting: false, isReviewing: false, isUnseenDone: false, seenAt };
   }
@@ -477,7 +482,7 @@ export function useLoopMatterState(params: {
     const ctrl = new AbortController();
     const scope = { goalId, parentThreadId: thread.id };
     Promise.all([
-      api.stewardSurface({ ...scope, signal: ctrl.signal }).catch(() => null),
+      api.stewardSurface({ ...scope, planDetails: 'summary', signal: ctrl.signal }).catch(() => null),
       api.stewardTasks({ ...scope, limit: 50 }, ctrl.signal).catch(() => null),
     ]).then(([nextSurface, nextTasks]) => {
       if (ctrl.signal.aborted || scopeRef.current !== scopeKey) return;

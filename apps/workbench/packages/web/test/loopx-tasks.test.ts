@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  editableTaskText,
   applyGoalTodo,
   applyTodoMutation,
   buildFallbackWorkMap,
@@ -20,6 +21,7 @@ import {
   owners,
   parseDeliveryWorkMap,
   parseGoalTasks,
+  parseGoalTodoDetail,
   previewTodoMutation,
   TodoApiError,
 } from '../src/loopx/tasks.js';
@@ -324,6 +326,38 @@ test('parseGoalTasks prefers Goal coordination.registered_agents and honors agen
 });
 
 
+test('Task editing preserves full requirement and distinguishes unchanged, cleared and explicit priority', () => {
+  const full = '[P2] ' + 'Long acceptance detail. '.repeat(50);
+  assert.equal(editableTaskText(full), full.slice(5));
+  assert.equal(editableTaskText('Keep [P2] inside the requirement'), 'Keep [P2] inside the requirement');
+  const request = { goalId: 'g', todoId: 'existing', role: 'agent' as const, kind: 'edit' as const, summary: 'Edit task', text: editableTaskText(full), agentId: 'agent-a', reviewBasis: { provider_revision: 'retained-revision' } };
+  const original = buildTodoMutationPayload(request).normalized_parameters;
+  assert.equal('priority' in original, false);
+  assert.equal(buildTodoMutationPayload({ ...request, priority: null }).normalized_parameters.priority, null);
+  const explicit = buildTodoMutationPayload({ ...request, priority: 'P0' }).normalized_parameters;
+  assert.equal(explicit.priority, 'P0');
+  assert.deepEqual(explicit.review_basis, { provider_revision: 'retained-revision' });
+  assert.equal(explicit.text, full.slice(5).trim());
+  for (const key of ['status', 'claimed_by', 'depends_on', 'reassign_to', 'lease_id']) assert.equal(key in explicit, false);
+});
+
+
+test('Task readback pins an explicit machine independently of the active selection', async () => {
+  const old = globalThis.fetch;
+  const urls: string[] = [];
+  globalThis.fetch = async input => {
+    urls.push(String(input));
+    return Response.json({ goal_id: 'g', todo_id: 't', role: 'agent', text: 'Original task' });
+  };
+  try {
+    setLoopxHostId('new-selection');
+    await fetchGoalTodoDetail(undefined, 'g', 't', { hostId: 'selected-node' });
+    await fetchGoalTodoDetail(undefined, 'g', 't', { hostId: null });
+    assert.ok(urls[0].startsWith('/api/hosts/selected-node/proxy/loopx/api/chat/todo/detail?'));
+    assert.ok(urls[1].startsWith('/api/loopx/api/chat/todo/detail?'));
+  } finally { globalThis.fetch = old; setLoopxHostId(null); }
+});
+
 const dispatchProposal = (id: string, over: Record<string, unknown> = {}) => ({
   proposal_id: id,
   action_kind: 'todo.create',
@@ -445,4 +479,19 @@ test('Goal task session index accepts only exact task channels for the scoped Go
   } finally {
     globalThis.fetch = saved;
   }
+});
+
+test('validation rule versions distinguish zero, missing values and historical labels', () => {
+  const detail = (value: unknown) => parseGoalTodoDetail(todo('a', { completion_validation_revision: value }));
+  assert.equal(detail(0).completionValidationRevision, '0');
+  assert.equal(detail('rev-2').completionValidationRevision, 'rev-2');
+  for (const value of [undefined, null, false, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, ' ']) {
+    assert.equal(detail(value).completionValidationRevision, null);
+  }
+  const legacy = parseGoalTodoDetail(todo('a', { completion_validation_revision_history: [
+    { completion_validation_revision: 'rev-2', sha256: 'a'.repeat(64), recorded_at: 'yesterday' },
+  ] }));
+  assert.deepEqual(legacy.completionValidationHistory, [
+    { revision: 'rev-2', sha256: 'a'.repeat(64), at: 'yesterday', actorAgentId: null },
+  ]);
 });

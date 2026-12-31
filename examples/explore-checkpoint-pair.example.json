@@ -1,0 +1,57 @@
+{
+  "schema_version": "counterfactual_continuation_eval_v0",
+  "pairs": [
+    {
+      "pair_id": "pair:sample",
+      "task_id": "task:sample",
+      "checkpoint": {
+        "checkpoint_id": "checkpoint:sample",
+        "source_state_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "input_revision": "suite:v1",
+        "evaluation_ref": "checks:v1",
+        "terminal_boundary_ref": "after:checks",
+        "metric": "passed",
+        "unit": "cases",
+        "higher_is_better": true,
+        "comparison_scope": "checks:sample",
+        "fork_recorded_at": "2026-01-01T00:00:00Z"
+      },
+      "control": {
+        "checkpoint_id": "checkpoint:sample",
+        "source_state_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "input_revision": "suite:v1",
+        "evaluation_ref": "checks:v1",
+        "terminal_boundary_ref": "after:checks",
+        "arm_id": "run:baseline",
+        "workspace_isolation_id": "workspace:baseline",
+        "decision_context_latest_at": "2026-01-01T00:00:00Z",
+        "first_action_signature": "action:baseline",
+        "terminal_value": 5,
+        "valid_submission": true,
+        "costs": {
+          "wall_seconds": 15,
+          "total_tokens": 400,
+          "recovery_events": 0
+        }
+      },
+      "treatment": {
+        "checkpoint_id": "checkpoint:sample",
+        "source_state_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "input_revision": "suite:v1",
+        "evaluation_ref": "checks:v1",
+        "terminal_boundary_ref": "after:checks",
+        "arm_id": "run:candidate",
+        "workspace_isolation_id": "workspace:candidate",
+        "decision_context_latest_at": "2026-01-01T00:00:00Z",
+        "first_action_signature": "action:candidate",
+        "terminal_value": 7,
+        "valid_submission": true,
+        "costs": {
+          "wall_seconds": 12,
+          "total_tokens": null,
+          "recovery_events": 0
+        }
+      }
+    }
+  ]
+}

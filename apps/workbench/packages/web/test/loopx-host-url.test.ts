@@ -90,3 +90,39 @@ test('remote host selection routes status, detail, tasks, original conversations
     setLoopxHostId(null);
   }
 });
+
+test('a dropped local directory connection reopens once with the same pairing and scope', async t => {
+  const attempts: string[] = [];
+  const options = { token: 'fixture', hostId: null, directoryRead: 'live', signal };
+  let drop = true;
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    assert.equal(url, '/api/loopx/status.json');
+    assert.equal(init.signal, signal);
+    assert.equal(init.method ?? 'GET', 'GET');
+    const headers = new Headers(init.headers);
+    assert.equal(headers.get('Authorization'), 'Bearer fixture');
+    attempts.push(headers.get('X-LoopX-Directory-Read')!);
+    if (drop) { drop = false; throw new TypeError('Load failed'); }
+    return Response.json({ run_history: { goals: [] } });
+  });
+  assert.deepEqual((await fetchLoopxStatus(options)).goals, []);
+  assert.deepEqual(attempts, ['live', 'live']);
+});
+
+test('directory recovery stops after one disconnect and never replays cancellation or HTTP refusal', async t => {
+  const controller = new AbortController();
+  const options = { hostId: null, directoryRead: 'live', signal: controller.signal };
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls++;
+    if (calls === 1) return new Response(null, { status: 403 });
+    if (calls === 4) controller.abort();
+    throw new TypeError('Load failed');
+  });
+  await assert.rejects(fetchLoopxStatus(options), /403/);
+  assert.equal(calls, 1);
+  await assert.rejects(fetchLoopxStatus(options), /Load failed/);
+  assert.equal(calls, 3);
+  await assert.rejects(fetchLoopxStatus(options), { name: 'AbortError' });
+  assert.equal(calls, 4);
+});

@@ -9,19 +9,12 @@ from pathlib import Path
 
 import pytest
 
-from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.state_backup import build_state_backup_plan, execute_state_backup_plan
 from tests.control_plane.canonical_authority_fixture import (
-    isolate_sqlite_runtime,
     promoted_create_fixture,
 )
 
-
-@pytest.fixture(autouse=True)
-def isolated_runtime(tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
-    yield
-    restart_effect_runtime()
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.mark.parametrize("absolute_routes", [False, True])

@@ -251,7 +251,15 @@ export function classifyDeliveryWorkspaceCausality(
 
   let requirement: DeliveryWorkspaceRequirement;
   let reason: string;
-  if (
+  // An evidence-only review names the repository being inspected. No
+  // checkout of the reviewer produced a repository change to attest.
+  const inspection = contract.write_scope_declared === false && writeScopes.length === 0
+    && capabilities.includes("filesystem_read")
+    && capabilities.every(capability => capability === "filesystem_read" || capability === "shell");
+  if (actionKind === "pr_review" && inspection) {
+    requirement = "not_required";
+    reason = "explicit_non_delivery_without_repository_writes";
+  } else if (
     taskRepository || writeScopes.length > 0 ||
     capabilities.includes("filesystem_write")
   ) {
@@ -260,11 +268,7 @@ export function classifyDeliveryWorkspaceCausality(
   } else if (continuationPolicy === "same_agent_non_delivery") {
     requirement = "not_required";
     reason = "explicit_non_delivery_without_repository_writes";
-  } else if (
-    actionKind === "verify" && contract.write_scope_declared === false &&
-    capabilities.includes("filesystem_read") &&
-    capabilities.every((capability) => capability === "filesystem_read" || capability === "shell")
-  ) {
+  } else if (actionKind === "verify" && inspection) {
     requirement = "required";
     reason = "declared_read_only_verification";
   } else {

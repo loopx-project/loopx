@@ -8,7 +8,7 @@ import { SettingsSection, usePageDraft } from './PageNavigation';
 import { Menu, type MenuEntry } from './Menu';
 import { Popover } from './Popover';
 import { AgentMark, IconAlertTriangle, IconBack, IconChevron, IconClock, IconClose, IconFolder, IconMore, IconPlay, IconPlus } from './icons';
-import { formatDate, formatList, t } from '../i18n';
+import { formatDate, formatDateTime, formatList, t } from '../i18n';
 
 interface Props {
   api: Api;
@@ -99,14 +99,51 @@ function presetFromCron(cron: string): { preset: Preset; time: string; weekday: 
   return base;
 }
 
-const RUN_LABELS: Record<ScheduleRun['status'], string> = {
+function runStatus(run: ScheduleRun, active?: ScheduleRun | null) {
+  if (run.status === 'running' && run.id !== active?.id) return 'unconfirmed';
+  // Only a cancelled turn has a skipped receipt with a committed turn ID.
+  if (run.status === 'skipped' && run.turnId) return 'cancelled';
+  return run.status;
+}
+
+const RUN_LABELS: Record<ReturnType<typeof runStatus>, string> = {
   running: t('status.running'),
+  unconfirmed: t('loopx.workSteps.unknown'),
+  cancelled: t('turns.cancelled'),
   done: t('sched.run.done'),
   quiet: t('sched.run.quiet'),
   error: t('status.error'),
   skipped: t('sched.run.skipped'),
   missed: t('sched.run.missed'),
 };
+
+function reachedLimit(s: Schedule) {
+  if (s.reachedLimit !== undefined) return s.reachedLimit;
+  if (s.maxRuns != null && s.runCount != null && s.runCount >= s.maxRuns) return 'maxRuns';
+  // A write after the deadline proves the older host reached it. The device clock may be ahead.
+  if (!s.enabled && s.endAt && Date.parse(s.updatedAt) >= Date.parse(s.endAt)) return 'endAt';
+  return null;
+}
+
+function scheduleSummary(s: Schedule, limit: Schedule['reachedLimit']): string {
+  const parts: string[] = [];
+  if ((s.maxRuns != null || s.endAt) && s.runCount != null) parts.push(t('sched.started', s.runCount, s.maxRuns));
+  if (s.endAt) {
+    const end = formatDateTime(s.endAt, { dateStyle: 'medium', timeStyle: 'short' });
+    parts.push(t(limit === 'endAt' ? 'sched.ended' : 'sched.deadline', end));
+  }
+  if (s.activeRun) parts.push(t(limit === 'maxRuns' ? 'sched.finalRun' : 'status.running'));
+  if (limit) {
+    if (limit === 'maxRuns' && !s.activeRun) parts.push(t('sched.exhausted'));
+    parts.push(t('sched.noNext'));
+  } else if (!s.enabled) {
+    parts.push(t(s.reachedLimit === undefined && s.endAt ? 'sched.disabled' : 'settings.paused'));
+  } else {
+    parts.push(s.nextRunAt ? t('sched.next', nextLabel(s.nextRunAt)) : t('sched.noNext'));
+  }
+  if (s.lastRun && s.lastRun.id !== s.activeRun?.id) parts.push(t('sched.last', RUN_LABELS[runStatus(s.lastRun, s.activeRun)]));
+  return parts.join(' · ');
+}
 
 /** "Today 09:02" or the date and time, in this device's words. */
 function whenLabel(iso: string): string {
@@ -122,8 +159,10 @@ function nextLabel(iso: string): string {
   return whenLabel(iso);
 }
 
-const STATUS_DOT: Record<ScheduleRun['status'], string> = {
+const STATUS_DOT: Record<ReturnType<typeof runStatus>, string> = {
   running: 'running',
+  unconfirmed: 'idle',
+  cancelled: 'idle',
   done: 'ok',
   quiet: 'idle',
   error: 'bad',
@@ -139,8 +178,8 @@ function frequencyLabel(s: Schedule): string {
 export function SchedulesPage({ api, path, onNavigate, schedules, agents, workdirs, refreshKey, onReload, onOpenThread, onError }: Props) {
   const editing = path === 'new' ? 'new' : schedules.find(schedule => schedule.id === path) ?? null;
   const setEditing = (schedule: Schedule | 'new' | null) => onNavigate(schedule === 'new' ? 'new' : schedule?.id ?? '');
-  const [filter, setFilter] = useState<'enabled' | 'paused' | 'all'>('enabled');
-  const visible = schedules.filter(schedule => filter === 'all' || schedule.enabled === (filter === 'enabled'));
+  const [filter, setFilter] = useState<'current' | 'disabled' | 'all'>('current');
+  const visible = schedules.filter(s => filter === 'all' || (filter === 'current' ? s.enabled || s.activeRun : !s.enabled));
   const [menu, setMenu] = useState<{ schedule: Schedule; x: number; y: number } | null>(null);
   const [deleting, setDeleting] = useState<Schedule | null>(null);
 
@@ -184,7 +223,13 @@ export function SchedulesPage({ api, path, onNavigate, schedules, agents, workdi
         </button>
       </div>
 
-      <div className="sched-filters" role="group" aria-label={t('sidebar.schedules')}>{(['enabled', 'paused', 'all'] as const).map(value => <button key={value} aria-pressed={filter === value} onClick={() => setFilter(value)}>{t(`settings.${value}`)}</button>)}</div>
+      <div className="sched-filters" role="group" aria-label={t('sidebar.schedules')}>
+        {(['current', 'disabled', 'all'] as const).map(value => (
+          <button key={value} aria-pressed={filter === value} onClick={() => setFilter(value)}>
+            {value === 'all' ? t('settings.all') : t(`sched.${value}`)}
+          </button>
+        ))}
+      </div>
       {(empty || visible.length === 0) && (
         <div className="sched-empty">
           <IconClock size={28} />
@@ -195,13 +240,15 @@ export function SchedulesPage({ api, path, onNavigate, schedules, agents, workdi
       <ul className="sched-list">
         {visible.map((s) => {
           const agent = agentOf(s.agent);
-          const last = s.lastRun;
+          const limit = reachedLimit(s);
+          const status = s.activeRun?.status ?? (s.lastRun && runStatus(s.lastRun, s.activeRun));
+          const activeThread = s.activeRun?.threadId;
           return (
-            <li key={s.id} className={`sched-card${s.enabled ? '' : ' off'}${path === s.id ? ' selected' : ''}`}>
+            <li key={s.id} className={`sched-card${path === s.id ? ' selected' : ''}`}>
               <div className="sched-main">
                 <button className="sched-open" onClick={() => setEditing(s)} title={t('sched.viewEdit')}>
                   <span className="sched-name">
-                    <span className={`sched-dot ${last ? STATUS_DOT[last.status] : 'none'}`} aria-hidden="true" />
+                    <span className={`sched-dot ${status ? STATUS_DOT[status] : 'none'}`} aria-hidden="true" />
                     {s.name}
                   </span>
                   <span className="sched-freq">
@@ -214,18 +261,17 @@ export function SchedulesPage({ api, path, onNavigate, schedules, agents, workdi
                     {s.mode === 'same' ? ` · ${t('sched.fixedThread')}` : ''}
                     {s.timezone && s.timezone !== Intl.DateTimeFormat().resolvedOptions().timeZone ? ` · ${s.timezone}` : ''}
                   </span>
-                  <span className="sched-meta">
-                    {s.enabled ? (s.nextRunAt ? t('sched.next', nextLabel(s.nextRunAt)) : t('sched.noNext')) : t('sched.disabled')}
-                    {last && ` · ${t('sched.last', RUN_LABELS[last.status])}`}
-                  </span>
+                  <span className="sched-meta">{scheduleSummary(s, limit)}</span>
                   {s.problem && <span className="sched-problem">{s.problem}</span>}
                 </button>
+                {activeThread && <button className="link" onClick={() => onOpenThread(activeThread)}>{t('sched.viewSession')}</button>}
               </div>
               <div className="sched-side">
                 <button
                   className={`switch${s.enabled ? ' on' : ''}`}
                   role="switch"
                   aria-checked={s.enabled}
+                  disabled={!!limit}
                   aria-label={s.enabled ? t('sched.disable') : t('sched.enable')}
                   onClick={() => act(() => api.updateSchedule(s.id, { enabled: !s.enabled }))}
                 >
@@ -336,6 +382,7 @@ function ScheduleEditor({ api, schedule, agents, workdirs, onCancel, onSaved, on
     useState<{ threads: Thread[] | null; loading: boolean; error?: string }>({ threads: null, loading: true });
   const [threadRetry, setThreadRetry] = useState(0);
   const [showRuns, setShowRuns] = useState(false);
+  const [runsRetry, setRunsRetry] = useState(0);
   const [runsError, setRunsError] = useState('');
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
@@ -390,11 +437,18 @@ function ScheduleEditor({ api, schedule, agents, workdirs, onCancel, onSaved, on
     };
   }, [api, preset, cron, timezone]);
 
-  const loadRuns = () => {
-    if (!schedule) return;
-    setRunsError(''); setRuns(null);
-    void api.scheduleRuns(schedule.id).then(setRuns).catch(e => setRunsError(String(e)));
-  };
+  // A turn can settle behind a newer skip without changing the latest receipt.
+  useEffect(() => {
+    if (!showRuns || !schedule) return;
+    let stale = false;
+    setRunsError('');
+    void api.scheduleRuns(schedule.id).then(value => {
+      if (!stale) setRuns(value);
+    }, e => {
+      if (!stale) setRunsError(String(e));
+    });
+    return () => { stale = true; };
+  }, [api, showRuns, schedule?.id, schedule?.activeRun?.id, schedule?.lastRun?.id, schedule?.lastRun?.status, runsRetry]);
   const retryThreads = () => setThreadRetry(value => value + 1);
   useEffect(() => {
     if (mode !== 'same') return;
@@ -674,25 +728,28 @@ function ScheduleEditor({ api, schedule, agents, workdirs, onCancel, onSaved, on
 
         {schedule && (
           <div className="field">
-            <button className="settings-link-row" aria-expanded={showRuns} onClick={() => { if (!showRuns) loadRuns(); setShowRuns(value => !value); }}><span>{t('sched.runs')}</span><IconChevron size={14} open={showRuns} /></button>
+            <button className="settings-link-row" aria-expanded={showRuns} onClick={() => { setRuns(null); setShowRuns(value => !value); }}><span>{t('sched.runs')}</span><IconChevron size={14} open={showRuns} /></button>
             {showRuns && <>
-            {runsError ? <p className="panel-error" role="alert">{runsError} <button className="ghost" onClick={loadRuns}>{t('common.retry')}</button></p> : runs === null || runs.length === 0 ? (
+            {runsError ? <p className="panel-error" role="alert">{runsError} <button className="ghost" onClick={() => setRunsRetry(value => value + 1)}>{t('common.retry')}</button></p> : runs === null || runs.length === 0 ? (
               <p className="field-hint">{runs === null ? t('activity.reading') : t('sched.noRuns')}</p>
             ) : (
               <ul className="sched-runs">
-                {runs.slice(0, 8).map((r) => (
-                  <li key={r.id}>
-                    <span className={`sched-dot ${STATUS_DOT[r.status]}`} aria-hidden="true" />
-                    <span className="sched-run-status">{RUN_LABELS[r.status]}</span>
-                    <span className="sched-run-time">{whenLabel(r.startedAt)}</span>
-                    {r.message && <span className="sched-run-message" title={r.message}>{r.message}</span>}
-                    {r.threadId && (
-                      <button type="button" className="link" onClick={() => onOpenThread(r.threadId!)}>
-                        {t('sched.viewSession')}
-                      </button>
-                    )}
-                  </li>
-                ))}
+                {runs.slice(0, 8).map((r) => {
+                  const status = runStatus(r, schedule.activeRun);
+                  return (
+                    <li key={r.id}>
+                      <span className={`sched-dot ${STATUS_DOT[status]}`} aria-hidden="true" />
+                      <span className="sched-run-status">{RUN_LABELS[status]}</span>
+                      <span className="sched-run-time">{whenLabel(r.startedAt)}</span>
+                      {r.message && <span className="sched-run-message" title={r.message}>{r.message}</span>}
+                      {r.threadId && (
+                        <button type="button" className="link" onClick={() => onOpenThread(r.threadId!)}>
+                          {t('sched.viewSession')}
+                        </button>
+                      )}
+                    </li>
+                  );
+                })}
               </ul>
             )}
             </>}

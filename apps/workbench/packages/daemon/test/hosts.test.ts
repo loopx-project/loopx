@@ -271,6 +271,11 @@ test('a command runs on the machine over relay, with its input on stdin and its 
   const failed = await hosts.exec('devbox', 'echo oops >&2; exit 7');
   assert.equal(failed.code, 7);
   assert.match(failed.stderr, /oops/);
+  // The shell exits before its final writer closes the inherited pipes.
+  const delayed = await hosts.exec('devbox', '(sleep 0.1; printf last; printf detail >&2) & exit 7');
+  assert.equal(delayed.code, 7);
+  assert.equal(delayed.stdout.toString(), 'last');
+  assert.equal(delayed.stderr, 'detail');
   await assert.rejects(hosts.exec('nope', 'true'), (err: { status?: number }) => err.status === 404);
   await assert.rejects(hosts.exec('devbox', 'head -c 4096 /dev/zero', { maxBytes: 1024 }), (err: { status?: number }) => err.status === 413);
 });

@@ -186,7 +186,7 @@ GoalControlSnapshot:                 # 概念视图；字段是待回答的问�
       records_sha256: ...
 ```
 
-LoopX 1.0 **没有一个可以整体覆盖的 `GoalState` 大对象**。更重要的是，`objective`、non-goals、
+LoopX **没有一个可以整体覆盖的 `GoalState` 大对象**。更重要的是，`objective`、non-goals、
 acceptance、permissions 和 terminal conditions 目前还没有统一的 typed canonical storage；上面的
 `intent` 是目标模型，不应被描述成已经落地的 authoritative envelope。当前 shared Goal alignment 是
 只读聚合：Todo basis 来自当前选定的 Markdown active state 或 canonical Todo snapshot，历史记录按其 owner 补充证据；旧 Todo event API 已退役。聚合使用

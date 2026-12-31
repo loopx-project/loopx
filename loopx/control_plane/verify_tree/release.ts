@@ -22,11 +22,13 @@ function count(value: unknown): value is number {
  * entirely so the CLI can never echo a private path, test name or log. */
 export function releaseVerifyTree(params: JsonObject): JsonObject {
   if (params.operation === "requirements") return {pack_ids: [...required.keys()]};
-  const invalid = {valid: false};
+  // A checkpoint can save one pack invocation. It can never qualify a release.
+  const checkpoint = params.operation === "verify_checkpoint";
+  const invalid = checkpoint ? {reusable: false} : {valid: false};
   const summary = jsonObject(params.summary);
-  if (params.operation !== "verify" || !revision(params.candidate_core_sha)
+  if ((!checkpoint && params.operation !== "verify") || !revision(params.candidate_core_sha)
       || !summary || Object.keys(summary).length !== 2 || !revision(summary.pinned_tree_sha)
-      || !Array.isArray(summary.packs) || summary.packs.length !== required.size) return invalid;
+      || !Array.isArray(summary.packs) || summary.packs.length !== (checkpoint ? 1 : required.size)) return invalid;
   const seen = new Set<string>();
   const issues = new Set<string>();
   for (const raw of summary.packs) {
@@ -48,6 +50,7 @@ export function releaseVerifyTree(params: JsonObject): JsonObject {
         || !parseIsoTimestamp(when)) return invalid;
     if (seen.has(receipt.pack_id) || required.get(receipt.pack_id) !== receipt.tier
         || /^0+$/.test(receipt.manifest_sha256)) return invalid;
+    if (checkpoint && receipt.pack_id !== params.pack_id) return invalid;
     seen.add(receipt.pack_id);
     if (receipt.candidate_core_sha !== params.candidate_core_sha) issues.add("verify_tree_core_mismatch");
     if (receipt.pinned_tree_sha !== summary.pinned_tree_sha) issues.add("verify_tree_revision_mismatch");
@@ -57,5 +60,6 @@ export function releaseVerifyTree(params: JsonObject): JsonObject {
   }
   const digest = "sha256:" + canonicalAuthoritySha256(summary);
   if (params.result_digest !== digest) return invalid;
+  if (checkpoint) return {reusable: issues.size === 0};
   return {valid: true, issues: [...issues].sort()};
 }

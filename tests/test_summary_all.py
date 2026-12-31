@@ -9,12 +9,18 @@ import sys
 import pytest
 from control_plane.canonical_authority_fixture import (
     initialize_canonical_source_fixture,
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
 )
 
 import loopx.summary_all as summary_all
 from loopx.control_plane.effect_runtime import MAX_REQUEST_BYTES
 from loopx.paths import global_registry_path
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "summary-all-runtime"):
+        yield
 
 
 def patch_manager_reads(
@@ -862,7 +868,6 @@ def test_summary_all_and_global_gates_preserve_scoped_user_gate_alongside_runnab
 def test_foreign_todo_counts_preserve_an_independent_decision_through_native_projection(
     monkeypatch, tmp_path, origin, command,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     question = "Confirm independent recovery?"
     status = {"ok": True, "attention_queue": {"items": [
         {"goal_id": "synthetic", "waiting_on": "controller"},
@@ -892,7 +897,6 @@ def test_foreign_todo_counts_preserve_an_independent_decision_through_native_pro
 def test_real_peer_manager_reads_preserve_work_gates_and_authority(
     tmp_path, monkeypatch, provider, reverse, mixed, extra_gate,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project = tmp_path / "synthetic project"
     project.mkdir()
     state, runtime = project / "state.md", tmp_path / "runtime"

@@ -17,6 +17,7 @@ class ImageIO:
         self.resources = {}
         self.uploads = 0
         self.downloads = 0
+        self.sends = 0
         self.corrupt_download = False
         self.unknown_upload = False
         self.after_upload = None
@@ -47,6 +48,9 @@ class ImageIO:
             (Path(cwd) / args[args.index("--output") + 1]).write_bytes(raw)
             self.downloads += 1
             return {"returncode": 0, "stdout": '{"ok":true}'}
+        # Count requests before the provider deduplicates by idempotency key.
+        if "--dry-run" not in args and ("+messages-send" in args or "+messages-reply" in args):
+            self.sends += 1
         result = self.provider(args, cwd, timeout)
         if "+messages-send" in args and "--dry-run" in args and self.after_send_preview:
             self.after_send_preview()
@@ -64,15 +68,19 @@ def _journey(fixture, *, caption="Inspect this diagram", count=1):
     assert runtime.wait_for_turn(session_id=sid, turn_id=original["turn_id"], timeout_sec=10)["status"] == "completed"
     transport.reconcile()
     before = len(provider.writes)
-    attachments = [{"id": f"app-image-{i}", "name": f"diagram-{i}.png",
+    _send_image_turn(fixture, runtime, transport, sid, caption, count, "app-original-image")
+    return store, runtime, provider, transport, io, sid, before
+
+
+def _send_image_turn(fixture, runtime, transport, sid, caption, count, client):
+    attachments = [{"id": f"{client}-{i}", "name": f"{client}-{i}.png",
                     "mime_type": "image/png", "size": len(PNG_BYTES), "data_url": PNG_DATA_URL}
                    for i in range(count)]
     status, result = fixture[3](f"/api/chat/sessions/{sid}/turns", {
-        "message": caption, "attachments": attachments, "client_turn_id": "app-original-image"})
+        "message": caption, "attachments": attachments, "client_turn_id": client})
     assert status == 202
     assert runtime.wait_for_turn(session_id=sid, turn_id=result["turn_id"], timeout_sec=10)["status"] == "completed"
     transport._web_projection_scan_at = 0  # The next scheduled discovery, without a wall-clock sleep.
-    return store, runtime, provider, transport, io, sid, before
 
 
 def _projection(transport):
@@ -107,21 +115,66 @@ def test_app_images_reach_same_original_chat_in_order_once_and_survive_restart(o
         assert len([m for m in store.messages(sid) if m.get("origin") == "web"]) == 1
 
 
-def test_image_byte_readback_failure_recovers_same_receipt_without_send_or_upload(ordinary):  # noqa: F811
-    _, runtime, provider, transport, io, _, before = _journey(ordinary)
-    io.corrupt_download = True
+@pytest.mark.parametrize("changes", [
+    pytest.param((None, {"deleted": True}), id="corrupt-or-deleted"),
+    pytest.param(({"chat_id": "other"}, {"sender": {"sender_type": "user"}}), id="wrong-chat-or-sender"),
+])
+def test_image_byte_readback_failure_recovers_same_receipt_without_send_or_upload(ordinary, monkeypatch, changes):  # noqa: F811
+    from loopx.extensions.lark import return_files
+
+    _, runtime, provider, transport, io, sid, before = _journey(ordinary)
+    read = return_files._call
+    observed = []
+
+    def changed_after_send(args, *args_, **kwargs):
+        result = read(args, *args_, **kwargs)
+        if "+messages-mget" in args:
+            payload = json.loads(result["stdout"])
+            [message] = payload["data"]["items"]
+            observed.append(message["message_id"])
+            if change:
+                message.update(change)
+                return {**result, "stdout": json.dumps(payload)}
+        return result
+
+    # Reuse only the source conversation. Each fault gets a distinct native
+    # turn, upload and post, recovered before admitting the next input.
+    recovered = set()
     with closing(runtime):
-        transport.reconcile()
-        assert len(provider.writes) == before + 1
-        assert _projection(transport)["status"] == "pending"
-        sent = list(provider.writes)
-        transport.reconcile()
-        assert provider.writes == sent and io.uploads == 1
-        io.corrupt_download = False
-        restarted = _restart(runtime, transport, io)
-        _drain_app_projection(restarted, lambda: len(provider.writes) == before + 2)
-        restarted.reconcile()
-        assert _projection(restarted)["status"] == "delivered" and io.uploads == 1
+        for index, change in enumerate(changes):
+            if index:
+                before = len(provider.writes)
+                _send_image_turn(ordinary, runtime, transport, sid, "Inspect this diagram", 1, f"retry-{index}")
+            requests = ordinary[4].read_bytes()
+            downloads, sends = io.downloads, io.sends
+            io.corrupt_download = change is None
+            observed.clear()
+            with monkeypatch.context() as fault:
+                fault.setattr(return_files, "_call", changed_after_send)
+                transport.reconcile()
+                assert len(provider.writes) == before + 1, change
+                assert _projection(transport)["status"] == "pending", change
+                sent = list(provider.writes)
+                transport.reconcile()
+                assert provider.writes == sent and io.uploads == index + 1, change
+                assert io.sends == sends + 1, change
+                assert len(set(observed)) == 1 and observed[0] not in recovered, change
+                if change:
+                    assert io.downloads == downloads, change
+                else:
+                    assert io.downloads > downloads
+            io.corrupt_download = False
+            transport = _restart(runtime, transport, io)
+            _drain_app_projection(transport, lambda: len(provider.writes) == before + 2)
+            transport.reconcile()
+            journal = _projection(transport)
+            assert journal["status"] == "delivered" and io.uploads == index + 1, change
+            assert io.sends == sends + 2, change
+            recovered.add(observed[0])
+            assert {phase["attempt"]["message_ref"] for phase in journal["deliveries"].values()
+                    if phase.get("images_verified")} == recovered, change
+            assert len(provider.writes) == before + 2 and provider.writes[:before + 1] == sent, change
+            assert ordinary[4].read_bytes() == requests, change
 
 
 @pytest.mark.parametrize("effect", ["upload", "send"])

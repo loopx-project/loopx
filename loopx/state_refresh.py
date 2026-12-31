@@ -22,7 +22,7 @@ from .control_plane.quota.accounting_admission import quota_accounting_admission
 from .control_plane.quota.codex_session_usage import (
     book_codex_session_usage as book_codex_session_usage,
 )
-from .control_plane.quota.execution_preparation import guard_first_writeback_execution
+from .control_plane.quota.execution_preparation import check_waiting_execution, guard_first_writeback_execution
 from .control_plane.quota.refresh_external_delivery import (
     finish_external_delivery_refresh,
     persist_external_delivery_pause,
@@ -129,10 +129,11 @@ from .registry import (
     resolve_state_file as resolve_state_file,
 )
 from .runtime import validate_goal_id_path_segment
-
-DEFAULT_REFRESH_CLASSIFICATION = "state_refreshed"
-GOAL_PROGRESS_SCOPE = "goal"
-PROGRESS_SCOPE_CHOICES = (GOAL_PROGRESS_SCOPE, AGENT_LANE_PROGRESS_SCOPE)
+from .control_plane.work_items.refresh_cli_constants import (
+    DEFAULT_REFRESH_CLASSIFICATION as DEFAULT_REFRESH_CLASSIFICATION,
+    GOAL_PROGRESS_SCOPE as GOAL_PROGRESS_SCOPE,
+    PROGRESS_SCOPE_CHOICES as PROGRESS_SCOPE_CHOICES,
+)
 
 
 def now_local() -> str:
@@ -369,6 +370,7 @@ def _build_state_refresh_output_projections(
 @effect_runtime_request_scope()
 def refresh_state_run(
     *,
+    _publication_binding: object | None = None,
     registry_path: Path,
     runtime_root_override: str | None,
     goal_id: str,
@@ -388,6 +390,7 @@ def refresh_state_run(
     agent_id: str | None = None,
     agent_lane: str | None = None,
     progress_scope: str | None = None,
+    turn_journal_key: str | None = None,
     autonomous_replan_recorded: bool = False,
     repair_delta_kinds: Sequence[str] | None = None,
     agent_vision_packet: Mapping[str, object] | None = None,
@@ -413,6 +416,9 @@ def refresh_state_run(
     staged_replan_successor_spec: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Validate, qualify, and persist (or preview) one ``refresh-state`` run."""
+    from .control_plane.goals.turn_publication import require_publication_binding
+
+    require_publication_binding(_publication_binding)
     safe_goal_id = validate_goal_id_path_segment(goal_id)
     if goal_acceptance_preview is not None and not dry_run:
         raise ValueError("prospective acceptance facts are valid only for dry-run planning")
@@ -506,10 +512,24 @@ def refresh_state_run(
         preloaded_runtime if preloaded_runtime is not None
         else resolve_runtime_root(registry, runtime_root_override, registry_path=registry_path)
     )
+
+    def check_wait() -> None:
+        if task_lease_proof and todo_id and turn_instance_id and normalized_agent_id:
+            check_waiting_execution(
+                runtime_root=runtime_root, registry_path=registry_path, goal_id=safe_goal_id,
+                agent_id=normalized_agent_id, todo_id=todo_id, turn_instance_id=turn_instance_id,
+                requested_proof=task_lease_proof,
+                allow_same_generation_lease_renewal=allow_same_generation_lease_renewal,
+            )
+
     with quota_accounting_admission(
         runtime_root=runtime_root, registry_path=registry_path, goal_id=safe_goal_id,
         goal_ref=goal_ref, operation="refresh-state",
         lock_legacy_index=not dry_run, handoff_legacy_index=not dry_run,
+        check_writeback_wait=(
+            check_wait if not dry_run and normalized_agent_id and turn_instance_id
+            and (todo_id or normalized_replan_obligation_id or request_work_id) else None
+        ),
     ) as source_admission, ExitStack() as research_write_guard:
         admission = admit_or_recover_turn_settlement(
             runtime_root=runtime_root, registry_path=registry_path, goal_id=safe_goal_id,
@@ -680,7 +700,11 @@ def refresh_state_run(
             classification=workspace.classification, replan_semantic_delta=qualification.replan_semantic_delta,
             runtime_projection_route=goal_context.runtime_projection_route, sync_global=sync_global,
         )
-        runs_dir = runtime_root / "goals" / safe_goal_id / "runs"
+        # The checkpoint commit binds its locks and index to the physical runtime
+        # root. Reserve both new artifacts there, including the not-yet-created
+        # Markdown file. Relocated history lookup only accepts existing files.
+        artifact_root = runtime_root.resolve() if admission.checkpoint_supplement else runtime_root
+        runs_dir = artifact_root / "goals" / safe_goal_id / "runs"
         json_path, markdown_path = unique_run_paths(runs_dir, qualification.generated_at)
         index_path = runs_dir / "index.jsonl"
         index_record, payload = _build_state_refresh_output_projections(
@@ -689,9 +713,21 @@ def refresh_state_run(
             markdown_path=markdown_path, index_path=index_path, dry_run=dry_run,
             autonomous_replan_recorded_requested=bool(autonomous_replan_recorded),
         )
+        # The journal owns the validated Host reply. Store only its locator on
+        # the original work record, never on the spend or as a mutation input.
+        if isinstance(turn_journal_key, str) and (todo_id or bool(record.get("work_lane_obligation_id"))):
+            from .control_plane.turn_driver.journal_store import TURN_KEY_RE
+
+            if TURN_KEY_RE.fullmatch(turn_journal_key):
+                record["turn_journal_key"] = index_record["turn_journal_key"] = turn_journal_key
         if goal_ref is not None:
             for projection in (record, index_record, payload):
                 projection["goal_ref"] = dict(goal_ref)
+        elif turn_instance_id and not dry_run:
+            from .control_plane.goals.activation_service import registry_lifetime_facts
+
+            ticket = registry_lifetime_facts(registry, safe_goal_id, registry_path)
+            record["registry_ticket"] = index_record["registry_ticket"] = ticket
         with ExitStack() as usage_booking_guard:
             current_goal: dict[str, object] | None = None
             if normalized_next_action:

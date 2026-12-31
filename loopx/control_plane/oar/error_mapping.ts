@@ -11,6 +11,7 @@
 import { failureAdvice, type FailureAdvice } from "@botiverse/oar/observe";
 import { ResumeCwdError, type FailureClass, type TurnOutcome } from "@botiverse/oar";
 
+import { parseIsoTimestamp } from "../runtime_timestamp.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 
 export type LoopxHostFailureKind =
@@ -37,6 +38,7 @@ export interface LoopxMappedOarFailure {
   readonly reason: string;
   readonly status: number | null;
   readonly resets_at: string | null;
+  readonly quota_reset_seconds?: number;
   readonly rate_limit_type: string | null;
   readonly credential_problem: string | null;
   readonly advice: FailureAdvice;
@@ -66,6 +68,43 @@ const RESUMABLE_FAILURE_CLASSES = new Set<FailureClass>([
   "runtime_exited",
 ]);
 
+const RESUME_CWD_REASONS = new Set([
+  "not_listed",
+  "other_cwd",
+  "cwd_unreported",
+  "listing_unavailable",
+]);
+
+function resumeCwdReason(record: Record<string, unknown>): string | undefined {
+  // OAR's ResumeCwdError keeps `name = "UnsupportedOptionError"` and exposes
+  // its discriminator as `reason`. Also accept a serialized details.reason
+  // object so older host boundaries do not turn this into message guessing.
+  const details = record.details;
+  const nested = details && typeof details === "object"
+    ? (details as Record<string, unknown>)
+    : undefined;
+  const reasons = [record.reason, record.resume_cwd_reason, nested?.reason, nested?.resume_cwd_reason]
+    .filter(value => value !== undefined);
+  if (!reasons.length) return undefined;
+  const [reason] = reasons;
+  return typeof reason === "string" && RESUME_CWD_REASONS.has(reason) && reasons.every(value => value === reason)
+    ? reason : "listing_unavailable";
+}
+
+function resumeCwdPath(record: Record<string, unknown>, camel: string, snake: string): string | undefined {
+  const details = record.details;
+  const nested = details && typeof details === "object"
+    ? (details as Record<string, unknown>)
+    : undefined;
+  const values = [record[camel], record[snake], nested?.[camel], nested?.[snake]]
+    .filter(value => value !== undefined && value !== null);
+  if (!values.length) return undefined;
+  const [first] = values;
+  return typeof first === "string" && first.trim().length > 0 && values.every(value => value === first)
+    ? first
+    : undefined;
+}
+
 const INVALIDATING_FAILURE_CLASSES = new Set<FailureClass>([
   "model_unavailable",
   "output_schema",
@@ -77,6 +116,7 @@ export function mapOarFailureClassToLoopxKind(failureClass: FailureClass): Loopx
 
 export function mapOarTurnOutcomeToLoopxFailure(
   outcome: TurnOutcome,
+  nowMs = Date.now(),
 ): LoopxMappedOarFailure | null {
   if (outcome.kind !== "failed") return null;
   const failureClass: FailureClass = outcome.failure;
@@ -95,6 +135,9 @@ export function mapOarTurnOutcomeToLoopxFailure(
   const resetsAt = "resetsAt" in outcome && typeof outcome.resetsAt === "string"
     ? outcome.resetsAt
     : null;
+  // Convert only an attributable quota instant. The scheduler owns cooldown bounds.
+  const reset = failureClass === "quota" && resetsAt?.endsWith("Z") ? parseIsoTimestamp(resetsAt) : null;
+  const resetSeconds = reset ? Math.ceil((reset.getTime() - nowMs) / 1000) : 0;
   const rateLimitType = "rateLimitType" in outcome && typeof outcome.rateLimitType === "string"
     ? outcome.rateLimitType
     : null;
@@ -111,6 +154,7 @@ export function mapOarTurnOutcomeToLoopxFailure(
     reason: typeof outcome.reason === "string" ? outcome.reason : "",
     status,
     resets_at: resetsAt,
+    ...(resetSeconds > 0 ? { quota_reset_seconds: resetSeconds } : {}),
     rate_limit_type: rateLimitType,
     credential_problem: credentialProblem,
     advice,
@@ -123,7 +167,10 @@ export function mapOarTurnOutcomeToLoopxFailure(
  * messages to distinguish missing sessions, occupied sessions, cwd mismatch, or
  * unsupported options.
  */
-export function normalizeOarError(error: unknown): EffectRuntimeRequestError {
+export function normalizeOarError(
+  error: unknown,
+  opening?: { readonly resume?: string; readonly cwd: string; readonly fork?: unknown },
+): EffectRuntimeRequestError {
   if (error instanceof EffectRuntimeRequestError) {
     return error;
   }
@@ -148,20 +195,36 @@ export function normalizeOarError(error: unknown): EffectRuntimeRequestError {
           : "oar_session_unavailable",
     );
   }
+  const resumeReason = resumeCwdReason(record);
   if (
     error instanceof ResumeCwdError
     || name === "ResumeCwdError"
-    || (name === "UnsupportedOptionError" && record.option === "cwd" && typeof record.reason === "string")
+    || (name === "UnsupportedOptionError" && record.option === "cwd" && resumeReason !== undefined)
   ) {
-    const reason = typeof record.reason === "string" ? record.reason : "other_cwd";
+    // In @botiverse/oar >= 0.145 ResumeCwdError intentionally retains the
+    // UnsupportedOptionError name. Its cwd option plus typed reason is the
+    // stable discriminator; never classify a generic cwd option error here.
+    // Only the native error for this exact open can authorize empty-thread recovery.
+    if (opening && (!(error instanceof ResumeCwdError) || !opening.resume || opening.fork ||
+        error.sessionId !== opening.resume || error.requestedCwd !== opening.cwd)) {
+      return new EffectRuntimeRequestError(
+        "Could not match directory evidence to this resume", "oar_resume_cwd_unverified", undefined, "listing_unavailable",
+      );
+    }
+    const reason = resumeReason ?? "other_cwd";
     const code = reason === "not_listed"
       ? "oar_resume_cwd_unlisted"
       : reason === "listing_unavailable" || reason === "cwd_unreported"
         ? "oar_resume_cwd_unverified"
         : "oar_resume_cwd_mismatch";
+    const savedCwd = resumeReason === "other_cwd" ? resumeCwdPath(record, "savedCwd", "saved_cwd") : undefined;
+    const requestedCwd = resumeCwdPath(record, "requestedCwd", "requested_cwd");
     return new EffectRuntimeRequestError(
-      err.message || "OAR resume cwd does not match saved session",
+      err.message || "OAR could not confirm the saved resume directory",
       code,
+      undefined,
+      reason,
+      savedCwd || requestedCwd ? { ...(savedCwd ? { savedCwd } : {}), ...(requestedCwd ? { requestedCwd } : {}) } : undefined,
     );
   }
   if (name === "UnsupportedOptionError") {

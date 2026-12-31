@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+from datetime import datetime
 import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 import loopx.history as history_module
+from loopx.control_plane.runtime.run_index_source import RunIndexSnapshot
 from loopx.history import collect_history
 
 
@@ -30,7 +34,9 @@ def _write_history_fixture(
     return registry_path, runtime_root
 
 
-def _collect_goal_history(registry_path, runtime_root, *, goal_id, limit):
+def _collect_goal_history(
+    registry_path: Path, runtime_root: Path, *, goal_id: str | None, limit: int,
+) -> dict[str, object]:
     return collect_history(
         registry_path=registry_path,
         runtime_root=runtime_root,
@@ -62,6 +68,7 @@ def test_collect_history_orders_goal_runs_by_utc_instant(tmp_path: Path) -> None
 
     history = _collect_goal_history(registry_path, runtime_root, goal_id="goal-a", limit=10)
 
+    assert isinstance(history["goals"], list)
     goal = history["goals"][0]
     assert [run["classification"] for run in goal["latest_runs"]] == [
         "utc-later",
@@ -95,12 +102,57 @@ def test_collect_history_orders_runs_across_goals_by_utc_instant(
 
     history = _collect_goal_history(registry_path, runtime_root, goal_id=None, limit=1)
 
+    assert isinstance(history["runs"], list)
     assert [run["classification"] for run in history["runs"]] == ["utc-later"]
+
+
+@pytest.mark.parametrize("since", [None, "2026-09-16T00:00:00Z"])
+def test_history_releases_unselected_rows_before_opening_next_goal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, since: str | None,
+) -> None:
+    import gc
+    import weakref
+
+    class TrackedRow(dict[str, Any]):
+        pass
+
+    tied = {"generated_at": "2026-09-17T00:00:00Z", "markdown_path": "shared.md"}
+    rows = [
+        {**tied, "json_path": "a.json", "classification": "first"},
+        {"generated_at": "2026-09-16T00:00:00Z", "classification": "older"},
+        {**tied, "json_path": "b.json", "classification": "second"},
+        {**tied, "json_path": "a.json", "classification": "updated"},
+    ]
+    registry, root = _write_history_fixture(tmp_path, {g: rows for g in ("goal-a", "goal-b", "goal-c")})
+
+    load = history_module.load_index_snapshot
+    discarded: list[weakref.ReferenceType[TrackedRow]] = []
+
+    def observe(path: Path, **kwargs: Any) -> RunIndexSnapshot:
+        gc.collect()
+        assert all(ref() is None for ref in discarded)
+        snapshot = load(path, **kwargs)
+        older = TrackedRow(snapshot.records[1])
+        snapshot.records[1] = older
+        discarded.append(weakref.ref(older))
+        return snapshot
+
+    monkeypatch.setattr(history_module, "load_index_snapshot", observe)
+    history = collect_history(
+        registry_path=registry, runtime_root=root, goal_id=None, limit=2, since=since,
+    )
+    assert len(discarded) == 3
+    assert history["run_count"] == 9
+    assert isinstance(history["goals"], list)
+    for entry in history["goals"]:
+        assert entry["raw_index_records"] == 4
+        assert [run["classification"] for run in entry["latest_runs"]] == ["second", "updated"]
+    assert history["runs"] == history["goals"][0]["latest_runs"]
 
 
 def test_collect_history_does_not_resort_unbounded_global_history(
     tmp_path: Path,
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runs = [
         {
@@ -116,7 +168,7 @@ def test_collect_history_does_not_resort_unbounded_global_history(
     chronology_key = history_module._chronology_key
     chronology_calls = 0
 
-    def count_chronology(value: Any):
+    def count_chronology(value: Any) -> tuple[int, datetime, str]:
         nonlocal chronology_calls
         chronology_calls += 1
         return chronology_key(value)
@@ -125,13 +177,14 @@ def test_collect_history_does_not_resort_unbounded_global_history(
     history = _collect_goal_history(registry_path, runtime_root, goal_id=None, limit=1)
 
     assert history["run_count"] == 100
+    assert isinstance(history["runs"], list)
     assert len(history["runs"]) == 1
     assert chronology_calls < 150
 
 
 def test_collect_history_filters_stopped_goals_before_reading_run_indexes(
     tmp_path: Path,
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     registry_path, runtime_root = _write_history_fixture(
         tmp_path,
@@ -161,7 +214,7 @@ def test_collect_history_filters_stopped_goals_before_reading_run_indexes(
     loaded_indexes: list[str] = []
     original_load_index_snapshot = history_module.load_index_snapshot
 
-    def record_load_index_snapshot(path: Path, **kwargs: Any):
+    def record_load_index_snapshot(path: Path, **kwargs: Any) -> RunIndexSnapshot:
         loaded_indexes.append(path.parts[-3])
         return original_load_index_snapshot(path, **kwargs)
 
@@ -179,11 +232,13 @@ def test_collect_history_filters_stopped_goals_before_reading_run_indexes(
         activation_state_filter="active",
     )
 
+    assert isinstance(history["goals"], list)
     assert [goal["id"] for goal in history["goals"]] == ["goal-active"]
     assert loaded_indexes == ["goal-active"]
 
     loaded_indexes.clear()
     full_history = _collect_goal_history(registry_path, runtime_root, goal_id=None, limit=10)
+    assert isinstance(full_history["goals"], list)
     assert {goal["id"] for goal in full_history["goals"]} == {
         "goal-active",
         "goal-legacy-runtime",
@@ -225,6 +280,7 @@ def test_collect_history_keeps_invalid_legacy_timestamps_below_valid_runs(
 
     history = _collect_goal_history(registry_path, runtime_root, goal_id="goal-a", limit=10)
 
+    assert isinstance(history["goals"], list)
     classifications = [
         run["classification"] for run in history["goals"][0]["latest_runs"]
     ]
@@ -239,7 +295,7 @@ def test_collect_history_keeps_invalid_legacy_timestamps_below_valid_runs(
 
 def test_load_index_reuses_artifact_existence_checks_for_duplicate_rows(
     tmp_path: Path,
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     index_path = tmp_path / "index.jsonl"
     row = {
@@ -291,7 +347,7 @@ def test_load_index_reuses_artifact_existence_checks_for_duplicate_rows(
 def test_load_index_snapshot_rejects_comma_multi_object_and_preserves_u2028_and_time_parity(
     tmp_path: Path,
 ) -> None:
-    from datetime import datetime, timezone
+    from datetime import timezone
     from loopx.control_plane.runtime.time import chronology_key, parse_timestamp
 
     index_path = tmp_path / "index.jsonl"
@@ -354,7 +410,7 @@ def test_load_index_snapshot_rejects_comma_multi_object_and_preserves_u2028_and_
 
 
 def test_parse_timestamp_offset_fast_path_matches_full_normalizer() -> None:
-    from datetime import datetime, timezone
+    from datetime import timezone
 
     from loopx.control_plane.runtime.time import (
         _parse_timestamp_text,

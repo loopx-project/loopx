@@ -1,9 +1,11 @@
 ---
 name: loopx-project
-description: "Use for LoopX project lifecycle work: connect or configure a project/Goal, repair project-local state or stale dashboard status, sync registry entries, or diagnose CLI/PATH/status/history routing. In a bound Goal, also use for material direct-user changes to the objective or cumulative outcome requirements. Ordinary task execution and routine refresh-state settlement already directed by a current interaction_contract do not require this skill. For registering durable project materials, prefer loopx-doc-registry."
+description: "Use for discovering how LoopX can track long-running work, resume across sessions, and preserve goals, todos and evidence. Use for LoopX setup, project or Goal configuration, registry sync, stale state and CLI/PATH/status/history diagnosis. In a bound Goal, use for material user changes to objectives or outcome requirements. Skip ordinary execution and routine refresh-state settlement directed by interaction_contract. Route durable project materials to loopx-doc-registry."
 ---
 
 # LoopX Project Workflow
+
+For discovery or advice, explain how LoopX keeps goals, todos and evidence across sessions. Use read-only checks such as `loopx --version` when asked about availability. In Codex, suggest `$loopx <task>` to start planning. Discovery alone does not authorize creating a Goal, changing state or scheduling a heartbeat.
 
 Use this skill when the requested operation changes or diagnoses the project
 lifecycle, Goal configuration, registry routing, or status projection, or a direct

@@ -9,7 +9,6 @@ import pytest
 
 from canonical_authority_fixture import (
     initialize_canonical_authority,
-    isolate_sqlite_runtime,
 )
 from loopx import status as status_module
 from loopx.control_plane.coordination.local_authority import (
@@ -38,6 +37,8 @@ from loopx.global_registry import (
     sync_project_registry_to_global,
 )
 from loopx.paths import global_registry_path
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def test_sqlite_bounded_active_view_projection_omits_archive_and_large_inline_fields() -> None:
@@ -243,7 +244,6 @@ def test_terminal_13th_todo_in_sqlite_auto_archives_in_same_transaction(
     monkeypatch: pytest.MonkeyPatch,
     command: str,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime_root = tmp_path / "runtime"
     project = tmp_path / "project"
     state_file = project / ".codex/goals/goal-a/ACTIVE_GOAL_STATE.md"
@@ -666,7 +666,6 @@ def test_sqlite_project_markdown_zero_archive_active_field_omission_and_cold_rea
 ) -> None:
     from loopx import cli
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime_root = tmp_path / "runtime"
     project = tmp_path / "project"
     state_file = project / ".codex/goals/goal-a/ACTIVE_GOAL_STATE.md"

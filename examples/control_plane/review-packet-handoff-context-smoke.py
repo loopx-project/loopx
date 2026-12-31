@@ -11,15 +11,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from loopx.control_plane.handoff.review_packet_context import (  # noqa: E402
-    agent_member_from_item,
-    agent_member_summary,
-    agent_todo_texts_for_handoff,
-    project_agent_replan_context,
-    project_asset_source,
-    project_asset_source_line,
-    todo_text_from_project_asset,
-)
+from loopx.control_plane.handoff.project_agent_context import assemble_project_agent_context  # noqa: E402
 
 
 GOAL_ID = "review-packet-handoff-context"
@@ -71,18 +63,21 @@ def build_project_asset_item() -> dict:
 
 
 def assert_project_asset_source_contract(item: dict) -> None:
-    source = project_asset_source(item)
-    assert source == "project_asset", source
-    assert "attention_queue.project_asset" in project_asset_source_line(source)
-    assert project_asset_source({"summary": "legacy"}) == "legacy_raw_fallback"
-    assert "legacy/raw fallback" in project_asset_source_line("legacy_raw_fallback")
-    assert todo_text_from_project_asset(item, "user_todos") == (
-        "Approve the public-safe handoff packet if the owner gate changes."
-    )
+    def read(row):
+        return assemble_project_agent_context({
+            "attention_queue": {"items": [row]},
+            "run_history": {"goals": [{"id": GOAL_ID, "latest_runs": []}]},
+        }, goal_id=GOAL_ID)
 
-
-def assert_agent_todo_priority_contract(item: dict) -> None:
-    todos = agent_todo_texts_for_handoff(item, limit=3)
+    packet = read(item)
+    payload = packet.handoff
+    assert payload["project_asset_source"] == "project_asset"
+    assert "attention_queue.project_asset" in packet.asset_source_line
+    legacy = read({"goal_id": GOAL_ID})
+    assert legacy.handoff["project_asset_source"] == "legacy_raw_fallback"
+    assert "legacy/raw fallback" in legacy.asset_source_line
+    assert packet.user_todo_text == "Approve the public-safe handoff packet if the owner gate changes."
+    todos = payload["agent_todo_items"]
     assert todos[0] == (
         "[P1] Continue the active project-agent implementation lane. "
         f"claimed_by={AGENT_ID}"
@@ -93,18 +88,15 @@ def assert_agent_todo_priority_contract(item: dict) -> None:
     assert "Monitor owner readiness" not in todos[1], todos
 
 
-def assert_agent_member_contract(item: dict) -> None:
-    member = agent_member_from_item(item)
+    member = payload["agent_member"]
     assert member and member["agent_id"] == AGENT_ID, member
-    summary = agent_member_summary(item)
+    summary = payload["agent_member_summary"]
     assert summary is not None, item
     assert "authority=advisory_projection" in summary, summary
     assert "worktree_policy=clean-worktree" in summary, summary
     assert "claims=rp-context,canary" in summary, summary
 
-    context = project_agent_replan_context(
-        GOAL_ID, item, {"run_history": {"goals": [{"id": GOAL_ID, "latest_runs": []}]}},
-    )
+    context = payload["replan_context"]
     assert context["schema_version"] == "replan_context_v0", context
     assert context["goal_id"] == GOAL_ID, context
     assert context["agent_id"] == AGENT_ID, context
@@ -114,9 +106,5 @@ def assert_agent_member_contract(item: dict) -> None:
 def main() -> None:
     item = build_project_asset_item()
     assert_project_asset_source_contract(item)
-    assert_agent_todo_priority_contract(item)
-    assert_agent_member_contract(item)
-
-
 if __name__ == "__main__":
     main()

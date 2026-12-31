@@ -94,12 +94,13 @@ def assert_enum_sets() -> None:
         raise AssertionError("invalid delivery outcome accepted")
 
 
-def assert_refresh_state_enforces_enum(registry_path: Path) -> None:
+def assert_refresh_state_enforces_enum(registry_path: Path, project: Path) -> None:
     payload = refresh_state_run(
         registry_path=registry_path,
         runtime_root_override=None,
         goal_id=GOAL_ID,
         project=None,
+        delivery_workspace_path=project,
         state_file=None,
         classification="enum_fixture_progress",
         recommended_action="Advance primary result evidence.",
@@ -115,6 +116,7 @@ def assert_refresh_state_enforces_enum(registry_path: Path) -> None:
             runtime_root_override=None,
             goal_id=GOAL_ID,
             project=None,
+            delivery_workspace_path=project,
             state_file=None,
             classification="enum_fixture_invalid",
             recommended_action="Advance primary result evidence.",
@@ -173,7 +175,7 @@ def main() -> int:
     assert_enum_sets()
     with tempfile.TemporaryDirectory(prefix="delivery-outcome-enum-") as tmp:
         registry_path, _runtime = write_fixture(Path(tmp))
-        assert_refresh_state_enforces_enum(registry_path)
+        assert_refresh_state_enforces_enum(registry_path, Path(tmp) / "project")
     assert_status_uses_enum_not_classification()
     print("delivery outcome enum smoke ok")
     return 0

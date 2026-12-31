@@ -980,3 +980,36 @@ def test_only_work_in_the_claim_goal_clears_a_stale_hint(tmp_path, status) -> No
     row = observe()
     assert row["state"] == "executing"
     assert row["stale_claim_hint"]["state"] == "suspected_stale"
+
+
+def test_directory_separates_current_records_from_other_work_and_released_leases() -> None:
+    payload = _status_payload()
+    items = payload["todo_index"]["items"]
+    current = items[0]
+    current.update(resume_when="pr_merged:demo/project#42", priority="P0")
+    items.append(dict(current, todo_id="todo_separate_job", priority="P2", note="other work",
+                      resume_when="pr_merged:demo/other#77"))
+    facts = {WORKING_AGENT: {"lease": {"status": "released"}}}
+
+    def read():
+        return build_peer_agent_directory(payload, caller_agent_id=IDLE_AGENT, execution_facts=facts)
+
+    packet = read()
+    row = _rows_by_agent(packet)[WORKING_AGENT]
+    assert row["observation_refs"] == ["todo:todo_separate_job:note"]
+    assert "record_refs" not in row["work"]
+    assert row["work"]["resume_dependency"] == {"kind": "pr_merged", "target": "demo/project#42"}
+    assert row["work"]["claimed_by"] == WORKING_AGENT
+    assert row["work"]["lease_scope"] == "agent"
+    assert "request_peer" in packet["collaboration"]["request"]
+    assert "handoff inspect" in packet["collaboration"]["transfer"]
+    assert "waits_for=pr_merged:demo/project#42" in render_agent_directory(packet)
+    validate_public_safe_value(packet, path="peer_agent_directory")
+
+    current.update(status="open", resume_when=None, evidence="prior wait demo/project#42")
+    resumed = read()
+    work = _rows_by_agent(resumed)[WORKING_AGENT]["work"]
+    assert work["record_refs"] == ["todo:todo_directory_blocked:evidence"]
+    assert "resume_dependency" not in work
+    assert "revision" not in resumed["collaboration"]
+    assert "prior wait" not in json.dumps(resumed)

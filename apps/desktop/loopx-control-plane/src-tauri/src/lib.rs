@@ -69,6 +69,9 @@ fn boot_failure_message(error: &str) -> String {
         return "请选择继续使用已安装的运行时，或更新 App；选择后同一个窗口会继续打开工作区。"
             .to_string();
     }
+    if error == "service_port_occupied" {
+        return "本地服务端口被其他程序占用，请停止或修改占用端口的程序后等待自动重连。".to_string();
+    }
     if error == "workbench_not_installed" {
         return "当前运行时未安装 LoopX Workbench；请按 apps/workbench/docs/install-agent.md 安装 Workbench 后点击重试。"
             .to_string();
@@ -576,6 +579,7 @@ mod tests {
         // snapshot itself and name the known fresh-Mac installer failure.
         assert!(script.contains("runtime_install_exit_2"));
         assert!(script.contains("desktop_recovery_diagnostics_v2"));
+        assert!(script.contains("service_port_occupied"));
         // The Windows release ships no bundled-runtime repair and no rollback,
         // so fallback copy for states without a dedicated code must switch to
         // wording that avoids those controls when repair is unavailable.
@@ -596,6 +600,10 @@ mod tests {
         assert_eq!(
             boot_failure_message("runtime_install_exit_2"),
             "本地服务暂时无法启动，请检查安装或端口占用。（错误码 runtime_install_exit_2，详见恢复与更新面板）"
+        );
+        assert_eq!(
+            boot_failure_message("service_port_occupied"),
+            "本地服务端口被其他程序占用，请停止或修改占用端口的程序后等待自动重连。"
         );
         assert_eq!(
             boot_failure_message("runtime_setup_required"),

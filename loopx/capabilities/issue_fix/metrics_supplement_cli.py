@@ -9,7 +9,6 @@ from ...domain_packs.issue_fix import (
     default_issue_fix_domain_state_ledger_path,
     default_issue_fix_feasibility_ledger_path,
 )
-from ...history import load_index_snapshot, load_registry
 from ...paths import resolve_runtime_root
 from ...rollout_event_log import load_rollout_events, rollout_event_log_path
 from .metrics_supplement import build_issue_fix_metrics_supplement
@@ -92,6 +91,8 @@ def build_issue_fix_metrics_supplement_from_args(
     run_history_rows: list[dict[str, Any]] = []
     rollout_event_rows: list[dict[str, Any]] = []
     if registry_path is not None:
+        from ...history import load_index_snapshot, load_registry
+
         registry = load_registry(registry_path)
         runtime_root = resolve_runtime_root(registry, runtime_root_arg)
         run_history_rows = load_index_snapshot(

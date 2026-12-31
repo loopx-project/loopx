@@ -83,6 +83,31 @@ def _quota_guard_for_user_todos(
     )
 
 
+@pytest.mark.parametrize("task_class", ["user_action", "user_gate", None])
+def test_external_observation_only_drops_proven_non_gate_repeat(task_class: str | None) -> None:
+    status = quota_status_payload(
+        goal_id="observe", quota_state="waiting", status="waiting",
+        waiting_on="external_evidence", recommended_action="Observe evidence",
+        user_todo_items=[{
+            "todo_id": "todo_note", "role": "user", "task_class": task_class,
+            "text": "Check evidence", "status": "open", "done": False,
+        }],
+    )
+    packet = build_quota_should_run(
+        status, goal_id="observe", available_capabilities=["external_evidence_poll"],
+        scheduler_execution_context=scheduler_execution_context_for_runtime_profile("codex_app_heartbeat"),
+    )
+    assert packet["effective_action"] == "external_evidence_observe"
+    assert packet["normal_delivery_allowed"] is False
+    assert packet["requires_user_action"] is (task_class != "user_action")
+    if task_class == "user_action":
+        assert packet["interaction_contract"]["mode"] == "external_evidence_observation"
+    assert bool(packet.get("notify_user_on_gate")) is (task_class == "user_gate")
+    assert bool(packet.get("notify_user_on_open_todo")) is (task_class is None)
+    repeat = packet["heartbeat_recommendation"].get("repeat_notification_required")
+    assert bool(repeat) is (task_class != "user_action")
+
+
 def test_user_gate_notification_repeats_until_resolved() -> None:
     summary = {
         "open_count": 1,

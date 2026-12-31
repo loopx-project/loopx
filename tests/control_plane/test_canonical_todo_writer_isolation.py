@@ -29,6 +29,18 @@ def test_todo_mutation_import_does_not_load_status():
     )
     assert result.returncode == 0, result.stdout + result.stderr
 
+def copy_receiver_package(package: Path, receiver: Path) -> None:
+    # Mirror setup.py's installed layout, even when the editable source has no built wheel.
+    dest = receiver / "loopx"
+    shutil.copytree(package, dest, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    modules = Path("packages/loopx-lark/src")
+    if (dest / "extensions/lark/extension.toml").is_file() and not (dest / modules).exists():
+        (dest / modules).mkdir(parents=True)
+        for module in (package.parent / modules).glob("*.ts"):
+            shutil.copyfile(module, dest / modules / module.name)
+        assert (dest / modules / "cli-runner.ts").is_file()
+
+
 @pytest.fixture(scope="session")
 def retirement_wheel():
     # Supply a normally built artifact: unit runs must not build the frontend
@@ -50,8 +62,7 @@ def isolated_todo_distribution(tmp_path, monkeypatch, request):
     package = package_root / "loopx"
     command = [sys.executable, "-S", "-m", "loopx.cli"]
     if request.param == "source":
-        shutil.copytree(Path(__file__).resolve().parents[2] / "loopx", package,
-                        ignore=shutil.ignore_patterns("__pycache__"))
+        copy_receiver_package(Path(__file__).resolve().parents[2] / "loopx", package_root)
     else:
         installed = subprocess.run(
             ["uv", "pip", "install", "--no-deps", "--python", sys.executable,

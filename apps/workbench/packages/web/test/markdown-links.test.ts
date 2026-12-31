@@ -31,6 +31,16 @@ test('trailing CJK punctuation is handed back to the text', () => {
   assert.ok(html.includes('8899/</a>，然后继续。'), html);
 });
 
+test('an autolink keeps the brackets that are part of its address', () => {
+  const html = render('see https://en.wikipedia.org/wiki/Rust_(programming_language) for more');
+  assert.ok(html.includes('href="https://en.wikipedia.org/wiki/Rust_(programming_language)"'), html);
+  assert.ok(html.includes('language)</a> for more'), html);
+  // A bracket the address did not open still goes back to the prose.
+  const wrapped = render('（见 https://en.wikipedia.org/wiki/Rust_(programming_language)）');
+  assert.ok(wrapped.includes('href="https://en.wikipedia.org/wiki/Rust_(programming_language)"'), wrapped);
+  assert.ok(wrapped.includes('language)</a>）'), wrapped);
+});
+
 test('an explicit document link keeps its full label and HTTPS destination', () => {
   const label = '项目 Advisor / SystemOne 实验交接：换机器恢复与继续操作';
   const html = render(`交接文档：[${label}](https://docs.example.com/docx/handover)。`);

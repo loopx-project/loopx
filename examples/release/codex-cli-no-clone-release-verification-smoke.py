@@ -220,6 +220,7 @@ def main() -> None:
         with tarfile.open(archive, "w:gz") as tar:
             for name in (
                 "loopx",
+                "packages/loopx-lark/src",
                 "scripts",
                 "skills",
                 "docs",
@@ -233,8 +234,12 @@ def main() -> None:
             ):
                 add_tree(tar, REPO_ROOT, name)
 
-        env = os.environ.copy()
-        env.pop("PYTHONPATH", None)
+        # Install every supported host under the fixture, including slash commands.
+        env = {
+            key: value for key, value in os.environ.items()
+            if key in {"PATH", "SHELL", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "LC_CTYPE",
+                       "npm_config_cache", "NPM_CONFIG_CACHE"}
+        }
         if not env.get("npm_config_cache") and not env.get("NPM_CONFIG_CACHE"):
             host_npm_cache = Path.home() / ".npm"
             if host_npm_cache.is_dir():
@@ -242,6 +247,10 @@ def main() -> None:
         env.update(
             {
                 "HOME": str(home),
+                "LOOPX_USAGE_PING": "0",
+                "OPENCODE_CONFIG_DIR": str(home / ".config" / "opencode"),
+                "LOOPX_REGISTRY": str(home / ".loopx" / "registry.global.json"),
+                "LOOPX_RUNTIME_ROOT": str(home / ".loopx"),
                 "CODEX_HOME": str(home / ".codex"),
                 "LOOPX_BIN_DIR": str(home / ".local" / "bin"),
                 "LOOPX_RELEASES_DIR": str(releases_dir),
