@@ -1274,6 +1274,9 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
 
     # A different venv can symlink this executable and load different packages.
     resume_shards = args.resume and python_bin == Path(sys.executable)
+    # Share toolchain scans for equal layouts only during selection. After
+    # the wave, fingerprint the chosen layout again to detect tool changes.
+    layouts: dict[int, str] = {}
     if resume_shards and args.shards is None:
         # A previous wave may have stopped before publishing its aggregate.
         # Use a matching worker only to size the grid. _run_shard still checks
@@ -1283,14 +1286,21 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
                 row = read_release_json(output_dir / f"pytest-shard-{group}-process-summary.json")
             except (OSError, ValueError):
                 continue
-            if not isinstance(row, dict) or row.get("source") != source or row.get("exit_code") != 0:
+            if not isinstance(row, dict) or row.get("source") != source:
                 continue
             previous = row.get("groups")
-            if type(previous) is int and group <= previous <= _MAX_DEFAULT_SHARDS:
-                if previous != shards and row.get("selection_fingerprint") == fingerprint(previous):
-                    shards, workers = previous, min(previous, workers)
+            if (
+                type(previous) is not int or not group <= previous <= _MAX_DEFAULT_SHARDS
+                or type(row.get("group")) is not int or row["group"] != group
+                or type(row.get("exit_code")) is not int or row["exit_code"] != 0
+            ):
+                continue
+            if previous not in layouts:
+                layouts[previous] = fingerprint(previous)
+            if row.get("selection_fingerprint") == layouts[previous]:
+                shards, workers = previous, min(previous, workers)
                 break
-    selection_fp = fingerprint(shards)
+    selection_fp = layouts.get(shards) or fingerprint(shards)
     ancestors = _ancestor_shards(
         output_dir=output_dir, repo_root=repo_root, source=source, shards=shards,
         selection_fingerprint=selection_fp, python_bin=python_bin, tool_path=tool_path,
