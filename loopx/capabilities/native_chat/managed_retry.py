@@ -467,6 +467,8 @@ def _retry_observation(
     observed["response"] = {"native_loopx": projected} if projected is not None else None
     # Retaining an ambiguous wait and authorizing a retry require
     # different evidence. Do not infer automatic origin from a caller ID.
+    if "_managed_source_thread_id" in prior:
+        observed["accepted_thread_id"] = prior["_managed_source_thread_id"]
     if "_automatic_continuation" in prior:
         observed["automatic_advancement"] = prior["_automatic_continuation"] is True
     return observed
@@ -848,8 +850,6 @@ def quota_recovery_probe(
             projected["error_code"] = "quota_exhausted"
         observed = _retry_observation(prior, None if (pre_dispatch or restart_probe) else projected)
         if restart_probe:
-            if "_managed_source_thread_id" in prior:
-                observed["accepted_thread_id"] = prior["_managed_source_thread_id"]
             prepared = prior.get("native_context_preparation")
             if isinstance(prepared, Mapping) and prepared.get("planned_method") == "thread/resume":
                 observed["source_thread_id"] = prepared.get("source_thread_id")
