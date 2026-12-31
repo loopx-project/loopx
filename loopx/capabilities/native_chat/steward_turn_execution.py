@@ -421,9 +421,7 @@ def execute_steward_turn(
             return
         summary = receiver.apply(
             outcome, actor, registry_path=registry_path, runtime_root=runtime_root,
-            # Settlement has already closed the task lease. An Inbox decision
-            # uses the current actor grant, never an expired task write grant.
-            recheck=lambda: current_session(None),
+            recheck=recheck_after_reply,
         )
         if summary:
             outcome["receiver_followthrough"] = summary
@@ -444,19 +442,25 @@ def execute_steward_turn(
         if getattr(adapter, "upstream_thread_id", None) != original_thread:
             raise ValueError("the original steward native thread changed")
 
+    def recheck_after_reply(*, returning: bool = False) -> None:
+        # Re-read only admission. Inbox effects need the current grant, without
+        # the returned-work exception or the task lease closed by settlement.
+        try:
+            current_session(None, returning=returning)
+        except EffectRuntimeResponseAmbiguous:
+            if not managed_native:
+                raise
+            current_session(None, returning=returning)
+
     def current(
         observed: dict[str, object] | None = None,
         *,
         after_reply: bool = False,
     ) -> None:
-        try:
-            current_session(observed, returning=after_reply)
-        except EffectRuntimeResponseAmbiguous:
-            if not (managed_native and after_reply):
-                raise
-            # The answer is still in hand. Re-read the entire read-only admission
-            # once, never the host invocation, lease mutation or settlement.
-            current_session(observed, returning=True)
+        if after_reply:
+            recheck_after_reply(returning=True)
+        else:
+            current_session(observed)
         if report_lease:
             report_lease_proof()
         if managed_lease and managed_lease_request is not None:
@@ -966,7 +970,7 @@ def execute_steward_turn(
                     response = as_mapping(typed_adapter.start_turn(prompt, invocation_sink, **usage_callback))
         finally:
             guard_owner._launch_guard = previous_guard
-        current(None, after_reply=True)
+        current(after_reply=True)
         if task_validation and task_validation.observing_undeclared_task:
             task_validation.recheck_observation()
         built, may_correct = _finalize_candidate_and_build_result(
@@ -1107,7 +1111,7 @@ def execute_steward_turn(
             )
         finally:
             guard_owner._launch_guard = previous_guard
-        current(None, after_reply=True)
+        current(after_reply=True)
         raw_kind = _remediation_raw_reply_matches_turn(
             str(response.get("message") or ""),
             expected_turn_key=str(native_request.get("turn_key") or ""),
@@ -1321,7 +1325,7 @@ def execute_steward_turn(
             task_validator, completion_lease_resolver = host._report_validator(request), report_lease_proof
         elif managed_turn is not None:
             task_validator = managed_turn.validator(
-                dict(request), turn_id=turn_id,
+                dict(request), recheck_admission=partial(recheck_after_reply, returning=True),
                 captured_material_page_state=captured_material_page_state if review_page is not None else None,
             )
             completion_lease_resolver = managed_completion_lease_proof

@@ -31,6 +31,8 @@ def _record(runtime, goal, rid):
 @pytest.mark.parametrize("provider,lost", [
     ("file", None), ("sqlite", None), ("file", "once"), ("sqlite", "once"),
     ("sqlite", "changed"), ("sqlite", "persistent"),
+    ("file", "supply"), ("sqlite", "action"), ("sqlite", "revoked"),
+    ("sqlite", "unavailable"), ("sqlite", "write"),
 ])
 def test_managed_review_can_name_existing_work_and_attached_can_revisit_it(
     steward, tmp_path, monkeypatch, provider, lost,
@@ -47,18 +49,29 @@ def test_managed_review_can_name_existing_work_and_attached_can_revisit_it(
     prompts = []
     core = ChatConversationBindings._core
     reads = []
+    # Admission after the reply, before recording the read, then before adoption.
+    lose_at = {"supply": 2, "action": 3, "revoked": 3, "unavailable": 3, "write": None}.get(lost, 1)
+    writes = []
+    record = inbox.ManagedInbox._record
+
+    def write(receiver, action, *args, **kwargs):
+        writes.append(action["request_id"])
+        record(receiver, action, *args, **kwargs)
+        if lost == "write":
+            raise EffectRuntimeResponseAmbiguous("inbox-write", timeout=10)
 
     def readback(operation, params, **kwargs):
         if prompts and operation == "collaboration.session.managed_turn.admit" and params.get("turn"):
             reads.append((params["turn"]["turn_id"], "queued_turn_count" in params))
-            if len(reads) == 2 and lost == "changed":
+            if (lost == "changed" and len(reads) == 2) or (lost == "revoked" and len(reads) == 4):
                 params = {**params, "turn": {**params["turn"], "turn_id": "0" * 32}}
             result = core(operation, params, **kwargs)
-            if len(reads) == 1 or lost == "persistent":
+            if len(reads) == lose_at or lost == "persistent" or (lost == "unavailable" and len(reads) >= 3):
                 raise EffectRuntimeResponseAmbiguous(operation, timeout=10)
             return result
         return core(operation, params, **kwargs)
 
+    monkeypatch.setattr(inbox.ManagedInbox, "_record", write)
     if lost:
         monkeypatch.setattr(ChatConversationBindings, "_core", staticmethod(readback))
 
@@ -88,6 +101,15 @@ def test_managed_review_can_name_existing_work_and_attached_can_revisit_it(
         return
     assert result["result_kind"] == "replan_required" and result["status"] == "committed"
     assert result["quota_slot_spend_count"] == 1 and result["effects"]["quota_spent"]
+    if lost in ("revoked", "unavailable", "write"):
+        assert result["receiver_followthrough"]["unconfirmed"] == 1
+        assert writes == ([rid] if lost == "write" else [])
+        assert bool(_record(runtime, goal, rid).get("linked_todos")) == (lost == "write")
+        assert len(reads) == (3 if lost == "write" else 4)
+        return
+    if lost in ("supply", "action"):
+        assert len(reads) == 4
+    assert writes == [rid]
     assert result["receiver_followthrough"] == {"decisions": 1, "linked": 1, "queued": 0, "unconfirmed": 0}
     assert len(prompts) == 1 and "related_todo_ids" in prompts[0]
     before = _record(runtime, goal, rid)
