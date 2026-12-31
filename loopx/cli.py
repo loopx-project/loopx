@@ -103,6 +103,7 @@ from .cli_commands import (
     handle_benchmark_command,
     handle_canary_command,
     handle_capability_command,
+    handle_domain_pack_command,
     handle_dreaming_command,
     handle_explore_command,
     handle_first_run_report_command,
@@ -135,6 +136,7 @@ from .cli_commands import (
     register_authority_archive_command,
     register_capability_commands,
     register_doctor_command,
+    register_domain_pack_commands,
     register_dreaming_commands,
     register_extension_commands,
     register_explore_commands,
@@ -254,6 +256,8 @@ def build_parser() -> LoopXArgumentParser:
     register_anti_entropy_commands(sub, add_subcommand_format)
 
     register_reliability_diagnostics_commands(sub, add_subcommand_format)
+
+    register_domain_pack_commands(sub, add_subcommand_format)
 
     register_extension_commands(sub, add_subcommand_format)
 
@@ -516,6 +520,14 @@ def _dispatch_parsed_cli(args: argparse.Namespace, raw_argv: list[str]) -> int:
     )
     if preset_result is not None:
         return preset_result
+
+    domain_pack_result = handle_domain_pack_command(
+        args,
+        output_format=output_format,
+        print_payload=print_payload,
+    )
+    if domain_pack_result is not None:
+        return domain_pack_result
 
     presentation_result = handle_presentation_command(
         args,

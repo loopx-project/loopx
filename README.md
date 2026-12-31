@@ -941,7 +941,9 @@ all welcome.
 - **Report a bug or suggest a feature:** open a
   [GitHub Issue](https://github.com/loopx-project/loopx/issues/new/choose) with
   your version, host/runtime, expected behavior and a public-safe reproduction.
-- **Make your first contribution:** pick a public task from
+- **Make your first contribution:** run the 5-minute neutral Standard Loop Packs
+  quickstart (`loopx domain-pack list` · [CONTRIBUTING.md](CONTRIBUTING.md#5-minute-neutral-quickstart-standard-loop-packs))
+  with zero Lark or cloud credentials, pick a public task from
   [Contributor Tasks](docs/development/contributor-tasks.md), or bring a
   self-contained fix. The [contribution guide](CONTRIBUTING.md) covers setup,
   validation and the PR process; larger changes start with a discussion.

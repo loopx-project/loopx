@@ -56,6 +56,47 @@ large or behavior-changing work whose outcome is not yet agreed.
 
 Small docs typo fixes and obviously safe cleanups can go straight to a PR.
 
+### 5-Minute Neutral Quickstart (Standard Loop Packs)
+
+From the LoopX repository root, use Bash, Git, Python 3.11+, `uv` and Node.js
+24 LTS (`>=24.21.0`). The three examples run locally without a chat account or
+cloud credentials. Allow five minutes after dependency setup.
+
+```bash
+uv sync --extra test
+(
+  set -e
+  source .venv/bin/activate
+  loopx domain-pack list
+  loopx domain-pack show issue-fix
+
+  # Preview first. Only --execute writes the starter files.
+  pack=$(mktemp -d)
+  loopx domain-pack init issue-fix --destination "$pack"
+  loopx domain-pack init issue-fix --destination "$pack" --execute
+  cd "$pack"
+  loopx domain-pack validate --manifest manifest.json --format json
+  loopx domain-pack qualify --manifest manifest.json --offline-preview --format json
+)
+```
+
+Look for `manifest.json` and `README.md` in the displayed destination. Check
+that validation and qualification return the same `manifest_digest` and that
+`byoc_observation_mode` is `synthetic_offline_preview`. To try another pack,
+replace `issue-fix` with `exact-head-pr-review` or `long-horizon-ablation`.
+
+The preview checks the manifest without executing a workflow. Run the three
+template checks from the repository root. Each should exit with status zero.
+
+```bash
+PYTHONOPTIMIZE=0 uv run --extra test python examples/issue-fix-acceptance-loop-smoke.py
+PYTHONOPTIMIZE=0 uv run --extra test python examples/pr-review-command-smoke.py
+PYTHONOPTIMIZE=0 uv run --extra test python examples/ml-experiment-domain-pack-smoke.py
+```
+
+The templates grant no Goal or merge authority. Private VerifyTree packs
+are optional for contributors.
+
 ### Check New Semantic Vocabulary While Developing
 
 If a change adds or extends an Enum, `Literal`, named closed set, TypeScript

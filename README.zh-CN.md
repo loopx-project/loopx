@@ -840,8 +840,10 @@ benchmark 证据、operator surface 与 IM integration、shared-goal 跨 host �
 - **报告问题或建议功能：** 提交
   [GitHub Issue](https://github.com/loopx-project/loopx/issues/new/choose)，说明版本、
   宿主／运行时、预期行为，并附上可公开的复现步骤。
-- **开始第一次贡献：** 从 [Contributor Tasks](docs/development/contributor-tasks.md)
-  选择公开任务，也可以直接提交独立完整的修复。
+- **开始第一次贡献：** 通过 `loopx domain-pack list` 与
+  [5 分钟中立标准 Loop Pack 快速上手](CONTRIBUTING.md#5-minute-neutral-quickstart-standard-loop-packs)
+  零飞书/零云凭据体验微内核标准包（Issue 闭环修复 / Exact-Head PR 评审 / 长程消融），
+  或从 [Contributor Tasks](docs/development/contributor-tasks.md) 选择公开任务、直接提交独立完整的修复。
   [贡献指南](CONTRIBUTING.md)介绍环境搭建、验证与 PR 流程；较大改动请先讨论。
 - [**LoopX-SessionBench**](https://github.com/loopx-project/LoopX-SessionBench) 评测长程任务中的会话检索。
   和你的 Agent 一起[贡献合成轨迹或挑战现有题目](https://github.com/loopx-project/LoopX-SessionBench/blob/main/CONTRIBUTING.md)，真实会话留在本机。
