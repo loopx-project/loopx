@@ -205,7 +205,7 @@ const restartPrior = {{
   has_error: true,
   response: null,
 }};
-const unresolvedInspection = {{
+const unstartedInspection = {{
   schema_version: "loopx_turn_journal_inspection_v1",
   ok: true,
   goal_matches: true,
@@ -216,17 +216,17 @@ const unresolvedInspection = {{
   completed_phases: [],
   effects: [],
   recorded_effects: {{
-    host_invoked: null,
+    host_invoked: false,
     state_written: false,
     quota_spent: false,
     scheduler_acknowledged: false,
   }},
   recovery_decision: {{
-    action: "blocked",
-    can_continue: false,
+    action: "continue",
+    can_continue: true,
     resume_from: "host_execute",
-    reinvoke_host: false,
-    reason: "host_outcome_unknown",
+    reinvoke_host: true,
+    reason: "resume_in_progress",
   }},
 }};
 const nowReady = Date.parse("2026-12-25T08:20:00.000Z");
@@ -236,16 +236,26 @@ const restart = (patch = {{}}) => admitManagedSessionTurn({{
   session, goal, goal_active: true, request, queued_turn_count: 0,
   continuation_retry: {{
     quota_recovery: true, prior: restartPrior, journal: "present",
-    inspection: unresolvedInspection, now_ms: nowReady, ...patch,
+    inspection: unstartedInspection, now_ms: nowReady, ...patch,
   }},
 }});
 const restartReady = restart();
 const restartEarly = restart({{now_ms: nowEarly}});
+// A dispatch may finish externally after Chat loses the terminal response.
+const unresolved = {{
+  ...unstartedInspection,
+  recorded_effects: {{...unstartedInspection.recorded_effects, host_invoked: null}},
+  recovery_decision: {{...unstartedInspection.recovery_decision, action: "blocked",
+    can_continue: false, reinvoke_host: false, reason: "host_outcome_unknown"}},
+}};
 const unsafeRestarts = [
-  {{inspection: {{...unresolvedInspection, completed_phases: ["host_execute"]}}}},
-  {{inspection: {{...unresolvedInspection, owner_matches: false}}}},
-  {{inspection: {{...unresolvedInspection, turn_key_matches: false}}}},
-  {{inspection: {{...unresolvedInspection, goal_matches: false}}}},
+  {{inspection: unresolved}},
+  {{inspection: {{...unstartedInspection, recovery_decision: unresolved.recovery_decision}}}},
+  {{inspection: {{...unstartedInspection, recorded_effects: unresolved.recorded_effects}}}},
+  {{inspection: {{...unstartedInspection, completed_phases: ["host_execute"]}}}},
+  {{inspection: {{...unstartedInspection, owner_matches: false}}}},
+  {{inspection: {{...unstartedInspection, turn_key_matches: false}}}},
+  {{inspection: {{...unstartedInspection, goal_matches: false}}}},
   {{inspection: null}},
   {{journal: "absent"}},
   {{prior: {{...restartPrior, interrupt_requested: true}}}},
@@ -384,7 +394,7 @@ console.log(JSON.stringify({{
     assert out["restartEarly"]["retry_allowed"] is False
     assert out["restartEarly"]["reason"] == "server_restarted"
     assert isinstance(out["restartEarly"].get("next_eligible_at_ms"), int)
-    assert out["unsafeRestarts"] == [{"retry_allowed": False}] * 7
+    assert out["unsafeRestarts"] == [{"retry_allowed": False}] * 10
     assert out["prehostReady"] == {"retry_allowed": True, "retry_operation": f"advancement.{digest}.progress.87.precommit-retry"}
     assert out["prehostRejectsQuota"] == {"retry_allowed": False}
     assert out["noSpendCommittedOk"] == {}

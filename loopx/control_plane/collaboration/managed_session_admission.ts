@@ -13,7 +13,7 @@ import { jsonObject, requireJsonObject, requireNonEmptyString } from "../runtime
 import { floorEpochSecondsMicros, parseIsoTimestamp, parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
-import { unresolvedHostStart } from "../turn_driver/turn_journal_effect_readback.ts";
+import { unresolvedHostStart, unstartedHost } from "../turn_driver/turn_journal_effect_readback.ts";
 import {
   goalAgentConversationIdentity,
   resolveConversationScope,
@@ -669,12 +669,13 @@ function quotaRecoveryAttempt(
       return {retry_allowed: false};
     }
     const inspection = jsonObject(basis.inspection);
-    const unspentRestartJournal = basis.journal === "absent" ? basis.inspection == null : (
+    // A worker can finish externally after Chat restarts. Respect the original Turn decision.
+    const restartable = basis.journal === "absent" ? basis.inspection == null : (
       basis.journal === "present" && matchesTurnJournal(inspection)
-      && unresolvedHostStart(inspection)
+      && unstartedHost(inspection)
       && isDeepStrictEqual(inspection.effects, [])
     );
-    if (!unspentRestartJournal) return {retry_allowed: false};
+    if (!restartable) return {retry_allowed: false};
     return afterDelay("server_restarted");
   }
   if (transientPrehost) {
