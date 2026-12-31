@@ -236,6 +236,8 @@ def test_handoff_requires_the_selected_claim_receiver_and_reviewed_source(tmp_pa
             assert json.loads(read("detail", task)["note"])["next_steps"] == ["Verify the table"]
         picked = choice()
         review = request(picked)
+        assert review["preview"]["next_action"] == "review_transfer"
+        assert not review["preview"]["execution_authority"]["allowed"]
         assert review["preview"]["recorded_outputs"] == {"count": 1, "ready": True}
         assert "review_id" not in request(picked, owner=False)
         assert "review_id" not in request({**attached, **task, **read("detail", task)["review_basis"],
@@ -257,7 +259,10 @@ def test_handoff_requires_the_selected_claim_receiver_and_reviewed_source(tmp_pa
             hold.setattr(server.chat_store, "queued_turns", lambda *args, **kwargs: [{}])
             request(picked, confirm, expected=409)
         report.unlink()
-        assert "review_id" not in request(picked)
+        incomplete = request(picked)
+        assert "review_id" not in incomplete
+        assert incomplete["preview"]["next_action"] == "resolve_execution"
+        assert incomplete["preview"]["recorded_outputs"] == {"count": 1, "ready": False}
         request(picked, confirm, expected=409)
         report.write_text("First check")
         assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=goal["id"]) == prepared

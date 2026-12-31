@@ -93,10 +93,20 @@ for (const provider of ["file", "sqlite"] as const) {
   test(`${provider}: idle handoff refuses a live execution, stale review, changed registration or note`, async t => {
     const f = await idleHandoff(t, provider);
     const busy = await loaded(f.store);
+    const inspect = async (extra: JsonObject = {}) => {
+      const result = await executeTodoContinuation(f.store, {...f.base, action: "inspect",
+        target_agent_id: "agent-b", ...extra}, async () => { throw new Error("No code worktree"); });
+      return (result.preview as JsonObject).next_action;
+    };
+    assert.equal(await inspect(), "inspect_with_proof");
     assert.equal((await executeTodoContinuation(f.store, f.request)).reason_code, "todo_lease_conflict");
     assert.deepEqual(await loaded(f.store), busy);
     const request = await f.release();
     const before = await loaded(f.store);
+    assert.equal(await inspect(), "review_transfer");
+    for (const extra of [{session_id: "other"}, {lease_proof: f.sourceProof}, {artifacts: ["missing.txt"]}]) {
+      assert.equal(await inspect(extra), "resolve_execution");
+    }
     assert.equal((await executeTodoContinuation(f.store, f.request)).reason_code, "provider_revision_mismatch");
     for (const extra of [{agent_id: "agent-b", target_agent_id: "agent-a"}, {target_agent_id: "agent-a"},
       {session_id: "other"}, {target_agent_id: "absent"}, {lease_proof: f.sourceProof},
@@ -111,6 +121,7 @@ for (const provider of ["file", "sqlite"] as const) {
     for (const change of [{text: "New requirements"}, {note: "Keep this ordinary note"}, {note: null}]) {
       await patch(f.store, f.base.todo_id, change);
       const head = await loaded(f.store);
+      assert.equal(await inspect(), "resolve_execution");
       const result = await executeTodoContinuation(f.store, {...request, expected_provider_revision: head.provider_revision});
       assert.equal(result.reason_code, "continuation_not_ready");
       assert.deepEqual(await loaded(f.store), head);
@@ -597,6 +608,9 @@ for (const provider of ["file", "sqlite"] as const) test(`${provider}: idle hand
   const preview = await handoff("inspect", "agent-a", "source", ["--target-agent-id", "agent-b"]);
   assert.equal(preview.provider_revision, committed.provider_revision);
   assert.equal(preview.target_agent_id, "agent-b");
+  assert.equal(preview.preview.next_action, "review_transfer");
+  assert.equal(preview.preview.execution_authority.allowed, false);
+  assert.equal(preview.preview.can_adopt, false);
   assert.equal(preview.digest, undefined);
   assert.deepEqual(await loaded(f.store), committed);
   const args = ["--target-agent-id", "agent-b", "--operation-id", "send-one",

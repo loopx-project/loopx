@@ -28,6 +28,8 @@ import {registryAuthoritySourceCheck, requireReviewedRegistrySha256} from "./aut
 import {canonicalTaskLease} from "./task_lease_state.ts";
 import {leaseVersion, leaseIsActive} from "../work_items/task_lease_acquire.ts";
 import {executeCanonicalTaskLeaseLifecycle} from "./task_lease_lifecycle.ts";
+import {goalObjectiveWorkGuard} from "../goals/goal_objective.ts";
+import {todoExecutionDependencyRejection} from "./todo_execution_dependency.ts";
 import {planLeaseClaimTransfer} from "./lease_claim_transfer.ts";
 import {
   CONTINUATION_NOTE_MARKER,
@@ -532,9 +534,28 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
   const sameSession = validNote && note!.source_session === sessionId;
   const canAdopt = validNote && environment.ready === true && !sameSession &&
     (!leased || (execution.allowed && !otherTarget));
+  // The selected pair already passed planLeaseClaimTransfer. A prepared idle
+  // sender cannot execute now, but transferIdleTodo can acquire execution.
+  // Check the same head without claiming or forwarding the proposed lease.
+  let outputs;
+  let idleTransfer = false;
+  if (input.action === "inspect" && otherTarget && sameSession && note && environment.ready &&
+      !proof && execution.reason_code === "handoff_mode_requires_lease" && observeWorkspace &&
+      !goalObjectiveWorkGuard(head.head, agentId) && !todoExecutionDependencyRejection(projection.todos, todoId, common.now)) {
+    const lease = projection.leases.get(todoId);
+    if (!lease || !leaseIsActive(canonicalTaskLease(lease, goalId, todoId), common.now)) {
+      const plan = await prepareClaimExecution(head.head, {...common, claimed_by: agentId,
+        operation_id: "handoff-preview"}, observeWorkspace).catch(() => null);
+      if (plan && "lease" in plan) {
+        if (input.review_outputs === true) outputs = await recordedOutputs(String(input.workspace), note);
+        idleTransfer = !outputs || outputs.ready;
+      }
+    }
+  }
   // Keep localized displays independent of both recovery prose and task text.
   // These are inspection hints only. Writes still validate the current head.
   const inspectionStep = (): [InspectionAction, unknown] => {
+    if (idleTransfer) return ["review_transfer", null]; // Targeted previews expose the action only.
     if (canAdopt && environment.workspace_matches === false) {
       return ["resolve_execution", `You can adopt the context here. ${LEASE_WORKSPACE_DIVERGENCE.reason}`];
     }
@@ -569,16 +590,6 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
   if (input.action === "inspect") {
     // Forward only the allowlisted preview to an authorized display. A missing
     // or stale account of earlier attempts cannot establish zero failures.
-    const lease = projection.leases.get(todoId);
-    let outputs;
-    if (input.review_outputs === true && targetAgentId && sameSession && note && environment.ready &&
-        observeWorkspace && (!lease || !leaseIsActive(canonicalTaskLease(lease, goalId, todoId), common.now))) {
-      // Run the existing, pure acquisition plan. A repository root can hold the
-      // recorded files but still be ineligible for an isolated code assignment.
-      const plan = await prepareClaimExecution(head.head, {...common, claimed_by: agentId,
-        operation_id: "handoff-preview"}, observeWorkspace).catch(() => null);
-      if (plan && "lease" in plan) outputs = await recordedOutputs(String(input.workspace), note);
-    }
     const preview = {...facts, ...(outputs ? {recorded_outputs: outputs} : {}), agent_id: agentId, claimed_by: todo.claimed_by ?? null,
       source_session_matches: validNote ? sameSession : null,
       execution_authority: leased ? {allowed: execution.allowed, reason_code: execution.reason_code} : null,
