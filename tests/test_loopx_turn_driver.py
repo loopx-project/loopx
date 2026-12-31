@@ -2301,6 +2301,7 @@ raise SystemExit(0 if artifact.read_text(encoding="utf-8") == "validated" else 7
 
 @pytest.mark.parametrize(("provider", "fault"), [
     ("sqlite", "attempt_after"), ("file", "bind_busy"), ("sqlite", "bind_busy"),
+    ("file", "initial_after"), ("sqlite", "initial_after"),
 ])
 def test_managed_start_interruption_preserves_reservation_and_attempt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, fault: str,
@@ -2332,6 +2333,12 @@ def test_managed_start_interruption_preserves_reservation_and_attempt(
             "--host-adapter-request-schema", "loopx_turn_host_request_v1",
             "--host-adapter-command-json", json.dumps([sys.executable, "-c", host_script]),
             "--no-global-sync", "--execute"]
+    if fault == "initial_after":
+        args.extend(["--automation-id", "hourly"])
+        effect_runtime_result("quota.automation_cadence.manage", {
+            **scope, "automation_id": "hourly", "operation": "configure", "min_interval_minutes": 60,
+            "expected_revision": 1, "owner_reference": "fixture-owner", "execute": True,
+        })
     persist, make_cadence = executor._write_journal, turn_cadence.managed_cadence_start
     interrupted = False
     attempts, admissions, confirmations = [], [], []
@@ -2437,6 +2444,24 @@ def test_managed_start_interruption_preserves_reservation_and_attempt(
     else:
         saved = _turn_journal(runtime)
         resume = ("--resume-turn-key", saved["turn_key"])
+    if fault == "initial_after":
+        # The interrupted Turn still holds its hourly slot, but a sibling
+        # has since taken the three-minute agent slot.
+        sibling = {**scope, "automation_id": "other", "request_id": "sibling"}
+        assert effect_runtime_result("quota.automation_cadence.admit", {
+            **sibling, "now_ms": next_eligible, "trigger_at_ms": next_eligible,
+        })["admitted"]
+        assert effect_runtime_result("quota.automation_cadence.confirm_start", sibling)["confirmed"]
+        due = next_eligible + 180_000
+        now_ns = (due - 1) * 1_000_000
+        code, denied = run(resume)
+        assert not marker.exists() and not confirmations
+        assert code == 1 and denied["status"] == "interval_wait", denied
+        assert denied["admission"]["next_eligible_at_ms"] == due
+        assert denied["effects"]["quota_spent"] is False
+        assert _turn_journal(runtime)["host_attempt_count"] == 0
+        now_ns = due * 1_000_000
+        next_eligible = due + 180_000
     code, resumed = run(resume)
     assert code == 1, resumed
     assert attempts[0]["attempt"] == 1
@@ -2465,9 +2490,8 @@ def test_managed_start_interruption_preserves_reservation_and_attempt(
         assert not marker.exists()
         assert len(confirmations) == (1 if fault == "confirm_after" else 0)
     else:
-        assert len(attempts) == 2, resumed
-        assert attempts[1]["turn_key"] == attempts[0]["turn_key"]
-        assert attempts[1]["attempt"] == 1
+        expected_attempts = 3 if fault == "initial_after" else 2
+        assert attempts == [attempts[0]] * expected_attempts, resumed
         assert admissions[-1]["resumed"] is True
         assert resumed["effects"]["host_invoked"] is True
         assert marker.read_text() == "x"
