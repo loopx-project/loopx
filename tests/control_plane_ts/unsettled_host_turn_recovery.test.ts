@@ -1330,3 +1330,27 @@ test("progress follows only its Todo, without hiding dispatch or permitting arch
     }
   }
 });
+
+test("a lost attempt journal blocks replacement execution only for its Todo", async () => {
+  const prior = "lost-attempt";
+  const todo = "todo_original";
+  const runtime = await runtimeWith([receipt(prior, {
+    ...closeoutRequired(prior, todo), closeout_required: false,
+    host_attempt_turn_key: "sha256:" + "b".repeat(64),
+  })]);
+  try {
+    const read = (selected: string, execution?: string) => preflightPriorHostTurnCloseout({
+      schema_version: PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_REQUEST_SCHEMA,
+      runtime_root: runtime.root, goal_id: GOAL, agent_id: AGENT,
+      progress_todo_id: selected, execution_turn_instance_id: execution,
+    });
+    assert.equal((await read(todo)).reason, "no_prior_turn_requires_closeout");
+    assert.equal((await read("todo_sibling", "next")).reason, "no_prior_turn_requires_closeout");
+    const result = await read(todo, "next");
+    assert.equal(candidateFrom(result).prior_turn_instance_id, prior);
+    assert.equal(candidateFrom(result).resume_turn_instance_id, undefined);
+    assert.equal((result.archival_eligibility as JsonObject).side_effect_free, false);
+  } finally {
+    await runtime.close();
+  }
+});

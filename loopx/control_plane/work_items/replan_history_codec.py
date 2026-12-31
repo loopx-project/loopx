@@ -150,7 +150,10 @@ def _assemble_run_fact(
         fact["goal_ref"] = run["goal_ref"]
     # Legacy cadence has no settlement snapshot. Carry the recorded binding
     # alongside the run, without projecting arbitrary history or receipt text.
-    identity = run.get("settlement_identity") if include_binding else None
+    progress = fact["progress"]
+    if isinstance(progress, dict) and "execution_delta" in progress:
+        fact["execution_delta"] = progress.pop("execution_delta")
+    identity = run.get("settlement_identity") if include_binding or "execution_delta" in fact else None
     if (identity is not None and classification not in REPLAN_HISTORY_NEUTRAL_CLASSIFICATIONS
             and isinstance(identity, Mapping) and run.get("todo_id")):
         fact["todo_id"] = run["todo_id"]

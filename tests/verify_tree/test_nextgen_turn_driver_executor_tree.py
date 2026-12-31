@@ -1677,6 +1677,12 @@ for line in sys.stdin:
         result = {"thread": {"id": thread}}
     elif method == "turn/start":
         policy = params.get("sandboxPolicy", {})
+        prompt = "\n".join(item.get("text", "") for item in params["input"])
+        _, _, data = prompt.partition("\nSteward governance replan context (data):\n")
+        context = json.JSONDecoder().raw_decode(data)[0] if data else None
+        governance = context is not None
+        if governance:
+            assert context["review"]["obligation_id"]
         choices = Path(__file__).with_suffix(".choices")
         offered = []
         if choices.exists() and policy.get("type") == "readOnly":
@@ -1684,7 +1690,7 @@ for line in sys.stdin:
                 if "automatic_todo_ids" in item.get("text", ""):
                     offered = json.loads(item["text"].split("\n", 1)[1])["automatic_todo_ids"]
         with Path(__file__).with_suffix(".jsonl").open("a") as out:
-            print(json.dumps(dict(policy=policy, cwd=str(cwd), thread=params["threadId"],
+            print(json.dumps(dict(policy=policy, governance=governance, cwd=str(cwd), thread=params["threadId"],
                                   approval=params["approvalPolicy"],
                                   roots=params.get("runtimeWorkspaceRoots"), offered=offered)), file=out)
         key = "turn-" + str(request["id"])
@@ -1700,9 +1706,7 @@ for line in sys.stdin:
                 outcome = {"result_kind": "wait", "classification": "observation",
                            "summary": "Source material pending.", "next_action": "Check updated material."}
         elif Path(__file__).with_suffix(".progress").exists():
-            if policy.get("type") == "readOnly":
-                prompt = "\n".join(item.get("text", "") for item in params["input"])
-                context = json.JSONDecoder().raw_decode(prompt.split("Steward governance replan context (data):\n", 1)[1])[0]
+            if governance:
                 review = context["review"]
                 expected = Path(__file__).with_suffix(".progress").read_text()
                 assert any(t["kind"] == "periodic_review_due" and t["run_count"] == 6 for t in review["triggers"])
@@ -1734,7 +1738,7 @@ for line in sys.stdin:
                            "delivery_batch_scale": "implementation", "delivery_outcome": "outcome_progress",
                            "path_delta_mode": "unchanged", "agent_vision_json": json.dumps(vision),
                            "work_evidence": ["Checked the introduction."], "validation_evidence": ["Read the section."]}
-        elif policy.get("type") == "workspaceWrite":
+        elif not governance and policy.get("type") == "workspaceWrite":
             (cwd / "README.md").write_text("checked\n")
             if not Path(__file__).with_suffix(".dirty").exists():
                 subprocess.run(["git", "add", "--", "README.md"], check=True, cwd=cwd)
@@ -1840,7 +1844,7 @@ for line in sys.stdin:
             # A request may be delivered by reference even without a peer return.
             item, = [row for page in pages for row in page["items"] if row["request_id"] == rid]
             assert item["brief"]["context"] == "Return the introduction check"
-            if policy.get("type") == "readOnly":
+            if governance:
                 assert item["remaining_work"]["summary"] == "Check the follow-up."
                 assert item["latest_result_key"] == "conclusion"
                 outcome["inbox_actions"] = [{"request_id": rid, "phase": "conclusion",
@@ -2087,7 +2091,7 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
             )
             assert code == 0 and successor["ok"], successor
             _check_managed_replan_wake(request, route, owner, trace)
-            # The read-only review can return a final result on the same
+            # The governance review can return a final result on the same
             # request without replacing the original partial or spending a task.
             code, inbox, _ = _run_json(
                 *base, "manager-inbox", "read", "--goal-id", goal_id, "--agent-id", "peer",
@@ -2124,9 +2128,9 @@ def _check_managed_replan_wake(request, route, owner, trace):
         time.sleep(0.25)
     assert observation["state"] == "scheduled", observation
     assert observation["next_eligible_at_ms"] > time.time() * 1000
-    assert [json.loads(line)["policy"]["type"] for line in trace.read_text().splitlines()] == [
-        "workspaceWrite", "readOnly",
-    ]
+    calls = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert [call["governance"] for call in calls] == [False, True]
+    assert calls[0]["policy"] == calls[1]["policy"]
     assert not request(route, {**settings, "continue_goal": False})["continue_goal"]
 
 
@@ -2262,7 +2266,8 @@ def test_vt_turn_driver_08_waiting_choices_and_quota_reentry(tmp_path: Path, pro
         sent = _request_handbook_review(root, base, project, home, goal, worker)
         assert preview() in [*tasks, glossary]
         review = wake(8)
-        assert review[-1]["policy"]["type"] == "readOnly" and not review[-1]["offered"]
+        assert review[-1]["governance"] and not review[-1]["offered"]
+        assert review[-1]["policy"] == revised[-1]["policy"]
         assert review[-1]["thread"] == revised[-1]["thread"]
         assert wake(8, retained=True) == review
         receipts = [json.loads(p.read_text()) for p in (runtime / "goals" / goal / "turns").glob("*.json")]
@@ -2324,14 +2329,14 @@ def test_vt_turn_driver_09_managed_work_follows_quota_replan_intervals(tmp_path:
             pytest.fail("the follow-up wake did not return to a scheduled wait")
         assert view["state"] == "scheduled" and view["next_eligible_at_ms"] > time.time() * 1000, view
         calls = [json.loads(line) for line in trace.read_text().splitlines()]
-        assert [call["policy"]["type"] for call in calls] == (["workspaceWrite"] * 6 + ["readOnly"]) * 2
+        assert [call["governance"] for call in calls] == ([False] * 6 + [True]) * 2
+        assert all(call["policy"]["type"] == "workspaceWrite" for call in calls)
         assert len({call["thread"] for call in calls}) == 1
-        # Reuse within a work segment. Each policy transition starts cold,
-        # even on the same thread. Every supplied snapshot retained the request.
+        # The role changes without a policy transition. Reuse the same snapshot
+        # until compaction or the confirmed Inbox read changes its basis.
         reads = trace.with_suffix(".continuity").read_text().splitlines()
         # Native compaction after request two retires the old baseline once.
-        assert len(reads) == len(calls) and reads[:4] == ["full", "warm", "full", "warm"], reads
-        assert reads[6:] == ["full", "full"] + ["warm"] * 5 + ["full"], reads
+        assert reads == ["full", "warm", "full"] + ["warm"] * 10 + ["full"], reads
         charges = _spend_run_rows(runtime, goal)
         assert len(charges) == len({row["turn_instance_id"] for row in charges}) == 13
         assert [row.get("todo_id") for row in charges] == [todo] * 6 + [None] + [todo] * 6

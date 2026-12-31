@@ -309,22 +309,64 @@ def test_added_authorized_goal_does_not_strand_an_existing_frozen_report(steward
 
 
 @pytest.mark.parametrize("provider_kind", ["file", "sqlite"])
-def test_replacing_a_frozen_goal_identity_still_blocks_report_delivery(steward, tmp_path, monkeypatch, provider_kind):
+def test_frozen_report_evidence_must_match_before_delivery(steward, tmp_path, monkeypatch, provider_kind):
+    from loopx.capabilities.periodic_report.incremental import build_periodic_report_publication_candidate
+
     _, runtime, provider, transport, _, capture, _ = steward
-    actor, _, _, folder, _ = generated(steward, tmp_path, monkeypatch, provider_kind)
-    before = capture.read_bytes(), list(provider.writes), (folder / "source.json").read_bytes()
-    registry = json.loads(runtime.registry_path.read_text())
+    actor, reports, window, folder, binding = generated(steward, tmp_path, monkeypatch, provider_kind)
+    calls, writes = capture.read_bytes(), list(provider.writes)
+    source = folder / "source.json"
+    frozen = source.read_bytes()
+    cursor = dict(runtime_root=reports.root, goal_id=actor["goal_id"], agent_id=actor["agent_id"])
+
+    def blocked(case):
+        assert transport.steward_reports.reconcile() == 0, case
+        assert provider.writes == writes and capture.read_bytes() == calls, case
+        assert read_periodic_report_publication_cursor(**cursor) is None, case
+
+    registry = json.loads(runtime.registry_path.read_bytes())
     goal = next(row for row in registry["goals"] if row["id"] == actor["goal_id"])
     goal["creation_operation_id"] += ".replacement"
-    runtime.registry_path.write_text(json.dumps(registry))
-    assert transport.steward_reports.reconcile() == 0
-    assert before == (capture.read_bytes(), provider.writes, (folder / "source.json").read_bytes())
+    # A valid cursor candidate for another Goal must still fail the original report check.
+    candidate = build_periodic_report_publication_candidate(
+        goal_id="foreign-reporting-goal", agent_id=actor["agent_id"],
+        generation_id=json.loads((folder / "private-generation.json").read_bytes())["generation_id"],
+        trigger_receipt={"coalesced_trigger_ids": []}, facts=[], baseline=None,
+    )
+    for path, changed in (
+        (runtime.registry_path, json.dumps(registry)),
+        (folder / "report.md", "篡改后的不完整结果"),
+        (source, json.dumps({**json.loads(frozen), "rows": []})),
+        (folder / "publication-candidate.json", json.dumps(candidate)),
+    ):
+        original = path.read_bytes()
+        try:
+            path.write_text(changed, encoding="utf-8")
+            assert changed.encode() != original
+            blocked(path.name)
+            assert path.read_bytes() == changed.encode(), path.name
+            if path != source:
+                assert source.read_bytes() == frozen, path.name
+        finally:
+            path.write_bytes(original)
+
+    with monkeypatch.context() as replaced:
+        replaced.setitem(provider.profile_apps, "steward-app", "cli_replaced_application")
+        blocked("provider")
+
+    # A permanently stranded report would also pass all the negative checks.
+    assert reports.delivery_current(binding["binding_id"], window)
+    assert transport.steward_reports.reconcile() == 1
+    assert len(provider.writes) > len(writes) and capture.read_bytes() == calls
+    assert read_periodic_report_publication_cursor(**cursor)["covered_until"] == window["due_at"]
+    sent = list(provider.writes)
+    assert transport.steward_reports.reconcile() == 0 and provider.writes == sent
 
 
-@pytest.mark.parametrize("fault", ["pause", "cancel", "revoked", "scope", "provider", "body", "source", "foreign_candidate"])
-def test_late_report_never_escapes_changed_original_authority_or_frozen_evidence(steward, tmp_path, monkeypatch, fault):
+@pytest.mark.parametrize("fault", ["pause", "cancel", "revoked", "scope"])
+def test_late_report_never_escapes_changed_original_authority(steward, tmp_path, monkeypatch, fault):
     _, runtime, provider, transport, _, capture, _ = steward
-    actor, reports, window, folder, binding = generated(steward, tmp_path, monkeypatch)
+    actor, reports, window, _, binding = generated(steward, tmp_path, monkeypatch)
     if fault in {"pause", "cancel"}:
         preview = reports.configure(binding["binding_id"], operation=fault)["plan"]
         reports.configure(binding["binding_id"], operation=fault, execute=True, expected_plan_id=preview["plan_id"])
@@ -334,22 +376,6 @@ def test_late_report_never_escapes_changed_original_authority_or_frozen_evidence
         transport.bindings.configure(transport_ref="steward-app", project_ref=binding["project_ref"],
             executor_endpoint_id="codex", context_kind="steward", goal_scope="selected")
         assert not reports.delivery_current(binding["binding_id"], window)
-    elif fault == "provider":
-        provider.profile_apps["steward-app"] = "cli_replaced_application"
-    elif fault == "body":
-        (folder / "report.md").write_text("篡改后的不完整结果")
-    elif fault == "source":
-        value = json.loads((folder / "source.json").read_text())
-        value["rows"] = []
-        (folder / "source.json").write_text(json.dumps(value))
-    elif fault == "foreign_candidate":
-        from loopx.capabilities.periodic_report.incremental import build_periodic_report_publication_candidate
-        # A well-formed candidate for another Goal passes the generic cursor
-        # schema. This original-report validator must reject it before sending.
-        candidate = build_periodic_report_publication_candidate(goal_id="foreign-reporting-goal",
-            agent_id=actor["agent_id"], generation_id=json.loads((folder / "private-generation.json").read_text())["generation_id"],
-            trigger_receipt={"coalesced_trigger_ids": []}, facts=[], baseline=None)
-        (folder / "publication-candidate.json").write_text(json.dumps(candidate))
     before = list(provider.writes), capture.read_bytes()
     assert transport.steward_reports.reconcile() == 0
     assert before == (provider.writes, capture.read_bytes())

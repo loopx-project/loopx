@@ -603,6 +603,9 @@ def main() -> None:
         "benchmark runner behavior, scoring, upload",
         "## Release Note Checklist",
         "[release note template](release-note-template.md)",
+        "### Personal Feishu Release Guide",
+        "Select illustrations from merged PR descriptions",
+        "Match downloaded images to the selected originals",
         "`## Release Decision`",
         "`**Who should upgrade:**`",
         "`**What this release solves:**`",
@@ -679,6 +682,7 @@ def main() -> None:
 
     template = read(TEMPLATE)
     for required in [
+        "release-readiness.md#personal-feishu-release-guide",
         ENGLISH_DECISION_HEADING,
         *ENGLISH_DECISION_FIELDS,
         "## State Kernel & Control Plane",

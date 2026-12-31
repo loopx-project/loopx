@@ -7,6 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .pr_review_registration import register_merge_authorization
 from ..capabilities.change_quality.receipt import verify_change_quality_receipt
 from ..canary.planner import (
     build_catalog_canary_coverage_audit,
@@ -28,6 +29,7 @@ from ..canary.premerge import (
     render_premerge_validation_gate_markdown,
 )
 from ..canary.runner import (
+    CANARY_TIMEOUT_HELP,
     build_canary_smoke_suite_profiles,
     build_canary_smoke_suite_run,
     build_catalog_canary_run,
@@ -500,12 +502,6 @@ def register_canary_commands(
         default=3,
         help="Maximum selected checks to execute or preview.",
     )
-    run_parser.add_argument(
-        "--timeout-seconds",
-        type=float,
-        default=120.0,
-        help="Per-check timeout for executed canaries.",
-    )
 
     smoke_parser = canary_sub.add_parser(
         "smoke-suite",
@@ -563,12 +559,6 @@ def register_canary_commands(
             "Skip this many matched checks before applying --limit. Useful for "
             "sweeping large smoke profiles in stable batches."
         ),
-    )
-    smoke_parser.add_argument(
-        "--timeout-seconds",
-        type=float,
-        default=120.0,
-        help="Per-check timeout for executed smoke scripts.",
     )
     smoke_parser.add_argument(
         "--fail-fast",
@@ -629,6 +619,9 @@ def register_canary_commands(
     )
     add_subcommand_format(premerge_parser)
     _add_canary_selector_args(premerge_parser)
+    register_merge_authorization(premerge_parser)
+    for parser in (run_parser, smoke_parser, premerge_parser):
+        parser.add_argument("--timeout-seconds", type=float, help=CANARY_TIMEOUT_HELP)
     premerge_parser.add_argument(
         "--tier",
         choices=sorted(PREMERGE_TIERS),
@@ -646,12 +639,6 @@ def register_canary_commands(
         "--no-execute",
         action="store_true",
         help="Preview the selected merge gate without running checks.",
-    )
-    premerge_parser.add_argument(
-        "--timeout-seconds",
-        type=float,
-        default=120.0,
-        help="Per-check timeout for executed validation checks.",
     )
     premerge_parser.add_argument(
         "--fail-fast",
@@ -743,7 +730,7 @@ def handle_canary_command(
             max_checks_per_profile=int(args.max_checks_per_profile or 3),
             check_limit=int(args.check_limit or 3),
             execute=not bool(args.no_execute),
-            timeout_seconds=float(args.timeout_seconds or 120.0),
+            timeout_seconds=args.timeout_seconds,
         )
         _attach_selector_sources(payload, git_diff_selector=git_diff_selector)
         renderer = render_catalog_canary_run_markdown
@@ -770,7 +757,7 @@ def handle_canary_command(
             offset=int(args.offset or 0),
             limit=int(args.limit or 0),
             execute=not bool(args.no_execute),
-            timeout_seconds=float(args.timeout_seconds or 120.0),
+            timeout_seconds=args.timeout_seconds,
             fail_fast=bool(args.fail_fast),
             allow_tracked_side_effects=bool(args.allow_tracked_side_effects),
             parallel_jobs=int(args.jobs or 1),
@@ -814,24 +801,32 @@ def handle_canary_command(
             registry_path=registry_path,
             runtime_root_arg=runtime_root_arg,
         )
-        payload = build_premerge_validation_gate(
-            catalog_path=catalog_path,
-            changed_files=changed_files,
-            base_ref=str(getattr(args, "git_diff_base", "origin/main") or "origin/main"),
-            tier=str(args.tier or "standard"),
-            execute=not bool(args.no_execute),
-            timeout_seconds=float(args.timeout_seconds or 120.0),
-            fail_fast=bool(args.fail_fast),
-            include_deep_checks=bool(args.include_deep_checks),
-            parallel_jobs=args.jobs,
-            repo_root=target_repo_root,
-            runtime_root=premerge_runtime_root,
-            progress_callback=(
-                None
-                if bool(args.no_execute) or bool(args.no_progress)
-                else _print_smoke_suite_progress
-            ),
-        )
+        try:
+            authorization = getattr(args, "self_merge_authorization", None) or ["unknown"]
+            if len(authorization) != 1:
+                raise ValueError("Supply --self-merge-authorization only once")
+            payload = build_premerge_validation_gate(
+                self_merge_delegation=authorization[0],
+                catalog_path=catalog_path,
+                changed_files=changed_files,
+                base_ref=str(getattr(args, "git_diff_base", "origin/main") or "origin/main"),
+                tier=str(args.tier or "standard"),
+                execute=not bool(args.no_execute),
+                timeout_seconds=args.timeout_seconds,
+                fail_fast=bool(args.fail_fast),
+                include_deep_checks=bool(args.include_deep_checks),
+                parallel_jobs=args.jobs,
+                repo_root=target_repo_root,
+                runtime_root=premerge_runtime_root,
+                progress_callback=(
+                    None
+                    if bool(args.no_execute) or bool(args.no_progress)
+                    else _print_smoke_suite_progress
+                ),
+            )
+        except (OSError, ValueError) as exc:
+            print_payload({"ok": False, "error": str(exc)}, output_format(args), lambda v: str(v["error"]) + "\n")
+            return 1
         _attach_selector_sources(payload, git_diff_selector=git_diff_selector)
         goal_id = str(args.goal_id or "").strip()
         if goal_id:

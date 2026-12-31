@@ -245,6 +245,7 @@ test("managed owner_instruction web turns allow edit, cancel, and steer while ot
     ["goal-instance-drift", {goal_instance_id: "inst-2"}, {}],
     ["permission-mode-drift", {managed_permission_mode: "unrestricted_explicit"}, {}],
     ["permission-mode-null", {managed_permission_mode: null}, {}],
+    ["permission-mode-unknown", {managed_permission_mode: "unknown"}, {loopx_request: {...ownerRequest, permission_mode: "unknown"}}],
     ["missing-loopx-request", {}, {loopx_request: undefined}],
     ["project-context-set", {project_context: {kind: "project_workspace"}}, {}],
     ["steward-context-set", {steward_context: {kind: "bound_steward"}}, {}],

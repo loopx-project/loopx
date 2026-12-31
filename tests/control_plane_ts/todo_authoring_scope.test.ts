@@ -3,7 +3,7 @@ import test from "node:test";
 import { validateLegacyContinuationPolicyRepair } from "../../loopx/control_plane/todos/legacy_continuation_policy_migration.ts";
 import type { JsonObject } from "../../loopx/control_plane/effect_program.ts";
 import { planTodoAuthoringScope, TODO_AUTHORING_SCOPE_REQUEST_SCHEMA,
-  evaluateTodoContractDiagnostics, TODO_CONTRACT_DIAGNOSTICS_REQUEST_SCHEMA,
+  evaluateTodoContractDiagnostics,
   userTodoScopeConflict } from "../../loopx/control_plane/todos/authoring_scope.ts";
 
 function plan(intent: JsonObject, overrides: JsonObject = {}): JsonObject {
@@ -149,13 +149,12 @@ test("malformed intent cannot turn a truthy string or an unknown field into scop
 });
 
 test("canonical diagnostics keep metadata and non-terminal user rules without repairing rows", () => {
-  const evaluate = (todos: JsonObject[], agents = ["agent-a"], terminal = ["done", "deferred", "archived"]) =>
-    evaluateTodoContractDiagnostics({schema_version: TODO_CONTRACT_DIAGNOSTICS_REQUEST_SCHEMA,
-      todos, registered_agents: agents, terminal_statuses: terminal});
+  const evaluate = (todos: JsonObject[], agents = ["agent-a"]) =>
+    evaluateTodoContractDiagnostics(todos, agents);
   const open = (extra: JsonObject): JsonObject => ({schema_version: "todo_item_v0", todo_id: "todo_x",
     role: "user", status: "open", done: false, text: "raw text that must not surface", ...extra});
-  const codes = (todos: JsonObject[], agents = ["agent-a"], terminal = ["done", "deferred", "archived"]) =>
-    (evaluate(todos, agents, terminal).diagnostics as JsonObject[]).map(row => row.code);
+  const codes = (todos: JsonObject[], agents = ["agent-a"]) =>
+    (evaluate(todos, agents).diagnostics as JsonObject[]).map(row => row.code);
   assert.deepEqual(codes([open({})]), ["user_todo_task_class_missing"]);
   assert.deepEqual(codes([open({done: true})]), ["user_todo_task_class_missing"]);
   assert.deepEqual(codes([open({task_class: "user_action", global_gate: true})]), ["user_action_blocking_scope_invalid"]);

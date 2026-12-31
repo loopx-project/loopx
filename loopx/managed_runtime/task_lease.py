@@ -10,9 +10,11 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any
 
+from ..control_plane.runtime.startup_timing import turn_stage
 from ..capabilities.native_chat.steward_turn_common import as_dict, as_mapping, as_optional_dict
 
 
+@turn_stage("lease_read")
 def _matching_lease(
     controller: Any, request: Mapping[str, object], lease: Mapping[str, object] | None,
 ) -> dict[str, Any] | None:

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { readQuotaSpendEventFromRun } from "../../loopx/control_plane/quota/accounting_artifact_transaction.ts";
+import { readQuotaSpendEventFromRun, readQuotaVoidEventFromRun } from "../../loopx/control_plane/quota/accounting_artifact_transaction.ts";
 import {
   evaluateQuotaVoidCommit,
   QUOTA_VOID_COMMIT_REQUEST_SCHEMA,
@@ -37,9 +37,10 @@ function beforeDecision(): Record<string, unknown> {
   };
 }
 
-async function writeSpendFixture(
+async function writeFixture(
   t: test.TestContext,
   artifactGeneratedAt: string,
+  classification: "quota_slot_spent" | "quota_slot_voided" = "quota_slot_spent",
 ): Promise<{
   runtimeRoot: string;
   runsDir: string;
@@ -52,15 +53,16 @@ async function writeSpendFixture(
   });
   const runsDir = join(runtimeRoot, "goals", goalId, "runs");
   await mkdir(runsDir, { recursive: true });
-  const jsonPath = join(runsDir, "spend.json");
+  const jsonPath = join(runsDir, classification + ".json");
   await writeFile(
     jsonPath,
     `${JSON.stringify({
       generated_at: artifactGeneratedAt,
       goal_id: goalId,
-      classification: "quota_slot_spent",
+      classification,
       quota_event: {
-        event_type: "quota_slot_spent",
+        event_type: classification,
+        ...(classification === "quota_slot_voided" ? { voided_run_generated_at: "2026-08-25T11:50:00Z" } : {}),
         source: "heartbeat",
         slots: 2,
       },
@@ -70,7 +72,7 @@ async function writeSpendFixture(
   const row = {
     generated_at: indexGeneratedAt,
     goal_id: goalId,
-    classification: "quota_slot_spent",
+    classification,
     json_path: jsonPath,
   };
   await writeFile(join(runsDir, "index.jsonl"), `${JSON.stringify(row)}\n`, "utf8");
@@ -83,7 +85,7 @@ test("spend artifact identity accepts equivalent generated_at spellings", async 
     "2026-08-25T19:59:00+08:00",
     "2026-08-25T11:59:00Z ",
   ]) {
-    const fixture = await writeSpendFixture(t, artifactGeneratedAt);
+    const fixture = await writeFixture(t, artifactGeneratedAt);
     const event = await readQuotaSpendEventFromRun(
       fixture.runsDir,
       fixture.row,
@@ -109,7 +111,7 @@ test("spend artifact identity accepts equivalent generated_at spellings", async 
 });
 
 test("spend artifact identity still rejects a different generated_at instant", async (t) => {
-  const fixture = await writeSpendFixture(t, "2026-08-25T12:00:00Z");
+  const fixture = await writeFixture(t, "2026-08-25T12:00:00Z");
   await assert.rejects(
     () => readQuotaSpendEventFromRun(fixture.runsDir, fixture.row, goalId),
     /quota spend JSON artifact identity does not match its index row/,
@@ -117,9 +119,19 @@ test("spend artifact identity still rejects a different generated_at instant", a
 });
 
 test("spend artifact identity still rejects a one-microsecond timestamp gap", async (t) => {
-  const fixture = await writeSpendFixture(t, "2026-08-25T11:59:00.000001Z");
+  const fixture = await writeFixture(t, "2026-08-25T11:59:00.000001Z");
   await assert.rejects(
     () => readQuotaSpendEventFromRun(fixture.runsDir, fixture.row, goalId),
     /quota spend JSON artifact identity does not match its index row/,
+  );
+});
+
+test("void readback compares instants without rounding the correction time", async (t) => {
+  const { runsDir, row } = await writeFixture(t, "2026-08-25T19:59:00+08:00", "quota_slot_voided");
+  const event = await readQuotaVoidEventFromRun(runsDir, row, goalId);
+  assert.equal(event?.voided_run_generated_at, "2026-08-25T11:50:00Z");
+  await assert.rejects(
+    () => readQuotaVoidEventFromRun(runsDir, { ...row, generated_at: "2026-08-25T11:59:00.000001Z" }, goalId),
+    /identity does not match its index row/,
   );
 });

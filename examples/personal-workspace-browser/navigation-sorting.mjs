@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import { runWithSharedFixture } from "./shard.mjs";
 import { runDurableGoalOrder } from "./durable-goal-order.mjs";
 
 import {
@@ -25,10 +26,12 @@ async function readContextHelp(page, container, label, expected) {
 
 export const navigationSortingScenario = {
   id: "navigation-sorting",
-  async run({ browser, collectCoverage, url }) {
+  run: runWithSharedFixture,
+  runFixture: runDurableGoalOrder,
+  async runWorkspace({ browser, collectCoverage, url }) {
     const context = await openWorkspacePage(browser, url, { collectCoverage });
     const { checkpointCoverage, page } = context;
-    const notes = [await runDurableGoalOrder(browser)];
+    const notes = [];
     const pass = (criterion, note) => notes.push(`${criterion}: ${note}`);
     try {
       // Network idleness can precede the per-Goal projection merge. Assert the
@@ -72,15 +75,22 @@ export const navigationSortingScenario = {
       await page.mouse.down();
       await page.mouse.move(end.x + 40, end.y + end.height - 4, { steps: 12 });
       await page.locator('.is-drop-after').waitFor();
-      await page.mouse.up();
+      // A local reorder can render before the write finishes. Verify the
+      // response before resetting coverage or reloading the page.
+      const [saved] = await Promise.all([
+        page.waitForResponse(response => response.request().method() === "POST"
+          && new URL(response.url()).pathname === "/api/chat/sidebar-goal-order"),
+        page.mouse.up(),
+      ]);
       const expectedOrder = [initialOrder[1], initialOrder[2], initialOrder[0], ...initialOrder.slice(3)];
       if (JSON.stringify(await readOrder()) !== JSON.stringify(expectedOrder)) throw new Error('Pointer Goal reorder failed');
       if (page.url() !== beforeDragUrl) throw new Error('Dragging accidentally selected a Goal');
+      const receipt = await saved.json();
+      if (!saved.ok() || !receipt.ok || JSON.stringify(receipt.order) !== JSON.stringify(expectedOrder)) {
+        throw new Error('Sidebar did not persist the dragged Goal order');
+      }
       await checkpointCoverage();
-      await page.reload({ waitUntil: 'networkidle' });
-      // Network idleness does not establish React/status-projection readiness.
-      // Wait for the persisted order itself, retaining a bounded failure when it
-      // is lost or wrong rather than accepting whichever rows happen to render.
+      await page.reload({ waitUntil: 'domcontentloaded' });
       try {
         await page.waitForFunction((expected) => {
           const actual = [...document.querySelectorAll('.personal-goal-list:not(.is-stopped) .personal-goal-row')]

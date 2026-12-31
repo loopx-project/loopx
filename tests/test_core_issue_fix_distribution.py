@@ -9,6 +9,7 @@ import pytest
 
 from loopx import __version__
 from loopx.capabilities.issue_fix.catalog_entry import ISSUE_FIX_MODULES
+from loopx.control_plane.runtime.node_probe import resolve_node_executable
 from loopx.control_plane.todos.mutation_api import add_goal_todo
 from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
 from tests.control_plane.host_process_fixture import write_python_host_fixture
@@ -135,13 +136,25 @@ def test_core_retains_bound_pr_wait_and_reloads_only_due_observation(core_python
     prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
     heartbeat = [*prefix, "heartbeat-prequota", "-g", "goal-a", "-a", "agent-a"]
 
+    # Model host availability independently of the runner. Never fall back to a real gh.
+    executable_dir = tmp_path / "gh-fixture"
+    executable_dir.mkdir()
+    node = resolve_node_executable()
+    assert node is not None
+    environment = {
+        "PATH": str(executable_dir),
+        "LOOPX_NODE_BIN": node,
+        "LOOPX_AUTO_CAPABILITY_PROBE": "0",
+        "CODEX_SANDBOX_NETWORK_DISABLED": "0",
+        "LOOPX_OFFLINE": "0",
+    }
     idle = subprocess.run(
         [core_python, "-I", "-c",
          "import json,sys;from loopx.entrypoint import main;"
          "assert main(json.loads(sys.argv[1]))==0;"
          "assert 'loopx.capabilities.issue_fix.pr_lifecycle' not in sys.modules",
          json.dumps(heartbeat)],
-        cwd=tmp_path, env=_environment(core_python), capture_output=True, text=True, timeout=45,
+        cwd=tmp_path, env=_environment(core_python, environment), capture_output=True, text=True, timeout=45,
     )
     assert idle.returncode == 0, (idle.stdout, idle.stderr)
 
@@ -149,8 +162,6 @@ def test_core_retains_bound_pr_wait_and_reloads_only_due_observation(core_python
         registry_path=registry, goal_id="goal-a", role="agent", claimed_by="agent-a",
         text="Recheck the report after its source update merges.", resume_when="pr_merged:owner/repo#42",
     )["todo_id"]
-    executable_dir = tmp_path / "gh-fixture"
-    executable_dir.mkdir()
     calls = tmp_path / "observation-calls"
     write_python_host_fixture(executable_dir / "gh", f'''#!{core_python}
 import json
@@ -162,8 +173,13 @@ with Path({str(calls)!r}).open("a") as marker:
 print(json.dumps({{"state": "MERGED", "mergedAt": "2026-10-01T00:00:00Z",
                    "url": "https://github.com/owner/repo/pull/42"}}))
 ''')
-    # Isolate the child's gh process while preserving Node on PATH.
-    environment = {"PATH": str(executable_dir) + os.pathsep + _environment(core_python)["PATH"]}
+    offline = json.loads(_run(
+        core_python, heartbeat, tmp_path, environment={**environment, "LOOPX_OFFLINE": "1"},
+    ).stdout)
+    assert offline["checks"]["pr_dependencies"]["external_read_count"] == 0
+    assert offline["quota_spend_required"] is False
+    assert not calls.exists()
+
     first = json.loads(_run(core_python, heartbeat, tmp_path, environment=environment).stdout)
     assert first["checks"]["pr_dependencies"]["merged_count"] == 1
     assert first["quota_spend_required"] is False

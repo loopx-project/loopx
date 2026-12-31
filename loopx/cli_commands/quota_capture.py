@@ -791,6 +791,17 @@ def settlement_capture_failure_view(
     return view
 
 
+def settlement_receipt_status(payload: dict[str, object]) -> str:
+    """Project the checkpoint obligation already decided by settlement readback."""
+    progress = payload.get("settlement_progress")
+    if isinstance(progress, dict) and progress.get("checkpoint_recovery_required") is True:
+        return (
+            "Quota settled. Vision checkpoint pending. Run settlement_progress.checkpoint_context_command "
+            "and follow its instructions for this Turn. Do not repeat task mutations."
+        )
+    return "Quota settlement recorded."
+
+
 def budgeted_settlement_result(
     payload: dict[str, object], *, runtime_root: Path, output_bytes: int,
     reader_argv: list[str] | None = None,
@@ -843,17 +854,25 @@ def budgeted_settlement_result(
                 max_page_output_bytes=output_bytes, reader_argv=reader_argv)}
         deferred = [key for key in (supporting_fields if supporting_fields is not None else ("before", "after")) if key in payload]
         view = {key: value for key, value in payload.items() if key not in deferred}
-        view["result_details"] = {**details, "deferred_fields": deferred}
+        result_details = {**details, "deferred_fields": deferred}
+        view["result_details"] = result_details
         view["instruction"] = (
-            "The exact Turn is settled. Supporting snapshots are complete in result_details; read only needed details. "
-            "Keep every returned warning and unresolved control. No additional spend or admission is required for this result."
+            f"{settlement_receipt_status(payload)} Read supporting snapshots in result_details as needed. "
+            "Keep all warnings and unresolved controls. Do not repeat admission or spend."
         ) if supporting_fields is not None else (
             "The operation was already evaluated. before/after are complete in the immutable result; "
             "read only needed details with context-read --select. Preserve the original Turn and effect "
             "identity during recovery; do not repeat admission or infer authority from this presentation."
         )
-        if fits(view) and "result_details" not in payload and "instruction" not in payload:
-            return view
+        if "result_details" not in payload and "instruction" not in payload:
+            # Optional syntax must never move inline controls behind a second read.
+            if supporting_fields is not None and deferred:
+                result_details["field_option"] = "--select /<deferred_field>"
+                if fits(view):
+                    return view
+                del result_details["field_option"]
+            if fits(view):
+                return view
         # Large or unknown controls are mandatory selected reads, never cut text.
         pointers = ["/" + key.replace("~", "~0").replace("/", "~1")
             for key in payload if key not in deferred]

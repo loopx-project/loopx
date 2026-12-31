@@ -205,8 +205,11 @@ function waitRecheckSeconds(attempt: number): number {
  * grants execution. Only malformed replies exhaust automatic retries. */
 export function taskStopWindow(kind: unknown, proof: JsonObject, incomplete: number, waits: number): JsonObject | undefined {
   if (kind === "user_action_required") return {review_if_idle: true};
-  if (proof.delivered_live_steer === true || (!incomplete && waits < 2)) return;
-  if (incomplete === 1) return {recheck: true};
+  if (proof.delivered_live_steer === true) return {recheck: true};
+  if (!incomplete && !waits) return;
+  // The first verified wait also needs its own nomination when the
+  // preferred task cannot run. Scheduled followup still checks cadence.
+  if (incomplete === 1 || waits === 1) return {recheck: true};
   const now = proof.observed_at_ms;
   if (incomplete > 4 || typeof now !== "number" || !Number.isSafeInteger(now)
       || typeof proof.stop !== "string" || !proof.stop.includes("T")) return {};

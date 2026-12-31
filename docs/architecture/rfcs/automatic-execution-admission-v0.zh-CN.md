@@ -225,3 +225,64 @@ hook 阻断时 provider 请求为零、用量回执为零；允许通过的对�
 未使用真实模型服务或凭证。仅在临时实验里，对已审阅 fixture 使用单次调用的 hook trust bypass。
 这验证了 runtime hook 机制，**没有**验证 App 定时器到 hook 的路径、已安装信任、重连/恢复或可靠的
 自动/手动分类；没有安装生产 hook。原始 prompt 标记不能充当经过身份认证的触发来源。
+
+### Provider 容量与唤醒前拦截调研 — 2026-12-30（待评审后续方案）
+
+订阅额度不等于 Core Goal budget，也不等于用户配置的最短执行间隔。
+即使 Core 没有产生 spend，原生 App 定时器也可能先写入一条心跳消息，
+然后在 bootstrap 执行前遭遇套餐耗尽。重复这样的 Turn 没有实际价值。
+通知过滤、更大上下文及 Prompt 内 guard 都不是唤醒前准入。
+
+**证据与现有 owner（基线 `4476c4318b`）。**
+
+- 临时 Codex CLI `0.180.0-alpha.5.1` app-server 初始化后成功返回
+  `account/rateLimits/read`：所选 Codex bucket 有使用百分比与重置时间。
+  未发送 `turn/start`；公开证据不需要账号标识、凭证或个人额度值。
+  生成的 experimental 协议另有 `account/rateLimits/updated` 通知与
+  `turn/start`，但没有 automation 管理请求。仅证明可观测额度，
+  没有证明能拦截原生定时器，或保证收到该通知。
+- 可选 Codex provider-routing 包已有 `app_server_usage` 和 typed
+  `native_policy.account`（产品 bucket、reset、时效性、credits）。
+  Workbench Codex adapter 也通过 `account/rateLimits/read` 提供
+  `fetchQuota`；既有 `QuotaResume` 合并到期 watch、复读新鲜额度，
+  再恢复 parked Turn。Antigravity、Claude 等 adapter 在支持时可提供
+  同类 capability。Managed Goal continuation 已观察执行者的失败后冷却。
+  不应另建第三套订阅额度观察器或第二套 retry ledger。
+- 原生 Codex App activation contract 要求宿主 `automation_update`，
+  声明 CLI 不能直接改动定时器。受限的 `loopx-apply-rrule` 修复 fallback
+  明确不是常规入口。Prompt-submit hook 可作为缓解手段调研，但不能宣称
+  它能阻止 App 已创建的心跳消息。
+
+**推荐边界。** 先验收 opt-in 的 LoopX-controlled scheduler，由已有 managed
+Turn dispatcher 消费确切绑定的 host/account 额度观察，不额外调用模型，
+不新增 daemon。复用既有 quota-capable adapter/observer、retry receipt 身份
+及时间准入 owner。Provider 观察是可用性证据，不是执行授权或 Core quota debit。
+这是候选方案，不改变已接受的 M1–M4 策略。
+
+Dispatcher 在为新自动调用预留启动位或写入模型可见消息**之前**检查额度。
+已确认耗尽时，只挂起受影响的 executor/plan/model 作用域，直至最后一个
+实际约束窗口重置，或更新的权威观察证明额度恢复。合并 timer tick，保留原待处理
+工作身份；仅暴露一次等待与一次恢复状态迁移，不每次追加消息。重置后复查
+（不把时间到了当作有额度），包括提前重置与 reset 未知时有界的廉价只读探测。
+过期或失败的观察是 unknown，不代表可用或耗尽。此前已确认耗尽的 scope 保持
+有界等待，直到新鲜证据允许恢复；手动 owner intent 与已准入结算仍遵守既有
+contract。不静默切换账号/模型、不购买 credits、不越过明确权限、时间间隔、
+预算或 claim。其他 harness 只接入确有证据的 adapter capability；不支持的
+host 保持现有行为并如实报告边界。
+
+**产品交付退出测试（本次调研尚未通过）：**
+
+- 在实际可控入口模拟额度耗尽后的十次三分钟 tick，要求 **零** host invoke、
+  **零** 新增模型可见心跳消息、无重复 spend、仅一次持久等待迁移。重启、
+  并发 tick 及同一绑定账号的另一个 Goal 都不得绕过 fence。
+- 注入更新的正向额度观察（包括早于此前 reset 的情况），验证每项待处理
+  符合其余准入条件的工作恰好一次获准续跑并正常结算。覆盖两个约束窗口、reset 未知、过期/
+  失败观察、账号/模型变化及另一账号 peer。纯轮询不得调用 provider 模型。
+- 对原生 Codex App，必须验收能同时抑制消息和 provider 请求的受支持
+  pre-dispatch seam，或经用户明确授权仅将选定 LoopX-owned lane 暂停定时器并
+  读回，然后移交现有 managed launcher；两 owner 不可并行。推广前以隔离 App
+  timer 验收重启、回滚及零真实模型生成。如果不存在受支持 seam 或迁移入口，
+  将原生 App 标为未验收，与宿主维护者对齐，而不是改私有调度存储。
+
+本 PR 用合成 RPC transport 回归锁定只读 Codex 来源，记录已验证的观察能力及
+派发候选方案；不修改运行时行为、不暂停现有自动化，不宣称已解决原生 App 心跳问题。

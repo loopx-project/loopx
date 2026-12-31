@@ -20,6 +20,7 @@ export const confirmedOperationsScenario = {
       for (const [state, labels] of Object.entries(states)) {
         const proposal = fixtures[state];
         const ui = await openWorkspacePage(browser, url, {
+          gotoWaitUntil: "domcontentloaded",
           viewport: { width, height: 982 },
           apiOptions: { initialActionProposals: [proposal] },
           beforeGoto: async (_api, page) => page.addInitScript(value => localStorage.setItem("loopx-pw-locale", value), locale),
@@ -48,9 +49,15 @@ export const confirmedOperationsScenario = {
           await ui.close();
         }
       }
+      // Keep one layout on real time. In the other layouts advance
+      // the page timers, then wait for the same HTTP-backed UI transitions.
+      const realTime = locale === "en" && width === 1512;
       const ui = await openWorkspacePage(browser, url, {
         viewport: {width, height: 982},
-        beforeGoto: async (_api, page) => page.addInitScript(value => localStorage.setItem("loopx-pw-locale", value), locale),
+        beforeGoto: async (_api, page) => {
+          if (!realTime) await page.clock.install();
+          await page.addInitScript(value => localStorage.setItem("loopx-pw-locale", value), locale);
+        },
       });
       try {
         const {page} = ui;
@@ -59,6 +66,7 @@ export const confirmedOperationsScenario = {
         assert.equal(await page.getByTestId('personal-brief-operations').count(), 0,
           'No pending card must leave no empty confirmation-delivery column');
         proposals.set(fixtures.prepared.proposal_id, fixtures.prepared);
+        if (!realTime) await page.clock.fastForward(5_000);
         const tile = page.getByTestId('personal-brief-operations');
         await tile.waitFor({state: 'attached', timeout: 12_000});
         const row = tile.locator(`[data-operation-id="${fixtures.prepared.proposal_id}"]`);
@@ -67,6 +75,7 @@ export const confirmedOperationsScenario = {
         const deliveryPending = locale === 'en' ? 'Prepared; confirmation card not delivered yet' : '请求已准备，确认卡尚未投递';
         await drawer.getByText(deliveryPending, {exact: true}).first().waitFor();
         proposals.set(fixtures.prepared.proposal_id, fixtures.delivered);
+        if (!realTime) await page.clock.fastForward(5_000);
         const confirmInGroup = locale === 'en' ? 'Confirm in Feishu group' : '前往飞书群确认';
         await drawer.getByText(confirmInGroup, {exact: true}).first().waitFor({timeout: 12_000});
         await tile.waitFor({state: 'detached', timeout: 12_000});
@@ -79,6 +88,7 @@ export const confirmedOperationsScenario = {
         await page.evaluate(expiresAt => {
           Date.now = () => Date.parse(expiresAt) + 1;
         }, fixtures.delivered.operation.expires_at);
+        if (!realTime) await page.clock.fastForward(5_000);
         const expired = locale === 'en' ? 'Confirmation request expired; ask the Agent for a fresh request'
           : '确认请求已过期，请 Agent 重新准备请求';
         await drawer.getByText(expired, {exact: true}).first().waitFor({timeout: 12_000});

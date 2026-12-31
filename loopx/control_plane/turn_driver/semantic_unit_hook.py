@@ -180,16 +180,23 @@ def _format_semantic_unit_hook_output(
     return {"hookSpecificOutput": hook_out}
 
 
+def _current_hook_epoch(updated: Mapping[str, object], request: Mapping[str, object]) -> str | None:
+    """Only the post-transition host state selects the epoch. Events may pin it."""
+    current = updated.get("context_epoch")
+    if not isinstance(current, str) or not current.strip():
+        return None
+    return current if request.get("context_epoch", current) == current else None
+
+
 def _record_semantic_unit_anchor_if_present(
-    state: Mapping[str, object],
     updated: dict[str, object],
     event: Mapping[str, object],
 ) -> dict[str, object] | None:
     raw_req = event.get("semantic_unit_anchor")
     if not (isinstance(raw_req, Mapping) and raw_req.get("enabled", True) is not False):
         return None
-    target_epoch = str(raw_req.get("context_epoch") or updated.get("context_epoch") or state.get("context_epoch") or "")
-    if not target_epoch or target_epoch != str(updated.get("context_epoch") or ""):
+    target_epoch = _current_hook_epoch(updated, raw_req)
+    if target_epoch is None:
         return None
     step_idx = _opt_int(raw_req.get("anchor_step_index"))
     try:
@@ -443,16 +450,18 @@ def apply_codex_context_semantic_unit_hook(
     token_counter: Callable[[str], int] | None = None,
 ) -> dict[str, object] | None:
     """Emit or consume default-off Todo semantic-unit anchors and fold receipts on quiescent hooks."""
-    recorded_anchor = _record_semantic_unit_anchor_if_present(state, updated, event)
+    recorded_anchor = _record_semantic_unit_anchor_if_present(updated, event)
     raw_fold_req = event.get("semantic_unit_fold")
-    if not (isinstance(raw_fold_req, Mapping) and raw_fold_req.get("enabled") is True):
+    fold_req = _as_object_dict(raw_fold_req)
+    context_epoch = _current_hook_epoch(updated, fold_req)
+    anchor_pin = fold_req.get("anchor")
+    if (fold_req.get("enabled") is not True or context_epoch is None
+            or (isinstance(anchor_pin, Mapping) and _current_hook_epoch(updated, anchor_pin) is None)):
         return (
             {"hookSpecificOutput": {"hookEventName": hook_name, "semanticUnitAnchor": recorded_anchor}}
             if recorded_anchor is not None
             else None
         )
-    fold_req = _as_object_dict(raw_fold_req)
-    context_epoch = str(fold_req.get("context_epoch") or updated.get("context_epoch") or state.get("context_epoch") or "")
     todo_id = str(fold_req.get("todo_id") or "")
     resolved_anchor = _resolve_semantic_unit_anchor(fold_req, state, updated, todo_id)
     replay_key = _semantic_unit_fold_replay_key(fold_req, context_epoch)

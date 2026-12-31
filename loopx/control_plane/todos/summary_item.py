@@ -280,11 +280,24 @@ def todo_summary_source_items(value: dict[str, Any]) -> list[dict[str, Any]]:
     return _project({"source": todo_read_source(sliced), "handoff_gates": todo_summary_handoff_gates(value)})
 
 
-def todo_planning_source_items(value: dict[str, Any], *, include_terminal: bool = False) -> list[dict[str, Any]]:
+def todo_planning_source(value: dict[str, Any]) -> dict[str, Any] | None:
     sliced = _slice_display_source(value, TODO_PLANNING_SOURCE_KEYS)
-    if not sliced:
+    return todo_read_source(sliced) if sliced else None
+
+
+def todo_planning_source_items(
+    value: dict[str, Any], *, include_terminal: bool = False, todo_id_filter: str | None = None,
+) -> list[dict[str, Any]]:
+    source = todo_planning_source(value)
+    if not source:
         return []
-    return _project({"source": todo_read_source(sliced), "include_terminal": include_terminal})
+    request = {"source": source, "include_terminal": include_terminal}
+    if todo_id_filter is not None:
+        request["todo_id_filter"] = todo_id_filter
+    rows = _project(request)
+    if todo_id_filter is not None and rows and (len(rows) != 1 or rows[0].get("todo_id") != todo_id_filter):
+        raise ValueError("invalid exact Todo planning response")
+    return rows
 
 
 def todo_source_display_views(value: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:

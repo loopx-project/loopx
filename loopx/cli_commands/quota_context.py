@@ -436,7 +436,7 @@ def prepare_quota_command_context(
                 status_payload,
                 registry_path=registry_path,
                 runtime_root=runtime_root,
-                goal_id=status_goal_id,
+                goal_id=status_goal_id, agent_id=args.agent_id,
             ):
                 status_payload = None
                 cache_metadata["hit"] = False

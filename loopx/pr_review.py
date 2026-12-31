@@ -1028,6 +1028,8 @@ def _review_conclusion(
     index = cast(int, selection["index"])
     independent = selection.get("independent_review")
     conclusion = dict(evaluations[index][0])
+    if selection.get("reapproval_required") is True:
+        conclusion["reapproval_required"] = True
     if selection.get("cross_model_review_needed") is True:
         conclusion["cross_model_review_needed"] = True
     if isinstance(selection.get("author_exact_head_approved_families"), list):
@@ -1176,7 +1178,7 @@ def _collect_verified_escalation_texts(
     for cmt in _as_list(pr.get("comments")):
         if not isinstance(cmt, Mapping) or not isinstance(cmt.get("body"), str):
             continue
-        if not _actor_authorized(cmt):
+        if not (cmt.get("author") or cmt.get("user")) or not _actor_authorized(cmt):
             continue
         texts.append(str(cmt["body"]))
     return texts
@@ -1435,6 +1437,7 @@ def build_pr_review_packet(
     readiness_observations: Mapping[str, Mapping[str, object]] | None = None,
     reviewer_model_family: str | None = None,
     risk_lane_filter: str | None = None,
+    open_risk_lane: str | None = None,
     anti_entropy_review: bool = False,
     repositories: Sequence[str] = (),
     private_verify_tree_mount: Mapping[str, object] | None = None,
@@ -1511,6 +1514,8 @@ def build_pr_review_packet(
         item
         for item in normalized_all
         if (normalized_state_filter == "all" or str(item.get("state") or "").lower() == normalized_state_filter)
+        and (not open_risk_lane or item.get("state") != "OPEN"
+             or _as_dict(item.get("risk_lane")).get("risk_lane") == open_risk_lane)
         and _include_pr_in_window(item, since=since)
     ]
     normalized_all.sort(

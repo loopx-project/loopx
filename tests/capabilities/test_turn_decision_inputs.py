@@ -7,7 +7,7 @@ import pytest
 from loopx.capabilities.native_chat.managed_goal_continuation import _bound_continuation_decision
 from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
 from loopx.chat.store import ChatSessionStore
-from loopx.control_plane.quota import live_decision
+from loopx.cli_commands import turn_decision
 from tests.capabilities.test_research_composition_gate import AGENT, GOAL, activate, fixture as research_fixture
 
 fixture = research_fixture
@@ -31,7 +31,7 @@ def test_attached_and_managed_selection_read_the_same_current_gap(fixture, compo
     # The creation check exposes a boolean. Observe its real decision before the
     # native entry reduces it, without replacing any providers or admission.
     created = []
-    decide = live_decision.build_live_quota_should_run_decision
+    decide = turn_decision.live_turn_quota
 
     def observe(*args, **kwargs):
         result = decide(*args, **kwargs)
@@ -39,7 +39,7 @@ def test_attached_and_managed_selection_read_the_same_current_gap(fixture, compo
         return result
 
     with monkeypatch.context() as patch:
-        patch.setattr(live_decision, "build_live_quota_should_run_decision", observe)
+        patch.setattr(turn_decision, "live_turn_quota", observe)
         assert ManagedSessionTurn(controller)._creation_allowance({
             "actor": actor, "todo_id": task, "turn_instance_id": turn, "host": "codex-app-server",
         })

@@ -605,7 +605,7 @@ export function planBoundConversationRequest(params: JsonObject): JsonObject {
       && isNonEmptyStr(reservation.client_turn_id) && validGate;
     const invalidMetadata = validGate && gate.kind === "response_metadata_invalid";
     const unfinished = turn?.status === "completed" && response !== null
-      && (unfinishedProjectWork(response) !== null || continuationGate || invalidMetadata);
+      && (unfinishedWork(response) !== null || continuationGate || invalidMetadata);
     const metadataReceipts = response?.context_handoff_receipts;
     const metadataOwed = sameClient && reservation?.metadata_review === true && (turn?.status !== "completed"
       || !Array.isArray(metadataReceipts) || !Array.isArray(reservation.metadata_handoffs)
@@ -623,7 +623,7 @@ export function planBoundConversationRequest(params: JsonObject): JsonObject {
         && typeof reservation.completed_review_turn_id === "string" && !pureResultText(response))
       && originalResult?.status === "completed" && originalResult.session_id === row.session_id
       && originalResult.turn_id === reservation.failed_turn_id && originalResult.turn_id !== row.turn_id
-      && originalResponse !== null && unfinishedProjectWork(originalResponse) !== null
+      && originalResponse !== null && unfinishedWork(originalResponse) !== null
       && isDeepStrictEqual(originalResponse.unfinished_work, reservation.unfinished_work);
     const recovered = row.native_result_recovery == null ? null
       : requireJsonObject(row.native_result_recovery, "recovered native result");
@@ -957,7 +957,16 @@ function planContextRecovery(params: JsonObject, row: JsonObject, current: JsonO
   const exhaustedAnswer = steward && current.agent_id === "codex"
     ? planExhaustedStewardAnswer(recovery, row, current, failed, previous, version) : null;
   if (exhaustedAnswer !== null) return exhaustedAnswer;
-  if (failed.status === "completed" && !steward) {
+  if (failed.status === "completed") {
+    // An owner reply may continue settled work only on the same live executor.
+    // Cold result readers and historical conversations never acquire this grant.
+    if (steward && (current.agent_id !== "codex" || current.manager_runtime_profile !== "trusted_owner"
+        || current.manager_runtime_status !== "ready" || current.manager_context_version !== version
+        || failed.client_turn_id !== `external-${row.request_ref}` || failed.message !== row.message
+        || recovery.related_result_review != null || previous?.read_only_review === true
+        || (!(previous?.work_attempt === 1 && recovery.admitted_turn != null)
+          && (recovery.live_work_owner !== true || recovery.later_source_input_present !== false
+            || recovery.later_equivalent_input_present !== false)))) return NO_RECOVERY;
     return recovery.related_result_review != null
       ? planRelatedResultReview(recovery, row, current, failed, previous, selected, version)
       : planUnfinishedWork(recovery, row, current, failed, previous, version);
@@ -1226,7 +1235,7 @@ function nativeRecoveryCapacity(recovery: JsonObject, row: JsonObject, current: 
  * proposal alone grants nothing: only the original worker may reserve one
  * continuation after stable correlated-native/source/grant/stop checks.
  */
-function unfinishedProjectWork(result: JsonObject): JsonObject | null {
+function unfinishedWork(result: JsonObject): JsonObject | null {
   const work = jsonObject(result.unfinished_work);
   if (!work) return null;
   if (Object.keys(work).sort().join(",") !== "dependency,effects_settled,remaining"
@@ -1247,7 +1256,7 @@ function planWorkAfterResultReview(recovery: JsonObject, row: JsonObject, curren
   const continuing = previous.work_attempt === 1;
   const expected = continuing ? history.at(-1) : previous;
   const originalResp = jsonObject(original.response);
-  const work = originalResp ? unfinishedProjectWork(originalResp) : null;
+  const work = originalResp ? unfinishedWork(originalResp) : null;
   // A delivered read-only report retains intent. Only a fresh observation by
   // the original writable owner can admit the already bounded remaining work.
   if (selected.context_kind !== "project" || current.agent_id !== "codex" || work === null
@@ -1271,7 +1280,7 @@ function planWorkAfterResultReview(recovery: JsonObject, row: JsonObject, curren
 function planUnfinishedWork(recovery: JsonObject, row: JsonObject, current: JsonObject,
   completed: JsonObject, previous: JsonObject | null, version: number): JsonObject {
   const response = jsonObject(completed.response);
-  const work = response ? unfinishedProjectWork(response) : null;
+  const work = response ? unfinishedWork(response) : null;
   if (work === null) return NO_RECOVERY;
   if (completed.session_id !== current.session_id || completed.turn_id !== row.turn_id
       || recovery.steering_observed !== false || recovery.stop_observed !== false
@@ -1329,7 +1338,7 @@ function planRelatedResultReview(recovery: JsonObject, row: JsonObject, current:
   const reviewed = related?.turn as JsonObject | undefined;
   const reserved = sibling?.context_recovery as JsonObject | undefined;
   const original = reserved?.original_turn as JsonObject | undefined;
-  const work = original?.response ? unfinishedProjectWork(original.response as JsonObject) : null;
+  const work = original?.response ? unfinishedWork(original.response as JsonObject) : null;
   if (!related || related.steering_observed !== false || !sibling || !reviewed || !reserved || !original || !work
       || sibling.request_ref === row.request_ref || sibling.binding_id !== row.binding_id
       || sibling.session_id !== row.session_id || !isDeepStrictEqual(sibling.source, row.source)
