@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING as _TYPE_CHECKING
 from typing import Any
 
-from ..capabilities.explore.composition_frontier import project_live_explore_composition_frontier as project_live_explore_composition_frontier
 from ..capabilities.turn_context import configured_post_settlement
 from ..cli_rollout import append_cli_rollout_event
 from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
@@ -20,7 +19,6 @@ from ..control_plane.quota.execution_preparation import (
     read_active_task_lease_epoch,
 )
 from ..control_plane.quota.heartbeat_receipt import ensure_turn_heartbeat_settlement_receipt as ensure_turn_heartbeat_settlement_receipt
-from ..control_plane.quota.live_decision import build_live_quota_should_run_decision as build_live_quota_should_run_decision
 from ..control_plane.quota.settlement import SettlementStepKind, read_heartbeat_settlement
 from ..control_plane.quota.spend_sources import quota_spend_source_for_execution_context as quota_spend_source_for_execution_context
 from ..control_plane.work_items.autonomous_replan_obligation import replan_obligation_id_from_packet
@@ -854,6 +852,12 @@ def execute_turn_run_once(
                     prior_launch_decision = current
             return launch
 
+        def bind_todo_dispatch() -> None:
+            from ..control_plane.effect_program import SettlementBindingKind
+
+            if settlement_identity.binding_kind == SettlementBindingKind.TODO:
+                bind_heartbeat_settlement_receipt(host_attempt_turn_key=transaction["turn_key"])
+
         wiring = resolve_turn_execution_wiring(
             args=args,
             payload=payload,
@@ -936,6 +940,7 @@ def execute_turn_run_once(
             ) if args.execute else None),
             admit_start=wiring.admit_managed_start if args.execute else None,
             confirm_start=wiring.confirm_managed_start if args.execute else None,
+            bind_dispatch=bind_todo_dispatch if args.host in {"generic-cli", "codex-cli"} else None,
             goal_admission=goal_admission,
             host_launch_guard=(partial(
                 goal_admission.with_launch_decision(current_launch_decision).launch_lifetime,

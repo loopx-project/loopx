@@ -658,6 +658,11 @@ export async function acceptManagedTurn(params: JsonObject): Promise<JsonObject>
         delta_count: 0,
         sse_reconnect_count: 0,
         ...(loopxExecution ? { loopx_execution: true, loopx_request: loopxRequest } : {}),
+        // Bind automatic recovery to the thread observed under the Session lock.
+        // This private observation is not part of the idempotent request.
+        ...(loopxExecution && origin === "native_loopx" && automaticContinuation === true && session?.upstream_thread_id
+          ? { _managed_source_thread_id: session.upstream_thread_id }
+          : {}),
         ...(loopxExecution && managedWakeId ? { _managed_wake_id: managedWakeId } : {}),
         ...(loopxExecution && automaticContinuation !== null
           ? { _automatic_continuation: automaticContinuation }

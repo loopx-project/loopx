@@ -65,15 +65,17 @@ test("coverage merge preserves disjoint hits and rejects missing or duplicate ac
   } finally { await rm(root,{recursive:true,force:true}); }
 });
 
-test("browser coverage creates a fresh output directory for independent acceptance", async () => {
+test("only source entries contribute to a fresh Dashboard coverage report", async () => {
   const root = await mkdtemp(resolve(tmpdir(), "loopx-browser-coverage-"));
   try {
     const outputDir = resolve(root,"coverage/dashboard");
-    await writeDashboardBrowserCoverage([{url:"http://localhost/src/example.ts",source:"const a = 1;\n",functions:[{functionName:"",isBlockCoverage:true,ranges:[{startOffset:0,endOffset:13,count:1}]}]}],{
-      repoRoot:root,dashboardDir:resolve(root,"apps/presentation/dashboard"),outputDir,
-    });
+    const options = {repoRoot:root,dashboardDir:resolve(root,"apps/presentation/dashboard"),outputDir};
+    const source = {url:"http://localhost/src/example.ts",source:"const a = 1;\n",functions:[{functionName:"",isBlockCoverage:true,ranges:[{startOffset:0,endOffset:13,count:1}]}]};
+    const compiled = {...source, url:"http://localhost/chat/assets/example.js"};
+    await assert.rejects(writeDashboardBrowserCoverage([compiled], options), /no mapped dashboard coverage/);
+    await writeDashboardBrowserCoverage([compiled, source, compiled], options);
     const coverage = JSON.parse(await readFile(resolve(outputDir,"browser-coverage.json"),"utf8"));
-    assert.ok(coverage["apps/presentation/dashboard/src/example.ts"]);
+    assert.deepEqual(Object.keys(coverage), ["apps/presentation/dashboard/src/example.ts"]);
     assert.match(await readFile(resolve(outputDir,"browser-lcov.info"),"utf8"),/DA:1,1/);
   } finally { await rm(root,{recursive:true,force:true}); }
 });

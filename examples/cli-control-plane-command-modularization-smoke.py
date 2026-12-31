@@ -38,11 +38,8 @@ def assert_help_surfaces() -> None:
     assert_contains(todo_help.stdout, "archive-completed", "todo help")
     assert_contains(todo_help.stdout, "--self-merged", "todo help")
     assert_contains(todo_help.stdout, "--next-agent-todo", "todo help")
-    assert_contains(
-        todo_help.stdout,
-        "The options below are the union for every todo command",
-        "todo help",
-    )
+    assert_contains(todo_help.stdout, "todo <action> --help", "todo action discovery")
+    assert_contains(todo_help.stdout, "Options across actions", "todo option scope")
 
     complete_help = run_cli("todo", "complete", "--help")
     assert complete_help.returncode == 0, complete_help.stderr

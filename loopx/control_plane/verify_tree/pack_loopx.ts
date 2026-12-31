@@ -1,5 +1,7 @@
 import type {
   DomainVerifyTreePack,
+  KernelBindingClass,
+  KernelCheck,
   LedgerCheckpointBinding,
   VerifierLeafBinding,
 } from "./types.ts";
@@ -19,6 +21,47 @@ export const TRANSITIONAL_PYTHON_VERIFY_TREE_ALLOWLIST: ReadonlySet<string> =
     "tests/verify_tree/test_nextgen_coordination_hooks_tree.py",
     "tests/verify_tree/test_nextgen_projection_output_budget_tree.py",
   ]);
+
+// The same active system leaves drive both the drift guard and public CI.
+// A proof alone says nothing about the storage implementation.
+function proof(name: string, checks: readonly KernelCheck[] = [], id = `leaf-lean-${name}`): VerifierLeafBinding {
+  return {
+    id, path: `regression/${name}.lean`, runner: "lean4", lifecycle: "active",
+    writeBoundaryIsolated: true, summary: `Lean 4 specification: ${name}`,
+    kernel: { bindingClass: "spec_prototype", checks },
+  };
+}
+
+function adapter(
+  file: string, bindingClass: KernelBindingClass, ...models: [string, ...string[]]
+): VerifierLeafBinding {
+  return {
+    id: `leaf-parity-${file}`, path: `regression/${file}`, runner: "lean4", lifecycle: "active",
+    writeBoundaryIsolated: true, summary: `${bindingClass}: ${models.join(", ")}`,
+    kernel: { bindingClass, models: models.map(name => `regression/${name}.lean`) },
+  };
+}
+
+const nativeLean = { LOOPX_TEST_NATIVE_LEAN: "1" };
+const py = "tests/control_plane/";
+const ts = "tests/control_plane_ts/";
+
+function pytest(files: string[], filter?: string, env?: KernelCheck["env"]): KernelCheck {
+  return {
+    argv: ["python", "-m", "pytest", "-q", ...files.map(file => py + file), ...(filter ? ["-k", filter] : [])],
+    env,
+  };
+}
+
+function nodeTest(files: string[], filter?: string, env?: KernelCheck["env"]): KernelCheck {
+  return {
+    argv: ["node", "--test", ...(filter ? [`--test-name-pattern=${filter}`] : []), ...files.map(file => ts + file)],
+    env,
+  };
+}
+
+const deliveryRoute = proof("OperationDeliveryJournalRoute", [], "leaf-lean-delivery-journal-route");
+const monitorSuccessor = proof("MonitorPollSuccessorIdentity", [], "leaf-lean-monitor-poll-successor");
 
 const RELEASE_INVARIANTS_LEAF: VerifierLeafBinding = {
   id: "leaf-release-invariants-file-sqlite",
@@ -213,6 +256,14 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
       counterexample:
         "Dual .py/.ts decision drift or stale-revision overwrite mutates Todo state without CAS rejection.",
       leafBindings: [
+        proof("Lifetime", [
+          pytest(["test_goal_activation.py::test_delete_stopped_goal_recovers_interrupted_registry_commit"]),
+        ]),
+        adapter("LifetimeParity.mjs", "spec_prototype", "Lifetime"),
+        proof("MutationWait"),
+        adapter("MutationWaitParity.mjs", "production_parity", "MutationWait"),
+        proof("WriterFence"),
+        adapter("WriterFenceParity.py", "production_parity", "WriterFence"),
         RELEASE_INVARIANTS_LEAF,
         {
           id: "leaf-ts-control-plane-typecheck",
@@ -239,6 +290,19 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
       counterexample:
         "Prior executor commits late Todo update or completion after lease transfer or wall-clock rollback.",
       leafBindings: [
+        proof("RecoveryParity", [
+          nodeTest(["leased_continuation.test.ts"], "revision-bound adoption", nativeLean),
+        ]),
+        adapter("RecoveryParity.mjs", "production_parity", "RecoveryParity"),
+        proof("TodoGateGeneration", [
+          pytest([
+            "test_canonical_handoff_invariants.py::test_gate_auto_acquire_replaces_released_generation",
+            "test_canonical_lease_acquire.py::test_public_acquire_renew_complete_and_retired_retry",
+            "test_todo_lifecycle_authority_config.py::test_todo_cli_emits_delegated_override_receipt",
+          ], undefined, { LOOPX_TEST_LEAN: "lean" }),
+        ]),
+        proof("DelegationContendedResume"),
+        proof("DelegationRevision"),
         RELEASE_INVARIANTS_LEAF,
         {
           id: "leaf-lean-host-lease-deadline",
@@ -264,6 +328,36 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
       counterexample:
         "A lost writeback response or failed receipt repair after debit triggers a second debit or host launch.",
       leafBindings: [
+        proof("TurnSettlementEvidence", [
+          pytest(["test_verify_tree_release_invariants.py"], "turn_settlement_and_quota_spend_idempotent_replay"),
+          pytest(["test_project_registry_codec.py", "test_first_party_host_runtime.py"], undefined, nativeLean),
+          pytest(["test_settlement_receipt_race.py"], undefined, nativeLean),
+        ], "leaf-lean-turn-settlement-evidence"),
+        proof("SettlementReplay", [
+          nodeTest(["quota_spend_commit.test.ts", "quota_void_commit.test.ts"], undefined, nativeLean),
+          pytest(["test_quota_ledger_integrity.py"]),
+          pytest(["test_quota_spend_source_route.py"]),
+          pytest(["test_quota_authority_settlement_journey.py"],
+            "spend_index_conflict or duplicate_indexed_debit or prepared_turn_retry_after_index_refresh or " +
+            "two_turns_share_last_slot or spend_receipt_publication or " +
+            "heartbeat_rechecks_lease or spend_preview_after_agent_rejoin or " +
+            "direct_spend_uses_the_preview_authority or quota_policy_writer_waits_for_the_debit or " +
+            "refresh_cannot_relabel_observed_usage or default_refresh_spend_conflict or " +
+            "returned_command_settles_and_repairs_receipts_without_another_debit or " +
+            "spend_cli_exit_at_receipt or refresh_retry_cannot or recreated_goal_has_its_own", nativeLean),
+        ]),
+        proof("QuotaDurability"),
+        proof("RolloutDurability", [
+          pytest(["test_quota_rollout_sync.py"], undefined, nativeLean),
+          { ...pytest(["test_quota_sync_replay.py"], undefined, nativeLean), whenPresent: py + "test_quota_sync_replay.py" },
+        ]),
+        proof("DebitClaims"),
+        adapter("DebitParity.mjs", "production_parity", "DebitClaims"),
+        proof("CrashRecovery", [
+          pytest(["test_turn_interruption_recovery.py"],
+            "before_effect or spend_native or spend_run_only or retired or revoked or normal_export or spend_preview_rejects_recreation",
+            { ...nativeLean, LOOPX_VERIFY_RECOVERY_LEAN: "1" }),
+        ]),
         RELEASE_INVARIANTS_LEAF,
         {
           id: "leaf-tla-turn-recovery",
@@ -272,14 +366,6 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
           lifecycle: "active",
           writeBoundaryIsolated: true,
           summary: "Bounded TLA+ Turn settlement interruption model",
-        },
-        {
-          id: "leaf-lean-turn-settlement-evidence",
-          runner: "lean4",
-          path: "regression/TurnSettlementEvidence.lean",
-          lifecycle: "active",
-          writeBoundaryIsolated: true,
-          summary: "Lean 4 Turn settlement readback invariant proof",
         },
         QUOTA_SETTLEMENT_TREE_LEAF,
         TURN_DRIVER_EXECUTOR_TREE_LEAF,
@@ -297,15 +383,25 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
       counterexample:
         "Ordinary completion receipt or mixed-generation pagination (PR #9548) is treated as verified acceptance.",
       leafBindings: [
+        proof("StewardExactHeadReviewOrder", [], "leaf-lean-steward-exact-head-order"),
+        proof("StewardChatRootReadback"),
+        proof("StewardReviewEvidenceTimestamp"),
+        proof("StewardReviewLinkCorrelation"),
+        proof("StewardReviewLinkPagination"),
+        proof("StewardReturnIdentity"),
+        proof("StewardReturnPublisher"),
+        proof("StewardReturnRecovery"),
+        proof("ChatCompletionChronology"),
+        proof("ChatIngressReceiptOrder"),
+        proof("ChatQueuedTurnOrder"),
+        proof("ChatReconnectTerminal"),
+        proof("ChatSessionRecency"),
+        proof("WorkbenchWorkerDelivery"),
+        proof("PeriodicReportCadenceArchive"),
+        proof("PeriodicReportChronology"),
+        proof("PeriodicReportDisplayWindow"),
+        proof("PeriodicReportWindow"),
         RELEASE_INVARIANTS_LEAF,
-        {
-          id: "leaf-lean-steward-exact-head-order",
-          runner: "lean4",
-          path: "regression/StewardExactHeadReviewOrder.lean",
-          lifecycle: "active",
-          writeBoundaryIsolated: true,
-          summary: "Lean 4 exact-head review UTC ordering and fallback proof (PR #9546)",
-        },
         {
           id: "leaf-verifier-gate-same-ref-fold",
           runner: "pytest_release_invariant",
@@ -330,7 +426,25 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
       counterexample:
         "Stale-candidate receipt or mid-turn prompt mutation folds raw failure facts or busts prefix KV-cache.",
       leafBindings: [
+        proof("FoldParity"),
+        adapter("FoldParity.mjs", "production_parity", "FoldParity"),
+        proof("HandoffBudget", [
+          pytest(["test_native_compaction_fold_handoff.py"]),
+          { ...pytest(["test_semantic_unit_fold_hooks.py"],
+            "constrains_fold_to_covered or carries_pending_obligations or emits_consumes_and_replays_once", nativeLean),
+            whenPresent: "regression/FoldParity.mjs" },
+          { ...pytest(["test_context_read_reference.py"], "capture_cursor or missing_terminal_cursor"),
+            whenPresent: "regression/CaptureCursorParity.py" },
+        ]),
+        proof("HandoffReset"),
+        adapter("HandoffResetParity.mjs", "production_parity", "HandoffReset"),
+        proof("HandoffParity"),
+        proof("HandoffRotation"),
+        adapter("HandoffRotationParity.mjs", "production_parity", "HandoffRotation"),
+        adapter("HandoffBudgetParity.mjs", "production_parity", "HandoffBudget"),
         RELEASE_INVARIANTS_LEAF,
+        proof("CaptureCursor"),
+        adapter("CaptureCursorParity.py", "production_parity", "CaptureCursor"),
         CONTEXT_DELIVERY_TREE_LEAF,
         PROJECTION_OUTPUT_BUDGET_TREE_LEAF,
       ],
@@ -347,6 +461,10 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
       counterexample:
         "Invalidated 3-hop upstream delegation input or raw bearer token enters active use or public artifacts.",
       leafBindings: [
+        deliveryRoute,
+        proof("AcpPermissionLifetime"),
+        proof("BoundChatSessionOrder"),
+        proof("LarkRouterAdmission"),
         PORTABLE_CLI_TREE_LEAF,
         CLI_ENTRYPOINT_TREE_LEAF,
         CONTEXT_DELIVERY_TREE_LEAF,
@@ -365,7 +483,25 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
         "Deferred work remains visible to its claimant beyond display caps. Unclaimed blocked successors do not park other peers. workspace_guard allows zero-edit replanning and repeated agent_workspace_repair bounces escalate via workspace_guard_stall. Replay keeps the original one-hour deadline and ACK identity for an unbound Vision with as_needed or omitted policy. Linked waits and newer evidence take precedence. Idle lanes review stale unconditioned blockers once per qualified frontier revision.",
       counterexample:
         "Peer Todos crowd out a candidate, workspace_guard suppresses replan, replay moves a deadline or masks new evidence, or an unchanged blocker stalls or wakes the lane on every check.",
-      leafBindings: [RELEASE_INVARIANTS_LEAF, QUOTA_SETTLEMENT_TREE_LEAF],
+      leafBindings: [
+        monitorSuccessor,
+        proof("CheckpointParity"),
+        adapter("CheckpointParity.mjs", "production_parity", "CheckpointParity"),
+        proof("ReplanParity", [
+          nodeTest(["authority_store.test.ts", "sqlite_authority_store.test.ts"],
+            "supersede links existing work|completion resolves linked work|terminal review and validation|successor triangle"),
+          nodeTest(["replan_dependency_race.test.ts"]),
+          pytest(["test_canonical_dependency_execution.py"], undefined, { LOOPX_VERIFY_REPLAN_LEAN: "1" }),
+        ]),
+        proof("ReplanObligations"),
+        adapter("PlanParity.mjs", "production_parity", "AcceptanceDeadlines", "ReplanObligations"),
+        adapter("ReplanGuardParity.mjs", "production_parity", "ReplanObligations"),
+        adapter("ReplanParity.mjs", "production_parity", "ReplanParity"),
+        proof("StewardDueMonitorOrder"),
+        proof("StewardFollowupOrder"),
+        proof("StewardStalledAgePrecision"),
+        RELEASE_INVARIANTS_LEAF, QUOTA_SETTLEMENT_TREE_LEAF,
+      ],
       ledgerRefs: [LEDGER_MULTI_AGENT_LIVENESS],
     },
     {
@@ -379,6 +515,12 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
       counterexample:
         "Expired subscription downgraded to free reports 0% used and traps live routing traffic.",
       leafBindings: [
+        proof("PeriodicReportAggregationLimit"),
+        proof("PeriodicReportCooldown"),
+        proof("StewardCoreMonitorCooldown"),
+        proof("StewardIdleMonitorBackoff"),
+        proof("StewardRetainedCompletionCooldown"),
+        proof("StewardRetryCooldownPrecision"),
         {
           id: "leaf-plan-entitlement-readiness",
           runner: "pytest_release_invariant",
@@ -410,6 +552,28 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
       counterexample:
         "Regex cold-start mis-extracts task bounds (e.g. '<=4 hops') or hijacks maximize-recall objectives with latency caps, an Agent switches an Owner-pinned or already-measured primary metric without an Owner Gate, or a 2nd parallel hard-gate failure advances the primary metric ratchet.",
       leafBindings: [
+        proof("AcceptanceDeadlines", [
+          nodeTest(["acceptance_deadlines.test.ts", "native_compaction_fold_handoff.test.ts"]),
+        ]),
+        proof("AcceptanceGateFiles", [nodeTest(["verify_tree_drift_guard.test.ts"])]),
+        proof("TreeRunParity"),
+        adapter("TreeRunParity.mjs", "production_parity", "TreeRunParity"),
+        proof("AcceptanceParity", [
+          pytest(["test_goal_acceptance_tree_cli.py"], "missing_sealed_sample or high_jitter_baseline or run_tree_tolerates"),
+          pytest(["test_goal_acceptance_cli.py"], "run_tree or replanning_does_not"),
+          { ...nodeTest(["goal_acceptance_authority.test.ts"], "run commit pins"), whenPresent: "regression/TreeRunParity.mjs" },
+        ]),
+        adapter("AcceptanceParity.mjs", "production_parity", "AcceptanceParity"),
+        proof("EvolutionParity", [
+          nodeTest(["goal_acceptance_tree.test.ts"], "retained gate evidence|evolution preserves"),
+        ]),
+        adapter("EvolutionParity.mjs", "production_parity", "EvolutionParity"),
+        proof("HoldoutParity"),
+        adapter("HoldoutParity.mjs", "production_parity", "HoldoutParity"),
+        proof("MeasurementParity", [
+          nodeTest(["goal_acceptance_tree_runner.test.ts"], "sealed leaf|paired measurement|single-arm measurement|two-arm baseline"),
+        ]),
+        adapter("MeasurementParity.mjs", "production_parity", "MeasurementParity"),
         {
           id: "leaf-ts-acceptance-tree-meta-verify-tree",
           runner: "tsc",
@@ -710,14 +874,7 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
         "Repeated callback double-claims work or archived session reroutes private output to a wider audience.",
       leafBindings: [
         COORDINATION_HOOKS_TREE_LEAF,
-        {
-          id: "leaf-lean-delivery-journal-route",
-          runner: "lean4",
-          path: "regression/OperationDeliveryJournalRoute.lean",
-          lifecycle: "active",
-          writeBoundaryIsolated: true,
-          summary: "Lean 4 delivery journal original-route return proof",
-        },
+        deliveryRoute,
       ],
       ledgerRefs: [LEDGER_V242_CONSOLIDATION, LEDGER_UNIFIED_TS_ARCHITECTURE],
     },
@@ -760,14 +917,7 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
         RELEASE_INVARIANTS_LEAF,
         QUOTA_SETTLEMENT_TREE_LEAF,
         CONTEXT_DELIVERY_TREE_LEAF,
-        {
-          id: "leaf-lean-monitor-poll-successor",
-          runner: "lean4",
-          path: "regression/MonitorPollSuccessorIdentity.lean",
-          lifecycle: "active",
-          writeBoundaryIsolated: true,
-          summary: "Lean 4 monitor poll successor identity proof",
-        },
+        monitorSuccessor,
         {
           id: "leaf-j10-continuous-monitor-zero-spend",
           runner: "pytest_release_invariant",

@@ -267,6 +267,13 @@ def test_quota_goal_material_checks_exact_bytes_order_and_full_source(tmp_path):
            'content': {'full_source': True, 'revision': expected['revision'], 'text': path.read_text()}}
     inline = {'interaction_contract': {'agent_channel': {'work_context': {'sources': [row]}}}}
     assert reader(inline) == expected
+    row['content']['state_file'] = str(path)
+    assert reader(inline) == expected
+    row['command'] += '.other'
+    with pytest.raises(AssertionError):
+        reader(inline)
+    del row['command']
+    assert reader(inline) == expected
     row['content']['text'] = 'Goal intent.'
     with pytest.raises(AssertionError):
         reader(inline)

@@ -134,15 +134,19 @@ def _retry_error_details(error: Any) -> dict[str, Any]:
     return {"retry": {"codex_error_info": safe_info}}
 
 
-def _routing_discovery_timeout(error: Any) -> bool:
-    # A fixed native provider diagnostic, never a substring/prose retry grant.
-    return (isinstance(error, dict) and error.get("codexErrorInfo") == "other"
-            and error.get("message") in (
-                "workspace routing discovery timed out",
-                "Error running remote compact task: workspace routing discovery timed out",
-                "workspace routing discovery failed",
-                "Error running remote compact task: workspace routing discovery failed",
-            ))
+def _routing_discovery_timeout(error: Any, *, account_read_rpc: bool = False) -> bool:
+    # The RPC and terminal event use different envelopes. A compact failure
+    # cannot establish a failed account observation.
+    if not isinstance(error, dict):
+        return False
+    message = error.get("message")
+    direct = message in ("workspace routing discovery timed out", "workspace routing discovery failed")
+    if account_read_rpc:
+        return direct and type(error.get("code")) is int and error["code"] == -32603
+    return error.get("codexErrorInfo") == "other" and (direct or message in (
+        "Error running remote compact task: workspace routing discovery timed out",
+        "Error running remote compact task: workspace routing discovery failed",
+    ))
 
 
 def _terminal_turn_error(error: Any, fallback: str) -> CodexChatAgentError:

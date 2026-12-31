@@ -542,6 +542,7 @@ def test_receiver_rechecks_only_unstarted_work(steward, tmp_path, monkeypatch, p
     assert post()[0] == 200
     assert store.load_session(sid)["upstream_context_history"][-1]["agent_id"] == "codex"
     assert check(operation, prior)
+    assert not check(operation, {**prior, "_managed_source_thread_id": "unrelated-predecessor"})
     for change in ({"_automatic_continuation": False}, {"delta_count": 1}, {"upstream_turn_id": "started"},
                    {"loopx_request": {**prior["loopx_request"], "host": "other"}}):
         assert not check(operation, {**prior, **change})
@@ -1062,6 +1063,11 @@ def test_automatic_opening_failure_rechecks_once_in_original_session(steward, tm
     check = managed_retry.recovery_probe(service, request["actor"], choices=request["advancement_choices"])
     monkeypatch.setattr(managed_retry, "timestamp_age_at_least", lambda *a, **k: True)
     assert check(op, prior)
+    original = prior["_managed_source_thread_id"]
+    store.update_session(sid, upstream_thread_id="other-receiver")
+    assert not check(op, prior)
+    store.update_session(sid, upstream_thread_id=original)
+    assert check(op, prior)
     for change in ({"_automatic_continuation": False}, {"delta_count": 1}, {"upstream_turn_id": "started"},
                    {"first_event_at": prior["started_at"]}, {"response": {}}, {"execution_dispatch": "committed"}):
         assert not check(op, {**prior, **change})
@@ -1098,8 +1104,9 @@ def test_restart_retry_respects_durable_stop_after_handoff(steward, tmp_path, mo
     assert post()[0] == 200
     agent = store.load_session(sid)["managed_agent_id"]
     store.update_session(sid, continue_goal=True)
-    for index, (status, stopped) in enumerate([
-        ("interrupted", True), ("failed", True), ("failed", False), ("interrupted", False),
+    for index, (status, stopped, launched) in enumerate([
+        ("interrupted", True, False), ("failed", True, True), ("failed", False, True),
+        ("failed", False, False), ("interrupted", False, False), ("failed", True, False),
     ]):
         op = "advancement." + str(index) * 40
         request = service._request(sid, agent, op, todo)
@@ -1108,8 +1115,10 @@ def test_restart_retry_respects_durable_stop_after_handoff(steward, tmp_path, mo
             origin="native_loopx", loopx_execution=True, automatic_continuation=True, loopx_request=request,
         ).turn
         tid = turn["turn_id"]
+        public = store.session_snapshot(sid)["active_turn"]
+        assert public["turn_id"] == tid and "_managed_source_thread_id" not in public
         store.update_turn(sid, tid, status="starting")
-        if status == "failed":
+        if launched:
             store.update_turn(sid, tid, upstream_turn_id="original")
             store.append_event(sid, tid, kind="turn.started", payload={"upstream_turn_id": "original"})
         if stopped:
@@ -1121,7 +1130,8 @@ def test_restart_retry_respects_durable_stop_after_handoff(steward, tmp_path, mo
         store.update_session(sid, status="ready", active_turn_id=None)
         prior = store.turn_for_client(sid, "managed." + op)
         probe = retry.quota_recovery_probe(service, request["actor"], todo_id=todo)
-        assert probe(op, op, prior) == (None if stopped else op + ".precommit-retry")
+        # A missing journal cannot refute an observed upstream start.
+        assert probe(op, op, prior) == (None if stopped or launched else op + ".precommit-retry")
         assert probe(op, op, {**prior, "event_compaction_revision": [-1, -1, -1]}) is None
         events = store.recovery_events(sid, tid)
         if stopped:
@@ -1138,8 +1148,23 @@ def test_restart_retry_respects_durable_stop_after_handoff(steward, tmp_path, mo
             wrong = {**events[-1], "payload": {"error_code": "other"}}
             gap.setattr(store, "recovery_events", lambda *a, **kw: [*events[:-1], wrong])
             assert probe(op, op, prior) is None
-        prepared = {"planned_method": "thread/resume",
-                    "source_thread_id": store.load_session(sid)["upstream_thread_id"]}
+        if launched:
+            assert probe(op, op, {**prior, "upstream_turn_id": None}) is None
+            continue
+        # A replacement thread under the same Session and executor cannot
+        # inherit an interrupted launch, even without a Codex resume record.
+        from loopx.chat.store import public_chat_turn
+
+        original = store.load_session(sid)["upstream_thread_id"]
+        store.update_session(sid, upstream_thread_id="another-thread")
+        assert probe(op, op, prior) is None
+        replacement = {"planned_method": "thread/resume", "source_thread_id": "another-thread"}
+        assert probe(op, op, {**prior, "native_context_preparation": replacement}) is None
+        store.update_session(sid, upstream_thread_id=original)
+        assert probe(op, op, prior) == op + ".precommit-retry"
+        assert prior["_managed_source_thread_id"] == original
+        assert "_managed_source_thread_id" not in public_chat_turn(prior)
+        prepared = {"planned_method": "thread/resume", "source_thread_id": original}
         resumed = {**prior, "native_context_preparation": prepared}
         assert probe(op, op, resumed) == op + ".precommit-retry"
         for source in (None, "", "unrelated"):
@@ -1198,6 +1223,11 @@ def test_receiver_quota_retry_honors_legacy_reset_at_managed_admission(steward, 
         assert probe(slot, op, {**prior, "response": {"native_loopx": invalid}}) is None
     assert runtime._managed_continuation_checks[sid]["next_eligible_at_ms"] == due_ms
     monkeypatch.setattr(retry.time, "time_ns", lambda: due_ms * 1_000_000)
+    assert probe(slot, op, prior) == slot + ".quota-retry.1"
+    original = prior["_managed_source_thread_id"]
+    store.update_session(sid, upstream_thread_id="other-receiver")
+    assert probe(slot, op, prior) is None
+    store.update_session(sid, upstream_thread_id=original)
     assert probe(slot, op, prior) == slot + ".quota-retry.1"
     for change in ({"replayed": True}, {"effects": {**native["effects"], "state_written": True}}):
         assert probe(slot, op, {**prior, "response": {"native_loopx": {**native, **change}}}) is None

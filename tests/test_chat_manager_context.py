@@ -463,6 +463,9 @@ def test_manager_reporting_guidance_scopes_diagnostics_to_the_requested_answer()
 
     for profile in ("restricted", "trusted_owner"):
         objective = manager_agent_objective(profile)
+        assert "brief.repository_delivery" in objective
+        assert "already authorized public GitHub change" in objective
+        assert "advice, read-only, local-only, private, unchanged or unauthorized" in objective
         assert "For dated or coverage-sensitive reports" in objective
         assert "For questions about Goal work, read the relevant Goals' current_todos" in objective
         assert "every Goal within the requested and authorized coverage" in objective

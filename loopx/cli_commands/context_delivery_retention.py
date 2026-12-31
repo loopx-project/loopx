@@ -565,8 +565,11 @@ def _verify_targets_via_ref_scan(
             max(_REF_SCAN_OVERLAP_MIN_BYTES, max(len(n) for n in round_needles) - 1)
             if round_needles else full_overlap
         )
-        next_round_witnesses: dict[str, tuple[int, int, int, int]] = {}
-        for dir_name in sorted(unscanned_dirs):
+        # Drain pending reads first. A paused sweep cannot reclaim anything,
+        # so carry the old witnesses until we can remeasure them in this round.
+        # A witness only skips a content read after the fresh metadata check.
+        next_round_witnesses = prior_round_witnesses
+        for dir_name in sorted(unscanned_dirs, key=lambda name: (name in prior_round_witnesses, name)):
             shallow = unscanned_dirs[dir_name]
             measured = _measure_candidate_dir(shallow.path, uid=uid)
             if measured is None:
@@ -579,14 +582,7 @@ def _verify_targets_via_ref_scan(
                 _remove_refscan_checkpoint(root, uid=uid)
                 return None
             witness = _dir_witness(shallow.mtime_ns, entries, total_bytes, max_file_mtime_ns)
-            if not seen_frontiers:
-                if round_needles is None or prior_round_witnesses.get(dir_name) == witness:
-                    next_round_witnesses[dir_name] = witness
-                    continue
-                used_full_needles = False
-                scan_needles, scan_overlap = round_needles, round_overlap
-                match_targets = round_frontier
-            elif completed_witnesses.get(dir_name) == witness:
+            if not seen_frontiers or completed_witnesses.get(dir_name) == witness:
                 if round_needles is None or prior_round_witnesses.get(dir_name) == witness:
                     next_round_witnesses[dir_name] = witness
                     continue

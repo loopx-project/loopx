@@ -34,6 +34,7 @@ __all__ = [
     "build_exact_release_commit_qualification",
     "classify_semver_transition",
     "collect_release_source_identity",
+    "release_input_delta",
     "clean_release_revision",
     "required_release_verify_tree_packs",
     "validate_release_verify_tree",
@@ -489,6 +490,44 @@ def _normalize_check(
     }, sorted(set(failures)), sorted(set(source_mismatches))
 
 
+def release_input_delta(
+    repo_root: Path, candidate: Mapping[str, Any], prior: object,
+) -> frozenset[str] | None:
+    """Prove a clean same-version ancestor differs only in existing test modules.
+
+    Empty means identical trees. None requires fresh evidence. Both callers have
+    independently observed the candidate checkout before asking about a receipt.
+    """
+    try:
+        source = _source_identity(prior, field="prior")
+        if source != prior or source["git_dirty"] or candidate["git_dirty"]:
+            return None
+        if any(source[k] != candidate[k] for k in ("package_version", "version_tag")):
+            return None
+        before, after = source["git_commit"], candidate["git_commit"]
+        if _git(repo_root, "rev-parse", "HEAD", "HEAD^{tree}").splitlines() != [after, candidate["git_tree"]]:
+            return None
+        if _git(repo_root, "merge-base", before, after) != before:
+            return None
+        if _git(repo_root, "rev-parse", before + "^{tree}") != source["git_tree"]:
+            return None
+        if source["git_tree"] == candidate["git_tree"]:
+            return frozenset()
+        args = ("diff", "--no-renames", "--no-ext-diff", "--ignore-submodules=none",
+                "--name-only", "-z", before, after, "--")
+        paths = _git(repo_root, *args)
+        if not paths or paths != _git(repo_root, "diff", "--diff-filter=M", *args[1:]):
+            return None
+        changed = frozenset(paths.removesuffix("\0").split("\0"))
+        if all(re.fullmatch(r"tests/(?:[\w.-]+/)*test_[\w-]+\.py", name)
+               and (repo_root / name).is_file() and not (repo_root / name).is_symlink()
+               for name in changed):
+            return changed
+    except (KeyError, OSError, ValueError):
+        pass
+    return None
+
+
 def build_exact_release_commit_qualification(
     manifest: Mapping[str, Any],
     *,
@@ -526,6 +565,8 @@ def build_exact_release_commit_qualification(
     normalized_checks: dict[str, Any] = {}
     failures: list[str] = []
     source_mismatches: list[str] = []
+    reused: list[str] = []
+    deltas: dict[tuple[object, ...], frozenset[str] | None] = {}
     for qualification_id in sorted(raw_qualifications):
         normalized, check_failures, check_mismatches = _normalize_check(
             qualification_id,
@@ -534,6 +575,20 @@ def build_exact_release_commit_qualification(
         )
         normalized_checks[qualification_id] = normalized
         failures.extend(check_failures)
+        if (check_mismatches and not check_failures and repo_root is not None
+                and observed_source == candidate and not candidate["git_dirty"]):
+            prior = normalized["source"]
+            key = tuple(prior[k] for k in _SOURCE_FIELDS)
+            if key not in deltas:
+                deltas[key] = release_input_delta(repo_root, candidate, prior)
+            delta = deltas[key]
+            # The shipped product and these independent suites have not changed.
+            # Pytest, static checks and diff-selected canaries still need current evidence.
+            if delta is not None and (not delta or qualification_id in {
+                "full_public", "install_upgrade_host", "doubao_actual_default", "verify_tree",
+            }):
+                reused.append(qualification_id)
+                continue
         source_mismatches.extend(check_mismatches)
 
     observed = None
@@ -630,6 +685,9 @@ def build_exact_release_commit_qualification(
             "local_paths_recorded": False,
         },
     }
+    if reused:
+        receipt["reused_qualification_ids"] = reused
+        receipt["read_boundary"]["manifest_only"] = False
     if diagnostic_only:
         receipt["diagnostic_only"] = True
     if evaluation_gate is not None:
@@ -646,7 +704,7 @@ def _git(repo_root: Path, *args: str) -> str:
     )
     if completed.returncode != 0:
         raise ValueError("release source identity is unavailable from Git")
-    return completed.stdout.strip()
+    return completed.stdout if "-z" in args else completed.stdout.strip()
 
 
 def clean_release_revision(repo_root: Path, *, tracked_path: str | None = None) -> str:
@@ -708,6 +766,7 @@ def render_exact_release_commit_qualification_markdown(payload: dict[str, Any]) 
         else:
             lines.append(f"- `{qualification_id}`: `missing`")
     for field, title in (
+        ("reused_qualification_ids", "Reused Qualifications"),
         ("source_mismatches", "Source Mismatches"),
         ("missing_qualification_ids", "Missing Qualifications"),
         ("qualification_failures", "Qualification Failures"),

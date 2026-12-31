@@ -263,3 +263,47 @@ def test_project_handoff_context_reuses_request_runtime_revision_across_batches(
     assert len(second) == 2
     assert rpc_methods == ["todo.context.page"] * 4
     assert fingerprint_calls == 2
+
+
+def test_index_projects_only_visible_handoffs_after_merging_audit_rows(monkeypatch, tmp_path):
+    from loopx.control_plane.todos import todo_index
+
+    calls = []
+    original = todo_index.project_handoff_context
+
+    def track(sources, **kwargs):
+        calls.extend(source["record"] for source in sources)
+        return original(sources, **kwargs)
+
+    monkeypatch.setattr(todo_index, "project_handoff_context", track)
+    items = [
+        {"todo_id": "todo_archived", "text": "Archived", "done": True},
+        {"todo_id": "todo_active", "text": "Previous"},
+        {"todo_id": "todo_active", "text": "Current", "note": "Verify changes",
+         "successor_todo_ids": ["todo_peer"]},
+    ]
+    events = [
+        {"goal_id": "goal-a", "todo_id": "todo_active", "event_kind": "todo_complete"},
+        {"goal_id": "goal-a", "todo_id": "todo_history", "event_kind": "todo_complete"},
+        {"goal_id": "goal-a", "todo_id": "todo_history", "event_kind": "todo_reopen"},
+    ]
+
+    def read(limit):
+        return todo_index.build_todo_index(
+            queue={"items": [{"goal_id": "goal-a", "agent_todos": {"items": items}}]},
+            history={"goals": [{"id": "goal-a"}]}, runtime_root=tmp_path, limit=limit,
+            events_for_goal=lambda goal_id, limit: events,
+            public_safe_compact_text=lambda value, limit: str(value or "")[:limit] or None,
+        )
+
+    result = read(2)
+    assert [row["todo_id"] for row in calls] == ["todo_active", "todo_history"]
+    assert calls[0]["text"] == "Current" and "latest_event_kind" not in calls[0]
+    assert calls[1]["status"] == "done"
+    active, history = result["items"]
+    assert active["handoff_note"]["summary"] == "Verify changes"
+    assert not active["done"] and active["latest_event_status"] == "done"
+    assert not history["done"] and history["event_count"] == 2
+    assert result["total_count"] == result["current_projected_count"] == result["rollout_event_count"] == 3
+    calls.clear()
+    assert read(0)["items"] == [] and not calls

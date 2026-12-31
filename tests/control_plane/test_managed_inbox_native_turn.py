@@ -461,7 +461,6 @@ def _idle_with_material(environment, cart_host, storage_provider, monkeypatch):
                 "fixture idle",
                 "--evidence",
                 "fixture completed",
-                "--execute",
             ],
         )
 
@@ -987,3 +986,82 @@ def test_live_steering_completing_while_immediate_post_in_flight_settles_final_a
     deleted_onit = [m for m, r in state["deleted_reactions"] if "OnIt" in r]
     assert deleted_onit == ["om_live_race"]
     assert is_lark_event_inbox_processed(project=project, config_path=config, message_id="om_live_race") is True
+
+
+def test_lark_turn_start_inbox_hook_emits_repeatable_readback_only_for_local_observations(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+    from pathlib import Path
+
+    from loopx.cli_commands import lark_inbox as lark_inbox_cli
+
+    fake_sync_result: dict[str, object] = {}
+
+    def fake_host_export(name: str):
+        if name == "lark_inbox_config_kind":
+            return lambda **_: "collector"
+        if name == "sync_lark_turn_start_inbox":
+            return lambda **_: dict(fake_sync_result)
+        if name == "project_routed_lark_event_inbox_urgency":
+            return lambda **_: {"enabled": True, "joined_pending_count": 0}
+        raise AssertionError(f"unexpected host export: {name}")
+
+    monkeypatch.setattr(lark_inbox_cli, "_resolve_lark_activation", lambda *_, **__: {"enabled": True})
+    monkeypatch.setattr(lark_inbox_cli, "_host_export", fake_host_export)
+
+    hook = lark_inbox_cli.build_lark_turn_start_inbox_hook(
+        project=tmp_path,
+        config_path=".loopx/config/collector.json",
+        runtime_root_arg=tmp_path / "runtime",
+        required_read_command="loopx lark-inbox drain --limit 5",
+    )
+
+    # Local-only cursor/inbox mutation emits repeatable readback proving todo_write_performed=False.
+    fake_sync_result.update({
+        "ok": True,
+        "status": "observed",
+        "observation_count": 2,
+        "agent_read_required": True,
+        "external_reads_performed": True,
+        "external_writes_performed": False,
+        "local_private_state_mutated": True,
+        "error_code": None,
+    })
+    local_row = hook.producer()
+    assert local_row["readback"] == {"ok": True, "state_written": True, "todo_write_performed": False}
+    hooks_ts = Path(lark_inbox_cli.__file__).resolve().parents[1] / "control_plane" / "capability_hooks.ts"
+    payload = json.dumps({
+        "effects": {
+            "host_invoked": False,
+            "state_written": True,
+            "quota_spent": False,
+            "scheduler_acknowledged": False,
+        },
+        "turn_start_capability_hook_dispatch": {
+            "schema_version": "loopx_turn_start_capability_hook_dispatch_v1",
+            "phase": "turn_start",
+            "registered_count": 1,
+            "invoked_count": 1,
+            "results": [local_row],
+            "failures": [],
+        },
+    })
+    check = subprocess.run(
+        [
+            "node", "--no-warnings", "--experimental-strip-types", "--input-type=module", "-e",
+            f"import {{ repeatableTurnStart }} from {hooks_ts.as_uri()!r}; "
+            f"const ok = repeatableTurnStart(JSON.parse(process.argv[1]), true); "
+            f"if (ok !== true) process.exit(2);",
+            payload,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert check.returncode == 0, check.stderr
+
+    # External writes (e.g. reaction posted) must NOT claim local-only repeatable readback.
+    fake_sync_result["external_writes_performed"] = True
+    external_row = hook.producer()
+    assert "readback" not in external_row

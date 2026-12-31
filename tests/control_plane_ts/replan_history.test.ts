@@ -36,6 +36,51 @@ function trigger(runs: JsonObject[], patch: JsonObject = {}): JsonObject | null 
 }
 const many = (count: number, build = run): JsonObject[] => Array.from({ length: count }, (_, i) => build(count - i));
 
+test("repeat diagnostics count only bound execution turns and never change trigger selection", () => {
+  const digest = "1".repeat(64);
+  const delta = {activity: "execution", todo_revision: "revision-1", unblocked_count: 0,
+    artifact_before: digest, artifact_after: digest, validation_before: digest, validation_after: digest};
+  function execution(id: number, patch: JsonObject = {}): JsonObject {
+    return run(id, {progress: {...observation, work_item_id: "todo_check"}, todo_id: "todo_check",
+      settlement_identity: {agent_id: "worker-a", todo_id: "todo_check", turn_instance_id: `turn-${id}`},
+      execution_delta: delta, ...patch});
+  }
+  const latest = execution(2);
+  const prior = execution(1);
+  const inspect = (rows: JsonObject[]) => trigger(rows)?.stall_observation as JsonObject | undefined;
+  const alert = inspect([latest, prior]);
+  assert.equal(alert?.mode, "observe_only");
+  assert.equal(alert?.would_pause, true);
+  assert.deepEqual(inspect([latest, latest, prior]), alert);
+  assert.equal(inspect([latest, latest]), undefined);
+  assert.equal(inspect([poll(3), latest, prior]), undefined);
+  assert.equal(inspect([latest, prior, execution(0)])?.would_pause, true);
+  for (const classification of ["quota_monitor_poll", "rate_limited", "waiting", "unsettled_host_turn_recovery"]) {
+    assert.equal(inspect([latest, execution(1, {classification})]), undefined);
+  }
+  for (const patch of [
+    {settlement_identity: null}, {todo_id: "todo_other"}, {execution_delta: null},
+    {execution_delta: {...delta, todo_revision: "new"}}, {execution_delta: {...delta, activity: "ci_wait"}},
+    {execution_delta: {...delta, artifact_before: null}}, {execution_delta: {...delta, unblocked_count: -1}},
+  ]) {
+    const rows = [latest, execution(1, patch)];
+    assert.equal(trigger(rows)?.kind, "typed_progress_repeat");
+    assert.equal(inspect(rows), undefined);
+  }
+  const other = "2".repeat(64);
+  for (const [key, patch] of [
+    ["artifact_changed", {artifact_before: other}],
+    ["validation_changed", {validation_after: other}],
+    ["dependencies_unblocked", {unblocked_count: 1}],
+    ["artifact_changed", {artifact_before: other, artifact_after: other}],
+  ] as const) {
+    const control = inspect([latest, execution(1, {execution_delta: {...delta, ...patch}})]);
+    assert.equal(control?.[key], true);
+    assert.equal(control?.would_pause, false);
+    assert.equal(control?.decision, null);
+  }
+});
+
 test("work-shape decisions never silently change the configured review count", () => {
   for (const strategy of ["off", "evidence_conditioned_v1"]) {
     for (const action of ["grow", "verify", "switch"]) {

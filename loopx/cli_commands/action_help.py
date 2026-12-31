@@ -3,21 +3,36 @@ from __future__ import annotations
 
 import argparse
 import sys
+import textwrap
 from collections.abc import Mapping
 
 
 class ActionHelp(argparse.Action):
     def __init__(self, option_strings, dest, *, command_dest, action_fields,
-                 common_fields, **kwargs):
+                 common_fields, show_index, **kwargs):
         super().__init__(option_strings, dest, nargs=0, **kwargs)
         self.command_dest = command_dest
         self.action_fields = action_fields
         self.common_fields = common_fields
+        self.show_index = show_index
 
     def __call__(self, parser, namespace, values, option_string=None):
         command = getattr(namespace, self.command_dest, None)
         allowed = self.action_fields.get(command)
-        if allowed is None:
+        if command is None and self.show_index:
+            # An index of the registered actions and public flags. The selected
+            # action below owns the detailed grammar and conditional rules.
+            formatter = parser.formatter_class(prog=parser.prog)
+            formatter.add_usage("%(prog)s <action> --goal-id GOAL_ID [options]", [], [])
+            formatter.add_text(parser.description)
+            wrap = textwrap.TextWrapper(width=formatter._width, break_on_hyphens=False, break_long_words=False)
+            actions = wrap.fill("Actions  " + "  ".join(self.action_fields))
+            formatter.add_text(next(a.help for a in parser._actions if a.dest == self.command_dest))
+            flags = [flag for a in parser._actions if a.help != argparse.SUPPRESS
+                     for flag in a.option_strings]
+            options = wrap.fill("Options across actions  " + " ".join(flags))
+            parser._print_message(f"{formatter.format_help()}\n{actions}\n\n{options}\n", sys.stdout)
+        elif allowed is None:
             parser.print_help()
         else:
             fields = set(allowed) | set(self.common_fields) | {self.dest}
@@ -44,7 +59,7 @@ class ActionHelp(argparse.Action):
 
 def install_action_help(parser: argparse.ArgumentParser, *, command_dest: str,
                         action_fields: Mapping[str, frozenset[str]],
-                        common_fields: frozenset[str]) -> None:
+                        common_fields: frozenset[str], show_index: bool = False) -> None:
     # Replace only argparse's presentation action; the actual grammar stays intact.
     old = parser._option_string_actions.get("--help")
     if old is not None:
@@ -54,6 +69,6 @@ def install_action_help(parser: argparse.ArgumentParser, *, command_dest: str,
                 group._group_actions.remove(old)
         for flag in old.option_strings:
             parser._option_string_actions.pop(flag, None)
-    parser.add_argument("-h", "--help", action=ActionHelp, command_dest=command_dest,
+    parser.add_argument("-h", "--help", action=ActionHelp, command_dest=command_dest, show_index=show_index,
                         action_fields=action_fields, common_fields=common_fields,
                         help="Show help for the selected action and exit.")

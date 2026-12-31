@@ -83,7 +83,9 @@ function searchView(result) {
   return {
     advisory_only, coverage_state, grants_new_action_authority, replaces_independent_validator,
     truncated: receipt.truncated,
-    hits: context.hits.map(({ event_ref, snippet, truncated }) => ({ event_ref, snippet, truncated })),
+    index_truncated: receipt.index_truncated,
+    page_truncated: receipt.page_truncated,
+    hits: context.hits.map(({ session_ref, event_ref, snippet, truncated }) => ({ session_ref, event_ref, snippet, truncated })),
   };
 }
 

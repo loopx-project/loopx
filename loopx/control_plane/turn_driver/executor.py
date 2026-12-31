@@ -16,6 +16,7 @@ from ...file_lock import exclusive_file_lock
 from ..effect_runtime import EffectRuntimeConflict
 from ..quota.error_codes import QuotaRunIndexConflict, stale_spend_preview
 from ..todos.quota_selection import StaleCanonicalQuotaSourceError
+from ..runtime.startup_timing import turn_stage
 from ..effect_program import (
     SettlementStepKind,
     interpret_turn_result_packet,
@@ -673,6 +674,7 @@ def _host_failure(
     }
 
 
+@turn_stage("host")
 def _run_host_runner(
     request: Mapping[str, Any],
     *,
@@ -893,6 +895,7 @@ def _host_result_stage(
     persist_journal: JournalPersist,
     effects: dict[str, bool],
     confirm_start: Callable[[], None] | None = None,
+    bind_dispatch: Callable[[], None] | None = None,
     usage_runtime_root: Path | None = None,
     usage_goal_id: str = "",
     host_usage_readback: Callable[[], Mapping[str, Any] | None] | None = None,
@@ -927,6 +930,10 @@ def _host_result_stage(
         # reservation. Confirmation failure stops before the host starts.
         if confirm_start is not None:
             confirm_start()
+        # A new Turn cannot discover an uncertain attempt by key alone.
+        # Publish the durable journal locator before handing work to the host.
+        if bind_dispatch is not None:
+            bind_dispatch()
         from ...usage_goal import observe_goal_execution
 
         rejected_launch = None
@@ -1095,6 +1102,7 @@ def _host_result_stage(
     return normalized, completed_phases, None
 
 
+@turn_stage("validation")
 def _task_validation_stage(
     plan: Mapping[str, Any],
     result: Mapping[str, Any],
@@ -1232,6 +1240,7 @@ def _ensure_turn_settlement_plan(
     return lineage
 
 
+@turn_stage("settlement")
 def _typed_settlement_stage(
     plan: Mapping[str, Any],
     result: dict[str, Any],
@@ -1641,6 +1650,7 @@ def run_loopx_turn_once(
     defer_progress_settlement: Callable[[], bool] | None = None,
     admit_start: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
     confirm_start: Callable[[], None] | None = None,
+    bind_dispatch: Callable[[], None] | None = None,
     goal_admission: FirstPartyHostGoalAdmission | None = None,
     host_launch_guard: Callable[[], AbstractContextManager[None]] | None = None,
     epoch_prefetch: Mapping[str, Any] | None = None,
@@ -1906,6 +1916,7 @@ def run_loopx_turn_once(
             persist_journal=persist_journal,
             effects=effects,
             confirm_start=confirm_start if reserved_start else None,
+            bind_dispatch=bind_dispatch,
             host_launch_guard=host_launch_guard,
             capture_dispatch=checkpoint_dispatch if host_recovery is not None and (argv is not None or host_runner is not None) else None,
             finalize_request=_host_request_finalizer(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from functools import partial
 from pathlib import Path
 from typing import cast
 
@@ -519,7 +520,9 @@ def build_live_quota_should_run_decision(
         observed_automation_id=observed_automation_id,
         goal_ref=goal_ref, registered_goal=registered_goal,
         hook_dispatch=hook_dispatch,
-        apply_recovery_fn=apply_unsettled_host_turn_recovery_if_required,
+        apply_recovery_fn=partial(
+            apply_unsettled_host_turn_recovery_if_required, execution_turn_instance_id=execution_turn_instance_id,
+        ),
         attach_settlement_fn=attach_settlement_progress,
         apply_wait_recovery_fn=apply_receipt_bound_wait_recovery,
         build_scheduler_hint_fn=build_scheduler_hint,

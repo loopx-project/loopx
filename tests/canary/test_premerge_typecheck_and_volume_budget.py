@@ -136,3 +136,51 @@ def test_volume_budget_classifies_fast_slow_lanes_and_holds_pure_additive_bloat(
         hold.get("kind") == "architecture_volume_budget"
         for hold in bloat_gate["classification"]["manual_holds"]
     )
+
+
+def test_delegation_assigns_benchmark_review_only_on_a_clean_validated_head(tmp_path: Path) -> None:
+    import pytest
+
+    from loopx.canary.premerge import apply_change_quality_verification
+
+    repo = _init_git_repo(tmp_path)
+    # The miniature checkout supplies its own executable catalog checks.
+    for script in ("control_plane/control-plane-maintainability-ratchet-smoke.py",
+                   "semantic-vocabulary-drift-smoke.py", "benchmark-run-permission-policy-smoke.py"):
+        smoke = repo / "examples" / script
+        smoke.parent.mkdir(parents=True, exist_ok=True)
+        smoke.write_text("from pathlib import Path\nassert Path('benchmark/input.txt').read_text() == 'valid'\n")
+        _git(repo, "add", str(smoke))
+    _git(repo, "commit", "-m", "fixture checks")
+    _git(repo, "branch", "-f", "base", "HEAD")
+    path = "benchmark/input.txt"
+    (repo / path).parent.mkdir()
+    (repo / path).write_text("valid")
+    _git(repo, "add", path)
+    _git(repo, "commit", "-m", "change")
+    head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+    def check(auth="yes", *, execute=True, paths=None):
+        return build_premerge_validation_gate(
+            repo_root=repo, changed_files=paths or [path], base_ref="base", execute=execute,
+            self_merge_delegation=auth, tier="quick",
+        )
+
+    for other in (check("no"), check("unknown"), check(execute=False)):
+        assert other["gate"]["status"] == "manual_review_required"
+        assert "self_review_head" not in other["gate"]
+    payload = check()
+    gate = payload["gate"]
+    assert gate["status"] == "self_review_required" and gate["self_review_head"] == head
+    assert gate["automated_checks_passed"] and gate["manual_hold_count"] == 1
+    assert not gate["merge_gate_passed"] and not gate["self_merge_allowed"]
+    apply_change_quality_verification(payload, {"ok": False, "enforcement_applied": True})
+    assert "self_review_head" not in gate and not gate["automated_checks_passed"]
+    with pytest.raises(ValueError, match="complete committed diff"):
+        check(paths=["README.md"])
+    (repo / path).write_text("invalid")
+    with pytest.raises(ValueError, match="clean checkout"):
+        check()
+    _git(repo, "commit", "-am", "broken")
+    failed = check()["gate"]
+    assert failed["status"] == "failed" and "self_review_head" not in failed

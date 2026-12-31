@@ -83,13 +83,9 @@ def _attempt_reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
         # A later repair can commit the original journal without changing this immutable reply.
         if result.get("ok") is False and result.get("resume_turn_key") and result.get("journal_observation"):
             return ref
-        if result.get("result_kind") == "replan_required" and result.get("status") == "committed":
-            # A review of parked work is not an external change to that work.
-            if "held_frontier_bypass" in request or "idle_delegation" in request:
-                return ref
-            completed = parse_timestamp(turn.get("completed_at")) or started
-            return {**ref, "stop_superseder": completed}
-        return {}
+        # A review can justify a task-specific recheck. It is never owner
+        # input that releases every unchanged task in the conversation.
+        return ref if result.get("result_kind") == "replan_required" and result.get("status") == "committed" else {}
     if not client.startswith("managed.advancement."):
         return {}
     if isinstance(choices, dict):

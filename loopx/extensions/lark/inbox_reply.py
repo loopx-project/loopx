@@ -1244,6 +1244,9 @@ def verify_lark_inbox_reply(
         return _prepare_inbox_reply(
             config=config, message_id=message_id, text=text, content_format=content_format,
             reply_placement=reply_placement, delivery_id=delivery_id,
+            # A recorded part may exceed the compact notice limit. Rebuild
+            # its full intent for receipt comparison, as the part sender did.
+            short_message_limit=None,
             attachment_keys=attachment_keys, image_keys=image_keys,
         )
 

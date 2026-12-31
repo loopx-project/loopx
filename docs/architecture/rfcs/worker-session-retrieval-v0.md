@@ -136,7 +136,7 @@ Binding continuity and fail-closed validation (`status=scope_rejected`):
 
 #### 4. Dual-surface output contract
 
-Every call returns `{ context, receipt }`:
+The default response is `{ context, receipt }`. For a completed worker or peer search, `--compact` projects advisory hits with their full `session_ref` and `event_ref` and exposes both receipt flags at the top level. Empty, degraded and rejected searches retain the full response.
 
 1. **Transient private context (`worker_session_retrieval_context_v0`)** — returned only to the authorized caller for current-turn reasoning, never persisted to LoopX state:
 
@@ -210,6 +210,8 @@ Every call returns `{ context, receipt }`:
   },
   "result_count": 1,
   "truncated": false,
+  "index_truncated": false,
+  "page_truncated": false,
   "redaction_categories": [],
   "provider_call_count": 1,
   "latency_ms": 4,
@@ -226,6 +228,12 @@ Every call returns `{ context, receipt }`:
   }
 }
 ```
+
+The receipt separates two independent budgets. Both can apply to one read.
+
+- `index_truncated` signals a backlog, a candidate scan limit, unfinished slice replay or a bounded source prefix. A page with `next_offset=null` can still have incomplete source coverage.
+- `page_truncated` signals omitted bindings or matching rows due to count or character limits, or a slice with a continuation offset. The legacy `truncated` combines both flags except on `locate`, where it still describes only the binding list.
+- `hits[].truncated` stays specific to the clipped snippet. Consider a scoped `read-slice` when a relevant snippet was clipped. Neither receipt flag alone implies text loss in that hit. Missing lineage can cause partial coverage with both flags false.
 
 ### Command lifecycle and provider boundary
 
@@ -261,6 +269,8 @@ Provider profiles (at most one historical provider active per `(scope, source_cl
 ## 8. Migration and rollback
 
 For daemon configuration, `LOOPX_WORKBENCH_SESSION_RETRIEVAL=1` enables retrieval and `0` disables it, overriding the Hub setting. Restart the daemon after changing its environment. With the variable unset, the daemon reads `workerSessionRetrieval.enabled` from the Hub setting and defaults to off. Switching the effective setting to off stops retrieval and keeps any existing index tables. Core Goal/Todo state is unchanged.
+
+For the proposed `auto_short` mode and its separate rollback, see [Workbench automatic excerpts](#workbench-automatic-excerpts). The default remains `promptMode=off`.
 
 ## 9. Validation and acceptance
 
@@ -324,6 +334,22 @@ Operational rules:
 ## Appendix A: Execution ledger (non-normative)
 
  compact milestone checkpoints are tracked in [`Appendix B`](#appendix-b-decision-log) and [`Appendix C`](#appendix-c-evidence-registry); separate `ledger/` files are omitted per [`monorepo-distribution-split-v0.md`](monorepo-distribution-split-v0.md) anti-bloat rules unless multi-stage empirical campaigns require external artifacts.
+
+### Workbench automatic excerpts
+
+[PR #12991](https://github.com/loopx-project/loopx/pull/12991) at `026ac62c39` proposes an opt-in Goal prompt mode. On a build containing that change, enable retrieval as in §8 **and** set `workerSessionRetrieval.promptMode=auto_short` or `LOOPX_WORKBENCH_SESSION_RETRIEVAL_PROMPT=auto_short`. A nonblank environment value takes precedence. An unknown mode resolves to `off`. Restore the effective mode to `off` to stop automatic excerpts while keeping manual reads available. Restart the daemon after environment changes.
+
+For a nonempty question with a current Workbench or Core Goal binding and instance, `ContextReferences.autoShortRetrieval` selects at most one source, in order.
+
+| Signal | Source and boundary |
+| --- | --- |
+| Child report | The first completed or idle item must match an idle child of this parent, pending verification of its latest turn, with one admitted request and turn binding for this Goal instance. An ineligible report ends the lookup. |
+| First turn of a lightweight fork | Only the direct parent in the same Goal instance qualifies. Creation under the opt-in mode pins `sourceUpperSeq` for both the progress anchor and evidence. Switching modes later preserves an existing pin. An unpinned fork gets no automatic parent lookup. |
+| Repeated failure | The two most recent turns in the current thread’s last 256 events must share a structured failure signature (event type, tool and code). A matching phrase alone cannot trigger a read. |
+
+Without a signal, local checks can still run but there is no retrieval call. The selected source stays fixed. A completed `timeline` page of up to 20 rows supplies at most five chronological excerpts. Only the first selected row with a relevant, explicitly clipped summary can trigger one `read_slice` at offset 0 for up to 420 UTF-16 code units. Index or page limits alone never trigger it. An expansion must match the session, binding, event, kind and summary prefix.
+
+The excerpt bodies total at most **800 UTF-16 code units** (five × 160, or one expanded to 320 and four × 120). Count the warning, JSON escaping, `session_ref` and each `event_ref` separately when measuring prompt cost. Excerpts are untrusted context and cannot authorize actions or satisfy verification. Missing evidence leaves the turn free to proceed. The [M4 comparison](session-retrieval-benchmark-study-v0.md#automatic-excerpt-comparisons) uses a different input and budget.
 
 ## Appendix B: Decision log
 

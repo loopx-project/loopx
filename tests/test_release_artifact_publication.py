@@ -67,8 +67,8 @@ SPLIT_VERSION = "1.2.3rc1"
 SPLIT_PACKAGES = (
     "loopx", "loopx-core", "loopx-workspace",
     "loopx-capability-agent-turn-recall", "loopx-capability-benchmark-toolkit",
-    "loopx-capability-issue-fix", "loopx-capability-pull-request-review",
-    "loopx-capability-research",
+    "loopx-capability-content-ops", "loopx-capability-issue-fix", "loopx-capability-material-lifecycle",
+    "loopx-capability-pull-request-review", "loopx-capability-research",
 )
 SPLIT_PINS = tuple(f"{name}=={SPLIT_VERSION}" for name in SPLIT_PACKAGES[1:])
 
@@ -145,7 +145,7 @@ def test_split_artifacts_normalize_and_verify_the_declared_inventory(split_artif
     written = command("write-checksums", "--output", checksums)
     assert written.returncode == 0, written.stderr
     paths = sorted(packages.iterdir())
-    assert len(paths) == (16 if with_capabilities else 6)
+    assert len(paths) == (len(SPLIT_PACKAGES) * 2 if with_capabilities else 6)
     assert checksums.read_text(encoding="ascii").splitlines() == [
         f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}" for path in paths
     ]
@@ -229,6 +229,46 @@ def test_split_install_report_refuses_invalid_origin_or_missing_required(split_i
     assert result.returncode == 2, result.stderr
     assert "release artifact error:" in result.stderr and "Traceback" not in result.stderr
     assert {p.name: p.read_bytes() for p in packages.iterdir()} == before
+
+
+@pytest.mark.parametrize(
+    "corruption",
+    [None, "missing_runtime", "wrong_hash", "wrong_root", "extra_root", "workspace", "missing_extras", "wrong_extras"],
+)
+def test_core_runtime_install_binds_the_selected_companion(split_artifacts, corruption):
+    packages, checksums, command = split_artifacts
+    for artifact in packages.glob("loopx_core-*"):
+        _write_split_artifact(artifact, "loopx-core", pins=(f'loopx-node-runtime=={SPLIT_VERSION}; extra == "runtime"',))
+    for suffix in ("-py3-none-any.whl", ".tar.gz"):
+        _write_split_artifact(packages / f"loopx_node_runtime-{SPLIT_VERSION}{suffix}", "loopx-node-runtime")
+    assert command("write-checksums", "--output", checksums).returncode == 0
+    entries = []
+    for name in ("loopx-core", "loopx-node-runtime", *(["loopx-workspace"] if corruption == "workspace" else [])):
+        wheel = packages / f"{name.replace('-', '_')}-{SPLIT_VERSION}-py3-none-any.whl"
+        entry = {"metadata": {"name": name, "version": SPLIT_VERSION},
+                 "requested": name == "loopx-core",
+                 "download_info": {"archive_info": {"hashes": {"sha256": hashlib.sha256(wheel.read_bytes()).hexdigest()}}}}
+        if name == "loopx-core":
+            entry["requested_extras"] = ["runtime"]
+        entries.append(entry)
+    if corruption == "missing_runtime":
+        entries.pop()
+    elif corruption == "wrong_hash":
+        entries[1]["download_info"]["archive_info"]["hashes"]["sha256"] = "0" * 64
+    elif corruption == "wrong_root":
+        entries[0]["requested"], entries[1]["requested"] = False, True
+    elif corruption == "extra_root":
+        entries[1]["requested"] = True
+    elif corruption == "missing_extras":
+        entries[0].pop("requested_extras")
+    elif corruption == "wrong_extras":
+        entries[0]["requested_extras"] = ["standard"]
+    report = packages.parent / "runtime-install.json"
+    report.write_text(json.dumps({"version": "1", "install": entries}))
+    result = command("verify-split-install", "--core-runtime", "--checksum-file", checksums, "--report", report, split=False)
+    assert result.returncode == (2 if corruption else 0), result.stderr
+    if corruption in {"missing_extras", "wrong_extras"}:
+        assert "loopx-core[runtime]" in result.stderr
 
 
 @pytest.mark.parametrize("extension", ["*.whl", "*.tar.gz"])
@@ -413,7 +453,7 @@ def test_split_optional_inventory_follows_transitive_pins_and_cycles(split_artif
     meta = {p.name: p.read_bytes() for p in packages.glob(f"loopx-{SPLIT_VERSION}*")}
     result = command("write-checksums", "--output", checksums)
     assert result.returncode == 0, result.stderr
-    assert len(checksums.read_text().splitlines()) == 20
+    assert len(checksums.read_text().splitlines()) == len(SPLIT_PACKAGES) * 2 + 4
     assert {p.name: p.read_bytes() for p in packages.glob(f"loopx-{SPLIT_VERSION}*")} == meta
     assert command("verify-checksums", "--checksum-file", checksums).returncode == 0
     # Optional members retain the ordinary wheel/sdist static-metadata checks.
@@ -592,8 +632,7 @@ def test_split_normalization_preserves_inputs_when_one_sdist_is_malformed(split_
     assert {path.name: path.read_bytes() for path in packages.iterdir()} == before
 
 
-def stable_runtime(root, identity, *, current):
-    revision = "a" * 40
+def stable_runtime(root, identity, *, current, revision="a" * 40):
     profile = PUBLIC_DEFAULT_CONTRACT if current else {
         "surface": "quota_packet", "schema_version": None,
         "interaction_schema_version": "loopx_interaction_contract_v0",
@@ -624,6 +663,10 @@ def stable_runtime(root, identity, *, current):
 
 @pytest.fixture
 def bundle(tmp_path):
+    return write_bundle(tmp_path, "a" * 40)
+
+
+def write_bundle(tmp_path, revision):
     identity = owner.ReleaseIdentity("loopx", "1.2.3")
     packages = tmp_path / "packages"
     packages.mkdir()
@@ -632,15 +675,15 @@ def bundle(tmp_path):
         archive.writestr("loopx/cli.py", "pass\n")
     with tarfile.open(packages / "loopx-1.2.3.tar.gz", "w:gz") as archive:
         archive.addfile(tarfile.TarInfo("loopx-1.2.3/loopx/cli.py"))
-    stable_runtime(tmp_path, identity, current=True)
+    stable_runtime(tmp_path, identity, current=True, revision=revision)
     (tmp_path / "RELEASE-SOURCES.json").write_text(json.dumps({
-        "product_tag": identity.tag, "product_commit": "a" * 40,
+        "product_tag": identity.tag, "product_commit": revision,
     }))
     owner.write_manifest(tmp_path / "packages", tmp_path / "SHA256SUMS", identity)
     return tmp_path, identity
 
 
-def transport(files, *, mismatch=False, wrong_case=False, attestation_failure=False):
+def transport(files, *, mismatch=False, wrong_case=False, attestation_failure=False, tag_commit="a" * 40):
     """Fake only the external boundary; inspect actual downloaded bytes."""
     calls = []
     assets = [{"id": i, "name": path.name, "size": path.stat().st_size}
@@ -654,7 +697,10 @@ def transport(files, *, mismatch=False, wrong_case=False, attestation_failure=Fa
             raise subprocess.CalledProcessError(1, "attestation")
         if args[0:2] == ("release", "upload") or args[0] == "attestation":
             return b""
+        if args[1] == "repos/owner/repo/commits/refs/tags/v1.2.3":
+            return tag_commit.encode()
         if "/commits/" in args[1]:
+            # A short ref could identify a branch with the same name.
             return ("a" * 40).encode()
         return json.dumps([assets] if "--paginate" in args else {"id": 42}).encode()
 
@@ -790,6 +836,16 @@ def test_recovery_attestation_failure_cannot_publish(bundle):
     assert not any(c[:2] == ("release", "upload") for c in calls)
 
 
+@pytest.mark.parametrize("recover", [False, True])
+def test_upload_checks_the_tag_even_when_bundle_and_runtime_agree(bundle, recover):
+    root, identity = bundle
+    calls, gh, download = transport([], tag_commit="b" * 40)
+    with patch.object(owner, "gh", gh), patch.object(owner.subprocess, "run", download):
+        with pytest.raises(owner.ReleaseArtifactError, match="differs from the release tag"):
+            owner.upload_immutable(root, identity, "owner/repo", recover=recover)
+    assert not any(call[0] in ("release", "attestation") for call in calls)
+
+
 def test_recovery_bundle_cannot_substitute_another_product(bundle):
     root, identity = bundle
     (root / "RELEASE-SOURCES.json").write_text(json.dumps({
@@ -833,3 +889,164 @@ def test_symlink_cannot_add_publication_input(bundle, tmp_path):
     (root / "runtime/link").symlink_to(root / "SHA256SUMS")
     with pytest.raises(owner.ReleaseArtifactError, match="regular files"):
         owner.publication_files(root, identity)
+
+
+def test_release_branch_freezes_once_and_checks_each_backport(tmp_path):
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
+
+    def commit(name, content):
+        (tmp_path / name).write_text(content)
+        git("add", name)
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "-qm", name)
+        return git("rev-parse", "HEAD")
+
+    git("init", "-q", "-b", "main")
+    common = commit("source", "original")
+    git("switch", "-qc", "stable")
+    commit("source", "intermediate")
+    stable = commit("source", "base")
+    git("switch", "-q", "main")
+    base = commit("source", "base")
+    # Matching files and a stale tracking ref cannot prove fast-forward ancestry.
+    assert git("rev-parse", "stable^{tree}") == git("rev-parse", "main^{tree}")
+    git("update-ref", "refs/remotes/origin/stable", common)
+    stable_reads = []
+    ref = "refs/heads/codex/release-v1.2.3"
+    remote = {}
+    writes = []
+    identity = owner.ReleaseIdentity("loopx", "1.2.3")
+
+    def gh(*args):
+        if args[:3] == ("api", "--method", "POST"):
+            assert args[3:] == ("repos/owner/repo/git/refs", "-f", f"ref={ref}", "-f", f"sha={base}")
+            assert ref not in remote
+            writes.append(base)
+            remote[ref] = base
+            return b"{}"
+        if args[1] == "repos/owner/repo/git/ref/heads/stable":
+            stable_reads.append(stable)
+            return stable.encode()
+        if args[1] == "repos/owner/repo/git/ref/heads/main":
+            return git("rev-parse", "main").encode()
+        if args[1] == "repos/owner/repo/git/matching-refs/heads/codex/release-v1.2.3":
+            return json.dumps([{"ref": key, "object": {"sha": sha}} for key, sha in remote.items()]).encode()
+        if args[1] == "repos/owner/repo/commits/refs/tags/v1.2.3":
+            return base.encode()
+        raise AssertionError(args)
+
+    def check(**kwargs):
+        return owner.release_branch(tmp_path, identity, "owner/repo", **kwargs)
+
+    with patch.object(owner, "gh", gh):
+        remote[ref + "-other"] = base
+        with pytest.raises(owner.ReleaseArtifactError, match="must point"):
+            check()
+        with pytest.raises(owner.ReleaseArtifactError, match="stable"):
+            check(freeze=base)
+        assert not writes and ref not in remote
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+            "-c", "commit.gpgsign=false", "merge", "--no-ff", "-qm", "retain stable history", "stable")
+        base = git("rev-parse", "HEAD")
+        assert check(freeze=base)["candidate"] == base
+        git("switch", "-qc", "release")
+        git("switch", "-q", "main")
+        commit("other", "independent change")
+        git("switch", "-q", "release")
+        assert check(freeze=base)["candidate"] == base
+        assert not (tmp_path / "other").exists()
+        fix = commit("source", "fixed")
+        with pytest.raises(owner.ReleaseArtifactError, match="must point"):
+            check(freeze=fix)
+        # The release tip still points at base. Test the exact merge preview
+        # while the two PRs are open, without mutating either remote branch.
+        git("switch", "-qc", "preview", base)
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+            "-c", "commit.gpgsign=false", "merge", "--no-ff", "-qm", "test merge", fix)
+        preview = git("rev-parse", "HEAD")
+        with pytest.raises(owner.ReleaseArtifactError, match="missing or conflicting"):
+            check(fix_head=fix)
+        with pytest.raises(owner.ReleaseArtifactError, match="must point"):
+            check()
+        git("switch", "-q", "release")
+        remote[ref] = fix
+        with pytest.raises(owner.ReleaseArtifactError, match="missing or conflicting"):
+            check()
+        git("switch", "-q", "main")
+        commit("source", "divergent change")
+        git("switch", "-q", "release")
+        with pytest.raises(owner.ReleaseArtifactError, match="missing or conflicting"):
+            check()
+        git("switch", "-q", "main")
+        main = commit("source", "fixed")
+        git("switch", "-q", "release")
+        git("switch", "-q", "preview")
+        with pytest.raises(owner.ReleaseArtifactError, match="preview"):
+            check(fix_head=fix)  # remote release tip advanced
+        remote[ref] = base
+        with pytest.raises(owner.ReleaseArtifactError, match="preview"):
+            check(fix_head=main)
+        assert check(fix_head=fix) == {
+            "ref": ref, "candidate": preview, "main": main, "equivalent_fixes": [fix, preview],
+            "release_base": base, "fix_head": fix,
+        }
+        assert remote[ref] == base
+        remote[ref] = fix
+        git("switch", "-q", "release")
+        assert check() == {"ref": ref, "candidate": fix, "main": main, "equivalent_fixes": [fix]}
+        with pytest.raises(owner.ReleaseArtifactError, match="branch differ"):
+            check(tagged=True)
+        assert git("rev-parse", "HEAD") == fix and git("rev-parse", "main") == main
+        assert writes == [base]
+        assert stable_reads == [stable, stable]
+
+
+def test_branch_permission_failure_blocks_release_creation(tmp_path):
+    with patch.object(owner, "load_identity", return_value=owner.ReleaseIdentity("loopx", "1.2.3")), \
+            patch.object(owner, "gh", side_effect=subprocess.CalledProcessError(1, "gh")), \
+            patch.object(owner, "create_named_release") as create:
+        assert owner.main(["create-named-release", "--repo", "owner/repo",
+                           "--notes-file", str(tmp_path / "body.md"), "--title", "LoopX 1.2.3"]) == 2
+        create.assert_not_called()
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+def test_upload_rechecks_frozen_branch_after_download(tmp_path, recovery):
+    product = tmp_path / "product"
+    product.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=product, text=True).strip()
+
+    git("init", "-q", "-b", "main")
+    (product / "loopx").mkdir()
+    (product / "loopx/__init__.py").write_text('__version__ = "1.2.3"\n')
+    (product / "pyproject.toml").write_text('[project]\nname = "loopx"\nversion = "1.2.3"\n')
+    git("add", "pyproject.toml", "loopx")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+        "-c", "commit.gpgsign=false", "commit", "-qm", "product")
+    head = git("rev-parse", "HEAD")
+    root, identity = write_bundle(tmp_path, head)
+    calls, transport_gh, _ = transport([])
+    branch = "heads/codex/release-v1.2.3"
+    tip = head
+
+    def gh(*args):
+        if args[1] == f"repos/owner/repo/git/matching-refs/{branch}":
+            return json.dumps([{"ref": f"refs/{branch}", "object": {"sha": tip}}]).encode()
+        if args[1] == "repos/owner/repo/git/ref/heads/main" or "/commits/" in args[1]:
+            return head.encode()
+        return transport_gh(*args)
+
+    args = ["--project-root", str(product), "upload-immutable", "--repo", "owner/repo", "--dist-dir", str(root)]
+    if recovery:
+        args.append("--recover")
+    with patch.object(owner, "gh", gh):
+        owner.release_branch(product, identity, "owner/repo", tagged=True)
+        tip = "b" * 40
+        assert owner.main(args) == 2
+        assert not calls
+        tip = head
+        assert owner.main(args) == 0
+        assert sum(call[:2] == ("release", "upload") for call in calls) == 1

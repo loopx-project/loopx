@@ -19,8 +19,8 @@ from test_original_task_entry import (
 @pytest.mark.parametrize("mode", [
     "bound-contract", "legacy-contract", "persistent-contract",
     "delayed", "delayed-choice", "delayed-auth", "delayed-auth-choice", "observed-quota", "repeated-quota",
-    "selected-quota", "selected-contract", "selected-timeout", "rejected-retry", "retry-contract",
-    "single", "repaired", "alternate", "ambiguous", "stale", "retained", "independent", "new-wait", "manual", "resume-choice", "resume-one",
+    "selected-quota", "reserved-quota", "reserved-contract", "selected-contract", "selected-timeout", "rejected-retry", "retry-contract",
+    "single", "repaired", "alternate", "peer-log", "ambiguous", "stale", "selection-race", "retained", "independent", "new-wait", "manual", "resume-choice", "resume-one",
     "choose-after-wait", "choose-after-limit", "recovered-limit", "choose-after-gate", "all-waits", "single-after-wait", "single-after-gate",
     "selection-gap", "selection-gap-intervening", "legacy-choice-gate", "resume-changed", "resume-reselected", "resume-agent",
 ])
@@ -33,6 +33,8 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     configure, *_ = environment
     configure(storage_provider)
     actions, request, controller, _capture, project, runtime = cart_host
+    reserved = mode.startswith("reserved-")
+    mode = mode.replace("reserved-", "selected-")
     agent_chosen = mode == "resume-agent"
     if agent_chosen:
         mode = "resume-choice"
@@ -78,6 +80,17 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         registry_path=controller.registry_path, runtime_root=runtime,
     )
     assert code == 0 and approved["ok"], approved
+
+    def cadence(*args):
+        code, result = run_json_cli_inprocess(
+            "automation-cadence", "--goal-id", "cart-repair", "--agent-id", "codex", *args,
+            registry_path=controller.registry_path, runtime_root=runtime,
+        )
+        assert code == 0 and result["ok"], result
+        return result
+
+    if reserved:
+        cadence("--min-interval-minutes", "120", "--expected-revision", "0", "--owner-reference", "owner", "--execute")
 
     todo_id = ids["todo_ids"][0]
     cart_path = project / "cart.py"
@@ -263,6 +276,39 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
 
     monkeypatch.setattr(CodexAppServerAdapter, "start_native_task_turn", answer)
 
+    if mode == "peer-log":
+        from loopx.control_plane import effect_runtime
+        from loopx.rollout_event_log import append_rollout_event, build_rollout_event, rollout_event_log_path
+
+        send = effect_runtime.effect_runtime_request
+        observations = []
+
+        def race(method, params, **kwargs):
+            if method == "todo.quota_planning.project" and dispatches and dispatches[-1][1] == "readOnly":
+                # Every guarded read after selection races a real, unrelated append.
+                # Retrying the whole read cannot reach the writable dispatch.
+                observations.append(len(dispatches))
+                append_rollout_event(rollout_event_log_path(runtime, "cart-repair"), build_rollout_event(
+                    goal_id="cart-repair", agent_id="peer", event_kind="evidence_log_read",
+                    status="completed", summary=f"Independent observation {len(observations)}.",
+                ))
+            return send(method, params, **kwargs)
+
+        monkeypatch.setattr(effect_runtime, "effect_runtime_request", race)
+
+    if mode == "selection-race":
+        from loopx.cli_commands import turn_action_selection
+        from loopx.control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
+
+        original_read = turn_action_selection.resolve_turn_read
+
+        def lose_snapshot(read_owner):
+            if len(dispatches) == 1:
+                raise StaleCanonicalQuotaSourceError("Concurrent update after selection")
+            return original_read(read_owner)
+
+        monkeypatch.setattr(turn_action_selection, "resolve_turn_read", lose_snapshot)
+
     if mode == "manual":
         status, accepted = request(f"/api/chat/sessions/{sid}/native-turn", {"agent_id": "codex", "operation_id": "manual"})
         assert status == 202
@@ -395,6 +441,24 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     expected_bound = todo_id if single else None
     assert first["loopx_request"]["todo_id"] == expected_bound
     first_done = controller.wait_for_turn(session_id=sid, turn_id=first["turn_id"], timeout_sec=20)
+    if mode == "selection-race":
+        failed = first_done["response"]["native_loopx"]
+        assert failed["error_code"] == "quota_canonical_source_changed"
+        assert "重选" in first_done["response"]["message"]
+        assert failed["agent_selection"]["todo_id"] == choices[0]
+        assert failed["effects"] == dict(host_invoked=True, state_written=False,
+                                         quota_spent=False, scheduler_acknowledged=False)
+        assert not list((runtime / "goals/cart-repair/turns").glob("*.json"))
+        monkeypatch.setattr(turn_action_selection, "resolve_turn_read", original_read)
+        retry, = pump_managed_session_monitors(controller)
+        assert retry["client_turn_id"] == first["client_turn_id"] + ".precommit-retry"
+        assert retry["loopx_request"]["advancement_choices"] == first["loopx_request"]["advancement_choices"]
+        done = controller.wait_for_turn(session_id=sid, turn_id=retry["turn_id"], timeout_sec=20)
+        result = done["response"]["native_loopx"]
+        assert result["receipt"]["lineage"]["todo_id"] == choices[1] != choices[0]
+        assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
+        assert [scope for _, scope in dispatches] == ["readOnly", "readOnly", "workspaceWrite"]
+        return
     if mode == "independent":
         # A retained third attempt must leave space for the fourth sibling.
         assert set(offers[0]) == set(ids["todo_ids"]) - {retained_id}, offers
@@ -471,6 +535,14 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
             assert failed["effects"]["state_written"] is True
         else:
             complete_sibling(ids["todo_ids"][0], selected)
+        if reserved:
+            assert failed["admission"]["reserved"] and failed["effects"]["state_written"] is True
+            held = cadence()
+            assert held["eligibility"]["eligible_now"] is False
+            controller._steward_monitor_next_check.clear()
+            assert not pump_managed_session_monitors(controller)
+            cadence("--min-interval-minutes", "0", "--expected-revision", str(held["configuration_revision"]),
+                    "--owner-reference", "owner", "--approve-reduction", "--execute")
         quota = mode in ("observed-quota", "repeated-quota", "selected-quota")
         delay = 7_200_000 if quota else 60_000
         due = int(datetime.fromisoformat(first_done["completed_at"]).timestamp() * 1000) + delay
@@ -858,7 +930,7 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         return
     assert first_done["status"] == "completed", first_done.get("error")
     first_native = first_done["response"]["native_loopx"]
-    assert first_native["status"] == "committed", first_native
+    assert first_native.get("status") == "committed", first_native
     assert first_native["result_kind"] == "validated_progress", first_native
     assert first_native["effects"]["quota_spent"] is True
 
@@ -883,6 +955,8 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     assert dispatches[0][0] and len({thread for thread, _ in dispatches}) == 1
     expected = ["workspaceWrite"] if mode == "single" else ["readOnly", "workspaceWrite"]
     assert [scope for _, scope in dispatches] == expected * 2
+    if mode == "peer-log":
+        assert set(observations) == {1, 3}
 
 
 def _check_selection_gap_evidence(controller, failed, direct, monkeypatch):

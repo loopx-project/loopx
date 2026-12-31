@@ -985,7 +985,7 @@ def test_turn_plan_rejects_contradictory_scheduler_owner() -> None:
 
 
 def test_controller_replan_cannot_replace_an_original_todo_receipt(tmp_path: Path) -> None:
-    from loopx.cli_commands.turn_decision import _attach_original_replan_settlement
+    from loopx.cli_commands.turn_decision import _TurnSettlement
 
     decision = {
         "should_run": True, "effective_action": "autonomous_replan_required",
@@ -996,11 +996,11 @@ def test_controller_replan_cannot_replace_an_original_todo_receipt(tmp_path: Pat
         },
     }
     with pytest.raises(ValueError, match="does not match the original replan receipt"):
-        _attach_original_replan_settlement(
-            decision, registry_path=tmp_path / "registry.json", runtime_root=tmp_path,
-            goal_id="fixture-goal", agent_id="fixture-agent", turn_instance_id="original-turn",
-            receipt_bound_todo_id="todo_original", goal_ref=None,
-        )
+        _TurnSettlement(
+            registry_path=tmp_path / "registry.json", runtime_root=tmp_path, goal_id="fixture-goal",
+            agent_id="fixture-agent", turn_instance_id="original-turn", goal_ref=None,
+            request_subject=None, receipt_todo="todo_original", receipt_replan=None,
+        ).attach(decision)
     assert decision["selected_todo"] == {"todo_id": "todo_new_candidate"}
     assert decision["interaction_contract"]["cli_channel"] == {}
 
@@ -2299,8 +2299,10 @@ raise SystemExit(0 if artifact.read_text(encoding="utf-8") == "validated" else 7
     ]
 
 
-@pytest.mark.parametrize("provider", ["sqlite"])
-@pytest.mark.parametrize("fault", ["attempt_after"])
+@pytest.mark.parametrize(("provider", "fault"), [
+    ("sqlite", "attempt_after"), ("file", "bind_busy"), ("sqlite", "bind_busy"),
+    ("file", "initial_after"), ("sqlite", "initial_after"),
+])
 def test_managed_start_interruption_preserves_reservation_and_attempt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, fault: str,
 ) -> None:
@@ -2331,6 +2333,12 @@ def test_managed_start_interruption_preserves_reservation_and_attempt(
             "--host-adapter-request-schema", "loopx_turn_host_request_v1",
             "--host-adapter-command-json", json.dumps([sys.executable, "-c", host_script]),
             "--no-global-sync", "--execute"]
+    if fault == "initial_after":
+        args.extend(["--automation-id", "hourly"])
+        effect_runtime_result("quota.automation_cadence.manage", {
+            **scope, "automation_id": "hourly", "operation": "configure", "min_interval_minutes": 60,
+            "expected_revision": 1, "owner_reference": "fixture-owner", "execute": True,
+        })
     persist, make_cadence = executor._write_journal, turn_cadence.managed_cadence_start
     interrupted = False
     attempts, admissions, confirmations = [], [], []
@@ -2382,6 +2390,25 @@ def test_managed_start_interruption_preserves_reservation_and_attempt(
             code = cli_main([*invocation, *extra])
         return code, json.loads(output.getvalue())
 
+    if fault == "bind_busy":
+        from loopx.control_plane.quota import heartbeat_receipt
+        from loopx.rollout_event_log import rollout_event_log_path
+
+        lock = heartbeat_receipt.exclusive_cross_runtime_file_lock
+
+        @contextlib.contextmanager
+        def busy_once(path, **kwargs):
+            nonlocal interrupted
+            with contextlib.ExitStack() as holder:
+                if not interrupted and kwargs.get("operation") == "bind_heartbeat_settlement_receipt":
+                    interrupted = True
+                    holder.enter_context(lock(path, operation="competing_writer"))
+                    kwargs["timeout_seconds"] = 0
+                with lock(path, **kwargs) as held:
+                    yield held
+
+        monkeypatch.setattr(heartbeat_receipt, "exclusive_cross_runtime_file_lock", busy_once)
+
     code, failure = run()
     assert code == 1 and interrupted, failure
     assert not marker.exists()
@@ -2389,6 +2416,21 @@ def test_managed_start_interruption_preserves_reservation_and_attempt(
         **scope, "operation": "read",
     })
     next_eligible = first["next_eligible_at_ms"]
+    if fault == "bind_busy":
+        assert failure["error_code"] == "lock_acquire_timeout"
+        assert next_eligible is None and first["eligible_now"] is True
+        assert not list((runtime / "goals" / scope["goal_id"] / "turns").glob("*.json"))
+        # A scheduler retry may use a fresh instance. It still owes the first input.
+        args[args.index("--turn-instance-id") + 1] += ".precommit-retry"
+        code, retried = run()
+        assert code == 1 and marker.read_text() == "x", retried
+        assert _turn_journal(runtime)["host_attempt_count"] == 1
+        args[args.index("--turn-instance-id") + 1] = "different-turn"
+        _, denied = run()
+        assert denied["status"] == "interval_wait" and marker.read_text() == "x", denied
+        log = rollout_event_log_path(runtime, scope["goal_id"])
+        assert all(json.loads(line).get("run_id") != "different-turn" for line in log.read_bytes().splitlines())
+        return
     assert next_eligible is not None
     capture_path = runtime / "goals" / scope["goal_id"] / "turns" / "decisions" / (
         attempts[0]["turn_key"].removeprefix("sha256:") + ".json"
@@ -2402,6 +2444,24 @@ def test_managed_start_interruption_preserves_reservation_and_attempt(
     else:
         saved = _turn_journal(runtime)
         resume = ("--resume-turn-key", saved["turn_key"])
+    if fault == "initial_after":
+        # The interrupted Turn still holds its hourly slot, but a sibling
+        # has since taken the three-minute agent slot.
+        sibling = {**scope, "automation_id": "other", "request_id": "sibling"}
+        assert effect_runtime_result("quota.automation_cadence.admit", {
+            **sibling, "now_ms": next_eligible, "trigger_at_ms": next_eligible,
+        })["admitted"]
+        assert effect_runtime_result("quota.automation_cadence.confirm_start", sibling)["confirmed"]
+        due = next_eligible + 180_000
+        now_ns = (due - 1) * 1_000_000
+        code, denied = run(resume)
+        assert not marker.exists() and not confirmations
+        assert code == 1 and denied["status"] == "interval_wait", denied
+        assert denied["admission"]["next_eligible_at_ms"] == due
+        assert denied["effects"]["quota_spent"] is False
+        assert _turn_journal(runtime)["host_attempt_count"] == 0
+        now_ns = due * 1_000_000
+        next_eligible = due + 180_000
     code, resumed = run(resume)
     assert code == 1, resumed
     assert attempts[0]["attempt"] == 1
@@ -2430,9 +2490,8 @@ def test_managed_start_interruption_preserves_reservation_and_attempt(
         assert not marker.exists()
         assert len(confirmations) == (1 if fault == "confirm_after" else 0)
     else:
-        assert len(attempts) == 2, resumed
-        assert attempts[1]["turn_key"] == attempts[0]["turn_key"]
-        assert attempts[1]["attempt"] == 1
+        expected_attempts = 3 if fault == "initial_after" else 2
+        assert attempts == [attempts[0]] * expected_attempts, resumed
         assert admissions[-1]["resumed"] is True
         assert resumed["effects"]["host_invoked"] is True
         assert marker.read_text() == "x"

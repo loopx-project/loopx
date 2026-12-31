@@ -192,6 +192,7 @@ def build_change_quality_scope(
     *,
     repo_path: Path,
     base_ref: str = "origin/main",
+    committed_only: bool = False,
 ) -> dict[str, Any]:
     repo_root = resolve_git_root(repo_path)
     normalized_base_ref = str(base_ref or "origin/main").strip() or "origin/main"
@@ -219,6 +220,8 @@ def build_change_quality_scope(
     untracked = _name_only(
         repo_root, "ls-files", "--others", "--exclude-standard", "-z"
     )
+    if committed_only and (staged or unstaged or untracked):
+        raise ValueError("Self-review requires a clean checkout")
     changed_files = _dedupe([*committed, *staged, *unstaged, *untracked])
 
     digest = hashlib.sha256()

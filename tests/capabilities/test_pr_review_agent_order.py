@@ -13,6 +13,7 @@ from loopx.configure_goal import configure_goal
 from loopx.capabilities.configuration_inspection import project_goal_configuration
 from loopx.capabilities.pr_review_queue.goal_configuration import apply_change, resolve_configuration
 from loopx.capabilities.pr_review_queue.core import build_pull_request_review_queue_observation
+from loopx.capabilities.pr_review_queue.result_check import check_review_result
 from loopx.pr_review import build_pr_review_packet
 
 
@@ -380,3 +381,65 @@ def test_pr_review_packet_projects_goal_agent_profile_role_and_agy_thread_bindin
     )
     assert main([*common, "pr-review", "--fixture", str(fixture), "--goal-id", "maint", "--agent-id", "review-b"]) == 1
     assert "conflicts" in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_goal_lane_follows_handoff_across_pushes_before_limit(tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    registry = tmp_path / "registry.json"
+    registry.write_text(json.dumps({"common_runtime_root": str(tmp_path / "runtime"), "goals": [
+        {"id": "first", "repo": str(tmp_path), "coordination": {"registered_agents": ["a", "b"]}}]}))
+    common = ["--registry", str(registry), "--runtime-root", str(tmp_path / "runtime"), "--format", "json"]
+    configure = [*common, "configure-goal", "--goal-id", "first", "--execute"]
+    assert main([*configure, "--pr-review-agent-lane", "a=fast_lane", "--pr-review-agent-lane", "b=slow_lane"]) == 0
+    capsys.readouterr()
+    fixture = tmp_path / "prs.json"
+    rows = _queue()[:3]
+    rows[0]["comments"] = [{"author": {"login": "reviewer"}, "body": "Review-Escalation: gpt\nHead: " + "c" * 40}]
+    rows[1]["comments"] = [{"author": {"login": "stranger"}, "authorAssociation": "NONE",
+                           "body": "Review-Escalation: gpt"}]
+    rows[2]["changedFiles"] = 77
+
+    def scan(agent, *extra):
+        fixture.write_text(json.dumps({"repository": "owner/repo", "reviewer_login": "reviewer", "pull_requests": rows}))
+        assert main([*common, "pr-review", "--fixture", str(fixture), "--goal-id", "first",
+                     "--agent-id", agent, "--limit", "10", *extra]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    for head in ["a" * 40, "b" * 40]:
+        rows[0]["headRefOid"] = head
+        assert _sequence(scan("a", "--risk-lane", "all", "--limit", "1")) == [2]
+        assert _sequence(scan("a", "--state", "all")) == [2]
+        packet = scan("b", "--autonomous-observation")
+        assert _sequence(packet) == [1, 3]
+        assert packet["pull_requests"][0]["head_oid"] == head
+        assert packet["autonomous_review"]["candidate"]["number"] == 1
+        assert packet["autonomous_review"]["risk_lane"] == "slow_lane"
+        target = ("--target-exact-head", "1@" + head)
+        other = ("--target-exact-head", "2@" + rows[1]["headRefOid"])
+        for agent, own, foreign in (("a", 2, 1), ("b", 1, 2)):
+            mixed = scan(agent, *target, *other)
+            assert _sequence(mixed) == [own]
+            visible = {row["number"]: row for row in mixed["pull_requests"]}
+            assert visible[own]["review_plan"]
+            inspected = visible[foreign]
+            assert inspected["review_action_kind"] is inspected["review_plan"] is None
+            assert not inspected["evidence_commands"]
+            assert inspected["risk_lane"]["risk_lane"] in inspected["review_goal"]
+            with pytest.raises(ValueError, match="inventory-only exact head") as error:
+                check_review_result(mixed, {"target_exact_head": f"{foreign}@{inspected['head_oid']}"})
+            assert "fresh-audit" not in str(error.value)
+        assert not _sequence(scan("a", *target, "--state", "open"))
+    assert main([*common, "pr-review", "--fixture", str(fixture), "--goal-id", "first",
+                 "--agent-id", "a", *target, "--fresh-audit-exact-head", target[1]]) == 1
+    assert "outside the assigned review lane" in json.loads(capsys.readouterr().out)["error"]
+    rows[0]["state"] = "MERGED"
+    assert _sequence(scan("a", *target)) == [1]
+    assert 1 in [row["number"] for row in scan("a", "--state", "all")["pull_requests"]]
+    rows[0]["state"] = "OPEN"
+    assert main([*configure, "--pr-review-agent-lane", "unknown=slow_lane"]) == 1
+    capsys.readouterr()
+    assert _sequence(scan("a")) == [2]
+    assert main([*configure, "--clear-pr-review-agent-lanes"]) == 0
+    capsys.readouterr()
+    assert _sequence(scan("a")) == [1, 2, 3]
+    assert _sequence(scan("a", *target)) == [1]

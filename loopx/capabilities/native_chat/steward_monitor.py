@@ -400,6 +400,7 @@ class StewardMonitor:
         poll_turn_instance_id: str,
         *,
         allow_terminal_rearm: bool = False,
+        fresh_signal_hash: str | None = None,
     ) -> bool:
         return rearm_exhausted_followup_if_needed(
             self.controller,
@@ -411,6 +412,7 @@ class StewardMonitor:
             release_lease=self._release,
             run_command=native_command,
             allow_terminal_rearm=allow_terminal_rearm,
+            fresh_signal_hash=fresh_signal_hash,
         )
 
     def observe(
@@ -533,6 +535,16 @@ class StewardMonitor:
                 todo,
                 turn_instance_id,
                 allow_terminal_rearm=allow_terminal_rearm,
+                fresh_signal_hash=(
+                    str(observation["result_hash"])
+                    if observation.get("material_change") is True and result.get("material_change") is True
+                    and result.get("appended") is True and result.get("replayed") is False
+                    and result.get("transaction_repaired") is False and raw_recovery is None
+                    and result.get("todo_id") == todo["todo_id"] and result.get("agent_id") == agent_id
+                    and result.get("goal_id") == goal_id and isinstance(observation.get("scoped_repository_items"), list)
+                    and result.get("turn_instance_id") == turn_instance_id
+                    and observation.get("result_hash") != todo.get("result_hash") else None
+                ),
             )
         if successor_args or rearmed_followup:
             self._clear_next_check_hint(goal_id.removeprefix("steward-agent-"))

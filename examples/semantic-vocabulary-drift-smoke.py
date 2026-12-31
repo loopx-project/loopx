@@ -15,7 +15,6 @@ I/O and stale reviewed classifications fail premerge; moved sites need no export
 from __future__ import annotations
 
 import ast
-import json
 import re
 import sys
 from dataclasses import dataclass
@@ -61,6 +60,7 @@ from loopx.semantics.project_registry_io import (  # noqa: E402
     validate_project_registry_io_manifest,
 )
 from scripts.generate_semantic_bindings import build_artifacts  # noqa: E402
+from scripts.generate_semantic_inventory import load_semantic_registry  # noqa: E402
 from loopx.canary.maintainability_ratchet import evaluate_maintainability_findings  # noqa: E402
 
 REGISTRY_PATH = REPO_ROOT / "loopx" / "semantics" / "vocabulary_v0.json"
@@ -327,7 +327,10 @@ def require(condition: bool, message: str) -> None:
 
 
 def load_registry() -> dict[str, Any]:
-    registry = json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
+    try:
+        registry = load_semantic_registry(REGISTRY_PATH)
+    except ValueError as error:
+        raise Drift(str(error)) from error
     require(set(registry) == REGISTRY_KEYS, f"registry keys must be exactly {sorted(REGISTRY_KEYS)}")
     require(registry["schema_version"] == REGISTRY_SCHEMA_VERSION, f"registry schema_version must be {REGISTRY_SCHEMA_VERSION}")
     require((REPO_ROOT / registry["rfc"]).is_file(), f"registry must point at an existing RFC: {registry['rfc']}")

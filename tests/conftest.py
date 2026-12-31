@@ -132,6 +132,14 @@ def pytest_configure(config):
     config.stash[_CLEANUP_FAILURES] = []
 
 
+@pytest.fixture(scope="session")
+def staged_core(tmp_path_factory):
+    """Read-only source shared by package boundary checks in this pytest run."""
+    from tests.test_core_distribution import _prepare_module
+
+    return _prepare_module().prepare_core_source(tmp_path_factory.mktemp("core") / "source")
+
+
 @pytest.fixture
 def case_mktemp(request, tmp_path_factory):
     """Create a named temporary directory owned by the current test case."""
@@ -358,15 +366,18 @@ class _JUnitParentCases:
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_sessionfinish(self, exitstatus):
-        # Only adjust the writer before serialization. Never edit an existing
-        # report, failed session, missing parent or unrelated count mismatch.
-        if exitstatus != pytest.ExitCode.OK or not self.nested_passes or self.pending:
+        # A separate failure or setup interruption must not hide the shard's
+        # diagnostics. Only discount successful subtests with a passing parent.
+        if not self.nested_passes or self.pending:
+            return
+        if exitstatus not in (pytest.ExitCode.OK, pytest.ExitCode.TESTS_FAILED, pytest.ExitCode.INTERRUPTED):
             return
         stats = self.xml.stats
-        if stats["error"] or stats["failure"]:
+        problems = stats["error"] + stats["failure"]
+        if (exitstatus == pytest.ExitCode.OK) != (problems == 0):
             return
         if (stats["passed"] == self.parent_passes + self.nested_passes
-                and self.parent_passes + stats["skipped"] == len(self.xml.node_reporters_ordered)):
+                and self.parent_passes + stats["skipped"] + problems == len(self.xml.node_reporters_ordered)):
             stats["passed"] = self.parent_passes
 
 
@@ -505,9 +516,8 @@ def pytest_addoption(parser) -> None:
         "--loopx-smoke-timeout",
         "--smoke-timeout",
         type=float,
-        default=120.0,
         dest="loopx_smoke_timeout",
-        help="Per-check timeout in seconds for each subprocess smoke.",
+        help="Override the runner's per-check timeouts in seconds.",
     )
 
 

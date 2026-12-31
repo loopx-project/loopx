@@ -1,7 +1,7 @@
 /** Python transport only; native callers consume readTodo in process. */
 import {createHash} from "node:crypto";
 import {promisify} from "node:util";
-import {gzip, gzipSync} from "node:zlib";
+import {gzip} from "node:zlib";
 import {readTodo, TODO_READ_REQUEST, TODO_READ_RESULT} from "./read_projection.ts";
 import {object} from "./read_codec.ts";
 import type {JsonObject} from "../effect_program.ts";
@@ -55,24 +55,21 @@ export async function readTodoRuntime(value: unknown): Promise<JsonObject> {
       ...(input.include_task_orchestration_authority === true ? {orchestration} : {})};
   }
   const decoded = Buffer.from(JSON.stringify(result), "utf8");
-  // Keep one complete source transaction for a large quota bundle. The
-  // lossless adapter codec changes no rows or selection/wait semantics.
-  // Reads beyond the existing complete-frame budget retain their old paging.
+  // Quota and replan retain complete terminal history. Compress it on the
+  // same asynchronous path as status, without changing the paging boundary.
   let bytes = decoded;
-  if (input.kind === "quota_projection" && decoded.length > inlineBytes && decoded.length <= completeBytes) {
-    bytes = gzipSync(decoded);
-  } else if (input.kind === "canonical_fields" && decoded.length >= 16 * 1024 && decoded.length <= completeBytes) {
-    // Status returns the same population as both contract facts and summary
-    // fields even without configured acceptance. Keep compression off the
-    // shared event loop and only use it when the complete reply shrinks.
-    const acceptance = object(result.canonical).goal_acceptance_contract;
-    const summary = object(object(result.fields).agent_todos);
-    const status = Array.isArray(input.canonical_contract_fields);
-    if (status ||
-        (acceptance != null && summary.goal_acceptance_contract === acceptance)) {
-      const candidate = await compress(decoded, {level: 1});
-      const encodedSize = 4 * Math.ceil(candidate.length / 3);
-      if (encodedSize < decoded.length * (status ? 0.75 : 1 / 3)) bytes = candidate;
+  if (decoded.length <= completeBytes) {
+    const quota = input.kind === "quota_projection" && decoded.length >= 256 * 1024;
+    const fields = input.kind === "canonical_fields" && decoded.length >= 16 * 1024;
+    const status = fields && input.canonical_contract !== undefined;
+    const acceptance = fields ? object(result.canonical).goal_acceptance_contract : null;
+    if (quota || status || (acceptance != null && object(object(result.fields).agent_todos).goal_acceptance_contract === acceptance)) {
+      // Preserve the existing large-bundle codec and its continuation digest.
+      const large = quota && decoded.length > inlineBytes;
+      const candidate = await compress(decoded, large ? {} : {level: 1});
+      if (large || 4 * Math.ceil(candidate.length / 3) < decoded.length * (status || quota ? 0.75 : 1 / 3)) {
+        bytes = candidate;
+      }
     }
   }
   const compressed = bytes !== decoded;

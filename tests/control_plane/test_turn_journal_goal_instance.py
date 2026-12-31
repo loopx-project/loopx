@@ -185,6 +185,59 @@ def _commit_source(
         )
 
 
+@pytest.mark.parametrize("source", [False, True])
+@pytest.mark.parametrize("release", [False, True])
+def test_checkpoint_contends_with_a_peer_write_before_publication(tmp_path, monkeypatch, source, release):
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+    import time
+
+    from loopx import file_lock
+    from loopx.control_plane.coordination.shadow_management import runtime_artifact_lock_target
+    from loopx.control_plane.effect_runtime import CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS
+
+    goal = "fixture-goal"
+    path = tmp_path / "goals" / goal / "turns" / ("a" * 64 + ".json")
+    journal = _journal(INSTANCE_A if source else None, TURN_A)
+    if source:
+        registry = tmp_path / "project" / ".loopx" / "registry.json"
+        _write_registry(registry, INSTANCE_A)
+        admission = FirstPartyHostGoalAdmission.for_plan(
+            registry_path=registry, goal_id=goal, planned_goal_ref=journal["plan"]["goal_ref"],
+        )
+
+    def save():
+        if source:
+            _commit_source(path, journal, admission)
+        else:
+            write_turn_journal_checkpoint(path, journal)
+
+    save()
+    previous = path.read_bytes()
+    journal["completed_phases"] = ["host_execute", "typed_result"]
+    elapsed = 0.0
+    with ExitStack() as peer:
+        peer.enter_context(exclusive_cross_runtime_file_lock(runtime_artifact_lock_target(tmp_path, goal)))
+
+        def advance(_interval):
+            nonlocal elapsed
+            assert path.read_bytes() == previous
+            assert elapsed < CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS
+            if release and elapsed:
+                peer.close()
+            elapsed += 6.0  # Cross the generic mutation timeout with the marker still held.
+
+        clock = SimpleNamespace(monotonic=lambda: elapsed, sleep=advance, time=time.time)
+        monkeypatch.setattr(file_lock, "time", clock)
+        if release:
+            save()
+            assert elapsed and json.loads(path.read_text()) == journal
+        else:
+            with pytest.raises(file_lock.LockAcquireTimeoutError):
+                save()
+            assert path.read_bytes() == previous
+
+
 def test_source_journal_commit_is_fenced_by_current_exact_goal_ref(
     tmp_path: Path,
 ) -> None:

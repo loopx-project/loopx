@@ -677,6 +677,9 @@ test("full original Goal delivery fulfills its read without excluding legacy tex
   assert.equal((fulfilled.work_context as JsonObject).complete, true);
   const [source] = (fulfilled.work_context as JsonObject).sources as JsonObject[];
   assert.deepEqual(source.content, content);
+  assert.equal(source.ordering, "before_work");
+  assert.ok(!Object.hasOwn(source, "command"));
+  assert.equal(read.command, "cat -- goal.md");
   for (const invalid of [null, {state_file: "goal.md", revision: content.revision},
     {...content, text: "Original intent\n"}, {...content, full_source: false},
     {...content, excluded_todo_regions: []}, {...content, read_complete: false}]) {
@@ -699,7 +702,10 @@ test("Goal narrative fulfillment needs complete source and ordered region lineag
   assert.deepEqual(fulfilled.required_reads, []);
   const [source] = (fulfilled.work_context as JsonObject).sources as JsonObject[];
   const {reason, ...captured} = source;
-  assert.deepEqual(captured, {...read, content});
+  assert.deepEqual(captured, {source: read.source, content});
+  const partial = project({...content, read_complete: false});
+  assert.deepEqual(partial.required_reads, [read]);
+  assert.equal(read.command, "cat -- goal.md");
   assert.match(String(reason), /all text outside explicitly generated Todo regions inline/);
   assert.match(String(reason), /full-file revision and excluded-region lineage/);
   assert.match(String(reason), /exact canonical Todo reads own task state\/claims/);

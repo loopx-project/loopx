@@ -253,6 +253,62 @@ def test_native_reader_requires_complete_hook_output_even_when_model_saw_page(tm
         assert complete_hook
 
 
+@pytest.mark.skipif(os.name != "posix", reason="Codex delta hooks use private POSIX journals")
+@pytest.mark.parametrize("trusted", [False, True])
+def test_installed_app_delta_across_automatic_compaction(tmp_path, trusted):
+    """Use the shipped install and guard in real, network-disabled Codex tools."""
+    from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
+    from tests.control_plane.test_quota_settlement_cli import (
+        AGENT_ID, GOAL_ID, TODO_ID, _heartbeat_receipt_count, _initialize_fixture_authority,
+        _spend_run_count, _write_fixture,
+    )
+
+    binary, env, workspace, home = _native_fixture(tmp_path)
+    env["LOOPX_USAGE_PING"] = "0"
+    project, _, registry = _write_fixture(workspace)
+    runtime = project / "runtime"  # Keep the fixture inside the host's writable workspace.
+    registry.write_text(json.dumps({**json.loads(registry.read_text()), "common_runtime_root": str(runtime)}))
+    _initialize_fixture_authority(project, runtime, provider="file")
+    cli = os.environ.get("LOOPX_NATIVE_CONTEXT_CLI") or str(Path(sys.executable).with_name("loopx"))
+    turn = "fixture-native-app"
+    guard = shlex.join([cli, "--format", "json", "quota", "should-run", "--codex-app",
+        "--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID, "--turn-instance-id", turn])
+
+    def respond(request, number, message):
+        # _usage triggers native compaction after the second guard. The third
+        # request produces the summary, then the same Turn resumes.
+        if number not in (1, 2, 4, 5):
+            return message
+        return {"type": "function_call", "id": f"fc_{number}", "call_id": f"call_{number}",
+                "name": "exec_command", "arguments": json.dumps({
+                    "cmd": f"{guard} | tee view{number}.json", "yield_time_ms": 10000, "max_output_tokens": 2000})}
+
+    with local_inference_provider(respond, _usage) as (url, calls, requests):
+        _configure_provider(home, url)
+        original = (home / "config.toml").read_bytes()
+        subprocess.run([cli, "slash-commands", "--install", "--surface", "codex-app"],
+                       env=env, cwd=project, capture_output=True, check=True, timeout=30)
+        assert (home / "config.toml").read_bytes() == original
+        thread = _app_server(binary, env, project, home, trusted, sandbox="workspace-write", turn_timeout_sec=60)
+    assert len(calls) == 6 and _heartbeat_receipt_count(runtime, turn) == 1 and _spend_run_count(runtime) == 0
+    views = [json.loads((project / f"view{i}.json").read_text()) for i in (1, 2, 4, 5)]
+    assert all(view["ok"] for view in views)
+    if not trusted:
+        assert all(view["mode"] == "full" for view in views)
+        assert not list(runtime.rglob("session.json"))
+        return
+    assert [view["mode"] for view in views] == ["full", "delta", "full", "delta"]
+    targets = [read_context_read_reference(view["reference_file"])[1]["navigation"]["target"] for view in views]
+    assert all(target["session_id"] == thread for target in targets)
+    assert targets[0]["context_epoch"] != targets[2]["context_epoch"]
+    for first, warm in ((0, 1), (2, 3)):
+        patch = read_context_read_reference(views[warm]["reference_file"])[1]
+        assert json.loads(Path(patch["path"]).read_bytes())["base"] == targets[first]
+    recovery = read_context_read_reference(views[1]["recovery"]["reference_file"])[1]
+    assert recovery["sha256"] in _input_text(requests[3])
+    assert Path(recovery["path"]).is_file()
+
+
 @pytest.mark.parametrize("source", ["inline", "file"])
 def test_native_late_hook_discovery_does_not_deliver_session_context(tmp_path, source):
     """Discovery/trust after start is not SessionStart delivery to that thread.

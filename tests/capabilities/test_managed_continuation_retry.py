@@ -10,6 +10,8 @@ from uuid import UUID
 
 import pytest
 
+from tests.control_plane.canonical_authority_fixture import continuation_inventory
+
 from loopx import codex_app_thread_activity
 from loopx.capabilities.native_chat import managed_goal_continuation as continuation, managed_retry
 from loopx.managed_runtime.session_poll import launching_resources
@@ -505,10 +507,18 @@ def test_only_a_later_direct_turn_on_this_waited_todo_can_supply_progress(tmp_pa
     assert located() is None
     following = {"turn_id": "third", "created_at": "2026-01-01T10:03:00Z"}
     assert located(next_turn=following) is None
-    messages.write_bytes(note + after)
+    # Keep a complete reply at the byte boundary, but never parse a partial first row.
+    request_line = b'{"role":"user","turn_id":"second"}\n'
+    tail = note + after
+    padding = 512 * 1024 - len(tail)
+    for extra, expected in ((1, None), (0, progress), (-1, progress)):
+        messages.write_bytes(request_line + b" " * (padding + extra) + tail)
+        assert located(next_turn=following) == expected
+    messages.write_bytes(tail)
     assert located(next_turn=following) == progress
     assert located(next_turn={**following, "created_at": direct["completed_at"]}) is None
-    for data in (note[:-1], after, note + b"{\n", b'{"role":"agent","turn_id":"second","text":"' + b"x" * 600_000 + b'"}\n'):
+    for data in (note[:-1], after, note + b"{\n", note + b'{"role":"agent","turn_id":"bad id"}\n',
+                 b'{"role":"agent","turn_id":"second","text":"' + b"x" * 600_000 + b'"}\n'):
         messages.write_bytes(data)
         assert store.previous_reply_turn("original") is None
 
@@ -530,7 +540,7 @@ def test_cold_codex_writer_wait_preserves_first_operation_and_rechecks_quota(tmp
     service.store.turn_for_client.return_value = None
     service.submit.return_value = ({"turn_id": "one"}, True)
     monkeypatch.setattr(continuation, "_should_run_guard", lambda *_a, **_k: guard)
-    monkeypatch.setattr(continuation, "native_agent_todos", lambda *_: [todo])
+    monkeypatch.setattr(continuation, "native_agent_inventory", continuation_inventory([todo]))
     path = tmp_path / "thread-writer-locks" / (thread + ".lock")
     path.parent.mkdir()
     with path.open("xb") as owner:
@@ -781,6 +791,41 @@ def test_unbound_choice_quota_exhausted_with_local_hook_observation_recovers(suf
         assert denied_u["retry_allowed"] is False
 
 
+def test_stale_selection_requires_unbound_offer_and_exact_trace_for_delayed_retry():
+    admit, slot, _, session, goal, request, prior, native = _unbound_choice_fixture(
+        suffix=".precommit-retry", error_code="quota_canonical_source_changed", local_hook_write=False,
+    )
+    native["agent_selection"]["todo_id"] = "todo_alpha"
+    early = int(datetime(2026, 12, 24, 16, 1, tzinfo=timezone.utc).timestamp() * 1000)
+
+    def check(**facts):
+        return admit("collaboration.session.managed_turn.admit", {
+            "session": session, "goal": goal, "goal_active": True, "queued_turn_count": 0, "request": request,
+            "continuation_retry": {
+                "quota_recovery": True, "prior": prior, "journal": "absent", "now_ms": early + 240_000,
+                "selection_event": native, **facts,
+            },
+        })
+
+    assert check(now_ms=early)["next_eligible_at_ms"] > early
+    assert check()["retry_operation"] == slot + ".quota-retry.1"
+    for facts in ({"selection_event": None}, {"selection_event": {**native, "mode": "dry_run"}},
+                  {"journal": "unknown"}, {"journal": "present"}):
+        assert check(**facts)["retry_allowed"] is False
+    for target, updates in (
+        (prior, {"upstream_turn_id": "worker"}), (prior, {"delta_count": 1}),
+        (native["agent_selection"], {"todo_id": "todo_foreign"}),
+        (native["effects"], {"state_written": True}), (native["effects"], {"quota_spent": True}),
+        (native, {"receipt": {}}), (native, {"selection_rejection": {}}),
+        (native, {"error_code": "unknown"}),
+    ):
+        before = target.copy()
+        target.update(updates)
+        assert check()["retry_allowed"] is False
+        target.clear()
+        target.update(before)
+
+
 def test_unbound_choice_selection_rejected_recovers_with_backoff_and_fails_closed():
     admit, base_op, op, session, goal, request, prior, native = _unbound_choice_fixture(
         suffix=".precommit-retry", error_code="turn_todo_selection_rejected",
@@ -974,7 +1019,6 @@ def test_consecutive_incomplete_result_waits_recheck_after_bounded_cooldown(monk
         )
         monkeypatch.setattr(continuation, "continuation_decision", lambda dec: dec)
         monkeypatch.setattr(continuation, "_progress_after_wait", lambda *_a, **_kw: None)
-        monkeypatch.setattr("loopx.capabilities.native_chat.managed_route.reviewed_after_wait", lambda *_a, **_kw: False)
 
         def dec_for(tid, _turn_id):
             rechecked.append(tid)
@@ -1010,6 +1054,8 @@ def test_consecutive_incomplete_result_waits_recheck_after_bounded_cooldown(monk
     # Genuine waits yield to other work or a Goal review. Even a very
     # long run of unchanged waits must retain a bounded path back.
     assert run(1, 0, dependency=True, nominated="todo_a")[0].endswith(".progress.1")
+    assert run(1, 0, dependency=True)[1] == ["todo_a"]
+    assert run(3, 0, dependency=True, steer=True)[1] == ["todo_a"]
     for count, delay in [(2, 120_000), (3, 240_000), (8, 3_600_000)]:
         assert run(count, delay - 1, dependency=True, nominated="todo_a") == (None, [], [(False, end_ms + delay)])
         assert run(count, delay, dependency=True, nominated="todo_a")[0].endswith(f".progress.{count}")

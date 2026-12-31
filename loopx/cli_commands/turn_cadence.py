@@ -60,7 +60,6 @@ def managed_cadence_start(
     agent_id: str | None,
     automation_id: str | None,
     manual_reason: str | None,
-    on_admitted: Callable[[], None] | None = None,
     request_id: str | None = None,
     selection_request_id: str | None = None,
 ) -> ManagedCadenceStart:
@@ -104,8 +103,6 @@ def managed_cadence_start(
         if admission.get("admitted") is True:
             admitted_request["request_id"] = start_request_id
             admitted_request["reserved"] = admission.get("reserved") is True
-            if on_admitted is not None:
-                on_admitted()
         return {
             key: admission.get(key)
             for key in (
