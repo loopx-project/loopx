@@ -223,6 +223,8 @@ def test_manifest_rejects_unknown_or_noncompact_evidence() -> None:
 
 
 def _git(repo: Path, *args: str) -> str:
+    if args[0] == "commit":
+        args = ("-c", "user.email=loopx@example.invalid", "-c", "user.name=LoopX Test", *args)
     completed = subprocess.run(
         ["git", "-C", str(repo), *args],
         check=True,
@@ -232,33 +234,40 @@ def _git(repo: Path, *args: str) -> str:
     return completed.stdout.strip()
 
 
-@pytest.fixture
-def release_source_repo(tmp_path: Path) -> Path:
-    source_repo = tmp_path / "source"
-    (source_repo / "loopx").mkdir(parents=True)
-    _git(source_repo, "init")
-    _git(source_repo, "config", "user.email", "loopx@example.invalid")
-    _git(source_repo, "config", "user.name", "LoopX Test")
-    (source_repo / "source.txt").write_text("release source\n", encoding="utf-8")
-    (source_repo / "pyproject.toml").write_text(
-        '[project]\nname = "loopx"\nversion = "9.8.7"\n',
-        encoding="utf-8",
-    )
-    (source_repo / "loopx" / "__init__.py").write_text(
-        '__version__ = "9.8.7"\n',
-        encoding="utf-8",
-    )
-    _git(source_repo, "add", "source.txt", "pyproject.toml", "loopx/__init__.py")
-    _git(source_repo, "commit", "-m", "release source")
-    return source_repo
+def _release_source_repo(
+    tmp_path: Path,
+    *,
+    module: str = '__version__ = "9.8.7"\n',
+    metadata: str = '[project]\nname = "loopx"\nversion = "9.8.7"\n',
+) -> Path:
+    repo = tmp_path / "source"
+    (repo / "loopx").mkdir(parents=True)
+    (repo / "source.txt").write_text("release source\n", encoding="utf-8")
+    (repo / "pyproject.toml").write_text(metadata, encoding="utf-8")
+    (repo / "loopx/__init__.py").write_text(module, encoding="utf-8")
+    _git(repo, "init")
+    _git(repo, "add", "source.txt", "pyproject.toml", "loopx/__init__.py")
+    _git(repo, "commit", "-m", "release source")
+    return repo
+
+
+def _qualification_cli(manifest: Path, repo: Path | None = None) -> subprocess.CompletedProcess[str]:
+    args = [
+        sys.executable, "-m", "loopx.cli", "--format", "json", "canary",
+        "release-qualification", "--manifest-json", str(manifest),
+    ]
+    if repo is not None:
+        args.extend(["--repo-root", str(repo)])
+    return subprocess.run(args, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
 
 
 @pytest.mark.parametrize("boundary", ["time", "receipt", "source", "id", "conflict"])
 def test_release_cli_never_echoes_verification_metadata(
-    tmp_path: Path, release_source_repo: Path, boundary: str,
+    tmp_path: Path, boundary: str,
 ) -> None:
     marker = "case-do-not-publish"
-    manifest = _manifest(source=collect_release_source_identity(release_source_repo))
+    repo = _release_source_repo(tmp_path)
+    manifest = _manifest(source=collect_release_source_identity(repo))
     checks = manifest["qualifications"]
     verify = checks["verify_tree"]
     if boundary == "time":
@@ -279,10 +288,7 @@ def test_release_cli_never_echoes_verification_metadata(
         # A later success must never obscure a failure in the same object.
         raw = raw.replace('"status": "passed"', '"status": "failed", "status": "passed"', 1)
     path.write_text(raw, encoding="utf-8")
-    result = subprocess.run([
-        sys.executable, "-m", "loopx.cli", "--format", "json", "canary", "release-qualification",
-        "--manifest-json", str(path), "--repo-root", str(release_source_repo),
-    ], cwd=REPO_ROOT, capture_output=True, text=True)
+    result = _qualification_cli(path, repo)
     assert marker not in result.stdout + result.stderr
     assert result.returncode == 1
     payload = json.loads(result.stdout)
@@ -298,36 +304,15 @@ def test_release_cli_never_echoes_verification_metadata(
     '__version__ = "9.8.7"\nraise RuntimeError("candidate must not execute")\n',
 ])
 def test_release_qualification_cli_matches_clean_git_source_and_is_read_only(
-    tmp_path: Path, release_source_repo: Path, module: str,
+    tmp_path: Path, module: str,
 ) -> None:
-    source_repo = release_source_repo
-    (source_repo / "loopx/__init__.py").write_text(module, encoding="utf-8")
-    _git(source_repo, "add", "loopx/__init__.py")
-    _git(source_repo, "commit", "--allow-empty", "-m", "literal source identity")
+    source_repo = _release_source_repo(tmp_path, module=module)
     source = collect_release_source_identity(source_repo)
     manifest = _manifest(source=source)
     manifest_path = tmp_path / "qualification.json"
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "loopx.cli",
-            "--format",
-            "json",
-            "canary",
-            "release-qualification",
-            "--manifest-json",
-            str(manifest_path),
-            "--repo-root",
-            str(source_repo),
-        ],
-        cwd=REPO_ROOT,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    result = _qualification_cli(manifest_path, source_repo)
     assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout)
     assert payload["ok"] is True
@@ -337,25 +322,7 @@ def test_release_qualification_cli_matches_clean_git_source_and_is_read_only(
     assert str(tmp_path) not in result.stdout
 
     (source_repo / "source.txt").write_text("dirty release source\n", encoding="utf-8")
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "loopx.cli",
-            "--format",
-            "json",
-            "canary",
-            "release-qualification",
-            "--manifest-json",
-            str(manifest_path),
-            "--repo-root",
-            str(source_repo),
-        ],
-        cwd=REPO_ROOT,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    result = _qualification_cli(manifest_path, source_repo)
     assert result.returncode == 1
     payload = json.loads(result.stdout)
     assert payload["decision"] == "hold_source_mismatch"
@@ -369,13 +336,10 @@ def test_release_qualification_cli_matches_clean_git_source_and_is_read_only(
     '[project\n',
 ])
 def test_release_qualification_refuses_invalid_build_version(
-    tmp_path: Path, release_source_repo: Path, metadata: str,
+    tmp_path: Path, metadata: str,
 ) -> None:
     """A clean commit and matching receipts cannot excuse invalid wheel metadata."""
-    repo = release_source_repo
-    (repo / "pyproject.toml").write_text(metadata, encoding="utf-8")
-    _git(repo, "add", "pyproject.toml")
-    _git(repo, "commit", "-m", "inconsistent build metadata")
+    repo = _release_source_repo(tmp_path, metadata=metadata)
     source = {
         **_source(commit=_git(repo, "rev-parse", "HEAD"), tree=_git(repo, "rev-parse", "HEAD^{tree}")),
         "package_version": "9.8.7", "version_tag": "v9.8.7",
@@ -383,11 +347,7 @@ def test_release_qualification_refuses_invalid_build_version(
     manifest = tmp_path / "qualification.json"
     manifest.write_text(json.dumps(_manifest(source=source)), encoding="utf-8")
     before = {path.name: path.read_bytes() for path in (repo / "pyproject.toml", manifest)}
-    result = subprocess.run([
-        sys.executable, "-m", "loopx.cli", "--format", "json", "canary",
-        "release-qualification", "--manifest-json", str(manifest), "--repo-root", str(repo),
-    ], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
-
+    result = _qualification_cli(manifest, repo)
     assert result.returncode == 1, result.stdout
     payload = json.loads(result.stdout)
     assert payload["ready_for_release"] is False
@@ -402,23 +362,7 @@ def test_release_qualification_refuses_invalid_build_version(
 
 def test_release_qualification_cli_redacts_manifest_path_errors(tmp_path: Path) -> None:
     missing = tmp_path / "private-release-name.json"
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "loopx.cli",
-            "--format",
-            "json",
-            "canary",
-            "release-qualification",
-            "--manifest-json",
-            str(missing),
-        ],
-        cwd=REPO_ROOT,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    result = _qualification_cli(missing)
     assert result.returncode == 1
     payload = json.loads(result.stdout)
     assert payload["error"] == "manifest_unreadable"
@@ -812,8 +756,6 @@ def _clean_release_repo(tmp_path: Path, tests: dict[str, str]) -> Path:
     for name, source in tests.items():
         (repo / "tests" / name).write_text(source, encoding="utf-8")
     _git(repo, "init")
-    _git(repo, "config", "user.email", "loopx@example.invalid")
-    _git(repo, "config", "user.name", "LoopX Test")
     _git(repo, "add", ".gitignore", "pyproject.toml", "loopx/__init__.py", "tests")
     _git(repo, "commit", "-m", "init")
     return repo

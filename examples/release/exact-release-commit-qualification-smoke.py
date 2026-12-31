@@ -132,8 +132,6 @@ def main() -> None:
         repo = tmp_root / "source"
         (repo / "loopx").mkdir(parents=True)
         git(repo, "init")
-        git(repo, "config", "user.email", "loopx@example.invalid")
-        git(repo, "config", "user.name", "LoopX Smoke")
         (repo / "source.txt").write_text("qualified source\n", encoding="utf-8")
         (repo / "pyproject.toml").write_text(
             f'[project]\nname = "loopx"\nversion = "{__version__}"\n',
@@ -144,11 +142,15 @@ def main() -> None:
             encoding="utf-8",
         )
         git(repo, "add", "source.txt", "pyproject.toml", "loopx/__init__.py")
-        git(repo, "commit", "-m", "qualified source")
+        git(
+            repo, "-c", "user.email=loopx@example.invalid", "-c", "user.name=LoopX Smoke",
+            "commit", "-m", "qualified source",
+        )
 
         source = collect_release_source_identity(repo)
         manifest_path = tmp_root / "manifest.json"
-        manifest_path.write_text(json.dumps(manifest(source)), encoding="utf-8")
+        valid = json.dumps(manifest(source))
+        manifest_path.write_text(valid, encoding="utf-8")
 
         json_result = run_cli(manifest_path, repo, output_format="json")
         assert json_result.returncode == 0, json_result.stderr
@@ -167,6 +169,27 @@ def main() -> None:
         assert "does not run checks, call a model, move refs, tag, or publish" in (
             markdown_result.stdout
         )
+
+        # Even with green receipt statuses, each bad count must independently block release.
+        for check, field, count in (
+            ("risk_canary", "selected_check_count", 0),
+            ("full_public", "timeout_count", 1),
+        ):
+            invalid = json.loads(valid)
+            invalid["qualifications"][check]["summary"][field] = count
+            manifest_path.write_text(json.dumps(invalid), encoding="utf-8")
+            result = run_cli(manifest_path, repo, output_format="json")
+            assert result.returncode == 1, check
+            held = json.loads(result.stdout)
+            assert held["ready_for_release"] is False, held
+            assert held["automatic_release_promotion_allowed"] is False, held
+            assert held["read_boundary"]["checks_executed"] is False, held
+            if check == "risk_canary":
+                assert held["decision"] == "invalid_input", held
+                assert "risk_canary.selected_check_count" in held["error"], held
+            else:
+                assert held["decision"] == "hold_failed_qualification", held
+                assert held["qualification_failures"] == ["full_public_failed"], held
 
     print("exact-release-commit-qualification-smoke ok")
 
