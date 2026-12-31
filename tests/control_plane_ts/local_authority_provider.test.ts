@@ -710,4 +710,189 @@ for (const provider of ["file", "sqlite"] as const) {
       assert.equal(bad.reason_code, "todo_commit_check_request_invalid");
     }
   });
+
+  test(`${provider} readLocalCoordinationTodoCommitCurrent checks claim and transfer_claim receipt fields`, async t => {
+    const directory = await root(t);
+    const {canonicalAuthoritySha256} = await import("../../loopx/control_plane/coordination/authority_store_codec.ts");
+    const {TODO_CANONICAL_READ_RECORD_FIELDS, TODO_CANONICAL_READ_RECORD_SCHEMA} =
+      await import("../../loopx/control_plane/coordination/coordination_projection.ts");
+    const {executeCoordinationTodoUpdate} = await import("../../loopx/control_plane/coordination/todo_update.ts");
+    const {executeCoordinationTodoClaim} = await import("../../loopx/control_plane/coordination/todo_claim.ts");
+    const {executeCanonicalTaskLeaseAcquire} = await import("../../loopx/control_plane/coordination/task_lease_acquire.ts");
+    const {executeCanonicalTaskLeaseLifecycle} = await import("../../loopx/control_plane/coordination/task_lease_lifecycle.ts");
+
+    const sameSecond = new Date("2026-12-11T09:00:00Z");
+    const initialDue = "2099-02-01T06:00:00Z";
+    const advancedDue = "2026-12-11T09:00:00Z";
+    const registered = ["agent-a", "agent-b"];
+    const todos = [
+      {
+        schema_version: "todo_item_v0", todo_id: "todo_adv_claim", role: "agent",
+        status: "open", done: false, text: "Advance replan successor across claims",
+        archive_state: "active", source_section: "Agent Todo",
+        task_class: "advancement_task", action_kind: "implement", target_key: "sig-adv",
+      },
+      {
+        schema_version: "todo_item_v0", todo_id: "todo_mon_claim", role: "agent",
+        status: "open", done: false, text: "Watch signal across claims",
+        archive_state: "active", source_section: "Agent Todo",
+        task_class: "continuous_monitor", target_key: "sig-claim",
+        cadence: "6h", next_due_at: initialDue, watch_only: "true",
+      },
+    ];
+    const seedGoal = async (goalId: string, handoffMode: string, seedTodos: Record<string, unknown>[]) => {
+      if (provider === "sqlite") await selectLocalSqliteAuthority(directory, goalId, true);
+      await engageCanonicalRoute(directory, goalId);
+      const s = await openLocalAuthorityStore(directory, goalId);
+      const seeded = await s.commitAuthority({
+        operation_id: `seed-${goalId}`, expected_provider_revision: null, events: [], receipts: [],
+        next_projection: {
+          goal_id: goalId, handoff_mode: handoffMode, todos: seedTodos, leases: [],
+          todo_read_model: {
+            schema_version: TODO_CANONICAL_READ_RECORD_SCHEMA,
+            todo_count: seedTodos.length,
+            records_sha256: canonicalAuthoritySha256(seedTodos),
+            contract_fields: [...TODO_CANONICAL_READ_RECORD_FIELDS],
+          },
+        },
+      });
+      assert.equal(seeded.status, "applied");
+      return s;
+    };
+    const goalId = "goal-claim-field-scope";
+    const store = await seedGoal(goalId, "soft_claim", todos);
+
+    const updateDue = (operationId: string, nextDueAt: string, actor = "agent-a") =>
+      executeCoordinationTodoUpdate(store, {
+        goal_id: goalId, todo_id: "todo_mon_claim", expected_role: null, actor_agent_id: actor,
+        registered_agents: registered, operation_id: operationId, patch: {}, clear_fields: [],
+        planning_intent: {monitor_metadata: {next_due_at: nextDueAt}}, dry_run: false, now: sameSecond,
+      });
+    const claim = (todoId: string, operationId: string, replanObligationId?: string) =>
+      executeCoordinationTodoClaim(store, {
+        goal_id: goalId, todo_id: todoId, expected_role: "agent", claimed_by: "agent-b",
+        actor_agent_id: "agent-b", registered_agents: registered, operation_id: operationId,
+        ...(replanObligationId ? {replan_obligation_id: replanObligationId} : {}),
+        dry_run: false, now: sameSecond,
+      });
+    const check = (
+      anchor: Record<string, unknown>,
+      operationId: string,
+      fields?: readonly string[],
+      todoId = "todo_mon_claim",
+      targetGoalId = goalId,
+    ) => runtime.readLocalCoordinationTodoCommitCurrent({
+      schema_version: "loopx_local_coordination_todo_commit_current_request_v0",
+      runtime_root: directory, goal_id: targetGoalId, todo_id: todoId,
+      provider_revision: anchor.provider_revision, cursor: anchor.cursor, operation_id: operationId,
+      ...(fields === undefined ? {} : {fields}),
+    });
+
+    // 1. Real todo_claim changing owner preserves unwatched next_due_at currency,
+    //    while superseding claimed_by and same-second updated_at.
+    const adv1 = await updateDue("claim-adv-1", advancedDue, "agent-a");
+    assert.equal(adv1.status, "applied", JSON.stringify(adv1));
+    const claimReassign = await claim("todo_mon_claim", "claim-reassign-1");
+    assert.equal(claimReassign.status, "applied", JSON.stringify(claimReassign));
+
+    assert.equal((await check(adv1, "claim-adv-1")).status, "superseded");
+    const dueAfterClaim = await check(adv1, "claim-adv-1", ["next_due_at"]);
+    assert.equal(dueAfterClaim.status, "current", JSON.stringify(dueAfterClaim));
+    assert.equal(dueAfterClaim.provider_revision, claimReassign.provider_revision);
+    assert.equal(dueAfterClaim.cursor, claimReassign.cursor);
+    assert.equal((await check(adv1, "claim-adv-1", ["claimed_by"])).status, "superseded");
+    assert.equal((await check(adv1, "claim-adv-1", ["updated_at"])).status, "superseded");
+
+    // 2. No-op same-owner claim (changed=false) keeps next_due_at and updated_at current,
+    //    while superseding claimed_by; a claim targeting replan_obligation_id supersedes it.
+    const adv2 = await updateDue("claim-adv-2", initialDue, "agent-b");
+    assert.equal(adv2.status, "applied", JSON.stringify(adv2));
+    const noopClaim = await claim("todo_mon_claim", "claim-noop-1");
+    assert.equal(noopClaim.status, "no_change", JSON.stringify(noopClaim));
+    assert.equal((await check(adv2, "claim-adv-2", ["next_due_at"])).status, "current");
+    assert.equal((await check(adv2, "claim-adv-2", ["updated_at"])).status, "current");
+    assert.equal((await check(adv2, "claim-adv-2", ["claimed_by"])).status, "superseded");
+
+    const obligationId = "replan-0123456789abcdef";
+    assert.equal((await claim("todo_adv_claim", "claim-set-replan-1", obligationId)).status, "applied");
+    const advNote = await executeCoordinationTodoUpdate(store, {
+      goal_id: goalId, todo_id: "todo_adv_claim", expected_role: null, actor_agent_id: "agent-b",
+      registered_agents: registered, operation_id: "adv-note-1", patch: {note: "Successor note"},
+      clear_fields: [], dry_run: false, now: sameSecond,
+    });
+    assert.equal(advNote.status, "applied", JSON.stringify(advNote));
+    assert.equal((await claim("todo_adv_claim", "claim-noop-replan-1", obligationId)).status, "no_change");
+    assert.equal((await check(advNote, "adv-note-1", ["note"], "todo_adv_claim")).status, "current");
+    assert.equal((await check(advNote, "adv-note-1", ["updated_at"], "todo_adv_claim")).status, "current");
+    assert.equal((await check(advNote, "adv-note-1", ["replan_obligation_id"], "todo_adv_claim")).status, "superseded");
+
+    // 3. Malformed/legacy claim receipt without result object fails closed.
+    const adv3 = await updateDue("claim-adv-3", advancedDue, "agent-b");
+    assert.equal(adv3.status, "applied", JSON.stringify(adv3));
+    const headBeforeLegacy = await store.loadAuthority();
+    assert.equal(headBeforeLegacy.status, "loaded");
+    if (headBeforeLegacy.status !== "loaded") return;
+    const legacyClaimCommit = await store.commitAuthority({
+      operation_id: "legacy-claim-no-result",
+      expected_provider_revision: headBeforeLegacy.provider_revision,
+      next_projection: headBeforeLegacy.head,
+      events: [],
+      receipts: [{
+        schema_version: "loopx_coordination_todo_claim_receipt_v0",
+        operation_id: "legacy-claim-no-result", goal_id: goalId,
+        todo_id: "todo_mon_claim", request_sha256: "0".repeat(64),
+      }],
+    });
+    assert.equal(legacyClaimCommit.status, "applied");
+    assert.equal((await check(adv3, "claim-adv-3", ["next_due_at"])).status, "superseded");
+
+    // 4. Real transfer_claim under hard_lease keeps next_due_at current,
+    //    while superseding claimed_by, same-second updated_at, and same-actor last_actor_agent_id.
+    const hlGoalId = "goal-transfer-claim-scope";
+    const hlStore = await seedGoal(hlGoalId, "hard_lease", [{...todos[1], claimed_by: "agent-a"}]);
+    const leaseAcq = await executeCanonicalTaskLeaseAcquire(hlStore, {
+      goal_id: hlGoalId, todo_id: "todo_mon_claim", owner: "agent-a", idempotency_key: "hl-key-a",
+      expected_version: 0, ttl_seconds: 600, write_scopes: [], registered_agents: registered, now: sameSecond,
+    });
+    assert.equal(leaseAcq.status, "applied", JSON.stringify(leaseAcq));
+    const hlAdv = await executeCoordinationTodoUpdate(hlStore, {
+      goal_id: hlGoalId, todo_id: "todo_mon_claim", expected_role: null, actor_agent_id: "agent-a",
+      registered_agents: registered, operation_id: "hl-adv-1", patch: {}, clear_fields: [],
+      planning_intent: {monitor_metadata: {next_due_at: advancedDue}},
+      lease_idempotency_key: "hl-key-a", lease_expected_version: 1, dry_run: false, now: sameSecond,
+    });
+    assert.equal(hlAdv.status, "applied", JSON.stringify(hlAdv));
+    const transferred = await executeCanonicalTaskLeaseLifecycle(hlStore, {
+      operation: "transfer", goal_id: hlGoalId, todo_id: "todo_mon_claim",
+      owner: "agent-a", idempotency_key: "hl-key-a", expected_version: 1, ttl_seconds: 600,
+      new_owner: "agent-b", new_idempotency_key: "hl-key-b", transfer_claim: true,
+      expected_provider_revision: String(hlAdv.provider_revision),
+      registered_agents: registered, now: sameSecond,
+    });
+    assert.equal(transferred.status, "applied", JSON.stringify(transferred));
+
+    const hlDue = await check(hlAdv, "hl-adv-1", ["next_due_at"], "todo_mon_claim", hlGoalId);
+    assert.equal(hlDue.status, "current", JSON.stringify(hlDue));
+    assert.equal(hlDue.provider_revision, transferred.provider_revision);
+    assert.equal((await check(hlAdv, "hl-adv-1", ["claimed_by"], "todo_mon_claim", hlGoalId)).status, "superseded");
+    assert.equal((await check(hlAdv, "hl-adv-1", ["updated_at"], "todo_mon_claim", hlGoalId)).status, "superseded");
+    assert.equal((await check(hlAdv, "hl-adv-1", ["last_actor_agent_id"], "todo_mon_claim", hlGoalId)).status, "superseded");
+
+    // 5. Unknown receipt schema mimicking transfer_claim fails closed.
+    const hlHead = await hlStore.loadAuthority();
+    assert.equal(hlHead.status, "loaded");
+    if (hlHead.status !== "loaded") return;
+    const unknownTransfer = await hlStore.commitAuthority({
+      operation_id: "unknown-transfer-schema",
+      expected_provider_revision: hlHead.provider_revision,
+      next_projection: hlHead.head,
+      events: [],
+      receipts: [{
+        schema_version: "unknown_receipt_v0", operation_id: "unknown-transfer-schema",
+        goal_id: hlGoalId, result: {transfer_claim: true, todo_id: "todo_mon_claim", todo_changed: false},
+      }],
+    });
+    assert.equal(unknownTransfer.status, "applied");
+    assert.equal((await check(hlAdv, "hl-adv-1", ["next_due_at"], "todo_mon_claim", hlGoalId)).status, "superseded");
+  });
 }

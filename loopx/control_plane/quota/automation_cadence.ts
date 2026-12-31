@@ -217,6 +217,11 @@ export async function admitAutomationStart(p: JsonObject): Promise<JsonObject> {
     if (current.enabled !== true) return {...current, admitted: true, reserved: false};
     const activeScopes = new Set(store.rules.filter(rule => rule.min_interval_minutes > 0 && applicable(rule, s))
       .map(rule => rule.automation_id));
+    let scopes: Scope[] = [{agent_id: s.agent_id, automation_id: null}];
+    if (s.automation_id && activeScopes.has(s.automation_id)) scopes.push(s);
+    const resume = (view: JsonObject) => ({...view, admitted: true, reserved: true, resumed: true,
+      reason: "resumed_unstarted_reservation"});
+    let remaining: JsonObject | undefined;
     const prior = store.starts.filter(start => start.agent_id === s.agent_id &&
       activeScopes.has(start.automation_id));
     const held = prior.find(start => start.request_id === request);
@@ -225,21 +230,26 @@ export async function admitAutomationStart(p: JsonObject): Promise<JsonObject> {
     }
     if (held !== undefined) {
       // Same identity, no durable host attempt: keep the original interval anchor.
-      return {...current, admitted: true, reserved: true, resumed: true,
-        reason: "resumed_unstarted_reservation"};
+      // A sibling may have replaced the shared slot while the named
+      // reservation survived. Only exempt slots still held by this request.
+      scopes = scopes.filter(item => activeScopes.has(item.automation_id) &&
+        !prior.some(start => start.automation_id === item.automation_id && start.request_id === request));
+      if (!scopes.length) return resume(current);
+      remaining = projection({...store, starts: prior.filter(start => start.request_id !== request)}, s, now);
     }
-    if (manual === null && current.eligible_now !== true) {
-      return {...current, admitted: false, reserved: false, reason: "minimum_interval_wait"};
+    const eligibility = remaining ?? current;
+    if (manual === null && eligibility.eligible_now !== true) {
+      return {...eligibility, admitted: false, reserved: false, reason: "minimum_interval_wait"};
     }
-    const scopes: Scope[] = [{agent_id: s.agent_id, automation_id: null}];
-    if (s.automation_id && activeScopes.has(s.automation_id)) scopes.push(s);
     for (const item of scopes) {
       store.starts = store.starts.filter(start => key(start) !== key(item));
       store.starts.push({...item, started_at_ms: now, trigger_at_ms: trigger, request_id: request,
         manual_reason: manual, state: "reserved"});
     }
     await atomicWriteJson(path, store);
-    return {...projection(store, s, now), admitted: true, reserved: true,
+    const result = projection(store, s, now);
+    if (remaining) return resume(result);
+    return {...result, admitted: true, reserved: true,
       reason: manual === null ? "admitted" : "explicit_manual_interval_bypass"};
   });
 }

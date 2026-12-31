@@ -31,9 +31,11 @@ from .steward_turn_common import (
     steward_monitor_for,
 )
 from .steward_turn_context import (
+    MONITOR_REPORT_VALIDATOR,
     ExecutionReportServiceProtocol,
     build_steward_turn_prompt,
     finalize_steward_execution_response,
+    section_monitor_report,
 )
 
 
@@ -228,6 +230,8 @@ def _finalize_candidate_and_build_result(
             kernel_candidate, turn_key=str(native_request.get("turn_key") or ""), runtime_root_resolver=_evidence_runtime_root,
         )
     if steward_advancement and not governance_work and kernel_candidate is not None:
+        if steward_actions_state.get("monitor_id"):
+            section_monitor_report(kernel_candidate)
         steward_actions_state.update(host._normalize_steward_actions(kernel_candidate, context))
         kernel_candidate.pop("context_handoff", None)
         kernel_candidate.pop("steward_user_actions", None)
@@ -1303,8 +1307,13 @@ def execute_steward_turn(
 
         def steward_validator(_plan: Mapping[str, object], candidate_result: Mapping[str, object]) -> dict[str, object]:
             if steward_actions_state.get("validation_error"):
+                report_only = (
+                    steward_actions_state.get("monitor_id") and steward_actions_state.get("report_failure")
+                    and not steward_actions_state.get("context_handoff") and not steward_actions_state.get("user_actions")
+                )
                 return {
-                    "status": "failed", "validator_kind": "callback", "recovery_kind": "repair_required",
+                    "status": "failed", "validator_kind": MONITOR_REPORT_VALIDATOR if report_only else "callback",
+                    "recovery_kind": "repair_required",
                     "summary": str(steward_actions_state["validation_error"]),
                 }
             summary = (
@@ -1379,9 +1388,11 @@ def execute_steward_turn(
                 governance_work = False
             apply_receiver_actions(adv_governance)
             host.store.append_event(session_id, turn_id, kind="native_loopx.replan_result", payload=adv_governance)
-            replan_cleared = (
+            replan_committed = (
                 adv_governance.get("status") == "committed" and adv_governance.get("result_kind") == "replan_required"
-            ) or (
+            )
+            steward_actions_state["replan_committed"] = replan_committed
+            replan_cleared = replan_committed or (
                 adv_governance.get("status") == "stopped"
                 and as_mapping(adv_governance.get("host_result")).get("classification") == "report_replan_not_admitted"
                 and host._cleared_replan_guard(actor) is not None

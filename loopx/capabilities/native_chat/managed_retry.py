@@ -467,6 +467,8 @@ def _retry_observation(
     observed["response"] = {"native_loopx": projected} if projected is not None else None
     # Retaining an ambiguous wait and authorizing a retry require
     # different evidence. Do not infer automatic origin from a caller ID.
+    if "_managed_source_thread_id" in prior:
+        observed["accepted_thread_id"] = prior["_managed_source_thread_id"]
     if "_automatic_continuation" in prior:
         observed["automatic_advancement"] = prior["_automatic_continuation"] is True
     return observed
