@@ -464,6 +464,38 @@ def test_latest_runs_with_agent_context_handles_unattributed_prefix_before_lane(
     assert latest_runs_with_agent_context(unattributed, limit=2, agent_lane_id=AGENT_ID) == unattributed[:2]
 
 
+def test_lane_transport_stops_only_after_ts_proves_both_windows(monkeypatch):
+    from loopx.control_plane.runtime import run_context_retention as retention
+    from loopx.control_plane.work_items.autonomous_replan_ack import AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK
+
+    evaluate = retention._evaluate
+    sizes = []
+
+    def observe(operation, payload):
+        sizes.append(len(payload["runs"]))
+        return evaluate(operation, payload)
+
+    monkeypatch.setattr(retention, "_evaluate", observe)
+    n = AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK
+    runs = [{"agent_id": "other"} for _ in range(10000)]
+    runs[3 : 3 + n] = [{"classification": "progress"} for _ in range(n)]
+    runs[-1] = {"monitor_target": {"agent_id": AGENT_ID}}
+    expected = runs[:2] + runs[3 : 3 + n]
+    assert latest_runs_with_agent_context(runs, limit=2, agent_lane_id=AGENT_ID) == expected
+    assert sizes[-1] == len(runs)  # Attribution only at the very end.
+    runs[3]["agent_id"] = AGENT_ID
+    sizes.clear()
+    result = latest_runs_with_agent_context(runs, limit=2, agent_lane_id=AGENT_ID)
+    assert len(sizes) == 1 and sizes[0] < len(runs)
+    assert len(result) == len(expected) and all(a is b for a, b in zip(result, expected))
+    assert latest_runs_with_agent_context(runs, limit=5000, agent_lane_id=AGENT_ID) == runs[:5000]
+    runs[4]["classification"] = "quota_slot_spent"
+    assert latest_runs_with_agent_context(runs, limit=0, agent_lane_id=AGENT_ID) == [
+        runs[3], *runs[5 : 3 + n], runs[-1],
+    ]
+    assert sizes[-1] == len(runs)
+
+
 def test_large_history_uses_bounded_projection_snapshot_for_both_selectors(monkeypatch) -> None:
     import json
     import pytest
@@ -506,17 +538,19 @@ def test_large_history_uses_bounded_projection_snapshot_for_both_selectors(monke
     assert context["latest_agent_vision_run"] is early_record
     assert context["latest_autonomous_replan_ack_run"] is early_record
 
-    # An oversized *consumed* input still uses the snapshot path in both selectors.
+    # A missing lane needs the entire oversized input in both selectors.
     wide = [{**run, "classification": padding} for run in runs]
-    assert latest_runs_with_agent_context(wide, limit=3, agent_lane_id=AGENT_ID)[0] is wide[0]
+    assert latest_runs_with_agent_context(wide, limit=3, agent_lane_id="absent")[0] is wide[0]
     assert _agent_context(goal_semantic_history_from_runs(wide), AGENT_ID)["latest_agent_vision_run"] is wide[-2]
 
     monkeypatch.setattr(effect_runtime, "MAX_LOCAL_SNAPSHOT_BYTES", effect_runtime.MAX_REQUEST_BYTES + 1024)
     # Unused display and evidence text must not be serialized just to select indexes.
     assert latest_runs_with_agent_context(runs, limit=3, agent_lane_id=AGENT_ID)[0] is runs[0]
     assert _agent_context(goal_semantic_history_from_runs(runs), AGENT_ID)["latest_agent_vision_run"] is early_record
+    # A full lane already proved in a small prefix need not ship that tail.
+    assert latest_runs_with_agent_context(wide, limit=3, agent_lane_id=AGENT_ID)[0] is wide[0]
     for select in (goal_semantic_history_from_runs, lambda rows: latest_runs_with_agent_context(
-        rows, limit=3, agent_lane_id=AGENT_ID,
+        rows, limit=3, agent_lane_id="absent",
     )):
         with pytest.raises(EffectRuntimeRejected) as exc_info:
             select(wide)
@@ -621,3 +655,98 @@ def test_vision_batch_preserves_order_across_size_refusal_and_rejects_malformed_
         monkeypatch.setattr(retention, "_evaluate", lambda *args: {"runs": bad})
         with pytest.raises(ValueError, match="Invalid retained vision"):
             retention._project_visions(packets)
+
+
+def test_history_projects_vision_and_lifecycle_together_without_replacing_recorded_state(monkeypatch):
+    from loopx.control_plane import effect_runtime
+
+    calls = []
+    request = effect_runtime.effect_runtime_request
+
+    def observe(method, *args, **kwargs):
+        calls.append(method)
+        return request(method, *args, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", observe)
+    run = _run(
+        "2026-08-09T00:00:00Z",
+        human_reward={"decision": "approve", "ignored": True},
+        controller_readiness={"decision_advisor_ready": True},
+        operator_gate={"decision": "approve"},
+        agent_vision={"agent_id": AGENT_ID, "vision_patch": {"vision_summary": "Review changes", "private": True}},
+        vision_checkpoint={"decision": "patched", "ignored": True},
+    )
+    result = compact_run(run)
+    assert result["lifecycle_flags"] == ["controller_ready", "reward_judged", "operator_approved", "refreshed"]
+    assert result["lifecycle_phase"] == "controller_ready"
+    assert result["agent_vision"] == {"agent_id": AGENT_ID, "vision_patch": {"vision_summary": "Review changes"}}
+    assert result["vision_checkpoint"] == {"decision": "patched"}
+    assert result["human_reward"] == {"decision": "approve"}
+    assert calls.count("runtime.run_compaction.project") == 1
+    assert not {"goal.vision_packet.compact", "work_item.lifecycle.evaluate"}.intersection(calls)
+
+    recorded = compact_run({**run, "lifecycle_phase": None})
+    assert recorded["lifecycle_phase"] is None and recorded["lifecycle_flags"] == result["lifecycle_flags"]
+    recorded = compact_run({**run, "lifecycle_flags": []})
+    assert recorded["lifecycle_flags"] == [] and recorded["lifecycle_phase"] == "controller_ready"
+
+    # A raw record with no public fields cannot imply a judgment.
+    sparse = compact_run({"human_reward": {"ignored": True}, "operator_gate": {}, "project_map": {}})
+    assert sparse["lifecycle_flags"] == ["mapped"]
+    assert "human_reward" not in sparse and "operator_gate" not in sparse
+
+
+def test_vision_only_history_keeps_unused_material_local():
+    # The unused object cannot cross the RPC boundary.
+    result = compact_run({"agent_vision": {"agent_id": AGENT_ID}, "unrelated": object()})
+    assert result["agent_vision"] == {"agent_id": AGENT_ID}
+    assert result["lifecycle_phase"] == "run_recorded"
+
+
+def test_history_keeps_goal_and_feedback_across_inline_request_limit(monkeypatch):
+    import pytest
+    from loopx.control_plane import effect_runtime
+
+    run = {
+        "human_reward": {"decision": "approve"},
+        "agent_vision": {"agent_id": AGENT_ID},
+        "unrelated": "x" * (effect_runtime.MAX_REQUEST_BYTES + 1),
+    }
+    compact = compact_run(run)
+    assert compact["agent_vision"] == {"agent_id": AGENT_ID}
+    assert compact["lifecycle_phase"] == "reward_judged"
+    assert "unrelated" not in compact
+
+    monkeypatch.setattr(effect_runtime, "MAX_LOCAL_SNAPSHOT_BYTES", effect_runtime.MAX_REQUEST_BYTES)
+    with pytest.raises(effect_runtime.EffectRuntimeRejected) as error:
+        compact_run(run)
+    assert error.value.diagnostic_code == "request_too_large"
+
+
+def test_semantic_slot_transport_preserves_selection_and_all_settlement_candidates(monkeypatch):
+    from loopx.control_plane.runtime import run_context_retention as retention
+
+    stamp = "2026-02-03T00:00:00Z"
+    proof = {"opaque": "x" * 4096}
+    runs = [
+        _run(stamp, todo_id="t1", settlement_identity=proof, progress_observation={
+            "schema_version": "typed_progress_observation_v0", "result_class": "evidence",
+            "work_item_id": "t1", "evidence_ids": ["e1"], "fingerprint": "f",
+        }),
+        _run(stamp, todo_id="t2", settlement_identity=proof, blocked_retry=None),
+        _run(stamp, todo_id="t3", settlement_identity=proof, replan_obligation_id="obligation"),
+    ]
+    evaluate = retention._evaluate
+    full = [retention._wire_value(run, retention._SEMANTIC_FIELDS) for run in runs]
+    expected = evaluate("select_semantic_history", {"runs": full, "observed_at": stamp})
+
+    def observed(operation, payload):
+        ordinary, *candidates = payload["runs"]
+        assert "settlement_identity" not in ordinary
+        assert ordinary["progress_observation"]["evidence_ids"] == ["e1"]
+        assert candidates == full[1:]
+        return evaluate(operation, payload)
+
+    monkeypatch.setattr(retention, "_evaluate", observed)
+    assert retention._semantic_indexes(runs, stamp, None) == expected
+    assert runs[0]["settlement_identity"] is proof

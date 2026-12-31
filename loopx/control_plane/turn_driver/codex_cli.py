@@ -82,6 +82,7 @@ from .host_failure import (
     HOST_FAILURE_KINDS,
     BuiltInHostError,
     bind_recovery_native_session,
+    failure_quota_reset_seconds,
 )
 from .host_process_transport import HostRequestFinalizer
 from .session_recovery import HostResultWithStoredSession
@@ -863,7 +864,7 @@ def _run_codex_via_oar(
             with launch_guard():
                 if verify_oar_binary:
                     _prepare_local_codex_launch(resolved, runtime_id, deadline, oar_client)
-                opened = deadline.open(oar_client, open_params, startup_timeout=65.0)
+                opened = deadline.open(oar_client, open_params)
         except OarHostError as exc:
             if exc.failure_kind == "executor_timeout" or exc.code in {
                 "oar_prompt_timeout",
@@ -1004,6 +1005,9 @@ def _run_codex_via_oar(
             f"codex_cli_{failure_kind}",
             failure_kind=failure_kind,
             native_session_id=stored_id if recovery == "resume_session" else None,
+            quota_reset_seconds=failure_quota_reset_seconds(
+                loopx_failure, reason=outcome.get("reason"), failure_kind=failure_kind,
+            ),
         )
     stored_id = store_session(native_id)
     if on_usage_observed is not None:

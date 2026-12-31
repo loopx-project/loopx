@@ -5,17 +5,16 @@ import pytest
 
 from loopx.capabilities.native_chat import managed_goal_continuation as continuation
 from loopx.capabilities.native_chat.steward_monitor_turns import advancement_turn_id
+from tests.control_plane.canonical_authority_fixture import continuation_inventory
 
 
 def test_progress_admission_uses_the_session_executor_not_the_goal_agent(monkeypatch, tmp_path):
-    # Pre-import modules that bind collect_status / build_live_quota_should_run_decision at import time.
-    import loopx.cli_commands.turn_decision  # noqa: F401
-    from loopx.control_plane.quota import live_decision
+    from loopx.cli_commands import turn_decision
     from loopx.control_plane.scheduler import execution_context
 
     monkeypatch.setattr(continuation, "native_goal_source", lambda *_: (tmp_path / "registry.json", tmp_path))
-    monkeypatch.setattr("loopx.status.collect_status", lambda **_: {})
-    monkeypatch.setattr(live_decision, "build_live_quota_should_run_decision", lambda _, **facts: facts)
+    monkeypatch.setattr(turn_decision, "collect_status", lambda **_: {})
+    monkeypatch.setattr(turn_decision, "build_live_quota_should_run_decision", lambda _, **facts: facts)
     actor = {"goal_id": "goal", "agent_id": "writer", "session_id": "original"}
     for endpoint, adapter, host in [
         ("codex", "codex_app_server", "codex-app-server"),
@@ -25,6 +24,7 @@ def test_progress_admission_uses_the_session_executor_not_the_goal_agent(monkeyp
         session = {"agent_id": endpoint, "executor_endpoint_id": endpoint, "adapter_kind": adapter}
         facts = continuation._bound_continuation_decision(Mock(), actor=actor, session=session,
             todo_id="original", turn_instance_id="next", allowed_reply_routes=())
+        assert facts["reuse_fresh_canonical_snapshot"] is True
         assert facts["scheduler_execution_context"] == execution_context.scheduler_execution_context_for_turn(
             host=host, execution_mode="isolated-headless")
 
@@ -48,8 +48,10 @@ def test_idle_employee_advances_independent_admitted_todo_when_selected_retained
     service = Mock()
     service.controller.registry_path = None
     service.store.load_session.return_value = {"continue_goal": True, "continuation_reply_route": None}
-    monkeypatch.setattr(continuation, "native_agent_todos", lambda *_: [primary, {**primary, "claimed_by": "peer", "todo_id": "foreign"},
-                                 {**primary, "task_class": "continuous_monitor"}, independent])
+    monkeypatch.setattr(continuation, "native_agent_inventory", continuation_inventory([
+        primary, {**primary, "claimed_by": "peer", "todo_id": "foreign"},
+        {**primary, "task_class": "continuous_monitor"}, independent,
+    ]))
     recorded = {"managed." + advancement_turn_id(primary)}
     service.store.turn_for_client.side_effect = lambda sid, key: {} if key in recorded else None
     service.submit.return_value = ({"turn_id": "result"}, True)
@@ -98,9 +100,9 @@ def test_idle_employee_skips_blocked_or_dependent_fallback_todos(monkeypatch):
     # Summary lanes are bounded. These two rows are visible only in the full source.
     awaiting = {**primary, "todo_id": "fourth", "resume_when": "todo_done:first"}
     restricted = {**primary, "todo_id": "fifth", "goal_acceptance_guard": {"allowed": False}}
-    monkeypatch.setattr(continuation, "native_agent_todos", lambda *_: [
+    monkeypatch.setattr(continuation, "native_agent_inventory", continuation_inventory([
         primary, summary_blocked, dep_blocked, awaiting, restricted,
-    ])
+    ]))
     recorded = {"managed." + advancement_turn_id(primary)}
     service.store.turn_for_client.side_effect = lambda sid, key: {} if key in recorded else None
 
@@ -144,7 +146,7 @@ def test_reply_due_delivers_idle_mention_or_falls_back_when_already_delivered(mo
     service.controller.registry_path = None
     service.store.load_session.return_value = {"continue_goal": True, "continuation_reply_route": "group_a"}
     service.store.turn_for_client.return_value = None
-    monkeypatch.setattr(continuation, "native_agent_todos", lambda *_: [todo])
+    monkeypatch.setattr(continuation, "native_agent_inventory", continuation_inventory([todo]))
     service.submit.return_value = ({"turn_id": "goal-turn"}, True)
 
     assert continuation.advance_idle_session(service, actor) == {"turn_id": "mention-turn", "origin": "lark"}
@@ -500,6 +502,9 @@ def test_idle_material_review_runs_when_replan_retained_and_skips_when_ineligibl
     class _Store:
         def load_session(self, _sid):
             return {"continue_goal": True}
+
+        def previous_reply_turn(self, _sid):
+            return None
 
         def turn_for_client(self, _sid, client_id, *, observe_client=None):
             return {"turn_id": "retained_replan"} if client_id == "managed." + obligation_op else None
@@ -1042,13 +1047,17 @@ def test_adopt_claim_lease_transfer_blocks_second_live_turn_and_preserves_first_
 
         with monkeypatch.context() as patch:
             patch.setattr(steward_commands, "native_command", stale_inspect)
-            with pytest.raises(steward_commands.NativeStewardCommandError) as rejected:
+            from loopx.control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
+
+            with pytest.raises(StaleCanonicalQuotaSourceError) as rejected:
                 steward_commands.acquire_steward_task_lease(
                     ctrl, req2, "t2-auto", recovery=False, admission_retry=False,
                     claim_args=["todo", "claim", "--goal-id", "g1", "--todo-id", todo_id,
                                 "--agent-id", "worker", "--claimed-by", "worker"],
                 )
-        assert rejected.value.payload["error_code"] == "provider_revision_mismatch"
+        cause = rejected.value.__cause__
+        assert isinstance(cause, steward_commands.NativeStewardCommandError)
+        assert cause.payload["error_code"] == "provider_revision_mismatch"
         rc, current = run_cli("task-lease", "inspect", "--goal-id", "g1", "--todo-id", todo_id)
         assert rc == 0 and current["lease"] == lease1
 
@@ -1299,6 +1308,66 @@ def _qualified_progress_execution(
     return payload
 
 
+@pytest.mark.parametrize("numbered", [False, True])
+def test_committed_retry_rechecks_quota_without_reopening_parent_journal(monkeypatch, numbered):
+    from loopx.capabilities.native_chat import steward_monitor_turns
+    from loopx.capabilities.native_chat.managed_history import ManagedHistory
+    from loopx.control_plane.turn_driver.loop_controller import progress_identity
+
+    actor = {"schema_version": "loopx_managed_session_actor_v0",
+             "goal_id": "g1", "agent_id": "worker", "session_id": "s1"}
+    base = "advancement." + "c" * 40
+    retry = base + ".precommit-retry"
+    final = base + ".quota-retry.1" if numbered else retry
+    history = ManagedHistory()
+    turns = {}
+    reads = []
+    checks = []
+
+    def save(op, result):
+        client = "managed." + op
+        turns[client] = {
+            "session_id": "s1", "origin": "native_loopx", "loopx_execution": True,
+            "client_turn_id": client, "status": "completed", "completed_at": "2020-01-01T00:00:00Z",
+            "loopx_request": {"actor": actor, "operation": "native_turn", "work_kind": "native_turn",
+                              "turn_instance_id": "managed-session." + op, "todo_id": "todo_1"},
+            "response": {"native_loopx": result},
+        }
+        history.observe_attempt(client, progress_identity(result))
+
+    failure = {"ok": False, "status": "failed", "result_kind": "host_failure",
+               "effects": {"host_invoked": True, "state_written": False, "quota_spent": False,
+                           "scheduler_acknowledged": False}}
+    save(base, failure)
+    if numbered:
+        save(retry, failure)
+    save(final, {"ok": True, **_qualified_progress_execution()})
+    store = Mock()
+    store.turn_for_client.side_effect = lambda _, cid: turns.get(cid)
+    monkeypatch.setattr(steward_monitor_turns, "terminal_followup_outcome",
+                        lambda *args, **kw: reads.append(args[2]) or "unknown")
+
+    def offer():
+        return continuation._next_advancement(
+            store, actor, base=base, todo_ids={"todo_1"}, index=history,
+            decision_for=lambda tid, op: checks.append((tid, op)),
+        )
+
+    assert offer() is None  # History alone cannot grant another Turn.
+    assert checks == [("todo_1", "managed-session." + base + ".progress.1")]
+    assert reads == []
+    checks.clear()
+    turns["managed." + final]["response"]["native_loopx"] = _qualified_progress_execution(effect_id="other")
+    assert offer() is None and not checks
+    del turns["managed." + retry]
+    assert offer() is None and not checks
+    turns.clear()
+    history = ManagedHistory()
+    save(base, failure)
+    assert offer() is None and not checks
+    assert reads == [base]
+
+
 def test_later_automatic_progress_requires_fresh_quota_and_valid_receipts(monkeypatch):
     service = Mock()
     service.controller._managed_continuation_checks = {}
@@ -1308,7 +1377,7 @@ def test_later_automatic_progress_requires_fresh_quota_and_valid_receipts(monkey
              "agent_id": "worker", "session_id": "original"}
     task = {"todo_id": "todo_1", "claimed_by": "worker", "task_class": "advancement_task", "status": "open"}
     rows = [task]
-    monkeypatch.setattr(continuation, "native_agent_todos", lambda *_: rows)
+    monkeypatch.setattr(continuation, "native_agent_inventory", continuation_inventory(rows))
     guard = {"should_run": True, "effective_action": "normal_run", "selected_todo": task,
              "action_portfolio": {"selection_policy": {"requires_explicit_turn_binding": True}}}
     monkeypatch.setattr(continuation, "_should_run_guard", lambda *_a, **_kw: guard)
@@ -1416,7 +1485,7 @@ def test_distinct_receipts_across_choices_before_quota_or_budget(middle, monkeyp
         op = continuation._next_advancement(
             store, actor, base=base, todo_ids=set(ids), max_turns=limit,
             decision_for=lambda tid, _: observed.append(tid), on_limit=observed.append,
-            on_wait=lambda read_only, deadline: observed.append((read_only, deadline)),
+            on_wait=lambda read_only, window: observed.append((read_only, window)),
         )
         assert requests == ["progress_history"]
         return op, observed
@@ -1496,15 +1565,20 @@ def test_managed_continuation_delegates_validated_progress_chain_to_loop_control
 
     store = _Store()
 
+    def next_slot():
+        return continuation._next_advancement(
+            store, actor, base=base, todo_ids={todo["todo_id"]}, decision_for=lambda *_: None, max_turns=3,
+        )
+
     # Initial attempt before any recorded Turn uses base operation id.
-    assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) == base
+    assert next_slot() == base
 
     # After a TS-qualified committed validated_progress Turn, advances to .progress.1.
     turns[native_steward_client_id(actor, base)] = {
         "status": "completed",
         "response": {"native_loopx": _qualified_progress_execution(turn_key="sha256:" + "1" * 64, effect_id="eff_1")},
     }
-    assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) == f"{base}.progress.1"
+    assert next_slot() == f"{base}.progress.1"
 
     # Replay-settled committed validated_progress Turn is also qualified by loop_controller.ts.
     turns[native_steward_client_id(actor, f"{base}.progress.1")] = {
@@ -1515,14 +1589,14 @@ def test_managed_continuation_delegates_validated_progress_chain_to_loop_control
             )
         },
     }
-    assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) == f"{base}.progress.2"
+    assert next_slot() == f"{base}.progress.2"
 
     # Reaching bounded max_turns stops cleanly (fail-closed).
     turns[native_steward_client_id(actor, f"{base}.progress.2")] = {
         "status": "completed",
         "response": {"native_loopx": _qualified_progress_execution(turn_key="sha256:" + "3" * 64, effect_id="eff_3")},
     }
-    assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) is None
+    assert next_slot() is None
 
     # Direct control-plane helper enforces TS qualifyExecution invariants (fail-closed).
     lineage = {"goal_id": "g1", "agent_id": "worker", "todo_id": "todo_1"}
@@ -1561,7 +1635,7 @@ def test_managed_continuation_delegates_validated_progress_chain_to_loop_control
 
     # Running turn in chain fails closed without launching a duplicate.
     turns[native_steward_client_id(actor, f"{base}.progress.2")] = {"status": "running"}
-    assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) is None
+    assert next_slot() is None
 
 
 def test_material_review_exhausted_notice_acks_only_verified_receipts_and_omits_ack_when_none(
@@ -1790,7 +1864,7 @@ def test_advance_idle_session_passes_cleared_reply_routes_to_bound_continuation_
             return {"turn_id": "turn-progress-1"}, True
 
     rows = [todo]
-    monkeypatch.setattr(mod, "native_agent_todos", lambda *_: rows)
+    monkeypatch.setattr(mod, "native_agent_inventory", continuation_inventory(rows))
 
     guard_routes_seen: list[tuple[str, ...]] = []
 
@@ -1857,8 +1931,8 @@ def test_advance_idle_session_passes_cleared_reply_routes_to_bound_continuation_
     # Preserve its exact binding even if another task can also retry.
     submitted.clear()
     retries = {row["todo_id"]: mod.advancement_turn_id(row) + ".quota-retry.2" for row in rows}
-    monkeypatch.setattr(mod, "_resolve_managed_advancement_operation_id",
-                        lambda _store, _actor, row, **_: retries[row["todo_id"]])
+    monkeypatch.setattr(mod, "_next_advancement",
+                        lambda _store, _actor, *, todo_ids, **_: retries[next(iter(todo_ids))])
     accepted = mod.advance_idle_session(_Service(), actor)
     assert accepted == {"turn_id": "turn-progress-1"}
     assert len(submitted) == 1
@@ -1870,7 +1944,8 @@ def test_advance_idle_session_passes_cleared_reply_routes_to_bound_continuation_
 def test_task_lease_proof_allows_exact_generation_self_release_only_for_settled_todo(monkeypatch):
     """Post-model lease check accepts exact-generation self-release when the Todo became blocked/done, and rejects drift or open drops."""
     import pytest
-    from loopx.capabilities.native_chat import steward_commands
+    from loopx.capabilities.native_chat import project_context, steward_commands
+    from loopx.control_plane.work_items import task_lease
     from loopx.capabilities.native_chat.steward_turn import StewardTurnHost
 
     host = object.__new__(StewardTurnHost)
@@ -1887,10 +1962,12 @@ def test_task_lease_proof_allows_exact_generation_self_release_only_for_settled_
         "status": "active",
     }
 
+    monkeypatch.setattr(project_context, "native_goal_source", lambda *_: (None, None))
+
     def _patch_native(observed_lease, todo_status):
+        monkeypatch.setattr(task_lease, "inspect_task_lease", lambda **_: {"ok": True, "lease": observed_lease})
+
         def _fake(_ctl, argv, **_kw):
-            if argv[:2] == ["task-lease", "inspect"]:
-                return {"ok": True, "lease": observed_lease}
             if argv[:2] == ["todo", "list"]:
                 return {"ok": True, "todo": {"todo_id": "todo_1", "status": todo_status}}
             raise AssertionError(f"unexpected command: {argv}")
@@ -2234,7 +2311,8 @@ def test_check_continuation_marks_ready_deferred_successor_eligible_without_muta
     assert all(argv[:2] == ["quota", "should-run"] for argv in commands)
 
 
-def test_advance_idle_session_reopens_ready_deferred_successor_and_submits_normal_run(monkeypatch):
+@pytest.mark.parametrize("stop", [None, "before_update", "after_update"])
+def test_advance_idle_session_reopens_ready_deferred_successor_and_submits_normal_run(monkeypatch, stop):
     reopened_todo = {
         "todo_id": "todo_sched_001",
         "role": "agent",
@@ -2264,7 +2342,7 @@ def test_advance_idle_session_reopens_ready_deferred_successor_and_submits_norma
         raise AssertionError(f"unexpected native_command: {argv}")
 
     monkeypatch.setattr(continuation, "native_command", fake_native)
-    monkeypatch.setattr(continuation, "native_agent_todos", lambda *_args, **_kwargs: [reopened_todo])
+    monkeypatch.setattr(continuation, "native_agent_inventory", continuation_inventory([reopened_todo]))
     service = Mock()
     service.controller.registry_path = None
     service.controller._managed_continuation_checks = {}
@@ -2278,9 +2356,18 @@ def test_advance_idle_session_reopens_ready_deferred_successor_and_submits_norma
         "session_id": "sess_deferred",
     }
 
-    accepted = continuation.advance_idle_session(service, actor)
-    assert accepted == {"turn_id": "turn_reopened"}
+    def cancelled():
+        return stop == "before_update" or (stop == "after_update" and guard_state["reopened"])
+
+    accepted = continuation.advance_idle_session(service, actor, cancelled=cancelled)
     update_calls = [argv for argv in calls if argv[:2] == ["todo", "update"]]
+    if stop:
+        assert accepted is None
+        service.submit.assert_not_called()
+        assert len(update_calls) == int(stop == "after_update")
+        assert sum(argv[:2] == ["quota", "should-run"] for argv in calls) == 1
+        return
+    assert accepted == {"turn_id": "turn_reopened"}
     assert update_calls == [[
         "todo", "update",
         "--goal-id", "example",
@@ -2589,13 +2676,11 @@ def test_bound_continuation_decision_reuses_per_call_snapshot_cache_without_muta
     tmp_path, monkeypatch
 ) -> None:
     from types import SimpleNamespace
-    import loopx.cli_commands.quota_context as quota_context_mod
-    import loopx.control_plane.quota.live_decision as live_decision_mod
-    import loopx.status as status_mod
+    from loopx.cli_commands import turn_decision
 
     collect_calls = 0
     admission_calls = 0
-    observed_status_ids: list[int] = []
+    observed_statuses: list[object] = []
 
     def fake_collect_status(**_kwargs):
         nonlocal collect_calls
@@ -2605,10 +2690,10 @@ def test_bound_continuation_decision_reuses_per_call_snapshot_cache_without_muta
     def fake_live_admission_inputs(**_kwargs):
         nonlocal admission_calls
         admission_calls += 1
-        return {"reuse_fresh_canonical_snapshot": False}
+        return {}
 
     def fake_build_decision(status, **kwargs):
-        observed_status_ids.append(id(status))
+        observed_statuses.append(status)
         # Mutate the passed status dict to ensure callers get an isolated copy.
         status["goals"][0]["runs"].append(kwargs["requested_action_todo_id"])
         return {
@@ -2618,13 +2703,9 @@ def test_bound_continuation_decision_reuses_per_call_snapshot_cache_without_muta
             "seen_runs": list(status["goals"][0]["runs"]),
         }
 
-    # Load the launch caller before patching its imports. Otherwise a cold
-    # worker retains the test doubles for every subsequent real admission.
-    from loopx.cli_commands import turn_decision
-
-    monkeypatch.setattr(status_mod, "collect_status", fake_collect_status)
-    monkeypatch.setattr(quota_context_mod, "live_admission_inputs", fake_live_admission_inputs)
-    monkeypatch.setattr(live_decision_mod, "build_live_quota_should_run_decision", fake_build_decision)
+    monkeypatch.setattr(turn_decision, "collect_status", fake_collect_status)
+    monkeypatch.setattr(turn_decision, "live_admission_inputs", fake_live_admission_inputs)
+    monkeypatch.setattr(turn_decision, "build_live_quota_should_run_decision", fake_build_decision)
     monkeypatch.setattr(
         continuation,
         "native_goal_source",
@@ -2634,7 +2715,7 @@ def test_bound_continuation_decision_reuses_per_call_snapshot_cache_without_muta
     controller = SimpleNamespace(registry_path=tmp_path / "registry.json", coordination_runtime_root=tmp_path)
     actor = {"goal_id": "g1", "agent_id": "worker", "session_id": "s1"}
     session = {"session_id": "s1", "agent_id": "codex", "adapter_kind": "codex_app_server"}
-    snapshots: continuation._BoundDecisionSnapshotCache = {}
+    snapshots: turn_decision.TurnSnapshots = {}
 
     first = continuation._bound_continuation_decision(
         controller,
@@ -2658,8 +2739,16 @@ def test_bound_continuation_decision_reuses_per_call_snapshot_cache_without_muta
     assert admission_calls == 1
     assert first is not None and first["seen_runs"] == ["todo-1"]
     assert second is not None and second["seen_runs"] == ["todo-2"]
-    assert observed_status_ids[0] != observed_status_ids[1]
-    assert turn_decision.live_admission_inputs is not fake_live_admission_inputs
+    assert observed_statuses[0] is not observed_statuses[1]
+    # The launch path shares the Quota reader but must not inherit either candidate snapshot.
+    args = SimpleNamespace(goal_id="g1", agent_id="worker", limit=0, available_capabilities=None)
+    launch = turn_decision._launch_quota_decision(
+        args, registry_path=controller.registry_path, runtime_root=tmp_path, goal_id="g1", agent_id="worker",
+        requested_action_todo_id="todo-2", turn_instance_id="managed-session.t2",
+    )
+    assert launch["seen_runs"] == ["todo-2"]
+    assert collect_calls == admission_calls == 2
+    assert all(status is not observed_statuses[-1] for status in observed_statuses[:2])
 
 
 def test_advance_idle_session_aborts_promptly_when_cancelled(tmp_path, monkeypatch) -> None:
@@ -2696,24 +2785,15 @@ def test_advance_idle_session_aborts_promptly_when_cancelled(tmp_path, monkeypat
     }
     monkeypatch.setattr(continuation, "check_continuation", lambda *_a, **_kw: (actor, guard))
     monkeypatch.setattr(continuation, "cold_writer_busy", lambda *_a, **_kw: False)
-    monkeypatch.setattr(
-        continuation,
-        "native_agent_todos",
-        lambda *_a, **_kw: [
-            {"todo_id": "todo-1", "task_class": "advancement_task", "status": "open", "claimed_by": "worker"},
-        ],
-    )
-    monkeypatch.setattr(
-        continuation,
-        "_candidates",
-        lambda rows, *_a, **_kw: {row["todo_id"]: row for row in rows},
-    )
+    monkeypatch.setattr(continuation, "native_agent_inventory", continuation_inventory([
+        {"todo_id": "todo-1", "task_class": "advancement_task", "status": "open", "claimed_by": "worker"},
+    ]))
     monkeypatch.setattr(continuation, "recent_automatic_turns", lambda *_a, **_kw: [])
     monkeypatch.setattr(continuation, "held_choice_ids", lambda *_a, **_kw: set())
     monkeypatch.setattr(continuation, "settle_displaced_progress", lambda *_a, **_kw: False, raising=False)
     monkeypatch.setattr(
         continuation,
-        "_resolve_managed_advancement_operation_id",
+        "_next_advancement",
         lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not resolve after cancellation")),
     )
 

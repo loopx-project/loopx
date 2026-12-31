@@ -17,7 +17,8 @@ import {jsonObject, requireInteger, requireJsonObject, requireNonEmptyString, re
 import {decideCollaborationLifecycle} from "./goal_instance_lifecycle.ts";
 import {amendmentWorkLinkGuidance, inspectCollaborationInboxReceipts, projectReceiverFollowthrough} from "./inbox_receipts.ts";
 import {recordControlledRequestRead} from "./request_control.ts";
-import {collaborationResultDeliveryReady, planCollaborationResult, returnMessageId} from "./result_publication.ts";
+import {repositoryNote} from "./repository_delivery.ts";
+import {collaborationResultDeliveryReady, planCollaborationResult, reportedDelivery, returnMessageId} from "./result_publication.ts";
 import {confirmedTerminalReturn, terminalReturnIdentityConflict, TERMINAL_RETURN_READBACK_SUFFIX} from "./terminal_return_readback.ts";
 import {CONVERSATION_ENTRY_SCHEMA, legacyReceiverReadAt, normalizeOriginalConversationRecipient, verifyOriginalConversationReturnRoute} from "./semantic_request.ts";
 import {projectDelegationTurnContext, projectDelegationTurnItem, projectDelegationTurnItems} from "./turn_context.ts";
@@ -41,7 +42,7 @@ const ATTENTION_GUIDANCE = " Reconcile open_request_summaries together with item
   "Use the existing scoped request status for sent requests and follow next_cursor to reach their summaries. " +
   "An unavailable_count above zero requires receipt recovery.";
 type InboxSource = Readonly<{root: string; goal: string; agent: string; scope: JsonObject; exact: boolean;
-  recipient?: JsonObject; originalChatRoute?: JsonObject;
+  recipient?: JsonObject; originalChatRoute?: JsonObject; privateWorkAnswer?: boolean;
   turnStartCandidates?: {incoming: string[]; outgoing: string[]; returning: string[]}}>;
 type ReturnDelivery = Readonly<{key: string; request: JsonObject; reply: JsonObject}>;
 type PeerReturnPage = Readonly<{scope: string; afterOperation: string; afterResult: string}>;
@@ -255,7 +256,7 @@ function resultObservation(key: string, reply: JsonObject): JsonObject {
   if (/[\uD800-\uDFFF]/u.test(text)) fail("invalid reply text encoding");
   return {key, value: Object.fromEntries(["request_id", "goal_id", "agent_id", "source_id", "goal_ref", "phase",
     "decision", "result_key", "previous_result_key", "update_id", "attachments", "checked_output", "request_revision",
-    "request_revision_digest", "recipient", "requester", "remaining_work", "return_format_version", "provider_delivery_id"].filter(field => Object.hasOwn(reply, field)).map(field => [field, reply[field]])),
+    "request_revision_digest", "recipient", "requester", "remaining_work", "repository_delivery", "return_format_version", "provider_delivery_id"].filter(field => Object.hasOwn(reply, field)).map(field => [field, reply[field]])),
   text_chars: [...text].length, text_sha256: createHash("sha256").update(text).digest("hex")};
 }
 function receiptState(root: string, row: JsonObject, reads?: ResultReads): JsonObject {
@@ -272,8 +273,10 @@ function receiptState(root: string, row: JsonObject, reads?: ResultReads): JsonO
     .filter(key => Object.hasOwn(row, key)).map(key => [key, row[key]])),
   route_present: present(route) || (row.source_kind === "peer" && row.recipient === undefined && peerReturnRoute(id) !== null),
   decision, conclusion};
-  if (Object.hasOwn(row, "request_control")) {
+  if (Object.hasOwn(row, "request_control") || jsonObject(row.brief)?.repository_delivery !== undefined) {
     observation.request = row;
+  }
+  if (Object.hasOwn(row, "request_control")) {
     observation.read = observe(join(root, "reads", id + ".json"));
   }
   // Later conclusions may retain an explicit remainder, also on legacy requests.
@@ -322,6 +325,9 @@ function inboxItem(row: JsonObject, state: JsonObject): JsonObject {
     next_action: "Receiver receipt readback is unavailable or conflicting; recover the original receipt before continuing this request. Do not repeat the decision, result or execution. Other requests can continue."});
   else if (state.kind === "settled") item.next_action = "Inspect the concluded request as historical source. Reading it does not reopen work, repeat its result or grant execution authority.";
   else if (view) item.next_action = view.receiver_instruction;
+  if (jsonObject(item.brief)?.repository_delivery && state.kind !== "settled" && !(state.warnings as unknown[]).length) {
+    item.next_action = [item.next_action, "Verify the authorized public PR against the exact submitted head or main. Local checks alone leave submission due. Return repository_delivery with repository, head and pr number (omit pr for current main). For unfinished changes use {unfinished: reason}. If blocked, preserve the patch and return {base, paths, patch_sha256, tests, blocker, next_action} privately. Distinguish unfinished changes, review and runtime adoption. No new permissions."].filter(Boolean).join(" ");
+  }
   if (state.followup_key && !(state.warnings as unknown[]).length) {
     item.followup_key = state.followup_key;
     item.next_action = [item.next_action, FOLLOWUP_GUIDANCE].filter(Boolean).join(" ");
@@ -508,7 +514,7 @@ function inspectResult(root: string, row: JsonObject, key: string, reply: JsonOb
       ? (reads?.decision ?? observe(join(root, "decisions", String(row.request_id) + ".json"))) : {};
     const inspected = planCollaborationResult({request: row, phase: reply.phase, text: reply.text,
       decision: reply.decision, update_id: reply.update_id, attachments: reply.attachments,
-      remaining_work: reply.remaining_work, checked_output: reply.checked_output,
+      ...reportedDelivery(reply), checked_output: reply.checked_output,
       request_revision: reply.request_revision, legacy_assessment: legacy.value, results});
     return (reply.result_key ?? reply.phase) === key ? inspected : null;
   } catch (error) { if (!recordFailure(error)) throw error; return null; }
@@ -610,13 +616,14 @@ async function collectReturns(source: InboxSource, page: PeerReturnPage | null =
         if (conversation) verifyOriginalConversationReturnRoute({entry: row, route});
         if (!(conversation || lifecycle(source, "peer_return_observe", row, route))
             || returnConsumption(source.root, key, row, reply, source.agent)) continue;
-        items.push({request_id: row.request_id, ...(key !== "conclusion" ? {result_key: key} : {}),
+        // A managed disposition must echo the exact key, including the first reply.
+        items.push({request_id: row.request_id, ...(source.privateWorkAnswer || key !== "conclusion" ? {result_key: key} : {}),
           ...(conversation ? {recipient: row.recipient} : {agent_id: row.agent_id}), parent_request_id: row.parent_request_id ?? null,
           brief: inspected.request_brief ?? row.brief,
           ...(Object.hasOwn(inspected, "request_revision") ? {request_revision: inspected.request_revision,
             current_request_revision: inspected.current_request_revision} : {}),
           ...(reply.checked_output ? {checked_output: reply.checked_output} : {}),
-          text: reply.text, ...(reply.remaining_work ? {remaining_work: reply.remaining_work} : {}),
+          text: String(reply.text) + repositoryNote(reply.repository_delivery), ...(reply.remaining_work ? {remaining_work: reply.remaining_work} : {}),
           decision: reply.decision, created_at: reply.created_at});
         if (items.length > 20) break;
         if (page) nextCursor = `1:${page.scope}:${operationId}:${key}`;
@@ -1082,16 +1089,18 @@ async function recordReads(source: InboxSource, params: JsonObject): Promise<Jso
     ...(params.include_context === true ? {context: await turnContext(source, params)} : {})};
 }
 
-function receiverWork(source: InboxSource, items: JsonObject[]): {observations: JsonObject[]; needsProvider: boolean} {
-  let needsProvider = false;
-  const observations = items.map(item => {
-    const links = linksReceipt(source.root, item), tids = (links.value.todo_ids ?? []) as unknown[];
-    // The existing Host reader also resolves the workspace/alias for an empty input list.
-    needsProvider ||= tids.length > 0 || Object.hasOwn(item, "brief");
-    return {kind: item.inbox_state, recorded_decision: item.recorded_decision,
-      linked_todos: [], evidence_refs: links.value.evidence_ids ?? [], evidence_unavailable: links.unavailable};
-  });
-  return {observations, needsProvider};
+function receiverWork(source: InboxSource, items: JsonObject[]): JsonObject[] | null {
+  // The host resolves even empty brief inputs, then supplies fresh link
+  // observations for the whole page. Never use a partial local projection.
+  if (!source.recipient && items.some(item => Object.hasOwn(item, "brief"))) return null;
+  const observations: JsonObject[] = [];
+  for (const item of items) {
+    const links = linksReceipt(source.root, item);
+    if (!source.recipient && (links.value.todo_ids as unknown[] | undefined)?.length) return null;
+    observations.push({kind: item.inbox_state, recorded_decision: item.recorded_decision,
+      linked_todos: [], evidence_refs: links.value.evidence_ids ?? [], evidence_unavailable: links.unavailable});
+  }
+  return observations;
 }
 
 export async function readCollaborationInbox(params: JsonObject): Promise<JsonObject> {
@@ -1149,6 +1158,8 @@ function inboxSource(root: string, params: JsonObject): InboxSource {
   if (scope.profile_id !== null && scope.profile_id !== "source_session_v1" && !conversation) fail("unsupported collaboration profile");
   return {root, goal: conversation ? "" : requireNonEmptyString(params.goal_id, "Goal"),
     agent: conversation ? "" : requireNonEmptyString(params.agent_id, "Agent"), scope, exact: conversation || scope.profile_id === "source_session_v1",
+    privateWorkAnswer: !conversation && params.operation === "receiver_read" && params.turn_instance_id != null
+      && params.private_work_answer === true,
     ...(conversation ? {recipient: normalizeOriginalConversationRecipient(scope.recipient)} : {})};
 }
 
@@ -1347,11 +1358,10 @@ async function readInbox(runtime: string, root: string, params: JsonObject, file
   if (operation === "turn_start") return {result: page, cursor_scope: cursorScope, context: await turnContext(source, params)};
   const continuation = nativeCursor ? {native_child_continuation: true}
     : incomingAttentionContinuation ? {incoming_attention_continuation: true} : {};
-  if (operation === "receiver_read") {
+  if (operation === "receiver_read" && params.defer_recording !== true) {
     const work = receiverWork(source, page.items as JsonObject[]);
-    if (conversation) work.needsProvider = false;
-    if (params.defer_recording !== true && !work.needsProvider) {
-      for (const [index, observation] of work.observations.entries()) {
+    if (work) {
+      for (const [index, observation] of work.entries()) {
         if (observation.evidence_unavailable) {
           const item = (page.items as JsonObject[])[index];
           item.warnings = [...(item.warnings as unknown[] ?? []), "links_unreadable_or_conflicting"];
@@ -1359,7 +1369,7 @@ async function readInbox(runtime: string, root: string, params: JsonObject, file
       }
       const final = await recordReads(source, {...params, items: page.items, deliveries: returns.deliveries,
         native_child_result_ids: nativeResultIds,
-        work_observations: work.observations,
+        work_observations: work,
         include_context: !conversation && !nativeCursor && !incomingAttentionContinuation && params.request_id == null});
       omitUnavailablePeerReads(returns.view, final);
       return {result: page, cursor_scope: cursorScope, completed: true, ...continuation, ...final};

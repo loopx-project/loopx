@@ -112,6 +112,18 @@ test("long interrupted turn exceeding 8 MiB tail still observes turn_aborted bef
   }
 });
 
+test("a Stop exactly inside the rollout window survives, a cut record does not", async t => {
+  const wake = startTurn("wake", "automation_heartbeat_scheduled");
+  const stop = abortedTurn();
+  const output = (text: string) => record("response_item", {text});
+  const bytes = Buffer.byteLength([stop, wake, output(""), ""].join("\n"));
+  for (const extra of [0, 1]) {
+    const input = await fixture(t, [meta(), stop, wake, output("x".repeat(8 * 1024 * 1024 - bytes + extra))]);
+    const observed = await readCodexHeartbeatInterruptObservation(input);
+    assert.equal(observed.status, extra ? "not_interrupted" : "interrupted");
+  }
+});
+
 test("in-progress trailing append without newline is ignored cleanly", async t => {
   const input = await fixture(
     t,

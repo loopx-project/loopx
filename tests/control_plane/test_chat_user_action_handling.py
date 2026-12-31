@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, managed_module_sqlite_runtime
+from canonical_authority_fixture import initialize_canonical_authority
 from test_todo_decision_scope_lifecycle import AGENT_ID, GOAL_ID, _write_fixture
 from loopx.control_plane.collaboration.action_store import ChatActionStore
 from loopx.chat.actions import ChatActionService
@@ -25,11 +25,7 @@ from loopx.todos import add_goal_todo, list_goal_todos
 
 PROVIDERS = [("file", "hard_lease"), ("sqlite", "soft_claim")]
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, "chat-user-action-rt-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def _goal(tmp_path: Path, monkeypatch, provider: str, handoff_mode: str):

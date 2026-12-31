@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -16,6 +17,193 @@ from test_native_steward_private import finish, steward as steward_fixture
 steward = steward_fixture
 
 
+def _start_count(capture):
+    return sum(json.loads(line)["method"] == "turn/start" for line in capture.read_bytes().splitlines())
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_ended_worker_before_native_context_recovers_once(steward, tmp_path, monkeypatch, provider):
+    from loopx.chat.runtime import WORKER_EXITED_CODE
+    from loopx.managed_runtime.session_poll import idle_for_poll
+
+    service, sid, owner, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
+    store, runtime, *_ = steward
+    actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+
+    before = _start_count(capture)
+    with monkeypatch.context() as fault:
+        # Exit inside the real execution fence, before native preparation.
+        fault.setattr(runtime, "_run_started_turn", lambda **kwargs: False)
+        tid = continuation.advance_idle_session(service, actor)["turn_id"]
+        with runtime.lock:
+            done = runtime.turn_done_events.get((sid, tid))
+        assert done is None or done.wait(10)
+    assert idle_for_poll(runtime, store.load_session(sid), {})
+    prior = store.load_turn(sid, tid)
+    assert prior["error_code"] == WORKER_EXITED_CODE and _start_count(capture) == before
+    assert continuation.advance_idle_session(service, actor) is None
+    monkeypatch.setattr(steward_monitor_turns, "ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS", 0)
+
+    op = prior["client_turn_id"].removeprefix("managed.")
+    probe = managed_retry.recovery_probe(service, actor, todo_id=task)
+    assert probe(op, prior)
+    for change in ({"upstream_turn_id": "started"}, {"first_event_at": prior["started_at"]},
+                   {"_automatic_continuation": False}, {"response": {}}, {"execution_dispatch": "committed"}):
+        assert not probe(op, {**prior, **change})
+    events = store.recovery_events(sid, tid)
+    for kind in ("turn.interrupt_requested", "agent.phase", "turn.started"):
+        with monkeypatch.context() as extra:
+            extra.setattr(store, "recovery_events", lambda *a, **k: [events[0], {"kind": kind}, events[-1]])
+            assert not probe(op, prior)
+    for journal in ("unknown", "zero_write"):
+        with monkeypatch.context() as uncertain:
+            uncertain.setattr(managed_retry, "_inspect_turn_native_journals", lambda *a, **k: journal)
+            assert not probe(op, prior)
+
+    retry = continuation.advance_idle_session(service, actor)
+    assert retry["client_turn_id"] == prior["client_turn_id"] + ".admission-retry"
+    result = finish(runtime, retry)["response"]["native_loopx"]
+    assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
+    assert managed_retry.retry_candidate(store, actor, op, prior, probe)[0] is None
+    assert _start_count(capture) == before + 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("event_saved", [False, True])
+@pytest.mark.parametrize("portfolio", [False, True])
+def test_lost_chat_reply_advances_only_from_original_settlement(
+    steward, tmp_path, monkeypatch, provider, event_saved, portfolio,
+):
+    from loopx.capabilities.native_chat import managed_progress
+    from loopx.chat.runtime import WORKER_EXITED_CODE
+    from loopx.managed_runtime.session_poll import idle_for_poll
+
+    store, runtime, *_ = steward
+    service, sid, owner, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider, checkpoint=True)
+    actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+    if portfolio:
+        from test_managed_displaced_progress import _add_sibling, _select_task
+
+        sibling = _add_sibling(runtime, actor)
+        _select_task(monkeypatch, task)
+    before = _start_count(capture)
+    append = store.append_event
+    run = runtime._run_turn
+    committed = []
+
+    class WorkerLost(BaseException):
+        pass
+
+    def exit_at_reply(session, turn_id, *, kind, **kwargs):
+        if kind != "native_loopx.result":
+            return append(session, turn_id, kind=kind, **kwargs)
+        committed.append(kwargs["payload"])
+        if event_saved:
+            append(session, turn_id, kind=kind, **kwargs)
+        raise WorkerLost
+
+    def worker(**kwargs):
+        try:
+            run(**kwargs)
+        except WorkerLost:
+            pass
+
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "append_event", exit_at_reply)
+        fault.setattr(runtime, "_run_turn", worker)
+        tid = continuation.advance_idle_session(service, actor)["turn_id"]
+        with runtime.lock:
+            done = runtime.turn_done_events.get((sid, tid))
+        assert done is None or done.wait(20)
+    original, = committed
+    assert original["status"] == "committed" and original["quota_slot_spend_count"] == 1
+    assert idle_for_poll(runtime, store.load_session(sid), {})
+    prior = store.load_turn(sid, tid)
+    assert prior["error_code"] == WORKER_EXITED_CODE and prior["response"] is None
+    events = store.recovery_events(sid, tid)
+    assert sum(row["kind"] == "native_loopx.result" for row in events) == int(event_saved)
+
+    def recover(**changes):
+        return managed_progress.recovered_progress(store, {**prior, **changes}, controller=runtime)
+
+    assert recover(loopx_request={**prior["loopx_request"], "todo_id": "other"}) is None
+    assert recover(_automatic_continuation=False) is None
+    if portfolio:
+        request = prior["loopx_request"]
+        offered = request["advancement_choices"]
+        assert set(offered) == {task, sibling} and original["agent_selection"]["todo_id"] == task
+        # Keeping the revision digest alone cannot authenticate another task.
+        replaced = {sibling: offered[sibling], "todo_other": offered[task]}
+        assert recover(loopx_request={**request, "advancement_choices": replaced}) is None
+        changed = {**offered, sibling: "advancement." + "0" * 40}
+        assert recover(loopx_request={**request, "advancement_choices": changed}) is None
+        with monkeypatch.context() as mismatch:
+            read_journal = managed_progress.load_turn_journal
+
+            def wrong_selection(path):
+                journal = read_journal(path)
+                journal["plan"]["work_contract"]["action_selection_qualification"]["requested_todo_id"] = sibling
+                return journal
+
+            mismatch.setattr(managed_progress, "load_turn_journal", wrong_selection)
+            assert recover() is None
+        if event_saved:
+            with monkeypatch.context() as mismatch:
+                wrong = {**original, "agent_selection": {"host_invoked": True, "todo_id": sibling}}
+                altered = [{**e, "payload": wrong} if e["kind"] == "native_loopx.result" else e for e in events]
+                mismatch.setattr(store, "recovery_events", lambda *a, **k: altered)
+                assert recover() is None
+    with monkeypatch.context() as missing:
+        missing.setattr(managed_progress, "find_loopx_turn_key_by_instance", lambda *a, **k: None)
+        assert recover() is None
+        assert continuation.advance_idle_session(service, actor) is None
+    with monkeypatch.context() as conflict:
+        kind = "native_loopx.result" if event_saved else "turn.interrupt_requested"
+        changed = [dict(row) for row in events]
+        changed[-2].update(kind=kind, payload={})
+        conflict.setattr(store, "recovery_events", lambda *a, **k: changed)
+        assert recover() is None
+    # Keep both the indexed debit and its event. Neither alone establishes
+    # that the original transaction finished with its artifacts intact.
+    _, root = managed_progress.native_goal_source(runtime, actor["goal_id"])
+    runs = root / "goals" / actor["goal_id"] / "runs"
+    transaction, = (runs / ".transactions" / "quota-spend").glob("*.json")
+    committed = transaction.read_bytes()
+    record = json.loads(committed)
+    assert record["status"] == "committed"
+    markdown = Path(record["markdown_path"])
+    for path, damaged in (
+        (transaction, json.dumps({**record, "status": "prepared"}).encode()),
+        (markdown, b"changed"),
+    ):
+        retained = path.read_bytes()
+        path.write_bytes(damaged)
+        try:
+            assert recover() is None
+            assert continuation.advance_idle_session(service, actor) is None
+            assert path.read_bytes() == damaged
+        finally:
+            path.write_bytes(retained)
+    with monkeypatch.context() as missing_spend:
+        from dataclasses import replace
+        from loopx.cli_commands import turn_settlement_probes as probes
+
+        read = probes.read_original_settlement
+        missing_spend.setattr(probes, "read_original_settlement", lambda **kw: replace(read(**kw), spend_run=None))
+        assert recover() is None
+    assert recover()["receipt"] == original["receipt"]
+    assert _start_count(capture) == before + 1
+    following = continuation.advance_idle_session(service, actor)
+    assert following["client_turn_id"] == prior["client_turn_id"] + ".progress.1"
+    if portfolio:
+        assert following["loopx_request"]["advancement_choices"] == offered
+    next_result = finish(runtime, following)["response"]["native_loopx"]
+    assert next_result["receipt"]["settlement_effect_id"] != original["receipt"]["settlement_effect_id"]
+    assert recover()["receipt"] == original["receipt"]
+    assert store.load_turn(sid, tid) == prior
+    assert _start_count(capture) == before + 2
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_refused_managed_launch_requires_independent_idle_evidence(steward, tmp_path, monkeypatch, provider):
     service, sid, owner, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
@@ -26,10 +214,7 @@ def test_refused_managed_launch_requires_independent_idle_evidence(steward, tmp_
         with adapter.session._launch_guard():
             raise FirstPartyHostRuntimeRejected("stale_goal_authority")
 
-    def starts():
-        return sum(json.loads(line)["method"] == "turn/start" for line in capture.read_bytes().splitlines())
-
-    before = starts()
+    before = _start_count(capture)
     with monkeypatch.context() as patch:
         patch.setattr(CodexAppServerAdapter, "start_native_task_turn", refuse)
         refused = finish(runtime, continuation.advance_idle_session(service, actor))
@@ -37,7 +222,7 @@ def test_refused_managed_launch_requires_independent_idle_evidence(steward, tmp_
     assert original.get("error_code") == "stale_goal_authority", sorted(original)
     assert original["journal_observation"]["recovery_decision"]["reason"] == "host_outcome_unknown"
     assert refused["loopx_request"]["todo_id"] == task
-    assert starts() == before
+    assert _start_count(capture) == before
     assert continuation.advance_idle_session(service, actor) is None
     monkeypatch.setattr(steward_monitor_turns, "ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS", 0)
     session = store.load_session(sid)
@@ -56,7 +241,7 @@ def test_refused_managed_launch_requires_independent_idle_evidence(steward, tmp_
                + record(-3, "task_complete", turn_id="old"))
     trace.write_text(history + record(0, "task_started", turn_id="lost"))
     assert continuation.advance_idle_session(service, actor) is None
-    assert starts() == before
+    assert _start_count(capture) == before
     trace.write_text(history)
     operation = refused["client_turn_id"].removeprefix("managed.")
     probe = managed_retry.recovery_probe(service, actor, todo_id=task)
@@ -87,7 +272,7 @@ def test_refused_managed_launch_requires_independent_idle_evidence(steward, tmp_
     recovered = finish(runtime, retry)["response"]["native_loopx"]
     assert recovered["status"] == "committed" and recovered["quota_slot_spend_count"] == 1
     assert managed_retry.retry_candidate(store, actor, operation, refused, probe)[0] is None
-    assert starts() == before + 1
+    assert _start_count(capture) == before + 1
     assert store.load_turn(sid, refused["turn_id"])["response"]["native_loopx"] == original
 
 
@@ -133,18 +318,15 @@ def test_managed_launch_waits_for_local_peer(steward, tmp_path, monkeypatch, pro
                 release.set()
                 future.result(timeout=3)
 
-    def starts():
-        return sum(json.loads(line)["method"] == "turn/start" for line in capture.read_bytes().splitlines())
-
-    before = starts()
+    before = _start_count(capture)
     monkeypatch.setattr(FirstPartyHostGoalAdmission, "launch_lifetime", concurrent_launch)
     row = finish(runtime, continuation.advance_idle_session(service, actor))
     assert held.is_set()
     assert row["loopx_request"]["todo_id"] == task
     result = row["response"]["native_loopx"]
-    assert result.get("status") == "committed", (result.get("error_code"), starts() - before)
+    assert result.get("status") == "committed", (result.get("error_code"), _start_count(capture) - before)
     assert result["quota_slot_spend_count"] == 1
-    assert starts() == before + 1
+    assert _start_count(capture) == before + 1
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -166,10 +348,7 @@ def test_interrupted_bound_launch_gets_a_fresh_window(steward, tmp_path, monkeyp
         with adapter.session._launch_guard():
             raise FirstPartyHostRuntimeRejected("goal_authority_unavailable")
 
-    def starts():
-        return sum(json.loads(line)["method"] == "turn/start" for line in capture.read_bytes().splitlines())
-
-    before = starts()
+    before = _start_count(capture)
     with monkeypatch.context() as patch:
         patch.setattr(CodexAppServerAdapter, "start_native_task_turn", refuse)
         failed = finish(runtime, continuation.advance_idle_session(service, actor))
@@ -182,7 +361,7 @@ def test_interrupted_bound_launch_gets_a_fresh_window(steward, tmp_path, monkeyp
     saved = journal.read_bytes()
     service = ManagedSessionTurn(runtime)
     assert continuation.advance_idle_session(service, actor) is None
-    assert starts() == before
+    assert _start_count(capture) == before
 
     prompts = []
     launch = CodexAppServerAdapter.start_native_task_turn
@@ -244,10 +423,7 @@ def test_wait_checkpoint_loss_reopens_only_after_confirmation(steward, tmp_path,
     actor = service._request(sid, owner["agent_id"], "preview")["actor"]
     first = finish(runtime, continuation.advance_idle_session(service, actor))
 
-    def starts():
-        return sum(json.loads(line)["method"] == "turn/start" for line in capture.read_bytes().splitlines())
-
-    before = starts()
+    before = _start_count(capture)
     calls = []
     commit = bridge.effect_runtime_result
 
@@ -281,7 +457,7 @@ def test_wait_checkpoint_loss_reopens_only_after_confirmation(steward, tmp_path,
     assert stop["status"] == "stopped" and stop["result_kind"] == "wait"
     assert not stop["effects"]["quota_spent"]
     assert continuation.advance_idle_session(service, actor) is None
-    assert starts() == before
+    assert _start_count(capture) == before
     with monkeypatch.context() as patch:
         patch.setattr(managed_retry, "time", SimpleNamespace(time_ns=lambda: time.time_ns() + 3_600_000_000_000))
         fresh = continuation.advance_idle_session(service, actor)
@@ -289,7 +465,7 @@ def test_wait_checkpoint_loss_reopens_only_after_confirmation(steward, tmp_path,
     assert fresh["loopx_request"]["todo_id"] == task
     done = finish(runtime, fresh)["response"]["native_loopx"]
     assert done["result_kind"] == "validated_progress" and done["quota_slot_spend_count"] == 1
-    assert starts() == before + 1
+    assert _start_count(capture) == before + 1
     assert store.load_turn(sid, second["turn_id"])["response"]["native_loopx"] == original
 
 
@@ -375,3 +551,107 @@ def test_historical_window_does_not_follow_later_executor_rotations():
     window = managed_retry._executor_window(current, stopped, successor)
     assert window["source"] == window["target"] == "codex-app-server"
     assert window["start"] == "2026-01-01T12:01:00.000000+00:00"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_lock_before_first_host_attempt_needs_matching_fresh_nomination(steward, tmp_path, monkeypatch, provider):
+    import time
+    from types import SimpleNamespace
+
+    from loopx.control_plane.turn_driver import executor
+    from loopx.control_plane.turn_driver.journal_store import turn_journal_path
+    from loopx.file_lock import LockAcquireTimeoutError
+
+    service, sid, owner, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
+    store, runtime, *_ = steward
+    actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+    first = finish(runtime, continuation.advance_idle_session(service, actor))
+    assert first["response"]["native_loopx"]["result_kind"] == "validated_progress"
+    before = _start_count(capture)
+    write = executor._write_journal
+
+    def contend(path, snapshot, **kwargs):
+        if snapshot["host_attempt_count"] == 1:
+            raise LockAcquireTimeoutError(incident={}, incident_recorded=False, incident_channel="fixture")
+        return write(path, snapshot, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(executor, "_write_journal", contend)
+        prior = finish(runtime, continuation.advance_idle_session(service, actor))
+    result = prior["response"]["native_loopx"]
+    assert result["error_code"] == "lock_acquire_timeout"
+    assert result["journal_observation"]["recorded_effects"]["host_invoked"] is False
+    journal = turn_journal_path(runtime.coordination_runtime_root, goal_id=actor["goal_id"],
+                                turn_key=result["resume_turn_key"])
+    saved = journal.read_bytes()
+    assert json.loads(saved)["host_attempt_count"] == 0
+    assert continuation.advance_idle_session(service, actor) is None
+
+    read = continuation.task_stop_observation
+
+    def uncertain(*args, **kwargs):
+        facts = read(*args, **kwargs)
+        if facts and facts.get("turn_key") == result["resume_turn_key"]:
+            facts["inspection"]["recorded_effects"]["host_invoked"] = None
+        return facts
+
+    with monkeypatch.context() as clock:
+        clock.setattr(managed_retry, "time", SimpleNamespace(time_ns=lambda: time.time_ns() + 3_600_000_000_000))
+        with monkeypatch.context() as changed:
+            changed.setattr(continuation, "task_stop_observation", uncertain)
+            assert continuation.advance_idle_session(service, actor) is None
+        assert _start_count(capture) == before
+        fresh = continuation.advance_idle_session(service, actor)
+    assert fresh and fresh["loopx_request"]["todo_id"] == task
+    assert fresh["client_turn_id"] == first["client_turn_id"] + ".progress.2"
+    done = finish(runtime, fresh)["response"]["native_loopx"]
+    assert done["status"] == "committed" and done["quota_slot_spend_count"] == 1
+    assert _start_count(capture) == before + 1 and journal.read_bytes() == saved
+    assert store.load_turn(sid, prior["turn_id"])["response"]["native_loopx"] == result
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("failure", ["store", "lease", "change", "persistent"])
+def test_managed_answer_rechecks_authority_before_discarding_it(steward, tmp_path, monkeypatch, provider, failure):
+    from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+    from loopx.control_plane.work_items import task_lease_acquire_adapter as tasks
+    from loopx.control_plane.effect_runtime import EffectRuntimeLockTimeout
+    from loopx.file_lock import LockAcquireTimeoutError
+
+    service, sid, owner, _, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
+    _, runtime, *_ = steward
+    actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+    admit = ManagedSessionTurn.admit
+    inspect = tasks.inspect_native_task_lease
+    returning = []
+    leases = []
+
+    def admission(self, request, **kwargs):
+        if kwargs.get("returning"):
+            returning.append(kwargs["turn"]["turn_id"])
+            if len(returning) == 1 and failure == "store":
+                raise EffectRuntimeLockTimeout("busy", diagnostic_code="mutation_lock_timeout")
+        return admit(self, request, **kwargs)
+
+    def lookup(*args, **kwargs):
+        result = inspect(*args, **kwargs)
+        if returning and len(leases) < 2:
+            leases.append(result["lease"]["version"])
+            if failure == "persistent" or (len(leases) == 1 and failure != "store"):
+                raise LockAcquireTimeoutError(incident={"operator_action": {}}, incident_recorded=False, incident_channel="test")
+            if failure == "change":
+                return {**result, "lease": {**result["lease"], "version": leases[-1] + 1}}
+        return result
+
+    before = _start_count(capture)
+    with monkeypatch.context() as fault:
+        fault.setattr(ManagedSessionTurn, "admit", admission)
+        fault.setattr(tasks, "inspect_native_task_lease", lookup)
+        turn = finish(runtime, continuation.advance_idle_session(service, actor))
+    result = turn["response"]["native_loopx"]
+    assert returning[:2] == [turn["turn_id"]] * 2 and _start_count(capture) == before + 1
+    if failure in ("change", "persistent"):
+        assert len(returning) == 2 and not result["ok"]
+        assert not result["effects"]["state_written"] and not result["effects"]["quota_spent"]
+    else:
+        assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1

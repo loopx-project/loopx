@@ -190,7 +190,7 @@ def test_replacement_holder_invalidates_the_pre_fence_death_observation(tmp_path
             with try_exclusive_file_lock(path, **kwargs) as fence:
                 yield fence
 
-        monkeypatch.setattr("loopx.chat.runtime.try_exclusive_file_lock", replacement_before_fence)
+        monkeypatch.setattr("loopx.file_lock.try_exclusive_file_lock", replacement_before_fence)
         runtime.recover_exited_turn(sid, tid)
         assert store.session_snapshot(sid) == before
     finally:
@@ -540,6 +540,55 @@ def _create_managed_running_orphan(
     return str(session["session_id"]), tid
 
 
+@pytest.mark.parametrize("full_disk", [False, True])
+def test_poll_recovers_ended_worker_while_chat_process_survives(tmp_path, monkeypatch, full_disk):
+    import errno
+    import os
+
+    from loopx.chat.runtime import WORKER_EXITED_CODE
+    from loopx.file_lock import try_execution_file_lock
+    from loopx.managed_runtime import session_poll
+
+    store = ChatSessionStore(tmp_path / "chat")
+    runtime = ChatRuntimeController(store=store, codex_bin="must-not-execute")
+    monkeypatch.setattr(session_poll, "reconcile_inbox", lambda *_a, **_kw: None)
+    sid, tid = _create_managed_running_orphan(
+        store, workspace=tmp_path, agent_id="worker", client_turn_id="lost-write",
+    )
+    path = store.turn_execution_lock_path(sid, tid)
+    original_open = os.open
+
+    def no_space(name, flags, *args, **kwargs):
+        if flags & os.O_CREAT and str(name).startswith(f"{path}.ts-effect.lock."):
+            raise OSError(errno.ENOSPC, "disk full")
+        return original_open(name, flags, *args, **kwargs)
+
+    try:
+        with monkeypatch.context() as fault:
+            with try_execution_file_lock(path, agent_id="loopx-chat", operation="execute_chat_turn") as held:
+                assert held is not None
+                assert not session_poll.idle_for_poll(runtime, store.load_session(sid), {})
+                assert store.load_turn(sid, tid)["status"] == "running"
+                if full_disk:
+                    # Neither holder metadata nor the release claim can be written.
+                    fault.setattr(os, "open", no_space)
+                    fault.setattr("loopx.file_lock._mark_released", lambda *a, **kw: None)
+        assert Path(f"{path}.ts-effect.lock").exists() == full_disk
+        runtime.turn_done_events[(sid, tid)] = threading.Event()
+        try:
+            assert not session_poll.idle_for_poll(runtime, store.load_session(sid), {})
+            assert store.load_turn(sid, tid)["status"] == "running"
+        finally:
+            runtime.turn_done_events.pop((sid, tid))
+        assert session_poll.idle_for_poll(runtime, store.load_session(sid), {})
+        assert store.load_turn(sid, tid)["error_code"] == WORKER_EXITED_CODE
+        assert store.load_session(sid)["active_turn_id"] is None
+        assert session_poll.idle_for_poll(runtime, store.load_session(sid), {})
+        assert sum(e["kind"] == "turn.failed" for e in store.events_after(sid, tid, None)) == 1
+    finally:
+        runtime.close()
+
+
 def test_managed_orphan_dead_pid_recovered_on_startup_and_idle_poll_without_touching_live_pid(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -673,7 +722,7 @@ def test_try_execution_file_lock_propagates_body_timeout_and_releases_on_content
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Body LockAcquireTimeoutError must propagate untouched (no double-yield) and release locks."""
-    from loopx.chat import runtime as chat_runtime_mod
+    from loopx import file_lock
     from loopx.file_lock import LockAcquireTimeoutError
 
     lock_path = tmp_path / "turn.lock"
@@ -685,7 +734,7 @@ def test_try_execution_file_lock_propagates_body_timeout_and_releases_on_content
         incident_channel="test",
     )
     with pytest.raises(LockAcquireTimeoutError) as exc_info:
-        with chat_runtime_mod._try_execution_file_lock(
+        with file_lock.try_execution_file_lock(
             lock_path,
             agent_id="loopx-chat",
             operation="execute_chat_turn",
@@ -695,7 +744,7 @@ def test_try_execution_file_lock_propagates_body_timeout_and_releases_on_content
     assert exc_info.value is body_err
 
     # Locks were released cleanly: a subsequent acquire succeeds immediately.
-    with chat_runtime_mod._try_execution_file_lock(
+    with file_lock.try_execution_file_lock(
         lock_path,
         agent_id="loopx-chat",
         operation="execute_chat_turn",
@@ -712,7 +761,7 @@ def test_try_execution_file_lock_propagates_body_timeout_and_releases_on_content
         agent_id="loopx-chat",
         operation="execute_chat_turn",
     ):
-        with chat_runtime_mod._try_execution_file_lock(
+        with file_lock.try_execution_file_lock(
             lock_path,
             agent_id="loopx-chat",
             operation="execute_chat_turn",
@@ -729,8 +778,8 @@ def test_try_execution_file_lock_propagates_body_timeout_and_releases_on_content
         )
         yield  # pragma: no cover
 
-    monkeypatch.setattr(chat_runtime_mod, "try_exclusive_file_lock", busy_kernel_lock)
-    with chat_runtime_mod._try_execution_file_lock(
+    monkeypatch.setattr(file_lock, "try_exclusive_file_lock", busy_kernel_lock)
+    with file_lock.try_execution_file_lock(
         lock_path,
         agent_id="loopx-chat",
         operation="execute_chat_turn",
@@ -753,9 +802,9 @@ def test_try_execution_file_lock_propagates_body_timeout_and_releases_on_content
         raise OSError("inner failure")
         yield  # pragma: no cover
 
-    monkeypatch.setattr(chat_runtime_mod, "try_exclusive_file_lock", failing_kernel_lock)
+    monkeypatch.setattr(file_lock, "try_exclusive_file_lock", failing_kernel_lock)
     with pytest.raises(OSError, match="inner failure"):
-        with chat_runtime_mod._try_execution_file_lock(
+        with file_lock.try_execution_file_lock(
             lock_path,
             agent_id="loopx-chat",
             operation="execute_chat_turn",
@@ -777,8 +826,8 @@ def test_try_execution_file_lock_propagates_body_timeout_and_releases_on_content
     def contended_kernel_lock(*_args, **_kwargs):
         yield None
 
-    monkeypatch.setattr(chat_runtime_mod, "try_exclusive_file_lock", contended_kernel_lock)
-    with chat_runtime_mod._try_execution_file_lock(
+    monkeypatch.setattr(file_lock, "try_exclusive_file_lock", contended_kernel_lock)
+    with file_lock.try_execution_file_lock(
         lock_path,
         agent_id="loopx-chat",
         operation="execute_chat_turn",

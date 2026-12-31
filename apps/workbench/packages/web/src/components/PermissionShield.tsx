@@ -22,11 +22,10 @@ export function permissionShieldHint(mode: PermissionMode): string {
 }
 
 /** One Calli-style radio row: icon + label + one-line hint + check on the active mode. */
-export function PermissionModeRow({ mode, checked, disabled, pending, onSelect }: {
+export function PermissionModeRow({ mode, checked, disabled, onSelect }: {
   mode: PermissionMode;
   checked: boolean;
   disabled?: boolean;
-  pending?: boolean;
   onSelect?: (mode: PermissionMode) => void;
 }) {
   const Icon = permissionModeIcon(mode);
@@ -36,7 +35,7 @@ export function PermissionModeRow({ mode, checked, disabled, pending, onSelect }
       role="menuitemradio"
       aria-checked={checked}
       aria-disabled={disabled || undefined}
-      className={`pop-item permission-mode-item${mode === 'unrestricted_explicit' ? ' warn' : ''}${pending ? ' is-pending' : ''}`}
+      className={`pop-item permission-mode-item${mode === 'unrestricted_explicit' ? ' warn' : ''}`}
       disabled={disabled}
       onClick={() => onSelect?.(mode)}
     >

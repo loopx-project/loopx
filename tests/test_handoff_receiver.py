@@ -351,3 +351,20 @@ def test_ownership_actions_still_require_identity_before_opening_registry(
     assert payload["reason_code"] == "invalid_continuation_request"
     assert "require --goal-id" in payload["reason"]
     assert not list(tmp_path.iterdir())
+
+
+def test_handoff_respects_structured_priority_over_stale_display_labels():
+    status = status_fixture()
+    asset = status["attention_queue"]["items"][0]["project_asset"]
+    asset["agent_todos"]["items"] = [
+        {"text": "[P0] Superseded", "priority": "P4"},
+        {"text": "Verify ownership", "priority": "P1"},
+        {"text": "[P2] Legacy"},
+        {"text": "Poll", "priority": "P0", "task_class": "monitor"},
+    ]
+    handoff = build_project_agent_handoff(status, goal_id="handoff-contract")
+    assert handoff["agent_todo_items"] == [
+        "Verify ownership", "[P2] Legacy", "[P0] Superseded",
+    ]
+    review = build_review_packet(status, goal_id="handoff-contract")
+    assert review["project_agent_handoff"] == handoff["project_agent_handoff"]

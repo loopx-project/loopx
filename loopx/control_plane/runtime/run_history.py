@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, Callable, Optional
 
 from ...boundary_authority import checkpointed_boundary_authority_display_summary
@@ -18,6 +19,24 @@ GoalProjection = Callable[[dict[str, Any]], Optional[dict[str, Any]]]
 RunCompactor = Callable[[dict[str, Any]], dict[str, Any]]
 QuotaStatus = Callable[[dict[str, Any]], dict[str, Any]]
 StatusNeutralRun = Callable[[dict[str, Any]], bool]
+
+
+def goal_status_row(payload: Mapping[str, object], goal_id: str) -> Mapping[str, object] | None:
+    """Index and membership must come from one unambiguous observation."""
+    history = payload.get("run_history")
+    goals = history.get("goals") if isinstance(history, Mapping) else None
+    if not isinstance(goals, list):
+        return None
+    rows = [row for row in goals if isinstance(row, Mapping) and row.get("id") == goal_id]
+    return rows[0] if len(rows) == 1 else None
+
+
+def status_agent_generations(row: Mapping[str, object]) -> dict[str, int] | None:
+    """Absent counters predate the first removal. Never treat malformed data as generation zero."""
+    observed = row.get("registry_agent_generations", {})
+    if not isinstance(observed, dict) or any(type(n) is not int or n < 1 for n in observed.values()):
+        return None
+    return observed
 
 
 def latest_run(
@@ -61,6 +80,7 @@ def build_run_history(
     goal_lifecycle_fields: GoalLifecycleFields,
     subagent_activity_for_goal: GoalProjection,
     compact_run: RunCompactor,
+    compact_runs: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
     quota_status: QuotaStatus,
     display_limit: int | None = None,
     recent_run_limit: int | None = None,
@@ -68,6 +88,10 @@ def build_run_history(
     agent_lane_id: str | None = None,
 ) -> dict[str, Any]:
     display_limit = None if display_limit is None else max(0, display_limit)
+
+    def project(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return compact_runs(runs) if compact_runs is not None else [compact_run(run) for run in runs]
+
     goals: list[dict[str, Any]] = []
     for goal in history.get("goals") or []:
         if not isinstance(goal, dict):
@@ -80,7 +104,8 @@ def build_run_history(
             retained = latest_runs_with_agent_context(
                 retained, limit=display_limit, agent_lane_id=agent_lane_id,
             )
-        latest_runs = [compact_run(run) for run in retained]
+        latest_runs = project([*retained, current_run] if current_run else retained)
+        current_summary = latest_runs.pop() if current_run else None
         semantic_history = compact_goal_semantic_history(
             goal.get("semantic_history"),
             compact_run=compact_run,
@@ -91,6 +116,8 @@ def build_run_history(
                 **goal_parent_fields(goal),
                 "activation_state": goal.get("activation_state") or "active",
                 "registry_goal_digest": goal.get("registry_goal_digest"),
+                **({"registry_agent_generations": goal["registry_agent_generations"]}
+                   if "registry_agent_generations" in goal else {}),
                 "host_worker_observations": goal.get("host_worker_observations"),
                 "display_name": goal.get("display_name"),
                 "goal_objective": goal.get("goal_objective"),
@@ -115,7 +142,7 @@ def build_run_history(
                 "raw_index_records": goal.get("raw_index_records"),
                 "unique_runs": goal.get("unique_runs"),
                 "subagent_activity": subagent_activity,
-                "latest_status_run": compact_run(current_run) if current_run else None,
+                "latest_status_run": current_summary,
                 "latest_runs": latest_runs,
             }
         )
@@ -132,7 +159,7 @@ def build_run_history(
     recent_limit = recent_run_limit if recent_run_limit is not None else display_limit
     if recent_limit is not None:
         recent = recent[: max(0, recent_limit)]
-    recent_runs = [compact_run(run) for run in recent]
+    recent_runs = project(recent)
     return {
         "available": True,
         "goal_count": history.get("goal_count"),

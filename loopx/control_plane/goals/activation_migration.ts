@@ -24,6 +24,16 @@ export function migrateGoalActivationMetadata(params: JsonObject): JsonObject {
   if (new Set(registries.map(row => row.path)).size !== registries.length) throw new EffectRuntimeRequestError("duplicate registry path");
   const nodes = registries.flatMap(registry => registry.goals.map((raw, index) => {
     const goal = requireJsonObject(raw, "registry Goal");
+    // Omission is the historic wire shape. An explicitly invalid identity
+    // must never join a different Goal through a nullish fallback.
+    if (Object.hasOwn(goal, "goal_instance_id")
+      && (typeof goal.goal_instance_id !== "string" || !goal.goal_instance_id.trim())) {
+      throw new EffectRuntimeRequestError("invalid Goal instance during activation upgrade");
+    }
+    if (Object.hasOwn(goal, "lifetime")
+      && (typeof goal.lifetime !== "number" || !Number.isSafeInteger(goal.lifetime) || goal.lifetime < 0)) {
+      throw new EffectRuntimeRequestError("invalid Goal lifetime during activation upgrade");
+    }
     const activation = goal.activation == null ? null : requireJsonObject(goal.activation, "Goal activation");
     if (activation?.schema_version && activation.schema_version !== SCHEMA) {
       throw new EffectRuntimeRequestError("unsupported Goal activation schema");
@@ -44,10 +54,16 @@ export function migrateGoalActivationMetadata(params: JsonObject): JsonObject {
     if (!node.goal.source_registry) continue;
     const matches = nodes.filter(candidate => candidate.registry.path === node.goal.source_registry
       && candidate.goal.id === node.goal.id
-      && (candidate.goal.goal_instance_id ?? null) === (node.goal.goal_instance_id ?? null));
+      && candidate.goal.goal_instance_id === node.goal.goal_instance_id);
     if (matches.length > 1) throw new EffectRuntimeRequestError("ambiguous source Goal during activation upgrade");
     const source = matches[0];
     if (!source) continue;
+    if (source.goal.lifetime !== node.goal.lifetime) {
+      if (source.goal.lifetime === undefined || node.goal.lifetime === undefined) {
+        throw new EffectRuntimeRequestError("incomplete Goal lifetime during activation upgrade");
+      }
+      continue;
+    }
     const merged = new Set([...components.get(node)!, ...components.get(source)!]);
     for (const member of merged) components.set(member, merged);
   }

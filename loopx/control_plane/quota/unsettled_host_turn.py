@@ -54,11 +54,6 @@ UNSETTLED_HOST_TURN_RECOVERY_SCHEMA_VERSION = "unsettled_host_turn_recovery_v0"
 PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_METHOD = (
     "quota.prior_host_turn_closeout.preflight"
 )
-# The typed owner reads and indexes the Goal history once, then validates each
-# candidate from that immutable snapshot. Keep this on the ordinary Effect
-# request budget: raising the timeout would hide a return to repeated full-log
-# scans and strand the quota entry again on long-lived Goals.
-PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_TIMEOUT_SECONDS = 5.0
 PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_REQUEST_SCHEMA = (
     "loopx_prior_host_turn_closeout_preflight_request_v0"
 )
@@ -137,10 +132,9 @@ def restore_receipt_bound_todo_source(
         if row.get("goal_id") != goal_id:
             continue
         asset = row.get("project_asset") or {}
-        source = select_planning_inventory_source_items(
-            row.get("agent_todos"), asset.get("agent_todos"), include_terminal=True,
-        )
-        if any(item.get("todo_id") == todo_id for item in source):
+        if select_planning_inventory_source_items(
+            row.get("agent_todos"), asset.get("agent_todos"), include_terminal=True, todo_id_filter=todo_id,
+        ):
             return payload
         bound = _bound_todo_item(registry_path=registry_path, runtime_root=runtime_root,
             goal_id=goal_id, todo_id=todo_id)
@@ -169,6 +163,7 @@ def _prior_closeout_preflight(
     registry_path: Path | None = None, goal_ref: Mapping[str, Any] | None = None,
     owner_action_id: str | None = None, inspect_current_execution_loss: bool = False,
     progress_todo_id: str | None = None,
+    execution_turn_instance_id: str | None = None,
 ) -> _CloseoutPreflight | None:
     """Ask the typed owner which prior Turn must still be closed out.
 
@@ -185,6 +180,7 @@ def _prior_closeout_preflight(
             current_turn_instance_id=current_turn_instance_id, goal_ref=goal_ref,
             owner_action_id=owner_action_id, inspect_current_execution_loss=inspect_current_execution_loss,
             source_admission=source_admission, progress_todo_id=progress_todo_id,
+            execution_turn_instance_id=execution_turn_instance_id,
         )
 
 
@@ -194,6 +190,7 @@ def owed_host_turn_recovery(
     runtime_root: Path,
     goal_id: str,
     agent_id: str,
+    progress_todo_id: str | None = None,
     goal_ref: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Return the recovery the agent's newest unsettled Turn still owes, or None.
@@ -209,7 +206,7 @@ def owed_host_turn_recovery(
             runtime_root=runtime_root,
             goal_id=goal_id,
             agent_id=agent_id,
-            current_turn_instance_id=None,
+            current_turn_instance_id=None, progress_todo_id=progress_todo_id,
             goal_ref=goal_ref,
         )
     return None if verdict is None else dict(verdict["recovery"])
@@ -220,6 +217,7 @@ def _read_prior_closeout_preflight(
     goal_ref: Mapping[str, Any] | None, owner_action_id: str | None,
     source_admission: Mapping[str, Any] | None, borrow_source_admission: bool = False,
     inspect_current_execution_loss: bool = False, progress_todo_id: str | None = None,
+    execution_turn_instance_id: str | None = None,
 ) -> _CloseoutPreflight | None:
     try:
         request_runtime_root = runtime_root.expanduser().resolve() if source_admission is not None else runtime_root.expanduser()
@@ -229,6 +227,7 @@ def _read_prior_closeout_preflight(
                 "schema_version": PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_REQUEST_SCHEMA,
                 "runtime_root": str(request_runtime_root), "goal_id": goal_id, "agent_id": agent_id,
                 "exclude_turn_instance_id": current_turn_instance_id,
+                **({"execution_turn_instance_id": execution_turn_instance_id} if execution_turn_instance_id else {}),
                 **({"progress_todo_id": progress_todo_id} if progress_todo_id else {}),
                 "observed_at": now_local_iso(timespec="microseconds"),
                 **({"inspect_current_execution_loss": True} if inspect_current_execution_loss else {}),
@@ -237,13 +236,12 @@ def _read_prior_closeout_preflight(
                 **({"source_admission": dict(source_admission)} if source_admission is not None else {}),
                 **({"borrow_source_admission": True} if borrow_source_admission else {}),
             },
-            timeout=PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_TIMEOUT_SECONDS,
         )
     except EffectRuntimeResponseAmbiguous as exc:
         # Read-only query: never infer a verdict or retry/restart shared runtime on timeout.
         raise CloseoutQueryUnavailableError(
             f"Read-only {PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_METHOD} returned no "
-            f"verifiable response within {PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_TIMEOUT_SECONDS:g}s; "
+            "verifiable response; "
             "closeout state is unknown. Retry the query after checking runtime health; "
             "the preflight itself performs no durable writes",
         ) from exc
@@ -332,6 +330,7 @@ def _unsettled_host_turn_recovery(
     current_turn_instance_id: str | None, goal_ref: Mapping[str, Any] | None = None,
     owner_action_id: str | None = None, inspect_current_execution_loss: bool = False,
     progress_todo_id: str | None = None,
+    execution_turn_instance_id: str | None = None,
 ) -> dict[str, Any] | None:
     if not agent_id:
         return None
@@ -340,6 +339,7 @@ def _unsettled_host_turn_recovery(
         current_turn_instance_id=current_turn_instance_id, registry_path=registry_path,
         goal_ref=goal_ref, owner_action_id=owner_action_id,
         inspect_current_execution_loss=inspect_current_execution_loss, progress_todo_id=progress_todo_id,
+        execution_turn_instance_id=execution_turn_instance_id,
     )
     if preflight is None:
         return None
@@ -388,7 +388,7 @@ def apply_unsettled_host_turn_recovery_if_required(
     project_scheduler_hint: Callable[..., dict[str, Any]],
     scheduler_execution_context: Mapping[str, Any] | SchedulerExecutionContextResolution | None,
     goal_ref: Mapping[str, Any] | None = None, owner_action_id: str | None = None,
-    inspect_current_execution_loss: bool = False,
+    inspect_current_execution_loss: bool = False, execution_turn_instance_id: str | None = None,
 ) -> bool:
     """Preempt ordinary selection when the preceding host Turn lacks closeout."""
     if quota_item_is_paused(payload):
@@ -409,6 +409,7 @@ def apply_unsettled_host_turn_recovery_if_required(
                 current_turn_instance_id=current_turn_instance_id, goal_ref=goal_ref,
                 owner_action_id=owner_action_id, inspect_current_execution_loss=inspect_current_execution_loss,
                 progress_todo_id=progress_todo_id,
+                execution_turn_instance_id=execution_turn_instance_id,
             )
             # Bound writes, but always read the remaining debt after the last commit.
             if verdict is None or len(archived) >= 8:

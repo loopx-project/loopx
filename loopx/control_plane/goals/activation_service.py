@@ -38,6 +38,7 @@ from .activation import (
     GoalActivationState,
     build_goal_activation,
     goal_activation_state,
+    goal_authority_generation,
     goal_owner_resume_id,
     normalize_goal_activation_state,
 )
@@ -99,6 +100,13 @@ def _goal_activation_source_identity(source_registry: Path) -> str:
     ).removeprefix("sha256:")
 
 
+def registry_lifetime_facts(registry: dict[str, Any], goal_id: str, path: Path) -> dict[str, Any]:
+    goal = _goal_or_none(registry, goal_id)
+    return {"source": _goal_activation_source_identity(path), "present": goal is not None,
+            "watermark": registry.get("goal_lifetimes", {}).get(goal_id, 0),
+            **{k: goal[k] for k in ("goal_instance_id", "lifetime", "provenance") if goal and k in goal}}
+
+
 def _projected_source_identity(
     target_registry: Path,
     *,
@@ -129,31 +137,17 @@ def goal_activation_source_fingerprint(
 
 
 def _goal(payload: dict[str, Any], goal_id: str) -> dict[str, Any]:
-    goal = next(
-        (
-            item
-            for item in registry_goals(payload)
-            if str(item.get("id") or "") == goal_id
-        ),
-        None,
-    )
+    goal = _goal_or_none(payload, goal_id)
     if goal is None:
         raise ValueError(f"goal id not found in registry: {goal_id}")
     return goal
 
 
-def _goal_or_none(
-    payload: dict[str, Any],
-    goal_id: str,
-) -> dict[str, Any] | None:
-    return next(
-        (
-            item
-            for item in registry_goals(payload)
-            if str(item.get("id") or "") == goal_id
-        ),
-        None,
-    )
+def _goal_or_none(payload: dict[str, Any], goal_id: str) -> dict[str, Any] | None:
+    matches = [item for item in registry_goals(payload) if str(item.get("id") or "") == goal_id]
+    if len(matches) > 1:
+        raise ValueError("ambiguous Goal identity")
+    return matches[0] if matches else None
 
 
 def _is_global_registry(path: Path, payload: dict[str, Any]) -> bool:
@@ -319,6 +313,7 @@ def _readback(
     verified = (
         source_state is expected_state
         and target_state is expected_state
+        and source_goal.get("provenance") == target_goal.get("provenance")
         and goal_owner_resume_id(source_goal) == expected_owner_resume_id
         and goal_owner_resume_id(target_goal) == expected_owner_resume_id
     )
@@ -331,6 +326,27 @@ def _readback(
         "source_state": source_state.value,
         "target_state": target_state.value,
     }
+
+
+def _apply_locked_activation(
+    registry: dict[str, Any], goal: dict[str, Any], goal_id: str,
+    activation: dict[str, Any], state: GoalActivationState,
+    actor: OwnerControllerActorKind | None, resume_id: str | None,
+    result: dict[str, Any],
+) -> str | None:
+    """Update both lifetime markers only for a committed source transition."""
+    if state is GoalActivationState.STOPPED:
+        # Deletion requires stop. Retain the fence outside the removable row.
+        generation = goal_authority_generation(registry, goal_id)
+        registry.setdefault("goal_authority_generations", {})[goal_id] = generation + 1
+    elif actor is OwnerControllerActorKind.OWNER:
+        # Explicit owner resume can advance even when already active.
+        resume_id = uuid4().hex
+        result["owner_resume_advanced"] = True
+    if resume_id is not None:
+        activation["owner_resume_id"] = resume_id
+    goal["activation"] = activation
+    return resume_id
 
 
 def set_goal_activation_state(
@@ -379,7 +395,8 @@ def set_goal_activation_state(
         else source_identity
     )
     source_bytes = source_registry.read_bytes()
-    source_goal = _goal(load_registry(source_registry), normalized_goal_id)
+    source_snapshot = load_registry(source_registry)
+    source_goal = _goal(source_snapshot, normalized_goal_id)
     normalized_fingerprint = str(expected_state_fingerprint or "").strip() or None
     if normalized_fingerprint is not None and not BARE_SHA256_PATTERN.fullmatch(
         normalized_fingerprint
@@ -526,10 +543,7 @@ def set_goal_activation_state(
                 source_registry=source_registry,
                 source_bytes=source_registry.read_bytes(),
             )
-            if (
-                normalized_fingerprint is not None
-                and locked_fingerprint != normalized_fingerprint
-            ):
+            if normalized_fingerprint is not None and locked_fingerprint != normalized_fingerprint:
                 payload.update(
                     {
                         "ok": False,
@@ -560,19 +574,15 @@ def set_goal_activation_state(
                 return payload
             owner_resume_id = goal_owner_resume_id(locked_goal)
             if write_required:
-                # Preserve the owner resume across later lifecycle writes.
-                # Mint it inside the source lock for an actual owner resume,
-                # including an explicit host resume while the LoopX Goal is
-                # already active. Ordinary guard entry never sets this flag.
-                if (
-                    target_state is GoalActivationState.ACTIVE
-                    and actor is OwnerControllerActorKind.OWNER
-                ):
-                    owner_resume_id = uuid4().hex
-                    payload["owner_resume_advanced"] = True
-                if owner_resume_id is not None:
-                    proposed_activation["owner_resume_id"] = owner_resume_id
-                locked_goal["activation"] = proposed_activation
+                locked_goal["provenance"] = effect_runtime_result("goal.registry.lifetime", {
+                    "operation": "activate", "goal_id": normalized_goal_id,
+                    "ticket": registry_lifetime_facts(source_snapshot, normalized_goal_id, source_registry),
+                    "current": registry_lifetime_facts(source_payload, normalized_goal_id, source_registry),
+                })
+                owner_resume_id = _apply_locked_activation(
+                    source_payload, locked_goal, normalized_goal_id, proposed_activation,
+                    target_state, actor, owner_resume_id, payload,
+                )
                 transaction.commit(source_payload)
                 payload["written"] = True
 
@@ -826,8 +836,10 @@ def upgrade_goal_activation_registries(
                 if not isinstance(goal, dict):
                     raise ValueError("Registry Goal must be an object")
                 facts = {key: goal[key] for key in (
-                    "id", "goal_instance_id", "status", "activation_state",
+                    "id", "goal_instance_id", "lifetime", "status", "activation_state",
                 ) if key in goal}
+                if "provenance" in goal:
+                    facts.update({key: goal["provenance"][key] for key in ("goal_instance_id", "lifetime")})
                 if "activation" in goal:
                     activation = goal["activation"]
                     facts["activation"] = ({key: activation[key] for key in ("schema_version", "state")

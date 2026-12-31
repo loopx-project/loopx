@@ -3,7 +3,7 @@ import type { Api, StewardLedgerSnapshot } from '../api';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   fetchLoopxStatus, loopxFailureOf,
-  type LoopxStatus, type LoopxStatusFailure,
+  type LoopxStatus, type LoopxStatusFailure, type LoopxGoal,
 } from './status';
 import { fetchGoalCapabilities, fetchJoinOptions, loopDefaultsChanged, type GoalAgentCapability } from './launch';
 
@@ -110,6 +110,41 @@ function sameDirectory(previous: LoopxStatus, next: LoopxStatus) {
       && goal.activationState === row.activationState && goal.lifecyclePhase === row.lifecyclePhase
       && sameIds(goal.agents, row.agents) && sameIds(goal.registeredAgents, row.registeredAgents);
   });
+}
+
+/** Registry discovery can paint names while history is pending. Never pass
+ * these rows to execution, attention, registration or notification consumers. */
+export function useDirectoryPreview(token: string | undefined) {
+  const scope = useMemo(() => ({ token }), [token]);
+  const [preview, setPreview] = useState<{ scope: typeof scope; rows: LoopxGoal[] }>();
+  useEffect(() => {
+    if (!token) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void fetch('/api/loopx/status.json?view=workspace-directory', {
+      headers: { Authorization: `Bearer ${token}` }, signal,
+    }).then(async response => {
+      if (!response.ok) return;
+      const data = await response.json();
+      if (signal.aborted || data?.ok !== true || data.schema_version !== 'loopx_workspace_directory_v1'
+        || !Array.isArray(data.goals)) return;
+      const ids = new Set<string>();
+      const rows: LoopxGoal[] = [];
+      for (const goal of data.goals) {
+        if (goal?.source_access) continue;
+        if (goal?.registry_member !== true || typeof goal.id !== 'string' || !goal.id.trim()
+          || ids.has(goal.id) || typeof goal.display_name !== 'string') return;
+        ids.add(goal.id);
+        rows.push({ goalId: goal.id, title: goal.display_name.trim() || goal.id,
+          parentId: typeof goal.parent_goal_id === 'string' ? goal.parent_goal_id : null,
+          status: 'unknown', activationState: 'unknown', agents: [], objective: null,
+          updatedAt: null, lifecyclePhase: null });
+      }
+      setPreview({ scope, rows });
+    }).catch(() => { /* The full read owns errors and recovery. */ });
+    return () => controller.abort();
+  }, [scope]);
+  return preview?.scope === scope ? preview.rows : undefined;
 }
 
 /** One shared status read for the board metadata and conversation overviews. */

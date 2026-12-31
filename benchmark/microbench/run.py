@@ -223,6 +223,7 @@ def _parser() -> argparse.ArgumentParser:
         default="auto",
         help="M1 context-delivery mode: auto = Base off vs Head on; off/on = pin both arms to same setting.",
     )
+    parser.add_argument("--m4-permuted-comparison", action="store_true", help="Live M4 only: pair A0 with bounded automatic history on seed-530 candidate permutations")
     parser.add_argument(
         "--m4-pair-limit",
         type=int,
@@ -302,6 +303,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 m4_model = DEFAULT_M4_LIVE_CODEX_MODEL if args.codex_model == DEFAULT_CODEX_MODEL else args.codex_model
                 report["m4_tier1_live"] = run_m4_live_pilot(
                     pair_limit=args.m4_pair_limit,
+                    **({"permuted_comparison": True, "max_parallel": 1} if args.m4_permuted_comparison else {}),
                     scenarios=m4_selected,
                     model_id=m4_model,
                     per_trial_timeout_seconds=args.per_call_timeout_seconds,

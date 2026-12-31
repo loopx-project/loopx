@@ -12,7 +12,7 @@ import hashlib
 from importlib import import_module
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 if TYPE_CHECKING:
     from ...capabilities.native_chat.steward_reports import StewardReports
@@ -107,6 +107,7 @@ class _LarkTransportProtocol(Protocol):
         inbox: Callable[[], Path],
         authorization_check: Callable[[], bool] | None = None,
         reply_placement: str | None = None,
+        delivery_id: str | None = None,
         finalize_source: bool = True,
     ) -> bool: ...
 
@@ -140,7 +141,7 @@ class LarkStewardReports:
             or to_mapping(route.get("source")).get("source_ref") != actor["source_ref"]
         ):
             raise ValueError("the private source does not belong to the original reporting steward")
-        return route
+        return cast("dict[str, object]", route)
 
     def route_proof(self, binding: Mapping[str, object], actor: Mapping[str, object]) -> dict[str, object]:
         self._original_route(binding, actor)
@@ -207,7 +208,7 @@ class LarkStewardReports:
         ):
             raise ValueError("the original report Turn changed identity")
         if _resolve("has_committed_steward_result")(self.controller.store, turn, runtime_root=self.reports.root, include_response=True):
-            return turn
+            return cast("dict[str, object]", turn)
         return None
 
     def _reconcile_monitor_reports(self, binding: Mapping[str, object], actor: dict[str, object]) -> int:
@@ -235,7 +236,7 @@ class LarkStewardReports:
                     ):
                         continue
                     turn_id = str(item.get("turn_id") or "").strip()
-                    if not turn_id:
+                    if not turn_id or path.stem != turn_id:
                         continue
                     turn = self.controller.store.load_turn(session_id, turn_id)
                     if not turn:
@@ -245,8 +246,18 @@ class LarkStewardReports:
                         turn.get("origin") != "native_loopx"
                         or turn.get("loopx_execution") is not True
                         or req.get("actor") != actor
+                        or not req.get("turn_instance_id")
+                        or req["turn_instance_id"] != item.get("turn_instance_id")
                     ):
                         raise ValueError("the monitor report Turn changed identity")
+                    # Pre-upgrade attempts retain their original provider identity.
+                    # New reports bind identical text from distinct Turns to distinct intents.
+                    delivery_id = None
+                    if "report_sha256" in item:
+                        body = item["markdown"]
+                        if not isinstance(body, str) or hashlib.sha256(body.encode("utf-8")).hexdigest() != item["report_sha256"]:
+                            raise ValueError("the frozen monitor report body changed")
+                        delivery_id = f"steward_monitor_report.{turn_id}"
                     if not has_committed(
                         self.controller.store, turn, runtime_root=self.reports.root, include_response=True,
                     ):
@@ -291,6 +302,7 @@ class LarkStewardReports:
                         inbox=make_inbox,
                         authorization_check=current,
                         reply_placement="chat_root",
+                        delivery_id=delivery_id,
                         finalize_source=False,
                     )
                     record["delivery_status"] = "delivered" if delivered else "unconfirmed"

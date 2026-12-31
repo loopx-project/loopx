@@ -12,6 +12,7 @@ from heapq import merge
 from itertools import chain, islice
 from pathlib import Path
 
+from .control_plane.runtime.startup_timing import turn_stage
 from .file_lock import exclusive_run_index_lock
 from .control_plane.presentation.goal_metadata import goal_parent_fields
 from .authority import goal_authority_registry_summary
@@ -54,6 +55,7 @@ from .control_plane.runtime.run_index_duplicates import (
 from .control_plane.runtime.json_clone import clone_json_value
 from .control_plane.runtime.run_index_source import (
     RunIndexObserver, RunIndexSnapshot, TurnHistoryEntry, TurnHistorySource, read_run_index_snapshot,
+    concurrent_status_index, retain_workspace_source, workspace_history_sources,
 )
 from .control_plane.runtime.run_index_rebuild import (
     apply_reviewed_collision_rebuild,
@@ -527,6 +529,7 @@ def load_index_snapshot(
     runs_dir: Path | None = None,
     goal_id: str | None = None,
     observe_source_revision: bool = False,
+    _previous: RunIndexSnapshot | None = None,
 ) -> RunIndexSnapshot:
     """Decode the complete index; derived artifact status is optional internally.
 
@@ -543,7 +546,7 @@ def load_index_snapshot(
     """
     snapshot = read_run_index_snapshot(
         path, tolerate_undecodable=tolerate_undecodable, skip_invalid_encoding=skip_invalid_encoding,
-        observe_source_revision=observe_source_revision,
+        observe_source_revision=observe_source_revision, previous=_previous,
     )
     if include_artifact_status and snapshot.digest is not None:
         observed_runs = runs_dir
@@ -654,16 +657,32 @@ def collect_history(
             return
         index_path = runtime_root / "goals" / current_goal_id / "runs" / "index.jsonl"
         source = _turn_source if not tolerate_undecodable and normalized_goal_id == current_goal_id else None
+        workspace = workspace_history_sources.get() if (
+            normalized_goal_id is None and index_observer and not tolerate_undecodable and registry_member
+        ) else None
+        if workspace is not None:
+            source = workspace.get(index_path) or TurnHistorySource()
         index_snapshot = source.verified(index_path) if source else None
         if index_snapshot is None:
+            previous = source.entry if source is not None and workspace is None else None
             if source:
                 source.entry = None
-            index_snapshot = load_index_snapshot(
-                index_path, include_artifact_status=False, tolerate_undecodable=tolerate_undecodable,
-                observe_source_revision=index_observer is not None,
-            )
+
+            def decode() -> RunIndexSnapshot:
+                return load_index_snapshot(
+                    index_path, include_artifact_status=False, tolerate_undecodable=tolerate_undecodable,
+                    observe_source_revision=index_observer is not None,
+                    _previous=previous.snapshot if previous and previous.path == index_path else None,
+                )
+
+            # Only the strict status path detaches nested output after selection.
+            # Keep each Turn's semantic positions and clock checks private.
+            scoped = source is not None and index_observer is not None and workspace is None
+            index_snapshot = concurrent_status_index(index_path, decode) if scoped else decode()
             if source and index_snapshot.source_revision is not None:
                 source.entry = TurnHistoryEntry(index_path, index_snapshot)
+                if workspace is not None:
+                    retain_workspace_source(workspace, index_path, source)
         if index_observer is not None and index_snapshot.source_revision is not None:
             index_observer(current_goal_id, index_path, index_snapshot.source_revision, index_snapshot)
         raw_count = index_snapshot.raw_count
@@ -790,6 +809,11 @@ def collect_history(
             goal_id=current_goal_id,
         )
         if registry_member:
+            from .control_plane.projects.registry_codec import observed_agent_generations
+
+            epochs = observed_agent_generations(resolved_registry, registry_goal_meta[current_goal_id])
+            if epochs:
+                goal_record["registry_agent_generations"] = epochs
             for field in REGISTRY_STATUS_FIELDS:
                 if meta.get(field):
                     goal_record[field] = meta.get(field)
@@ -862,6 +886,7 @@ def history_for_registry_members(history: Mapping[str, object], *, limit: int) -
     }
 
 
+@turn_stage("history")
 def collect_status_history(
     *, registry_path: Path, runtime_root: Path, goal_id: str | None, limit: int,
     status_include_runtime_goals: bool,

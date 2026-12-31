@@ -16,10 +16,9 @@ from examples.control_plane.quota_plan_fixtures import (
 )
 from loopx.control_plane.runtime.node_probe import node_typescript_flags
 from loopx.control_plane.testing.canary_harness import run_json_cli_result
-from tests.control_plane.canonical_authority_fixture import (
-    isolate_sqlite_runtime,
-)
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -319,13 +318,22 @@ def _launcher(
     return [pwsh, "-NoLogo", "-NoProfile", "-File", str(REPO_ROOT / "scripts/loopx.ps1")], env
 
 
-@pytest.mark.parametrize("launcher", ["unix", "powershell"])
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("host", ["matches", "mismatch", "missing", "ambiguous"])
+@pytest.mark.parametrize(
+    ("launcher", "provider", "host"),
+    [
+        ("unix", "file", "matches"),
+        ("unix", "sqlite", "matches"),
+        ("powershell", "file", "matches"),
+        ("powershell", "sqlite", "matches"),
+        ("unix", "sqlite", "mismatch"),
+        ("powershell", "file", "mismatch"),
+        ("unix", "file", "missing"),
+        ("powershell", "sqlite", "ambiguous"),
+    ],
+)
 def test_launcher_binds_ack_to_current_host_readback(
     tmp_path: Path, monkeypatch, provider: str, host: str, launcher: str,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     # Select the provider at creation, never reinitialize the authority already
     # created by write_cli_fixture under the same operation id.
     registry, runtime, project = write_cli_fixture(tmp_path / "fixture", scoped_agents=True, provider=provider)

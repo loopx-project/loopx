@@ -29,9 +29,9 @@ import {
 import { EffectiveAction, type QuotaEffectiveActionValue } from "./effective_action.generated.ts";
 import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import {
-  omitUnboundExploreResultWriteback, referenceExploreResultDelivery,
+  omitUnboundExploreResultWriteback,
 } from "../capabilities/explore_context_delivery.ts";
-import { compactRunnableCandidates, compactTodoContextSource, outcomeReadPlan, prepareContextDelivery, restoreContextDelivery } from "./context_delivery.ts";
+import { compactRunnableCandidates, compactSelectedHorizon, compactTodoContextSource, outcomeReadPlan, prepareContextDelivery, restoreContextDelivery } from "./context_delivery.ts";
 import { updateNativeContextLifecycle } from "./native_context_lifecycle.ts";
 import {
   buildSemanticUnitFoldSwap,
@@ -48,7 +48,7 @@ import {
   resolveHostContextStrategyExecution,
 } from "./context_strategy_decision.ts";
 import {
-  contextProjectionChanges, contextSourceIdentity, omitEmptyTaskTodoLanes, projectQuotaDiagnostics,
+  contextProjectionChanges, contextSourceIdentity, omitEmptyTaskTodoLanes, projectCliActions,
   quotaSummaryReferences, referenceQuotaSummaryLanes, resolveQuotaSummaryLanes,
   TODO_CONTEXT_REFERENCE_INSTRUCTION,
 } from "./diagnostic_projection.ts";
@@ -85,7 +85,7 @@ import {
 import {
   WORK_CONTEXT_GOAL_ACCEPTANCE_REF_PATTERN, WORK_CONTEXT_OUTCOME_REQUIREMENTS_REF_PATTERN,
   type ReplanReadPrecision, bindReplanSuccessorContract, deferredReplanWriteback, inlineOutcomeRequirements,
-  stagedHostReplanIndex, nativeReplanPresentation, referenceCurrentTaskTitle, referenceExploreGuidance, referenceGoalAcceptance,
+  stagedHostReplanIndex, nativeReplanPresentation, referenceCliContext, referenceCurrentTaskTitle, referenceExploreGuidance, referenceGoalAcceptance,
   expandCliVisionAuditForRead, referenceReplanAuthoring, referenceVisionContinuation, replanActionPacket, replanAuthoringContract,
   replanCliView, replanGoalContext, replanReadCommands, replanReadPrecision, replanView, replanWorkContext,
   requiredReads, requireCompleteDecisionSource, requireCompleteTurnDecision,
@@ -1020,10 +1020,10 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
   const origWork = jsonObject(jsonObject(jsonObject(decision.interaction_contract)?.agent_channel)?.work_context);
   const selectedId = selectedWorkTodoId(decision);
   const gate = jsonObject(thin.capability_gate);
-  if (!isReplanTurn && decision.effective_action === EffectiveAction.NORMAL_RUN && decision.normal_delivery_allowed === true
-      && agent?.must_attempt === true && agent.delivery_allowed === true && work?.complete === true
-      && selectedId && selectedId === selectedTodoRow?.todo_id
-      && gate && !Object.hasOwn(gate, "runnable_candidate_prose_pointer")
+  const selectedDelivery = !isReplanTurn && decision.effective_action === EffectiveAction.NORMAL_RUN
+    && decision.normal_delivery_allowed === true && agent?.must_attempt === true && agent.delivery_allowed === true
+    && work?.complete === true && selectedId && selectedId === selectedTodoRow?.todo_id;
+  if (selectedDelivery && gate && !Object.hasOwn(gate, "runnable_candidate_prose_pointer")
       && isDeepStrictEqual(gate, decision.capability_gate)) {
     const compact = compactRunnableCandidates(gate, selectedId);
     if (compact && jsonByteLength(gate.runnable_candidates) - jsonByteLength(compact) > THIN_INLINE_SECTION_CAP_BYTES) {
@@ -1033,20 +1033,20 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
     }
   }
 
+  const sourcesPointer = "/interaction_contract/agent_channel/work_context/sources";
   if (interaction && agent && work) {
     const compactWork: JsonObject = {...work};
     if (!isReplanTurn && Array.isArray(origWork?.sources) && origWork.sources.length > 0
         && Object.hasOwn(compactWork, "sources") && !keepProjectedSources(origWork.sources, compactWork.sources, projected)) {
       const origSources = origWork.sources;
-      const pointer = "/interaction_contract/agent_channel/work_context/sources";
-      recordOffload(pointer, origSources);
+      recordOffload(sourcesPointer, origSources);
       delete compactWork.sources;
       compactWork.sources_offloaded = true;
-      compactWork.sources_pointer = pointer;
+      compactWork.sources_pointer = sourcesPointer;
       compactWork.source_count = origSources.length;
       compactWork.source_index = origSources.slice(0, THIN_SOURCE_INDEX_LIMIT).map((entry, index) => {
         const row = object(entry);
-        const address = {pointer: `${pointer}/${index}`};
+        const address = {pointer: `${sourcesPointer}/${index}`};
         return {
           index,
           source: typeof row.source === "string" ? row.source : null,
@@ -1141,7 +1141,10 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
   for (const field of THIN_OFFLOAD_TOP_LEVEL_KEYS) {
     if (Object.hasOwn(thin, field) && thin[field] !== null && thin[field] !== undefined) {
       recordOffload(`/${field}`, decision[field] ?? thin[field]);
-      delete thin[field];
+      const summary = field === "planning_horizon" && selectedDelivery && digests.has(sourcesPointer)
+        ? compactSelectedHorizon(decision, thin[field], selectedId, THIN_INLINE_SECTION_CAP_BYTES) : null;
+      if (summary) thin[field] = summary;
+      else delete thin[field];
     }
   }
   if (Object.hasOwn(thin, "recommended_action") && typeof agent?.primary_action === "string" && agent.primary_action) {
@@ -1451,10 +1454,19 @@ function checkedContextPresentationSource(request: JsonObject): JsonObject {
   return context;
 }
 
+function mirroredFallback(payload: JsonObject, identity?: ReturnType<typeof contextSourceIdentity>) {
+  const root = jsonObject(payload.blocked_priority_fallback);
+  const recommendation = jsonObject(payload.heartbeat_recommendation);
+  const nested = jsonObject(recommendation?.blocked_priority_fallback);
+  if (!root || !nested || !recommendation) return;
+  const same = identity
+    ? identity(root, ["blocked_priority_fallback"]) === identity(nested, ["heartbeat_recommendation", "blocked_priority_fallback"])
+    : isDeepStrictEqual(root, nested);
+  if (same) return recommendation;
+}
+
 function legacyRecommendationFallbackReferences(payload: JsonObject): JsonObject[] {
-  const rootFallback = jsonObject(payload.blocked_priority_fallback);
-  const recFallback = jsonObject(object(payload.heartbeat_recommendation).blocked_priority_fallback);
-  if (!rootFallback || !recFallback || !isDeepStrictEqual(rootFallback, recFallback)) return [];
+  if (!mirroredFallback(payload)) return [];
   return [{
     path: ["heartbeat_recommendation", "blocked_priority_fallback"],
     from: ["blocked_priority_fallback"],
@@ -2346,29 +2358,18 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
   }
   if (operation === "reference_context") {
     const source = requireJsonObject(request.payload, "quota decision");
-    let payload = source;
-    if (request.vision_audit === true) payload = referenceVisionContinuation(source,
-      contextSourceIdentity(source, request.source_number_tokens));
-    if (jsonObject(request.diagnostics)) payload = projectQuotaDiagnostics(payload, request.diagnostics as JsonObject);
-    if (request.goal_acceptance === true) payload = referenceGoalAcceptance(payload,
-      contextSourceIdentity(source, request.source_number_tokens));
-    if (request.replan_authoring === true) {
-      const shared = referenceReplanAuthoring(payload, contextSourceIdentity(source, request.source_number_tokens));
-      if (shared !== payload) {
-        const packet = object(shared.replan_action_packet);
-        payload = {...shared, replan_action_packet: {...packet, payload_compaction: {
-          schema_version: "quota_cli_replan_action_compaction_v0", mode: "compact_hot_path",
-          compacted_fields: ["writeback_contract.vision_authoring"],
-          projection_ref: object(packet.writeback_contract).vision_authoring_ref,
-        }}};
+    const identity = contextSourceIdentity(source, request.source_number_tokens);
+    const payload = typeof request.cli_action_detail === "boolean"
+      ? projectCliActions(source, request.cli_action_detail, identity) : source;
+    if (request.cli_action_detail === false) {
+      const mirror = mirroredFallback(source, identity);
+      if (mirror) {
+        const next = {...mirror};
+        delete next.blocked_priority_fallback;
+        payload.heartbeat_recommendation = {...next, blocked_priority_fallback_ref: "$.blocked_priority_fallback"};
       }
     }
-    if (request.task_title === true) payload = referenceCurrentTaskTitle(payload);
-    if (request.explore_guidance === true) payload = referenceExploreGuidance(payload);
-    if (request.refresh_result === true) payload = referenceExploreResultDelivery(payload, request.source_number_tokens);
-    // References and diagnostic caps share one edit transport. Untouched facts
-    // stay in the original caller, including numbers JSON.parse cannot retain.
-    return contextProjectionChanges(source, payload);
+    return referenceCliContext(request, source, payload, identity);
   }
   if (operation === "build") return buildTurnEnvelope(request);
   if (operation === "context_read_sections") {

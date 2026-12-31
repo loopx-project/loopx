@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 
 from ...extensions.background_runtime import HostedWorker
 
+from ..issue_fix.github_public import read_public_repository_delivery as _public_repository_read
 from . import _root, _read, _write, _hash, authority, target_authority
 from .tracking import _entry, _now
 from ...file_lock import (
@@ -35,6 +36,7 @@ from ...control_plane.collaboration.goal_instance_scope import (
     collaboration_goal_scope,
     decide_collaboration_lifecycle,
 )
+from ...control_plane.collaboration.source_grant_observation import registered_context_recipients
 from ...control_plane.collaboration.source_policy_fence import source_policy_fence
 from ...control_plane.projects.registry_codec import (
     SOURCE_SESSION_PROFILE_ID,
@@ -230,6 +232,7 @@ def report(
     workspace=None,
     request_revision=None,
     remaining_work=None,
+    repository_delivery=None,
     private_return_only=False,
     expected_previous_result_key=None,
 ):
@@ -259,6 +262,7 @@ def report(
                 workspace=workspace,
                 request_revision=request_revision,
                 remaining_work=remaining_work,
+                repository_delivery=repository_delivery,
                 private_return_only=private_return_only,
                 expected_previous_result_key=expected_previous_result_key,
             )
@@ -274,6 +278,11 @@ def report(
     if route.get("kind") == "peer" and phase != "conclusion":
         raise ValueError("peer replies require a conclusion; report a concrete result or blocker")
     audience_text = text + ("\n" + json.dumps(remaining_work, ensure_ascii=False) if remaining_work is not None else "")
+    if repository_delivery is not None:
+        audience_text += "\n" + json.dumps(repository_delivery, ensure_ascii=False)
+        if (isinstance(repository_delivery, dict) and "patch_sha256" in repository_delivery
+                and route["channel_id"] != "peer" and not conversation_scope(route)["private_conversation"]):
+            raise ValueError("blocked patch details require a private return")
     if (route["channel_id"] != "peer" and not conversation_scope(route)["private_conversation"]
             and not scan_public_boundary_text(audience_text)["ok"]):
         raise ValueError("reply contains private boundary material; write an audience-safe conclusion")
@@ -302,6 +311,8 @@ def report(
             request_revision=request_revision,
             remaining_work=remaining_work,
             expected_previous_result_key=expected_previous_result_key,
+            repository_delivery=repository_delivery,
+            repository_reader=_public_repository_read,
             include_replay=private_return_only,
         ),
         "status": (
@@ -812,6 +823,12 @@ def _return_source(host, path, frozen_route, original_grant=None, *, original_tu
             route = _route(root, row, scope=scope)
             if route != frozen_route:
                 raise ValueError("context return route changed during admission")
+            # Legacy routes may require an exhaustive archive search. A missing
+            # recipient already precludes delivery under the current Goal fence.
+            # Presence alone never authorizes a send.
+            target = scope.target(reply["agent_id"])
+            if not exact and target not in registered_context_recipients({"goals": [scope.goal]})["available"]:
+                raise ReturnResolutionBlocked("return_authorization_unavailable", "return recipient unavailable")
             session = store.load_session(route["session_id"])
             turn = original_return_turn(store, route, turn_id=original_turn_id) if session else None
             grant = original_grant
@@ -819,7 +836,6 @@ def _return_source(host, path, frozen_route, original_grant=None, *, original_tu
                 grant = (target_authority(root, session=session, turn=turn,
                     target={key: row[key] for key in ("goal_id", "agent_id")})
                     if exact else authority(root, registry, session, turn))
-            target = scope.target(reply["agent_id"])
             facts = {
                 "entry": row,
                 "entry_path": str(_root(root) / "entries" / _hash(target) / (reply["request_id"] + ".json")),

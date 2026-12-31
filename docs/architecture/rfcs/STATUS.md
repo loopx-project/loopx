@@ -18,15 +18,17 @@ appendix may keep dated history, but no dated log heading may precede it.
 
 [中文版](STATUS.zh-CN.md) is the semantic mirror of this file.
 
-## Accepted (64)
+## Accepted (65)
 
 | RFC | Header status | Supersedes / closes | Ledger |
 | --- | --- | --- | --- |
+| [RFC: Actionable Suggestions and Trajectory-Driven Self-Improvement Loop (v0)](actionable-suggestions-and-rsi-loop-v0.md) | Accepted | none | — |
 | [RFC: Agent IM, LoopX, And OpenViking Collaboration v0](agent-im-openviking-collaboration-v0.md) | Accepted | none | — |
 | [RFC: Agent Loop Effect Interpreter](agent-loop-effect-interpreter-v0.md) | Accepted | none | — |
 | [RFC: Agent Session Execution Modes (v0)](agent-session-execution-modes-v0.md) | Accepted | none | — |
 | [RFC: LoopX Anti-Entropy Governance — General-Purpose TypeScript SDLC Capability and Unified Convergence Route (v0)](anti-entropy-governance-v0.md) | Accepted | none | — |
 | [App conversations and reusable asynchronous work delivery](app-conversation-and-async-inbox-v0.md) | Accepted | none | — |
+| [RFC: Atomic Kernel Verification (v0)](atomic-kernel-verification-v0.md) | Accepted | none | [1 entry](ledger/atomic-kernel-verification-v0/) |
 | [RFC: Automatic Execution Admission (v0)](automatic-execution-admission-v0.md) | Accepted | none | — |
 | [RFC: Benchmark Study Upload and Dashboard Projection v0](benchmark-study-upload-dashboard-v0.md) | Accepted | none | — |
 | [RFC: Capable Agent Manager and Semantic Work Handoff (v0)](capable-manager-semantic-handoff-v0.md) | Accepted | [Personal Follow-through independent proposal](personal-follow-through-v0.md) | [2 entries](ledger/capable-manager-semantic-handoff-v0/) |
@@ -40,7 +42,7 @@ appendix may keep dated history, but no dated log heading may precede it.
 | [RFC: Goal Channel Collaboration v0](goal-channel-collaboration-v0.md) | Accepted | none | — |
 | [RFC: Goal contract evolution and bounded working context (v0)](goal-contract-evolution-v0.md) | Accepted | none | — |
 | [RFC: Goal Direction Baseline (v0)](goal-direction-baseline-v0.md) | Accepted | none | — |
-| [RFC: Evidence-driven Goal Frontier and Agent Vision (v0)](goal-frontier-evidence-and-vision-v0.md) | Accepted | none | — |
+| [RFC: Goal-guided Turn scope across Vision, Replan, AcceptanceTree and behavioral evaluation (v0)](goal-frontier-evidence-and-vision-v0.md) | Accepted | none | — |
 | [Design follow-up: Goal continuity across restart and replacement](goal-immutability-coherence-defense-v0.md) | Accepted | none | — |
 | [Goal Instance Identity and Orphan Recovery (v0)](goal-instance-identity-and-orphan-recovery-v0.md) | Accepted | none | — |
 | [RFC: Goal-Oriented Multi-Agent Peer Coordination (v0)](goal-oriented-multi-agent-coordination-v0.md) | Accepted | none | — |
@@ -51,7 +53,6 @@ appendix may keep dated history, but no dated log heading may precede it.
 | [DSH / Pi: L1 Observation and Managed Runtime Selection](harness-selection-dsh-pi-v0.md) | Accepted | none | — |
 | [RFC: Hierarchical Agent Stride Control v0](hierarchical-agent-stride-control-v0.md) | Accepted | none | — |
 | [RFC: Recoverable History Working Sets and Bounded Context-Policy Extensions, Informed by billion-context (v0)](history-working-set-context-policy-v0.md) | Accepted | none | — |
-| [RFC: Offline Evaluation of Human Attention Feedback v0](human-attention-feedback-evaluation-v0.md) | Accepted | none | — |
 | [RFC: Human Attention Wishlist v0](human-attention-wishlist-v0.md) | Accepted | none | — |
 | [RFC: Human-confirmed domain operations (v0)](human-confirmed-domain-operations-v0.md) | Accepted | none | — |
 | [RFC: Intelligent Review and Dynamic Presentation Surfaces v0](intelligent-review-presentation-surfaces-v0.md) | Accepted | none | — |
@@ -94,8 +95,9 @@ appendix may keep dated history, but no dated log heading may precede it.
 | [RFC: Personal Follow-through (v0)](personal-follow-through-v0.md) | Superseded | none; superseded by [Capable Agent Manager and Semantic Work Handoff](capable-manager-semantic-handoff-v0.md) | [1 entry](ledger/personal-follow-through-v0/) |
 | [RFC: Session and Quota Fabric for Single-Workbench Convergence (v0)](session-and-quota-fabric-v0.md) | Superseded | none; superseded by [Issue #9852](https://github.com/loopx-project/loopx/issues/9852) — P0-1 Single-Workbench Convergence | — |
 
-## Retired (1)
+## Retired (2)
 
 | RFC | Header status | Supersedes / closes | Ledger |
 | --- | --- | --- | --- |
+| [RFC: Offline Evaluation of Human Attention Feedback v0](human-attention-feedback-evaluation-v0.md) | Retired | none | — |
 | [RFC: Sparse Working Memory at Context Compaction (v0)](sparse-compaction-working-memory-v0.md) | Retired | none | [2 entries](ledger/sparse-compaction-working-memory-v0/) |

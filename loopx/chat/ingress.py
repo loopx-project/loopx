@@ -334,6 +334,7 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
         external_agent_target: Mapping[str, object] | None = None,
         collaboration_request: Mapping[str, object] | None = None,
         managed_instruction: Mapping[str, object] | None = None,
+        session_snapshot: Mapping[str, object] | None = None,
         validate_session: Callable[[Mapping[str, object]], None] | None = None,
     ) -> tuple[dict[str, object], bool]:
         """Persist one follow-up without replacing the active Turn."""
@@ -350,6 +351,7 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
             external_agent_target=external_agent_target,
             collaboration_request=collaboration_request,
             managed_instruction=managed_instruction,
+            session_snapshot=session_snapshot,
             validate_session=validate_session,
             max_pending=as_int(SESSION_QUEUE_MAX_PENDING, 20),
             lock_fn=exclusive_file_lock,

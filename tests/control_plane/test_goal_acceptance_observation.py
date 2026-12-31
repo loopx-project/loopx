@@ -867,3 +867,20 @@ def test_tree_guidance_observations_preserve_budget_dispositions_and_noise_abba(
         gap = _observe(packet)["acceptance_gaps"][0]
         assert gap["kind"] == "acceptance_tree_l4_stall"
         assert "inspect" in gap["resolution_hint"] and "sample-" not in gap["resolution_hint"]
+
+
+def test_foreign_frontier_does_not_block_another_goal():
+    from loopx.control_plane.goals.artifact_lifecycle import attach_goal_artifact_lifecycle_projections
+
+    goals = [{"id": "one"}, {"id": "two"}]
+    gap = {"kind": "missing_evidence", "agent_id": "worker"}
+    frontier = {"goal_id": "two", "acceptance_gaps": [gap]}
+    payload = {
+        "run_history": {"goals": goals},
+        "attention_queue": {"items": [
+            {"goal_id": row["id"], "goal_frontier_projection": frontier} for row in goals
+        ]},
+    }
+    attach_goal_artifact_lifecycle_projections(payload, history={"goals": []})
+    assert goals[0]["artifact_lifecycle"]["guards"] == []
+    assert [g["id"] for g in goals[1]["artifact_lifecycle"]["guards"]] == ["missing_evidence"]

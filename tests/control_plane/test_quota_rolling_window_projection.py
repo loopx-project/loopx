@@ -5,7 +5,9 @@ from typing import Any
 
 import pytest
 
-from loopx.quota import goal_quota_with_spend_ledger
+from loopx.control_plane.quota.usage_summary import build_usage_summary
+from loopx.control_plane.runtime.time import parse_timestamp
+from loopx.quota import goal_quota_with_spend_ledger, quota_status
 
 
 GOAL_ID = "quota-rolling-window-projection"
@@ -185,3 +187,46 @@ def test_representable_long_window_has_the_same_cutoff_at_any_offset(
 
     assert ledger["spent_slots"] == 2
     assert ledger["spend_event_count"] == 2
+
+
+def test_clock_ahead_spend_still_occupies_the_rolling_window() -> None:
+    """A committed debit whose stamp is ahead of the observation clock still counts.
+
+    Dropping that spend would report remaining quota the Goal already used, so
+    the next automatic turn would be admitted against a full window.
+    """
+
+    now = datetime(2026, 3, 1, 12, 0, tzinfo=timezone.utc)
+    ahead = _spend((now + timedelta(seconds=2)).isoformat(), "turn-clock-ahead")
+    goal = _goal()
+    goal["quota"]["allowed_slots"] = 1
+
+    ledger = goal_quota_with_spend_ledger(goal, [ahead], now=now)
+    status = quota_status(
+        {**goal, "quota": {**goal["quota"], **ledger}},
+        waiting_on="codex",
+    )
+    summary = build_usage_summary(
+        {"runs": [ahead]},
+        parse_timestamp=parse_timestamp,
+        now=now,
+    )
+
+    assert ledger["spent_slots"] == 1
+    assert ledger["spend_event_count"] == 1
+    assert status["state"] == "throttled"
+    assert summary["goals"][0]["quota_spend_slots_24h"] == ledger["spent_slots"]
+
+
+def test_clock_ahead_spend_still_expires_after_the_rolling_window() -> None:
+    now = datetime(2026, 3, 1, 12, 0, tzinfo=timezone.utc)
+    ahead = _spend((now + timedelta(seconds=2)).isoformat(), "turn-clock-ahead")
+
+    expired = goal_quota_with_spend_ledger(
+        _goal(),
+        [ahead],
+        now=now + timedelta(hours=1, seconds=3),
+    )
+
+    assert expired["spent_slots"] == 0
+    assert expired["spend_event_count"] == 0

@@ -5,7 +5,6 @@ from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import managed_module_sqlite_runtime
 from test_goal_amendment_proposal import _stall_runs
 from loopx.cli import main
 from loopx.control_plane.coordination.local_authority import (
@@ -40,12 +39,7 @@ def _monitor_repeat_runs(*, goal_ref: dict, count: int = 6) -> list[dict]:
         for offset in range(count)
     ]
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    """Share one disposable SQLite-enabled Effect runtime across this module."""
-    with managed_module_sqlite_runtime(tmp_path_factory, "goal-amendment-authority-runtime"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.fixture(params=["file", "sqlite"])

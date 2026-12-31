@@ -1,7 +1,7 @@
 """The combined CLI retains exact-Turn authority, recovery and task freedom."""
 from __future__ import annotations
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
 import copy
@@ -14,7 +14,6 @@ import sys
 
 import pytest
 
-from canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 from test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, REPO_ROOT, TODO_ID, TURN_ID, _heartbeat_receipt_count, _initialize_fixture_authority,
@@ -22,11 +21,47 @@ from test_quota_settlement_cli import (
     _spend_run_count, _write_fixture,
 )
 
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="refresh-settle-turn-"):
-        yield
+
+def _advance_lock_clock(patch, *, limit, on_poll=None):
+    """Advance a second per poll without changing wall time or lock ownership."""
+    from types import SimpleNamespace
+
+    from loopx import file_lock
+
+    elapsed = 0
+
+    def poll(_interval):
+        nonlocal elapsed
+        elapsed += 1
+        assert elapsed <= limit
+        if on_poll is not None:
+            on_poll(elapsed)
+
+    clock = SimpleNamespace(time=file_lock.time.time, monotonic=lambda: elapsed, sleep=poll)
+    patch.setattr(file_lock, "time", clock)
+    return clock
+
+
+@contextmanager
+def _lock_peer(path: Path, *, run_index: bool = False):
+    writer = """
+import sys
+from pathlib import Path
+from loopx.file_lock import exclusive_mutation_file_lock, exclusive_run_index_lock
+acquire = exclusive_run_index_lock if sys.argv[2] == "index" else exclusive_mutation_file_lock
+with acquire(Path(sys.argv[1]), operation="peer"):
+    print("ready", flush=True)
+    sys.stdin.readline()
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", writer, str(path), "index" if run_index else "maintenance"],
+        cwd=REPO_ROOT, env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    ) as peer:
+        assert peer.stdout and peer.stdout.readline().strip() == "ready"
+        yield peer
 
 
 def _invoke_loopx_entrypoint(argv: list[str], *, cwd: Path) -> tuple[int, str]:
@@ -132,6 +167,15 @@ def _ready_settlement_guard(tmp_path, monkeypatch, project, runtime, registry, p
 @pytest.mark.parametrize(
     ("provider", "case", "complete"),
     [
+        ("file", "index_busy", False),
+        ("sqlite", "index_busy", False),
+        ("sqlite", "index_stop", False),
+        ("file", "index_release", False),
+        ("sqlite", "index_release", False),
+        ("sqlite", "index_committed", False),
+        ("file", "index_owed", False),
+        ("file", "index_renew", False),
+        ("sqlite", "index_renew", False),
         ("file", "maintenance_busy", False),
         ("sqlite", "maintenance_busy", True),
         ("file", "maintenance_stop", False),
@@ -202,8 +246,51 @@ def test_ready_native_guard_publishes_a_runnable_settlement_plan(tmp_path, monke
                        "<outcome>": "outcome_progress", "<file>": shlex.quote(str(vision))}.items():
         command = command.replace(key, value)
     command += " --no-global-sync --suppress-external-sinks"
-    if case in {"registry_busy", "registry_stop", "maintenance_busy", "maintenance_stop"}:
-        from contextlib import contextmanager
+    if case.startswith("index_"):
+        if case in {"index_committed", "index_owed"}:
+            first = command if case == "index_committed" else command.replace("--settle-turn --settlement-receipt", "")
+            rc, written = _run_generated_cli(first, registry_path=registry, cwd=project)
+            assert rc == 0 and written["appended"], written
+            assert _spend_run_count(runtime) == int(case == "index_committed")
+        if case in {"index_release", "index_committed", "index_owed", "index_renew"}:
+            action = "renew" if case == "index_renew" else "release"
+            proof = cli["execution_preparation"]["lease_proof"]
+            rc, changed = _run_cli(
+                registry, runtime, "task-lease", action, "--goal-id", GOAL_ID, "--todo-id", TODO_ID,
+                "--owner", AGENT_ID, "--idempotency-key", proof["idempotency_key"],
+                "--expected-version", str(proof["expected_version"]), cwd=project,
+            )
+            assert rc == 0 and changed["renewed" if action == "renew" else "released"], changed
+
+        index = runtime / "goals" / GOAL_ID / "runs" / "index.jsonl"
+        # Keep the real fences through two slow intervals. A late stop must still win.
+        with _lock_peer(index, run_index=True) as peer, monkeypatch.context() as patch:
+            def release(elapsed):
+                if elapsed == 12:
+                    if case == "index_stop":
+                        data = json.loads(registry.read_text())
+                        data["goals"][0]["activation"] = {"state": "stopped"}
+                        registry.write_text(json.dumps(data))
+                    assert peer.stdin
+                    peer.stdin.close()
+                    assert peer.wait(timeout=10) == 0
+
+            clock = _advance_lock_clock(patch, limit=29, on_poll=release)
+            rc, result = _run_generated_cli(command, registry_path=registry, cwd=project)
+            if case == "index_release":
+                assert rc and result["error_code"] == "refresh_task_lease_unavailable", result
+                assert not result["appended"] and _spend_run_count(runtime) == 0
+                assert clock.monotonic() < 12 and peer.poll() is None
+                return
+        assert clock.monotonic() >= 12
+        if case in {"index_committed", "index_owed"}:
+            assert result["idempotent_replay"]
+        if case == "index_stop":
+            assert rc != 0 and not result["appended"] and _spend_run_count(runtime) == 0
+            assert "stopped" in result["error"].lower()
+            return
+    elif case in {"registry_busy", "registry_stop", "maintenance_busy", "maintenance_stop"}:
+        from contextlib import ExitStack
 
         from loopx.control_plane.quota import execution_preparation as preparation
         from loopx.file_lock import exclusive_mutation_file_lock, exclusive_run_index_lock
@@ -240,6 +327,19 @@ def test_ready_native_guard_publishes_a_runnable_settlement_plan(tmp_path, monke
                     runtime / "goals" / GOAL_ID / "runs" / "index.jsonl", operation="peer",
                 ):
                     attempts.append("released")
+                # Keep a real competing writer through the generic five-second
+                # mutation deadline. Advance only the lock poller's clock.
+                with ExitStack() as writer, monkeypatch.context() as patch:
+                    writer.enter_context(acquire(path, operation="native_conversation_turn_launch"))
+
+                    def release(elapsed):
+                        if elapsed == 8:
+                            writer.close()
+
+                    _advance_lock_clock(patch, limit=30, on_poll=release)
+                    with acquire(path, **kwargs) as lock:
+                        yield lock
+                    return
             with acquire(path, **kwargs) as lock:
                 yield lock
 
@@ -248,6 +348,7 @@ def test_ready_native_guard_publishes_a_runnable_settlement_plan(tmp_path, monke
             rc, result = _run_generated_cli(command, registry_path=registry, cwd=project)
         if case.endswith("_stop"):
             assert rc != 0 and result["appended"] is False and _spend_run_count(runtime) == 0
+            assert result["error_code"] == "goal_stopped"
             assert "stopped" in result["error"].lower(), result
             assert attempts[:2] == [target, "released"]
             return
@@ -293,6 +394,18 @@ def test_ready_native_guard_publishes_a_runnable_settlement_plan(tmp_path, monke
     assert replay["idempotent_replay"] and _spend_run_count(runtime) == 1
 
 
+def _remove_native_spend_markers(index: Path, *debits: dict) -> None:
+    # A pre-transaction fixture must have neither commit metadata nor a
+    # transaction at the original effect. Keep unrelated state untouched.
+    markers = list((index.parent / ".transactions" / "quota-spend").glob("*.json"))
+    assert len(markers) == len(debits)
+    assert {json.loads(path.read_bytes())["effect_id"] for path in markers} == {
+        row["effect_ref"] for row in debits
+    }
+    for path in markers:
+        path.unlink()
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_exact_spend_and_combined_replay_reject_disagreeing_billing_terms(tmp_path, provider):
     project, runtime, registry = _write_fixture(tmp_path)
@@ -326,6 +439,30 @@ def test_exact_spend_and_combined_replay_reject_disagreeing_billing_terms(tmp_pa
                      if (record := json.loads(line))["classification"] == "quota_slot_spent")
     artifact = Path(debit_record["json_path"])
     assert artifact.resolve().is_relative_to(runtime.resolve())
+    # A committed transaction must still have both artifacts on replay. An
+    # intact index and a complete event cannot certify a damaged transaction.
+    assert debit_record["quota_spend_commit"]
+
+    def assert_damaged_debit_rejected():
+        for command in (combined, debit):
+            rc, rejected = _run_cli(registry, runtime, *command, cwd=project)
+            assert rc != 0 and not rejected["ok"], rejected
+            assert rejected.get("error_code") == "malformed_settlement_state", rejected
+            assert rejected.get("settlement_progress", {}).get("state") != "settled"
+            assert not rejected.get("settlement_owed") and not rejected.get("appended")
+            assert log.read_text(encoding="utf-8") == receipt_log and index.read_bytes() == initial_index
+
+    for path in (artifact, Path(debit_record["markdown_path"])):
+        saved = path.rename(tmp_path / path.name)
+        assert_damaged_debit_rejected()
+        saved.rename(path)
+        for command in (combined, debit):
+            rc, replay = _run_cli(registry, runtime, *command, cwd=project)
+            assert rc == 0 and replay["ok"] and replay["idempotent_replay"], replay
+            assert replay["settlement_identity"] == original
+            assert not replay.get("appended") and index.read_bytes() == initial_index
+            assert log.read_text(encoding="utf-8") == receipt_log
+
     for field, bad_value in ((None, None), ("slots", 2), ("source", "visible-goal"),
                               ("missing", None), ("legacy_empty", ""), ("legacy_empty", None),
                               ("missing_artifact", None), ("missing", None), ("legacy_empty", None),
@@ -342,7 +479,16 @@ def test_exact_spend_and_combined_replay_reject_disagreeing_billing_terms(tmp_pa
         elif field == "legacy_empty":
             details.update(slots=bad_value, source=bad_value)
         elif field == "missing_artifact":
+            # Losing the index metadata alone cannot downgrade a native debit.
+            rows_index = [json.loads(line) for line in initial_index.splitlines()]
+            legacy, = (row for row in rows_index if row["classification"] == "quota_slot_spent")
+            legacy.pop("quota_spend_commit")
+            initial_index = "".join(json.dumps(row) + "\n" for row in rows_index).encode()
+            index.write_bytes(initial_index)
             artifact.rename(tmp_path / "legacy-unavailable-spend.json")
+            log.write_text(receipt_log, encoding="utf-8")
+            assert_damaged_debit_rejected()
+            _remove_native_spend_markers(index, legacy)
         elif field in ("unknown_admission_source", "unknown_legacy_terms"):
             admission, = (row for row in rows if row["event_kind"] == "quota_should_run")
             assert admission["details"].pop("quota_spend_source") == "heartbeat"
@@ -492,6 +638,7 @@ def test_exact_spend_and_refresh_reject_another_turns_debit_file(
             row["generated_at"] = record["generated_at"] = "2026-11-01T12:00:00Z"
             path.write_text(json.dumps(record) + "\n", encoding="utf-8")
         index.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        _remove_native_spend_markers(index, target, sibling)
     original_artifacts = [path.read_bytes() for path in artifacts]
     assert [(json.loads(data)["quota_event"]["slots"], json.loads(data)["quota_event"]["source"])
             for data in original_artifacts] == [(1, "heartbeat"), (1, "heartbeat")]
@@ -722,6 +869,28 @@ def test_complete_turn_soft_claim_reuses_the_original_default_receipt(tmp_path, 
     assert original_cli["settlement_plan"]["schema_version"] == "quota_settlement_plan_v2"
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_stopped_goal_refuses_first_soft_claim_write_even_on_retry(tmp_path, provider):
+    project, runtime, registry = _write_fixture(tmp_path)
+    _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="soft_claim")
+    binding = ["--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID, "--turn-instance-id", TURN_ID]
+    rc, decision = _run_cli(registry, runtime, "quota", "should-run", "--codex-app", *binding, cwd=project)
+    assert rc == 0 and decision["normal_delivery_allowed"]
+    data = json.loads(registry.read_text())
+    data["goals"][0]["activation"] = {"state": "stopped"}
+    registry.write_text(json.dumps(data))
+    for _ in range(2):
+        rc, result = _run_cli(
+            registry, runtime, "refresh-state", *binding, "--classification", "verified_delivery",
+            "--delivery-batch-scale", "implementation", "--delivery-outcome", "outcome_progress",
+            "--delivery-boundary", "in_flight_continuation", "--settle-turn", "--settlement-receipt",
+            "--no-global-sync", "--suppress-external-sinks", cwd=project,
+        )
+        assert rc != 0 and not result["appended"] and "stopped" in result["error"].lower()
+        assert result["error_code"] == "goal_stopped"
+        assert _spend_run_count(runtime) == 0
+
+
 def _read_selected_result(command):
     bodies = []
     while command:
@@ -938,7 +1107,7 @@ def test_rejected_writeback_preserves_the_explicit_workspace_for_reentry(
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_rejected_writeback_reenters_original_lease_worktree(tmp_path, monkeypatch, provider):
     from loopx.control_plane.coordination.shadow_management import shadow_maintenance_lock_target
-    from loopx.file_lock import exclusive_mutation_file_lock
+    from loopx.control_plane.effect_runtime import CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS
     from loopx.state_refresh import render_state_refresh_markdown
 
     monkeypatch.setenv("LOOPX_TEST_FORCE_SUBPROCESS_CLI", "1")
@@ -969,16 +1138,23 @@ def test_rejected_writeback_reenters_original_lease_worktree(tmp_path, monkeypat
         "--format", "json", "--delivery-boundary", "in_flight_continuation", "--no-global-sync",
         "--suppress-external-sinks", "--delivery-workspace-path", str(delivery),
     ])
-    with exclusive_mutation_file_lock(shadow_maintenance_lock_target(runtime, GOAL_ID)):
-        wrong_code, unavailable = _run_generated_cli(
-            closeout, registry_path=registry, cwd=delivery, via_subprocess=True,
-        )
-        retry_code, refused = _run_generated_cli(
-            closeout, registry_path=registry, cwd=lease_workspace, via_subprocess=True,
-        )
-    assert wrong_code == retry_code == 1
-    assert unavailable["appended"] is refused["appended"] is False
-    assert refused["error_code"] == "lock_acquire_timeout"
+    # The peer owns the real lock. Advance only the lock poller's clock
+    # for the two refusals, then recover and replay in fresh processes.
+    target = shadow_maintenance_lock_target(runtime, GOAL_ID)
+    with _lock_peer(target) as peer, monkeypatch.context() as patch:
+        clock = _advance_lock_clock(patch, limit=2 * CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS)
+
+        def blocked(workspace):
+            start = clock.monotonic()
+            code, result = _run_generated_cli(closeout, registry_path=registry, cwd=workspace)
+            assert code == 1 and result["error_code"] == "lock_acquire_timeout", result
+            assert result["appended"] is False and peer.poll() is None
+            assert clock.monotonic() - start == CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS
+            return result
+
+        unavailable = blocked(delivery)
+        refused = blocked(lease_workspace)
+    assert peer.returncode == 0
     recovery = refused["settlement_recovery"]
     assert recovery["settlement_identity"] == identity
     assert Path(recovery["delivery_workspace_path"]).samefile(delivery)
@@ -1561,15 +1737,10 @@ def test_execution_evidence_uses_explicit_finding_binding_in_settlement(tmp_path
     assert _spend_run_count(runtime) == 1 and log.read_bytes() == before
 
 
-@pytest.mark.parametrize(("provider", "response"), [
-    pytest.param("file", "complete", id="complete-file"),
-    pytest.param("sqlite", "lost", id="lost-sqlite"),
-    pytest.param("file", "missing_receipt", id="missing-receipt-file"),
-    pytest.param("sqlite", "wrong_turn", id="wrong-turn-sqlite"),
-    pytest.param("file", "wrong_writeback", id="wrong-writeback-file"),
-    pytest.param("sqlite", "wrong_event", id="wrong-event-sqlite"),
-])
-def test_owed_command_checks_child_receipts_or_recovers_without_another_debit(tmp_path, monkeypatch, provider, response):
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_owed_command_checks_child_receipts_or_recovers_without_another_debit(tmp_path, monkeypatch, provider):
+    from unittest.mock import Mock
+
     from loopx.cli_commands import refresh_settlement
 
     project, runtime, registry = _write_fixture(tmp_path)
@@ -1582,41 +1753,35 @@ def test_owed_command_checks_child_receipts_or_recovers_without_another_debit(tm
         "--delivery-boundary", "in_flight_continuation", "--no-global-sync", "--suppress-external-sinks",
         cwd=project)
     assert rc == 0 and _spend_run_count(runtime) == 0, original
-    def settle(payload):
-        refresh_settlement.settle_refreshed_turn(payload, registry_path=registry,
-            runtime_root=runtime, goal_id=GOAL_ID, agent_id=AGENT_ID, todo_id=TODO_ID,
-            replan_obligation_id=None, turn_instance_id=TURN_ID, goal_ref=None)
+
     real_run = subprocess.run
     real_read = refresh_settlement.read_heartbeat_settlement
-    calls = []
+    committed = None
     readbacks = []
+
     def observe_readback(*args, **kwargs):
         readbacks.append(kwargs["turn_instance_id"])
         return real_read(*args, **kwargs)
-    def observe_child(command, **kwargs):
-        calls.append(command)
-        result = real_run(command, **kwargs)
-        assert result.returncode == 0
-        if response == "lost":
-            raise OSError("Synthetic response loss after the real commitment")
-        child = json.loads(result.stdout)
-        receipts = child["settlement_result"]["receipts"]
-        if response == "missing_receipt":
-            receipts.pop()
-        elif response == "wrong_turn":
-            child["settlement_identity"]["turn_instance_id"] = "different-turn"
-        elif response == "wrong_writeback":
-            receipts[1]["source_ref"] = "rollout_event:foreign-writeback"
-        elif response == "wrong_event":
-            child["rollout_event"]["event_id"] = "different-event"
-        return subprocess.CompletedProcess(command, result.returncode, json.dumps(child), result.stderr)
+
+    def lose_response(command, **kwargs):
+        nonlocal committed
+        assert committed is None
+        committed = real_run(command, **kwargs)
+        assert committed.returncode == 0
+        raise OSError("Synthetic response loss after the real commitment")
+
+    def settle(payload):
+        readbacks.clear()
+        refresh_settlement.settle_refreshed_turn(payload, registry_path=registry,
+            runtime_root=runtime, goal_id=GOAL_ID, agent_id=AGENT_ID, todo_id=TODO_ID,
+            replan_obligation_id=None, turn_instance_id=TURN_ID, goal_ref=None)
+
     monkeypatch.setattr(refresh_settlement, "read_heartbeat_settlement", observe_readback)
-    monkeypatch.setattr(refresh_settlement.subprocess, "run", observe_child)
+    monkeypatch.setattr(refresh_settlement.subprocess, "run", Mock(side_effect=AssertionError("unexpected debit")))
     wrong = copy.deepcopy(original)
     wrong["settlement_owed"]["command"] = wrong["settlement_owed"]["command"].replace(TURN_ID, "different-turn")
     settle(wrong)
-    assert not wrong["ok"] and not calls and readbacks == [TURN_ID] and _spend_run_count(runtime) == 0
-    readbacks.clear()
+    assert not wrong["ok"] and readbacks == [TURN_ID] and _spend_run_count(runtime) == 0
     foreign = copy.deepcopy(original)
     owed = foreign["settlement_owed"]
     argv = owed.get("command_argv") or shlex.split(owed["command"])
@@ -1626,27 +1791,59 @@ def test_owed_command_checks_child_receipts_or_recovers_without_another_debit(tm
     owed["command"] = refresh_settlement.render_owed_host_command(argv)
     settle(foreign)
     assert not foreign["ok"] and "current CLI route" in foreign["error"]
-    assert not calls and readbacks == [TURN_ID] and _spend_run_count(runtime) == 0
-    readbacks.clear()
-    result = copy.deepcopy(original)
-    settle(result)
-    assert result["ok"] and result["settlement_progress"]["state"] == "settled", result
-    assert readbacks == ([] if response == "complete" else [TURN_ID])
-    if response == "lost":
-        assert "Synthetic response loss" in result["quota_spend"]["transport_warning"]
-    assert len(calls) == 1 and _spend_run_count(runtime) == 1
+    assert readbacks == [TURN_ID] and _spend_run_count(runtime) == 0
+
+    monkeypatch.setattr(refresh_settlement.subprocess, "run", lose_response)
+    recovered = copy.deepcopy(original)
+    settle(recovered)
+    assert recovered["ok"] and recovered["settlement_progress"]["state"] == "settled", recovered
+    assert "Synthetic response loss" in recovered["quota_spend"]["transport_warning"]
+    assert readbacks == [TURN_ID] and _spend_run_count(runtime) == 1
+    assert committed is not None
+
+    # Vary only the response delivered to the parent. Each copy starts from
+    # the original writeback and the same real, freshly appended debit.
+    for response in ("complete", "missing_receipt", "wrong_turn", "wrong_writeback", "wrong_event", "wrong_effect"):
+        child = json.loads(committed.stdout)
+        receipts = child["settlement_result"]["receipts"]
+        if response == "missing_receipt":
+            receipts.pop()
+        elif response == "wrong_turn":
+            child["settlement_identity"]["turn_instance_id"] = "different-turn"
+        elif response == "wrong_writeback":
+            receipts[1]["source_ref"] = "rollout_event:foreign-writeback"
+        elif response == "wrong_event":
+            child["rollout_event"]["event_id"] = "different-event"
+        elif response == "wrong_effect":
+            receipts[-1]["effect_id"] = "different-effect"
+        deliver = Mock(return_value=subprocess.CompletedProcess(committed.args, 0, json.dumps(child)))
+        monkeypatch.setattr(refresh_settlement.subprocess, "run", deliver)
+        result = copy.deepcopy(original)
+        settle(result)
+        deliver.assert_called_once()
+        assert deliver.call_args.args == (committed.args,), response
+        assert readbacks == ([] if response == "complete" else [TURN_ID]), response
+        assert result["ok"] and result["settlement_progress"]["state"] == "settled", result
+        assert result["settlement_result"] == recovered["settlement_result"], response
+        assert _spend_run_count(runtime) == 1
+
     monkeypatch.setattr(refresh_settlement.subprocess, "run", real_run)
     replay = copy.deepcopy(original)
     settle(replay)
     assert replay["ok"] and replay["quota_spend"]["idempotent_replay"] and _spend_run_count(runtime) == 1
-    assert readbacks == ([TURN_ID] if response == "complete" else [TURN_ID, TURN_ID])
-    assert result["settlement_result"] == replay["settlement_result"]
+    assert readbacks == [TURN_ID]
+    assert recovered["settlement_result"] == replay["settlement_result"]
 
 
 @pytest.mark.parametrize(("provider", "interleaving"), [
     pytest.param("file", "once", id="one-conflict-file"),
     pytest.param("sqlite", "persistent", id="persistent-conflict-sqlite"),
     pytest.param("file", "other_settles_before_readback", id="concurrent-settlement-file"),
+    pytest.param("sqlite", "lock_once", id="launch-contention-sqlite"),
+    pytest.param("file", "lock_once", id="launch-contention-file"),
+    pytest.param("file", "lock_persistent", id="persistent-lock-file"),
+    pytest.param("sqlite", "lock_other", id="unrelated-lock-sqlite"),
+    pytest.param("sqlite", "lock_paid", id="after-spend-sqlite"),
 ])
 def test_combined_settlement_recovers_only_one_rejected_index_write(
     tmp_path, monkeypatch, provider, interleaving,
@@ -1675,8 +1872,25 @@ def test_combined_settlement_recovers_only_one_rejected_index_write(
     def concurrent_child(argv, **kwargs):
         attempts.append(argv)
         original_argv = argv
-        reject = interleaving != "once" or len(attempts) == 1
-        if reject:
+        lock = interleaving.startswith("lock_")
+        reject = interleaving not in {"once", "lock_once"} or len(attempts) == 1
+        if reject and lock:
+            # Contend inside the actual child after preview, with a zero wait
+            # instead of spending five seconds at each lock boundary.
+            interleave = f"""
+from loopx.control_plane.quota import slot_accounting
+from loopx.file_lock import exclusive_file_lock
+commit = slot_accounting.record_quota_slot_spend_from_preview
+def contend(preview, status, **kwargs):
+    if {interleaving == "lock_paid"}:
+        commit(preview, status, **kwargs)
+    target = kwargs["registry_path"]
+    with exclusive_file_lock(target, operation="native_conversation_turn_launch"):
+        with exclusive_file_lock(target, operation={"other" if interleaving == "lock_other" else "quota_spend_commit"!r}, timeout_seconds=0):
+            raise AssertionError("lock not contested")
+slot_accounting.record_quota_slot_spend_from_preview = contend
+"""
+        elif reject:
             competing = [*argv[:5], *route, "quota", "spend-slot", "--execute",
                          "--source", "controller", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID]
             # Inject another real CLI debit after the original preview.
@@ -1692,13 +1906,17 @@ def commit_after_competitor(preview, status, **kwargs):
     return commit(preview, status, **kwargs)
 slot_accounting.record_quota_slot_spend_from_preview = commit_after_competitor
 """
+        if reject:
             entry = argv[3].replace("import runpy;", interleave + "\nimport runpy;", 1)
             argv = [*argv[:3], entry, *argv[4:]]
         result = subprocess.run(argv, **kwargs)
         if reject:
             failure = json.loads(result.stdout)
             assert result.returncode == 1, failure
-            assert failure["error_code"] == "index_digest_conflict" and not failure["appended"]
+            if lock:
+                assert failure["error_code"] == "lock_acquire_timeout", failure
+            else:
+                assert failure["error_code"] == "index_digest_conflict" and not failure["appended"]
         if interleaving == "other_settles_before_readback" and len(attempts) == 2:
             # The second child has definitively lost its own CAS. A separate
             # invocation now pays the same original Turn before the parent's
@@ -1719,16 +1937,28 @@ slot_accounting.record_quota_slot_spend_from_preview = commit_after_competitor
             run=concurrent_child, TimeoutExpired=subprocess.TimeoutExpired))
         rc = main([*route, *refresh])
     outcome = json.loads(stdout.getvalue())
-    assert len(attempts) == 2 and attempts[0] == attempts[1], outcome
+    expected_attempts = 1 if interleaving in {"lock_other", "lock_paid"} else 2
+    assert attempts == [attempts[0]] * expected_attempts, outcome
     assert outcome["settlement_identity"] == identity and outcome["appended"]
     assert _heartbeat_receipt_count(runtime, TURN_ID) == 1
-    expected_spends = 3 if interleaving == "other_settles_before_readback" else 2
+    expected_spends = {"lock_once": 1, "lock_paid": 1, "lock_other": 0, "lock_persistent": 0,
+                       "other_settles_before_readback": 3}.get(interleaving, 2)
     assert _spend_run_count(runtime) == expected_spends
     receipts = outcome["settlement_result"]["receipts"]
     assert all(row["effect_id"] == identity["effect_id"] for row in receipts)
-    if interleaving == "persistent":
+    if interleaving == "lock_paid":
+        assert rc == 1 and outcome["quota_spend"]["error_code"] == "lock_acquire_timeout"
+        # The index was written but the rollout receipt was not. No automatic
+        # retry: only the original receipt repair can confirm the debit.
+        owed = outcome["settlement_owed"]
+        assert owed["effect_id"] == identity["effect_id"]
+        code, repair = _run_generated_cli(owed["command"], registry_path=registry, cwd=project)
+        assert code == 0 and repair["settlement_progress"]["state"] == "settled", repair
+        assert _spend_run_count(runtime) == 1
+    elif interleaving in {"persistent", "lock_persistent", "lock_other"}:
         assert rc == 1 and outcome["settlement_progress"]["state"] == "spend_required", outcome
-        assert outcome["quota_spend"]["error_code"] == "index_digest_conflict"
+        assert outcome["quota_spend"]["error_code"] == (
+            "index_digest_conflict" if interleaving == "persistent" else "lock_acquire_timeout")
         assert [row["step_kind"] for row in receipts] == ["validation", "durable_writeback"]
         owed = outcome["settlement_owed"]
         assert owed["effect_id"] == identity["effect_id"] and owed["kind"] == "quota_spend"
@@ -1843,3 +2073,50 @@ slot_accounting.record_quota_slot_spend_from_preview = commit_after_competitor
     assert settled["settlement_progress"]["state"] == "settled", settled
     assert settled["settlement_identity"] == identity, settled
     assert _spend_run_count(runtime) == 3
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_paid_checkpoint_recovers_through_original_runtime_alias(tmp_path, monkeypatch, provider):
+    from loopx.cli_commands.refresh_settlement import present_settled_refresh
+    from loopx.control_plane.turn_driver import decision_capture
+
+    project, root, registry = _write_fixture(tmp_path, provider=provider)
+    runtime = tmp_path / "runtime-alias"
+    try:
+        runtime.symlink_to(root, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"directory aliases unavailable: {exc}")
+    binding = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID,
+               "--turn-instance-id", TURN_ID)
+    rc, guard = _run_cli(registry, runtime, "quota", "should-run", "--codex-app", *binding, cwd=project)
+    assert rc == 0 and guard["should_run"], guard
+    identity = guard["heartbeat_receipt"]["settlement_identity"]
+    delivery = ("refresh-state", *binding, "--classification", "verified_slice",
+                "--delivery-batch-scale", "implementation", "--delivery-outcome", "outcome_progress",
+                "--delivery-boundary", "semantic_closeout", "--no-global-sync", "--suppress-external-sinks",
+                "--settle-turn", "--settlement-receipt")
+    rc, paid = _run_cli(registry, runtime, *delivery,
+        "--vision-unchanged-reason", "Keep prior acceptance.", cwd=project)
+    assert rc == 0 and paid["ok"] and paid["settlement_identity"] == identity, paid
+    progress = paid["settlement_progress"]
+    assert progress["state"] == "settled" and progress["checkpoint_recovery_required"] is True
+    assert _spend_run_count(root) == 1
+    rc, context = _run_generated_cli(progress["checkpoint_context_command"], registry_path=registry, cwd=project)
+    assert rc == 0 and context["settlement_identity"] == identity, context
+    supplement = (*delivery, "--checkpoint-read-context", context["read_context_id"],
+                  "--vision-acceptance", "The independently verified slice advances the current route.",
+                  "--vision-summary", "Keep remaining work open.")
+    rc, repaired = _run_cli(registry, runtime, *supplement, cwd=project)
+    assert rc == 0 and repaired["vision_checkpoint"]["satisfied"], repaired.get("error", repaired)
+    assert repaired["settlement_identity"] == identity
+    assert not repaired["settlement_progress"].get("checkpoint_recovery_required")
+    rc, replay = _run_cli(registry, runtime, *supplement, cwd=project)
+    assert rc == 0 and replay["idempotent_replay"] and replay["settlement_identity"] == identity, replay
+    assert _spend_run_count(root) == 1
+    key = "checkpoint_context_command"
+    if decision_capture.private_capture_supported():
+        assert key in paid["instruction"] and key not in repaired["instruction"]
+    with monkeypatch.context() as patch:
+        patch.setattr(decision_capture, "private_capture_supported", lambda: False)
+        view = present_settled_refresh({"ok": True, "settlement_progress": progress}, runtime_root=runtime)
+        assert key in json.dumps(view["result_delivery_error"])

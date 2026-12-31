@@ -466,7 +466,7 @@ def test_multirepo_target_exact_head_and_merge_readiness_resolution(
                 "pr-review",
                 "--goal-id",
                 "dual",
-                "--check-merge-readiness",
+                "--self-merge-authorization", "unknown", "--check-merge-readiness",
                 f"17@{'d' * 40}",
             ]
         )
@@ -711,7 +711,7 @@ def test_multirepo_target_exact_head_and_merge_readiness_fail_closed_on_repo_rea
 
     # Repo A ready + Repo B timeout -> MUST fail closed (ready=False, rc=1).
     rc = main(
-        [*common, "pr-review", "--goal-id", "dual", "--check-merge-readiness", target_head]
+        [*common, "pr-review", "--goal-id", "dual", "--self-merge-authorization", "unknown", "--check-merge-readiness", target_head]
     )
     timeout_readiness = json.loads(capsys.readouterr().out)
     assert rc == 1
@@ -724,7 +724,7 @@ def test_multirepo_target_exact_head_and_merge_readiness_fail_closed_on_repo_rea
     # Repo A ready + Repo B missing/inaccessible repository -> MUST fail closed (never treated as PR 404).
     gh_mode["loopx"] = "repo_not_found"
     rc = main(
-        [*common, "pr-review", "--goal-id", "dual", "--check-merge-readiness", target_head]
+        [*common, "pr-review", "--goal-id", "dual", "--self-merge-authorization", "unknown", "--check-merge-readiness", target_head]
     )
     missing_repo_readiness = json.loads(capsys.readouterr().out)
     assert rc == 1
@@ -735,7 +735,7 @@ def test_multirepo_target_exact_head_and_merge_readiness_fail_closed_on_repo_rea
     # Repo A ready + Repo B genuine PullRequest 404/NOT_FOUND -> succeeds cleanly!
     gh_mode["loopx"] = "pr_not_found"
     rc = main(
-        [*common, "pr-review", "--goal-id", "dual", "--check-merge-readiness", target_head]
+        [*common, "pr-review", "--goal-id", "dual", "--self-merge-authorization", "unknown", "--check-merge-readiness", target_head]
     )
     pr_not_found_readiness = json.loads(capsys.readouterr().out)
     assert rc == 0
@@ -754,7 +754,7 @@ def test_multirepo_target_exact_head_and_merge_readiness_fail_closed_on_repo_rea
             "dual",
             "--repo",
             "loopx-project/loopx-verify-trees",
-            "--check-merge-readiness",
+            "--self-merge-authorization", "unknown", "--check-merge-readiness",
             target_head,
         ]
     )
@@ -1232,6 +1232,7 @@ def test_private_verify_tree_isolated_execution_and_receipt_validation_matrix(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import hashlib
+    from unittest.mock import patch
 
     from loopx.capabilities.machine_configuration.builtins import (
         build_builtin_machine_configuration_registry,
@@ -1244,6 +1245,7 @@ def test_private_verify_tree_isolated_execution_and_receipt_validation_matrix(
     from loopx.capabilities.machine_configuration.verify_tree_packs import (
         _resolve_manifest_sha256,
     )
+    from loopx.capabilities.pr_review_queue.private_verify_tree import run_private_verify_tree_for_review
 
     monkeypatch.delenv(PRIVATE_VERIFY_TREES_MOUNT_ENV, raising=False)
     runtime_root = tmp_path / "runtime"
@@ -1395,6 +1397,18 @@ def test_private_verify_tree_isolated_execution_and_receipt_validation_matrix(
     assert receipt["attestation"]["manifest_sha256"] == bare_manifest_sha
     assert str(tmp_path) not in run_proc.stdout
 
+    # Observe the actual pack subprocess separately from short Git metadata probes.
+    for options, expected in (({}, None), ({"timeout_seconds": 30.0}, 30)):
+        with patch.object(subprocess, "run", wraps=subprocess.run) as run:
+            result = run_private_verify_tree_for_review(
+                runtime_root=runtime_root, core_repo_root=core_repo,
+                target_repository="loopx-project/loopx", target_exact_head=f"77@{core_head}",
+                **options,
+            )
+        assert result["ok"]
+        assert [call.kwargs["timeout"] for call in run.call_args_list
+                if "--attestation-out" in call.args[0]] == [expected]
+
     # 2. Wrong head fails closed before executing suites.
     wrong_proc = subprocess.run(
         [
@@ -1462,7 +1476,7 @@ def test_private_verify_tree_isolated_execution_and_receipt_validation_matrix(
         signed["attestation_sha256"] = hashlib.sha256(canon).hexdigest()
         return signed
 
-    def _packet_and_result(receipts: list[dict[str, object]]) -> dict[str, object]:
+    def _packet_and_result(receipts: list[dict[str, object]], *, tier="L2_private_deep") -> dict[str, object]:
         packet, result = fixtures["_review"]()
         pr_item = packet["pull_requests"][0]
         pr_item["repository"] = "loopx-project/loopx"
@@ -1477,12 +1491,12 @@ def test_private_verify_tree_isolated_execution_and_receipt_validation_matrix(
                 {
                     "pack_id": "core-deep",
                     "repository": "example-org/private-vt",
-                    "tiers": ["L2_private_deep"],
+                    "tiers": [tier],
                     "access_mode": "read_only",
                     "status": "mounted_verified",
                     "pinned_revision": vt_head,
                     "manifest_sha256": manifest_sha,
-                    "opaque_receipt_only": False,
+                    "opaque_receipt_only": tier == "L3_held_out",
                 }
             ],
             "public_redaction_required": True,
@@ -1548,9 +1562,19 @@ def test_private_verify_tree_isolated_execution_and_receipt_validation_matrix(
     tampered_att = dict(good_att, attestation_sha256="3" * 64)
     assert "private_verify_tree[0]:attestation_sha256_mismatch" in _packet_and_result([dict(good_receipt, attestation=tampered_att)])["approval_blockers"]
 
-    # L3 held-out must stay opaque (extra test-name field fails closed).
-    l3_bad = dict(good_receipt, tier="L3_held_out", suite_names=["secret_case"])
-    assert "private_verify_tree[0]:l3_opaque_receipt_violation" in _packet_and_result([l3_bad])["approval_blockers"]
+    # Reusing the actual execution envelope (including its boolean ok) must work.
+    for tier in ("L3_held_out", "L3_private_eval"):
+        att = _signed({**{k: v for k, v in good_att.items() if k != "attestation_sha256"}, "tier": tier})
+        opaque = dict(good_receipt, tier=tier, attestation=att, ok=True)
+        assert _packet_and_result([opaque], tier="L3_held_out")["ok"]
+        for extra in ({"suite_names": ["private_case"]}, {"ok": "private_case"},
+                      {"tier": "L2_private_deep", "suite_names": ["private_case"]}):
+            checked = _packet_and_result([{**opaque, **extra}], tier="L3_held_out")
+            assert "private_verify_tree[0]:l3_opaque_receipt_violation" in checked["approval_blockers"]
+        assert not _packet_and_result([dict(opaque, tier="L2_private_deep")])["ok"]
+        assert not _packet_and_result([dict(opaque, ok=False)], tier=tier)["ok"]
+        assert not _packet_and_result([opaque])["ok"]
+        assert not _packet_and_result([good_receipt], tier=tier)["ok"]
 
     # Failing attestation: regression blocks, pre-existing baseline failure with matching signature passes.
     fail_att = _signed(

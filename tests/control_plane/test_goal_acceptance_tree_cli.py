@@ -7,6 +7,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+import pytest
+
 
 def _run_cli(repo_root: Path, home_dir: Path, *args: str) -> tuple[int, dict[str, object]]:
     env = {**os.environ, "HOME": str(home_dir)}
@@ -1011,6 +1013,21 @@ def test_cli_run_tree_auto_bootstrap_executable_leaves_mounted_pack_attestation_
     tree_after_auto = auto_ran["goal_acceptance_contract"]["acceptance_tree"]  # type: ignore[index]
     assert "turn_guidance" not in tree_after_auto  # No-Harm Gate silence on healthy cold start!
     assert tree_after_auto["metrics"] == []
+    assert "setup_hint" not in tree_after_auto
+    code, reading = _run_cli(repo_root, home, *base_opts, "goal-acceptance", "inspect", "--goal-id", "run-tree-goal")
+    assert code == 0 and reading["provider_revision"] == auto_ran["provider_revision"]
+    observed = reading["goal_acceptance_contract"]["acceptance_tree"]  # type: ignore[index]
+    hint = observed.pop("setup_hint")
+    assert observed == tree_after_auto
+    assert all(word in hint for word in ("gate.correctness_invariants", "evolve-tree", "update_gates", "check_argv"))
+    code, duplicate = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "bootstrap-tree",
+        "--goal-id", "run-tree-goal", "--agent-id", "solver",
+        "--expected-provider-revision", str(reading["provider_revision"]),
+        "--operation-id", "op-duplicate", "--execute",
+    )
+    assert code == 1 and duplicate["error_code"] == "acceptance_tree_already_initialized"
+    assert "update_gates" in str(duplicate["error_detail"])
 
     # 2. Tighten tree with real executable check_argv, measure_argv, and bound external pack, then run-tree!
     metric_id = "metric.latency"
@@ -1057,6 +1074,9 @@ def test_cli_run_tree_auto_bootstrap_executable_leaves_mounted_pack_attestation_
         "--operation-id", "op-evolve-exec", "--execute",
     )
     assert code == 0, evolved
+    code, configured = _run_cli(repo_root, home, *base_opts, "goal-acceptance", "inspect", "--goal-id", "run-tree-goal")
+    assert code == 0 and configured["provider_revision"] == evolved["provider_revision"]
+    assert "setup_hint" not in configured["goal_acceptance_contract"]["acceptance_tree"]  # type: ignore[index]
 
     code, ran = _run_cli(
         repo_root, home, *base_opts, "goal-acceptance", "run-tree",
@@ -1109,6 +1129,41 @@ def test_cli_run_tree_auto_bootstrap_executable_leaves_mounted_pack_attestation_
         {"goal_acceptance_contract": blocked["goal_acceptance_contract"]},
     )
     assert any(g["kind"] == "acceptance_tree_owner_gate" for g in obs_guarded["guards"])
+
+
+def test_run_tree_missing_sealed_sample_keeps_authority_unchanged(tmp_path: Path) -> None:
+    repo = Path(__file__).resolve().parents[2]
+    home, project = tmp_path / "home", tmp_path / "project"
+    home.mkdir()
+    project.mkdir()
+    opts = ("--registry", str(project / ".loopx" / "registry.json"), "--runtime-root", str(home / ".loopx"))
+    goal = ("--goal-id", "fixed-sample")
+    code, boot = _run_cli(repo, home, *opts, "bootstrap", *goal, "--project", str(project),
+                          "--objective", "Measure a fixed sample")
+    assert code == 0, boot
+    code, registered = _run_cli(repo, home, *opts, "register-agent", *goal, "--agent-id", "solver", "--execute")
+    assert code == 0, registered
+    command = (*opts, "goal-acceptance")
+    code, basis = _run_cli(repo, home, *command, "inspect", *goal)
+    assert code == 0, basis
+    doc = tmp_path / "tree.json"
+    doc.write_text(json.dumps({"gates": [{
+        "id": "gate.fixed", "title": "Fixed sample", "sealed_holdout_ref": "sha256:" + "a" * 64,
+        "check_argv": [sys.executable, "-c", "print(1)"],
+    }]}), encoding="utf-8")
+    code, tree = _run_cli(repo, home, *command, "bootstrap-tree", *goal, "--document", str(doc),
+                          "--expected-provider-revision", str(basis["provider_revision"]),
+                          "--operation-id", "sample-plan", "--execute")
+    assert code == 0, tree
+    code, rejected = _run_cli(repo, home, *command, "run-tree", *goal, "--agent-id", "solver",
+                              "--expected-provider-revision", str(tree["provider_revision"]),
+                              "--operation-id", "sample-run", "--candidate-ref", "candidate", "--execute")
+    assert code == 1, rejected
+    assert "Missing sealed holdout manifest for gate.fixed" in str(rejected["error"])
+    code, after = _run_cli(repo, home, *command, "inspect", *goal)
+    assert code == 0, after
+    assert after["provider_revision"] == tree["provider_revision"]
+    assert after["goal_acceptance_contract"] == tree["goal_acceptance_contract"]
 
 
 def test_cli_run_tree_high_jitter_baseline_preconditions_and_two_arm_abba(tmp_path: Path) -> None:
@@ -1248,10 +1303,41 @@ def test_cli_run_tree_high_jitter_baseline_preconditions_and_two_arm_abba(tmp_pa
     assert m_valid["history"][-1]["runner_strategy"] == "paired_abba"
     assert m_valid["history"][-1]["status"] == "promoted"
     assert m_valid["ratchet"]["best_value"] is not None
+    digest = m_valid["history"][-1]["measurement_program_digest"]
+    assert digest == m_no_base["history"][-1]["measurement_program_digest"]
+    assert len(digest) == 64
+
+    # Both arms now see identical new bytes. They still cannot replace the old best.
+    jitter_script.write_text("print(1)", encoding="utf-8")
+    basis_args = ("--goal-id", "abba-guard-goal", "--agent-id", "solver",
+                  "--expected-provider-revision", str(valid_base["provider_revision"]), "--execute")
+    code, changed = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "run-tree", *basis_args,
+        "--operation-id", "op-changed-runner", "--candidate-ref", "next",
+        "--baseline-cwd", str(baseline_dir),
+    )
+    assert code == 1 and "measurement program" in str(changed["error_detail"]), changed
+    for copy_digest in (True, False):
+        manual = tmp_path / "manual.json"
+        manual.write_text(json.dumps({"metric_readings": [{
+            "metric_id": m_valid["id"], "candidate_ref": "next", "value": 1,
+            **({"measurement_program_digest": digest} if copy_digest else {}),
+        }]}), encoding="utf-8")
+        code, refused = _run_cli(
+            repo_root, home, *base_opts, "goal-acceptance", "evaluate-tree", *basis_args,
+            "--operation-id", f"op-manual-{copy_digest}", "--document", str(manual),
+        )
+        assert code == 1 and "measurement program" in str(refused["error_detail"]), refused
+    code, after = _run_cli(repo_root, home, *base_opts, "goal-acceptance", "inspect", "--goal-id", "abba-guard-goal")
+    assert code == 0, after
+    assert after["provider_revision"] == valid_base["provider_revision"]
+    assert after["goal_acceptance_contract"] == valid_base["goal_acceptance_contract"]
 
 
+
+@pytest.mark.parametrize("peer_operation", ["evolve-tree", "evaluate-tree"])
 def test_run_tree_tolerates_unrelated_goal_journal_writes_while_failing_closed_on_concurrent_tree_mutation(
-    tmp_path: Path,
+    tmp_path: Path, peer_operation: str,
 ) -> None:
     repo_root = Path(__file__).resolve().parents[2]
     home = tmp_path / "home"
@@ -1341,7 +1427,7 @@ def test_run_tree_tolerates_unrelated_goal_journal_writes_while_failing_closed_o
     assert res1["ok"] is True
     assert res1["goal_acceptance_contract"]["acceptance_tree"]["gates"][0]["verdict"] == "passed"
 
-    # 2. Concurrent AcceptanceTree mutation (`evolve-tree`) shifts tree digest mid-run; run-tree MUST fail closed!
+    # Both a new contract and newer evidence under the same contract invalidate the slow result.
     marker.unlink()
     unblock.unlink()
     code, insp2 = _run_cli(repo_root, home, *base_opts, "goal-acceptance", "inspect", "--goal-id", "concurrent-sqlite-goal")
@@ -1359,19 +1445,26 @@ def test_run_tree_tolerates_unrelated_goal_journal_writes_while_failing_closed_o
     while not marker.exists() and time.time() < deadline:
         time.sleep(0.05)
     assert marker.exists()
-    evolve_doc = tmp_path / "evolve_conc.json"
-    evolve_doc.write_text(
-        json.dumps({"append_gates": [{"id": "gate.concurrent_extra", "title": "Concurrent gate"}]}),
-        encoding="utf-8",
+    peer_doc = tmp_path / "peer.json"
+    document = (
+        {"append_gates": [{"id": "gate.concurrent_extra", "title": "Concurrent gate"}]}
+        if peer_operation == "evolve-tree"
+        else {"gate_results": [{"gate_id": "gate.slow_leaf", "candidate_ref": "cand-conc-2",
+                                "passed": False, "counterexample_ref": "peer-failure"}]}
     )
-    code, evolved_conc = _run_cli(
-        repo_root, home, *base_opts, "goal-acceptance", "evolve-tree",
+    peer_doc.write_text(json.dumps(document), encoding="utf-8")
+    code, peer = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", peer_operation,
         "--goal-id", "concurrent-sqlite-goal", "--agent-id", "solver",
-        "--document", str(evolve_doc),
+        "--document", str(peer_doc),
         "--expected-provider-revision", str(insp2["provider_revision"]),
-        "--operation-id", "op-conc-evolve", "--execute",
+        "--operation-id", "op-conc-peer", "--execute",
     )
-    assert code == 0, evolved_conc
+    assert code == 0, peer
+    peer_tree = peer["goal_acceptance_contract"]["acceptance_tree"]
+    if peer_operation == "evaluate-tree":
+        assert peer_tree["digest"] == insp2["goal_acceptance_contract"]["acceptance_tree"]["digest"]
+        assert peer_tree["gates"][0]["verdict"] == "failed"
     unblock.write_text("1", encoding="utf-8")
     out2, err2 = run_proc2.communicate(timeout=30)
     assert run_proc2.returncode != 0, f"{out2}\n{err2}"
@@ -1379,6 +1472,9 @@ def test_run_tree_tolerates_unrelated_goal_journal_writes_while_failing_closed_o
     assert res2["ok"] is False
     assert res2.get("error_code") == "goal_acceptance_provider_revision_mismatch"
     assert "goal_acceptance_provider_revision_mismatch" in str(res2["error"])
+    code, latest = _run_cli(repo_root, home, *base_opts, "goal-acceptance", "inspect", "--goal-id", "concurrent-sqlite-goal")
+    assert code == 0, latest
+    assert latest["goal_acceptance_contract"]["acceptance_tree"] == peer_tree
 
 
 def test_v2_suite_discovery_preserves_distinct_relative_paths_on_short_id_collision(tmp_path: Path) -> None:

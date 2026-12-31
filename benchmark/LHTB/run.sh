@@ -82,11 +82,15 @@ fi
 [[ -n "${LOOPX_NODE_DIR:-}" && -x "$LOOPX_NODE_DIR/bin/node" ]] || die "Set LOOPX_NODE_DIR to a supported Node root"
 
 for value in "$CONCURRENCY" "$AGENT_TIMEOUT_SEC" "$LOOPX_SCHEDULER_TIMEOUT_SEC" \
-  "$LOOPX_CODEX_TURN_TIMEOUT_SEC" "$LHTB_MAX_RETRIES" "$RUNNER_RESTARTS"; do
+  "$LHTB_MAX_RETRIES" "$RUNNER_RESTARTS"; do
   [[ "$value" =~ ^[0-9]+$ ]] || die "numeric configuration expected, got: $value"
 done
-(( LOOPX_CODEX_TURN_TIMEOUT_SEC + 150 < LOOPX_SCHEDULER_TIMEOUT_SEC )) || die "scheduler timeout must exceed Codex timeout plus 150s cleanup allowance"
-(( LOOPX_SCHEDULER_TIMEOUT_SEC < AGENT_TIMEOUT_SEC )) || die "scheduler timeout must be below Harbor agent timeout"
+if [[ -n "$LOOPX_CODEX_TURN_TIMEOUT_SEC" ]]; then
+  [[ "$LOOPX_CODEX_TURN_TIMEOUT_SEC" =~ ^[0-9]+$ ]] || die "numeric configuration expected, got: $LOOPX_CODEX_TURN_TIMEOUT_SEC"
+  (( 10#$LOOPX_CODEX_TURN_TIMEOUT_SEC > 0 )) || die "LOOPX_CODEX_TURN_TIMEOUT_SEC must be positive, got: $LOOPX_CODEX_TURN_TIMEOUT_SEC"
+  (( 10#$LOOPX_CODEX_TURN_TIMEOUT_SEC + 150 < 10#$LOOPX_SCHEDULER_TIMEOUT_SEC )) || die "scheduler timeout must exceed Codex timeout plus 150s cleanup allowance"
+fi
+(( 10#$LOOPX_SCHEDULER_TIMEOUT_SEC < 10#$AGENT_TIMEOUT_SEC )) || die "scheduler timeout must be below Harbor agent timeout"
 
 gateway_host="$($VENV/bin/python -c 'from urllib.parse import urlsplit; import sys; print(urlsplit(sys.argv[1]).hostname or "")' "$OPENAI_BASE_URL")"
 [[ -n "$gateway_host" ]] || die "Invalid OPENAI_BASE_URL: $OPENAI_BASE_URL"
@@ -145,17 +149,22 @@ fi
   --effort "$REASONING_EFFORT" \
   --timeout "$AGENT_TIMEOUT_SEC" \
   --execution-mode "$LOOPX_EXECUTION_MODE" \
-  "${task_entry_args[@]}" \
+  ${task_entry_args[@]+"${task_entry_args[@]}"} \
   --iteration-context "$LOOPX_ITERATION_CONTEXT" \
   --validation-command-json "$LOOPX_VALIDATION_COMMAND_JSON" \
-  "${turn_timeout_args[@]}" \
+  ${turn_timeout_args[@]+"${turn_timeout_args[@]}"} \
   --scheduler-timeout "$LOOPX_SCHEDULER_TIMEOUT_SEC" \
-  "${task_args[@]}"
+  ${task_args[@]+"${task_args[@]}"}
 
 export OPENAI_BASE_URL OPENAI_API_KEY MODEL_NAME REASONING_EFFORT
 export CODEX_BIN CODEX_OFFLINE_DIR CODEX_WIRE_API="${CODEX_WIRE_API:-responses}"
 export LOOPX_SRC_DIR LOOPX_EXPECTED_COMMIT LOOPX_PORTABLE_PYTHON LOOPX_NODE_DIR
-export LOOPX_SCHEDULER_TIMEOUT_SEC LOOPX_CODEX_TURN_TIMEOUT_SEC
+export LOOPX_SCHEDULER_TIMEOUT_SEC
+if [[ -n "$LOOPX_CODEX_TURN_TIMEOUT_SEC" ]]; then
+  export LOOPX_CODEX_TURN_TIMEOUT_SEC
+else
+  unset LOOPX_CODEX_TURN_TIMEOUT_SEC
+fi
 export LHTB_MODELONLY_NETWORK CONCURRENCY AGENT_TIMEOUT_SEC
 export LHTB_MODELONLY_NET=1 HB_VERIFIER_FEEDBACK_MODE=binary
 export DOCKER_DEFAULT_PLATFORM="${DOCKER_DEFAULT_PLATFORM:-linux/amd64}"

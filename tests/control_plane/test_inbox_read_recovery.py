@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 
 from tests.control_plane.canonical_authority_fixture import (
-    managed_module_sqlite_runtime,
     promoted_create_fixture,
 )
 from loopx.control_plane.collaboration.goal_instance_scope import collaboration_goal_scope
@@ -18,11 +17,7 @@ from loopx.control_plane.projects.registry_codec import source_session_registry_
 from loopx.control_plane.effect_runtime import _node_executable
 from loopx.file_lock import exclusive_cross_runtime_file_lock
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="inbox-read-recovery-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.mark.parametrize(
@@ -305,3 +300,37 @@ def test_inbox_pending_and_record_result_share_request_scope(tmp_path, monkeypat
     assert len(result_revisions) == 2 and result_revisions[0] is not None
     assert len(set(result_revisions)) == 1
     assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+
+def test_inbox_read_file_retries_transient_windows_sharing_error(tmp_path, monkeypatch):
+    from pathlib import Path
+    from loopx.control_plane.collaboration import inbox
+
+    record = tmp_path / "execution.json"
+    record.write_text('{"status": "ok"}', encoding="utf-8")
+    original_read_text = Path.read_text
+    attempts = {"count": 0}
+
+    def flaky_read_text(self, *args, **kwargs):
+        if self == record and attempts["count"] < 2:
+            attempts["count"] += 1
+            err = PermissionError(13, "Permission denied", str(self))
+            err.winerror = 5 if attempts["count"] == 1 else 32
+            raise err
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(inbox.os, "name", "nt")
+    monkeypatch.setattr(inbox.time, "sleep", lambda _delay: None)
+    monkeypatch.setattr(Path, "read_text", flaky_read_text)
+    assert inbox._read_file(record) == {"status": "ok"}
+    assert attempts["count"] == 2
+
+    attempts["count"] = 0
+    monkeypatch.setattr(inbox.os, "name", "posix")
+    try:
+        inbox._read_file(record)
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError("POSIX PermissionError must fail closed without retry")
+    assert attempts["count"] == 1

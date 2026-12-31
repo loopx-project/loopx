@@ -25,30 +25,7 @@ const DEFAULT_CONTRACT_ERROR_DIAGNOSTIC_SCHEMA =
   "loopx_contract_error_diagnostic_v0";
 
 const POLICY_OPERATIONS = [
-  "compact_text_signals",
-  "first_text",
-  "first_agent_todo_text",
-  "open_count",
-  "attention_items",
-  "select_attention_item",
-  "goal_ids_from_items",
-  "goal_ids_for_packet",
-  "registered_goal_ids",
-  "is_synthetic_contract_item",
-  "synthetic_contract_mask",
-  "attention_packet_key",
-  "scoped_contract_failed_goal_ids",
-  "unregistered_goal_ids",
-  "todo_summary",
-  "interaction_user_required",
-  "quota_user_action_required",
-  "quota_user_open_count",
-  "machine_signal",
-  "first_user_question",
-  "compact_scheduler_hint",
-  "compact_quota_signals",
-  "compact_interaction_contract",
-  "goal_list_view",
+  "plan_diagnosis", "project_goals", "render_markdown", "synthetic_contract_mask",
 ] as const;
 
 const COMPACT_QUOTA_SIGNAL_KEYS: readonly string[] = [
@@ -213,47 +190,28 @@ export function attentionPacketKey(item: unknown): [boolean, string] | null {
   return [isSyntheticContractItem(itemMap), goalId];
 }
 
-export function selectAttentionItem(
-  statusPayload: JsonObject,
-  goalId: string | null,
-): JsonObject | null {
-  const items = attentionItems(statusPayload);
-  if (goalId) {
-    const nonSynthetic = items.filter(
-      (item) =>
-        pyStrOrEmpty(item.goal_id) === goalId && !isSyntheticContractItem(item),
-    );
-    if (nonSynthetic.length > 0) {
-      return nonSynthetic[nonSynthetic.length - 1];
-    }
-    return items.find((item) => pyStrOrEmpty(item.goal_id) === goalId) ?? null;
+export function diagnosisTargets(status: JsonObject, requested: string | null, limit: number) {
+  const missing = new Set(unregisteredGoalIds(status));
+  const targets = new Map<string, {
+    goal_id: string; synthetic: boolean; unregistered: boolean; item: JsonObject | null;
+  }>();
+  for (const item of attentionItems(status)) {
+    const key = attentionPacketKey(item);
+    if (!key) continue;
+    const [synthetic, goal_id] = key;
+    // Map replacement preserves first-seen order while retaining the newest evidence.
+    targets.set(JSON.stringify(key), {
+      goal_id, synthetic, item, unregistered: !synthetic && missing.has(goal_id),
+    });
   }
-  return items.length > 0 ? items[0] : null;
-}
-
-export function goalIdsFromItems(
-  items: readonly JsonObject[],
-  limit: number,
-): string[] {
-  const ids: string[] = [];
-  const bounded = Math.max(1, limit);
-  for (const item of items) {
-    const candidate = pyStrOrEmpty(item.goal_id).trim();
-    if (candidate && !ids.includes(candidate)) {
-      ids.push(candidate);
-      if (ids.length >= bounded) break;
-    }
+  if (!requested) return Array.from(targets.values()).slice(0, Math.max(1, limit));
+  const real = targets.get(JSON.stringify([false, requested]));
+  if (real) return [real];
+  const alert = targets.get(JSON.stringify([true, requested]));
+  if (alert && !missing.has(requested) && !registeredGoalIds(status).includes(requested)) {
+    return [alert];
   }
-  return ids;
-}
-
-export function goalIdsForPacket(
-  statusPayload: JsonObject,
-  goalId: string | null,
-  limit: number,
-): string[] {
-  if (goalId) return [goalId];
-  return goalIdsFromItems(attentionItems(statusPayload), limit);
+  return [{ goal_id: requested, synthetic: false, unregistered: missing.has(requested), item: null }];
 }
 
 export function registeredGoalIds(statusPayload: JsonObject): string[] {
@@ -420,15 +378,11 @@ export function machineSignal(
   statusPayload: JsonObject,
   item: JsonObject | null,
   quota: JsonObject,
-  diagnosticSchemaVersion = DEFAULT_CONTRACT_ERROR_DIAGNOSTIC_SCHEMA,
+  failedGoals = scopedContractFailedGoalIds(statusPayload),
 ): string {
   if (!isPythonTruthy(statusPayload.ok)) {
     const itemGoalId = item !== null ? pyStrOrEmpty(item.goal_id) : "";
     const goalId = (itemGoalId || pyStrOrEmpty(quota.goal_id)).trim();
-    const failedGoals = scopedContractFailedGoalIds(
-      statusPayload,
-      diagnosticSchemaVersion,
-    );
     if (
       failedGoals === null ||
       !goalId ||
@@ -604,6 +558,272 @@ export function goalListView(
   };
 }
 
+function markdownScalar(value: unknown): string {
+  return pyStrOrEmpty(value)
+    .replaceAll("\r", " ")
+    .replaceAll("\n", " ")
+    .replaceAll("|", "\\|")
+    .trim();
+}
+
+export function goalFrontierProjectionLine(goalFrontierValue: unknown): string | null {
+  const goalFrontier = asObject(goalFrontierValue);
+  if (Object.keys(goalFrontier).length === 0) {
+    return null;
+  }
+  const normalizedProgress = asObject(goalFrontier.normalized_progress);
+  const remaining = asObject(goalFrontier.remaining_advancement_frontier);
+  const deferredSuccessors = asObject(goalFrontier.deferred_successors);
+  const monitorOnlyLanes = asObject(goalFrontier.monitor_only_lanes);
+  const acceptanceGaps = asItems(goalFrontier.acceptance_gaps);
+  const autonomyBlockers = asItems(goalFrontier.autonomy_blockers);
+  return (
+    "- goal_frontier_projection: " +
+    `replan_required=${pyStr(goalFrontier.replan_required)} ` +
+    `user_open=${pyStr(normalizedProgress.user_open_count)} ` +
+    `agent_open=${pyStr(normalizedProgress.agent_open_count)} ` +
+    `current_agent_advancement=${pyStr(remaining.current_agent_claimed_advancement_count)} ` +
+    `unclaimed_advancement=${pyStr(remaining.unclaimed_advancement_count)} ` +
+    `other_agent_advancement=${pyStr(remaining.other_agent_claimed_advancement_count)} ` +
+    `deferred_ready=${pyStr(deferredSuccessors.ready_count)} ` +
+    `monitor_only=${pyStr(monitorOnlyLanes.present)} ` +
+    `acceptance_gaps=${acceptanceGaps.length} ` +
+    `autonomy_blockers=${autonomyBlockers.length}`
+  );
+}
+
+export function schedulerHintLine(schedulerHintValue: unknown): string | null {
+  const schedulerHint = asObject(schedulerHintValue);
+  if (Object.keys(schedulerHint).length === 0) {
+    return null;
+  }
+  const canonicalAppAutomation = asObject(schedulerHint.app_automation);
+  const hasCanonical = Object.keys(canonicalAppAutomation).length > 0;
+  const appAutomation = hasCanonical
+    ? canonicalAppAutomation
+    : asObject(schedulerHint.codex_app);
+  const applyLabel = hasCanonical ? "app_automation_apply" : "codex_app_apply";
+  const unchangedPoll = asObject(schedulerHint.unchanged_poll);
+  return (
+    "- scheduler_hint: " +
+    `action=${pyStr(schedulerHint.action)} ` +
+    `cadence=${pyStr(schedulerHint.cadence_class)} ` +
+    `${applyLabel}=${pyStr(appAutomation.apply)} ` +
+    `apply_needed=${pyStr(appAutomation.apply_needed)} ` +
+    `recommended_rrule=${pyStr(appAutomation.recommended_rrule)} ` +
+    `current_rrule=${pyStr(appAutomation.current_rrule)} ` +
+    `final_replan_check=${pyStr(unchangedPoll.final_quota_replan_check_enabled)} ` +
+    `no_spend_for_cadence_change=${pyStr(appAutomation.no_spend_for_cadence_change)}`
+  );
+}
+
+export function renderDiagnosisMarkdown(
+  payloadValue: unknown,
+  defaultUserPrompt: string,
+): string {
+  const payload = asObject(payloadValue);
+  const selected = asObject(payload.selected);
+  const goalsList = asItems(payload.goals);
+  const goalPackets = isPythonTruthy(payload.goal_packet_count)
+    ? payload.goal_packet_count
+    : goalsList.length;
+
+  const lines: string[] = [
+    "# LoopX Diagnosis Packet",
+    "",
+    "This packet is evidence for the user's agent. LoopX is not making the final diagnosis.",
+    "",
+    `- ok: \`${pyStr(payload.ok)}\``,
+  ];
+  if (isPythonTruthy(payload.error)) {
+    lines.push(`- error: ${markdownScalar(payload.error)}`);
+  }
+  lines.push(
+    `- packet_kind: \`${pyStr(payload.packet_kind)}\``,
+    `- agent_must_reason: \`${pyStr(payload.agent_must_reason)}\``,
+    `- registry: \`${pyStr(payload.registry)}\``,
+    `- runtime_root: \`${pyStr(payload.runtime_root)}\``,
+    `- selected_goal_id: \`${pyStr(payload.selected_goal_id)}\``,
+    `- status_goals: \`${pyStr(payload.goal_count)}\``,
+    `- goal_packets: \`${pyStr(goalPackets)}\``,
+    `- runs: \`${pyStr(payload.run_count)}\``,
+  );
+
+  const todoEvidence = asObject(selected.todo_evidence);
+  const quota = asObject(selected.quota_signals);
+  lines.push(
+    "",
+    "## Machine Signals",
+    "",
+    `- machine_signal: \`${pyStr(selected.machine_signal)}\``,
+    `- status: \`${pyStr(selected.status)}\``,
+    `- waiting_on: \`${pyStr(selected.waiting_on)}\``,
+    `- severity: \`${pyStr(selected.severity)}\``,
+    `- recommended_action: ${markdownScalar(selected.recommended_action)}`,
+    `- user_question: ${markdownScalar(selected.user_question)}`,
+    `- user_todo_open_count: \`${pyStr(todoEvidence.user_open_count)}\``,
+    `- agent_todo_open_count: \`${pyStr(todoEvidence.agent_open_count)}\``,
+  );
+  if (isPythonTruthy(todoEvidence.first_user_todo)) {
+    lines.push(`- first_user_todo: ${markdownScalar(todoEvidence.first_user_todo)}`);
+  }
+  if (isPythonTruthy(todoEvidence.first_agent_todo)) {
+    lines.push(`- first_agent_todo: ${markdownScalar(todoEvidence.first_agent_todo)}`);
+  }
+  if (Object.keys(quota).length > 0) {
+    lines.push(
+      `- quota_state: \`${pyStr(quota.state)}\``,
+      `- quota_should_run: \`${pyStr(quota.should_run)}\``,
+      `- effective_action: \`${pyStr(quota.effective_action)}\``,
+      `- action_required: \`${pyStr(quota.action_required)}\``,
+      `- open_count: \`${pyStr(quota.open_count)}\``,
+      `- requires_user_action: \`${pyStr(quota.requires_user_action)}\``,
+      `- normal_delivery_allowed: \`${pyStr(quota.normal_delivery_allowed)}\``,
+      `- self_repair_allowed: \`${pyStr(quota.self_repair_allowed)}\``,
+      `- safe_bypass_allowed: \`${pyStr(quota.safe_bypass_allowed)}\``,
+      `- quota_reason: ${markdownScalar(quota.reason)}`,
+    );
+    const goalFrontierLine = goalFrontierProjectionLine(asObject(quota.goal_frontier_projection));
+    if (goalFrontierLine) {
+      lines.push(goalFrontierLine);
+    }
+    const hintLine = schedulerHintLine(asObject(quota.scheduler_hint));
+    if (hintLine) {
+      lines.push(hintLine);
+    }
+  }
+
+  const orphanedGoalState = asObject(selected.orphaned_goal_state);
+  if (Object.keys(orphanedGoalState).length > 0) {
+    const routes = asItems(orphanedGoalState.state_file_routes)
+      .map((route) => `\`${pyStr(route)}\``)
+      .join(", ");
+    const forbidden = asItems(orphanedGoalState.forbidden_until_resolved)
+      .map((entry) => `\`${pyStr(entry)}\``)
+      .join(", ");
+    lines.push(
+      "",
+      "## Orphaned Goal State",
+      "",
+      `- reason: ${markdownScalar(orphanedGoalState.reason)}`,
+      `- state_file_routes: ${routes}`,
+      `- forbidden_until_resolved: ${forbidden}`,
+    );
+  }
+
+  const statusSummary = asObject(payload.status_summary);
+  const contractErrors = asItems(statusSummary.contract_errors);
+  const contractWarnings = asItems(statusSummary.contract_warnings);
+  if (contractErrors.length > 0 || contractWarnings.length > 0) {
+    lines.push("", "## Status Contract Signals", "");
+    for (const item of contractErrors) {
+      lines.push(`- contract_error: ${markdownScalar(item)}`);
+    }
+    if (isPythonTruthy(statusSummary.contract_errors_truncated)) {
+      lines.push(
+        `- contract_errors_truncated: total=${pyStr(statusSummary.contract_errors_total_count)}`,
+      );
+    }
+    for (const item of contractWarnings) {
+      lines.push(`- contract_warning: ${markdownScalar(item)}`);
+    }
+    if (isPythonTruthy(statusSummary.contract_warnings_truncated)) {
+      lines.push(
+        `- contract_warnings_truncated: total=${pyStr(statusSummary.contract_warnings_total_count)}`,
+      );
+    }
+  }
+
+  const checklist = asItems(selected.agent_reasoning_checklist);
+  if (checklist.length > 0) {
+    lines.push("", "## Agent Reasoning Checklist", "");
+    for (const item of checklist) {
+      lines.push(`- ${markdownScalar(item)}`);
+    }
+  }
+
+  const commands = asItems(selected.agent_commands);
+  if (commands.length > 0) {
+    lines.push(
+      "",
+      "## Agent Commands",
+      "",
+      "These are for the agent to run when it needs drill-down, not for the user to copy manually.",
+      ...commands.map((command) => `- \`${pyStr(command)}\``),
+    );
+  }
+
+  if (goalsList.length > 0) {
+    lines.push(
+      "",
+      "## Goal Packets",
+      "",
+      "| goal | machine signal | user todo | agent todo |",
+      "| --- | --- | --- | --- |",
+    );
+    for (const goal of goalsList) {
+      if (!isPlainObject(goal)) {
+        continue;
+      }
+      const evidence = asObject(goal.todo_evidence);
+      lines.push(
+        `| \`${pyStr(goal.goal_id)}\` | \`${pyStr(goal.machine_signal)}\` | ` +
+          `\`${pyStr(evidence.user_open_count)}\` | \`${pyStr(evidence.agent_open_count)}\` |`,
+      );
+    }
+  }
+
+  const userPrompt = isPythonTruthy(payload.user_prompt)
+    ? pyStr(payload.user_prompt)
+    : defaultUserPrompt;
+  lines.push("", "## User Prompt", "", userPrompt);
+  return lines.join("\n");
+}
+
+
+function projectGoal(row: JsonObject, status: JsonObject, failed: string[] | null): JsonObject {
+  const quota = requireJsonObject(row.quota, "quota");
+  const item = asObject(row.item);
+  const user = todoSummary(quota, item, "user");
+  const agent = todoSummary(quota, item, "agent");
+  const contract = compactInteractionContract(asObject(quota.interaction_contract));
+  if (row.retry_commands) {
+    contract.agent_channel = {
+      ...asObject(contract.agent_channel), primary_action: quota.recommended_action,
+    };
+    contract.cli_channel = {
+      ...asObject(contract.cli_channel),
+      next_cli_actions: row.retry_commands,
+      spend_policy: "No spend. Check quota with the intended registered agent first.",
+    };
+  }
+  return {
+    goal_id: pyStrOrEmpty(item.goal_id) || pyStrOrEmpty(quota.goal_id) || null,
+    source: item.source ?? null,
+    packet_role: "evidence_for_agent_reasoning",
+    machine_signal: machineSignal(status, isPythonTruthy(item) ? item : null, quota, failed),
+    machine_signals_are_not_final_verdict: true,
+    status: item.status ?? null,
+    waiting_on: item.waiting_on ?? null,
+    severity: item.severity ?? null,
+    recommended_action: isPythonTruthy(quota.recommended_action)
+      ? quota.recommended_action : item.recommended_action ?? null,
+    user_question: firstUserQuestion(quota, item),
+    todo_evidence: {
+      user_open_count: openCount(user), agent_open_count: openCount(agent),
+      first_user_todo: firstText(user), first_agent_todo: firstAgentTodoText(quota, agent),
+    },
+    quota_signals: compactQuotaSignals(quota),
+    interaction_contract: contract,
+    projection_warnings: {
+      state_projection_gap: asObject(quota.state_projection_gap),
+      state_action_projection_warning: asObject(quota.state_action_projection_warning),
+      backlog_hygiene_warning: asObject(quota.backlog_hygiene_warning),
+      autonomous_replan_obligation: asObject(quota.autonomous_replan_obligation),
+    },
+  };
+}
+
 export function evaluateDiagnoseProjectionPolicy(
   rawRequest: unknown,
 ): JsonObject {
@@ -633,141 +853,39 @@ export function evaluateDiagnoseProjectionPolicy(
       : DEFAULT_CONTRACT_ERROR_DIAGNOSTIC_SCHEMA;
 
   switch (operation) {
-    case "compact_text_signals":
+    case "plan_diagnosis": {
+      const status = requireJsonObject(request.status_payload, "status");
+      const contract = asObject(status.contract);
+      const limit = toLimit(request.signal_limit, 3);
       return {
         ...base,
-        signals: compactTextSignals(request.value, toLimit(request.limit, 3)),
-      };
-    case "first_text":
-      return { ...base, text: firstText(asObject(request.summary)) };
-    case "first_agent_todo_text":
-      return {
-        ...base,
-        text: firstAgentTodoText(
-          asObject(request.quota),
-          asObject(request.summary),
-        ),
-      };
-    case "open_count":
-      return { ...base, count: openCount(asObject(request.summary)) };
-    case "attention_items":
-      return {
-        ...base,
-        items: attentionItems(asObject(request.status_payload)),
-      };
-    case "select_attention_item":
-      return {
-        ...base,
-        item: selectAttentionItem(
-          asObject(request.status_payload),
-          typeof request.goal_id === "string" ? request.goal_id : null,
-        ),
-      };
-    case "goal_ids_from_items": {
-      const items = asItems(request.items).filter((entry): entry is JsonObject =>
-        isPlainObject(entry),
-      );
-      return {
-        ...base,
-        goal_ids: goalIdsFromItems(items, toLimit(request.limit, 1)),
+        targets: diagnosisTargets(status, pyStrOrEmpty(request.goal_id), toLimit(request.limit, 1)),
+        errors: compactTextSignals(contract.errors, limit),
+        warnings: compactTextSignals(contract.warnings, limit),
+        failed_goals: scopedContractFailedGoalIds(status, diagSchema),
       };
     }
-    case "goal_ids_for_packet":
+    case "project_goals": {
+      const failed = request.failed_goals;
+      if (failed !== null && !(Array.isArray(failed) && failed.every(id => typeof id === "string"))) {
+        throw new EffectRuntimeRequestError("Invalid scoped health");
+      }
+      if (!Array.isArray(request.rows) || !request.rows.length) {
+        throw new EffectRuntimeRequestError("Missing diagnosis rows");
+      }
+      const packets = request.rows.map(row => projectGoal(
+        requireJsonObject(row, "row"), { ok: request.status_ok }, failed,
+      ));
       return {
-        ...base,
-        goal_ids: goalIdsForPacket(
-          asObject(request.status_payload),
-          typeof request.goal_id === "string" ? request.goal_id : null,
-          toLimit(request.limit, 1),
-        ),
+        ...base, packets,
+        selected_overview_contract: goalListView(packets[0], true).interaction_contract,
       };
-    case "registered_goal_ids":
-      return {
-        ...base,
-        goal_ids: registeredGoalIds(asObject(request.status_payload)),
-      };
-    case "is_synthetic_contract_item":
-      return { ...base, synthetic: isSyntheticContractItem(request.item) };
+    }
+    case "render_markdown":
+      return { ...base, markdown: renderDiagnosisMarkdown(
+        requireJsonObject(request.packet, "packet"), pyStrOrEmpty(request.default_user_prompt),
+      ) };
     case "synthetic_contract_mask":
       return { ...base, synthetic: asItems(request.items).map(isSyntheticContractItem) };
-    case "attention_packet_key":
-      return { ...base, key: attentionPacketKey(request.item) };
-    case "scoped_contract_failed_goal_ids":
-      return {
-        ...base,
-        goal_ids: scopedContractFailedGoalIds(
-          asObject(request.status_payload),
-          diagSchema,
-        ),
-      };
-    case "unregistered_goal_ids":
-      return {
-        ...base,
-        goal_ids: unregisteredGoalIds(asObject(request.status_payload)),
-      };
-    case "todo_summary":
-      return {
-        ...base,
-        summary: todoSummary(
-          asObject(request.quota),
-          asObject(request.item),
-          typeof request.role === "string" ? request.role : "",
-        ),
-      };
-    case "interaction_user_required":
-      return {
-        ...base,
-        required: interactionUserRequired(asObject(request.quota)),
-      };
-    case "quota_user_action_required":
-      return {
-        ...base,
-        required: quotaUserActionRequired(asObject(request.quota)),
-      };
-    case "quota_user_open_count":
-      return { ...base, count: quotaUserOpenCount(asObject(request.quota)) };
-    case "machine_signal": {
-      const item = isPlainObject(request.item) ? request.item : null;
-      return {
-        ...base,
-        signal: machineSignal(
-          asObject(request.status_payload),
-          item,
-          asObject(request.quota),
-          diagSchema,
-        ),
-      };
-    }
-    case "first_user_question":
-      return {
-        ...base,
-        question: firstUserQuestion(
-          asObject(request.quota),
-          asObject(request.item),
-        ),
-      };
-    case "compact_scheduler_hint":
-      return {
-        ...base,
-        scheduler_hint: compactSchedulerHint(asObject(request.scheduler_hint)),
-      };
-    case "compact_quota_signals":
-      return {
-        ...base,
-        signals: compactQuotaSignals(asObject(request.quota)),
-      };
-    case "compact_interaction_contract":
-      return {
-        ...base,
-        contract: compactInteractionContract(asObject(request.contract)),
-      };
-    case "goal_list_view":
-      return {
-        ...base,
-        packet: goalListView(
-          asObject(request.packet),
-          request.selected === true,
-        ),
-      };
   }
 }

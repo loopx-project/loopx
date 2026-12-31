@@ -2113,3 +2113,105 @@ def test_http_run_now_scoped_compensation_for_file_and_sqlite(
         conn.close()
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_run_now_failed_submit_rolls_back_after_concurrent_todo_claim(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    from canonical_authority_fixture import isolate_sqlite_runtime
+    from loopx.control_plane.todos.list_readback import list_goal_todos
+    from loopx.control_plane.todos.mutation_api import update_goal_todo
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    goal_id = f"regular-claim-rollback-{provider}"
+    agent_id = "codex"
+    initial_due = "2099-02-01T06:00:00Z"
+    project, runtime, registry = _seed_future_monitors_fixture(
+        tmp_path,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        monitors=[
+            {
+                "schema_version": "todo_item_v0",
+                "todo_id": "todo_claim_mon_1",
+                "role": "agent",
+                "status": "open",
+                "done": False,
+                "text": "Watch signal while claim commits",
+                "archive_state": "active",
+                "source_section": "Agent Todo",
+                "index": 1,
+                "task_class": "continuous_monitor",
+                "target_key": "claim-mon-1",
+                "cadence": "6h",
+                "next_due_at": initial_due,
+                "watch_only": "true",
+            },
+        ],
+        provider=provider,
+    )
+
+    class _ClaimInterleavingController:
+        project_contexts = SimpleNamespace(conversation_bindings=None)
+
+        def open_session(self, **_kwargs: object) -> tuple[dict[str, object], bool]:
+            return {"session_id": "sess-claim-rollback"}, True
+
+        def submit_turn(self, **_kwargs: object) -> tuple[dict[str, object], bool]:
+            claimed = update_goal_todo(
+                registry_path=registry,
+                runtime_root_arg=str(runtime),
+                goal_id=goal_id,
+                todo_id="todo_claim_mon_1",
+                claim_only=True,
+                claimed_by=agent_id,
+                agent_id=agent_id,
+                claim_operation_id=f"concurrent-claim-{provider}",
+                dry_run=False,
+            )
+            assert claimed.get("ok") is True, claimed
+            raise RuntimeError("transient submit error after claim")
+
+    class _Host(ChatMonitorActionMixin):
+        def __init__(self) -> None:
+            self.registry_path = registry
+            self.runtime_root = runtime
+            self.runtime_controller = _ClaimInterleavingController()
+            self.chat_store = object()
+            self.store = _StubActionStore()
+
+        def _goal_state_fingerprint(self, gid: str) -> str:
+            return f"fp-{gid}"
+
+        def _goal(self, gid: str) -> dict[str, object]:
+            return {"id": gid, "repo": str(project), "domain": "loopx-platform"}
+
+        def _agent_eligibility(self, _agent_id: str, *, project: Path) -> None:
+            _ = project
+
+    host = _Host()
+    with pytest.raises(RuntimeError, match="transient submit error after claim"):
+        host._apply_monitor_update(
+            f"prop-claim-rollback-{provider}",
+            {"expected_state_fingerprint": f"fp-{goal_id}"},
+            {
+                "goal_id": goal_id,
+                "todo_id": "todo_claim_mon_1",
+                "agent_id": agent_id,
+                "operation": "run_now",
+            },
+        )
+
+    snap = list_goal_todos(
+        registry_path=registry,
+        goal_id=goal_id,
+        runtime_root_arg=str(runtime),
+        limit=None,
+    )
+    assert snap["authority_read"]["source_authority"] == f"{provider}_v0"
+    todo = next(row for row in snap["todos"] if row["todo_id"] == "todo_claim_mon_1")
+    assert todo["next_due_at"] == initial_due
+    assert todo["claimed_by"] == agent_id

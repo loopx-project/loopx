@@ -256,3 +256,60 @@ def test_oar_failure_keeps_only_the_selected_resume_identity(turn, monkeypatch, 
     expected = {"open": "transport_lost", "outcome": "rate_limited"}.get(phase, "contract_rejected")
     assert failure.value.failure_kind == expected
     assert failure.value.native_session_sha256 == (native_session_digest("original") if resumed else None)
+
+
+def test_chat_prompt_identity_survives_lost_reply_and_cold_readback(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from uuid import UUID
+
+    from loopx.chat.agent import CodexChatAgentError
+    from loopx.chat.oar_chat_adapter import OarChatAdapter
+
+    options = {"sessions_db_path": tmp_path / "archive" / "sessions.sqlite", "allow_scripted_runtime": True}
+    client = OarSessionClient(runtime_dir=tmp_path / "sender", **options)
+    adapter = OarChatAdapter(
+        runtime_id="scripted", display_name="Fixture", work_dir=tmp_path, session_id="fixture",
+        oar_client=client, permission_mode="unrestricted_explicit",
+        oar_scripted_turns=[{"text": "first"}, {"text": "second"}],
+    )
+    adapter._launch_guard = nullcontext
+    policy = {"type": "unrestricted_explicit", "permissionMode": "unrestricted_explicit",
+              "sandboxEnforced": False, "readOnlyEnforced": False}
+    started = []
+
+    def observe(kind, payload):
+        if kind == "turn.started":
+            started.append(payload["upstream_turn_id"])
+
+    def lose_reply(*args, **kwargs):
+        reply = send(*args, **kwargs)
+        assert reply["turn_id"] == started[-1] and reply["outcome"]["kind"] == "completed"
+        raise OarHostError("oar_stream_closed", "Lost reply", failure_kind="transport_lost")
+
+    try:
+        adapter.start_native_task_turn("Check", observe, policy)
+        send = client.prompt_stream
+        with monkeypatch.context() as loss:
+            loss.setattr(client, "prompt_stream", lose_reply)
+            with pytest.raises(CodexChatAgentError) as lost:
+                adapter.start_native_task_turn("Check", observe, policy)
+        assert lost.value.error_code == "transport_lost"
+        assert len(set(started)) == 2
+        key = adapter._oar_session_key
+        assert key
+    finally:
+        adapter.close_session()
+        client.shutdown()
+        client.close_transport()
+
+    cold = OarSessionClient(runtime_dir=tmp_path / "reader", **options)
+    try:
+        archive = cold.read_records(key)
+        assert archive["status"] == "closed"
+        requests = [row["body"]["inputId"] for row in archive["records"]
+                    if row["kind"] == "request" and row["body"]["kind"] == "prompt"]
+        assert requests == [str(UUID(turn)) for turn in started]
+        assert cold.health()["active_sessions"] == 0
+    finally:
+        cold.shutdown()
+        cold.close_transport()

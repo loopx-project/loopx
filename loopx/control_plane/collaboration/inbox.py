@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import time
 from collections.abc import Sequence
 from bisect import bisect_right
 from contextlib import contextmanager
@@ -130,10 +131,24 @@ def _read(path: Path) -> dict:
 
 
 def _read_file(path: Path) -> dict:
-    size = path.stat().st_size
-    if size > 128_000:
-        raise ValueError("manager context record too large")
-    value = json.loads(path.read_text(encoding="utf-8"))
+    deadline = time.monotonic() + 0.5
+    while True:
+        try:
+            size = path.stat().st_size
+            if size > 128_000:
+                raise ValueError("manager context record too large")
+            raw = path.read_text(encoding="utf-8")
+            break
+        except OSError as error:
+            remaining = deadline - time.monotonic()
+            if (
+                os.name != "nt"
+                or getattr(error, "winerror", None) not in (5, 32)
+                or remaining <= 0
+            ):
+                raise
+            time.sleep(min(0.05, remaining))
+    value = json.loads(raw)
     if not isinstance(value, dict):
         raise ValueError("invalid manager context record")
     return value
@@ -636,7 +651,17 @@ def checked_output_basis(root, registry_path, goal_id, todo_id, *, agent_id=None
 
 
 @effect_runtime_request_scope()
-def record_result(
+def record_result(root, row, phase, text, *, repository_reader=None, **options):
+    """Only the publication owner can request a read. Never hold the report lock across I/O."""
+    result = _record_result(root, row, phase, text, repository_observation=None, **options)
+    if "repository_lookup" not in result:
+        return result
+    lookup = result["repository_lookup"]
+    observation = repository_reader(lookup) if repository_reader else None
+    return _record_result(root, row, phase, text, repository_observation=observation or {}, **options)
+
+
+def _record_result(
     root,
     row,
     phase,
@@ -649,6 +674,8 @@ def record_result(
     request_revision: int | None = None,
     remaining_work: dict[str, str] | None = None,
     expected_previous_result_key: str | None = None,
+    repository_delivery=None,
+    repository_observation=None,
     include_replay: bool = False,
     checked_output: dict[str, str] | None = None,
 ):
@@ -694,12 +721,16 @@ def record_result(
                     "output_basis": _output_basis(root, scope, row, checked_output)}
                    if checked_output is not None else {}),
                 "remaining_work": remaining_work,
+                "repository_delivery": repository_delivery,
+                **({"repository_observation": repository_observation} if repository_observation is not None else {}),
                 **({"expected_previous_result_key": expected_previous_result_key}
                    if expected_previous_result_key is not None else {}),
                 "results": observations,
             })
         except EffectRuntimeRejected as exc:
             raise ValueError(str(exc)) from exc
+        if "repository_lookup" in plan:
+            return plan
         path = folder / (plan["result_key"] + ".json")
         if not plan["replay"]:
             result = plan["value"] | {"created_at": _now()}
@@ -719,6 +750,9 @@ def record_result(
     return {
         "ok": True, "request_id": request_id, "phase": phase, "delivered": False,
         **({"replay": plan["replay"]} if include_replay else {}),
+        **({"repository_verified": plan["value"]["repository_delivery"]["verified"],
+            "remaining_work": plan["value"].get("remaining_work")}
+           if "repository_delivery" in plan["value"] else {}),
         **({"result_key": plan["result_key"]} if update_id is not None or "request_revision" in plan else {}),
         **({key: plan[key] for key in ("request_revision", "current_request_revision")} if "request_revision" in plan else {}),
     }
@@ -758,11 +792,13 @@ def inspect_result_identity(reply, row, path, *, include_peer=True,
             "decision": reply.get("decision"), "update_id": reply.get("update_id"),
             "attachments": reply.get("attachments"),
             "checked_output": reply.get("checked_output"),
-            "remaining_work": reply.get("remaining_work"),
+            "remaining_work": (reply["repository_delivery"]["reported_work"]
+                               if "repository_delivery" in reply else reply.get("remaining_work")),
+            "repository_delivery": (reply.get("repository_delivery") or {}).get("claim"),
             "request_revision": reply.get("request_revision"), "legacy_assessment": legacy.get("value"),
             "results": observations,
         })
-    except (EffectRuntimeRejected, OSError, ValueError):
+    except (EffectRuntimeRejected, OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
     return inspected if reply.get("result_key", reply.get("phase")) == path.stem else None
 
@@ -781,7 +817,7 @@ def _result_observation(key, value):
         "value": {field: value[field] for field in (
             "request_id", "goal_id", "agent_id", "source_id", "goal_ref", "phase",
             "decision", "result_key", "previous_result_key", "update_id", "attachments", "checked_output",
-            "request_revision", "request_revision_digest", "recipient", "requester", "remaining_work", "return_format_version", "provider_delivery_id",
+            "request_revision", "request_revision_digest", "recipient", "requester", "remaining_work", "repository_delivery", "return_format_version", "provider_delivery_id",
         ) if field in value},
         "text_chars": len(text),
         "text_sha256": hashlib.sha256(text.encode()).hexdigest(),

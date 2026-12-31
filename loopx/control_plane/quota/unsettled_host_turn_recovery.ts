@@ -70,7 +70,6 @@ export const UNSETTLED_HOST_TURN_RECOVERY_RESULT_SCHEMA =
   "loopx_prior_host_turn_recovery_result_v0";
 export const UNSETTLED_HOST_TURN_RECOVERY_SCHEMA_VERSION =
   "unsettled_host_turn_recovery_v0";
-export const RECOVERY_ADMISSION_LIMIT = 3;
 export const RECOVERY_ADMISSION_CHECKPOINT_SCHEMA = "unsettled_recovery_admission_v0";
 
 export interface RecoveryAdmissionCheckpoint extends JsonObject {
@@ -104,6 +103,7 @@ interface PreflightRequest {
   agent_id: string;
   exclude_turn_instance_id: string | null;
   progress_todo_id: string | null;
+  execution_turn_instance_id: string | null;
   inspect_current_execution_loss: boolean;
   owner: QuotaAccountingOwner;
   owner_projection: JsonObject;
@@ -141,6 +141,7 @@ function decodePreflightRequest(value: unknown): PreflightRequest {
     inspect_current_execution_loss: request.inspect_current_execution_loss === true,
     goal_id: goalId,
     agent_id: requireNonEmptyString(request.agent_id, "agent_id"),
+    execution_turn_instance_id: optionalHeartbeatString(request.execution_turn_instance_id),
     progress_todo_id: optionalHeartbeatString(request.progress_todo_id),
     exclude_turn_instance_id: optionalHeartbeatString(
       request.exclude_turn_instance_id,
@@ -257,7 +258,7 @@ async function preflightPriorHostTurnCloseoutForOwner(
     request.goal_id,
     request.agent_id,
     request.exclude_turn_instance_id,
-    { progressTodoId: request.progress_todo_id },
+    { progressTodoId: request.progress_todo_id, executionTurnInstanceId: request.execution_turn_instance_id },
   );
   // Ordinary prior-Turn selection excludes the replaying Turn and all its
   // successors. Preserve prior debt precedence, then inspect the replaying
@@ -715,33 +716,27 @@ export function reduceUnsettledHostTurnRecovery(value: unknown): JsonObject {
     optionalHeartbeatString(admissions?.owner_action_id));
   recovery.admission_checkpoint = checkpoint;
   recovery.admissions_without_progress = count;
-  recovery.admission_limit = RECOVERY_ADMISSION_LIMIT;
-  const writerRequired = canReportExecutionLoss && executionLoss.current_control_writer_active !== true;
-  const attention = count >= RECOVERY_ADMISSION_LIMIT || writerRequired;
-  if (!attention && !canReportExecutionLoss && selected.resume_turn_instance_id !== undefined) {
+  // Count attempts for diagnosis. A new wake can still repair the same
+  // receipts, but cannot substitute for a missing control writer.
+  const attention = canReportExecutionLoss && executionLoss.current_control_writer_active !== true;
+  if (!canReportExecutionLoss && selected.resume_turn_instance_id !== undefined) {
     recovery.resume_turn_instance_id = selected.resume_turn_instance_id;
   }
-  const attentionReason = writerRequired ? "execution_loss_control_writer_required"
-    : "unsettled_recovery_admission_limit";
   const obligation = recoveryObligation(repair, selected.binding_id);
   if (attention) {
     recovery.state = "attention_required";
-    recovery.reason_code = attentionReason;
+    recovery.reason_code = "execution_loss_control_writer_required";
     Object.assign(obligation, {
       must_attempt_work: false,
       notify: "NOTIFY",
-      reason_code: attentionReason,
-      reason: "prior host Turn recovery exhausted its unchanged admission allowance",
-      recommendation_reason: "recovery needs receipt progress or explicit owner resume",
-      unsettled_reason: "unchanged prior host Turn recovery requires attention",
-      recommended_action: "Repair the named original Turn's missing receipts, or explicitly stop and resume the Goal as owner to renew the recovery allowance; do not create a new debt or invent a closeout",
+      reason_code: recovery.reason_code,
     });
   }
   if (canReportExecutionLoss) {
     obligation.reason = "the original execution lease generation is fenced";
     obligation.recommendation_reason = "execution-loss closeout requires current control-writer proof";
     obligation.unsettled_reason = "the fenced original Turn needs an administrative closeout";
-    if (writerRequired) obligation.reason = "the original execution lease is fenced and the current control-writer proof is unavailable";
+    if (attention) obligation.reason = "the original execution lease is fenced and the current control-writer proof is unavailable";
     obligation.recommended_action = executionLoss.current_control_writer_active === true
       ? "Use the original Turn and current control-writer proof for execution-loss closeout without debit. Verify the closeout before fresh work."
       : "The original execution lease is no longer available. Obtain authorized control-writer proof for the same Todo before execution-loss closeout. The replacement cannot resume the original business execution.";

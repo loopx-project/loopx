@@ -363,3 +363,36 @@ def test_failed_write_readback_restores_exact_preimage(
         )
 
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_only_revoked_members_age_across_registry_rebuild(tmp_path, strict):
+    from loopx.control_plane.goals.first_party_host_admission import _legacy_goal_authority
+
+    path = tmp_path / "registry.json"
+    goal = {"id": "example", "registered_agents": ["alpha"],
+            "coordination": {"registered_agents": ["alpha", "beta"]}}
+    original = {"goals": [goal]}
+    path.write_text(json.dumps(_strict(original) if strict else original))
+
+    def digest(agent):
+        facts = _legacy_goal_authority(load_project_registry(path), "example", agent)
+        return facts["running_authority_sha256"]
+
+    alpha, beta = digest("alpha"), digest("beta")
+    for generation in (1, 2):
+        with registry_codec.project_registry_transaction(path, operation="remove") as tx:
+            next_state = tx.payload_copy()
+            next_state["goals"][0]["coordination"]["registered_agents"] = ["beta"]
+            assert tx.commit(next_state)
+        with registry_codec.project_registry_transaction(path, operation="rebuild") as tx:
+            assert tx.commit(original)
+        assert load_project_registry(path)["goal_agent_generations"] == {"example": {"alpha": generation}}
+        assert digest("beta") == beta
+        assert digest("alpha") != alpha
+        alpha = digest("alpha")
+
+    with registry_codec.project_registry_transaction(path, operation="rollback") as tx:
+        with pytest.raises(ProjectRegistryMutationError):
+            tx.commit({**original, "goal_agent_generations": {}})
+    assert digest("alpha") == alpha

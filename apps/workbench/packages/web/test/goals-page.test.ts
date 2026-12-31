@@ -569,3 +569,19 @@ test('Goal cards compact paths before comparing titles and next steps, preservin
   assert.equal(next('Compare /workspace/demo/a.md and /workspace/demo/b.md').summary, 'Compare a.md and b.md');
   assert.equal(next('See https://example.org/docs/review').summary, 'See https://example.org/docs/review');
 });
+
+test('discovery respects search, disambiguates shared prefixes and waits for status filters', async () => {
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const render = (filter: GoalsPageFilter = 'all') => renderToStaticMarkup(createElement(GoalsPage, {
+    goals: ['project-one', 'project-two', 'third'].map(goalId => sampleGoal({
+      goalId, title: goalId === 'third' ? 'Unrelated' : 'Shared', activationState: 'unknown',
+    })),
+    query: 'Shared', filter, pending: true, failure: null, attention: [], threads: [],
+    onRetry() {}, onOpenGoal() {},
+  }));
+  const page = render();
+  assert.match(page, /project-one/);
+  assert.match(page, /project-two/);
+  assert.doesNotMatch(page, /Unrelated/);
+  assert.doesNotMatch(render('needs_you'), /Shared/);
+});

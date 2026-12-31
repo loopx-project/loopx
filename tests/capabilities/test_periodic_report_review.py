@@ -8,7 +8,10 @@ from urllib.parse import urlencode
 
 import pytest
 
-from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import (
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+)
 from tests.capabilities.test_periodic_report_bindings import _document
 from loopx.capabilities.periodic_report.bindings import build_periodic_report_generation_bundle
 from loopx.capabilities.periodic_report.review import request_report_review, read_report_review, report_review_inventory
@@ -16,6 +19,12 @@ from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_s
 from loopx.control_plane.todos.mutation_api import add_goal_todo, update_goal_todo
 from loopx.presentation.renderers.periodic_report_html import render_periodic_report_html
 from loopx.presentation.renderers.periodic_report_markdown import render_periodic_report_markdown
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="periodic-rep-rev-rt-"):
+        yield
 
 
 def review_bundle(title="研究材料：结论、变化与待判断事项"):
@@ -104,7 +113,6 @@ def test_review_configuration_is_opt_in_and_only_on_original_report_conversation
 
 
 def test_unconfigured_legacy_goal_stays_quiet_without_creating_material(tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime, registry, state = tmp_path / "runtime", tmp_path / "registry.json", tmp_path / "state.md"
     state.write_text("# Legacy Goal\n\n## User Todo\n\n## Agent Todo\n")
     registry.write_text(json.dumps({"common_runtime_root": str(runtime), "goals": [{"id": "legacy", "repo": str(tmp_path),
@@ -134,7 +142,6 @@ def test_unconfigured_legacy_goal_stays_quiet_without_creating_material(tmp_path
 
 @pytest.fixture(params=["file", "sqlite"])
 def review_goal(tmp_path, monkeypatch, request):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime, state, registry = tmp_path / "runtime", tmp_path / "state.md", tmp_path / "registry.json"
     state.write_text("# Research\n\n## User Todo\n\n## Agent Todo\n", encoding="utf-8")
     registry.write_text(json.dumps({"common_runtime_root": str(runtime), "goals": [{"id": "research",

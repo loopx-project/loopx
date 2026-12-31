@@ -32,6 +32,7 @@ interface JournalEvidence {
   turn_key: string;
   observed_capabilities: string[] | null;
   stopped: boolean;
+  requiresOriginalTurn: boolean;
 }
 
 function decodeIdentity(value: unknown): BoundSettlementIdentity {
@@ -104,9 +105,11 @@ function addressedBy(selectors: ReturnType<typeof journalSelectors>, expected: J
 // the directory and reads each file. Neither a path nor a timestamp proves absence.
 const selectorsByDigest = new Map<string, ReturnType<typeof journalSelectors>>();
 
-function candidateSource(bytes: Buffer, identities: (JournalAddress | BoundSettlementIdentity)[]): string | null {
+function candidateSource(
+  bytes: Buffer, identities: (JournalAddress | BoundSettlementIdentity)[], prior: typeof selectorsByDigest,
+): string | null {
   const digest = createHash("sha256").update(bytes).digest("hex");
-  let selectors = selectorsByDigest.get(digest);
+  let selectors = selectorsByDigest.get(digest) ?? prior.get(digest);
   const decode = () => new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   let source: string | undefined;
   if (!selectors) {
@@ -171,6 +174,8 @@ function evidenceForJournal(
       actual.binding_id !== settlement.binding_id || actual.effect_id !== settlement.effect_id)) return null;
   return {
     turn_key: turnKey,
+    requiresOriginalTurn: inspection.recovery_decision.reason === "host_outcome_unknown" ||
+      (inspection.recovery_decision.action === "continue" && !inspection.recovery_decision.reinvoke_host),
     stopped: inspection.replay_legal && inspection.journal_status === "stopped" &&
       inspection.recorded_effects.state_written === false && inspection.recorded_effects.quota_spent === false,
     observed_capabilities: inspection.replay_legal
@@ -245,6 +250,9 @@ async function queryTurnJournals(
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return matches;
     throw error;
   }
+  // A scan longer than the cache otherwise evicts every next hit in directory order.
+  // Keep only references to the bounded address entries, never bytes or lookup results.
+  const prior = new Map(selectorsByDigest);
   const bufferLimit = 4 * 1024 * 1024;
   let scratch: Buffer | undefined;
   for (const entry of entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) {
@@ -269,7 +277,7 @@ async function queryTurnJournals(
         if (bytesRead === info.size) bytes = scratch.subarray(0, bytesRead);
       }
       try {
-        const source = candidateSource(bytes ?? await handle.readFile(), identities);
+        const source = candidateSource(bytes ?? await handle.readFile(), identities, prior);
         if (source === null) continue;
         parsed = parseJsonSource(source);
       } catch (error) {

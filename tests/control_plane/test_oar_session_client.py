@@ -35,7 +35,7 @@ from loopx.hosts.oar_client import (
 )
 
 
-def test_prompt_stream_distinguishes_omitted_and_unbounded_deadlines(tmp_path: Path) -> None:
+def test_prompt_stream_distinguishes_explicit_and_default_deadlines(tmp_path: Path) -> None:
     client = OarSessionClient(
         runtime_dir=tmp_path / "deadlines", timeout_seconds=0.2, allow_scripted_runtime=True,
     )
@@ -47,10 +47,10 @@ def test_prompt_stream_distinguishes_omitted_and_unbounded_deadlines(tmp_path: P
             }, timeout=5)
             payload = {"sessionKey": session["session_key"], "input": "Continue."}
             if unbounded:
-                assert client.prompt_stream(payload, timeout=None)["outcome"]["kind"] == "completed"
+                assert client.prompt_stream(payload)["outcome"]["kind"] == "completed"
             else:
                 with pytest.raises(OarHostError) as exc:
-                    client.prompt_stream(payload)
+                    client.prompt_stream(payload, timeout=0.2)
                 assert exc.value.code == "oar_prompt_timeout"
             client.close_session(str(session["session_key"]))
     finally:
@@ -95,7 +95,7 @@ def test_cold_bounded_codex_expires_while_waiting_for_daemon_startup_lock(tmp_pa
         deadline = oar_deadline.OarTurnDeadline(0.1)
         clock.monotonic = lambda: 0.04
         with pytest.raises(OarHostError) as startup_timeout:
-            deadline.open(client, {"runtimeId": "scripted", "cwd": str(tmp_path)}, startup_timeout=65)
+            deadline.open(client, {"runtimeId": "scripted", "cwd": str(tmp_path)})
         assert startup_timeout.value.failure_kind == "executor_timeout"
         assert startup_limits == pytest.approx([0.06])
     assert list(runtime_dir.glob("oar-host-*-scripted.json")) == []
@@ -1141,6 +1141,39 @@ def test_oar_client_is_garbage_collectible_without_atexit_leak(tmp_path: Path) -
     assert ref() is None
 
 
+@pytest.mark.parametrize("method", ["oar.open_session", "oar.compact", "oar.prompt"])
+def test_executor_wait_outlives_control_budget_without_blocking_shared_channel(tmp_path, method):
+    client = OarSessionClient(runtime_dir=tmp_path, timeout_seconds=0.1)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(2)
+        client._endpoint = OarHostEndpoint("127.0.0.1", listener.getsockname()[1], "tok", os.getpid(),
+                                           "f" * 64, tmp_path / "locator.json")
+
+        def reply():
+            conn, _ = listener.accept()
+            with conn, conn.makefile("rb") as stream:
+                frame = json.loads(stream.readline())
+                time.sleep(0.6)
+                conn.sendall((json.dumps({"request_id": frame["request_id"], "ok": True,
+                                          "result": {"method": frame["method"]}}) + "\n").encode())
+
+        worker = threading.Thread(target=reply, daemon=True)
+        worker.start()
+        with client._lock:
+            if method == "oar.compact":
+                result = client.compact("s")
+            elif method == "oar.prompt":
+                result = client.prompt({})
+            else:
+                result = client.open_session({})
+        assert result == {"method": method}
+        worker.join(2)
+        assert not worker.is_alive()
+    client.close_transport()
+
+
 def test_exchange_always_bounds_lock_wait_and_compact_scales_socket_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1172,7 +1205,7 @@ def test_exchange_always_bounds_lock_wait_and_compact_scales_socket_timeout(
     finally:
         client._endpoint_lock.release()
 
-    # compact() scales socket timeout to max(60.0, timeout_ms / 1000.0 + 15.0).
+    # Only an explicit compact deadline adds a socket budget.
     recorded_timeouts: list[float | None] = []
     monkeypatch.setattr(
         client,
@@ -1182,7 +1215,7 @@ def test_exchange_always_bounds_lock_wait_and_compact_scales_socket_timeout(
     client.compact("s1")
     client.compact("s1", timeout_ms=10_000)
     client.compact("s1", timeout_ms=90_000)
-    assert recorded_timeouts == [60.0, 60.0, 105.0]
+    assert recorded_timeouts == [None, 60.0, 105.0]
     client.close_transport()
 
 

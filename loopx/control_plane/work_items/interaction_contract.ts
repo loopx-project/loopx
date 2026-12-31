@@ -194,7 +194,9 @@ function quietModeAllowsNoop(
 }
 
 /** Select only Python-coded scalar/label views; never emulate Python str/repr here. */
-export function selectPrimaryActionInstruction(value: unknown, mode: string): string | null {
+export function selectPrimaryActionInstruction(
+  value: unknown, mode: string, selectedWork?: JsonObject | null,
+): string | null {
   const facts = requireJsonObject(value, "primary action instruction facts");
   const object = (key: string) => requireJsonObject(facts[key], `primary action ${key}`);
   const text = (source: JsonObject, key: string) => optionalString(source[key], `primary action ${key}`);
@@ -216,7 +218,12 @@ export function selectPrimaryActionInstruction(value: unknown, mode: string): st
   const firstCandidate = (): string | null => {
     const lane = object("agent_lane"), work = object("work_lane");
     const laneText = text(lane, requireBoolean(lane.next_step_truthy, "next_step_truthy") ? "next_step_label" : "label");
-    if (laneText) return addressed(lane, laneText);
+    if (laneText) {
+      const lead = addressed(lane, laneText);
+      if (!selectedWork?.todo_id || selectedWork.todo_id !== lane.todo_id) return lead;
+      return "Keep only actions needed for the current Goal. Drop stale steps, protect unchanged behavior "
+        + `and verify against current evidence. Earlier suggestion: ${lead}`;
+    }
     if (work.monitor_kind === "todo_monitor_due") {
       for (const item of rows(work, "monitor_due_items")) {
         const label = text(item, "label");
@@ -549,10 +556,12 @@ export function projectInteractionExecution(value: unknown): InteractionExecutio
   if (Object.hasOwn(request, "primary_action_facts")) {
     const packet = requireJsonObject(request.selection_packet, "selection packet");
     if (!actionSelectionNeedsRecovery(packet, {must_attempt: mustAttempt, delivery_allowed: deliveryAllowed})) {
-      decision.primary_action = mode === "autonomous_replan" && action === EffectiveAction.NORMAL_RUN && deliveryAllowed
+      const normalWork = action === EffectiveAction.NORMAL_RUN && deliveryAllowed;
+      decision.primary_action = mode === "autonomous_replan" && normalWork
         ? "Use the writeback contract to decide whether to reassess. If retaining this Todo, execute and validate it now. "
           + "Settle once with the decision, evidence and actual delivery classification."
-        : selectPrimaryActionInstruction(request.primary_action_facts, mode);
+        : selectPrimaryActionInstruction(request.primary_action_facts, mode,
+            normalWork && mode === "bounded_delivery" ? jsonObject(packet.selected_todo) : null);
     }
   }
   return decision;
@@ -1059,12 +1068,16 @@ export function projectInteractionWorkContext(request: JsonObject): JsonObject {
       sources.push({...read, content: content!});
       pending.push(read);
     } else if (read.source === "goal_state") {
-      if (completeGoalNarrative(content!)) sources.push({...read,
-        reason: content!.full_source === true
-          ? `${String(read.reason ?? "")} This registered source delivers the complete original Goal file inline, bound to its full-file revision; canonical Todo reads retain task authority.`
-          : `${String(read.reason ?? "")} This registered source delivers all text outside explicitly generated Todo regions inline, with full-file revision and excluded-region lineage; exact canonical Todo reads own task state/claims.${content!.excluded_monitor_receipts ? " Recognized historical Monitor receipt lines retain source lineage instead of repeating their encoded bodies; the original file remains available for receipt recovery." : ""}`,
-        content: content!});
-      else {
+      if (completeGoalNarrative(content!)) {
+        // The inline source already binds the file and revision. Leave the
+        // executable read only on outstanding obligations.
+        const {command: _command, ...delivered} = read;
+        sources.push({...delivered,
+          reason: content!.full_source === true
+            ? `${String(read.reason ?? "")} This registered source delivers the complete original Goal file inline, bound to its full-file revision; canonical Todo reads retain task authority.`
+            : `${String(read.reason ?? "")} This registered source delivers all text outside explicitly generated Todo regions inline, with full-file revision and excluded-region lineage; exact canonical Todo reads own task state/claims.${content!.excluded_monitor_receipts ? " Recognized historical Monitor receipt lines retain source lineage instead of repeating their encoded bodies; the original file remains available for receipt recovery." : ""}`,
+          content: content!});
+      } else {
         pending.push(read);
         if (Object.hasOwn(content!, "excluded_todo_regions") || Object.hasOwn(content!, "full_source")) failures.push({
           source: read.source, command: read.command, error_code: "context_source_unavailable",

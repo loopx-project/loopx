@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
-from contextlib import contextmanager
+from collections import deque
+from collections.abc import Callable, Mapping
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -9,6 +10,7 @@ import errno
 from functools import lru_cache
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -23,6 +25,7 @@ from typing import Any, Iterator, TextIO
 from uuid import uuid4
 
 from .control_plane.runtime.file_paths import windows_extended_path
+from .control_plane.runtime.startup_timing import turn_cost
 
 try:  # pragma: no cover - exercised on POSIX hosts in integration smokes.
     fcntl: Any = importlib.import_module("fcntl")
@@ -143,10 +146,11 @@ def _prepare_windows_lock(lock_file: TextIO) -> None:
     lock_file.seek(0)
 
 
-def _try_acquire_kernel_lock(lock_file: TextIO) -> bool:
+def _try_acquire_kernel_lock(lock_file: TextIO, *, shared: bool = False) -> bool:
     if fcntl is not None:
         try:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+            fcntl.flock(lock_file.fileno(), mode | fcntl.LOCK_NB)
         except OSError as exc:
             if not _lock_is_busy(exc):
                 raise
@@ -746,8 +750,9 @@ def exclusive_file_lock(
     poll_interval_seconds: float | None = None,
     agent_id: str | None = None,
     operation: str | None = None,
+    continue_wait: Callable[[], bool] | None = None,
 ) -> Iterator[Path]:
-    """Hold a sibling lock file with a finite cross-platform deadline."""
+    """Wait in finite intervals. Only a first-lock caller can opt into continued waiting."""
 
     selected_policy = _policy(policy)
     defaults = LOCK_POLICIES[selected_policy]
@@ -771,6 +776,11 @@ def exclusive_file_lock(
         while not _try_acquire_kernel_lock(lock_file):
             now = time.monotonic()
             if now >= deadline:
+                if timeout_seconds is None and timeout > 0 and continue_wait and continue_wait():
+                    if deadline == started + timeout:
+                        logging.getLogger(__name__).info("Lock still busy for %s after %.1fs", operation, now - started)
+                    deadline = time.monotonic() + timeout
+                    continue
                 raise _timeout_error(
                     path,
                     kernel_fence=True,
@@ -781,7 +791,8 @@ def exclusive_file_lock(
                     agent_id=agent_id,
                     operation=operation,
                 ) from None
-            time.sleep(min(poll_interval, max(0.0, deadline - now)))
+            with turn_cost("kernel_lock_poll"):
+                time.sleep(min(poll_interval, max(0.0, deadline - now)))
         record = _holder_record(
             path,
             agent_id=agent_id,
@@ -804,6 +815,22 @@ def exclusive_file_lock(
                 record=record,
             )
             _release_kernel_lock(lock_file)
+
+
+@contextmanager
+def try_shared_file_lock(path: Path) -> Iterator[Path | None]:
+    """Shared POSIX reader or conservative exclusive Windows fallback."""
+    target = _lock_path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = _open_lock_descriptor(target, flags=os.O_CREAT | os.O_RDWR)
+    with os.fdopen(descriptor, "r+", encoding="utf-8") as stream:
+        if not _try_acquire_kernel_lock(stream, shared=True):
+            yield None
+            return
+        try:
+            yield target
+        finally:
+            _release_kernel_lock(stream)
 
 
 @contextmanager
@@ -907,20 +934,27 @@ def _effect_mutation_abandonment_path(path: Path, token: str) -> Path:
     return path.with_name(f"{path.name}.abandoned.{token_digest}")
 
 
+# A full volume can prevent both release and its abandonment notice. Retain
+# only exact failed notices in the issuing process. Eviction fails closed.
+_unpublished_abandonments: deque[tuple[Path, str, tuple[int, int, int, int]]] = deque(maxlen=128)
+
+
 def _publish_effect_mutation_abandonment(
     path: Path, token: str, identity: tuple[int, int, int, int] | None,
 ) -> None:
     # The Python scope has ended, but a native writer can still have the
     # claim. Leave that claim authoritative and let a future acquirer try it.
-    if not _same_effect_file_identity(identity, _effect_file_identity(path)):
+    current = _effect_file_identity(path)
+    if current is None or not _same_effect_file_identity(identity, current):
         return
     abandonment = _effect_mutation_abandonment_path(path, token)
     try:
         abandonment.touch(mode=0o600, exist_ok=False)
         if not _same_effect_file_identity(identity, _effect_file_identity(path)):
             abandonment.unlink(missing_ok=True)
-    except OSError:
-        pass
+    except OSError as exc:
+        if exc.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)):
+            _unpublished_abandonments.append((path, token, current))
 
 
 def process_is_alive(pid: object) -> bool:
@@ -1165,6 +1199,10 @@ def _reclaim_stale_effect_mutation_lock(path: Path) -> bool:
         abandoned = abandonment is not None and abandonment.is_file()
     except OSError:
         abandoned = False
+    if not abandoned and owner is not None and owner["pid"] == os.getpid() and _unpublished_abandonments:
+        # This only permits trying the normal token claim. An in-flight
+        # native writer still owns its claim until it releases or exits.
+        abandoned = (path, str(owner["token"]), identity) in tuple(_unpublished_abandonments)
     if owner is not None and not abandoned and _effect_mutation_process_is_alive(owner.get("pid")):
         return False
     if owner is None:
@@ -1368,7 +1406,8 @@ def exclusive_mutation_file_lock(
                     agent_id=agent_id,
                     operation=operation,
                 ) from None
-            time.sleep(min(poll_interval, max(0.0, deadline - now)))
+            with turn_cost("mutation_lock_poll"):
+                time.sleep(min(poll_interval, max(0.0, deadline - now)))
             continue
         identity = _effect_file_identity_from_fd(descriptor)
         try:
@@ -1399,6 +1438,27 @@ def exclusive_mutation_file_lock(
 
 
 @contextmanager
+def try_execution_file_lock(
+    path: Path, *, preserve_holder: bool = False, agent_id: str | None = None, operation: str | None = None,
+) -> Iterator[Path | None]:
+    """Take the TS execution marker before the kernel lock. Recovery preserves the executor record."""
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(exclusive_mutation_file_lock(
+                path, policy=LockAcquisitionPolicy.SINGLE_FLIGHT, timeout_seconds=0,
+                agent_id=agent_id, operation=operation,
+            ))
+            ownership = stack.enter_context(try_exclusive_file_lock(
+                path, preserve_holder=preserve_holder, agent_id=agent_id, operation=operation,
+            ))
+        except LockAcquireTimeoutError:
+            ownership = None
+        if ownership is None:
+            stack.close()
+        yield ownership
+
+
+@contextmanager
 def exclusive_cross_runtime_file_lock(
     path: Path,
     *,
@@ -1423,7 +1483,9 @@ def exclusive_cross_runtime_file_lock(
 
 
 @contextmanager
-def exclusive_run_index_lock(path: Path, *, operation: str) -> Iterator[Path]:
+def exclusive_run_index_lock(
+    path: Path, *, operation: str, pending_write: Callable[[], bool] | None = None,
+) -> Iterator[Path]:
     """Goal indexes use kernel then marker, matching existing quota adapters.
 
     Native writers take only the marker, never the kernel lock. Python callers
@@ -1431,6 +1493,19 @@ def exclusive_run_index_lock(path: Path, *, operation: str) -> Iterator[Path]:
     order from exclusive_cross_runtime_file_lock. A native checkpoint effect
     claims the marker until append completes, including after caller exit.
     """
-    with exclusive_file_lock(path, operation=operation) as lock_path:
+    def waiting_for_peer() -> bool:
+        # Diagnostics can justify more waiting, never admission or takeover.
+        # A parent may be synchronously waiting for this caller.
+        state, record = lock_holder_liveness(path)
+        pid = record.get("pid")
+        if (state != LOCK_HOLDER_LIVE or record.get("lock_id") != _lock_id(path)
+                or pid in (os.getpid(), os.getppid())):
+            return False
+        marker = _read_effect_mutation_owner(_effect_mutation_lock_path(path))
+        return bool(marker and marker["pid"] == pid and pending_write and pending_write())
+
+    with exclusive_file_lock(
+        path, operation=operation, continue_wait=waiting_for_peer if pending_write else None,
+    ) as lock_path:
         with exclusive_mutation_file_lock(path, operation=operation):
             yield lock_path

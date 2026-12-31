@@ -6,11 +6,8 @@ from loopx.control_plane.goals.goal_frontier import (
     acceptance_gaps_from_agent_vision,
     derive_goal_frontier_replan_obligation_from_summaries,
 )
-from loopx.control_plane.goals.goal_frontier.outcome_continuity import (
-    acceptance_gaps_from_outcome_checkpoint,
-    acceptance_gaps_from_todo_completion_checkpoint,
-    latest_outcome_vision_checkpoint_from_status_payload,
-)
+from tests.control_plane.outcome_fixture import checkpoint_sample
+from loopx.control_plane.goals.goal_frontier.replan_rules import project_outcome_continuity
 from loopx.control_plane.todos.quota_summary import (
     compact_quota_todo_summary_for_payload,
     summarize_user_todos_for_quota,
@@ -222,7 +219,7 @@ def test_material_unchanged_checkpoint_rejects_stale_planning_evidence() -> None
     )
     checkpoint = _material_checkpoint(decision="unchanged_with_reason")
 
-    gaps = acceptance_gaps_from_outcome_checkpoint(active_vision, checkpoint)
+    gaps = checkpoint_sample(active_vision, checkpoint)["outcome_gaps"]
 
     assert len(gaps) == 1
     assert gaps[0]["kind"] == "vision_outcome_checkpoint_required"
@@ -247,7 +244,7 @@ def test_typed_unchanged_checkpoint_preserves_same_evidence_linked_revision() ->
         },
     }
 
-    assert acceptance_gaps_from_outcome_checkpoint(active_vision, checkpoint) == []
+    assert checkpoint_sample(active_vision, checkpoint)["outcome_gaps"] == []
 
 
 def test_unchanged_checkpoint_cannot_borrow_a_different_vision_revision() -> None:
@@ -263,7 +260,7 @@ def test_unchanged_checkpoint_cannot_borrow_a_different_vision_revision() -> Non
         },
     }
 
-    gaps = acceptance_gaps_from_outcome_checkpoint(active_vision, checkpoint)
+    gaps = checkpoint_sample(active_vision, checkpoint)["outcome_gaps"]
 
     assert len(gaps) == 1
     assert gaps[0]["unchanged_vision_revision"] is False
@@ -290,7 +287,7 @@ def test_same_revision_unchanged_closeout_does_not_rearm_accepted_vision_gap() -
     gaps = acceptance_gaps_from_agent_vision(
         active_vision,
         goal_status="active",
-    ) + acceptance_gaps_from_outcome_checkpoint(active_vision, checkpoint)
+    ) + checkpoint_sample(active_vision, checkpoint)["outcome_gaps"]
     summaries = {
         "user_todo_summary": {"open_count": 0},
         "agent_todo_summary": {
@@ -329,7 +326,7 @@ def test_same_revision_unchanged_closeout_does_not_rearm_accepted_vision_gap() -
     changed_gaps = acceptance_gaps_from_agent_vision(
         active_vision,
         goal_status="active",
-    ) + acceptance_gaps_from_outcome_checkpoint(active_vision, changed_checkpoint)
+    ) + checkpoint_sample(active_vision, changed_checkpoint)["outcome_gaps"]
 
     rearmed = derive_goal_frontier_replan_obligation_from_summaries(
         **{**summaries, "acceptance_gaps": changed_gaps}
@@ -345,14 +342,14 @@ def test_fresh_evidence_linked_continue_checkpoint_preserves_frontier() -> None:
     active_vision = _outcome_vision(evidence_refs=["result:final-outcome-receipt"])
     checkpoint = _material_checkpoint()
 
-    assert acceptance_gaps_from_outcome_checkpoint(active_vision, checkpoint) == []
+    assert checkpoint_sample(active_vision, checkpoint)["outcome_gaps"] == []
 
 
 def test_fresh_path_without_final_outcome_claim_names_the_missing_component() -> None:
     active_vision = _outcome_vision(evidence_refs=["result:milestone-receipt"])
     active_vision["vision_patch"].pop("acceptance_summary")
 
-    gaps = acceptance_gaps_from_outcome_checkpoint(active_vision, _material_checkpoint())
+    gaps = checkpoint_sample(active_vision, _material_checkpoint())["outcome_gaps"]
 
     assert len(gaps) == 1
     gap = gaps[0]
@@ -374,7 +371,7 @@ def test_unsatisfied_material_checkpoint_cannot_preserve_frontier() -> None:
     active_vision = _outcome_vision(evidence_refs=["result:final-outcome-receipt"])
     checkpoint = {**_material_checkpoint(), "satisfied": False}
 
-    gaps = acceptance_gaps_from_outcome_checkpoint(active_vision, checkpoint)
+    gaps = checkpoint_sample(active_vision, checkpoint)["outcome_gaps"]
 
     assert len(gaps) == 1
     assert gaps[0]["kind"] == "vision_outcome_checkpoint_required"
@@ -387,7 +384,7 @@ def test_fresh_evidence_linked_replan_checkpoint_preserves_frontier() -> None:
     )
     checkpoint = _material_checkpoint()
 
-    assert acceptance_gaps_from_outcome_checkpoint(active_vision, checkpoint) == []
+    assert checkpoint_sample(active_vision, checkpoint)["outcome_gaps"] == []
 
 
 @pytest.mark.parametrize(
@@ -417,12 +414,12 @@ def test_completed_todo_chain_requires_a_later_outcome_checkpoint(
         ]
     }
 
-    gaps = acceptance_gaps_from_todo_completion_checkpoint(
+    gaps = checkpoint_sample(
         active_vision,
         checkpoint,
         agent_todo_summary=summary,
         agent_id=AGENT_ID,
-    )
+    )["completion_gaps"]
 
     assert bool(gaps) is expects_gap
     if expects_gap:
@@ -442,12 +439,12 @@ def test_completed_todo_chain_without_vision_baseline_still_requires_checkpoint(
         ]
     }
 
-    gaps = acceptance_gaps_from_todo_completion_checkpoint(
+    gaps = checkpoint_sample(
         None,
         None,
         agent_todo_summary=summary,
         agent_id=AGENT_ID,
-    )
+    )["completion_gaps"]
 
     assert len(gaps) == 1
     assert gaps[0]["kind"] == "vision_outcome_checkpoint_required"
@@ -484,12 +481,12 @@ def test_legacy_replan_checkpoint_does_not_cover_completed_chain() -> None:
         ]
     }
 
-    gaps = acceptance_gaps_from_todo_completion_checkpoint(
+    gaps = checkpoint_sample(
         active_vision,
         checkpoint,
         agent_todo_summary=summary,
         agent_id=AGENT_ID,
-    )
+    )["completion_gaps"]
 
     assert len(gaps) == 1
     assert gaps[0]["kind"] == "vision_outcome_checkpoint_required"
@@ -512,12 +509,12 @@ def test_four_completed_todos_do_not_force_a_chain_checkpoint() -> None:
     }
 
     assert (
-        acceptance_gaps_from_todo_completion_checkpoint(
+        checkpoint_sample(
             active_vision,
             _material_checkpoint(generated_at="2026-07-12T00:01:00Z"),
             agent_todo_summary=summary,
             agent_id=AGENT_ID,
-        )
+        )["completion_gaps"]
         == []
     )
 
@@ -547,12 +544,12 @@ def test_qualified_checkpoint_resets_the_completed_todo_chain() -> None:
     }
 
     assert (
-        acceptance_gaps_from_todo_completion_checkpoint(
+        checkpoint_sample(
             active_vision,
             checkpoint,
             agent_todo_summary=summary,
             agent_id=AGENT_ID,
-        )
+        )["completion_gaps"]
         == []
     )
 
@@ -570,14 +567,14 @@ def test_completed_chain_replan_precedes_runnable_advancement() -> None:
         }
         for index in range(5)
     ]
-    gaps = acceptance_gaps_from_todo_completion_checkpoint(
+    gaps = checkpoint_sample(
         active_vision,
         _material_checkpoint(generated_at="2026-07-12T00:01:00Z"),
         agent_todo_summary={
             "recent_completed_advancement_items": completed_items,
         },
         agent_id=AGENT_ID,
-    )
+    )["completion_gaps"]
     runnable = {
         "todo_id": "todo_next_slice",
         "status": "open",
@@ -624,12 +621,12 @@ def test_plain_refresh_after_completed_todo_does_not_clear_checkpoint_gap() -> N
         ]
     }
 
-    gaps = acceptance_gaps_from_todo_completion_checkpoint(
+    gaps = checkpoint_sample(
         active_vision,
         checkpoint,
         agent_todo_summary=summary,
         agent_id=AGENT_ID,
-    )
+    )["completion_gaps"]
 
     assert len(gaps) == 1
     assert gaps[0]["kind"] == "vision_outcome_checkpoint_required"
@@ -666,11 +663,11 @@ def test_plain_refresh_does_not_supersede_older_material_checkpoint() -> None:
         }
     }
 
-    checkpoint = latest_outcome_vision_checkpoint_from_status_payload(
-        status,
+    checkpoint = project_outcome_continuity(
+        agent_vision=None, status_payload=status,
         goal_id="goal-outcome",
         agent_id=AGENT_ID,
-    )
+    )["checkpoint"]
 
     assert checkpoint is not None
     assert checkpoint["generated_at"] == "2026-07-12T00:02:00Z"
@@ -709,18 +706,18 @@ def test_later_vision_patch_does_not_invalidate_qualified_checkpoint() -> None:
             ]
         }
     }
-    checkpoint = latest_outcome_vision_checkpoint_from_status_payload(
-        status,
+    checkpoint = project_outcome_continuity(
+        agent_vision=None, status_payload=status,
         goal_id="goal-outcome",
         agent_id=AGENT_ID,
-    )
+    )["checkpoint"]
 
     assert checkpoint is not None
     assert (
-        acceptance_gaps_from_outcome_checkpoint(
+        checkpoint_sample(
             _outcome_vision(generated_at="2026-07-12T00:03:00Z"),
             checkpoint,
-        )
+        )["outcome_gaps"]
         == []
     )
 
@@ -776,7 +773,7 @@ def test_recent_completed_advancement_projection_is_agent_scoped() -> None:
         "todo_current_completed_4",
         "todo_current_completed_3",
     ]
-    gaps = acceptance_gaps_from_todo_completion_checkpoint(
+    gaps = checkpoint_sample(
         _outcome_vision(
             generated_at="2026-07-12T00:02:00Z",
             evidence_refs=["result:checkpointed-milestone"],
@@ -784,6 +781,6 @@ def test_recent_completed_advancement_projection_is_agent_scoped() -> None:
         _material_checkpoint(generated_at="2026-07-12T00:02:00Z"),
         agent_todo_summary=summary,
         agent_id=AGENT_ID,
-    )
+    )["completion_gaps"]
     assert gaps[0]["completed_todo_count"] == 5
     assert gaps[0]["completed_todo_threshold"] == 5

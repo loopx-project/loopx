@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import inspect
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
@@ -37,6 +36,7 @@ from ..control_plane.turn_driver.native_context_profile import context_delivery_
 from ..file_lock import LockAcquireTimeoutError
 from ..rollout_event_log import (
     RolloutAppendPreconditionChanged,
+    confirm_rollout_replay,
     iter_rollout_events,
     rollout_event_log_path,
 )
@@ -364,6 +364,12 @@ def _append_quota_heartbeat_receipt(
                 ),
                 **({"precondition": precondition} if precondition is not None else {}),
             )
+        if payload.get("rollout_event_log_error"):
+            fail_heartbeat_receipt(
+                payload, turn_instance_id=turn_instance_id, stall_observation=stall_observation,
+                reason="heartbeat receipt write failed; retry the same Turn",
+            )
+            return payload
         receipt = find_heartbeat_receipt(
             runtime_root,
             goal_id=args.goal_id,
@@ -462,7 +468,7 @@ def execute_quota_should_run(
 
     admission_inputs = live_admission_inputs(
         registry_path=registry_path, runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
-        prefix_hooks=(export("repository_delivery_interaction_hook")(repo_path=Path.cwd()),),
+        prefix_hooks=(export("repository_delivery_interaction_hook")(repo_path=guard_workspace or Path.cwd()),),
     )
     action_selection = export("load_requested_quota_action_selection")(
         args,
@@ -476,10 +482,11 @@ def execute_quota_should_run(
     execution.heartbeat_receipt_existing = action_selection.receipt
     execution.heartbeat_receipt_existing_status = "replayed"
     execution.heartbeat_receipt_existing_appended = False
-    preview = bool(getattr(args, "dry_run", False))
-    mutable_should_run = not preview and not getattr(args, "scheduler_observation", False)
+    scheduler_observation = bool(getattr(args, "scheduler_observation", False))
+    # An observer has no Turn identity to inherit an active execution lease.
+    preview = scheduler_observation or bool(getattr(args, "dry_run", False))
     if (
-        mutable_should_run
+        not preview
         and heartbeat_turn_id
         and has_orphaned_identity_upgrade_replan_guard(execution.heartbeat_receipt_existing)
     ):
@@ -504,7 +511,7 @@ def execute_quota_should_run(
         agent_id=args.agent_id,
         todo_id=args.todo_id,
     )
-    complete_context = not getattr(args, "scheduler_observation", False)
+    complete_context = not scheduler_observation
     outcome_navigation = complete_context and context_delivery_for_arguments(args)["progressive_enabled"]
     decision_builder = export("build_live_quota_should_run_decision")
     decision_kwargs = {
@@ -533,17 +540,8 @@ def execute_quota_should_run(
         "context_navigation": outcome_navigation,
         "goal_ref": goal_ref,
     }
-    fresh_status = not bool(cache_metadata and cache_metadata.get("hit") is True)
-    decision_params = inspect.signature(decision_builder).parameters
-    accepts_reuse = "reuse_fresh_canonical_snapshot" in decision_params or any(
-        param.kind is inspect.Parameter.VAR_KEYWORD
-        for param in decision_params.values()
-    )
-    if fresh_status and accepts_reuse:
-        decision_kwargs["reuse_fresh_canonical_snapshot"] = True
-
     def repair(exc: Exception) -> bool:
-        if not mutable_should_run or not is_malformed_settlement_state_error(exc):
+        if preview or not is_malformed_settlement_state_error(exc):
             return False
         # Another guard can repair the receipt before this guard takes the lock.
         repair_orphaned_identity_upgrade_heartbeat_receipts_for_agent(
@@ -553,10 +551,8 @@ def execute_quota_should_run(
 
     def decide(status: dict[str, object]) -> dict[str, object]:
         execution.status_payload = status
-        try:
-            return decision_builder(status, **decision_kwargs)
-        finally:
-            decision_kwargs.pop("reuse_fresh_canonical_snapshot", None)
+        cached = status is context.status_payload and (cache_metadata or {}).get("hit") is True
+        return decision_builder(status, reuse_fresh_canonical_snapshot=not cached, **decision_kwargs)
 
     status_payload, payload = read_live_quota_snapshot(
         status_payload, decide, context.reload_status, repair=repair,
@@ -712,6 +708,13 @@ def record_should_run_heartbeat_receipt(
         )
         return payload, False
     if heartbeat_receipt_existing and not upgrade_recovery_wait:
+        if not confirm_rollout_replay(runtime_root, args.goal_id):
+            fail_heartbeat_receipt(
+                payload, turn_instance_id=heartbeat_turn_id,
+                stall_observation=heartbeat_stall_observation,
+                reason="heartbeat receipt sync failed; retry the same Turn",
+            )
+            return payload, False
         export("render_existing_heartbeat_receipt_payload")(
             payload,
             receipt=heartbeat_receipt_existing,

@@ -23,6 +23,7 @@ from ..capabilities.machine_configuration.builtins import (
 from ..capabilities.machine_configuration.store import read_machine_configuration
 from ..capabilities.pr_review_queue.model_coverage import current_review_model_family
 from ..capabilities.pr_review_queue.result_check import check_review_result
+from ..capabilities.pr_review_queue.review_body import review_agent_header
 from ..capabilities.pr_review_queue.readiness_observation import (
     observation_key,
     read_readiness_observations,
@@ -40,6 +41,7 @@ from ..capabilities.pr_review_queue.multirepo_scan import (
 )
 from ..file_lock import exclusive_file_lock
 from ..codex_app_thread_activity import current_codex_execution_identity
+from ..hosts.agy.thread_activity import current_antigravity_execution_identity
 from ..control_plane.projects.registry_codec import load_registry
 from ..pr_review import (
     build_pr_review_packet,
@@ -60,6 +62,7 @@ from ..capabilities.pr_review_queue.goal_configuration import resolve_configurat
 from ..capabilities.pr_review_queue.order import configuration as order_configuration
 from ..thread_agent_binding import resolve_thread_agent_binding
 from ._host_thread import ambient_host_thread_id
+from .pr_review_registration import register_merge_authorization, register_review_target_arguments
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
@@ -131,13 +134,14 @@ def register_pr_review_command(
         "--check-approval-closeout", metavar="NUMBER@HEAD_OID",
         help="Read effective blocking reviews after exact-head approval; no GitHub writes or merge authority.",
     )
+    register_merge_authorization(parser)
     parser.add_argument(
         "--check-merge-readiness",
         metavar="NUMBER@HEAD_OID",
         help=(
             "Re-read one open PR and fail closed unless this exact reviewed head, "
             "its configured CI policy, approval, and review threads are ready immediately before merge; "
-            "requires --goal-id and records a compact local Goal readiness observation."
+            "with --goal-id, record a compact local Goal readiness observation."
         ),
     )
     parser.add_argument(
@@ -202,87 +206,7 @@ def register_pr_review_command(
         "--fixture",
         help="Read public-safe PR metadata from a JSON fixture instead of live gh output.",
     )
-    parser.add_argument(
-        "--target-exact-head",
-        action="append",
-        default=[],
-        metavar="NUMBER@HEAD_OID",
-        help=(
-            "Read only this exact PR head instead of scanning a lifecycle queue. "
-            "Repeatable for a small explicit review batch."
-        ),
-    )
-    parser.add_argument(
-        "--fresh-audit-exact-head",
-        action="append",
-        default=[],
-        metavar="NUMBER@HEAD_OID",
-        help=(
-            "Explicitly request a fresh evidence audit for one unchanged exact head "
-            "that already has a valid conclusion or independent review. Repeatable."
-        ),
-    )
-    parser.add_argument(
-        "--autonomous-observation",
-        action="store_true",
-        help="Add a read-only autonomous queue observation and at most one exact-head candidate.",
-    )
-    parser.add_argument(
-        "--previous-observation-json",
-        help="Compare against a prior autonomous observation or full pr-review packet.",
-    )
-    parser.add_argument(
-        "--observation-state-file",
-        help=(
-            "Atomically persist and reuse one public-safe autonomous observation "
-            "checkpoint across Codex tasks."
-        ),
-    )
-    parser.add_argument(
-        "--projected-exact-head",
-        action="append",
-        default=[],
-        metavar="NUMBER@HEAD_OID",
-        help=(
-            "Acknowledge that one previously emitted exact-head candidate was "
-            "durably projected to its Todo target. Repeatable."
-        ),
-    )
-    parser.add_argument(
-        "--handled-exact-head",
-        action="append",
-        default=[],
-        metavar="NUMBER@HEAD_OID",
-        help=(
-            "Record one externally completed exact-head candidate so an autonomous "
-            "monitor can advance to the next unhandled PR. Repeatable."
-        ),
-    )
-    parser.add_argument(
-        "--run-private-verify-tree",
-        metavar="NUMBER@HEAD_OID",
-        help=(
-            "Run one applicable machine-configured private VerifyTree pack in isolation "
-            "against --core-repo (default: cwd) and emit a public-safe receipt bound to NUMBER@HEAD_OID."
-        ),
-    )
-    parser.add_argument(
-        "--verify-tree-pack",
-        help="Optional mounted private VerifyTree pack_id for --run-private-verify-tree.",
-    )
-    parser.add_argument(
-        "--verify-tree-suite",
-        help="Optional suite filter for --run-private-verify-tree.",
-    )
-    parser.add_argument(
-        "--verify-tree-preflight-only",
-        action="store_true",
-        help="Inspect mount and exact-head binding without executing private VerifyTree suites (cannot pass).",
-    )
-    parser.add_argument(
-        "--core-repo",
-        help="Core repository checkout path matching NUMBER@HEAD_OID for --run-private-verify-tree (default: cwd).",
-    )
+    register_review_target_arguments(parser)
 
 
 def resolve_pr_review_runtime_root(
@@ -333,6 +257,43 @@ def _resolve_pr_review_state_filter(
     return normalize_pr_state_filter(raw_state)
 
 
+def _current_reviewer_execution_identity() -> dict[str, Any]:
+    """Read current host-recorded execution identity across supported CLI/App hosts."""
+    codex_execution = current_codex_execution_identity()
+    if codex_execution.get("status") == "runtime_reported":
+        return codex_execution
+    agy_execution = current_antigravity_execution_identity()
+    if agy_execution.get("status") == "runtime_reported":
+        return agy_execution
+    if codex_execution.get("reason") != "session_not_bound":
+        return codex_execution
+    if agy_execution.get("reason") != "session_not_bound":
+        return agy_execution
+    return codex_execution
+
+
+def _resolve_goal_reviewer_role(
+    goal: dict[str, Any] | None,
+    agent_id: str | None,
+) -> str | None:
+    if not isinstance(goal, dict) or not agent_id:
+        return None
+    coordination = goal.get("coordination")
+    if not isinstance(coordination, dict):
+        return None
+    profiles = coordination.get("agent_profiles")
+    if not isinstance(profiles, dict):
+        return None
+    profile = profiles.get(agent_id)
+    if not isinstance(profile, dict):
+        return None
+    raw_role = profile.get("profile_role")
+    if not isinstance(raw_role, str):
+        return None
+    role = raw_role.strip()
+    return role if role else None
+
+
 def handle_pr_review_command(
     args: argparse.Namespace,
     *,
@@ -353,6 +314,10 @@ def handle_pr_review_command(
         target_exact_heads=target_exact_heads,
     )
     try:
+        authorization = getattr(args, "self_merge_authorization", None) or []
+        if len(authorization) != int(bool(args.check_merge_readiness)):
+            raise ValueError("Supply --self-merge-authorization yes|no|unknown exactly once with "
+                             "--check-merge-readiness only. Use unknown to check prior permission.")
         machine_configuration = (read_machine_configuration(
             runtime_root, registry=build_builtin_machine_configuration_registry(),
             namespace_ids=("pull_request_review",),
@@ -368,15 +333,19 @@ def handle_pr_review_command(
         review_agent_id = getattr(args, "agent_id", None)
         if review_agent_id and goal is None:
             raise ValueError("--agent-id requires --goal-id")
-        thread = ambient_host_thread_id("codex-app")
-        if goal is not None and thread:
-            binding = resolve_thread_agent_binding(goal, host_surface="codex-app", thread_id=thread)
-            if binding["status"] == "conflict":
-                raise ValueError("PR review thread has conflicting Agent bindings")
-            if binding["status"] == "bound":
-                if review_agent_id and review_agent_id != binding["agent_id"]:
-                    raise ValueError("PR review --agent-id conflicts with the current thread binding")
-                review_agent_id = binding["agent_id"]
+        if goal is not None:
+            for surface in ("codex-app", "agy"):
+                thread = ambient_host_thread_id(surface)
+                if not thread:
+                    continue
+                binding = resolve_thread_agent_binding(goal, host_surface=surface, thread_id=thread)
+                if binding["status"] == "conflict":
+                    raise ValueError("PR review thread has conflicting Agent bindings")
+                if binding["status"] == "bound":
+                    if review_agent_id and review_agent_id != binding["agent_id"]:
+                        raise ValueError("PR review --agent-id conflicts with the current thread binding")
+                    review_agent_id = binding["agent_id"]
+        reviewer_role = _resolve_goal_reviewer_role(goal, review_agent_id)
         review_configuration = resolve_configuration(goal, machine_configuration, review_agent_id)
         configured_repositories = list(review_configuration.get("repositories") or [])
         wait_for_ci = review_configuration["wait_for_ci"]
@@ -488,7 +457,7 @@ def handle_pr_review_command(
                 saved_packet, saved_result,
                 current_execution=({"status": "unavailable", "reason": "fixture_mode"}
                                    if isinstance(packet_request, dict) and packet_request.get("source") == "fixture"
-                                   else current_codex_execution_identity()),
+                                   else _current_reviewer_execution_identity()),
             )
             print_payload(
                 payload, output_format(args), lambda value: json.dumps(value, indent=2)
@@ -578,6 +547,7 @@ def handle_pr_review_command(
             if not repository:
                 raise ValueError("repository is required for merge readiness")
             payload = build_pr_merge_readiness_packet(
+                self_merge_delegation=authorization[0],
                 pull_request=pull_request,
                 repository=repository,
                 expected_exact_head=expected_exact_head,
@@ -661,6 +631,13 @@ def handle_pr_review_command(
             {"review_order": explicit_review_order} if explicit_review_order is not None else
             {"review_priority": explicit_review_priority} if explicit_review_priority is not None else
             {"review_order": review_configuration["review_order"]}})["review_order"]
+        # Naming a commit changes visibility, not the assigned review lane.
+        open_lane = review_configuration.get("open_risk_lane")
+        risk_lane = getattr(args, "risk_lane", None)
+        if open_lane and not target_exact_heads and resolved_state_filter == "open":
+            if risk_lane not in (None, "all", open_lane):
+                raise ValueError("requested --risk-lane conflicts with this Agent's open PR assignment")
+            risk_lane = open_lane
         previous_observation = None
         checkpoint_digest = None
         if args.observation_state_file:
@@ -716,7 +693,7 @@ def handle_pr_review_command(
             if explicit_family:
                 reviewer_model_family = explicit_family
             elif goal_id and review_agent_id and reviewer_login:
-                execution = current_codex_execution_identity()
+                execution = _current_reviewer_execution_identity()
                 reviewer_model_family = current_review_model_family(execution)
             scan_options = (
                 ci_options
@@ -811,6 +788,22 @@ def handle_pr_review_command(
                 raise ValueError(
                     "observation state repository does not match the requested repository"
                 )
+            prev_autonomous = previous_observation.get("autonomous_review")
+            checkpoint_risk_lane = (
+                str(prev_autonomous.get("risk_lane") or "").strip().lower() or None
+                if isinstance(prev_autonomous, dict)
+                else None
+            )
+            requested_risk_lane_raw = str(risk_lane or "").strip().lower()
+            requested_risk_lane = (
+                requested_risk_lane_raw
+                if requested_risk_lane_raw in {"fast_lane", "slow_lane"}
+                else None
+            )
+            if checkpoint_risk_lane != requested_risk_lane:
+                raise ValueError(
+                    "observation state risk_lane does not match the requested --risk-lane scope"
+                )
         explicit_anti_entropy = getattr(args, "anti_entropy_review", None)
         effective_anti_entropy_review = (
             explicit_anti_entropy
@@ -834,7 +827,7 @@ def handle_pr_review_command(
             wait_for_ci=wait_for_ci,
             readiness_observations=readiness_observations,
             reviewer_model_family=reviewer_model_family or getattr(args, "reviewer_model_family", None),
-            risk_lane_filter=getattr(args, "risk_lane", None),
+            risk_lane_filter=risk_lane, open_risk_lane=open_lane,
             anti_entropy_review=effective_anti_entropy_review,
             repositories=active_repositories,
             private_verify_tree_mount=mount_status,
@@ -842,6 +835,7 @@ def handle_pr_review_command(
         payload["request"]["goal_id"] = goal_id
         payload["request"]["review_configuration"] = review_configuration
         payload["request"]["agent_id"] = review_agent_id
+        payload["request"]["reviewer_role"] = reviewer_role
         payload["request"]["review_order"] = selected_order
         # Retained for readers of the old packet, while review_order is the
         # execution authority and reverses time/ties as well as author tiers.
@@ -868,6 +862,7 @@ def handle_pr_review_command(
                 authenticated_developer_login=reviewer_login,
                 review_priority=resolved_review_priority,
                 review_order=selected_order,
+                risk_lane=risk_lane,
                 owner_logins=payload["scheduling_policy"].get("owner_logins", []),
                 repositories=active_repositories,
             )
@@ -956,9 +951,10 @@ def handle_pr_review_command(
             payload["ready"] = False
             payload["failed_repositories"] = list(exc.failed_repositories)
     # Publish execution provenance only on packets that ask for work.
+    resolved_role = payload.get("request", {}).get("reviewer_role") if isinstance(payload.get("request"), dict) else None
     if not args.fixture and any(item.get("review_action_kind") for item in payload.get("pull_requests", [])):
         if execution is None:
-            execution = current_codex_execution_identity()
+            execution = _current_reviewer_execution_identity()
         payload["reviewer_execution"] = execution
         if execution["status"] == "runtime_reported":
             for item in payload["pull_requests"]:
@@ -970,5 +966,14 @@ def handle_pr_review_command(
                         "declared_reasoning_effort": execution["reasoning_effort"],
                         "execution_observation_id": execution["observation_id"],
                     }
+    if resolved_role:
+        for item in payload.get("pull_requests", []):
+            template = (item.get("review_plan") or {}).get("result_template")
+            if template:
+                reviewer = template["reviewer"]
+                reviewer["declared_review_role"] = resolved_role
+                header = review_agent_header(review_agent_id, resolved_role, item["head_oid"], reviewer)
+                if header:
+                    template["review_body"] = header + "\n\n"
     print_payload(payload, output_format(args), render_pr_review_markdown)
     return 0 if payload.get("ok") else 1

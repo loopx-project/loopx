@@ -322,3 +322,102 @@ test("a checked output belongs to one adopted peer conclusion and the named comp
     assert.throws(() => planCollaborationResult({...replay, results: [observation("conclusion", {...saved, ...patch})]}));
   }
 });
+
+test("planReceiverActions reports static public-safe diagnostic codes without leaking private text", () => {
+  const rid = request.request_id;
+  const pendingRow = {request_id: rid, inbox_state: "pending", recorded_decision: null};
+  const adoptedRow = {request_id: rid, inbox_state: "awaiting_conclusion", recorded_decision: "adopt"};
+  const secretToken = "PRIVATE_DO_NOT_LEAK_TOKEN";
+
+  const reply = {request_id: rid, phase: "conclusion", reply_text: "ok"};
+  const cases: [JsonObject, JsonObject[], string][] = [
+    [adoptedRow, [{...reply, reply_text: secretToken + "x".repeat(2000)}], "reply_text_exceeds_max_chars"],
+    [pendingRow, [{request_id: rid, decision: "adopt", reason: secretToken + "y".repeat(2000)}], "reason_exceeds_max_chars"],
+    [adoptedRow, [{...reply, decision: "adopt", reason: secretToken}], "unexpected_decision_for_assessed_request"],
+    [adoptedRow, [{...reply, unexpected_key: secretToken}], "unknown_action_field"],
+    [adoptedRow, Array(5).fill(reply), "too_many_actions"],
+    [adoptedRow, [{...reply, remaining_work: {summary: secretToken}}], "invalid_remaining_work"],
+  ];
+  for (const [row, actions, code] of cases) {
+    assert.throws(() => planReceiverActions({delivered: [row], actions}), {code, message: `invalid receiver action: ${code}`});
+  }
+});
+
+const repository = "example/widget", head = "a".repeat(40);
+const submit = {repository, head, pr: 42};
+const submitted = {url: "https://github.com/example/widget/pull/42", head, pr: 42, ref: "main",
+  state: "open", draft: false, merged: false};
+const build = {request: {...request, brief: {repository_delivery: repository}},
+  phase: "conclusion", text: "Local build passed.", decision: "adopt", results: []};
+
+test("only observed matching reviewable head or adoption discharges repository work", () => {
+  const params = {...build, repository_delivery: submit};
+  assert.deepEqual(planCollaborationResult(params), {repository_lookup: {repository, pr: 42}});
+  const verify = (basis: JsonObject, claim: JsonObject = submit) =>
+    planCollaborationResult({...params, repository_delivery: claim, repository_observation: basis}).value as JsonObject;
+  for (const change of [{head: "b".repeat(40)}, {ref: "release"}, {pr: 45}, {draft: true}, {state: "closed"},
+      {url: "https://github.com/other/widget/pull/42"}, {merged: null}]) {
+    const result = verify({...submitted, ...change});
+    assert.ok(result.remaining_work);
+    assert.doesNotMatch(collaborationResultText(result), /待评审/);
+  }
+  assert.ok(verify({}).remaining_work);
+  assert.ok(verify(submitted, {...submit, repository: "other/widget"}).remaining_work);
+  assert.throws(() => verify(submitted, {...submit, verified: "review"}));
+  assert.throws(() => verify(submitted, {no_change: "skip"}));
+  assert.throws(() => verify(submitted, {...submit, repository: "owner/.."}));
+  const result = verify(submitted);
+  assert.equal(result.remaining_work, undefined);
+  assert.match(collaborationResultText(result), /待评审.*运行版采用需单独核实/);
+  const merged = verify({...submitted, state: "closed", merged: true});
+  assert.equal(merged.remaining_work, undefined);
+  assert.match(collaborationResultText(merged), /主线已采用/);
+  const main = {ref: "main", head, url: "https://github.com/example/widget/commit/" + head};
+  assert.equal(verify(main, {repository, head}).remaining_work, undefined);
+  assert.ok(verify({...main, head: "b".repeat(40)}, {repository, head}).remaining_work);
+  const work = {summary: "Check installation", resume_when: "After upgrade"};
+  assert.deepEqual((planCollaborationResult({...params, remaining_work: work,
+    repository_observation: submitted}).value as JsonObject).remaining_work, work);
+  const replay = {...params, results: [observation("conclusion", result)]};
+  assert.equal(planCollaborationResult(replay).replay, true);
+  assert.throws(() => planCollaborationResult({...replay, repository_delivery: {...submit, pr: 99}}));
+  const damaged = {...result, repository_delivery: {...result.repository_delivery as JsonObject,
+    observed: {...submitted, state: "closed"}}};
+  assert.throws(() => planCollaborationResult({...params, results: [observation("conclusion", damaged)]}));
+});
+
+test("a managed update retains the submission step and a bounded private patch handoff", () => {
+  const patch = {paths: ["src/app.ts", "test/app.ts"], base: head, patch_sha256: "b".repeat(64),
+    tests: "Build passed", blocker: "Push denied", next_action: "Author retries after access returns"};
+  const action = {request_id: request.request_id, phase: "conclusion", reply_text: build.text, repository_delivery: patch};
+  const delivered = [{request_id: request.request_id, inbox_state: "awaiting_conclusion", recorded_decision: "adopt"}];
+  const actions = planReceiverActions({actions: [action], delivered}).actions as JsonObject[];
+  assert.deepEqual(actions[0].repository_delivery, patch);
+  const source = {...build, repository_delivery: actions[0].repository_delivery};
+  const first = planCollaborationResult(source).value as JsonObject;
+  const rendered = collaborationResultText(first);
+  for (const item of Object.values(patch).flat()) assert.ok(rendered.includes(item));
+  assert.match(String((first.remaining_work as JsonObject).summary), /受阻/);
+  for (const change of [{paths: ["../escape"]}, {tests: ""}, {patch_sha256: "bad"}, {next_action: null}]) {
+    assert.throws(() => planCollaborationResult({...source, repository_delivery: {...patch, ...change}}));
+  }
+  const update = {...source, expected_previous_result_key: "conclusion", results: [observation("conclusion", first)]};
+  assert.equal(planCollaborationResult(update).replay, true);
+  const later = planCollaborationResult({...update, repository_delivery: submit, repository_observation: submitted});
+  assert.equal(later.result_key, "conclusion-00000001");
+  assert.equal((later.value as JsonObject).remaining_work, undefined);
+  const unfinished = planCollaborationResult({...build, repository_delivery: {unfinished: "Tests pending"}}).value as JsonObject;
+  assert.match(collaborationResultText(unfinished), /修改未完成/);
+});
+
+test("work scope follows the typed brief and adoption, never PR words in a request or reply", () => {
+  for (const decision of ["defer", "reject", "no_change"]) {
+    assert.equal((planCollaborationResult({...build, decision}).value as JsonObject).remaining_work, undefined);
+  }
+  for (const purpose of ["Explain this PR", "Read-only review", "Private changes", "Local only", "No changes"]) {
+    const source = {...build, request: {...request, brief: {purpose}}};
+    assert.equal((planCollaborationResult(source).value as JsonObject).remaining_work, undefined);
+    assert.throws(() => planCollaborationResult({...source, repository_delivery: submit}));
+  }
+  assert.ok((planCollaborationResult({...build, text: submitted.url + " " + head}).value as JsonObject).remaining_work);
+});

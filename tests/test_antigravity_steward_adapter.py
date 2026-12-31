@@ -115,8 +115,10 @@ def language_server(monkeypatch):
                 response = {"cascadeId": "synthetic-cascade"}
             elif method == "GetAllCascadeTrajectories":
                 status = "CASCADE_RUN_STATUS_RUNNING" if state["active"] else "CASCADE_RUN_STATUS_IDLE"
+                inputs_list = state.get("inputs") or []
+                total_default = sum(1 + len(item.get("steered", ())) + 1 for item in inputs_list) if inputs_list else state["sent_count"] * 2
                 summaries = {} if state.get("missing_resume") else {"synthetic-cascade": {
-                    "status": status, "stepCount": state["sent_count"] * 2,
+                    "status": status, "stepCount": total_default,
                 }}
                 response = {"trajectorySummaries": summaries}
             elif method == "GetCascadeTrajectory":
@@ -131,8 +133,10 @@ def language_server(monkeypatch):
                     response = {"trajectory": {"cascadeId": "synthetic-cascade"},
                                 "numTotalSteps": frame.get("total", len(frame["steps"])), "status": frame["status"]}
                 else:
+                    inputs_list = state.get("inputs") or []
+                    total_default = sum(1 + len(item.get("steered", ())) + 1 for item in inputs_list) if inputs_list else state["sent_count"] * 2
                     response = {"trajectory": {"cascadeId": "synthetic-cascade"},
-                        "numTotalSteps": state["sent_count"] * 2,
+                        "numTotalSteps": total_default,
                         "status": ("CASCADE_RUN_STATUS_RUNNING" if state["mode"] in {"running", "waiting"}
                                    and state["active"] else "CASCADE_RUN_STATUS_IDLE")}
                 if state.get("missing_resume"):
@@ -142,18 +146,42 @@ def language_server(monkeypatch):
                     self.send_response(503)
                     self.end_headers()
                     return
-                state["sent_count"] += 1
-                state.setdefault("inputs", []).append({"text": body["items"][0]["text"],
-                    "created_at": datetime.now(timezone.utc).isoformat()})
-                state["active"] = True
-                state["cancelled"].clear()
-                state["sent"].set()
+                inputs_list = state.setdefault("inputs", [])
+                if (
+                    state["active"]
+                    and state["mode"] == "running"
+                    and inputs_list
+                    and not state.get("disable_mock_steering")
+                ):
+                    inputs_list[-1].setdefault("steered", []).append({
+                        "text": body["items"][0]["text"],
+                        "created_at": datetime.now(timezone.utc).isoformat(),
+                    })
+                    state.setdefault("steered_events", []).append(body["items"][0]["text"])
+                    steered_event = state.get("steered_event")
+                    if hasattr(steered_event, "set"):
+                        steered_event.set()
+                else:
+                    state["sent_count"] += 1
+                    inputs_list.append({
+                        "text": body["items"][0]["text"],
+                        "created_at": datetime.now(timezone.utc).isoformat(),
+                        "steered": [],
+                    })
+                    state["active"] = True
+                    state["cancelled"].clear()
+                    state["sent"].set()
                 response = {}
             elif method == "GetCascadeTrajectorySteps":
                 response = {"steps": state["frame"]["steps"] if state.get("frames") is not None else []}
-                start = 0 if state.get("ignore_step_range") else body["startIndex"] // 2
-                for index in (() if state.get("frames") is not None else range(start, state["sent_count"])):
+                built_steps: list[dict[str, Any]] = []
+                running_step_idx = 0
+                for index in (() if state.get("frames") is not None else range(0, state["sent_count"])):
                     answer = (state.get("answers") or {}).get(index, f"Argon answer {index + 1}")
+                    native = state["inputs"][index]
+                    steered_items = native.get("steered") or []
+                    if steered_items and index not in (state.get("answers") or {}):
+                        answer = f"{answer} (steered: {'; '.join(item['text'] for item in steered_items)})"
                     if not state.get("plain_text"):
                         answer = '<loopx-review-json>' + json.dumps({"message": answer,
                             "proposals": [], "context_handoff": (state.get("original_handoffs") or [{"goal_id": "work", "agent_id": "worker", "brief": "invalid"}]
@@ -162,19 +190,33 @@ def language_server(monkeypatch):
                                 "effects_settled": True}} if state.get("unfinished") else {})}) + '</loopx-review-json>'
                     if index > 0 and state.get("review_response") is not None:
                         answer = '<loopx-review-json>' + json.dumps(state["review_response"]) + '</loopx-review-json>'
-                    native = state["inputs"][index]
                     meta = {"createdAt": native["created_at"], "executionId": f"execution-{index}"}
-                    response["steps"].extend([
+                    turn_steps: list[dict[str, Any]] = [
                         {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
-                         "metadata": {**meta, "sourceTrajectoryStepInfo": {"stepIndex": index * 2}},
-                         "userInput": {"items": [{"text": native["text"]}]}},
+                         "metadata": {**meta, "source": "CORTEX_STEP_SOURCE_USER_EXPLICIT",
+                                      "sourceTrajectoryStepInfo": {"stepIndex": running_step_idx}},
+                         "userInput": {"items": [{"text": native["text"]}]}}
+                    ]
+                    running_step_idx += 1
+                    for steered in steered_items:
+                        turn_steps.append(
+                            {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
+                             "metadata": {"createdAt": steered["created_at"], "executionId": f"execution-{index}",
+                                          "source": "CORTEX_STEP_SOURCE_USER_EXPLICIT", "isInterruptingStep": True,
+                                          "sourceTrajectoryStepInfo": {"stepIndex": running_step_idx}},
+                             "userInput": {"items": [{"text": steered["text"]}]}}
+                        )
+                        running_step_idx += 1
+                    turn_steps.append(
                         {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
-                         "metadata": {**meta, "sourceTrajectoryStepInfo": {"stepIndex": index * 2 + 1}},
+                         "metadata": {**meta, "sourceTrajectoryStepInfo": {"stepIndex": running_step_idx}},
                          "status": "CORTEX_STEP_STATUS_WAITING" if state["mode"] == "waiting" else "CORTEX_STEP_STATUS_DONE",
                          "plannerResponse": {"thinking": "synthetic status", "response": answer,
-                                             "stopReason": "STOP_REASON_STOP_PATTERN"}}])
+                                             "stopReason": "STOP_REASON_STOP_PATTERN"}}
+                    )
+                    running_step_idx += 1
                     if index in state.get("quota_error_indices", []):
-                        final = response["steps"][-1]
+                        final = turn_steps[-1]
                         final["type"] = "CORTEX_STEP_TYPE_ERROR_MESSAGE"
                         final.pop("plannerResponse")
                         final["errorMessage"] = {"error": {"userErrorMessage": "Individual quota reached. Resets in 123h.",
@@ -182,11 +224,11 @@ def language_server(monkeypatch):
                                 "@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "QUOTA_EXHAUSTED",
                                 "domain": "cloudcode-pa.googleapis.com", "metadata": {"model": "gemini-4-argon-high"}})]}}
                     if index in state.get("cleared_input_indices", []):
-                        for step in response["steps"][-2:]:
+                        for step in turn_steps[-2:]:
                             step["status"] = "CORTEX_STEP_STATUS_CLEARED"
-                        response["steps"][-1].get("plannerResponse", {}).pop("stopReason", None)
+                        turn_steps[-1].get("plannerResponse", {}).pop("stopReason", None)
                     if index > 0:
-                        final = response["steps"][-1]
+                        final = turn_steps[-1]
                         fault = state.get("review_native_fault") if index >= state.get("review_fault_start_index", 1) else None
                         if fault == "tool-call":
                             final["plannerResponse"]["toolCalls"] = [{"name": "run_command"}]
@@ -197,11 +239,19 @@ def language_server(monkeypatch):
                         elif fault == "missing-stop":
                             final["plannerResponse"]["stopReason"] = None
                         elif fault == "conflicting-input":
-                            response["steps"][-2]["userInput"]["userResponse"] = "Different input"
+                            turn_steps[-2]["userInput"]["userResponse"] = "Different input"
                         elif fault == "response-only":
-                            response["steps"][-2]["userInput"] = {"userResponse": native["text"]}
+                            turn_steps[-2]["userInput"] = {"userResponse": native["text"]}
                         elif fault == "extra-input":
-                            response["steps"][-2]["userInput"]["items"].append({"text": "Different input"})
+                            turn_steps[-2]["userInput"]["items"].append({"text": "Different input"})
+                    built_steps.extend(turn_steps)
+                if state.get("frames") is None:
+                    if state.get("ignore_step_range"):
+                        response["steps"] = built_steps
+                    else:
+                        req_start = int(body.get("startIndex", 0))
+                        req_end = int(body.get("endIndex", len(built_steps)))
+                        response["steps"] = built_steps[req_start:req_end]
                 if state.get("native_indices"):
                     for offset, step in enumerate(response["steps"]):
                         step["metadata"] = {"sourceTrajectoryStepInfo": {"stepIndex": offset}}

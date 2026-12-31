@@ -17,14 +17,14 @@ class _CanonicalTodoSummary(dict[str, Any]):
                  basis: bytes, request_identity: object, evaluations: Any = None,
                  source_row_fields: tuple[str, ...] = (),
                  handoff_gates_evaluated: bool = False,
-                 rollout_log_stat: Any = None) -> None:
+                 rollout_log_stat: Any = None, quota_basis: str | None = None) -> None:
         super().__init__(value)
         self.read, self.expected, self.field, self.digest = read, expected, field, digest
         self.basis, self.request_identity = basis, request_identity
         self.evaluations = evaluations
         self.source_row_fields = source_row_fields
         self.handoff_gates_evaluated = handoff_gates_evaluated
-        self.rollout_log_stat = rollout_log_stat
+        self.rollout_log_stat, self.quota_basis = rollout_log_stat, quota_basis
 
     def __deepcopy__(self, memo: dict[int, Any]) -> _CanonicalTodoSummary:
         result = _CanonicalTodoSummary({}, read=clone_json_value(self.read, memo=memo),
@@ -33,7 +33,7 @@ class _CanonicalTodoSummary(dict[str, Any]):
             evaluations=clone_json_value(self.evaluations, memo=memo),
             source_row_fields=self.source_row_fields,
             handoff_gates_evaluated=self.handoff_gates_evaluated,
-            rollout_log_stat=clone_json_value(self.rollout_log_stat, memo=memo))
+            quota_basis=self.quota_basis, rollout_log_stat=clone_json_value(self.rollout_log_stat, memo=memo))
         memo[id(self)] = result
         result.update(clone_json_mapping(self, memo=memo))
         return result
@@ -47,7 +47,7 @@ def preserve_canonical_todo_source(source: dict[str, Any], value: dict[str, Any]
         request_identity=source.request_identity, evaluations=source.evaluations,
         source_row_fields=source.source_row_fields,
         handoff_gates_evaluated=source.handoff_gates_evaluated,
-        rollout_log_stat=source.rollout_log_stat)
+        rollout_log_stat=source.rollout_log_stat, quota_basis=source.quota_basis)
 
 
 def bind_canonical_todo_sources(result: dict[str, Any], read: dict[str, Any]) -> None:
@@ -75,7 +75,7 @@ def bind_canonical_todo_sources(result: dict[str, Any], read: dict[str, Any]) ->
             evaluations=(result.get("field_evaluations") or {}).get(field),
             source_row_fields=tuple(metadata.get("source_row_fields", [])),
             handoff_gates_evaluated=True,
-            rollout_log_stat=result.get("rollout_log_stat"))
+            rollout_log_stat=result.get("rollout_log_stat"), quota_basis=metadata.get("quota_basis"))
 
 
 def canonical_todo_select_read(params: dict[str, Any]) -> dict[str, Any] | None:
@@ -137,25 +137,27 @@ def canonical_todo_source_reference(value: dict[str, Any]) -> dict[str, Any] | N
         return None
     return {"read": value.read, "expected_source": value.expected,
         "field": value.field, "field_sha256": value.digest,
+        "quota_basis": value.quota_basis, "rollout_log_stat": value.rollout_log_stat,
         "changes": changes, "python_values": current.get("python_values", [])}
 
 
-def canonical_todo_authority_check(value: dict[str, Any]) -> dict[str, Any] | None:
-    from ..effect_runtime import todo_projection_request_identity
-
-    if (
-        not isinstance(value, _CanonicalTodoSummary)
-        or value.request_identity is not todo_projection_request_identity()
-        or not isinstance(value.read, dict)
-        or not isinstance(value.expected, dict)
-        or not isinstance(value.rollout_log_stat, dict)
-    ):
-        return None
-    return {
-        "read": value.read,
-        "expected_source": value.expected,
-        "rollout_log_stat": value.rollout_log_stat,
-    }
+def collect_quota_authority_checks(sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Require intact source references and authority witnesses regardless of transport size."""
+    checks: list[dict[str, Any]] = []
+    for source in sources:
+        if (
+            not isinstance(source, _CanonicalTodoSummary)
+            or not isinstance(source.read, dict)
+            or not isinstance(source.expected, dict)
+            or not isinstance(source.rollout_log_stat, dict)
+            or canonical_todo_source_reference(source) is None
+        ):
+            return []
+        checks.append({
+            "read": source.read, "expected_source": source.expected,
+            "rollout_log_stat": source.rollout_log_stat, "quota_basis": source.quota_basis,
+        })
+    return checks
 
 
 class _QuotaProjectedSummary(dict[str, Any]):
@@ -278,11 +280,24 @@ def todo_summary_source_items(value: dict[str, Any]) -> list[dict[str, Any]]:
     return _project({"source": todo_read_source(sliced), "handoff_gates": todo_summary_handoff_gates(value)})
 
 
-def todo_planning_source_items(value: dict[str, Any], *, include_terminal: bool = False) -> list[dict[str, Any]]:
+def todo_planning_source(value: dict[str, Any]) -> dict[str, Any] | None:
     sliced = _slice_display_source(value, TODO_PLANNING_SOURCE_KEYS)
-    if not sliced:
+    return todo_read_source(sliced) if sliced else None
+
+
+def todo_planning_source_items(
+    value: dict[str, Any], *, include_terminal: bool = False, todo_id_filter: str | None = None,
+) -> list[dict[str, Any]]:
+    source = todo_planning_source(value)
+    if not source:
         return []
-    return _project({"source": todo_read_source(sliced), "include_terminal": include_terminal})
+    request = {"source": source, "include_terminal": include_terminal}
+    if todo_id_filter is not None:
+        request["todo_id_filter"] = todo_id_filter
+    rows = _project(request)
+    if todo_id_filter is not None and rows and (len(rows) != 1 or rows[0].get("todo_id") != todo_id_filter):
+        raise ValueError("invalid exact Todo planning response")
+    return rows
 
 
 def todo_source_display_views(value: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:

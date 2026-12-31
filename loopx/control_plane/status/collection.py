@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import copy_context
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -14,7 +18,6 @@ from ...rollout_event_log import RolloutEventSnapshot
 from ..agents.execution_facts import collect_agent_execution_facts
 from ..coordination.local_authority import (
     CanonicalTodoSnapshot,
-    LocalCoordinationAuthorityUnavailable,
 )
 from ..goals.acceptance_observation import attach_goal_acceptance_observations
 from ..goals.artifact_lifecycle import attach_goal_artifact_lifecycle_projections
@@ -26,10 +29,15 @@ from ..goals.activation import (
 )
 from ..runtime.effect_client_errors import EffectRuntimeNodeProbeError, node_probe_diagnostic_fields
 from ..runtime.promotion_readiness import ReadinessObservation, observe_legacy_readiness
-from ..runtime.run_index_source import RunIndexSnapshot, RunIndexSourceRevision, turn_history_source
+from ..runtime.run_index_source import (
+    RunIndexSnapshot,
+    RunIndexSourceRevision,
+    TurnHistorySource,
+    turn_history_source,
+    workspace_history_sources,
+)
 from ..runtime.runtime_projection_route import (
     collect_runtime_projection_route_diagnostics,
-    resolve_goal_source_runtime_route,
 )
 from ..projection_envelope_facts import seal_projection_envelope, source_fact
 from ..quota.blocked_retry import overlay_status_turn_retries
@@ -109,15 +117,10 @@ def _status_goal_scope(
     return goal_filter, activation_filter
 
 
-def _step_goals_for_status(
-    registry: dict[str, Any],
-    *,
-    include_task_graph: bool,
-    include_presentation_projections: bool,
-    agent_lane_id: str | None,
-) -> set[str]:
-    if not include_presentation_projections or agent_lane_id:
-        return set()
+def _step_goals_for_status(registry: dict[str, Any], *, include_task_graph: bool) -> set[str]:
+    # Default directory reads only need recommendations for single-agent
+    # Goals. The registry is a cost hint here. The source roster still
+    # decides whether to read, with a strict fallback if it has changed.
     return {
         str(goal.get("id") or "")
         for goal in registry_goals(registry)
@@ -143,33 +146,32 @@ def _recommendations_for_status_history(
     }
 
 
-def _canonical_runtime_for_goal(
-    current_goal_id: str,
-    *,
-    registry_path: Path,
-    runtime_root_override: str | None,
+@contextmanager
+def _workspace_todo_reads(
+    snapshot: CanonicalTodoSnapshot,
+    runtime_root: Path,
     registry: dict[str, Any],
-    source_snapshots: dict[Path, bytes | None],
-) -> Path:
-    try:
-        route = resolve_goal_source_runtime_route(
-            registry_path=registry_path,
-            goal_id=current_goal_id,
-            runtime_root_override=runtime_root_override,
-            registry=registry,
-            source_snapshots=source_snapshots,
-        )
-    except (OSError, ValueError) as error:
-        raise LocalCoordinationAuthorityUnavailable(
-            "Canonical Todo source route is unavailable",
-            code="canonical_todo_contract_diagnostics_unavailable",
-            payload={
-                "goal_id": current_goal_id,
-                "write_admitted": False,
-                "legacy_fallback_used": False,
-            },
-        ) from error
-    return Path(route["source_runtime_root"])
+    *,
+    goal_filter: str | None,
+    activation_filter: GoalActivationState | None,
+    agent_lane_id: str | None,
+) -> Iterator[None]:
+    """Overlap only the isolated workspace's two independent full reads."""
+    if (
+        workspace_history_sources.get() is None or goal_filter is not None
+        or activation_filter is not None or agent_lane_id is not None
+    ):
+        yield
+        return
+    members = [str(goal["id"]) for goal in registry_goals(registry) if goal.get("id")]
+    if not members:
+        yield
+        return
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="workspace-todos") as pool:
+        pending = pool.submit(copy_context().run, snapshot.prefetch, runtime_root, members)
+        yield
+        # Join the only producer before contract and attention consume the snapshot.
+        pending.result()
 
 
 def collect_status(
@@ -228,15 +230,7 @@ def collect_status(
     include_runtime_goals = bool(global_registry.get("current_registry_is_global"))
     scoped_index: ScopedReplanIndex | None = None
     replan_agent = agent_lane_id if goal_filter and not include_presentation_projections else None
-    # Default directory reads only need recommendations for single-agent
-    # Goals. The registry is a cost hint here. The source roster still
-    # decides whether to read, with a strict fallback if it has changed.
-    step_goals = _step_goals_for_status(
-        registry,
-        include_task_graph=include_task_graph,
-        include_presentation_projections=include_presentation_projections,
-        agent_lane_id=agent_lane_id,
-    )
+    step_goals = _step_goals_for_status(registry, include_task_graph=include_task_graph)
     step_sources: dict[str, tuple[Path, RunIndexSourceRevision, str]] = {}
     legacy_observations: dict[Path, ReadinessObservation] = {}
 
@@ -261,35 +255,36 @@ def collect_status(
             )
 
     source = turn_history_source.get() if replan_agent else None
-    history_collection = context.collect_status_history(
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        goal_id=goal_filter,
-        limit=control_plane_limit,
-        status_include_runtime_goals=include_runtime_goals,
-        activation_state_filter=activation_filter,
-        agent_lane_id=agent_lane_id,
-        registry=registry,
-        **({"_turn_source": source} if source is not None else {}),
-        **({"index_observer": observe_goal_index} if include_presentation_projections or replan_agent else {}),
+    observe_index = include_presentation_projections or replan_agent
+    from ...contract import canonical_todo_contract_source
+
+    todo_snapshot = CanonicalTodoSnapshot(
+        contract_source=canonical_todo_contract_source(registry_path, runtime_root_override, registry),
     )
+
+    with _workspace_todo_reads(
+        todo_snapshot, runtime_root, registry, goal_filter=goal_filter,
+        activation_filter=activation_filter, agent_lane_id=agent_lane_id,
+    ):
+        # A standalone scoped read detaches the same reduced output as a Turn.
+        # Keep its local replan view independent of the shared input.
+        history_collection = context.collect_status_history(
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id=goal_filter,
+            limit=control_plane_limit,
+            status_include_runtime_goals=include_runtime_goals,
+            activation_state_filter=activation_filter,
+            agent_lane_id=agent_lane_id,
+            registry=registry,
+            **({"_turn_source": source or TurnHistorySource()} if goal_filter and observe_index else {}),
+            **({"index_observer": observe_goal_index} if observe_index else {}),
+        )
+        history_read_at = now_utc_iso()
     history = history_collection.status_history
-    history_read_at = now_utc_iso()
     # Semantic history already selected the latest decision for each
     # agent over the entire index, before the recent-run display limit.
     recommendations = _recommendations_for_status_history(history, step_sources)
-    source_snapshots: dict[Path, bytes | None] = {}
-
-    def canonical_runtime_for_goal(current_goal_id: str) -> Path:
-        return _canonical_runtime_for_goal(
-            current_goal_id,
-            registry_path=registry_path,
-            runtime_root_override=runtime_root_override,
-            registry=registry,
-            source_snapshots=source_snapshots,
-        )
-
-    todo_snapshot = CanonicalTodoSnapshot(runtime_root_for_goal=canonical_runtime_for_goal)
     contract = context.check_contract(
         registry_path=registry_path,
         runtime_root_override=runtime_root_override,

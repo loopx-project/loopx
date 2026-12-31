@@ -178,3 +178,106 @@ test("project source_registry inside repo routes with sync_to_global=true and re
   assert.equal(missingGoal.kind, "reject");
   assert.equal(missingGoal.error_kind, "source_registry_goal_missing");
 });
+
+const baseRegistrationFacts = {
+  goal_id: "goal-alpha",
+  route_status: "global_runtime",
+  invoked_registry_path: "/runtime/registry.global.json",
+  source_registry_path: "/runtime/registry.global.json",
+  global_registry_path: "/chat/registry.global.json",
+  canonical_invoked_global_registry_path: "/runtime/registry.global.json",
+  canonical_global_registry_path: "/chat/registry.global.json",
+  invoked_registry_exists: true,
+  global_registry_exists: false,
+  global_goal_is_projection: false,
+  repo_project_registry_has_goal: false,
+};
+
+test("agent registration routes global-owned Chat Goal directly to canonical shared registry without sync", async () => {
+  const result = await dispatchEffectRuntimeMethod(
+    handlers,
+    "goal.agent_registration.route.decide",
+    baseRegistrationFacts,
+  ) as Record<string, unknown>;
+  assert.deepEqual(result, {
+    kind: "route",
+    target_registry: "/runtime/registry.global.json",
+    global_registry: "/runtime/registry.global.json",
+    sync_to_global: false,
+  });
+});
+
+test("agent registration rejects damaged global projections, split-brain repo copies, and non-canonical shared files", async () => {
+  const damagedProjection = await dispatchEffectRuntimeMethod(
+    handlers,
+    "goal.agent_registration.route.decide",
+    {
+      ...baseRegistrationFacts,
+      global_goal_is_projection: true,
+    },
+  ) as Record<string, unknown>;
+  assert.equal(damagedProjection.kind, "reject");
+  assert.equal(damagedProjection.error_kind, "source_registry_missing");
+
+  const splitBrainRepo = await dispatchEffectRuntimeMethod(
+    handlers,
+    "goal.agent_registration.route.decide",
+    {
+      ...baseRegistrationFacts,
+      repo_project_registry_has_goal: true,
+    },
+  ) as Record<string, unknown>;
+  assert.equal(splitBrainRepo.kind, "reject");
+  assert.equal(splitBrainRepo.error_kind, "source_registry_missing");
+
+  const nonCanonical = await dispatchEffectRuntimeMethod(
+    handlers,
+    "goal.agent_registration.route.decide",
+    {
+      ...baseRegistrationFacts,
+      invoked_registry_path: "/runtime/alternate.json",
+    },
+  ) as Record<string, unknown>;
+  assert.equal(nonCanonical.kind, "reject");
+  assert.equal(nonCanonical.error_kind, "non_canonical_global_registry");
+});
+
+test("agent registration routes source_registry and project_registry modes with exact sync targets", async () => {
+  const viaGlobalProjection = await dispatchEffectRuntimeMethod(
+    handlers,
+    "goal.agent_registration.route.decide",
+    {
+      ...baseRegistrationFacts,
+      route_status: "source_registry",
+      source_registry_path: "/repo/.loopx/registry.json",
+      invoked_registry_exists: true,
+    },
+  ) as Record<string, unknown>;
+  assert.deepEqual(viaGlobalProjection, {
+    kind: "route",
+    target_registry: "/repo/.loopx/registry.json",
+    global_registry: "/runtime/registry.global.json",
+    sync_to_global: true,
+  });
+
+  const directProject = await dispatchEffectRuntimeMethod(
+    handlers,
+    "goal.agent_registration.route.decide",
+    {
+      ...baseRegistrationFacts,
+      route_status: "project_registry",
+      invoked_registry_path: "/repo/.loopx/registry.json",
+      source_registry_path: "/repo/.loopx/registry.json",
+      global_registry_path: "/runtime/registry.global.json",
+      canonical_invoked_global_registry_path: "/repo/.loopx/registry.global.json",
+      canonical_global_registry_path: "/runtime/registry.global.json",
+      global_registry_exists: true,
+    },
+  ) as Record<string, unknown>;
+  assert.deepEqual(directProject, {
+    kind: "route",
+    target_registry: "/repo/.loopx/registry.json",
+    global_registry: "/runtime/registry.global.json",
+    sync_to_global: true,
+  });
+});

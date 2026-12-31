@@ -47,70 +47,6 @@ def _turn_phase_work_budget_exhausted(
     return remaining_seconds - reserve_seconds < TURN_NATIVE_HOST_MIN_TIMEOUT_SECONDS
 
 
-def _predispatch_retirement(result: Mapping[str, object]) -> bool | None:
-    """For a verified pre-dispatch rejection, retire only with proof of zero effects."""
-    if result.get("error_code") not in {
-        "current_turn_work_changed",
-        "current_turn_selection_changed",
-        "goal_launch_not_allowed",
-    }:
-        return None
-    effects = result.get("effects")
-    if not isinstance(effects, Mapping) or "host_invoked" not in effects:
-        return None
-    # `build_turn_error_payload(..., execution_started=True)` emits `effects["host_invoked"] = None`
-    # for `current_invocation` exceptions unless explicit `execution_effects` are attached,
-    # while `journal_observation.recorded_effects` carries the authoritative original-turn proof.
-    invoked = effects.get("host_invoked")
-    if invoked is not False and invoked is not None:
-        return None
-    # This invocation may write an audit. Only the original journal can
-    # prove the absence of a prior delivery.
-    if any(effects.get(field) for field in ("durable_writeback", "quota_spent", "scheduler_acknowledged")):
-        return None
-    journal_obs = result.get("journal_observation")
-    if not isinstance(journal_obs, Mapping):
-        return None
-    if journal_obs.get("available") is False:
-        return None
-    if journal_obs.get("status") != "observed" or journal_obs.get("scope") != "original_turn":
-        return None
-    if journal_obs.get("error") is not None or journal_obs.get("readback_error") is not None:
-        return None
-    if journal_obs.get("journal_consistent") is not True:
-        return None
-    recorded = journal_obs.get("recorded_effects")
-    if not isinstance(recorded, Mapping):
-        return None
-    state_written = (
-        recorded.get("state_written")
-        if "state_written" in recorded
-        else recorded.get("durable_writeback")
-    )
-    if any(value is not False for value in (
-        state_written, recorded.get("quota_spent"), recorded.get("scheduler_acknowledged"),
-    )):
-        return None
-    host_recorded = recorded.get("host_invoked")
-    if host_recorded is False:
-        return True
-    # When Core increments `host_attempt_count` to 1 immediately before running
-    # a pre-dispatch guard (`current_turn_work_changed`), `recorded_effects["host_invoked"]`
-    # conservatively reports `None`; only accept that on a first attempt where
-    # `effects["host_invoked"]` is explicitly `False`, `completed_phases` is `[]`,
-    # and `host_failure` confirms `contract_rejected` on `attempt == 1`.
-    host_failure = result.get("host_failure")
-    return (
-        host_recorded is None
-        and effects.get("host_invoked") is False
-        and journal_obs.get("completed_phases") == []
-        and isinstance(host_failure, Mapping)
-        and host_failure.get("kind") == "contract_rejected"
-        and type(host_failure.get("attempt")) is int
-        and host_failure["attempt"] == 1
-    )
-
-
 def read_json(text: str) -> dict:
     payload = json.loads(text)
     if not isinstance(payload, dict):
@@ -1217,91 +1153,27 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
                         ) from exc
                     receipt["turn_execution"] = result
                     receipt["ok"] = receipt["ok"] and result.get("ok") is True
-                    had_resume_key = bool(pending.get("resume_turn_key"))
-                    effects = result.get("effects") if isinstance(result.get("effects"), Mapping) else {}
-                    validation = result.get("validation") if isinstance(result.get("validation"), Mapping) else {}
-                    frozen_postcondition_failed = (
-                        had_resume_key
-                        and result.get("result_kind") == "validation_failed"
-                        and result.get("validation_stage") == "task_postcondition"
-                        and effects.get("host_invoked") is False
-                        and validation.get("status") == "failed"
-                    )
-                    journal_obs = (
-                        result.get("journal_observation")
-                        if isinstance(result.get("journal_observation"), Mapping)
-                        else {}
-                    )
-                    recovery_section = (
-                        result.get("recovery")
-                        if isinstance(result.get("recovery"), Mapping)
-                        else {}
-                    )
-                    recovery_decision = (
-                        journal_obs.get("recovery_decision")
-                        if isinstance(journal_obs.get("recovery_decision"), Mapping)
-                        else (
-                            result.get("recovery_decision")
-                            if isinstance(result.get("recovery_decision"), Mapping)
-                            else (
-                                recovery_section.get("planned")
-                                if isinstance(recovery_section.get("planned"), Mapping)
-                                else {}
-                            )
-                        )
-                    )
-                    frozen_writeback_failed = had_resume_key and (
-                        (
-                            effects.get("host_invoked") is False
-                            and result.get("result_kind") == "writeback_failed"
-                        )
-                        or (
-                            effects.get("host_invoked") in (False, None)
-                            and result.get("error_code") == "refresh_task_lease_unavailable"
-                            and recovery_decision.get("resume_from") == "durable_writeback"
-                            and recovery_decision.get("reinvoke_host") is False
-                        )
-                    )
-                    retire = _predispatch_retirement(result)
                     if receipt["ok"]:
                         pending_path.unlink()
-                    elif retire is True:
-                        pending_path.unlink(missing_ok=True)
-                        receipt["pending_turn_retired_reason"] = str(result["error_code"])
-                    elif retire is False and had_resume_key:
-                        # The original attempt may have run. A fresh Turn risks
-                        # duplication and this rejected resume cannot repair it.
-                        # Retain the original key verbatim for recovery.
-                        receipt["frozen_predispatch_paused"] = True
-                    elif frozen_postcondition_failed:
-                        if recovery_decision.get("can_continue") is False:
-                            pending_path.unlink(missing_ok=True)
-                            receipt["pending_turn_retired_reason"] = "frozen_task_postcondition_failed"
-                        else:
-                            # Preserve the original Turn while signaling an unattended
-                            # scheduler stop so identical retries do not spin.
-                            from loopx.control_plane.runtime.document_io import (
-                                atomic_write_private_json,
-                            )
-
-                            pending["resume_turn_key"] = (
-                                result.get("resume_turn_key") or pending["resume_turn_key"]
-                            )
-                            pending["frozen_postcondition_failures"] = (
-                                int(pending.get("frozen_postcondition_failures") or 0) + 1
-                            )
-                            atomic_write_private_json(pending_path, pending)
-                            receipt["frozen_postcondition_paused"] = True
-                    elif frozen_writeback_failed:
-                        pending_path.unlink(missing_ok=True)
-                        receipt["pending_turn_retired_reason"] = "frozen_writeback_failed"
-                    elif result.get("resume_turn_key"):
-                        # Product recovery owns eligibility and retry limits.
-                        # Never disguise a failed transaction as a fresh Turn.
-                        pending["resume_turn_key"] = result["resume_turn_key"]
+                    else:
+                        from loopx.control_plane.turn_driver.loop_controller import pending_after_failure
                         from loopx.control_plane.runtime.document_io import atomic_write_private_json
 
-                        atomic_write_private_json(pending_path, pending)
+                        action = pending_after_failure(result, resuming=bool(pending.get("resume_turn_key")))
+                        if action.get("retire_reason"):
+                            pending_path.unlink(missing_ok=True)
+                            receipt["pending_turn_retired_reason"] = action["retire_reason"]
+                        elif action.get("pause_before_dispatch"):
+                            receipt["frozen_predispatch_paused"] = True
+                        elif action.get("resume_turn_key") or action.get("pause_postcondition"):
+                            if action.get("resume_turn_key"):
+                                pending["resume_turn_key"] = action["resume_turn_key"]
+                            if action.get("pause_postcondition"):
+                                pending["frozen_postcondition_failures"] = (
+                                    int(pending.get("frozen_postcondition_failures") or 0) + 1
+                                )
+                                receipt["frozen_postcondition_paused"] = True
+                            atomic_write_private_json(pending_path, pending)
                     effects = result.get("effects")
                     # The phase chose the actual CLI timeout at dispatch. Core
                     # reserves closeout time within that timeout, so use its

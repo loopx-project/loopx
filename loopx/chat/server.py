@@ -44,7 +44,7 @@ from .goal_subagent_api import (
 from .result_files_api import ChatResultFilesRequestMixin
 from ..capabilities.native_chat.model_settings_api import ChatModelSettingsRequestMixin, handle_managed_handoff
 from ..capabilities.native_chat.queue_api import ChatQueueRequestMixin
-from .status_api import ChatStatusRequestMixin
+from .status_api import ChatStatusRequestMixin, WorkspaceStatusReader
 from .todo_source import review_todo_create
 from .runtime import (
     STEERING_NOT_DELIVERED_CODES,
@@ -268,6 +268,7 @@ class ChatHTTPServer(background_api.BackgroundServicesServerMixin, DisconnectSaf
     scan_roots: list[Path]
     limit: int
     selected_goal_id: str | None
+    workspace_status_reader: WorkspaceStatusReader | None = None
     codex_bin: str
     assets_dir: Path
     verbose: bool
@@ -297,6 +298,8 @@ class ChatHTTPServer(background_api.BackgroundServicesServerMixin, DisconnectSaf
         self.private_media_history = PrivateUnsupportedMediaHistory()
 
     def server_close(self) -> None:
+        if self.workspace_status_reader is not None:
+            self.workspace_status_reader.close()
         background_api.close_chat_background_services(self)
         if hasattr(self, "lark_app_setup_manager"):
             self.lark_app_setup_manager.close()
@@ -743,7 +746,7 @@ class ChatRequestHandler(
     def _project_queue_reply_history(self, store: object, session: dict[str, object], rows: list[dict[str, object]]) -> list[dict[str, object]]:
         return project_private_reply_history(store, session, rows)
 
-    def _render_history(self, session_id, session, selection, bindings):
+    def _render_history(self, session_id, session, selection, bindings, *, managed_open=False):
         store = self.server.chat_store
         media = self.server.private_media_history
         scoped = selection["turn_id"] is not None or selection["report_message_id"] is not None
@@ -753,7 +756,8 @@ class ChatRequestHandler(
             registry=self.server.registry_path, selection=selection,
             project_history_messages=(lambda messages: media.insert(messages, markers)) if markers else None,
             project_page=lambda rows, source: project_native_turn_feedback(
-                rows, session_id, store=store, controller=self.server.runtime_controller, source=source),
+                rows, session_id, store=store, controller=self.server.runtime_controller, source=source,
+                session=session if managed_open else None),
             project_provider=lambda rows: self._link_history_images(
                 session_id, session, selection, project_private_reply_history(store, session, rows)))
         if "session" in payload:
@@ -767,7 +771,9 @@ class ChatRequestHandler(
         return payload
 
     @effect_runtime_request_scope()
-    def _session_snapshot(self, session_id: str, *, directory: ManagedSessionDirectory | None = None) -> None:
+    def _session_snapshot(self, session_id: str, *,
+                          managed_open: tuple[ManagedSessionDirectory, dict[str, Any]] | None = None) -> None:
+        directory, admitted = managed_open or (None, None)
         try:
             store = self.server.chat_store
             query = managed_history_query(self) if directory is not None else parse_qs(urlparse(self.path).query, keep_blank_values=True)
@@ -776,8 +782,19 @@ class ChatRequestHandler(
                                          or set(query) - {"message_limit", "message_order", "turn_id"}):
                 raise ValueError("turn receipts require a bounded history page")
             selection = parse_chat_history_selection(query, store=store, session_id=session_id)
-            session = prepare_chat_history_session(store, session_id, selection,
-                recover_turn=self.server.runtime_controller.recover_exited_turn)
+            # An exact managed open already read the receiver in this request.
+            # An exact local worker owns its own terminalization. A busy flag alone
+            # cannot rule out a crash. Always read the snapshot and recheck binding.
+            active = admitted.get("active_turn_id") if admitted else None
+            if (admitted is not None and admitted.get("session_id") == session_id and (
+                (admitted.get("status") == "ready" and active is None)
+                or (admitted.get("status") == "busy" and isinstance(active, str) and active
+                    and self.server.runtime_controller.owns_turn_worker(session_id, active))
+            )):
+                session = admitted
+            else:
+                session = prepare_chat_history_session(store, session_id, selection,
+                    recover_turn=self.server.runtime_controller.recover_exited_turn)
             bindings = getattr(getattr(self.server.runtime_controller, "project_contexts", None), "conversation_bindings", None)
             known = self.headers.get("X-LoopX-If-Manager-Tail")
             marker = manager_tail_marker(store, session_id, session, selection,
@@ -786,7 +803,7 @@ class ChatRequestHandler(
                 return self._send_json({"ok": True, "session_id": session_id, "unchanged_manager_tail": marker.digest})
             if known and not marker and directory is None and session.get("steward_context"):
                 return self._send_error("Manager conversation changed.", status=409)
-            payload = self._render_history(session_id, session, selection, bindings)
+            payload = self._render_history(session_id, session, selection, bindings, managed_open=managed_open is not None)
             if receipts:
                 if (session.get("session_mode") != "managed_runtime" or not session.get("managed_agent_id")
                         or any(session.get(k) != payload["session"].get(k) for k in
@@ -797,12 +814,15 @@ class ChatRequestHandler(
                         session_id, payload["messages"], payload["session"].get("active_turn_id"))
                 except RuntimeError:
                     return self._send_error("Chat history is temporarily unavailable", status=503)
-            if directory is not None:
+            if managed_open is not None:
+                directory, admitted = managed_open
                 # Recovery and projection may race with a new Goal lifetime or revocation.
                 from ..capabilities.native_chat.steward_managed_mode import registered_managed_session_identity
                 current = store.load_session(session_id)
                 expected = directory["sessions"][0]
                 if (not current or current.get("session_id") != session_id
+                        or any(current.get(key) != admitted.get(key) for key in
+                               ("agent_id", "executor_endpoint_id", "managed_subscription"))
                         or any(payload["session"].get(key) != expected.get(key) for key in
                                ("session_id", "goal_id", "managed_agent_id", "goal_instance_id", "channel_id",
                                 "session_mode", "agent_id", "executor_endpoint_id", "subscription_slot"))
@@ -897,11 +917,15 @@ class ChatRequestHandler(
             }
         )
 
+    @effect_runtime_request_scope()
     def _turn_events(self, session_id: str, turn_id: str) -> None:
         from ..presentation.codex_activity import public_activity_event
 
         self.server.runtime_controller.recover_exited_turn(session_id, turn_id)
-        initial_turn = self.server.chat_store.load_turn(session_id, turn_id)
+        store = self.server.chat_store
+        path = store._turn_path(session_id, turn_id)
+        revision = store._event_revision(path)
+        initial_turn = store.load_turn(session_id, turn_id)
         if initial_turn is None:
             self._send_error("chat turn was not found", status=404)
             return
@@ -926,19 +950,28 @@ class ChatRequestHandler(
         if not send_http_response(self):
             return
         cursor = str(last_event_id or "0")
-        heartbeat_at = time.monotonic()
+        heartbeat_at = checked_at = time.monotonic()
         turn = initial_turn
+        terminal_sent = False
         recovered_terminal = initial_turn.get("status") in TERMINAL_EVENT_BY_TURN_STATE
         try:
             while True:
                 terminal_kind = TERMINAL_EVENT_BY_TURN_STATE.get(turn.get("status"))
-                events = self.server.chat_store.events_after(
+                # Failure status can precede its event. Sample the exact local worker
+                # before reading the suffix: it may append and exit during that read.
+                draining = (
+                    terminal_kind is not None and not terminal_sent
+                    and self.server.runtime_controller.owns_turn_worker(session_id, turn_id)
+                )
+                events = store.events_after(
                     session_id, turn_id, cursor, terminal_kind=terminal_kind, awaiting_terminal=awaiting_terminal,
                 )
-                if terminal_kind and not events and not recovered_terminal:
+                if draining and not events:
+                    recovered_terminal = False  # Allow orphan recovery after a failed append.
+                elif terminal_kind and not events and not recovered_terminal:
                     recovered_terminal = True
                     self.server.runtime_controller.recover_exited_turn(session_id, turn_id)
-                    events = self.server.chat_store.events_after(
+                    events = store.events_after(
                         session_id, turn_id, cursor, terminal_kind=terminal_kind, awaiting_terminal=awaiting_terminal,
                     )
                 for event in events:
@@ -952,17 +985,24 @@ class ChatRequestHandler(
                         f"id: {cursor}\nevent: {event['kind']}\ndata: {data}\n\n".encode("utf-8")
                     )
                     self.wfile.flush()
-                    if awaiting_terminal and event["kind"] in TERMINAL_EVENT_KINDS:
+                    terminal_sent = terminal_sent or event["kind"] in TERMINAL_EVENT_KINDS
+                    if awaiting_terminal and terminal_sent:
                         self.close_connection = True
                         return
-                if terminal_kind and not events:
+                if terminal_kind and not draining and not events:
                     self.close_connection = True
                     break
-                turn = self.server.chat_store.load_turn(session_id, turn_id)
-                if turn is None:
-                    self.close_connection = True
-                    break
-                if time.monotonic() - heartbeat_at >= 15.0:
+                # Tail events every tick. A quiet stream need not fetch the whole
+                # Turn 20 times per second. Bound reuse even on coarse filesystems.
+                current = store._event_revision(path)
+                if (current is None or current != revision or time.monotonic() - checked_at >= 1
+                        or any(event["kind"] in TERMINAL_EVENT_KINDS for event in events)):
+                    revision, checked_at = current, time.monotonic()
+                    turn = store.load_turn(session_id, turn_id)
+                    if turn is None:
+                        self.close_connection = True
+                        break
+                if not terminal_sent and time.monotonic() - heartbeat_at >= 15.0:
                     heartbeat = json.dumps({"kind": "heartbeat", "created_at": time.time()})
                     self.wfile.write(f"event: heartbeat\ndata: {heartbeat}\n\n".encode("utf-8"))
                     self.wfile.flush()
@@ -1706,6 +1746,8 @@ def serve_chat(
     server.scan_roots = resolved_scan_roots
     server.limit = limit
     server.selected_goal_id = goal_id
+    if goal_id is None:
+        server.workspace_status_reader = WorkspaceStatusReader()
     server.codex_bin = codex_bin
     server.assets_dir = resolved_assets
     server.verbose = verbose

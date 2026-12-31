@@ -17,6 +17,7 @@ current decision into the complete source the loop controller consumes.
 from __future__ import annotations
 
 import argparse
+import copy
 import shlex
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from ..control_plane.runtime.startup_timing import turn_stage
 from ..control_plane.quota.heartbeat_receipt import heartbeat_receipt_view
 from ..control_plane.quota.live_decision import build_live_quota_should_run_decision, read_live_quota_snapshot
 from ..control_plane.capability_hooks import TurnStartContextProjector
@@ -59,26 +61,14 @@ from .quota_context import live_admission_inputs
 TURN_DECISION_ROUTE_SOURCE = "loopx_turn_plan"
 
 
-def _attach_original_replan_settlement(
-    decision: dict[str, Any], *, registry_path: Path, runtime_root: Path,
-    goal_id: str, agent_id: str,
-    turn_instance_id: str | None, goal_ref: Mapping[str, object] | None,
-    receipt_bound_todo_id: str | None = None,
-) -> dict[str, Any]:
-    """Give an outer executor the existing quota-owned scoped plan.
-
-    Outer-controller profiles omit in-agent settlement commands because the
-    controller executes effects. Their genuine planning binding still belongs
-    to the same shared settlement owner, not to a made-up Todo or Host session.
-    """
+def _direct_replan(decision: dict[str, Any], receipt_bound_todo_id: str | None) -> str | None:
+    """Only the shared replan contract may displace a recommendation, never a bound Todo."""
     obligation = replan_obligation_id_from_packet(decision.get("replan_action_packet"))
-    if not turn_instance_id or not obligation or decision.get("should_run") is not True:
-        return decision
-    if decision.get("effective_action") in {
+    if not obligation or decision.get("effective_action") in {
         EffectiveAction.LARK_INBOX_REPLY_DUE.value,
         EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE.value,
     }:
-        return decision
+        return None
     agent = (decision.get("interaction_contract") or {}).get("agent_channel") or {}
     selected = decision.get("selected_todo")
     if selected and (not isinstance(selected, Mapping) or not selected.get("todo_id")):
@@ -95,58 +85,64 @@ def _attach_original_replan_settlement(
     )
     binding = contract["settlement_binding"]
     if binding["kind"] == "todo":
-        return decision
+        return None
     decision.pop("selected_todo", None)
-    cli = (decision.get("interaction_contract") or {}).get("cli_channel")
-    if not isinstance(cli, dict) or cli.get("settlement_plan"):
-        return decision
-    cli["settlement_plan"] = build_turn_scoped_cli_settlement_plan(
-        goal_id=goal_id, agent_id=agent_id,
-        replan_obligation_id=binding["id"], turn_instance_id=turn_instance_id,
-        command_prefix=shlex.join(["loopx", "--registry", str(registry_path),
-                                  "--runtime-root", str(runtime_root)]),
-        scoped_cli_args="", lifecycle_actor_args="", goal_ref=goal_ref,
-    ).as_dict()
-    return decision
+    return binding["id"]
 
 
-def _attach_work_lane_settlement(
-    decision: dict[str, Any], *, registry_path: Path, runtime_root: Path,
-    goal_id: str, agent_id: str,
-    turn_instance_id: str | None, fallback_turn_instance_id: str | None,
-    goal_ref: Mapping[str, object] | None,
-    receipt_bound_todo_id: str | None = None,
-    receipt_bound_replan_obligation_id: str | None = None,
-    request_subject: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Attach the TS-owned work-lane settlement identity for Todo-less blocking lanes."""
-    if (
-        receipt_bound_todo_id
-        or receipt_bound_replan_obligation_id
-        or request_subject is not None
-        or decision.get("should_run") is not True
-        or decision.get("selected_todo") is not None
-    ):
+@dataclass(frozen=True, kw_only=True)
+class _TurnSettlement:
+    """Render one Quota plan from the same original scope at planning and launch."""
+    registry_path: Path
+    runtime_root: Path
+    goal_id: str
+    agent_id: str
+    turn_instance_id: str | None
+    goal_ref: Mapping[str, object] | None
+    request_subject: Mapping[str, Any] | None
+    receipt_todo: str | None
+    receipt_replan: str | None
+
+    def _plan(self, turn: str | None, **binding: Any) -> dict[str, Any]:
+        if not turn:
+            raise ValueError("A controller settlement requires its original Turn")
+        return build_turn_scoped_cli_settlement_plan(
+            goal_id=self.goal_id, agent_id=self.agent_id, turn_instance_id=turn, goal_ref=self.goal_ref,
+            command_prefix=shlex.join(["loopx", "--registry", str(self.registry_path),
+                                       "--runtime-root", str(self.runtime_root)]),
+            scoped_cli_args="", lifecycle_actor_args="", **binding,
+        ).as_dict()
+
+    def request(self, decision: dict[str, Any]) -> dict[str, Any]:
+        # Project requests before checking the launch action. No other lane can replace one.
+        if self.request_subject is None:
+            return decision
+        decision = effect_runtime_result("collaboration.delegation.request_decision", {
+            "decision": decision, "request_subject": dict(self.request_subject),
+        })
+        if decision.get("request_subject") is not None:
+            cli = decision["interaction_contract"]["cli_channel"]
+            plan = self._plan(self.turn_instance_id, request_subject=self.request_subject)
+            cli["settlement_plan"] = plan
+            cli["next_cli_actions"] = [step["command_template"] for step in plan["ordered_steps"]
+                                       if step["kind"] in ("durable_writeback", "quota_spend")]
         return decision
-    cli = (decision.get("interaction_contract") or {}).get("cli_channel")
-    if not isinstance(cli, dict) or cli.get("settlement_plan"):
+
+    def attach(self, decision: dict[str, Any], *, fallback_turn: str | None = None) -> dict[str, Any]:
+        if decision.get("should_run") is not True:
+            return decision
+        replan = _direct_replan(decision, self.receipt_todo) if self.turn_instance_id else None
+        cli = (decision.get("interaction_contract") or {}).get("cli_channel")
+        if not isinstance(cli, dict) or cli.get("settlement_plan"):
+            return decision
+        if replan:
+            cli["settlement_plan"] = self._plan(self.turn_instance_id, replan_obligation_id=replan)
+        elif (not self.receipt_todo and not self.receipt_replan and self.request_subject is None
+              and decision.get("selected_todo") is None and (lane := work_lane_obligation_id_for_decision(decision))):
+            cli["settlement_plan"] = self._plan(
+                self.turn_instance_id or fallback_turn or f"plan-{lane}", work_lane_obligation_id=lane,
+            )
         return decision
-    obligation_id = work_lane_obligation_id_for_decision(decision)
-    if not obligation_id:
-        return decision
-    effective_turn_instance_id = turn_instance_id or fallback_turn_instance_id or f"plan-{obligation_id}"
-    cli["settlement_plan"] = build_turn_scoped_cli_settlement_plan(
-        goal_id=goal_id,
-        agent_id=agent_id,
-        work_lane_obligation_id=obligation_id,
-        turn_instance_id=effective_turn_instance_id,
-        command_prefix=shlex.join(["loopx", "--registry", str(registry_path),
-                                  "--runtime-root", str(runtime_root)]),
-        scoped_cli_args="",
-        lifecycle_actor_args="",
-        goal_ref=goal_ref,
-    ).as_dict()
-    return decision
 
 
 class TurnChoiceRequired(ValueError):
@@ -214,22 +210,53 @@ class TurnQuotaDecisionError(ValueError):
         super().__init__(message)
 
 
-def collect_turn_status_payload(
-    args: argparse.Namespace,
-    *,
-    registry_path: Path,
-    runtime_root_arg: str | None,
-) -> dict[str, Any]:
-    """Read the live status the Turn decision is derived from."""
-
+def _turn_status(registry: Path, root: str | None, goal: str, agent: str | None,
+                 capabilities: list[str] | None, limit: int = 0) -> dict[str, Any]:
     return collect_status(
-        registry_path=registry_path,
-        runtime_root_override=runtime_root_arg,
-        limit=max(max(0, args.limit), AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK),
-        goal_id=args.goal_id,
-        available_capabilities=args.available_capabilities,
-        agent_lane_id=args.agent_id,
+        registry_path=registry, runtime_root_override=root, goal_id=goal, agent_lane_id=agent,
+        limit=max(limit, AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK), available_capabilities=capabilities,
         include_presentation_projections=False,
+    )
+
+
+@turn_stage("status")
+def collect_turn_status_payload(
+    args: argparse.Namespace, *, registry_path: Path, runtime_root_arg: str | None,
+) -> dict[str, Any]:
+    return _turn_status(registry_path, runtime_root_arg, args.goal_id, args.agent_id,
+                        args.available_capabilities, args.limit)
+
+
+TurnSnapshots = dict[tuple[Path, Path, str, str], tuple[dict[str, Any], Mapping[str, Any]]]
+
+
+def live_turn_quota(
+    registry_path: Path, runtime_root: Path, goal_id: str, agent_id: str, *,
+    status: dict[str, Any] | None = None, available_capabilities: list[str] | None = None,
+    snapshots: TurnSnapshots | None = None, **binding: Any,
+) -> dict[str, Any]:
+    """Use the same live Quota inputs for planning, candidate reads and launch.
+
+    Only sibling previews share an observation. Each keeps a private working
+    copy. A rejected snapshot discards the whole set before trying again.
+    """
+    if snapshots is not None and (status is not None or available_capabilities is not None):
+        raise ValueError("Only unscoped candidate reads may share a Turn snapshot")
+    key = registry_path, runtime_root, goal_id, agent_id
+    if snapshots is not None and key in snapshots:
+        status, inputs = snapshots[key]
+    else:
+        if status is None:
+            status = _turn_status(registry_path, str(runtime_root), goal_id, agent_id, available_capabilities)
+        inputs = live_admission_inputs(
+            registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
+        )
+        if snapshots is not None:
+            snapshots[key] = status, inputs
+    return build_live_quota_should_run_decision(
+        copy.deepcopy(status) if snapshots is not None else status, available_capabilities=available_capabilities,
+        reuse_fresh_canonical_snapshot=True, include_scheduler_detail=False, codex_app_current_rrule=None,
+        **inputs, **binding,
     )
 
 
@@ -278,17 +305,19 @@ def _build_turn_decision(
         else f"turn-wl-{uuid4().hex[:16]}"
     )
 
+    settlement = _TurnSettlement(
+        registry_path=registry_path, runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
+        turn_instance_id=turn_instance_id, goal_ref=goal_ref, request_subject=request_subject,
+        receipt_todo=receipt_bound_todo_id, receipt_replan=receipt_bound_replan_obligation_id,
+    )
+
     def build_turn_decision(
         *, requested_action_todo_id: str | None = None
     ) -> dict[str, Any]:
-        decision = build_live_quota_should_run_decision(
-            status_payload,
-            reuse_fresh_canonical_snapshot=True,
-            inline_goal_source=True,
-            available_capabilities=args.available_capabilities,
+        decision = live_turn_quota(
+            registry_path, runtime_root, args.goal_id, args.agent_id, status=status_payload,
+            inline_goal_source=True, available_capabilities=args.available_capabilities,
             automatic_todo_ids=automatic_todo_ids if requested_action_todo_id is None else (),
-            include_scheduler_detail=False,
-            codex_app_current_rrule=None,
             route_source=TURN_DECISION_ROUTE_SOURCE,
             scheduler_execution_context=scheduler_execution_context,
             operator_inbox_urgency_projector=operator_inbox_urgency_projector,
@@ -310,57 +339,14 @@ def _build_turn_decision(
             turn_context_projector=turn_context_projector,
             workspace_path=workspace_path,
             goal_ref=goal_ref,
-            **live_admission_inputs(
-                registry_path=registry_path, runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
-            ),
         )
         if decision.get("ok") is False and not isinstance(
             decision.get("interaction_contract"), Mapping
         ):
             raise TurnQuotaDecisionError(decision)
-        decision = _attach_request_settlement(decision, registry_path=registry_path,
-            runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
-            request_subject=request_subject, turn_instance_id=turn_instance_id, goal_ref=goal_ref)
-        decision = _attach_original_replan_settlement(
-            decision, registry_path=registry_path, runtime_root=runtime_root,
-            goal_id=args.goal_id, agent_id=args.agent_id,
-            turn_instance_id=turn_instance_id, goal_ref=goal_ref,
-            receipt_bound_todo_id=receipt_bound_todo_id,
-        )
-        return _attach_work_lane_settlement(
-            decision, registry_path=registry_path, runtime_root=runtime_root,
-            goal_id=args.goal_id, agent_id=args.agent_id,
-            turn_instance_id=turn_instance_id,
-            fallback_turn_instance_id=fallback_work_lane_turn_id,
-            goal_ref=goal_ref,
-            receipt_bound_todo_id=receipt_bound_todo_id,
-            receipt_bound_replan_obligation_id=receipt_bound_replan_obligation_id,
-            request_subject=request_subject,
-        )
+        return settlement.attach(settlement.request(decision), fallback_turn=fallback_work_lane_turn_id)
 
     return build_turn_decision
-
-
-def _attach_request_settlement(decision: dict[str, Any], *, registry_path: Path,
-        runtime_root: Path, goal_id: str, agent_id: str, request_subject,
-        turn_instance_id: str | None, goal_ref) -> dict[str, Any]:
-    """Use the collaboration owner for both initial and pre-Host request reads."""
-    if request_subject is None:
-        return decision
-    decision = effect_runtime_result("collaboration.delegation.request_decision", {
-        "decision": decision, "request_subject": dict(request_subject),
-    })
-    if decision.get("request_subject") is not None:
-        cli = decision["interaction_contract"]["cli_channel"]
-        cli["settlement_plan"] = build_turn_scoped_cli_settlement_plan(
-            goal_id=goal_id, agent_id=agent_id, request_subject=request_subject,
-            turn_instance_id=turn_instance_id,
-            command_prefix=shlex.join(["loopx", "--registry", str(registry_path), "--runtime-root", str(runtime_root)]),
-            scoped_cli_args="", lifecycle_actor_args="", goal_ref=goal_ref,
-        ).as_dict()
-        cli["next_cli_actions"] = [step["command_template"] for step in cli["settlement_plan"]["ordered_steps"]
-            if step["kind"] in ("durable_writeback", "quota_spend")]
-    return decision
 
 
 @dataclass(frozen=True)
@@ -413,6 +399,7 @@ class FreshTurnDecisionOwner:
             return decision
 
 
+@turn_stage("decision")
 def resolve_turn_read(
     read_owner: Callable[[], FreshTurnDecisionOwner],
 ) -> tuple[FreshTurnDecisionOwner, dict[str, Any]]:
@@ -503,6 +490,7 @@ def build_fresh_turn_decision_owner(
         )
 
 
+@turn_stage("launch_quota")
 def _launch_quota_decision(
     args: argparse.Namespace, *, registry_path: Path, runtime_root: Path,
     goal_id: str, agent_id: str, **binding: Any,
@@ -512,12 +500,9 @@ def _launch_quota_decision(
         return collect_turn_status_payload(args, registry_path=registry_path, runtime_root_arg=str(runtime_root))
 
     def decide(snapshot: dict[str, Any]) -> dict[str, Any]:
-        return build_live_quota_should_run_decision(
-            snapshot, available_capabilities=args.available_capabilities, include_scheduler_detail=False,
-            codex_app_current_rrule=None, reuse_fresh_canonical_snapshot=True, **binding,
-            **live_admission_inputs(
-                registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
-            ),
+        return live_turn_quota(
+            registry_path, runtime_root, goal_id, agent_id, status=snapshot,
+            available_capabilities=args.available_capabilities, **binding,
         )
 
     return read_live_quota_snapshot(status(), decide, status)[1]
@@ -560,10 +545,12 @@ def current_turn_host_launch_decision(
             turn_start_hook_dispatch=turn_start_hook_dispatch,
             workspace_path=Path(args.project).expanduser().resolve(), goal_ref=goal_ref,
         )
-        current = _attach_request_settlement(current, registry_path=registry_path,
-            runtime_root=runtime_root, goal_id=identity.goal_id, agent_id=identity.agent_id,
-            request_subject=identity.request_subject,
-            turn_instance_id=identity.turn_instance_id, goal_ref=goal_ref)
+        settlement = _TurnSettlement(
+            registry_path=registry_path, runtime_root=runtime_root, goal_id=identity.goal_id, agent_id=identity.agent_id,
+            turn_instance_id=identity.turn_instance_id, goal_ref=goal_ref, request_subject=identity.request_subject,
+            receipt_todo=identity.todo_id or None, receipt_replan=identity.replan_obligation_id,
+        )
+        current = settlement.request(current)
         launch = {"current": current, "planned_effective_action": planned_effective_action}
         # The shared typed launch owner retains refusal precedence (including
         # Stop/witness failures) and compares the original effective action.
@@ -576,17 +563,7 @@ def current_turn_host_launch_decision(
             and isinstance(selected, Mapping) and selected.get("todo_id") != identity.todo_id
         ):
             raise FirstPartyHostRuntimeRejected("current_turn_selection_changed")
-        _attach_original_replan_settlement(current, registry_path=registry_path,
-            runtime_root=runtime_root, goal_id=identity.goal_id, agent_id=identity.agent_id,
-            turn_instance_id=identity.turn_instance_id, goal_ref=goal_ref,
-            receipt_bound_todo_id=identity.todo_id or None)
-        _attach_work_lane_settlement(current, registry_path=registry_path,
-            runtime_root=runtime_root, goal_id=identity.goal_id, agent_id=identity.agent_id,
-            turn_instance_id=identity.turn_instance_id, fallback_turn_instance_id=None,
-            goal_ref=goal_ref,
-            receipt_bound_todo_id=identity.todo_id or None,
-            receipt_bound_replan_obligation_id=identity.replan_obligation_id,
-            request_subject=identity.request_subject)
+        settlement.attach(current)
         current_contract = compose_turn_decision(
             current, scheduler_execution_context=scheduler_execution_context,
         )

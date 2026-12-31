@@ -14,8 +14,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # Suppress collection before imports and in inherited test subprocesses.
 # Telemetry transport tests explicitly opt in against disposable collectors.
 os.environ["LOOPX_USAGE_PING"] = "0"
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+# The checkout can already occur after a managed release in PYTHONPATH.
+sys.path[:] = [str(REPO_ROOT), *(entry for entry in sys.path if entry != str(REPO_ROOT))]
 
 import pytest  # noqa: E402
 from _pytest.junitxml import xml_key  # noqa: E402
@@ -130,6 +130,14 @@ def pytest_configure(config):
     config.stash[_TEMP_RETENTION] = config.getini(_TEMP_RETENTION_INI) if explicit_policy else "failed"
     config.stash[_CASE_SEQUENCE] = {}
     config.stash[_CLEANUP_FAILURES] = []
+
+
+@pytest.fixture(scope="session")
+def staged_core(tmp_path_factory):
+    """Read-only source shared by package boundary checks in this pytest run."""
+    from tests.test_core_distribution import _prepare_module
+
+    return _prepare_module().prepare_core_source(tmp_path_factory.mktemp("core") / "source")
 
 
 @pytest.fixture
@@ -296,6 +304,16 @@ def _isolated_worker_effect_runtime(tmp_path_factory, request):
         restart_effect_runtime(wait_for_exit=True)
 
 
+@pytest.fixture(scope="module")
+def shared_module_sqlite_runtime(tmp_path_factory, request):
+    """Share one disposable SQLite-enabled Effect runtime across a test module."""
+    from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+    prefix = f"sqlite-{Path(request.node.name).stem[:24]}"
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix) as runtime_tmp:
+        yield runtime_tmp
+
+
 @pytest.fixture
 def isolated_effect_runtime(tmp_path, monkeypatch):
     temporary = tmp_path / "temporary"
@@ -348,15 +366,18 @@ class _JUnitParentCases:
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_sessionfinish(self, exitstatus):
-        # Only adjust the writer before serialization. Never edit an existing
-        # report, failed session, missing parent or unrelated count mismatch.
-        if exitstatus != pytest.ExitCode.OK or not self.nested_passes or self.pending:
+        # A separate failure or setup interruption must not hide the shard's
+        # diagnostics. Only discount successful subtests with a passing parent.
+        if not self.nested_passes or self.pending:
+            return
+        if exitstatus not in (pytest.ExitCode.OK, pytest.ExitCode.TESTS_FAILED, pytest.ExitCode.INTERRUPTED):
             return
         stats = self.xml.stats
-        if stats["error"] or stats["failure"]:
+        problems = stats["error"] + stats["failure"]
+        if (exitstatus == pytest.ExitCode.OK) != (problems == 0):
             return
         if (stats["passed"] == self.parent_passes + self.nested_passes
-                and self.parent_passes + stats["skipped"] == len(self.xml.node_reporters_ordered)):
+                and self.parent_passes + stats["skipped"] + problems == len(self.xml.node_reporters_ordered)):
             stats["passed"] = self.parent_passes
 
 
@@ -495,9 +516,8 @@ def pytest_addoption(parser) -> None:
         "--loopx-smoke-timeout",
         "--smoke-timeout",
         type=float,
-        default=120.0,
         dest="loopx_smoke_timeout",
-        help="Per-check timeout in seconds for each subprocess smoke.",
+        help="Override the runner's per-check timeouts in seconds.",
     )
 
 

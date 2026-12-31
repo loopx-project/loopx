@@ -922,3 +922,121 @@ def test_turn_history_rechecks_retry_clock_and_isolates_filtered_reads(tmp_path,
     _write_run_index(root, goal, [waiting, peer, progress])
     assert read(start)["active_blocked_retry_runs"] == []
     assert batches[-1] == 3
+
+
+def test_overlapping_status_reads_share_only_verified_input(tmp_path, monkeypatch):
+    import threading
+    import weakref
+    from concurrent.futures import ThreadPoolExecutor
+    from loopx.control_plane.runtime import run_index_source as source
+
+    registry, root = _write_fixture(tmp_path)
+    goal = REGISTERED_GOAL_ID
+    path = root / "goals" / goal / "runs" / "index.jsonl"
+    _write_run_index(root, goal, [{"generated_at": "2026-09-17T00:00:00Z",
+                                  "agent_id": "alpha", "detail": {"items": ["first"]}}])
+    first_seen, release = threading.Event(), threading.Event()
+    loads = []
+    original = history_module.load_index_snapshot
+
+    def observe(index, **kwargs):
+        snapshot = original(index, **kwargs)
+        loads.append(weakref.ref(snapshot))
+        return snapshot
+
+    def read(hold=False):
+        def observer(*_):
+            if hold:
+                first_seen.set()
+                assert release.wait(30)
+
+        result = collect_status_history(
+            registry_path=registry, runtime_root=root, goal_id=goal, limit=1, agent_lane_id="alpha",
+            status_include_runtime_goals=False, index_observer=observer, _turn_source=source.TurnHistorySource(),
+        )
+        return result.status_history["goals"][0]["latest_runs"][0]["detail"]["items"]
+
+    monkeypatch.setattr(history_module, "load_index_snapshot", observe)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(read, True)
+        try:
+            assert first_seen.wait(10)
+            read().append("local edit")
+            assert read() == ["first"]
+            assert len(loads) == 1
+            # A matching stat alone never grants access to the previous bytes.
+            revision = source.run_index_source_revision(path)
+            with monkeypatch.context() as changed:
+                changed.setattr(source, "_run_index_revision", lambda _: revision)
+                path.write_bytes(path.read_bytes().replace(b"first", b"other"))
+                assert read() == ["other"]
+                path.write_bytes(b"\xff")
+                with pytest.raises(UnicodeDecodeError):
+                    read()
+            with monkeypatch.context() as denied:
+                def refuse(self, *args, **kwargs):
+                    if self == path:
+                        raise PermissionError()
+                    return original_open(self, *args, **kwargs)
+
+                original_open = Path.open
+                denied.setattr(Path, "open", refuse)
+                with pytest.raises(PermissionError):
+                    read()
+        finally:
+            release.set()
+        assert first.result() == ["first"]
+    assert loads[0]() is None
+
+
+def test_turn_history_redecodes_only_appends_after_complete_verified_rows(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from loopx.control_plane.runtime import run_index_source as source
+
+    registry, root = _write_fixture(tmp_path)
+    goal = REGISTERED_GOAL_ID
+    path = root / "goals" / goal / "runs" / "index.jsonl"
+    first = b'{"generated_at":"2026-01-01","agent_id":"a","note":"first"}\r\n'
+    overlay = b'{"generated_at":"2026-01-01","note":null}\n'
+    peer = b'{"generated_at":"2026-01-02","agent_id":"b"}\n'
+    turn = source.TurnHistorySource()
+    decoded = []
+
+    def observe(line):
+        decoded.append(line.encode())
+        return json.loads(line)
+
+    def read():
+        with monkeypatch.context() as patch:
+            patch.setattr(source, "json", SimpleNamespace(loads=observe, JSONDecodeError=json.JSONDecodeError))
+            decoded.clear()
+            collect_history(registry_path=registry, runtime_root=root, goal_id=goal, limit=1,
+                            index_observer=lambda *_: None, _turn_source=turn)
+        snapshot = turn.entry.snapshot
+        assert snapshot == history_module.load_index_snapshot(
+            path, include_artifact_status=False, observe_source_revision=True,
+        )
+        return snapshot
+
+    path.write_bytes(first)
+    original = read()
+    path.write_bytes(first + overlay + peer)
+    updated = read()
+    assert decoded == [overlay, peer]
+    assert original.records[0]["note"] == "first"
+    assert updated.records[0]["note"] is None
+    assert updated.raw_count == 3 and not updated.rows_preserved
+    # Growth can also replace old bytes or extend an unterminated record.
+    replaced = first.replace(b"first", b"other")
+    path.write_bytes(replaced + overlay + peer + b"\n")
+    read()
+    assert decoded == [replaced, overlay, peer]
+    path.write_bytes(first.rstrip())
+    read()
+    path.write_bytes(first.rstrip() + peer)
+    assert read().invalid_count == 1
+    path.write_bytes(first)
+    read()
+    path.write_bytes(first + b"\xff")
+    with pytest.raises(UnicodeDecodeError):
+        read()

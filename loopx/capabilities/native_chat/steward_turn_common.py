@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 
 from ...control_plane.effect_program import SettlementIdentity
 from ...control_plane.runtime.effect_client_errors import (
+    EffectRuntimeLockTimeout,
     EffectRuntimeResponseAmbiguous,
     EffectRuntimeTransientIOError,
 )
@@ -24,6 +25,7 @@ from ...control_plane.work_items.delivery_outcome import DeliveryOutcome
 
 if TYPE_CHECKING:
     from ...chat.runtime import ChatRuntimeAdapter
+    from .turn_release import SteeringWrites
     from .steward_monitor import StewardMonitor
     from .steward_monitor_turns import (
         StewardControllerProtocol as _MonitorControllerProtocol,
@@ -32,50 +34,6 @@ if TYPE_CHECKING:
 
 MONITOR_RECOVERY_RETRY_COOLDOWN_SECONDS = 300
 SAVED_REPORT_CANDIDATE_SUFFIX = ".saved-candidate"
-_WORKER_EXITED_ERROR = (
-    "The LoopX Chat execution worker exited before this turn finished. "
-    "Your conversation is saved; execution may have occurred. This turn was not retried automatically."
-)
-_POST_CONTEXT_WATCH_ERRORS = frozenset({
-    "steward monitor external signal source temporarily unavailable",
-    "the selected App identity could not be verified",
-    # Allow correlation of an old failed recovery carrier. Core still checks
-    # the original journal, lease and native receipts before any observation.
-    "the native steward operation was not committed: monitor_poll_admission_rejected: "
-    "monitor-poll requires monitor_quiet_skip, due monitor todo, external monitor observation, or exact blocked successor wait",
-    "the portfolio scope changed after observation",
-    "disk I/O error",
-    _WORKER_EXITED_ERROR,
-})
-_FILE_LOCK_TIMEOUT_ERROR_RE = re.compile(
-    r"^file lock acquisition timed out \((?:recorded holder pid [1-9]\d*|lock busy, current holder unknown)\)$"
-)
-_READONLY_STEWARD_ADMIT_TIMEOUT_ERROR_RE = re.compile(
-    r"^TypeScript Effect runtime (?:"
-    r"returned no verifiable response for collaboration\.steward\.managed_turn\.admit "
-    r"\(request budget \d+(?:\.\d+)?(?:e[+-]?\d+)?s\); the operation may have committed\. "
-    r"Read its exact durable receipt before any retry"
-    r"|did not connect for collaboration\.steward\.managed_turn\.admit within \d+(?:\.\d+)?(?:e[+-]?\d+)?s"
-    r")$"
-)
-
-
-def is_post_context_watch_error(
-    error_code: object,
-    message: object,
-    *,
-    lock_timeout_code: str = "lock_acquire_timeout",
-) -> bool:
-    """Return True when a failed watch carries a recoverable post-context error."""
-    if error_code in {"runtime_unavailable", lock_timeout_code}:
-        return True
-    if error_code != "runtime_error" or not isinstance(message, str):
-        return False
-    return (
-        message in _POST_CONTEXT_WATCH_ERRORS
-        or _FILE_LOCK_TIMEOUT_ERROR_RE.fullmatch(message) is not None
-        or _READONLY_STEWARD_ADMIT_TIMEOUT_ERROR_RE.fullmatch(message) is not None
-    )
 _USER_ACTION_DEDUPE_KEY = re.compile(r"^[a-z0-9][a-z0-9._:@/-]{0,119}$")
 _REPORT_VALIDATOR_PREFIX = (
     "from pathlib import Path; from loopx.capabilities.periodic_report.private_generation import validate_private_generation; "
@@ -144,7 +102,7 @@ class StewardStoreProtocol(Protocol):
 
     def messages(self, session_id: str, *, strict: bool = False) -> list[dict[str, object]]: ...
 
-    def queued_turns(self, session_id: str) -> list[dict[str, object]]: ...
+    def queued_turns(self, session_id: str, *, strict: bool = False) -> list[dict[str, object]]: ...
 
     def accept_managed_turn(
         self,
@@ -158,6 +116,7 @@ class StewardStoreProtocol(Protocol):
         loopx_request: dict[str, object] | None = None,
         automatic_continuation: bool | None = None,
         expected_updated_at: str | None = None,
+        resume_queued_turn_id: str | None = None,
     ) -> AcceptedTurnProtocol: ...
 
     def append_event(
@@ -233,6 +192,9 @@ class StewardControllerProtocol(Protocol):
     """Outer Chat controller surface consumed by StewardTurnHost."""
 
     @property
+    def steering_writes(self) -> SteeringWrites: ...
+
+    @property
     def registry_path(self) -> Path | None: ...
 
     @property
@@ -256,6 +218,8 @@ class StewardControllerProtocol(Protocol):
     @property
     def codex_home(self) -> Path: ...
 
+    def _session_adapter_lock(self, session_id: str) -> AbstractContextManager[object]: ...
+
     def _ensure_adapter_locked(
         self,
         session: dict[str, object],
@@ -272,8 +236,9 @@ class StewardControllerProtocol(Protocol):
         turn_id: str,
         message: str,
         attachments: list[dict[str, object]],
-        adapter: ChatRuntimeAdapter,
         loopx_execution: bool,
+        adapter: ChatRuntimeAdapter | None = None,
+        prepare_adapter: Callable[[], ChatRuntimeAdapter] | None = None,
     ) -> object: ...
 
     def _fail_queue_preparation(self, session_id: str, turn_id: str, error: Exception) -> None: ...
@@ -608,6 +573,21 @@ def committed_steward_result_matches_request(
             )
         return True
     return False
+
+
+def append_native_result(
+    store: StewardStoreProtocol, session_id: str, turn_id: str, result: Mapping[str, object],
+) -> None:
+    """Confirm a lost acknowledgement without submitting another result or rerunning the Turn."""
+    try:
+        store.append_event(session_id, turn_id, kind="native_loopx.result", payload=dict(result))
+    except (OSError, EffectRuntimeLockTimeout, EffectRuntimeResponseAmbiguous):
+        # Confirm event delivery only. A failed result must remain available for recovery.
+        # The store drains any pending batch using its original append IDs.
+        events = store.events_after(session_id, turn_id, None)
+        recorded = [row.get("payload") for row in events if row.get("kind") == "native_loopx.result"]
+        if recorded != [result]:
+            raise
 
 
 def has_committed_steward_result(

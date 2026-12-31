@@ -16,13 +16,14 @@ from ..control_plane.goals.first_party_host_admission import (
 )
 from ..control_plane.quota.error_codes import QuotaRunIndexConflict, stale_spend_preview
 from ..control_plane.quota.settlement import (
+    QuotaSettlementReadback,
     SettlementIdentity,
     SettlementStepKind,
     read_heartbeat_settlement,
 )
-from ..control_plane.quota.live_decision import read_live_quota_snapshot
 from ..control_plane.quota.settlement_workspace_causality import build_delivery_workspace_causality
 from ..control_plane.quota.spend_sources import quota_spend_source_for_execution_context
+from ..control_plane.scheduler import scheduler_hint
 from ..control_plane.turn_driver import inspect_loopx_turn_journal
 from ..control_plane.turn_driver.decision_capture import LocalChatHostRunner
 from ..control_plane.turn_driver.quiet_turn_store import build_cli_quiet_turn_option
@@ -426,31 +427,12 @@ def resolve_turn_execution_wiring(
         goal_admission=goal_admission,
     )
 
-    request_locator = payload.get("delegation_operation_locator")
-
-    def on_managed_start_admitted() -> None:
-        if settlement_identity.request_subject is not None:
-            from ..control_plane.collaboration.delegation_context import (
-                require_current_request_operation,
-            )
-            assert isinstance(request_locator, dict)
-            require_current_request_operation(
-                request_locator, settlement_identity,
-                registry_path=registry_path, runtime_root=runtime_root, workspace=project,
-            )
-        # A Host retry is new work: retain the recorded preparation so the
-        # shared launch/requalification owner can reject a replaced lease.
-        # Only a validated settlement effect may resolve and bind a
-        # recovery lease for an existing frozen result.
-        bind_heartbeat_settlement_receipt()
-
     managed_cadence = run_once_module.managed_cadence_start(
         runtime_root=runtime_root,
         goal_id=args.goal_id,
         agent_id=args.agent_id,
         automation_id=args.automation_id,
         manual_reason=args.manual_interval_bypass_reason,
-        on_admitted=on_managed_start_admitted,
         **(managed_start_requests(args, settlement_identity) if (
             getattr(args, "_agent_choice", None) or getattr(args, "_bound_selection", None)
             or uses_effect_bound_start_identity(
@@ -479,7 +461,27 @@ def resolve_turn_execution_wiring(
                 operation=dispatch_operation,
             ):
                 pass
-        return cast(dict[str, Any], managed_cadence.admit(identity))
+        request_locator = payload.get("delegation_operation_locator")
+        if settlement_identity.request_subject is not None:
+            from ..control_plane.collaboration.delegation_context import (
+                require_current_request_operation,
+            )
+            assert isinstance(request_locator, dict)
+            require_current_request_operation(
+                request_locator, settlement_identity,
+                registry_path=registry_path, runtime_root=runtime_root, workspace=project,
+            )
+
+        # Keep operation and lease checks outside the receipt lock. Only
+        # reserve cadence once this attempt can actually bind its receipt.
+        admission_result: dict[str, Any] = {}
+
+        def reserve() -> bool:
+            admission_result.update(managed_cadence.admit(identity))
+            return admission_result["admitted"] is True
+
+        bind_heartbeat_settlement_receipt(before_bind=reserve)
+        return admission_result
 
     quiet_turn_option: bool | dict[str, Any] = False
     if getattr(args, "quiet_turn", False):
@@ -697,6 +699,8 @@ def build_turn_settlement_callbacks(
     Callable[..., None],
 ]:
     """Build spend, scheduler, and heartbeat-receipt callbacks bound to turn_run_once seams."""
+    from ..control_plane.goals.turn_publication import publication_constraints
+
     # A later native Turn may already have settled when this one is repaired.
     # Bind the admission and debit to the original work even on an explicit retry.
     work = settlement_identity
@@ -704,7 +708,9 @@ def build_turn_settlement_callbacks(
     # A report can finish in a shared checkout even when the next task needs
     # a worktree. Bind the debit to the admitted task and its own evidence.
     todo = work.todo_id if (native_task or workspace.delivery_exempt) and not obligation else None
-    source = (quota_spend_source_for_execution_context(payload.get("scheduler_execution_context"))
+    scheduler_context = payload.get("scheduler_execution_context")
+    scheduler_context = scheduler_context if isinstance(scheduler_context, dict) else None
+    source = (quota_spend_source_for_execution_context(scheduler_context)
               if todo or obligation else None)
 
     def current_status() -> dict[str, object]:
@@ -717,25 +723,39 @@ def build_turn_settlement_callbacks(
             ),
         )
 
+    def original_settlement() -> QuotaSettlementReadback:
+        from .turn_settlement_probes import read_original_settlement
+
+        return read_original_settlement(
+            runtime_root=runtime_root, registry_path=registry_path, goal_ref=goal_ref, settlement_identity=work,
+        )
+
     def spend_once(effect_ref: str) -> dict[str, object]:
         require_effect_ref(effect_ref, SettlementStepKind.QUOTA_SPEND)
+        debit_source = source or "adapter"
+        # A CLI refresh can settle the original Turn before its adapter resumes.
+        # Replay that exact debit with the host source, preserving fresh adapter writes.
+        if not source and getattr(args, "resume_turn_key", None):
+            original = original_settlement()
+            host_source = quota_spend_source_for_execution_context(scheduler_context)
+            if (original.spend_run and original.spend_run.get("turn_instance_id") == work.turn_instance_id
+                    and original.spend_run.get("effect_ref") == effect_ref
+                    and (original.progress or {}).get("quota_spend_source") == host_source):
+                debit_source = host_source
         spent: dict[str, object] = run_once_module.spend_quota_slot(
             current_status(),
+            **publication_constraints(),
             goal_id=args.goal_id,
             slots=1,
             execute=True,
-            source=source or "adapter",
+            source=debit_source,
             agent_id=args.agent_id,
             workspace_path=workspace.delivery_path,
             todo_id=todo,
             replan_obligation_id=work.replan_obligation_id,
             turn_instance_id=work.turn_instance_id if source else None,
             available_capabilities=args.available_capabilities,
-            scheduler_execution_context=(
-                payload.get("scheduler_execution_context")
-                if isinstance(payload.get("scheduler_execution_context"), dict)
-                else None
-            ),
+            scheduler_execution_context=scheduler_context,
             operator_inbox_urgency_projector=operator_inbox_urgency_projector,
             effect_ref=effect_ref,
             registry_path=registry_path,
@@ -744,29 +764,20 @@ def build_turn_settlement_callbacks(
         return spent
 
     def spend(*, effect_ref: str) -> dict[str, object]:
+        retry = True
         try:
             spent = spend_once(effect_ref)
         except LockAcquireTimeoutError as timeout:
-            # The index/source lock is taken before the debit writer. A
-            # timeout alone says nothing about another writer or a lost reply.
-            if (not todo or not timeout.waited_for("quota_spend_commit")
-                    or effect_ref != work.effect_id + "#quota_spend"):
+            # A task and a no-Todo review both carry an exact debit identity.
+            # A lock miss proves neither absence nor ownership of the debit.
+            if (not (todo or work.replan_obligation_id) or not timeout.waited_for("quota_spend_commit")
+                    or effect_ref != work.effect_id + "#quota_spend"
+                    or not original_settlement().pending_spend_for(work)):
                 raise
-            from .turn_settlement_probes import read_original_settlement
-
-            original = read_original_settlement(
-                runtime_root=runtime_root, registry_path=registry_path, goal_ref=goal_ref, settlement_identity=work,
-            )
-            if not original.pending_spend_for(work):
-                raise
-            retry = True
         except QuotaRunIndexConflict as conflict:
             if conflict.settlement_identity is not None and conflict.settlement_identity != work:
                 raise
-            retry = True
         else:
-            # Quota can also reject the snapshot before entering the debit
-            # writer. Require its exact typed refusal for this original effect.
             retry = native_task and stale_spend_preview(spent, work.as_dict(), effect_ref)
         if retry:
             # One shared budget across refusal kinds. Rebuild status and
@@ -801,48 +812,14 @@ def build_turn_settlement_callbacks(
         return spent
 
     def scheduler(_spend_payload: dict[str, object]) -> dict[str, object]:
-        turn_scheduler_context = (
-            payload.get("scheduler_execution_context")
-            if isinstance(payload.get("scheduler_execution_context"), dict)
-            else None
-        )
-        decide = partial(
-            run_once_module.build_live_quota_should_run_decision,
-            goal_id=args.goal_id,
-            agent_id=args.agent_id,
-            available_capabilities=args.available_capabilities,
-            include_scheduler_detail=False,
-            codex_app_current_rrule=None,
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            route_source="loopx_turn_run_once",
-            scheduler_execution_context=turn_scheduler_context,
-            operator_inbox_urgency_projector=operator_inbox_urgency_projector,
-            bounded_research_frontier_projector=(
-                run_once_module.project_live_explore_composition_frontier
-            ),
-            goal_ref=goal_ref,
-        )
-        _, latest = read_live_quota_snapshot(current_status(), decide, current_status)
-        hint = (
-            latest.get("scheduler_hint")
-            if isinstance(latest.get("scheduler_hint"), dict)
-            else {}
-        )
-        phase = hint.get("execution_phase")
-        return (
-            dict(phase)
-            if isinstance(phase, dict)
-            else {
-                "disposition": "contract_error",
-                "completed": False,
-                "acknowledged": False,
-                "apply_needed": False,
-            }
-        )
+        # Only settle this Turn's scheduler obligation. The next wake owns
+        # a fresh Quota decision, including any change since the debit.
+        return scheduler_hint.turn_execution_phase(scheduler_context)
 
     def bind_heartbeat_settlement_receipt(
         *, host_dispatch_turn_key: str | None = None, progress_writeback_only: bool = False,
+        host_attempt_turn_key: str | None = None,
+        before_bind: Callable[[], bool] | None = None,
     ) -> None:
         replan_packet = execution_context["replan_action_packet"]
         capability_guard = (
@@ -867,7 +844,9 @@ def build_turn_settlement_callbacks(
             decision_at_admission=decision,
             agent_lane_at_admission=decision.get("agent_lane_next_action") if decision is not None else None,
             host_dispatch_turn_key=host_dispatch_turn_key,
+            host_attempt_turn_key=host_attempt_turn_key,
             progress_writeback_only=progress_writeback_only,
+            before_bind=before_bind,
         )
 
     return spend, scheduler, bind_heartbeat_settlement_receipt

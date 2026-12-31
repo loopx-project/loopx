@@ -5,7 +5,7 @@ import type {JsonObject} from "../effect_program.ts";
 import {atomicWriteJson, withFileMutationLock} from "../effect_runtime_io.ts";
 import {EffectRuntimeConflictError, EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {requireBoolean, requireJsonObject, requireNonEmptyString, requireInteger, requireStringLiteral} from "../runtime_decode.ts";
-import {schedulerStatePath} from "../scheduler/state_store.ts";
+import {schedulerRruleIntervalMinutes, schedulerStatePath} from "../scheduler/state_store.ts";
 
 const LEGACY_SCHEMA = "automation_cadence_store_v1";
 const SCHEMA = "automation_cadence_store_v2";
@@ -217,6 +217,11 @@ export async function admitAutomationStart(p: JsonObject): Promise<JsonObject> {
     if (current.enabled !== true) return {...current, admitted: true, reserved: false};
     const activeScopes = new Set(store.rules.filter(rule => rule.min_interval_minutes > 0 && applicable(rule, s))
       .map(rule => rule.automation_id));
+    let scopes: Scope[] = [{agent_id: s.agent_id, automation_id: null}];
+    if (s.automation_id && activeScopes.has(s.automation_id)) scopes.push(s);
+    const resume = (view: JsonObject) => ({...view, admitted: true, reserved: true, resumed: true,
+      reason: "resumed_unstarted_reservation"});
+    let remaining: JsonObject | undefined;
     const prior = store.starts.filter(start => start.agent_id === s.agent_id &&
       activeScopes.has(start.automation_id));
     const held = prior.find(start => start.request_id === request);
@@ -225,21 +230,26 @@ export async function admitAutomationStart(p: JsonObject): Promise<JsonObject> {
     }
     if (held !== undefined) {
       // Same identity, no durable host attempt: keep the original interval anchor.
-      return {...current, admitted: true, reserved: true, resumed: true,
-        reason: "resumed_unstarted_reservation"};
+      // A sibling may have replaced the shared slot while the named
+      // reservation survived. Only exempt slots still held by this request.
+      scopes = scopes.filter(item => activeScopes.has(item.automation_id) &&
+        !prior.some(start => start.automation_id === item.automation_id && start.request_id === request));
+      if (!scopes.length) return resume(current);
+      remaining = projection({...store, starts: prior.filter(start => start.request_id !== request)}, s, now);
     }
-    if (manual === null && current.eligible_now !== true) {
-      return {...current, admitted: false, reserved: false, reason: "minimum_interval_wait"};
+    const eligibility = remaining ?? current;
+    if (manual === null && eligibility.eligible_now !== true) {
+      return {...eligibility, admitted: false, reserved: false, reason: "minimum_interval_wait"};
     }
-    const scopes: Scope[] = [{agent_id: s.agent_id, automation_id: null}];
-    if (s.automation_id && activeScopes.has(s.automation_id)) scopes.push(s);
     for (const item of scopes) {
       store.starts = store.starts.filter(start => key(start) !== key(item));
       store.starts.push({...item, started_at_ms: now, trigger_at_ms: trigger, request_id: request,
         manual_reason: manual, state: "reserved"});
     }
     await atomicWriteJson(path, store);
-    return {...projection(store, s, now), admitted: true, reserved: true,
+    const result = projection(store, s, now);
+    if (remaining) return resume(result);
+    return {...result, admitted: true, reserved: true,
       reason: manual === null ? "admitted" : "explicit_manual_interval_bypass"};
   });
 }
@@ -306,13 +316,38 @@ export function projectCadenceSchedule(p: JsonObject): JsonObject {
 }
 
 /** Local owner CLI boundary. Same-UID filesystem access is not an authentication sandbox. */
+// Explicit App activation only. Registration never admits work or overrides a pause.
+function checkCodexHeartbeat(store: Store, s: Scope, request: JsonObject): JsonObject {
+  const facts = requireJsonObject(request.codex_thread, "codex_thread");
+  const hold = (reason: string) => ({action: "hold", ready: false, reason});
+  if (!s.agent_id || s.automation_id || facts.observed !== true) return hold("unverified_thread_or_store");
+  if (facts.heartbeat === null) {
+    const floor = Number(projection(store, s).min_interval_minutes);
+    return {action: "create", ready: false, interval_minutes: Math.max(3, floor)};
+  }
+  const row = requireJsonObject(facts.heartbeat, "heartbeat");
+  if (row.status !== "ACTIVE") return hold("inactive_automation");
+  if (row.codex_app !== true || row.goal_id !== store.goal_id ||
+      row.agent_id !== s.agent_id || row.registry !== facts.registry ||
+      (row.runtime_root != null && row.runtime_root !== request.runtime_root) ||
+      typeof row.rrule !== "string" || !row.rrule.trim()) return hold("unverified_binding");
+  const id = text(row.id, "automation_id");
+  const floor = Number(projection(store, {...s, automation_id: id}).min_interval_minutes);
+  if (floor > 0 && (schedulerRruleIntervalMinutes(row.rrule) ?? 0) < floor) return hold("minimum_interval_unconfirmed");
+  return {action: "preserve", ready: true, automation_id: id, rrule: row.rrule};
+}
+
 export async function manageAutomationCadence(p: JsonObject): Promise<JsonObject> {
   const operation = requireStringLiteral(p.operation, ["read", "configure"] as const, "operation");
   const goal = text(p.goal_id, "goal_id"), s = scope(p);
   const path = cadenceStorePath(requireNonEmptyString(p.runtime_root, "runtime_root"), goal);
   const act = async (): Promise<JsonObject> => {
     const store = await load(path, goal);
-    if (operation === "read") return projection(store, s);
+    if (operation === "read") {
+      const result = projection(store, s);
+      if (p.codex_thread !== undefined) result.codex_heartbeat = checkCodexHeartbeat(store, s, p);
+      return result;
+    }
     if (operation === "configure") {
       if (integer(p.expected_revision, "expected_revision") !== store.revision)
         conflict("configuration revision conflict; read current policy before changing it");

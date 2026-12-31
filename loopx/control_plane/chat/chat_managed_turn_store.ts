@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from "node:crypto";
-import { join } from "node:path";
 import type { JsonObject } from "../effect_program.ts";
 import type { SourceNumbers } from "../runtime_decode.ts";
 import {
@@ -33,20 +32,18 @@ import {
   dirOpaqueId,
   eventPath,
   isRecord,
-  listDirSafe,
   loadSessionFromPath,
   loadSessionParsed,
   loadTurnFromPath,
   messagesPath,
   opaqueId,
   parseHeldLocks,
-  readChatJsonParsed,
   readJsonlParsed,
   readStrictTurnState,
-  sessionDir,
+  scanChatTurns,
   sessionPath,
-  throwChatAcceptanceReadError,
   throwChatKeyError,
+  throwChatOsError,
   throwChatRuntimeError,
   throwChatTurnPreconditionFailedError,
   throwChatTurnReplayConflictError,
@@ -174,13 +171,8 @@ export async function preparedManagedTurnRequest(params: JsonObject): Promise<Js
   return await withChatLocks(paths, [sPath], async () => {
     const session = await loadSessionFromPath(sPath, paths);
     const activeId = session?.active_turn_id ?? null;
-    const turnsDir = join(sessionDir(paths, sessionId), "turns");
-    await assertContainedNonSymlink(paths, turnsDir);
-    const names = await listDirSafe(turnsDir);
     const prepared: { value: JsonObject; numbers: SourceNumbers }[] = [];
-    for (const name of names) {
-      if (!name.endsWith(".json") || name.endsWith(".events.json")) continue;
-      const parsed = await readChatJsonParsed(join(turnsDir, name), paths);
+    for await (const parsed of scanChatTurns(paths, sessionId, "discovery")) {
       const payload = parsed.value;
       if (payload.schema_version !== CHAT_TURN_SCHEMA_VERSION) continue;
       const hasPrepared =
@@ -460,9 +452,6 @@ export async function acceptManagedTurn(params: JsonObject): Promise<JsonObject>
   const heldLocks = parseHeldLocks(params.held_locks);
 
   return await withChatLocks(paths, [paths.runtimeActivationPath, sPath], async () => {
-    const turnsDir = join(sessionDir(paths, sessionId), "turns");
-    await assertContainedNonSymlink(paths, turnsDir);
-    const names = await listDirSafe(turnsDir);
     const hintTurnId =
       typeof params.hint_turn_id === "string" && params.hint_turn_id
         ? params.hint_turn_id
@@ -493,41 +482,20 @@ export async function acceptManagedTurn(params: JsonObject): Promise<JsonObject>
       }
     }
     if (existing === null) {
-      for (const name of names) {
-      if (!name.endsWith(".json") || name.endsWith(".events.json")) continue;
-      const stem = name.slice(0, -".json".length);
-      const tFile = join(turnsDir, name);
-      let parsed;
-      try {
-        parsed = await readStrictTurnState(tFile, sessionId, stem, paths);
-      } catch {
-        throwChatAcceptanceReadError(
-          "Existing Chat Turn state could not be verified; retry the same client_turn_id.",
-        );
-      }
-      const turn = parsed.value;
-      if (existing === null && turn.client_turn_id === clientId) {
-        if (
-          turn.schema_version !== CHAT_TURN_SCHEMA_VERSION ||
-          turn.session_id !== sessionId ||
-          turn.turn_id !== stem ||
-          turn.client_turn_id !== clientId
-        ) {
-          throwChatAcceptanceReadError(
-            "Matched Chat Turn is unavailable; retry the same client_turn_id.",
-          );
+      for await (const parsed of scanChatTurns(paths, sessionId, "acceptance", clientId)) {
+        const turn = parsed.value;
+        if (existing === null && turn.client_turn_id === clientId) {
+          existing = turn;
+          existingNumbers = parsed.numbers;
+          if (
+            typeof turn.status === "string" &&
+            TERMINAL_TURN_STATES.has(turn.status) &&
+            !Object.hasOwn(turn, "_acceptance")
+          ) {
+            turns.push(turn);
+            break;
+          }
         }
-        existing = turn;
-        existingNumbers = parsed.numbers;
-        if (
-          typeof turn.status === "string" &&
-          TERMINAL_TURN_STATES.has(turn.status) &&
-          !Object.hasOwn(turn, "_acceptance")
-        ) {
-          turns.push(turn);
-          break;
-        }
-      }
         turns.push(turn);
       }
     }
@@ -574,6 +542,10 @@ export async function acceptManagedTurn(params: JsonObject): Promise<JsonObject>
         session_mode: session.session_mode ?? null,
         adapter_kind: session.adapter_kind ?? null,
         managed_member: Boolean(session.managed_agent_id),
+        background_watch: isRecord(session.steward_background_context)
+          && session.steward_background_context.kind === "bound_steward"
+          && loopxRequest?.operation === "native_turn" && loopxRequest.work_kind === "monitor"
+          && loopxRequest.validation_command === null,
         last_error_code: session.last_error_code ?? null,
         continue_goal: session.continue_goal ?? null,
         queued_count: turns.filter((t) => t.status === "queued").length,
@@ -686,6 +658,11 @@ export async function acceptManagedTurn(params: JsonObject): Promise<JsonObject>
         delta_count: 0,
         sse_reconnect_count: 0,
         ...(loopxExecution ? { loopx_execution: true, loopx_request: loopxRequest } : {}),
+        // Bind automatic recovery to the thread observed under the Session lock.
+        // This private observation is not part of the idempotent request.
+        ...(loopxExecution && origin === "native_loopx" && automaticContinuation === true && session?.upstream_thread_id
+          ? { _managed_source_thread_id: session.upstream_thread_id }
+          : {}),
         ...(loopxExecution && managedWakeId ? { _managed_wake_id: managedWakeId } : {}),
         ...(loopxExecution && automaticContinuation !== null
           ? { _automatic_continuation: automaticContinuation }
@@ -787,7 +764,12 @@ export async function acceptManagedTurn(params: JsonObject): Promise<JsonObject>
       ...out,
       source_number_tokens: collectOutputNumberTokens(out, turnNumbers),
     };
-  }, { heldLocks });
+  }, { heldLocks }).catch((error: unknown) => {
+    if (error instanceof Error && "syscall" in error && typeof error.syscall === "string") {
+      throwChatOsError("Chat turn acceptance storage unavailable");
+    }
+    throw error;
+  });
 }
 
 export async function claimNextQueuedTurn(params: JsonObject): Promise<JsonObject> {

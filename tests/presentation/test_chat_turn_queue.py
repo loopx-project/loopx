@@ -17,8 +17,6 @@ def queue_input_body(action="edit", revision=0, operation="input-1", message="Co
 @pytest.mark.parametrize("delivery", [None, "queue"])
 @pytest.mark.parametrize("warm", [False, True])
 def test_http_replay_read_failure_preserves_one_dispatch(ordinary, monkeypatch, delivery, warm):  # noqa: F811
-    import errno
-    from loopx.chat import ingress_discovery
     from loopx.chat.store import ChatSessionStore
 
     store, runtime, contexts, request, capture, *_ = ordinary
@@ -43,23 +41,29 @@ def test_http_replay_read_failure_preserves_one_dispatch(ordinary, monkeypatch, 
             store.__dict__.pop("_terminal_turn_discovery", None)
         store._forget_client_turn_hint(sid, body["client_turn_id"])
         path, messages = store._turn_path(sid, first["turn_id"]), store.messages(sid)
-        original_read, count = ingress_discovery.read_strict_turn_state, 0
-        # Hit the replay readback for a warm managed request; otherwise
-        # hit the first strict verification of the existing Turn.
-        fail_at = 2 if warm and delivery is None else 1
+        original_bytes = path.read_bytes()
+        original_accept = store.accept_managed_turn
+        original_create_queued = store.create_queued_turn
+        count = 0
 
-        def fail_once(candidate, *, session_id):
-            nonlocal count
-            if candidate == path:
+        def fail_readback_once(original_fn):
+            def wrapped(*args, **kwargs):
+                nonlocal count
                 count += 1
-                if count == fail_at:
-                    raise OSError(errno.EIO, "synthetic transient read failure")
-            return original_read(candidate, session_id=session_id)
+                if count == 1:
+                    path.write_bytes(b"{")
+                    try:
+                        return original_fn(*args, **kwargs)
+                    finally:
+                        path.write_bytes(original_bytes)
+                return original_fn(*args, **kwargs)
+            return wrapped
 
         with monkeypatch.context() as patch:
-            patch.setattr(ingress_discovery, "read_strict_turn_state", fail_once)
+            patch.setattr(store, "accept_managed_turn", fail_readback_once(original_accept))
+            patch.setattr(store, "create_queued_turn", fail_readback_once(original_create_queued))
             code, response = request(endpoint, body)
-            assert count == fail_at
+            assert count == 1
             assert code == 503, response
             assert response["error_code"] == "chat_turn_acceptance_unavailable"
             assert response["turn_replay_safe"] is True
@@ -114,22 +118,20 @@ def test_edit_cancel_and_admission_retries_keep_exact_input_history_and_active_t
 
 
 def test_partial_edit_is_reserved_and_recovers_the_same_operation_after_reopening(ordinary, monkeypatch):  # noqa: F811
-    import loopx.chat.store as store_io
+    import os
     from loopx.chat.store import ChatSessionStore
     store, runtime, contexts, request, capture, *_ = ordinary
     sid, active, queued, _ = held_queue(ordinary)
     path = f"/api/chat/sessions/{sid}/queue/{queued}/input"
     body = queue_input_body()
-    write = store_io._atomic_write_json
-
-    def fail_commit(path, value, **kwargs):
-        if value.get("_queue_operations") and not value.get("_queue_mutation"):
-            raise OSError("lost commit")
-        return write(path, value, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(store_io, "_atomic_write_json", fail_commit)
+    events_path = store._event_path(sid, queued)
+    hardlink = events_path.with_name(f"{events_path.name}.hardlink")
+    os.link(events_path, hardlink)
+    try:
         assert request(path, body)[0] == 503
+    finally:
+        if hardlink.exists():
+            hardlink.unlink()
     reopened = ChatSessionStore(store.root.parent)
     assert reopened.queued_turns(sid) == []
     assert reopened.queued_turns(sid, include_reserved=True)[0]["_queue_mutation"]["operation_id"] == "input-1"
@@ -150,7 +152,7 @@ def test_partial_edit_is_reserved_and_recovers_the_same_operation_after_reopenin
 def test_input_change_and_queue_claim_have_both_serial_orders(ordinary, monkeypatch, action):  # noqa: F811
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
-    import loopx.chat.store as store_io
+    from loopx.chat import ingress_queue as iq_mod
     store, runtime, contexts, request, capture, *_ = ordinary
     monkeypatch.setattr(runtime, "resume_session_queue", lambda **_: None)
     sid, active, queued, _ = held_queue(ordinary)
@@ -159,16 +161,18 @@ def test_input_change_and_queue_claim_have_both_serial_orders(ordinary, monkeypa
     runtime.interrupt_turn(session_id=sid, turn_id=active)
     runtime.wait_for_turn(session_id=sid, turn_id=active, timeout_sec=10)
     entered, proceed = Event(), Event()
-    write = store_io._atomic_write_json
+    real_transact = iq_mod.chat_store_transact
 
-    def pause(path, value, **kwargs):
-        if value.get("_queue_mutation"):
-            entered.set()
-            assert proceed.wait(5)
-        return write(path, value, **kwargs)
+    def pause(runtime_root, op, params=None, **kwargs):
+        if op == "queue.mutate":
+            with store._locked_session_path(sid, "pause_queue_mutate") as session_path:
+                entered.set()
+                assert proceed.wait(5)
+                return real_transact(runtime_root, op, params, **kwargs, held_lock_paths=(session_path,))
+        return real_transact(runtime_root, op, params, **kwargs)
 
     with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as pool:
-        patch.setattr(store_io, "_atomic_write_json", pause)
+        patch.setattr(iq_mod, "chat_store_transact", pause)
         changing = pool.submit(request, f"/api/chat/sessions/{sid}/queue/{queued}/input", queue_input_body(action))
         assert entered.wait(5)
         claiming = pool.submit(store.claim_next_queued_turn, sid, host_claim_id="test-host")
@@ -816,32 +820,12 @@ def test_managed_owner_instruction_queue_allows_edit_cancel_and_steer_while_non_
         })
         assert code == 409 and err["error_code"] == "queue_steering_source_unavailable", (label, code, err)
 
-    # Matching managed_runtime owner_instruction steers cleanly into the active turn.
-    code, steered = request(f"/api/chat/sessions/{sid}/queue/{turn_steer['turn_id']}/steer", {
-        "target_turn_id": active, "client_ingress_id": "owner-steer-op",
-    })
-    assert code == 200 and steered["status"] == "delivered"
-    assert store.load_turn(sid, turn_steer["turn_id"])["status"] == "completed"
-
-    # Already-delivered steering replays idempotently even after session binding drifts,
-    # while session binding drifts (loopx_tools, loopx_mode, upstream_mode, missing identities)
-    # fail closed in canonical TS plan_queued_chat_steering.
+    # Compare drift with a dispatchable instruction while the target is still live.
     from loopx.control_plane import chat_turn_acceptance as cta_mod
-    saved_session = store.load_session(sid)
-    _atomic_write_json(
-        store._session_path(sid),
-        {**saved_session, "managed_permission_mode": "unrestricted_explicit"},
-        preserve_mode=True,
-    )
-    code, replayed_steer = request(f"/api/chat/sessions/{sid}/queue/{turn_steer['turn_id']}/steer", {
-        "target_turn_id": active, "client_ingress_id": "owner-steer-op",
-    })
-    assert code == 200 and replayed_steer["status"] == "delivered"
-    _atomic_write_json(store._session_path(sid), saved_session, preserve_mode=True)
-
-    active_turn_obj = store.load_turn(sid, active)
-    base_turn = store.load_turn(sid, turn_edit["turn_id"])
+    live_session = store.load_session(sid)
+    live_turn = store.load_turn(sid, active)
     for label, session_patch in (
+        ("original", {}),
         ("loopx_tools", {"loopx_tools": True}),
         ("loopx_mode", {"loopx_mode": {"enabled": True}}),
         ("upstream_mode", {"upstream_mode": "goal"}),
@@ -850,16 +834,47 @@ def test_managed_owner_instruction_queue_allows_edit_cancel_and_steer_while_non_
         ("missing_managed_agent", {"managed_agent_id": None}),
     ):
         plan = cta_mod.plan_queued_chat_steering(
-            {**saved_session, **session_patch},
-            base_turn,
-            active_turn_obj,
+            {**live_session, **session_patch},
+            edited_turn,
+            live_turn,
             None,
             ingress_id=f"ing-{label}",
             operation_id=f"op-{label}",
             target=active,
             phase="prepare",
         )
-        assert plan == {"action": "reject", "error_code": "queue_steering_source_unavailable"}, label
+        if session_patch:
+            assert plan == {"action": "reject", "error_code": "queue_steering_source_unavailable"}, label
+        else:
+            assert plan["action"] == "dispatch"
+
+    path = f"/api/chat/sessions/{sid}/queue/{turn_steer['turn_id']}/steer"
+    attempt = {"target_turn_id": active, "client_ingress_id": "owner-steer-op"}
+    code, steered = request(path, attempt)
+    assert code == 200 and steered["status"] == "delivered"
+    assert store.load_turn(sid, turn_steer["turn_id"])["status"] == "completed"
+
+    # Exercise replay only after release. Permission drift is fixture-only,
+    # so patch just that field under the same fence as other session writers.
+    assert runtime.wait_for_turn(session_id=sid, turn_id=active, timeout_sec=10)["status"] == "completed"
+    with store._locked_session_path(sid, "test_permission_drift") as session_path:
+        released = store.load_session(sid)
+        assert released.get("active_turn_id") is None
+        _atomic_write_json(session_path, {**released, "managed_permission_mode": "unrestricted_explicit"},
+                           preserve_mode=True)
+    assert request(path, attempt) == (code, steered)
+
+    # A close committed during the replay window must survive permission restoration.
+    store.update_session(sid, status="closed")
+    with store._locked_session_path(sid, "test_permission_restore") as session_path:
+        current = store.load_session(sid)
+        assert current["status"] == "closed"
+        assert current["managed_permission_mode"] == "unrestricted_explicit"
+        _atomic_write_json(session_path, {**current, "managed_permission_mode": released["managed_permission_mode"]},
+                           preserve_mode=True)
+    restored = store.load_session(sid)
+    assert restored["status"] == "closed" and restored["managed_permission_mode"] == released["managed_permission_mode"]
+    assert sum(json.loads(line)["method"] == "turn/steer" for line in capture.read_text().splitlines()) == 1
 
     # Strict Python facade decode rejects empty, duplicate, non-list, non-string, and non-subset outputs.
     from loopx.chat import ingress_queue as iq_mod
@@ -891,17 +906,11 @@ def test_managed_owner_instruction_queue_allows_edit_cancel_and_steer_while_non_
                 cta_mod.select_queued_chat_turns((), None)
 
     # Closed session reports input_mutation_allowed: False from the TS queue selector.
-    orig_status = store.load_session(sid)["status"]
-    store.update_session(sid, status="closed")
     code, closed_queue = request(f"/api/chat/sessions/{sid}/queue")
     assert code == 200
     assert closed_queue["turns"] and all(row["input_mutation_allowed"] is False for row in closed_queue["turns"])
-    store.update_session(sid, status=orig_status)
+    store.update_session(sid, status=released["status"])
 
-    # Release the active turn and verify the edited owner_instruction is claimed with new text,
-    # while the cancelled and steered owner_instructions are never claimed.
-    runtime.interrupt_turn(session_id=sid, turn_id=active)
-    runtime.wait_for_turn(session_id=sid, turn_id=active, timeout_sec=10)
     claimed_turns = []
     while (next_turn := store.claim_next_queued_turn(sid, host_claim_id="test-owner-claim")) is not None:
         claimed_turns.append((next_turn["turn_id"], next_turn["message"]))
@@ -983,15 +992,17 @@ def test_queue_steering_reservation_fences_concurrent_automatic_claim(ordinary, 
         return native(**kwargs)
 
     monkeypatch.setattr(runtime, "steer_active_turn", pause)
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=3) as pool:
         steering = pool.submit(request, f"/api/chat/sessions/{sid}/queue/{queued}/steer",
             {"target_turn_id": active, "client_ingress_id": "concurrent"})
         assert entered.wait(5)
         consumer = pool.submit(store.claim_next_queued_turn, sid)
-        assert not consumer.done()
+        release = pool.submit(store.release_active_turn, sid, "stale-turn")
+        assert not consumer.done() and not release.done()
         proceed.set()
         assert steering.result(timeout=10)[0] == 200
         assert consumer.result(timeout=10) is None
+        assert release.result(timeout=10) is False
     runtime.wait_for_turn(session_id=sid, turn_id=active, timeout_sec=10)
     assert store.load_turn(sid, queued)["status"] == "completed"
     starts = [json.loads(line) for line in capture.read_text().splitlines() if json.loads(line)["method"] == "turn/start"]

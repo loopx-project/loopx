@@ -20,7 +20,7 @@ import {acceptanceCompletionRequirements, acceptanceWorkGuard, goalAcceptanceTod
   normalizeGoalAcceptanceDocument, projectGoalAcceptance, readGoalAcceptance, validateAcceptanceCompletion} from "../../loopx/control_plane/goals/acceptance_contract.ts";
 import {commitGoalAcceptanceVerification, commitLocalGoalAcceptance, commitLocalGoalAcceptanceLifecycleTransition,
   commitLocalGoalAcceptanceVerification, configureGoalAcceptance, inspectGoalAcceptance, inspectLocalGoalAcceptance,
-  transitionGoalAcceptanceLifecycle} from "../../loopx/control_plane/goals/acceptance_authority.ts";
+  mutateGoalAcceptanceTree, transitionGoalAcceptanceLifecycle} from "../../loopx/control_plane/goals/acceptance_authority.ts";
 import {decodeCompletionValidationRevision, planCompletionValidationRevision}
   from "../../loopx/control_plane/todos/completion_validation_revision.ts";
 
@@ -213,6 +213,79 @@ async function fixture(t: TestContext, provider: typeof providers[number]): Prom
 
 for (const provider of providers) {
   const options = {skip: provider === "sqlite" && !sqliteQualified};
+  test(`${provider}: run commit pins a cold plan even when materialization preserves its revision`, options, async t => {
+    const store = await fixture(t, provider);
+    await seed(store);
+    const base = await head(store);
+    const request = {goal_id: goal, goal_ref: goalB, actor_agent_id: null, source_objective: "Check result"};
+    const preview = await mutateGoalAcceptanceTree(store, {...request, tree_operation: "bootstrap",
+      operation_id: randomUUID(), expected_provider_revision: base.provider_revision, dry_run: true, document: {}});
+    assert.equal(preview.status, "planned");
+    assert.deepEqual(await head(store), base);
+    const tree = (preview.goal_acceptance_contract as JsonObject).acceptance_tree as JsonObject;
+    const document = {auto_bootstrap: true, expected_goal_instance_id: goalB.goal_instance_id,
+      expected_tree_digest: tree.digest, expected_tree_revision: tree.revision};
+    await update(store, "todo_second", {text: "Unrelated work"});
+    const first = {...request, document, tree_operation: "run_commit", operation_id: randomUUID(),
+      expected_provider_revision: (await head(store)).provider_revision};
+    assert.equal((await mutateGoalAcceptanceTree(store, first)).status, "applied");
+    const published = await head(store);
+    const current = published.head.goal_acceptance_tree as JsonObject;
+    assert.equal(current.digest, tree.digest);
+    assert.equal(current.revision, tree.revision);
+    // A new request cannot reuse a cold plan. Exact replay still owns its receipt.
+    const stale = {...first, operation_id: randomUUID(), expected_provider_revision: published.provider_revision};
+    assert.equal((await mutateGoalAcceptanceTree(store, stale)).reason_code, "acceptance_tree_digest_mismatch");
+    assert.equal((await store.readReceipt(stale.operation_id)).status, "missing");
+    assert.equal((await mutateGoalAcceptanceTree(store, first)).status, "replayed");
+    assert.deepEqual(await head(store), published);
+    const warm = {...stale, operation_id: randomUUID(), document: {...document, auto_bootstrap: false}};
+    assert.equal((await mutateGoalAcceptanceTree(store, warm)).status, "applied");
+  });
+
+  test(`${provider}: run commit pins the evaluated tree across provider refresh and replay`, options, async t => {
+    const store = await fixture(t, provider);
+    await seed(store);
+    const request = async (tree_operation: string, document: JsonObject) => ({
+      goal_id: goal, goal_ref: goalB, operation_id: randomUUID(), actor_agent_id: null, tree_operation, document,
+      expected_provider_revision: (await head(store)).provider_revision,
+    });
+    const bootstrap = await request("bootstrap", {
+      objective: "Check result", gates: [{id: "gate.check", title: "Check result"}],
+    });
+    assert.equal((await mutateGoalAcceptanceTree(store, bootstrap)).status, "applied");
+    const initial = (await head(store)).head.goal_acceptance_tree as JsonObject;
+    const gate = {gate_id: "gate.check", candidate_ref: "same"};
+    const plan = {auto_bootstrap: false, expected_goal_instance_id: goalB.goal_instance_id,
+      expected_tree_digest: initial.digest, expected_tree_revision: initial.revision,
+      candidate_ref: "same", gate_results: [{...gate, passed: true}]};
+    const run = (doc: JsonObject) => request("run_commit", doc);
+    async function reject(doc: JsonObject) {
+      const before = await head(store);
+      const req = await run(doc);
+      const result = await mutateGoalAcceptanceTree(store, req);
+      assert.equal(result.reason_code, "acceptance_tree_digest_mismatch");
+      assert.deepEqual(await head(store), before);
+      assert.equal((await store.readReceipt(req.operation_id)).status, "missing");
+    }
+    await reject({...plan, expected_goal_instance_id: goalA.goal_instance_id});
+    await reject({...plan, expected_goal_instance_id: null});
+    await reject({...plan, auto_bootstrap: true});
+    await reject({...plan, expected_tree_digest: null});
+    await reject({...plan, expected_tree_revision: null});
+    const peer = await request("evaluate", {gate_results: [{...gate, passed: false, counterexample_ref: "failure"}]});
+    assert.equal((await mutateGoalAcceptanceTree(store, peer)).status, "applied");
+    const updated = (await head(store)).head.goal_acceptance_tree as JsonObject;
+    assert.equal(updated.digest, initial.digest);
+    assert.notEqual(updated.revision, initial.revision);
+    await reject(plan);
+    const fresh = await run({...plan, expected_tree_revision: updated.revision});
+    assert.equal((await mutateGoalAcceptanceTree(store, fresh)).status, "applied");
+    const after = await head(store);
+    assert.equal((await mutateGoalAcceptanceTree(store, fresh)).status, "replayed");
+    assert.deepEqual(await head(store), after);
+  });
+
   test(`${provider}: a scoped reviewed plan survives unrelated progress with exact native replay`, options, async t => {
     const store = await fixture(t, provider); await seed(store);
     const doc = {...document(), scope: {kind: "selected_work", todo_ids: ["todo_first"]},

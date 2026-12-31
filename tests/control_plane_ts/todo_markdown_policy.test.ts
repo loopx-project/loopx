@@ -3,7 +3,6 @@ import test from "node:test";
 
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 import {EffectRuntimeRequestError} from "../../loopx/control_plane/effect_runtime_errors.ts";
-import {createEffectRuntimeHandlers} from "../../loopx/control_plane/effect_runtime_handlers.ts";
 import {
   TODO_MARKDOWN_RENDER_REQUEST_SCHEMA,
   TODO_MARKDOWN_RENDER_RESULT_SCHEMA,
@@ -119,7 +118,7 @@ test("renderTodoMarkdown renders error recovery, conflict diagnostics, settlemen
         requires_flags: ["--agent-id"],
         remove_flags: [],
         cli_args: ["todo", "claim"],
-        claim: {command: "loopx todo claim", requires_flags: ["--agent-id"]},
+        claim: {command: "loopx todo claim", cli_args: ["todo", "claim", "--todo-id", "todo_001"], requires_flags: ["--agent-id"]},
         retry: {command: "loopx todo complete", cli_args: ["todo", "complete"]},
       },
       settlement_plan: {
@@ -149,7 +148,6 @@ test("renderTodoMarkdown renders error recovery, conflict diagnostics, settlemen
     },
     {
       renderedRecoveryCommand: "loopx receipt read --id r1",
-      resolvedLeaseCommands: {claim: "loopx todo claim --todo-id todo_001"},
     },
   );
   assert.match(rendered, /- required_capabilities: `\['repo_write'\]`/u);
@@ -164,15 +162,26 @@ test("renderTodoMarkdown renders error recovery, conflict diagnostics, settlemen
   assert.match(rendered, /- summary: 1 test failed/u);
 });
 
-test("todo.markdown.render handler dispatches cleanly and fails closed on invalid requests", async () => {
-  const handlers = createEffectRuntimeHandlers({
-    fingerprint: "synthetic",
-    requestShutdown() {},
-  });
-  const handler = handlers.get("todo.markdown.render");
-  assert.ok(handler, "todo.markdown.render handler must be registered");
+test("lease steps use exact routed arguments without a second command source", () => {
+  const payload = {
+    error: "lease required", handoff_mode: "hard_lease",
+    recovery: {
+      reason: "inspect before retry",
+      inspect: {command: "'my cli' todo list", cli_args: ["todo", "list", "--goal-id", "a b"]},
+      retry: {command: "loopx todo update", cli_args: ["todo", "update", "--note", "x; echo y", ""]},
+      release: {command: "loopx task-lease release"},
+      claim: {command: "'unterminated", cli_args: ["todo", "claim"]},
+    },
+  };
+  const text = renderTodoMarkdown(payload);
+  assert.ok(text.includes("inspect: `'my cli' todo list --goal-id 'a b'`"));
+  assert.ok(text.includes("retry: `loopx todo update --note 'x; echo y' ''`"));
+  assert.ok(text.includes("release: `loopx task-lease release`"));
+  assert.ok(text.includes("claim: `'unterminated`"));
+});
 
-  const result = (await handler({
+test("archive projection includes settlement and rejects invalid input", () => {
+  const result = evaluateTodoMarkdownRender({
     schema_version: TODO_MARKDOWN_RENDER_REQUEST_SCHEMA,
     payload: {
       ok: true,
@@ -184,7 +193,7 @@ test("todo.markdown.render handler dispatches cleanly and fails closed on invali
       max_active_done: 3,
     },
     settlement_progress_lines: ["- settlement: `settled`"],
-  })) as JsonObject;
+  });
   assert.equal(result.schema_version, TODO_MARKDOWN_RENDER_RESULT_SCHEMA);
   assert.match(String(result.markdown), /- moved_count: `2`/u);
   assert.match(String(result.markdown), /- settlement: `settled`/u);

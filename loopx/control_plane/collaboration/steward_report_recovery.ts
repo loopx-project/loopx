@@ -6,6 +6,7 @@ import { floorEpochSecondsMicros, parseTodoTimestampMicros } from "../runtime_ti
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import { readTurnSelectionRejection } from "../turn_driver/selection_rejection.ts";
+import { repeatableTurnStart } from "../capability_hooks.ts";
 import { EffectiveAction } from "../quota/effective_action.generated.ts";
 import {isQuotaExhaustedHostFailure} from "../quota/run_decision.ts";
 import { turnPlanWorkSource } from "../quota/turn_envelope.ts";
@@ -21,6 +22,11 @@ const FILE_LOCK_TIMEOUT_ERROR_PATTERN =
   /^file lock acquisition timed out \((?:recorded holder pid [1-9]\d*|lock busy, current holder unknown)\)$/;
 const READONLY_STEWARD_ADMIT_TIMEOUT_ERROR_PATTERN =
   /^TypeScript Effect runtime (?:returned no verifiable response for collaboration\.steward\.managed_turn\.admit \(request budget \d+(?:\.\d+)?(?:e[+-]?\d+)?s\); the operation may have committed\. Read its exact durable receipt before any retry|did not connect for collaboration\.steward\.managed_turn\.admit within \d+(?:\.\d+)?(?:e[+-]?\d+)?s)$/;
+// A lost Chat acknowledgement is not a failed write. Only the exact
+// persisted context frontier plus independent poll/lease proofs permits
+// another observation. Never repeat the ambiguous Chat mutation itself.
+const CHAT_STORE_ACK_TIMEOUT =
+  /^TypeScript Effect runtime returned no verifiable response for chat\.store\.transact \(request budget \d+(?:\.\d+)?s\); the operation may have committed\. Read its exact durable receipt before any retry$/;
 const MONITOR_RECOVERY_RETRY_COOLDOWN_MICROS = 300_000_000n;
 const REPORT_VALIDATOR_PREFIX =
   "from pathlib import Path; from loopx.capabilities.periodic_report.private_generation import validate_private_generation; "
@@ -154,6 +160,8 @@ export function admitMonitorRestartRecovery(
       || (typeof original.error === "string" && (
         FILE_LOCK_TIMEOUT_ERROR_PATTERN.test(original.error)
         || READONLY_STEWARD_ADMIT_TIMEOUT_ERROR_PATTERN.test(original.error)
+        || (CHAT_STORE_ACK_TIMEOUT.test(original.error)
+          && isDeepStrictEqual(events, ["turn.queued", "agent.phase", "manager.context", "turn.failed"]))
       ))
     )
   );
@@ -344,7 +352,9 @@ export function admitReportSelectionRecovery(params: JsonObject, request: JsonOb
       || refusal.status_health_ok !== true || refusal.contract_error_count !== 0
       || !(refusal.delivery_preemptions as unknown[]).includes("autonomous_replan")
       || Object.keys(effects).length !== 4
-      || ["host_invoked", "state_written", "quota_spent", "scheduler_acknowledged"].some(key => effects[key] !== false)
+      || ["host_invoked", "quota_spent", "scheduler_acknowledged"].some(key => effects[key] !== false)
+      || typeof effects.state_written !== "boolean"
+      || !repeatableTurnStart(result, true)
       || proof.generation_present !== false) {
     throw new EffectRuntimeRequestError("report selection recovery requires the original proven pre-execution replan refusal");
   }

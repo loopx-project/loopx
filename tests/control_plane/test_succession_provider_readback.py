@@ -10,7 +10,6 @@ import pytest
 
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
 )
 from loopx.chat.manager_details import read_manager_goal_details
 from loopx.control_plane.coordination.local_authority import (
@@ -23,11 +22,7 @@ from loopx.control_plane.todos.machine_section_projection import render_canonica
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.todos import list_goal_todos
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="succession-provider-readback-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def fixture_projection():

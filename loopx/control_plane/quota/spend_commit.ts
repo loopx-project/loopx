@@ -2,7 +2,7 @@ import { EffectiveAction, type EffectiveActionValue } from "./effective_action.g
 import { createHash } from "node:crypto";
 import { basename, isAbsolute, join } from "node:path";
 
-import type { JsonObject } from "../effect_program.ts";
+import { settlementIdentityPayload, type JsonObject } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {
   commitQuotaAccountingArtifactTransaction,
@@ -11,8 +11,9 @@ import {
   quotaAccountingIndexDigest,
   readQuotaAccountingIndex,
   renderQuotaSlotMarkdown,
-  verifyCommittedQuotaAccountingArtifactTransaction,
+  verifyQuotaAccountingArtifacts,
 } from "./accounting_artifact_transaction.ts";
+import {sameRegistryLifetime} from "../goals/registry_lifetime.ts";
 import { parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import {
   jsonObject,
@@ -107,6 +108,7 @@ interface QuotaSpendCommitRequest {
 interface QuotaSpendReplayRequest {
   schema_version: typeof QUOTA_SPEND_COMMIT_REQUEST_SCHEMA;
   operation: "replay";
+  spend_request: JsonObject | null;
   runtime_root: string;
   goal_id: string;
   effect_id: string;
@@ -139,19 +141,19 @@ export interface QuotaSpendCommitResult extends JsonObject {
   reason_code?: string;
 }
 
-function stableValue(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(stableValue);
+function stableValue(value: unknown, locale: string): unknown {
+  if (Array.isArray(value)) return value.map((child) => stableValue(child, locale));
   const object = jsonObject(value);
   if (!object) return value;
   return Object.fromEntries(
     Object.entries(object)
-      .sort(([left], [right]) => left.localeCompare(right))
-      .map(([key, child]) => [key, stableValue(child)]),
+      .sort(([left], [right]) => left.localeCompare(right, locale))
+      .map(([key, child]) => [key, stableValue(child, locale)]),
   );
 }
 
-function canonicalJson(value: unknown): string {
-  return JSON.stringify(stableValue(value));
+function canonicalJson(value: unknown, locale = "en-US"): string {
+  return JSON.stringify(stableValue(value, locale));
 }
 
 function sha256(value: string): string {
@@ -239,6 +241,7 @@ function replayRequestObject(value: unknown): QuotaSpendReplayRequest {
   return {
     schema_version: QUOTA_SPEND_COMMIT_REQUEST_SCHEMA,
     operation: "replay",
+    spend_request: request.spend_request == null ? null : requiredObject(request.spend_request, "spend_request"),
     runtime_root: runtimeRoot,
     goal_id: goalId,
     effect_id: requiredString(request.effect_id, "effect_id").trim(),
@@ -282,6 +285,7 @@ function requestObject(value: unknown): QuotaSpendCommitRequest {
   const owner = parseQuotaAccountingOwner({
     goalRefValue: request.goal_ref,
     sourceAdmissionValue: request.source_admission,
+    publicationGuard: request.publication_guard,
     runtimeRoot: runtimeRoot ?? "",
     goalId,
   });
@@ -345,7 +349,24 @@ function derivedEffectId(
   return `quota-spend:${digest.slice("sha256:".length)}`;
 }
 
-function requestDigest(request: QuotaSpendCommitRequest): string {
+// Full CLI decisions also carry a read-time projection envelope. Its clock
+// and freshness describe the observation, not the requested debit.
+function spendPreviewIdentity(preview: JsonObject): JsonObject {
+  let identity = preview;
+  for (const key of ["before", "after"]) {
+    const decision = jsonObject(preview[key]);
+    if (!decision || !("projection_envelope" in decision)) continue;
+    const { projection_envelope: _observation, ...facts } = decision;
+    identity = { ...identity, [key]: facts };
+  }
+  return identity;
+}
+
+function requestDigest(
+  request: QuotaSpendCommitRequest,
+  locale = "en-US",
+  preview = spendPreviewIdentity(request.preview),
+): string {
   const goalRef = quotaGoalRef(request.owner);
   return sha256(canonicalJson({
     schema_version: request.schema_version,
@@ -356,12 +377,25 @@ function requestDigest(request: QuotaSpendCommitRequest): string {
     // generated_at, execute, and the CAS observation are transport facts.
     // A retry of the same semantic effect may observe a later clock/index
     // after a response loss; the prepared receipt must remain repairable.
-    preview: request.preview,
+    preview,
     before: request.before,
     after: request.after,
     resolved_agent_id: request.resolved_agent_id,
     ...(goalRef === null ? {} : { goal_ref: goalRef }),
-  }));
+  }, locale));
+}
+
+// Older writers hashed the full preview, sometimes with ambient collation.
+// Only accept an exact old digest. Never reconstruct missing observations.
+function retainedSpendMatcher(request: QuotaSpendCommitRequest, record: JsonObject) {
+  return (retained: JsonObject, digest: string, sourceRoot: string | null) => {
+    if (matchesRetainedSettlementSpend(request, record, retained)) return true;
+    const original = sourceRoot ? { ...request, runtime_root: sourceRoot } : request;
+    if (spendPreviewIdentity(request.preview) !== request.preview &&
+        digest === requestDigest(original, "en-US", request.preview)) return true;
+    const locale = Intl.Collator().resolvedOptions().locale;
+    return locale !== "en-US" && digest === requestDigest(original, locale, request.preview);
+  };
 }
 
 function matchesRetainedSettlementSpend(
@@ -563,6 +597,15 @@ function uniquifySpendGeneratedAt(
   );
 }
 
+function spendPublicationTime(request: QuotaSpendCommitRequest, records: readonly JsonObject[]): string {
+  return uniquifySpendGeneratedAt(
+    request.generated_at,
+    records,
+    request.goal_id,
+    request.effect_id,
+  );
+}
+
 async function stampUniqueSpendRequest(
   request: QuotaSpendCommitRequest,
   indexPath: string,
@@ -582,12 +625,7 @@ async function stampUniqueSpendRequest(
     }
     return { request, record: buildSpendRecord(request, fingerprint) };
   }
-  const generatedAt = uniquifySpendGeneratedAt(
-    request.generated_at,
-    records,
-    request.goal_id,
-    request.effect_id,
-  );
+  const generatedAt = spendPublicationTime(request, records);
   if (generatedAt === request.generated_at) {
     return { request, record: buildSpendRecord(request, fingerprint) };
   }
@@ -679,14 +717,17 @@ function buildSpendRecord(
     );
     if (todoId) record.todo_id = todoId;
     const identity = jsonObject(request.preview.settlement_identity);
-    if (replanId) {
-      record.replan_obligation_id = replanId;
-      // The native settlement command has no explicit provider ref. Retain
-      // the same derived debit locator as the Turn driver for confirmation.
-      if (!effectRef && identity?.binding_kind === "autonomous_replan" &&
-          identity.goal_id === request.goal_id && identity.agent_id === request.resolved_agent_id &&
-          identity.replan_obligation_id === replanId && identity.turn_instance_id === turnInstanceId &&
-          typeof identity.effect_id === "string" && request.effect_id === `${identity.effect_id}#quota_spend`) {
+    if (replanId) record.replan_obligation_id = replanId;
+    // Native settlement has no provider ref. Delayed confirmation needs the
+    // debit locator, but only for the exact settlement that owns this Turn.
+    if (!effectRef && identity && request.resolved_agent_id && (todoId || replanId) &&
+        !(todoId && replanId) && !request.preview.work_lane_obligation_id) {
+      const expected = settlementIdentityPayload({
+        goal_id: request.goal_id, agent_id: request.resolved_agent_id,
+        turn_instance_id: turnInstanceId, todo_id: todoId, replan_obligation_id: replanId,
+      });
+      if (canonicalJson(identity) === canonicalJson(expected) &&
+          request.effect_id === `${expected.effect_id}#quota_spend`) {
         record.effect_ref = request.effect_id;
         quotaEvent.effect_ref = request.effect_id;
       }
@@ -717,17 +758,39 @@ async function evaluateQuotaSpendReplay(
     "index.jsonl",
   );
   const goalRef = quotaGoalRef(request.owner);
-  const lookup = await withQuotaAccountingOwner(
-    request.owner,
-    async (indexLockHeld) => await lookupQuotaAccountingReplay(
-      "spend",
-      indexPath,
-      request.effect_id,
-      request.read_only,
-      goalRef,
-      indexLockHeld,
-    ),
-  );
+  const lookup = await withQuotaAccountingOwner(request.owner, async (indexLockHeld) => {
+    const found = await lookupQuotaAccountingReplay(
+      "spend", indexPath, request.effect_id, request.read_only, goalRef, indexLockHeld,
+    );
+    const terms = request.spend_request;
+    if (!terms || found.resolution.kind !== "matched") return found;
+    const row = found.resolution.record;
+    if (!request.resolved_agent_id || typeof row.agent_id !== "string" ||
+        row.agent_id.trim() !== request.resolved_agent_id) return found;
+    // An effect lookup identifies a debit. A spend retry additionally asserts its terms.
+    // Preserve historical index-only lookups without fabricating a transaction receipt.
+    const commit = jsonObject(row.quota_spend_commit);
+    let event = row.quota_spend_commit === undefined ? jsonObject(row.quota_event) : null;
+    if (typeof commit?.request_digest === "string") {
+      const verified = await verifyQuotaAccountingArtifacts({ indexedRow: row }, {
+        acknowledge: !request.read_only,
+        kind: "spend", runsDir: join(request.runtime_root, "goals", request.goal_id, "runs"),
+        effectId: request.effect_id, requestDigest: commit.request_digest,
+        goalRef: goalRef ?? undefined, indexLockHeld,
+      });
+      event = verified.status === "verified" ? jsonObject(verified.receipt.record.quota_event) : null;
+    }
+    if ((!event && (row.quota_spend_commit !== undefined || terms.slots !== 1 || terms.source != null)) ||
+        (event && (terms.slots !== event.slots || (terms.source != null && terms.source !== event.source))) ||
+        (terms.todo_id != null && terms.todo_id !== row.todo_id) ||
+        (terms.replan_obligation_id != null && terms.replan_obligation_id !== row.replan_obligation_id)) {
+      return {indexDigest: found.indexDigest, resolution: {
+        kind: "conflict" as const, reasonCode: "effect_id_conflict",
+        reason: "quota spend replay does not match a verified original debit",
+      }};
+    }
+    return found;
+  });
   const requestFingerprint = sha256(canonicalJson(value));
   if (lookup.resolution.kind === "conflict") {
     return {
@@ -802,7 +865,7 @@ async function evaluateQuotaSpendReplay(
       index_digest: lookup.indexDigest,
       reason: "quota spend replay requires the same valid agent identity",
       record: null,
-      payload: { ...basePayload, reason: "agent identity mismatch" },
+      payload: { ...basePayload, reason: "effect_ref replay requires the same valid agent identity" },
     };
   }
   return {
@@ -952,14 +1015,15 @@ async function evaluateQuotaSpendVerifyCommitted(
   const goalRef = quotaGoalRef(request.owner);
   const outcome = await withQuotaAccountingOwner(
     request.owner,
-    async (indexLockHeld) => await verifyCommittedQuotaAccountingArtifactTransaction({
+    async (indexLockHeld) => await verifyQuotaAccountingArtifacts("committed", {
+      acknowledge: request.execute,
       kind: "spend",
       runsDir,
       effectId: request.effect_id,
       requestDigest: fingerprint,
       ...(goalRef === null ? {} : { goalRef }),
       indexLockHeld,
-      matchesRetainedRequest: (retained) => matchesRetainedSettlementSpend(request, record, retained),
+      matchesRetainedRequest: retainedSpendMatcher(request, record),
       digestAtRuntimeRoot: (runtimeRoot) => requestDigest({ ...request, runtime_root: runtimeRoot }),
     }),
   );
@@ -1017,7 +1081,20 @@ export async function evaluateQuotaSpendCommit(
   }
   const request = requestObject(value);
   const fingerprint = requestDigest(request);
-  let record = buildSpendRecord(request, fingerprint);
+  // Compare the original preview under the registry snapshot held through
+  // append. Never refresh this ticket when retrying an index CAS.
+  if (request.execute && rawRequest.registry_authority !== undefined) {
+    const gate = requiredObject(rawRequest.registry_authority, "registry authority");
+    const current = requiredObject(gate.current, "current Goal");
+    if (gate.expected_agent !== gate.current_agent ||
+        !sameRegistryLifetime(request.goal_id, gate.ticket, current)) {
+      const reason = "Goal lifetime or Agent membership changed. Refresh the original Turn before retrying.";
+      return result(request, fingerprint, "conflict", null, reason, null,
+        {ok: false, execute: true, appended: false, goal_id: request.goal_id,
+          error_code: "stale_goal_authority", reason}, {reason_code: "stale_goal_authority"});
+    }
+  }
+  const record = buildSpendRecord(request, fingerprint);
   if (!request.runtime_root) {
     const payload = payloadFor(request, record, "", "", "", {
       appended: false,
@@ -1068,25 +1145,31 @@ export async function evaluateQuotaSpendCommit(
   const outcome = await withQuotaAccountingOwner(
     request.owner,
     async (indexLockHeld) => {
-      const stamped = await stampUniqueSpendRequest(request, indexPath, fingerprint);
-      record = stamped.record;
       return await commitQuotaAccountingArtifactTransaction({
         kind: "spend",
+        expiredPreparation: (record) => {
+          const hours = Number(request.before.window_hours);
+          const now = parseTodoTimestampMicros(request.generated_at);
+          const then = parseTodoTimestampMicros(String(record.generated_at));
+          return Number.isSafeInteger(hours) && hours > 0 && now !== null && then !== null &&
+            now - then > BigInt(hours) * 3600000000n;
+        },
         runsDir,
-        generatedAt: stamped.request.generated_at,
-        effectId: stamped.request.effect_id,
+        publicationTime: records => spendPublicationTime(request, records),
+        effectId: request.effect_id,
         requestDigest: fingerprint,
-        expectedIndexDigest: stamped.request.expected_index_digest,
+        expectedIndexDigest: request.expected_index_digest,
         ...(goalRef === null ? {} : { goalRef }),
         indexLockHeld,
-        matchesRetainedRequest: (retained) =>
-          matchesRetainedSettlementSpend(stamped.request, stamped.record, retained),
+        matchesRetainedRequest: retainedSpendMatcher(request, record),
         digestAtRuntimeRoot: (runtimeRoot) =>
-          requestDigest({ ...stamped.request, runtime_root: runtimeRoot }),
-        prepare: ({ jsonPath, markdownPath, indexPath: lockedIndexPath }) => {
+          requestDigest({ ...request, runtime_root: runtimeRoot }),
+        prepare: ({ jsonPath, markdownPath, indexPath: lockedIndexPath }, generatedAt) => {
+          const publication = { ...request, generated_at: generatedAt };
+          const publishedRecord = buildSpendRecord(publication, fingerprint);
           const payload = payloadFor(
-            stamped.request,
-            stamped.record,
+            publication,
+            publishedRecord,
             jsonPath,
             markdownPath,
             lockedIndexPath,
@@ -1094,10 +1177,10 @@ export async function evaluateQuotaSpendCommit(
           );
           return {
             kind: "prepared",
-            record: stamped.record,
+            record: publishedRecord,
             indexRecord: indexRecordFor(
-              stamped.request,
-              stamped.record,
+              publication,
+              publishedRecord,
               jsonPath,
               markdownPath,
               fingerprint,

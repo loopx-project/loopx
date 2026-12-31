@@ -5,7 +5,7 @@
 - **交付成熟度：** 部分实现；有界 Turn 结算恢复已落地，跨领域 M2 组合与 Verify Tree 运行时门禁仍按阶段推进
 - **作者 / 负责人：** 控制面领域维护者与测试维护者
 - **创建：** 2026-10-01
-- **最近规范修订：** 2026-12-23
+- **最近规范修订：** 2026-12-30
 - **实现基线：** `82edec25e82fbf50781721f9334918117e578a99`
 - **相关契约：** [Effect Interpreter](agent-loop-effect-interpreter-v0.zh-CN.md)、[Verifier Hook](verifier-hook-co-design-v0.zh-CN.md)、[历史工作集策略](history-working-set-context-policy-v0.zh-CN.md)、[机制收敛与学习闭环](mechanism-convergence-and-learning-loop-v0.zh-CN.md)、[Target/Yardstick/Stride 决策](target-yardstick-stride-decisions-v0.zh-CN.md)、[长程评测研究计划](long-horizon-harness-benchmark-research-program-v0.zh-CN.md)、[TS 迁移](typescript-control-plane-migration-v0.zh-CN.md)、[共享权威](shared-goal-authority-state-provider-v0.zh-CN.md)、[质量分层](../../development/testing-and-quality.md)、[总路线](loopx-overall-roadmap-v0.zh-CN.md)
 - **语言镜像：** [English](verify-tree-v0.md)
@@ -15,6 +15,17 @@
 第 1–10 节定义设计与验收合同，第 11 节定义交付里程碑，第 12 节记录未决事项。接受设计不等于实现合格、修改默认值或授权晋升。中英文互为语义镜像并同步维护。本文采用 `verify-tree-v0` 文件名，定义 **Verify Tree（验收树）** 作为语义状态转换、分层形式化验证与三层系统演化闭环的统一框架。切片交付后的日期证据写入现有领域 RFC ledger，不另建任务账本。
 
 ## 1. 决策摘要
+
+[原子内核验证](atomic-kernel-verification-v0.zh-CN.md)第 5 节定义命令的四项观测。
+Verify Tree 负责将这些观测绑定到可执行检查。目标是由
+[`pack_loopx.ts`](../../../loopx/control_plane/verify_tree/pack_loopx.ts)
+统一注册每个 `regression/*.lean` 和 `regression/*Parity.mjs` 叶节点并绑定 SYS-1 至 SYS-9 中的对应义务。
+CI 从该注册表选择检查，`drift_guard.ts` 发现未注册文件即失败。
+
+只有执行实际生产路径的对照才可标记为 `production_parity`。
+独立模型标记为 `spec_prototype`，即使使用真实 SQLite 也不能证明生产代码符合契约。
+覆盖缺口和后续分阶段耗时记录在[执行账本](ledger/atomic-kernel-verification-v0/2026-12-30-kernel-registration.zh-CN.md)。
+
 
 将 **Verify Tree** 确立为 LoopX 跨语义状态机与领域能力的可演化验证契约：
 
@@ -95,7 +106,9 @@ Verify Tree 将产品用户旅程、内核状态机不变量与长程递归自�
 
 ### Goal 作用域 AcceptanceTree 三合一融合、不对称自主演化与三层渐进开启边界
 
-为消除静态目标验收清单（`GoalAcceptance`）、仓库级静态治理树（`DomainVerifyTreePack`）与独立研究模式指标视图（`GoalResearch`）三套孤岛的割裂，使任意全新会话无需预先手写 TypeScript 领域包样板即可从零冷启动并演化防刷分验收树，LoopX 定义统一的 Goal 作用域 **`AcceptanceTree`** 目标架构（在 Stage-1 运行时与 Workbench 切换合入前显式标为 `planned_gap`）：
+Goal 以一棵 **`AcceptanceTree`** 记录验收条件和指标。`bootstrap-tree` 与
+`run-tree` 已提供建树和执行入口。下述反例检查是 Stage 2 验收要求，
+运行时自动执行仍为 `planned_gap`。
 
 - **单一 Goal 作用域对象（`AcceptanceTree = GateNode + MetricNode`）：**
   每个 Goal 统一维护一棵动态 `AcceptanceTree`，仅由两类正交原语节点构成：
@@ -189,6 +202,19 @@ Agent 自述只能提供线索，不能证明问题同源、通过独立验证�
 
 形式化或状态机测试模型仅抽象所选不变量涉及的身份、状态与跨 owner 依赖，显式声明有限参与者／资源上限、轨迹深度、故障集合与省略行为。模型动作映射到公开命令或生产事务入口，每次转换后通过独立路径读回持久状态。本 RFC 不要求新增生产持久化字段。
 
+### 门禁如何证明自己有效
+
+Turn 0 写明承诺及范围外的性质。每次新增或修改关键 `GateNode`，在相同条件下
+让有效样本通过，让只违反该性质的样本稳定地因预期原因失败。例如同一 Turn
+恢复后应只扣额一次。让门禁分别读取一次扣额和重复扣额的记录，后者必须触发
+重复扣额断言。超时、依赖缺失或两者都通过均不能证明门禁有效。机制与输入
+基线不变时可复用这对证据。该检查不证明跨存储后端的并发正确性。
+
+对有状态切换，先用有界模型枚举事件顺序，再在提交与确认之间注入故障，
+最后从生产入口回放并独立读回结果。将三层证据绑定到同一条轨迹。
+只保留一个生产决策方，迁移时一并移除被替代的实现和桥接测试。
+手写模型和纯谓词证明都不能单独证明运行时与模型等价。
+
 ### 形式化在 Verify Tree 中的位置
 
 形式化用于把高风险规则收敛为机器可检命题，而非要求全仓所有逻辑一律定理化。先从用户成果与可读反例出发：当事件交错、租约／快照世代、时间算术或跨状态机交接令样例测试难以穷尽边界时，对关键规则做形式化；涉及开放式定性判断的条款则保留授权评审人与声明输入。采用能复现目标反例的最小模型，并将模型结论与其到生产代码的映射覆盖一并审阅。
@@ -207,7 +233,7 @@ Agent 自述只能提供线索，不能证明问题同源、通过独立验证�
 
 常规改动优先运行低成本检查，将状态空间深搜与真实宿主回放集中在有实质后果的状态转换和已声明故障边界。引入或晋升新 verifier 前须评估构建、评审、维护与重复执行成本；运行时调用仍受既有能力与验收权限约束。
 
-**回答“谁来监督验证器”：基于单点逻辑变异捕获率（Mutation Score）的五大核心主权状态机 `VerifyTree` 验真（`planned_gap`，与 [PR #10865](https://github.com/loopx-project/loopx/pull/10865) `GateNode` 非空洞校验互补）。** 单门禁非空洞负例校验（[PR #10865](https://github.com/loopx-project/loopx/pull/10865)）用于拦截冷启动或加严时对坏代码恒返 `0` 的单个空壳 `GateNode`，而衡量整棵系统级 `VerifyTree` 含金量的硬标尺，是对 **LoopX 五大核心主权状态机**——（1）**`Todo / Lease`** 独占认领与 `lease_epoch` 代际围栏、（2）**`Turn`** 准入与仅一次幂等结算恢复、（3）**`Steward`** 跨 Goal 观测与作用域委派投递、（4）**`Context Folding`** 受回执门控的 `VerifiedClose`（`KeepRaw` 回退）与前缀保序、以及（5）**外部通道**幂等回传与默认拒绝公私边界隔离——系统性自动注入**单点逻辑／语义变异（Single-Point Logic/Semantic Mutants）**并核算**变异捕获率（Mutation Score）**（`planned_gap`）：凡非等价单点逻辑变异（如移除 `lease_epoch` 比对、放行旧口径回执折叠、跳过 `CommitUnknown` 权威读回或放宽受众脱敏），必须被所属 `VerifyTree` 叶节点确定性捕获；任何存活变异要么经严格证明属于数学／语义等价转换，要么直接定性为必须补齐反例 `GateNode` 的验证盲区（严禁以测试通过数量或行覆盖率替代变异捕获率）。
+**系统级变异测试（`planned_gap`）。** 除了单项门禁的反例，还要检查 **LoopX 五大核心主权状态机**——（1）**`Todo / Lease`** 独占认领与 `lease_epoch` 代际围栏、（2）**`Turn`** 准入与仅一次幂等结算恢复、（3）**`Steward`** 跨 Goal 观测与作用域委派投递、（4）**`Context Folding`** 受回执门控的 `VerifiedClose`（`KeepRaw` 回退）与前缀保序、以及（5）**外部通道**幂等回传与默认拒绝公私边界隔离——系统性自动注入**单点逻辑／语义变异（Single-Point Logic/Semantic Mutants）**并核算**变异捕获率（Mutation Score）**（`planned_gap`）：凡非等价单点逻辑变异（如移除 `lease_epoch` 比对、放行旧口径回执折叠、跳过 `CommitUnknown` 权威读回或放宽受众脱敏），必须被所属 `VerifyTree` 叶节点确定性捕获；任何存活变异要么经严格证明属于数学／语义等价转换，要么直接定性为必须补齐反例 `GateNode` 的验证盲区（严禁以测试通过数量或行覆盖率替代变异捕获率）。
 
 ### 命令与恢复生命周期
 

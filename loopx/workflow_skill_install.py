@@ -222,10 +222,16 @@ def _install_one_skill(source: Path, target: Path) -> str:
             return _install_one_skill(bundle, target)
     ignored = (SKILL_VERSION_MARKER_FILENAME,)
     stale_backups = sorted(target.parent.glob(f".{target.name}.previous.*"))
-    if stale_backups:
+    # A pure-symlink backup holds no unique data (its referent, e.g. a
+    # co-managed skill library, stays untouched), so it is safe to auto-clear;
+    # real-directory backups still require owner inspection.
+    real_stale_backups = [path for path in stale_backups if not path.is_symlink()]
+    if real_stale_backups:
         raise _InterruptedSkillInstall(
-            f"workflow skill backup requires inspection: {stale_backups[0]}"
+            f"workflow skill backup requires inspection: {real_stale_backups[0]}"
         )
+    for stale_symlink_backup in stale_backups:
+        stale_symlink_backup.unlink(missing_ok=True)
     if target.is_dir() and hash_skill_tree(
         source, ignored_relative_paths=ignored
     ) == hash_skill_tree(target, ignored_relative_paths=ignored):
@@ -252,7 +258,12 @@ def _install_one_skill(source: Path, target: Path) -> str:
     finally:
         if temporary.exists():
             shutil.rmtree(temporary)
-    if backup and backup.exists():
+    if backup and backup.is_symlink():
+        # A symlink backup holds no unique data: shutil.rmtree refuses
+        # symlinks, and the referent (e.g. a co-managed skill library) must
+        # stay untouched. Remove only the link itself.
+        backup.unlink(missing_ok=True)
+    elif backup and backup.exists():
         shutil.rmtree(backup)
     return "updated" if backup else "created"
 

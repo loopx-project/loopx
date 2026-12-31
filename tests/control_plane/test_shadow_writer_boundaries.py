@@ -137,18 +137,43 @@ def test_reward_rebases_its_owned_paragraph_after_a_concurrent_todo_write(
     from loopx import feedback
 
     registry, state, _index, reward = reward_fixture(tmp_path)
-    plan = feedback.plan_active_state_update
-    def plan_then_edit(**kwargs: object):
-        result = plan(**kwargs)
+    lock = feedback.exclusive_cross_runtime_file_lock
+
+    def edit_before_lock(*args, **kwargs):
         state.write_text(state.read_text().replace("## Agent Todo\n", "## Agent Todo\n\n- [ ] Concurrent task.\n"))
-        return result
-    monkeypatch.setattr(feedback, "plan_active_state_update", plan_then_edit)
+        return lock(*args, **kwargs)
+
+    monkeypatch.setattr(feedback, "exclusive_cross_runtime_file_lock", edit_before_lock)
     feedback.append_human_reward(registry_path=registry, runtime_root_override=None,
         goal_id=GOAL, run_generated_at=None, reward=reward,
         actor_kind="owner",
         write_active_state_summary=True)
     assert "Concurrent task." in state.read_text()
     assert "Review accepted." in state.read_text()
+
+
+def test_reward_reports_ledger_content_as_of_lock_acquisition(tmp_path: Path, monkeypatch) -> None:
+    from loopx import feedback
+
+    registry, state, index, reward = reward_fixture(tmp_path)
+    original = state.read_bytes()
+    args = dict(registry_path=registry, runtime_root_override=None, goal_id=GOAL,
+                run_generated_at=None, reward=reward, actor_kind="owner", write_active_state_summary=True)
+    first = feedback.append_human_reward(**args)
+    assert first["active_state_update"]["written"]
+    recorded = state.read_bytes()
+    state.write_bytes(original)
+    lock = feedback.exclusive_cross_runtime_file_lock
+
+    def concurrent_insert(*paths, **options):
+        state.write_bytes(recorded)
+        return lock(*paths, **options)
+
+    monkeypatch.setattr(feedback, "exclusive_cross_runtime_file_lock", concurrent_insert)
+    update = feedback.append_human_reward(**args)["active_state_update"]
+    assert update["already_present"] and not update["written"]
+    assert state.read_bytes() == recorded
+    assert len(index.read_text().splitlines()) == 3
 
 
 def cli(registry: Path, *args: str) -> dict:

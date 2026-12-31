@@ -30,7 +30,6 @@ import sys
 import tempfile
 import threading
 import time
-from types import EllipsisType
 import uuid
 from typing import IO, TYPE_CHECKING, Protocol, TypedDict
 import weakref
@@ -308,19 +307,22 @@ def _read_package_json(path: Path) -> dict[str, object]:
     return package if isinstance(package, dict) else {}
 
 
-def _oar_dependency() -> tuple[str | None, str | None]:
+def oar_dependency(*, checkout: Path | None = None) -> tuple[str | None, str | None]:
     """Source checkouts must run the pinned adapter. Wheels ship their own bundle."""
-    path = oar_package_manifest_path()
+    root = checkout if checkout is not None else _repo_root()
+    installed = root / "node_modules" / "@botiverse" / "oar" / "package.json"
+    path = installed if checkout is not None else oar_package_manifest_path()
     raw = _read_package_json(path).get("version")
     version = raw if isinstance(raw, str) and raw else None
-    root = _repo_root()
-    if path == root / "node_modules" / "@botiverse" / "oar" / "package.json":
+    if path == installed:
         deps = _read_package_json(root / "package.json").get("dependencies")
         pin = deps.get("@botiverse/oar") if isinstance(deps, dict) else None
         if not version or pin != version:
+            remedy = ("Run npm ci --ignore-scripts in the candidate root."
+                      if checkout is not None else "Run npm ci in the checkout before starting a session.")
             return version, (
                 f"@botiverse/oar {version or 'not installed'} does not match the checkout "
-                f"({pin or 'missing pin'}). Run npm ci in the checkout before starting a session."
+                f"({pin or 'missing pin'}). {remedy}"
             )
     return version, None if version else "@botiverse/oar not installed"
 
@@ -884,7 +886,7 @@ class OarSessionClient:
 
     def _ensure_daemon(self, *, deadline: float | None = None) -> OarHostEndpoint:
         self._containment.reap_exited()
-        _, error = _oar_dependency()
+        _, error = oar_dependency()
         if error:
             raise OarHostError("oar_host_unavailable", error, failure_kind="contract_rejected")
         fingerprint = _source_fingerprint()
@@ -1052,8 +1054,18 @@ class OarSessionClient:
                     failure_kind="transport_lost",
                 )
             scan_offset = len(buf)
-            sock.settimeout(_rpc_timeout(timeout, deadline))
-            chunk = sock.recv(65536)
+            if deadline is None:
+                from ..extensions.process_runtime import check_executor_wait
+
+                sock.settimeout(0.5)
+                try:
+                    chunk = sock.recv(65536)
+                except TimeoutError:
+                    check_executor_wait()
+                    continue
+            else:
+                sock.settimeout(_rpc_timeout(timeout, deadline))
+                chunk = sock.recv(65536)
             if not chunk:
                 raise OSError("OAR Session Host closed connection")
             buf.extend(chunk)
@@ -1081,7 +1093,8 @@ class OarSessionClient:
         launch_guard: Callable[[], AbstractContextManager[object]] | None = None,
     ) -> dict[str, object]:
         req_timeout = self._timeout if timeout is None else timeout
-        deadline = time.monotonic() + req_timeout
+        # Opening an executor can legitimately outlive the control RPC budget.
+        deadline = None if timeout is None and method in {"oar.open_session", "oar.compact", "oar.prompt"} else time.monotonic() + req_timeout
         keep_alive = method != "oar.shutdown"
         lock = self._control_lock if control_channel else self._lock
         if existing_host_only:
@@ -1091,6 +1104,14 @@ class OarSessionClient:
                 raise OarHostError("oar_host_unavailable", "No OAR host is attached to this client")
         else:
             endpoint = self._get_or_start_endpoint(deadline=deadline)
+
+        # Unbounded executor calls cannot hold the shared channel hostage.
+        # Workbench opens alone must retain the original owner connection.
+        owner = params and (params.get("workbenchEnvironment") or params.get("workbench_environment"))
+        if deadline is None and not owner:
+            if method == "oar.open_session":
+                params = {**(params or {}), "cancelOpenOnDisconnect": True}
+            return self._dedicated_call(endpoint, method, params or {}, req_timeout, deadline, launch_guard)
 
         with _rpc_lock(lock, deadline):
             sock = self._control_sock if control_channel else self._sock
@@ -1128,7 +1149,7 @@ class OarSessionClient:
             wire = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
             try:
                 with launch_guard() if launch_guard is not None else nullcontext():
-                    sock.settimeout(_rpc_timeout(req_timeout, deadline))
+                    sock.settimeout(None if deadline is None else _rpc_timeout(req_timeout, deadline))
                     sock.sendall(wire)
                 line = self._read_line_from(sock, buf, req_timeout, deadline)
             except Exception:
@@ -1212,15 +1233,30 @@ class OarSessionClient:
             endpoint = self._endpoint
         if endpoint is None:
             raise OarHostError("oar_host_unavailable", "No OAR host is attached to this client")
-        with socket.create_connection(
-            (endpoint.host, endpoint.port), timeout=_rpc_timeout(timeout, deadline),
-        ) as sock:
+        return self._dedicated_call(endpoint, method, params, timeout, deadline)
+
+    def _dedicated_call(
+        self, endpoint: OarHostEndpoint, method: str, params: dict[str, object], timeout: float,
+        deadline: float | None, launch_guard: Callable[[], AbstractContextManager[object]] | None = None,
+    ) -> dict[str, object]:
+        try:
+            connection = socket.create_connection((endpoint.host, endpoint.port), timeout=_rpc_timeout(timeout, deadline))
+        except OSError:
+            if deadline is not None:
+                raise
+            # Refresh only before any bytes have been dispatched.
+            endpoint = self._get_or_start_endpoint(force_refresh=True)
+            connection = socket.create_connection((endpoint.host, endpoint.port), timeout=timeout)
+        with connection as sock:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             frame = {"request_id": uuid.uuid4().hex, "token": endpoint.auth_nonce,
                      "method": method, "params": params, "keep_alive": False}
-            sock.settimeout(_rpc_timeout(timeout, deadline))
-            sock.sendall((json.dumps(frame, separators=(",", ":")) + "\n").encode())
+            with launch_guard() if launch_guard is not None else nullcontext():
+                sock.settimeout(None if deadline is None else _rpc_timeout(timeout, deadline))
+                sock.sendall((json.dumps(frame, separators=(",", ":")) + "\n").encode())
             response = json.loads(self._read_line_from(sock, bytearray(), timeout, deadline))
+            if isinstance(response, dict) and response.get("request_id") not in (None, frame["request_id"]):
+                raise OarHostError("invalid_response", "OAR response mismatch", failure_kind="transport_lost")
         return _decode_result(response)
 
     def _call_control(
@@ -1238,7 +1274,7 @@ class OarSessionClient:
         params: dict[str, object] | Callable[[], dict[str, object]],
         *,
         on_event: StreamEventCallback | None = None,
-        timeout: float | None | EllipsisType = ...,
+        timeout: float | None = None,
         idle_timeout: float | None = None,
         launch_guard: Callable[[], AbstractContextManager[object]] | None = None,
         connect_timeout: float | None = None,
@@ -1253,11 +1289,8 @@ class OarSessionClient:
 
         When ``idle_timeout`` is supplied, it is enforced against the timestamp of
         the most recent streamed event (inactivity timeout) independently of the
-        absolute ``timeout`` limit. Explicit None disables the absolute limit.
-        An omitted timeout uses the client default when there is no idle limit.
+        absolute ``timeout`` limit. Neither inherits the control RPC timeout.
         """
-        if isinstance(timeout, EllipsisType):
-            timeout = self._timeout if idle_timeout is None else None
         now_start = time.monotonic()
         hard_deadline = now_start + timeout if timeout is not None else None
         pre_dispatch_deadline = (
@@ -1301,8 +1334,7 @@ class OarSessionClient:
                     "keep_alive": False,
                 }
                 wire = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
-                if pre_dispatch_deadline is not None:
-                    sock.settimeout(_rpc_timeout(self._timeout, pre_dispatch_deadline))
+                sock.settimeout(None if pre_dispatch_deadline is None else _rpc_timeout(self._timeout, pre_dispatch_deadline))
                 if session_key and turn_id:
                     dispatched_target = (session_key, turn_id)
                 sock.sendall(wire)
@@ -1574,7 +1606,7 @@ class OarSessionClient:
         return self.call("oar.probe_all_runtimes", params, timeout=timeout)
 
     def open_session(
-        self, params: dict[str, object], *, timeout: float | None = 65.0,
+        self, params: dict[str, object], *, timeout: float | None = None,
         client_environment: Mapping[str, str] | None = None,
     ) -> dict[str, object]:
         ensure_oar_execution_engine()
@@ -1653,7 +1685,7 @@ class OarSessionClient:
 
     def compact(self, session_key: str, *, timeout_ms: int | None = None) -> dict[str, object]:
         params: dict[str, object] = {"session_key": session_key}
-        socket_timeout = 60.0
+        socket_timeout = None
         if timeout_ms is not None:
             params["timeout_ms"] = timeout_ms
             socket_timeout = max(60.0, timeout_ms / 1000.0 + 15.0)
@@ -1759,7 +1791,7 @@ def collect_oar_runtime_readiness() -> dict[str, object]:
 
 def oar_runtime_readiness(*, node_ready: bool, node_status: str, version: str | None) -> dict[str, object]:
     """Use the caller's Node observation so doctor only probes the runtime once."""
-    oar_version, dependency_error = _oar_dependency()
+    oar_version, dependency_error = oar_dependency()
     legacy_error = legacy_execution_engine_env_error()
     ready = node_ready and dependency_error is None and legacy_error is None
     result: dict[str, object] = {

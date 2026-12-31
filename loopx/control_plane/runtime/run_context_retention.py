@@ -14,9 +14,8 @@ from typing import Any, cast
 
 from ..effect_runtime import EffectRuntimeRejected, effect_runtime_projection_result
 from ..work_items.autonomous_replan_ack import (
-    AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK, compact_autonomous_replan_ack, qualify_settlement_history,
+    compact_autonomous_replan_ack, qualify_settlement_history,
 )
-from ..work_items.replan_history_codec import REPLAN_HISTORY_NEUTRAL_CLASSIFICATIONS
 from .run_compaction import RUN_BASE_COMPACT_FIELDS, attach_run_recommendation, compact_replan_ack_feedback
 from .time import now_utc_iso
 
@@ -122,14 +121,33 @@ _SEMANTIC_FIELDS = {
 }
 
 
+# Settlement proof is consumed only for a replan obligation or blocked retry.
+# Keep those inputs intact (including malformed candidates). The ordinary
+# selector needs just slot evidence and the identity used for retry ordering.
+_SLOT_FIELDS = {
+    **dict.fromkeys(("agent_id", "classification", "todo_id", "delivery_outcome")),
+    **{key: _SEMANTIC_FIELDS[key] for key in (
+        "human_reward", "replan_ack_feedback", "agent_vision", "recommended_action_resolution",
+    )},
+    "vision_checkpoint": {
+        **dict.fromkeys(("agent_id", "decision", "satisfied")),
+        "triggers": {"kind": None},
+    },
+    "autonomous_replan_ack": _ACK_FIELDS,
+    "progress_observation": dict.fromkeys(("schema_version", "result_class", "work_item_id", "evidence_ids")),
+}
+
+
 def _wire_value(value: Any, fields: Mapping[str, Any] | None = None) -> Any:
+    if type(value) is str:
+        return value
     if value is None or isinstance(value, (bool, int, float)):
         return value
     if isinstance(value, Enum):
         return _wire_value(value.value, fields)
     if isinstance(value, str):
         return value
-    if isinstance(value, Mapping):
+    if type(value) is dict or isinstance(value, Mapping):
         if fields is not None:
             return {key: _wire_value(value[key], nested) for key, nested in fields.items() if key in value}
         return {str(k): _wire_value(v) for k, v in value.items()}
@@ -174,9 +192,17 @@ def _semantic_indexes(
         ).active_turn_retries
         return {**saved, "active_blocked_retry_indexes": [candidates[i] for i in sorted(active)]}
 
+    wire_runs = [
+        _wire_value(
+            run,
+            _SLOT_FIELDS if run.get("replan_obligation_id") is None and "blocked_retry" not in run
+            else _SEMANTIC_FIELDS,
+        )
+        for run in runs
+    ]
     result = _evaluate(
         "select_semantic_history",
-        {"runs": _wire_runs(runs, _SEMANTIC_FIELDS), "observed_at": observed_at},
+        {"runs": wire_runs, "observed_at": observed_at},
     )
     if saved is not None:
         indexes = result.get("retry_candidate_indexes")
@@ -358,19 +384,18 @@ def latest_runs_with_agent_context(
     if not runs or not agent_lane_id:
         return list(runs[:bounded])
 
-    result = _evaluate(
-        "select_latest_runs_window",
-        {
-            "runs": _wire_runs(runs, _LANE_FIELDS),
-            "limit": bounded,
-            "agent_lane_id": str(agent_lane_id),
-            "periodic_lookback": AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK,
-            "neutral_classifications": sorted(REPLAN_HISTORY_NEUTRAL_CLASSIFICATIONS),
-        },
-    )
+    # Transport probe only. TS decides when the newest-first prefix is
+    # conclusive. Sparse or absent lanes still get the whole snapshot.
+    end = max(1024, bounded)
+    rows = _wire_runs(runs[:end] if end < len(runs) else runs, _LANE_FIELDS)
+    payload = {"runs": rows, "limit": bounded, "agent_lane_id": str(agent_lane_id)}
+    result = _evaluate("select_latest_runs_window", payload)
+    if end < len(runs) and result.get("window_filled") is not True:
+        rows.extend(_wire_runs(runs[end:], _LANE_FIELDS))
+        result = _evaluate("select_latest_runs_window", payload)
     raw_indexes = result.get("selected_indexes")
     return [
         runs[idx]
         for idx in (raw_indexes if isinstance(raw_indexes, list) else [])
-        if isinstance(idx, int) and 0 <= idx < len(runs)
+        if isinstance(idx, int) and 0 <= idx < len(rows)
     ]

@@ -1,0 +1,115 @@
+name: Kernel parity
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/kernel-parity.yml"
+      - "loopx/cli_commands/quota.py"
+      - "loopx/cli_commands/quota_context.py"
+      - "loopx/cli_commands/quota_cache_freshness.py"
+      - "loopx/control_plane/runtime/run_history.py"
+      - "loopx/control_plane/runtime/runtime_projection_route.py"
+      - "tests/control_plane/test_quota_spend_source_route.py"
+      - "tests/control_plane/test_goal_activation.py"
+      - "loopx/cli_commands/quota_failure_report.py"
+      - "loopx/cli_rollout.py"
+      - "loopx/history.py"
+      - "loopx/rollout_event_log.py"
+      - "tests/control_plane/test_settlement_receipt_race.py"
+      - "regression/*Parity.mjs"
+      - "regression/*Parity.py"
+      - "regression/run-kernel-parity.py"
+      - "tests/control_plane/test_semantic_unit_fold_hooks.py"
+      - "loopx/capabilities/machine_configuration/verify_tree_packs.py"
+      - "tests/control_plane_ts/goal_acceptance_authority.test.ts"
+      - "tests/control_plane/test_quota_sync_replay.py"
+      - "tests/control_plane_ts/quota_sync_fault.mjs"
+      - "regression/*.lean"
+      - "tests/control_plane_ts/goal_acceptance_tree.test.ts"
+      - "loopx/control_plane/quota/**"
+      - "loopx/control_plane/effect_runtime_io.ts"
+      - "loopx/control_plane/coordination/**"
+      - "loopx/control_plane/todos/**"
+      - "loopx/control_plane/goals/acceptance_*.ts"
+      - "loopx/control_plane/work_items/**"
+      - "loopx/control_plane/verify_tree/**"
+      - "tests/control_plane_ts/verify_tree_drift_guard.test.ts"
+      - "tests/control_plane_ts/goal_acceptance_tree_runner.test.ts"
+      - "tests/control_plane/test_goal_acceptance_tree_cli.py"
+      - "loopx/control_plane/turn_driver/**"
+      - "loopx/control_plane/goals/first_party_host_admission.py"
+      - "loopx/control_plane/goals/first_party_host_runtime.ts"
+      - "loopx/control_plane/goals/activation.py"
+      - "loopx/control_plane/goals/activation_service.py"
+      - "loopx/control_plane/goals/deletion_basis.py"
+      - "loopx/control_plane/goals/deletion_service.py"
+      - "loopx/control_plane/goals/deletion_recovery.py"
+      - "loopx/control_plane/goals/turn_publication.py"
+      - "loopx/agent_registry.py"
+      - "tests/control_plane/test_first_party_host_runtime.py"
+      - "loopx/file_lock.py"
+      - "loopx/state_refresh.py"
+      - "loopx/quota.py"
+      - "loopx/cli_commands/turn_run_once_host_wiring.py"
+      - "loopx/cli_commands/turn_todo_writeback.py"
+      - "loopx/cli_commands/quota_should_run.py"
+      - "loopx/cli_commands/turn_settlement_probes.py"
+      - "tests/control_plane/test_quota_rollout_sync.py"
+      - "loopx/control_plane/projects/registry_codec.py"
+      - "tests/control_plane/test_project_registry_codec.py"
+      - "tests/control_plane/turn_interruption_driver.py"
+      - "tests/control_plane/turn_interruption_oracle.py"
+      - "tests/control_plane/test_canonical_dependency_execution.py"
+      - "loopx/cli_commands/todo_event.py"
+      - "tests/control_plane/test_canonical_handoff_invariants.py"
+      - "tests/control_plane/test_canonical_lease_acquire.py"
+      - "tests/control_plane/test_todo_lifecycle_authority_config.py"
+      - "tests/control_plane/test_goal_acceptance_cli.py"
+      - "tests/control_plane/test_context_read_reference.py"
+      - "tests/control_plane/test_native_compaction_fold_handoff.py"
+      - "tests/control_plane/test_verify_tree_release_invariants.py"
+      - "tests/control_plane/test_turn_interruption_recovery.py"
+      - "tests/control_plane/test_quota_authority_settlement_journey.py"
+      - "tests/control_plane/test_quota_ledger_integrity.py"
+      - "tests/control_plane_ts/quota_spend_commit.test.ts"
+      - "tests/control_plane_ts/quota_spend_interruption.mjs"
+      - "tests/control_plane_ts/quota_void_commit.test.ts"
+      - "tests/control_plane_ts/leased_continuation.test.ts"
+      - "tests/control_plane_ts/terminal_source_conformance.ts"
+      - "tests/control_plane_ts/*authority_store.test.ts"
+      - "tests/control_plane_ts/*coordination*fixture.ts"
+      - "tests/control_plane_ts/authority_projection_fixture.ts"
+      - "tests/control_plane_ts/acceptance_deadlines.test.ts"
+      - "tests/control_plane_ts/replan_dependency_race.test.ts"
+      - "tests/control_plane_ts/native_compaction_fold_handoff.test.ts"
+      - "package-lock.json"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: kernel-parity-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  lean:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+      - run: npm ci --ignore-scripts
+      - name: Install pinned Lean for this job
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 https://github.com/leanprover/lean4/releases/download/v4.22.0/lean-4.22.0-linux.tar.zst -o lean.tar.zst
+          echo '85097a4d659fe388193a5efb0c413b880e101f1290cc41d00eb60847b18f064e  lean.tar.zst' | sha256sum -c -
+          tar --zstd -xf lean.tar.zst
+          echo "$PWD/lean-4.22.0-linux/bin" >> "$GITHUB_PATH"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e '.[test]'
+      - name: Verify kernel proofs and observable behavior
+        run: python regression/run-kernel-parity.py

@@ -1182,3 +1182,86 @@ test('GoalTodoDock subdues collapsed chrome while activeTurn or queued and resto
   assert.equal(renderer.root.findByProps({ 'data-testid': 'goal-todo-dock' }).props['data-mobile-hidden'], 'false');
   act(() => renderer.unmount());
 });
+
+test('GoalTodoDock merges into MainConversationDock pills row when mergeSlot matches goalId and stays mutually exclusive', async () => {
+  const todos = [
+    { todo_id: 'u-merge', role: 'user', title: 'Decide Slice 3 layout', status: 'open', priority: 'P1', task_class: 'user_action' },
+  ];
+  globalThis.fetch = (async () => responseJson(coreEnvelope(todos))) as typeof fetch;
+
+  // Minimal container objects compatible with react-test-renderer's portal host (requires `children` array).
+  const pillsSlot = { nodeType: 1, children: [] } as unknown as HTMLDivElement;
+  const panelSlot = { nodeType: 1, children: [] } as unknown as HTMLDivElement;
+  let todoExpandCalls = 0;
+
+  // Mismatched goalId must NOT merge into another Goal's dock.
+  const mismatched = renderDock({
+    attentionOpenCount: 1,
+    canReply: true,
+    onAutoSupervise: async () => {},
+    mergeSlot: {
+      goalId: 'goal-other',
+      pillsSlot,
+      panelSlot,
+      supPanelOpenNonce: 0,
+      onTodoExpand: () => { todoExpandCalls += 1; },
+    },
+  });
+  await flush();
+  assert.equal(mismatched.root.findByProps({ 'data-testid': 'goal-todo-dock' }).props['data-merged'], undefined);
+  act(() => mismatched.unmount());
+
+  // Matching goalId merges pills into pillsSlot and keeps the standalone dock unmounted while collapsed.
+  const makeMergeSlot = (nonce: number) => ({
+    goalId: 'goal-alpha',
+    pillsSlot,
+    panelSlot,
+    supPanelOpenNonce: nonce,
+    onTodoExpand: () => { todoExpandCalls += 1; },
+  });
+
+  const renderer = renderDock({
+    attentionOpenCount: 1,
+    canReply: true,
+    onAutoSupervise: async () => {},
+    mergeSlot: makeMergeSlot(0),
+  });
+  await flush();
+
+  const togglePill = renderer.root.findByProps({ 'data-testid': 'goal-todo-dock-toggle' });
+  const supervisePill = renderer.root.findByProps({ 'data-testid': 'goal-todo-dock-supervise-btn' });
+  assert.equal(togglePill.props['data-merged'], 'true');
+  assert.equal(supervisePill.props['data-merged'], 'true');
+  assert.equal(togglePill.props['data-mobile-hidden'], 'false');
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'goal-todo-dock' }).length, 0);
+
+  // Expanding notifies MainConversationDock to close its own panel and renders the merged checklist card.
+  await act(async () => {
+    togglePill.props.onClick();
+    await tick();
+  });
+  assert.equal(todoExpandCalls, 1);
+  const mergedCard = renderer.root.findByProps({ 'data-testid': 'goal-todo-dock' });
+  assert.equal(mergedCard.props['data-merged'], 'true');
+  assert.equal(mergedCard.props['data-expanded'], 'true');
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'goal-todo-dock-checklist' }).length, 1);
+
+  // Opening a MainConversationDock panel bumps supPanelOpenNonce, collapsing GoalTodoDock automatically.
+  act(() => {
+    renderer.update(React.createElement(GoalTodoDock, {
+      goalId: 'goal-alpha',
+      token: 'secret-token-value',
+      hostId: 'host-1',
+      attentionOpenCount: 1,
+      canReply: true,
+      queuedCount: 2,
+      onOpenTasks: () => {},
+      onAutoSupervise: async () => {},
+      mergeSlot: makeMergeSlot(1),
+    }));
+  });
+  await flush();
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'goal-todo-dock' }).length, 0);
+  assert.equal(renderer.root.findByProps({ 'data-testid': 'goal-todo-dock-toggle' }).props['data-mobile-hidden'], 'true');
+  act(() => renderer.unmount());
+});

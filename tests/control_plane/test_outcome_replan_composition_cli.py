@@ -11,18 +11,13 @@ from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.control_plane.test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, TODO_ID, TURN_ID, _bind_selected_replan_guard,
     _initialize_fixture_authority, _projected_cli_args, _run_cli,
     _spend_run_count, _write_fixture,
 )
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    with managed_module_sqlite_runtime(tmp_path_factory, "outcome-replan-composition"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

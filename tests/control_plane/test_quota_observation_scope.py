@@ -6,7 +6,7 @@ import json
 from copy import deepcopy
 
 import pytest
-from canonical_authority_fixture import initialize_canonical_authority, managed_module_sqlite_runtime
+from canonical_authority_fixture import initialize_canonical_authority
 
 from loopx.cli import build_parser
 from loopx.cli_commands.quota_context import prepare_quota_command_context
@@ -17,12 +17,7 @@ from loopx.control_plane.testing.canary_harness import run_json_cli_result, writ
 from loopx.presentation.renderers.quota_markdown import render_quota_markdown
 from loopx.quota import build_quota_plan
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    """Share one disposable SQLite-enabled Effect runtime across this module."""
-    with managed_module_sqlite_runtime(tmp_path_factory, "quota-observation-scope-runtime"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.fixture(params=["file", "sqlite"])

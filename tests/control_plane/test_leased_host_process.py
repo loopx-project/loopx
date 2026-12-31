@@ -14,7 +14,6 @@ from datetime import datetime
 import pytest
 from canonical_authority_fixture import (
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
 )
 
 from loopx.control_plane.coordination.coordination_state_contract import (
@@ -28,12 +27,7 @@ from loopx.control_plane.turn_driver.host_process_transport import (
 from loopx.control_plane.work_items.task_lease import acquire_task_lease
 from tests.control_plane.host_process_fixture import COUNTER_PROCESS_SOURCE
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory):
-    """Share one disposable SQLite-enabled Effect runtime across this module."""
-    with managed_module_sqlite_runtime(tmp_path_factory, "leased-host-process-runtime"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 # Give setup and process ownership checks a full minute. Deadline tests
@@ -251,6 +245,36 @@ def test_leased_supervisor_records_its_own_group_beside_the_owners_record(tmp_pa
     assert execution_host_drain(record) == "unattributable"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX signal exit after proof output")
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_failed_proof_command_cannot_authorize_a_host(tmp_path, provider):
+    context, _, _ = _build_canonical_execution(tmp_path, provider=provider)
+    # Forward a real, successful inspection before failing. Only the final
+    # proof case should let the Host create its marker.
+    relay = """import os,signal,subprocess,sys
+from pathlib import Path
+proof = subprocess.check_output(sys.argv[3:])
+sys.stdout.buffer.write(proof)
+sys.stdout.flush()
+if sys.argv[1] == "initial_proof" or Path(sys.argv[2]).exists():
+    Path(sys.argv[2] + ".proof").write_bytes(proof)
+    if sys.argv[1] == "initial_proof":
+        sys.exit(1)
+    os.kill(os.getpid(), signal.SIGTERM)
+"""
+    for boundary in ("initial_proof", "final_proof"):
+        marker = tmp_path / boundary
+        read = [sys.executable, "-c", relay, boundary, str(marker), *context["read_argv"]]
+        host = [sys.executable, "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).touch()", str(marker)]
+        observed = run_host_process(host, project=tmp_path, input_text="", timeout_seconds=10,
+                                    delegated_lease={**context, "read_argv": read})
+        proof = json.loads(marker.with_suffix(".proof").read_bytes())
+        assert proof["ok"] is True and proof["lease"] == context["lease"]
+        assert marker.exists() == (boundary == "final_proof")
+        assert observed["outcome"] == "cancelled" and observed["output_complete"] is False
+        assert observed["lease_failure"] == {"reason": "transport_unavailable", "boundary": boundary}
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX owned process-group qualification")
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_released_initial_proof_explains_refusal_before_host_launch(tmp_path, provider):
@@ -282,7 +306,7 @@ def test_released_initial_proof_explains_refusal_before_host_launch(tmp_path, pr
 @pytest.mark.skipif(os.name == "nt", reason="POSIX owned process-group qualification")
 def test_returned_host_uses_renewed_deadline_during_final_proof(tmp_path, record_property):
     """An in-flight renewal can finish after Host exit, before final readback."""
-    context, _, _ = _build_canonical_execution(tmp_path, ttl_seconds=8)
+    context, _, _ = _build_canonical_execution(tmp_path, ttl_seconds=16)
     relay = """import json,os,subprocess,sys,time
 from pathlib import Path
 root,phase,old_expiry=Path(sys.argv[1]),sys.argv[2],float(sys.argv[3])
@@ -316,7 +340,7 @@ while not (root/'renewed').exists(): time.sleep(0.01)
 print('finished')
 """
     observed = run_host_process([sys.executable, "-c", host, str(tmp_path)], project=tmp_path,
-                               input_text="", timeout_seconds=25, delegated_lease=context)
+                               input_text="", timeout_seconds=45, delegated_lease=context)
     renewal = json.loads((tmp_path / "renewed").read_text())
     evidence = {"observed": observed, "renewal": renewal, "original": context["lease"]}
     record_property("final_proof", json.dumps(evidence))

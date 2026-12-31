@@ -8,18 +8,17 @@ from pathlib import Path
 from typing import TYPE_CHECKING as _TYPE_CHECKING
 from typing import Any
 
-from ..capabilities.explore.composition_frontier import project_live_explore_composition_frontier as project_live_explore_composition_frontier
 from ..capabilities.turn_context import configured_post_settlement
 from ..cli_rollout import append_cli_rollout_event
 from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
 from ..control_plane.quota.effective_action import EffectiveAction
+from ..control_plane.runtime.run_index_source import TurnHistorySource, turn_history_scope
 from ..control_plane.quota.execution_preparation import (
     active_task_lease_matches_prepared_receipt,
     prepared_lease_receipt_fields,
     read_active_task_lease_epoch,
 )
 from ..control_plane.quota.heartbeat_receipt import ensure_turn_heartbeat_settlement_receipt as ensure_turn_heartbeat_settlement_receipt
-from ..control_plane.quota.live_decision import build_live_quota_should_run_decision as build_live_quota_should_run_decision
 from ..control_plane.quota.settlement import SettlementStepKind, read_heartbeat_settlement
 from ..control_plane.quota.spend_sources import quota_spend_source_for_execution_context as quota_spend_source_for_execution_context
 from ..control_plane.work_items.autonomous_replan_obligation import replan_obligation_id_from_packet
@@ -122,6 +121,7 @@ def execute_turn_run_once(
     turn_execution_config: Mapping[str, Any] | None = None,
     terminal_role_replay: bool = False,
     host_recovery: GenericHostRecoveryDescriptor | None = None,
+    launch_history: TurnHistorySource | None = None,
 ) -> dict[str, Any]:
     """Adapt one prepared CLI Turn plan to the bounded Turn driver."""
     execution_started = False
@@ -826,6 +826,7 @@ def execute_turn_run_once(
 
         dispatch_operation: str | None = None
 
+        @turn_history_scope(launch_history)
         def current_launch_decision(current_registry: Path) -> Mapping[str, Any]:
             nonlocal prior_launch_decision
             # Native and stdio transports recheck the original work at launch.
@@ -850,6 +851,12 @@ def execute_turn_run_once(
                         and isinstance(recovery, Mapping)):
                     prior_launch_decision = current
             return launch
+
+        def bind_todo_dispatch() -> None:
+            from ..control_plane.effect_program import SettlementBindingKind
+
+            if settlement_identity.binding_kind == SettlementBindingKind.TODO:
+                bind_heartbeat_settlement_receipt(host_attempt_turn_key=transaction["turn_key"])
 
         wiring = resolve_turn_execution_wiring(
             args=args,
@@ -933,6 +940,7 @@ def execute_turn_run_once(
             ) if args.execute else None),
             admit_start=wiring.admit_managed_start if args.execute else None,
             confirm_start=wiring.confirm_managed_start if args.execute else None,
+            bind_dispatch=bind_todo_dispatch if args.host in {"generic-cli", "codex-cli"} else None,
             goal_admission=goal_admission,
             host_launch_guard=(partial(
                 goal_admission.with_launch_decision(current_launch_decision).launch_lifetime,

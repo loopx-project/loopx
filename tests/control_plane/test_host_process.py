@@ -25,7 +25,17 @@ from loopx.control_plane.turn_driver.host_process_transport import (
 from tests.control_plane.host_process_fixture import COUNTER_PROCESS_SOURCE
 
 
-def test_launch_guard_releases_before_running_host_output(tmp_path: Path) -> None:
+@pytest.mark.parametrize("timeout", [None, 5])
+def test_launch_guard_releases_before_running_host_output(tmp_path: Path, timeout, monkeypatch) -> None:
+    from loopx.control_plane.turn_driver import host_bridge_transport as bridge_module
+
+    write = bridge_module.write_process_stdin_before_deadline
+
+    def observe(*args, **kwargs):
+        assert held and (kwargs["deadline"] is None) == (timeout is None)
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(bridge_module, "write_process_stdin_before_deadline", observe)
     held = []
     observed = []
 
@@ -44,12 +54,12 @@ def test_launch_guard_releases_before_running_host_output(tmp_path: Path) -> Non
 
     result = run_host_process(
         [sys.executable, "-c", "print('current work')"], project=tmp_path,
-        input_text="", timeout_seconds=5, launch_guard=admission, on_stdout=output,
+        input_text="", timeout_seconds=timeout, launch_guard=admission, on_stdout=output,
     )
     assert result["returncode"] == 0 and observed and not held
     failed = run_host_process(
         [str(tmp_path / "absent-host")], project=tmp_path,
-        input_text="", timeout_seconds=5, launch_guard=admission,
+        input_text="", timeout_seconds=timeout, launch_guard=admission,
     )
     assert failed["outcome"] == "spawn_failed" and not held
 

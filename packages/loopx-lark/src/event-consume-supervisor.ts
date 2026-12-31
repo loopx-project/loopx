@@ -65,7 +65,7 @@ export interface LarkEventConsumeSupervisorOptions extends LarkProcessOptions {
   profile?: string | null;
   preflight?: boolean;
   preflightTimeoutMs?: number;
-  beforeConnect?: () => Promise<LarkEventConsumePreflightDecision> | LarkEventConsumePreflightDecision;
+  beforeConnect?: (isCurrent: () => boolean) => Promise<LarkEventConsumePreflightDecision> | LarkEventConsumePreflightDecision;
   lease?: LarkEventConsumeLeaseConfig;
   schedule?: (callback: () => void, delayMs: number) => () => void;
   computeRetryDelayMs?: (status: LarkEventConsumeStatus, attempt: number) => number;
@@ -156,7 +156,13 @@ export class LarkEventConsumeSupervisor {
 
   private acquireLease(botAppId?: string | null): boolean {
     const cfg = this.options.lease;
-    if (this.options.identity !== "bot" || !cfg || !isValidLarkAppId(botAppId)) return true;
+    if (this.options.identity !== "bot" || !cfg) return true;
+    // An unresolved identity must never turn a leased bot into an unleased one.
+    if (!isValidLarkAppId(botAppId)) {
+      this.setStatus("unavailable");
+      this.retry(this.generation);
+      return false;
+    }
     const ttlMs = cfg.ttlMs ?? DEFAULT_BOT_EVENT_BUS_LEASE_TTL_MS;
     let outcome: BotEventBusLeaseOutcome;
     try {
@@ -220,15 +226,16 @@ export class LarkEventConsumeSupervisor {
   }
 
   private async connect(generation: number): Promise<void> {
+    const isCurrent = () => this.running && !this.disabled && generation === this.generation;
     if (this.retiring.size) await Promise.all(this.retiring);
-    if (!this.running || this.disabled || generation !== this.generation) return;
+    if (!isCurrent()) return;
     this.setStatus("connecting");
     let botAppId: string | null | undefined;
     if (this.options.beforeConnect) {
       let decision: LarkEventConsumePreflightDecision;
-      try { decision = await this.options.beforeConnect(); }
+      try { decision = await this.options.beforeConnect(isCurrent); }
       catch { decision = { proceed: false, status: "error", retry: true }; }
-      if (!this.running || this.disabled || generation !== this.generation) return;
+      if (!isCurrent()) return;
       if (!decision.proceed) {
         this.setStatus(decision.status ?? "unavailable");
         if (decision.retry !== false) this.retry(generation);

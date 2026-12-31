@@ -90,6 +90,7 @@ from ..todos.user_gate import (
 from ..todos.user_gate import (
     build_user_todo_notification as _build_user_todo_notification,
 )
+from ..todos.user_gate import has_only_open_user_actions
 from ..todos.write_hint import build_todo_write_hint
 from ..turn_driver.delivery_continuity import evaluate_delivery_route
 from ..work_items.action_portfolio import (
@@ -120,7 +121,6 @@ from .settlement_precedence import (
     _execution_obligation as _execution_obligation,
     _resolve_external_evidence_observation,
     deferred_receipt_bound_skip_fields,
-    reference_duplicate_fallback_guidance as reference_duplicate_fallback_guidance,
     settled_replay_fields,
     apply_settled_monitor_precedence,
     HEARTBEAT_SETTLED_REPLAY_REASON,
@@ -755,7 +755,6 @@ def _resolve_quota_should_run_route(
         replan_obligation=prepared.replan_obligation,
         goal_health_ok=prepared.goal_health_ok,
         inbox_reply_due=prepared.inbox_reply_due,
-        inbox_material_review_due=prepared.inbox_material_review_due,
         agent_frontier_id=prepared.agent_frontier_id,
         registered_agent_ids=prepared.registered_agent_ids,
         goal_frontier_projection=prepared.goal_frontier_projection,
@@ -871,6 +870,9 @@ def _resolve_quota_should_run_route(
             "spend_policy": external_evidence_observation.get("spend_policy")
             or heartbeat_recommendation.get("spend_policy"),
         }
+        # The waiting recommendation predates selection of this read-only route.
+        if has_only_open_user_actions(prepared.user_todo_summary, require_explicit_rows=True):
+            heartbeat_recommendation.pop("repeat_notification_required", None)
         effective_action = EffectiveAction.EXTERNAL_EVIDENCE_OBSERVE.value
         reason = "external evidence monitor requires read-only observation before quiet no-op"
     receipt_bound_monitor_settled = (
@@ -1021,6 +1023,7 @@ def _resolve_quota_should_run_route(
                     external_evidence_observation=external_evidence_observation,
                 ),
                 monitor_debt_active=prepared.monitor_debt_arbitration.get("active") is True,
+                held_frontier_reviewed=prepared.held_frontier_reviewed and normal_delivery_allowed,
             )
         )
         had_frontier_before_alert = agent_scope_frontier is not None

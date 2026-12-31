@@ -470,18 +470,18 @@ export function goalSemanticHistoryFromRuns(
   return result;
 }
 
-export function selectLatestRunsWithAgentContext(
+function selectLaneWindow(
   runs: readonly JsonObject[],
   limit: number,
   agentLaneId: string | null = null,
   periodicLookback: number = DEFAULT_AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK,
   neutralClassifications: ReadonlySet<string> = DEFAULT_NEUTRAL_CLASSIFICATIONS,
-): number[] {
+): { selected_indexes: number[]; window_filled: boolean } {
   const bounded = Math.max(0, Math.trunc(limit));
   const goalCount = Math.min(bounded, runs.length);
   const goalIndexes: number[] = [];
   for (let i = 0; i < goalCount; i += 1) goalIndexes.push(i);
-  if (!agentLaneId) return goalIndexes;
+  if (!agentLaneId) return { selected_indexes: goalIndexes, window_filled: bounded <= runs.length };
 
   const lookback = Math.max(0, Math.trunc(periodicLookback));
   let lanePresent = false;
@@ -508,13 +508,21 @@ export function selectLatestRunsWithAgentContext(
       break;
     }
   }
-  if (!lanePresent) return goalIndexes;
-
-  const merged = new Set<number>(goalIndexes);
-  for (const pos of lanePositions.slice(0, lookback)) {
-    merged.add(pos);
+  // Both ranges are already ordered. Only lane positions beyond the goal
+  // prefix add rows. Unattributed rows alone cannot establish lane presence.
+  if (lanePresent) {
+    for (const pos of lanePositions) if (pos >= goalCount) goalIndexes.push(pos);
   }
-  return [...merged].sort((a, b) => a - b);
+  return {
+    selected_indexes: goalIndexes,
+    window_filled: bounded <= runs.length && lanePresent && lanePositions.length >= lookback,
+  };
+}
+
+export function selectLatestRunsWithAgentContext(
+  ...args: Parameters<typeof selectLaneWindow>
+): number[] {
+  return selectLaneWindow(...args).selected_indexes;
 }
 
 export function latestRunsWithAgentContext(
@@ -639,7 +647,7 @@ export function evaluateRunContextRetentionPolicy(
       return {
         schema_version: RUN_CONTEXT_RETENTION_RESULT_SCHEMA,
         operation,
-        selected_indexes: selectLatestRunsWithAgentContext(
+        ...selectLaneWindow(
           runs,
           params.limit,
           agentLaneId,

@@ -3,6 +3,7 @@ from __future__ import annotations
 import http.client
 import json
 from pathlib import Path
+import sys
 import threading
 from types import SimpleNamespace
 
@@ -309,7 +310,9 @@ def test_http_replay_withholds_legacy_raw_reasoning_without_rewriting_history(tm
     server.chat_store = store
     # A completed replay has no exited execution to recover. Keep the HTTP
     # fixture's terminal recovery hook aligned with the real controller.
-    server.runtime_controller = SimpleNamespace(close=lambda: None, recover_exited_turn=lambda *_: None)
+    server.runtime_controller = SimpleNamespace(
+        close=lambda: None, recover_exited_turn=lambda *_: None, owns_turn_worker=lambda *_: False,
+    )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
@@ -608,6 +611,7 @@ def test_agent_model_options_session_scoped_discovery_and_guards(tmp_path, monke
         codex_root, monkeypatch, agent_id="codex", adapter_kind="codex_app_server",
         upstream_mode="chat", model="first", effort="low",
     )
+    _controller.codex_bin = sys.executable
     monkeypatch.setattr(
         "loopx.capabilities.native_chat.codex_context.checked_session_home",
         lambda _default, _session: session_home,

@@ -347,10 +347,10 @@ function fetchSidebarIndex(goalId: string, token: string, signal: AbortSignal): 
 export async function managedSidebarSessions(
   goalId: string, members: readonly string[] | undefined, token: string, signal: AbortSignal,
   onVerified?: (sessions: OriginalConversation[]) => void,
+  linked?: ReadonlySet<string>,
 ) {
-  // A member can exhaust its own request, never the time budget of a sibling.
-  const requestSignal = () => AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
-  const index = await fetchSidebarIndex(goalId, token, requestSignal());
+  const rows: OriginalConversation[] = [];
+  const index = await fetchSidebarIndex(goalId, token, signal);
   if (index.schema_version !== 'loopx_chat_session_list_v1' || !Array.isArray(index.sessions)) {
     throw new Error('Invalid session index');
   }
@@ -360,17 +360,15 @@ export async function managedSidebarSessions(
         || (members && !members.includes(item.managed_agent_id))
         || typeof item.session_id !== 'string' || !item.session_id
         || item.goal_id !== goalId || item.session_mode !== 'managed_runtime' || item.status === 'closed') continue;
+    if (linked?.has(item.session_id)) continue;
     const ids = candidates.get(item.managed_agent_id) ?? new Set<string>();
     ids.add(item.session_id);
     candidates.set(item.managed_agent_id, ids);
   }
-  const rows: OriginalConversation[] = [];
   for (const [agentId, ids] of candidates) {
     signal.throwIfAborted();
-    const request = requestSignal();
-    const current = await originalConversations(goalId, agentId, token, request, null).catch(() => []);
+    const current = await originalConversations(goalId, agentId, token, signal, null).catch(() => []);
     signal.throwIfAborted();
-    if (request.aborted) continue;
     const verified = current.filter(row => ids.delete(row.sessionId));
     if (!verified.length) continue;
     rows.push(...verified);
@@ -1190,6 +1188,9 @@ export async function sendManagedInstruction(
     }),
   });
   const result: unknown = await response.json();
+  if (!response.ok && object(result) && result.error_code === 'runtime_response_ambiguous') {
+    throw new OriginalReceiptUnknown(t('loopx.original.sendError'));
+  }
   if (!response.ok || !object(result) || result.ok !== true || result.session_id !== target.sessionId
       || result.client_turn_id !== 'managed.input.' + operationId || typeof result.turn_id !== 'string'
       || !result.turn_id || typeof result.status !== 'string') {
@@ -1215,8 +1216,9 @@ export async function runManagedTurn(
   token: string | undefined,
   signal: AbortSignal,
   operationId: string,
-  initialStamp?: string,
+  guard?: { initialStamp: string } | { ownerWake: true },
 ): Promise<{ turnId: string; status: string; eventsPath: string }> {
+  const initialStamp = guard && 'initialStamp' in guard ? guard.initialStamp : undefined;
   if (initialStamp !== undefined && (!initialStamp.trim() || initialStamp !== target.updatedAt)) {
     throw new ManagedDirectoryChanged();
   }
@@ -1231,6 +1233,7 @@ export async function runManagedTurn(
     },
     body: JSON.stringify({
       agent_id: target.agentId, operation_id: operationId, if_session_updated_at: initialStamp,
+      owner_wake: guard && 'ownerWake' in guard ? guard.ownerWake : undefined,
     }),
   });
   let res: Response | undefined;
@@ -1563,7 +1566,13 @@ export async function reorderOriginalQueuedTurns(
   return payload.turn_ids as string[];
 }
 
-export class OriginalSteerRefused extends Error {}
+export class OriginalReceiptUnknown extends Error {}
+export class OriginalSteerRefused extends Error {
+  constructor(message: string, readonly errorCode: string | null = null) {
+    super(message);
+    this.name = 'OriginalSteerRefused';
+  }
+}
 
 /** Steer an active Core turn in place via `POST /api/chat/sessions/:sid/turns/:tid/steer`. */
 export async function steerOriginalTurn(
@@ -1590,7 +1599,10 @@ export async function steerOriginalTurn(
     const err = object(payload) && typeof payload.error === 'string' && payload.error.trim()
       ? payload.error.trim()
       : 'Could not steer active turn';
-    if (object(payload) && payload.delivery_state === 'not_delivered') throw new OriginalSteerRefused(err);
+    const code = object(payload) && typeof payload.error_code === 'string' && payload.error_code.trim()
+      ? payload.error_code.trim()
+      : null;
+    if (object(payload) && payload.delivery_state === 'not_delivered') throw new OriginalSteerRefused(err, code);
     throw new Error(err);
   }
   if (payload.session_id !== target.sessionId || payload.turn_id !== turnId ||

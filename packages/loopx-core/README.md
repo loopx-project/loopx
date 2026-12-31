@@ -190,6 +190,19 @@ uv pip uninstall --python "$LOOPX_CORE_PYTHON" \
   loopx-capability-agent-turn-recall loopx-capability-pull-request-review loopx-capability-issue-fix
 ```
 
+To add optional Material Lifecycle workflows (inventory, migration,
+ranked-entry rebuild, and bounded rerank previews), build and install the
+matching [material-lifecycle wheel](../loopx-capability-material-lifecycle/README.md).
+Core retains only the lazy package entry and catalog metadata; existing
+material stores remain intact on rollback.
+
+To add optional Content Operations and Value Connectors workflows (media
+compositions, reference catalogs, layout templates, and connector probes), build
+and install the matching [content-ops wheel](../loopx-capability-content-ops/README.md).
+Core retains `loopx.capabilities.content_ops.surface` (shared with
+`loopx-capability-issue-fix`) and catalog metadata; existing media intents and
+reference catalogs remain intact on rollback.
+
 To add optional Explore orchestration (frontier/multi-branch planning, replay,
 external-evidence observation, and read-only citation export) alongside the
 standalone `deepresearch` evidence ledger and `external-evidence` commands, build
@@ -197,6 +210,37 @@ and install the matching [research workflow wheel](../loopx-capability-research/
 Core retains Explore's result-event schema, lightweight projection, and Goal
 permission/settlement validation; existing project ledgers remain readable and
 unmodified on rollback.
+
+### Optional private Node runtime
+
+Install `loopx-core[runtime]` to select the matching `loopx-node-runtime`
+platform wheel. Its private package directory contains the pinned official Node
+executable, its complete upstream license and payload hashes. It installs no
+shared `node` command; bare Core and the split `loopx` metapackage do not depend
+on it. Node and LoopX package versions remain separate.
+
+Build the companion sdist and host wheel from the same checkout into the Core
+wheelhouse, then install the extra and select the private executable explicitly:
+
+```sh
+python packages/loopx-core/prepare.py --distribution loopx-node-runtime --output /tmp/loopx-node-runtime-source
+uv build /tmp/loopx-node-runtime-source --sdist --out-dir "$wheelhouse"
+uv build "$wheelhouse/loopx_node_runtime-"*.tar.gz --wheel --out-dir "$wheelhouse"
+
+uv pip install --offline --no-index --find-links "$wheelhouse" \
+  --python "$LOOPX_CORE_PYTHON" "${LOOPX_CORE_WHEEL}[runtime]"
+export LOOPX_NODE_BIN="$("$LOOPX_CORE_PYTHON" -I -m loopx_node_runtime)"
+"$LOOPX_CORE_PYTHON" -I -m loopx.entrypoint doctor --deep
+```
+
+An existing service keeps its current executable until an explicit restart.
+Uninstalling `loopx-node-runtime` preserves Core and existing commands; clear
+or replace `LOOPX_NODE_BIN` before the next launch. macOS wheels require 14+
+(conservative for Node's 13.5 minimum), Linux wheels require glibc 2.28+, and
+Windows arm64/x64 wheels are build targets whose native execution still needs
+per-platform qualification. Cross-building another target uses
+`LOOPX_NODE_RUNTIME_TARGET`; see the
+[companion README](../loopx-node-runtime/README.md).
 
 The candidate owns the same `loopx` import namespace and console command as the
 ordinary distribution. Do not co-install or overlay them. Return to the ordinary

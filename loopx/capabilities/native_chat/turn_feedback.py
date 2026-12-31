@@ -5,6 +5,7 @@ from collections.abc import Callable, Mapping
 from itertools import product
 from typing import TYPE_CHECKING
 
+from ...control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ...hosts.errors import UNSUPPORTED_MODEL_ERROR_CODE
 
 if TYPE_CHECKING:
@@ -23,7 +24,27 @@ _UNSUPPORTED_MODEL_CAUSE = "执行器当前不支持会话所选的模型。"
 _UNSUPPORTED_MODEL_NEXT_STEP = "请为该执行器换一个当前账户可用的模型，或修正它的默认模型后再继续。"
 
 
+_RESELECT = "选任务时依据有更新，需要按最新状态重选。原选择未执行，未扣任务额度。"
+_WRITE_PENDING = "写回时任务状态有更新。执行结果尚未写入，未扣任务额度。"
+
+
+def _changed_source_feedback(result: Mapping[str, object]) -> str | None:
+    if result.get("error_code") != StaleCanonicalQuotaSourceError.code or result.get("ok") is not False:
+        return None
+    from .managed_retry import stale_selection
+
+    if stale_selection(result):
+        return _RESELECT
+    effects = result.get("effects")
+    if (result.get("result_kind") == "writeback_failed" and isinstance(effects, Mapping)
+            and effects.get("state_written") is False and effects.get("quota_spent") is False):
+        return _WRITE_PENDING
+    return None
+
+
 def incomplete_turn_feedback(result: Mapping[str, object]) -> str:
+    if changed := _changed_source_feedback(result):
+        return changed
     kind = result.get("result_kind")
     unsupported_model = result.get("error_code") == UNSUPPORTED_MODEL_ERROR_CODE
     quota_exhausted = result.get("error_code") == "quota_exhausted"
@@ -94,7 +115,7 @@ _WAIT_REASONS = {
     "missing_host_execution_evidence": "结果缺少工作证据。请让助手补充改动记录或验证结果。",
     "unsupported_host_result_kind": "无法识别助手提交的结果类型。请让助手按任务要求重新提交已有结果。",
 }
-_GENERATED_COPIES = _FAILURE_COPIES | {_WAIT_COPY, LEGACY_FALLBACK}
+_GENERATED_COPIES = _FAILURE_COPIES | {_WAIT_COPY, LEGACY_FALLBACK, _WRITE_PENDING}
 _PROJECTION_FIELDS = frozenset(("wait_reason", "progress_recovered", "progress_summary", "progress_recovery_phase"))
 _RECOVERED = {
     "durable_writeback": "本轮进展已补写。首次写回未完成。",
@@ -117,10 +138,11 @@ def _recovery_feedback(result: Mapping[str, object]) -> dict[str, object]:
 
 def _wait_feedback(
     turn: Mapping[str, object], result: Mapping[str, object], controller: ChatRuntimeController, store: ChatSessionStore,
+    session: Mapping[str, object] | None,
 ) -> dict[str, object]:
     from .managed_progress import stopped_wait_reason
 
-    reason = stopped_wait_reason(controller, store, turn, result)
+    reason = stopped_wait_reason(controller, store, turn, result, session=session)
     if reason is None:
         return {}
     if reason not in _WAIT_REASONS:
@@ -130,10 +152,11 @@ def _wait_feedback(
 
 def _recovered(
     turn: Mapping[str, object], store: ChatSessionStore, controller: ChatRuntimeController | None,
+    session: Mapping[str, object] | None,
 ) -> ProgressReadback | None:
     from .managed_progress import recovered_progress_readback, same_managed_session
 
-    if not same_managed_session(turn, store):
+    if not same_managed_session(turn, store, session=session):
         return None
     try:
         return recovered_progress_readback(store, turn, controller=controller)
@@ -153,6 +176,7 @@ def _settled_turn(row: Mapping[str, object], session_id: str) -> str | None:
 def _feedback(
     turn: Mapping[str, object], text: str, *, store: ChatSessionStore | None,
     controller: ChatRuntimeController | None, already_shown: Callable[[str], bool],
+    session: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     response = turn.get("response")
     if (turn.get("origin") != "native_loopx" or turn.get("loopx_execution") is not True
@@ -164,12 +188,13 @@ def _feedback(
         return {}
     original = incomplete_turn_feedback(result)
     is_interval_wait = result.get("status") == "interval_wait" or result.get("error_code") == "interval_wait"
-    if text not in (LEGACY_FALLBACK, original) and not (is_interval_wait and text in _FAILURE_COPIES):
+    refresh = text in _FAILURE_COPIES and (is_interval_wait or _changed_source_feedback(result) is not None)
+    if text not in (LEGACY_FALLBACK, original) and not refresh:
         return {}
     if store is not None and controller is not None and result.get("result_kind") == "wait":
-        return _wait_feedback(turn, result, controller, store)
+        return _wait_feedback(turn, result, controller, store, session)
     if store is not None and result.get("ok") is False and not is_interval_wait:
-        progress = _recovered(turn, store, controller)
+        progress = _recovered(turn, store, controller, session)
         if progress:
             feedback = _recovery_feedback(result)
             tid = turn.get("turn_id")
@@ -178,16 +203,17 @@ def _feedback(
                 if summary:
                     return {**feedback, "text": f"{summary}\n\n{feedback['text']}", "progress_summary": summary}
             return feedback
-    return {"text": original} if (text == LEGACY_FALLBACK or (is_interval_wait and text != original)) else {}
+    return {"text": original} if text != original else {}
 
 
 def project_native_turn_feedback(
     rows: list[dict[str, object]], session_id: str,
     load_turn: Callable[[str, str], Mapping[str, object] | None] | None = None,
     *, store: ChatSessionStore | None = None, controller: ChatRuntimeController | None = None,
-    source: list[dict[str, object]] | None = None,
+    source: list[dict[str, object]] | None = None, session: Mapping[str, object] | None = None,
 ) -> list[dict[str, object]]:
     projected = []
+    candidates: list[tuple[int, str, str, bool]] = []
     settled: set[str] | None = None
 
     def already_shown(tid: str) -> bool:
@@ -214,20 +240,33 @@ def project_native_turn_feedback(
         original = row.get("message_id") == f"managed.{turn_id}.completed" and row.get("origin") is None
         if text != LEGACY_FALLBACK and not (original and text in _GENERATED_COPIES):
             continue
-        if load_turn is None:
-            load_turn = getattr(store, "load_turn", None)
-            if not callable(load_turn):
-                continue
+        candidates.append((len(projected) - 1, turn_id, text, original))
+
+    if not candidates:
+        return projected
+    batch = getattr(store, "feedback_turns", None) if load_turn is None else None
+    if load_turn is None:
+        load_turn = getattr(store, "load_turn", None)
+    if not callable(load_turn):
+        return projected
+    turns = {}
+    if callable(batch) and len(candidates) > 1:
         try:
-            turn = load_turn(session_id, turn_id)
+            turns = batch(session_id, list(dict.fromkeys(item[1] for item in candidates)))
+        except (OSError, RuntimeError, ValueError):
+            # Isolate unreadable or oversized receipts with the original individual reader.
+            pass
+    for index, turn_id, text, original in candidates:
+        try:
+            turn = turns[turn_id] if turn_id in turns else load_turn(session_id, turn_id)
         except (OSError, ValueError):
             continue
         if not turn or turn.get("session_id") != session_id or turn.get("turn_id") != turn_id:
             continue
         update = _feedback(turn, text, store=store if original else None, controller=controller,
-                           already_shown=already_shown)
+                           already_shown=already_shown, session=session)
         if update:
-            projected[-1] = {**row, **update}
+            projected[index] = {**projected[index], **update}
     return projected
 
 
@@ -258,6 +297,7 @@ def project_native_terminal_feedback(
             return True  # Unavailable history cannot authorize another copy.
 
     update = _feedback(turn, text, store=store, controller=controller, already_shown=already_shown)
-    if not (update.get("progress_recovered") or update.get("wait_reason")):
+    if not (update.get("progress_recovered") or update.get("wait_reason")
+            or (update and response["native_loopx"].get("error_code") == StaleCanonicalQuotaSourceError.code)):
         return event
     return {**event, "payload": {**payload, "response": {**response, "message": update["text"]}}}

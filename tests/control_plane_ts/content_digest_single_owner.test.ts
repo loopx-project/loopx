@@ -206,6 +206,7 @@ const CANONICAL_CONSUMERS = [
   "control_plane/todos/backlog_hygiene.ts",
   "control_plane/todos/completion_transaction.ts",
   "control_plane/todos/completion_validation_revision.ts",
+  "control_plane/todos/context_projection.ts",
   "control_plane/todos/read_transport.ts",
   "control_plane/turn_driver/capability_context.ts",
   "control_plane/turn_driver/chat_queue_steering.ts",
@@ -223,6 +224,7 @@ const CANONICAL_CONSUMERS = [
   "control_plane/work_items/pending_capability_intent.ts",
   "control_plane/work_items/progress_review_evidence.ts",
   "control_plane/work_items/replan_context.ts",
+  "control_plane/work_items/replan_history.ts",
   "control_plane/work_items/replan_history_snapshot.ts",
   "control_plane/work_items/replan_semantics.ts",
   "control_plane/work_items/refresh_recommendation.ts",
@@ -1085,6 +1087,14 @@ test("collaboration brief input digests must be bare", () => {
   assert.throws(
     () => normalizeCollaborationBrief(brief(`sha256:${hex}`)),
     /input\.sha256 must be a SHA256 digest/,
+  );
+  assert.throws(
+    () =>
+      normalizeCollaborationBrief({
+        ...brief(hex),
+        inputs: ["notes/a.md"],
+      }),
+    /brief\.inputs\[0\] must be an object/,
   );
 });
 

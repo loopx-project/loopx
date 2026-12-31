@@ -661,9 +661,11 @@ def test_frozen_task_cannot_change_work_or_scope_before_dispatch(steward, tmp_pa
     assert capture.read_bytes() == calls and bot.writes == writes
 
 
-@pytest.mark.parametrize("provider", ["sqlite"])
-def test_committed_calendar_result_survives_lost_event_ack_without_reexecution(steward, tmp_path, monkeypatch, provider):
-    session, actor, _, capture, workspace, config = setup_task(steward, tmp_path, monkeypatch, provider)
+@pytest.mark.parametrize("busy", [False, True])
+def test_committed_calendar_result_survives_lost_event_ack_without_reexecution(steward, tmp_path, monkeypatch, busy):
+    from loopx.control_plane.effect_runtime import EffectRuntimeLockTimeout
+
+    session, actor, _, capture, workspace, config = setup_task(steward, tmp_path, monkeypatch, "sqlite")
     point = fixed_clock(monkeypatch)
     store, runtime, bot, *_ = steward
     sid = session["session_id"]
@@ -671,14 +673,17 @@ def test_committed_calendar_result_survives_lost_event_ack_without_reexecution(s
         apply_configuration(request, actor["goal_id"], config)
         append, lost = store.append_event, []
         before = capture.read_bytes()
-        def lose_ack_after_write(*args, **kwargs):
-            result = append(*args, **kwargs)
-            if kwargs.get("kind") == "native_loopx.result" and not lost:
-                lost.append(True)
-                raise OSError("synthetic lost acknowledgment after the committed result event persisted")
-            return result
+        def interrupt_append(*args, **kwargs):
+            if kwargs.get("kind") != "native_loopx.result" or lost:
+                return append(*args, **kwargs)
+            lost.append(True)
+            append(*args, **kwargs, buffered=busy)
+            if busy:
+                raise EffectRuntimeLockTimeout("busy", diagnostic_code="mutation_lock_timeout")
+            raise OSError("synthetic lost acknowledgment after the committed result event persisted")
+
         with monkeypatch.context() as lost_ack:
-            lost_ack.setattr(store, "append_event", lose_ack_after_write)
+            lost_ack.setattr(store, "append_event", interrupt_append)
             completed = finish(runtime, pump_steward_monitors(runtime)[0])
         assert lost and completed["status"] == "completed", completed
         assert completed["response"]["native_loopx"]["status"] == "committed"

@@ -73,9 +73,29 @@ cleanup: the RFC or PR must name each removed field, document producer/reader/
 writer and compatibility research, define migration and rollback, prove the
 claimed semantic equivalence, and record explicit maintainer approval.
 
-This index was last audited against `main` on **2026-09-04**. Update an entry
+This index was last audited against `main` on **2026-12-30**. Update an entry
 whenever its RFC status, promoted behavior, or meaningful delivery boundary
 changes.
+
+### Decision ownership / 决策归属
+
+Audit baseline / 审计基线 `fc2e836403`. Follow the first link in each row
+for the decision. The other contracts own the inputs or checks listed beside
+them. A new source of evidence cannot grant a new Turn or authorize a write.
+每行首链是该决策的唯一入口。其余文档各自约束输入或验收，新增证据不能授权新一轮执行或写入。
+
+| Decision and owner / 决策与主文档 | Retained scope / 保留职责 |
+| --- | --- |
+| [Controller selects the next segment / 控制器选择下一段工作](controller-executor-unified-contract-v0.md) | [Feedback granularity / 反馈粒度](hierarchical-agent-stride-control-v0.md) · [Progress measures / 进展尺度](target-yardstick-stride-decisions-v0.md) · [Frontier evidence / 前沿证据](goal-frontier-evidence-and-vision-v0.md) · [Outcome refinement / 目标细化](goal-outcome-refinement-v0.md) · [Learning signals / 学习信号](mechanism-convergence-and-learning-loop-v0.md) |
+| [Worker session retrieval / 工作会话检索](worker-session-retrieval-v0.md) | [Context limits / 上下文边界](history-working-set-context-policy-v0.md) · [Acceptance gates / 验收门槛](session-retrieval-benchmark-study-v0.md) · [Memory substrate / 记忆底座](cross-session-memory-substrate-v0.md) · [Evidence provider / 证据提供方](obelisk-session-evidence-provider-v0.md) · [Session modes / 会话模式](agent-session-execution-modes-v0.md) · [Utility attribution / 效用归因](post-outcome-memory-utility-attribution-v0.md) |
+| [Effect execution / 效果执行](agent-loop-effect-interpreter-v0.md) | [Measured spend / 实测消耗准入](measured-spend-admission-v0.md) · [Scheduling eligibility / 调度资格](automatic-execution-admission-v0.md) · [Provider authorization / 提供方授权](provider-effect-acceptance-v0.md) · [Usage reporting / 用量展示](goal-usage-token-cost-v0.md) |
+
+A Controller recommendation still needs admission. Keep retrieval prompts
+off by default. A silent prompt can still allow explicit search, so use a
+retrieval-disabled control for evaluation. A due schedule and available
+budget still require permission for the particular effect.
+控制器建议仍须经过准入。检索提示默认关闭，静默提示下仍可能显式搜索，评测对照组须禁用检索。
+即使调度到期且预算充足，具体操作仍须单独获得授权。
 
 ### Lifecycle index and supersession
 
@@ -156,6 +176,14 @@ Paired diffs do not certify translation accuracy.
     TLA+/TLC, Lean 4, production replay and behavior-first efficiency probes,
     governing task improvement, tree evolution and subtractive refactoring
     without adding a second runtime or state writer.
+
+- [Atomic Kernel Verification v0](atomic-kernel-verification-v0.md)
+  ([中文版](atomic-kernel-verification-v0.zh-CN.md))
+  - **Delivery on `main`:** Lean models and local File/SQLite cases cover
+    selected Turn interruptions and receipt repair.
+  - **Current boundary:** Compare admission, decisions, durable records and
+    independent receipts. Cross-store equivalence and complete isolation of
+    historical reads across Goal lifetimes remain open.
 
 - [Monorepo Distribution and Small-Kernel Runtime Composition v0](monorepo-distribution-split-v0.md)
   ([中文版](monorepo-distribution-split-v0.zh-CN.md))
@@ -337,11 +365,12 @@ Paired diffs do not certify translation accuracy.
   - **Current boundary:** Supporting outcomes preserve cumulative requirements
     through the existing Goal authority. Installed/model adoption and comparative
     benefit remain unqualified; declarations do not grant execution authority.
-- [Evidence-driven Goal Frontier and Agent Vision v0](goal-frontier-evidence-and-vision-v0.md)
+- [Goal-guided Turn scope across Vision, Replan, AcceptanceTree and behavioral evaluation v0](goal-frontier-evidence-and-vision-v0.md)
   ([中文版](goal-frontier-evidence-and-vision-v0.zh-CN.md))
   - **Delivery on `main`:** Proposal only. Existing Vision and replan behavior remains in place.
-  - **Current boundary:** Separate equivalent decision cleanup from tree-driven
-    feedback and strategy changes. Real next-Turn behavior and cost remain unqualified.
+  - **Current boundary:** Use current requirements and evidence to scope work.
+    Test actual decisions across roles and context deltas separately from replan triggers.
+    Sustained next-Turn behavior and cost remain unqualified.
 - [Goal Direction Baseline v0](goal-direction-baseline-v0.md)
   ([中文版](goal-direction-baseline-v0.zh-CN.md))
   - **Delivery on `main`:** M1's provider-neutral, Agent-scoped read model and
@@ -390,9 +419,22 @@ Paired diffs do not certify translation accuracy.
 
 ## Planning, Research, And Adaptive Intelligence
 
+- [Actionable Suggestions and Trajectory-Driven Self-Improvement Loop v0](actionable-suggestions-and-rsi-loop-v0.md)
+  ([中文版](actionable-suggestions-and-rsi-loop-v0.zh-CN.md))
+  - **Delivery on `main`:** Proposal only; no Core suggestion persistence, trajectory miner, or default change has shipped.
+  - **Current boundary:** Defines a sidecar Core `SuggestionProposal` queue and suppression memory (without adding a new Goal lifecycle stage), unifies external signals with local redacted trajectory friction mining, requires root-cause + visual/engineering draft per card, transfers execution authority only on explicit owner `adopt` into Canonical Todo, and evaluates outcomes via 7-day Reflect recurrence and compensatory-turn share.
+
 - [Mechanism Convergence and the Experience Reuse Loop v0](mechanism-convergence-and-learning-loop-v0.md)
   ([中文版](mechanism-convergence-and-learning-loop-v0.zh-CN.md))
-  - **Delivery on `main`:** Proposal only; budgeted method feedback and structural convergence, with no runtime change.
+  - **Delivery on `main`:** Phase 1 delivered TS ownership of stateless reads,
+    heartbeat and session binding plus optional steward follow-up `#11625`.
+    C1 Codex preview covers journal readback and original-session recovery.
+    C1/C4/C9 cutover awaits both production composition sites and all supported
+    readers through final Host input. Historical readers remain until outstanding
+    work and recovery windows are reconciled. Active Goal Frontier
+    evolution continues under [`goal-frontier-evidence-and-vision-v0`](goal-frontier-evidence-and-vision-v0.md)
+    (`#11976`) and [`verify-tree-v0`](verify-tree-v0.md); forecast calibration
+    and policy learning remain deferred.
   - **Current boundary:** Reuses Controller C1/C4/C9 and Target/Stride/Explore to
     connect prior expectations, execution, feedback and the next real choice.
     Defines caller migration and duplicate-producer retirement, then staged
@@ -721,10 +763,8 @@ Paired diffs do not certify translation accuracy.
     campaign-to-run dashboard projection are proposed but not implemented.
 - [Offline Evaluation of Human Attention Feedback v0](human-attention-feedback-evaluation-v0.md)
   ([中文版](human-attention-feedback-evaluation-v0.zh-CN.md))
-  - **Delivery on `main`:** Proposal only.
-  - **Current boundary:** Reviewed interventions become private decision tests.
-    A held-out comparison against a simple Goal check gates the proposed
-    scoped trial for net human attention savings.
+  - **Retired:** Unimplemented design proposal retired with zero code or issue
+    references; reopen via a new proposal if human-attention evaluation resumes.
 - [Bounded Session Retrieval Mechanism Study and Evaluation Plan v0](session-retrieval-benchmark-study-v0.md)
   ([中文版](session-retrieval-benchmark-study-v0.zh-CN.md))
   - **Delivery on `main`:** Partial: M0 shipped via Workbench `promptMode`

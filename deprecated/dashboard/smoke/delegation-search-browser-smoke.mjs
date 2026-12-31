@@ -228,8 +228,22 @@ try {
     // Changing the filter must not turn the same missing source into a new
     // empty workspace, nor may an unsuccessful retry lose that distinction.
     await search('builder'); await settled(); await dialog.getByRole('alert').waitFor();
-    await dialog.getByRole('button', {name: '重试', exact: true}).click(); await settled();
-    await dialog.getByRole('alert').waitFor(); await rows(0);
+    // The failed filter's alert can outlive the click. Observe the retry's
+    // actual manager lookup before allowing the fixture to recover.
+    const [deniedRetry] = await Promise.all([
+      page.waitForResponse(response => {
+        const url = new URL(response.url());
+        return url.pathname === '/api/chat/sessions' && url.searchParams.get('channel_id') === 'manager'
+          || url.pathname === '/api/chat/request-inventory' && url.searchParams.get('search') === 'builder';
+      }),
+      dialog.getByRole('button', {name: '重试', exact: true}).click(),
+    ]);
+    if (new URL(deniedRetry.url()).pathname === '/api/chat/sessions') {
+      assert.equal((await deniedRetry.json()).sessions.some(row => row.channel_id === 'manager'), false);
+    } else {
+      assert.equal(deniedRetry.status(), 400);
+    }
+    await settled(); await dialog.getByRole('alert').waitFor(); await rows(0);
     await fixture('local-source-recover');
     await dialog.getByRole('button', {name: '重试', exact: true}).click(); await settled(); await rows(9);
     await search('reviewer'); await rows(4);

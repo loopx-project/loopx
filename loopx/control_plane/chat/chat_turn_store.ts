@@ -32,6 +32,7 @@ import {
   throwChatValueError,
   turnPath,
   utcNowIso,
+  STREAM_WRITE_LOCK_MS,
   withChatLocks,
   type ChatStorePaths,
 } from "./chat_store_io.ts";
@@ -105,7 +106,7 @@ function scheduledTaskCompletionRequest(turn: JsonObject): JsonObject | null {
 function localGoalReplyRoute(session: JsonObject, turn: JsonObject): boolean {
   let scopeKind = "";
   try {
-    const resolved = resolveConversationScope({ session });
+    const resolved = resolveConversationScope(session);
     if (typeof resolved.kind === "string") scopeKind = resolved.kind;
   } catch {
     return false;
@@ -169,6 +170,53 @@ export async function historyTurns(params: JsonObject): Promise<JsonObject> {
   const sessionId = requireNonEmptyString(params.session_id, "session_id");
   const ids = params.turn_ids;
   if (!Array.isArray(ids) || ids.length > 200) throwChatValueError("expected a bounded history page");
+  const feedback = params.feedback === true;
+  if (feedback && (params.collaboration === true || ids.length > 16)) {
+    throwChatValueError("expected a bounded feedback page");
+  }
+  if (params.collaboration === true || feedback) {
+    // Both private readers require positional misses and exact receipt number tokens.
+    const turns: (JsonObject | null)[] = [];
+    const numbers: SourceNumbers = new WeakMap();
+    for (let i = 0; i < ids.length; i += 4) {
+      turns.push(...await Promise.all(ids.slice(i, i + 4).map(async id => {
+        const tid = requireNonEmptyString(id, "turn_id");
+        const path = turnPath(paths, sessionId, tid);
+        const parsed = await loadTurnFromPath(path, paths);
+        if (!parsed) return null;
+        const turn = parsed.value;
+        if (turn.session_id !== sessionId) {
+          if (feedback) return null;
+          throwChatValueError("collaboration Turn identity changed");
+        }
+        // A replaced Turn within this Session cannot supply a receipt for this slot.
+        if (turn.turn_id !== tid) return null;
+        if (feedback) {
+          if (turn.origin !== "native_loopx" || turn.loopx_execution !== true || !isRecord(turn.response)) return null;
+          const row = {
+            session_id: sessionId, turn_id: tid, status: turn.status, origin: turn.origin,
+            loopx_execution: true, _automatic_continuation: turn._automatic_continuation,
+            loopx_request: turn.loopx_request,
+            response: { message: turn.response.message, native_loopx: turn.response.native_loopx },
+          };
+          copySourceNumbersForTree(row, parsed.numbers, numbers);
+          return row;
+        }
+        let response: JsonObject | null = null;
+        if (isRecord(turn.response)) {
+          response = {};
+          for (const key of ["context_handoff_receipt", "context_handoff_receipts"]) {
+            if (Object.hasOwn(turn.response, key)) response[key] = turn.response[key];
+          }
+        }
+        const row = { turn_id: tid, status: turn.status, origin: turn.origin,
+          client_turn_id: turn.client_turn_id, response };
+        copySourceNumbersForTree(row, parsed.numbers, numbers);
+        return row;
+      })));
+    }
+    return { turns, source_number_tokens: collectOutputNumberTokens({ turns }, numbers) };
+  }
   const turns: JsonObject[] = [];
   for (const id of new Set(ids)) {
     const turnId = requireNonEmptyString(id, "turn_id");
@@ -206,28 +254,21 @@ export async function previousReplyTurns(params: JsonObject): Promise<JsonObject
   } catch {
     return { turns: [] };
   }
-  let data: Buffer;
-  let offset = 0;
+  let slice: Buffer;
   try {
-    const info = await handle.stat();
-    offset = Math.max(0, info.size - TAIL_READ_BYTES);
-    const toRead = Math.min(info.size - offset, TAIL_READ_BYTES + 1);
-    data = Buffer.alloc(toRead);
-    const { bytesRead } = await handle.read(data, 0, toRead, offset);
-    data = data.subarray(0, bytesRead);
+    const { size } = await handle.stat();
+    // One byte of lookbehind distinguishes a complete first row from a cut record.
+    const offset = Math.max(0, size - TAIL_READ_BYTES - 1);
+    const data = Buffer.alloc(size - offset);
+    const { bytesRead } = await handle.read(data, 0, data.length, offset);
+    // A short read can end on an older newline and masquerade as the latest reply.
+    if (bytesRead !== data.length || data.at(-1) !== 0x0a) return { turns: [] };
+    const start = size > TAIL_READ_BYTES ? data.indexOf(0x0a) + 1 : 0;
+    slice = data.subarray(start, -1);
   } catch {
     return { turns: [] };
   } finally {
     await handle.close();
-  }
-  if (data.length > TAIL_READ_BYTES || data.length === 0 || data[data.length - 1] !== 0x0a) {
-    return { turns: [] };
-  }
-  let slice = data.subarray(0, data.length - 1);
-  if (offset > 0) {
-    const firstNl = slice.indexOf(0x0a);
-    if (firstNl < 0) return { turns: [] };
-    slice = slice.subarray(firstNl + 1);
   }
   let rows: JsonObject[];
   try {
@@ -246,7 +287,14 @@ export async function previousReplyTurns(params: JsonObject): Promise<JsonObject
   while (end > 0 && rows[end - 1].role === terminalRole) {
     const tid = rows[end - 1].turn_id;
     if (typeof tid !== "string" || !tid) break;
-    const turnParsed = await loadTurnFromPath(turnPath(paths, sessionId, tid), paths);
+    let path: string;
+    try {
+      path = turnPath(paths, sessionId, tid);
+    } catch {
+      // An invalid journal locator ends the adjacent window.
+      break;
+    }
+    const turnParsed = await loadTurnFromPath(path, paths);
     const turn = turnParsed?.value;
     if (!turn || turn.turn_id !== tid || turn.session_id !== sessionId) break;
     copySourceNumbersForTree(turn, turnParsed.numbers, turnNumbers);
@@ -318,7 +366,7 @@ export async function retainNativeResult(params: JsonObject): Promise<JsonObject
   return { ok: true };
 }
 
-export async function updateTurn(params: JsonObject): Promise<JsonObject> {
+export async function updateTurn(params: JsonObject, timeoutMs = STREAM_WRITE_LOCK_MS): Promise<JsonObject> {
   const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
   const sessionId = requireNonEmptyString(params.session_id, "session_id");
   const turnId = requireNonEmptyString(params.turn_id, "turn_id");
@@ -454,7 +502,7 @@ export async function updateTurn(params: JsonObject): Promise<JsonObject> {
         source_number_tokens: collectOutputNumberTokens(out, parsed.numbers),
       };
     },
-    { heldLocks },
+    { heldLocks, timeoutMs },
   );
 }
 

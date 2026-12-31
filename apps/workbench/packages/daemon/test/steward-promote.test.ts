@@ -356,7 +356,7 @@ test('S4 promoteTaskToGoal enforces fence-before-Core, fail-closed rollback, 30s
     loopx,
     coreUrl,
     dataDir: join(dir, 'data'),
-    supervision: { enabled: true, autoReviewOnIdle: true, now: () => nowMs },
+    supervision: { enabled: true, now: () => nowMs },
   });
   ledgerRef = ledger;
 
@@ -377,7 +377,7 @@ test('S4 promoteTaskToGoal enforces fence-before-Core, fail-closed rollback, 30s
   const cred = JSON.parse(readFileSync(ledger.credentialPath, 'utf8')) as { token: string; socketPath: string };
 
   try {
-    // Prepare Task 1: active idle task with an explicit per-task supervision grant + pending retry row + autoReviewOnIdle eligible.
+    // Prepare Task 1: active idle task with an explicit per-task supervision grant + pending retry row.
     const plan1 = await ledger.dispatch.taskPlan({
       tasks: [{ title: '迁移导出模块', objective: '迁移到流式导出', cwd: workdir, doneWhen: ['单测通过'] }],
     });
@@ -1289,7 +1289,7 @@ test('S4 crash/lost-reply recovery reconciles confirmed Core goal.create on star
       loopx,
       coreUrl,
       dataDir,
-      supervision: { enabled: true, autoReviewOnIdle: true },
+      supervision: { enabled: true },
     });
     const httpServer = createHttpServer({
       manager,
@@ -1659,7 +1659,7 @@ process.stdout.write(JSON.stringify({ ok: true, goals: reg.goals || [] }));
       loopx,
       coreUrl: targetCore,
       dataDir,
-      supervision: { enabled: true, autoReviewOnIdle: true },
+      supervision: { enabled: true },
     });
     const httpServer = createHttpServer({
       manager,

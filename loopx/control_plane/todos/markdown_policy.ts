@@ -1,4 +1,5 @@
 /** Single TypeScript owner for LoopX Todo CLI markdown rendering. */
+import {shellQuote} from "../quota/turn_envelope_codec.ts";
 import type {JsonObject, JsonValue} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {compactPythonWhitespace, stripPythonWhitespace} from "../coordination/python_whitespace.ts";
@@ -167,10 +168,18 @@ function renderConflictDiagnostics(payload: JsonObject): string[] {
   return lines;
 }
 
-function renderLeaseRecovery(
-  payload: JsonObject,
-  resolvedLeaseCommands: Readonly<Record<string, string>>,
-): string[] {
+// The CLI emits a shlex.join label. Keep its quoted executable verbatim,
+// including spaces and escaped apostrophes. Only cli_args carries the full
+// invocation (registry, runtime, original operation and caller arguments).
+function leaseCommand(instruction: JsonObject): string {
+  const label = pyStr(instruction.command);
+  const args = instruction.cli_args;
+  if (!Array.isArray(args) || !args.every(arg => typeof arg === "string")) return label;
+  const program = /^(?:[A-Za-z0-9_@%+=:,./-]+|'[^']*'(?:"'"'[^']*')*)(?= |$)/u.exec(label);
+  return program ? [program[0], ...args.map(shellQuote)].join(" ") : label;
+}
+
+function renderLeaseRecovery(payload: JsonObject): string[] {
   const recovery = payload.recovery;
   if (!isRecord(recovery) || !pyTruthy(recovery.reason) || !pyTruthy(payload.handoff_mode)) {
     return [];
@@ -191,9 +200,7 @@ function renderLeaseRecovery(
   for (const step of LEASE_RECOVERY_STEPS) {
     const instruction = recovery[step];
     if (!isRecord(instruction) || !pyTruthy(instruction.command)) continue;
-    const command = Object.hasOwn(resolvedLeaseCommands, step)
-      ? resolvedLeaseCommands[step]
-      : pyStr(instruction.command);
+    const command = leaseCommand(instruction);
     lines.push(`- ${step}: \`${command}\``);
     if (pyTruthy(instruction.requires_flags) && Array.isArray(instruction.requires_flags)) {
       lines.push(`  - supply: \`${instruction.requires_flags.map(pyStr).join(", ")}\``);
@@ -388,7 +395,6 @@ function renderExecutionManagedClaimLines(payload: JsonObject): string[] {
 
 export interface RenderTodoMarkdownOptions {
   readonly renderedRecoveryCommand?: string | null;
-  readonly resolvedLeaseCommands?: Readonly<Record<string, string>>;
   readonly settlementProgressLines?: readonly string[];
 }
 
@@ -515,7 +521,6 @@ export function renderTodoMarkdown(
   }
 
   const hasError = pyTruthy(payload.error);
-  const resolvedLeaseCommands = options.resolvedLeaseCommands ?? {};
   if (hasError) {
     lines.push(`- error: ${pyStr(payload.error)}`);
     if (pyTruthy(options.renderedRecoveryCommand)) {
@@ -539,7 +544,7 @@ export function renderTodoMarkdown(
         "```",
       );
     }
-    lines.push(...renderLeaseRecovery(payload, resolvedLeaseCommands));
+    lines.push(...renderLeaseRecovery(payload));
     lines.push(...renderConflictDiagnostics(payload));
     lines.push(...renderSettlementPlan(payload.settlement_plan));
     if (pyTruthy(payload.operator_action) && isRecord(payload.operator_action)) {
@@ -629,14 +634,6 @@ export function evaluateTodoMarkdownRender(params: JsonObject): JsonObject {
   }
   const renderedRecoveryCommand =
     typeof params.rendered_recovery_command === "string" ? params.rendered_recovery_command : null;
-  const resolvedLeaseCommands: Record<string, string> = {};
-  if (isRecord(params.resolved_lease_commands)) {
-    for (const [step, command] of Object.entries(params.resolved_lease_commands)) {
-      if (typeof command === "string") {
-        resolvedLeaseCommands[step] = command;
-      }
-    }
-  }
   const settlementProgressLines: string[] = [];
   if (Array.isArray(params.settlement_progress_lines)) {
     for (const line of params.settlement_progress_lines) {
@@ -647,7 +644,6 @@ export function evaluateTodoMarkdownRender(params: JsonObject): JsonObject {
   }
   const markdown = renderTodoMarkdown(params.payload, {
     renderedRecoveryCommand,
-    resolvedLeaseCommands,
     settlementProgressLines,
   });
   return {

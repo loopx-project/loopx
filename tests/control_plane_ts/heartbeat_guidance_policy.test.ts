@@ -17,7 +17,7 @@ function baseFacts(overrides: Record<string, unknown> = {}): Record<string, unkn
     lifecycle_phase: null,
     lifecycle_flags: null,
     quota: {},
-    replan_recommendation: null,
+    replan_obligation: null,
     waiting_notify_reason: "",
     has_user_todos: false,
     has_agent_todos: false,
@@ -57,7 +57,7 @@ test("heartbeat recommendation policy enforces ordered precedence across all 12 
   const operatorGate = buildHeartbeatRecommendationPolicy(baseFacts({
     state: "operator_gate",
     stall_self_repair: {allowed: true, trigger: "small_scale_streak"},
-    replan_recommendation: {recommended_mode: "autonomous_replan_required", notify: "NOTIFY"},
+    replan_obligation: {required: true},
   }));
   assert.equal(operatorGate.recommended_mode, "ask_operator_gate");
   assert.equal(operatorGate.notify, "NOTIFY");
@@ -65,7 +65,7 @@ test("heartbeat recommendation policy enforces ordered precedence across all 12 
   const replan = buildHeartbeatRecommendationPolicy(baseFacts({
     state: "waiting",
     has_user_todos: true,
-    replan_recommendation: {recommended_mode: "autonomous_replan_required", notify: "NOTIFY"},
+    replan_obligation: {required: true},
   }));
   assert.equal(replan.recommended_mode, "autonomous_replan_required");
 

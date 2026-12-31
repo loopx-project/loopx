@@ -234,15 +234,18 @@ not establish recovery. These are reviewer-executed counterfactuals, not semanti
 facts inferred by the checker.
 
 Save the exact final Markdown in the result's `review_body` before `--check-result`.
-Policy revision 16 also makes reviewer attribution observable. For actionable
-live packets invoked inside a bound Codex session, `reviewer_execution` reads
-only that exact thread in its selected `CODEX_HOME`, using read-only SQLite
-discovery and bounded host-record metadata. It never searches sibling homes or
+Policy revision 16 also makes reviewer attribution observable. For actionable live packets invoked inside a bound Codex or Antigravity session,
+`reviewer_execution` reads that exact thread/conversation (`CODEX_HOME` SQLite
+plus rollout metadata for Codex, or `ANTIGRAVITY_APP_DATA_DIR/brain` /
+`~/.gemini/antigravity/brain` transcript metadata for Antigravity). It never
 uses mutable model preferences as execution evidence. The result template
 preserves the recorded model, public provider, effort and opaque observation id.
-The published `Reviewer:` line names the model/provider plus `runtime_reported`
-and the effort; missing effort is `effort_unavailable`. No session id, transcript,
-path, endpoint or account enters this public attribution.
+When the invoking Goal Agent has a configured `agent_profiles[agent_id].profile_role`,
+`request.reviewer_role` and `result_template.reviewer.declared_review_role` also
+carry that functional role, and the published `Reviewer:` line includes
+`role=<declared_review_role>` alongside model/provider, `runtime_reported` (or
+`self_reported`) and the effort (`effort_unavailable` when absent). No session
+id, transcript, path, endpoint or account enters this public attribution.
 
 `loopx pr-review --check-result RESULT --packet PACKET` rereads the invoking
 session: stale model/effort declarations, an altered snapshot or a different
@@ -253,6 +256,19 @@ error, not a PR-author finding. Inventory-only and fixture scans do not read hos
 metadata. Offline saved-packet checking proves consistency only. The bounded
 reader may retain recorded identity with `active_turn_verified=false` when the
 opening event is outside its window.
+
+For profiled public seats review-a and review-b, preserve the four opening
+lines from the actionable template. Replace MODEL and PROVIDER when self-reporting.
+The inline role describes the configured function. The next lines identify
+review capacity, public seat and exact commit. For example
+
+    Reviewer: model_agent · MODEL · PROVIDER · self_reported · role=ROLE
+    Reviewer-Role: review_agent
+    Review-Agent: review-b
+    Head: FULL_HEAD_OID
+
+The checker rejects missing, conflicting or repeated seat markers. Attribution
+does not prove independence or grant approval. Historical readback is unchanged.
 
 The same body validator is used for published review readback and merge readiness.
 Behavior-bearing reviews also fill the existing
@@ -294,7 +310,7 @@ workflow or the merge-focused `loopx-pr-merge` skill.
 | Command | CLI reference | Intent |
 | --- | --- | --- |
 | `/loopx-pr-review` | `loopx pr-review [--repo owner/repo] [--target-exact-head NUMBER@HEAD_OID] [--state open\|merged\|all] [--review-order forward\|reverse] [--since ISO] [--fresh-audit-exact-head NUMBER@HEAD_OID]` | Review a small explicit batch with repeatable `--target-exact-head`, or list a lifecycle queue when no target is supplied. Both paths provide concrete main-regression analysis and the five-block review contract. Forward visits other authors first; reverse inverts each repository’s reviews and readiness checks separately. Saved Agent settings apply automatically. `--fresh-audit-exact-head` separately forces new evidence for an unchanged concluded head. |
-| pre-merge readback | `loopx pr-review [--goal-id GOAL] --repo owner/repo --check-merge-readiness NUMBER@HEAD_OID` | Immediately before merge, fail closed unless the remote PR is still open at the reviewed head, its standalone conclusion approves that head, all checks are successful or skipped, review-thread pagination is complete with no unresolved thread, and merge state is compatible. Standalone checks require no Goal and write no Goal state. Add `--goal-id GOAL` for existing Goal-managed work to retain its CI policy and record a compact public-safe observation; this read grants no merge authority. |
+| pre-merge readback | `loopx pr-review [--goal-id GOAL] --repo owner/repo --check-merge-readiness NUMBER@HEAD_OID --self-merge-authorization VALUE` | Immediately before merge, fail closed unless the remote PR is still open at the reviewed head, its standalone conclusion approves that head, all checks are successful or skipped, review-thread pagination is complete with no unresolved thread, and merge state is compatible. Standalone checks require no Goal and write no Goal state. Add `--goal-id GOAL` for existing Goal-managed work to retain its CI policy and record a compact public-safe observation; this read grants no merge authority. |
 
 The slash command must run the CLI first. Agentloop must not reconstruct the
 review window by manually calling `gh pr view` / `gh pr list` for every PR. The
@@ -1039,6 +1055,23 @@ The `admin_bypass_overrides_this_gate` authority field describes whether every
 blocker on this exact observation is in that override scope; it is false when
 non-bypassable review, thread, head, or mergeability evidence is missing.
 
+Readiness requires `--self-merge-authorization VALUE` exactly once. Use `yes`
+for current delegation covering this PR, `no` if absent, or `unknown` to look
+up the decision. Use the same value with `canary premerge`. On a clean diff,
+`yes` routes outstanding reviews to `self_review_required` for the checked
+commit. Holds still require evidence. Readiness projects `next_action` for
+this invocation only. Neither the declaration nor the action enters the
+observation fingerprint. `ready` describes repository evidence only.
+
+The readiness command's authority block
+reports both `grants_merge_authority=false` and
+`existing_authorization_checked=false`. The checker cannot authenticate the caller’s
+declaration or grant permission. The caller resolves any pending merge request against the original
+decision and current restrictions using the
+[merge workflow](../../../skills/loopx-pr-merge/SKILL.md#interpret-the-requested-merge-route).
+An unchanged observation suppresses repeated queue work only. It leaves the
+requested merge and its outcome verification with the caller.
+
 `pull_request_merge_readiness_observation_v0` is the Goal-scoped scheduling
 receipt for that gate. It persists only the exact-head material fingerprint and
 compact public-safe readiness result under the local Goal runtime. It excludes
@@ -1405,7 +1438,7 @@ The packet should let a reviewer move through PRs in order:
    copied as the final risk judgement.
 8. Recheck the exact head, then decide `approve`, `request changes`, `defer`, or
    `merge after checks`. Immediately before merge, run
-   `loopx pr-review --check-merge-readiness NUMBER@HEAD_OID` and record its
+   `loopx pr-review --check-merge-readiness NUMBER@HEAD_OID --self-merge-authorization VALUE` and record its
    result. Add `--goal-id GOAL` only for already Goal-managed work; standalone
    delivery requires no registration or binding. `ready=true` permits the
    normal path. Explicit maintainer authorization may use admin bypass to
@@ -1441,7 +1474,7 @@ A first implementation is acceptable when:
 - `--fresh-audit-exact-head NUMBER@HEAD_OID` is the only packet-level way to
   turn an unchanged valid conclusion into an actionable fresh audit, and
   malformed, absent, or already-actionable targets fail closed;
-- `--check-merge-readiness NUMBER@HEAD_OID` works without a Goal or Goal writes
+- `--check-merge-readiness NUMBER@HEAD_OID --self-merge-authorization VALUE` works without a Goal or Goal writes
   and rejects head drift, stale review
   prose, non-approval conclusions, red/pending/unknown checks, incomplete or
   unresolved review-thread evidence, and incompatible merge state; adding
@@ -1540,10 +1573,17 @@ the diff, and matching `risk_notes` entries prefixed
 `fast_lane` rows stay byte-for-byte unchanged even when the option is enabled.
 The checklist never changes lane thresholds or routing and adds no blocking
 gate. `loopx/control_plane/capabilities/pr_review_approval_closeout.ts` owns
-the checklist text; `loopx/capabilities/pr_review_queue/approval_closeout.py`
-requires the exact four distinct canonical ids, exact `id`/`label`/`instruction`
-fields, and non-empty strings before `loopx/pr_review.py` maps items into
-`risk_notes`.
+the checklist text and risk-lane routing: hard redlines (`exceeds_fast_lane_*`,
+`touches_redline_surface`, `architecture_bloat_pure_additive`) and verified
+current-head `Review-Escalation: gpt|maintainer` markers route to `slow_lane`,
+while module overlaps (`in_flight_module_collision`) remain advisory signals
+(`advisory_reasons`, `in_flight_overlaps`, `[P1 In-Flight Overlap]`) with
+explicit `overlap_observation_status` (`observed`, `incomplete_queue`, or
+`unobserved_target_query`) so primary lane ownership stays invariant across
+full-queue, paginated, and exact-target queries.
+`loopx/capabilities/pr_review_queue/approval_closeout.py` requires the exact
+four distinct canonical ids, exact `id`/`label`/`instruction` fields, and
+non-empty strings before `loopx/pr_review.py` maps items into `risk_notes`.
 
 ## Configure CI waiting / 配置是否等待 CI
 
@@ -1595,7 +1635,7 @@ are diagnostic only. It grants no publication, merge, or admin-bypass authority.
 loopx configure-goal --goal-id GOAL --no-pr-review-wait-for-ci --execute
 loopx configure-goal --goal-id GOAL
 loopx pr-review --goal-id GOAL --state all --format json
-loopx pr-review --goal-id GOAL --check-merge-readiness NUMBER@HEAD_OID --format json
+loopx pr-review --goal-id GOAL --check-merge-readiness NUMBER@HEAD_OID --self-merge-authorization unknown --format json
 loopx configure-goal --goal-id GOAL --clear-pr-review-configuration --execute
 ```
 
@@ -1629,3 +1669,28 @@ their existing contracts; the native file reader writes no provider.
 [#5944 判断对照](experiences/pr-5944-review-frame.md)是第一条案例。
 历史 verdict 不进入检索，packet 投递不证明采用或效用。关闭路径、选工和评审权限
 仍遵循现有合同；内置文件 reader 不写 provider。
+
+## Assign open PR lanes
+
+For a split review team, configure the complete assignment in one operation.
+Order still controls traversal within a lane.
+
+```sh
+loopx configure-goal --goal-id example \
+  --pr-review-agent-lane router=fast_lane \
+  --pr-review-agent-lane auditor=slow_lane --execute
+```
+
+Unassigned reviewers see both lanes. Use `--clear-pr-review-agent-lanes` to
+restore that behavior for everyone. The assignment applies before queue limits
+and autonomous selection, including open rows in an all-state scan.
+A named commit outside the assigned open lane stays visible for inspection.
+It carries no review plan and does not enter the review sequence, even after
+a push. Request a fresh audit from the assigned lane. Unassigned reviewers
+and post-merge audits retain their existing scope.
+
+Hard redlines go directly to the slow queue. For a risk discovered during
+review, one trusted PR conversation comment containing a standalone
+`Review-Escalation: gpt` line keeps the PR in that queue across pushes while
+the marker remains. It never counts as a verdict. Formal review evidence stays
+bound to the reviewed commit. Recheck the new head after every push.

@@ -16,6 +16,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DIRECT_LOADER_ALLOWLIST = {
     "loopx/extensions/lark/event_collector_routes.py",
     "loopx/runtime.py",
+    "loopx/quota.py",
     "loopx/authority.py",
     "loopx/control_plane/coordination/new_goal_storage_transport.py",
     "loopx/chat/server.py",
@@ -47,6 +48,7 @@ DIRECT_LOADER_ALLOWLIST = {
     "loopx/control_plane/goals/direction_runtime.py",
     "loopx/control_plane/goals/source_session_recreation.py",
     "loopx/control_plane/goals/source_session_turn_effects.py",
+    "loopx/control_plane/goals/turn_publication.py",
     "loopx/control_plane/coordination/authority_source_capture.py",
     "loopx/control_plane/coordination/shadow_goal_scope.py",
     "loopx/control_plane/projects/registry.py",
@@ -216,6 +218,16 @@ def test_recreation_metadata_exception_rejects_authority_calls(authority_call: s
         _assert_recreation_reader_is_location_only(tree)
 
 
+def test_quota_preview_denies_unbound_source_session(tmp_path: Path) -> None:
+    from loopx.control_plane.projects.registry_codec import ProjectRegistryProtocolError
+    from loopx.quota import build_quota_slot_preview
+
+    registry = tmp_path / "project.json"
+    registry.write_text('{"profile_id":"source_session_v1","goals":[]}', encoding="utf-8")
+    with pytest.raises(ProjectRegistryProtocolError, match="quota slot preview rejects lifecycle-only"):
+        build_quota_slot_preview({}, goal_id="goal-one", registry_path=registry)
+
+
 def test_generic_registry_decoder_enforces_source_session_denial() -> None:
     source = (REPO_ROOT / "loopx/control_plane/projects/registry_codec.py").read_text(
         encoding="utf-8"
@@ -232,6 +244,28 @@ def test_generic_registry_decoder_enforces_source_session_denial() -> None:
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
     }
     assert "require_runtime_compatible_project_registry" in calls
+
+
+@pytest.mark.parametrize("recovering", [False, True])
+def test_legacy_publication_rechecks_registry_profile(tmp_path: Path, recovering: bool) -> None:
+    from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
+    from loopx.control_plane.goals.turn_publication import check_turn_publication, turn_publication_scope
+    from loopx.control_plane.projects.registry_codec import (
+        SOURCE_SESSION_PROFILE_ID,
+        ProjectRegistryProtocolError,
+        source_session_registry_transaction,
+    )
+
+    registry = tmp_path / "registry.json"
+    admission = FirstPartyHostGoalAdmission(registry, "fixture", None, source_profile=False)
+    source = {"profile_id": SOURCE_SESSION_PROFILE_ID, "common_runtime_root": str(tmp_path / "runtime"),
+              "goals": [{"id": "fixture"}]}
+    with source_session_registry_transaction(registry, operation="test", create=lambda: source) as tx:
+        tx.commit(source)
+    with pytest.raises(ProjectRegistryProtocolError, match="lifecycle-only"):
+        with turn_publication_scope(admission, recovering=recovering):
+            assert not recovering
+            check_turn_publication("fixture")
 
 
 def test_native_steward_route_does_not_admit_lifecycle_only_todo_write(tmp_path: Path) -> None:

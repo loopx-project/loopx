@@ -635,6 +635,7 @@ def test_oar_chat_endpoint_discovery_and_adapter_streaming_and_failure_rejection
 @pytest.mark.parametrize("surface", ["builtin", "claude", "dsh"])
 def test_oar_chat_stop_before_dispatch_never_reaches_the_runtime(tmp_path: Path, surface: str) -> None:
     import sys
+    from uuid import UUID
 
     from loopx.chat.dsh import DshChatAdapter
     from loopx.chat.providers import ClaudeCodeAdapter
@@ -673,6 +674,10 @@ def test_oar_chat_stop_before_dispatch_never_reaches_the_runtime(tmp_path: Path,
         assert adapter.healthcheck()
         assert adapter.start_turn("Continue", stop_previous_turn)["message"] == "first native prompt"
         assert len(set(started)) == 2
+        records = client.read_records(str(opened["session_key"]))["records"]
+        dispatched = [r["body"]["inputId"] for r in records
+                      if r["kind"] == "request" and r["body"]["kind"] == "prompt"]
+        assert dispatched == [str(UUID(started[1]))]
     finally:
         adapter.close_session()
         client.shutdown()

@@ -233,7 +233,9 @@ def _navigation(config: ReaderConfig, url: str, *, image: bool = False) -> str:
         f"console.log({json.dumps(MARKER)}+JSON.stringify({{error:'source_reader_not_agent_owned'}}));"
         "throw new Error('source_reader_not_agent_owned');}"
         f"let t;try{{t=await taskSpace({config.task_space});}}catch(e){{"
-        "if(/task space not found/i.test(String(e?.message)))"
+        # A stale handle is recoverable only with corroborating inventory.
+        # Native error messages can contain ids, translations or unrelated text.
+        "if(!live&&e?.error_code==='EGO_TASK_SPACE_NOT_FOUND')"
         f"console.log({json.dumps(SPACE_MARKER)}+JSON.stringify({{closed:true}}));throw e;}}"
         f"const p=t.page({json.dumps(config.page)});"
         "await p.goto(target.href,{waitUntil:'domcontentloaded'});"

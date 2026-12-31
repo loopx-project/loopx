@@ -64,7 +64,12 @@ Agent 团队的长程效果和长程效率：在可比预算下取得更好的�
    duplicate state machine, or
    indefinite dual-language Strangler-Fig fallback (cut over cleanly and delete
    superseded code in the same slice; stable domain providers and transport
-   adapters may stay Python with a placement rationale).
+   adapters may stay Python with a placement rationale). Across language
+   boundaries, never add parallel Python↔TS `batch` wire protocols, hand-written
+   wire allowlist/field-pruning shims, ad-hoc read-path caches/privilege bypasses,
+   or hand-rolled parsers (e.g. `.git`/lexers) around an existing canonical owner;
+   move loops to one owner side or reuse the single existing transport and delete
+   any superseded crossing in the same slice.
 7. **Pre-work authority & in-flight PR dedup + slice budget:** Before writing
    code, search existing canonical owners (`loop_controller.ts`,
    `host_harness_capabilities.ts`, `turn_envelope.ts`, capability/package owners)
@@ -156,7 +161,8 @@ PR instead of writing placating code ([review disputes](docs/development/README.
 Before approval or merge, read [merge workflow](skills/loopx-pr-merge/SKILL.md)
 and its [self-merge rules](skills/loopx-pr-merge/SKILL.md#self-merge-eligibility-and-benchmark-exceptions).
 Propose and review the exact head, pass required validation, and run
-`uv run --extra test loopx pr-review --check-merge-readiness NUMBER@HEAD_OID`
+`uv run --extra test loopx pr-review --check-merge-readiness NUMBER@HEAD_OID --self-merge-authorization VALUE`
+(`yes` for confirmed delegation, `no` when absent, `unknown` when unverified)
 (`--goal-id GOAL` if Goal-managed) for that unchanged head. Normal merge
 requires `ready=true` and `admin_bypass_required=false`. Author-owned PRs
 publish a `COMMENTED` review carrying the approval conclusion and an English

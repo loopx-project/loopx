@@ -282,8 +282,10 @@ def _void_heartbeat_slot(preview, status):
 
 
 def test_real_runtime_preserves_public_payloads_and_three_artifact_write(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # The fixed spend belongs to the same rolling window as this correction.
+    monkeypatch.setattr(void_commit, "now_local_iso", lambda: VOID_AT)
     runtime_root = tmp_path / "runtime"
     index_path, _target_path = _write_spend_target(runtime_root)
     status = {"runtime_root": str(runtime_root)}

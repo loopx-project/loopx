@@ -11,6 +11,22 @@ from test_native_steward_private import steward  # noqa: F401
 from test_manager_context_roundtrip import flow  # noqa: F401
 from loopx.capabilities.native_chat.conversation_bindings import ChatConversationBindings
 from loopx.extensions.lark.conversation_identity import identity_ref
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="chat-conv-bind-rt-"):
+        yield
+
+
+def _with_result_inventory(code, inventory):
+    start = code.index('    elif method == "thread/turns/list":')
+    end = code.index('    else:\n        result = {}', start)
+    return code[:start] + f'''    elif method in {{"thread/turns/list", "thread/items/list", "thread/backgroundTerminals/list"}}:
+        data = json.load(open({str(inventory)!r})) if __import__("os").path.exists({str(inventory)!r}) else {{}}
+        result = {{"data": data.get(method, [])}}
+''' + code[end:]
 
 
 @pytest.mark.parametrize("fault", ["revoked", "reservation-crash"])
@@ -34,16 +50,7 @@ def test_original_project_worker_reviews_existing_partial_results_without_busine
     marker = '        result = {"thread": {"id": "durable-thread"},'
     code = code.replace(marker, '''        permissions = request.get("params", {}).get("permissions")
         result = {**({"activePermissionProfile": {"id": permissions}, "runtimeWorkspaceRoots": [request["params"]["cwd"]]} if permissions else {}), "thread": {"id": "durable-thread"},''')
-    start = code.index('    elif method == "thread/turns/list":')
-    end = code.index('    else:\n        result = {}', start)
-    code = code[:start] + f'''    elif method in {{"thread/turns/list", "thread/items/list", "thread/backgroundTerminals/list"}}:
-        if __import__('os').path.exists({str(inventory)!r}):
-            with open({str(inventory)!r}) as observed:
-                saved = json.load(observed)
-            result = {{"data": saved["turns" if method == "thread/turns/list" else "items" if method == "thread/items/list" else "background"]}}
-        else:
-            result = {{"data": []}}
-''' + code[end:]
+    code = _with_result_inventory(code, inventory)
     fake.write_text(code)
     store, runtime, provider, transport = connect(ordinary)
     with closing(runtime):
@@ -63,11 +70,11 @@ def test_original_project_worker_reviews_existing_partial_results_without_busine
         ended = store.load_turn(sid, original["turn_id"])
         old_bytes = store._turn_path(sid, original["turn_id"]).read_bytes()
         native = ended["upstream_turn_id"]
-        inventory.write_text(json.dumps({"turns": [{"id": native, "status": "completed"}],
-            "items": [{"turnId": native, "item": {"id": "user", "type": "userMessage"}},
+        inventory.write_text(json.dumps({"thread/turns/list": [{"id": native, "status": "completed"}],
+            "thread/items/list": [{"turnId": native, "item": {"id": "user", "type": "userMessage"}},
                 {"turnId": native, "item": {"id": "effect", "type": "commandExecution", "status": "failed", "exitCode": 130}},
                 {"turnId": native, "item": {"id": "answer", "type": "agentMessage", "phase": "final_answer", "text": partial}}],
-            "background": [{"itemId": "effect", "processId": "owned"}] if fault == "background" else []}))
+            "thread/backgroundTerminals/list": [{"itemId": "effect", "processId": "owned"}] if fault == "background" else []}))
         artifact = workspace / "existing-result.md"
         artifact.write_text("Already produced by the original execution.\n")
         retained = artifact.read_bytes()
@@ -640,6 +647,28 @@ def test_slow_failed_request_probe_does_not_hold_the_source_route(steward, monke
         assert capture.read_bytes() == before, "Unknown or changed state cannot create or resume model work"
 
 
+def test_history_batches_only_visible_collaboration_carriers(flow, monkeypatch):  # noqa: F811
+    from loopx.capabilities.manager_context.presentation import project_collaboration
+
+    root, registry, store, create = flow
+    session, _, _ = create(brief=_history_page_brief())
+    sid = session["session_id"]
+    calls = []
+
+    def batch(session_id, turn_ids):
+        calls.append((session_id, list(turn_ids)))
+        return {tid: {"response": {}} for tid in turn_ids}
+
+    monkeypatch.setattr(store, "collaboration_turns", batch)
+    history = [
+        {"turn_id": tid, "message_id": str(index), "role": "agent"}
+        for index, tid in enumerate(("hidden", "first", "second", "first"))
+    ]
+    project_collaboration(store, root, sid, history[1:], registry=registry, context_messages=history)
+    # The earlier answer for first is superseded. Read both visible carriers in one batch.
+    assert calls == [(sid, ["second", "first"])]
+
+
 def test_history_page_keeps_one_original_collaboration_carrier(flow, monkeypatch):  # noqa: F811
     from loopx.capabilities.manager_context.roundtrip import project_chat_session_snapshot
 
@@ -649,11 +678,15 @@ def test_history_page_keeps_one_original_collaboration_carrier(flow, monkeypatch
     for i in range(200 - len(store.messages(sid))):
         store.append_message(sid, role="user", text=f"Independent history row {i}")
     answer = store.append_message(sid, role="agent", text="Original answer", turn_id=tid)
-    load_turn, reads = store.load_turn, []
+    load_turn, collab_turns, reads = store.load_turn, store.collaboration_turns, []
     def observed(*args):
         reads.append(args)
         return load_turn(*args)
+    def observed_batch(session_id, turn_ids):
+        reads.extend((session_id, turn_id) for turn_id in turn_ids)
+        return collab_turns(session_id, turn_ids)
     monkeypatch.setattr(store, "load_turn", observed)
+    monkeypatch.setattr(store, "collaboration_turns", observed_batch)
     first = project_chat_session_snapshot(root, store, sid, registry=registry, message_limit=200)
     assert reads == [], "A page without the original carrier must not project off-page Turns"
     assert not any(row.get("collaboration") for row in first["messages"])
@@ -736,7 +769,7 @@ def test_original_history_and_turn_pages_freeze_boundaries_and_scope_fences(ordi
     def unreadable(*_, **__):
         raise PermissionError("private journal path")
     with monkeypatch.context() as patch:
-        patch.setattr(store, "_paged_history_messages", unreadable)
+        patch.setattr(store, "session_snapshot", unreadable)
         code, unavailable = request(path + "?message_limit=200")
     assert code == 503 and "private journal path" not in json.dumps(unavailable)
 
@@ -848,9 +881,8 @@ def test_report_review_delivery_checks_edition_and_current_steward(steward, tmp_
     from loopx.control_plane.collaboration.peers import request_local_chat_collaboration
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from tests.capabilities.test_periodic_report_review import review_bundle
-    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, provider, transport, binding, capture, workspace = steward
     root = runtime.coordination_runtime_root
     state = workspace / "state.md"
@@ -1002,9 +1034,8 @@ def test_calendar_review_delivers_to_default_steward_and_advances_original_windo
     from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from tests.capabilities.test_periodic_report_pending_intent import _write_editorial_response
-    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, provider, transport, binding, capture, workspace = steward
     root = runtime.coordination_runtime_root
     state = workspace / "state.md"
@@ -1325,7 +1356,7 @@ def test_startup_reconciles_only_an_adopted_steward_executor(steward, monkeypatc
     assert sum(call.get("method") == "turn/start" for call in calls) == 2
 
 
-def test_startup_reconciles_flexible_steward_executor_primary(steward, monkeypatch):  # noqa: F811
+def test_startup_reconciles_flexible_steward_executor_primary(steward, monkeypatch, caplog):  # noqa: F811
     from test_chat_manager_model_adoption import configure
 
     store, runtime, provider, transport, binding, _, _ = steward
@@ -1369,6 +1400,17 @@ def test_startup_reconciles_flexible_steward_executor_primary(steward, monkeypat
         "configured_model": "gpt-6.1-sol",
         "configured_reasoning_effort": "xhigh",
     }
+    # A legacy binding can outlive its transport. Merely changing machine
+    # defaults must not probe a provider before this session adopts them.
+    prior = {**session, "manager_executor_allocation": {
+        **session["manager_executor_allocation"], "selection_policy": "preferred",
+    }}
+    store._session_path(sid).write_text(json.dumps(prior))
+    with monkeypatch.context() as patch:
+        patch.setattr(bindings, "observe", lambda *_: pytest.fail("unadopted session probed a provider"))
+        bindings.reconcile_steward_executors()
+    assert bindings.read() == stale
+    assert store.load_session(sid) == prior
     store._session_path(sid).write_text(json.dumps(session))
 
     # Queued work must hold startup reconciliation until the queue clears.
@@ -1378,6 +1420,32 @@ def test_startup_reconciles_flexible_steward_executor_primary(steward, monkeypat
     bindings.reconcile_steward_executors()
     assert bindings.read() == stale
     store.update_turn(sid, queued_hold["turn_id"], status="interrupted")
+
+    def unavailable(ref):
+        raise ValueError("private provider detail")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bindings, "observe", unavailable)
+        bindings.reconcile_steward_executors()
+    assert "Steward executor reconciliation held (ValueError)" in caplog.text
+    assert "private provider detail" not in caplog.text
+    assert bindings.read() == stale
+
+    # Identity verification can race with new work. Revalidate before
+    # attempting adoption, even when the returned identity is correct.
+    observe = bindings.observe
+
+    def enqueue_during_probe(ref):
+        store.create_queued_turn(sid, client_turn_id="during-probe", message="New work", origin="web")
+        return observe(ref)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bindings, "observe", enqueue_during_probe)
+        patch.setattr(bindings, "_core", lambda *_: pytest.fail("queued work reached adoption"))
+        bindings.reconcile_steward_executors()
+    assert bindings.read() == stale
+    pending, = store.queued_turns(sid)
+    store.update_turn(sid, pending["turn_id"], status="interrupted")
 
     # A private topic is a different thread under the same binding. It must
     # remain usable without voting for the root's executor or losing its work.
@@ -2115,7 +2183,7 @@ def test_bound_history_http_utc_ordering_and_key_reordered_continuation(ordinary
 
 
 def test_http_queue_retry_retains_original_managed_acceptance(ordinary, monkeypatch):  # noqa: F811
-    committed = True
+    import os
     store, runtime, contexts, request, capture, _fake, _workspace = ordinary
     status, session = request("/api/chat/sessions", {
         "context_kind": "project", "project_ref": contexts.available()[0]["project_ref"]})
@@ -2123,20 +2191,18 @@ def test_http_queue_retry_retains_original_managed_acceptance(ordinary, monkeypa
     sid = session["session_id"]
     thread = store.load_session(sid)["upstream_thread_id"]
     body = {"message": "Continue the original request 原文", "client_turn_id": "original-managed-input"}
-    append = store.append_message
-
-    def interrupted(*args, **kwargs):
-        if kwargs.get("role") == "user":
-            if committed:
-                append(*args, **kwargs)
-            raise OSError("managed input publication interrupted")
-        return append(*args, **kwargs)
+    messages_path = store.sessions_root / sid / "messages.jsonl"
+    messages_path.touch(exist_ok=True)
+    hardlink = messages_path.with_name(f"{messages_path.name}.hardlink")
 
     with closing(runtime):
-        with monkeypatch.context() as patch:
-            patch.setattr(store, "append_message", interrupted)
+        os.link(messages_path, hardlink)
+        try:
             status, failed = request(f"/api/chat/sessions/{sid}/turns", body)
             assert status == 503 and failed["error_code"] == "chat_turn_acceptance_unavailable"
+        finally:
+            if hardlink.exists():
+                hardlink.unlink()
         prepared = store.turn_for_client(sid, body["client_turn_id"])
         message_id = prepared["_acceptance"]["message_id"]
         inputs = store.messages(sid)
@@ -2952,3 +3018,55 @@ def test_bound_open_drops_the_entire_page_if_authority_changes(private_lobby_tai
     monkeypatch.setattr(chat_server, "read_chat_history_selection", change)
     rejected = read(opening=True, status=409)
     assert "history" not in rejected and "After revocation" not in json.dumps(rejected)
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_trusted_steward_resumes_only_settled_work_on_original_queue(steward, stop):  # noqa: F811
+    from datetime import datetime, timedelta, timezone
+    from pathlib import Path
+    from test_chat_manager_context import _apply_manager_runtime_profile
+    from test_native_steward_private import finish
+
+    store, runtime, provider, transport, binding, capture, workspace = steward
+    _apply_manager_runtime_profile(runtime.coordination_runtime_root, "trusted_owner")
+    work = {"remaining": "Read back the update", "dependency": "Source was unavailable", "effects_settled": True}
+    partial = 'Pending readback.\n<loopx-review-json>' + json.dumps({
+        "message": "", "unfinished_work": work}) + '</loopx-review-json>'
+    fake = Path(runtime.codex_bin)
+    inventory = workspace / "inventory.json"
+    code = fake.read_text()
+    start = code.index("        response = 'Visible runtime response.")
+    end = code.index('        print(json.dumps({"method": "item/agentMessage/delta"', start)
+    code = code[:start] + f'''        response = {partial!r} if turn_count == 1 else "Readback complete."
+''' + code[end:]
+    fake.write_text(_with_result_inventory(code, inventory))
+    event = provider.event("steward-app", "recover-once", "Verify the update")
+    transport.admit("steward-app", event)
+    ref = identity_ref(binding["provider_ref"], event["message_id"])
+    original = transport.core.read_request(ref)
+    sid = original["session_id"]
+    ended = finish(runtime, original)
+    assert ended["response"]["unfinished_work"] == work
+    transport.reconcile()
+    store.update_turn(sid, original["turn_id"], completed_at=(datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat())
+    native = ended["upstream_turn_id"]
+    inventory.write_text(json.dumps({"thread/turns/list": [{"id": native, "status": "completed"}],
+        "thread/items/list": [{"turnId": native, "item": {"id": "user", "type": "userMessage"}},
+            {"turnId": native, "item": {"id": "done", "type": "commandExecution", "status": "completed"}},
+            {"turnId": native, "item": {"id": "answer", "type": "agentMessage", "phase": "final_answer", "text": partial}}]}))
+    path = transport.root / f"{ref}.json"
+    if stop:
+        transport.admit("steward-app", provider.event("steward-app", "later-stop", "/stop"))
+        transport.reconcile_request(path)
+        assert not transport.core.read_request(ref).get("context_recovery")
+        return
+    transport.reconcile_request(path)
+    recovered = transport.core.read_request(ref)
+    assert recovered["session_id"] == sid and recovered["turn_id"] != original["turn_id"]
+    assert recovered["context_recovery"]["work_attempt"] == 1
+    assert finish(runtime, recovered)["status"] == "completed"
+    transport.reconcile_request(path)
+    assert not transport.core.context_recovery_candidate(ref)
+    calls = [json.loads(line) for line in capture.read_text().splitlines()]
+    starts = [item for item in calls if item.get("method") == "turn/start"]
+    assert len(starts) == 2 and "Do only the remaining authorized work" in json.dumps(starts[-1])

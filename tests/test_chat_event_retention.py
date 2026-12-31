@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import gc
-import inspect
 import json
 from pathlib import Path
 import threading
@@ -118,7 +117,7 @@ def test_event_flush_retry_after_durable_fsync_keeps_distinct_identical_events(
     # This retention test builds a bare server; the events entry point asks the
     # runtime owner to reconcile a dead worker, which is covered separately.
     server.runtime_controller = SimpleNamespace(
-        recover_exited_turn=lambda *args: None, close=lambda: None,
+        recover_exited_turn=lambda *args: None, owns_turn_worker=lambda *_: False, close=lambda: None,
     )
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -568,4 +567,139 @@ def test_http_pending_reader_recovers_terminal_despite_later_diagnostics(tmp_pat
         server.shutdown()
         serving.join(timeout=5)
         server.server_close()
+        runtime.close()
+
+
+def test_compaction_acknowledges_pages_across_sessions_before_advancing(tmp_path, monkeypatch):
+    from loopx.chat import event_cache
+
+    turn, events = _write_completed_turn(tmp_path)
+    for sid in ("aaa", "zzz"):
+        folder = turn.parents[2] / sid / "turns"
+        folder.mkdir(parents=True)
+        (folder / turn.name).write_text(turn.read_text().replace('"session"', f'"{sid}"'))
+        (folder / events.name).write_bytes(events.read_bytes())
+    store = ChatSessionStore(tmp_path, startup_maintenance=False, compact_on_init=False)
+    original = event_cache.chat_store_transact
+    pages = []
+
+    def small(root, op, params, **kwargs):
+        assert op == "event.compact_completed"
+        if pages:
+            assert pages[-1]["next_after"] == params["after"]
+        page = original(root, op, {**params, "page_size": 1}, **kwargs)
+        pages.append(page)
+        return page
+
+    monkeypatch.setattr(event_cache, "chat_store_transact", small)
+    assert store.compact_completed_events() == 3
+    assert [key[0] for page in pages for key in page["dropped_keys"]] == ["aaa", "session", "zzz"]
+    assert "next_after" not in pages[-1]
+    pages.clear()
+    assert store.compact_completed_events() == 0
+    assert not any(page["dropped_keys"] for page in pages)
+    monkeypatch.setattr(event_cache, "chat_store_transact", lambda *a, **kw: pages[0])
+    with pytest.raises(ValueError, match="did not advance"):
+        store.compact_completed_events()
+
+
+def test_quiet_stream_observes_replacement_without_loading_each_tick(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from loopx.chat import server as server_module
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+
+    path, _ = _write_completed_turn(tmp_path, with_events=False)
+    done = path.read_bytes()
+    path.write_text(json.dumps(dict(json.loads(done), status="running")))
+    store = ChatSessionStore(tmp_path, startup_maintenance=False, compact_on_init=False)
+    runtime = ChatRuntimeController(store=store, codex_bin="unused")
+    monkeypatch.setattr(runtime, "recover_exited_turn", lambda *_: None)
+    original, loads, ticks = store.load_turn, [], []
+
+    def load(*args):
+        turn = original(*args)
+        loads.append(turn["status"])
+        return turn
+
+    def events(*args, **kwargs):
+        ticks.append(kwargs["terminal_kind"])
+        if len(ticks) == 5:
+            replacement = path.with_suffix(".new")
+            replacement.write_bytes(done)
+            replacement.replace(path)
+        return []
+
+    clock = SimpleNamespace(monotonic=lambda: len(ticks) * 0.05, sleep=lambda _: None)
+    monkeypatch.setattr(server_module, "time", clock)
+    monkeypatch.setattr(store, "load_turn", load)
+    monkeypatch.setattr(store, "events_after", events)
+    with ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler) as server:
+        server.chat_store, server.runtime_controller, server.verbose = store, runtime, False
+        server.runtime_root, server.registry_path = tmp_path, None
+        serving = threading.Thread(target=server.serve_forever, daemon=True)
+        serving.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/api/chat/sessions/session/turns/turn/events"
+            with urlopen(url, timeout=5) as response:
+                assert response.read() == b""
+            assert loads == ["running", "completed"]
+            assert ticks == [None] * 5 + ["turn.completed"] * 2
+        finally:
+            server.shutdown()
+            serving.join(timeout=5)
+            runtime.close()
+
+
+@pytest.mark.parametrize(("query", "finish"), [
+    ("", "during_read"), ("?after=1", "during_read"), ("?after=1&recover=terminal", "during_read"),
+    ("", "after_stream"), ("?after=1", "without_event"),
+])
+def test_stream_drains_failure_published_during_empty_read(tmp_path, monkeypatch, query, finish):
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+    from test_chat_ordinary_project import serving_chat
+
+    path, _ = _write_completed_turn(tmp_path, with_events=False)
+    path.write_text(json.dumps(dict(json.loads(path.read_bytes()), status="failed")))
+    store = ChatSessionStore(tmp_path, startup_maintenance=False, compact_on_init=False)
+    key = ("session", "turn")
+    store.append_event(*key, kind="turn.queued", payload={})
+    runtime = ChatRuntimeController(store=store, codex_bin="unused")
+    done = runtime.turn_done_events[key] = threading.Event()
+    other = runtime.turn_done_events[("session", "other")] = threading.Event()
+    read = store.events_after
+
+    published = False
+
+    def publish_after_snapshot(*args, **kwargs):
+        nonlocal published
+        rows = read(*args, **kwargs)
+        if not rows and not published and not done.is_set():
+            # Interleave the writer between the suffix snapshot and the EOF decision.
+            if finish != "without_event":
+                store.append_event(*key, kind="turn.failed", payload={"error_code": "runtime_error"})
+                published = True
+            if finish != "after_stream":
+                runtime._release_done_event(key, done)
+        return rows
+
+    monkeypatch.setattr(store, "events_after", publish_after_snapshot)
+    server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
+    server.chat_store, server.runtime_controller, server.verbose = store, runtime, False
+    server.runtime_root, server.registry_path = tmp_path, None
+    try:
+        with serving_chat(server):
+            url = f"http://127.0.0.1:{server.server_port}/api/chat/sessions/session/turns/turn/events"
+            with urlopen(url + query, timeout=5) as response:
+                rows = [json.loads(line[6:]) for line in response if line.startswith(b"data: ")]
+            if finish == "without_event":
+                assert not rows  # A status alone cannot supply an event.
+                return
+            expected = [] if query else [("1", "turn.queued")]
+            assert [(row["event_id"], row["kind"]) for row in rows] == [*expected, ("2", "turn.failed")]
+            assert rows[-1]["payload"]["error_code"] == "runtime_error"
+    finally:
+        done.set()
+        other.set()
         runtime.close()

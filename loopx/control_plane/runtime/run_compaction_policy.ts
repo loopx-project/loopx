@@ -1,6 +1,8 @@
 /** Single TypeScript owner for LoopX run-history sub-object compaction policies. */
 import type {JsonObject, JsonValue} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
+import {primaryLifecyclePhase, runLifecycleFlags} from "../work_items/lifecycle_policy.ts";
+import {compactGoalVisionPacket} from "../goals/goal_vision_packet_policy.ts";
 import {stripPythonWhitespace} from "../coordination/python_whitespace.ts";
 
 export const RUNTIME_RUN_COMPACTION_REQUEST_SCHEMA = "runtime_run_compaction_request_v0";
@@ -324,6 +326,41 @@ export function compactRunFieldsBatch(
   return result;
 }
 
+function projectRunFields(run: JsonValue | undefined, params: JsonObject): JsonObject {
+  if (!isRecord(run)) {
+    throw new EffectRuntimeRequestError("compact_run_fields requires run object");
+  }
+  const includeList = Array.isArray(params.include_fields)
+    ? params.include_fields.filter((item): item is string => typeof item === "string")
+    : [
+        "vision_checkpoint",
+        "monitor_target",
+        "monitor_event",
+        "human_reward",
+        "operator_gate",
+        "replan_ack_feedback",
+        "operator_gate_resume_contract",
+        "controller_readiness",
+      ];
+  const fields = compactRunFieldsBatch(run, new Set(includeList));
+  if (params.lifecycle_priority !== undefined) {
+    if (params.include_fields !== undefined || !Array.isArray(params.lifecycle_priority)
+        || !params.lifecycle_priority.every(item => typeof item === "string")) {
+      throw new EffectRuntimeRequestError("Run lifecycle requires the complete projection and a priority list");
+    }
+    const lifecyclePriority = params.lifecycle_priority;
+    const flags = runLifecycleFlags({
+      run: run, lifecyclePriority, humanReward: fields.human_reward,
+      operatorGate: fields.operator_gate, controllerReadiness: fields.controller_readiness,
+    });
+    fields.lifecycle_flags = flags;
+    fields.lifecycle_phase = primaryLifecyclePhase(flags, lifecyclePriority, "run_recorded");
+    const vision = compactGoalVisionPacket(run.agent_vision);
+    if (vision !== null) fields.agent_vision = vision;
+  }
+  return fields;
+}
+
 export function evaluateRunCompactionPolicy(params: JsonObject): JsonObject {
   if (!isRecord(params) || params.schema_version !== RUNTIME_RUN_COMPACTION_REQUEST_SCHEMA) {
     throw new EffectRuntimeRequestError(
@@ -360,23 +397,15 @@ export function evaluateRunCompactionPolicy(params: JsonObject): JsonObject {
     case "compact_replan_ack_feedback":
       result = compactReplanAckFeedback(params.run);
       break;
-    case "compact_run_fields": {
-      if (!isRecord(params.run)) {
-        throw new EffectRuntimeRequestError("compact_run_fields requires run object");
+    case "compact_run_fields":
+      result = projectRunFields(params.run, params);
+      break;
+    case "compact_run_batch": {
+      if (!Array.isArray(params.runs) || !params.runs.length || params.runs.length > 8 ||
+          !Array.isArray(params.lifecycle_priority) || params.include_fields !== undefined) {
+        throw new EffectRuntimeRequestError("Run batch requires 1–8 runs and a lifecycle priority");
       }
-      const includeList = Array.isArray(params.include_fields)
-        ? params.include_fields.filter((item): item is string => typeof item === "string")
-        : [
-            "vision_checkpoint",
-            "monitor_target",
-            "monitor_event",
-            "human_reward",
-            "operator_gate",
-            "replan_ack_feedback",
-            "operator_gate_resume_contract",
-            "controller_readiness",
-          ];
-      result = compactRunFieldsBatch(params.run, new Set(includeList));
+      result = {items: params.runs.map(run => projectRunFields(run, params))};
       break;
     }
     default:

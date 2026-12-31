@@ -30,7 +30,7 @@ from .private_verify_tree import (
 from .visual_assessment import VISUAL_ASSESSMENT
 
 # Increment when review requirements change without changing the packet shape.
-REVIEW_POLICY_REVISION = 29
+REVIEW_POLICY_REVISION = 31
 
 TEST_OR_EXAMPLE_DIR_SEGMENTS = frozenset({
     "examples",
@@ -333,6 +333,7 @@ REVIEWER_DECLARATION = {
     "declaration_sources": list(REVIEWER_DECLARATION_SOURCES),
     "fields": ["actor_kind", "declaration_source"],
     "model_agent_fields": ["declared_model", "declared_provider"],
+    "optional_role_field": "declared_review_role",
     "body_marker": "Reviewer:",
     "rule": (
         "Every result names who wrote it. actor_kind is model_agent or human_operator. "
@@ -341,7 +342,14 @@ REVIEWER_DECLARATION = {
         "provider as separate fields on exactly one visible `Reviewer:` line "
         "(for example, `Reviewer: model_agent · MODEL · PROVIDER · self_reported`), so a reader on another host "
         "or organization can tell a model wrote the review and weigh it without private "
-        "context. declaration_source records whether the host runtime reported the "
+        "context. When `request.reviewer_role` (or `declared_review_role` in `result_template.reviewer`) "
+        "is present for a Goal-bound review Agent profile, retain `declared_review_role` and publish "
+        "`role=<declared_review_role>` on that same `Reviewer:` line (for example, "
+        "`Reviewer: model_agent · MODEL · PROVIDER · runtime_reported · EFFORT · role=ROLE`); "
+        "standalone or non-profile callers omit it. "
+        "Keep the prefilled review_body header, including Reviewer-Role, Review-Agent and Head, "
+        "in order. Replace MODEL and PROVIDER placeholders with truthful self-reported names. "
+        "declaration_source records whether the host runtime reported the "
         "identity or the reviewer stated it; a reviewer that cannot observe its exact "
         "build names the family it knows instead of inventing a version. The declaration "
         "is provenance, not a credential: it authenticates nothing, authorizes no private "
@@ -541,7 +549,8 @@ def build_review_template(item: Mapping[str, Any]) -> dict[str, Any]:
         "output_hint": (
             "Render the verified structured result using the five sections. "
             "Open the body with one `Reviewer:` line (reviewer_declaration.body_marker) "
-            "carrying result.reviewer's actor_kind, model and provider. "
+            "carrying result.reviewer's actor_kind, model and provider (plus runtime_reported/self_reported, "
+            "effort when runtime_reported, and `role=<declared_review_role>` when declared_review_role is set). "
             "Write the main narrative, analysis, evidence and conclusion in connected Chinese prose. "
             "Keep accurate English technical terms, symbols and commands where useful; explain "
             "unfamiliar terms once. Bilingual headings, short finding titles and optional "
@@ -1428,29 +1437,23 @@ def build_review_execution_contract(*, wait_for_ci: bool = True) -> dict[str, An
                     "duplication_verdict",
                     "same_author_batch_scan",
                     "consolidation_or_thinning_recommendation",
-                    "real_product_or_repo_value_verdict",
+                    "repository_local_case_ids",
                     "verdict",
                 ],
                 "smoke_only_fields": [
                     "repeat_offender_escalation",
                 ],
                 "rule": (
-                    "For example, walkthrough, smoke-only PRs, and mixed PRs that add "
-                    "or modify tests alongside production or policy changes, prove "
-                    "that the added or kept tests deliver real, durable value to the "
-                    "repository or product: each guards shipped behavior, a high-risk "
-                    "boundary, or an independently detectable regression that existing "
-                    "suites miss, and justifies its ongoing runtime and maintenance "
-                    "holding cost. Running successfully, being deterministic, and being "
-                    "public-safe are necessary but not sufficient. Distinguish PR-scoped "
-                    "temporary verification, profiling, or equivalence probes (which "
-                    "belong in PR evidence) from permanent regression contracts; a "
-                    "well-evidenced PR does not require a synthetic new unit test. "
-                    "Scan nearby affected suites, shared fixtures, and recent merged or "
-                    "open sibling PRs of the same pattern without running heavy "
-                    "full-repository scans; reject copy-pasted subprocess harnesses, "
-                    "shallow callable-only checks, brittle internal module-count pins, "
-                    "one-off scaffolding, same-shape batch farming, or duplication of "
+                    "Prove real, durable value for tests and examples, including mixed PRs. "
+                    "In repository_local_case_ids list distinct case_id strings from validation_matrix.items "
+                    "for required, passed checks reproducible from the reviewed repository. "
+                    "Cite at least one. Reuse existing cases. Check their commands and results. "
+                    "For a public contract retain the smallest decisive public L0/L1 proof, including "
+                    "material counterexamples, without a private mount. In the thinning recommendation "
+                    "route deep combinations to L2, held-out evaluation to opaque L3 receipts and "
+                    "one-off probes to PR evidence. Private receipts cannot replace local cases. "
+                    "Compare the boundary, oracle and holding cost with nearby suites, shared fixtures "
+                    "and sibling PRs. Reject copied harnesses, shallow checks and duplication of "
                     "existing smokes. Never downgrade or strip independent positive and "
                     "negative protection for permissions, privacy, money/quota spend, "
                     "persistence, concurrency, idempotency, irreversible operations, "

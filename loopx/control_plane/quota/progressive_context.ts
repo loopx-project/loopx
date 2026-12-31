@@ -17,7 +17,7 @@ import {FULL_OUTCOME_READ_GUIDANCE, PROGRESSIVE_OUTCOME_READ_GUIDANCE, hasUnboun
   from "../work_items/interaction_contract.ts";
 import {quotaSummaryReferences, contextSourceIdentity, contextProjectionChanges,
   TODO_CONTEXT_REFERENCE_INSTRUCTION, type ProjectionSourceValues} from "./diagnostic_projection.ts";
-import {encodeContextDelivery, fileNavigationPaths, supportingIndexSource,
+import {acceptanceTreeDecisionPaths, encodeContextDelivery, fileNavigationPaths, supportingIndexSource,
   SUPPORTING_INDEX_HEADER_FIELDS} from "./context_delivery.ts";
 import {capturedContextSelection} from "./context_selection.ts";
 import {quotaTurnContextInputPaths} from "../turn_driver/capability_context.ts";
@@ -1176,7 +1176,7 @@ function managedInboxPlan(context: JsonObject, scope: JsonObject, identity: Retu
     const row = jsonObject(value), brief = jsonObject(row?.brief);
     if (!row || typeof row.request_id !== "string" || !BARE_SHA256_PATTERN.test(row.request_id)
         || brief?.schema_version !== "collaboration_brief_v0"
-        || !known(brief, ["schema_version", "purpose", "context", "constraints", "acceptance", "return_requirement", "inputs"])
+        || !known(brief, ["schema_version", "purpose", "context", "constraints", "acceptance", "return_requirement", "inputs", "repository_delivery"])
         || typeof brief.purpose !== "string" || !brief.purpose.trim() || typeof brief.context !== "string"
         || !Array.isArray(brief.constraints) || !Array.isArray(brief.acceptance)
         || !Array.isArray(brief.inputs) || typeof brief.return_requirement !== "string") return;
@@ -1917,14 +1917,15 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
   // Unknown envelopes retain generic discovery instead of guessing their policy.
   if (interaction?.schema_version !== "loopx_interaction_contract_v0") return {opening: [], remaining: []};
   const pointers: string[] = [];
-  const include = (...path: (string | number)[]): void => {
+  const selectInto = (target: string[], path: Path): void => {
     let value: unknown = context;
     for (const key of path) {
       if (value === null || typeof value !== "object" || !Object.hasOwn(value, key)) return;
       value = (value as Record<string | number, unknown>)[key];
     }
-    pointers.push(pointer(path));
+    target.push(pointer(path));
   };
+  const include = (...path: Path) => selectInto(pointers, path);
   const details = object(context.context_details);
   const supportingSource = supportingIndexSource(details);
   for (const field of decisionFields) include(field);
@@ -2134,13 +2135,15 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
     // and owner hold apply even when no outcome can be selected safely.
     if (sourceRow?.source === "goal_acceptance" && contract) {
       const goal = [...basis, "goal_objective"];
-      for (const field of ["objective", "revision", "digest"]) include(...goal, field);
+      // The first read must carry amended intent before older narrative sources.
+      for (const field of ["objective", "revision", "digest"]) selectInto(opening, [...goal, field]);
       const adoption = object(contract.goal_objective)?.peer_adoption;
       const actor = capturedAgentId(context);
       if (actor !== null && Array.isArray(adoption)) adoption.forEach((row, index) => {
         if (object(row)?.agent_id === actor) include(...goal, "peer_adoption", index);
       });
       include(...basis, "acceptance_tree", "pending_owner_gate");
+      for (const path of acceptanceTreeDecisionPaths(content)) include(...basis, ...path);
     }
     const requirements = object(contract?.outcome_requirements);
     const outcomes = requirements?.outcomes;
@@ -2229,12 +2232,8 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
     for (const field of ["execution_preparation", "next_cli_actions", "spend_allowed_now", "spend_after_validation", "spend_policy",
       "quota_spend_source", "delivery_workspace_causality", "vision_continuation_audit"])
       if ((field !== "next_cli_actions" || !repeatsSettlement) && !(deferredReentry && admissionFields.includes(field))) {
-        const before = pointers.length;
-        include("interaction_contract", "cli_channel", field);
-        // A task-facing operation and its declared continuation belong in the
-        // same opening. Keep the existing exact settlement deduplication.
-        if (field === "next_cli_actions" && (inlineVision || object(channel?.next_task_action)) && pointers.length > before)
-          opening.push(pointers.pop()!);
+        const immediate = field === "next_cli_actions" && (inlineVision || object(channel?.next_task_action));
+        selectInto(immediate ? opening : pointers, ["interaction_contract", "cli_channel", field]);
       }
   // Explicit selection clears next_cli_actions. Deliver the owner's discovery
   // and same-Turn binding recipe alongside its non-exhaustive suggestions.
