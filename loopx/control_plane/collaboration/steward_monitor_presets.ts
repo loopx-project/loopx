@@ -460,6 +460,9 @@ export function evaluateDelegationObservation(
         continue;
       }
       const ackAgeMicros = observedAtMicros - ackStart;
+      // Historical work remains in the inbox. Only the current revision's
+      // in-window activity belongs in this observation and can drive a nudge.
+      if (ackAgeMicros > lookbackMicros) continue;
       const isAckStalled = ackAgeMicros >= ackStallMicros;
       if (isAckStalled) {
         const priorNudges = extractPriorNudgesForPhase(item, "unacknowledged");
@@ -521,7 +524,9 @@ export function evaluateDelegationObservation(
       unknown++;
       continue;
     }
-    const progressThresholdMet = observedAtMicros - latestProgressMicros >= progressStallMicros;
+    const progressAgeMicros = observedAtMicros - latestProgressMicros;
+    if (progressAgeMicros > lookbackMicros) continue;
+    const progressThresholdMet = progressAgeMicros >= progressStallMicros;
 
     if (progressThresholdMet && !(skipWhenOwnerUserGateOpen && ownerUserGateOpen)) {
       const priorNudges = extractPriorNudgesForPhase(item, "in_flight");

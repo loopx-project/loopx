@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 import inspect
 import math
 from pathlib import Path
-from typing import Protocol, cast
+from typing import Protocol
 
 from ...chat.store import _atomic_write_json
 from ...control_plane.runtime.time import now_utc
@@ -226,10 +226,6 @@ def _read_repository_snapshot(
     return result
 
 
-_MAX_DELEGATION_SCAN_ROWS = 120
-_DELEGATION_PAGE_SIZE = 12
-
-
 def _read_delegation_snapshot(
     *,
     controller: StewardControllerProtocol,
@@ -259,9 +255,8 @@ def _read_delegation_snapshot(
             "error": "delegation_tracking_unavailable",
         }
     from ...control_plane.collaboration import conversation_scope
-    from ..manager_context.tracking import delegation_snapshot, query as tracking_query
+    from ..manager_context.tracking import query as tracking_query
 
-    query_fn = cast(Callable[..., Mapping[str, object]], tracking_query)
     actor_goal_id = str(actor.get("goal_id") or "")
     try:
         source_session_id = str(actor["session_id"])
@@ -293,55 +288,17 @@ def _read_delegation_snapshot(
                 "coverage": {"scan_complete": True, "unreadable": 0},
                 "items": [],
             }
-        items: list[dict[str, object]] = []
-        offset = 0
-        matched = 0
-        scan_complete = True
-        unreadable = 0
-        latest_observed_at = observed_at
-        while offset < _MAX_DELEGATION_SCAN_ROWS:
-            page_result = query_fn(
-                runtime_root,
-                registry_path,
-                goal_ids=target_goal_ids,
-                owner_scope=scope["private_conversation"],
-                source_store=controller.store,
-                channel_id=session["channel_id"],
-                source_session_id=source_session_id,
-                offset=offset,
-                limit=_DELEGATION_PAGE_SIZE,
-            )
-            if not isinstance(page_result, Mapping):
-                raise TypeError("delegation tracking query returned invalid payload")
-            raw_rows = page_result.get("rows")
-            if not isinstance(raw_rows, list):
-                raise TypeError("delegation tracking rows must be a list")
-            raw_matched = page_result.get("matched")
-            matched = raw_matched if isinstance(raw_matched, int) and not isinstance(raw_matched, bool) else 0
-            coverage = page_result.get("coverage")
-            if isinstance(coverage, Mapping):
-                if coverage.get("scan_complete") is False:
-                    scan_complete = False
-                raw_unreadable = coverage.get("unreadable")
-                if isinstance(raw_unreadable, int) and raw_unreadable > unreadable:
-                    unreadable = raw_unreadable
-            obs_at = page_result.get("observed_at")
-            if isinstance(obs_at, str) and obs_at:
-                latest_observed_at = obs_at
-            for row in raw_rows:
-                if not isinstance(row, Mapping):
-                    raise TypeError("delegation receipt must be a mapping")
-                items.append({str(k): v for k, v in row.items()})
-            offset += len(raw_rows)
-            if not raw_rows or offset >= matched:
-                break
-        return {
-            "status": "ok",
-            "truncated": matched > _MAX_DELEGATION_SCAN_ROWS,
-            "observed_at": latest_observed_at,
-            **delegation_snapshot(items, {"scan_complete": scan_complete, "unreadable": unreadable},
-                                  context.get("goals", [])),
-        }
+        snapshot = tracking_query(
+            runtime_root,
+            registry_path,
+            goal_ids=target_goal_ids,
+            owner_scope=scope["private_conversation"],
+            source_store=controller.store,
+            channel_id=session["channel_id"],
+            source_session_id=source_session_id,
+            monitor_goals=context.get("goals") or [],
+        )
+        return {"status": "ok", "truncated": False, "observed_at": observed_at, **snapshot}
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         return {
             "status": "unavailable",
