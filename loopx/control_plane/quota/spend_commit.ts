@@ -597,6 +597,15 @@ function uniquifySpendGeneratedAt(
   );
 }
 
+function spendPublicationTime(request: QuotaSpendCommitRequest, records: readonly JsonObject[]): string {
+  return uniquifySpendGeneratedAt(
+    request.generated_at,
+    records,
+    request.goal_id,
+    request.effect_id,
+  );
+}
+
 async function stampUniqueSpendRequest(
   request: QuotaSpendCommitRequest,
   indexPath: string,
@@ -616,12 +625,7 @@ async function stampUniqueSpendRequest(
     }
     return { request, record: buildSpendRecord(request, fingerprint) };
   }
-  const generatedAt = uniquifySpendGeneratedAt(
-    request.generated_at,
-    records,
-    request.goal_id,
-    request.effect_id,
-  );
+  const generatedAt = spendPublicationTime(request, records);
   if (generatedAt === request.generated_at) {
     return { request, record: buildSpendRecord(request, fingerprint) };
   }
@@ -1090,7 +1094,7 @@ export async function evaluateQuotaSpendCommit(
           error_code: "stale_goal_authority", reason}, {reason_code: "stale_goal_authority"});
     }
   }
-  let record = buildSpendRecord(request, fingerprint);
+  const record = buildSpendRecord(request, fingerprint);
   if (!request.runtime_root) {
     const payload = payloadFor(request, record, "", "", "", {
       appended: false,
@@ -1141,24 +1145,31 @@ export async function evaluateQuotaSpendCommit(
   const outcome = await withQuotaAccountingOwner(
     request.owner,
     async (indexLockHeld) => {
-      const stamped = await stampUniqueSpendRequest(request, indexPath, fingerprint);
-      record = stamped.record;
       return await commitQuotaAccountingArtifactTransaction({
         kind: "spend",
+        expiredPreparation: (record) => {
+          const hours = Number(request.before.window_hours);
+          const now = parseTodoTimestampMicros(request.generated_at);
+          const then = parseTodoTimestampMicros(String(record.generated_at));
+          return Number.isSafeInteger(hours) && hours > 0 && now !== null && then !== null &&
+            now - then > BigInt(hours) * 3600000000n;
+        },
         runsDir,
-        generatedAt: stamped.request.generated_at,
-        effectId: stamped.request.effect_id,
+        publicationTime: records => spendPublicationTime(request, records),
+        effectId: request.effect_id,
         requestDigest: fingerprint,
-        expectedIndexDigest: stamped.request.expected_index_digest,
+        expectedIndexDigest: request.expected_index_digest,
         ...(goalRef === null ? {} : { goalRef }),
         indexLockHeld,
-        matchesRetainedRequest: retainedSpendMatcher(stamped.request, stamped.record),
+        matchesRetainedRequest: retainedSpendMatcher(request, record),
         digestAtRuntimeRoot: (runtimeRoot) =>
-          requestDigest({ ...stamped.request, runtime_root: runtimeRoot }),
-        prepare: ({ jsonPath, markdownPath, indexPath: lockedIndexPath }) => {
+          requestDigest({ ...request, runtime_root: runtimeRoot }),
+        prepare: ({ jsonPath, markdownPath, indexPath: lockedIndexPath }, generatedAt) => {
+          const publication = { ...request, generated_at: generatedAt };
+          const publishedRecord = buildSpendRecord(publication, fingerprint);
           const payload = payloadFor(
-            stamped.request,
-            stamped.record,
+            publication,
+            publishedRecord,
             jsonPath,
             markdownPath,
             lockedIndexPath,
@@ -1166,10 +1177,10 @@ export async function evaluateQuotaSpendCommit(
           );
           return {
             kind: "prepared",
-            record: stamped.record,
+            record: publishedRecord,
             indexRecord: indexRecordFor(
-              stamped.request,
-              stamped.record,
+              publication,
+              publishedRecord,
               jsonPath,
               markdownPath,
               fingerprint,

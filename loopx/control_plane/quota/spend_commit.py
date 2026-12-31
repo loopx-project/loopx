@@ -29,21 +29,26 @@ QUOTA_SPEND_COMMIT_RESULT_SCHEMA = "loopx_quota_spend_commit_result_v0"
 
 
 def quota_spend_index_basis(
-    status_payload: Mapping[str, object], *, goal_id: str,
-) -> tuple[dict[str, int] | None, str | None]:
+    status_payload: Mapping[str, object], *, goal_id: str, legacy: bool = False,
+) -> tuple[dict[str, int] | None, dict[str, object]]:
     """Keep the original membership observation paired with its index basis."""
+    from ..goals.turn_publication import publication_constraints
     from ..runtime.run_history import goal_status_row, status_agent_generations
 
     row = goal_status_row(status_payload, goal_id)
     if row is None or "index_digest" not in row:
-        return None, None
+        return None, {}
     digest = row["index_digest"]
     if digest is not None and not isinstance(digest, str):
         raise ValueError("quota status index digest must be a string or null")
     epochs = status_agent_generations(row)
     if epochs is None:
         raise ValueError("invalid Agent generations in quota status")
-    return epochs, digest
+    basis: dict[str, object] = {"expected_index_digest": digest}
+    # A running Turn already captured its own admission before reading status.
+    if legacy and not publication_constraints():
+        basis["expected_goal_digest"] = row.get("registry_goal_digest")
+    return epochs, basis
 
 
 def quota_spend_index_digest(index_path: Path) -> str | None:
@@ -87,6 +92,7 @@ def _quota_spend_commit_request(
     request_preview.pop("expected_index_digest", None)
     request_preview.pop("expected_agent_generation", None)
     request_preview.pop("expected_goal_lifetime", None)
+    request_preview.pop("expected_goal_digest", None)
     request_preview["after_recommended_action"] = after.get("recommended_action")
     request = {
         "schema_version": QUOTA_SPEND_COMMIT_REQUEST_SCHEMA,
@@ -278,6 +284,44 @@ def record_quota_slot_spend_from_preview(
     ):
         raise ValueError("quota spend preview index basis must be a string or null")
     if execute:
+        from ..goals.first_party_host_admission import FirstPartyHostRuntimeRejected
+        from ..goals.turn_publication import publication_constraints
+
+        if "expected_goal_digest" in preview and (registry_path is None or goal_ref is not None):
+            raise FirstPartyHostRuntimeRejected("stale_goal_authority")
+
+        stale_member = False
+        registry_authority: dict[str, object] | None = None
+
+        def validate_legacy_spend(current: Mapping[str, Any]) -> None:
+            nonlocal stale_member, registry_authority
+            from ...history import goal_registry_digest
+            from ..goals.activation_service import registry_lifetime_facts
+            from ..goals.first_party_host_admission import _legacy_source_registry
+
+            # The index and this registry snapshot stay locked through append.
+            agent = spend_preview_agent(preview)
+            epoch = current.get("goal_agent_generations", {}).get(safe_goal_id, {}).get(agent, 0)
+            stale_member = preview.get("expected_agent_generation", 0) != epoch
+            assert registry_path is not None
+            registry_authority = {
+                "ticket": preview.get("expected_goal_lifetime"),
+                "current": registry_lifetime_facts(current, safe_goal_id, registry_path),
+                "expected_agent": preview.get("expected_agent_generation", 0),
+                "current_agent": epoch,
+            }
+            # A standalone preview must retain the evidence it read. Pairing
+            # it with a newer status or a later admission cannot refresh it.
+            if stale_member or ("expected_goal_digest" not in preview and publication_constraints()):
+                return
+            # A mirror digest cannot witness its source. Only the routed
+            # command may choose a separate recovery ledger before planning.
+            if _legacy_source_registry(current, safe_goal_id, registry_path) is not None:
+                raise FirstPartyHostRuntimeRejected("stale_goal_authority")
+            rows = [row for row in current["goals"] if row.get("id") == safe_goal_id]
+            if len(rows) != 1 or preview.get("expected_goal_digest") != goal_registry_digest(rows[0]):
+                raise FirstPartyHostRuntimeRejected("stale_goal_authority")
+
         resolved_runtime_root = runtime_root.resolve()
         artifact_target = runtime_artifact_lock_target(resolved_runtime_root, safe_goal_id)
         maintenance_target = shadow_maintenance_lock_target(resolved_runtime_root, safe_goal_id)
@@ -314,22 +358,15 @@ def record_quota_slot_spend_from_preview(
                         goal_id=safe_goal_id,
                         goal_ref=None,
                         operation="quota_spend_commit",
+                        validate_legacy_spend=validate_legacy_spend,
                     ) as source_admission:
-                        if registry_path is not None:
-                            from ..goals.activation_service import registry_lifetime_facts
-                            from ..projects.registry_codec import host_registry_snapshot
-
-                            with host_registry_snapshot(registry_path, operation="quota_spend_commit") as (current, _):
-                                # Hold the registry through append, after the index lock.
-                                epochs = current.get("goal_agent_generations", {}).get(safe_goal_id, {})
-                                result = commit(source_admission, guard, {
-                                    "ticket": preview.get("expected_goal_lifetime"),
-                                    "current": registry_lifetime_facts(current, safe_goal_id, registry_path),
-                                    "expected_agent": preview.get("expected_agent_generation", 0),
-                                    "current_agent": epochs.get(spend_preview_agent(preview), 0),
-                                })
-                        else:
-                            result = commit(source_admission, guard)
+                        if stale_member:
+                            return {
+                                "ok": False, "execute": True, "appended": False, "goal_id": safe_goal_id,
+                                "error_code": "stale_goal_authority",
+                                "reason": "Agent membership changed. Refresh the original Turn before retrying.",
+                            }
+                        result = commit(source_admission, guard, registry_authority)
             else:
                 with quota_accounting_admission(
                     runtime_root=runtime_root,

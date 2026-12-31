@@ -403,6 +403,490 @@ example : ([Op.publish, .crash, .otherAppend, .publish, .finish].foldl (step 0) 
 
 end PreparedAppend
 
+-- One Goal, distinct spend effects. Times are decoded microseconds.
+-- Candidates are the request time and its allowed successors. A restore,
+-- interruption before publication, or exact replay adds no completed row.
+namespace SpendTime
+
+def choose (rows candidates : List Nat) :=
+  candidates.find? fun t => !rows.contains t
+
+def publish (rows candidates : List Nat) :=
+  match choose rows candidates with
+  | none => rows
+  | some t => t :: rows
+
+theorem fresh (rows candidates : List Nat) (t : Nat)
+    (h : choose rows candidates = some t) : t ∉ rows := by
+  have absent := List.find?_some (show candidates.find? (fun x => !rows.contains x) = some t from h)
+  simpa using absent
+
+theorem schedules (ops : List (List Nat)) (rows : List Nat) (h : rows.Nodup) :
+    (ops.foldl publish rows).Nodup := by
+  induction ops generalizing rows with
+  | nil => exact h
+  | cons candidates rest ih =>
+    apply ih
+    unfold publish
+    split
+    · exact h
+    · rename_i t found
+      exact List.nodup_cons.mpr ⟨fresh rows candidates t found, h⟩
+
+-- A malformed tail can hide a completed row from an earlier read.
+example : choose [] [0, 1] = some 0 ∧ choose [0] [0, 1] = some 1 := by decide
+
+end SpendTime
+
+-- One settlement identity across rolling windows. Expiration reduces live
+-- usage without erasing the durable identity or changing the index revision.
+-- Each fresh debit consumes one slot. A torn tail is not a complete row.
+namespace RefreshedDebit
+
+structure State where
+  goal : GoalLifetime.Registry := {}
+  member : Bool := true
+  spent : Nat := 0
+  revision : Nat := 0
+  own : Nat := 0
+  limitOverride : Option Nat := none
+  preview : Option (Nat × Nat × Nat) := none
+
+def State.budget (s : State) (initial : Nat) := s.limitOverride.getD initial
+
+inductive Action where
+  | membership (present : Bool)
+  | configure (limit : Nat) | refresh | compete | commit | expire (slots : Nat) | crash | change (op : GoalLifetime.Change)
+
+def run (limit : Nat) (s : State) : Action → State
+  -- A durable removal advances this caller's epoch. Erase the one cached
+  -- preview as the projection of an epoch mismatch, even after rejoin.
+  | .membership present => { s with member := present, preview := if present then s.preview else none }
+  | .configure next => { s with limitOverride := some next }
+  | .change op => { s with goal := GoalLifetime.applyChange s.goal op }
+  | .refresh =>
+    if s.member && s.goal.status == .active && s.spent < s.budget limit then
+      { s with preview := some (s.goal.generation, s.revision, s.budget limit) }
+    else { s with preview := none }
+  | .expire slots => { s with spent := s.spent - slots }
+  | .compete => if s.spent < s.budget limit then { s with revision := s.revision + 1, spent := s.spent + 1 } else s
+  | .crash => s
+  | .commit =>
+    match s.preview with
+    | none => s
+    | some (generation, observed, allowed) =>
+      if s.member && s.own == 0 && observed == s.revision && allowed == s.budget limit &&
+         (GoalLifetime.admits s.goal generation ||
+           (s.goal.status == .stopped && s.goal.generation == generation + 1)) then
+        { s with revision := s.revision + 1, spent := s.spent + 1, own := s.own + 1 }
+      else s
+
+theorem commitAuthority (limit : Nat) (s : State) (g n allowed : Nat)
+    (ticket : s.preview = some (g, n, allowed)) (wrote : (run limit s .commit).own ≠ s.own) :
+    allowed = s.budget limit ∧ n = s.revision ∧ ((s.goal.status = .active ∧ s.goal.generation = g) ∨
+      (s.goal.status = .stopped ∧ s.goal.generation = g + 1)) := by
+  simp [run, ticket, GoalLifetime.admits] at wrote
+  grind
+
+-- A lone stop may still complete admitted work. A resumed or recreated Goal
+-- has moved past that exception, even if it is later stopped again.
+def Outdated (s : State) : Prop :=
+  ∀ g n b, s.preview = some (g, n, b) →
+    g < s.goal.generation ∧ (s.goal.status = .stopped → g + 1 < s.goal.generation)
+
+theorem outdatedStep (limit : Nat) (s : State) (a : Action)
+    (old : Outdated s) (same : a ≠ .refresh) :
+    (run limit s a).own = s.own ∧ Outdated (run limit s a) := by
+  cases a with
+  | refresh => exact absurd rfl same
+  | change c =>
+    refine ⟨rfl, fun g n b ticket => ?_⟩
+    obtain ⟨lt, stopped⟩ := old g n b ticket
+    cases c <;> cases status : s.goal.status <;>
+      simp [run, GoalLifetime.applyChange, status] at stopped ⊢ <;> omega
+  | membership present => cases present <;> simp [run, Outdated] <;> exact old
+  | compete => simp only [run]; split <;> exact ⟨rfl, old⟩
+  | commit =>
+    constructor
+    · apply Classical.byContradiction
+      intro wrote
+      cases ticket : s.preview with
+      | none => simp [run, ticket] at wrote
+      | some p =>
+        obtain ⟨g, n, b⟩ := p
+        have guard := (commitAuthority limit s g n b ticket wrote).2.2
+        obtain ⟨lt, stopped⟩ := old g n b ticket
+        rcases guard with h | h
+        · omega
+        · specialize stopped h.1
+          omega
+    · simp only [run]; split <;> (try split) <;> exact old
+  | _ => exact ⟨rfl, old⟩
+
+-- Membership refers to the caller at publication. A peer may still spend
+-- while this caller is absent.
+theorem noChargeAfterRemoval (limit : Nat) (s : State) (removed : s.member = false) :
+    run limit s .commit = s := by
+  simp only [run]
+  split <;> simp [removed]
+
+theorem liveCharge (limit : Nat) (s : State) (wrote : (run limit s .commit).own ≠ s.own) :
+    (run limit s .commit).spent = s.spent + 1 := by
+  simp only [run] at *
+  split <;> (try split) <;> grind
+
+-- A limit reduction can leave historical usage above budget. It must
+-- prevent additional charges, not retroactively remove admitted debits.
+def Safe (s : State) : Prop :=
+  s.own ≤ 1 ∧ s.own ≤ s.revision ∧ s.spent ≤ s.revision ∧
+    ∀ g n allowed, s.preview = some (g, n, allowed) → n ≤ s.revision ∧ (n = s.revision → s.spent < allowed)
+
+theorem chargeWithinBudget (limit : Nat) (s : State) (h : Safe s)
+    (wrote : (run limit s .commit).own ≠ s.own) :
+    (run limit s .commit).spent ≤ s.budget limit := by
+  rw [liveCharge limit s wrote]
+  simp only [Safe, run] at *
+  split at wrote <;> (try split at wrote) <;> grind
+
+-- Between two actual reads, an interruption may discard a ticket but cannot
+-- attach the current authority or limit to previously observed usage.
+theorem ticketOrigin (limit : Nat) (s : State) (ops : List Action)
+    (same : Action.refresh ∉ ops) (ticket : Nat × Nat × Nat)
+    (found : (ops.foldl (run limit) s).preview = some ticket) :
+    s.preview = some ticket := by
+  induction ops generalizing s with
+  | nil => exact found
+  | cons a rest ih =>
+    simp only [List.mem_cons, not_or] at same
+    have prior := ih (run limit s a) same.2 found
+    cases a with
+    | refresh => exact absurd rfl same.1
+    | membership present => cases present <;> simp [run] at prior <;> exact prior
+    | compete => simp only [run] at prior; split at prior <;> exact prior
+    | commit => simp only [run] at prior; split at prior <;> (try split at prior) <;> exact prior
+    | _ => exact prior
+
+theorem retryUsesObservedTerms (limit : Nat) (s : State) (ops : List Action)
+    (same : Action.refresh ∉ ops) :
+    let current := ops.foldl (run limit) (run limit s .refresh)
+    (run limit current .commit).own ≠ current.own →
+      current.revision = s.revision ∧ current.budget limit = s.budget limit ∧
+      s.spent < s.budget limit := by
+  intro current wrote
+  cases ticket : current.preview with
+  | none => simp [run, ticket] at wrote
+  | some t =>
+    obtain ⟨g, n, allowed⟩ := t
+    have auth := commitAuthority limit current g n allowed ticket wrote
+    have observed := ticketOrigin limit (run limit s .refresh) ops same _ ticket
+    simp only [run] at observed
+    split at observed <;> simp_all
+
+-- Once recorded, this effect survives even a fresh preview and an arbitrary
+-- suffix of crashes, other charges, policy edits and retries.
+theorem replayPreservesDebit (limit : Nat) (ops : List Action) (s : State)
+    (recorded : s.own = 1) : (ops.foldl (run limit) s).own = 1 := by
+  induction ops generalizing s with
+  | nil => exact recorded
+  | cons a rest ih =>
+    apply ih
+    cases a <;> simp only [run] <;> (try split) <;> (try split) <;> grind
+
+example : ([Action.refresh, .commit, .crash, .refresh, .commit].foldl (run 3) {}).own = 1 := by decide
+
+-- A stale retry must be denied even if the revised policy still has room.
+example : ([Action.compete, .refresh, .configure 3, .crash, .commit].foldl (run 10) {}).own = 0 := by decide
+example : ([Action.compete, .refresh, .configure 1, .commit].foldl (run 10) {}).spent = 1 := by decide
+example : ([Action.compete, .refresh, .configure 3, .refresh, .commit].foldl (run 10) {}).own = 1 := by decide
+
+theorem preserve (limit : Nat) (s : State) (a : Action) (h : Safe s) :
+    Safe (run limit s a) := by
+  cases a <;> simp only [run, Safe, State.budget] at * <;> (try split) <;> (try split) <;> grind
+
+theorem schedules (limit : Nat) (ops : List Action) (s : State) (h : Safe s) :
+    Safe (ops.foldl (run limit) s) := by
+  induction ops generalizing s with
+  | nil => exact h
+  | cons a rest ih => exact ih _ (preserve limit s a h)
+
+theorem reachableSafe (limit : Nat) (ops : List Action) :
+    Safe (ops.foldl (run limit) {}) :=
+  schedules limit ops {} (by simp [Safe])
+
+theorem uniqueWithinQuota (limit : Nat) (ops : List Action) :
+    let s := ops.foldl (run limit) {}
+    s.own ≤ 1 ∧ ((run limit s .commit).own ≠ s.own →
+      (run limit s .commit).spent ≤ s.budget limit) := by
+  exact ⟨(reachableSafe limit ops).1, chargeWithinBudget limit _ (reachableSafe limit ops)⟩
+
+-- Changing policy can create an overage, but no step adds to usage
+-- already at or above the pre-step budget.
+theorem stepBound (limit : Nat) (s : State) (a : Action) (h : Safe s) :
+    (run limit s a).spent ≤ max s.spent (s.budget limit) := by
+  cases a <;> simp only [Safe, run] at * <;> (try split) <;> (try split) <;> grind
+
+theorem boundedSchedule (limit cap : Nat) (ops : List Action) (s : State)
+    (h : Safe s) (usage : s.spent ≤ cap) (budget : s.budget limit ≤ cap)
+    (changes : ∀ n, Action.configure n ∈ ops → n ≤ cap) :
+    (ops.foldl (run limit) s).spent ≤ cap := by
+  induction ops generalizing s with
+  | nil => exact usage
+  | cons a rest ih =>
+    apply ih _ (preserve limit s a h) (Nat.le_trans (stepBound limit s a h) (by omega))
+    · cases a <;> simp only [run, State.budget] at * <;> (try split) <;> (try split) <;> grind
+    · exact fun n hn => changes n (List.mem_cons_of_mem _ hn)
+
+theorem fixedLimit (limit : Nat) (ops : List Action)
+    (fixed : ∀ n, Action.configure n ∉ ops) :
+    (ops.foldl (run limit) {}).spent ≤ limit :=
+  boundedSchedule limit limit ops {} (by simp [Safe]) (Nat.zero_le _) (by simp [State.budget])
+    (fun n hn => False.elim (fixed n hn))
+
+example : ([Action.refresh, .compete, .refresh, .commit].foldl (run 1) {}).own = 0 := by decide
+example : ([Action.refresh, .change .stop, .commit].foldl (run 1) {}).own = 1 := by decide
+example : ([Action.refresh, .change .stop, .change .resume, .commit].foldl (run 1) {}).own = 0 := by decide
+example : ([Action.refresh, .compete, .refresh, .commit, .crash, .refresh, .commit].foldl (run 3) {}).own = 1 := by decide
+
+example : ([Action.refresh, .commit, .crash, .expire 1, .refresh, .commit].foldl (run 1) {}).spent = 0 := by decide
+example : ([Action.refresh, .crash, .expire 1, .refresh, .commit].foldl (run 1) {}).spent = 1 := by decide
+example : ([Action.refresh, .compete, .expire 1, .commit].foldl (run 1) {}).own = 0 := by decide
+
+example : ([Action.compete, .refresh, .configure 1, .change .stop, .commit].foldl (run 10) {}).own = 0 := by decide
+example : ([Action.compete, .refresh, .change .stop, .configure 1, .commit].foldl (run 10) {}).own = 0 := by decide
+example : ([Action.refresh, .configure 20, .commit].foldl (run 10) {}).own = 0 := by decide
+example : ([Action.refresh, .configure 20, .refresh, .commit].foldl (run 10) {}).own = 1 := by decide
+example : ([Action.refresh, .commit, .configure 0, .refresh, .commit].foldl (run 10) {}).spent = 1 := by decide
+
+end RefreshedDebit
+
+-- One admitted writeback. The index and the rollout receipt are separate
+-- durable writes. The decoded transaction key includes lifetime, effect and
+-- terms. Storage must serialize each publication with effective deletion.
+namespace IndexedSettlement
+
+structure Store where
+  ledger : RefreshedDebit.State := {}
+  live : Bool := true
+  pending : Bool := false
+  receipt : Bool := false
+
+inductive Op where
+  | ledger (a : RefreshedDebit.Action)
+  | lookup (transaction : Option Nat)
+  | publish
+  | loseReceipt
+
+-- Retirement freezes this key. Recreating the Goal starts a separate key.
+-- Crashes discard a read in flight. A prepared transaction alone cannot
+-- establish a debit before the index row is visible.
+def run (limit key : Nat) (s : Store) (op : Op) : Store :=
+  if !s.live then s else
+  match op with
+  | .ledger .crash => { s with pending := false }
+  | .ledger (.change .delete) =>
+    if s.ledger.goal.status == .stopped then { s with live := false } else s
+  | .ledger a => { s with ledger := RefreshedDebit.run limit s.ledger a }
+  | .lookup tx => { s with pending := tx == some key && s.ledger.own == 1 }
+  | .publish => { s with receipt := s.receipt || s.pending, pending := false }
+  | .loseReceipt => { s with receipt := false }
+
+def project (s : Store) : State :=
+  { live := s.live, writes := 1, debits := s.ledger.own, receipt := s.receipt }
+
+-- Silent steps preserve the abstract business rows, like a crash.
+def event (limit : Nat) (s : Store) (op : Op) : Event :=
+  if !s.live then .crash else
+  match op with
+  | .ledger (.change .delete) =>
+    if s.ledger.goal.status == .stopped then .retire else .crash
+  | .ledger .commit =>
+    if (RefreshedDebit.run limit s.ledger .commit).own != s.ledger.own then
+      .spend true true s.ledger.spent
+    else .crash
+  | .publish => .repair s.pending
+  | .loseReceipt => .loseReceipt
+  | _ => .crash
+
+def Valid (s : Store) : Prop :=
+  RefreshedDebit.Safe s.ledger ∧ Safe (project s) ∧ (s.pending = true → s.ledger.own = 1)
+
+theorem simulate (limit key : Nat) (s : Store) (op : Op) (h : Valid s) :
+    project (run limit key s op) = step (project s) (event limit s op) := by
+  by_cases live : s.live = true
+  · cases op with
+    | ledger a =>
+      cases a with
+      | change c => cases c <;> simp [run, event, live, project, step, RefreshedDebit.run] <;> split <;> simp [live]
+      | commit =>
+        simp only [run, event, live, project, step, RefreshedDebit.run]
+        split <;> (try split) <;> simp <;> grind
+      | _ => simp [run, event, live, project, step, RefreshedDebit.run] <;> split <;> rfl
+    | publish =>
+      have ready := h.2.2
+      simp [run, event, live, project, step]
+      grind
+    | _ => simp [run, event, live, project, step]
+  · simp [run, event, live, step]
+
+theorem preserve (limit key : Nat) (s : Store) (op : Op) (h : Valid s) :
+    Valid (run limit key s op) := by
+  refine ⟨?_, ?_, ?_⟩
+  · have safe := h.1
+    cases op with
+    | ledger a =>
+      have next := RefreshedDebit.preserve limit s.ledger a safe
+      cases a with
+      | change c => cases c <;> simp [run] <;> (try split) <;> grind
+      | _ => simp [run] <;> split <;> assumption
+    | _ => simp [run] <;> split <;> exact safe
+  · rw [simulate limit key s op h]
+    exact (advance _ _ h.2.1).1
+  · have ready := h.2.2
+    by_cases live : s.live = true
+    · cases op with
+      | ledger a =>
+        cases a with
+        | change c => cases c <;> simp [run, live, RefreshedDebit.run] <;> (try split) <;> exact ready
+        | commit =>
+          simp only [run, live, RefreshedDebit.run]
+          split <;> (try split) <;> grind
+        | _ => simp [run, live, RefreshedDebit.run] <;> (try split) <;> exact ready
+      | _ => simp [run, live] <;> grind
+    · simpa [run, live] using ready
+
+def trace (limit key : Nat) : Store → List Op → List Event
+  | _, [] => []
+  | s, a :: rest => event limit s a :: trace limit key (run limit key s a) rest
+
+theorem refinement (limit key : Nat) (ops : List Op) (s : Store) (h : Valid s) :
+    Valid (ops.foldl (run limit key) s) ∧
+    project (ops.foldl (run limit key) s) = (trace limit key s ops).foldl step (project s) := by
+  induction ops generalizing s with
+  | nil => exact ⟨h, rfl⟩
+  | cons a rest ih =>
+    obtain ⟨valid, eq⟩ := ih _ (preserve limit key s a h)
+    rw [simulate limit key s a h] at eq
+    exact ⟨valid, eq⟩
+
+theorem fromWriteback (limit key : Nat) (ops : List Op) :
+    let s := ops.foldl (run limit key) {}
+    s.ledger.own ≤ 1 ∧ (s.receipt = true → s.ledger.own = 1) ∧
+    Audit (project {}) (trace limit key {} ops) := by
+  have init : Valid {} := by simp [Valid, RefreshedDebit.Safe, Safe, project]
+  have h := (refinement limit key ops {} init).1
+  exact ⟨h.1.1, h.2.1.2.2, everySchedule _ _ init.2.1⟩
+
+-- Apply the quota bound at the point of publication, even after arbitrarily
+-- many failed lookups, competing commits or receipt losses.
+theorem retryBudget (limit key : Nat) (ops : List Op) :
+    let s := ops.foldl (run limit key) {}
+    let t := run limit key s (.ledger .commit)
+    t.ledger.own ≠ s.ledger.own →
+      s.live = true ∧ s.ledger.member = true ∧ t.ledger.spent ≤ s.ledger.budget limit := by
+  let s := ops.foldl (run limit key) {}
+  have safe : Valid s :=
+    (refinement limit key ops {} (by simp [Valid, RefreshedDebit.Safe, Safe, project])).1
+  change (run limit key s (.ledger .commit)).ledger.own ≠ s.ledger.own →
+    s.live = true ∧ s.ledger.member = true ∧
+      (run limit key s (.ledger .commit)).ledger.spent ≤ s.ledger.budget limit
+  cases live : s.live <;> simp [run, live]
+  intro wrote
+  refine ⟨?_, RefreshedDebit.chargeWithinBudget limit s.ledger safe.1 wrote⟩
+  cases member : s.ledger.member with
+  | true => rfl
+  | false => exact False.elim (wrote (congrArg RefreshedDebit.State.own
+      (RefreshedDebit.noChargeAfterRemoval limit s.ledger member)))
+
+-- Arbitrarily many crashes, later lifecycle changes and receipt repairs
+-- preserve this caller's debit count until a new preview is taken.
+theorem outdatedUntilRefresh (limit key : Nat) (s : Store) (ops : List Op)
+    (old : s.live = true → RefreshedDebit.Outdated s.ledger)
+    (same : Op.ledger .refresh ∉ ops) :
+    (ops.foldl (run limit key) s).ledger.own = s.ledger.own := by
+  induction ops generalizing s with
+  | nil => rfl
+  | cons op rest ih =>
+    simp only [List.mem_cons, not_or] at same
+    have step : (run limit key s op).ledger.own = s.ledger.own ∧
+        ((run limit key s op).live = true → RefreshedDebit.Outdated (run limit key s op).ledger) := by
+      cases live : s.live with
+      | false => simp [run, live]
+      | true =>
+        have stale := old live
+        cases op with
+        | ledger a =>
+          have h := RefreshedDebit.outdatedStep limit s.ledger a stale
+            (by intro e; exact same.1 (by rw [e]))
+          cases a with
+          | change c =>
+            cases c <;> simp [run, live, h] <;> split <;> simp [stale]
+          | _ => simp [run, live, h, stale]
+        | _ => simp [run, live, stale]
+    exact (ih _ step.2 same.2).trans step.1
+
+theorem resumedNeedsRefresh (limit key : Nat) (s : Store) (ops : List Op)
+    (active : s.ledger.goal.status = .active)
+    (current : ∀ g n b, s.ledger.preview = some (g, n, b) → g = s.ledger.goal.generation)
+    (same : Op.ledger .refresh ∉ ops) :
+    ((Op.ledger (.change .stop) :: .ledger (.change .resume) :: ops).foldl
+      (run limit key) s).ledger.own = s.ledger.own := by
+  simp only [List.foldl_cons]
+  rw [outdatedUntilRefresh _ _ _ _ _ same]
+  all_goals cases live : s.live <;>
+    simp [run, live, RefreshedDebit.run, GoalLifetime.applyChange, active, RefreshedDebit.Outdated]
+  intro g n b ticket
+  rw [current g n b ticket]
+  omega
+
+theorem removalNeedsRefresh (limit key : Nat) (s : Store) (ops : List Op)
+    (noRefresh : Op.ledger .refresh ∉ ops) :
+    ((Op.ledger (.membership false) :: ops).foldl (run limit key) s).ledger.own =
+      s.ledger.own := by
+  simp only [List.foldl_cons]
+  rw [outdatedUntilRefresh _ _ _ _ _ noRefresh]
+  all_goals cases live : s.live <;> simp [run, live, RefreshedDebit.run, RefreshedDebit.Outdated]
+
+example : ([Op.ledger .refresh, .ledger (.membership false), .ledger (.membership true),
+    .ledger .commit].foldl (run 1 0) {}).ledger.own = 0 := by decide
+
+example : ([Op.ledger .refresh, .ledger (.membership false), .ledger (.membership true),
+    .ledger .refresh, .ledger .commit, .loseReceipt, .ledger (.membership false),
+    .lookup (some 0), .publish].foldl (run 1 0) {}).receipt = true := by decide
+
+theorem recoverIndexed (limit key : Nat) (s : Store) (live : s.live = true)
+    (indexed : s.ledger.own = 1) :
+    let t := [Op.ledger .crash, .lookup (some key), .publish].foldl (run limit key) s
+    t.ledger = s.ledger ∧ t.receipt = true := by
+  simp [run, live, indexed]
+
+theorem frozen (limit key : Nat) (s : Store) (dead : s.live = false) (ops : List Op) :
+    ops.foldl (run limit key) s = s := by
+  induction ops with
+  | nil => rfl
+  | cons a rest ih => simpa [run, dead] using ih
+
+theorem rejectMismatch (limit key : Nat) (s : Store) (tx : Option Nat) (wrong : tx ≠ some key) :
+    let t := [Op.lookup tx, .publish].foldl (run limit key) s
+    t.receipt = s.receipt ∧ t.ledger = s.ledger := by
+  cases live : s.live <;> simp [run, live, wrong]
+
+theorem noRepairBeforeIndex (limit key : Nat) (s : Store) (empty : s.ledger.own = 0) :
+    ([Op.lookup (some key), .publish].foldl (run limit key) s).receipt = s.receipt := by
+  cases live : s.live <;> simp [run, live, empty]
+
+-- A lookup raced with deletion. A delayed publisher cannot recreate the
+-- receipt, even if a new Goal and a fresh budget are available.
+example : ([Op.ledger .refresh, .ledger .commit, .lookup (some 7),
+    .ledger (.change .stop), .ledger (.change .delete), .ledger (.change .create),
+    .publish].foldl (run 1 7) {}).receipt = false := by decide
+
+example : ([Op.ledger .refresh, .ledger .commit, .ledger .crash, .ledger (.configure 0),
+    .lookup (some 7), .publish, .loseReceipt, .lookup (some 7), .publish].foldl
+    (run 1 7) {}).receipt = true := by decide
+
+end IndexedSettlement
+
+
 namespace Publication
 
 -- One source and Goal ID. 'first' is a ghost lower bound on all tickets
@@ -477,6 +961,15 @@ theorem deletionBlocked (s : Store) (t : Nat) (pin : t ∈ s.pins) :
     run s .delete = s := by
   have ne : s.pins ≠ [] := by intro e; simp [e] at pin
   simp [run, ne]
+
+-- Two retries can have the same ticket. Releasing either must leave the
+-- other's deletion barrier in place, even if other tickets are interleaved.
+theorem remainingReader (s : Store) (t : Nat) (two : 2 ≤ s.pins.count t) :
+    run (run s (.leave t)) .delete = run s (.leave t) := by
+  apply deletionBlocked _ t
+  rw [← List.count_pos_iff]
+  simp [run, List.count_erase_self]
+  omega
 
 example : ([Op.stop, .delete, .create, .enter 0].foldl run {}).pins = [] := by decide
 example : ([Op.enter 0, .stop, .delete, .create].foldl run {}).first = 0 := by decide

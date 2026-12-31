@@ -903,7 +903,7 @@ async function evaluateCommit(
     const outcome = await commitQuotaAccountingArtifactTransaction({
       kind: "void",
       runsDir,
-      generatedAt: request.generated_at,
+      publicationTime: () => request.generated_at,
       effectId: request.effect_id,
       requestDigest: fingerprint,
       expectedIndexDigest: request.expected_index_digest,

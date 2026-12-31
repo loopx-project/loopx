@@ -914,18 +914,17 @@ def build_quota_slot_preview(
     registry_path: Path | None = None,
     goal_ref: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
-    from .control_plane.quota.slot_accounting import build_quota_slot_preview_for_decision
-    from .control_plane.quota.spend_commit import quota_spend_index_basis, spend_preview_agent
+    from .control_plane.quota import slot_accounting, spend_commit
 
     safe_goal_id = _validate_goal_id_path_segment(str(goal_id or ""))
-    epochs, expected_index_digest = quota_spend_index_basis(status_payload, goal_id=safe_goal_id)
+    legacy = registry_path is not None and goal_ref is None
+    epochs, basis = spend_commit.quota_spend_index_basis(
+        status_payload, goal_id=safe_goal_id, legacy=legacy,
+    )
     registry = None
-    if registry_path is not None and goal_ref is None:
+    if legacy:
         from .control_plane.goals.activation_service import registry_lifetime_facts
-        from .control_plane.projects.registry_codec import (
-            load_project_registry,
-            require_runtime_compatible_project_registry,
-        )
+        from .control_plane.projects.registry_codec import load_project_registry, require_runtime_compatible_project_registry
 
         registry = load_project_registry(registry_path)
         require_runtime_compatible_project_registry(registry, operation="quota slot preview")
@@ -938,7 +937,7 @@ def build_quota_slot_preview(
             operator_inbox_urgency_projector=operator_inbox_urgency_projector,
         )
 
-    preview: dict[str, object] = build_quota_slot_preview_for_decision(
+    preview: dict[str, object] = slot_accounting.build_quota_slot_preview_for_decision(
         status_payload, goal_id=safe_goal_id, slots=slots, agent_id=agent_id,
         workspace_path=workspace_path, before=_decision(status_payload), after_decision=_decision,
         quota_status_builder=quota_status, self_repair_spend_actions=SELF_REPAIR_SPEND_ACTIONS,
@@ -946,12 +945,12 @@ def build_quota_slot_preview(
         source=source, registry_path=registry_path, goal_ref=goal_ref,
     )
     if preview.get("ok") and epochs is not None:
-        preview["expected_index_digest"] = expected_index_digest
+        preview.update(basis)
         if registry is not None and registry_path is not None:
             if "expected_goal_lifetime" not in preview:
                 preview["expected_goal_lifetime"] = registry_lifetime_facts(registry, safe_goal_id, registry_path)
             # Only the original observation can supply the membership epoch.
-            if (agent := spend_preview_agent(preview)) and (epoch := epochs.get(agent)):
+            if (agent := spend_commit.spend_preview_agent(preview)) and (epoch := epochs.get(agent)):
                 preview["expected_agent_generation"] = epoch
     return preview if not effect_ref else {**preview, "effect_ref": str(effect_ref).strip()}
 
@@ -1263,13 +1262,14 @@ def spend_quota_slot(
     registry_path: Path | None = None,
     goal_ref: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
-    from .control_plane.goals.turn_publication import require_publication_binding
-    from .control_plane.quota import spend_commit
-    from .control_plane.quota.slot_accounting import record_quota_slot_spend_from_preview
+    from .control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
+    from .control_plane.goals import turn_publication
+    from .control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
+    from .control_plane.quota import slot_accounting, spend_commit
     from .control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
     from .rollout_event_log import confirm_rollout_replay
 
-    require_publication_binding(_publication_binding)
+    turn_publication.require_publication_binding(_publication_binding)
     safe_goal_id = _validate_goal_id_path_segment(str(goal_id or ""))
     normalized_effect_ref = str(effect_ref or "").strip()
     raw_runtime_root = status_payload.get("runtime_root")
@@ -1374,6 +1374,9 @@ def spend_quota_slot(
                 reason="quota spend run exists; repair its missing settlement receipt",
             )
     try:
+        admission = None
+        if execute and identity is not None:
+            admission = turn_publication.standalone_spend_admission(registry_path, safe_goal_id, agent_id, goal_ref)
         preview = build_quota_slot_preview(
             status_payload, goal_id=safe_goal_id, slots=slots, agent_id=agent_id,
             workspace_path=workspace_path, available_capabilities=available_capabilities,
@@ -1404,13 +1407,18 @@ def spend_quota_slot(
                 identity=identity, receipt_repair_required=True,
                 reason="writeback receipt sync failed; retry the same Turn settlement",
             )
-    from .control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
-
     try:
-        return record_quota_slot_spend_from_preview(
-            preview, status_payload, goal_id=safe_goal_id, execute=execute,
-            source=source, registry_path=registry_path, goal_ref=goal_ref,
-            settlement_identity=identity,
+        with turn_publication.turn_publication_scope(admission, recovering=False, revalidate_spend=True):
+            return slot_accounting.record_quota_slot_spend_from_preview(
+                preview, status_payload, goal_id=safe_goal_id, execute=execute,
+                source=source, registry_path=registry_path, goal_ref=goal_ref, settlement_identity=identity,
+            )
+    except FirstPartyHostRuntimeRejected as error:
+        if _publication_binding is not None:
+            raise  # The Turn executor owns its original admission failure.
+        return _spend_slot_reply(
+            ok=False, execute=execute, goal_id=safe_goal_id, identity=identity,
+            reason=str(error), error_code=error.code,
         )
     except EffectRuntimeResponseAmbiguous as ambiguous:
         if not execute:

@@ -210,7 +210,10 @@ def test_python_facade_serializes_concurrent_exact_effect_retries(
     }))
     preview = _preview(effect_ref="provider-effect#quota_spend")
     if registered:
+        from loopx.history import goal_registry_digest
+
         preview["expected_agent_generation"] = 1
+        preview["expected_goal_digest"] = goal_registry_digest(json.loads(registry.read_text())["goals"][0])
     with ThreadPoolExecutor(max_workers=2) as pool:
         path = registry if registered else None
         results = list(pool.map(lambda _: _commit(tmp_path, preview, registry_path=path), range(2)))
