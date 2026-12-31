@@ -359,6 +359,11 @@ const SECRET_TEXT_RULES: Array<{ category: RedactionCategory; re: RegExp; replac
   { category: 'absolute_path', re: /(?:\/Users\/[^/\s"'`]+|\/home\/[^/\s"'`]+|[A-Za-z]:\\Users\\[^\\\s"'`]+)(?:[\\/][^\s"'`,;:)]+)*/g, replacement: '[REDACTED_PATH]' },
 ];
 
+// Keep the original UTF-16 window. Never take an extra unit from either neighbor.
+export function evidenceWindow(text: string, start: number, end: number): string {
+  return text.slice(start, end).replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/g, '');
+}
+
 export function redactRetrievalText(
   raw: string,
   maxChars?: number,
@@ -377,7 +382,7 @@ export function redactRetrievalText(
   if (maxChars !== undefined && out.length > maxChars) {
     truncated = true;
     categories.add('oversized_payload');
-    out = out.slice(0, Math.max(0, maxChars - 1)) + '…';
+    out = evidenceWindow(out, 0, Math.max(0, maxChars - 1)) + '…';
   }
   return { text: out, truncated, redactions: [...categories] };
 }
@@ -1100,7 +1105,7 @@ function flushPendingToolIntoAccumulator(acc: FoldedTurnAccumulator, state: Pend
     );
     const preview = assertion ?? state.headLines[0]!;
     if (preview.length > 180) acc.diagnosticClipped = true;
-    acc.errorSigs.push(preview.slice(0, 180));
+    acc.errorSigs.push(evidenceWindow(preview, 0, 180));
   }
 }
 
@@ -1480,8 +1485,9 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     }
     const missingObservations = !cols.some((c) => c.name === 'observations');
     const migration = 'migration.workerSessionDiagnosticClipping';
-    if (missingObservations || !this.store.hubSetting(migration, false)) {
-      // Both closed turns and open accumulators can predate the clipping bit.
+    if (missingObservations || this.store.hubSetting<number | boolean>(migration, false) !== 2) {
+      // Legacy rows lack the clipping bit. The first migration (true) can
+      // still have a split surrogate in a diagnostic, breaking prefix matching.
       // An exact-length preview is indistinguishable from a clipped one. Replay
       // from source events through the normal bounded sync on subsequent reads.
       this.store.transaction(() => {
@@ -1490,7 +1496,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
         if (missingObservations) {
           db.exec(`ALTER TABLE worker_session_retrieval_turns ADD COLUMN observations TEXT NOT NULL DEFAULT '{}'`);
         }
-        this.store.saveHubSetting(migration, true);
+        this.store.saveHubSetting(migration, 2);
       });
     }
     const wmCols = db.prepare('PRAGMA table_info(worker_session_retrieval_watermarks)').all() as Array<{ name: string }>;

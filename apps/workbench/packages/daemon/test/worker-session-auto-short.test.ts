@@ -302,3 +302,68 @@ test('performs a single read_slice when mock lacks next_offset or initial slice 
     assert.equal(nonAnchor.text.length, 120);
   }
 });
+
+for (const kind of ['tool', 'answer'] as const) {
+  const offsets = kind === 'tool' ? [158, 159, 160, 178, 179, 180, 318, 319, 320] : [99, 394, 418, 611];
+  for (const offset of offsets) {
+    test(`auto_short preserves UTF-16 boundaries for ${kind} at ${offset} on cold and warm reads`, () => {
+      withSqliteProvider(({ store, appendTurn, runAutoShort }) => {
+        const threadId = 'parent';
+        const text = 'checksum '.padEnd(offset, 'x') + '𠀀恢复';
+        appendTurn(threadId, 'prior', {
+          ask: 'Audit',
+          ...(kind === 'tool' ? { tools: [{ name: 'shell', output: text }] } : { answer: text + 'z'.repeat(750) }),
+        });
+        const maxSeq = store.history.latest(threadId);
+        appendTurn(threadId, 'later', { ask: 'checksum', answer: 'future' });
+        const read = () => {
+          const calls: Array<Record<string, unknown>> = [];
+          const payload = runAutoShort({ threadId, maxSeq, question: 'checksum', calls });
+          assert.equal(payload.session_ref, opaqueSessionRef(threadId));
+          assert.deepEqual(payload.items.map(item => item.event_ref), ['prior:turn']);
+          const excerpt = payload.items[0]!.text;
+          assert.doesNotMatch(excerpt, /[\uD800-\uDFFF\uFFFD]|future/u);
+          assert.match(excerpt, /checksum/);
+          assert.ok(excerpt.length <= 320);
+          if (kind === 'tool') {
+            const length = offset < 178 ? 160 : 320;
+            const expected = text.slice(0, length).replace(/[\uD800-\uDBFF]$/, '');
+            assert.equal(excerpt, expected);
+            assert.equal(calls.length, offset < 178 ? 1 : 2);
+          } else {
+            assert.equal(calls.length, 3);
+            assert.ok(excerpt.length >= 318);
+          }
+          return payload;
+        };
+        assert.deepEqual(read(), read());
+      });
+    });
+  }
+}
+
+test('replays a pre-upgrade SQLite diagnostic with a broken prefix once', () => {
+  withSqliteProvider(({ store, appendTurn, runAutoShort }) => {
+    const threadId = 'legacy';
+    const prefix = 'checksum '.padEnd(179, 'x');
+    appendTurn(threadId, 'old', { ask: 'Audit', tools: [{ name: 'shell', output: prefix + '𠀀恢复' }] });
+    const target = {
+      threadId, sessionRef: opaqueSessionRef(threadId), role: 'self', targetName: threadId,
+      targetAgentId: threadId, hostObservedState: 'idle', requestIds: [], todoIds: [],
+    };
+    const reopen = () => new WorkbenchSessionRetrievalProvider(store).timeline([target], { limit: 1 });
+    reopen();
+    store.saveHubSetting('migration.workerSessionDiagnosticClipping', true);
+    store.db.prepare('UPDATE worker_session_retrieval_turns SET error_signature = ?').run(prefix + '\uFFFD');
+    const verify = () => {
+      const calls: Array<Record<string, unknown>> = [];
+      const payload = runAutoShort({ threadId, question: 'checksum', calls });
+      assert.deepEqual(payload.items, [{ event_ref: 'old:turn', text: prefix + '𠀀恢复' }]);
+      assert.deepEqual(calls.map(c => c.operation), ['timeline', 'read_slice']);
+    };
+    verify();
+    const before = store.db.prepare('SELECT total_changes()').get();
+    assert.equal(reopen().items[0]?.compact_summary, prefix);
+    assert.deepEqual(store.db.prepare('SELECT total_changes()').get(), before);
+  });
+});
