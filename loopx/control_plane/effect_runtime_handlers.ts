@@ -578,6 +578,7 @@ export function createEffectRuntimeHandlers(
     ["capabilities.pr_review.premerge", lazyHandler(() => import("./capabilities/pr_review_readiness.ts"), ({qualifyPremerge}) => qualifyPremerge)],
     ["capabilities.change_quality.validation_gate", lazyHandler(() => import("./capabilities/change_quality_validation.ts"), ({qualifyChangeQualityValidation}) => qualifyChangeQualityValidation)],
     ["capabilities.pr_review.approval_closeout.plan", lazyHandler(() => import("./capabilities/pr_review_approval_closeout.ts"), ({planPrReviewApprovalCloseout}) => planPrReviewApprovalCloseout)],
+    ["capabilities.pr_review.author_comment_dispositions", lazyHandler(() => import("./capabilities/pr_review_approval_closeout.ts"), ({projectDeclaredAuthorReviewDispositions}) => projectDeclaredAuthorReviewDispositions)],
     ["capabilities.pr_review.conclusion.select", lazyHandler(() => import("./capabilities/pr_review_approval_closeout.ts"), ({selectPrReviewConclusion}) => selectPrReviewConclusion)],
     ["capabilities.pr_review.risk_lane.classify", lazyHandler(() => import("./capabilities/pr_review_approval_closeout.ts"), ({classifyPrReviewRiskLane}) => classifyPrReviewRiskLane)],
     ["capabilities.pr_review.readiness", lazyHandler(() => import("./capabilities/pr_review_readiness.ts"), ({qualifyMergeReadiness}) => qualifyMergeReadiness)],
