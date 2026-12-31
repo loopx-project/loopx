@@ -7,7 +7,7 @@ objects; transaction and admission authority stays with its typed owners.
 
 from __future__ import annotations
 
-from typing import Any, Literal, cast
+from typing import Any, Literal, NamedTuple, cast
 
 import json
 import math
@@ -761,6 +761,13 @@ def quota_slot_observation(
     return None, QUOTA_EVENT_UNREADABLE_EVENT_INVALID
 
 
+class _ArtifactKey(NamedTuple):
+    path: str
+    instant: datetime
+    kind: str
+    committed_spend: bool
+
+
 def quota_artifact_debit_key(
     run: Mapping[str, Any],
     *,
@@ -769,12 +776,12 @@ def quota_artifact_debit_key(
     runs_dir: Path | None,
     goal_id: str,
     runs_real: Any = _RUNS_REAL_UNSET,
-) -> tuple[str, datetime, str] | None:
+) -> _ArtifactKey | None:
     """Identify one external quota artifact at one instant.
 
     Inline events without a json_path stay distinct even when they share a
-    timestamp. Two index rows that resolve to the same artifact and instant
-    name one debit.
+    timestamp. Legacy aliases share a debit, but each indexed transaction
+    claim must remain charged until the duplicate is reconciled.
     """
 
     raw_json_path = str(run.get("json_path") or "").strip()
@@ -788,14 +795,15 @@ def quota_artifact_debit_key(
     )
     if not artifact_path:
         return None
-    return (artifact_path, generated_at, kind)
+    committed = kind == "spent" and _COMMIT_METADATA_FIELDS[QUOTA_SLOT_SPENT_CLASSIFICATION] in run
+    return _ArtifactKey(artifact_path, generated_at, kind, committed)
 
 
 class QuotaSlotWindow:
     """Collect one Goal's debits and resolve voids only after seeing the whole window."""
 
     def __init__(self) -> None:
-        self._seen: dict[tuple[str, datetime, str], int] = {}
+        self._seen: dict[_ArtifactKey, int] = {}
         self._aliases: dict[str, str | None] = {}
         self._instants: dict[str, datetime | None] = {}
         self._rows: list[tuple[str, str, int]] = []
@@ -804,16 +812,18 @@ class QuotaSlotWindow:
         self,
         contribution: tuple[str, str, int],
         generated_at: datetime,
-        debit_key: tuple[str, datetime, str] | None,
+        debit_key: _ArtifactKey | None,
     ) -> Literal["new", "duplicate", "conflict"]:
         kind, run_key, slots = contribution
         bucket = run_key
-        duplicate = debit_key is not None and debit_key in self._seen
+        duplicate = False
         if debit_key is not None:
-            if self._seen.setdefault(debit_key, slots) != slots:
-                return "conflict"
+            if not debit_key.committed_spend:
+                duplicate = debit_key in self._seen
+                if self._seen.setdefault(debit_key, slots) != slots:
+                    return "conflict"
             if kind == "spent":
-                bucket = debit_key[0]
+                bucket = debit_key.path
                 # A duplicate still contributes a possible spelling for a void.
                 if run_key != bucket and self._aliases.setdefault(run_key, bucket) != bucket:
                     self._aliases[run_key] = None

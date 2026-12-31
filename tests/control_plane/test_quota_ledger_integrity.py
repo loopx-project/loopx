@@ -1033,6 +1033,28 @@ def test_equivalent_index_rows_for_one_artifact_count_the_debit_once(
     assert status["state"] == "eligible"
 
 
+@pytest.mark.parametrize("bound", [(True, True), (True, False), (False, True)])
+def test_transaction_claims_are_not_legacy_timestamp_aliases(tmp_path: Path, bound: tuple[bool, bool]) -> None:
+    from loopx.control_plane.runtime.time import parse_timestamp
+
+    artifact = tmp_path / "goals" / GOAL_ID / "runs" / "spend.json"
+    stamps = ("2026-03-01T11:50:00Z", "2026-03-01T11:50:00+00:00")
+    _write_spend_record(artifact, generated_at=stamps[0])
+    commit = {"quota_spend_commit": {"effect_id": "debit-1"}}
+    record = json.loads(artifact.read_text(encoding="utf-8"))
+    artifact.write_text(json.dumps({**record, **commit}), encoding="utf-8")
+    rows = [
+        {"goal_id": GOAL_ID, "classification": "quota_slot_spent", "json_path": str(artifact),
+         "generated_at": stamp, **(commit if claimed else {})}
+        for stamp, claimed in zip(stamps, bound)
+    ]
+    ledger = goal_quota_with_spend_ledger(_goal(), rows, runs_dir=artifact.parent, now=NOW)
+    assert ledger["spent_slots"] == ledger["spend_event_count"] == 2
+    summary = build_usage_summary({"runs": rows}, parse_timestamp=parse_timestamp, runtime_root=tmp_path, now=NOW)
+    for window in ("24h", "7d"):
+        assert summary["totals"][f"quota_spend_slots_{window}"] == 2
+
+
 def test_independent_artifacts_at_one_instant_still_count_separately(
     tmp_path: Path,
 ) -> None:
