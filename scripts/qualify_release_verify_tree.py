@@ -55,8 +55,8 @@ def release_toolchain(tool_path: str, files: list[Path]) -> str:
     })
 
 
-def _inputs(core: Path, packs: Path, source: dict[str, Any], pin: str) -> str | None:
-    """Fingerprint the private invocation locally. Never emit paths or dependency inventories."""
+def _inputs(core: Path, packs: Path, pin: str) -> dict[str, Any] | None:
+    """Observe shared invocation inputs locally. Never emit paths or dependency inventories."""
     # The pack can prefer the candidate's venv over the coordinator. Two venvs
     # may symlink the same binary while loading different distributions.
     venv = core / ".venv"
@@ -67,10 +67,10 @@ def _inputs(core: Path, packs: Path, source: dict[str, Any], pin: str) -> str | 
     files = [Path(__file__), Path(__file__).with_name("qualify_release_commit.py")]
     if cache := env.get("TIKTOKEN_CACHE_DIR"):
         files.extend(sorted(f for f in Path(cache).iterdir() if f.is_file()))
-    return release_payload_digest({
-        "source": source, "pin": pin, "core": str(core), "packs": str(packs), "env": env,
+    return {
+        "pin": pin, "core": str(core), "packs": str(packs), "env": env,
         "toolchain": release_toolchain(os.environ.get("PATH", os.defpath), files),
-    })
+    }
 
 
 def _resume(path: Path, key: str, pack: str, commit: str, pin: str) -> dict[str, Any] | None:
@@ -162,16 +162,19 @@ def run_release_verify_tree(
             diagnostics.mkdir(mode=0o700)
         except OSError:
             raise ValueError("VerifyTree diagnostics require a new private directory") from None
-    context = _inputs(core, packs, source, pinned) if resume else None
+    # Compare both commits against one observation. A second toolchain scan
+    # for the ancestor could match a transient environment instead.
+    inputs = _inputs(core, packs, pinned) if resume else None
+    context = release_payload_digest({**inputs, "source": source}) if inputs is not None else None
     pack_ids = required_release_verify_tree_packs()
 
     def verify_inputs() -> None:
         if clean_release_revision(packs) != pinned or collect_release_source_identity(core) != source:
             raise ValueError("VerifyTree source changed during release qualification")
-        if context and _inputs(core, packs, source, pinned) != context:
+        if inputs is not None and _inputs(core, packs, pinned) != inputs:
             raise ValueError("VerifyTree inputs changed during release qualification")
 
-    if context and isinstance(previous, dict) and previous.get("source") != source:
+    if inputs is not None and isinstance(previous, dict) and previous.get("source") != source:
         # The same reducer verifies ancestry, schema, original commit and all
         # attestations. Never mix individual pack results from different commits.
         try:
@@ -183,8 +186,8 @@ def run_release_verify_tree(
             check = {}
         if check.get("reused_qualification_ids") == ["verify_tree"]:
             origin = previous["source"]
-            prior_key = _inputs(core, packs, origin, pinned)
-            if prior_key and previous["summary"] == {"pinned_tree_sha": pinned, "packs": [
+            prior_key = release_payload_digest({**inputs, "source": origin})
+            if previous["summary"] == {"pinned_tree_sha": pinned, "packs": [
                 _resume(output_dir / f"verify-tree-{pack}.checkpoint.json", prior_key,
                         pack, origin["git_commit"], pinned) for pack in pack_ids
             ]}:

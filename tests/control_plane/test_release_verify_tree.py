@@ -227,33 +227,6 @@ if fault == "move":
     assert checkpoint(0).read_bytes() == previous
     run(pin, True, resume=True, expected=[])
 
-    # Drift during checkpoint reads must stop both a full resume and a
-    # partial resume before a fresh runner can see the changed inputs.
-    from scripts import qualify_release_verify_tree as vt
-
-    read = vt.read_release_json
-    last = checkpoint(2).read_bytes()
-    for complete in (True, False):
-        if not complete:
-            checkpoint(2).unlink()
-
-        def change_cache(path: Path) -> Any:
-            value = read(path)
-            if path == checkpoint(2 if complete else 1):
-                data.write_bytes(b"other")
-            return value
-
-        with monkeypatch.context() as patch:
-            patch.setattr(vt, "read_release_json", change_cache)
-            with pytest.raises(ValueError, match="inputs changed"):
-                vt.run_release_verify_tree(
-                    core=core, source=collect_release_source_identity(core), pack_repo=pack,
-                    expected_revision=pin, output_dir=output, resume=True,
-                )
-        assert not invocations.exists()
-        data.write_bytes(b"first")
-    checkpoint(2).write_bytes(last)
-
     # A tooling venv must not certify dependencies of a different candidate venv.
     (core / ".git/info/exclude").write_text("/.venv/\n", encoding="utf-8")
     other = core / ".venv/bin/python"
@@ -285,9 +258,74 @@ if fault == "move":
     checkpoint(2).write_text("{", encoding="utf-8")
     run(pin, True, resume=True, expected=packs[::2])
     retained = (output / "receipt-verify-tree.json").read_bytes()
+
+    # Keep the injected faults and their checkpoints in one interpreter.
+    # pytest's import paths can expose a different distribution inventory than the CLI.
+    from loopx.control_plane.testing.release_metadata import read_release_json
+    from scripts import qualify_release_verify_tree as vt
+
+    scratch = tmp_path / "replay"
+    scratch.mkdir()
+
+    def replay(prior: object = None) -> dict[str, Any] | None:
+        return vt.run_release_verify_tree(
+            core=core, source=collect_release_source_identity(core), pack_repo=pack,
+            expected_revision=pin, output_dir=scratch, resume=True, previous=prior,
+        )[1]
+
+    def saved(index: int) -> Path:
+        return scratch / checkpoint(index).name
+
+    invocations.unlink()
+    assert replay() is None
+    assert invocations.read_text().splitlines() == packs
+    invocations.unlink()
+    last = saved(2).read_bytes()
+    for complete in (True, False):
+        if not complete:
+            saved(2).unlink()
+
+        def change_cache(path: Path) -> Any:
+            value = read_release_json(path)
+            if path == saved(2 if complete else 1):
+                data.write_bytes(b"first")
+            return value
+
+        with monkeypatch.context() as patch:
+            patch.setattr(vt, "read_release_json", change_cache)
+            with pytest.raises(ValueError, match="inputs changed"):
+                replay()
+        assert not invocations.exists()
+        data.write_bytes(b"other")
+    saved(2).write_bytes(last)
+
     case.write_text("def test_example(): assert True")
     seal(core)
     run(pin, True, expected=[], retained=retained)
+    prior = json.loads(retained)
+    assert replay(prior) == prior
+    assert not invocations.exists()
+
+    # Only the interval between ancestry validation and checkpoint reads
+    # sees the old vocabulary. It must not qualify the new invocation.
+    data.write_bytes(b"first")
+
+    def restore_old_cache(*args: Any, **kwargs: Any) -> Any:
+        result = build_exact_release_commit_qualification(*args, **kwargs)
+        data.write_bytes(b"other")
+        return result
+
+    def restore_current_cache(path: Path) -> Any:
+        data.write_bytes(b"first")
+        return read_release_json(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(vt, "build_exact_release_commit_qualification", restore_old_cache)
+        patch.setattr(vt, "read_release_json", restore_current_cache)
+        assert replay(prior) is None
+    assert invocations.read_text().splitlines() == packs
+    data.write_bytes(b"other")
+
     # A missing checkpoint cannot be replaced by a pack from another commit.
     checkpoint(1).unlink()
     run(pin, True)
