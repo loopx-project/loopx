@@ -358,17 +358,46 @@ async function measureAxis(count: number): Promise<CapacityAxis> {
       for (let i = 1; i <= lockSamples; i++) {
         const child = spawn(process.execPath, ["--no-warnings", "--experimental-sqlite", "-e", probe,
           store.path, String(heldMs)], {stdio: ["ignore", "pipe", "inherit"]});
+        // Register exit tracking before awaiting commitProbe: the probe closes
+        // SQLite right before process.exit(0), so it often exits before
+        // commitProbe resolves and a late once("exit") leaves a top-level await
+        // permanently unsettled (Node exit code 13).
+        const exited = new Promise<void>((resolveExit, rejectExit) => {
+          child.once("exit", () => resolveExit());
+          child.once("error", rejectExit);
+        });
         const {stdout} = child;
         assert(stdout, "lock probe stdout must be piped");
         const ready = new Promise<void>((resolveReady, rejectReady) => {
-          const guard = setTimeout(() => rejectReady(new Error("lock probe did not hold the write lock in time")), 10000);
-          stdout.once("data", () => { clearTimeout(guard); resolveReady(); });
-          child.once("exit", () => { clearTimeout(guard);
-            rejectReady(new Error("lock probe process exited before holding the write lock")); });
+          const cleanup = () => {
+            clearTimeout(guard);
+            stdout.off("data", onData);
+            child.off("exit", onExit);
+            child.off("error", onError);
+          };
+          const onData = () => { cleanup(); resolveReady(); };
+          const onExit = () => {
+            cleanup();
+            rejectReady(new Error("lock probe process exited before holding the write lock"));
+          };
+          const onError = (error: Error) => { cleanup(); rejectReady(error); };
+          const guard = setTimeout(() => {
+            cleanup();
+            rejectReady(new Error("lock probe did not hold the write lock in time"));
+          }, 10000);
+          stdout.once("data", onData);
+          child.once("exit", onExit);
+          child.once("error", onError);
         });
-        await ready;
-        waits.push(await commitProbe(`lock-probe-${count}-${i}`));
-        await new Promise<void>(resolveExit => child.once("exit", () => resolveExit()));
+        try {
+          await ready;
+          waits.push(await commitProbe(`lock-probe-${count}-${i}`));
+          await exited;
+        } catch (error) {
+          if (child.exitCode === null && child.signalCode === null) child.kill();
+          await exited.catch(() => undefined);
+          throw error;
+        }
       }
       assert(axis.warm?.commit, "lock wait needs the uncontended commit baseline");
       axis.lock_wait = {status: "measured", samples: lockSamples, held_write_lock_ms: heldMs,
