@@ -23,6 +23,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from datetime import datetime, timezone
+from functools import cache
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -142,33 +143,6 @@ def _load_pytest_norecursedirs(repo_root: Path) -> tuple[str, ...]:
     return tuple(patterns)
 
 
-def _normalize_rel_path(raw: str) -> str:
-    normalized = raw.replace("\\", "/")
-    while normalized.startswith("./"):
-        normalized = normalized[2:]
-    return normalized.lstrip("/")
-
-
-def _is_excluded_by_norecursedirs(rel_path: str, patterns: Sequence[str]) -> bool:
-    normalized = _normalize_rel_path(rel_path).strip("/")
-    if not normalized or not patterns:
-        return False
-    parts = Path(normalized).parent.parts
-    if not parts:
-        return False
-    dir_path = "/".join(parts)
-    for raw_pattern in patterns:
-        pattern = raw_pattern.replace("\\", "/").strip("/")
-        if not pattern:
-            continue
-        if "/" in pattern:
-            if dir_path == pattern or dir_path.startswith(f"{pattern}/"):
-                return True
-        elif any(fnmatch.fnmatchcase(part, pattern) for part in parts):
-            return True
-    return False
-
-
 def select_preflight_tests(
     changed_paths: Sequence[str],
     *,
@@ -179,20 +153,34 @@ def select_preflight_tests(
     selected: list[str] = []
     seen: set[str] = set()
 
-    def add(rel_path: str) -> None:
-        normalized = _normalize_rel_path(rel_path)
-        if normalized in seen or _is_excluded_by_norecursedirs(normalized, norecursedirs):
+    @cache
+    def excluded(directory: str) -> bool:
+        # One checkout and one set of patterns per preflight.
+        parts = directory.split("/") if directory else ()
+        for pattern in norecursedirs:
+            if "/" in pattern:
+                if directory == pattern or directory.startswith(pattern + "/"):
+                    return True
+            elif any(fnmatch.fnmatchcase(part, pattern) for part in parts):
+                return True
+        return False
+
+    def add(rel: str) -> None:
+        if rel in seen or excluded(rel.rpartition("/")[0]):
             return
-        if (repo_root / normalized).is_file():
-            seen.add(normalized)
-            selected.append(normalized)
+        seen.add(rel)
+        if (repo_root / rel).is_file():
+            selected.append(rel)
 
     for raw in changed_paths:
-        rel = _normalize_rel_path(raw)
+        # Git uses / on every platform. A backslash on POSIX is part of the name.
+        rel = raw.replace(os.sep, "/").lstrip("/")
+        while rel.startswith("./"):
+            rel = rel[2:]
         if not rel:
             continue
         if _is_direct_test_path(rel):
-            if _is_excluded_by_norecursedirs(rel, norecursedirs):
+            if excluded(rel.rpartition("/")[0]):
                 continue
             add(rel)
         if any(rel.startswith(prefix) for prefix in _PUBLIC_SAFETY_SURFACE_PREFIXES):
@@ -246,12 +234,15 @@ def select_preflight_tests(
 
 def git_changed_paths_since(repo_root: Path, git_ref: str) -> list[str]:
     completed = subprocess.run(
-        ["git", "-C", str(repo_root), "diff", "--name-only", f"{git_ref}..HEAD"],
+        ["git", "-C", str(repo_root), "diff", "--name-only", "-z", f"{git_ref}..HEAD", "--"],
         check=True,
         capture_output=True,
-        text=True,
     )
-    return [line.strip() for line in completed.stdout.splitlines() if line.strip()]
+    # Preserve each Git pathname even when it contains a Unicode line break.
+    try:
+        return [path.decode("utf-8") for path in completed.stdout.split(b"\0") if path]
+    except UnicodeDecodeError:
+        raise RuntimeError("Release preflight requires UTF-8 Git pathnames") from None
 
 
 def _load_runtime_stopper(repo_root: Path) -> Any:
