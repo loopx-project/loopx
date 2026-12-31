@@ -9,6 +9,7 @@ import runpy
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -690,7 +691,9 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(
         "junit_sha256": hashlib.sha256(xml_path.read_bytes()).hexdigest(),
     }
 
-    def with_partition(row, indices, collection="a" * 64, **changes):
+    def with_partition(
+        row: dict[str, object], indices: Iterable[int], collection: str = "a" * 64, **changes: object,
+    ) -> dict[str, object]:
         passed, skipped = (8, 2) if row["group"] == 1 else (4, 1)
         cases = [("sample", "a", False)] * passed + [("sample", "b", True)] * skipped
         part = {
@@ -768,6 +771,28 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(
     counts, ok = runner._reduce_shards(tmp_path, [first, other])
     assert ok
     assert counts == {"passed_count": 12, "failed_count": 0, "skipped_count": 3}
+    # A nested failure must survive removal of the optional testsuites wrapper.
+    # Keep the parent's totals and partition intact and bind the digests to the changed XML.
+    parent = ET.parse(xml_two).getroot()
+    child = ET.SubElement(parent, "testsuite", tests="1", failures="1", errors="0", skipped="0")
+    ET.SubElement(ET.SubElement(child, "testcase", name="nested"), "failure")
+    wrapper = ET.Element("testsuites")
+    wrapper.append(parent)
+    for root in (wrapper, parent):
+        ET.ElementTree(root).write(xml_two)
+        changed = {**second, "junit_sha256": hashlib.sha256(xml_two.read_bytes()).hexdigest()}
+        summary_path.write_text(json.dumps(with_partition(changed, range(10, 15))))
+        assert runner._reusable_shard(
+            summary_path, xml_two, expected_source=expected, group=2, groups=12,
+            selection_fingerprint=selection_fp,
+        ) is None
+        report = runner._junit_report(xml_two)
+        assert report and report.counts == {"passed_count": 4, "failed_count": 1, "skipped_count": 1}
+
+    del child.attrib["failures"]
+    ET.ElementTree(parent).write(xml_two)
+    assert runner._junit_report(xml_two) is None
+
     xml_two.write_bytes(xml_path.read_bytes())
     assert not runner._reduce_shards(tmp_path, [first, other])[1]
     xml_two.unlink()
