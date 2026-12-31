@@ -608,3 +608,50 @@ def test_lock_before_first_host_attempt_needs_matching_fresh_nomination(steward,
     assert done["status"] == "committed" and done["quota_slot_spend_count"] == 1
     assert _start_count(capture) == before + 1 and journal.read_bytes() == saved
     assert store.load_turn(sid, prior["turn_id"])["response"]["native_loopx"] == result
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("failure", ["store", "lease", "change", "persistent"])
+def test_managed_answer_rechecks_authority_before_discarding_it(steward, tmp_path, monkeypatch, provider, failure):
+    from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+    from loopx.control_plane.work_items import task_lease_acquire_adapter as tasks
+    from loopx.control_plane.effect_runtime import EffectRuntimeLockTimeout
+    from loopx.file_lock import LockAcquireTimeoutError
+
+    service, sid, owner, _, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
+    _, runtime, *_ = steward
+    actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+    admit = ManagedSessionTurn.admit
+    inspect = tasks.inspect_native_task_lease
+    returning = []
+    leases = []
+
+    def admission(self, request, **kwargs):
+        if kwargs.get("returning"):
+            returning.append(kwargs["turn"]["turn_id"])
+            if len(returning) == 1 and failure == "store":
+                raise EffectRuntimeLockTimeout("busy", diagnostic_code="mutation_lock_timeout")
+        return admit(self, request, **kwargs)
+
+    def lookup(*args, **kwargs):
+        result = inspect(*args, **kwargs)
+        if returning and len(leases) < 2:
+            leases.append(result["lease"]["version"])
+            if failure == "persistent" or (len(leases) == 1 and failure != "store"):
+                raise LockAcquireTimeoutError(incident={"operator_action": {}}, incident_recorded=False, incident_channel="test")
+            if failure == "change":
+                return {**result, "lease": {**result["lease"], "version": leases[-1] + 1}}
+        return result
+
+    before = _start_count(capture)
+    with monkeypatch.context() as fault:
+        fault.setattr(ManagedSessionTurn, "admit", admission)
+        fault.setattr(tasks, "inspect_native_task_lease", lookup)
+        turn = finish(runtime, continuation.advance_idle_session(service, actor))
+    result = turn["response"]["native_loopx"]
+    assert returning[:2] == [turn["turn_id"]] * 2 and _start_count(capture) == before + 1
+    if failure in ("change", "persistent"):
+        assert len(returning) == 2 and not result["ok"]
+        assert not result["effects"]["state_written"] and not result["effects"]["quota_spent"]
+    else:
+        assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1

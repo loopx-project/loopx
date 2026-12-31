@@ -10,7 +10,7 @@ import sys
 import time
 from typing import Any, Protocol, cast
 
-from ...control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
+from ...control_plane.effect_runtime import EffectRuntimeLockTimeout, EffectRuntimeResponseAmbiguous
 from ...control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
 from ...control_plane.quota.effective_action import EffectiveAction
 from ...control_plane.turn_driver.decision_capture import (
@@ -448,27 +448,26 @@ def execute_steward_turn(
         if getattr(adapter, "upstream_thread_id", None) != original_thread:
             raise ValueError("the original steward native thread changed")
 
-    def current(
-        observed: dict[str, object] | None = None,
-        *,
-        after_reply: bool = False,
-    ) -> None:
-        try:
+    def current(observed: dict[str, object] | None = None, *, after_reply: bool = False) -> None:
+        def check() -> None:
             current_session(observed, returning=after_reply)
-        except EffectRuntimeResponseAmbiguous:
+            if report_lease:
+                report_lease_proof()
+            if managed_lease and managed_lease_request is not None:
+                host._task_lease_proof(
+                    managed_lease_request,
+                    managed_lease,
+                    allow_settled_self_release=after_reply and not report_work,
+                )
+
+        try:
+            check()
+        except (EffectRuntimeResponseAmbiguous, EffectRuntimeLockTimeout, LockAcquireTimeoutError):
             if not (managed_native and after_reply):
                 raise
-            # The answer is still in hand. Re-read the entire read-only admission
-            # once, never the host invocation, lease mutation or settlement.
-            current_session(observed, returning=True)
-        if report_lease:
-            report_lease_proof()
-        if managed_lease and managed_lease_request is not None:
-            host._task_lease_proof(
-                managed_lease_request,
-                managed_lease,
-                allow_settled_self_release=after_reply and not report_work,
-            )
+            # The answer is in hand. Repeat the full read-only check once, so a
+            # contended lease read cannot reuse stale session or thread evidence.
+            check()
 
     def observation_policy() -> dict[str, object]:
         return (
