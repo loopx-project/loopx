@@ -527,7 +527,7 @@ def source_https(monkeypatch):
 
 
 @pytest.mark.parametrize("fault", ["foreign_source", "none", "corrupt_readback"])
-def test_private_completed_answer_returns_image_bytes_instead_of_a_remote_placeholder(fast_ordinary, source_https, monkeypatch, fault):
+def test_private_completed_answer_returns_image_bytes_instead_of_a_remote_placeholder(fast_ordinary, source_https, fault):
     from test_chat_image_attachments import PNG_BYTES
     from test_lark_app_image_projection import ImageIO
 
@@ -538,112 +538,20 @@ def test_private_completed_answer_returns_image_bytes_instead_of_a_remote_placeh
     script = fake.read_text()
     default = '"message": "Runtime response.",'
     assert default in script
-    fake.write_text(script.replace(default,
-        f'"message": {authored!r} if turn_count == 1 else "Next original reply.",', 1))
+    fake.write_text(script.replace(default, f'"message": {authored!r},', 1))
     article_url = "https://source.example/article"
-    stopped = fault in ("stopped", "stopped_after_fetch", "stopped_on_upload_source_read", "stopped_before_upload_intent")
-    closed = fault in ("closed_on_upload_preview", "closed_on_upload_source_read", "closed_on_source_controls_read",
-                       "closed_before_upload_intent")
-    redirect_targets = {
-        "listed_redirect": "/canonical.png",
-        "same_host_redirect": "/unlisted.png",
-        "foreign_redirect": "https://unrelated.example/foreign.png",
-        "foreign_round_trip": "https://unrelated.example/foreign.png",
-        "query_redirect": "/chart.png?private=fixture",
-    }
 
     def respond(target):
-        if target == article_url and fault == "article_redirect":
-            return "/other-article", None, b""
-        if target in (article_url, "https://source.example/other-article"):
-            basename = "different-chart.png" if fault == "unlisted_image" else "chart.png"
-            listings = f'<img src="/{basename}">'
-            if fault == "listed_redirect":
-                listings += '<img src="/canonical.png">'
-            return None, "text/html", listings.encode()
-        if target == url and fault in redirect_targets:
-            return redirect_targets[fault], None, b""
-        if target == "https://unrelated.example/foreign.png" and fault == "foreign_round_trip":
-            return "https://source.example/unlisted.png", None, b""
-        if target == url and fault == "stopped_after_fetch":
-            transport.admit("notes-app", provider.event("notes-app", "stop-during-image-fetch", "/stop"))
+        if target == article_url:
+            return None, "text/html", b'<img src="/chart.png">'
+        assert target == url
         return None, "image/png", PNG_BYTES
 
     fetched, resolutions = source_https(respond)
-    images_delivered = fault in ("none", "listed_redirect")
+    images_delivered = fault == "none"
     io = ImageIO(provider)
-    io.corrupt_download = fault in ("corrupt_readback", "legacy_cached_readback")
-    upload_previewed = False
-    control_committed = False
-    source_edited_after_intent = False
-    if fault == "edited_after_upload_intent":
-        from loopx.extensions.lark import return_files
-
-        write_receipt = return_files._write
-
-        def edit_after_upload_intent(path, value):
-            nonlocal source_edited_after_intent
-            write_receipt(path, value)
-            if value.get("upload_started") and not source_edited_after_intent:
-                assert json.loads(path.read_text())["upload_started"] is True
-                provider.messages[source["message_id"]]["content"] = "The source changed after upload intent."
-                source_edited_after_intent = True
-
-        monkeypatch.setattr(return_files, "_write", edit_after_upload_intent)
-
-    if fault in ("stopped_before_upload_intent", "closed_before_upload_intent"):
-        from loopx.extensions.lark import return_files
-        write_receipt = return_files._write
-
-        def control_before_upload_intent(path, value):
-            nonlocal control_committed
-            if value.get("upload_started") and not control_committed:
-                control_committed = True
-                if stopped:
-                    transport.admit("notes-app", provider.event("notes-app", "stop-before-resource-intent", "/stop"))
-                    assert any(row.get("command") == "stop" for row in transport.core.source_controls())
-                else:
-                    assert runtime.close_session(sid)
-                    assert store.load_session(sid)["status"] == "closed"
-            return write_receipt(path, value)
-
-        monkeypatch.setattr(return_files, "_write", control_before_upload_intent)
-
-    if fault == "closed_on_source_controls_read":
-        read_controls = transport.core.source_controls
-
-        def close_during_control_read():
-            nonlocal control_committed
-            if upload_previewed and not control_committed:
-                control_committed = True
-                assert runtime.close_session(sid)
-                assert store.load_session(sid)["status"] == "closed"
-            return read_controls()
-
-        monkeypatch.setattr(transport.core, "source_controls", close_during_control_read)
-
-    def media(args, cwd=None, timeout=None):
-        nonlocal upload_previewed, control_committed
-        if "images" in args and "create" in args and "--dry-run" in args:
-            upload_previewed = True
-            if fault == "closed_on_upload_preview":
-                runtime.close_session(sid)
-        if (fault in ("stopped_on_upload_source_read", "closed_on_upload_source_read")
-                and upload_previewed and not control_committed and (
-                    ("+messages-mget" in args and source["message_id"] in args) or
-                    f"/open-apis/im/v1/messages/{source['message_id']}" in args)):
-            control_committed = True
-            if stopped:
-                transport.admit("notes-app", provider.event("notes-app", "stop-during-source-read", "/stop"))
-                assert any(control.get("command") == "stop" for control in transport.core.source_controls())
-            else:
-                runtime.close_session(sid)
-                assert store.load_session(sid)["status"] == "closed"
-        if fault == "upload_denied" and "images" in args and "create" in args and "--dry-run" not in args:
-            return {"returncode": 3, "stderr": '{"ok":false,"error":{"code":99991672}}'}
-        return io(args, cwd, timeout)
-
-    transport.runner = media
+    io.corrupt_download = fault == "corrupt_readback"
+    transport.runner = io
     with closing(runtime):
         source = provider.event("notes-app", "answer-with-original-image", "Read https://source.example/article")
         transport.admit("notes-app", source)
@@ -651,8 +559,6 @@ def test_private_completed_answer_returns_image_bytes_instead_of_a_remote_placeh
         sid, tid, ref = (original[key] for key in ("session_id", "turn_id", "request_ref"))
         completed = runtime.wait_for_turn(session_id=sid, turn_id=tid, timeout_sec=10)
         assert completed["status"] == "completed"
-        if fault == "changed_request":
-            provider.messages[source["message_id"]]["content"] = "Source URL removed."
         path = transport.root / f"{ref}.json"
         assert path in transport.pending_body_paths()
         assert transport.reconcile_request(path) == 0
@@ -662,8 +568,6 @@ def test_private_completed_answer_returns_image_bytes_instead_of_a_remote_placeh
         assert fetched == [] and io.uploads == 0
         assert path not in transport.pending_body_paths()
         assert path in transport.pending_delivery_paths() and transport.is_recovery_path(path)
-        if fault == "stopped":
-            transport.admit("notes-app", provider.event("notes-app", "stop-before-image-work", "/stop"))
         assert transport.reconcile_request(path) == int(images_delivered)
         saved = json.loads(path.read_text())
         assert saved["answer_images"]["status"] == ("delivered" if images_delivered else "unverified")
@@ -672,75 +576,35 @@ def test_private_completed_answer_returns_image_bytes_instead_of_a_remote_placeh
         assert all(row["chat_id"] == source["chat_id"] for _, row, _ in out)
         assert any("[Source chart](" in nodes[0][0]["text"] for _, _, nodes in out)
         assert all(not any("![Source chart]" in node.get("text", "") for line in nodes for node in line) for _, _, nodes in out)
-        if fault in ("stopped_on_upload_source_read", "closed_on_upload_source_read", "closed_on_source_controls_read",
-                     "stopped_before_upload_intent", "closed_before_upload_intent"):
-            assert control_committed
-        if fault in ("stopped_before_upload_intent", "closed_before_upload_intent"):
-            from loopx.extensions.lark.return_files import _root
-            assert list((_root(transport.runtime_root) / "lark-chat-images").glob("*.json")) == []
-        if fault == "edited_after_upload_intent":
-            from loopx.extensions.lark.return_files import _root
-
-            assert source_edited_after_intent and io.uploads == 0
-            assert list((_root(transport.runtime_root) / "lark-chat-images").glob("*.json")) == []
-            assert "answer_images.terminal" not in saved["deliveries"]
-        if stopped or closed:
-            assert io.uploads == 0 and transport.core.read_request(ref).get("delivery_verified", False) is False
-            assert not any(name.startswith(("answer_images.", "answer_image_notice.")) for name in saved["deliveries"])
-            if stopped:
-                assert any(control.get("command") == "stop" for control in transport.core.source_controls())
-            else:
-                assert store.load_session(sid)["status"] == "closed"
         assert transport.core.read_request(ref).get("delivery_verified", False) is images_delivered
         native_images = [node["image_key"] for _, _, nodes in out for line in nodes for node in line if node["tag"] == "img"]
         assert native_images == list(io.resources)
         assert all(io.resources[k] == PNG_BYTES for k in native_images)
-        expected_requests = {
-            "foreign_source": [], "changed_request": [], "stopped": [], "unlisted_image": [article_url],
-            "article_redirect": [article_url], "listed_redirect": [article_url, url, "https://source.example/canonical.png"],
-        }.get(fault, [article_url, url])
+        expected_requests = [] if fault == "foreign_source" else [article_url, url]
+        assert io.uploads == io.downloads == int(fault != "foreign_source")
         assert fetched == expected_requests
         assert resolutions == ["source.example"] * len(expected_requests)
-        if fault in {"same_host_redirect", "foreign_redirect", "foreign_round_trip", "query_redirect", "article_redirect"}:
-            assert io.uploads == 0 and native_images == []
-        assert ("图片尚未核验送达" in str(out)) == (not images_delivered and not stopped and not closed)
-        if fault in ("corrupt_readback", "legacy_cached_readback"):
+        assert ("图片尚未核验送达" in str(out)) == (not images_delivered)
+        if fault == "corrupt_readback":
             io.corrupt_download = False
             from loopx.chat.store import _atomic_write_json
             restarted = LarkPrivateConversations(controller=runtime, runtime_root=transport.runtime_root,
-                                                  runner=media, cli_bin="lark-cli")
-            writes = list(provider.writes)
+                                                  runner=io, cli_bin="lark-cli")
+            writes, sends = list(provider.writes), io.sends
             assert path not in restarted.pending_body_paths()
             assert path not in restarted.pending_delivery_paths()
             assert restarted.reconcile_request(path) == 0
             assert provider.writes == writes and io.uploads == 1 and fetched == [article_url, url]
             saved["answer_images"]["next_check_at"] = 0
-            if fault == "legacy_cached_readback":
-                saved["answer_images"].pop("source_urls_verified")
             _atomic_write_json(path, saved)
             assert path in restarted.pending_delivery_paths()
             assert restarted.reconcile_request(path) == 1
             assert transport.core.read_request(ref)["delivery_verified"] is True
             assert provider.writes == writes and io.uploads == 1
-            assert fetched == [article_url, url] * (2 if fault == "legacy_cached_readback" else 1)
-        expected_turns = 1
-        if fault == "upload_denied":
-            followup = provider.event("notes-app", "text-after-image-denial", "Answer the next question")
-            retry = transport.admit("notes-app", followup)
-            assert retry["status"] == "durably_accepted"
-            later_ref = identity_ref(transport._binding("notes-app")["provider_ref"], followup["message_id"])
-            later = transport.core.read_request(later_ref)
-            assert later["session_id"] == sid
-            assert runtime.wait_for_turn(session_id=sid, turn_id=later["turn_id"], timeout_sec=10)["status"] == "completed"
-            later_path = transport.root / f"{later_ref}.json"
-            assert path not in transport.pending_body_paths() and path not in transport.pending_delivery_paths()
-            assert later_path in transport.pending_body_paths()
-            assert transport.reconcile_request(later_path) == 1
-            assert transport.core.read_request(later_ref)["delivery_verified"] is True
-            assert transport.core.read_request(ref).get("delivery_verified", False) is False
-            expected_turns = 2
+            assert io.sends == sends and io.downloads == 2
+            assert fetched == [article_url, url]
         packets = [json.loads(line) for line in capture.read_text().splitlines()]
-        assert sum(packet.get("method") == "turn/start" for packet in packets) == expected_turns
+        assert sum(packet.get("method") == "turn/start" for packet in packets) == 1
         assert any(row["text"].endswith(authored) for row in store.messages(sid) if row["role"] == "agent")
 
 
