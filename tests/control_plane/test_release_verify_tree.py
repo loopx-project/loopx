@@ -226,6 +226,34 @@ if fault == "move":
     run(pin, True, expected=packs[1:])
     assert checkpoint(0).read_bytes() == previous
     run(pin, True, resume=True, expected=[])
+
+    # Drift during checkpoint reads must stop both a full resume and a
+    # partial resume before a fresh runner can see the changed inputs.
+    from scripts import qualify_release_verify_tree as vt
+
+    read = vt.read_release_json
+    last = checkpoint(2).read_bytes()
+    for complete in (True, False):
+        if not complete:
+            checkpoint(2).unlink()
+
+        def change_cache(path: Path) -> Any:
+            value = read(path)
+            if path == checkpoint(2 if complete else 1):
+                data.write_bytes(b"other")
+            return value
+
+        with monkeypatch.context() as patch:
+            patch.setattr(vt, "read_release_json", change_cache)
+            with pytest.raises(ValueError, match="inputs changed"):
+                vt.run_release_verify_tree(
+                    core=core, source=collect_release_source_identity(core), pack_repo=pack,
+                    expected_revision=pin, output_dir=output, resume=True,
+                )
+        assert not invocations.exists()
+        data.write_bytes(b"first")
+    checkpoint(2).write_bytes(last)
+
     # A tooling venv must not certify dependencies of a different candidate venv.
     (core / ".git/info/exclude").write_text("/.venv/\n", encoding="utf-8")
     other = core / ".venv/bin/python"

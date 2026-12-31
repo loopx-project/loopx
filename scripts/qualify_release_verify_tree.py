@@ -164,6 +164,13 @@ def run_release_verify_tree(
             raise ValueError("VerifyTree diagnostics require a new private directory") from None
     context = _inputs(core, packs, source, pinned) if resume else None
     pack_ids = required_release_verify_tree_packs()
+
+    def verify_inputs() -> None:
+        if clean_release_revision(packs) != pinned or collect_release_source_identity(core) != source:
+            raise ValueError("VerifyTree source changed during release qualification")
+        if context and _inputs(core, packs, source, pinned) != context:
+            raise ValueError("VerifyTree inputs changed during release qualification")
+
     if context and isinstance(previous, dict) and previous.get("source") != source:
         # The same reducer verifies ancestry, schema, original commit and all
         # attestations. Never mix individual pack results from different commits.
@@ -181,26 +188,28 @@ def run_release_verify_tree(
                 _resume(output_dir / f"verify-tree-{pack}.checkpoint.json", prior_key,
                         pack, origin["git_commit"], pinned) for pack in pack_ids
             ]}:
-                if (clean_release_revision(packs) != pinned or collect_release_source_identity(core) != source
-                        or _inputs(core, packs, source, pinned) != context):
-                    raise ValueError("VerifyTree inputs changed during release qualification")
+                verify_inputs()
                 return previous["summary"], previous
     results = []
+    resumed = False
     for pack_id in pack_ids:
         checkpoint = output_dir / f"verify-tree-{pack_id}.checkpoint.json"
         report = _resume(checkpoint, context, pack_id, source["git_commit"], pinned) if context else None
-        fresh = report is None
-        if report is None:
-            # A fresh attempt supersedes the old result even if the runner then fails.
-            checkpoint.unlink(missing_ok=True)
-            report = _run_pack(core, runner, pack_id, diagnostics)
-        else:
+        if report is not None:
             print(f"Resuming verified offline pack {pack_id}", file=sys.stderr, flush=True)
-        if clean_release_revision(packs) != pinned or collect_release_source_identity(core) != source:
-            raise ValueError("VerifyTree source changed during release qualification")
-        if context and _inputs(core, packs, source, pinned) != context:
-            raise ValueError("VerifyTree inputs changed during release qualification")
-        if context and fresh:
+            results.append(report)
+            resumed = True
+            continue
+        # Consecutive checkpoint reads have no runner side effects. Recheck the
+        # batch before launching another pack or returning the collected evidence.
+        if resumed:
+            verify_inputs()
+            resumed = False
+        # A fresh attempt supersedes the old result even if the runner then fails.
+        checkpoint.unlink(missing_ok=True)
+        report = _run_pack(core, runner, pack_id, diagnostics)
+        verify_inputs()
+        if context:
             digest = release_payload_digest({"pinned_tree_sha": pinned, "packs": [report]})
             if not reusable_verify_tree_pack(
                 report, pack=pack_id, commit=source["git_commit"], pin=pinned, digest=digest,
@@ -210,4 +219,6 @@ def run_release_verify_tree(
             entry["binding"] = release_payload_digest(entry)
             write_bytes_atomic(checkpoint, json.dumps(entry).encode(), mode=0o600)
         results.append(report)
+    if resumed:
+        verify_inputs()
     return {"pinned_tree_sha": pinned, "packs": results}, None
