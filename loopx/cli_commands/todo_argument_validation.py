@@ -230,7 +230,8 @@ def register_todo_linkage_arguments(
         help=(
             "For todo update/complete, or canonical supersede, link an existing "
             "successor todo to the current todo. Supersede links and retires "
-            "atomically. Repeat for multiple successors."
+            "atomically. Repeat for multiple successors. Eligible replacements "
+            "also link to the acting Agent's single source outcome without inheriting check results."
         ),
     )
     todo_parser.add_argument(
