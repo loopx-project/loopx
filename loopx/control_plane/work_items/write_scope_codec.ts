@@ -1,8 +1,11 @@
 /** Lexical request/scope codecs. No lease IO, admission or authority reads. */
 export const TODO_WRITE_SCOPE_MAX_CHARS = 160;
 const WINDOWS_DRIVE_PREFIX = /^[A-Za-z]:/u;
-// eslint-disable-next-line no-control-regex
-const FORBIDDEN_WRITE_SCOPE_CHARS = /[\s<>\x00-\x1f\x7f]/u;
+const FORBIDDEN_WRITE_SCOPE_CHARS = /[\s<>]/u;
+
+function isControlCharacter(code: number): boolean {
+  return code <= 0x1f || code === 0x7f;
+}
 
 function compactString(value: unknown): string {
   if (value === null || value === undefined) return "";
@@ -36,7 +39,8 @@ export function characterClassEnd(pattern: string, start: number): number {
 
 /**
  * Canonicalize one repository-relative scope without resolving it against a
- * host filesystem. Glob character classes retain their own slash semantics.
+ * host filesystem. Glob character classes retain their own slash and code-point
+ * range semantics while literal path text rejects ASCII control characters.
  */
 export function canonicalWriteScope(value: string): string | null {
   const scope = value.trim();
@@ -57,6 +61,7 @@ export function canonicalWriteScope(value: string): string | null {
         continue;
       }
     }
+    if (isControlCharacter(scope.charCodeAt(index))) return null;
     if (scope[index] !== "/") continue;
     parts.push(scope.slice(start, index));
     start = index + 1;

@@ -7,7 +7,7 @@ import {
   TODO_WRITE_SCOPE_MAX_CHARS,
 } from "../../loopx/control_plane/work_items/write_scope_codec.ts";
 
-test("canonicalWriteScope accepts repository-relative paths, repo root, and slash-bearing glob classes", () => {
+test("canonicalWriteScope accepts repository-relative paths, repo root, and glob character classes", () => {
   assert.equal(canonicalWriteScope("src/main.ts"), "src/main.ts");
   assert.equal(canonicalWriteScope("  ./src//sub/./main.ts  "), "src/sub/main.ts");
   assert.equal(canonicalWriteScope("src/"), "src/");
@@ -17,13 +17,25 @@ test("canonicalWriteScope accepts repository-relative paths, repo root, and slas
   assert.equal(canonicalWriteScope("src/[]/./]x"), "src/[]/./]x");
   assert.equal(canonicalWriteScope("src/[!]/./]x"), "src/[!]/./]x");
   assert.equal(canonicalWriteScope("src/[a/..]/file.ts"), "src/[a/..]/file.ts");
+  assert.equal(
+    canonicalWriteScope("src/generated/[!\u0000-\u{10ffff}].ts"),
+    "src/generated/[!\u0000-\u{10ffff}].ts",
+  );
+  assert.equal(
+    canonicalWriteScope("src/generated/[!\u0000-@B-\u{10ffff}].ts"),
+    "src/generated/[!\u0000-@B-\u{10ffff}].ts",
+  );
+  assert.equal(
+    canonicalWriteScope("src/[!\u0000-\u001f\u007f].ts"),
+    "src/[!\u0000-\u001f\u007f].ts",
+  );
   assert.equal(canonicalWriteScope("src/foo:bar.ts"), "src/foo:bar.ts");
 
   const maxLenScope = "a".repeat(TODO_WRITE_SCOPE_MAX_CHARS);
   assert.equal(canonicalWriteScope(maxLenScope), maxLenScope);
 });
 
-test("canonicalWriteScope rejects drive letters, backslashes, control chars, traversal, and dot-only scopes", () => {
+test("canonicalWriteScope rejects drive letters, backslashes, literal control chars, traversal, and dot-only scopes", () => {
   const rejected = [
     "",
     "   ",
@@ -41,17 +53,28 @@ test("canonicalWriteScope rejects drive letters, backslashes, control chars, tra
     "../secret.txt",
     "src/../secret.txt",
     "src/..",
+    "src/[!\u0000-\u001f]/../secret.txt",
     ".",
     "./.",
     "././.",
     "src/foo bar.ts",
     "src/foo\tbar.ts",
     "src/foo\nbar.ts",
+    "src/[a b].ts",
+    "src/[a\tb].ts",
+    "src/[a\nb].ts",
     "src/foo<bar>.ts",
+    "src/[a<b].ts",
     "src/foo\x00bar.ts",
     "src/foo\x07bar.ts",
     "src/foo\x1bbar.ts",
+    "src/foo\x1fbar.ts",
     "src/foo\x7fbar.ts",
+    "\x1csrc/main.ts",
+    "src/[\x00bar.ts",
+    "src/[]\x00.ts",
+    "src/[!]\x00.ts",
+    "src/[!\u0000-\u001f]/\x00.ts",
     "\x00",
   ];
   for (const raw of rejected) {
@@ -69,11 +92,13 @@ test("normalizeWriteScopes filters rejected entries while preserving valid spell
       "./.",
       "src/foo\x00bar.ts",
       "src/foo\x07bar.ts",
+      "src/[\x00bar.ts",
       "src/main.ts",
       "./",
       "src/main.ts",
       "src/[]/./]x",
+      "src/generated/[!\u0000-\u{10ffff}].ts",
     ]),
-    ["src/main.ts", "./", "src/[]/./]x"],
+    ["src/main.ts", "./", "src/[]/./]x", "src/generated/[!\u0000-\u{10ffff}].ts"],
   );
 });

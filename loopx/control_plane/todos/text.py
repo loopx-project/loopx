@@ -366,7 +366,11 @@ def merge_todo_id_lists(*values: object) -> list[str]:
 
 
 _WRITE_SCOPE_WINDOWS_DRIVE_PREFIX = re.compile(r"^[A-Za-z]:")
-_WRITE_SCOPE_FORBIDDEN_CHARS = re.compile(r"[\s<>\x00-\x1f\x7f]")
+_WRITE_SCOPE_WHITESPACE = (
+    " \t\n\r\v\f\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005"
+    "\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+_WRITE_SCOPE_FORBIDDEN_CHARS = re.compile(f"[{_WRITE_SCOPE_WHITESPACE}<>]")
 
 
 def _write_scope_character_class_end(pattern: str, start: int) -> int:
@@ -379,7 +383,7 @@ def _write_scope_character_class_end(pattern: str, start: int) -> int:
 
 
 def _normalize_single_write_scope(raw: object) -> str | None:
-    scope = compact_todo_text(raw)
+    scope = ("" if raw is None else str(raw)).strip(_WRITE_SCOPE_WHITESPACE)
     if (
         not scope
         or len(scope) > TODO_WRITE_SCOPE_MAX_CHARS
@@ -398,6 +402,9 @@ def _normalize_single_write_scope(raw: object) -> str | None:
             if closing >= 0:
                 index = closing + 1
                 continue
+        code = ord(scope[index])
+        if code <= 0x1F or code == 0x7F:
+            return None
         if scope[index] == "/":
             parts.append(scope[start:index])
             start = index + 1
