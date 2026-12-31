@@ -43,6 +43,7 @@ from .driver import (
 )
 from .decision_capture import (
     MAX_HOST_RESULT_CORRECTIONS,
+    MISSING_EXECUTION_EVIDENCE_GUIDANCE,
     RESULT_KIND_GUIDANCE,
     InvalidCorrectionFormat,
     LocalChatHostRunner,
@@ -775,6 +776,12 @@ def _host_request_finalizer(
     )
 
 
+_REMEDIABLE_WAIT_CLASSIFICATIONS = {
+    "unsupported_host_result_kind": RESULT_KIND_GUIDANCE,
+    "missing_host_execution_evidence": MISSING_EXECUTION_EVIDENCE_GUIDANCE,
+}
+
+
 def _host_wait_classification(result: Mapping[str, Any]) -> object:
     # Material results may legitimately describe work on a fallback of the same name.
     return result.get("classification") if result.get("result_kind") == LoopXTurnResultKind.WAIT.value else None
@@ -794,16 +801,21 @@ def _correct_host_result(
             completion_lifecycle_configured or candidate.get("result_kind") != LoopXTurnResultKind.VALIDATED_COMPLETION.value
         )
 
-    unsupported_result_kind = _host_wait_classification(result) == "unsupported_host_result_kind"
+    wait_classification = _host_wait_classification(result)
+    wait_guidance = (
+        _REMEDIABLE_WAIT_CLASSIFICATIONS.get(wait_classification)
+        if isinstance(wait_classification, str)
+        else None
+    )
     if (
-        (validation.get("ok") and not unsupported_result_kind)
+        (validation.get("ok") and wait_guidance is None)
         or host_runner.remediate_contract is None
         or not can_correct(result)
     ):
         return validation
     # Keep the original failure (or normalized wait) until a correction passes.
     rejected = result
-    reason = RESULT_KIND_GUIDANCE if unsupported_result_kind else "; ".join(
+    reason = wait_guidance or "; ".join(
         validation.get("errors") or ["host result validation failed"]
     )
     for attempt in range(1, MAX_HOST_RESULT_CORRECTIONS + 1):
@@ -825,8 +837,12 @@ def _correct_host_result(
         if not isinstance(corrected, Mapping) or not can_correct(corrected):
             break
         rejected = corrected
-        if _host_wait_classification(corrected) in ("unsupported_host_result_kind", "no_typed_host_result"):
+        corrected_wait = _host_wait_classification(corrected)
+        if corrected_wait in ("unsupported_host_result_kind", "no_typed_host_result"):
             reason = f"Return a complete JSON object. {RESULT_KIND_GUIDANCE}"
+            continue
+        if corrected_wait == "missing_host_execution_evidence":
+            reason = f"Return a complete JSON object. {MISSING_EXECUTION_EVIDENCE_GUIDANCE}"
             continue
         revalidated = validate_loopx_turn_host_result(
             validation_plan,

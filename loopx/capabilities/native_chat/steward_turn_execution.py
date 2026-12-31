@@ -15,6 +15,7 @@ from ...control_plane.goals.first_party_host_admission import FirstPartyHostRunt
 from ...control_plane.quota.effective_action import EffectiveAction
 from ...control_plane.turn_driver.decision_capture import (
     MAX_HOST_RESULT_CORRECTIONS,
+    MISSING_EXECUTION_EVIDENCE_GUIDANCE,
     RESULT_KIND_GUIDANCE,
     InvalidCorrectionFormat,
 )
@@ -1143,6 +1144,11 @@ def execute_steward_turn(
             normalize_report=normalize_report,
         )
         if built.get("result_kind") != raw_kind:
+            if (
+                built.get("result_kind") == "wait"
+                and built.get("classification") == "missing_host_execution_evidence"
+            ):
+                raise InvalidCorrectionFormat(MISSING_EXECUTION_EVIDENCE_GUIDANCE)
             return None
         if managed_turn or steward_advancement:
             managed_answer = _managed_answer(built)
