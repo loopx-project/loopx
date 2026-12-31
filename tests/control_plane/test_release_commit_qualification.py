@@ -869,11 +869,12 @@ def test_release_rechecks_only_affected_partitions(tmp_path: Path) -> None:
     cases["conftest.py"] = "def shared_input():\n    import test_3\n    return test_3\n"
     repo = _clean_release_repo(tmp_path, cases)
     out = tmp_path / "results"
-    args = ["--repo-root", str(repo), "--output-dir", str(out), "--shards", "4"]
+    args = ["--repo-root", str(repo), "--output-dir", str(out)]
+    summary = out / "pytest-shards-process-summary.json"
 
-    def run(expected_exit=0):
-        assert main(args) == expected_exit
-        return json.loads((out / "pytest-shards-process-summary.json").read_text())["shards"]
+    def run(expected_exit=0, layout=("--shards", "4")):
+        assert main([*args, *layout]) == expected_exit
+        return json.loads(summary.read_bytes())["shards"]
 
     before = run()
     old = collect_release_source_identity(repo)
@@ -885,13 +886,26 @@ def test_release_rechecks_only_affected_partitions(tmp_path: Path) -> None:
     assert all(row["resumed"] for row in run())
     (repo / "tests/test_0.py").write_text("def test_0(): assert False\n", encoding="utf-8")
     _git(repo, "commit", "-am", "regression")
-    assert main(args) == 1
+    run(expected_exit=1)
     (repo / "tests/test_0.py").write_text(cases["test_0.py"], encoding="utf-8")
     (repo / "tests/test_1.py").write_text(cases["test_1.py"].replace("return 1", "return 2"))
     _git(repo, "commit", "-am", "fix local failure but break a shared helper")
+    prior = {p: p.read_bytes() for p in (out / "pytest-shard-4-process-summary.json", out / "pytest-shard-4.xml")}
     failed = run(expected_exit=1)
     assert {n for row in failed if row["resumed"] for n in row["partition"]["completed"]} == {2, 3}
     assert json.loads((out / "receipt-pytest.json").read_bytes())["summary"]["failed_count"] == 1
+    # Model an interrupted wave. A stale first selection and a current third
+    # shard must not make the old fourth shard's indirect import safe to reuse.
+    for path, data in prior.items():
+        path.write_bytes(data)
+    first = out / "pytest-shard-1-process-summary.json"
+    stale = json.loads(first.read_bytes())
+    stale["selection_fingerprint"] = "sha256:" + "0" * 64
+    first.write_text(json.dumps(stale))
+    summary.unlink()
+    retry = run(expected_exit=1, layout=("--max-workers", "1"))
+    assert [row["resumed"] for row in retry] == [False, True, True, False]
+    assert retry[-1]["counts"]["failed_count"] == 1
     (repo / "tests/test_1.py").write_text(cases["test_1.py"], encoding="utf-8")
     (repo / "tests/test_3.py").write_text("def test_3(): assert True\n", encoding="utf-8")
     _git(repo, "commit", "-am", "change a conftest input")
