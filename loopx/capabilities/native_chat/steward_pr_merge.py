@@ -11,7 +11,7 @@ from .github_pr_evidence import (
     inspect_github_pull_request,
     is_steward_repository_authorized,
     parse_github_pr_target,
-    repository_slugs_for_goals,
+    steward_repositories,
 )
 
 
@@ -282,17 +282,13 @@ def preview_reply_block(
 ) -> str:
     """Create and format a `pr.merge` confirmation preview for the owner private chat."""
     runtime_root = getattr(conversations.controller, "coordination_runtime_root", None)
-    goal_ids = [str(gid) for gid in (context.get("goal_ids") or []) if gid]
-    authorized_repos = repository_slugs_for_goals(
-        conversations.actions.registry_path, goal_ids, runtime_root=runtime_root
+    authorized_repos = steward_repositories(
+        conversations.actions.registry_path, context, runtime_root=runtime_root
     )
-    default_repo = next(iter(authorized_repos)) if len(authorized_repos) == 1 else None
+    default_repo = next(iter(authorized_repos.values())) if len(authorized_repos) == 1 else None
     try:
         repository, pr_number = parse_github_pr_target(
             protected.get("target"), default_repository=default_repo
-        )
-        repo_ok = is_steward_repository_authorized(
-            conversations.actions.registry_path, context, repository, runtime_root=runtime_root
         )
         request = {
             "action_kind": "pr.merge",
@@ -311,7 +307,7 @@ def preview_reply_block(
             "proposal": {**request, "created_at": created},
             "now": datetime.now(timezone.utc).isoformat(),
             "operation": "preview",
-            "repository_authorized": repo_ok,
+            "repository_authorized": repository.casefold() in authorized_repos,
         })
         proposal = conversations.actions.preview(request)
     except (ValueError, KeyError, RuntimeError) as exc:

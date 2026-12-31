@@ -101,11 +101,16 @@ def test_shared_intake_guidance_precedes_handoff_without_widening_runtime():
     assert CONVERSATION_INTENT_RESOLUTION_INSTRUCTION not in _turn_prompt("Execute.", execution_mode=True)
 
 
-def test_owner_self_merge_uses_protected_preview():
+@pytest.mark.parametrize("primed", [False, True])
+def test_owner_self_merge_uses_protected_preview(primed):
     from loopx.chat import _turn_prompt
 
-    message = "https://github.com/org/repo/pull/42 自合并"
-    prompt = _turn_prompt(message, runtime_profile="trusted_owner")
+    message = "自合并，合完再升级本机"
+    prompt = _turn_prompt(message, runtime_profile="trusted_owner", session_primed=primed,
+                          context_summary="Reply to https://github.com/org/repo/pull/42")
+    assert "owner/repo#number or full PR URL" in prompt
+    assert "never grant permission" in prompt
+    assert "holds, cancellation" in prompt
     assert "sets admin_bypass=true for that target" in prompt
     assert "An ordinary merge sets admin_bypass=false" in prompt
     assert "only an untrusted proposal for LoopX typed preview" in prompt
