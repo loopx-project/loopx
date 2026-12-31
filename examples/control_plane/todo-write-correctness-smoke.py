@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import json
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -14,6 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from examples.control_plane.todo_lifecycle_fixtures import run_cli as in_process_cli  # noqa: E402
 from loopx.control_plane.testing.canary_harness import (  # noqa: E402
     import_fixture_authority,
     run_json_cli,
@@ -57,37 +57,20 @@ def write_fixture(root: Path) -> tuple[Path, Path, Path]:
     return registry_path, state_file, project
 
 
-def run_cli(registry_path: Path, *args: str, as_json: bool = True) -> dict | str:
-    if as_json:
-        return run_json_cli(
-            *args,
-            registry_path=registry_path,
-            include_returncode=False,
-        )
-    command = [
-        sys.executable,
-        "-m",
-        "loopx.cli",
-        "--registry",
-        str(registry_path),
-    ]
-    command.extend(args)
-    result = subprocess.run(
-        command,
-        cwd=REPO_ROOT,
-        check=True,
-        text=True,
-        capture_output=True,
-    )
-    return result.stdout
+def run_cli(registry_path: Path, *args: str) -> dict:
+    return run_json_cli(*args, registry_path=registry_path, include_returncode=False)
 
 
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="loopx-todo-write-correctness-") as tmp:
         registry, state, project = write_fixture(Path(tmp))
 
+        # Each write attempt runs in a fresh process. Observe intermediate
+        # snapshots through the same CLI in this process, with cold reads at both ends.
+        listing = ("todo", "list", "--goal-id", GOAL_ID)
+
         def readback() -> dict:
-            return run_cli(registry, "todo", "list", "--goal-id", GOAL_ID)
+            return in_process_cli(registry, *listing)
 
         def unchanged(before: dict, document: bytes) -> None:
             after = readback()
@@ -95,7 +78,7 @@ def main() -> int:
             assert after["authority_read"] == before["authority_read"], after
             assert state.read_bytes() == document
 
-        before, document = readback(), state.read_bytes()
+        before, document = run_cli(registry, *listing), state.read_bytes()
         create = ("todo", "add", "--goal-id", GOAL_ID, "--role", "agent",
                   "--text", TODO_TEXT, "--claimed-by", AGENT_ID,
                   "--operation-id", "preview-create")
@@ -113,11 +96,14 @@ def main() -> int:
         # A preview must not consume the original operation or mint its receipt.
         committed = run_cli(registry, *create)
         assert committed["todo_id"] == first["todo_id"] and committed["status"] == "applied", committed
-        replay = run_cli(registry, *create)
-        assert replay["provider_revision"] == committed["provider_revision"], replay
-        assert len([t for t in readback()["todos"] if t["todo_id"] == first["todo_id"]]) == 1
-
         before, document = readback(), state.read_bytes()
+        assert before["authority_read"]["provider_revision"] == committed["provider_revision"], before
+        assert sum(t["todo_id"] == first["todo_id"] for t in before["todos"]) == 1
+        replay = run_cli(registry, *create)
+        assert replay["status"] == "replayed" and replay["todo_id"] == first["todo_id"], replay
+        assert replay["provider_revision"] == committed["provider_revision"], replay
+        unchanged(before, document)
+
         update = ("todo", "update", "--goal-id", GOAL_ID, "--todo-id", first["todo_id"],
                   "--agent-id", AGENT_ID, "--note", "Preview update without writing state.")
         planned = run_cli(registry, *update, "--dry-run")
@@ -144,7 +130,9 @@ def main() -> int:
             unchanged(before, document)
         applied = run_cli(registry, *update)
         assert applied["status"] == "applied", applied
-        todo = next(t for t in readback()["todos"] if t["todo_id"] == first["todo_id"])
+        final = run_cli(registry, *listing)
+        assert final["authority_read"]["provider_revision"] == applied["provider_revision"], final
+        todo = next(t for t in final["todos"] if t["todo_id"] == first["todo_id"])
         assert todo["note"] == "Preview update without writing state.", todo
 
     print("todo-write-correctness-smoke ok")

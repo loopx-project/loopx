@@ -12,6 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from examples.control_plane.todo_lifecycle_fixtures import run_cli as in_process_cli  # noqa: E402
 from loopx.control_plane.testing.canary_harness import (  # noqa: E402
     import_fixture_authority,
     run_json_cli,
@@ -385,8 +386,9 @@ def main() -> int:
             "direction:action:read_only_evidence_review",
         )
         assert metadata_payload["status"] == "applied", metadata_payload
-        metadata_todo = run_cli(registry_path, "todo", "list", "--goal-id", GOAL_ID,
-                                "--todo-id", agent_payload["todo_id"])["todo"]
+        metadata_todo = in_process_cli(
+            registry_path, "todo", "list", "--goal-id", GOAL_ID, "--todo-id", agent_payload["todo_id"],
+        )["todo"]
         assert metadata_todo["task_class"] == "advancement_task", metadata_payload
         assert metadata_todo["action_kind"] == "run_eval", metadata_payload
         assert metadata_todo["note"] == UPDATED_AGENT_TODO_NOTE, metadata_payload
@@ -451,9 +453,6 @@ def main() -> int:
             "direction:lane:external_publish_channel",
         )
         assert scoped_gate_scope["changed"] is True, scoped_gate_scope
-        scoped_native = run_cli(registry_path, "todo", "list", "--goal-id", GOAL_ID,
-                                "--todo-id", scoped_gate["todo_id"])["todo"]
-        assert scoped_native["decision_scope"]["scope_key"] == "external_publish_channel", scoped_native
         fields = parse_active_state_todos(state_file.read_text(encoding="utf-8"))
         scoped_user_item = next(
             item for item in fields["user_todos"]["items"] if item["text"] == SCOPED_USER_GATE
@@ -469,14 +468,10 @@ def main() -> int:
         assert "relations" not in default_list, default_list
 
         scoped_gate_lookup = run_cli(
-            registry_path,
-            "todo",
-            "list",
-            "--goal-id",
-            GOAL_ID,
-            "--todo-id",
-            scoped_gate["todo_id"],
+            registry_path, "todo", "list", "--goal-id", GOAL_ID, "--todo-id", scoped_gate["todo_id"],
         )
+        scoped_native = scoped_gate_lookup["todo"]
+        assert scoped_native["decision_scope"]["scope_key"] == "external_publish_channel", scoped_native
         assert scoped_gate_lookup["ok"] is True, scoped_gate_lookup
         assert scoped_gate_lookup["todo_id_filter"] == scoped_gate["todo_id"], scoped_gate_lookup
         assert scoped_gate_lookup["todo_count"] == 1, scoped_gate_lookup
@@ -489,7 +484,7 @@ def main() -> int:
         assert scoped_gate_lookup["todo"]["role"] == "user", scoped_gate_lookup
         assert scoped_gate_lookup["todo"]["status"] == "open", scoped_gate_lookup
 
-        agent_lookup = run_cli(
+        agent_lookup = in_process_cli(
             registry_path,
             "todo",
             "list",
@@ -510,7 +505,7 @@ def main() -> int:
             "benchmark_runner",
         ], agent_lookup
 
-        missing_lookup = run_cli(
+        missing_lookup = in_process_cli(
             registry_path,
             "todo",
             "list",
@@ -574,8 +569,9 @@ def main() -> int:
             "Rescheduled after a quiet check.",
         )
         assert monitor_update["changed"] is True, monitor_update
-        monitor_native = run_cli(registry_path, "todo", "list", "--goal-id", GOAL_ID,
-                                 "--todo-id", monitor_payload["todo_id"])["todo"]
+        monitor_native = in_process_cli(
+            registry_path, "todo", "list", "--goal-id", GOAL_ID, "--todo-id", monitor_payload["todo_id"],
+        )["todo"]
         assert monitor_native["cadence"] == "2d", monitor_update
         assert monitor_native["next_due_at"] == MONITOR_NEXT_DUE_AT, monitor_update
         assert monitor_native["expires_at"] == MONITOR_EXPIRES_AT, monitor_update
@@ -716,7 +712,7 @@ def main() -> int:
         assert claimed_fields["agent_todos"]["claimed_monitor_open_count"] == 1, claimed_fields
         assert claimed_fields["agent_todos"]["unclaimed_open_count"] == 0, claimed_fields
 
-        side_agent_list = run_cli(
+        side_agent_list = in_process_cli(
             registry_path,
             "todo",
             "list",
@@ -829,11 +825,15 @@ def main() -> int:
         assert pending["status"] == "applied" and pending["projection_delivery"] == "pending", pending
         assert pending["projection_outbox"]["reason_code"] == "todo_projection_render_rejected", pending
         assert state_file.read_bytes() == tampered
-        # Restore the document boundary, then drain the current provider head.
+        # Verify the committed write while the readable document is still stale.
+        current = run_cli(registry_path, "todo", "list", "--goal-id", GOAL_ID,
+                          "--todo-id", metadata_payload["todo_id"])
+        assert current["authority_read"]["provider_revision"] == pending["provider_revision"], current
+        assert current["todo"]["note"] == "A provider write awaiting readable projection.", current
+        assert state_file.read_bytes() == tampered
         state_file.write_bytes(before_tamper)
-        current = run_cli(registry_path, "todo", "list", "--goal-id", GOAL_ID)
         projected = run_cli(registry_path, "todo", "project-markdown", "--goal-id", GOAL_ID,
-                            "--provider-revision", current["authority_read"]["provider_revision"], "--execute")
+                            "--provider-revision", pending["provider_revision"], "--execute")
         assert projected["ok"] is True, projected
         restored = run_cli(registry_path, "todo", "list", "--goal-id", GOAL_ID,
                            "--todo-id", metadata_payload["todo_id"])["todo"]
