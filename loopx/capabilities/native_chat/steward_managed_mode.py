@@ -7,7 +7,7 @@ existing worker and sandbox; private steward preparation remains distinct.
 """
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 import hashlib
 from pathlib import Path
 import re
@@ -1282,18 +1282,14 @@ class ManagedSessionTurn:
         return core
 
     def validator(
-        self, request: dict[str, Any], *, turn_id: str,
+        self, request: dict[str, Any], *, recheck_admission: Callable[[], None],
         captured_material_page_state: Mapping[str, Any] | None = None,
     ):
         """Delegate postcondition, undeclared-progress, and work-lane checks to Core `turn_driver`."""
         from ...cli_commands.lark_inbox import verify_material_review_work_lane
 
-        def recheck() -> None:
-            turn = self.store.load_turn(request["actor"]["session_id"], turn_id)
-            self.admit(request, turn=turn, returning=True)
-
         return self._core_task_validation(request).build_validator(
-            recheck_admission=recheck,
+            recheck_admission=recheck_admission,
             captured_material_page_state=captured_material_page_state,
             verify_work_lane=verify_material_review_work_lane if captured_material_page_state is not None else None,
         )

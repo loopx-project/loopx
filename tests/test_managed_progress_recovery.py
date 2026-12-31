@@ -55,6 +55,49 @@ def _managed_progress(steward, tmp_path, monkeypatch, provider, *, checkpoint=Fa
     return service, sid, actor, tid, capture
 
 
+@pytest.mark.parametrize("provider,loss", [
+    ("file", "once"), ("sqlite", "once"), ("sqlite", "persistent"), ("sqlite", "changed"), ("sqlite", "thread"),
+])
+def test_validation_rechecks_admission_without_reinvoking_host(steward, tmp_path, monkeypatch, provider, loss):
+    from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+
+    service, sid, actor, tid, capture = _managed_progress(steward, tmp_path, monkeypatch, provider, checkpoint=True)
+    _, runtime, *_ = steward
+    admit = ManagedSessionTurn.admit
+    reads = []
+
+    def lose_validation_reply(self, request, **kwargs):
+        if not kwargs.get("returning"):
+            return admit(self, request, **kwargs)
+        reads.append(kwargs["turn"]["turn_id"])
+        if len(reads) == 3 and loss == "changed":
+            kwargs["turn"] = {**kwargs["turn"], "turn_id": "0" * 32}
+        result = admit(self, request, **kwargs)
+        if len(reads) == 3 and loss == "thread":
+            from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+            monkeypatch.setattr(CodexAppServerAdapter, "upstream_thread_id", property(lambda _: "other-thread"))
+        # The reply was admitted. Lose only the later read in task validation.
+        if len(reads) == 2 or (len(reads) > 2 and loss == "persistent"):
+            raise EffectRuntimeResponseAmbiguous("collaboration.session.managed_turn.admit", timeout=10)
+        return result
+
+    monkeypatch.setattr(ManagedSessionTurn, "admit", lose_validation_reply)
+    start = capture.stat().st_size
+    args = dict(agent_id=actor["agent_id"], operation_id="validate-answer", todo_id=tid)
+    accepted, created = service.submit(sid, **args)
+    assert created
+    turn = runtime.wait_for_turn(session_id=sid, turn_id=accepted["turn_id"], timeout_sec=45)
+    result = turn["response"]["native_loopx"]
+    assert reads == [turn["turn_id"]] * 3
+    assert sum(json.loads(line)["method"] == "turn/start" for line in capture.read_bytes()[start:].splitlines()) == 1
+    if loss == "once":
+        assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
+        assert result["effects"]["state_written"]
+    else:
+        assert result["result_kind"] == "validation_failed"
+        assert not result["effects"]["state_written"] and not result["effects"]["quota_spent"]
+
+
 def _expired_turn(steward, tmp_path, monkeypatch, provider, *, automatic=False):
     service, sid, actor, tid, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
     _, runtime, *_ = steward
