@@ -443,6 +443,8 @@ class LarkPrivateConversations(
 
     @staticmethod
     def _reject_command(path: Path, record: Payload, binding: PayloadView) -> dict[str, str]:
+        if record["status"] == "delivered":
+            return {"status": "command_rejected"}
         record.update(
             status="rejected",
             response=(
@@ -455,7 +457,7 @@ class LarkPrivateConversations(
         return {"status": "command_rejected"}
 
     @staticmethod
-    def _record_admission(path: Path, record: Payload, admitted: PayloadView) -> dict[str, str]:
+    def _persist_admission(path: Path, record: Payload, admitted: PayloadView) -> None:
         record.update(
             status="captured" if admitted["status"] == "prepared" else admitted["status"],
             session_id=admitted["session_id"], turn_id=admitted["turn_id"],
@@ -466,6 +468,12 @@ class LarkPrivateConversations(
         if admitted.get("mention_delivery"):
             record["mention_delivery"] = admitted["mention_delivery"]
         _atomic_write_json(path, record)
+
+    def _record_admission(self, path: Path, record: Payload, admitted: PayloadView) -> dict[str, str]:
+        # Core revalidates the source and returns the original admission on
+        # redelivery. Its status predates the transport's delivery receipt.
+        if record["status"] != "delivered":
+            self._persist_admission(path, record, admitted)
         if admitted["status"] == "prepared" and (
                 admitted.get("response_code") == STEWARD_BINDING_ADOPTION_PENDING
                 or _mapping(admitted.get("mention_delivery")).get("action") == "unresolved"):
@@ -789,8 +797,12 @@ class LarkPrivateConversations(
                 record = new_capture(source, auto_topic_lane)
                 if binding.get("audience") != "group":
                     _atomic_write_json(path, record)
-            if record["status"] == "delivered" and not {"session_id", "turn_id"}.intersection(record):
-                return {"status": "triage_delivered" if "triage" in record else "command_rejected"}
+            if record["status"] == "delivered":
+                if not {"session_id", "turn_id"}.intersection(record):
+                    return {"status": "triage_delivered" if "triage" in record else "command_rejected"}
+                # Missing Core evidence must not turn a duplicate into new work.
+                if not (self.core.root / path.name).is_file():
+                    return {"status": "source_verification_failed"}
             if control_root:
                 result = self._admit_group_control(path, record, binding, control_root, defer_background_stop=defer_background_stop)
                 if result is not None:
@@ -809,7 +821,7 @@ class LarkPrivateConversations(
                 return {"status": "source_verification_failed"}
             if record.get("capture_origin") == "provider_history" and source_message.get("content") != event.get("content"):
                 return {"status": "history_answer_held"}
-            if binding.get("audience") == "group":
+            if binding.get("audience") == "group" and record["status"] != "delivered":
                 _atomic_write_json(path, record)
             message_type = str(event.get("message_type") or "")
             if message_type == "audio" and record["status"] == "delivered" and not record.get("voice_started"):
@@ -920,8 +932,9 @@ class LarkPrivateConversations(
             except RuntimeError as exc:
                 if str(exc) != "session_queue_full":
                     raise
-                record.update(status="rejected", response="队列已满，本条没有被受理；请稍后重试。")
-                _atomic_write_json(path, record)
+                if record["status"] != "delivered":
+                    record.update(status="rejected", response="队列已满，本条没有被受理；请稍后重试。")
+                    _atomic_write_json(path, record)
                 return {"status": "queue_rejected"}
             return self._record_admission(path, record, admitted)
 
