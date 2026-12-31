@@ -3442,3 +3442,81 @@ def test_visible_manager_tail_skips_history_until_messages_or_active_turn_change
     settled = private_snapshot(**tail, headers={"X-LoopX-If-Manager-Tail": running["manager_tail"]})
     assert settled["active_turn"] is None
     assert settled["manager_tail"] != running["manager_tail"]
+
+
+def test_repository_submission_survives_local_results_until_public_head_readback(flow, monkeypatch, capsys):
+    from loopx.capabilities.manager_context.inspection import ManagerInspection, TOOL_NAME
+    from loopx.cli import main
+
+    root, registry, store, create = flow
+    repo, head = "example/widget", "a" * 40
+    brief = {"schema_version": "collaboration_brief_v0", "purpose": "Fix the build",
+             "context": "Authorized public change", "constraints": [], "inputs": [],
+             "acceptance": ["Deliver the tested fix for review"], "return_requirement": "Show change and tests",
+             "repository_delivery": repo}
+    session, _, receipt = create(project=True, brief=brief)
+    rid = receipt["request_id"]
+    acknowledge(root, "research", "worker", rid, "adopt", "Implement the change")
+    tool = ManagerInspection(context={"goals": [{"goal_id": "research"}]}, registry_path=registry,
+                             runtime_root=root, owner_scope=True, channel_id=session["channel_id"],
+                             scope_valid=lambda: True, record=lambda _: None)
+
+    def handoff():
+        page = tool.read(TOOL_NAME, {"view": "handoffs", "request_id": rid})
+        row, = page["rows"]
+        return row
+
+    calls = []
+    url = f"https://github.com/{repo}/pull/42"
+
+    class PublicGitHub:
+        def __init__(self, host, timeout):
+            assert host == "api.github.com" and timeout <= 5
+
+        def request(self, method, path, headers):
+            assert (method, path) == ("GET", "/repos/example/widget/pulls/42")
+            assert set(headers) == {"User-Agent"}
+            calls.append(path)
+
+        def getresponse(self):
+            return self
+
+        status = 200
+
+        def read(self, limit):
+            return json.dumps({"html_url": url, "number": 42, "head": {"sha": head},
+                               "base": {"ref": "main"}, "state": "open", "merged": False, "draft": False}).encode()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("http.client.HTTPSConnection", PublicGitHub)
+    args = (root, "research", "worker", rid, "conclusion", "Local checks passed.")
+    work = {"summary": "Check runtime", "resume_when": "After upgrade"}
+    for options in ({"remaining_work": work}, {"update_id": "local"}):
+        pending = report(*args, **options)
+        assert pending["repository_verified"] is None and "PR" in pending["remaining_work"]["summary"]
+        assert report(*args, **options) == pending
+        assert drain(root, registry, store, None) == 1
+        row = handoff()
+        assert row["inbox_state"] == "awaiting_conclusion"
+        assert "PR" in row["remaining_work"]["summary"]
+        assert row["agenda"]["remaining_work"] == row["remaining_work"]
+        if not options.get("update_id"):
+            assert "Check runtime" in row["remaining_work"]["summary"]
+    assert not calls
+    argv = ["--registry", str(registry), "--runtime-root", str(root), "--format", "json",
+            "manager-inbox", "report", "--goal-id", "research", "--agent-id", "worker",
+            "--request-id", rid, "--reply-text", "Submitted for review.", "--update-id", "submitted",
+            "--repository-delivery", json.dumps({"repository": repo, "pr": 42, "head": head})]
+    for _ in range(2):
+        assert main(argv) == 0
+        submitted = json.loads(capsys.readouterr().out)
+        assert submitted["ok"] and submitted["repository_verified"] == "review"
+        assert submitted["remaining_work"] is None
+    assert drain(root, registry, store, None) == 1
+    assert drain(root, registry, store, None) == 0
+    assert handoff()["inbox_state"] == "settled"
+    assert len(calls) == 1
+    replies = [m["text"] for m in store.messages(session["session_id"]) if m.get("origin") == "manager_followup"]
+    assert len(replies) == 3 and url in replies[-1] and head in replies[-1] and "待评审" in replies[-1]

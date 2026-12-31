@@ -214,6 +214,31 @@ def _check_private_return(root, route, row):
         raise ValueError("original requester no longer authorizes this recipient")
 
 
+def _public_repository_read(lookup):
+    """Bounded, anonymous GitHub observation. Never follow redirects or send local credentials."""
+    from http.client import HTTPException, HTTPSConnection
+
+    repo, pr = lookup["repository"], lookup.get("pr")
+    suffix = f"pulls/{pr}" if pr is not None else "commits/main"
+    connection = HTTPSConnection("api.github.com", timeout=5)
+    try:
+        connection.request("GET", f"/repos/{repo}/{suffix}", headers={"User-Agent": "LoopX"})
+        response = connection.getresponse()
+        if response.status != 200:
+            return None
+        data = json.loads(response.read(2**20))
+        if not isinstance(data, dict):
+            return None
+        if pr is None:
+            return {"url": data.get("html_url"), "head": data.get("sha"), "ref": "main"}
+        return {"url": data.get("html_url"), "head": data["head"]["sha"], "ref": data["base"]["ref"],
+                "pr": data["number"], "state": data["state"], "draft": data["draft"], "merged": data["merged"]}
+    except (OSError, HTTPException, ValueError, KeyError, TypeError):
+        return None
+    finally:
+        connection.close()
+
+
 def report(
     root,
     goal_id,
@@ -231,6 +256,7 @@ def report(
     workspace=None,
     request_revision=None,
     remaining_work=None,
+    repository_delivery=None,
     private_return_only=False,
     expected_previous_result_key=None,
 ):
@@ -260,6 +286,7 @@ def report(
                 workspace=workspace,
                 request_revision=request_revision,
                 remaining_work=remaining_work,
+                repository_delivery=repository_delivery,
                 private_return_only=private_return_only,
                 expected_previous_result_key=expected_previous_result_key,
             )
@@ -275,6 +302,11 @@ def report(
     if route.get("kind") == "peer" and phase != "conclusion":
         raise ValueError("peer replies require a conclusion; report a concrete result or blocker")
     audience_text = text + ("\n" + json.dumps(remaining_work, ensure_ascii=False) if remaining_work is not None else "")
+    if repository_delivery is not None:
+        audience_text += "\n" + json.dumps(repository_delivery, ensure_ascii=False)
+        if (isinstance(repository_delivery, dict) and "patch_sha256" in repository_delivery
+                and route["channel_id"] != "peer" and not conversation_scope(route)["private_conversation"]):
+            raise ValueError("blocked patch details require a private return")
     if (route["channel_id"] != "peer" and not conversation_scope(route)["private_conversation"]
             and not scan_public_boundary_text(audience_text)["ok"]):
         raise ValueError("reply contains private boundary material; write an audience-safe conclusion")
@@ -303,6 +335,8 @@ def report(
             request_revision=request_revision,
             remaining_work=remaining_work,
             expected_previous_result_key=expected_previous_result_key,
+            repository_delivery=repository_delivery,
+            repository_reader=_public_repository_read,
             include_replay=private_return_only,
         ),
         "status": (

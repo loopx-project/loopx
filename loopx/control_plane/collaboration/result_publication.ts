@@ -1,3 +1,5 @@
+import {isDeepStrictEqual} from "node:util";
+import {deliveryClaim, repositoryNote, repositoryReturn} from "./repository_delivery.ts";
 import { createHash } from "node:crypto";
 import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import type { JsonObject } from "../effect_program.ts";
@@ -56,7 +58,7 @@ export function usesReaderReturnFormat(reply: JsonObject): boolean {
 export function collaborationResultText(reply: JsonObject): string {
   const readerFormat = usesReaderReturnFormat(reply);
   const work = resultRemainingWork(reply.remaining_work);
-  return String(reply.text) + (work ? readerFormat ? `\n\n${work.summary}\n\n${work.resume_when}`
+  return String(reply.text) + repositoryNote(reply.repository_delivery) + (work ? readerFormat ? `\n\n${work.summary}\n\n${work.resume_when}`
     : `\n\n仍需完成 / Remaining work: ${work.summary}\n继续条件 / Continue when: ${work.resume_when}` : "");
 }
 
@@ -132,6 +134,15 @@ export function collaborationResultObservations(request: JsonObject, observation
     if (value.provider_delivery_id !== undefined
         && value.provider_delivery_id !== returnMessageId(String(request.request_id), record.key)) {
       throw new EffectRuntimeRequestError("result provider delivery identity conflict");
+    }
+    const brief = (historical?.brief ?? request.brief) as JsonObject | undefined;
+    const repo = value.phase === "conclusion" && value.decision === "adopt" ? brief?.repository_delivery : undefined;
+    const saved = value.repository_delivery as JsonObject | undefined;
+    if (repo !== undefined || saved !== undefined) {
+      const restored = repositoryReturn(repo, saved?.claim, undefined, saved, resultRemainingWork(saved?.reported_work));
+      if (!saved || !isDeepStrictEqual(saved, restored.receipt) || !isDeepStrictEqual(remainingWork, restored.work)) {
+        throw new EffectRuntimeRequestError("repository receipt conflicts with remaining work");
+      }
     }
     const checkedOutput = value.checked_output === undefined ? undefined
       : storedCheckedOutput(request, record.key, value, record.text_sha256);
@@ -214,7 +225,7 @@ export function planReceiverActions(params: JsonObject): JsonObject {
         || peers.has(id + ":" + key)) return invalid("invalid_peer_returns");
     peers.set(id + ":" + key, token);
   }
-  const keys = ["request_id", "decision", "reason", "link_current_todo", "related_todo_ids", "phase", "reply_text", "remaining_work"];
+  const keys = ["request_id", "decision", "reason", "link_current_todo", "related_todo_ids", "phase", "reply_text", "remaining_work", "repository_delivery"];
   function bounded(value: unknown, field: "reason" | "reply_text") {
     if (typeof value !== "string" || !value.trim() || /[\uD800-\uDFFF]/u.test(value)) return invalid(`invalid_${field}`);
     if ([...value].length > 2000) return invalid(`${field}_exceeds_max_chars`);
@@ -260,6 +271,10 @@ export function planReceiverActions(params: JsonObject): JsonObject {
       action.phase = input.phase;
       action.reply_text = bounded(input.reply_text, "reply_text");
     }
+    if (input.repository_delivery !== undefined) {
+      if (action.phase !== "conclusion" || decision !== "adopt" || !input.repository_delivery) return invalid("invalid_repository_delivery");
+      action.repository_delivery = deliveryClaim(input.repository_delivery);
+    }
     if (input.remaining_work !== undefined) {
       let work: ReturnType<typeof resultRemainingWork>;
       try {
@@ -282,10 +297,17 @@ export function planReceiverActions(params: JsonObject): JsonObject {
   return {actions};
 }
 
+/** Recheck the receiver's original inputs on readback, without another provider read. */
+export function reportedDelivery(reply: JsonObject) {
+  const delivery = reply.repository_delivery as JsonObject | undefined;
+  return {remaining_work: delivery ? delivery.reported_work : reply.remaining_work,
+    repository_delivery: delivery?.claim};
+}
+
 export function planCollaborationResult(params: JsonObject): JsonObject {
   const request = requireJsonObject(params.request, "result request");
   const phase = requireStringLiteral(params.phase, ["decision", "conclusion"], "result phase");
-  const remainingWork = resultRemainingWork(params.remaining_work);
+  let remainingWork = resultRemainingWork(params.remaining_work);
   if (remainingWork && phase !== "conclusion") {
     throw new EffectRuntimeRequestError("remaining work requires a conclusion");
   }
@@ -321,8 +343,10 @@ export function planCollaborationResult(params: JsonObject): JsonObject {
         || last.key !== params.expected_previous_result_key) {
       throw new EffectRuntimeRequestError("the original partial result changed before return");
     }
-    const unchanged = last.textSha256 === createHash("sha256").update(params.text.trim()).digest("hex")
-      && JSON.stringify(last.remainingWork) === JSON.stringify(remainingWork)
+    const delivery = last.value.repository_delivery as JsonObject | undefined;
+    const unchanged = isDeepStrictEqual(delivery?.claim ?? null, deliveryClaim(params.repository_delivery))
+      && last.textSha256 === createHash("sha256").update(params.text.trim()).digest("hex")
+      && isDeepStrictEqual(delivery ? delivery.reported_work : last.remainingWork, remainingWork)
       && JSON.stringify(last.attachments) === JSON.stringify(attachments);
     updateId = unchanged ? last.value.update_id ?? null : "managed-after-" + last.key;
     if (!unchanged && updates.some(r => r.value.update_id === updateId)) {
@@ -347,6 +371,18 @@ export function planCollaborationResult(params: JsonObject): JsonObject {
   if (returnFormatVersion !== undefined) value.return_format_version = returnFormatVersion;
   if (context !== null) Object.assign(value, {request_revision: context.revision, request_revision_digest: context.revision_digest});
   if (attachments.length) value.attachments = attachments;
+  const brief = (context?.brief ?? request.brief) as JsonObject | undefined;
+  const repo = phase === "conclusion" && decision === "adopt" ? brief?.repository_delivery : undefined;
+  const prior = old?.value.repository_delivery as JsonObject | undefined;
+  if (prior && !isDeepStrictEqual(prior.reported_work, remainingWork)) {
+    throw new EffectRuntimeRequestError("conflicting repository update");
+  }
+  const delivery = repositoryReturn(repo, params.repository_delivery, params.repository_observation, prior, remainingWork);
+  if (delivery.lookup) return {repository_lookup: delivery.lookup};
+  if (delivery.receipt) {
+    value.repository_delivery = delivery.receipt;
+    remainingWork = resultRemainingWork(delivery.work);
+  }
   if (remainingWork) value.remaining_work = remainingWork;
   if ([...collaborationResultText(value)].length > 20000) {
     throw new EffectRuntimeRequestError("reply and remaining work must fit the existing 20000-character result budget");
