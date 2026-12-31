@@ -257,7 +257,10 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
         "Dual .py/.ts decision drift or stale-revision overwrite mutates Todo state without CAS rejection.",
       leafBindings: [
         proof("Lifetime", [
-          pytest(["test_goal_activation.py::test_delete_stopped_goal_recovers_interrupted_registry_commit"]),
+          pytest([
+            "test_goal_activation.py::test_delete_stopped_goal_recovers_interrupted_registry_commit",
+            "test_quota_authority_settlement_journey.py::test_spend_ticket_cannot_cross_goal_recreation",
+          ]),
         ]),
         adapter("LifetimeParity.mjs", "spec_prototype", "Lifetime"),
         proof("MutationWait"),
@@ -344,7 +347,7 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
             "direct_spend_uses_the_preview_authority or quota_policy_writer_waits_for_the_debit or " +
             "refresh_cannot_relabel_observed_usage or default_refresh_spend_conflict or " +
             "returned_command_settles_and_repairs_receipts_without_another_debit or " +
-            "spend_cli_exit_at_receipt or refresh_retry_cannot or recreated_goal_has_its_own", nativeLean),
+            "spend_cli_exit_at_receipt or refresh_retry_cannot", nativeLean),
         ]),
         proof("QuotaDurability"),
         proof("RolloutDurability", [
@@ -355,7 +358,7 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
         adapter("DebitParity.mjs", "production_parity", "DebitClaims"),
         proof("CrashRecovery", [
           pytest(["test_turn_interruption_recovery.py"],
-            "before_effect or spend_native or spend_run_only or retired or revoked or normal_export or spend_preview_rejects_recreation",
+            "before_effect or spend_native or spend_run_only or retired or revoked or normal_export",
             { ...nativeLean, LOOPX_VERIFY_RECOVERY_LEAN: "1" }),
         ]),
         RELEASE_INVARIANTS_LEAF,
