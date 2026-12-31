@@ -725,6 +725,38 @@ test("managed mentions distinguish live steering, delayed replies and one-shot a
   assert.deepEqual(selectManagedMentions({rows: legacy, live: [100, 102]}), [false]);
 });
 
+test("a preceding paragraph cannot split the first list link", () => {
+  const lead = "a".repeat(68) + "\n\n";
+  const rows = Array.from({ length: 5 }, (_, i) => `- https://github.com/acme/widgets/pull/${i} merge ready\n`);
+  const limit = postRequestBytes("（5/5）\n\n" + lead + "- https://github.com", {});
+  const parts = splitLarkMarkdownPosts(lead + rows.join(""), {}, limit);
+  assert.ok(parts[0].endsWith(lead));
+  for (const row of rows) assert.equal(parts.filter(p => p.includes(row)).length, 1);
+});
+
+test("an oversized row can wrap without cutting a bare URL", () => {
+  const link = "https://example.test/long/42";
+  const text = "- " + "a".repeat(70) + " " + link + " " + "b".repeat(100);
+  const limit = postRequestBytes("（3/3）\n\n" + "x".repeat(86), {});
+  const parts = splitLarkMarkdownPosts(text, {}, limit);
+  assert.equal(parts.filter(p => p.includes(link)).length, 1);
+  assert.equal(parts.map(p => p.split("\n").slice(2).join("\n")).join(""), text);
+});
+
+test("oversized lists preserve complete links and recover prior byte boundaries", () => {
+  const rows = Array.from({ length: 212 }, (_, i) =>
+    `- https://github.com/acme/widgets/pull/${i + 1} ${"检".repeat(100)}`);
+  const text = rows.join("\n");
+  const parts = splitLarkMarkdownPosts(text, {});
+  const input = { text, template: {}, count: parts.length, sent: 1, positions: ["0"],
+    cursor: false, matches: false, completed: false, attempted: true, direct: false, resume: true };
+  assert.deepEqual(parts.flatMap(part => part.split("\n").slice(2).filter(Boolean)), rows);
+  assert.deepEqual(planMarkdownRecovery(input)?.parts, parts);
+  const prior = planMarkdownRecovery({ ...input, count: 3, legacySplit: true });
+  assert.equal(prior?.verify, 1);
+  assert.deepEqual(prior?.parts.map(part => part.length), [12407, 12463, 5570]);
+});
+
 test("markdown recovery validates one contiguous prefix before any provider reads", () => {
   const text = "测".repeat(20000);
   const count = splitLarkMarkdownPosts(text, {}).length;
