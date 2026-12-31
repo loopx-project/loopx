@@ -386,6 +386,18 @@ with exclusive_run_index_lock(Path(sys.argv[1]), operation="peer"):
     assert replay["idempotent_replay"] and _spend_run_count(runtime) == 1
 
 
+def _remove_native_spend_markers(index: Path, *debits: dict) -> None:
+    # A pre-transaction fixture must have neither commit metadata nor a
+    # transaction at the original effect. Keep unrelated state untouched.
+    markers = list((index.parent / ".transactions" / "quota-spend").glob("*.json"))
+    assert len(markers) == len(debits)
+    assert {json.loads(path.read_bytes())["effect_id"] for path in markers} == {
+        row["effect_ref"] for row in debits
+    }
+    for path in markers:
+        path.unlink()
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_exact_spend_and_combined_replay_reject_disagreeing_billing_terms(tmp_path, provider):
     project, runtime, registry = _write_fixture(tmp_path)
@@ -422,8 +434,8 @@ def test_exact_spend_and_combined_replay_reject_disagreeing_billing_terms(tmp_pa
     # A committed transaction must still have both artifacts on replay. An
     # intact index and a complete event cannot certify a damaged transaction.
     assert debit_record["quota_spend_commit"]
-    for path in (artifact, Path(debit_record["markdown_path"])):
-        saved = path.rename(tmp_path / path.name)
+
+    def assert_damaged_debit_rejected():
         for command in (combined, debit):
             rc, rejected = _run_cli(registry, runtime, *command, cwd=project)
             assert rc != 0 and not rejected["ok"], rejected
@@ -431,6 +443,10 @@ def test_exact_spend_and_combined_replay_reject_disagreeing_billing_terms(tmp_pa
             assert rejected.get("settlement_progress", {}).get("state") != "settled"
             assert not rejected.get("settlement_owed") and not rejected.get("appended")
             assert log.read_text(encoding="utf-8") == receipt_log and index.read_bytes() == initial_index
+
+    for path in (artifact, Path(debit_record["markdown_path"])):
+        saved = path.rename(tmp_path / path.name)
+        assert_damaged_debit_rejected()
         saved.rename(path)
         for command in (combined, debit):
             rc, replay = _run_cli(registry, runtime, *command, cwd=project)
@@ -455,13 +471,16 @@ def test_exact_spend_and_combined_replay_reject_disagreeing_billing_terms(tmp_pa
         elif field == "legacy_empty":
             details.update(slots=bad_value, source=bad_value)
         elif field == "missing_artifact":
-            # Model an actual pre-transaction index, not a damaged modern debit.
+            # Losing the index metadata alone cannot downgrade a native debit.
             rows_index = [json.loads(line) for line in initial_index.splitlines()]
             legacy, = (row for row in rows_index if row["classification"] == "quota_slot_spent")
             legacy.pop("quota_spend_commit")
             initial_index = "".join(json.dumps(row) + "\n" for row in rows_index).encode()
             index.write_bytes(initial_index)
             artifact.rename(tmp_path / "legacy-unavailable-spend.json")
+            log.write_text(receipt_log, encoding="utf-8")
+            assert_damaged_debit_rejected()
+            _remove_native_spend_markers(index, legacy)
         elif field in ("unknown_admission_source", "unknown_legacy_terms"):
             admission, = (row for row in rows if row["event_kind"] == "quota_should_run")
             assert admission["details"].pop("quota_spend_source") == "heartbeat"
@@ -611,6 +630,7 @@ def test_exact_spend_and_refresh_reject_another_turns_debit_file(
             row["generated_at"] = record["generated_at"] = "2026-11-01T12:00:00Z"
             path.write_text(json.dumps(record) + "\n", encoding="utf-8")
         index.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        _remove_native_spend_markers(index, target, sibling)
     original_artifacts = [path.read_bytes() for path in artifacts]
     assert [(json.loads(data)["quota_event"]["slots"], json.loads(data)["quota_event"]["source"])
             for data in original_artifacts] == [(1, "heartbeat"), (1, "heartbeat")]
@@ -1702,15 +1722,10 @@ def test_execution_evidence_uses_explicit_finding_binding_in_settlement(tmp_path
     assert _spend_run_count(runtime) == 1 and log.read_bytes() == before
 
 
-@pytest.mark.parametrize(("provider", "response"), [
-    pytest.param("file", "complete", id="complete-file"),
-    pytest.param("sqlite", "lost", id="lost-sqlite"),
-    pytest.param("file", "missing_receipt", id="missing-receipt-file"),
-    pytest.param("sqlite", "wrong_turn", id="wrong-turn-sqlite"),
-    pytest.param("file", "wrong_writeback", id="wrong-writeback-file"),
-    pytest.param("sqlite", "wrong_event", id="wrong-event-sqlite"),
-])
-def test_owed_command_checks_child_receipts_or_recovers_without_another_debit(tmp_path, monkeypatch, provider, response):
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_owed_command_checks_child_receipts_or_recovers_without_another_debit(tmp_path, monkeypatch, provider):
+    from unittest.mock import Mock
+
     from loopx.cli_commands import refresh_settlement
 
     project, runtime, registry = _write_fixture(tmp_path)
@@ -1723,41 +1738,35 @@ def test_owed_command_checks_child_receipts_or_recovers_without_another_debit(tm
         "--delivery-boundary", "in_flight_continuation", "--no-global-sync", "--suppress-external-sinks",
         cwd=project)
     assert rc == 0 and _spend_run_count(runtime) == 0, original
-    def settle(payload):
-        refresh_settlement.settle_refreshed_turn(payload, registry_path=registry,
-            runtime_root=runtime, goal_id=GOAL_ID, agent_id=AGENT_ID, todo_id=TODO_ID,
-            replan_obligation_id=None, turn_instance_id=TURN_ID, goal_ref=None)
+
     real_run = subprocess.run
     real_read = refresh_settlement.read_heartbeat_settlement
-    calls = []
+    committed = None
     readbacks = []
+
     def observe_readback(*args, **kwargs):
         readbacks.append(kwargs["turn_instance_id"])
         return real_read(*args, **kwargs)
-    def observe_child(command, **kwargs):
-        calls.append(command)
-        result = real_run(command, **kwargs)
-        assert result.returncode == 0
-        if response == "lost":
-            raise OSError("Synthetic response loss after the real commitment")
-        child = json.loads(result.stdout)
-        receipts = child["settlement_result"]["receipts"]
-        if response == "missing_receipt":
-            receipts.pop()
-        elif response == "wrong_turn":
-            child["settlement_identity"]["turn_instance_id"] = "different-turn"
-        elif response == "wrong_writeback":
-            receipts[1]["source_ref"] = "rollout_event:foreign-writeback"
-        elif response == "wrong_event":
-            child["rollout_event"]["event_id"] = "different-event"
-        return subprocess.CompletedProcess(command, result.returncode, json.dumps(child), result.stderr)
+
+    def lose_response(command, **kwargs):
+        nonlocal committed
+        assert committed is None
+        committed = real_run(command, **kwargs)
+        assert committed.returncode == 0
+        raise OSError("Synthetic response loss after the real commitment")
+
+    def settle(payload):
+        readbacks.clear()
+        refresh_settlement.settle_refreshed_turn(payload, registry_path=registry,
+            runtime_root=runtime, goal_id=GOAL_ID, agent_id=AGENT_ID, todo_id=TODO_ID,
+            replan_obligation_id=None, turn_instance_id=TURN_ID, goal_ref=None)
+
     monkeypatch.setattr(refresh_settlement, "read_heartbeat_settlement", observe_readback)
-    monkeypatch.setattr(refresh_settlement.subprocess, "run", observe_child)
+    monkeypatch.setattr(refresh_settlement.subprocess, "run", Mock(side_effect=AssertionError("unexpected debit")))
     wrong = copy.deepcopy(original)
     wrong["settlement_owed"]["command"] = wrong["settlement_owed"]["command"].replace(TURN_ID, "different-turn")
     settle(wrong)
-    assert not wrong["ok"] and not calls and readbacks == [TURN_ID] and _spend_run_count(runtime) == 0
-    readbacks.clear()
+    assert not wrong["ok"] and readbacks == [TURN_ID] and _spend_run_count(runtime) == 0
     foreign = copy.deepcopy(original)
     owed = foreign["settlement_owed"]
     argv = owed.get("command_argv") or shlex.split(owed["command"])
@@ -1767,21 +1776,48 @@ def test_owed_command_checks_child_receipts_or_recovers_without_another_debit(tm
     owed["command"] = refresh_settlement.render_owed_host_command(argv)
     settle(foreign)
     assert not foreign["ok"] and "current CLI route" in foreign["error"]
-    assert not calls and readbacks == [TURN_ID] and _spend_run_count(runtime) == 0
-    readbacks.clear()
-    result = copy.deepcopy(original)
-    settle(result)
-    assert result["ok"] and result["settlement_progress"]["state"] == "settled", result
-    assert readbacks == ([] if response == "complete" else [TURN_ID])
-    if response == "lost":
-        assert "Synthetic response loss" in result["quota_spend"]["transport_warning"]
-    assert len(calls) == 1 and _spend_run_count(runtime) == 1
+    assert readbacks == [TURN_ID] and _spend_run_count(runtime) == 0
+
+    monkeypatch.setattr(refresh_settlement.subprocess, "run", lose_response)
+    recovered = copy.deepcopy(original)
+    settle(recovered)
+    assert recovered["ok"] and recovered["settlement_progress"]["state"] == "settled", recovered
+    assert "Synthetic response loss" in recovered["quota_spend"]["transport_warning"]
+    assert readbacks == [TURN_ID] and _spend_run_count(runtime) == 1
+    assert committed is not None
+
+    # Vary only the response delivered to the parent. Each copy starts from
+    # the original writeback and the same real, freshly appended debit.
+    for response in ("complete", "missing_receipt", "wrong_turn", "wrong_writeback", "wrong_event", "wrong_effect"):
+        child = json.loads(committed.stdout)
+        receipts = child["settlement_result"]["receipts"]
+        if response == "missing_receipt":
+            receipts.pop()
+        elif response == "wrong_turn":
+            child["settlement_identity"]["turn_instance_id"] = "different-turn"
+        elif response == "wrong_writeback":
+            receipts[1]["source_ref"] = "rollout_event:foreign-writeback"
+        elif response == "wrong_event":
+            child["rollout_event"]["event_id"] = "different-event"
+        elif response == "wrong_effect":
+            receipts[-1]["effect_id"] = "different-effect"
+        deliver = Mock(return_value=subprocess.CompletedProcess(committed.args, 0, json.dumps(child)))
+        monkeypatch.setattr(refresh_settlement.subprocess, "run", deliver)
+        result = copy.deepcopy(original)
+        settle(result)
+        deliver.assert_called_once()
+        assert deliver.call_args.args == (committed.args,), response
+        assert readbacks == ([] if response == "complete" else [TURN_ID]), response
+        assert result["ok"] and result["settlement_progress"]["state"] == "settled", result
+        assert result["settlement_result"] == recovered["settlement_result"], response
+        assert _spend_run_count(runtime) == 1
+
     monkeypatch.setattr(refresh_settlement.subprocess, "run", real_run)
     replay = copy.deepcopy(original)
     settle(replay)
     assert replay["ok"] and replay["quota_spend"]["idempotent_replay"] and _spend_run_count(runtime) == 1
-    assert readbacks == ([TURN_ID] if response == "complete" else [TURN_ID, TURN_ID])
-    assert result["settlement_result"] == replay["settlement_result"]
+    assert readbacks == [TURN_ID]
+    assert recovered["settlement_result"] == replay["settlement_result"]
 
 
 @pytest.mark.parametrize(("provider", "interleaving"), [
