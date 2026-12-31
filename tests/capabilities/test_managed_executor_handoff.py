@@ -542,6 +542,7 @@ def test_receiver_rechecks_only_unstarted_work(steward, tmp_path, monkeypatch, p
     assert post()[0] == 200
     assert store.load_session(sid)["upstream_context_history"][-1]["agent_id"] == "codex"
     assert check(operation, prior)
+    assert not check(operation, {**prior, "_managed_source_thread_id": "unrelated-predecessor"})
     for change in ({"_automatic_continuation": False}, {"delta_count": 1}, {"upstream_turn_id": "started"},
                    {"loopx_request": {**prior["loopx_request"], "host": "other"}}):
         assert not check(operation, {**prior, **change})
@@ -1062,6 +1063,11 @@ def test_automatic_opening_failure_rechecks_once_in_original_session(steward, tm
     check = managed_retry.recovery_probe(service, request["actor"], choices=request["advancement_choices"])
     monkeypatch.setattr(managed_retry, "timestamp_age_at_least", lambda *a, **k: True)
     assert check(op, prior)
+    original = prior["_managed_source_thread_id"]
+    store.update_session(sid, upstream_thread_id="other-receiver")
+    assert not check(op, prior)
+    store.update_session(sid, upstream_thread_id=original)
+    assert check(op, prior)
     for change in ({"_automatic_continuation": False}, {"delta_count": 1}, {"upstream_turn_id": "started"},
                    {"first_event_at": prior["started_at"]}, {"response": {}}, {"execution_dispatch": "committed"}):
         assert not check(op, {**prior, **change})
@@ -1212,6 +1218,11 @@ def test_receiver_quota_retry_honors_legacy_reset_at_managed_admission(steward, 
         assert probe(slot, op, {**prior, "response": {"native_loopx": invalid}}) is None
     assert runtime._managed_continuation_checks[sid]["next_eligible_at_ms"] == due_ms
     monkeypatch.setattr(retry.time, "time_ns", lambda: due_ms * 1_000_000)
+    assert probe(slot, op, prior) == slot + ".quota-retry.1"
+    original = prior["_managed_source_thread_id"]
+    store.update_session(sid, upstream_thread_id="other-receiver")
+    assert probe(slot, op, prior) is None
+    store.update_session(sid, upstream_thread_id=original)
     assert probe(slot, op, prior) == slot + ".quota-retry.1"
     for change in ({"replayed": True}, {"effects": {**native["effects"], "state_written": True}}):
         assert probe(slot, op, {**prior, "response": {"native_loopx": {**native, **change}}}) is None

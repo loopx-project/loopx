@@ -223,11 +223,18 @@ function lastExecutorHandoff(session: JsonObject) {
   return {previous, source, at};
 }
 
+// Legacy attempts can lack both observations. Every recorded binding must agree.
+function matchesAttemptThread(prior: JsonObject, thread: unknown): boolean {
+  return [prior.accepted_thread_id, prior.source_thread_id].every(id =>
+    id === undefined || (typeof id === "string" && !!id && id === thread));
+}
+
 /** The immediately preceding executor may differ. Never change the
  * revision set, checkout or actor and never authorize a task replay. */
 function sameWorkAfterHandoff(session: JsonObject, request: JsonObject, prior: JsonObject, receiverStart?: bigint): boolean {
   const move = lastExecutorHandoff(session);
-  if (!move || !isDeepStrictEqual(prior.loopx_request, {...request, host: move.source.host})) return false;
+  if (!move || !matchesAttemptThread(prior, move.previous.thread_id)
+      || !isDeepStrictEqual(prior.loopx_request, {...request, host: move.source.host})) return false;
   const {previous, source, at: cutover} = move;
   const history = session.upstream_context_history;
   // Original cutovers recorded only the endpoint. Within one transport
@@ -419,6 +426,7 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
     && operation.startsWith("advancement.") && (request.advancement_choices !== undefined || request.todo_id != null)
     && session.status === "ready" && session.active_turn_id == null;
   const moved = automatic && sameWorkAfterHandoff(session, request, prior);
+  if (!moved && !matchesAttemptThread(prior, session.upstream_thread_id)) return false;
   if (basis.selection_event !== undefined) {
     const receiver = operation.endsWith(".precommit-retry");
     // An older untyped failure with a verified missing claim can use
@@ -618,7 +626,8 @@ function quotaRecoveryAttempt(
       || prior.origin !== "native_loopx" || prior.loopx_execution !== true || prior.automatic_advancement !== true) {
     return {retry_allowed: false};
   }
-  const sameRequest = isDeepStrictEqual(prior.loopx_request, request);
+  const sameRequest = isDeepStrictEqual(prior.loopx_request, request)
+    && matchesAttemptThread(prior, session.upstream_thread_id);
   const completedMicros = typeof prior.completed_at === "string" ? parseTodoTimestampMicros(prior.completed_at) : null;
   const nowMs = typeof basis.now_ms === "number" && Number.isFinite(basis.now_ms) ? basis.now_ms : null;
   // Derive the next slot and backoff from the exact recorded attempt. A caller
@@ -656,9 +665,7 @@ function quotaRecoveryAttempt(
     : typeof request.todo_id === "string" && !!request.todo_id;
   if (restartRecovery) {
     // Stop is durable before Chat changes status. Even server_restarted can mask it.
-    if (!sameRequest || !validTarget || prior.interrupt_requested !== false
-        || [prior.accepted_thread_id, prior.source_thread_id].some(thread =>
-          thread !== undefined && (typeof thread !== "string" || !thread || thread !== session.upstream_thread_id))) {
+    if (!sameRequest || !validTarget || prior.interrupt_requested !== false) {
       return {retry_allowed: false};
     }
     const inspection = jsonObject(basis.inspection);
