@@ -67,4 +67,25 @@ theorem unrelated (plan : Basis) (n : Nat) :
   | zero => simp [admit]
   | succ n ih => simpa [List.replicate_succ, advance] using ih
 
+-- Fix one plan and candidate. For this operation id the only varying term
+-- is the submitted verdict. A fresh id uses the current provider revision.
+inductive Outcome where
+  | applied | replayed | mismatch | stale
+  deriving DecidableEq
+
+def resolve (recorded : Option Bool) (passed : Bool) (plan current : Basis) : Outcome :=
+  match recorded with
+  | some original => if original = passed then .replayed else .mismatch
+  | none => if admit plan current then .applied else .stale
+
+-- Publication invalidates new work, but cannot erase the original receipt
+-- or let a different verdict reuse it.
+theorem afterPublication (plan : Basis) (passed : Bool) (before after : List Event) (digest : Nat) :
+    let current := (before ++ .published digest :: after).foldl advance plan
+    resolve (some passed) passed plan current = .replayed ∧
+    resolve (some passed) (!passed) plan current = .mismatch ∧
+    resolve none passed plan current = .stale := by
+  simp only [resolve, consumed]
+  cases passed <;> decide
+
 end TreeRunParity
