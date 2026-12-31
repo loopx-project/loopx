@@ -43,6 +43,32 @@ WORKFLOW_DOMAIN_PROFILES: tuple[Mapping[str, object], ...] = (
         ],
     },
     {
+        "id": "lark-private-reply",
+        "title": "Lark private quote and thread scope",
+        "quality_risk": "high",
+        "purpose": "Verify the direct quote and bound the thread excerpt to the original conversation.",
+        "catalog_families": ["State And Boundary"],
+        "trigger_hints": (
+            "loopx/control_plane/collaboration/conversation_reply_context.ts",
+            "loopx/extensions/lark/event_collector_runtime.py",
+            "loopx/extensions/lark/private_source_verification.py",
+            "loopx/extensions/lark/private_conversations.py",
+            "loopx/extensions/lark/private_ingress.py",
+            "tests/control_plane_ts/conversation_reply_context.test.ts",
+            "tests/test_lark_private_conversations.py",
+            "tests/test_lark_native_reply_context.py",
+            "tests/canary/test_lark_private_reply_selection.py",
+            "examples/lark-private-reply-smoke.py",
+        ),
+        "checks": [
+            {
+                "command": "python3 examples/lark-private-reply-smoke.py",
+                "tier": "default",
+                "reason": "Check compact replies, chronological bounds, forged quotes and foreign messages.",
+            },
+        ],
+    },
+    {
         "id": "issue-fix-reviewer-routing",
         "title": "Issue-fix reviewer routing and bilingual guide",
         "purpose": (

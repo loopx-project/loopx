@@ -1740,87 +1740,78 @@ def test_completed_stop_batch_retains_source_and_grant_fences(completed_group_st
     assert not provider.writes and not provider.reaction_creates
 
 
-@pytest.mark.parametrize("captured_thread", [False, True])
-def test_private_reply_keeps_the_exact_quote_when_thread_id_is_optional(ordinary, captured_thread):  # noqa: F811
+def test_private_reply_keeps_the_exact_quote_across_thread_redeliveries(ordinary):  # noqa: F811
+    """Same question, different quotes. Only the provider can fill a missing thread."""
     store, runtime, provider, transport = connect(ordinary)
+    request_http, capture = ordinary[3:5]
     profile = "steward-app"
-    parent = provider.event(profile, "private-quote-parent", "Original quote\n\n**Second paragraph**")
-    reply = provider.event(profile, "private-quote-reply", "My question\n\n**Keep its formatting**")
-    parent_id, reply_id = parent["message_id"], reply["message_id"]
-    thread_id = "omt_private_quote"
-    reply.update(parent_id=parent_id, root_id=parent_id, thread_id=thread_id if captured_thread else None)
-    child = provider.messages[reply_id]
-    child.update(parent_id=parent_id, root_id=parent_id, thread_id=thread_id, thread_message_position=0)
-    provider.messages[parent_id].update(thread_id=thread_id, thread_message_position=-1, thread_replies=[child])
+    turns = set()
+    expected_targets, expected_topics = [], []
     with closing(runtime):
-        assert transport.admit(profile, reply)["status"] == "durably_accepted"
-        request, = transport.core.pending()
-        sid, tid = request["session_id"], request["turn_id"]
-        transport = LarkPrivateConversations(controller=runtime, runtime_root=transport.runtime_root,
-            runner=provider, cli_bin="lark-cli")
-        redelivery = {**reply, "event_id": "redelivered-private-quote", "thread_id": None}
-        assert transport.admit(profile, redelivery)["status"] == "durably_accepted"
-        assert transport.admit(profile, {**redelivery, "thread_id": "omt_other"})["status"] == "source_conflict"
-        runtime.wait_for_turn(session_id=sid, turn_id=tid, timeout_sec=10)
-        original, = [row for row in store.messages(sid) if row["role"] == "user"]
-        status, snapshot = ordinary[3](f"/api/chat/sessions/{sid}?message_limit=5&turn_id={tid}")
-        assert status == 200
-        visible = next(row for row in snapshot["messages"] if row["message_id"] == original["message_id"])
-        context = visible["reply_context"]
-        assert context["source_text"] == reply["content"]
-        assert context["parent"] == {"message_id": parent_id, "content": parent["content"], "complete": True}
-        assert context["thread"]["thread_id"] == thread_id
-        assert context["thread"]["before_message_id"] == reply_id
-        assert visible["text"] == original["text"] == request["message"]
-        transport.reconcile()
-        assert provider.topic_writes == [(reply["chat_id"], parent_id, "Runtime response.")]
+        for shape in ("compact", "full", "nested"):
+            parent = provider.event(profile, f"{shape}-parent", f"Quote {shape}\n\n**Second paragraph**")
+            reply = provider.event(profile, f"{shape}-reply", "My question\n\n**Keep its formatting**")
+            parent_id, reply_id = parent["message_id"], reply["message_id"]
+            thread_id = f"omt_{shape}"
+            child = provider.messages[reply_id]
+            if shape == "nested":
+                root_id = provider.event(profile, "nested-root", "Earlier topic")["message_id"]
+                provider.messages[parent_id].update(parent_id=root_id, root_id=root_id, thread_id="omt_parent",
+                    sender={"id": provider.profile_apps[profile], "sender_type": "app"})
+            else:
+                root_id = parent_id
+                provider.messages[parent_id].update(thread_id=thread_id, thread_message_position=-1, thread_replies=[child])
+            child.update(parent_id=parent_id, root_id=root_id, thread_id=thread_id,
+                         thread_message_position=-1 if shape == "nested" else 0)
+            reply.update(parent_id=parent_id, root_id=root_id)
+            if shape != "nested":
+                reply["thread_id"] = thread_id if shape == "full" else None
 
+            assert transport.admit(profile, reply)["status"] == "durably_accepted"
+            request, = [row for row in transport.core.pending() if row["turn_id"] not in turns]
+            sid, tid = request["session_id"], request["turn_id"]
+            transport = LarkPrivateConversations(controller=runtime, runtime_root=transport.runtime_root,
+                runner=provider, cli_bin="lark-cli")
+            replay = {**reply, "event_id": f"replay-{shape}"}
+            if shape == "nested":
+                full = {**reply, "event_id": "nested-full", "thread_id": thread_id}
+                assert transport.admit(profile, full)["status"] == "durably_accepted"
+                assert transport.admit(profile, {**full, "parent_id": root_id})["status"] == "source_conflict"
+                assert transport.admit(profile, {**full, "root_id": parent_id})["status"] == "source_conflict"
+            else:
+                replay["thread_id"] = None
+            assert transport.admit(profile, replay)["status"] == "durably_accepted"
+            assert transport.admit(profile, {**replay, "thread_id": "omt_parent"})["status"] == "source_conflict"
+            assert runtime.wait_for_turn(session_id=sid, turn_id=tid, timeout_sec=10)["status"] == "completed"
+            turns.add(tid)
+            expected_targets.append(reply_id)
+            expected_topics.append((reply["chat_id"], root_id, "Runtime response."))
 
-@pytest.mark.parametrize("event_shape", ["compact"])
-def test_nested_private_reply_deduplicates_when_thread_history_is_unavailable(ordinary, event_shape):  # noqa: F811
-    store, runtime, provider, transport = connect(ordinary)
-    profile = "steward-app"
-    root = provider.event(profile, "nested-root", "Earlier topic")
-    parent = provider.event(profile, "nested-parent", "Exact quoted answer\n\n**Second paragraph**")
-    reply = provider.event(profile, "nested-reply", "My question\n\n**Keep its formatting**")
-    root_id, parent_id, reply_id = (row["message_id"] for row in (root, parent, reply))
-    thread_id = "omt_nested_child"
-    reply.update(parent_id=parent_id, root_id=root_id)
-    provider.messages[parent_id].update(parent_id=root_id, root_id=root_id, thread_id="omt_parent",
-        sender={"id": provider.profile_apps[profile], "sender_type": "app"})
-    child = provider.messages[reply_id]
-    child.update(parent_id=parent_id, root_id=root_id)
-    if event_shape != "provider_without_thread":
-        child.update(thread_id=thread_id, thread_message_position=-1)
-    if event_shape == "full":
-        reply["thread_id"] = thread_id
-    with closing(runtime):
-        assert transport.admit(profile, reply)["status"] == "durably_accepted"
-        request, = transport.core.pending()
-        sid, tid = request["session_id"], request["turn_id"]
-        transport = LarkPrivateConversations(controller=runtime, runtime_root=transport.runtime_root,
-            runner=provider, cli_bin="lark-cli")
-        full = {**reply, "event_id": "nested-full-redelivery", "thread_id": thread_id}
-        expected = "source_conflict" if event_shape == "provider_without_thread" else "durably_accepted"
-        assert transport.admit(profile, full)["status"] == expected
-        compact = {**reply, "event_id": "nested-compact-redelivery"}
-        compact.pop("thread_id", None)
-        assert transport.admit(profile, compact)["status"] == "durably_accepted"
-        assert transport.admit(profile, {**full, "thread_id": "omt_parent"})["status"] == "source_conflict"
-        assert transport.admit(profile, {**full, "parent_id": root_id})["status"] == "source_conflict"
-        assert runtime.wait_for_turn(session_id=sid, turn_id=tid, timeout_sec=10)["status"] == "completed"
-        original, = [row for row in store.messages(sid) if row["role"] == "user"]
-        status, snapshot = ordinary[3](f"/api/chat/sessions/{sid}?message_limit=5&turn_id={tid}")
-        assert status == 200
-        visible = next(row for row in snapshot["messages"] if row["message_id"] == original["message_id"])
-        context = visible["reply_context"]
-        assert context["source_text"] == reply["content"]
-        assert context["parent"] == {"message_id": parent_id, "content": parent["content"], "complete": True}
-        assert "thread" not in context
-        assert visible["text"] == original["text"] == request["message"]
-        transport.reconcile()
-        replies = [args for args in provider.calls if "+messages-reply" in args and "--dry-run" not in args]
-        assert sum(args[args.index("--message-id") + 1] == reply_id for args in replies) == 1
+            original, = [row for row in store.messages(sid) if row["role"] == "user" and row["turn_id"] == tid]
+            status, snapshot = request_http(f"/api/chat/sessions/{sid}?message_limit=5&turn_id={tid}")
+            assert status == 200
+            visible, = [row for row in snapshot["messages"] if row["role"] == "user"]
+            assert visible["message_id"] == original["message_id"]
+            assert visible["text"] == original["text"] == request["message"]
+            context = visible["reply_context"]
+            assert context["source_text"] == reply["content"]
+            assert context["parent"] == {"message_id": parent_id, "content": parent["content"], "complete": True}
+            if shape == "nested":
+                assert "thread" not in context
+            else:
+                assert context["thread"]["thread_id"] == thread_id
+                assert context["thread"]["before_message_id"] == reply_id
+
+        assert len(transport.core.pending()) == len(turns) == 3
+        assert transport.reconcile() == 3
+        assert transport.reconcile() == 0
+        assert sorted(provider.topic_writes) == sorted(expected_topics)
+        # Count attempts before provider idempotency can mask a duplicate.
+        sends = [args for args in provider.calls if "--dry-run" not in args
+                 and ("+messages-reply" in args or "+messages-send" in args)]
+        assert all("+messages-reply" in args and args[args.index("--profile") + 1] == profile for args in sends)
+        assert sorted(args[args.index("--message-id") + 1] for args in sends) == sorted(expected_targets)
+        assert sum(json.loads(line)["method"] == "turn/start" for line in capture.read_bytes().splitlines()) == 3
 
 
 def test_group_admission_joins_fresh_identity_and_core_rechecks_source_changes(fast_ordinary):
