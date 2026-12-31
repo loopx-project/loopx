@@ -2,6 +2,7 @@
 from contextlib import closing
 import time
 import json
+import uuid
 
 import pytest
 
@@ -669,14 +670,25 @@ def test_history_batches_only_visible_collaboration_carriers(flow, monkeypatch):
     assert calls == [(sid, ["second", "first"])]
 
 
+def _seed_history(store, sid, rows, *, turn_id=None):
+    # Only the disposable, single-writer prefix is synthetic. Use a real row
+    # for the journal format and the store for every append after paging starts.
+    role, text = rows[0]
+    sample = store.append_message(sid, role=role, text=text, turn_id=turn_id)
+    with (store.sessions_root / sid / "messages.jsonl").open("a", encoding="utf-8") as journal:
+        for role, text in rows[1:]:
+            row = {**sample, "message_id": uuid.uuid4().hex, "role": role, "text": text}
+            print(json.dumps(row, ensure_ascii=False), file=journal)
+
+
 def test_history_page_keeps_one_original_collaboration_carrier(flow, monkeypatch):  # noqa: F811
     from loopx.capabilities.manager_context.roundtrip import project_chat_session_snapshot
 
     root, registry, store, create = flow
     session, turn, _ = create(brief=_history_page_brief())
     sid, tid = session["session_id"], turn["turn_id"]
-    for i in range(200 - len(store.messages(sid))):
-        store.append_message(sid, role="user", text=f"Independent history row {i}")
+    padding = [("user", f"Independent history row {i}") for i in range(200 - len(store.messages(sid)))]
+    _seed_history(store, sid, padding)
     answer = store.append_message(sid, role="agent", text="Original answer", turn_id=tid)
     load_turn, collab_turns, reads = store.load_turn, store.collaboration_turns, []
     def observed(*args):
@@ -689,6 +701,8 @@ def test_history_page_keeps_one_original_collaboration_carrier(flow, monkeypatch
     monkeypatch.setattr(store, "collaboration_turns", observed_batch)
     first = project_chat_session_snapshot(root, store, sid, registry=registry, message_limit=200)
     assert reads == [], "A page without the original carrier must not project off-page Turns"
+    assert len(first["messages"]) == 200
+    assert [(r["role"], r["text"]) for r in first["messages"][-len(padding):]] == padding
     assert not any(row.get("collaboration") for row in first["messages"])
     store.append_message(sid, role="agent", text="Later answer outside frozen prefix", turn_id=tid)
     second = project_chat_session_snapshot(root, store, sid, registry=registry,
@@ -745,14 +759,16 @@ def test_original_history_and_turn_pages_freeze_boundaries_and_scope_fences(ordi
     })
     assert status == 201
     sid = opened["session_id"]
-    for i in range(430):
-        store.append_message(sid, role="user" if i % 2 == 0 else "agent",
-            text="完整正文" * 3000 if i == 201 else f"Unrelated history {i}")
+    history = [
+        ("user" if i % 2 == 0 else "agent", "完整正文" * 3000 if i == 201 else f"Unrelated history {i}")
+        for i in range(430)
+    ]
+    _seed_history(store, sid, history)
     turn, _ = store.create_turn(sid, client_turn_id="selected-original", message="完整原始要求" * 3000, origin="web")
     tid = turn["turn_id"]
-    for i in range(202):
-        store.append_message(sid, role="agent", text=f"Original response {i}", turn_id=tid,
-            attachments=[{"name": "original.png", "data_url": "data:image/png;base64,AA=="}] if i == 201 else None)
+    _seed_history(store, sid, [("agent", f"Original response {i}") for i in range(201)], turn_id=tid)
+    attachments = [{"name": "original.png", "data_url": "data:image/png;base64,AA=="}]
+    store.append_message(sid, role="agent", text="Original response 201", turn_id=tid, attachments=attachments)
     store.update_turn(sid, tid, status="completed", response={"message": "Original response 201"})
     later, _ = store.create_turn(sid, client_turn_id="later-correction", message="Check another case", origin="web")
     store.update_turn(sid, later["turn_id"], status="running")
@@ -778,6 +794,10 @@ def test_original_history_and_turn_pages_freeze_boundaries_and_scope_fences(ordi
     assert whole["active_turn"]["turn_id"] == later["turn_id"] and len(whole["messages"]) == total_before
     assert "selected_turn" not in whole
     expected = [row for row in whole["messages"] if row.get("turn_id") == tid]
+    assert len({r["message_id"] for r in whole["messages"]}) == total_before == 634
+    assert [(r["role"], r["text"]) for r in whole["messages"][:430]] == history
+    assert [r["text"] for r in expected[1:]] == [f"Original response {i}" for i in range(202)]
+    assert expected[-1]["attachments"] == attachments
     recovered, recover = [], runtime.recover_exited_turn
     def observe_recovery(source):
         recovered.append(source)
@@ -818,6 +838,15 @@ def test_original_history_and_turn_pages_freeze_boundaries_and_scope_fences(ordi
     assert capture.read_bytes() == before, "A scoped read cannot execute or recover model work"
     assert "turn_id" not in request(path + "?message_limit=200")[1]["message_page"]
     assert recovered == [sid], "An unscoped Chat refresh keeps its ordinary recovery behavior"
+    page = page1
+    for start in range(0, total_before, 200):
+        if start:
+            params = {"message_limit": 200, "message_cursor": page["message_page"]["next_cursor"]}
+            code, page = request(path + "?" + urlencode(params))
+            assert code == 200
+        assert page["message_page"]["total"] == total_before
+        assert page["messages"] == whole["messages"][start:start + 200]
+    assert page["message_page"]["next_cursor"] is None
     for selected in [None, later["turn_id"]]:
         wrong = {"message_limit": 200, "message_cursor": cursor, **({"turn_id": selected} if selected else {})}
         assert request(path + "?" + urlencode(wrong))[0] == 400
