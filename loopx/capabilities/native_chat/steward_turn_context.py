@@ -384,6 +384,37 @@ def resolve_steward_validation_context(
     return as_dict(context)
 
 
+MONITOR_REPORT_VALIDATOR = "steward_monitor_report"
+_REPORT_SECTION_LIMIT = 24000
+_REPORT_SECTION_COUNT = 8
+
+
+def section_monitor_report(candidate: dict[str, object]) -> None:
+    """Reshape only a standalone monitor document before the usual action validation."""
+    if candidate.get("result_kind") not in ("validated_progress", "validated_completion"):
+        return
+    if any(candidate.get(key) is not None for key in ("context_handoff", "steward_user_actions", "inbox_actions")):
+        return
+    raw = candidate.get("steward_owner_report")
+    if isinstance(raw, Mapping) and set(raw) == {"markdown"}:
+        raw = raw["markdown"]
+    if not isinstance(raw, str):
+        return
+    body = raw.strip()
+    if not _REPORT_SECTION_LIMIT < len(body) <= (_REPORT_SECTION_LIMIT + 1) * _REPORT_SECTION_COUNT - 1:
+        return
+    # Each removed newline is restored by the normalizer. Never split a row or discard a suffix.
+    sections: list[str] = []
+    start = 0
+    while len(body) - start > _REPORT_SECTION_LIMIT:
+        end = body.rfind("\n", start, start + _REPORT_SECTION_LIMIT + 1)
+        if end <= start or len(sections) >= _REPORT_SECTION_COUNT - 1:
+            return
+        sections.append(body[start:end])
+        start = end + 1
+    candidate["steward_owner_report"] = {"markdown_parts": [*sections, body[start:]]}
+
+
 def normalize_steward_actions(
     candidate: Mapping[str, object],
     context: Mapping[str, object],
@@ -395,6 +426,7 @@ def normalize_steward_actions(
         "context_handoff": None,
         "user_actions": [],
         "owner_report": None,
+        "report_failure": None,
         "validation_error": None,
     }
     delegation = as_mapping(context.get("context_delegation"))
@@ -447,6 +479,7 @@ def normalize_steward_actions(
         state["user_actions"] = cleaned
     raw_report = candidate.get("steward_owner_report")
     if raw_report is not None:
+        state["report_failure"] = "报告格式无效"
         # Input sections are one document. Only the provider owns wire splitting and retries.
         multipart = isinstance(raw_report, Mapping) and "markdown_parts" in raw_report
         if multipart:
@@ -454,7 +487,7 @@ def normalize_steward_actions(
                 state["validation_error"] = "steward_owner_report must contain only markdown_parts for long reports"
                 return state
             sections = as_mapping(raw_report)["markdown_parts"]
-            if not isinstance(sections, list) or not 1 <= len(sections) <= 8:
+            if not isinstance(sections, list) or not 1 <= len(sections) <= _REPORT_SECTION_COUNT:
                 state["validation_error"] = "steward_owner_report markdown_parts must be a list of 1..8 sections"
                 return state
             parts = cast(list[object], sections)
@@ -467,12 +500,15 @@ def normalize_steward_actions(
                 state["validation_error"] = f"{field} must be a string"
                 return state
             if not part.strip():
+                state["report_failure"] = "报告正文为空" if len(parts) == 1 else "报告含空白分段"
                 state["validation_error"] = f"{field} is blank"
                 return state
-            if len(part if multipart else part.strip()) > 24000:
+            if len(part if multipart else part.strip()) > _REPORT_SECTION_LIMIT:
+                state["report_failure"] = "报告分段超过长度上限"
                 state["validation_error"] = f"{field} exceeds 24000 characters; split at complete lines using markdown_parts"
                 return state
             document.append(part)
+        state["report_failure"] = None
         state["owner_report"] = "\n".join(document).strip()
     return state
 
@@ -780,6 +816,9 @@ def finalize_steward_execution_response(
                 "deliveries": {},
             },
         )
+    if steward_advancement and result.get("result_kind") == "validation_failed" and steward_actions_state.get("report_failure"):
+        prefix = "重规划已提交。" if steward_actions_state.get("replan_committed") else ""
+        managed_stop_answer = f"{prefix}{steward_actions_state['report_failure']}，报告校验失败，未入队。"
     committed_handoff = (
         steward_actions_state.get("context_handoff")
         if steward_advancement and result.get("status") == "committed"
