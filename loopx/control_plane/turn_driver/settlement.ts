@@ -1,5 +1,7 @@
+import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { blockedCloseout, hasBlockedCloseout, isBlockedCandidate } from "./blocked_closeout.ts";
 import {
+  TURN_PROVIDER_STEP_KINDS,
   commitStepPayload,
   requireMatchingEffectId,
   seedCommittedSteps,
@@ -186,12 +188,12 @@ function validateTurnOutcomeKind(
   const kind = request.turn_result_kind;
   if (kind === null) return;
   if (kind === "iteration_failed") {
-    throw new Error(
+    throw new EffectRuntimeRequestError(
       "Turn settlement cannot run for iteration stop result_kind iteration_failed",
     );
   }
   if (FAILED_TURN_RESULT_KINDS.includes(kind as (typeof FAILED_TURN_RESULT_KINDS)[number])) {
-    throw new Error(
+    throw new EffectRuntimeRequestError(
       `Turn settlement cannot complete with failed result_kind ${kind}`,
     );
   }
@@ -541,6 +543,11 @@ function providerExecution(
   if (next.failure !== null) {
     return reduction(settlementFailed({ ...next.failure, receipts }));
   }
+  // A failed result cannot start or repeat provider IO. Keep readback,
+  // checkpoint and abort available to reconcile an existing attempt.
+  if (next.effect.action === "prepare_and_execute" || next.effect.action === "execute_prepared") {
+    validateTurnOutcomeKind(request);
+  }
   // Admission precedes checkpoint: an invalid committed payload must leave the
   // prepared operation recoverable, never fabricate a committed journal prefix.
   if (next.effect.action === "checkpoint") {
@@ -715,24 +722,17 @@ function reduceTurnSettlementRequest(
   if (terminal.outcome !== undefined) return terminal.outcome;
   receipts = terminal.receipts;
 
-  const danglingAttempt = Object.keys(request.effect_attempts)[0] as
-    | ProviderStepKind
-    | undefined;
-  if (danglingAttempt) {
-    return reduction(
-      settlementFailed({
-        kind: "receipt_missing",
-        step_kind: danglingAttempt,
-        reason: "Turn settlement has a prepared effect after its provider phase",
-        receipts,
-      }),
-    );
-  }
-
-  if (Object.keys(request.provider_observations).length || request.returned_provider_attempt !== null) {
+  const danglingAttempt = TURN_PROVIDER_STEP_KINDS.find(step => request.effect_attempts[step]);
+  const danglingStep = danglingAttempt ??
+    TURN_PROVIDER_STEP_KINDS.find(step => request.provider_observations[step]) ??
+    request.returned_provider_attempt?.step_kind;
+  if (danglingStep) {
     return reduction(settlementFailed({
-      kind: "receipt_missing", step_kind: "quota_spend",
-      reason: "Turn settlement has provider evidence after its provider phase", receipts,
+      kind: "receipt_missing", step_kind: danglingStep,
+      reason: danglingAttempt
+        ? "Turn settlement has a prepared effect after its provider phase"
+        : "Turn settlement has provider evidence after its provider phase",
+      receipts,
     }));
   }
 
