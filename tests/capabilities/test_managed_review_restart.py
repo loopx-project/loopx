@@ -212,7 +212,7 @@ def test_interrupted_review_finishes_original_write_once(steward, tmp_path, monk
     saved = load_turn_journal(path)
     assert saved["status"] == "committed" and saved["scheduler"]["completed"]
     assert saved["host_result"] == original["host_result"] and saved["host_attempt_count"] == 1
-    assert not settle_interrupted_review(service, actor, packet, restarted=False)
+    assert not settle_interrupted_review(service, actor, packet)
     assert calls == ["workspaceWrite"]
     identity = original["plan"]["transaction"]["settlement_plan"]["identity"]
     rows = [r for r in map(json.loads, index.read_text().splitlines()) if r.get("settlement_identity") == identity]
@@ -373,7 +373,8 @@ def test_review_write_lock_then_debit_conflict_preserves_both_failures(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_restart_finishes_original_review_only_with_matching_invocation(steward, tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("exit_code", ["server_restarted", "execution_worker_exited"])
+def test_restart_finishes_original_review_only_with_matching_invocation(steward, tmp_path, monkeypatch, provider, exit_code):
     store, runtime, *_ = steward
     service, sid, actor, calls = _automatic_review(steward, tmp_path, monkeypatch, provider)
     agent, goal = actor["agent_id"], actor["goal_id"]
@@ -386,7 +387,7 @@ def test_restart_finishes_original_review_only_with_matching_invocation(steward,
     def simulate_restart(session, tid, *, kind, **kwargs):
         # A dead worker cannot publish the exception handler's synthetic failure receipt.
         if kind == "native_loopx.result":
-            runtime._fail_turn(session, tid, "server_restarted", "Worker exited", status="failed")
+            runtime._fail_turn(session, tid, exit_code, "Worker exited", status="failed")
             raise RuntimeError("Worker stopped")
         return append(session, tid, kind=kind, **kwargs)
 
@@ -395,7 +396,7 @@ def test_restart_finishes_original_review_only_with_matching_invocation(steward,
         patch.setattr(store, "append_event", simulate_restart)
         turn = continuation.advance_idle_session(service, actor)
         tid = turn["turn_id"]
-        assert runtime.wait_for_turn(session_id=sid, turn_id=tid, timeout_sec=60)["error_code"] == "server_restarted"
+        assert runtime.wait_for_turn(session_id=sid, turn_id=tid, timeout_sec=60)["error_code"] == exit_code
     marker = store.native_result(sid, tid)
     path = turn_journal_path(runtime.coordination_runtime_root, goal_id=goal, turn_key=marker["turn_key"])
     original = load_turn_journal(path)
@@ -418,10 +419,17 @@ def test_restart_finishes_original_review_only_with_matching_invocation(steward,
         assert continuation.advance_idle_session(service, actor) is None
         assert load_turn_journal(path) == original
     stale = observed[0]
+    events = store.recovery_events(sid, tid)
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "recovery_events", lambda *_a, **_kw: events[:1] + events[2:])
+        assert continuation.advance_idle_session(service, actor) is None
+        assert len(observed) == 1 and load_turn_journal(path) == original
     request = store.load_turn(sid, tid)["loopx_request"]
     for changed in ({"current_context": "stale"}, {"current_obligation": "different"},
                     {"journal": {**stale["journal"], "host_attempt_count": 2}},
                     {"prior": {**stale["prior"], "error_code": "resume_failed"}},
+                    {"prior": {**stale["prior"], "error_code": "execution_worker_exited_before_dispatch"}},
+                    {"invocation": {}}, {"later": []},
                     {"prior": {**stale["prior"], "interrupt_requested": True}},
                     {"invocation": {**marker, "upstream_turn_id": "other"}}):
         facts = {**stale, "invocation": marker, **changed}

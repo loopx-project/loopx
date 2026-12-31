@@ -172,7 +172,8 @@ export function recoverableProgress(
         || typeof session.upstream_thread_id !== "string" || !session.upstream_thread_id
         || typeof prior.turn_id !== "string" || !prior.turn_id
         || typeof prior.upstream_turn_id !== "string" || !prior.upstream_turn_id
-        || prior.status !== "failed" || prior.error_code !== "server_restarted" || prior.interrupt_requested !== false
+        || prior.status !== "failed" || prior.interrupt_requested !== false
+        || (prior.error_code !== "server_restarted" && prior.error_code !== "execution_worker_exited")
         || request.host !== "codex-app-server" || request.material_review_page_ref !== undefined
         || request.idle_delegation !== undefined || request.held_frontier_bypass !== undefined
         || invocation.session_id !== prior.session_id
