@@ -1723,14 +1723,18 @@ def _selection_observation(
         return task_stop_observation(controller, session, request["actor"], turn, execution)
     if turn.get("upstream_turn_id") or turn.get("delta_count") != 0:
         return None
+    window = _executor_window(session, turn)
+    # Only cross-executor selection gaps consume an absence proof. Let Core
+    # observe the window without claiming absence or reading unrelated history.
+    if window["source"] == window["target"]:
+        return window
     _, root = native_goal_source(controller, request["actor"]["goal_id"])
     if root is None or not _settled_selection_events(
         controller.store, turn, execution, following=None, actor=request["actor"],
         choices=request["advancement_choices"], root=root,
     ):
         return None
-    return dict(selection_only=True, journal=_attempt_journal(root, request, turn, key),
-                **_executor_window(session, turn))
+    return dict(selection_only=True, journal=_attempt_journal(root, request, turn, key), **window)
 
 
 def superseded_stop(

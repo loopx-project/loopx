@@ -956,6 +956,8 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
     checks: [
       {execution: gap}, {execution: gap, stop_observation: {...switched, transitions: []}},
       {execution: gap, stop_observation: {...switched, journal: "unknown"}},
+      {execution: gap, stop_observation: {source: "old", target: "old"}},
+      {execution: gap, stop_observation: {...switched, target: "old"}},
       {execution: gap, stop_observation: switched},
       makeChoiceCheck("quota_exhausted", hostFailure),
       makeChoiceCheck("quota_exhausted", legacyHostFailure),
@@ -965,7 +967,7 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
   });
   assert.equal(choiceRes.ok, true);
   assert.deepEqual((choiceRes.value as JsonObject).followups, [
-    {}, {}, {},
+    {}, {}, {}, {}, {},
     {exclude_todo_id: identity.todo_id},
     {exclude_todo_id: identity.todo_id},
     {exclude_todo_id: identity.todo_id},
