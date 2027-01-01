@@ -391,7 +391,8 @@ def _check_desktop(
             and "LoopX.app.tar.gz" in asset_names
             and "LoopX.app.tar.gz.sig" in asset_names
         )
-        feed_url = f"https://github.com/{github_repo}/releases/download/desktop-stable/desktop-updater.json"
+        downloads = f"https://github.com/{github_repo}/releases/download"
+        feed_url = f"{downloads}/desktop-stable/desktop-updater.json"
         feed_code, feed_body, feed_err = http_get(feed_url)
         feed_version: str | None = None
         feed_platforms_non_empty = False
@@ -408,6 +409,13 @@ def _check_desktop(
                 ):
                     raise ValueError("invalid updater metadata")
                 feed_platforms_non_empty = bool(platforms)
+                # Stable ships only the signed Apple Silicon archive. Keep stale versions
+                # on the version-mismatch path even when their download URL is stale too.
+                if feed_version == core_version:
+                    targets = {key: entry["url"] for key, entry in platforms.items()}
+                    updater_assets_present = updater_assets_present and targets == {
+                        "darwin-aarch64": f"{downloads}/{expected_tag}/LoopX.app.tar.gz",
+                    }
             except ValueError:
                 feed_err = "invalid updater json"
         updater_feed_ok = bool(
@@ -446,7 +454,8 @@ def _check_desktop(
                 {
                     "surface": "desktop",
                     "code": "desktop_updater_feed_incomplete",
-                    "action": "Verify desktop-updater.yml published desktop-updater.json under desktop-stable and LoopX.app.tar.gz(.sig) + desktop-updater.json under the versioned release tag.",
+                    "action": "Verify desktop-stable/desktop-updater.json targets only the darwin-aarch64 archive "
+                    f"at {expected_tag}/LoopX.app.tar.gz and the release includes its .sig and desktop-updater.json.",
                 }
             )
         elif feed_code == 200 and feed_platforms_non_empty and feed_version != core_version:

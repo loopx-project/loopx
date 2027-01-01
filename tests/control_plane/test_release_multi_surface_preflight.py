@@ -245,7 +245,12 @@ def test_fixture_online_classifies_npm_bootstrap_staging_and_published(
                 json.dumps(
                     {
                         "version": "2.4.0",
-                        "platforms": {"darwin-aarch64": {"signature": "fixture", "url": "https://example.com/LoopX.app.tar.gz"}},
+                        "platforms": {
+                            "darwin-aarch64": {
+                                "signature": "fixture",
+                                "url": "https://github.com/loopx-project/loopx/releases/download/v2.4.0/LoopX.app.tar.gz",
+                            }
+                        },
                     }
                 ),
                 None,
@@ -337,6 +342,39 @@ def test_unverified_reads_do_not_recommend_republishing(
     assert {name for name, s in result["surfaces"].items() if not s["published_ok"]} == failed
     assert {r["surface"] for r in result["remediations"]} == failed
     assert {r["code"] for r in result["remediations"]} == {"release_readback_unavailable"}
+
+
+@pytest.mark.parametrize(
+    ("keys", "target", "accepted"),
+    [
+        (("darwin-aarch64",), "example/project/releases/download/v2.4.0/LoopX.app.tar.gz", True),
+        (("darwin-aarch64",), "example/project/releases/download/v2.3.0/LoopX.app.tar.gz", False),
+        (("darwin-aarch64",), "other/project/releases/download/v2.4.0/LoopX.app.tar.gz", False),
+        (("darwin-aarch64",), "example/project/releases/download/v2.4.0/LoopX.app.zip", False),
+        (("darwin-x86_64",), "example/project/releases/download/v2.4.0/LoopX.app.tar.gz", False),
+        (("darwin-aarch64", "windows-x86_64-nsis"), "example/project/releases/download/v2.4.0/LoopX.app.tar.gz", False),
+    ],
+)
+def test_desktop_stable_targets_the_selected_release(
+    published_repo: Path, keys: tuple[str, ...], target: str, accepted: bool
+) -> None:
+    run = runpy.run_path(str(SCRIPT_PATH))["run_preflight"]
+    entry = {"url": f"https://github.com/{target}", "signature": "fixture"}
+    feed = {"version": "2.4.0", "platforms": dict.fromkeys(keys, entry)}
+
+    def http(url: str) -> tuple[int, str, None]:
+        assert url == "https://github.com/example/project/releases/download/desktop-stable/desktop-updater.json"
+        return 200, json.dumps(feed), None
+
+    result = run(
+        repo_root=published_repo, selected_surfaces=("desktop",), github_repo="example/project",
+        online=True, require_published=True, gh_release=_published_release, http_get=http,
+    )
+    desktop = result["surfaces"]["desktop"]
+    assert result["ready_for_local_qualification"] is True
+    assert desktop["online"]["desktop_stable_feed_ok"] is desktop["published_ok"] is accepted
+    assert result["ok"] is result["published_complete"] is accepted
+    assert [item["code"] for item in result["remediations"]] == ([] if accepted else ["desktop_updater_feed_incomplete"])
 
 
 def test_invalid_target_records_cannot_confirm_publication(published_repo: Path) -> None:
