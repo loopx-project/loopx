@@ -233,7 +233,7 @@ def settle_refreshed_turn(
         return
     error = None
     spent: dict[str, Any] = {}
-    index_conflict = False
+    returncode = None
     # A settled refresh replay still needs all three receipts below, but no child.
     if not settled_replay:
         try:
@@ -282,8 +282,7 @@ def settle_refreshed_turn(
             timeout = 60
             deadline = monotonic() + timeout
             returncode, spent = _run_owed_spend(argv, workspace, timeout)
-            index_conflict = _definitive_index_conflict(returncode, spent, goal_id)
-            retry = index_conflict
+            retry = _definitive_index_conflict(returncode, spent, goal_id)
             if todo_id and _spend_lock_timeout(returncode, spent, goal_id):
                 # A timeout alone cannot rule out a partial debit. Use the
                 # native Turn's exact receipt check after all locks unwind.
@@ -295,9 +294,7 @@ def settle_refreshed_turn(
                 retry = prior is not None and prior.pending_spend_for(original)
             if retry and (remaining := deadline - monotonic()) > 0:
                 spent = {}
-                index_conflict = False
                 returncode, spent = _run_owed_spend(argv, workspace, remaining)
-                index_conflict = _definitive_index_conflict(returncode, spent, goal_id)
             if returncode or spent.get("ok") is not True:
                 error = str(spent.get("error") or spent.get("reason") or "quota settlement CLI failed")
         except (OSError, RuntimeError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired, SystemExit) as exc:
@@ -339,10 +336,12 @@ def settle_refreshed_turn(
     payload["settlement_result"] = settlement_result_payload(readback.settlement)
     if payload["settlement_progress"]["state"] == "spend_required":
         payload.update(ok=False, error=error or "exact quota receipt is uncommitted; recover the returned original settlement_owed")
-    elif (index_conflict and readback.settlement.failure is None
-            and readback.spend.failure is None and readback.spend.receipts):
-        # Another writer paid this exact Turn before readback. Both rejected
-        # attempts made no debit, so return the verified settlement as a replay.
+    elif (returncode is not None and readback.settlement.failure is None
+            and readback.spend.failure is None and readback.spend.receipts
+            and (_definitive_index_conflict(returncode, spent, goal_id)
+                 or (todo_id and _spend_lock_timeout(returncode, spent, goal_id)))):
+        # A concurrent caller may have settled this exact Turn after either
+        # contention signal. Only the confirmed receipts establish replay.
         payload["quota_spend"] = {
             "ok": True, "appended": False, "idempotent_replay": True,
             "transport_warning": error,
