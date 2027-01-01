@@ -486,7 +486,10 @@ def test_claude_code_adapter_emits_context_usage_updated(tmp_path: Path) -> None
     assert usage_events[0]["context_tokens"] == 101_000
 
 
-def test_run_turn_first_native_thread_binding_preserves_turn_usage(tmp_path: Path) -> None:
+@pytest.mark.parametrize("fault", [None, "stream", "busy", "binding", "lost"])
+def test_run_turn_first_native_thread_binding_preserves_turn_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str | None,
+) -> None:
     """Turn 1's placeholder -> native thread sync must not wipe its own ring.
 
     ClaudeCodeAdapter / OarChatAdapter start with a placeholder session key and
@@ -496,6 +499,25 @@ def test_run_turn_first_native_thread_binding_preserves_turn_usage(tmp_path: Pat
     """
     from loopx.chat.runtime import ChatRuntimeController
 
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeLockTimeout, EffectRuntimeResponseAmbiguous
+
+    execute = effect_runtime.effect_runtime_result
+    readings = []
+
+    def transact(method, params, **kwargs):
+        if method == "chat.store.transact" and params["op"] == "session.record_context_usage":
+            readings.append(params["value"]["context_tokens"])
+            if fault == "busy" and len(readings) == 1:
+                raise EffectRuntimeLockTimeout("busy", diagnostic_code="mutation_lock_timeout")
+            if (fault == "stream" and len(readings) == 1) or (fault == "binding" and len(readings) == 2):
+                raise EffectRuntimeResponseAmbiguous(method, timeout=10)
+            if fault == "lost" and len(readings) == 2:
+                execute(method, params, **kwargs)
+                raise EffectRuntimeResponseAmbiguous(method, timeout=10)
+        return execute(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", transact)
     store = ChatSessionStore(tmp_path)
     placeholder = "11111111-2222-4333-8444-555555555555"
     session_id = store.create_session(
@@ -550,12 +572,18 @@ def test_run_turn_first_native_thread_binding_preserves_turn_usage(tmp_path: Pat
         runtime.close()
 
     session = store.load_session(session_id)
+    saved = store.load_turn(session_id, turn["turn_id"])
+    assert saved["status"] == "completed"
+    assert saved["response"]["message"] == "Turn one answer."
+    assert readings == [120_000, 120_000]
     assert session["upstream_thread_id"] == "native-session-id-0001"
+    if fault == "binding":
+        assert store.public_session(session).get("context_usage") is None
+        return
     assert session["latest_context_usage"]["context_tokens"] == 120_000
     public = store.public_session(session)
     assert public["context_usage"]["context_tokens"] == 120_000
     assert public["context_usage"]["cached_input_tokens"] == 100_000
-    assert store.load_turn(session_id, turn["turn_id"])["status"] == "completed"
 
 
 def test_transport_retry_binding_ignores_mid_turn_context_usage(

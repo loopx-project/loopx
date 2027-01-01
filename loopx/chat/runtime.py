@@ -1114,6 +1114,16 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         # here so the first binding never wipes Turn 1's freshly recorded usage.
         turn_context_usage: dict[str, object] | None = None
 
+        def publish_usage(reading: dict[str, object]) -> None:
+            from .context_usage import record_context_usage
+
+            # A lost display update must not cancel the provider or strand a
+            # reserved completion. Only a later reading or binding can refresh it.
+            try:
+                record_context_usage(self.store, session_id, reading)
+            except (KeyError, ValueError, OSError, EffectRuntimeLockTimeout, EffectRuntimeResponseAmbiguous):
+                logging.getLogger(__name__).debug("Context usage unavailable", exc_info=True)
+
         def event_sink(kind: str, payload: dict[str, Any]) -> None:
             nonlocal turn_context_usage
             if kind == "turn.started" and payload.get("upstream_turn_id"):
@@ -1133,24 +1143,12 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 if (session_id, turn_id) in self.cancelled_turns:
                     return
             if kind == "context_usage.updated":
-                # Provider telemetry is persisted on the session record for the
-                # snapshot/read-back projections. It is not a turn event: the
-                # latest reading is all the ring needs, and write-skip keeps
-                # frequent tokenUsage notifications cheap.
-                context_usage = payload.get("context_usage")
-                if isinstance(context_usage, Mapping):
-                    try:
-                        from .context_usage import coerce_context_usage, record_context_usage
+                from .context_usage import coerce_context_usage
 
-                        normalized_usage = coerce_context_usage(context_usage)
-                        if normalized_usage is not None:
-                            record_context_usage(self.store, session_id, normalized_usage)
-                            turn_context_usage = normalized_usage
-                    except (KeyError, ValueError, OSError):
-                        logging.getLogger(__name__).debug(
-                            "context usage persistence skipped for session %s", session_id,
-                            exc_info=True,
-                        )
+                reading = coerce_context_usage(payload.get("context_usage"))
+                if reading is not None:
+                    turn_context_usage = reading
+                    publish_usage(reading)
                 return
             if kind == "turn.native_result":
                 if getattr(adapter, "adapter_kind", None) != "antigravity_ls":
@@ -1486,19 +1484,9 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 else:
                     self.store.update_session(session_id, upstream_thread_id=adapter.upstream_thread_id)
                 if turn_context_usage is not None:
-                    # The identity write above intentionally invalidates the
-                    # ring for a real rotation; but Turn 1's placeholder ->
-                    # native binding is that same write, so restore this Turn's
-                    # own freshly recorded reading instead of leaving it wiped.
-                    try:
-                        from .context_usage import record_context_usage
-
-                        record_context_usage(self.store, session_id, turn_context_usage)
-                    except (KeyError, ValueError, OSError):
-                        logging.getLogger(__name__).debug(
-                            "context usage writeback skipped for session %s", session_id,
-                            exc_info=True,
-                        )
+                    # Binding clears the prior thread's reading. Only restore
+                    # the measurement delivered by this Turn.
+                    publish_usage(turn_context_usage)
             if not native_loopx and scope.get("bound_steward") is True:
                 try:
                     from ..capabilities.steward_memory.runtime import commit_steward_memory_after_turn
