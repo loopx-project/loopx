@@ -43,6 +43,8 @@ def _failure(turn: Mapping[str, Any], *, read_committed: bool = False) -> dict[s
     if result.get("error_code") == "refresh_task_lease_unavailable":
         return result
     phase = _resume_phase(result.get("journal_observation"))
+    if phase == "validation" and "status" not in result and turn.get("_automatic_continuation") is True:
+        return result
     if phase == "durable_writeback" and (
         read_committed or result.get("status") is None or result.get("error_code") == StaleCanonicalQuotaSourceError.code
     ):
@@ -607,7 +609,7 @@ def _settlement_facts(
         raise ValueError("managed progress requires a task settlement")
     basis: dict[str, Any] = {
         "prior": _fields(turn, "session_id", "client_turn_id", "origin", "status", "loopx_execution",
-                         "created_at", "completed_at", "_automatic_continuation"),
+                         "created_at", "completed_at", "_automatic_continuation", "_managed_source_thread_id"),
         "failure": _fields(failure, "ok", "schema_version", "mode", "status", "result_kind",
                            "error_code", "resume_turn_key"),
         "journal": _fields(journal, "schema_version", "goal_id", "turn_key", "status", "host", "host_attempt_count",
@@ -754,6 +756,17 @@ def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry:
     def refuse_dispatch(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         raise ValueError("settlement cannot dispatch the host or launch a validator")
 
+    def validate_saved_progress(plan: Mapping[str, Any], result: Mapping[str, Any]) -> Mapping[str, Any]:
+        # Only the in-process progress check may run. A new declaration or
+        # a different result cannot authorize a command on a recovery wake.
+        if result.get("result_kind") != "validated_progress" or not lease:
+            return refuse_dispatch()
+        tracker = service.prepare_validation(selected, plan)
+        if tracker.task_validator is not None or not tracker.observing_undeclared_task:
+            return refuse_dispatch()
+        tracker.bind_managed_access(writable=True)
+        return tracker.build_validator()(plan, result)
+
     result: dict[str, Any] = {}
     binding = (facts["lease"], facts["lease_key"]) if "lease_key" in facts else None
     with (task_execution_lease(service.controller, selected, turn["turn_id"], recovery=True, recovery_binding=binding)
@@ -761,7 +774,8 @@ def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry:
         handle_turn_command(
             args, registry_path=registry, runtime_root_arg=str(root),
             output_format=lambda *_a, **_kw: "json", print_payload=lambda value, *_a: result.update(value),
-            native_host_runner=refuse_dispatch, native_task_validator=refuse_dispatch,
+            native_host_runner=refuse_dispatch,
+            native_task_validator=validate_saved_progress if facts.get("validate_progress") else refuse_dispatch,
             native_spend_confirmation_only=(binding is None and "invocation" not in facts
                                             and facts.get("retry_spend") is not True),
             native_session_binding_resolver=lambda _: {
