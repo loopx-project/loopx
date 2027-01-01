@@ -205,7 +205,14 @@ class _TurnEventBuffer:
                 saved = self.store.checkpoint_turn_progress(self.session_id, self.turn_id, progress, force=force)
         except EffectRuntimeResponseAmbiguous:
             if force:
-                raise
+                # Only the exact persisted start can stand in for its lost reply.
+                if not start or not start.get("upstream_turn_id"):
+                    raise
+                turn = self.store.load_turn(self.session_id, self.turn_id) or {}
+                if (turn.get("status") != "running" or turn.get("turn_id") != self.turn_id
+                        or turn.get("session_id") != self.session_id
+                        or any(turn.get(k) != v for k, v in progress.items())):
+                    raise
             # A missing progress acknowledgement cannot invalidate a host reply.
             # Keep the snapshot dirty, never resend the upstream invocation.
             saved = False
@@ -1126,22 +1133,18 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
 
         def event_sink(kind: str, payload: dict[str, Any]) -> None:
             nonlocal turn_context_usage
-            if kind == "turn.started" and payload.get("upstream_turn_id"):
-                # Bind even if stop won the starting race. This is identity
-                # evidence only: it must not revive an interrupting Core Turn.
-                self.store.update_turn(
-                    session_id, turn_id,
-                    expected_statuses={"starting", "running", "interrupting"},
-                    upstream_turn_id=payload["upstream_turn_id"],
-                )
-                event_buffer.steering_wakeup.set()
             if kind == "agent.model_config":
                 self.store.update_session(session_id, agent_model_id=payload.get("model_id"),
                     **({"agent_reasoning_effort": payload["agent_reasoning_effort"]} if "agent_reasoning_effort" in payload else {}))
                 return
             with self.lock:
-                if (session_id, turn_id) in self.cancelled_turns:
-                    return
+                cancelled = (session_id, turn_id) in self.cancelled_turns
+            if cancelled:
+                # No event after cancellation. Stop still needs the native target.
+                if kind == "turn.started" and payload.get("upstream_turn_id"):
+                    self.store.update_turn(session_id, turn_id, expected_statuses={"interrupting"},
+                                           upstream_turn_id=payload["upstream_turn_id"])
+                return
             if kind == "context_usage.updated":
                 from .context_usage import coerce_context_usage
 
@@ -1161,6 +1164,8 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     logging.getLogger(__name__).warning("Native completion capture unavailable: %s", type(exc).__name__)
                 return
             event_buffer.emit(kind, payload)
+            if kind == "turn.started" and payload.get("upstream_turn_id"):
+                event_buffer.steering_wakeup.set()
             if kind == "native_goal.status":
                 self.store.update_session(session_id, native_goal=payload)
 
