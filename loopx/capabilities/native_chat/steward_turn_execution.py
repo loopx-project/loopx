@@ -1164,6 +1164,7 @@ def execute_steward_turn(
         return built
 
     setattr(run, "remediate_contract", remediate_contract)
+    setattr(run, "native_thread_id", original_thread)
 
     argv = [
         "turn", "run-once", "--goal-id", str(actor["goal_id"]), "--agent-id", str(actor["agent_id"]),

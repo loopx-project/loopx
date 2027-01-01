@@ -353,7 +353,7 @@ def _handoff_root(controller: Any, goal_id: str) -> Path:
 
 def prepare_core_executor_cutover(
     controller: Any, *, source: Mapping[str, Any], receiver: Mapping[str, Any],
-    from_executor: str, to_executor: str, auto_rotation: bool = False,
+    from_executor: str, to_executor: str, auto_rotation: bool = False, recover_empty: bool = False,
 ) -> AbstractContextManager[Any]:
     from ...control_plane.turn_driver.session_recovery import prepare_executor_cutover
     from .steward_managed_mode import managed_session_host_for_session
@@ -361,13 +361,16 @@ def prepare_core_executor_cutover(
     goal_id, agent_id, sid = str(receiver.get("goal_id") or ""), str(receiver.get("managed_agent_id") or ""), str(receiver.get("session_id") or "")
     if not (goal_id and agent_id and sid):
         raise ManagedHandoffConflict("Missing managed executor identity or runtime.")
+    if auto_rotation and not source.get("upstream_thread_id"):
+        raise ManagedHandoffConflict("Missing source thread for automatic rotation.")
     transcript = controller.store._session_dir(sid) / "messages.jsonl"
     return prepare_executor_cutover(
         _handoff_root(controller, goal_id), goal_id=goal_id, agent_id=agent_id, from_executor=from_executor, to_executor=to_executor,
         host=managed_session_host_for_session(receiver), native_session_id=str(receiver.get("upstream_thread_id") or "") or None,
         prior_transcript_path=transcript if transcript.is_file() and not transcript.is_symlink() else None,
         has_prior_work=_session_has_prior_native_work(controller.store, source),
-        auto_rotation=auto_rotation,
+        auto_rotation=auto_rotation, recover_empty=recover_empty,
+        rotation_source=source.get("upstream_thread_id") if auto_rotation else None,
     )
 
 
