@@ -440,6 +440,7 @@ export function createEffectRuntimeHandlers(
     ["goal.lifecycle_board.project", lazyHandler(() => import("./goals/lifecycle_board_policy.ts"), ({evaluateGoalLifecycleBoardPolicy}) => evaluateGoalLifecycleBoardPolicy)],
     ["goal.acceptance_observation.project", lazyHandler(() => import("./goals/acceptance_observation_policy.ts"), ({evaluateGoalAcceptanceObservationPolicy}) => evaluateGoalAcceptanceObservationPolicy)],
     ["goal.orphaned_state.evaluate", lazyHandler(() => import("./goals/orphaned_goal_state_policy.ts"), ({evaluateOrphanedGoalStatePolicy}) => evaluateOrphanedGoalStatePolicy)],
+    ["goal.start_contract.project", lazyHandler(() => import("./goals/start_contract_policy.ts"), ({evaluateGoalStartContractPolicy}) => evaluateGoalStartContractPolicy)],
     ["agent.delivery_workspace.evaluate", lazyHandler(() => import("./agents/delivery_workspace.ts"), ({evaluateDeliveryWorkspace}) => evaluateDeliveryWorkspace)],
     [
       "quota.delivery_workspace_causality.evaluate",
@@ -498,6 +499,7 @@ export function createEffectRuntimeHandlers(
     ["runtime.checkpoint_artifacts", lazyHandler(() => import("./runtime/checkpoint_artifacts.ts"), ({checkpointArtifacts}) => checkpointArtifacts)],
     ["runtime.reward_rendering.project", lazyHandler(() => import("./runtime/reward_rendering_policy.ts"), ({evaluateRewardRenderingPolicy}) => evaluateRewardRenderingPolicy)],
     ["runtime.run_context_retention.project", lazyHandler(() => import("./runtime/run_context_retention_policy.ts"), ({evaluateRunContextRetentionPolicy}) => evaluateRunContextRetentionPolicy)],
+    ["runtime.shared_material_projection.project", lazyHandler(() => import("./runtime/shared_runtime_material_projection_policy.ts"), ({evaluateSharedRuntimeMaterialProjectionPolicy}) => evaluateSharedRuntimeMaterialProjectionPolicy)],
     ["state.recovery.archive.verify", lazyHandler(() => import("./state_recovery.ts"), ({verifyStateRecoveryArchive}) => verifyStateRecoveryArchive)],
     ["state.recovery.manifest.verify", lazyHandler(() => import("./state_recovery.ts"), ({verifyStateRecoveryManifest}) => verifyStateRecoveryManifest)],
     ["state.recovery.audit.readback", lazyHandler(() => import("./state_recovery.ts"), ({verifySavedStateRecoveryAudit}) => verifySavedStateRecoveryAudit)],
@@ -578,6 +580,7 @@ export function createEffectRuntimeHandlers(
     ["capabilities.pr_review.premerge", lazyHandler(() => import("./capabilities/pr_review_readiness.ts"), ({qualifyPremerge}) => qualifyPremerge)],
     ["capabilities.change_quality.validation_gate", lazyHandler(() => import("./capabilities/change_quality_validation.ts"), ({qualifyChangeQualityValidation}) => qualifyChangeQualityValidation)],
     ["capabilities.pr_review.approval_closeout.plan", lazyHandler(() => import("./capabilities/pr_review_approval_closeout.ts"), ({planPrReviewApprovalCloseout}) => planPrReviewApprovalCloseout)],
+    ["capabilities.pr_review.author_comment_dispositions", lazyHandler(() => import("./capabilities/pr_review_approval_closeout.ts"), ({projectDeclaredAuthorReviewDispositions}) => projectDeclaredAuthorReviewDispositions)],
     ["capabilities.pr_review.conclusion.select", lazyHandler(() => import("./capabilities/pr_review_approval_closeout.ts"), ({selectPrReviewConclusion}) => selectPrReviewConclusion)],
     ["capabilities.pr_review.risk_lane.classify", lazyHandler(() => import("./capabilities/pr_review_approval_closeout.ts"), ({classifyPrReviewRiskLane}) => classifyPrReviewRiskLane)],
     ["capabilities.pr_review.readiness", lazyHandler(() => import("./capabilities/pr_review_readiness.ts"), ({qualifyMergeReadiness}) => qualifyMergeReadiness)],

@@ -640,3 +640,72 @@ except LockAcquireTimeoutError:
         document={"from_agent_id": "agent-a", "to_agent_id": "receiver", "outcomes": [{"id": "tour", "revision": 1}]})
     assert result["status"] == "applied"
     assert attempt_registry_write() == 0
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_supersede_retains_outcome_coverage_without_attesting_the_replacement(acceptance_goal, generated):
+    project, _, cli, run = acceptance_goal
+    document = refinement([{"id": "opening", "description": "Keep the introduction"}], "message:first")
+    document["review"] = [{"id": "opening", "conclusion": "met", "note": "Original build only",
+                           "evidence_refs": ["build:original"]}]
+    if generated:
+        document["storage_format"] = "records"
+    (code, result), _ = record(project, cli, document, "initial")
+    assert code == 0, result
+
+    def inspect():
+        return cli("inspect")[1]["goal_acceptance_contract"]["outcome_requirements"]
+
+    goal = ("--goal-id", "goal-acceptance")
+    actor = ("--agent-id", "agent-a")
+    code, added = run("todo", "add", *goal, "--role", "agent", "--claimed-by", "agent-a",
+                      "--text", "Validate a revised export", "--task-class", "advancement_task")
+    assert code == 0, added
+    before = inspect()
+    assert before["outcomes"][0]["todo_ids"] == ["todo_export"]
+    successor = (("--next-agent-todo", "Check the new introduction", "--next-claimed-by", "agent-a")
+                 if generated else ("--successor-todo-id", added["todo_id"]))
+    args = ("todo", "supersede", *goal, *actor, "--todo-id", "todo_export", *successor)
+    code, preview = run(*args, "--dry-run")
+    assert code == 0 and preview["dry_run"], preview
+    assert inspect() == before
+    code, replaced = run(*args)
+    assert code == 0, replaced
+    new_id, = replaced["successor_todo_ids"]
+    assert preview["outcome_work_link"] == replaced["outcome_work_link"] == {
+        "outcome_id": "tour", "todo_ids": [new_id],
+    }
+    after = inspect()
+    outcome, = after["outcomes"]
+    assert outcome["todo_ids"] == ["todo_export", new_id]
+    assert after["revision"] == before["revision"] + 1
+    assert not outcome["requirements"][0]["planning_satisfied"]
+    assert not outcome["requirements"][0]["agent_review"]["basis_current"]
+    assert outcome["requirements"][0]["status"] == "unverified"
+    assert after["acceptance_gaps"] == []
+    code, replay = run(*args)
+    assert code == 0 and replay["idempotent_replay"], replay
+    assert inspect() == after
+    code, decision = run("quota", "should-run", *goal, *actor)
+    assert code == 0, decision
+    gaps = decision["goal_frontier_projection"].get("acceptance_gaps", [])
+    assert not any(gap.get("outcome_id") == "tour" for gap in gaps)
+    code, completed = run("todo", "complete", *goal, *actor, "--todo-id", new_id)
+    assert code == 0, completed
+    assert inspect()["acceptance_gaps"][0]["outcome_id"] == "tour"
+
+
+def test_supersede_without_explicit_replacement_leaves_unrelated_work_unlinked(acceptance_goal):
+    project, _, cli, run = acceptance_goal
+    document = refinement([{"id": "opening", "description": "Keep the introduction"}], "message:first")
+    assert record(project, cli, document, "initial")[0][0] == 0
+    goal = ("--goal-id", "goal-acceptance")
+    code, added = run("todo", "add", *goal, "--role", "agent", "--claimed-by", "agent-a",
+                      "--text", "Validate a revised export", "--task-class", "advancement_task")
+    assert code == 0, added
+    code, retired = run("todo", "supersede", *goal, "--agent-id", "agent-a", "--todo-id", "todo_export",
+                        "--reason", "Covered separately")
+    assert code == 0 and "outcome_work_link" not in retired, retired
+    state = cli("inspect")[1]["goal_acceptance_contract"]["outcome_requirements"]
+    assert state["outcomes"][0]["todo_ids"] == ["todo_export"]
+    assert state["acceptance_gaps"][0]["outcome_id"] == "tour"

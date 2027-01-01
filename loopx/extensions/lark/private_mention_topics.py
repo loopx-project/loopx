@@ -125,7 +125,8 @@ def _apply_replay(transport: LarkPrivateConversations, path: Path, plan_path: Pa
 
             recovered = requeue_rejected_mention(transport.core, record["request_ref"],
                 original_turn_id=plan["target_turn_id"], source_preflight=verify_source)
-            transport._record_admission(path, record, recovered)
+            # This verified recovery explicitly replaces the delivered rejection.
+            transport._persist_admission(path, record, recovered)
         except (KeyError, ValueError, OSError, RuntimeError):
             # An unavailable plan or uncertain source stays beside the
             # original failure for a later independent observation.

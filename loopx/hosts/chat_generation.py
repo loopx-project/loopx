@@ -183,6 +183,12 @@ def serve_generation(server: ChatHTTPServer, fd: int, start: Callable[[], None])
                 continue
             elif command != b"S":
                 raise ValueError("unexpected Chat generation command")
+            # Before retirement the listener only needs the stop barrier.
+            # A callback draining under controller.lock must not block HTTP
+            # dispatch on a census the listener discards.
+            if hints is None:
+                send(channel, {"background_stopped": stopped.is_set()})
+                continue
             busy = any(t.is_alive() for t in handlers)
             if controller.queue_claims is not None and controller.queue_claims.draining:
                 busy = True
@@ -190,22 +196,21 @@ def serve_generation(server: ChatHTTPServer, fd: int, start: Callable[[], None])
                 turns = tuple(controller.turn_done_events)
                 owned = sorted(set(controller.session_queue_threads) | {sid for sid, _ in turns})
             wake: set[str] = set()
-            if hints is not None:
-                # Piggyback on the existing census. Never block control traffic on
-                # external delivery, or start another scheduler on a retired worker.
-                if turns and (inbox is None or not inbox.is_alive()) and time.monotonic() >= next_poll:
-                    from ..managed_runtime.session_poll import poll_retiring_inbox
+            # Piggyback on the existing census. Never block control traffic on
+            # external delivery, or start another scheduler on a retired worker.
+            if turns and (inbox is None or not inbox.is_alive()) and time.monotonic() >= next_poll:
+                from ..managed_runtime.session_poll import poll_retiring_inbox
 
-                    inbox = threading.Thread(
-                        target=poll_retiring_inbox, args=(controller, turns, observations), daemon=True,
-                    )
-                    inbox.start()
-                    next_poll = time.monotonic() + 5
-                busy = busy or (inbox is not None and inbox.is_alive())
-                while len(wake) < 128:
-                    try:
-                        wake.add(hints.get_nowait())
-                    except queue.Empty:
-                        break
+                inbox = threading.Thread(
+                    target=poll_retiring_inbox, args=(controller, turns, observations), daemon=True,
+                )
+                inbox.start()
+                next_poll = time.monotonic() + 5
+            busy = busy or (inbox is not None and inbox.is_alive())
+            while len(wake) < 128:
+                try:
+                    wake.add(hints.get_nowait())
+                except queue.Empty:
+                    break
             send(channel, {"owned": owned, "wake": sorted(wake), "busy": busy or len(wake) == 128,
                            "background_stopped": stopped.is_set()})

@@ -7,7 +7,7 @@ which runs are in the window.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -32,7 +32,7 @@ def _window_cutoff(current: datetime, window: str) -> datetime:
 
 
 def _window_usage(
-    records: Iterable[dict[str, Any]], cutoff: datetime, unit: str,
+    records: list[dict[str, Any]], cutoff: datetime, unit: str,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Keep measurable spend even when another row leaves coverage partial.
 
@@ -117,15 +117,18 @@ def _observe_scope(
         return {"unit": unit, "observed": 0, "coverage": "unreadable"}
     if snapshot is None:
         return None
-    current = now_utc() if now is None else now
-    # Pin legacy rows to their index directory rather than "unknown-goal".
-    scoped = (
-        {**record, "goal_id": goal_id}
+    records = [
+        # The index is already scoped by its directory; pin the Goal id so a
+        # row that omits it cannot fall into the aggregate "unknown-goal" bucket.
+        {**record, "goal_id": record.get("goal_id") or goal_id}
         for record in snapshot.records
         if agent_id is None or record.get("agent_id") == agent_id
-    )
-    records, complete = _window_usage(scoped, _window_cutoff(current, window), unit)
+    ]
+    current = now_utc() if now is None else now
+    cutoff = _window_cutoff(current, window)
+    partial = bool(snapshot.invalid_count)
     try:
+        records, complete = _window_usage(records, cutoff, unit)
         summary = build_usage_summary(
             {"runs": records}, parse_timestamp=parse_timestamp,
             runtime_root=runtime_root, now=current,
@@ -134,7 +137,7 @@ def _observe_scope(
         # Aggregate failures such as overflow still invalidate the total.
         return {"unit": unit, "observed": 0, "coverage": "partial"}
     totals = summary["totals"]
-    partial = snapshot.invalid_count or not complete or totals.get(f"unreadable_event_count_{window}")
+    partial = partial or not complete or totals.get(f"unreadable_event_count_{window}")
     observed: int | float
     if unit == "tokens":
         observed = int(totals.get(f"input_tokens_{window}") or 0) + int(totals.get(f"output_tokens_{window}") or 0)

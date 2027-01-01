@@ -1222,24 +1222,11 @@ def _spend_slot_reply(
         )
     if settlement_result is not None:
         payload["settlement_result"] = settlement_result_payload(settlement_result)
+        if not ok and settlement_result.failure is not None:
+            payload["reason"] = settlement_result.failure.reason
     if goal_ref is not None:
         payload["goal_ref"] = dict(goal_ref)
     return payload
-
-
-def _settlement_identity_failure(
-    result: SettlementResult[SettlementIdentity],
-    *,
-    execute: bool,
-    goal_id: str,
-    fallback_reason: str,
-) -> dict[str, object] | None:
-    if result.failure is None and result.value is not None:
-        return None
-    return _spend_slot_reply(
-        ok=False, execute=execute, goal_id=goal_id, settlement_result=result,
-        reason=result.failure.reason if result.failure is not None else fallback_reason,
-    )
 
 
 def spend_quota_slot(
@@ -1323,14 +1310,15 @@ def spend_quota_slot(
         if not infer_turn and settlement_readback is None:
             raise RuntimeError("exact settlement readback unexpectedly returned not-found")
     if settlement_readback is not None:
-        if failure_reply := _settlement_identity_failure(
-            settlement_readback.identity, execute=execute, goal_id=safe_goal_id,
-            fallback_reason=("persisted heartbeat settlement has no identity" if infer_turn
-                             else "turn-scoped spend has no settlement identity"),
-        ):
-            return failure_reply
-        identity = settlement_readback.identity.value
-        assert identity is not None
+        result = settlement_readback.identity
+        identity = result.value
+        if result.failure is not None or identity is None:
+            missing = ("persisted heartbeat settlement has no identity" if infer_turn
+                       else "turn-scoped spend has no settlement identity")
+            return _spend_slot_reply(
+                ok=False, execute=execute, goal_id=safe_goal_id, settlement_result=result,
+                reason=missing,
+            )
         if infer_turn:
             turn_instance_id = identity.turn_instance_id
             if recover_unbound_visible_goal:
@@ -1340,7 +1328,7 @@ def spend_quota_slot(
             return _spend_slot_reply(
                 ok=False, execute=execute, goal_id=safe_goal_id,
                 settlement_identity=identity.as_dict(), settlement_result=refusal,
-                reason=refusal.failure.reason if refusal.failure else "invalid original Turn spend",
+                reason="invalid original Turn spend",
             )
         spent_result = settlement_readback.settlement
         if spent_result.failure is None:
@@ -1362,7 +1350,7 @@ def spend_quota_slot(
                     if no_spend
                     else "quota spend receipt replayed for the same settlement identity"
                 ),
-                **({"settlement_progress": settlement_readback.progress} if no_spend else {}),
+                settlement_progress=settlement_readback.progress,
             )
         if settlement_readback.spend_run_present:
             # The precheck verified these terms against the retained debit.

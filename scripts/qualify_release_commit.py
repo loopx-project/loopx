@@ -515,28 +515,32 @@ def _junit_report(
     try:
         raw = path.read_bytes()
         root = ET.fromstring(raw)
-        suites = [root] if root.tag == "testsuite" else root.findall(".//testsuite")
         cases: list[tuple[str, str, bool]] = []
         passed = failed = skipped = 0
-        for suite in suites:
+        # Include the root and its descendants regardless of the optional wrapper.
+        for suite in root.iter("testsuite"):
             tests, failures, errors, skips = (
                 int(suite.attrib[key]) for key in ("tests", "failures", "errors", "skipped")
             )
             records = suite.findall("testcase")
-            # Check pytest's totals against the same case records on fresh runs and resume.
-            if (
-                tests < failures + errors + skips
-                or tests != len(records)
-                or failures != len(suite.findall("testcase/failure"))
-                or errors != len(suite.findall("testcase/error"))
-                or skips != len(suite.findall("testcase/skipped"))
-            ):
+            if tests < failures + errors + skips or tests != len(records):
                 return None
-            # Keep duplicates and skip outcomes, ignoring report order and timings.
-            cases.extend(
-                (case.get("classname", ""), case.get("name", ""), case.find("skipped") is not None)
-                for case in records
-            )
+            # Count direct outcome elements while collecting case identities.
+            # Keep duplicate names and skip outcomes, ignoring order and timings.
+            seen_failures = seen_errors = seen_skips = 0
+            for case in records:
+                is_skipped = False
+                for child in case:
+                    if child.tag == "failure":
+                        seen_failures += 1
+                    elif child.tag == "error":
+                        seen_errors += 1
+                    elif child.tag == "skipped":
+                        seen_skips += 1
+                        is_skipped = True
+                cases.append((case.get("classname", ""), case.get("name", ""), is_skipped))
+            if (seen_failures, seen_errors, seen_skips) != (failures, errors, skips):
+                return None
             passed += tests - failures - errors - skips
             failed += failures + errors
             skipped += skips
@@ -825,6 +829,35 @@ def run_preflight(
     return receipt
 
 
+def _affected_test_modules(
+    repo_root: Path, commit: str, changed: frozenset[str], collected: set[str],
+) -> frozenset[str] | None:
+    """Expand a test-only delta through possible Python consumers in the frozen tree."""
+    affected = pending = changed
+    while pending:
+        # Test modules export helpers, including via local imports and re-exports.
+        # Literal references can only exclude reuse. A consumer without a known
+        # test ordinal (e.g. conftest.py) invalidates the whole prior partition.
+        if not pending <= collected:
+            return None
+        names = {Path(path).stem for path in pending}
+        try:
+            result = subprocess.run(
+                ["git", "grep", "-a", "-l", "-z", "-w", "-F", "-f", "-", commit, "--", "*.py"],
+                cwd=repo_root, input="\n".join(sorted(names)).encode(), capture_output=True,
+            )
+        except OSError:
+            return None
+        if result.stderr or result.returncode not in (0, 1):
+            return None
+        pending = frozenset(
+            os.fsdecode(path).removeprefix(commit + ":")
+            for path in result.stdout.split(b"\0") if path
+        ) - affected
+        affected |= pending
+    return affected
+
+
 def _ancestor_shards(
     *, output_dir: Path, repo_root: Path, source: Mapping[str, Any], shards: int,
     selection_fingerprint: str, python_bin: Path, tool_path: str, runtime_stopper: Any,
@@ -832,6 +865,7 @@ def _ancestor_shards(
     """Keep original provenance. Recollect once to locate affected test ordinals."""
     reusable: dict[int, tuple[dict[str, Any], str]] = {}
     changes: dict[str, frozenset[str] | None] = {}
+    impacts: dict[frozenset[str], frozenset[str] | None] = {}
     collection = None
     for group in range(1, shards + 1):
         try:
@@ -869,9 +903,14 @@ def _ancestor_shards(
                 collection = hashlib.sha256(json.dumps(nodes).encode()).hexdigest()
                 modules = [node.partition("::")[0] for node in nodes]
                 present = set(modules)
-            if (part.get("collection_sha256") != collection or not delta <= present
+            if part.get("collection_sha256") != collection:
+                continue
+            if delta not in impacts:
+                impacts[delta] = _affected_test_modules(repo_root, source["git_commit"], delta, present)
+            affected = impacts[delta]
+            if (affected is None
                     or part.get("size") != len(modules) or not isinstance(part.get("completed"), list)
-                    or any(type(n) is not int or not 0 <= n < len(modules) or modules[n] in delta
+                    or any(type(n) is not int or not 0 <= n < len(modules) or modules[n] in affected
                            for n in part["completed"])):
                 continue
         reusable[group] = prior, digest
@@ -1274,6 +1313,9 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
 
     # A different venv can symlink this executable and load different packages.
     resume_shards = args.resume and python_bin == Path(sys.executable)
+    # Share toolchain scans for equal layouts only during selection. After
+    # the wave, fingerprint the chosen layout again to detect tool changes.
+    layouts: dict[int, str] = {}
     if resume_shards and args.shards is None:
         # A previous wave may have stopped before publishing its aggregate.
         # Use a matching worker only to size the grid. _run_shard still checks
@@ -1283,14 +1325,21 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
                 row = read_release_json(output_dir / f"pytest-shard-{group}-process-summary.json")
             except (OSError, ValueError):
                 continue
-            if not isinstance(row, dict) or row.get("source") != source or row.get("exit_code") != 0:
+            if not isinstance(row, dict) or row.get("source") != source:
                 continue
             previous = row.get("groups")
-            if type(previous) is int and group <= previous <= _MAX_DEFAULT_SHARDS:
-                if previous != shards and row.get("selection_fingerprint") == fingerprint(previous):
-                    shards, workers = previous, min(previous, workers)
+            if (
+                type(previous) is not int or not group <= previous <= _MAX_DEFAULT_SHARDS
+                or type(row.get("group")) is not int or row["group"] != group
+                or type(row.get("exit_code")) is not int or row["exit_code"] != 0
+            ):
+                continue
+            if previous not in layouts:
+                layouts[previous] = fingerprint(previous)
+            if row.get("selection_fingerprint") == layouts[previous]:
+                shards, workers = previous, min(previous, workers)
                 break
-    selection_fp = fingerprint(shards)
+    selection_fp = layouts.get(shards) or fingerprint(shards)
     ancestors = _ancestor_shards(
         output_dir=output_dir, repo_root=repo_root, source=source, shards=shards,
         selection_fingerprint=selection_fp, python_bin=python_bin, tool_path=tool_path,

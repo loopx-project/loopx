@@ -20,6 +20,16 @@ const openLabel = (row?: Direction) => row?.task ? t('entity.openTask')
   : row?.destination === 'draft' || row?.destination === 'files' ? t('loopx.home.draft')
   : row?.destination === 'acceptance' ? t('loopx.home.acceptance') : t('loopx.home.tasks');
 
+/** Monotonically pick the newest AcceptanceTree revision across live and cached readbacks. */
+export function selectNewestAcceptanceTree(
+  primary: AcceptanceTreeView | null | undefined,
+  fallback: AcceptanceTreeView | null | undefined,
+): AcceptanceTreeView | null {
+  if (!primary) return fallback ?? null;
+  if (!fallback) return primary;
+  return fallback.revision > primary.revision ? fallback : primary;
+}
+
 type Theme = { scene: HomeScene; failed?: boolean };
 export type HomeDraft = Direction & Theme;
 
@@ -145,8 +155,12 @@ export function GoalHome({ token, goalId, detail, goal, tree, observations, prev
   onDraft: React.Dispatch<React.SetStateAction<HomeDraft | undefined>>;
   onOpen: (section: HomeDestination, row?: HomeTarget) => void;
 }) {
+  const resolvedTree = useMemo(
+    () => selectNewestAcceptanceTree(observations?.acceptanceTree, tree),
+    [observations?.acceptanceTree, tree],
+  );
   const { heading, title, objective, directions, scene, reading, hasMetric, completed } = useMemo(
-    () => goalHome(detail, goal, observations?.acceptanceTree ?? tree, observations), [detail, goal, tree, observations],
+    () => goalHome(detail, goal, resolvedTree, observations), [detail, goal, resolvedTree, observations],
   );
   const status = goalStatusInfo({ goal: goal && detail ? {
     ...goal, status: detail.status ?? goal.status,
@@ -310,7 +324,7 @@ export function GoalHome({ token, goalId, detail, goal, tree, observations, prev
           </div>
         </>}
       </section>
-      {!past && observations && <GoalVerification data={observations} tree={observations.acceptanceTree ?? tree} detail={detail}
+      {!past && observations && <GoalVerification data={observations} tree={resolvedTree} detail={detail}
         onOpenAcceptance={() => onOpen('acceptance')} />}
       {!past && ideas.length > 0 && <section className="goal-home-explore">
         <div className="goal-home-row">

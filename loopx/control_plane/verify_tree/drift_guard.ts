@@ -49,6 +49,12 @@ function normalizeRelPath(relPath: string): string {
   return normalized.startsWith("./") ? normalized.slice(2) : normalized;
 }
 
+// Local evidence keys must agree with path.join during disk checks, even
+// when validating a declaration without a checkout. Keep mount validation separate.
+function evidencePath(relPath: string): string {
+  return path.posix.normalize(relPath.split(path.sep).join("/"));
+}
+
 function isTokenBoundaryChar(ch: string | undefined): boolean {
   if (ch === undefined) {
     return false;
@@ -1084,8 +1090,7 @@ export function evaluateVerifyTreeDrift(
   }>();
   const reservedPathsToTargets = new Map<string, Set<string>>();
 
-  const recordReservation = (relPath: string, nodeId: string): void => {
-    const norm = normalizeRelPath(relPath);
+  const recordReservation = (norm: string, nodeId: string): void => {
     let set = reservedPathsToTargets.get(norm);
     if (!set) {
       set = new Set<string>();
@@ -1116,8 +1121,9 @@ export function evaluateVerifyTreeDrift(
         message: `Node '${nodeId}' must bind at least one VerifierLeafBinding (active or pending_pr_reservation).`,
       });
     }
-    for (const leaf of leaves) {
-      const normPath = normalizeRelPath(leaf.path);
+    for (const binding of leaves) {
+      const normPath = evidencePath(binding.path);
+      const leaf = normPath === binding.path ? binding : { ...binding, path: normPath };
       const leafKey = `${leaf.id}:${normPath}`;
       const existing = allLeafBindings.get(leafKey);
       if (existing) {
@@ -1168,8 +1174,8 @@ export function evaluateVerifyTreeDrift(
     }
     if (ledgers) {
       for (const ledger of ledgers) {
-        const en = normalizeRelPath(ledger.englishPath);
-        const zh = normalizeRelPath(ledger.chinesePath);
+        const en = evidencePath(ledger.englishPath);
+        const zh = evidencePath(ledger.chinesePath);
         // Check every distinct mirror pair, even when several share the English path.
         const key = JSON.stringify([en, zh]);
         let pair = allLedgerBindings.get(key);
@@ -1371,7 +1377,7 @@ export function evaluateVerifyTreeDrift(
   };
 
   for (const leaf of allLeafBindings.values()) {
-    const norm = normalizeRelPath(leaf.path);
+    const norm = leaf.path;
     boundLeafPaths.add(norm);
     if (leaf.lifecycle === "active") {
       activeLeafCount += 1;
@@ -1385,7 +1391,7 @@ export function evaluateVerifyTreeDrift(
       }
     } else {
       pendingReservationCount += 1;
-      if (checkRepoFilesystem && hasEvidenceFile(norm)) {
+      if (checkRepoFilesystem && !pathLifecycles.get(norm)?.has("active") && hasEvidenceFile(norm)) {
         autoPromotedSet.add(norm);
       }
     }
@@ -1553,7 +1559,7 @@ export function evaluateVerifyTreeDrift(
 
   for (const pr of options.openPullRequests ?? []) {
     const rawPaths = pr.files.map((item) =>
-      normalizeRelPath(typeof item === "string" ? item : item.path),
+      evidencePath(typeof item === "string" ? item : item.path),
     );
     const sensitivePaths = rawPaths.filter((p) =>
       VERIFY_TREE_SENSITIVE_PR_PREFIXES.some((prefix) => p.startsWith(prefix)),

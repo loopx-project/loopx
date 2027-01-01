@@ -52,7 +52,7 @@ from .private_delivery_discovery import (
 )
 from .private_images import private_message_caption, private_message_images
 from .private_ingress import (
-    PrivateSourceUnavailable, history_post_text, private_source_text,
+    PrivateSourceUnavailable, history_post_text, native_reply_context, private_source_text,
     project_private_reply_history as project_private_reply_history, steward_source_preflight,
 )
 from .private_progress import (
@@ -443,6 +443,8 @@ class LarkPrivateConversations(
 
     @staticmethod
     def _reject_command(path: Path, record: Payload, binding: PayloadView) -> dict[str, str]:
+        if record["status"] == "delivered":
+            return {"status": "command_rejected"}
         record.update(
             status="rejected",
             response=(
@@ -455,7 +457,7 @@ class LarkPrivateConversations(
         return {"status": "command_rejected"}
 
     @staticmethod
-    def _record_admission(path: Path, record: Payload, admitted: PayloadView) -> dict[str, str]:
+    def _persist_admission(path: Path, record: Payload, admitted: PayloadView) -> None:
         record.update(
             status="captured" if admitted["status"] == "prepared" else admitted["status"],
             session_id=admitted["session_id"], turn_id=admitted["turn_id"],
@@ -466,6 +468,12 @@ class LarkPrivateConversations(
         if admitted.get("mention_delivery"):
             record["mention_delivery"] = admitted["mention_delivery"]
         _atomic_write_json(path, record)
+
+    def _record_admission(self, path: Path, record: Payload, admitted: PayloadView) -> dict[str, str]:
+        # Core revalidates the source and returns the original admission on
+        # redelivery. Its status predates the transport's delivery receipt.
+        if record["status"] != "delivered":
+            self._persist_admission(path, record, admitted)
         if admitted["status"] == "prepared" and (
                 admitted.get("response_code") == STEWARD_BINDING_ADOPTION_PENDING
                 or _mapping(admitted.get("mention_delivery")).get("action") == "unresolved"):
@@ -789,8 +797,12 @@ class LarkPrivateConversations(
                 record = new_capture(source, auto_topic_lane)
                 if binding.get("audience") != "group":
                     _atomic_write_json(path, record)
-            if record["status"] == "delivered" and not {"session_id", "turn_id"}.intersection(record):
-                return {"status": "triage_delivered" if "triage" in record else "command_rejected"}
+            if record["status"] == "delivered":
+                if not {"session_id", "turn_id"}.intersection(record):
+                    return {"status": "triage_delivered" if "triage" in record else "command_rejected"}
+                # Missing Core evidence must not turn a duplicate into new work.
+                if not (self.core.root / path.name).is_file():
+                    return {"status": "source_verification_failed"}
             if control_root:
                 result = self._admit_group_control(path, record, binding, control_root, defer_background_stop=defer_background_stop)
                 if result is not None:
@@ -809,7 +821,7 @@ class LarkPrivateConversations(
                 return {"status": "source_verification_failed"}
             if record.get("capture_origin") == "provider_history" and source_message.get("content") != event.get("content"):
                 return {"status": "history_answer_held"}
-            if binding.get("audience") == "group":
+            if binding.get("audience") == "group" and record["status"] != "delivered":
                 _atomic_write_json(path, record)
             message_type = str(event.get("message_type") or "")
             if message_type == "audio" and record["status"] == "delivered" and not record.get("voice_started"):
@@ -920,8 +932,9 @@ class LarkPrivateConversations(
             except RuntimeError as exc:
                 if str(exc) != "session_queue_full":
                     raise
-                record.update(status="rejected", response="队列已满，本条没有被受理；请稍后重试。")
-                _atomic_write_json(path, record)
+                if record["status"] != "delivered":
+                    record.update(status="rejected", response="队列已满，本条没有被受理；请稍后重试。")
+                    _atomic_write_json(path, record)
                 return {"status": "queue_rejected"}
             return self._record_admission(path, record, admitted)
 
@@ -1573,9 +1586,18 @@ class LarkPrivateConversations(
         if turn["status"] == "completed":
             turn_response = _mapping(turn.get("response"))
             terminal = _mapping(_mapping(record["deliveries"]).get(presentation_phase(record, "terminal")))
+            reply_view = None
+            if turn_response.get("protected_action") and _mapping(record.get("event")).get("parent_id"):
+                # An unmatched reply must not fall back to the only registered repository.
+                reply_view = {}
+                session = store.load_session(sid)
+                if session and turn.get("client_turn_id") == f"external-{record['request_ref']}":
+                    reply = native_reply_context(store, session, turn, _str_field(native, "message"))
+                    if reply:
+                        reply_view = reply.view
             response = self.core.todo_confirmation_reply(
                 _str_field(record, "request_ref"),
-                dict(turn_response),
+                dict(turn_response), reply_view=reply_view,
                 terminal_delivery_started=bool(
                     terminal.get("started") or terminal.get("attempt") is not None or terminal.get("verified")
                     or _mapping(record.get("answer_images")).get("answer_sha256")

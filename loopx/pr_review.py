@@ -1028,10 +1028,9 @@ def _review_conclusion(
     index = cast(int, selection["index"])
     independent = selection.get("independent_review")
     conclusion = dict(evaluations[index][0])
-    if selection.get("reapproval_required") is True:
-        conclusion["reapproval_required"] = True
-    if selection.get("cross_model_review_needed") is True:
-        conclusion["cross_model_review_needed"] = True
+    for flag in ("reapproval_required", "cross_model_review_needed", "author_owned_commented_approval"):
+        if selection.get(flag) is True:
+            conclusion[flag] = True
     if isinstance(selection.get("author_exact_head_approved_families"), list):
         conclusion["author_exact_head_approved_families"] = list(
             selection["author_exact_head_approved_families"]
@@ -1129,61 +1128,6 @@ def _compute_open_pr_module_overlaps(
     return overlaps
 
 
-_TRUSTED_ESCALATION_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"})
-
-
-def _collect_verified_escalation_texts(
-    pr: Mapping[str, object],
-    *,
-    head_oid: str,
-    author_login: str,
-    reviewer_login: str | None,
-    owner_logins: Sequence[str] = (),
-) -> list[str]:
-    texts: list[str] = [str(pr.get("body") or "")]
-    trusted_logins = {
-        login.strip().casefold()
-        for login in (author_login, reviewer_login or "", *owner_logins)
-        if login and login.strip()
-    }
-    expected_head = head_oid.strip().casefold()
-
-    def _actor_authorized(entry: Mapping[str, object]) -> bool:
-        assoc = str(entry.get("authorAssociation") or entry.get("author_association") or "").strip().upper()
-        raw_author = entry.get("author") or entry.get("user")
-        actor_login = str(
-            raw_author.get("login") if isinstance(raw_author, Mapping) else raw_author or ""
-        ).strip().casefold()
-        if assoc in _TRUSTED_ESCALATION_ASSOCIATIONS:
-            return True
-        if actor_login and actor_login in trusted_logins:
-            return True
-        return not assoc and not actor_login
-
-    for rev in _as_list(pr.get("reviews")):
-        if not isinstance(rev, Mapping) or not isinstance(rev.get("body"), str):
-            continue
-        rev_state = str(rev.get("state") or "").strip().upper()
-        if rev_state in {"DISMISSED", "PENDING"}:
-            continue
-        rev_commit = str(
-            _as_dict(rev.get("commit")).get("oid") or rev.get("commit_id") or ""
-        ).strip().casefold()
-        if expected_head and rev_commit and rev_commit != expected_head:
-            continue
-        if not _actor_authorized(rev):
-            continue
-        texts.append(str(rev["body"]))
-
-    for cmt in _as_list(pr.get("comments")):
-        if not isinstance(cmt, Mapping) or not isinstance(cmt.get("body"), str):
-            continue
-        if not (cmt.get("author") or cmt.get("user")) or not _actor_authorized(cmt):
-            continue
-        texts.append(str(cmt["body"]))
-    return texts
-
-
 def _normalize_pr(
     pr: dict[str, Any],
     *,
@@ -1203,7 +1147,9 @@ def _normalize_pr(
     in_flight_overlaps: Sequence[Mapping[str, object]] = (),
     overlap_observation_status: str = "observed",
     anti_entropy_review: bool = False,
-) -> dict[str, Any]:
+    open_risk_lane: str | None = None,
+    named_targets: bool = False,
+) -> dict[str, Any] | None:
     repository_profile = resolve_pr_base_review_profile(
         pr,
         repository=repository,
@@ -1256,14 +1202,6 @@ def _normalize_pr(
     selected_review_body = conclusion.pop("selected_review_body", None)
     risk_notes = _risk_notes(pr, files, wait_for_ci=wait_for_ci)
     from .capabilities.pr_review_queue.approval_closeout import classify_risk_lane
-    head_oid_raw = str(pr.get("headRefOid") or pr.get("head_oid") or "").strip()
-    escalation_texts = _collect_verified_escalation_texts(
-        pr,
-        head_oid=head_oid_raw,
-        author_login=author,
-        reviewer_login=reviewer_login,
-        owner_logins=owner_logins,
-    )
     overlap_rows = [dict(row) for row in in_flight_overlaps]
     previous_paths = [
         str(entry.get("previous_path") or entry.get("previous_filename") or "")
@@ -1278,9 +1216,17 @@ def _normalize_pr(
         "previous_paths": previous_paths,
         "in_flight_overlaps": overlap_rows,
         "overlap_observation_status": overlap_observation_status,
-        "escalation_texts": escalation_texts,
+        "escalation_texts": [pr.get("body")],
+        "head": pr.get("headRefOid") or pr.get("head_oid"),
+        "routing_logins": [author, reviewer_login, *owner_logins],
+        "reviews": pr.get("reviews"),
+        "comments": pr.get("comments"),
         "anti_entropy_review": anti_entropy_review,
     })
+    outside_lane = (raw_state == "OPEN" and open_risk_lane is not None
+                    and risk_lane_info["risk_lane"] != open_risk_lane)
+    if outside_lane and not named_targets:
+        return None
     if overlap_rows:
         peer_nums = ", ".join(f"#{row.get('number')}" for row in overlap_rows[:5])
         risk_notes.append(
@@ -1382,7 +1328,7 @@ def _normalize_pr(
     if merge_comparison is not None:
         item["merge_comparison"] = merge_comparison
     rebase_comparison = None
-    if (prior_approval and compare_local_rebase and effective_repository and raw_state == "OPEN"
+    if (not outside_lane and prior_approval and compare_local_rebase and effective_repository and raw_state == "OPEN"
             and not item["is_draft"]
             and item["main_regression_analysis"]["risk_level"] != "high"
             and not cross_model_review_needed and exact_head_key(item) not in fresh_audit_exact_heads):
@@ -1393,6 +1339,7 @@ def _normalize_pr(
     item.update(
         materialize_review_execution(
             item,
+            outside_lane=outside_lane,
             rebase_comparison=rebase_comparison,
             fresh_audit_exact_heads=fresh_audit_exact_heads,
             readiness_observations=readiness_observations or {},
@@ -1449,6 +1396,7 @@ def build_pr_review_packet(
     generated_at = _parse_timestamp(generated_at_text) or datetime.now(timezone.utc)
     requested_fresh_audits = normalize_fresh_audit_exact_heads(fresh_audit_exact_heads)
     requested_targets = normalize_fresh_audit_exact_heads(target_exact_heads)
+    pull_requests = [row for row in pull_requests if row.get("source_read_valid") is not False]
     owner_identity = None
     if owner_logins:
         from .capabilities.pr_review_queue.order import configuration
@@ -1475,7 +1423,7 @@ def build_pr_review_packet(
     effective_owner_logins: Sequence[str] = (
         owner_identity["owner_logins"] if owner_identity else owner_logins
     )
-    normalized_all = [
+    candidates = (
         _normalize_pr(
             item,
             compare_local_rebase=source in {"github_cli", "github_cli_exact_targets"},
@@ -1493,6 +1441,8 @@ def build_pr_review_packet(
             repository_profiles=repository_profiles,
             anti_entropy_review=anti_entropy_review,
             overlap_observation_status=overlap_observation_status,
+            open_risk_lane=open_risk_lane,
+            named_targets=bool(requested_targets),
             in_flight_overlaps=overlaps_by_pr.get(
                 (
                     str(item.get("repository") or repository or "").strip().casefold(),
@@ -1502,20 +1452,13 @@ def build_pr_review_packet(
             ),
         )
         for index, item in enumerate(pull_requests)
-    ]
+    )
     normalized_lane = str(risk_lane_filter or "").strip().lower()
-    if normalized_lane in {"fast_lane", "slow_lane"}:
-        normalized_all = [
-            item
-            for item in normalized_all
-            if _as_dict(item.get("risk_lane")).get("risk_lane") == normalized_lane
-        ]
     normalized_all = [
-        item
-        for item in normalized_all
-        if (normalized_state_filter == "all" or str(item.get("state") or "").lower() == normalized_state_filter)
-        and (not open_risk_lane or item.get("state") != "OPEN"
-             or _as_dict(item.get("risk_lane")).get("risk_lane") == open_risk_lane)
+        item for item in candidates
+        if item is not None
+        and (normalized_state_filter == "all" or str(item.get("state") or "").lower() == normalized_state_filter)
+        and (normalized_lane not in {"fast_lane", "slow_lane"} or item["risk_lane"]["risk_lane"] == normalized_lane)
         and _include_pr_in_window(item, since=since)
     ]
     normalized_all.sort(
@@ -1770,41 +1713,29 @@ def build_pr_review_packet(
 
 
 def _review_why_now(item: dict[str, Any]) -> str:
-    if item.get("fresh_audit_requested") is True:
+    # Only actionable rows are ranked. Prior verdicts can cover a different
+    # model family, so explain the selected action without re-deciding it.
+    action = item["review_action_kind"]
+    if action == "audit_pull_request_exact_head":
         return "A caller explicitly requested evidence for this exact head."
-    if item.get("independent_review") and not item.get("review_action_kind"):
-        return "The current exact head has a submitted independent review; skip duplicate full review."
-    state = str(item.get("state") or "").upper()
-    if state == "MERGED":
-        return "Merged exact head lacks a valid conclusion; audit outcome, validation, and follow-up quality."
-    if state == "CLOSED":
-        return "Closed without a merge signal; check whether a replacement or cleanup is needed."
-    if item.get("is_draft"):
-        return "Draft PR; skim for early direction but do not treat as merge-ready."
-    conclusion = _as_dict(item.get("review_conclusion"))
-    if conclusion.get("valid") is True:
-        if str(conclusion.get("verdict") or "").upper() == "APPROVE":
-            return "The current exact head has a complete approval; qualify merge readiness."
-        return "The current exact head already has a complete standalone conclusion."
+    if action == "audit_merged_pull_request_exact_head":
+        return "Audit the merged commit for regressions and follow-up work."
+    if action == "qualify_pull_request_merge_readiness":
+        return "Check merge readiness for the reviewed commit."
+    if action == "rereview_pull_request_exact_head":
+        if item.get("community_feedback_ready"):
+            return "A community contributor pushed a new commit after changes were requested."
+        return "The current commit still needs review coverage from this reviewer."
     if item.get("author_owned"):
         return "Authenticated-developer-owned PR awaits an independent exact-head review."
     if is_owner_authored(item):
         return "Configured-owner-authored PR awaits an independent exact-head review."
-    if item.get("community_feedback_ready"):
-        return "A community contributor pushed a new exact head after an independent request-changes review."
     if (
         item.get("scheduling_lane")
         == PullRequestSchedulingLane.COMMUNITY_AGED_BACKLOG.value
     ):
         return "Community exact head has waited at least 24 hours and is in the aged-backlog tier."
-    decision = str(item.get("review_decision") or "").upper()
-    if decision in {"REVIEW_REQUIRED", "UNKNOWN", ""}:
-        return "Open and awaiting reviewer decision."
-    if decision == "CHANGES_REQUESTED":
-        return "Changes were requested; verify whether the latest diff addresses them."
-    if decision == "APPROVED":
-        return "Approved but still open; check merge state and final validation."
-    return "Open PR; confirm current merge readiness."
+    return "Open and awaiting reviewer decision."
 
 
 def render_pr_review_markdown(payload: dict[str, Any]) -> str:

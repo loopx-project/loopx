@@ -97,6 +97,17 @@ test("large metadata header is framed and a partial append is not parsed as iden
   assert.equal((await readCodexExecutionIdentity(input)).status, "runtime_reported");
 });
 
+test("activity requires the complete start record at the rollout boundary", async t => {
+  const suffix = [start(), context(), ""].join("\n");
+  const bytes = 8 * 1024 * 1024 - Buffer.byteLength(suffix);
+  for (const extra of [0, 1]) {
+    const input = await fixture(t, [meta(), " ".repeat(bytes + extra) + start(), context()]);
+    const observed = await readCodexExecutionIdentity(input);
+    assert.equal(observed.status, "runtime_reported");
+    if (observed.status === "runtime_reported") assert.equal(observed.active_turn_verified, extra === 0);
+  }
+});
+
 test("a long Turn retains recorded identity without inventing activity beyond the read budget", async t => {
   const input = await fixture(t, [meta(), start(), record("response_item", {text: "x".repeat(9 * 1024 * 1024)}), context()]);
   const observed = await readCodexExecutionIdentity(input);

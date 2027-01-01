@@ -187,6 +187,17 @@ def idle_for_poll(
         if check_native and callable(getattr(controller, "_has_live_turn_worker", None)):
             with controller.lock:
                 check_native = not controller._has_live_turn_worker(session, turn)
+        if (check_native and turn and turn.get("status") == "queued"
+                and turn.get("_automatic_continuation") is True and session.get("continue_goal") is True):
+            from ..capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+
+            if not controller.owns_turn_worker(session_id, active):
+                client = str(turn["client_turn_id"])
+                ManagedSessionTurn(controller).submit(
+                    session_id, agent_id=str(session["managed_agent_id"]), operation_id=client.removeprefix("managed."),
+                    todo_id=turn["loopx_request"]["todo_id"], _automatic=True, _resume_queued_turn_id=active,
+                )
+            return False
         if turn is not None and (check_native or scheduled_task_completion_request(turn) is not None):
             recover_fn = getattr(controller, "recover_exited_turn", None)
             if callable(recover_fn):

@@ -346,17 +346,30 @@ test("an unchanged lease proof cannot extend a running Host after wall clock rol
   });
 });
 
-test("a delegated Host already past the lease midpoint observes renewal refusal before returning", async () => {
-  const lease = {schema_version: "task_lease_v0", goal_id: "goal-aged", todo_id: "todo_aged",
-    owner: "agent-a", status: "active", version: 1, lease_epoch: 1, idempotency_key: "original",
-    expires_at: new Date(Date.now() + 10_000).toISOString()};
-  const context = decodeDelegatedHostLease({lease, ttl_seconds: 30,
-    read_argv: request(`console.log(${JSON.stringify(JSON.stringify({ok: true, lease}))})`).argv,
-    renew_argv: [...request("console.log(JSON.stringify({ok: false}))").argv, "--"]});
-  const result = await runLeasedHostProcess(request("setTimeout(() => console.log('finished'), 1500)"),
-    context, async () => {}, new AbortController().signal);
-  assert.equal(result.outcome, "cancelled");
-  assert.deepEqual(result.lease_failure, {reason: "renewal_rejected", boundary: "renewal"});
+test("past the lease midpoint only an unavailable renewal reply gets one same-intent retry", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "host-renew-"));
+  t.after(() => rm(directory, {recursive: true, force: true}));
+  for (const [ok, exitCode] of [[false, 0], [false, 1], [true, 1]] as const) {
+    const attempts = join(directory, `${ok}-${exitCode}`);
+    const lease = {schema_version: "task_lease_v0", goal_id: "goal-aged", todo_id: "todo_aged",
+      owner: "agent-a", status: "active", version: 1, lease_epoch: 1, idempotency_key: "original",
+      expires_at: new Date(Date.now() + 10_000).toISOString()};
+    const context = decodeDelegatedHostLease({lease, ttl_seconds: 30,
+      read_argv: request(`console.log(${JSON.stringify(JSON.stringify({ok: true, lease}))})`).argv,
+      renew_argv: [...request(`
+        require('fs').appendFileSync(${JSON.stringify(attempts)}, JSON.stringify(process.argv.slice(1)) + "\\n");
+        console.log(JSON.stringify({ok: ${ok}}));
+        process.exitCode = ${exitCode};
+      `).argv, "--"]});
+    const result = await runLeasedHostProcess(request("setTimeout(() => console.log('finished'), 1500)"),
+      context, async () => {}, new AbortController().signal);
+    assert.equal(result.outcome, "cancelled");
+    assert.deepEqual(result.lease_failure, {
+      reason: ok ? "transport_unavailable" : "renewal_rejected", boundary: "renewal",
+    });
+    const intent = JSON.stringify(["--expected-version", "1", "--ttl-seconds", "30"]);
+    assert.deepEqual((await readFile(attempts, "utf8")).trim().split("\n"), ok ? [intent, intent] : [intent]);
+  }
 });
 
 test("a periodic proof crossing the lease midpoint preserves the renewal window", async t => {

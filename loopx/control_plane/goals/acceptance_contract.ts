@@ -17,7 +17,7 @@ import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import {parseWireExactGoalRef, readGoalAcceptanceLifecycle, sameExactGoalRef, type GoalAcceptanceLifecycle,
   type WireExactGoalRef} from "./acceptance_lifecycle.ts";
 
-import {normalizeAcceptanceOracle, normalizeOracleEvidence, projectAcceptanceOracle, validateOracleResults, type AcceptanceOracle} from "./acceptance_oracle.ts";
+import {conflictingOracleVersions, normalizeAcceptanceOracle, normalizeOracleEvidence, projectAcceptanceOracle, validateOracleResults, type AcceptanceOracle} from "./acceptance_oracle.ts";
 
 export const GOAL_ACCEPTANCE_SCHEMA = "loopx_goal_acceptance_v2";
 export interface AcceptanceCriterion extends JsonObject {
@@ -59,6 +59,7 @@ export interface AcceptanceVerification extends JsonObject {
   work_digest: string;
   todo_id: string | null;
   results: AcceptanceResult[];
+  regression_refs?: Record<string, string>;
 }
 export interface AcceptanceState extends JsonObject {
   schema_version: typeof GOAL_ACCEPTANCE_SCHEMA;
@@ -381,7 +382,8 @@ export function readGoalAcceptanceAuthority(head: JsonObject, goalId: string): G
   let verification: AcceptanceVerification | null = null;
   if (state.verification !== null) {
     const receipt = canonicalAuthorityObject(state.verification, "acceptance verification");
-    acceptanceKeys(receipt, ["operation_id", "contract_revision", "contract_digest", "work_digest", "todo_id", "results"]);
+    acceptanceKeys(receipt, ["operation_id", "contract_revision", "contract_digest", "work_digest", "todo_id", "results"],
+      ["regression_refs"]);
     const operationId = acceptanceText(receipt.operation_id, "verification operation id", 256);
     acceptanceRequire(operationId === receipt.operation_id, "verification operation id must be trimmed");
     acceptanceRequire(Number.isSafeInteger(receipt.contract_revision) && Number(receipt.contract_revision) > 0 &&
@@ -400,6 +402,12 @@ export function readGoalAcceptanceAuthority(head: JsonObject, goalId: string): G
     }
     verification = {...receipt, operation_id: operationId, todo_id: todoId,
       results: normalizeAcceptanceResults(receipt.results, expectedIds)} as AcceptanceVerification;
+    if (receipt.regression_refs !== undefined) {
+      const refs = canonicalAuthorityObject(receipt.regression_refs, "verification regression references");
+      const failed = new Set(verification.results.filter(row => !row.passed).map(row => row.criterion_id));
+      acceptanceRequire(todoId === null && Object.keys(refs).length > 0 && Object.entries(refs).every(([key, ref]) =>
+        failed.has(key) && typeof ref === "string" && BARE_SHA256_PATTERN.test(ref)), "invalid verification regression references");
+    }
     if (receipt.contract_revision === state.revision) validateOracleResults(document.criteria, verification.results);
   }
   return authority(legacy && state.enabled === false ? null : {
@@ -550,6 +558,7 @@ export class GoalAcceptanceRead {
       if (receipt.contract_revision !== state.revision || receipt.contract_digest !== state.digest ||
           receipt.work_digest !== acceptanceWorkDigest(todos, state.document.scope, this.head)) status = "stale";
       else if (receipt.results.some(item => !item.passed)) status = "failed";
+      else if (conflictingOracleVersions(receipt.results)) status = "stale";
       else if (receipt.todo_id !== null) status = "partial";
       else status = "accepted";
     }
@@ -561,7 +570,8 @@ export class GoalAcceptanceRead {
         ...(criterion.oracle === undefined ? {} : {oracle: projectAcceptanceOracle(criterion, receipt?.results.find(row => row.criterion_id === criterion.id), status === "stale" || status === "held")})})),
       tasks, held_todo_ids: held.map(task => task.todo_id), status,
       verification: receipt ? {operation_id: receipt.operation_id, contract_revision: receipt.contract_revision,
-        contract_digest: receipt.contract_digest, todo_id: receipt.todo_id, results: receipt.results} : null};
+        contract_digest: receipt.contract_digest, todo_id: receipt.todo_id, results: receipt.results,
+        ...(receipt.regression_refs ? {regression_refs: receipt.regression_refs} : {})} : null};
   }
 
   /** Checkpoint recovery needs the original owner document and only current,
@@ -685,6 +695,8 @@ export function validateAcceptanceCompletion(head: JsonObject, goalId: string, t
   // Older completion receipts could omit oracle versions. Keep their task
   // outcome without treating it as a current observation of the artifact.
   validateOracleResults(requirements.criteria, results.filter(item => item.oracle_evidence !== undefined));
+  acceptanceRequire(!conflictingOracleVersions(results),
+    "Acceptance checks observed different versions of the same artifact. Rerun on a stable version.");
   return {...receipt, results};
 }
 

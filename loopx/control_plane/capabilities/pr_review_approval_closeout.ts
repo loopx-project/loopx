@@ -1,7 +1,7 @@
 /** PR-review-owned read model. Finding resolution and GitHub write authority
  * cannot be inferred from an approval, commit age, or this candidate list. */
 import type {JsonObject} from "../effect_program.ts";
-import {requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
+import {jsonObject, requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 
@@ -31,6 +31,26 @@ function oid(value: unknown): string {
 
 function normalizedReviewerDeclaration(value: unknown): string {
   return typeof value === "string" ? value.trim().toLowerCase() : "";
+}
+
+export function declaredAuthorReviewDisposition(
+  state: unknown, verdict: unknown, isAuthor: boolean, declaration: unknown,
+): "preserve_objection" | "dismiss_record_only" | null {
+  if (!isAuthor || !normalizedReviewerDeclaration(declaration)) return null;
+  if (state === "DISMISSED") return "dismiss_record_only";
+  return state === "COMMENTED" && verdict === "REQUEST_CHANGES" ? "preserve_objection" : null;
+}
+
+export function projectDeclaredAuthorReviewDispositions(input: unknown): JsonObject {
+  const request = requireJsonObject(input, "declared author review dispositions");
+  if (!Array.isArray(request.reviews)) return fail("reviews must be an array");
+  const dispositions = request.reviews.map(value => {
+    const review = requireJsonObject(value, "qualified review");
+    return declaredAuthorReviewDisposition(
+      review.state, review.verdict, review.is_author === true, review.declaration,
+    );
+  });
+  return {dispositions};
 }
 
 export function parseHeadCommitTime(
@@ -156,9 +176,11 @@ function isEffectiveCommentedOpinion(
 /** A submitted formal opinion retires only that reviewer's prior formal opinion
  * and matching actor opinion. Ordinary comments and pending reviews cannot
  * retire an earned conclusion, while qualified current-head COMMENTED
- * REQUEST_CHANGES objections remain active per (login, declaration) actor. */
+ * REQUEST_CHANGES objections remain active per reviewer. For a shared PR
+ * author account, a declaration identifies provenance rather than an
+ * individual reviewer, so keep each qualified objection by review record. */
 function effectiveOpinions<T extends Opinion>(reviews: readonly T[], author: string | null,
-  conclusions: ReadonlyMap<number, JsonObject>, head: string, headCommitTime: number): T[] {
+  conclusions: ReadonlyMap<number, JsonObject>, head: string, headCommitTime: number) {
   const latest = new Map<string, T>();
   for (const row of [...reviews].sort((a, b) => a.time - b.time || a.id - b.id)) {
     if (row.state === "PENDING") continue;
@@ -167,10 +189,16 @@ function effectiveOpinions<T extends Opinion>(reviews: readonly T[], author: str
     const declaration = normalizedReviewerDeclaration(
       row.reviewerDeclaration || conclusion.reviewer_declaration,
     );
+    const disposition = declaredAuthorReviewDisposition(row.state, conclusion.verdict, login === author, declaration);
+    if (disposition === "dismiss_record_only") continue;
     const actorKey = `${login}\0${declaration}`;
     if (row.state === "COMMENTED") {
       const {effective} = isEffectiveCommentedOpinion(row, author, conclusion, head, headCommitTime);
       if (!effective) continue;
+      if (disposition === "preserve_objection") {
+        latest.set(`${actorKey}\0objection\0${row.id}`, row);
+        continue;
+      }
       // Preserve an active formal CHANGES_REQUESTED review by the same actor
       // so a later COMMENTED review cannot silently hide a dismissible GitHub blocker.
       if (latest.get(actorKey)?.state === "CHANGES_REQUESTED") {
@@ -188,7 +216,16 @@ function effectiveOpinions<T extends Opinion>(reviews: readonly T[], author: str
     latest.delete(`${actorKey}\0commented`);
     latest.set(actorKey, row);
   }
-  return [...latest.values()];
+  const effective = [...latest.values()].sort((a, b) => b.time - a.time || b.id - a.id);
+  // A later author review can cover another model, but it cannot replace the
+  // formal approval needed at merge. Both callers retain all live objections.
+  const approvals = effective.filter(row => row.head === head
+    && conclusions.get(row.id)!.valid === true && conclusions.get(row.id)!.verdict === "APPROVE");
+  const authorApproval = approvals.find(row => row.state === "COMMENTED" && row.login.toLowerCase() === author);
+  const approval = approvals.find(row => row.state === "APPROVED" && row.login
+    && row.login.toLowerCase() !== author && coversHeadCommit(row.head, row.submittedTimeMs ?? null, head, headCommitTime))
+    ?? authorApproval;
+  return {effective, approval, authorApproval};
 }
 
 /** Submitted review activity establishes account-level evidence. Model coverage
@@ -275,18 +312,18 @@ function independentReviewEvidence(reviews: readonly ProviderOpinion[],
       formalReviewIds: number[];
       commentedReviewIds: Map<string, number>;
     }>();
-    let authorReview: ProviderOpinion | undefined;
+    const authorReviews = new Map<string, number>();
     // Keep the latest qualified comment for each attributable family.
     // Process oldest first so an opinion change retires the prior coverage.
     for (const row of submitted.sort((a, b) => a.time - b.time || a.id - b.id)) {
       if (row.login === author && reviewerFamily !== null) {
-        if (row.state === "DISMISSED") authorReview = undefined;
+        const family = row.source.review_model_family;
+        if (row.state === "DISMISSED") authorReviews.clear();
         else if (row.state === "COMMENTED" && row.conclusion.valid === true
-          && row.source.review_model_family === reviewerFamily
-          && row.source.review_model_declaration_source === "runtime_reported") {
-          // A shared author account can establish model coverage without
-          // establishing independent GitHub approval.
-          authorReview = coversHead(row) ? row : undefined;
+          && typeof family === "string" && row.source.review_model_declaration_source === "runtime_reported") {
+          // Shared author coverage never counts as independent approval.
+          if (coversHead(row)) authorReviews.set(family, row.id);
+          else authorReviews.delete(family);
         }
       }
       if (!logins.has(row.login)) continue;
@@ -317,17 +354,22 @@ function independentReviewEvidence(reviews: readonly ProviderOpinion[],
     );
     evidence.independent_coverage_review_ids = coverageIds;
     if (reviewerFamily !== null) {
-      const qualifiedIds = new Set(coverageIds);
-      evidence.model_family_approved = authorReview?.conclusion.verdict === "APPROVE" || submitted.some(row =>
-        qualifiedIds.has(row.id) && row.source.review_model_family === reviewerFamily
-        && row.conclusion.verdict === "APPROVE");
-      // Only the selected objection can suppress repeat work. An older
-      // matching review must not mask a newer objection from another actor.
+      const qualifiedIds = new Set([...coverageIds, ...authorReviews.values()]);
+      const familyReviews = submitted.filter(row =>
+        qualifiedIds.has(row.id) && row.source.review_model_family === reviewerFamily);
+      evidence.model_family_approved = familyReviews.some(row => row.conclusion.verdict === "APPROVE");
+      // A second model on the same account can confirm the objection without
+      // reopening the first model's review. Never transfer work across accounts.
       const opinionId = opinion.source.review_id;
       evidence.model_family_dissent = opinion.conclusion.valid === true
         && opinion.conclusion.verdict === "REQUEST_CHANGES"
-        && opinion.source.review_model_family === reviewerFamily
-        && typeof opinionId === "number" && (opinionId === authorReview?.id || qualifiedIds.has(opinionId));
+        && typeof opinionId === "number" && qualifiedIds.has(opinionId)
+        && familyReviews.some(row => row.id === opinionId || (
+          row.login === opinion.login && row.conclusion.valid === true && row.conclusion.verdict === "REQUEST_CHANGES"
+          && row.source.review_model_declaration_source === "runtime_reported"
+          && opinion.source.review_model_declaration_source === "runtime_reported"
+          && typeof opinion.source.review_model_family === "string"
+        ));
     }
   }
   if (author) {
@@ -413,15 +455,14 @@ export function selectPrReviewConclusion(value: unknown): JsonObject {
   const author = typeof request.author === "string" ? request.author.toLowerCase() : null;
   const head = requireNonEmptyString(request.head, "current head").toLowerCase();
   const headCommitTime = parseHeadCommitTime(request.head_committed_at);
-  const effective = effectiveOpinions(reviews, author, conclusions, head, headCommitTime)
-    .sort((a, b) => b.time - a.time || b.id - a.id);
+  const {effective, approval, authorApproval} = effectiveOpinions(reviews, author, conclusions, head, headCommitTime);
   // Unformatted dissent remains dissent. A different reviewer's later approval
   // cannot erase it; complete closeout still reconciles blockers on older heads.
   const requestsChanges = (row: ProviderOpinion) => row.state === "CHANGES_REQUESTED"
     || isEffectiveCommentedOpinion(row, author, conclusions.get(row.id)!, head, headCommitTime).isRequestChangesObjection
     || (conclusions.get(row.id)!.valid === true && conclusions.get(row.id)!.verdict === "REQUEST_CHANGES");
   const selected = effective.find(row => row.head === head && requestsChanges(row))
-    ?? effective.find(row => row.head === head && conclusions.get(row.id)!.valid === true)
+    ?? approval
     ?? effective[0] ?? reviews[0];
   const reviewerFamily = typeof request.reviewer_model_family === "string" && request.reviewer_model_family
     ? request.reviewer_model_family : null;
@@ -433,6 +474,8 @@ export function selectPrReviewConclusion(value: unknown): JsonObject {
   const crossModelReviewNeeded = reviewerFamily !== null && complete && modelApproved !== true && modelDissent !== true
     && (conclusions.get(selected.id)!.valid === true || evidence.independent_review !== undefined);
   return {index: history.length - selected.id, ...evidence,
+    ...(authorApproval && selected === approval && selected.state === "APPROVED"
+      ? {author_owned_commented_approval: true} : {}),
     ...(requiresReapproval(reviews, author, head, headCommitTime) ? {reapproval_required: true} : {}),
     ...(crossModelReviewNeeded ? {cross_model_review_needed: true} : {})};
 }
@@ -489,11 +532,7 @@ export function planPrReviewApprovalCloseout(value: unknown): JsonObject {
   const author = typeof pr.author === "object" && pr.author !== null
     ? requireNonEmptyString(requireJsonObject(pr.author, "PR author").login, "PR author login").toLowerCase() : null;
   const headCommitTime = parseHeadCommitTime(request.head_committed_at, pr, match[2]);
-  const effective = effectiveOpinions(reviews, author, conclusions, match[2], headCommitTime);
-  const approvalReview = effective.filter(row => row.head === match[2]
-    && conclusions.get(row.id)!.valid === true && conclusions.get(row.id)!.verdict === "APPROVE"
-    && (row.state === "APPROVED" || (row.state === "COMMENTED" && row.login.toLowerCase() === author)))
-    .sort((a, b) => b.time - a.time || b.id - a.id)[0];
+  const {effective, approval: approvalReview} = effectiveOpinions(reviews, author, conclusions, match[2], headCommitTime);
   if (!approvalReview) holds.push("exact_head_approval_missing");
   const isBlocker = (row: Review) => row.state === "CHANGES_REQUESTED"
     || (row.head === match[2]
@@ -552,6 +591,35 @@ function isRedlineReviewPath(rawPath: string): boolean {
   if (!norm) return false;
   if (REDLINE_PATH_PREFIXES.some(prefix => norm.startsWith(prefix))) return true;
   return REDLINE_PATH_SUBSTRINGS.some(token => norm.includes(token));
+}
+
+// Only the routing marker can outlive a push. Never feed it back into
+// approval selection, model coverage, or objection closeout.
+function routingTexts(request: JsonObject): unknown[] {
+  const texts = Array.isArray(request.escalation_texts) ? [...request.escalation_texts] : [];
+  const normalize = (value: unknown) => typeof value === "string" ? value.trim().toLowerCase() : "";
+  const logins = new Set(Array.isArray(request.routing_logins) ? request.routing_logins.map(normalize) : []);
+  const head = normalize(request.head);
+  for (const source of ["reviews", "comments"]) {
+    const entries = request[source];
+    if (!Array.isArray(entries)) continue;
+    for (const entry of entries) {
+      const row = jsonObject(entry);
+      if (!row || typeof row.body !== "string") continue;
+      const actor = row.author || row.user;
+      const login = normalize(jsonObject(actor)?.login ?? actor);
+      const association = normalize(row.authorAssociation || row.author_association).toUpperCase();
+      if (!login || !(logins.has(login) || repositoryReviewers.has(association))) continue;
+      if (source === "reviews") {
+        const state = normalize(row.state).toUpperCase();
+        if (state === "PENDING" || state === "DISMISSED") continue;
+        const commit = normalize(jsonObject(row.commit)?.oid || row.commit_id);
+        if (head && commit && commit !== head && state !== "COMMENTED") continue;
+      }
+      texts.push(row.body);
+    }
+  }
+  return texts;
 }
 
 function stripQuotedAndCodeEscalationRegions(raw: string): string {
@@ -665,7 +733,6 @@ export function classifyPrReviewRiskLane(value: unknown): JsonObject {
     typeof rawOverlapStatus === "string" && OVERLAP_OBSERVATION_STATUSES.has(rawOverlapStatus as OverlapObservationStatus)
       ? (rawOverlapStatus as OverlapObservationStatus)
       : "observed";
-  const escalationTexts = Array.isArray(request.escalation_texts) ? request.escalation_texts : [];
   const antiEntropyReview = request.anti_entropy_review === true;
 
   const netAdditions = additions - deletions;
@@ -673,7 +740,7 @@ export function classifyPrReviewRiskLane(value: unknown): JsonObject {
   const architectureBloat = additions > ARCHITECTURE_BLOAT_MIN_ADDITIONS
     && delAddRatio < ARCHITECTURE_BLOAT_MAX_DEL_ADD_RATIO;
   const redlinePaths = allPaths.filter(isRedlineReviewPath);
-  const explicitEscalation = parseReviewEscalationMarker(escalationTexts);
+  const explicitEscalation = parseReviewEscalationMarker(routingTexts(request));
   const inFlightCollision = overlaps.length > 0;
 
   const reasons: string[] = [];

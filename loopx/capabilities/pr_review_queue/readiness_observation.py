@@ -69,7 +69,8 @@ def readiness_material_state(
             "status": _text(conclusion.get("status")),
             "state": _text(conclusion.get("state")).upper(),
             "verdict": _text(conclusion.get("verdict")).upper(),
-            **({"reapproval_required": True} if conclusion.get("reapproval_required") is True else {}),
+            **{flag: True for flag in ("reapproval_required", "author_owned_commented_approval")
+               if conclusion.get(flag) is True},
             "review_commit": _text(conclusion.get("review_commit")).casefold()
             or None,
             "invalid_reasons": _string_list(conclusion.get("invalid_reasons")),

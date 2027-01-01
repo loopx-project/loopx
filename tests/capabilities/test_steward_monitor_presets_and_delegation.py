@@ -112,13 +112,12 @@ def test_collect_signal_monitor_delegation_filter_lifecycle_and_fail_closed(
         assert goal_ids == ["alpha-goal"]
         if fail_tracking["raise"]:
             raise OSError("transient tracking store failure")
-        page = current_rows[offset : offset + limit]
-        return {
-            "observed_at": current_time["value"].isoformat(),
-            "rows": [dict(r, inbox_state=r.get("inbox_state", "delivered")) for r in page],
-            "matched": len(current_rows),
-            "coverage": {"scan_complete": True, "unreadable": 0},
-        }
+        from loopx.capabilities.manager_context.tracking import delegation_snapshot
+
+        return delegation_snapshot(
+            [dict(r, inbox_state=r.get("inbox_state", "delivered")) for r in current_rows],
+            {"scan_complete": True, "unreadable": 0}, _kwargs["monitor_goals"],
+        )
 
     monkeypatch.setattr(steward_monitor_signals, "now_utc", lambda: current_time["value"])
     monkeypatch.setattr("loopx.capabilities.manager_context.tracking.query", fake_query)

@@ -8,7 +8,8 @@ import type {JsonObject} from "../runtime_decode.ts";
 import {jsonObject} from "../runtime_decode.ts";
 import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 import {
-  awaitingScheduler, beforeSpend, contendedReviewWrite, interruptedInvocation, interruptedSchedulerRead, interruptedTurnSpend,
+  awaitingScheduler, beforeSpend, beforeValidation, contendedWriteback, interruptedInvocation, interruptedInvocationEffects,
+  interruptedSchedulerRead, interruptedTurnSpend,
   matchesOriginalTask, pendingReviewWrite, preparedSpend, preparedWriteback, reachedSpend, reachedWriteback,
   recoverableWrite, unpreparedWrite,
 } from "../turn_driver/turn_journal_effect_readback.ts";
@@ -74,6 +75,26 @@ function retryableDebit(facts: JsonObject, failure: JsonObject, inspection: Json
     && actual.host_invoked === false;
 }
 
+/** Chat remembers the refusal even if the retry stopped before its reply.
+ * The prepared marker authorizes a locked probe, never an unchecked debit. */
+function interruptedDebitRetry(facts: JsonObject, inspection: JsonObject, original: JsonObject, ref: string): boolean {
+  const last = jsonObject(inspection.last_recovery);
+  const planned = jsonObject(last?.planned), actual = jsonObject(last?.actual);
+  if (planned?.action !== "continue" || planned.can_continue !== true || planned.reinvoke_host !== false
+      || actual?.status !== "started" || actual.host_invoked !== null) return false;
+  if (planned.resume_from === "scheduler_apply") {
+    return awaitingScheduler(inspection) && planned.reason === "resume_in_progress"
+      && actual.journal_status === "in_progress" && isDeepStrictEqual(actual.completed_phases, inspection.completed_phases);
+  }
+  const first = planned.reason === "retry_failed_phase" && planned.retry_failed === true && actual.journal_status === "failed";
+  const probe = planned.reason === "resolve_prepared_effect" && planned.retry_failed === false && actual.journal_status === "in_progress";
+  if (planned.resume_from !== "quota_spend" || !(first || probe)
+      || !isDeepStrictEqual(actual.completed_phases, original.completed_phases)) return false;
+  if (awaitingScheduler(inspection)) return true;
+  return preparedSpend(inspection)
+    && matchesSpendRefusal(jsonObject(facts.spend_refusal), ref);
+}
+
 /** A later reply is a boundary unless its receipt proves another binding.
  * Candidate membership is not selection. A replan is bound to its obligation. */
 function independentReplies(
@@ -133,7 +154,7 @@ function independentReplies(
 
 export function recoverableProgress(
   session: JsonObject, request: JsonObject, actor: JsonObject, facts: JsonObject,
-): {lease_key?: string; retry_spend?: true} | null {
+): {lease_key?: string; retry_spend?: true; validate_progress?: true} | null {
   const prior = jsonObject(facts.prior), failure = jsonObject(facts.failure);
   const journal = jsonObject(facts.journal), host = jsonObject(journal?.host);
   const identity = jsonObject(facts.identity), selected = jsonObject(facts.selected);
@@ -172,7 +193,8 @@ export function recoverableProgress(
         || typeof session.upstream_thread_id !== "string" || !session.upstream_thread_id
         || typeof prior.turn_id !== "string" || !prior.turn_id
         || typeof prior.upstream_turn_id !== "string" || !prior.upstream_turn_id
-        || prior.status !== "failed" || prior.error_code !== "server_restarted" || prior.interrupt_requested !== false
+        || prior.status !== "failed" || prior.interrupt_requested !== false
+        || (prior.error_code !== "server_restarted" && prior.error_code !== "execution_worker_exited")
         || request.host !== "codex-app-server" || request.material_review_page_ref !== undefined
         || request.idle_delegation !== undefined || request.held_frontier_bypass !== undefined
         || invocation.session_id !== prior.session_id
@@ -186,12 +208,25 @@ export function recoverableProgress(
     return {};
   }
   if (prior.status !== "completed" || failure?.ok !== false || failure.schema_version !== "loopx_turn_execution_v0"
-      || failure.mode !== "run_once" || journal.validation_stage !== "task_postcondition"
-      || validation?.ok !== true || validation.status !== "passed") return null;
+      || failure.mode !== "run_once") return null;
   const leaseFailure = failure.error_code === "refresh_task_lease_unavailable";
   const original = jsonObject(failure.journal_observation);
   const observed = original?.scope === "original_turn" && original.status === "observed";
   const interrupted = observed && failure.status === undefined && failure.result_kind === undefined;
+  // A lost checkpoint reply can strand a returned result one phase earlier
+  // than a write interruption. Reuse the original task, source and lease fences.
+  const validate = interrupted && beforeValidation(original) && beforeValidation(inspection)
+    && !replan && prior._automatic_continuation === true && facts.later === undefined
+    && typeof prior._managed_source_thread_id === "string" && !!prior._managed_source_thread_id
+    && prior._managed_source_thread_id === session.upstream_thread_id
+    && failure.error_code == null && interruptedInvocation(failure) && interruptedInvocationEffects(failure)
+    && !("agent_selection" in failure || "host_failure" in failure || "scheduler" in failure)
+    && request.validation_command === null && request.advancement_choices === undefined
+    && journal.result_kind === "validated_progress" && journal.host_result_kind === journal.result_kind
+    && isDeepStrictEqual(validation, {}) && journal.validation_stage === undefined
+    && inspection.last_recovery === null && facts.writeback_attempt === null && facts.pending_writeback === true;
+  if (!validate && (journal.validation_stage !== "task_postcondition"
+      || validation?.ok !== true || validation.status !== "passed")) return null;
   const spendInterrupted = observed && preparedSpend(original);
   // File and Effect locks can interrupt the same prepared debit. Never
   // generalize a runtime timeout to permission to start work or write again.
@@ -207,9 +242,7 @@ export function recoverableProgress(
     if (prior._automatic_continuation !== true || (runtimeLock && facts.later !== undefined) || !interrupted
         || !spendInterrupted || !interruptedInvocation(failure) || "agent_selection" in failure
         || "host_failure" in failure || "scheduler" in failure
-        || !isDeepStrictEqual(failure.effects, {
-          host_invoked: null, state_written: null, quota_spent: null, scheduler_acknowledged: null,
-        })) return null;
+        || !interruptedInvocationEffects(failure)) return null;
   }
   if (facts.unsettled_host_turn_recovery !== undefined) {
     // Quota may name a prior delivery even when its original interruption
@@ -226,12 +259,12 @@ export function recoverableProgress(
   }
   // After writeback the original effect owns settlement. A fresh review
   // preview cannot authorize or replace that debit.
-  const reviewWrite = replan && interrupted && contendedReviewWrite(failure) && interruptedInvocation(failure)
-    && !("agent_selection" in failure || "host_failure" in failure || "scheduler" in failure)
-    && isDeepStrictEqual(facts.receipt, {});
+  const writeInterrupted = interrupted && contendedWriteback(failure) && interruptedInvocation(failure)
+    && !("agent_selection" in failure || "host_failure" in failure || "scheduler" in failure);
+  const reviewWrite = replan && writeInterrupted && isDeepStrictEqual(facts.receipt, {});
   const interruptedSettlement = replan && lockTimeout && journal.result_kind === journal.host_result_kind
     && (spendInterrupted || reviewWrite) && (preparedSpend(inspection) || awaitingScheduler(inspection));
-  if (replan && validation.validator_kind !== "callback") return null;
+  if (replan && validation?.validator_kind !== "callback") return null;
   if (!replan && (bound?.binding_kind !== "todo" || typeof identity.todo_id !== "string"
       || !matchesOriginalTask(identity.todo_id, request, failure, prior._automatic_continuation)
       || selected?.todo_id !== identity.todo_id || selected.agent_id !== actor.agent_id)) return null;
@@ -272,13 +305,16 @@ export function recoverableProgress(
     const receipt = jsonObject(facts.journal_receipt), refusal = jsonObject(facts.spend_refusal);
     const last = jsonObject(inspection.last_recovery);
     const planned = jsonObject(last?.planned), actual = jsonObject(last?.actual);
+    const automaticProgress = prior._automatic_continuation === true && !displaced
+      && journal.host_result_kind === "validated_progress";
     const interruptedDebit = lockTimeout && spendInterrupted && interruptedInvocation(failure)
       && !("host_failure" in failure || "scheduler" in failure)
-      && prior._automatic_continuation === true && !displaced && (replan || journal.host_result_kind === "validated_progress");
-    const first = planned?.resume_from === (reviewWrite ? "durable_writeback" : "quota_spend") && planned.retry_failed === false
+      && (replan || automaticProgress);
+    const fromWrite = replan ? reviewWrite : writeInterrupted && automaticProgress;
+    const first = planned?.resume_from === (fromWrite ? "durable_writeback" : "quota_spend") && planned.retry_failed === false
       && planned.reason === "resolve_prepared_effect";
     const repeated = planned?.resume_from === "quota_spend" && planned.retry_failed === true;
-    if (!(reviewWrite || interruptedDebit)
+    if (!(fromWrite || interruptedDebit)
         || receipt?.status !== "failed" || receipt.result_kind !== journal.result_kind
         || !matchesDebitReceipt(receipt, key, identity) || !rejectedSettlement(journal, inspection)
         || inspection.replay_legal !== true || facts.attempt !== null
@@ -316,9 +352,13 @@ export function recoverableProgress(
     && (replan || journal.host_result_kind === "validated_progress" || completionDebit && journal.result_kind === failure.result_kind)
     && rejectedSettlement(journal, inspection) && inspection.replay_legal === true;
   const spendRef = bound.effect_id + "#quota_spend";
+  const interruptedRetry = rejected && !replan && !displaced && prior._automatic_continuation === true
+    && failure.result_kind === "quota_spend_failed" && spendConflict(failure.error_code)
+    && journal.host_result_kind === "validated_progress" && journal.result_kind === journal.host_result_kind
+    && interruptedDebitRetry(facts, inspection, original, spendRef);
   const debitRace = recoveredConflict || (retry && journal.result_kind === "quota_spend_failed"
     && retryableDebit(facts, failure, inspection, spendRef));
-  const staleWrite = facts.pending_writeback === true && facts.later === undefined && (
+  const staleWrite = validate || facts.pending_writeback === true && facts.later === undefined && (
     (interrupted && unpreparedWrite(failure, inspection, facts) && prior._automatic_continuation === true && journal.result_kind === "validated_progress"
       && journal.host_result_kind === journal.result_kind)
     || (retry && journal.result_kind === "writeback_failed" && inspection.last_recovery === null && failure.error_code === "quota_canonical_source_changed"
@@ -336,7 +376,7 @@ export function recoverableProgress(
   if (replan) {
     if (!interruptedSettlement && !paidReview && !recoveredConflict && !(debitRace && facts.original_receipt === true)) return null;
   } else if (!debitRace && !staleWrite && !repair && !paidCompletion && (journal.result_kind !== "validated_progress"
-      || !(leaseFailure || prepared || schedulerRead || spendInterrupted
+      || !(leaseFailure || prepared || schedulerRead || spendInterrupted || interruptedRetry
         || journal.status === "committed" && rejected && failure.result_kind === "quota_spend_failed"))) return null;
 
   if (displaced && request.advancement_choices !== undefined && !schedulerRead && !completionDebit && !paidCompletion) return null;
@@ -358,7 +398,7 @@ export function recoverableProgress(
   // Recovery can itself stop after the debit. The original observation
   // identifies the interruption, the current journal owns the remaining work.
   if (awaitingScheduler(inspection)) {
-    return (schedulerRead || lockTimeout || repair || paidReview)
+    return (schedulerRead || lockTimeout || repair || paidReview || interruptedRetry)
       && facts.settled === true && paid && journal.scheduler === undefined
       && journal.effect_attempts === undefined ? {} : null;
   }
@@ -380,7 +420,7 @@ export function recoverableProgress(
     if (paid) return {};
     // Never retry an ambiguous invocation on a missing receipt alone. A
     // fresh same-Turn closeout goes through Turn's locked provider probe.
-    return spendInterrupted && pending && (lockTimeout || owed) ? {retry_spend: true} : null;
+    return pending && (interruptedRetry || spendInterrupted && (lockTimeout || owed)) ? {retry_spend: true} : null;
   }
   if ((prepared || repair || staleWrite || displaced) && !recoverableWrite(facts, bound.effect_id, {
     unprepared: staleWrite,
@@ -388,7 +428,7 @@ export function recoverableProgress(
   })) return null;
   if (!(staleWrite || (leaseFailure || prepared) && preparedWriteback(inspection))
       || !originalTask || todo.status !== "open"
-      || validation.validator_kind !== "undeclared_progress_boundary"
+      || (!validate && validation?.validator_kind !== "undeclared_progress_boundary")
       || facts.validation_reason !== "no_declaration" || todo.completion_validation_required === true) return null;
 
   // A retry must refer either to the original expired generation or the
@@ -411,6 +451,7 @@ export function recoverableProgress(
   const leaseKey = (source: string, generation: number) => "progress." + createHash("sha256")
     .update(JSON.stringify([key, source, request.turn_instance_id, proof.expected_version,
       execution.lease_epoch])).digest("hex") + ".validation-recovery." + generation;
+  const resume = (lease_key: string) => validate ? {lease_key, validate_progress: true as const} : {lease_key};
   if (delta === 0) {
     const expired = observedTime(lease.expires_at), completed = observedTime(prior.completed_at);
     const released = observedTime(lease.released_at);
@@ -430,8 +471,8 @@ export function recoverableProgress(
     if (typeof lease.idempotency_key !== "string" ||
         !(matches(facts.progress_source) || matches(facts.writeback_source) ||
           acquisition?.progress_source === facts.progress_source && matches(acquisition.writeback_source))) return null;
-    if (lease.status === "active" && facts.lease_active) return {lease_key: lease.idempotency_key};
+    if (lease.status === "active" && facts.lease_active) return resume(lease.idempotency_key);
     if (facts.lease_active || (lease.status !== "active" && lease.status !== "released")) return null;
   }
-  return {lease_key: leaseKey(facts.progress_source, version)};
+  return resume(leaseKey(facts.progress_source, version));
 }

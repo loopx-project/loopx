@@ -1396,6 +1396,20 @@ test("a legacy Steward recovery adopts its exact admitted Turn after the session
     turn_id: "failed", source, message, origin: "lark", context_recovery: reservation},
   context_recovery: {version: 22, failed_turn: failed, steering_observed: false, source_verified: true,
     native_observation: null, admitted_turn: admitted}};
+  const proof = {thread_id: session.upstream_thread_id, turn_id: failed.upstream_turn_id,
+    only_original_user_item: true, codex_error_info: "contextWindowExceeded"};
+  const retry = { ...packet.context_recovery, admitted_turn: null, native_observation: proof,
+    failed_turn: {...failed, origin: "lark", message, client_turn_id: `external-${ref}`},
+    attachments_present: false, stop_observed: false, later_equivalent_input_present: false};
+  const eligible = (change: JsonObject) => planBoundConversationRequest({...packet,
+    request: {...packet.request, context_recovery: null}, context_recovery: {...retry, ...change}}).recovery_eligible;
+  assert.equal(eligible({}), true);
+  for (const change of [{stop_observed: true}, {later_equivalent_input_present: true}, {attachments_present: true},
+    {source_verified: false}, {native_observation: {...proof, only_original_user_item: false}},
+    {native_observation: {...proof, thread_id: "foreign"}}, {native_observation: {...proof, codex_error_info: "other"}},
+    {failed_turn: {...retry.failed_turn, delta_count: 1}}, {failed_turn: {...retry.failed_turn, message: "different"}}]) {
+    assert.equal(eligible(change), false);
+  }
   const plan = planBoundConversationRequest(packet);
   assert.equal(plan.recovery_eligible, true);
   assert.equal(plan.admitted_turn_id, "continued");

@@ -226,7 +226,13 @@ def test_antigravity_goal_reads_and_reuses_a_capture_without_hooks(acceptance_go
     first = invoke(*emitted_guard[quota_index:], global_args=emitted_guard[1:quota_index])
     assert first["mode"] == "full"
     assert first["first_read_command"].endswith("--max-page-output-bytes 10000")
-    assert read(first["first_read_command"])["selections"]
+    from tests.control_plane.codex_checkpoint_fixture import selected_context_rows
+
+    opening = read(first["first_read_command"])
+    assert opening["schema_version"] == "context_capture_selection_v2"
+    assert "pointer_prefixes" in first["instruction"]
+    values = {row["pointer"]: row["value"] for row in selected_context_rows(json.dumps(opening))}
+    assert values["/heartbeat_receipt"]["turn_instance_id"] == "capture-first"
     second = guard("capture-next")
     assert second["mode"] == "delta" and second["continuity_basis"] == "captured_file", second
     assert second["baseline_reference"]["reference_file"] == first["recovery"]["reference_file"]

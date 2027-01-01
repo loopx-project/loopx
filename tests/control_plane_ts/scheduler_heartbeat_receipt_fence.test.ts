@@ -831,3 +831,106 @@ test("receipt append cannot split freshness from ACK or host-failure persistence
     });
   }
 });
+
+test("corrupted value delimiters fail closed while spaced damaged audits stay non-superseding", async (t) => {
+  const cases: readonly {
+    name: string;
+    bytes: Buffer;
+    stale: boolean;
+  }[] = [
+    {
+      name: "stray quote inside run_id truncating to originating turn id",
+      bytes: Buffer.from(
+        `{"agent_id":"${scope.agent_id}","event_kind":"quota_should_run",` +
+        `"goal_id":"${scope.goal_id}","run_id":"turn-followup-1"next",` +
+        `"schema_version":"loopx_rollout_event_v0"}\n`,
+      ),
+      stale: true,
+    },
+    {
+      name: "stray quote inside agent_id mimicking a foreign agent",
+      bytes: Buffer.from(
+        `{"agent_id":"agent"followup","event_kind":"quota_should_run",` +
+        `"goal_id":"${scope.goal_id}","run_id":"turn-followup-2",` +
+        `"schema_version":"loopx_rollout_event_v0"}\n`,
+      ),
+      stale: true,
+    },
+    {
+      name: "corrupted literal run_id followed by trailing characters",
+      bytes: Buffer.from(
+        `{"agent_id":"${scope.agent_id}","event_kind":"quota_should_run",` +
+        `"goal_id":"${scope.goal_id}","run_id":nullx,` +
+        `"schema_version":"loopx_rollout_event_v0"}\n`,
+      ),
+      stale: true,
+    },
+    {
+      name: "phase-shifted stray quotes in display fields hiding successor run_id",
+      bytes: Buffer.from(
+        `{"agent_id":"${scope.agent_id}","event_kind":"quota_should_run",` +
+        `"goal_id":"${scope.goal_id}","schema_version":"loopx_rollout_event_v0",` +
+        `"note":"foo"bar","run_id":"turn-followup-2","summary":"x"y"}\n`,
+      ),
+      stale: true,
+    },
+    {
+      name: "spaced Python-formatted damaged audit row without top-level run_id",
+      bytes: Buffer.concat([
+        Buffer.from(`{"agent_id": "${scope.agent_id}", "note": "`),
+        Buffer.from([0xff]),
+        Buffer.from(
+          `", "details": {"run_id": "turn-diagnostic-nested"}, ` +
+          `"event_kind": "quota_should_run", "goal_id": "${scope.goal_id}", ` +
+          `"schema_version": "loopx_rollout_event_v0"}\n`,
+        ),
+      ]),
+      stale: false,
+    },
+    {
+      name: "spaced Python-formatted successor with damaged closing quote in details",
+      bytes: Buffer.concat([
+        Buffer.from(
+          `{"agent_id": "${scope.agent_id}", "details": {"quota_command": "should-run`,
+        ),
+        Buffer.from([0xff]),
+        Buffer.from(
+          `}, "event_kind": "quota_should_run", "goal_id": "${scope.goal_id}", ` +
+          `"run_id": "turn-followup-2", "schema_version": "loopx_rollout_event_v0"}\n`,
+        ),
+      ]),
+      stale: true,
+    },
+  ];
+  for (const operation of OPERATIONS) {
+    await t.test(operation, { timeout: 30_000 }, async (t) => {
+      for (const { name, bytes, stale } of cases) {
+        const runtimeRoot = await tempRuntime(t);
+        await appendReceipt(runtimeRoot, "turn-followup-1");
+        const path = receiptLogPath(runtimeRoot);
+        await appendFile(path, bytes);
+        const statePath = schedulerStatePath(runtimeRoot, {
+          goalId: scope.goal_id,
+          agentId: scope.agent_id,
+          surface: scope.surface,
+          stateKey: scope.state_key,
+        });
+        const result = await evaluateSchedulerHeartbeatFollowup(
+          followupRequest(runtimeRoot, operation),
+        );
+        if (stale) {
+          assert.equal(
+            result.error_code,
+            "SCHEDULER_FOLLOWUP_HEARTBEAT_RECEIPT_STALE",
+            `${name} (${operation})`,
+          );
+          assert.equal(result.scheduler_state_mutated, false, name);
+          await assert.rejects(readFile(statePath, "utf8"), name);
+        } else {
+          assert.equal(result.ok, true, `${name} (${operation}): ${JSON.stringify(result)}`);
+          assert.equal(result.scheduler_state_mutated, true, name);
+        }
+      }
+    });
+  }
+});

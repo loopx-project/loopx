@@ -753,6 +753,44 @@ def test_recovery_guides_self_claim_only_for_the_retained_assignee(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("peer_commits", [False, True])
+def test_takeover_yields_source_and_receipt_before_waiting(tmp_path, monkeypatch, capsys, provider, peer_commits):
+    from loopx.control_plane.coordination.shadow_management import shadow_maintenance_lock_target
+    from loopx.control_plane.goals.source_session_registry_state import guard_path
+    from loopx.control_plane.quota.error_codes import HeartbeatReceiptIdentityConflictError
+    from loopx.file_lock import exclusive_cross_runtime_file_lock, exclusive_run_index_lock
+    from tests.control_plane.test_refresh_settle_turn import _advance_lock_clock, _lock_peer
+
+    context = _fixture(tmp_path, monkeypatch, capsys, provider)
+    root, lease = context["runtime"], context["current_lease"]
+    log = rollout_event_log_path(root, GOAL)
+    index = root / "goals" / GOAL / "runs" / "index.jsonl"
+    before = _receipt_lines(context)
+    with _lock_peer(shadow_maintenance_lock_target(root, GOAL)) as peer, monkeypatch.context() as patch:
+        def release(_poll):
+            with exclusive_run_index_lock(index, operation="peer"), \
+                    exclusive_cross_runtime_file_lock(guard_path(context["registry"], GOAL), timeout_seconds=0), \
+                    exclusive_cross_runtime_file_lock(log, timeout_seconds=0):
+                peer.stdin.close()
+                assert peer.wait(timeout=10) == 0
+            if peer_commits:
+                assert _source_requalify(context, lease)[1]
+
+        clock = _advance_lock_clock(patch, limit=1, on_poll=release)
+        if peer_commits:
+            with pytest.raises(HeartbeatReceiptIdentityConflictError, match="readback changed"):
+                _source_requalify(context, lease)
+        else:
+            assert _source_requalify(context, lease)[1]
+        assert clock.monotonic() == 1
+
+    assert not _source_requalify(context, lease)[1]
+    after = _receipt_lines(context)
+    assert after[:-1] == before and json.loads(after[-1])["details"]["settlement_receipt_revision"] == "lease_takeover"
+    _assert_no_completion_or_debit(context)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_original_turn_reentry_qualifies_takeover_without_repeating_work(
     tmp_path, monkeypatch, capsys, provider,
 ):
