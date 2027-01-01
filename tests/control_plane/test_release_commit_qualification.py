@@ -961,6 +961,8 @@ def test_full_release_checks_candidate_oar_before_starting_workers(tmp_path: Pat
         with pytest.raises(RuntimeError, match="@botiverse/oar"):
             main([*args, *options])
         assert not list(out.glob("pytest-shard-*"))
+        # Only a new preflight supersedes the earlier diagnostic.
+        assert (out / "preflight-summary.json").exists() == ("--preflight-since" not in options)
         installed.write_text('{"version":"1.2.2"}')
     installed.write_text('{"version":"1.2.3"}')
     assert main(args) == 0
@@ -990,8 +992,11 @@ def test_release_repairs_run_changed_tests_until_freeze_then_resume_exact_work(
         assert not list(out.glob("pytest-shard-*"))
         assert not list(out.glob("receipt-*"))
 
+    assert (out / "preflight.log").is_file() and (out / "preflight.xml").is_file()
     # Even a green empty selection cannot qualify the candidate.
     assert main([*args, "--preflight-since", "HEAD"]) == 0
+    assert not (out / "preflight.log").exists()
+    assert not (out / "preflight.xml").exists()
     assert not list(out.glob("receipt-*"))
     assert main([*args, "--preflight-since", "HEAD", "--finalize"]) == 0
     assert json.loads((out / "receipt-pytest.json").read_bytes())["summary"]["passed_count"] == 3

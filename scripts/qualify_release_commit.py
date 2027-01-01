@@ -778,9 +778,7 @@ def run_preflight(
     keep_failed_namespaces: bool = True,
 ) -> dict[str, Any]:
     summary = output_dir / "preflight-summary.json"
-    summary.unlink(missing_ok=True)
     published = output_dir / "preflight.xml"
-    published.unlink(missing_ok=True)
     changed = git_changed_paths_since(repo_root, git_ref)
     selected = select_preflight_tests(changed, repo_root=repo_root)
     receipt: dict[str, Any] = {
@@ -1180,6 +1178,10 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
             r"|--durations=[0-9]+|--durations-min=[0-9]+(?:[.][0-9]+)?", arg,
         ):
             parser.error("release --pytest-arg accepts reporting options only. Run custom selections with pytest.")
+    if args.preflight_since:
+        # Preparation can fail before pytest starts, and an empty selection writes no log or XML.
+        for name in ("preflight-summary.json", "preflight.xml", "preflight.log"):
+            (output_dir / name).unlink(missing_ok=True)
     shards, workers = _pytest_layout(args.shards, args.max_workers)
     repo_root = args.repo_root.expanduser().resolve()
     python_bin = Path(os.path.abspath(os.fspath(args.python.expanduser())))
