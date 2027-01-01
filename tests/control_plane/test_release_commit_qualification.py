@@ -765,6 +765,9 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(
         selection_fingerprint=selection_fp,
     )
     assert other is not None
+    assert runner._compatible_partitions([first], groups=2)
+    assert not runner._compatible_partitions([first, other], groups=3)  # No room for a third group.
+    assert not runner._compatible_partitions([first, with_partition(other, range(9, 14))], groups=3)
     assert runner._complete_partition([first, other])
     assert not runner._complete_partition([first, with_partition(other, range(10, 15), "b" * 64)])
     assert not runner._complete_partition([first, with_partition(other, range(11, 15))])
@@ -1670,6 +1673,12 @@ def pytest_unconfigure(config):
     assert wave["summary"]["passed_count"] == 2 and not wave["passed"]
     assert json.loads(merged.read_text()) == repaired
     monkeypatch.delenv("REVERSE_CASES")
+
+    # Each cached report is valid alone. Their union cannot cover both cases.
+    assert run() == [False, False]
+    repaired = json.loads(merged.read_text())
+    assert repaired.keys() == original.keys()
+    assert run() == [True, True]
 
     # Missing timing evidence requires remeasurement. A failed wave must not
     # replace the last complete scheduling input with a partial one.

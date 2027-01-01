@@ -632,16 +632,21 @@ def _valid_partition(row: Mapping[str, Any]) -> bool:
     )
 
 
-def _complete_partition(results: list[dict[str, Any]]) -> bool:
-    # Matching totals alone can hide a duplicate in place of a missing test.
-    if not all(_valid_partition(row) for row in results):
-        return False
+def _compatible_partitions(results: list[dict[str, Any]], groups: int) -> bool:
+    """Checked shards must agree on the collection and leave room for missing groups."""
     parts = [row["partition"] for row in results]
     if len({(part["collection_sha256"], part["size"]) for part in parts}) != 1:
         return False
     completed = [i for part in parts for i in part["completed"]]
     size: int = parts[0]["size"]
-    return len(completed) == len(set(completed)) == size
+    missing = groups - len(parts)
+    if missing < 0 or len(completed) != len(set(completed)):
+        return False
+    return len(completed) + missing <= size if missing else len(completed) == size
+
+
+def _complete_partition(results: list[dict[str, Any]]) -> bool:
+    return all(_valid_partition(row) for row in results) and _compatible_partitions(results, len(results))
 
 
 def _reduce_shards(output_dir: Path, results: list[dict[str, Any]]) -> tuple[dict[str, int], bool]:
@@ -933,30 +938,11 @@ def _run_shard(
     extra_pytest_args: Sequence[str],
     keep_failed_namespaces: bool,
     runtime_stopper: Any,
-    resume: bool,
-    ancestor: tuple[dict[str, Any], str] | None = None,
 ) -> tuple[dict[str, Any], bytes | None]:
     name = f"pytest-shard-{group}"
     summary_path = output_dir / f"{name}-process-summary.json"
     xml_path = output_dir / f"{name}.xml"
     timing_cache = output_dir / f"{name}-durations.json"
-    if resume:
-        cached = _reusable_shard(
-            summary_path, xml_path, expected_source=ancestor[0] if ancestor else source, group=group, groups=shards,
-            selection_fingerprint=selection_fingerprint,
-        )
-        if cached is not None and (ancestor is None or cached["partition_digest"] == ancestor[1]):
-            if not store_durations:
-                return cached, None
-            # Only reuse measurements from this exact successful attempt.
-            try:
-                raw = timing_cache.read_bytes()
-            except OSError:
-                pass
-            else:
-                if hashlib.sha256(raw).hexdigest() == cached.get("timings_sha256"):
-                    return cached, raw
-
     # A failed or interrupted rerun must never adopt the previous attempt's files.
     summary_path.unlink(missing_ok=True)
     xml_path.unlink(missing_ok=True)
@@ -1291,8 +1277,6 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
             print(json.dumps(evidence, indent=2))
             return 0
     started = time.perf_counter()
-    results: list[dict[str, Any]] = []
-    measurements: dict[int, tuple[bool, bytes]] = {}
     store_durations = not args.no_pytest_split and args.durations_out is not None
     split_algorithm = seed = None
     if not args.no_pytest_split:
@@ -1318,8 +1302,8 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
     layouts: dict[int, str] = {}
     if resume_shards and args.shards is None:
         # A previous wave may have stopped before publishing its aggregate.
-        # Use a matching worker only to size the grid. _run_shard still checks
-        # every report and timing cache before skipping any work.
+        # Use a matching worker only to size the grid. Check the reports,
+        # timings and combined coverage separately before skipping any work.
         for group in range(1, _MAX_DEFAULT_SHARDS + 1):
             try:
                 row = read_release_json(output_dir / f"pytest-shard-{group}-process-summary.json")
@@ -1345,7 +1329,36 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
         selection_fingerprint=selection_fp, python_bin=python_bin, tool_path=tool_path,
         runtime_stopper=stopper,
     ) if resume_shards else {}
+
+    def resume_group(group: int) -> tuple[dict[str, Any], bytes | None] | None:
+        name = f"pytest-shard-{group}"
+        ancestor = ancestors.get(group)
+        cached = _reusable_shard(
+            output_dir / f"{name}-process-summary.json", output_dir / f"{name}.xml",
+            expected_source=ancestor[0] if ancestor else source, group=group, groups=shards,
+            selection_fingerprint=selection_fp,
+        )
+        if cached is None or (ancestor is not None and cached["partition_digest"] != ancestor[1]):
+            return None
+        if not store_durations:
+            return cached, None
+        try:
+            raw = (output_dir / f"{name}-durations.json").read_bytes()
+        except OSError:
+            return None
+        return (cached, raw) if hashlib.sha256(raw).hexdigest() == cached.get("timings_sha256") else None
+
+    groups = range(1, shards + 1)
+    wave: dict[int, tuple[dict[str, Any], bytes | None]] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        if resume_shards:
+            for group, entry in zip(groups, pool.map(resume_group, groups), strict=True):
+                if entry is not None:
+                    wave[group] = entry
+            # Individually valid shards can replay the same overlap forever.
+            # Keep reports and their timing bytes together or rerun the whole grid.
+            if wave and not _compatible_partitions([r for r, _ in wave.values()], shards):
+                wave.clear()
         futures = {
             pool.submit(
                 _run_shard,
@@ -1363,15 +1376,11 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
                 extra_pytest_args=args.pytest_arg,
                 keep_failed_namespaces=not args.no_keep_failed_namespaces,
                 runtime_stopper=stopper,
-                resume=resume_shards, ancestor=ancestors.get(group),
             ): group
-            for group in range(1, shards + 1)
+            for group in groups if group not in wave
         }
         for future in concurrent.futures.as_completed(futures):
-            receipt, measured = future.result()
-            results.append(receipt)
-            if measured is not None:
-                measurements[receipt["group"]] = (receipt["resumed"], measured)
+            wave[futures[future]] = future.result()
 
     final_source = _require_clean_source(repo_root)
     if final_source != source:
@@ -1379,6 +1388,7 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
 
     if fingerprint(shards) != selection_fp:
         raise RuntimeError("release tools changed during qualification")
+    results = [receipt for receipt, _ in wave.values()]
     counts, all_ok = _reduce_shards(output_dir, results)
     if all_ok and not _complete_partition(results):
         print(
@@ -1391,6 +1401,10 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
     if passed:
         check_branch()
     if passed and store_durations and args.durations_out is not None:
+        measurements = {
+            group: (receipt["resumed"], raw)
+            for group, (receipt, raw) in wave.items() if raw is not None
+        }
         _merge_shard_durations(measurements, args.durations_out.expanduser().resolve(), seed=seed)
     completed_at = datetime.now(timezone.utc).isoformat()
     (output_dir / "pytest-summary.json").write_text(
