@@ -1366,7 +1366,23 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
         selection_fingerprint=selection_fp, python_bin=python_bin, tool_path=tool_path,
         runtime_stopper=stopper,
     ) if resume_shards else {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+
+    def verify_wave() -> None:
+        try:
+            if _require_clean_source(repo_root) != source:
+                raise RuntimeError("candidate source changed during qualification")
+            if fingerprint(shards) != selection_fp:
+                raise RuntimeError("release inputs changed during qualification")
+        except BaseException:
+            # A worker can have published a passing report for transient inputs.
+            # Keep diagnostics but revoke reuse before releasing the output lock.
+            for group in range(1, shards + 1):
+                (output_dir / f"pytest-shard-{group}-process-summary.json").unlink(missing_ok=True)
+            raise
+
+    with ExitStack() as checks, concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        # Drain the pool first, including when one of the workers raised.
+        checks.callback(verify_wave)
         futures = {
             pool.submit(
                 _run_shard,
@@ -1394,12 +1410,6 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
             if measured is not None:
                 measurements[receipt["group"]] = (receipt["resumed"], measured)
 
-    final_source = _require_clean_source(repo_root)
-    if final_source != source:
-        raise RuntimeError("candidate source changed during qualification")
-
-    if fingerprint(shards) != selection_fp:
-        raise RuntimeError("release tools changed during qualification")
     counts, all_ok = _reduce_shards(output_dir, results)
     if all_ok and not _complete_partition(results):
         print(

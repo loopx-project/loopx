@@ -1326,6 +1326,9 @@ def test_always():
 
 @pytest.mark.skipif(not adapter.exists(), reason="Build the daemon first")
 def test_adapter():
+    pending = Path(__file__).parents[2] / "pending.js"
+    if pending.exists():
+        pending.replace(adapter)
     assert adapter.read_bytes() == b"good"
 """,
     })
@@ -1355,6 +1358,14 @@ def test_adapter():
     run(1, 1)
     adapter.write_bytes(b"good")
     run(2, 0)
+    # A concurrent rebuild fixes the adapter during pytest. The rejected
+    # attempt must not certify the broken build when it is restored.
+    adapter.write_bytes(b"oops")
+    (tmp_path / "pending.js").write_bytes(b"good")
+    with pytest.raises(RuntimeError, match="changed during qualification"):
+        run(2, 0)
+    assert not (out / "receipt-pytest.json").exists()
+    assert adapter.read_bytes() == b"good"
     adapter.write_bytes(b"oops")
     run(1, 0, failed=1)
 
