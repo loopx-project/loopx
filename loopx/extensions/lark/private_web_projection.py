@@ -306,7 +306,11 @@ class PrivateWebProjectionMixin:
         roles, selected, failed_turns = {"user"} if inputs_only else {"user", "agent", "error"}, [], set()
         for message in messages:
             turn_id, role = message.get("turn_id"), message.get("role")
+            # A Lark follow-up can steer a Web Turn. Only its original Web
+            # inputs need mirroring; the answer still belongs to the Turn.
             if turn_id not in web_turns or role not in roles:
+                continue
+            if role == "user" and message.get("origin") != "web":
                 continue
             turn = store.load_turn(session_id, turn_id) if verify_turns or role == "error" else None
             same_turn = bool(turn and turn.get("origin") == "web" and turn.get("session_id") == session_id and turn.get("turn_id") == turn_id)

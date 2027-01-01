@@ -1201,6 +1201,21 @@ def test_unreadable_private_delivery_does_not_hold_other_original_replies(fast_o
     assert sum(json.loads(line)["method"] == "turn/start" for line in requests.splitlines()) == 2 * len(faults)
 
 
+def test_app_projection_skips_lark_steering_on_the_same_turn(ordinary):  # noqa: F811
+    store, runtime, provider, transport, original, turns, before = _app_projection_journey(ordinary)
+    with closing(runtime):
+        sid = original["session_id"]
+        # Simulate the stored input of a Lark follow-up on a Web-started Turn.
+        store.append_message(sid, role="user", origin="lark", turn_id=turns[0], text="Same App input")
+        projected = transport._web_projection_transcript(sid, verify_turns=True)
+        assert [(m["role"], m["turn_id"]) for m in projected] == [
+            (role, turn) for turn in turns for role in ("user", "agent")]
+        assert [m["origin"] for m in transport._web_projection_transcript(sid, inputs_only=True)] == ["web", "web"]
+        _drain_app_projection(transport, lambda: len(provider.writes) >= before + 4)
+        transport.reconcile()
+        assert len(provider.writes) == before + 4
+
+
 def test_app_projection_recovers_original_receipt_and_revocation_blocks_remaining_messages(ordinary):  # noqa: F811
     store, runtime, provider, transport, original, turns, before = _app_projection_journey(ordinary)
     provider.verify_replies = False
