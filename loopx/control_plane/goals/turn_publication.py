@@ -1,23 +1,57 @@
-"""Exclude legacy Goal deletion from local Turn storage and receipt publication."""
+"""Protect Turn storage and receipt publication from archive and deletion."""
 
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from threading import get_ident
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from ...file_lock import LockAcquireTimeoutError, cross_runtime_lock_witness, exclusive_mutation_file_lock
-from ...file_lock import try_exclusive_file_lock, try_shared_file_lock
+from ...file_lock import exclusive_cross_runtime_file_lock, try_execution_file_lock, try_exclusive_file_lock, try_shared_file_lock
+from ..coordination.shadow_management import runtime_artifact_lock_target, shadow_maintenance_lock_target
+from ..effect_runtime import CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS
 from ..projects.registry_codec import load_project_registry, require_runtime_compatible_project_registry
 from .activation import GoalActivationState, goal_activation_state, goal_authority_generation
 from .source_session_registry_state import guard_path, turn_settlement_directory
 
 if TYPE_CHECKING:
     from .first_party_host_admission import FirstPartyHostGoalAdmission
+
+
+@contextmanager
+def runtime_artifact_publication(
+    root: Path, goal_id: str, operation: str, *,
+    wait_seconds: float | None = CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
+    admit: Callable[[], AbstractContextManager[Mapping[str, Any] | None]] | None = None,
+) -> Iterator[Mapping[str, Any] | None]:
+    """Fence archive throughout. Never sleep on maintenance with index/source held."""
+    deadline = None if wait_seconds is None else time.monotonic() + wait_seconds
+    maintenance = shadow_maintenance_lock_target(root, goal_id)
+    commit = f"{operation}_runtime_artifact_commit"
+    with exclusive_cross_runtime_file_lock(
+        runtime_artifact_lock_target(root, goal_id),
+        operation=f"{operation}_runtime_artifact_guard", deadline=deadline,
+    ):
+        if admit is None:
+            with exclusive_cross_runtime_file_lock(maintenance, operation=commit, deadline=deadline):
+                yield None
+            return
+
+        # Exact instances take index (for spend), source, then maintenance.
+        # Only a miss before dispatch can reacquire. A failed write may have landed.
+        with admit() as proof, try_execution_file_lock(maintenance, operation=commit) as held:
+            if held is not None:
+                yield proof
+                return
+        with exclusive_cross_runtime_file_lock(maintenance, operation=commit, deadline=deadline):
+            pass
+        with admit() as proof, exclusive_cross_runtime_file_lock(maintenance, operation=commit, timeout_seconds=0):
+            yield proof
 
 
 def _target(registry: Path, goal_id: str) -> Path:
