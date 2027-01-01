@@ -49,7 +49,13 @@ export async function checkpointTurnProgress(params: JsonObject): Promise<JsonOb
         ...(starting ? { status: "running", upstream_turn_id: progress.upstream_turn_id } : {}),
       },
     }, timeoutMs);
-    if (turn) await updateSession({ ...target, changes: { last_activity_at } }, timeoutMs);
+    if (turn) {
+      await updateSession({ ...target, changes: { last_activity_at } }, timeoutMs);
+    } else if (starting && progress.upstream_turn_id) {
+      // Stop won the race. Bind only its interrupt target, never revive the Turn.
+      await updateTurn({ ...target, turn_id, expected_statuses: ["interrupting"],
+        changes: { upstream_turn_id: progress.upstream_turn_id } }, timeoutMs);
+    }
     return { deferred: false };
   } catch (error) {
     const canDefer = error instanceof EffectRuntimeLockTimeoutError || nodeErrCode(error) === "ENOSPC";

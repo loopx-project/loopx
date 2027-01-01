@@ -420,15 +420,15 @@ def test_steering_updates_the_existing_task_without_replaying_start_prompt(
 def test_http_insert_waits_outside_ingress_until_native_start(conversation, monkeypatch, tmp_path):
     store, runtime, sid, _, post = conversation
     started, release = threading.Event(), threading.Event()
-    update = store.update_turn
+    checkpoint = store.checkpoint_turn_progress
 
-    def delay_binding(session_id, turn_id, **fields):
-        if fields.get("upstream_turn_id") and not started.is_set():
+    def delay_binding(session_id, turn_id, progress, *, force):
+        if progress.get("upstream_turn_id") and not started.is_set():
             started.set()
             assert release.wait(12)
-        return update(session_id, turn_id, **fields)
+        return checkpoint(session_id, turn_id, progress, force=force)
 
-    monkeypatch.setattr(store, "update_turn", delay_binding)
+    monkeypatch.setattr(store, "checkpoint_turn_progress", delay_binding)
     turn, _ = runtime.submit_turn(session_id=sid, client_turn_id="preparing", message="wait for steer",
                                   work_dir=tmp_path, objective="Inspect a bounded task.")
     tid = turn["turn_id"]

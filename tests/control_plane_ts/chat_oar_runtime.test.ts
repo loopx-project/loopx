@@ -276,6 +276,29 @@ test("a busy progress lock preserves streamed events and close catches up withou
   });
 });
 
+test("a start racing stop binds the interrupt target without reopening the Turn", async () => {
+  await withTempRuntime(async ({ root, workDir }) => {
+    const session_id = String((await createManagedSession(root, workDir)).session_id);
+    const accepted = await acceptManagedTurn({ runtime_root: root, session_id,
+      client_turn_id: "stop-race", message: "Review", origin: "web" });
+    const turn_id = String((accepted.turn as JsonObject).turn_id);
+    const target = { runtime_root: root, session_id, turn_id };
+    const buffer = await TurnEventBuffer.create({ runtimeRoot: root, sessionId: session_id, turnId: turn_id });
+    try {
+      await updateTurn({ ...target, changes: { status: "interrupting" } });
+      await buffer.emit("turn.started", { upstream_turn_id: "interrupt-target" });
+      const saved = (await loadTurn(target)).turn as JsonObject;
+      assert.equal(saved.status, "interrupting");
+      assert.equal(saved.upstream_turn_id, "interrupt-target");
+      await updateTurn({ ...target, changes: { status: "interrupted" } });
+      await buffer.emit("turn.started", { upstream_turn_id: "late" });
+      assert.equal(((await loadTurn(target)).turn as JsonObject).upstream_turn_id, "interrupt-target");
+    } finally {
+      await buffer.close();
+    }
+  });
+});
+
 test("only activity can wait for space, and a later checkpoint cannot rebind a Turn", async (t) => {
   await withTempRuntime(async ({ root, workDir }) => {
     const session = await createManagedSession(root, workDir);
