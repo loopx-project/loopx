@@ -189,13 +189,15 @@ def _summary(
     return dict(value)
 
 
-def _validate_pytest(value: Any) -> tuple[dict[str, Any], list[str]]:
+def _validate_pytest(value: Any, *, status: str) -> tuple[dict[str, Any], list[str]]:
     summary = _summary(
         value,
         qualification_id="pytest",
         allowed={"passed_count", "failed_count", "skipped_count"},
     )
-    passed = _positive_int(summary.get("passed_count"), field="pytest.passed_count")
+    # The runner emits failed receipts even when no test passed.
+    validate_passes = _non_negative_int if status == "failed" else _positive_int
+    passed = validate_passes(summary.get("passed_count"), field="pytest.passed_count")
     failed = _non_negative_int(summary.get("failed_count"), field="pytest.failed_count")
     skipped = _non_negative_int(summary.get("skipped_count"), field="pytest.skipped_count")
     return (
@@ -378,7 +380,6 @@ _SummaryValidator = Callable[[Any], tuple[dict[str, Any], list[str]]]
 
 def _validator(qualification_id: str) -> _SummaryValidator:
     validators: dict[str, _SummaryValidator] = {
-        "pytest": _validate_pytest,
         "ruff": lambda value: _zero_count_summary(
             value, qualification_id="ruff", count_field="violation_count"
         ),
@@ -467,6 +468,8 @@ def _normalize_check(
         summary_issues = validate_release_verify_tree(
             summary, commit=source["git_commit"], digest=value.get("result_digest"),
         )
+    elif qualification_id == "pytest":
+        summary, summary_issues = _validate_pytest(value.get("summary"), status=status)
     else:
         summary, summary_issues = _validator(qualification_id)(value.get("summary"))
     source_mismatches = []
