@@ -1,0 +1,8 @@
+{
+  "hidden_receipt": {"send_requests": 1, "verified": 0},
+  "still_hidden": {"send_requests": 1, "verified": 0},
+  "visible_again": {"send_requests": 1, "verified": 1},
+  "disconnected": {"send_requests": 1, "verified": 1},
+  "replaced_app_on_restart": {"send_requests": 0, "verified": 0},
+  "restored": {"send_requests": 4, "verified": 4}
+}
