@@ -25,6 +25,7 @@ from .goal_channel_contracts import (
     serialize_goal_binding_mutation,
     semantic_key,
     write_human_gate_auto_notify_marker,
+    write_goal_channel_binding,
 )
 from .goal_channel_message_delivery import delivery_send_failure
 from .identity_shapes import (
@@ -37,6 +38,8 @@ from .goal_channel_transport import (
     auth_verified,
     call,
     chat_verified,
+    command_failed,
+    chat_response_ids,
     ensure_bot_chat_membership,
     find_first_string,
     json_payload,
@@ -62,15 +65,6 @@ def _mapping(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
 
 
-def _command_failed(result: Mapping[str, Any], response: Mapping[str, Any]) -> bool:
-    """Check the command and API envelope before using a send or pin result."""
-    return (
-        result.get("returncode") != 0 or result.get("timed_out") is True
-        or result.get("spawn_failed") is True or response.get("ok", True) is not True
-        or response.get("code", 0) != 0
-    )
-
-
 def _default_goal_channel_automation(
     raw_binding: Mapping[str, Any],
 ) -> dict[str, Any]:
@@ -88,65 +82,6 @@ def _base_url_from_payload(payload: Mapping[str, Any]) -> str:
     value = str(base.get("url") or "").strip()
     parsed = urlparse(value)
     return value if parsed.scheme in {"http", "https"} and parsed.netloc else ""
-
-
-def _save_recovery_binding(
-    *,
-    binding_path: Path,
-    bindings_payload: Mapping[str, Any],
-    goal_id: str,
-    existing: Mapping[str, Any],
-    target_name: str | None,
-    chat_id: str,
-    chat_name: str,
-    identity_mode: str,
-    sender_profile: str,
-    sender_identity: str,
-    bot_display_name: str,
-    bot_app_id: str,
-    cli_bin: str,
-) -> None:
-    recovery = dict(existing)
-    channel = _mapping(existing.get("channel"))
-    identity = _mapping(existing.get("identity"))
-    if target_name:
-        channel = {
-            **(
-                {"pinned_message_id": channel["pinned_message_id"]}
-                if channel.get("pinned_message_id")
-                else {}
-            )
-        }
-        identity = {}
-    else:
-        channel.update({"chat_id": chat_id, "chat_name": chat_name})
-        identity = {
-            "mode": identity_mode,
-            "sender_profile": sender_profile,
-            "sender_identity": sender_identity,
-            "bot_app_id": bot_app_id,
-            "bot_display_name": bot_display_name,
-            "cli_bin": cli_bin,
-        }
-    recovery.update(
-        {
-            "goal_id": goal_id,
-            "provider": "lark",
-            "enabled": False,
-            "channel": channel,
-            "identity": identity,
-            "automation": _mapping(existing.get("automation")),
-            "receipts": _mapping(existing.get("receipts")),
-        }
-    )
-    if target_name:
-        recovery["target_ref"] = target_name
-    save_goal_binding(
-        binding_path=binding_path,
-        payload=bindings_payload,
-        goal_id=goal_id,
-        binding=recovery,
-    )
 
 
 def _goal_kanban_config_path(registry_path: Path, goal_id: str) -> Path:
@@ -303,6 +238,16 @@ def setup_lark_goal_channel(
     )
     if effective_chat_name is None:
         raise ValueError("provide a public-safe Lark chat name")
+    if not effective_chat_id:
+        if effective_target_name:
+            raise ValueError("Goal Channel shared target requires an existing chat")
+        if existing_channel.get("creation_pending") is True:
+            return operation_packet(
+                ok=False, goal_id=goal_id, operation="setup", execute=execute,
+                status="blocked", blocker="readback_mismatch",
+                public_summary="Check whether Lark created the group, then select an existing group with --chat-id.",
+                details={"chat_write_status": "unknown"},
+            )
     if execute and not auth_verified(
         runner=runner,
         cli_bin=effective_cli_bin,
@@ -380,111 +325,95 @@ def setup_lark_goal_channel(
     effective_app_id = effective_bot_app_id or str(verified_bot_app_id)
 
     external_writes = 0
-    if not effective_chat_id:
-        if execute:
-            create = call(
-                runner,
-                lark_args(
-                    cli_bin=effective_cli_bin,
-                    profile=None,
-                    tail=[
-                        "im",
-                        "+chat-create",
-                        "--name",
-                        effective_chat_name,
-                        "--description",
-                        f"LoopX Goal Channel for {goal_id}"[:100],
-                        "--chat-mode",
-                        "group",
-                        "--type",
-                        "private",
-                        "--bots",
-                        str(effective_app_id),
-                        "--as",
-                        "user",
-                        "--format",
-                        "json",
-                    ],
-                ),
-            )
-            effective_chat_id = (
-                find_first_string(
-                    json_payload(create),
-                    {"chat_id", "open_chat_id"},
-                    CHAT_ID_PATTERN,
-                )
-                or ""
-            )
-            if create.get("returncode") != 0 or not effective_chat_id:
-                return operation_packet(
-                    ok=False,
-                    goal_id=goal_id,
-                    operation="setup",
-                    execute=True,
-                    status="failed",
-                    blocker="provider_api_failed",
-                    public_summary="Lark group creation failed",
-                )
-            external_writes += 1
-            if not chat_verified(
-                runner=runner,
+    direct_identity = {
+        "mode": effective_mode, "sender_profile": effective_profile,
+        "sender_identity": effective_identity, "bot_app_id": effective_app_id,
+        "bot_display_name": effective_bot_name, "cli_bin": effective_cli_bin,
+    }
+    if not effective_chat_id and execute:
+        # +chat-create has no caller-supplied idempotency key. Persist intent
+        # under the binding lock before dispatch, including across process loss.
+        pending_chat = {
+            **raw_existing, "goal_id": goal_id, "provider": "lark", "enabled": False,
+            "channel": {"creation_pending": True, "chat_name": effective_chat_name},
+        }
+        save_goal_binding(
+            binding_path=binding_path, payload=bindings_payload, goal_id=goal_id, binding=pending_chat,
+        )
+        create = call(
+            runner,
+            lark_args(
                 cli_bin=effective_cli_bin,
                 profile=None,
-                identity="user",
-                chat_id=effective_chat_id,
-            ):
-                return operation_packet(
-                    ok=False,
-                    goal_id=goal_id,
-                    operation="setup",
-                    execute=True,
-                    status="sent_unverified",
-                    blocker="readback_mismatch",
-                    public_summary="the created Lark channel could not be read back",
-                    external_write_performed=True,
-                )
-            _save_recovery_binding(
-                binding_path=binding_path,
-                bindings_payload=bindings_payload,
-                goal_id=goal_id,
-                existing=raw_existing,
-                target_name=effective_target_name,
-                chat_id=effective_chat_id,
-                chat_name=effective_chat_name,
-                identity_mode=effective_mode,
-                sender_profile=effective_profile,
-                sender_identity=effective_identity,
-                bot_display_name=effective_bot_name,
-                bot_app_id=effective_app_id,
-                cli_bin=effective_cli_bin,
-            )
-            bindings_payload = read_goal_channel_binding(binding_path)
-            raw_existing = binding_for_goal(bindings_payload, goal_id) or {}
-            existing = _resolved_binding(
-                raw_binding=raw_existing,
-                goal_id=goal_id,
-                target_name=effective_target_name,
-                provider_target=provider_target,
-            )
-        else:
-            effective_chat_id = "oc_preview"
-    elif execute:
-        if not chat_verified(
-            runner=runner,
-            cli_bin=effective_cli_bin,
-            profile=None,
-            identity="user",
-            chat_id=effective_chat_id,
+                tail=[
+                    "im",
+                    "+chat-create",
+                    "--name",
+                    effective_chat_name,
+                    "--description",
+                    f"LoopX Goal Channel for {goal_id}"[:100],
+                    "--chat-mode",
+                    "group",
+                    "--type",
+                    "private",
+                    "--bots",
+                    str(effective_app_id),
+                    "--as",
+                    "user",
+                    "--format",
+                    "json",
+                ],
+            ),
+        )
+        response = json_payload(create)
+        ids = chat_response_ids(response)
+        if (
+            command_failed(create, response) or not ids or not isinstance(ids[0], str)
+            or not CHAT_ID_PATTERN.fullmatch(ids[0]) or any(value != ids[0] for value in ids)
         ):
-            return operation_packet(
-                ok=False,
-                goal_id=goal_id,
-                operation="setup",
-                execute=True,
-                status="gate_required",
-                blocker="channel_membership_unverified",
-                public_summary="the configured Lark channel is not reachable by the user",
+            not_started = (
+                create.get("spawn_failed") is True and create.get("timed_out") is not True
+                and not create.get("stdout") and not json_payload({"stdout": create.get("stderr")})
             )
+            if not_started:
+                write_goal_channel_binding(binding_path, bindings_payload)
+            return operation_packet(
+                ok=False, goal_id=goal_id, operation="setup", execute=True,
+                status="failed", blocker="provider_api_failed",
+                public_summary=(
+                    "The Lark CLI could not start." if not_started else
+                    "Lark group creation is unconfirmed. Check Lark before continuing with --chat-id."
+                ),
+                external_write_performed=not not_started,
+                details={"chat_write_status": "not_performed" if not_started else "unknown"},
+            )
+        external_writes += 1
+        effective_chat_id = ids[0]
+        # Keep the acknowledged ID disabled until all setup checks succeed.
+        raw_existing = {
+            **pending_chat, "identity": direct_identity,
+            "channel": {"chat_id": effective_chat_id, "chat_name": effective_chat_name},
+        }
+        save_goal_binding(
+            binding_path=binding_path, payload=bindings_payload, goal_id=goal_id, binding=raw_existing,
+        )
+        existing = raw_existing
+    elif not effective_chat_id:
+        effective_chat_id = "oc_preview"
+
+    if execute and not chat_verified(
+        runner=runner, cli_bin=effective_cli_bin, profile=None, identity="user", chat_id=effective_chat_id,
+    ):
+        return operation_packet(
+            ok=False, goal_id=goal_id, operation="setup", execute=True,
+            status="sent_unverified" if external_writes else "gate_required",
+            blocker="readback_mismatch" if external_writes else "channel_membership_unverified",
+            public_summary=(
+                "the created Lark channel could not be read back" if external_writes else
+                "the configured Lark channel is not reachable by the user"
+            ),
+            external_write_performed=bool(external_writes),
+        )
 
     if execute:
         membership_result = ensure_bot_chat_membership(
@@ -665,7 +594,7 @@ def setup_lark_goal_channel(
         )
         response = json_payload(send)
         control_message_id = find_first_string(response, {"message_id"}, MESSAGE_ID_PATTERN) or ""
-        if _command_failed(send, response) or not control_message_id:
+        if command_failed(send, response) or not control_message_id:
             failure = delivery_send_failure(send)
             excluded = failure.external_write_performed is False
             return operation_packet(
@@ -743,7 +672,7 @@ def setup_lark_goal_channel(
             ),
         )
         response = json_payload(pin)
-        if _command_failed(pin, response):
+        if command_failed(pin, response):
             # A failed command may have reached Lark. Only the launcher can
             # rule that out. Keep the aggregate flag conservative for attach.
             not_started = (
@@ -794,14 +723,7 @@ def setup_lark_goal_channel(
                     "chat_name": effective_chat_name,
                 }
             )
-            saved_identity = {
-                "mode": effective_mode,
-                "sender_profile": effective_profile,
-                "sender_identity": effective_identity,
-                "bot_app_id": effective_app_id,
-                "bot_display_name": effective_bot_name,
-                "cli_bin": effective_cli_bin,
-            }
+            saved_identity = direct_identity
         automation = _default_goal_channel_automation(raw_existing)
         saved_binding: dict[str, Any] = {
             "goal_id": goal_id,

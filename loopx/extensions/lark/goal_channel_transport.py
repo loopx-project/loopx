@@ -241,6 +241,22 @@ def verified_app_id(
     return app_id
 
 
+def command_failed(result: Mapping[str, Any], response: Mapping[str, Any]) -> bool:
+    """Check the command and API envelope before consuming provider output."""
+    return (
+        result.get("returncode") != 0 or result.get("timed_out") is True
+        or result.get("spawn_failed") is True or response.get("ok", True) is not True
+        or response.get("code", 0) != 0 or bool(response.get("error"))
+    )
+
+
+def chat_response_ids(response: Mapping[str, Any]) -> list[Any]:
+    """Read chat identifiers only from the result, never diagnostics or nested records."""
+    data = response.get("data")
+    sources = (response, data) if isinstance(data, Mapping) else (response,)
+    return [source[key] for source in sources for key in ("chat_id", "open_chat_id") if key in source]
+
+
 def chat_verified(
     *,
     runner: CommandRunner,
@@ -267,7 +283,12 @@ def chat_verified(
             ],
         ),
     )
-    return result.get("returncode") == 0
+    response = json_payload(result)
+    # A successful get by ID need not echo the ID. Reject explicit disagreement.
+    return (
+        bool(response) and not command_failed(result, response)
+        and all(value == chat_id for value in chat_response_ids(response))
+    )
 
 
 def bot_membership_verified(

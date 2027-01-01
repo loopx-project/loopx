@@ -111,7 +111,8 @@ def _fake_runner(
         if "+chat-create" in args:
             return _result({"ok": True, "data": {"chat_id": CHAT_ID}})
         if "chats" in args and "get" in args:
-            return _result({"ok": True, "data": {"chat_id": CHAT_ID}})
+            selected = args[args.index("--chat-id") + 1]
+            return _result({"ok": True, "data": {"chat_id": selected}})
         if "+chat-members-list" in args:
             return _result(
                 {
@@ -1470,6 +1471,72 @@ def test_setup_inherits_existing_bot_identity_when_flags_are_omitted(
         and ("base" in args or "+field-list" in args or "+view-list" in args)
     )
     _assert_public_packet(payload)
+
+
+@pytest.mark.parametrize("fault", [
+    "launch", "timeout", "interrupted", "missing", "contradiction", "conflict",
+    "nested", "unreadable", "wrong_chat", "read_error", "read_diagnostic",
+])
+def test_setup_chat_creation_recovery(tmp_path: Path, fault: str) -> None:
+    binding = tmp_path / ".loopx" / "goal-channel.json"
+    calls: list[list[str]] = []
+    base = _fake_runner(calls)
+
+    def run(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, object]:
+        result = base(args, cwd, timeout)
+        if "+chat-create" in args:
+            if fault == "launch":
+                return default_subprocess_runner([str(tmp_path / "absent"), *args[1:]], cwd, timeout)
+            if fault == "timeout":
+                raise subprocess.TimeoutExpired(args, 30)
+            if fault == "interrupted":
+                raise KeyboardInterrupt
+            if fault == "missing":
+                return _result({"ok": True})
+            if fault == "contradiction":
+                return _result({"ok": False, "data": {"chat_id": CHAT_ID}})
+            if fault == "conflict":
+                return _result({"chat_id": "oc_other", "data": {"chat_id": CHAT_ID}})
+            if fault == "nested":
+                return _result({"error": {"chat_id": CHAT_ID}})
+        if "chats" in args and "get" in args:
+            if fault == "unreadable":
+                raise subprocess.TimeoutExpired(args, 30)
+            if fault == "wrong_chat":
+                return _result({"ok": True, "data": {"chat_id": "oc_other"}})
+            if fault == "read_diagnostic":
+                return _result({"error": {"message": "private diagnostic"}})
+            if fault == "read_error":
+                return _result({"code": 42, "data": {"chat_id": CHAT_ID}})
+        return result
+
+    acknowledged = fault in {"unreadable", "wrong_chat", "read_error", "read_diagnostic"}
+    if fault == "interrupted":
+        with pytest.raises(KeyboardInterrupt):
+            _setup_control(binding, run)
+    else:
+        first = _setup_control(binding, run)
+        assert not first["ok"] and not first["readback_verified"]
+        assert first["external_write_performed"] is (fault != "launch")
+        if not acknowledged:
+            assert first["details"]["chat_write_status"] == ("not_performed" if fault == "launch" else "unknown")
+        _assert_public_packet(first)
+    assert not any("+chat-members-list" in a or "base" in a or "+messages-send" in a for a in calls)
+    if fault != "launch":
+        saved = _bindings(read_goal_channel_binding(binding))[GOAL_ID]
+        assert saved["enabled"] is False
+        assert saved["channel"].get("chat_id") == (CHAT_ID if acknowledged else None)
+        if not acknowledged:
+            before = binding.read_bytes()
+            blocked = _setup_control(binding, base)
+            assert not blocked["ok"] and not blocked["external_write_performed"]
+            assert "--chat-id" in blocked["public_summary"]
+            assert binding.read_bytes() == before
+            assert sum("+chat-create" in a for a in calls) == 1
+            return
+    calls.clear()
+    assert _setup_control(binding, base)["ok"]
+    assert sum("+chat-create" in a for a in calls) == int(fault == "launch")
 
 
 def test_setup_retry_reuses_verified_chat_after_later_failure(

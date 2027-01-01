@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from tests.extensions.conftest import notification_transport_synthesis  # noqa: F401
 
+from loopx.extensions.lark.cli_transport import CommandRunner
 from loopx.extensions.lark.goal_channel_blocked_notice import deliver_blocked_notices
 from loopx.extensions.lark import goal_channel_lifecycle, goal_channel_notification
 from loopx.extensions.lark.goal_channel_runtime import (
@@ -45,6 +50,14 @@ def _binding(path: Path) -> None:
     )
 
 
+def _saved_binding(path: Path) -> dict[str, Any]:
+    bindings = read_goal_channel_binding(path)["bindings"]
+    assert isinstance(bindings, dict)
+    saved = bindings[GOAL_ID]
+    assert isinstance(saved, dict)
+    return saved
+
+
 def _result(data: object) -> dict[str, object]:
     return {
         "returncode": 0,
@@ -54,7 +67,7 @@ def _result(data: object) -> dict[str, object]:
     }
 
 
-def _runner(calls: list[list[str]], *, verify: bool = True, fail_send: bool = False):
+def _runner(calls: list[list[str]], *, verify: bool = True, fail_send: bool = False) -> CommandRunner:
     sent: dict[str, str] = {}
 
     def run(
@@ -80,7 +93,8 @@ def _runner(calls: list[list[str]], *, verify: bool = True, fail_send: bool = Fa
         if args[-1:] == ["--help"]:
             return _result({"ok": True})
         if "chats" in args and "get" in args:
-            return _result({"ok": True, "data": {"chat_id": CHAT_ID}})
+            selected = args[args.index("--chat-id") + 1]
+            return _result({"ok": True, "data": {"chat_id": selected}})
         if "+chat-members-list" in args:
             return _result(
                 {
@@ -155,11 +169,11 @@ def _status(
 
 def _send(
     path: Path,
-    status: dict[str, object],
+    status: Mapping[str, object],
     calls: list[list[str]],
     *,
     verify: bool = True,
-):
+) -> dict[str, Any]:
     return deliver_blocked_notices(
         goal_id=GOAL_ID,
         binding_path=path,
@@ -186,7 +200,7 @@ def test_blocked_notice_send_readback_dedup_and_material_revision(
     changed = _send(path, _status(reason="Dependency changed"), calls)
     assert changed["delivered_count"] == 1
     assert len([x for x in calls if "+messages-send" in x]) == 2
-    receipts = read_goal_channel_binding(path)["bindings"][GOAL_ID]["receipts"]
+    receipts = _saved_binding(path)["receipts"]
     assert len(receipts) == 2
     assert all(row["readback_verified"] is True for row in receipts.values())
 
@@ -197,7 +211,7 @@ def test_blocked_notice_unverified_is_not_claimed_as_delivered(tmp_path: Path) -
     result = _send(path, _status(), [], verify=False)
     assert result["status"] == "sent_unverified"
     assert result["pending_count"] == 1
-    receipts = read_goal_channel_binding(path)["bindings"][GOAL_ID]["receipts"]
+    receipts = _saved_binding(path)["receipts"]
     assert next(iter(receipts.values()))["state"] == "sent_unverified"
 
 
@@ -214,7 +228,7 @@ def test_blocked_notice_disabled_keeps_human_gate_setting(tmp_path: Path) -> Non
     )
     assert result["ok"] and result["readback_verified"]
     assert _send(path, _status(), [])["status"] == "disabled"
-    stored = read_goal_channel_binding(path)["bindings"][GOAL_ID]["automation"]
+    stored = _saved_binding(path)["automation"]
     assert stored["blocked_notice_auto_notify_enabled"] is False
     assert "human_gate_auto_notify_enabled" not in stored
 
@@ -225,7 +239,7 @@ def test_blocked_notice_explicit_resolution_is_reconciled(tmp_path: Path) -> Non
     _send(path, _status(), [])
     result = _send(path, _status(status="done"), [])
     assert result["status"] == "no_active_blocker"
-    receipts = read_goal_channel_binding(path)["bindings"][GOAL_ID]["receipts"]
+    receipts = _saved_binding(path)["receipts"]
     assert next(iter(receipts.values()))["state"] == "resolved"
 
 
@@ -238,7 +252,7 @@ def test_reopened_same_blocker_delivers_new_transition(tmp_path: Path) -> None:
     reopened = _send(path, _status(), calls)
     assert reopened["status"] == "sent_verified"
     assert len([args for args in calls if "+messages-send" in args]) == 2
-    receipts = read_goal_channel_binding(path)["bindings"][GOAL_ID]["receipts"]
+    receipts = _saved_binding(path)["receipts"]
     assert len(receipts) == 2
     assert {receipt["state"] for receipt in receipts.values()} == {
         "resolved",
@@ -301,18 +315,18 @@ def test_failed_provider_send_stays_pending_for_retry(tmp_path: Path) -> None:
     assert result["status"] == "provider_api_failed"
     assert result["pending_count"] == 1 and not result["readback_verified"]
     receipt = next(
-        iter(read_goal_channel_binding(path)["bindings"][GOAL_ID]["receipts"].values())
+        iter(_saved_binding(path)["receipts"].values())
     )
     assert receipt["state"] == "pending"
     assert "message_id" not in receipt
     retried = _send(path, _status(), calls)
     assert retried["status"] == "sent_verified"
-    receipts = read_goal_channel_binding(path)["bindings"][GOAL_ID]["receipts"]
+    receipts = _saved_binding(path)["receipts"]
     assert len(receipts) == 1
 
 
 def test_material_refresh_uses_authorized_sink_and_preserves_suppression(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     registry_path = tmp_path / ".loopx" / "registry.json"
     registry_path.parent.mkdir(parents=True)
@@ -365,7 +379,7 @@ def test_material_refresh_uses_authorized_sink_and_preserves_suppression(
     assert delivered["readback_verified"] is True
 
 
-def test_public_status_projects_verified_count_without_private_provider_ids(tmp_path: Path, monkeypatch) -> None:
+def test_public_status_projects_verified_count_without_private_provider_ids(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     registry_path = tmp_path / ".loopx" / "registry.json"
     registry_path.parent.mkdir(parents=True)
     path = registry_path.with_name("goal-channel.json")
