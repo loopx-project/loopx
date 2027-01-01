@@ -1,0 +1,111 @@
+/* LoopX Official Website V2 — Design Tokens
+ * Art Direction: Playfield.so Studio Luxury Craft × Quiet.md Authentic X Wall
+ * Pure #FFFFFF studio air, isolated painterly silk aurora backlight, single-family
+ * Inter Semibold display typography, 3-layer museum window elevation, superellipse geometry.
+ */
+:root {
+  color-scheme: light;
+  --smooth: 1;
+
+  /* Typography — Crisp Single-Family Geometric Grotesk + Precision Mono */
+  --font-sans: "Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", sans-serif;
+  --font-mono: "Geist Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Core Studio Surfaces (Pure #FFFFFF air — never muddy beige) */
+  --bg-canvas: #ffffff;
+  --bg-surface: #ffffff;
+  --bg-glass: rgba(255, 255, 255, 0.82);
+  --bg-glass-strong: rgba(255, 255, 255, 0.92);
+  --bg-panel: #fafafa;
+  --bg-subtle: #f4f4f5;
+  --bg-selection: rgba(24, 24, 27, 0.06);
+
+  /* Ink Hierarchy */
+  --ink-primary: #161616;
+  --ink-strong: #171717;
+  --ink-emphasis: #242426;
+  --ink-muted: #595959;
+  --ink-caption: #71717a;
+  --ink-faint: #a1a1aa;
+
+  /* Tactile Charcoal Primary Action */
+  --action-bg: #18181b;
+  --action-bg-hover: #2c2c30;
+  --action-bg-active: #09090b;
+  --action-fg: #ffffff;
+
+  /* Hairlines & Precision Borders */
+  --border-bento: rgba(0, 0, 0, 0.095);
+  --border-hairline: rgba(24, 24, 27, 0.08);
+  --border-ui: rgba(74, 85, 104, 0.12);
+  --border-control: rgba(74, 85, 101, 0.16);
+  --border-control-hover: rgba(24, 24, 27, 0.26);
+
+  /* Brand & Semantic Signals */
+  --brand-claude: #d97757;
+  --brand-deepseek: #2563eb;
+  --brand-codex: #171717;
+  --signal-pass: #15803d;
+  --signal-pass-bg: rgba(21, 128, 61, 0.09);
+  --signal-gate: #b45309;
+  --signal-gate-bg: rgba(180, 83, 9, 0.10);
+  --focus-ring: #2563eb;
+
+  /* Playfield 3-Layer Physical Gallery Shadows */
+  --shadow-frame:
+    0 0 0 1px rgba(0, 0, 0, 0.09),
+    0 6px 16px -4px rgba(0, 0, 0, 0.11),
+    0 30px 64px -18px rgba(0, 0, 0, 0.21);
+
+  --shadow-bezel-outer:
+    inset 0 1px 0 rgba(255, 255, 255, 0.85),
+    0 0 0 1px rgba(15, 18, 24, 0.08),
+    0 8px 20px -6px rgba(15, 18, 24, 0.10),
+    0 34px 74px -18px rgba(15, 18, 24, 0.22);
+
+  --shadow-surface-soft:
+    0 0 0 1px rgba(74, 85, 104, 0.11),
+    0 2px 4px rgba(0, 0, 0, 0.03),
+    0 10px 28px -6px rgba(0, 0, 0, 0.07);
+
+  --shadow-surface-hover:
+    0 0 0 1px rgba(22, 22, 22, 0.16),
+    0 4px 10px rgba(0, 0, 0, 0.05),
+    0 18px 38px -10px rgba(0, 0, 0, 0.11);
+
+  --shadow-control:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 0 0 1px var(--border-control),
+    0 2px 5px rgba(0, 0, 0, 0.04);
+
+  --shadow-action:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    0 1px 2px rgba(0, 0, 0, 0.22),
+    0 10px 22px -6px rgba(0, 0, 0, 0.28);
+
+  --shadow-badge:
+    inset 0 0 0 1px rgba(23, 23, 23, 0.14),
+    0 1px 2px rgba(0, 0, 0, 0.08);
+
+  /* Layout & Geometry */
+  --wrap-max: 1088px;
+  --wrap-edge: clamp(20px, 5.6vw, 96px);
+  --radius-control: 14px;
+  --radius-card: 16px;
+  --radius-bento: 20px;
+  --radius-window: 18px;
+  --radius-bezel: 24px;
+  --radius-pill: 999px;
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-std: cubic-bezier(0.4, 0, 0.2, 1);
+  --dur-fast: 140ms;
+  --dur-med: 220ms;
+}
+
+@supports (corner-shape: superellipse(1.78)) {
+  :root {
+    --smooth: 1.45;
+  }
+}

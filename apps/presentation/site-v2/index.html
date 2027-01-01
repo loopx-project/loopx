@@ -1,0 +1,1133 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>LoopX：多 Agent 长程运行系统</title>
+  <meta name="description" content="多 Agent 长程运行系统。支持接入你本地的 Codex、Claude Code 与 DeepSeek Harness，在本地保管目标、人工门禁与可核验证据，让长程任务跨会话续跑。">
+  <link rel="icon" type="image/svg+xml" href="./assets/loopx-logo.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="preload" as="image" href="./assets/atmosphere-ribbon.jpg">
+  <link rel="preload" as="image" href="./assets/workbench-goal.png">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body id="top">
+  <!-- 1. Top Studio Header (Swaps seamlessly between Homepage Nav and Secondary Evidence Subnav) -->
+  <header class="site-header" id="site-header">
+    <div class="wrap">
+      <div class="site-header__bar">
+        <a class="brand" id="brand-home" href="#top" aria-label="LoopX 首页">
+          <span class="brand__icon" aria-hidden="true">
+            <img src="./assets/loopx-logo.svg" width="30" height="30" alt="">
+          </span>
+          <span>LoopX</span>
+        </a>
+
+        <!-- Homepage Primary Navigation -->
+        <nav class="site-nav" id="site-nav" aria-label="主导航">
+          <a id="nav-link-evidence" href="#evidence" data-i18n="navEvidence">实证与案例</a>
+          <a id="nav-link-blog" href="#blog" data-i18n="navBlog">博客</a>
+          <a id="nav-link-voices" href="#voices" data-i18n="navVoices">社区原声</a>
+          <button type="button" class="site-nav__btn" id="nav-link-contact" data-open-contact data-i18n="navContact">联系我们</button>
+        </nav>
+
+        <!-- Secondary Evidence Page Sub-Navigation (shown when location.hash starts with #evidence) -->
+        <nav class="ev-subnav" id="evidence-subnav" hidden aria-label="实证与案例导航">
+          <a class="ev-subnav__back" id="ev-subnav-back" href="#top">← 返回首页</a>
+          <div class="ev-subnav__pills" id="ev-subnav-pills"></div>
+        </nav>
+
+        <!-- Blog View Sub-Navigation (shown when location.hash starts with #blog) -->
+        <nav class="ev-subnav" id="blog-subnav" hidden aria-label="博客导航">
+          <a class="ev-subnav__back" id="blog-subnav-back" href="#top" data-i18n="mobileBackHome">← 返回首页</a>
+          <div class="ev-subnav__pills ev-subnav__pills--keep" id="blog-subnav-pills">
+            <a class="ev-subnav__pill" id="blog-nav-pill-blog" href="#blog" data-active="true" aria-current="page"><span data-i18n="navBlog">博客</span></a>
+            <a class="ev-subnav__pill" id="blog-nav-pill-evidence" href="#evidence"><span data-i18n="navEvidence">实证与案例</span></a>
+          </div>
+        </nav>
+
+        <div class="header-actions">
+          <div class="lang-pill" id="lang-switch" role="group" aria-label="切换语言 / Switch language">
+            <button type="button" class="lang-pill__btn" id="lang-zh" data-lang="zh" aria-pressed="true">简体中文</button>
+            <button type="button" class="lang-pill__btn" id="lang-en" data-lang="en" aria-pressed="false">English</button>
+          </div>
+
+          <a class="gh-pill" id="nav-github" href="https://github.com/loopx-project/loopx" target="_blank" rel="noopener" aria-label="LoopX on GitHub">
+            <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+            <span>GitHub</span>
+            <span class="gh-stars" id="gh-stars-badge">
+              <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 .9l2.2 4.6 5 .7-3.6 3.5.9 5L8 12.3l-4.5 2.4.9-5L.8 6.2l5-.7z"/></svg>
+              <b id="gh-stars-count">6.9k</b>
+            </span>
+          </a>
+
+          <button type="button" class="mobile-menu-btn" id="mobile-menu-btn" aria-expanded="false" aria-controls="mobile-drawer" aria-label="展开导航菜单">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <nav class="mobile-drawer" id="mobile-drawer" hidden aria-label="移动端导航">
+        <ul>
+          <li><a id="mobile-link-home" href="#top" hidden data-i18n="mobileBackHome">← 返回首页</a></li>
+          <li><a id="mobile-link-evidence" href="#evidence" data-i18n="navEvidence">实证与案例</a></li>
+          <li><a id="mobile-link-blog" href="#blog" data-i18n="navBlog">博客</a></li>
+          <li><a id="mobile-link-voices" href="#voices" data-i18n="navVoices">社区原声</a></li>
+          <li><button type="button" class="mobile-drawer__btn" id="mobile-link-contact" data-open-contact data-i18n="navContact">联系我们</button></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <!-- ==================== VIEW A: HOMEPAGE (#home-view) ==================== -->
+    <div id="home-view">
+      <div class="wrap">
+        <!-- 2. Hero + Backlit Workbench Stage -->
+        <div class="lead-stage" id="lead-stage">
+          <section class="hero" id="hero" aria-labelledby="hero-heading">
+            <h1 class="hero__title" id="hero-heading">
+              <span class="hero__line" id="hero-line-1" data-i18n="heroLine1">多 Agent 长程运行系统</span>
+            </h1>
+
+            <p class="hero__intro" id="hero-intro">
+              <span data-i18n="heroIntroPre">支持接入你本地的</span>
+              <span class="provider-stack" aria-hidden="true">
+                <!-- Codex -->
+                <span class="provider-badge provider-badge--codex" title="Codex">
+                  <svg viewBox="0 0 24 24" fill="currentColor"><path d="M9.671 9.304V7.421c0-.158.06-.277.198-.357l3.786-2.18c.516-.297 1.13-.436 1.764-.436 2.379 0 3.885 1.843 3.885 3.806 0 .138 0 .297-.02.456l-3.924-2.3a.71.71 0 00-.714 0L9.671 9.304zm8.84 7.334v-4.5c0-.277-.119-.475-.357-.614l-4.975-2.894 1.625-.931a.41.41 0 01.397 0l3.786 2.18c1.09.635 1.824 1.982 1.824 3.29 0 1.507-.892 2.894-2.3 3.469zM8.501 12.674l-1.625-.951c-.139-.08-.198-.199-.198-.357V7.005c0-2.121 1.625-3.726 3.825-3.726.833 0 1.606.277 2.26.773L8.858 6.311c-.237.139-.356.337-.356.615v5.748zM12 14.696l-2.329-1.308v-2.775L12 9.304l2.329 1.309v2.775L12 14.696zm1.496 6.026c-.832 0-1.605-.278-2.26-.773l3.905-2.26c.238-.139.357-.337.357-.615V11.326l1.645.951c.139.08.199.199.199.357v4.361c0 2.121-1.645 3.727-3.846 3.727zm-4.697-4.421L5.013 14.12c-1.09-.634-1.824-1.982-1.824-3.29 0-1.526.912-2.894 2.319-3.469v4.52c0 .277.119.475.357.614l4.955 2.874-1.625.932a.41.41 0 01-.396 0zm-.218 3.251c-2.24 0-3.885-1.685-3.885-3.766 0-.159.02-.317.04-.476l3.904 2.26a.71.71 0 00.714 0l4.975-2.874v1.883c0 .159-.06.278-.198.357l-3.786 2.18c-.515.298-1.13.436-1.764.436zm4.915 2.359c2.399 0 4.4-1.705 4.857-3.965 2.22-.575 3.647-2.656 3.647-4.777 0-1.387-.595-2.735-1.665-3.706.099-.417.159-.833.159-1.249 0-2.834-2.3-4.955-4.956-4.955-.535 0-1.05.079-1.566.257-.892-.872-2.12-1.427-3.468-1.427-2.399 0-4.4 1.705-4.857 3.965C3.427 6.628 2 8.71 2 10.83c0 1.388.595 2.736 1.665 3.707-.099.416-.159.832-.159 1.249 0 2.834 2.3 4.955 4.956 4.955.535 0 1.05-.08 1.566-.258.892.872 2.12 1.427 3.468 1.427z"/></svg>
+                </span>
+                <!-- Claude Code -->
+                <span class="provider-badge provider-badge--claude" title="Claude Code">
+                  <svg viewBox="0 0 24 24" fill="currentColor"><path d="M5.92405 15.2962L9.85823 13.0903L9.92405 12.8981L9.85823 12.7918H9.66582L9.0076 12.7513L6.75949 12.6906L4.81013 12.6097L2.92152 12.5085L2.44557 12.4073L2 11.8204L2.04557 11.5269L2.44557 11.2588L3.01772 11.3094L4.28354 11.3954L6.18228 11.5269L7.55949 11.6079L9.6 11.8204H9.92405L9.96962 11.6888L9.85823 11.6079L9.77215 11.5269L7.8076 10.1963L5.68101 8.78978L4.56709 7.98027L3.96456 7.57045L3.66076 7.18594L3.52911 6.34607L4.07595 5.74399L4.81013 5.79459L4.99747 5.84518L5.74177 6.4169L7.33165 7.64635L9.4076 9.1743L9.71139 9.42727L9.83291 9.34126L9.8481 9.28055L9.71139 9.05287L8.58228 7.01391L7.37722 4.93954L6.84051 4.07943L6.69873 3.56337C6.6481 3.35087 6.61266 3.17379 6.61266 2.95624L7.23544 2.11131L7.57975 2L8.41013 2.11131L8.75949 2.41487L9.27595 3.59373L10.1114 5.45054L11.4076 7.97521L11.7873 8.72401L11.9899 9.41715L12.0658 9.62965H12.1975V9.50822L12.3038 8.08652L12.5013 6.34101L12.6937 4.09461L12.7595 3.46218L13.0734 2.70326L13.6962 2.29345L14.1823 2.52618L14.5823 3.0979L14.5266 3.46724L14.2886 5.01037L13.8228 7.42879L13.519 9.04781H13.6962L13.8987 8.84543L14.719 7.75765L16.0962 6.03744L16.7038 5.35441L17.4127 4.60056L17.8684 4.24134H18.7291L19.362 5.18239L19.0785 6.15381L18.1924 7.27701L17.4582 8.22818L16.4051 9.64483L15.7468 10.7781L15.8076 10.8692L15.9646 10.854L18.3443 10.3481L19.6304 10.1154L21.1646 9.85226L21.8582 10.1761L21.9342 10.5049L21.6608 11.1778L20.0203 11.5826L18.0962 11.9671L15.2304 12.6451L15.1949 12.6704L15.2354 12.721L16.5266 12.8424L17.0785 12.8728H18.4304L20.9468 13.06L21.6051 13.4951L22 14.0263L21.9342 14.4311L20.9215 14.9471L19.5544 14.6233L16.3646 13.8644L15.2709 13.5912H15.119V13.6823L16.0304 14.5727L17.7013 16.0804L19.7924 18.0233L19.8987 18.5039L19.6304 18.8834L19.3468 18.8429L17.5089 17.4617L16.8 16.8394L15.1949 15.4885H15.0886V15.6302L15.4582 16.1715L17.4127 19.106L17.5139 20.0066L17.3722 20.3L16.8658 20.4771L16.3089 20.3759L15.1646 18.7721L13.9848 16.9658L13.0329 15.3468L12.9165 15.4126L12.3544 21.4586L12.0911 21.7673L11.4835 22L10.9772 21.6155L10.7089 20.9932L10.9772 19.7637L11.3013 18.1599L11.5646 16.8849L11.8025 15.3013L11.9443 14.7751L11.9342 14.7397L11.8177 14.7549L10.6228 16.3941L8.80506 18.848L7.36709 20.386L7.02279 20.5226L6.42532 20.214L6.48101 19.6625L6.81519 19.1718L8.80506 16.642L10.0051 15.0736L10.7797 14.168L10.7747 14.0364H10.7291L5.44304 17.4667L4.50127 17.5882L4.0962 17.2087L4.14684 16.5864L4.33924 16.384L5.92911 15.2912L5.92405 15.2962Z"/></svg>
+                </span>
+                <!-- DeepSeek Harness -->
+                <span class="provider-badge provider-badge--deepseek" title="DeepSeek Harness">
+                  <svg viewBox="0 0 24 24" fill="currentColor"><path d="M23.759 4.789c-.244-.12-.349.108-.491.223-.049.038-.09.086-.132.131-.356.38-.772.63-1.315.6-.795-.045-1.473.205-2.073.813-.127-.75-.551-1.197-1.196-1.484-.337-.15-.678-.298-.914-.623-.165-.231-.21-.488-.293-.742-.052-.153-.105-.31-.281-.336-.191-.03-.266.13-.341.265-.3.548-.416 1.152-.405 1.764.026 1.376.607 2.472 1.762 3.251.131.09.165.179.123.31-.078.268-.172.53-.254.798-.053.171-.132.208-.315.134-.634-.265-1.181-.656-1.664-1.13-.821-.794-1.563-1.67-2.489-2.356-.217-.16-.435-.31-.66-.451-.944-.917.124-1.67.371-1.76.259-.093.09-.414-.746-.41-.836.004-1.6.283-2.575.656-.142.056-.292.097-.446.131-.885-.168-1.803-.205-2.762-.097-1.807.201-3.25 1.055-4.31 2.513-1.275 1.752-1.575 3.743-1.207 5.82.386 2.189 1.503 4.001 3.22 5.418 1.78 1.469 3.83 2.189 6.17 2.05 1.42-.081 3.002-.272 4.786-1.782.45.224.922.313 1.705.38.604.056 1.185-.03 1.635-.123.704-.149.656-.801.401-.92-2.065-.962-1.612-.571-2.024-.888 1.05-1.242 2.631-2.532 3.25-6.712.048-.331.007-.54 0-.809-.004-.164.034-.227.221-.246.517-.06 1.02-.201 1.48-.455 1.339-.73 1.879-1.931 2.006-3.37.019-.22-.004-.448-.236-.563z"/></svg>
+                </span>
+              </span><strong data-i18n="heroIntroAgent">Agent</strong><span data-i18n="heroIntroRest">。LoopX 在本地保管目标、人工门禁与可核验证据，让长程任务跨会话续跑，只在需要你拍板时打扰。</span>
+            </p>
+
+            <div class="hero__cta-row" id="hero-actions">
+              <a class="btn-action squircle" id="cta-download-mac" href="https://github.com/loopx-project/loopx/releases/download/v2.4.10/LoopX_2.4.10_aarch64.dmg">
+                <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12.152 6.896c-.948 0-2.415-1.078-3.96-1.04-2.04.027-3.91 1.183-4.961 3.014-2.117 3.675-.546 9.103 1.519 12.09 1.013 1.454 2.208 3.09 3.792 3.039 1.52-.065 2.09-.987 3.935-.987 1.831 0 2.35.987 3.96.948 1.637-.026 2.676-1.48 3.676-2.948 1.156-1.688 1.636-3.325 1.662-3.415-.039-.013-3.182-1.221-3.22-4.857-.026-3.04 2.48-4.494 2.597-4.559-1.429-2.09-3.623-2.324-4.39-2.376-2-.156-3.675 1.09-4.61 1.09zM15.53 3.83c.843-1.012 1.4-2.427 1.245-3.83-1.207.052-2.662.805-3.532 1.818-.78.896-1.454 2.338-1.273 3.714 1.338.104 2.715-.688 3.559-1.701"/></svg>
+                <span data-i18n="ctaMac">下载 macOS 版</span>
+              </a>
+            </div>
+          </section>
+
+          <!-- 3. Museum-Grade Interactive LoopX Workbench Stage -->
+          <figure class="workbench-stage" id="workbench" aria-label="LoopX Workbench 真实界面展示">
+            <div class="stage-ribbon" aria-hidden="true">
+              <img src="./assets/atmosphere-ribbon.jpg" alt="" width="2000" height="1334" fetchpriority="high">
+            </div>
+
+            <div class="window-bezel squircle" id="workbench-bezel">
+              <div class="macos-window squircle" id="workbench-window">
+                <div class="macos-toolbar" id="workbench-toolbar">
+                  <div class="traffic-lights" aria-hidden="true">
+                    <i></i><i></i><i></i>
+                  </div>
+
+                  <div class="wb-tabs" id="workbench-tabs" role="tablist" aria-label="切换 LoopX Workbench 视图">
+                    <button type="button" class="wb-tab" id="wb-tab-goal" role="tab" aria-selected="true" data-wb-tab="goal" data-i18n="wbTabGoal">多 Agent 协同</button>
+                    <button type="button" class="wb-tab" id="wb-tab-steward" role="tab" aria-selected="false" data-wb-tab="steward" data-i18n="wbTabSteward">LoopX 管家</button>
+                    <button type="button" class="wb-tab" id="wb-tab-tasks" role="tab" aria-selected="false" data-wb-tab="tasks" data-i18n="wbTabTasks">任务与校验</button>
+                  </div>
+
+                  <button type="button" class="wb-zoom-btn" id="wb-zoom-trigger" aria-label="放大查看工作台截图">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35M11 8v6M8 11h6"/></svg>
+                    <span data-i18n="wbZoom">放大</span>
+                  </button>
+                </div>
+
+                <button type="button" class="wb-viewport" id="wb-stage-click" data-view="goal" aria-label="点击放大查看 LoopX Workbench 实拍图" aria-haspopup="dialog">
+                  <img
+                    id="wb-stage-img"
+                    src="./assets/workbench-goal.png"
+                    width="1440"
+                    height="900"
+                    fetchpriority="high"
+                    alt="LoopX Workbench 最新三栏界面：左侧 loop / 对话 / 管家模式与父子 Agent 层级树，中间主会话实时跟进，右侧只读核验子 Agent 执行详情"
+                  >
+                </button>
+              </div>
+            </div>
+          </figure>
+        </div>
+
+        <!-- 4. Playfield-Style 2×2 Architectural Cross-Hair Bento + Real-World Showcases (#architecture) -->
+        <section class="arch-section" id="architecture" aria-labelledby="arch-title">
+          <div class="section-intro" id="arch-intro">
+            <h2 class="section-intro__title" id="arch-title" data-i18n="archTitle">为跨天长程运行而造的控制面</h2>
+            <p class="section-intro__sub" id="arch-sub" data-i18n="archSub">不必为每个宿主重复手搓定时脚本、状态文件与临时审批。模型负责单轮执行，LoopX 延续整份工作。</p>
+          </div>
+
+          <div class="bento-frame squircle" id="bento-grid">
+            <!-- Quadrant 1: Harness-Neutral Local SQLite Goal Ledger -->
+            <article class="bento-cell" id="bento-sqlite">
+              <div class="vignette vignette--ledger" aria-hidden="true">
+                <div class="mini-app v-surface">
+                  <div class="mini-sidebar">
+                    <div class="mini-dots"><i></i><i></i><i></i></div>
+                    <div class="mini-db-pill"><span class="mini-db-dot"></span>state.sqlite</div>
+                    <div class="mini-nav-item mini-nav-item--active" data-i18n="v1Nav1">账单接口迁移</div>
+                    <div class="mini-nav-item" data-i18n="v1Nav2">向量检索压测</div>
+                    <div class="mini-nav-item" data-i18n="v1Nav3">依赖安全巡检</div>
+                  </div>
+                  <div class="mini-main">
+                    <div class="mini-main__bar">
+                      <span data-i18n="v1Header">Goal · 跨宿主接力</span>
+                      <span class="mini-lease-tag">Hard Lease</span>
+                    </div>
+                    <div class="mini-traces">
+                      <div class="mini-trace">
+                        <span class="mini-agent-chip">Codex</span>
+                        <span data-i18n="v1Step1">完成导出字段映射与补丁</span>
+                        <span class="mini-trace__line"></span>
+                      </div>
+                      <div class="mini-trace">
+                        <span class="mini-agent-chip mini-agent-chip--claude">Claude</span>
+                        <span data-i18n="v1Step2">独立审查发现回放幂等缺口</span>
+                        <span class="mini-trace__line"></span>
+                      </div>
+                      <div class="mini-trace">
+                        <span class="mini-agent-chip mini-agent-chip--deepseek">DeepSeek</span>
+                        <span data-i18n="v1Step3">补齐回归测试并写回证据</span>
+                        <span class="mini-trace__line"></span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="bento-caption">
+                <h3 id="bento-sqlite-title" data-i18n="bento1Lead">跨宿主权威状态。</h3>
+                <p data-i18n="bento1Body">目标、待办硬租约与决策落盘本地 SQLite，切换 Codex、Claude Code 或重开会话都能接着推进。</p>
+              </div>
+            </article>
+
+            <!-- Quadrant 2: Guarded Heartbeat & 3.0% Delta Context -->
+            <article class="bento-cell" id="bento-heartbeat">
+              <div class="vignette vignette--flow" aria-hidden="true">
+                <div class="flow-tree">
+                  <div class="flow-node flow-node--top">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+                    <span>quota should-run</span>
+                  </div>
+                  <div class="flow-gate-label">
+                    <i></i>
+                    <span data-i18n="v2Gate">闲置 0 Token · 续跑首读 3.0%</span>
+                  </div>
+                  <div class="flow-branches">
+                    <div class="flow-node" data-i18n="v2Branch1">无增量 · 静默休眠</div>
+                    <div class="flow-node" data-i18n="v2Branch2">有事件 · 增量唤醒</div>
+                  </div>
+                </div>
+              </div>
+              <div class="bento-caption">
+                <h3 id="bento-heartbeat-title" data-i18n="bento2Lead">守卫心跳与渐进记忆。</h3>
+                <p data-i18n="bento2Body">唤醒前先核对配额与门禁，无增量时零消耗静默；按压缩周期投递差分，将同周期续跑首读压至 3.0%。</p>
+              </div>
+            </article>
+
+            <!-- Quadrant 3: Explicit Human Gates & Low-Noise Outbox -->
+            <article class="bento-cell" id="bento-gates">
+              <div class="vignette vignette--gates" aria-hidden="true">
+                <div class="notif-stack">
+                  <div class="notif-back notif-back--1"></div>
+                  <div class="notif-back notif-back--2"></div>
+                  <div class="notif-front v-surface">
+                    <div class="notif-icon">
+                      <img src="./assets/loopx-logo.svg" width="44" height="44" alt="">
+                    </div>
+                    <div class="notif-body">
+                      <div class="notif-top">
+                        <b>LoopX Gate</b>
+                        <span class="notif-time" data-i18n="v3Badge">等你拍板</span>
+                      </div>
+                      <div class="notif-title" data-i18n="v3Title">批准周六 02:00 UTC 账单库切换窗口</div>
+                      <div class="notif-meta" data-i18n="v3Meta">隔离 Worktree 已就绪 · 其余安全支线继续运行</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="bento-caption">
+                <h3 id="bento-gates-title" data-i18n="bento3Lead">显式人工门禁。</h3>
+                <p data-i18n="bento3Body">对外发布、凭据轮换与高风险写入自动停在门禁前，通过工作台或飞书低噪回传，把最终决定权始终留给人类。</p>
+              </div>
+            </article>
+
+            <!-- Quadrant 4: VerifyTree Acceptance & Empirical Proof -->
+            <article class="bento-cell" id="bento-verifytree">
+              <div class="vignette vignette--verify" aria-hidden="true">
+                <div class="verify-sheet v-surface">
+                  <div class="verify-row">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8.5 12.5l2.2 2.2 4.8-5.2"/></svg>
+                    <span data-i18n="v4Check1">14 个区域导出金额与财务仓逐分对齐</span>
+                  </div>
+                  <div class="verify-row">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8.5 12.5l2.2 2.2 4.8-5.2"/></svg>
+                    <span data-i18n="v4Check2">重复重放幂等测试通过（零重复记账）</span>
+                  </div>
+                  <div class="verify-row">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8.5 12.5l2.2 2.2 4.8-5.2"/></svg>
+                    <span data-i18n="v4Check3">独立评审与回归套件全部通过</span>
+                  </div>
+                  <div class="verify-dock v-surface">
+                    <span class="verify-dock__dot"></span>
+                    <span data-i18n="v4Ready">证据可复查</span>
+                    <span class="verify-approve-pill">
+                      <span data-i18n="v4Approve">确认交付</span>
+                      <kbd>⌘↵</kbd>
+                    </span>
+                  </div>
+                </div>
+              </div>
+              <div class="bento-caption">
+                <h3 id="bento-verifytree-title" data-i18n="bento4Lead">可核验的交付证据。</h3>
+                <p data-i18n="bento4Body">VerifyTree 将目标与验收测试硬绑定，46 项 LHTB 长程基准平均得分较原生 Codex 提升 17.3%。</p>
+              </div>
+            </article>
+          </div>
+
+          <!-- Playfield 1×3 Hairline Interactive Empirical Metrics Grid -->
+          <div class="proof-strip squircle" id="proof-strip" aria-label="LoopX 核心实证指标">
+            <a class="proof-metric" id="proof-lhtb" href="#evidence-lhtb">
+              <div class="proof-metric__top">
+                <strong>+17.3%</strong>
+                <span class="proof-metric__chip" aria-hidden="true">
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8h9M8.5 4l4 4-4 4"/></svg>
+                </span>
+              </div>
+              <span class="proof-metric__label" data-i18n="metricLhtb">LHTB 46 题 · 跨 9 大领域长程跑分提升</span>
+            </a>
+
+            <a class="proof-metric" id="proof-context" href="#evidence-context">
+              <div class="proof-metric__top">
+                <strong>3.0%</strong>
+                <span class="proof-metric__chip" aria-hidden="true">
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8h9M8.5 4l4 4-4 4"/></svg>
+                </span>
+              </div>
+              <span class="proof-metric__label" data-i18n="metricDelta">同周期增量续跑首读上下文占比</span>
+            </a>
+
+            <a class="proof-metric" id="proof-hours" href="#evidence-showcases">
+              <div class="proof-metric__top">
+                <strong>200+ h</strong>
+                <span class="proof-metric__chip" aria-hidden="true">
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8h9M8.5 4l4 4-4 4"/></svg>
+                </span>
+              </div>
+              <span class="proof-metric__label" data-i18n="metricHours">公开可查的跨天长程工程轨迹</span>
+            </a>
+          </div>
+
+          <!-- Playfield 1×2 Hairline Supplementary Benchmark Preview (SWE-Marathon · DeepSWE) -->
+          <div class="proof-strip proof-strip--duo squircle" id="proof-benchmarks-strip" aria-label="LoopX 补充长程基准"></div>
+
+          <!-- Playfield 1×3 Hairline Real-World Showcases Strip -->
+          <div class="showcase-grid squircle" id="showcase-grid" aria-label="LoopX 真实工程案例">
+            <a class="showcase-card" id="showcase-vllm" href="https://github.com/vllm-project/vllm/pull/54951" target="_blank" rel="noopener">
+              <div class="showcase-card__meta">
+                <span>vLLM PR #54951</span>
+                <span class="showcase-card__pill" data-i18n="sc1Pill">+32.6% 吞吐</span>
+              </div>
+              <p class="showcase-card__copy">
+                <strong data-i18n="sc1Lead">大模型推理性能优化。</strong><span data-i18n="sc1Body">独立开发者以 LoopX 驱动 profiling 与实验验证，1M 长上下文吞吐提升 32.59% 并合入上游。</span>
+              </p>
+            </a>
+
+            <a class="showcase-card" id="showcase-openviking" href="#evidence-showcases">
+              <div class="showcase-card__meta">
+                <span>OpenViking</span>
+                <span class="showcase-card__pill" data-i18n="sc2Pill">200+ 小时轨迹</span>
+              </div>
+              <p class="showcase-card__copy">
+                <strong data-i18n="sc2Lead">开源仓库跨周持续贡献。</strong><span data-i18n="sc2Body">跨多天自动衔接 Issue 定位、Focused PR 交付与修复知识沉淀，查看双轨迹完整实录。</span>
+              </p>
+            </a>
+
+            <a class="showcase-card" id="showcase-unattended" href="#evidence-showcases">
+              <div class="showcase-card__meta">
+                <span>Engine Refactor</span>
+                <span class="showcase-card__pill" data-i18n="sc3Pill">7 PRs · 4 天续跑</span>
+              </div>
+              <p class="showcase-card__copy">
+                <strong data-i18n="sc3Lead">跨天无人值守工程重构。</strong><span data-i18n="sc3Body">真实用户在生产级代码库连续多天对齐目标、通过门禁验收并连续合入 7 个重构 PR。</span>
+              </p>
+            </a>
+          </div>
+
+          <!-- Prominent Centered Playfield Secondary Page Jump CTA -->
+          <div class="proof-cta-row" id="proof-cta-row">
+            <a class="btn-evidence squircle" href="#evidence" id="proof-more">
+              <span data-i18n="metricShowcaseLink">查看完整实证与案例</span>
+              <span class="btn-evidence__arrow" aria-hidden="true">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8h9M8.5 4l4 4-4 4"/></svg>
+              </span>
+            </a>
+          </div>
+        </section>
+
+        <!-- 5. quiet.md-Style X Praise Masonry Wall (#voices) -->
+        <section class="voices-section" id="voices" aria-labelledby="voices-title">
+          <div class="voices-ambient" aria-hidden="true">
+            <img src="./assets/atmosphere-ribbon.jpg" alt="" width="2000" height="1334">
+          </div>
+
+          <div class="section-intro" id="voices-intro">
+            <h2 class="section-intro__title" id="voices-title" data-i18n="voicesTitle">用过的人怎么说</h2>
+            <p class="section-intro__sub" id="voices-sub" data-i18n="voicesSub">来自 X 上的公开评论与真实实践，原文照录，点击任意卡片直达原帖。</p>
+          </div>
+
+          <div class="voices-wall" id="voices-wall"></div>
+        </section>
+
+        <!-- 6. Closing Invitation (Single Confident macOS CTA) -->
+        <section class="closing-section" id="closing" aria-labelledby="closing-title">
+          <h2 class="closing-section__title" id="closing-title" data-i18n="closingTitle">下一个长程目标，准备交出什么？</h2>
+          <p class="closing-section__sub" id="closing-sub" data-i18n="closingSub">免费开源。下载 macOS 版，在一个工作台里跟进本地多个 Agent 的长程交付。</p>
+
+          <div class="hero__cta-row" id="closing-actions">
+            <a class="btn-action squircle" id="cta-closing-mac" href="https://github.com/loopx-project/loopx/releases/download/v2.4.10/LoopX_2.4.10_aarch64.dmg">
+              <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12.152 6.896c-.948 0-2.415-1.078-3.96-1.04-2.04.027-3.91 1.183-4.961 3.014-2.117 3.675-.546 9.103 1.519 12.09 1.013 1.454 2.208 3.09 3.792 3.039 1.52-.065 2.09-.987 3.935-.987 1.831 0 2.35.987 3.96.948 1.637-.026 2.676-1.48 3.676-2.948 1.156-1.688 1.636-3.325 1.662-3.415-.039-.013-3.182-1.221-3.22-4.857-.026-3.04 2.48-4.494 2.597-4.559-1.429-2.09-3.623-2.324-4.39-2.376-2-.156-3.675 1.09-4.61 1.09zM15.53 3.83c.843-1.012 1.4-2.427 1.245-3.83-1.207.052-2.662.805-3.532 1.818-.78.896-1.454 2.338-1.273 3.714 1.338.104 2.715-.688 3.559-1.701"/></svg>
+              <span data-i18n="ctaMac">下载 macOS 版</span>
+            </a>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <!-- ==================== VIEW B: SECONDARY EVIDENCE PAGE (#evidence-view) ==================== -->
+    <div id="evidence-view" hidden>
+      <div class="wrap" id="evidence-mount"></div>
+    </div>
+
+    <!-- ==================== VIEW C: BLOG INDEX (#blog-view) ==================== -->
+    <div id="blog-view" hidden>
+      <div class="wrap" id="blog-mount"></div>
+    </div>
+  </main>
+
+  <!-- 7. Playfield Horizon Aurora Footer (Zero Legacy github.io Leaks) -->
+  <footer class="site-footer" id="site-footer">
+    <div class="footer-glow" aria-hidden="true">
+      <img src="./assets/atmosphere-ribbon.jpg" alt="" width="2000" height="1334">
+    </div>
+
+    <div class="wrap">
+      <div class="footer-pill-bar" id="footer-links">
+        <div class="footer-brand-group">
+          <a class="footer-brand" id="footer-brand" href="#top" aria-label="返回页面顶部">
+            <img class="footer-brand__logo" src="./assets/loopx-logo.svg" width="20" height="20" alt="">
+            <span>LoopX</span>
+          </a>
+          <span class="footer-divider" aria-hidden="true"></span>
+          <span class="footer-slogan" id="footer-slogan" data-i18n="footerSlogan">多 Agent 长程运行系统，长程自治，持续交付。</span>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Contact Us Modal (飞书交流群 + 黄瑞腾 X) -->
+  <div class="modal-overlay" id="contact-modal" hidden role="dialog" aria-modal="true" aria-labelledby="contact-modal-title">
+    <div class="modal-card squircle">
+      <div class="modal-card__head">
+        <div>
+          <h2 class="modal-card__title" id="contact-modal-title" data-i18n="contactTitle">联系我们</h2>
+          <p class="modal-card__sub" data-i18n="contactSub">扫码加入飞书交流群，或在 X 上直接与项目发起人交流。</p>
+        </div>
+        <button type="button" class="modal-close-btn" id="close-contact-modal" aria-label="关闭联系我们弹窗">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <div class="contact-grid">
+        <div class="contact-lark-card squircle" id="contact-lark-card">
+          <img class="contact-qr" id="contact-lark-qr" src="./assets/loopx-lark-group.png" width="1246" height="1263" alt="LoopX 开发群 2 飞书交流群二维码">
+          <strong class="contact-card__title" data-i18n="contactLarkTitle">飞书交流群</strong>
+          <span class="contact-card__meta" data-i18n="contactLarkDesc">LoopX 开发群 2 · 扫码加入，永久有效</span>
+        </div>
+
+        <a class="contact-x-card squircle" id="contact-huangruiteng-x" href="https://x.com/huangruiteng" target="_blank" rel="noopener">
+          <div>
+            <div class="contact-x-top">
+              <img class="contact-x-avatar" src="./assets/avatars/huangruiteng.jpg" width="46" height="46" alt="黄瑞腾">
+              <span class="contact-x-who">
+                <b data-i18n="contactXName">黄瑞腾</b>
+                <small>@huangruiteng</small>
+              </span>
+              <svg class="contact-x-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg>
+            </div>
+            <p class="contact-x-bio" style="margin-top: 14px;" data-i18n="contactXBio">LoopX 项目发起人。欢迎在 X 上关注最新进展、私信反馈或交流多 Agent 长程实践。</p>
+          </div>
+          <span class="contact-x-cta">
+            <span data-i18n="contactXCta">前往 X 主页</span>
+            <span aria-hidden="true">→</span>
+          </span>
+        </a>
+      </div>
+    </div>
+  </div>
+
+  <!-- Full-Screen Lightbox Dialog (Playfield click-to-enlarge for Workbench & Trajectories) -->
+  <dialog class="zoom-dialog" id="zoom-dialog" aria-label="LoopX 高清预览">
+    <button type="button" class="zoom-dialog__close" id="close-zoom-dialog" aria-label="关闭大图预览">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>
+    </button>
+    <img class="zoom-dialog__img" id="zoom-dialog-img" src="./assets/workbench-goal.png" alt="">
+  </dialog>
+
+  <script src="./voices.js"></script>
+  <script src="./evidence-data.js"></script>
+  <script src="./evidence-view.js"></script>
+  <script src="./blog-data.js"></script>
+  <script src="./blog-view.js"></script>
+  <script>
+    (function () {
+      "use strict";
+
+      const I18N = {
+        zh: {
+          docTitle: "LoopX：多 Agent 长程运行系统",
+          docDesc: "多 Agent 长程运行系统。支持接入你本地的 Codex、Claude Code 与 DeepSeek Harness，在本地保管目标、人工门禁与可核验证据，让长程任务跨会话续跑。",
+          navBlog: "博客",
+          benchSectionLabel: "补充长程基准",
+          navEvidence: "实证与案例",
+          navVoices: "社区原声",
+          navContact: "联系我们",
+          mobileBackHome: "← 返回首页",
+          heroLine1: "多 Agent 长程运行系统",
+          heroIntroPre: "支持接入你本地的",
+          heroIntroAgent: "Agent",
+          heroIntroRest: "。LoopX 在本地保管目标、人工门禁与可核验证据，让长程任务跨会话续跑，只在需要你拍板时打扰。",
+          ctaMac: "下载 macOS 版",
+          wbTabGoal: "多 Agent 协同",
+          wbTabSteward: "LoopX 管家",
+          wbTabTasks: "任务与校验",
+          wbZoom: "放大",
+          archTitle: "为跨天长程运行而造的控制面",
+          archSub: "不必为每个宿主重复手搓定时脚本、状态文件与临时审批。模型负责单轮执行，LoopX 延续整份工作。",
+          v1Nav1: "账单接口迁移",
+          v1Nav2: "向量检索压测",
+          v1Nav3: "依赖安全巡检",
+          v1Header: "Goal · 跨宿主接力",
+          v1Step1: "完成导出字段映射与补丁",
+          v1Step2: "独立审查发现回放幂等缺口",
+          v1Step3: "补齐回归测试并写回证据",
+          bento1Lead: "跨宿主权威状态。",
+          bento1Body: "目标、待办硬租约与决策落盘本地 SQLite，切换 Codex、Claude Code 或重开会话都能接着推进。",
+          v2Gate: "闲置 0 Token · 续跑首读 3.0%",
+          v2Branch1: "无增量 · 静默休眠",
+          v2Branch2: "有事件 · 增量唤醒",
+          bento2Lead: "守卫心跳与渐进记忆。",
+          bento2Body: "唤醒前先核对配额与门禁，无增量时零消耗静默；按压缩周期投递差分，将同周期续跑首读压至 3.0%。",
+          v3Badge: "等你拍板",
+          v3Title: "批准周六 02:00 UTC 账单库切换窗口",
+          v3Meta: "隔离 Worktree 已就绪 · 其余安全支线继续运行",
+          bento3Lead: "显式人工门禁。",
+          bento3Body: "对外发布、凭据轮换与高风险写入自动停在门禁前，通过工作台或飞书低噪回传，把最终决定权始终留给人类。",
+          v4Check1: "14 个区域导出金额与财务仓逐分对齐",
+          v4Check2: "重复重放幂等测试通过（零重复记账）",
+          v4Check3: "独立评审与回归套件全部通过",
+          v4Ready: "证据可复查",
+          v4Approve: "确认交付",
+          bento4Lead: "可核验的交付证据。",
+          bento4Body: "VerifyTree 将目标与验收测试硬绑定，46 项 LHTB 长程基准平均得分较原生 Codex 提升 17.3%。",
+          metricLhtb: "LHTB 46 题 · 跨 9 大领域长程跑分提升",
+          metricDelta: "同周期增量续跑首读上下文占比",
+          metricHours: "公开可查的跨天长程工程轨迹",
+          metricShowcaseLink: "查看完整实证与案例",
+          sc1Pill: "+32.6% 吞吐",
+          sc1Lead: "大模型推理性能优化。",
+          sc1Body: "独立开发者以 LoopX 驱动 profiling 与实验验证，1M 长上下文吞吐提升 32.59% 并合入上游。",
+          sc2Pill: "200+ 小时轨迹",
+          sc2Lead: "开源仓库跨周持续贡献。",
+          sc2Body: "跨多天自动衔接 Issue 定位、Focused PR 交付与修复知识沉淀，查看双轨迹完整实录。",
+          sc3Pill: "7 PRs · 4 天续跑",
+          sc3Lead: "跨天无人值守工程重构。",
+          sc3Body: "真实用户在生产级代码库连续多天对齐目标、通过门禁验收并连续合入 7 个重构 PR。",
+          voicesTitle: "用过的人怎么说",
+          voicesSub: "来自 X 上的公开评论与真实实践，原文照录，点击任意卡片直达原帖。",
+          closingTitle: "下一个长程目标，准备交出什么？",
+          closingSub: "免费开源。下载 macOS 版，在一个工作台里跟进本地多个 Agent 的长程交付。",
+          footerSlogan: "多 Agent 长程运行系统，长程自治，持续交付。",
+          contactTitle: "联系我们",
+          contactSub: "扫码加入飞书交流群，或在 X 上直接与项目发起人交流。",
+          contactLarkTitle: "飞书交流群",
+          contactLarkDesc: "LoopX 开发群 2 · 扫码加入，永久有效",
+          contactXName: "黄瑞腾",
+          contactXBio: "LoopX 项目发起人。欢迎在 X 上关注最新进展、私信反馈或交流多 Agent 长程实践。",
+          contactXCta: "前往 X 主页"
+        },
+        en: {
+          docTitle: "LoopX: The Long-Running Multi-Agent System",
+          docDesc: "The long-running multi-agent system. Connect your local Codex, Claude Code, and DeepSeek Harness agents with durable goals, human gates, and verifiable evidence.",
+          navBlog: "Blog",
+          benchSectionLabel: "Supplementary long-horizon benchmarks",
+          navEvidence: "Evidence & Cases",
+          navVoices: "Voices",
+          navContact: "Contact",
+          mobileBackHome: "← Back to Home",
+          heroLine1: "The long-running multi-agent system",
+          heroIntroPre: "Connects directly to your local",
+          heroIntroAgent: "Agents",
+          heroIntroRest: ". LoopX preserves goals, human gates, and verifiable evidence locally across sessions — waking you only when your decision matters.",
+          ctaMac: "Download for macOS",
+          wbTabGoal: "Multi-Agent Loop",
+          wbTabSteward: "Steward",
+          wbTabTasks: "Tasks & Checks",
+          wbZoom: "Enlarge",
+          archTitle: "Built for agent work that spans days",
+          archSub: "Stop hand-rolling fragile cron scripts and ad-hoc JSON state. Your harness runs each turn; LoopX governs the whole job.",
+          v1Nav1: "Billing ledger API",
+          v1Nav2: "Vector search bench",
+          v1Nav3: "Weekly dep audit",
+          v1Header: "Goal · Cross-runtime relay",
+          v1Step1: "Mapped legacy export columns & patch",
+          v1Step2: "Fresh review caught replay idempotency gap",
+          v1Step3: "Added regression test & wrote back proof",
+          bento1Lead: "Harness-neutral local state.",
+          bento1Body: "Goals, hard leases, and decisions persist in local SQLite so Codex, Claude Code, and DeepSeek resume seamlessly across restarts.",
+          v2Gate: "0-token idle · 3.0% delta resume",
+          v2Branch1: "No change · Stay silent",
+          v2Branch2: "New event · Delta wake",
+          bento2Lead: "Guarded heartbeat.",
+          bento2Body: "Checks quota and open gates before waking any model, sleeping at zero cost when idle and cutting same-cycle resume reads to 3.0%.",
+          v3Badge: "Needs you",
+          v3Title: "Approve Sat 02:00 UTC ledger cut-over",
+          v3Meta: "Isolated worktree ready · Safe lanes still running",
+          bento3Lead: "Explicit human gates.",
+          bento3Body: "Public releases, credential rotations, and protected writes pause cleanly for your approval via Workbench or Lark without noisy log spam.",
+          v4Check1: "All 14 regional exports reconcile to the cent",
+          v4Check2: "Idempotent replay check passed (zero duplicates)",
+          v4Check3: "Independent review & regression suite passed",
+          v4Ready: "Evidence verified",
+          v4Approve: "Approve",
+          bento4Lead: "VerifyTree evidence.",
+          bento4Body: "Binds user goals to executable acceptance checks instead of optimistic prose — lifting 46-task LHTB reward +17.3% over plain Codex.",
+          metricLhtb: "Higher mean reward on 46 LHTB tasks (9 domains)",
+          metricDelta: "Initial-read payload on delta resume",
+          metricHours: "Auditable multi-day engineering runs",
+          metricShowcaseLink: "Explore Full Evidence & Cases",
+          sc1Pill: "+32.6% throughput",
+          sc1Lead: "vLLM inference optimization.",
+          sc1Body: "An independent engineer used LoopX for continuous profiling & verification, landing +32.59% 1M-context throughput upstream.",
+          sc2Pill: "200+ hr trajectory",
+          sc2Lead: "Multi-week open-source PR loop.",
+          sc2Body: "Connected issue triage, focused PR delivery, and reusable repair memory across 200+ hours — inspect both trajectory graphs.",
+          sc3Pill: "7 PRs · 4d run",
+          sc3Lead: "Unattended engine refactoring.",
+          sc3Body: "Independent users ran multi-day loops aligned to explicit human gates, merging 7 consecutive refactoring PRs.",
+          voicesTitle: "What builders are saying",
+          voicesSub: "Public posts from X, quoted verbatim as written. Click any card to view the original post.",
+          closingTitle: "What would you hand off first?",
+          closingSub: "Free and open source. Download LoopX for macOS to supervise long-running local agent work in one calm surface.",
+          footerSlogan: "Long-running multi-agent system. Autonomous loops, continuous delivery.",
+          contactTitle: "Contact Us",
+          contactSub: "Join the Lark community group or connect with LoopX's creator on X.",
+          contactLarkTitle: "Lark / Feishu Group",
+          contactLarkDesc: "LoopX Dev Group 2 · Scan in Lark",
+          contactXName: "Ruiteng Huang",
+          contactXBio: "Creator of LoopX. Follow for architecture updates or reach out via DM on X to share multi-agent workflows.",
+          contactXCta: "Open on X"
+        }
+      };
+
+      const WB_VIEWS = {
+        goal: {
+          src: "./assets/workbench-goal.png",
+          w: 1440,
+          h: 900,
+          altZh: "LoopX Workbench 最新三栏界面：左侧 loop / 对话 / 管家模式与父子 Agent 层级树，中间主会话实时跟进，右侧只读核验子 Agent 执行详情",
+          altEn: "Latest LoopX Workbench 3-pane UI showing loop / Chat / Steward modes, hierarchical sub-agents, main loop session, and read-only verification inspector"
+        },
+        steward: {
+          src: "./assets/workbench-steward.png",
+          w: 1280,
+          h: 900,
+          altZh: "LoopX 管家最新界面：展示「今天要推进什么？」快捷入口与右侧目标实验指标及时间轴对比",
+          altEn: "Latest LoopX Steward interface showing cross-goal quick prompts alongside live goal experiment timeline and candidate comparisons"
+        },
+        tasks: {
+          src: "./assets/workbench-tasks.png",
+          w: 1280,
+          h: 960,
+          altZh: "LoopX 任务与依赖校验视图：展示待办与进行中任务、负责人归属、前置依赖链以及完成、阻断、延后状态操作",
+          altEn: "Latest LoopX Tasks & Checks view showing active todos, reviewer ownership, prerequisite dependencies, and block/defer/complete controls"
+        }
+      };
+
+      const X_LOGO_SVG = '<svg class="voice__x" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg>';
+
+      let lang = "zh";
+      let activeWb = "goal";
+      let isEvidenceView = false;
+      let currentView = "home";
+
+      // Preload remaining Workbench captures so tab switching is instant
+      ["steward", "tasks"].forEach((k) => {
+        const pre = new Image();
+        pre.src = WB_VIEWS[k].src;
+      });
+
+      // Live silent refresh of GitHub star count (fallback is verified 6.9k)
+      fetch("https://img.shields.io/github/stars/loopx-project/loopx.json")
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (d && d.value) {
+            const el = document.getElementById("gh-stars-count");
+            if (el) el.textContent = d.value;
+          }
+        })
+        .catch(() => {});
+
+      function t(key) {
+        return (I18N[lang] && I18N[lang][key]) || I18N.zh[key] || key;
+      }
+
+      // Full-screen Lightbox Dialog
+      const zoomDialog = document.getElementById("zoom-dialog");
+      const zoomDialogImg = document.getElementById("zoom-dialog-img");
+
+      function openZoomWith(src, alt) {
+        if (src) zoomDialogImg.src = src;
+        zoomDialogImg.alt = alt || "";
+        if (typeof zoomDialog.showModal === "function") {
+          zoomDialog.showModal();
+        }
+      }
+
+      // Render quiet.md-style X praise masonry wall from window.LOOPX_VOICES
+      function renderVoicesWall() {
+        const wall = document.getElementById("voices-wall");
+        if (!wall) return;
+        wall.innerHTML = "";
+
+        const raw = window.LOOPX_VOICES;
+        const list = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.items) ? raw.items : []);
+
+        for (const v of list) {
+          if (!v || v.isSlot || !v.url) continue;
+
+          const cleanHandle = String(v.handle || "").replace(/^@/, "");
+          const card = document.createElement("a");
+          card.className = "voice squircle";
+          card.id = "voice-" + cleanHandle.replace(/[^a-zA-Z0-9_-]/g, "");
+          card.href = v.url;
+          card.target = "_blank";
+          card.rel = "noopener";
+          if (v.lang) {
+            card.lang = v.lang === "zh" ? "zh-CN" : v.lang;
+          }
+
+          const top = document.createElement("div");
+          top.className = "voice__top";
+
+          if (v.avatar) {
+            const img = document.createElement("img");
+            img.className = "voice__avatar";
+            img.src = v.avatar;
+            img.alt = "";
+            img.width = 38;
+            img.height = 38;
+            img.decoding = "async";
+            top.append(img);
+          }
+
+          const who = document.createElement("span");
+          who.className = "voice__who";
+
+          const nameEl = document.createElement("b");
+          nameEl.className = "voice__name";
+          nameEl.textContent = v.name || cleanHandle;
+
+          const handleEl = document.createElement("small");
+          handleEl.className = "voice__handle";
+          handleEl.textContent = "@" + cleanHandle;
+
+          who.append(nameEl, handleEl);
+          top.append(who);
+          top.insertAdjacentHTML("beforeend", X_LOGO_SVG);
+
+          const body = document.createElement("p");
+          body.className = "voice__text";
+          body.textContent = v.text || v.textZh || "";
+
+          card.append(top, body);
+          wall.append(card);
+        }
+      }
+
+      function setWorkbenchView(key) {
+        const view = WB_VIEWS[key];
+        if (!view) return;
+        activeWb = key;
+
+        const viewport = document.getElementById("wb-stage-click");
+        const img = document.getElementById("wb-stage-img");
+        const nextAlt = lang === "zh" ? view.altZh : view.altEn;
+
+        if (viewport) viewport.setAttribute("data-view", key);
+
+        if (img.getAttribute("src") !== view.src) {
+          img.classList.add("is-switching");
+          setTimeout(() => {
+            img.src = view.src;
+            img.width = view.w;
+            img.height = view.h;
+            img.alt = nextAlt;
+            img.classList.remove("is-switching");
+          }, 80);
+        } else {
+          img.alt = nextAlt;
+        }
+
+        document.querySelectorAll("[data-wb-tab]").forEach((btn) => {
+          btn.setAttribute("aria-selected", String(btn.getAttribute("data-wb-tab") === key));
+        });
+      }
+
+      const ARROW_CHIP_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8h9M8.5 4l4 4-4 4"/></svg>';
+
+      // Homepage 1×2 benchmark preview (SWE-Marathon · DeepSWE) from window.LOOPX_EVIDENCE[lang].extraBenchmarks
+      function renderBenchmarkStrip() {
+        const strip = document.getElementById("proof-benchmarks-strip");
+        if (!strip) return;
+        strip.innerHTML = "";
+        const root = window.LOOPX_EVIDENCE;
+        const d = root && (root[lang] || root.zh);
+        const extra = d && d.extraBenchmarks;
+        if (!extra) { strip.hidden = true; return; }
+        strip.hidden = false;
+        const items = [
+          { key: "sweMarathon", cardId: "proof-swe-marathon", fallbackTarget: "evidence-swe-marathon" },
+          { key: "deepSwe", cardId: "proof-deepswe", fallbackTarget: "evidence-deepswe" }
+        ];
+        items.forEach((it) => {
+          const b = extra[it.key];
+          if (!b) return;
+          const a = document.createElement("a");
+          a.className = "proof-metric proof-bench";
+          a.id = it.cardId;
+          a.href = "#" + (b.id || it.fallbackTarget);
+
+          const top = document.createElement("div");
+          top.className = "proof-metric__top";
+          const nameWrap = document.createElement("span");
+          nameWrap.className = "proof-bench__head";
+          const name = document.createElement("strong");
+          name.className = "proof-bench__name";
+          name.textContent = b.tag || b.title || "";
+          nameWrap.append(name);
+          if (b.metricBadge) {
+            const pill = document.createElement("span");
+            pill.className = "proof-bench__pill";
+            pill.textContent = b.metricBadge;
+            nameWrap.append(pill);
+          }
+          const chip = document.createElement("span");
+          chip.className = "proof-metric__chip";
+          chip.setAttribute("aria-hidden", "true");
+          chip.insertAdjacentHTML("beforeend", ARROW_CHIP_SVG);
+          top.append(nameWrap, chip);
+
+          const label = document.createElement("span");
+          label.className = "proof-metric__label";
+          label.textContent = b.homeSummary || b.detailSummary || "";
+
+          a.append(top, label);
+          strip.append(a);
+        });
+      }
+
+      function mountBlog() {
+        if (!window.LoopXBlogView) return;
+        window.LoopXBlogView.render(document.getElementById("blog-mount"), lang, { mode: "spa" });
+      }
+
+      function mountEvidence() {
+        if (!window.LoopXEvidenceView) return;
+        window.LoopXEvidenceView.render(document.getElementById("evidence-mount"), lang, {
+          mode: "spa",
+          onOpenZoom: openZoomWith
+        });
+        window.LoopXEvidenceView.renderSubnav(
+          document.getElementById("ev-subnav-pills"),
+          document.getElementById("ev-subnav-back"),
+          lang
+        );
+      }
+
+      // Deterministic instant scroll helpers (keeping scroll-behavior: auto across paint frame)
+      function instantScrollToTop() {
+        const root = document.documentElement;
+        root.style.scrollBehavior = "auto";
+        window.scrollTo(0, 0);
+        root.scrollTop = 0;
+        document.body.scrollTop = 0;
+        requestAnimationFrame(() => {
+          window.scrollTo(0, 0);
+          requestAnimationFrame(() => {
+            root.style.scrollBehavior = "";
+          });
+        });
+      }
+
+      function instantScrollToEl(target) {
+        if (!target) return;
+        const root = document.documentElement;
+        root.style.scrollBehavior = "auto";
+        target.scrollIntoView({ block: "start" });
+        requestAnimationFrame(() => {
+          target.scrollIntoView({ block: "start" });
+          requestAnimationFrame(() => {
+            root.style.scrollBehavior = "";
+          });
+        });
+      }
+
+      // Hash Router: #evidence* -> Evidence view, #blog* -> Blog view, otherwise -> Homepage
+      function isEvidenceHash(h) {
+        return /^#(evidence(-[a-z0-9_-]+)?|ev-[a-z0-9_-]+)$/i.test(h || "");
+      }
+
+      function isBlogHash(h) {
+        return /^#blog(-[a-z0-9_-]+)?$/i.test(h || "");
+      }
+
+      function viewForHash(h) {
+        if (isEvidenceHash(h)) return "evidence";
+        if (isBlogHash(h)) return "blog";
+        return "home";
+      }
+
+      function syncRouteFromHash(isInitial) {
+        const h = window.location.hash || "";
+        const view = viewForHash(h);
+        const wantEvidence = view === "evidence";
+        const homeView = document.getElementById("home-view");
+        const evidenceView = document.getElementById("evidence-view");
+        const blogView = document.getElementById("blog-view");
+        const siteHeader = document.getElementById("site-header");
+        const siteNav = document.getElementById("site-nav");
+        const evSubnav = document.getElementById("evidence-subnav");
+        const blogSubnav = document.getElementById("blog-subnav");
+        const mobBackHome = document.getElementById("mobile-link-home");
+
+        const switchedMode = view !== currentView;
+        currentView = view;
+        isEvidenceView = wantEvidence;
+
+        homeView.hidden = view !== "home";
+        evidenceView.hidden = view !== "evidence";
+        blogView.hidden = view !== "blog";
+        siteNav.hidden = view !== "home";
+        evSubnav.hidden = view !== "evidence";
+        blogSubnav.hidden = view !== "blog";
+        if (mobBackHome) mobBackHome.hidden = view === "home";
+        siteHeader.classList.toggle("site-header--sticky", view !== "home");
+        document.querySelectorAll("#nav-link-blog, #mobile-link-blog").forEach((a) => {
+          if (view === "blog") a.setAttribute("aria-current", "page");
+          else a.removeAttribute("aria-current");
+        });
+
+        if (view === "blog") {
+          const target = h.length > 5 ? document.getElementById(h.slice(1)) : null;
+          if (target && h !== "#blog") instantScrollToEl(target);
+          else instantScrollToTop();
+          return;
+        }
+
+        if (wantEvidence) {
+          let activeSection = "evidence-lhtb";
+          if (h === "#evidence-context" || h.startsWith("#ev-ctx")) activeSection = "evidence-context";
+          else if (h === "#evidence-showcases" || h.startsWith("#ev-sc") || h.startsWith("#ev-traj") || h.startsWith("#ev-case")) activeSection = "evidence-showcases";
+
+          if (window.LoopXEvidenceView) {
+            window.LoopXEvidenceView.setActivePill(activeSection);
+          }
+
+          if (h === "#evidence" || h === "#evidence-hero") {
+            instantScrollToTop();
+          } else {
+            const target = document.getElementById(h.slice(1));
+            if (target) {
+              if (switchedMode || isInitial) instantScrollToEl(target);
+              else target.scrollIntoView({ behavior: "smooth", block: "start" });
+            } else {
+              instantScrollToTop();
+            }
+          }
+        } else {
+          if (h === "#top" || (!h && switchedMode)) {
+            instantScrollToTop();
+          } else if (h.length > 1) {
+            const target = document.getElementById(h.slice(1));
+            if (target) {
+              if (switchedMode || isInitial) instantScrollToEl(target);
+              else target.scrollIntoView({ behavior: "smooth", block: "start" });
+            }
+          }
+        }
+      }
+
+      function applyLanguage(nextLang) {
+        lang = nextLang === "en" ? "en" : "zh";
+        document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+        document.title = t("docTitle");
+        const metaDesc = document.querySelector('meta[name="description"]');
+        if (metaDesc) metaDesc.setAttribute("content", t("docDesc"));
+
+        document.querySelectorAll("[data-i18n]").forEach((el) => {
+          const key = el.getAttribute("data-i18n");
+          if (I18N[lang][key]) el.textContent = I18N[lang][key];
+        });
+
+        document.querySelectorAll(".lang-pill__btn").forEach((btn) => {
+          btn.setAttribute("aria-pressed", String(btn.getAttribute("data-lang") === lang));
+        });
+
+        setWorkbenchView(activeWb);
+        renderBenchmarkStrip();
+        mountEvidence();
+        mountBlog();
+        if (isEvidenceView && window.LoopXEvidenceView) {
+          const h = window.location.hash || "";
+          let activeSection = "evidence-lhtb";
+          if (h === "#evidence-context") activeSection = "evidence-context";
+          else if (h === "#evidence-showcases") activeSection = "evidence-showcases";
+          window.LoopXEvidenceView.setActivePill(activeSection);
+        }
+      }
+
+      // Bind language toggle
+      document.querySelectorAll(".lang-pill__btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const chosen = btn.getAttribute("data-lang");
+          applyLanguage(chosen);
+          try { localStorage.setItem("loopx-lang", chosen); } catch (_) {}
+        });
+      });
+
+      // Bind Workbench view tabs & Lightbox
+      document.querySelectorAll("[data-wb-tab]").forEach((btn) => {
+        btn.addEventListener("click", () => setWorkbenchView(btn.getAttribute("data-wb-tab")));
+      });
+
+      function openWorkbenchZoom() {
+        const view = WB_VIEWS[activeWb];
+        openZoomWith(view.src, lang === "zh" ? view.altZh : view.altEn);
+      }
+      document.getElementById("wb-stage-click").addEventListener("click", openWorkbenchZoom);
+      document.getElementById("wb-zoom-trigger").addEventListener("click", openWorkbenchZoom);
+      document.getElementById("close-zoom-dialog").addEventListener("click", () => zoomDialog.close());
+      zoomDialog.addEventListener("click", (e) => {
+        if (e.target === zoomDialog || e.target.id === "zoom-dialog-img") {
+          zoomDialog.close();
+        }
+      });
+
+      // Contact Modal
+      const contactModal = document.getElementById("contact-modal");
+      function openContact() {
+        contactModal.hidden = false;
+        document.body.classList.add("modal-open");
+        document.getElementById("close-contact-modal").focus();
+      }
+      function closeContact() {
+        contactModal.hidden = true;
+        document.body.classList.remove("modal-open");
+      }
+
+      document.querySelectorAll("[data-open-contact]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const mobDrawer = document.getElementById("mobile-drawer");
+          const mobBtn = document.getElementById("mobile-menu-btn");
+          if (mobDrawer && !mobDrawer.hidden) {
+            mobDrawer.hidden = true;
+            if (mobBtn) mobBtn.setAttribute("aria-expanded", "false");
+          }
+          openContact();
+        });
+      });
+      document.getElementById("close-contact-modal").addEventListener("click", closeContact);
+      contactModal.addEventListener("click", (e) => {
+        if (e.target === contactModal) closeContact();
+      });
+
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && !contactModal.hidden) {
+          closeContact();
+        }
+      });
+
+      // Mobile drawer
+      const mobBtn = document.getElementById("mobile-menu-btn");
+      const mobDrawer = document.getElementById("mobile-drawer");
+      mobBtn.addEventListener("click", () => {
+        const isOpen = mobBtn.getAttribute("aria-expanded") === "true";
+        mobBtn.setAttribute("aria-expanded", String(!isOpen));
+        mobDrawer.hidden = isOpen;
+      });
+      mobDrawer.querySelectorAll("a").forEach((a) => {
+        a.addEventListener("click", () => {
+          mobDrawer.hidden = true;
+          mobBtn.setAttribute("aria-expanded", "false");
+        });
+      });
+
+      // Scroll-spy for Evidence subnav pills while viewing #evidence-view
+      window.addEventListener("scroll", () => {
+        if (!isEvidenceView || !window.LoopXEvidenceView) return;
+        const ids = ["evidence-showcases", "evidence-context", "evidence-lhtb"];
+        for (const id of ids) {
+          const sec = document.getElementById(id);
+          if (sec && sec.getBoundingClientRect().top <= 160) {
+            window.LoopXEvidenceView.setActivePill(id);
+            return;
+          }
+        }
+        window.LoopXEvidenceView.setActivePill("evidence-lhtb");
+      }, { passive: true });
+
+      // Intercept view-switching hash clicks (#evidence*, #blog*, #top)
+      document.addEventListener("click", (e) => {
+        if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+        const link = e.target.closest('a[href^="#"]');
+        if (!link) return;
+        const href = link.getAttribute("href");
+        if (!href || href === "#") return;
+        const targetView = viewForHash(href);
+        if (currentView === "home" && href === "#top") {
+          e.preventDefault();
+          if (window.location.hash !== "#top") {
+            history.pushState(null, "", "#top");
+          }
+          window.scrollTo({ top: 0, behavior: "smooth" });
+          return;
+        }
+        if (targetView !== currentView || href === "#evidence" || href === "#blog" || href === "#top") {
+          e.preventDefault();
+          if (window.location.hash !== href) {
+            history.pushState(null, "", href);
+          }
+          syncRouteFromHash(false);
+        }
+      });
+
+      window.addEventListener("hashchange", () => syncRouteFromHash(false));
+      window.addEventListener("popstate", () => syncRouteFromHash(false));
+
+      // Initial render (default to Simplified Chinese per product spec, allow ?lang=en override)
+      renderVoicesWall();
+      const urlLang = new URLSearchParams(window.location.search).get("lang");
+      applyLanguage(urlLang === "en" ? "en" : "zh");
+      syncRouteFromHash(true);
+    })();
+  </script>
+</body>
+</html>

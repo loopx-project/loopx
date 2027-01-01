@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>LoopX 博客：长程 Agent 的设计、事故复盘与实践</title>
+  <meta name="description" content="LoopX 工程博客：状态事务内核、上下文差分交付、OAR 多路复用运行时、事故复盘与长程自举实践的双语长文。">
+  <link rel="icon" type="image/svg+xml" href="./assets/loopx-logo.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="preload" as="image" href="./assets/atmosphere-ribbon.jpg">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body id="top">
+  <!-- 1. Sticky Top Studio Header for Standalone Blog Page -->
+  <header class="site-header site-header--sticky" id="site-header">
+    <div class="wrap">
+      <div class="site-header__bar">
+        <a class="brand" id="brand-home" href="./index.html" aria-label="返回 LoopX 首页">
+          <span class="brand__icon" aria-hidden="true">
+            <img src="./assets/loopx-logo.svg" width="30" height="30" alt="">
+          </span>
+          <span>LoopX</span>
+        </a>
+
+        <nav class="ev-subnav" id="blog-subnav" aria-label="博客导航">
+          <a class="ev-subnav__back" id="blog-subnav-back" href="./index.html" data-i18n="mobileBackHome">← 返回首页</a>
+          <div class="ev-subnav__pills ev-subnav__pills--keep" id="blog-subnav-pills">
+            <a class="ev-subnav__pill" id="blog-nav-pill-blog" href="./blog.html" data-active="true" aria-current="page"><span data-i18n="navBlog">博客</span></a>
+            <a class="ev-subnav__pill" id="blog-nav-pill-evidence" href="./evidence.html"><span data-i18n="navEvidence">实证与案例</span></a>
+          </div>
+        </nav>
+
+        <div class="header-actions">
+          <div class="lang-pill" id="lang-switch" role="group" aria-label="切换语言 / Switch language">
+            <button type="button" class="lang-pill__btn" id="lang-zh" data-lang="zh" aria-pressed="true">简体中文</button>
+            <button type="button" class="lang-pill__btn" id="lang-en" data-lang="en" aria-pressed="false">English</button>
+          </div>
+
+          <a class="gh-pill" id="nav-github" href="https://github.com/loopx-project/loopx" target="_blank" rel="noopener" aria-label="LoopX on GitHub">
+            <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+            <span>GitHub</span>
+            <span class="gh-stars" id="gh-stars-badge">
+              <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 .9l2.2 4.6 5 .7-3.6 3.5.9 5L8 12.3l-4.5 2.4.9-5L.8 6.2l5-.7z"/></svg>
+              <b id="gh-stars-count">6.9k</b>
+            </span>
+          </a>
+
+          <button type="button" class="mobile-menu-btn" id="mobile-menu-btn" aria-expanded="false" aria-controls="mobile-drawer" aria-label="展开导航菜单">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <nav class="mobile-drawer" id="mobile-drawer" hidden aria-label="移动端导航">
+        <ul>
+          <li><a id="mobile-link-home" href="./index.html" data-i18n="mobileBackHome">← 返回首页</a></li>
+          <li><a id="mobile-link-evidence" href="./evidence.html" data-i18n="navEvidence">实证与案例</a></li>
+          <li><a id="mobile-link-blog" href="./blog.html" aria-current="page" data-i18n="navBlog">博客</a></li>
+          <li><button type="button" class="mobile-drawer__btn" id="mobile-link-contact" data-open-contact data-i18n="navContact">联系我们</button></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <div id="blog-view">
+      <div class="wrap" id="blog-mount"></div>
+    </div>
+  </main>
+
+  <footer class="site-footer" id="site-footer">
+    <div class="footer-glow" aria-hidden="true">
+      <img src="./assets/atmosphere-ribbon.jpg" alt="" width="2000" height="1334">
+    </div>
+
+    <div class="wrap">
+      <div class="footer-pill-bar" id="footer-links">
+        <div class="footer-brand-group">
+          <a class="footer-brand" id="footer-brand" href="./index.html" aria-label="返回 LoopX 首页">
+            <img class="footer-brand__logo" src="./assets/loopx-logo.svg" width="20" height="20" alt="">
+            <span>LoopX</span>
+          </a>
+          <span class="footer-divider" aria-hidden="true"></span>
+          <span class="footer-slogan" id="footer-slogan" data-i18n="footerSlogan">多 Agent 长程运行系统，长程自治，持续交付。</span>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Contact Us Modal -->
+  <div class="modal-overlay" id="contact-modal" hidden role="dialog" aria-modal="true" aria-labelledby="contact-modal-title">
+    <div class="modal-card squircle">
+      <div class="modal-card__head">
+        <div>
+          <h2 class="modal-card__title" id="contact-modal-title" data-i18n="contactTitle">联系我们</h2>
+          <p class="modal-card__sub" data-i18n="contactSub">扫码加入飞书交流群，或在 X 上直接与项目发起人交流。</p>
+        </div>
+        <button type="button" class="modal-close-btn" id="close-contact-modal" aria-label="关闭联系我们弹窗">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <div class="contact-grid">
+        <div class="contact-lark-card squircle" id="contact-lark-card">
+          <img class="contact-qr" id="contact-lark-qr" src="./assets/loopx-lark-group.png" width="1246" height="1263" alt="LoopX 开发群 2 飞书交流群二维码">
+          <strong class="contact-card__title" data-i18n="contactLarkTitle">飞书交流群</strong>
+          <span class="contact-card__meta" data-i18n="contactLarkDesc">LoopX 开发群 2 · 扫码加入，永久有效</span>
+        </div>
+
+        <a class="contact-x-card squircle" id="contact-huangruiteng-x" href="https://x.com/huangruiteng" target="_blank" rel="noopener">
+          <div>
+            <div class="contact-x-top">
+              <img class="contact-x-avatar" src="./assets/avatars/huangruiteng.jpg" width="46" height="46" alt="黄瑞腾">
+              <span class="contact-x-who">
+                <b data-i18n="contactXName">黄瑞腾</b>
+                <small>@huangruiteng</small>
+              </span>
+              <svg class="contact-x-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg>
+            </div>
+            <p class="contact-x-bio" style="margin-top: 14px;" data-i18n="contactXBio">LoopX 项目发起人。欢迎在 X 上关注最新进展、私信反馈或交流多 Agent 长程实践。</p>
+          </div>
+          <span class="contact-x-cta">
+            <span data-i18n="contactXCta">前往 X 主页</span>
+            <span aria-hidden="true">→</span>
+          </span>
+        </a>
+      </div>
+    </div>
+  </div>
+
+  <script src="./blog-data.js"></script>
+  <script src="./blog-view.js"></script>
+  <script>
+    (function () {
+      "use strict";
+
+      const I18N = {
+        zh: {
+          docTitle: "LoopX 博客：长程 Agent 的设计、事故复盘与实践",
+          navContact: "联系我们",
+          navBlog: "博客",
+          navEvidence: "实证与案例",
+          mobileBackHome: "← 返回首页",
+          footerSlogan: "多 Agent 长程运行系统，长程自治，持续交付。",
+          contactTitle: "联系我们",
+          contactSub: "扫码加入飞书交流群，或在 X 上直接与项目发起人交流。",
+          contactLarkTitle: "飞书交流群",
+          contactLarkDesc: "LoopX 开发群 2 · 扫码加入，永久有效",
+          contactXName: "黄瑞腾",
+          contactXBio: "LoopX 项目发起人。欢迎在 X 上关注最新进展、私信反馈或交流多 Agent 长程实践。",
+          contactXCta: "前往 X 主页"
+        },
+        en: {
+          docTitle: "LoopX Blog: Designing, Debugging & Operating Long-Horizon Agents",
+          navContact: "Contact",
+          navBlog: "Blog",
+          navEvidence: "Evidence & Cases",
+          mobileBackHome: "← Back to Home",
+          footerSlogan: "Long-running multi-agent system. Autonomous loops, continuous delivery.",
+          contactTitle: "Contact Us",
+          contactSub: "Join the Lark community group or connect with LoopX's creator on X.",
+          contactLarkTitle: "Lark / Feishu Group",
+          contactLarkDesc: "LoopX Dev Group 2 · Scan in Lark",
+          contactXName: "Ruiteng Huang",
+          contactXBio: "Creator of LoopX. Follow for architecture updates or reach out via DM on X to share multi-agent workflows.",
+          contactXCta: "Open on X"
+        }
+      };
+
+      let lang = "zh";
+
+      fetch("https://img.shields.io/github/stars/loopx-project/loopx.json")
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (d && d.value) {
+            const el = document.getElementById("gh-stars-count");
+            if (el) el.textContent = d.value;
+          }
+        })
+        .catch(() => {});
+
+      function applyLanguage(nextLang) {
+        lang = nextLang === "en" ? "en" : "zh";
+        document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+        document.title = I18N[lang].docTitle;
+
+        document.querySelectorAll("[data-i18n]").forEach((el) => {
+          const k = el.getAttribute("data-i18n");
+          if (I18N[lang][k]) el.textContent = I18N[lang][k];
+        });
+
+        document.querySelectorAll(".lang-pill__btn").forEach((btn) => {
+          btn.setAttribute("aria-pressed", String(btn.getAttribute("data-lang") === lang));
+        });
+
+        if (window.LoopXBlogView) {
+          window.LoopXBlogView.render(document.getElementById("blog-mount"), lang, { mode: "standalone" });
+        }
+      }
+
+      document.querySelectorAll(".lang-pill__btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const chosen = btn.getAttribute("data-lang");
+          applyLanguage(chosen);
+          try { localStorage.setItem("loopx-lang", chosen); } catch (_) {}
+        });
+      });
+
+      const contactModal = document.getElementById("contact-modal");
+      function openContact() {
+        contactModal.hidden = false;
+        document.body.classList.add("modal-open");
+        document.getElementById("close-contact-modal").focus();
+      }
+      function closeContact() {
+        contactModal.hidden = true;
+        document.body.classList.remove("modal-open");
+      }
+
+      document.querySelectorAll("[data-open-contact]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const mobDrawer = document.getElementById("mobile-drawer");
+          const mobBtn = document.getElementById("mobile-menu-btn");
+          if (mobDrawer && !mobDrawer.hidden) {
+            mobDrawer.hidden = true;
+            if (mobBtn) mobBtn.setAttribute("aria-expanded", "false");
+          }
+          openContact();
+        });
+      });
+      document.getElementById("close-contact-modal").addEventListener("click", closeContact);
+      contactModal.addEventListener("click", (e) => {
+        if (e.target === contactModal) closeContact();
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && !contactModal.hidden) closeContact();
+      });
+
+      const mobBtn = document.getElementById("mobile-menu-btn");
+      const mobDrawer = document.getElementById("mobile-drawer");
+      mobBtn.addEventListener("click", () => {
+        const isOpen = mobBtn.getAttribute("aria-expanded") === "true";
+        mobBtn.setAttribute("aria-expanded", String(!isOpen));
+        mobDrawer.hidden = isOpen;
+      });
+      mobDrawer.querySelectorAll("a").forEach((a) => {
+        a.addEventListener("click", () => {
+          mobDrawer.hidden = true;
+          mobBtn.setAttribute("aria-expanded", "false");
+        });
+      });
+
+      const urlLang = new URLSearchParams(window.location.search).get("lang");
+      let saved = null;
+      try { saved = localStorage.getItem("loopx-lang"); } catch (_) {}
+      applyLanguage(urlLang === "en" ? "en" : (urlLang === "zh" ? "zh" : (saved === "en" ? "en" : "zh")));
+    })();
+  </script>
+</body>
+</html>
