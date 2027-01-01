@@ -154,16 +154,15 @@ class _Listener:
         # exited worker only before transferring a new connection. A lost
         # acknowledgement after transfer must never trigger a second dispatch.
         self.lock.wait_for(lambda: not self.restarting)
-        if self.active in self.draining:
-            raise ConnectionError("Chat rollback has no active worker")
-        if self.active.process.poll() is not None:
+        if self.active in self.draining or self.active.process.poll() is not None:
             self._replace_active()
         return self.active
 
-    def _replace_active(self, *, rollback: bool = False) -> None:
+    def _replace_active(self) -> None:
         # Only fresh admissions need the replacement. Keep the ordered control
         # channels of surviving owners available while the new worker starts.
         old = self.active
+        rollback = old in self.draining
         if not rollback:
             old.close()
         op = b"A" if rollback else (b"F" if self.draining else b"I")
@@ -220,8 +219,11 @@ class _Listener:
             owned = self._census(worker, state)
             if owned or state["busy"]:
                 return owned
-        del self.draining[worker]
-        worker.close()
+        # Keep retirement visible until a replacement acknowledges startup,
+        # even if the last Session finishes while the lock is released.
+        if worker is not self.active:
+            del self.draining[worker]
+            worker.close()
         return set()
 
     def advance(self) -> None:
@@ -259,10 +261,10 @@ class _Listener:
                     write_json_atomic(self.pin, identity, mode=0o600, fsync_directory=True)
                     candidate.command(b"A")
                 except (OSError, EOFError, ValueError):
-                    # Retired claims are irreversible. Recover the last known
-                    # release as a fresh worker, preserving old live controls.
-                    self._replace_active(rollback=True)
+                    # A restart must not select the rejected release even
+                    # if starting the fallback also fails.
                     write_json_atomic(self.pin, old.identity, mode=0o600, fsync_directory=True)
+                    self._replace_active()
                     raise
                 self.active = candidate
         finally:

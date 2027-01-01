@@ -284,6 +284,35 @@ def test_check_cannot_activate_even_on_an_older_listener(monkeypatch):
         assert roll.result() == {"pid": 40, "identity": identity}
 
 
+def test_failed_rollback_keeps_last_good_pin_and_retired_claims(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    old, candidate, failed, fresh = (Mock() for _ in range(4))
+    old.identity = {"release_id": "first"}
+    old.process.poll.return_value = fresh.process.poll.return_value = None
+    old.command.return_value = {"background_stopped": True, "owned": [], "wake": [], "busy": False}
+    candidate.command.side_effect = EOFError
+    failed.command.side_effect = ConnectionError
+    launch = Mock(side_effect=[old, candidate, failed, fresh])
+    monkeypatch.setattr(chat_rollout, "_Generation", launch)
+    pin = tmp_path / "active.json"
+    listener = chat_rollout._Listener(tmp_path, [], pin, old.identity)
+    with pytest.raises(ConnectionError):
+        listener.switch({"release_id": "second"})
+    assert json.loads(pin.read_text()) == old.identity
+    candidate.close.assert_called_once()
+    failed.close.assert_called_once()
+
+    # The retired process is still alive but has released its last Session.
+    # A census must not promote it back to accepting new connections.
+    listener.advance()
+    assert listener.active is fresh
+    assert launch.call_args.args[1] == old.identity
+    fresh.command.assert_called_once_with(b"A")
+    listener.advance()
+    old.close.assert_called_once()
+
+
 @pytest.mark.parametrize("draining", [False, True])
 def test_connection_reaches_a_live_worker_before_the_next_tick(tmp_path, monkeypatch, draining):
     from threading import Event
