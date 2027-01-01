@@ -9,7 +9,8 @@ import sys
 import pytest
 
 from tests.test_core_distribution import (
-    _assert_committed, _environment, _exercise_confirmed_recovery, _run,
+    GOAL, HOST_SOURCE, _assert_committed, _environment, _exercise_confirmed_recovery,
+    _resume_without_adapter, _run, _spends,
 )
 from tests.test_core_distribution import task as task
 
@@ -97,6 +98,37 @@ for module in ("loopx.capabilities.agent_turn_recall.core",
     replay = json.loads(_run(core_python, [*arguments, "--resume-turn-key", turn_key], workspace).stdout)
     assert replay["replayed"] and not any(replay["effects"].values())
     assert _assert_committed(core_python, workspace, runtime, replay) == turn_key
+
+
+def test_standard_replays_failed_core_validation_after_artifact_replacement(
+    core_python, standard_wheelhouse, task, tmp_path,
+):
+    workspace, runtime, registry, arguments = task
+    host = arguments.index("--host-adapter-command-json") + 1
+    arguments[host] = json.dumps([core_python, "-I", "-c", HOST_SOURCE.replace(
+        "[n*n for n in range(8)]", "[0,1,4,9,16,25,36,50]",
+    )])
+    failed = json.loads(_run(core_python, arguments, workspace, expected=1).stdout)
+    assert failed["validation"]["status"] == "failed"
+    assert _spends(runtime) == 0
+
+    # A correct file appearing later cannot change the original validation receipt.
+    (workspace / "squares.json").write_text(json.dumps([n * n for n in range(8)]))
+    standard = _new_install(tmp_path / "standard", standard_wheelhouse, "loopx-core[standard]")
+    _assert_standard(standard, tmp_path, _installed_loopx_packages(core_python, tmp_path))
+    key = failed["resume_turn_key"]
+    resume = _resume_without_adapter(arguments, key, needs_validator=True)
+    replay = json.loads(_run(standard, resume, workspace, expected=1).stdout)
+    assert replay["replayed"] and replay["resume_turn_key"] == key
+    assert replay["status"] == "failed" and replay["validation"]["status"] == "failed"
+    assert not any(replay["effects"].values())
+    assert _spends(runtime) == 0
+    assert (workspace / "host-invocations").read_text().splitlines() == ["called"]
+    readback = json.loads(_run(standard, [
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "list", "--goal-id", GOAL,
+    ], workspace).stdout)
+    assert [todo["status"] for todo in readback["todos"]] == ["open"]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="recovery fixture injects a POSIX SIGKILL")
