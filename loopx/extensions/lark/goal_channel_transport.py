@@ -19,6 +19,7 @@ from .identity_shapes import (  # noqa: F401
     LARK_OPEN_ID_SEARCH as OPEN_ID_PATTERN,
 )
 from .cli_transport import CommandRunner
+from .outbound import lark_goal_channel_readback_matches
 
 SAFE_PROFILE_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
 REQUIRED_GOAL_TOPIC_SCOPES = ("im:message", "im:message:readonly")
@@ -142,14 +143,6 @@ def contains_exact_field(
     if isinstance(payload, list):
         return any(contains_exact_field(value, key, expected) for value in payload)
     return False
-
-
-def payload_contains_text(payload: Any, expected: str) -> bool:
-    if isinstance(payload, Mapping):
-        return any(payload_contains_text(value, expected) for value in payload.values())
-    if isinstance(payload, list):
-        return any(payload_contains_text(value, expected) for value in payload)
-    return isinstance(payload, str) and expected in payload
 
 
 def payload_contains_exact(payload: Any, expected: str) -> bool:
@@ -436,54 +429,19 @@ def message_readback_verified(
             ],
         ),
     )
-    payload = json_payload(result)
-    if expected_goal_id is not None:
-        # Topic roots and the earlier Goal control messages use different exact
-        # line markers. Verify the marker in this message, never in a sibling
-        # record returned by a batched provider response.
-        markers = {f"Goal ID: {expected_goal_id}", f"LoopX Goal: {expected_goal_id}"}
-
-        def has_marker(value: Any) -> bool:
-            if isinstance(value, Mapping):
-                return any(has_marker(item) for item in value.values())
-            if isinstance(value, list):
-                return any(has_marker(item) for item in value)
-            if not isinstance(value, str):
-                return False
-            if markers.intersection(line.strip() for line in value.splitlines()):
-                return True
-            try:
-                decoded = json.loads(value)
-            except (ValueError, TypeError):
-                return False
-            return isinstance(decoded, (dict, list)) and has_marker(decoded)
-
-        def matching_record(value: Any) -> bool:
-            if isinstance(value, Mapping):
-                if value.get("message_id") == message_id:
-                    return bool(
-                        not value.get("deleted")
-                        and (
-                            expected_chat_id is None
-                            or value.get("chat_id") == expected_chat_id
-                        )
-                        and has_marker(value.get("body") or value.get("content"))
-                    )
-                return any(matching_record(item) for item in value.values())
-            return isinstance(value, list) and any(
-                matching_record(item) for item in value
-            )
-
-        return result.get("returncode") == 0 and matching_record(payload)
-    return bool(
-        result.get("returncode") == 0
-        and contains_exact_field(payload, "message_id", message_id)
-        and payload_contains_text(payload, expected_text)
-        and (
-            expected_chat_id is None
-            or contains_exact_field(payload, "chat_id", expected_chat_id)
+    if result.get("returncode") != 0:
+        return False
+    try:
+        return lark_goal_channel_readback_matches(
+            payload=json_payload(result),
+            message_id=message_id,
+            expected_text=expected_text,
+            expected_chat_id=expected_chat_id,
+            expected_goal_id=expected_goal_id,
         )
-    )
+    except (OSError, RuntimeError, ValueError):
+        # A local verifier failure must still let the caller persist the send.
+        return False
 
 
 def pin_readback_verified(

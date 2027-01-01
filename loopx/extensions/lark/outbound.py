@@ -183,3 +183,20 @@ def lark_readback_matches_outbound(
             "verifiedBotAliases": dict(verified_bot_aliases) if verified_bot_aliases is not None else None,
         })
     )
+
+
+def lark_goal_channel_readback_matches(
+    *, payload: Mapping[str, Any], message_id: str, expected_text: str,
+    expected_chat_id: str | None, expected_goal_id: str | None,
+) -> bool:
+    return invoke_ts_module_export(
+        _TS_OUTBOUND_MODULE,
+        "larkGoalChannelReadbackMatches",
+        {
+            "payload": dict(payload),
+            "messageId": message_id,
+            "expectedText": expected_text,
+            "expectedChatId": expected_chat_id,
+            "expectedGoalId": expected_goal_id,
+        },
+    ) is True

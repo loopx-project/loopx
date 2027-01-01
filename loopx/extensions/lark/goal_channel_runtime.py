@@ -252,6 +252,7 @@ def auto_notify_lark_goal_channel_gate(
         admit_delivery=admit_delivery,
         registry_path=registry_path, runtime_root=runtime_root, synthesizer=synthesizer,
         before_receipt_write=before_receipt_write,
+        retry_readback=True,
     )
     result["notification"] = notification
     blocker = str(notification.get("blocker") or "")
@@ -359,6 +360,7 @@ def doctor_lark_goal_channel(
             identity="bot",
             message_id=pinned_message_id,
             expected_text=f"LoopX Goal: {goal_id}",
+            expected_goal_id=goal_id,
         )
         and pin_readback_verified(
             runner=runner,
@@ -560,6 +562,7 @@ def notify_lark_goal_channel_gate(
     quota_packet: Mapping[str, Any],
     provider_target: Mapping[str, Any] | None = None,
     execute: bool = False,
+    retry_readback: bool = False,
     runner: CommandRunner = default_subprocess_runner,
     admit_delivery: Callable[[], None] | None = None,
     registry_path: Path | None = None,
@@ -670,65 +673,62 @@ def notify_lark_goal_channel_gate(
     )
     receipts = _mapping(binding.get("receipts"))
     existing_receipt = _mapping(receipts.get(key))
-    if existing_receipt and existing_receipt.get("message_id"):
+    # Select an existing effect before admitting any provider calls. Preserve
+    # the original key even if a reminder delivered this material state.
+    prior_key = key
+    receipt_key: str | None = key
+    prior = existing_receipt if existing_receipt.get("message_id") else {}
+    if not prior:
+        legacy_key = semantic_key(goal_id, "lark", "notify_gate", gate_identity, question, chat_id)
+        legacy = _mapping(receipts.get(legacy_key))
+        if legacy and not legacy.get("state_generation"):
+            prior_key, prior = legacy_key, legacy
+            receipt_key = legacy_key
+        elif reminder_generation is None:
+            for candidate_key, candidate in reversed(receipts.items()):
+                if (
+                    isinstance(candidate, Mapping)
+                    and candidate.get("kind") == "gate_notification"
+                    and candidate.get("message_id")
+                    and candidate.get("gate_identity") == gate_identity
+                    and candidate.get("target_generation") == target_generation
+                    and candidate.get("state_generation") == state_generation
+                ):
+                    prior_key, prior = candidate_key, dict(candidate)
+                    receipt_key = None
+                    break
+
+    def replay_result(verified: bool) -> dict[str, Any]:
         return operation_packet(
-            ok=True,
+            ok=verified,
             goal_id=goal_id,
             operation="notify_gate",
             execute=execute,
             status="already_sent",
-            public_summary="the same human gate generation was already sent",
-            readback_verified=existing_receipt.get("readback_verified") is not False,
+            public_summary=(
+                "the human gate notification was already verified"
+                if verified else "the human gate notification was sent but remains unverified"
+            ),
+            blocker=None if verified else "readback_mismatch",
+            readback_verified=verified,
             idempotency_key=key,
-            receipt_id=f"receipt_{key.removeprefix('sha256:')[:16]}",
+            receipt_id=f"receipt_{receipt_key.removeprefix('sha256:')[:16]}" if receipt_key else None,
         )
-    legacy_key = semantic_key(
-        goal_id,
-        "lark",
-        "notify_gate",
-        gate_identity,
-        question,
-        chat_id,
-    )
-    legacy_receipt = _mapping(receipts.get(legacy_key))
-    if legacy_receipt and not legacy_receipt.get("state_generation"):
-        return operation_packet(
-            ok=True,
-            goal_id=goal_id,
-            operation="notify_gate",
-            execute=execute,
-            status="already_sent",
-            public_summary="the exact legacy human gate delivery was already sent",
-            readback_verified=legacy_receipt.get("readback_verified") is not False,
-            idempotency_key=key,
-            receipt_id=f"receipt_{legacy_key.removeprefix('sha256:')[:16]}",
-        )
-    same_gate_receipts = [
-        receipt
-        for receipt in receipts.values()
-        if isinstance(receipt, Mapping)
-        and receipt.get("kind") == "gate_notification"
-        and receipt.get("message_id")
-        and str(receipt.get("gate_identity") or "") == gate_identity
-        and str(receipt.get("target_generation") or "") == target_generation
-    ]
-    same_state_receipts = [
-        receipt
-        for receipt in same_gate_receipts
-        if str(receipt.get("state_generation") or "") == state_generation
-    ]
-    if same_state_receipts and reminder_generation is None:
-        matched_receipt = same_state_receipts[-1]
-        return operation_packet(
-            ok=True,
-            goal_id=goal_id,
-            operation="notify_gate",
-            execute=execute,
-            status="already_sent",
-            public_summary="the unchanged human gate generation was already sent",
-            readback_verified=matched_receipt.get("readback_verified") is not False,
-            idempotency_key=key,
-        )
+
+    retry_message: tuple[str, str] | None = None
+    if prior:
+        # Earlier verified receipts predate the explicit readback flag.
+        if prior.get("readback_verified", bool(prior.get("verified_at"))) is True:
+            return replay_result(True)
+        prior_id = prior.get("message_id")
+        prior_text = prior.get("delivery_text")
+        if not (
+            execute and retry_readback
+            and isinstance(prior_id, str) and MESSAGE_ID_PATTERN.fullmatch(prior_id)
+            and isinstance(prior_text, str) and prior_text
+        ):
+            return replay_result(False)
+        retry_message = (prior_id, prior_text)
     if not execute:
         return operation_packet(
             ok=True,
@@ -788,6 +788,22 @@ def notify_lark_goal_channel_gate(
             public_summary="the configured Lark channel is not reachable by the sender",
             idempotency_key=key,
         )
+    if retry_message is not None:
+        # An authorized refresh may retry observation, never synthesis or send.
+        if not message_readback_verified(
+            runner=runner, cli_bin=cli_bin, profile=profile, identity="bot",
+            message_id=retry_message[0], expected_text=retry_message[1],
+        ):
+            return replay_result(False)
+        receipts[prior_key] = {**prior, "verified_at": now_iso(), "readback_verified": True}
+        if before_receipt_write is not None:
+            before_receipt_write()
+        save_goal_binding(
+            binding_path=binding_path, payload=payload, goal_id=goal_id,
+            binding={**raw_binding, "receipts": receipts},
+        )
+        return replay_result(True)
+
     try:
         message = render_channel_notice(
             cached_text=existing_receipt.get("delivery_text"),
@@ -878,7 +894,7 @@ def notify_lark_goal_channel_gate(
         "state_generation": state_generation,
         "delivery_generation": delivery_generation,
         "message_id": message_id,
-        "verified_at": now_iso(),
+        "verified_at": now_iso() if verified else None,
         "readback_verified": verified,
     }
     mutable_binding = dict(raw_binding)

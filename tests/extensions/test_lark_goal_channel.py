@@ -17,7 +17,7 @@ from loopx.cli_commands import goal_channel_operation as goal_channel_operation_
 from loopx.extensions.lark.cli_transport import default_subprocess_runner
 from loopx.extensions.lark import goal_channel_contracts
 from loopx.extensions.lark import goal_channel_lifecycle
-from loopx.extensions.lark import goal_channel_runtime
+from loopx.extensions.lark import goal_channel_runtime, goal_channel_transport
 from loopx.extensions.lark.goal_channel import (
     GOAL_CHANNEL_BINDING_SCHEMA_VERSION,
     configure_lark_goal_channel_automation,
@@ -1043,6 +1043,46 @@ def test_refresh_gate_noop_has_no_extra_provider_calls_or_failure(
     assert calls == []
 
 
+def test_refresh_rechecks_an_unverified_send_without_sending_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    binding_path, run = _refresh_gate_fixture(tmp_path, monkeypatch)
+    calls: list[list[str]] = []
+    base = _fake_runner(calls)
+
+    def stale(
+        args: list[str], cwd: Path | None, timeout: float | None,
+    ) -> dict[str, object]:
+        result: dict[str, object] = base(args, cwd, timeout)
+        if "+messages-mget" in args:
+            return _result({"data": {"items": []}})
+        return result
+
+    first = run(stale)
+    assert first["status"] == "sent_unverified"
+    key = first["notification"]["idempotency_key"]
+    before = binding_path.read_bytes()
+    count = len(calls)
+    assert run(stale, authorized=False)["status"] == "external_sink_suppressed"
+    assert len(calls) == count
+    retry = run(stale)
+    assert retry["delivery_postcondition"]["blocks_delivery"] is True
+    assert retry["failure"]["reason_code"] == "readback_mismatch"
+    assert retry["external_write_performed"] is False
+    assert binding_path.read_bytes() == before
+    recovered = run(base)
+    assert recovered["status"] == "already_sent"
+    assert recovered["notification"]["idempotency_key"] == key
+    assert recovered["delivery_postcondition"]["satisfied"] is True
+    assert recovered["readback_verified"] is True
+    assert recovered["external_write_performed"] is False
+    count = len(calls)
+    assert run(base)["readback_verified"] is True
+    assert len(calls) == count
+    assert sum("+messages-send" in args for args in calls) == 1
+    assert sum("+messages-mget" in args for args in calls) == 3
+
+
 def test_refresh_gate_already_sent_does_not_require_extension_again(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1776,9 +1816,18 @@ def test_notify_gate_does_not_resend_unchanged_generation_when_readback_is_stale
     _assert_public_packet(second)
 
 
+@pytest.mark.parametrize(
+    "fault", ["empty", "sibling", "metadata", "deleted", "duplicate", "suffix", "error", "timeout"],
+)
 def test_notify_gate_records_sent_unverified_generation_before_returning(
-    tmp_path: Path,
+    tmp_path: Path, fault: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    if fault == "timeout":
+        def unavailable(**kwargs: Any) -> bool:
+            raise TimeoutError("readback verifier timed out")
+
+        monkeypatch.setattr(goal_channel_transport, "lark_goal_channel_readback_matches", unavailable)
+
     binding_path = _gate_test_binding(tmp_path)
     calls: list[list[str]] = []
     base_runner = _fake_runner(calls)
@@ -1788,10 +1837,28 @@ def test_notify_gate_records_sent_unverified_generation_before_returning(
         cwd: Path | None,
         timeout: float | None,
     ) -> dict[str, object]:
-        if "+messages-mget" in args:
-            calls.append(args)
-            return _result({"ok": True, "data": {"items": []}})
-        return base_runner(args, cwd, timeout)
+        result = base_runner(args, cwd, timeout)
+        if "+messages-mget" not in args:
+            return result
+        payload = json.loads(str(result["stdout"]))
+        items = payload["data"]["items"]
+        row = items[0]
+        if fault == "empty":
+            items.clear()
+        elif fault == "sibling":
+            items.append({**row, "message_id": "om_other"})
+            row["body"] = {"content": "unrelated"}
+        elif fault == "metadata":
+            row["description"] = row.pop("body")["content"]
+        elif fault == "deleted":
+            row["deleted"] = True
+        elif fault == "duplicate":
+            items.append({**row, "body": {"content": "conflict"}})
+        elif fault == "suffix":
+            row["body"]["content"] += " superseded"
+        elif fault == "error":
+            payload["ok"] = False
+        return _result(payload)
 
     quota_packet = _operator_gate()
     first = _notify_test_gate(
@@ -1808,6 +1875,11 @@ def test_notify_gate_records_sent_unverified_generation_before_returning(
     )
 
     assert first["status"] == "sent_unverified"
+    assert first["blocker"] == "readback_mismatch"
+    bindings = read_goal_channel_binding(binding_path)["bindings"]
+    assert isinstance(bindings, dict)
+    receipt = bindings[GOAL_ID]["receipts"][first["idempotency_key"]]
+    assert receipt["readback_verified"] is False and receipt["verified_at"] is None
     assert first["external_write_performed"] is True
     assert second["status"] == "already_sent"
     assert second["readback_verified"] is False
@@ -1893,7 +1965,13 @@ def _write_bound_kanban(tmp_path):
     return registry_path, binding_path
 
 
-def test_doctor_requires_live_control_message_and_pin(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("marker", "pinned", "verified"),
+    [(GOAL_ID, False, False), (GOAL_ID, True, True), (GOAL_ID + "-other", True, False)],
+)
+def test_doctor_requires_live_control_message_and_pin(
+    tmp_path: Path, marker: str, pinned: bool, verified: bool,
+) -> None:
     registry_path, binding_path = _write_bound_kanban(tmp_path)
     calls: list[list[str]] = []
     base_runner = _fake_runner(calls)
@@ -1903,7 +1981,14 @@ def test_doctor_requires_live_control_message_and_pin(tmp_path: Path) -> None:
         cwd: Path | None,
         timeout: float | None,
     ) -> dict[str, object]:
-        if "pins" in args and "list" in args:
+        if "+messages-mget" in args:
+            calls.append(args)
+            message = {
+                "message_id": CONTROL_MESSAGE_ID,
+                "body": {"content": f"LoopX Goal: {marker}\nObjective: demo"},
+            }
+            return _result({"data": {"items": [message]}})
+        if "pins" in args and "list" in args and not pinned:
             calls.append(args)
             return _result({"ok": True, "data": {"items": []}})
         return base_runner(args, cwd, timeout)
@@ -1916,9 +2001,10 @@ def test_doctor_requires_live_control_message_and_pin(tmp_path: Path) -> None:
         runner=runner,
     )
 
-    assert payload["ok"] is False
-    assert payload["blocker"] == "readback_mismatch"
-    assert payload["details"]["control_message_verified"] is False
+    assert payload["details"]["control_message_verified"] is verified
+    if not verified:
+        assert payload["ok"] is False
+        assert payload["blocker"] == "readback_mismatch"
     _assert_public_packet(payload)
 
 

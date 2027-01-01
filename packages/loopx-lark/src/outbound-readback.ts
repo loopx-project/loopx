@@ -324,6 +324,41 @@ function extractMessageText(message: Record<string, unknown>): string {
   return extractContentText(message.content);
 }
 
+/** Bind the mget evidence to one live message before checking its body. */
+export function larkGoalChannelReadbackMatches(options: {
+  payload: Record<string, unknown>;
+  messageId: string;
+  expectedText: string;
+  expectedChatId: string | null;
+  expectedGoalId: string | null;
+}): boolean {
+  const { payload, messageId, expectedText, expectedChatId, expectedGoalId } = options;
+  const data = payload.data === undefined ? payload : asObj(payload.data);
+  if (!messageId || !successfulResponse(payload) || !successfulResponse(data)) return false;
+
+  // CLI and API list shapes. Never search quoted messages or error metadata.
+  const rows = data.items ?? data.messages ?? data.chats ?? [data];
+  if (!Array.isArray(rows)) return false;
+  const matches = rows.map(asObj).filter(row => row.message_id === messageId);
+  const message = matches[0];
+  if (matches.length !== 1 || !message || !successfulResponse(message) ||
+      (message.deleted !== undefined && message.deleted !== false) ||
+      (expectedChatId !== null && message.chat_id !== expectedChatId)) return false;
+
+  // A literal text notice can itself be JSON. Compare the raw content
+  // before decoding the provider's serialized text envelope.
+  const content = asObj(message.body).content ?? message.content;
+  if (expectedGoalId === null) {
+    return Boolean(expectedText) && (content === expectedText || extractMessageText(message) === expectedText);
+  }
+
+  // Doctor checks the pinned control line. Topic reconnection can also
+  // adopt a historical control message even if its objective has changed.
+  const control = `LoopX Goal: ${expectedGoalId}`;
+  return extractMessageText(message).split(/\r?\n/).some(line =>
+    line.trim() === control || line.trim() === expectedText);
+}
+
 function collectMentionIdentities(mention: Record<string, unknown>): Set<string> {
   const identities = new Set<string>();
   for (const key of MENTION_ID_KEYS) {
