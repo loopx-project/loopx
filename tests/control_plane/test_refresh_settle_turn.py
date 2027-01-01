@@ -407,6 +407,49 @@ def _remove_native_spend_markers(index: Path, *debits: dict) -> None:
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_debit_releases_peer_locks_before_waiting_and_rechecks_the_same_effect(tmp_path, monkeypatch, provider):
+    from contextlib import ExitStack
+
+    from loopx.control_plane.coordination.shadow_management import shadow_maintenance_lock_target
+    from loopx.control_plane.goals.source_session_registry_state import guard_path
+    from loopx.file_lock import exclusive_cross_runtime_file_lock
+
+    project, runtime, registry = _write_fixture(tmp_path, provider=provider)
+    binding = ["--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID, "--turn-instance-id", TURN_ID]
+    rc, guard = _run_cli(registry, runtime, "quota", "should-run", "--codex-app", *binding, cwd=project)
+    assert rc == 0, guard
+    identity = guard["heartbeat_receipt"]["settlement_identity"]
+    rc, receipt = _run_cli(registry, runtime, "refresh-state", *binding, "--classification", "verified",
+        "--delivery-batch-scale", "implementation", "--delivery-outcome", "outcome_progress",
+        "--delivery-boundary", "in_flight_continuation", "--no-global-sync", "--suppress-external-sinks", cwd=project)
+    assert rc == 0 and receipt["settlement_progress"]["state"] == "spend_required"
+    marker = guard_path(registry.resolve(), GOAL_ID)
+    maintenance = shadow_maintenance_lock_target(runtime.resolve(), GOAL_ID)
+    index = runtime / "goals" / GOAL_ID / "runs" / "index.jsonl"
+    debit = ["quota", "spend-slot", *binding, "--execute", "--slots", "1", "--source", "heartbeat"]
+    with _lock_peer(marker) as peer, ExitStack() as writer, monkeypatch.context() as patch:
+        def release(poll):
+            with exclusive_cross_runtime_file_lock(index, timeout_seconds=0):
+                if poll == 1:
+                    # The lifetime owner still needs maintenance to finish.
+                    writer.enter_context(exclusive_cross_runtime_file_lock(maintenance, timeout_seconds=0))
+                    peer.stdin.close()
+                    assert peer.wait(timeout=10) == 0
+                else:
+                    # A maintenance miss must discard every previous witness.
+                    with exclusive_cross_runtime_file_lock(marker, timeout_seconds=0), \
+                            exclusive_cross_runtime_file_lock(registry.resolve(), timeout_seconds=0):
+                        writer.close()
+
+        clock = _advance_lock_clock(patch, limit=2, on_poll=release)
+        rc, result = _run_cli(registry, runtime, *debit, cwd=project)
+        assert rc == 0 and clock.monotonic() == 2, result
+    rc, replay = _run_cli(registry, runtime, *debit, cwd=project)
+    assert rc == 0 and replay["settlement_identity"] == identity
+    assert _spend_run_count(runtime) == _heartbeat_receipt_count(runtime, TURN_ID) == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_exact_spend_and_combined_replay_reject_disagreeing_billing_terms(tmp_path, provider):
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_fixture_authority(project, runtime, provider=provider)

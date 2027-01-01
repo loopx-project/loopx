@@ -9,7 +9,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from threading import get_ident
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 from ...file_lock import LockAcquireTimeoutError, cross_runtime_lock_witness, exclusive_mutation_file_lock
 from ...file_lock import exclusive_cross_runtime_file_lock, try_execution_file_lock, try_exclusive_file_lock, try_shared_file_lock
@@ -23,12 +23,15 @@ if TYPE_CHECKING:
     from .first_party_host_admission import FirstPartyHostGoalAdmission
 
 
+_Proof = TypeVar("_Proof")
+
+
 @contextmanager
 def runtime_artifact_publication(
     root: Path, goal_id: str, operation: str, *,
     wait_seconds: float | None = CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
-    admit: Callable[[], AbstractContextManager[Mapping[str, Any] | None]] | None = None,
-) -> Iterator[Mapping[str, Any] | None]:
+    admit: Callable[[], AbstractContextManager[_Proof]] | None = None,
+) -> Iterator[_Proof | None]:
     """Fence archive throughout. Never sleep on maintenance with index/source held."""
     deadline = None if wait_seconds is None else time.monotonic() + wait_seconds
     maintenance = shadow_maintenance_lock_target(root, goal_id)
@@ -42,7 +45,7 @@ def runtime_artifact_publication(
                 yield None
             return
 
-        # Exact instances take index (for spend), source, then maintenance.
+        # Collect the publication proof before trying maintenance.
         # Only a miss before dispatch can reacquire. A failed write may have landed.
         with admit() as proof, try_execution_file_lock(maintenance, operation=commit) as held:
             if held is not None:
@@ -69,20 +72,17 @@ def deletion_barrier(registry: Path, goal_id: str) -> Iterator[None]:
 
 
 @contextmanager
-def _publication_marker(registry: Path, goal_id: str, *, debit: bool = False) -> Iterator[Path]:
-    # Deletion takes this before maintenance. Spend already holds maintenance.
-    # Neither may wait here, and a native claim survives loss of the caller.
+def _publication_marker(registry: Path, goal_id: str) -> Iterator[None]:
+    # Registry mutations must not wait for a debit that needs the registry.
     target = guard_path(registry.resolve(), goal_id)
     with ExitStack() as stack:
         try:
             stack.enter_context(exclusive_mutation_file_lock(
-                target, operation="quota_spend_commit" if debit else "goal_publication", timeout_seconds=0,
+                target, operation="goal_publication", timeout_seconds=0,
             ))
         except LockAcquireTimeoutError as exc:
-            if debit:  # Turn can recheck the original effect before retrying this pre-dispatch refusal.
-                raise
             raise ValueError("Goal settlement is in flight; retry after publication") from exc
-        yield target
+        yield
 
 
 def _invalidates_debit(old: dict[str, object], new: dict[str, object]) -> bool:
@@ -143,7 +143,10 @@ def legacy_spend_guard(goal_id: str) -> Iterator[dict[str, object] | None]:
     if source is None:
         yield None
         return
-    with _publication_marker(source, goal_id, debit=True) as target:
+    # No index, registry or maintenance lock yet. A cooperating writer
+    # can finish before we read the current authority and hand off its guard.
+    target = guard_path(source, goal_id)
+    with exclusive_mutation_file_lock(target, operation="quota_spend_commit"):
         yield {"registry_path": str(source), "role": "source_guard", **cross_runtime_lock_witness(target)}
 
 

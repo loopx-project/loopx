@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping
-from contextlib import AbstractContextManager
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +12,7 @@ from ..effect_runtime import (
     EffectRuntimeRejected,
     effect_runtime_result,
 )
-from ..goals.turn_publication import runtime_artifact_publication
+from ..goals.turn_publication import legacy_spend_guard, runtime_artifact_publication
 from ..runtime.time import now_local_iso
 from ..todos.contract import normalize_todo_claimed_by
 from .accounting_admission import quota_accounting_admission
@@ -319,45 +319,33 @@ def record_quota_slot_spend_from_preview(
             if len(rows) != 1 or preview.get("expected_goal_digest") != goal_registry_digest(rows[0]):
                 raise FirstPartyHostRuntimeRejected("stale_goal_authority")
 
-        resolved_runtime_root = runtime_root.resolve()
-        def commit(
-            source_admission: Mapping[str, Any] | None,
-            publication_guard: Mapping[str, object] | None = None,
-            authority: Mapping[str, object] | None = None,
-        ) -> Mapping[str, Any]:
-            return _quota_spend_commit_result(
-                preview, source=source, generated_at=None, execute=True, runtime_root=runtime_root,
-                expected_index_digest=expected_index_digest,
-                settlement_identity=settlement_identity,
-                publication_guard=publication_guard, authority=authority,
-                goal_ref=goal_ref,
-                source_admission=source_admission,
-            )
-
-        def admit() -> AbstractContextManager[dict[str, Any] | None]:
-            return quota_accounting_admission(
+        @contextmanager
+        def admit() -> Iterator[tuple[Mapping[str, Any] | None, Mapping[str, object] | None]]:
+            # An alias needs the lifetime marker before the index. Exact
+            # instances already include their source guard in the admission.
+            marker = legacy_spend_guard(safe_goal_id) if goal_ref is None else nullcontext()
+            with marker as guard, quota_accounting_admission(
                 runtime_root=runtime_root, registry_path=registry_path, goal_id=safe_goal_id,
                 goal_ref=goal_ref, operation="quota_spend_commit",
                 validate_legacy_spend=validate_legacy_spend if goal_ref is None else None,
+            ) as source_admission:
+                yield source_admission, guard
+
+        with runtime_artifact_publication(runtime_root.resolve(), safe_goal_id, "quota_spend", admit=admit) as proof:
+            assert proof is not None
+            source_admission, guard = proof
+            if stale_member:
+                return {
+                    "ok": False, "execute": True, "appended": False, "goal_id": safe_goal_id,
+                    "error_code": "stale_goal_authority",
+                    "reason": "Agent membership changed. Refresh the original Turn before retrying.",
+                }
+            result = _quota_spend_commit_result(
+                preview, source=source, generated_at=None, execute=True, runtime_root=runtime_root,
+                expected_index_digest=expected_index_digest, settlement_identity=settlement_identity,
+                publication_guard=guard, authority=registry_authority,
+                goal_ref=goal_ref, source_admission=source_admission,
             )
-
-        with runtime_artifact_publication(
-            resolved_runtime_root, safe_goal_id, "quota_spend", admit=admit if goal_ref is not None else None,
-        ) as proof:
-            if goal_ref is not None:
-                result = commit(proof)
-            else:
-                # Alias publication takes maintenance before the index.
-                from ..goals.turn_publication import legacy_spend_guard
-
-                with legacy_spend_guard(safe_goal_id) as guard, admit() as source_admission:
-                    if stale_member:
-                        return {
-                            "ok": False, "execute": True, "appended": False, "goal_id": safe_goal_id,
-                            "error_code": "stale_goal_authority",
-                            "reason": "Agent membership changed. Refresh the original Turn before retrying.",
-                        }
-                    result = commit(source_admission, guard, registry_authority)
     else:
         result = _quota_spend_commit_result(
             preview, source=source, generated_at=None, execute=False,
