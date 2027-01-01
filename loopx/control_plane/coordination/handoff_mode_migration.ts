@@ -103,6 +103,9 @@ export async function executeHandoffModeMigration(store: AuthorityStore,
     }
     const operationId = `handoff-mode-migrate:${digest}`;
     const backupPath = `${input.plan}.backup.jsonl`;
+    let backup: AuthorityArchiveSummary | undefined;
+    try { backup = await verifyAuthorityArchive(backupPath); checkBackup(backup, plan); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     const receipt = new CoordinationCommandReceipt({result_schema: RESULT_SCHEMA,
       identity: {schema_version: RECEIPT_SCHEMA, goal_id: input.goal_id, operation_id: operationId, request_sha256: digest},
       failure: fail,
@@ -112,17 +115,18 @@ export async function executeHandoffModeMigration(store: AuthorityStore,
             decision.handoff_mode !== plan.requested_mode || typeof decision.changed !== "boolean" ||
             !HANDOFF_MODES.includes(decision.previous_mode as typeof HANDOFF_MODES[number]) ||
             decision.changed !== (decision.previous_mode !== decision.handoff_mode) ||
-            typeof decision.backup_archive_sha256 !== "string" || decision.plan_sha256 !== digest ||
+            decision.plan_sha256 !== digest ||
             typeof decision.preserved_claim_count !== "number" || !Number.isSafeInteger(decision.preserved_claim_count) ||
             decision.preserved_claim_count < 0) throw new AuthorityStoreProtocolError("invalid migration receipt");
+        // First acknowledgment and lost-response recovery need the same evidence as replay.
+        if (!backup || decision.backup_archive_sha256 !== backup.archive_sha256) {
+          throw new AuthorityStoreProtocolError("committed migration backup is missing or changed");
+        }
         return {fields: decision, changed: decision.changed};
       }});
-    let backup: AuthorityArchiveSummary | undefined;
-    try { backup = await verifyAuthorityArchive(backupPath); checkBackup(backup, plan); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     const replay = await receipt.read(store);
     if (replay) {
-      if (!backup || replay.backup_archive_sha256 !== backup.archive_sha256) throw new Error("committed migration backup is missing or changed");
+      if (replay.status !== "replayed") return {...replay, execution_authority_granted: false};
       return {...replay, backup_path: backupPath, execution_authority_granted: false};
     }
     if (sha256(agents) !== sha256(plan.registered_agents)) throw new Error("registered agents changed; review a fresh plan");
