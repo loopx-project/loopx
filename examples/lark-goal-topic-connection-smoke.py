@@ -4,75 +4,76 @@
 from __future__ import annotations
 
 import json
-import socket
+import os
 import subprocess
 import sys
 import tempfile
 import threading
 import urllib.request
+from contextlib import ExitStack
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-# Standalone smoke imports follow the repository-path bootstrap above.
-from loopx.chat.server import ChatHTTPServer, ChatRequestHandler  # noqa: E402
-from loopx.chat.runtime import ChatRuntimeController  # noqa: E402
-from loopx.chat.store import ChatSessionStore  # noqa: E402
-from loopx.capabilities.native_chat.project_context import ChatProjectContexts  # noqa: E402
-from loopx.extensions.lark.goal_channel_contracts import binding_for_goal, read_goal_channel_binding  # noqa: E402
-from loopx.extensions.lark.goal_channel_targets import read_goal_channel_targets  # noqa: E402
+if TYPE_CHECKING:
+    from loopx.extensions.lark.app_setup import LarkAppSetupManager
+    from loopx.extensions.lark.cli_transport import CommandRunner
 
 
 APP_ID = "cli_public_fixture"
 CHAT_ID = "oc_public_fixture"
+LOCAL_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-class FakeLarkAppSetupManager:
-    def __init__(self) -> None:
-        self.snapshots: dict[str, dict[str, Any]] = {}
+def fake_setup_manager() -> LarkAppSetupManager:
+    from loopx.extensions.lark.app_setup import LarkAppSetupManager
 
-    def start(self, *, app_ref: str, brand: str) -> dict[str, Any]:
-        setup_id = f"lark_setup_{len(self.snapshots) + 1}"
-        snapshot = {
-            "setup_id": setup_id,
-            "status": "waiting_for_feishu",
-            "app_ref": app_ref,
-            "verification_url": f"https://open.feishu.cn/page/cli?user_code={setup_id}",
-            "error": None,
-        }
-        self.snapshots[setup_id] = snapshot
-        return dict(snapshot)
+    class FakeLarkAppSetupManager(LarkAppSetupManager):
+        def __init__(self) -> None:
+            self.snapshots: dict[str, dict[str, Any]] = {}
 
-    def snapshot(self, setup_id: str) -> dict[str, Any]:
-        snapshot = dict(self.snapshots[setup_id])
-        snapshot["status"] = "ready"
-        return snapshot
+        def start(self, *, app_ref: str, brand: str) -> dict[str, Any]:
+            setup_id = f"lark_setup_{len(self.snapshots) + 1}"
+            snapshot = {
+                "setup_id": setup_id,
+                "status": "waiting_for_feishu",
+                "app_ref": app_ref,
+                "verification_url": f"https://open.feishu.cn/page/cli?user_code={setup_id}",
+                "error": None,
+            }
+            self.snapshots[setup_id] = snapshot
+            return dict(snapshot)
 
-    def cancel(self, setup_id: str) -> dict[str, Any]:
-        self.snapshots[setup_id]["status"] = "cancelled"
-        return dict(self.snapshots[setup_id])
+        def snapshot(self, setup_id: str) -> dict[str, Any]:
+            snapshot = dict(self.snapshots[setup_id])
+            snapshot["status"] = "ready"
+            return snapshot
 
-    def close(self) -> None:
-        return
+        def cancel(self, setup_id: str) -> dict[str, Any]:
+            self.snapshots[setup_id]["status"] = "cancelled"
+            return dict(self.snapshots[setup_id])
 
+        def close(self) -> None:
+            return
 
-def free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+    return FakeLarkAppSetupManager()
 
 
 def write_fixture(root: Path) -> tuple[Path, Path, Path]:
+    from loopx.repository_identity import workspace_git_environment
+
+    git_env = workspace_git_environment()
     project = root / "project"
     runtime = root / "runtime"
     project.mkdir()
-    subprocess.run(["git", "init", "-q", "-b", "codex/fixture", str(project)], check=True)
+    subprocess.run(["git", "init", "-q", "-b", "codex/fixture", str(project)], check=True, env=git_env)
     subprocess.run(
         ["git", "-C", str(project), "remote", "add", "origin", "https://github.com/loopx-ai/loopx.git"],
-        check=True,
+        check=True, env=git_env,
     )
     registry_path = project / ".loopx" / "registry.json"
     registry_path.parent.mkdir()
@@ -110,7 +111,7 @@ def write_fixture(root: Path) -> tuple[Path, Path, Path]:
     return project, runtime, registry_path
 
 
-def fake_lark_runner(state: dict[str, Any]):
+def fake_lark_runner(state: dict[str, Any]) -> CommandRunner:
     def run(args: list[str], _cwd: object, _timeout: object) -> dict[str, Any]:
         state.setdefault("calls", []).append(list(args))
         if args[-2:] == ["profile", "list"]:
@@ -161,33 +162,61 @@ def request(base: str, path: str, *, method: str = "GET", body: dict[str, Any] |
         method=method,
         headers={"Content-Type": "application/json", "Origin": base},
     )
-    with urllib.request.urlopen(req, timeout=5) as response:
-        return json.loads(response.read().decode("utf-8"))
+    with LOCAL_HTTP.open(req, timeout=5) as response:
+        payload = json.load(response)
+    assert isinstance(payload, dict)
+    return payload
 
 
 def main() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        _project, runtime, registry_path = write_fixture(Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ), ExitStack() as stack:
+        # Global sync also locks default and legacy registries. LoopX resolves
+        # both at import time, before the server receives its fixture registry.
+        root = Path(tmp).resolve()
+        home = root / "home"
+        home.mkdir()
+        os.environ.update(HOME=str(home), USERPROFILE=str(home))
+        os.environ.pop("LOOPX_RUNTIME_ROOT", None)
+
+        from loopx.canary.runner import smoke_runtime_fixture
+        from loopx.capabilities.native_chat.project_context import ChatProjectContexts
+        from loopx.chat.runtime import ChatRuntimeController
+        from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+        from loopx.chat.store import ChatSessionStore
+        from loopx.control_plane.runtime.runtime_projection_route import runtime_projection_candidate_roots
+        from loopx.extensions.lark.goal_channel_contracts import binding_for_goal, read_goal_channel_binding
+        from loopx.extensions.lark.goal_channel_targets import read_goal_channel_targets
+
+        # Give the Effect worker a private lifetime as well. Retire it before
+        # removing the project, even when an HTTP assertion fails.
+        scratch = str(stack.enter_context(smoke_runtime_fixture()))
+        stack.enter_context(patch.object(tempfile, "tempdir", scratch))
+        os.environ.update(TMPDIR=scratch, TMP=scratch, TEMP=scratch)
+
+        _project, runtime, registry_path = write_fixture(root)
+        candidates = runtime_projection_candidate_roots(source_runtime_root=runtime)
+        if not all(path.is_relative_to(root) for path in candidates):
+            raise RuntimeError("Topic smoke requires isolated runtime roots")
         state: dict[str, Any] = {}
-        port = free_port()
-        server = ChatHTTPServer(("127.0.0.1", port), ChatRequestHandler)
+        server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
         server.registry_path = registry_path
         server.runtime_root_override = str(runtime)
         server.chat_store = ChatSessionStore(runtime)
         server.runtime_controller = ChatRuntimeController(
             store=server.chat_store, registry_path=registry_path, codex_bin="codex",
-            project_contexts=ChatProjectContexts([Path(tmp)]),
+            project_contexts=ChatProjectContexts([root]),
         )
         server.lark_runner = fake_lark_runner(state)
-        server.lark_app_setup_manager = FakeLarkAppSetupManager()
+        server.lark_app_setup_manager = fake_setup_manager()
         server.verbose = False
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        base = f"http://127.0.0.1:{port}"
+        base = f"http://127.0.0.1:{server.server_port}"
         try:
             contexts = request(base, "/api/chat/goals/contexts")
             assert contexts["goals"][0]["repository"]["read_only"] is True, contexts
-            assert str(Path(tmp)) not in json.dumps(contexts), contexts
+            encoded = json.dumps(contexts, ensure_ascii=False)
+            assert str(root) not in encoded and tmp not in encoded, contexts
 
             apps = request(base, "/api/chat/lark/apps")
             assert apps["apps"] == [
@@ -257,12 +286,20 @@ def main() -> None:
             binding_path = registry_path.parent / "goal-channel.json"
             assert len(read_goal_channel_targets(target_path)["targets"]) == 1
             payload = read_goal_channel_binding(binding_path)
-            bindings = {goal_id: binding_for_goal(payload, goal_id, agent_id="agent-alpha") for goal_id in ("goal-alpha", "goal-beta")}
-            assert bindings["goal-alpha"]["topic"]["root_message_id"] != bindings["goal-beta"]["topic"]["root_message_id"]
+            connection_ids: dict[str, str] = {}
+            for goal_id, expected in (("goal-alpha", "om_topic_alpha"), ("goal-beta", "om_topic_beta")):
+                binding = binding_for_goal(payload, goal_id, agent_id="agent-alpha")
+                assert binding is not None
+                topic = binding["topic"]
+                assert isinstance(topic, dict) and topic["root_message_id"] == expected
+                connection_id = binding["connection_id"]
+                assert isinstance(connection_id, str) and connection_id
+                connection_ids[goal_id] = connection_id
+            assert sum("+messages-send" in args for args in state["calls"]) == 2
 
             disconnected = request(
                 base,
-                "/api/chat/lark/connections?goal_id=goal-alpha&connection_id=" + bindings["goal-alpha"]["connection_id"],
+                "/api/chat/lark/connections?goal_id=goal-alpha&connection_id=" + connection_ids["goal-alpha"],
                 method="DELETE",
             )
             assert disconnected["status"] == "disconnected", disconnected
