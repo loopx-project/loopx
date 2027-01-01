@@ -94,6 +94,16 @@
 <p><strong>两项检查都绿了，今天还该跑几项？</strong> 在 <a href="https://github.com/loopx-project/LoopX-SessionBench/pull/221">SessionBench 的一道发布题</a>里，新旧版本同时测试。假设网页入口测的是新版，后台任务测的是旧版，今天就只需要补测后台。对调两次测试的版本，页面照样全绿，该补测的入口却反了。</p>
 <p>我们先校准了测试。每个入口的观测程序打印 20 条结果，即使其中有错，程序也能正常退出。把它直接接到验收树上，故意引入的两个错误都通过了。让验收程序逐条核对结果，两次都准确拦住了出错的入口。只改一行注释，两个入口仍然通过。</p>
 <p>随后用安装版 CLI 回放同一道题的八种历史。脚本按版本核对验收记录，八次都选对了该补测的入口。<strong>全部重跑要做 16 次检查，按版本复用只需新跑 8 次。</strong>还原历史另跑了 16 次，独立复核又跑了 16 次。这组对照给出了 Agent 可以达到的执行成本。模型能否自己做到这一点，仍需单独测量。</p>
+<h3>如何确认两轮跑的是同一套测试？</h3>
+<p>上面的检查分两步。一个脚本负责启动，另一个文件负责判断程序的行为是否正确。LoopX 已经允许在建树时用 <code>validation_files</code> 记录指定文件的指纹。我们依次让两个入口出错，再单独改动其中一个测试文件，让它一律报通过。表中每列各测两个入口，数字越小越好。</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 E4　换掉测试的一部分，坏代码还能通过几次？"><table><caption>表 E4　换掉测试的一部分，坏代码还能通过几次？</caption><thead><tr><th scope="col">固定的文件</th><th scope="col">改启动脚本</th><th scope="col">改判断逻辑</th><th scope="col">验收树增量</th></tr></thead><tbody>
+<tr><th scope="row">无</th><td>2/2</td><td>2/2</td><td>0 B</td></tr>
+<tr><th scope="row">仅启动脚本</th><td>0/2</td><td>2/2</td><td>+234 B</td></tr>
+<tr><th scope="row">仅判断逻辑</th><td>2/2</td><td>0/2</td><td>+238 B</td></tr>
+<tr><th scope="row">两者</th><td>0/2</td><td>0/2</td><td>+430 B</td></tr>
+</tbody></table></div>
+<p>只固定启动脚本，里面调用的判断逻辑仍然可以变。两个文件都固定后，四次替换都在启动前被拒绝。代价也很具体。两项检查的验收树以紧凑 JSON 保存时多了 430 字节，给判断逻辑加一行注释也会触发拒绝。</p>
+<p><strong>拒绝运行会保留上一次的结果。</strong>只固定判断逻辑的两次实验里，改过的启动脚本先让坏代码通过，下一次运行被拒绝后，旧的通过记录还在。恢复原测试再跑，八组都检出了故障。修好代码后，八组全部通过。这些脚本实验说明了复用证据的两个条件。先确认测试能抓住错误，再确认后来运行的仍是那套测试。</p>
 <h2 id="continuity">4　改完计划，下一轮会接到什么？</h2>
 <p>回到开头的 36 次实验。三款模型各处理四种修复状态，比较三种提示。模型修改真实待办队列，固定程序按仍在队列里的工作应用补丁。无论队列是否为空，我们最后都运行三项独立回归。</p>
 <div class="table-scroll" role="region" tabindex="0" aria-label="表 F　哪一种提示更好，取决于验收条件"><table><caption>表 F　哪一种提示更好，取决于验收条件</caption><thead><tr><th scope="col">提示</th><th scope="col">清空队列</th><th scope="col">两处都修好</th><th scope="col">过程也正确</th></tr></thead><tbody>
