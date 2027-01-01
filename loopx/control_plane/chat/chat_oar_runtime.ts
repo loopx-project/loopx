@@ -961,20 +961,15 @@ export class TsChatOarRuntime {
       emitActivity(activitySteps.finishTurn(true));
 
       // Persist context usage reading (without bumping updated_at).
-      let turnContextUsage: JsonObject | null = null;
-      const extractedUsage = contextUsageFromOarResult(promptResult);
-      if (extractedUsage !== null) {
-        try {
+      const turnContextUsage = contextUsageFromOarResult(promptResult);
+      const publishUsage = async () => {
+        if (turnContextUsage !== null) {
           await recordContextUsage({
-            runtime_root: this.runtimeRoot,
-            session_id: sessionId,
-            value: extractedUsage,
-          });
-          turnContextUsage = extractedUsage;
-        } catch {
-          // Telemetry write must not fail turn completion.
+            runtime_root: this.runtimeRoot, session_id: sessionId, turn_id: turnId, value: turnContextUsage,
+          }).catch(() => {});
         }
-      }
+      };
+      await publishUsage();
 
       const resultText = String(promptResult.text ?? "");
       const streamedResponse = parts.join("");
@@ -1051,13 +1046,7 @@ export class TsChatOarRuntime {
           session_id: sessionId,
           changes: { upstream_thread_id: bound.nativeSessionId },
         });
-        if (turnContextUsage !== null) {
-          await recordContextUsage({
-            runtime_root: this.runtimeRoot,
-            session_id: sessionId,
-            value: turnContextUsage,
-          }).catch(() => {});
-        }
+        await publishUsage();
       }
 
       const finalized = await finalizeManagedTurnCompletion({

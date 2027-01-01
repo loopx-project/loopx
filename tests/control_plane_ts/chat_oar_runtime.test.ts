@@ -228,6 +228,15 @@ test("a busy progress lock preserves streamed events and close catches up withou
       turnId: turn_id, metadataCheckpointIntervalMs: 0 });
     try {
       await buffer.emit("turn.started", { upstream_turn_id: "original" });
+      const reading = { ...target, value: { context_tokens: 234 } };
+      const sessionFile = sessionPath(paths, session_id);
+      await recordContextUsage(reading);
+      const before = await readFile(sessionFile, "utf8");
+      for (const foreign of ["retired", [turn_id], null]) {
+        await assert.rejects(recordContextUsage({ ...reading, turn_id: foreign, value: { context_tokens: 1 } }),
+          (err: unknown) => (err as { code?: string }).code === "chat_value_error");
+      }
+      assert.equal(await readFile(sessionFile, "utf8"), before);
       let count = 0;
       for (const path of [turnPath(paths, session_id, turn_id), sessionPath(paths, session_id)]) {
         const lock = await acquireFileMutationLock(path);

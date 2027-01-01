@@ -129,29 +129,18 @@ def codex_context_usage_event(token_usage: Any) -> dict[str, Any] | None:
     return normalized
 
 
-def record_context_usage(store: Any, session_id: str, value: Any) -> dict[str, Any]:
-    """Persist the latest reading on a session without bumping lifecycle metadata.
-
-    Delegates atomically to the TypeScript Chat store owner
-    (``session.record_context_usage``) while preserving cross-runtime locking
-    and write-skip semantics so frequent tokenUsage notifications stay cheap.
-    """
+def record_context_usage(store: Any, session_id: str, value: Any, *, turn_id: str | None = None) -> dict[str, Any]:
+    """Let the Chat store lock and check the active Turn at write time."""
     normalized = coerce_context_usage(value)
     if normalized is None:
         raise ValueError("unsupported chat session context usage")
-    from .ingress_common import chat_store_transact
-
-    with store._locked_session_path(session_id, "record_context_usage") as path:
-        result = chat_store_transact(
-            store.root.parent,
-            "session.record_context_usage",
-            {"session_id": session_id, "value": normalized},
-            held_lock_paths=(path,),
-        )
-        session = result.get("session")
-        if not isinstance(session, dict):
-            raise KeyError("chat session was not found")
-        return session
+    result = store._tx("session.record_context_usage", {
+        "session_id": session_id, "value": normalized, **({"turn_id": turn_id} if turn_id is not None else {}),
+    })
+    session = result.get("session")
+    if not isinstance(session, dict):
+        raise KeyError("chat session was not found")
+    return session
 
 
 def _oar_token_totals(usage: Any) -> Mapping[str, Any]:
