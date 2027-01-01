@@ -76,6 +76,8 @@ def test_lost_chat_reply_advances_only_from_original_settlement(
 ):
     from loopx.capabilities.native_chat import managed_progress
     from loopx.chat.runtime import WORKER_EXITED_CODE
+    from loopx.managed_runtime import task_lease
+    from test_native_steward_turn_host import cli
     from loopx.managed_runtime.session_poll import idle_for_poll
 
     store, runtime, *_ = steward
@@ -108,7 +110,11 @@ def test_lost_chat_reply_advances_only_from_original_settlement(
         except WorkerLost:
             pass
 
+    lost_release = not event_saved and not portfolio
     with monkeypatch.context() as fault:
+        # A worker can exit before either the lease release or the result event.
+        if lost_release:
+            fault.setattr(task_lease, "release_execution_lease", lambda *_: False)
         fault.setattr(store, "append_event", exit_at_reply)
         fault.setattr(runtime, "_run_turn", worker)
         tid = continuation.advance_idle_session(service, actor)["turn_id"]
@@ -122,6 +128,11 @@ def test_lost_chat_reply_advances_only_from_original_settlement(
     assert prior["error_code"] == WORKER_EXITED_CODE and prior["response"] is None
     events = store.recovery_events(sid, tid)
     assert sum(row["kind"] == "native_loopx.result" for row in events) == int(event_saved)
+
+    def held():
+        return cli(runtime, "task-lease", "inspect", "--goal-id", actor["goal_id"], "--todo-id", task)["active"]
+
+    assert held() is lost_release
 
     def recover(**changes):
         return managed_progress.recovered_progress(store, {**prior, **changes}, controller=runtime)
@@ -191,6 +202,8 @@ def test_lost_chat_reply_advances_only_from_original_settlement(
         read = probes.read_original_settlement
         missing_spend.setattr(probes, "read_original_settlement", lambda **kw: replace(read(**kw), spend_run=None))
         assert recover() is None
+        assert not managed_progress.release_settled_holds(service, actor, {task})
+    assert held() is lost_release
     assert recover()["receipt"] == original["receipt"]
     assert _start_count(capture) == before + 1
     following = continuation.advance_idle_session(service, actor)
@@ -200,6 +213,7 @@ def test_lost_chat_reply_advances_only_from_original_settlement(
     next_result = finish(runtime, following)["response"]["native_loopx"]
     assert next_result["receipt"]["settlement_effect_id"] != original["receipt"]["settlement_effect_id"]
     assert recover()["receipt"] == original["receipt"]
+    assert not held()
     assert store.load_turn(sid, tid) == prior
     assert _start_count(capture) == before + 2
 

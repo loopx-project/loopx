@@ -406,24 +406,31 @@ def _settled_selection_events(
     )
 
 
+def _launch_keys(root: Path, request: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    """A governance Turn can be durable before the primary Turn exists."""
+    from ...control_plane.turn_driver.journal_store import find_loopx_turn_keys_by_instance
+
+    actor, instance = request["actor"], request["turn_instance_id"]
+    replan = instance + ".replan"
+    keys = find_loopx_turn_keys_by_instance(
+        root, goal_id=actor["goal_id"], agent_id=actor["agent_id"], turn_instance_ids=[instance, replan],
+    )
+    return keys[instance], keys[replan]
+
+
 def _refused_launch_facts(
     registry: Path, root: Path, request: Mapping[str, Any], key: str,
 ) -> dict[str, Any] | None:
     """Correlate a refused launch with its exact Turn and independent settlement readback."""
     from ...cli_commands.turn_settlement_probes import read_original_settlement
     from ...control_plane.effect_program import SettlementIdentity
-    from ...control_plane.turn_driver.journal_store import (
-        find_loopx_turn_keys_by_instance, load_turn_journal, turn_journal_path,
-    )
+    from ...control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
 
     actor = request["actor"]
     goal, agent = actor["goal_id"], actor["agent_id"]
     instance = request["turn_instance_id"]
     try:
-        keys = find_loopx_turn_keys_by_instance(
-            root, goal_id=goal, agent_id=agent, turn_instance_ids=[instance, instance + ".replan"],
-        )
-        if keys != {instance: key, instance + ".replan": None}:
+        if _launch_keys(root, request) != (key, None):
             return None
         journal = load_turn_journal(turn_journal_path(root, goal_id=goal, turn_key=key))
         if (not journal or journal["turn_key"] != key or journal["host"]["kind"] != request["host"]
@@ -545,21 +552,26 @@ def unstarted_handoff_review(controller: Any, session: Mapping[str, Any], turns:
     return result.get("unstarted") is True
 
 
-def _interruption_trace(prior: Mapping[str, Any], events: list[Any]) -> bool:
+def _interruption_trace(prior: Mapping[str, Any], events: list[Any]) -> dict[str, Any] | None:
     # Only a contiguous trace through terminalization can attest that Stop
     # was absent. Match the native start to the durable Chat binding as well.
     if (not events or events[0].get("kind") != "turn.queued" or not _intact_opening(events)
             or events[-1].get("kind") != "turn." + str(prior.get("status"))):
-        return False
+        return None
     terminal = events[-1].get("payload")
     if not isinstance(terminal, Mapping) or ("error_code" in terminal and terminal["error_code"] != prior.get("error_code")):
-        return False
+        return None
     upstream = prior.get("upstream_turn_id")
     starts = [row.get("payload") for row in events if row.get("kind") == "turn.started"]
     if upstream is None:
-        return not starts
-    return (isinstance(upstream, str) and bool(upstream) and len(starts) == 1
-            and isinstance(starts[0], Mapping) and starts[0].get("upstream_turn_id") == upstream)
+        if starts:
+            return None
+    elif (not isinstance(upstream, str) or not upstream or len(starts) != 1
+          or not isinstance(starts[0], Mapping) or starts[0].get("upstream_turn_id") != upstream):
+        return None
+    return {"upstream_turn_id": upstream, "interrupt_requested": any(
+        row.get("kind") == "turn.interrupt_requested" for row in events
+    )}
 
 
 def _quota_worker_trace(prior: Mapping[str, Any], events: list[Any], result: Mapping[str, Any]) -> bool:
@@ -777,7 +789,7 @@ def quota_recovery_probe(
 ) -> QuotaRecover:
     """Collect original attempts for delayed recovery. Core owns eligibility and backoff."""
     def probe(slot: str, operation: str, prior: Mapping[str, Any]) -> str | None:
-        from ...control_plane.turn_driver.journal_store import find_loopx_turn_key_by_instance, turn_journal_path
+        from ...control_plane.turn_driver.journal_store import turn_journal_path
         from ...paths import validate_goal_id_path_segment
         from .managed_goal_continuation import record_check
 
@@ -835,18 +847,23 @@ def quota_recovery_probe(
             return None
         selection_trace = (selector and _only_selection_or_preparation(events, native)
                            and events[-1].get("payload") == {"response": prior.get("response")})
+        trace = None
         if restart_probe:
-            if not _interruption_trace(prior, events):
+            if not (trace := _interruption_trace(prior, events)):
                 return None
-            found_key = find_loopx_turn_key_by_instance(
-                root, goal_id=actor["goal_id"], agent_id=actor["agent_id"], turn_instance_id=request["turn_instance_id"],
-            )
-            journal = "absent" if found_key is None else "present"
-            if found_key is not None:
+            # Stop and launch already rule out precommit retry in Core.
+            # Lost replies still require independent settlement readback.
+            journal = "unknown"
+            if trace["upstream_turn_id"] is None and not trace["interrupt_requested"]:
                 try:
-                    inspection = inspect_loopx_turn_journal(
-                        root, goal_id=actor["goal_id"], agent_id=actor["agent_id"], turn_key=found_key,
-                    )
+                    key, replan = _launch_keys(root, request)
+                    if replan is not None:
+                        return None
+                    journal = "absent" if key is None else "present"
+                    if key is not None:
+                        inspection = inspect_loopx_turn_journal(
+                            root, goal_id=actor["goal_id"], agent_id=actor["agent_id"], turn_key=key,
+                        )
                 except (OSError, ValueError, RuntimeError):
                     return None
         else:
@@ -881,11 +898,11 @@ def quota_recovery_probe(
                 return None
             projected["error_code"] = "quota_exhausted"
         observed = _retry_observation(prior, None if (pre_dispatch or restart_probe) else projected)
-        if restart_probe:
+        if trace is not None:
+            observed.update(trace)
             prepared = prior.get("native_context_preparation")
             if isinstance(prepared, Mapping) and prepared.get("planned_method") == "thread/resume":
                 observed["source_thread_id"] = prepared.get("source_thread_id")
-            observed["interrupt_requested"] = any(e.get("kind") == "turn.interrupt_requested" for e in events)
         candidate, due, reason = _delayed_retry(
             service, request, slot, observed, journal, now_ms=time.time_ns() // 1_000_000,
             pre_dispatch_recovery=pre_dispatch,

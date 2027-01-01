@@ -1110,7 +1110,10 @@ def test_automatic_opening_failure_rechecks_once_in_original_session(steward, tm
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_restart_retry_respects_durable_stop_after_handoff(steward, tmp_path, monkeypatch, provider):
+    from unittest.mock import patch
+
     from loopx.capabilities.native_chat import managed_retry as retry
+    from loopx.control_plane.turn_driver import journal_store
 
     store, *_ = steward
     sid, _, post, service, todo = _source(steward, tmp_path, monkeypatch, provider)
@@ -1144,7 +1147,10 @@ def test_restart_retry_respects_durable_stop_after_handoff(steward, tmp_path, mo
         prior = store.turn_for_client(sid, "managed." + op)
         probe = retry.quota_recovery_probe(service, request["actor"], todo_id=todo)
         # A missing journal cannot refute an observed upstream start.
-        assert probe(op, op, prior) == (None if stopped or launched else op + ".precommit-retry")
+        lookup = journal_store._journal_lookup
+        with patch.object(journal_store, "_journal_lookup", wraps=lookup) as locate:
+            assert probe(op, op, prior) == (None if stopped or launched else op + ".precommit-retry")
+            assert locate.call_count == (0 if stopped or launched else 1)
         assert probe(op, op, {**prior, "event_compaction_revision": [-1, -1, -1]}) is None
         events = store.recovery_events(sid, tid)
         if stopped:
@@ -1164,6 +1170,11 @@ def test_restart_retry_respects_durable_stop_after_handoff(steward, tmp_path, mo
         if launched:
             assert probe(op, op, {**prior, "upstream_turn_id": None}) is None
             continue
+        # A governance Turn can precede the worker, with no primary journal yet.
+        instance = request["turn_instance_id"]
+        with patch.object(journal_store, "find_loopx_turn_keys_by_instance",
+                          return_value={instance: None, instance + ".replan": "a" * 64}):
+            assert probe(op, op, prior) is None
         # A replacement thread under the same Session and executor cannot
         # inherit an interrupted launch, even without a Codex resume record.
         from loopx.chat.store import public_chat_turn
