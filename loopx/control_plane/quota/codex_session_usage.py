@@ -111,7 +111,7 @@ def _captured_counters_are_consistent(
             return False
         if before is not None and count < before:
             return False
-    return (totals.get("cached_input_tokens") or 0) <= totals["input_tokens"]
+    return bool((totals.get("cached_input_tokens") or 0) <= totals["input_tokens"])
 
 
 def _rollout_records(path: Path, *, capture: bytes | None = None) -> Iterator[dict[str, Any]]:
@@ -298,7 +298,10 @@ def book_codex_session_usage(
     append it funds, so concurrent bookings serialize on one basis.
     """
     observation, trailing_models = _read_codex_session_usage(rollout_path)
-    baseline = session_usage_baseline(index_path, str(observation["session_id"]))
+    baseline = session_usage_baseline(
+        index_path, str(observation["session_id"]),
+        for_snapshot_id=observation["source_snapshot_id"],
+    )
     binding = {
         "schema_version": "codex_usage_binding_v1",
         "source_snapshot_id": observation["source_snapshot_id"],
@@ -383,7 +386,7 @@ def _usage_index_records(index_path: Path) -> Iterator[tuple[int, dict[str, Any]
 
 
 def session_usage_baseline(
-    index_path: Path, session_id: str
+    index_path: Path, session_id: str, *, for_snapshot_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Reconstruct the session's last accepted cumulative observation.
 
@@ -397,6 +400,9 @@ def session_usage_baseline(
     while reading the basis and appending the row it funds.
     Buffer one record at a time; retain only the selected session's aggregate
     metadata and row identities needed for duplicate suppression.
+
+    Pass the incoming snapshot ID to distinguish an exact replay from a new
+    observation. Only a new observation inherits earlier optional counters.
     """
     sid = str(session_id or "").strip()
     if not sid:
@@ -443,11 +449,20 @@ def session_usage_baseline(
         if last_usage is None or last_usage["source_snapshot_id"] != usage["source_snapshot_id"]:
             snapshot_first_booked_at = row.get("generated_at")
             binding_recorded = False
-                #  any marker keeps this snapshot on the strict path.
+        # Any recorded binding keeps this snapshot on the strict path.
         binding_recorded = binding_recorded or "codex_usage_binding" in row
         last_usage = usage
     if last_usage is None:
         return None
+    # Replays must match what that snapshot actually reported. A later
+    # snapshot still needs each counter's last known cumulative value, even
+    # if an intervening observation omitted it.
+    if for_snapshot_id == last_usage["source_snapshot_id"]:
+        for field in ("cache_tokens", "duration_ms"):
+            if field not in last_usage:
+                int_totals[field] = None
+        if "cost_usd" not in last_usage:
+            cost_total = None
     return {
         "session_id": sid,
         "snapshot_first_booked_at": snapshot_first_booked_at,
