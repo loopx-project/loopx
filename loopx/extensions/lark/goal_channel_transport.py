@@ -19,10 +19,7 @@ from .identity_shapes import (  # noqa: F401
     LARK_MESSAGE_ID_SEARCH as MESSAGE_ID_PATTERN,
     LARK_OPEN_ID_SEARCH as OPEN_ID_PATTERN,
 )
-from ...file_lock import exclusive_file_lock
 from .cli_transport import CommandRunner
-from .goal_channel_contracts import semantic_key
-from .outbound import lark_goal_channel_readback_matches
 
 SAFE_PROFILE_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
 REQUIRED_GOAL_TOPIC_SCOPES = ("im:message", "im:message:readonly")
@@ -431,6 +428,9 @@ def ensure_bot_chat_membership(
 ) -> BotChatMembershipResult:
     """Add one App when needed and verify the exact bot-to-chat relationship."""
 
+    from ...file_lock import exclusive_file_lock
+    from .goal_channel_gate_contracts import semantic_key
+
     # Callers hold the project binding lock. Different projects can share a
     # target store, so serialize their membership reads and writes per chat/App.
     # Keep the binding reservation for direct callers and changes of store.
@@ -524,6 +524,8 @@ def message_readback_verified(
     if result.get("returncode") != 0:
         return False
     try:
+        from .outbound import lark_goal_channel_readback_matches
+
         return lark_goal_channel_readback_matches(
             payload=json_payload(result),
             message_id=message_id,
@@ -532,7 +534,7 @@ def message_readback_verified(
             expected_goal_id=expected_goal_id,
             allow_missing_chat_id=allow_missing_chat_id,
         )
-    except (OSError, RuntimeError, ValueError):
+    except (ImportError, OSError, RuntimeError, ValueError):
         # A local verifier failure must still let the caller persist the send.
         return False
 

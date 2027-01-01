@@ -18,7 +18,7 @@ from loopx.cli_commands import goal_channel_operation as goal_channel_operation_
 from loopx.extensions.lark.cli_transport import CommandRunner, default_subprocess_runner
 from loopx.extensions.lark import goal_channel_contracts
 from loopx.extensions.lark import goal_channel_lifecycle
-from loopx.extensions.lark import goal_channel_runtime, goal_channel_transport
+from loopx.extensions.lark import goal_channel_runtime, outbound
 from loopx.extensions.lark.goal_channel import (
     GOAL_CHANNEL_BINDING_SCHEMA_VERSION,
     configure_lark_goal_channel_automation,
@@ -2215,7 +2215,7 @@ def test_notify_gate_records_sent_unverified_generation_before_returning(
         def unavailable(**kwargs: Any) -> bool:
             raise TimeoutError("readback verifier timed out")
 
-        monkeypatch.setattr(goal_channel_transport, "lark_goal_channel_readback_matches", unavailable)
+        monkeypatch.setattr(outbound, "lark_goal_channel_readback_matches", unavailable)
 
     binding_path = _gate_test_binding(tmp_path)
     calls: list[list[str]] = []
