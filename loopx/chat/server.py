@@ -1244,10 +1244,8 @@ class ChatRequestHandler(
             if extension_blocker is not None:
                 self._send_error(extension_blocker, status=400, error_code="extension_unavailable")
                 return
-            provider_target = goal_channel_target_for_name(
-                read_goal_channel_targets(self._goal_channel_target_path()),
-                target_name,
-            )
+            target_path = self._goal_channel_target_path()
+            provider_target = goal_channel_target_for_name(read_goal_channel_targets(target_path), target_name)
             if provider_target is None:
                 self._send_error("configure the named shared provider target first", status=400, error_code="provider_target_missing")
                 return
@@ -1258,6 +1256,7 @@ class ChatRequestHandler(
                 binding_path=binding_path,
                 target_name=target_name,
                 provider_target=provider_target,
+                target_path=target_path,
                 notifications_only=body.get("notifications_only", False),
                 execute=execute,
             )

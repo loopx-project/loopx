@@ -128,6 +128,7 @@ def setup_lark_goal_channel(
     registry_path: Path,
     goal_id: str,
     binding_path: Path,
+    target_path: Path | None = None,
     target_name: str | None = None,
     provider_target: Mapping[str, Any] | None = None,
     kanban_config_path: Path | None = None,
@@ -416,6 +417,7 @@ def setup_lark_goal_channel(
     if execute:
         membership_result = ensure_bot_chat_membership(
             binding_path=binding_path,
+            target_path=target_path,
             runner=runner,
             cli_bin=effective_cli_bin,
             bot_profile=effective_profile or None,

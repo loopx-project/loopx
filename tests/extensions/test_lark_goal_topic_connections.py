@@ -1272,6 +1272,17 @@ def test_topic_invitation_survives_setup_for_another_group(tmp_path: Path) -> No
         return base(args, cwd, timeout)
 
     assert not _connect_default_product_group(tmp_path, runner)["ok"]
+    # A second project can connect through the same runtime target store.
+    # Its separate binding must not allow a second invitation after a timeout.
+    peer = _connect_registered_agent(
+        registry=_registry(tmp_path / "peer"), goal_id="goal-beta",
+        binding_path=tmp_path / "peer" / "goal-channel.json",
+        target_path=tmp_path / "goal-channel-targets.json", app_ref="mew",
+        chat_id=CHAT_ID, chat_name="Product group", incoming_mode="mentions",
+        runner=runner, cli_bin="fake-lark",
+    )
+    assert peer["blocker"] == "channel_membership_unverified"
+    assert not peer["external_write_performed"]
     for chat in ("oc_other", CHAT_ID):
         packet = setup_lark_goal_channel(
             registry=_registry(tmp_path), registry_path=tmp_path / ".loopx" / "registry.json",

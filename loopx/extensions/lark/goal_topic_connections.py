@@ -586,6 +586,7 @@ def connect_lark_goal_topic(
     else:
         membership_result = ensure_bot_chat_membership(
             binding_path=binding_path,
+            target_path=target_path,
             runner=runner,
             cli_bin=effective_cli_bin,
             bot_profile=profile,

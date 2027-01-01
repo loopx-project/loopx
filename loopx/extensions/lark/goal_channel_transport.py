@@ -19,6 +19,7 @@ from .identity_shapes import (  # noqa: F401
     LARK_MESSAGE_ID_SEARCH as MESSAGE_ID_PATTERN,
     LARK_OPEN_ID_SEARCH as OPEN_ID_PATTERN,
 )
+from ...file_lock import exclusive_file_lock
 from .cli_transport import CommandRunner
 from .goal_channel_contracts import semantic_key
 from .outbound import lark_goal_channel_readback_matches
@@ -421,6 +422,7 @@ def _invite_bot(
 def ensure_bot_chat_membership(
     *,
     binding_path: Path,
+    target_path: Path | None,
     runner: CommandRunner,
     cli_bin: str,
     bot_profile: str | None,
@@ -429,26 +431,47 @@ def ensure_bot_chat_membership(
 ) -> BotChatMembershipResult:
     """Add one App when needed and verify the exact bot-to-chat relationship."""
 
+    # Callers hold the project binding lock. Different projects can share a
+    # target store, so serialize their membership reads and writes per chat/App.
+    # Keep the binding reservation for direct callers and changes of store.
+    def reservation(path: Path) -> Path:
+        key = semantic_key(path.name, chat_id, app_id).removeprefix("sha256:")
+        return path.expanduser().with_name(f".lark-invite-{key}.pending")
+
+    local = reservation(binding_path)
+    shared = reservation(target_path) if target_path else local
+    with exclusive_file_lock(shared, operation="lark_goal_invitation"):
+        return _ensure_membership_locked(
+            reservations=(shared, local) if shared != local else (local,),
+            runner=runner, cli_bin=cli_bin, bot_profile=bot_profile, chat_id=chat_id, app_id=app_id,
+        )
+
+
+def _ensure_membership_locked(
+    *, reservations: tuple[Path, ...], runner: CommandRunner, cli_bin: str,
+    bot_profile: str | None, chat_id: str, app_id: str,
+) -> BotChatMembershipResult:
+    def release() -> None:
+        for path in reservations:
+            path.unlink(missing_ok=True)
+
     present = _listed_bot(
         runner=runner, cli_bin=cli_bin, profile=bot_profile,
         chat_id=chat_id, app_id=app_id, before_invite=True, require_access=True,
     )
     if present is None:
         return BotChatMembershipResult.ALREADY_UNVERIFIED
-    # Both callers hold the binding lock. Reserve this chat/App before the
-    # non-idempotent call. A complete but stale list cannot disprove dispatch.
-    # Keep the reservation separate from the last verified binding and its routes.
-    key = semantic_key(binding_path.name, chat_id, app_id).removeprefix("sha256:")
-    pending = binding_path.expanduser().with_name(f".lark-invite-{key}.pending")
     if not present:
-        try:
-            pending.touch(mode=0o600, exist_ok=False)
-        except FileExistsError:
+        # Even a complete list can lag dispatch. Never use another project's
+        # pending invitation as proof of access or a reason to send again.
+        if any(path.exists() for path in reservations):
             return BotChatMembershipResult.ALREADY_UNVERIFIED
+        for path in reservations:
+            path.touch(mode=0o600, exist_ok=False)
         invitation = _invite_bot(runner=runner, cli_bin=cli_bin, chat_id=chat_id, app_id=app_id)
         response = json_payload(invitation)
         if command_not_started(invitation):
-            pending.unlink(missing_ok=True)
+            release()
             return BotChatMembershipResult.ADD_FAILED
         data = response.get("data", response)
         if (
@@ -464,7 +487,7 @@ def ensure_bot_chat_membership(
             app_id=app_id, require_access=True,
         ) is not True:
             return BotChatMembershipResult.ADDED_UNVERIFIED
-    pending.unlink(missing_ok=True)
+    release()
     return BotChatMembershipResult.ALREADY_VERIFIED if present else BotChatMembershipResult.ADDED_VERIFIED
 
 

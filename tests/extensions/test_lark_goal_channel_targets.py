@@ -191,6 +191,7 @@ def test_shared_target_cli_parses_add_setup_and_bounded_attach() -> None:
     bounded = goal_channel_cli._attach_goals(
         registry={},
         registry_path=Path("registry.json"),
+        target_path=Path("targets.json"),
         goal_ids=[f"goal-{index}" for index in range(9)],
         target_name="loopx-dev",
         provider_target=_provider_target(),
@@ -218,6 +219,7 @@ def test_effectful_attach_stops_after_first_failed_goal(
 
     def setup(**kwargs: Any) -> dict[str, Any]:
         goal_id = str(kwargs["goal_id"])
+        assert kwargs["target_path"] == tmp_path / "shared.json"
         attempted.append(goal_id)
         ok = goal_id != "goal-fail"
         return {
@@ -233,6 +235,7 @@ def test_effectful_attach_stops_after_first_failed_goal(
     result = goal_channel_cli._attach_goals(
         registry={},
         registry_path=tmp_path / "registry.json",
+        target_path=tmp_path / "shared.json",
         goal_ids=["goal-ok", "goal-fail", "goal-never-attempted"],
         target_name="loopx-dev",
         provider_target=_provider_target(),
