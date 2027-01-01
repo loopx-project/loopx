@@ -12,6 +12,25 @@ function state(value: unknown): "active" | "stopped" {
   throw new EffectRuntimeRequestError("Goal activation state must be active or stopped");
 }
 
+function generation(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new EffectRuntimeRequestError("invalid Goal lifetime during activation upgrade");
+  }
+  return value;
+}
+
+// Only omission denotes a legacy field. Validate before applying any fallback.
+function identity(row: JsonObject) {
+  let instanceId: string | undefined;
+  if (Object.hasOwn(row, "goal_instance_id")) {
+    if (typeof row.goal_instance_id !== "string" || !row.goal_instance_id.trim()) {
+      throw new EffectRuntimeRequestError("invalid Goal instance during activation upgrade");
+    }
+    instanceId = row.goal_instance_id;
+  }
+  return {instanceId, lifetime: Object.hasOwn(row, "lifetime") ? generation(row.lifetime) : undefined};
+}
+
 export function migrateGoalActivationMetadata(params: JsonObject): JsonObject {
   if (!Array.isArray(params.registries)) throw new EffectRuntimeRequestError("registries must be an array");
   const registries = params.registries.map(raw => {
@@ -19,20 +38,28 @@ export function migrateGoalActivationMetadata(params: JsonObject): JsonObject {
     const path = requireNonEmptyString(row.path, "registry path");
     const payload = requireJsonObject(row.payload, "registry payload");
     if (payload.goals !== undefined && !Array.isArray(payload.goals)) throw new EffectRuntimeRequestError("registry goals must be an array");
-    return {path, payload, goals: (payload.goals ?? []) as unknown[]};
+    const watermarks = Object.hasOwn(payload, "goal_lifetimes") && payload.goal_lifetimes !== undefined
+      ? requireJsonObject(payload.goal_lifetimes, "Goal lifetimes") : undefined;
+    return {path, payload, watermarks, seen: new Map<unknown, boolean>(), goals: (payload.goals ?? []) as unknown[]};
   });
   if (new Set(registries.map(row => row.path)).size !== registries.length) throw new EffectRuntimeRequestError("duplicate registry path");
   const nodes = registries.flatMap(registry => registry.goals.map((raw, index) => {
     const goal = requireJsonObject(raw, "registry Goal");
-    // Omission is the historic wire shape. An explicitly invalid identity
-    // must never join a different Goal through a nullish fallback.
-    if (Object.hasOwn(goal, "goal_instance_id")
-      && (typeof goal.goal_instance_id !== "string" || !goal.goal_instance_id.trim())) {
-      throw new EffectRuntimeRequestError("invalid Goal instance during activation upgrade");
+    const stamp = Object.hasOwn(goal, "provenance") && goal.provenance !== undefined
+      ? requireJsonObject(goal.provenance, "Goal provenance") : undefined;
+    const top = identity(goal);
+    const nested = stamp && identity(stamp);
+    if ((top.instanceId !== undefined && nested?.instanceId !== undefined && top.instanceId !== nested.instanceId)
+      || (top.lifetime !== undefined && nested?.lifetime !== undefined && top.lifetime !== nested.lifetime)) {
+      throw new EffectRuntimeRequestError("ambiguous Goal provenance during activation upgrade");
     }
-    if (Object.hasOwn(goal, "lifetime")
-      && (typeof goal.lifetime !== "number" || !Number.isSafeInteger(goal.lifetime) || goal.lifetime < 0)) {
-      throw new EffectRuntimeRequestError("invalid Goal lifetime during activation upgrade");
+    const instanceId = top.instanceId ?? nested?.instanceId;
+    const lifetime = top.lifetime ?? nested?.lifetime;
+    const marks = registry.watermarks;
+    const watermark = marks && typeof goal.id === "string" && Object.hasOwn(marks, goal.id)
+      ? generation(marks[goal.id]) : undefined;
+    if (lifetime !== undefined && watermark !== undefined && lifetime !== watermark) {
+      throw new EffectRuntimeRequestError("stale Goal lifetime during activation upgrade");
     }
     const activation = goal.activation == null ? null : requireJsonObject(goal.activation, "Goal activation");
     if (activation?.schema_version && activation.schema_version !== SCHEMA) {
@@ -42,8 +69,16 @@ export function migrateGoalActivationMetadata(params: JsonObject): JsonObject {
     const hasAlias = Object.hasOwn(goal, "activation_state");
     const alias = goal.activation_state == null ? null : state(goal.activation_state);
     const legacyPause = goal.status === "paused" || goal.status === "stopped";
-    return {registry, index, goal, activation, current, legacyPause,
-      legacy: legacyPause || hasAlias,
+    const legacy = legacyPause || hasAlias;
+    const participating = legacy || Boolean(goal.source_registry) || stamp !== undefined || instanceId !== undefined
+      || lifetime !== undefined || watermark !== undefined;
+    // Even a non-participating row makes a participating alias ambiguous, in either order.
+    const prior = registry.seen.get(goal.id);
+    if (prior !== undefined && (prior || participating)) {
+      throw new EffectRuntimeRequestError("ambiguous source Goal during activation upgrade");
+    }
+    registry.seen.set(goal.id, participating);
+    return {registry, index, goal, instanceId, lifetime, activation, current, legacyPause, legacy,
       stopped: legacyPause || alias === "stopped" || current === "stopped"};
   }));
   // Only an exact source route and the same Goal lifetime join a projection to
@@ -53,17 +88,20 @@ export function migrateGoalActivationMetadata(params: JsonObject): JsonObject {
   for (const node of nodes) {
     if (!node.goal.source_registry) continue;
     const matches = nodes.filter(candidate => candidate.registry.path === node.goal.source_registry
-      && candidate.goal.id === node.goal.id
-      && candidate.goal.goal_instance_id === node.goal.goal_instance_id);
+      && candidate.goal.id === node.goal.id);
     if (matches.length > 1) throw new EffectRuntimeRequestError("ambiguous source Goal during activation upgrade");
     const source = matches[0];
     if (!source) continue;
-    if (source.goal.lifetime !== node.goal.lifetime) {
-      if (source.goal.lifetime === undefined || node.goal.lifetime === undefined) {
-        throw new EffectRuntimeRequestError("incomplete Goal lifetime during activation upgrade");
-      }
-      continue;
+    // Fallback Stop may stamp only the modern projection while its source awaits upgrade.
+    if (!node.legacy && source.instanceId === undefined && source.lifetime === undefined
+      && node.instanceId !== undefined && node.lifetime !== undefined) continue;
+    if ((source.instanceId === undefined) !== (node.instanceId === undefined)) {
+      throw new EffectRuntimeRequestError("incomplete Goal instance during activation upgrade");
     }
+    if ((source.lifetime === undefined) !== (node.lifetime === undefined)) {
+      throw new EffectRuntimeRequestError("incomplete Goal lifetime during activation upgrade");
+    }
+    if (source.instanceId !== node.instanceId || source.lifetime !== node.lifetime) continue;
     const merged = new Set([...components.get(node)!, ...components.get(source)!]);
     for (const member of merged) components.set(member, merged);
   }
