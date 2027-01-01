@@ -240,7 +240,7 @@
       "content_digest_signal": "turn key SHA-256",
       "observed_reference": "goal_id + goal_instance_id for source_session_v1; goal_id otherwise",
       "producer_sites": [
-        "loopx/control_plane/goals/first_party_host_admission.py::FirstPartyHostGoalAdmission.source_journal_admission",
+        "loopx/control_plane/goals/first_party_host_admission.py::FirstPartyHostGoalAdmission.source_journal_admission_locked",
         "loopx/control_plane/turn_driver/turn_journal_runtime.py::write_turn_journal"
       ],
       "consumer_sites": [
