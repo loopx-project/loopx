@@ -684,6 +684,7 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(
     selection_fp = runner.shard_selection_fingerprint(
         shards=12, split_algorithm="duration_based_chunks", seed=None, extra_pytest_args=[],
         python_bin=Path(sys.executable), tool_path=os.environ["PATH"],
+        tools=runner.verify_tree.release_tool_paths(os.environ["PATH"]),
     )
     receipt = {
         "source": expected, "current_source": expected, "selection_fingerprint": selection_fp,
@@ -1371,6 +1372,45 @@ def test_tool():
     assert not (retry / "receipt-pytest.json").exists()
     assert run(out, bad, good) == 1
     assert json.loads((out / "receipt-pytest.json").read_text())["status"] == "failed"
+
+
+def test_release_retry_excludes_shard_that_saw_a_new_tool(tmp_path: Path) -> None:
+    from scripts.qualify_release_commit import main
+
+    repo = _clean_release_repo(tmp_path, {
+        "test_lookup.py": """from pathlib import Path
+import os, shutil
+
+def test_lookup():
+    root = Path(__file__).parents[2]
+    if (root / "pending").exists():
+        (root / "pending").replace(root / "early" / ("uv.exe" if os.name == "nt" else "uv"))
+    (root / "observed").write_bytes(Path(shutil.which("uv")).read_bytes())
+""",
+    })
+    early, late, out = tmp_path / "early", tmp_path / "late", tmp_path / "out"
+    early.mkdir()
+    late.mkdir()
+    name = "uv.exe" if os.name == "nt" else "uv"
+    for tool, value in ((late / name, b"normal"), (tmp_path / "pending", b"temporary")):
+        tool.write_bytes(value)
+        tool.chmod(0o755)
+    args = [
+        "--repo-root", str(repo), "--output-dir", str(out), "--shards", "1",
+        "--extra-bin-dir", str(early), "--extra-bin-dir", str(late),
+        "--no-pytest-split", "--no-keep-failed-namespaces",
+    ]
+    with pytest.raises(RuntimeError, match="changed during qualification"):
+        main(args)
+    assert (tmp_path / "observed").read_bytes() == b"temporary"
+    assert not (out / "receipt-pytest.json").exists()
+    (early / name).unlink()
+    assert main(args) == 0
+    assert (tmp_path / "observed").read_bytes() == b"normal"
+    (early / "unrelated").touch()
+    (tmp_path / "observed").unlink()
+    assert main(args) == 0
+    assert not (tmp_path / "observed").exists()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="requires POSIX launcher links")

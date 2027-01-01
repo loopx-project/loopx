@@ -74,13 +74,17 @@ def _file_digest(path: Path, *, executable: bool = False) -> str:
         ))
 
 
-def release_toolchain(tool_path: str, files: list[Path]) -> str:
+def release_tool_paths(tool_path: str) -> tuple[str, ...]:
+    paths = (shutil.which(name, path=tool_path) for name in ("node", "git", "uv"))
+    return (sys.executable, *(path for path in paths if path))
+
+
+def release_toolchain(tools: tuple[str, ...], files: list[Path]) -> str:
     """Fingerprint the actual interpreter, installed distributions and external release tools."""
-    tools = [sys.executable, *(shutil.which(name, path=tool_path) for name in ("node", "git", "uv"))]
     return release_payload_digest({
         "python": sys.version, "platform": sys.platform,
         "packages": sorted((d.name, d.version) for d in metadata.distributions()),
-        "tools": [(t, _file_digest(Path(t), executable=True)) for t in tools if t],
+        "tools": [(t, _file_digest(Path(t), executable=True)) for t in tools],
         "files": [(str(f), _file_digest(f)) for f in files],
     })
 
@@ -99,7 +103,7 @@ def _inputs(core: Path, packs: Path, source: dict[str, Any], pin: str) -> str | 
         files.extend(sorted(f for f in Path(cache).iterdir() if f.is_file()))
     return release_payload_digest({
         "source": source, "pin": pin, "core": str(core), "packs": str(packs), "env": env,
-        "toolchain": release_toolchain(os.environ.get("PATH", os.defpath), files),
+        "toolchain": release_toolchain(release_tool_paths(os.environ.get("PATH", os.defpath)), files),
     })
 
 
