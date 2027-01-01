@@ -19,7 +19,8 @@ def _run_fresh(code: str) -> dict[str, object]:
     env["PYTHONPATH"] = str(REPO_ROOT)
     env["PYTHONSAFEPATH"] = "1"
     proc = subprocess.run(
-        [sys.executable, "-c", code],
+        # Keep editable installs of other checkouts out of module discovery.
+        [sys.executable, "-S", "-c", code],
         cwd=str(REPO_ROOT),
         env=env,
         text=True,
@@ -32,14 +33,15 @@ def _run_fresh(code: str) -> dict[str, object]:
 def test_importing_gate_context_and_readiness_modules_defers_heavy_imports() -> None:
     result = _run_fresh(
         """
-import json, sys
+import importlib.util, json, sys
 from loopx import (
-    goal_mode_context,
     heartbeat_prequota,
     pr_review_merge_readiness,
     promotion_gate,
 )
+from loopx.hosts import goal_mode_context
 
+assert importlib.util.find_spec("loopx.goal_mode_context") is None
 forbidden = [
     "loopx.history",
     "loopx.paths",
@@ -72,7 +74,6 @@ print(json.dumps({
 
 def test_gate_context_and_readiness_lazy_reexports_preserve_identity() -> None:
     from loopx import (
-        goal_mode_context,
         heartbeat_prequota,
         history,
         paths,
@@ -80,6 +81,7 @@ def test_gate_context_and_readiness_lazy_reexports_preserve_identity() -> None:
         promotion_gate,
     )
     from loopx.capabilities.pr_review_queue import merge_readiness
+    from loopx.hosts import goal_mode_context
 
     assert goal_mode_context.load_registry is history.load_registry
     assert promotion_gate.load_registry is history.load_registry

@@ -16,8 +16,8 @@ from loopx.control_plane.goals.deletion_service import delete_stopped_goal
 from loopx.control_plane.projects.registry import bind_session
 from loopx.control_plane.quota.goal_boundary import registry_goal_by_id
 from loopx.global_registry import sync_project_registry_to_global
-from loopx.goal_mode_context import resolve_goal_context
 from loopx.history import load_registry
+from loopx.hosts.goal_mode_context import resolve_goal_context
 
 
 def _payload_digest(payload: dict[str, object]) -> str:

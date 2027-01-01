@@ -1,6 +1,6 @@
 {
   "schema": "loopx_top_level_module_budget_v0",
-  "baseline_commit": "f0ca9cef0e394b62d4a0f28c54beba16cb7aa29c",
-  "max_top_level_modules": 102,
+  "baseline_commit": "553c8e23c701c264eaa06536f8d1fd5e25d74c51",
+  "max_top_level_modules": 101,
   "allowlist": ["__init__.py", "entrypoint.py", "cli.py"]
 }
