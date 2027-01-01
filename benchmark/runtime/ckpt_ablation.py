@@ -765,13 +765,15 @@ def summarize_ablation_results(
         active_sec = _active_seconds(rows, coverage_mode)
         overhead_ratio = _share(ctrl_sec, active_sec) if coverage_mode != "unmeasured" else None
 
-        cached_in = sum(int(r.get("cached_input_tokens", 0)) for r in rows)
-        uncached_in = sum(int(r.get("uncached_input_tokens", 0)) for r in rows)
-        out_tok = sum(int(r.get("output_tokens", 0)) for r in rows)
-        cold_prefill = sum(int(r.get("cold_prefill_tokens", 0)) for r in rows)
-        cache_aware_input = round(uncached_in + cache_read_discount * cached_in, 2)
         cached = _observed_total(rows, "cached_input_tokens")
         uncached = _observed_total(rows, "uncached_input_tokens")
+        cache_aware_input = (
+            round(uncached + cache_read_discount * cached, 2)
+            if cached is not None and uncached is not None else None
+        )
+        cold_prefill = _observed_total(rows, "cold_prefill_tokens")
+        peaks = [row.get("peak_context_tokens") for row in rows]
+        peak_context = max(peaks) if all(type(v) is int and v >= 0 for v in peaks) else None
         total_input = cached + uncached if cached is not None and uncached is not None else None
 
         total_tool_steps = _observed_total(rows, "total_tool_steps", positive=True)
@@ -860,15 +862,15 @@ def summarize_ablation_results(
             },
             "cache_and_prefill_efficiency": {
                 "cold_prefill_tokens": cold_prefill,
-                "cold_prefill_ratio": _share(_observed_total(rows, "cold_prefill_tokens"), uncached),
+                "cold_prefill_ratio": _share(cold_prefill, uncached),
                 "cache_hit_rate": _share(cached, total_input),
                 "cache_cliff_count": _observed_total(rows, "cache_cliff_count"),
             },
-            "peak_context_tokens": max((int(r.get("peak_context_tokens", 0)) for r in rows), default=0),
+            "peak_context_tokens": peak_context,
             "cold_prefill_tokens": cold_prefill,
-            "cached_input_tokens": cached_in,
-            "uncached_input_tokens": uncached_in,
-            "output_tokens": out_tok,
+            "cached_input_tokens": cached,
+            "uncached_input_tokens": uncached,
+            "output_tokens": _observed_total(rows, "output_tokens"),
             "cache_aware_effective_input_tokens": cache_aware_input,
             "billing_usd": billing_usd,
             "stop_reasons": sorted({str(r.get("stop_reason", "unknown")) for r in rows}),
@@ -996,12 +998,13 @@ def render_ablation_markdown(summary: dict[str, Any]) -> str:
         cp_ts_str = percent(coe.get("control_plane_token_steps_share"))
         ov_ts_str = percent(coe.get("oversized_tool_output_token_steps_share"))
         cp_ratio_str = percent(cpe.get("cold_prefill_ratio"))
+        peak = arm.get("peak_context_tokens")
         lines.append(
             f"| `{arm['arm_id']}` | `{arm['attribution_kind']}` | {arm['mean_peak_post_ckpt_delta']:+.4f} | "
             f"{arm['dead_end_repeat_rate']:.1%} | `{arm.get('control_plane_coverage_mode', 'wrapper_only')}` | "
             f"`{arm.get('three_dim_overhead_status', 'partial_wrapper_only')}` | "
             f"{percent(arm['control_plane_overhead_ratio'])} | {cp_tool_str} | {cp_ts_str} | {ov_ts_str} | "
-            f"{cp_ratio_str} | {arm['peak_context_tokens']} | `{arm['billing_usd']}` |"
+            f"{cp_ratio_str} | {peak if peak is not None else 'n/a'} | `{arm['billing_usd']}` |"
         )
     lines.extend(["", "## ABBA Paired Deltas vs Baseline", ""])
     for pair in summary["abba_pairs"]:
