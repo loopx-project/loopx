@@ -254,6 +254,31 @@ def release_source_repo(tmp_path: Path) -> Path:
     return source_repo
 
 
+def test_release_source_keeps_commit_and_tree_together_across_checkout(
+    release_source_repo: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane.testing import release_commit_qualification as qualification
+
+    repo = release_source_repo
+    first = collect_release_source_identity(repo)
+    (repo / "source.txt").write_text("next release\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "new tree")
+    second = collect_release_source_identity(repo)
+    _git(repo, "checkout", "--detach", first["git_commit"])
+    read = qualification._git
+
+    def switch_after_head(root: Path, *args: str) -> str:
+        result = read(root, *args)
+        if "HEAD" in args:
+            monkeypatch.setattr(qualification, "_git", read)
+            _git(repo, "checkout", "--detach", second["git_commit"])
+        return result
+
+    monkeypatch.setattr(qualification, "_git", switch_after_head)
+    assert collect_release_source_identity(repo) == first
+    assert collect_release_source_identity(repo) == second
+
+
 @pytest.mark.parametrize("boundary", ["time", "receipt", "source", "id", "conflict"])
 def test_release_cli_never_echoes_verification_metadata(
     tmp_path: Path, release_source_repo: Path, boundary: str,
@@ -881,6 +906,18 @@ def test_release_reuses_only_verified_unchanged_inputs(tmp_path: Path) -> None:
     _git(repo, "add", "tests/conftest.py")
     _git(repo, "commit", "-m", "shared inputs")
     assert not evaluate()["ready_for_release"]
+
+
+def test_release_rejects_mixed_added_and_modified_test_modules(tmp_path: Path) -> None:
+    from loopx.control_plane.testing.release_commit_qualification import release_input_delta
+
+    repo = _clean_release_repo(tmp_path, {"test_existing.py": "def test_value(): pass\n"})
+    old = collect_release_source_identity(repo)
+    for name in ("test_existing.py", "test_new.py"):
+        (repo / "tests" / name).write_text("def test_value(): assert True\n", encoding="utf-8")
+    _git(repo, "add", "tests/test_existing.py", "tests/test_new.py")
+    _git(repo, "commit", "-m", "modify and add tests")
+    assert release_input_delta(repo, collect_release_source_identity(repo), old) is None
 
 
 def test_release_rechecks_only_affected_partitions(tmp_path: Path) -> None:

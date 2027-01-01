@@ -490,6 +490,14 @@ def _normalize_check(
     }, sorted(set(failures)), sorted(set(source_mismatches))
 
 
+def _head_commit_tree(repo_root: Path) -> tuple[str, str]:
+    # Read both IDs from one commit even if HEAD moves between Git invocations.
+    commit, tree = _git(
+        repo_root, "show", "-s", "--no-notes", "--no-show-signature", "--format=%H%n%T", "HEAD", "--",
+    ).splitlines()
+    return _hex_id(commit, field="git_commit"), _hex_id(tree, field="git_tree")
+
+
 def release_input_delta(
     repo_root: Path, candidate: Mapping[str, Any], prior: object,
 ) -> frozenset[str] | None:
@@ -505,7 +513,7 @@ def release_input_delta(
         if any(source[k] != candidate[k] for k in ("package_version", "version_tag")):
             return None
         before, after = source["git_commit"], candidate["git_commit"]
-        if _git(repo_root, "rev-parse", "HEAD", "HEAD^{tree}").splitlines() != [after, candidate["git_tree"]]:
+        if _head_commit_tree(repo_root) != (after, candidate["git_tree"]):
             return None
         if _git(repo_root, "merge-base", before, after) != before:
             return None
@@ -513,12 +521,14 @@ def release_input_delta(
             return None
         if source["git_tree"] == candidate["git_tree"]:
             return frozenset()
-        args = ("diff", "--no-renames", "--no-ext-diff", "--ignore-submodules=none",
-                "--name-only", "-z", before, after, "--")
-        paths = _git(repo_root, *args)
-        if not paths or paths != _git(repo_root, "diff", "--diff-filter=M", *args[1:]):
+        fields = _git(
+            repo_root, "diff", "--no-renames", "--no-ext-diff", "--ignore-submodules=none",
+            "--name-status", "-z", before, after, "--",
+        ).split("\0")
+        # With renames off each record is a status and a path, both NUL-terminated.
+        if fields.pop() or not fields or len(fields) % 2 or any(kind != "M" for kind in fields[::2]):
             return None
-        changed = frozenset(paths.removesuffix("\0").split("\0"))
+        changed = frozenset(fields[1::2])
         if all(re.fullmatch(r"tests/(?:[\w.-]+/)*test_[\w-]+\.py", name)
                and (repo_root / name).is_file() and not (repo_root / name).is_symlink()
                for name in changed):
@@ -731,9 +741,10 @@ def collect_release_source_identity(repo_root: Path) -> dict[str, Any]:
     root = repo_root.expanduser().resolve()
     status = _git(root, "status", "--porcelain")
     package_version = _checkout_package_version(root)
+    commit, tree = _head_commit_tree(root)
     return {
-        "git_commit": _hex_id(_git(root, "rev-parse", "HEAD"), field="git_commit"),
-        "git_tree": _hex_id(_git(root, "rev-parse", "HEAD^{tree}"), field="git_tree"),
+        "git_commit": commit,
+        "git_tree": tree,
         "git_dirty": bool(status),
         "package_version": package_version,
         "version_tag": f"v{package_version}",
