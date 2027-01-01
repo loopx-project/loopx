@@ -293,11 +293,25 @@ def test_attach_interruption_keeps_only_completed_receipts(
 
     monkeypatch.setattr(goal_channel_cli, "_source_context", route)
     monkeypatch.setattr(goal_channel_cli, "setup_lark_goal_channel", setup)
-    result = goal_channel_cli._attach_goals(
-        registry=registry, registry_path=tmp_path / ".loopx" / "registry.json",
-        goal_ids=[GOAL_ID, *ids], target_name="loopx-dev",
-        provider_target=_provider_target(), execute=execute,
+    monkeypatch.setattr(goal_channel_cli, "load_registry", lambda _: registry)
+    monkeypatch.setattr(goal_channel_cli, "resolve_extension_activation", lambda *a, **kw: {})
+    target = tmp_path / "targets.json"
+    assert add_lark_goal_channel_target(
+        target_path=target, target_name="loopx-dev", chat_id=CHAT_ID,
+        bot_app_id="cli_public_fixture", execute=True,
+    )["ok"]
+    args = build_parser().parse_args([
+        "goal-channel", "attach", "--target", "loopx-dev", "--target-path", str(target),
+        *(arg for goal in [GOAL_ID, *ids] for arg in ("--goal-id", goal)),
+        *(["--execute"] if execute else []),
+    ])
+    packets: list[dict[str, Any]] = []
+    rc = goal_channel_cli.handle_goal_channel_command(
+        args, registry_path=tmp_path / ".loopx" / "registry.json", runtime_root_arg=str(tmp_path),
+        print_payload=lambda packet, *_: packets.append(packet), output_format=lambda _: "json",
     )
+    assert rc == 1
+    (result,) = packets
     assert not result["ok"] and not result["readback_verified"]
     assert result["blocker"] == ("provider_api_failed" if failure == "persist" else "invalid_configuration")
     assert result["external_write_performed"] is (prior_write or uncertain)

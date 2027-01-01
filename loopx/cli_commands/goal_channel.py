@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from functools import partial
 from importlib import import_module
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -399,29 +400,37 @@ def _attach_goals(
     # erase earlier writes or echo an untrusted input in the error path.
     check_public = _lazy("assert_public_packet")
     check_public({"target_name": target_name})
+
+    def prepare(goal_id: str) -> Callable[[], dict[str, Any]]:
+        source_registry, source_registry_path, binding_path, _ = _source_context(
+            registry=registry, registry_path=registry_path, goal_id=goal_id,
+        )
+        _lazy("goal_from_registry")(source_registry, goal_id)
+        check_public({"goal_id": goal_id})
+        return partial(
+            _lazy("setup_lark_goal_channel"),
+            registry=source_registry,
+            registry_path=source_registry_path,
+            goal_id=goal_id,
+            binding_path=binding_path,
+            target_name=target_name,
+            provider_target=provider_target,
+            execute=execute,
+        )
+
     interruption = None
     interrupted_status = None
     for goal_id in unique_goal_ids:
-        write_possible = False
+        dispatch = None
         try:
-            source_registry, source_registry_path, binding_path, _ = _source_context(
-                registry=registry, registry_path=registry_path, goal_id=goal_id,
-            )
-            _lazy("goal_from_registry")(source_registry, goal_id)
-            check_public({"goal_id": goal_id})
-            setup = _lazy("setup_lark_goal_channel")
-            write_possible = execute
-            result = setup(
-                registry=source_registry, registry_path=source_registry_path,
-                goal_id=goal_id, binding_path=binding_path, target_name=target_name,
-                provider_target=provider_target, execute=execute,
-            )
+            dispatch = prepare(goal_id)
+            result = dispatch()
         except Exception as exc:
             # A binding save may fail after a successful provider write.
             interruption = (
                 "invalid_configuration" if isinstance(exc, ValueError) else "provider_api_failed"
             )
-            interrupted_status = "unknown" if write_possible else "not_attempted"
+            interrupted_status = "unknown" if execute and dispatch is not None else "not_attempted"
             break
         row: dict[str, Any] = {
             "goal_id": goal_id,
