@@ -12,8 +12,9 @@ import {prepareCoordinationProjectionCommit} from "../loopx/control_plane/coordi
 import {coordinationCommandFixture} from "../tests/control_plane_ts/coordination_command_fixture.ts";
 import {bootstrapAcceptanceTree, evolveAcceptanceTree, resolveAcceptanceTreeOwnerGate} from "../loopx/control_plane/goals/acceptance_tree.ts";
 
+const stores = [FileAuthorityStore, SqliteAuthorityStore];
 const cases = [];
-if (isMainThread) for (const Store of [FileAuthorityStore, SqliteAuthorityStore]) {
+if (isMainThread) for (const Store of stores) {
   const root = await mkdtemp(join(tmpdir(), "replan-guard-"));
   try {
     const store = new Store(root, "goal-a");
@@ -57,9 +58,9 @@ if (isMainThread) for (const Store of [FileAuthorityStore, SqliteAuthorityStore]
   }
 }
 
-// Combined qualification: every schedule of three moves over one real store,
-// reopened by recovery, and one acceptance gate edited by a candidate. Both
-// stores take alternate schedules. Every prefix of a schedule is also checked.
+// Run each three-move schedule on both stores. Assigning alternating schedules
+// to stores would make the last move determine the backend. Equal prefixes
+// must produce the same world before the shared Lean comparison.
 // The model bar is 20 minus the "<" latency threshold, so lower means weaker.
 const base = bootstrapAcceptanceTree({
   goal_id: "combined", objective: "Check latency",
@@ -67,11 +68,11 @@ const base = bootstrapAcceptanceTree({
   gates: [{id: "gate.time", title: "Latency", threshold: {operator: "<", value: 10, unit: "ms"}}],
 });
 const moves = ["arm1", "arm2", "rel1", "rel2", "recover", "weaken", "tighten", "approve"];
-const schedules = moves.flatMap(a => moves.flatMap(b => moves.map(c => [a, b, c])));
+const schedules = moves.flatMap(a => moves.flatMap(b => moves.flatMap(c =>
+  stores.map(Store => ({Store, names: [a, b, c]})))));
 
 async function runSchedule(index) {
-  const names = schedules[index];
-  const Store = [FileAuthorityStore, SqliteAuthorityStore][index % 2];
+  const {Store, names} = schedules[index];
   const root = await mkdtemp(join(tmpdir(), "replan-combined-"));
   const observations = [];
   let probe;
@@ -119,7 +120,11 @@ async function runSchedule(index) {
         "todo_done:" + target ? [`(${i + 1}, 0)`] : []);
       const world = `⟨⟨${version}, [${pending.join(", ")}]⟩, ${20 - tree.gates[0].threshold.value}⟩`;
       observations.push([`[${events}]`, world]);
-      if (step === 2) probe = [pending.length, (await invoke(store)).status];
+      if (step === 2) {
+        const result = await invoke(store);
+        if (pending.length) assert.equal(result.reason_code, "todo_dependency_pending");
+        probe = [pending.length, result.status];
+      }
     }
   } finally {
     await rm(root, {recursive: true, force: true});
@@ -209,6 +214,7 @@ if (!isMainThread) {
     probes.push(entry.probe);
   }
   // Each schedule ends by retiring the target, which must fail exactly while an edge is live.
+  assert.equal(probes.length, stores.length * moves.length ** 3);
   assert.ok(probes.every(([pending, status]) => status === (pending ? "failed" : "applied")));
   const origin = "⟨⟨0, []⟩, 10⟩";
   const law = [...traces].flatMap(([events, world]) => [
