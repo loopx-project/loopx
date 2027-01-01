@@ -385,6 +385,9 @@ def _isolated_env(
         {
             "PATH": tool_path,
             "PYTHONPATH": str(repo_root),
+            # Same-size checkouts within one second can accept stale timestamp
+            # bytecode even with -B. Keep reads and writes local to this attempt.
+            "PYTHONPYCACHEPREFIX": str(root / "pycache"),
             "HOME": str(home),
             "USERPROFILE": str(home),
             "TMPDIR": str(tmp),

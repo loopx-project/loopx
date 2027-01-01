@@ -1070,6 +1070,47 @@ def test_qualify_release_commit_runs_end_to_end_on_clean_repo(tmp_path: Path) ->
     assert str(tmp_path) not in json.dumps(receipt)
 
 
+@pytest.mark.parametrize("caller_cache", [False, True])
+def test_release_checks_current_source_despite_stale_bytecode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caller_cache: bool,
+) -> None:
+    import py_compile
+
+    from scripts.qualify_release_commit import main
+
+    repo = _clean_release_repo(tmp_path, {
+        "values.py": "def value(): return 1\n",
+        "test_value.py": "from values import value\ndef test_value(): assert value() == 1\n",
+    })
+    helper = repo / "tests/values.py"
+    # A checkout can replace a file within one second without changing its size.
+    stamp = int(helper.stat().st_mtime)
+    prefix = str(tmp_path / "caller") if caller_cache else None
+    if prefix:
+        monkeypatch.setenv("PYTHONPYCACHEPREFIX", prefix)
+    else:
+        monkeypatch.delenv("PYTHONPYCACHEPREFIX", raising=False)
+    with monkeypatch.context() as compiler:
+        compiler.setattr(sys, "pycache_prefix", prefix)
+        cache = Path(py_compile.compile(
+            str(helper), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,
+        ))
+    original = cache.read_bytes()
+    helper.write_text("def value(): return 2\n", encoding="utf-8")
+    os.utime(helper, (stamp, stamp))
+    _git(repo, "commit", "-am", "break imported helper")
+
+    out = tmp_path / "out"
+    assert main([
+        "--repo-root", str(repo), "--output-dir", str(out), "--shards", "1",
+        "--no-resume", "--no-keep-failed-namespaces",
+    ]) == 1
+    assert cache.read_bytes() == original
+    receipt = json.loads((out / "receipt-pytest.json").read_bytes())
+    assert receipt["status"] == "failed" and receipt["summary"]["failed_count"] == 1
+    assert "assert 2 == 1" in (out / "pytest-shard-1.xml").read_text(encoding="utf-8")
+
+
 def test_release_cannot_drop_a_collected_failure_before_splitting(
     tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
