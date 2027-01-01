@@ -760,16 +760,21 @@ def test_first_wait_rechecks_when_preferred_sibling_has_unknown_effects(steward,
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_due_bound_wait_returns_to_normal_selection(steward, tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("reply,choose_sibling", [
+    ("No result object", False),
+    ({"result_kind": "wait", "classification": "observation",
+      "summary": "Waiting for a receipt.", "next_action": "Check for the receipt."}, True),
+    ({"result_kind": "wait", "classification": "external_signal", "summary": "Awaiting a receipt."}, False),
+])
+def test_due_bound_wait_returns_to_normal_selection(
+    steward, tmp_path, monkeypatch, provider, reply, choose_sibling,
+):
     import time
     from types import SimpleNamespace
     from loopx.capabilities.native_chat import managed_retry
     from test_native_steward_turn_host import finish, managed_fixture
 
-    service, row, _, task, _, _ = managed_fixture(steward, tmp_path, monkeypatch, provider, candidate={
-        "result_kind": "wait", "classification": "observation",
-        "summary": "Waiting for a receipt.", "next_action": "Check for the receipt.",
-    })
+    service, row, _, task, _, _ = managed_fixture(steward, tmp_path, monkeypatch, provider, candidate=reply)
     store, runtime, *_ = steward
     sid, agent = row["session_id"], row["managed_agent_id"]
     service.configure_continuation(sid, agent_id=agent, continue_goal=True)
@@ -777,14 +782,20 @@ def test_due_bound_wait_returns_to_normal_selection(steward, tmp_path, monkeypat
     first = finish(runtime, continuation.advance_idle_session(service, actor))
     stopped = first["response"]["native_loopx"]
     assert stopped["result_kind"] == "wait" and stopped["quota_slot_spend_count"] == 0
-    sibling = _add_sibling(runtime, actor)
+    sibling = _add_sibling(runtime, actor, priority=None if choose_sibling else "P0")
+    guard = continuation.check_continuation(service, actor, (), session=store.load_session(sid))[1]
+    if not choose_sibling:
+        assert guard["selected_todo"]["todo_id"] == sibling
     monkeypatch.setattr(managed_retry, "time", SimpleNamespace(time_ns=lambda: time.time_ns() + 3_600_000_000_000))
-    calls = _select_task(monkeypatch, sibling)
+    # Quota preference nominates a candidate. The fresh choice binds execution.
+    selected = sibling if choose_sibling else task
+    calls = _select_task(monkeypatch, selected)
     offered = continuation.advance_idle_session(service, actor)
+    request = offered["loopx_request"]
     result = finish(runtime, offered)["response"]["native_loopx"]
-    assert set(offered["loopx_request"].get("advancement_choices", {})) == {task, sibling}
+    assert set(request["advancement_choices"]) == {task, sibling}
     assert calls == ["readOnly", "workspaceWrite"]
-    assert result["receipt"]["lineage"]["todo_id"] == sibling
+    assert result["receipt"]["lineage"]["todo_id"] == selected
     assert result["quota_slot_spend_count"] == 0
     assert store.load_turn(sid, first["turn_id"])["response"]["native_loopx"] == stopped
 
@@ -1021,43 +1032,6 @@ def test_choice_refreshes_only_the_stale_read(steward, tmp_path, monkeypatch, pr
     assert calls == ["readOnly", "workspaceWrite"]
     assert result["ok"] and result["quota_slot_spend_count"] == 1
     assert result["receipt"]["lineage"]["todo_id"] == task
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("reply,repair", [
-    ("No result object", True),
-    ({"result_kind": "wait", "classification": "external_signal", "summary": "Awaiting a receipt."}, False),
-])
-def test_unverified_reply_can_rejoin_selection_without_a_review(steward, tmp_path, monkeypatch, provider, reply, repair):
-    import time
-    from types import SimpleNamespace
-    from loopx.capabilities.native_chat import managed_retry
-    from test_native_steward_turn_host import finish, managed_fixture
-
-    service, row, _, task, _, _ = managed_fixture(steward, tmp_path, monkeypatch, provider, candidate=reply)
-    store, runtime, *_ = steward
-    sid, agent = row["session_id"], row["managed_agent_id"]
-    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
-    actor = service._request(sid, agent, "preview")["actor"]
-    first = finish(runtime, continuation.advance_idle_session(service, actor))
-    stopped = first["response"]["native_loopx"]
-    assert stopped["result_kind"] == "wait" and stopped["quota_slot_spend_count"] == 0
-    sibling = _add_sibling(runtime, actor, priority="P0")
-    guard = continuation.check_continuation(service, actor, (), session=store.load_session(sid))[1]
-    assert guard["selected_todo"]["todo_id"] == sibling
-    monkeypatch.setattr(managed_retry, "time", SimpleNamespace(time_ns=lambda: time.time_ns() + 3_600_000_000_000))
-    calls = _select_task(monkeypatch, task)
-    offered = continuation.advance_idle_session(service, actor)
-    request = offered["loopx_request"]
-    result = finish(runtime, offered)["response"]["native_loopx"]
-    if repair:
-        assert set(request["advancement_choices"]) == {task, sibling}
-        assert calls == ["readOnly", "workspaceWrite"]
-    else:
-        assert request["todo_id"] == sibling and not request.get("advancement_choices")
-    assert result["receipt"]["lineage"]["todo_id"] == (task if repair else sibling)
-    assert result["quota_slot_spend_count"] == 0
-    assert store.load_turn(sid, first["turn_id"])["response"]["native_loopx"] == stopped
 
 
 def test_managed_result_requests_evidence_once_and_derives_redundant_fields():
