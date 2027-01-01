@@ -1373,6 +1373,53 @@ def test_tool():
     assert json.loads((out / "receipt-pytest.json").read_text())["status"] == "failed"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="requires POSIX launcher links")
+def test_release_retry_tracks_intermediate_tool_links(tmp_path: Path) -> None:
+    from scripts.qualify_release_commit import main
+
+    repo = _clean_release_repo(tmp_path, {
+        "test_link.py": """from pathlib import Path
+import shutil
+
+def test_link():
+    root = Path(__file__).parents[2]
+    launcher = root / "bin/uv"
+    assert Path(shutil.which("uv")) == launcher
+    if (root / "next").exists():
+        (root / "next").replace(root / "current")
+        assert launcher.read_bytes() == b"temporary"
+        (root / "previous").replace(root / "current")
+    else:
+        assert launcher.read_bytes() == b"stable"
+""",
+    })
+    for name in ("stable", "temporary"):
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / "uv").write_bytes(name.encode())
+        (folder / "uv").chmod(0o755)
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    (tools / "uv").symlink_to("../current/uv")
+    (tmp_path / "current").symlink_to("stable")
+    (tmp_path / "next").symlink_to("temporary")
+    (tmp_path / "previous").symlink_to("stable")
+    out = tmp_path / "out"
+    args = [
+        "--repo-root", str(repo), "--output-dir", str(out), "--extra-bin-dir", str(tools),
+        "--shards", "1", "--no-pytest-split", "--no-keep-failed-namespaces",
+    ]
+    # The launcher and the original executable are untouched throughout.
+    with pytest.raises(RuntimeError, match="changed during qualification"):
+        main(args)
+    assert not (out / "receipt-pytest.json").exists()
+    for resumed in (False, True):
+        (tools / f"unrelated-{resumed}").touch()
+        assert main(args) == 0
+        shard, = json.loads((out / "pytest-shards-process-summary.json").read_bytes())["shards"]
+        assert shard["resumed"] is resumed
+
+
 def test_concurrent_release_waves_cannot_sign_another_partition(tmp_path: Path) -> None:
     import time
 

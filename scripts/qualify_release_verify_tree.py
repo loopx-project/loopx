@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -43,15 +44,33 @@ def _file_identity(info: os.stat_result) -> tuple[int, int, int, int]:
     return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
 
 
+def _launcher_entries(path: Path) -> list[tuple[int, int, int, int]]:
+    # Resolving the final target loses intermediate links such as
+    # bin/tool -> ../current/bin/tool where only "current" is replaced.
+    entries = []
+    pending = list(reversed(path.parts))
+    current = Path()
+    while pending:
+        current /= pending.pop()
+        info = current.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            if len(entries) >= 64:
+                raise OSError("too many links in release executable path")
+            entries.append(_file_identity(info))
+            pending.extend(reversed(current.readlink().parts))
+            current = current.parent
+        elif not pending:
+            entries.append(_file_identity(info))
+    return entries
+
+
 def _file_digest(path: Path, *, executable: bool = False) -> str:
     with path.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
         if not executable:
             return digest
-        # A temporary launcher can disappear before the coordinator verifies
-        # a worker. Bind the directory entry and the opened target locally.
         return release_payload_digest((
-            digest, _file_identity(path.lstat()), _file_identity(os.fstat(stream.fileno())),
+            digest, _launcher_entries(path), _file_identity(os.fstat(stream.fileno())),
         ))
 
 
