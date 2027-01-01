@@ -19,6 +19,7 @@ import {
   type GoalRolloutEventSnapshot,
 } from "../rollout_receipt_log.ts";
 import {
+  jsonObject,
   requireBoolean as requiredBoolean,
   requireInteger as requiredInteger,
   requireJsonObject as requiredObject,
@@ -534,16 +535,18 @@ async function readCurrentGoalInstance(
       issue: "the project registry is not valid JSON at commit time",
     };
   }
-  const envelope = Array.isArray(root) && root.length === 2 ? root : null;
-  const header = envelope === null ? null : envelope[0];
-  const payload = envelope === null ? root : envelope[1];
-  if (envelope !== null && (
-    typeof header !== "object" || header === null ||
-    typeof (header as JsonObject).schema_version !== "string" ||
-    !String((header as JsonObject).schema_version)
-      .startsWith("loopx_project_registry_envelope_")
-  )) return { kind: "unverifiable", issue: "invalid project registry envelope" };
-  const goals = (payload as JsonObject | null)?.goals;
+  let payload = jsonObject(root);
+  if (Array.isArray(root)) {
+    // Match the strict formats in projects/registry_codec.py before reading
+    // any Goal. A future envelope may assign a different meaning to its rows.
+    const version = jsonObject(root[0])?.schema_version;
+    payload = jsonObject(root[1]);
+    if (root.length !== 2 || (version !== "loopx_project_registry_envelope_v1" &&
+        !(version === "loopx_project_registry_envelope_v2" && payload?.profile_id === "source_session_v1"))) {
+      return { kind: "unverifiable", issue: "unsupported project registry envelope" };
+    }
+  }
+  const goals = payload?.goals;
   if (!Array.isArray(goals)) {
     return { kind: "unverifiable", issue: "the project registry has no Goal list" };
   }

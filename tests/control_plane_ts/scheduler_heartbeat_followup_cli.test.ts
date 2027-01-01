@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { deflateSync } from "node:zlib";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -390,19 +391,29 @@ for (const [mode, command] of [["ACK", argv], ["failure", failureArgv]] as const
       return JSON.parse(child.stdout);
     };
     const goal = {id: goalId, status: "active"};
+    const envelope = (version: number, profile?: string) => {
+      const payload = {goals: [goal], ...(profile && {profile_id: profile})};
+      return [{
+        schema_version: `loopx_project_registry_envelope_v${version}`,
+        minimum_writer_protocol: version === 2 ? "goal_instance_v2" : "goal_instance_v1",
+        payload_sha256: "sha256:" + createHash("sha256").update(JSON.stringify(payload)).digest("hex"),
+      }, payload];
+    };
     const invalid = [
-      [[{...goal, goal_instance_id: goalRefA.goal_instance_id},
-        {...goal, goal_instance_id: goalRefB.goal_instance_id}], "goal_instance_ambiguous"],
-      [[{...goal, goal_instance_id: "broken"}], "goal_instance_unverifiable"],
-      [[{...goal, goal_instance_id: null}], "goal_instance_unverifiable"],
-      [[], "goal_instance_absent"],
+      [envelope(99), "goal_instance_unverifiable"],
+      [envelope(2, "unknown"), "goal_instance_unverifiable"],
+      [{goals: [{...goal, goal_instance_id: goalRefA.goal_instance_id},
+        {...goal, goal_instance_id: goalRefB.goal_instance_id}]}, "goal_instance_ambiguous"],
+      [{goals: [{...goal, goal_instance_id: "broken"}]}, "goal_instance_unverifiable"],
+      [{goals: [{...goal, goal_instance_id: null}]}, "goal_instance_unverifiable"],
+      [{goals: []}, "goal_instance_absent"],
     ] as const;
     const state = schedulerStatePath(root, {
       goalId, agentId, surface: "codex_app", stateKey: "scheduler_hint.app_automation.stateful_backoff",
     });
     const reject = async (before: string | null) => {
-      for (const [goals, reason] of invalid) {
-        await writeFile(registry, JSON.stringify({goals}));
+      for (const [document, reason] of invalid) {
+        await writeFile(registry, JSON.stringify(document));
         const result = run();
         assert.equal(result.ok, false, reason);
         assert.equal(result.scheduler_commit.reason_code, reason);
@@ -414,7 +425,10 @@ for (const [mode, command] of [["ACK", argv], ["failure", failureArgv]] as const
     await reject(null);
     await writeFile(registry, JSON.stringify({goals: [goal]}));
     assert.equal(run().scheduler_commit.status, "written");
-    assert.equal(run().scheduler_commit.status, "replayed");
+    for (const supported of [envelope(1), envelope(2, "source_session_v1")]) {
+      await writeFile(registry, JSON.stringify(supported));
+      assert.equal(run().scheduler_commit.status, "replayed");
+    }
     await reject(await readFile(state, "utf8"));
   });
 }
