@@ -82,6 +82,28 @@ def test_quota_cooldown_respects_reset_window_and_blocks_early_precommit_retry()
     assert _is_precommit_retryable_advancement_turn(turn, now=now.timestamp()) is False
     # Once the 2h30m reset window has elapsed, retry becomes eligible.
     assert _is_precommit_retryable_advancement_turn(turn, now=now.timestamp() + 9000) is True
+    turn.update(_automatic_continuation=True, loopx_request={"todo_id": "todo_one"})
+    assert not _is_precommit_retryable_advancement_turn(turn, now=now.timestamp() + 9000)
+
+
+def test_quota_failure_after_worker_activity_is_not_an_initial_refusal():
+    result = {"error_code": "quota_exhausted"}
+    response = {"native_loopx": result}
+    prior = {"upstream_turn_id": "one", "response": response, "status": "completed", "delta_count": 0}
+    for host, phases in (
+        ("oar", [{"label": "connecting"}]),
+        ("codex-app-server", [{"method": m} for m in ("turn/started", "item/started", "item/completed", "error")]),
+    ):
+        prior["loopx_request"] = {"host": host}
+        rows = [("turn.queued", {}), ("agent.phase", {"phase": "native_loopx_preparation"}),
+                ("turn.started", {"upstream_turn_id": "one"}), *(("agent.phase", p) for p in phases),
+                ("native_loopx.result", result), ("turn.completed", {"response": response})]
+        events = [dict(sequence=i, event_id=str(i), kind=k, payload=p) for i, (k, p) in enumerate(rows, 1)]
+        assert mr._quota_worker_trace(prior, events, result)
+        assert not mr._quota_worker_trace({**prior, "upstream_turn_id": "two"}, events, result)
+        assert not mr._quota_worker_trace(prior, events[1:], result)
+        events[3]["payload"]["step"] = {"type": "command"}
+        assert not mr._quota_worker_trace(prior, events, result)
 
 
 def _selection_admission() -> dict[str, Any]:
@@ -582,6 +604,7 @@ def test_ts_admits_multi_wave_bound_quota_recovery_and_fails_closed_on_non_quota
             "continuation_retry": {
                 "quota_recovery": True,
                 "quota_attempt": quota_attempt,
+                "worker_trace_clear": True,
                 "now_ms": now_ms,
                 "prior": {
                     "session_id": session_id,
@@ -709,7 +732,15 @@ def test_ts_admits_multi_wave_bound_quota_recovery_and_fails_closed_on_non_quota
         prior["loopx_request"] = params["request"] = {**req, "turn_instance_id": "managed-session." + base_op + suffix}
         prior["client_turn_id"] = "managed." + base_op + suffix
         native = prior["response"]["native_loopx"]
+        assert effect_runtime_result(admit, params) == {"retry_allowed": False, "reason": "quota_exhausted", "next_eligible_at_ms": due}
+        retry["now_ms"] = due
+        assert effect_runtime_result(admit, params) == {"retry_allowed": True, "retry_operation": base_op + successor}
+        del retry["worker_trace_clear"]
+        assert effect_runtime_result(admit, params) == {"retry_allowed": False}
         row = _local_observation(native)
+        retry["worker_trace_clear"] = False
+        assert effect_runtime_result(admit, params) == {"retry_allowed": False}
+        retry.update(worker_trace_clear=True, now_ms=due - 1)
         assert effect_runtime_result(admit, params) == {"retry_allowed": False, "reason": "quota_exhausted", "next_eligible_at_ms": due}
         retry["now_ms"] = due
         assert effect_runtime_result(admit, params) == {"retry_allowed": True, "retry_operation": base_op + successor}

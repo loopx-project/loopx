@@ -18,7 +18,7 @@ from test_original_task_entry import (
 @pytest.mark.parametrize("storage_provider", ["file", "sqlite"])
 @pytest.mark.parametrize("mode", [
     "bound-contract", "legacy-contract", "persistent-contract",
-    "delayed", "delayed-choice", "delayed-auth", "delayed-auth-choice", "observed-quota", "repeated-quota",
+    "delayed", "delayed-choice", "delayed-auth", "delayed-auth-choice", "plain-quota", "observed-quota", "repeated-quota",
     "selected-quota", "reserved-quota", "reserved-contract", "selected-contract", "selected-timeout", "rejected-retry", "retry-contract",
     "single", "repaired", "alternate", "peer-log", "ambiguous", "stale", "selection-race", "retained", "independent", "new-wait", "manual", "resume-choice", "resume-one",
     "choose-after-wait", "choose-after-limit", "recovered-limit", "choose-after-gate", "all-waits", "single-after-wait", "single-after-gate",
@@ -49,6 +49,9 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     preparation_error = "model_auth_unavailable" if mode in ("delayed-auth", "delayed-auth-choice") else "resume_failed"
     if delayed:
         mode = "alternate" if mode.endswith("-choice") else "single"
+    plain = mode == "plain-quota"
+    if plain:
+        mode = "observed-quota"
     bound_contract = mode in ("bound-contract", "legacy-contract", "persistent-contract")
     single = bound_contract or mode in ("observed-quota", "repeated-quota", "single", "resume-one", "repaired")
     waited = mode in ("resume-one", "resume-choice", "choose-after-wait")
@@ -184,7 +187,7 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
             goal_id="cart-repair", todo_id=sibling, agent_id="codex", evidence="The subtotal passed separately.",
         )
 
-    if mode in ("observed-quota", "repeated-quota", "rejected-retry"):
+    if not plain and mode in ("observed-quota", "repeated-quota", "rejected-retry"):
         from loopx.capabilities import turn_start
 
         attach = turn_start.attach_turn_start_effects
@@ -532,7 +535,7 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         selected = ids["todo_ids"][-1]
         assert failed["receipt"]["lineage"]["todo_id"] == selected
         if single:
-            assert failed["effects"]["state_written"] is True
+            assert failed["effects"]["state_written"] is (not plain)
         else:
             complete_sibling(ids["todo_ids"][0], selected)
         if reserved:
