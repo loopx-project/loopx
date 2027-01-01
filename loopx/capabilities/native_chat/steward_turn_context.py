@@ -585,6 +585,31 @@ def apply_steward_user_actions(
     return receipts
 
 
+def _followup_prompt(
+    context: Mapping[str, object],
+    capture: Callable[[dict[str, object]], Mapping[str, object]] | None,
+) -> str:
+    """Keep the monitor's exact observation available without replaying a large PR inventory."""
+    from .rollover_history import MAX_TOTAL_CHARS
+
+    snapshot = as_mapping(context.get("signal_snapshot"))
+    repo = as_mapping(snapshot.get("repository_snapshot"))
+    items = repo.get("items")
+    if capture and isinstance(items, list) and len(json.dumps(items, ensure_ascii=False)) > MAX_TOTAL_CHARS:
+        reference = capture(dict(snapshot))
+        if reference.get("select_command"):
+            summary = {k: v for k, v in repo.items() if k != "items"}
+            summary.update(item_count=len(items), items_capture=reference)
+            return (
+                "Read the frozen PR inventory in items_capture before triage. Use select_command with "
+                "/repository_snapshot/items/<index> or aggregate locally after verifying the file SHA-256. "
+                "Never infer absence or completion from unread records. Keep capture details private.\n"
+                + json.dumps({**context, "signal_snapshot": {**snapshot, "repository_snapshot": summary}},
+                             ensure_ascii=False)
+            )
+    return json.dumps(context, ensure_ascii=False)
+
+
 def build_steward_turn_prompt(
     host: StewardTurnHostProtocol,
     *,
@@ -600,6 +625,7 @@ def build_steward_turn_prompt(
     report_context: str,
     steward_actions_state: dict[str, object] | None = None,
     deliver_model_input: Callable[[str, Mapping[str, object], str], str] | None = None,
+    capture_snapshot: Callable[[dict[str, object]], Mapping[str, object]] | None = None,
 ) -> str:
     """Assemble the complete model prompt with portfolio context, reminders, and task criteria."""
     from ...control_plane.turn_driver.host_candidate import render_prompt
@@ -663,7 +689,7 @@ def build_steward_turn_prompt(
             steward_actions_state["monitor_id"] = as_mapping(followup_ctx.get("source_monitor")).get("todo_id")
         if as_mapping(followup_ctx.get("steward_owner_preferences")).get("owner_preferences"):
             prompt += " " + "When `steward_owner_preferences` is present in the context below, apply its `owner_preferences` to owner-facing `steward_owner_report` analysis, prioritization, and formatting without copying or leaking them into `context_handoff` briefs. "
-        prompt += _STEWARD_ADVANCEMENT_INSTRUCTIONS + json.dumps(followup_ctx, ensure_ascii=False)
+        prompt += _STEWARD_ADVANCEMENT_INSTRUCTIONS + _followup_prompt(followup_ctx, capture_snapshot)
     if request.get("work_kind") == "scheduled_task":
         from .session_calendar_tasks import SessionCalendarTasks
 
