@@ -30,6 +30,15 @@
 <figure class="diagram"><p class="diagram-label">Figure 1 · M1 input tokens on one scale</p><div>Full · 18,514</div><div style="height:12px;margin:4px 0 14px;background:var(--blue);width:100.00%"></div><div>Peak · 7,898</div><div style="height:12px;margin:4px 0 14px;background:var(--blue);width:42.66%"></div><div>Total · 15,412</div><div style="height:12px;margin:4px 0 14px;background:var(--blue);width:83.25%"></div></figure>
 <p>Compressing history (M2) reduced input from 1,283 to 846 tokens. Both recovery paths (M3) consumed 53,690 tokens. For M2 we still need to check access to outstanding commitments. For M3 we need to verify a single debit after retry. Input counts alone answer neither question.</p>
 <p>Both handoff diagnostics (M4) passed 13 checks each, including the limits of peer hints and suppression of repeated failures. Scheduling (M5) waited while a peer owned the work and resumed when it returned. None of seven quiet checks triggered an unnecessary wake. Feedback replay (M6) used 1,051 and 962 tokens respectively. The checks covered exact recovery of revised records and rejection of another turn’s report when a source was missing.</p>
+<h3 id="scheduling">What did the extra steps buy?</h3>
+<p>We replayed three additional scripted comparisons on the same revision. In S3, checking ownership cost three extra round trips and prevented a write to a peer’s file. In S4 both paths fixed the calculation, updated the notes and passed independent checks. Four extra round trips produced no observed delivery gain on this task.</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table 2. Scheduling replay. Simpler workflow → LoopX workflow"><table>
+<caption>Table 2. Scheduling replay. Simpler workflow → LoopX workflow</caption><thead><tr><th>Case</th><th>Trips</th><th>Scripted input tokens</th><th>Outcome</th></tr></thead><tbody>
+<tr><td>S2</td><td>3 → 3</td><td>1,440 → 2,450</td><td>Both finish. Only the second avoids retrying a disproven path.</td></tr>
+<tr><td>S3</td><td>2 → 5</td><td>900 → 5,160</td><td>The first touches a peer’s file. The second fixes its own and passes.</td></tr>
+<tr><td>S4</td><td>2 → 6</td><td>930 → 7,920</td><td>Both fix a calculation, update the notes and pass independent checks.</td></tr>
+</tbody></table></div>
+<p>The scripts prescribe actions and token counts per step. The checks inspect resulting files and execution records. For example, the 6,990 extra input tokens in S4 come from scripted values. They test the accounting logic and provide no estimate of actual four-client costs.</p>
 <h2 id="delivery">3　How do we verify delivery?</h2>
 <p>For the two defects, record the selected actions, inspect the commands that actually ran and then run regression checks for X and Y separately. Without that last step, a correct answer, an empty queue and a successful command can all coexist with a broken release.</p>
 <p><strong>The version decision remains open.</strong> These short probes did not compare the original instruction through v6. The seven-way comparison, SessionBench retrieval, Turn and Quota delivery, and acceptance tree operations still lack full four-model coverage. We retain v4 pending that evidence. The appendices preserve earlier configurations, failures and conclusions with separate denominators.</p>
@@ -1090,12 +1099,7 @@
 <p>Plans covered the next task in 60/67 reviews and the already observed prior task in 61/67. In a post hoc control, 61 reviews had a previous review in the same session and agent. The previous plan covered the same next task in 52/61 cases. The current plan covered it in 54/61, adding just two hits. Task persistence and broad plans can both inflate agreement. Even a new hit cannot establish that review caused a task switch or improved delivery.</p>
 <p>M6 supplies feedback on an editor confusing revision with creation. Inputs contain 1,051 and 962 tokens. We verified readability only. It remains untested whether failure on “polish” prompts a check of “shorten this note” while preserving creation for “write another note.”</p>
 <h3>5.3　Coordination costs at equal delivery</h3>
-<div class="table-scroll" role="region" tabindex="0" aria-label="Table 11. Round trips, input tokens and outcomes with scripted actions"><table>
-<caption>Table 11. Round trips, input tokens and outcomes with scripted actions</caption><thead><tr><th>Case</th><th>Trips</th><th>Input</th><th>Outcome</th></tr></thead><tbody>
-<tr><td>S2</td><td>3 → 3</td><td>1,440 → 2,450</td><td>Both finish. Only the second avoids retrying a disproven path.</td></tr>
-<tr><td>S3</td><td>2 → 5</td><td>900 → 5,160</td><td>The first touches a peer’s file. The second fixes its own and passes.</td></tr>
-<tr><td>S4</td><td>2 → 6</td><td>930 → 7,920</td><td>Both fix a calculation, update the notes and pass independent checks.</td></tr>
-</tbody></table></div>
+<p>See the <a href="#scheduling">replay in Table 2</a>.</p>
 <p>Three additional round trips in S3 accompany a change from failure to acceptance. In S4 the outcome is unchanged at a cost of four extra trips and 6,990 additional input tokens. The value of coordination depends on the acceptance condition. Scripted actions cannot predict model bills.</p>
 <h2 id="decision">6　Discussion and threats to validity</h2>
 <p>We compared multiple candidates on development data and selected follow-ups after inspecting results. Tasks from a common source, repeated draws and responses to different prompts are dependent. We report paired differences and counterexamples without treating repeated calls as independent projects or inferring population significance.</p>
