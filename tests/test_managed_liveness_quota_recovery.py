@@ -1255,8 +1255,17 @@ def test_only_a_known_journal_can_rule_out_absence_without_discovery(tmp_path: P
     ) as discover:
         assert probe("slot", "slot", prior) is None
         discover.assert_not_called()
-        # An exhausted worker needs the full zero-write proof, including competing replans.
+        # A missing terminal event cannot prove an initial refusal.
+        # A clean opening still requires discovery of competing replans.
         native["error_code"] = "quota_exhausted"
+        prior["upstream_turn_id"] = None
+        rows = [("turn.queued", {}), ("agent.phase", {"phase": "native_loopx_preparation"}),
+                ("native_loopx.result", native), ("turn.completed", {"response": prior["response"]})]
+        events = [dict(sequence=i, event_id=str(i), kind=k, payload=p) for i, (k, p) in enumerate(rows, 1)]
+        service.store.recovery_events.return_value = events[:-1]
+        assert probe("slot", "slot", prior) is None
+        discover.assert_not_called()
+        service.store.recovery_events.return_value = events
         assert probe("slot", "slot", prior) is None
         discover.assert_called_once()
         discover.reset_mock()

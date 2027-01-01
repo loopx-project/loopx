@@ -1171,7 +1171,15 @@ def route(params):
         )
         root, failed = resolve_followup_journal_runtime_root(runtime, actor)
         assert root and not failed
-        assert terminal_followup_outcome(store, actor, original_attempt, second_done, runtime_root=root, pre_dispatch_zero_write=False) == "committed"
+        # The committed replan already excludes zero-write recovery even
+        # though the worker failed. Do not rediscover every journal for it.
+        from loopx.control_plane.turn_driver import journal_store
+        with monkeypatch.context() as checks:
+            checks.setattr(journal_store, "find_loopx_turn_keys_by_instance",
+                           lambda *_a, **_kw: pytest.fail("unexpected journal discovery"))
+            assert terminal_followup_outcome(
+                store, actor, original_attempt, second_done, runtime_root=root, pre_dispatch_zero_write=False,
+            ) == "committed"
         if scenario == "action":
             assert primary["validation"]["validator_kind"] == "callback"
             assert not rejected_followup_after_replan(runtime, actor, followup(), root)

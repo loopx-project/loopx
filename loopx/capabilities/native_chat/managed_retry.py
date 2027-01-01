@@ -508,9 +508,7 @@ def _handoff_attempt(controller: Any, session: Mapping[str, Any], prior: Mapping
     if (not _only_selection_or_preparation(events, native) or events[-1].get("payload") != {"response": response}
             or events[0].get("payload") != {} or not _zero_write_hook_rows(native)):
         return None
-    journal = _inspect_turn_native_journals(
-        root, actor=actor, turn=prior, attempt_turn_instance_id=request["turn_instance_id"],
-        primary_resume_keys=[key] if key else [], replan_resume_keys=[], exact_attempt=True)
+    journal = _attempt_journal(root, request, prior, key)
     return {"prior": _retry_observation(prior, _retry_result(native)), "journal": journal}
 
 
@@ -686,9 +684,7 @@ def recovery_probe(
                 return False
             journal = "unknown"  # Never reclassify an interrupted journal as a terminal failure.
         else:
-            journal = _inspect_turn_native_journals(root, actor=actor, turn=prior,
-                attempt_turn_instance_id=request["turn_instance_id"], primary_resume_keys=[key] if key else [],
-                replan_resume_keys=[], exact_attempt=True)
+            journal = _attempt_journal(root, request, prior, key)
         inspection = None
         idle_thread = None
         if key and (launch or ((obligation or oar_input_refused) and journal == "zero_write")):
@@ -828,10 +824,18 @@ def quota_recovery_probe(
         key = key if isinstance(key, str) and key else None
         quota_worker = quota and not choices
         inspection = None
+        selector = choices and _selector_event(native) and native["agent_selection"].get("todo_id") is not None
+        events = service.store.recovery_events(
+            sid, prior["turn_id"], compaction_revision=prior.get("event_compaction_revision"),
+        ) if restart_probe or quota_worker or selector else []
+        # Discovery cannot repair an incomplete opening or undo worker activity.
+        # A clean trace still requires the original journal and Core admission.
+        worker_clear = quota_worker and key and _quota_worker_trace(prior, events, native)
+        if quota_worker and not worker_clear:
+            return None
+        selection_trace = (selector and _only_selection_or_preparation(events, native)
+                           and events[-1].get("payload") == {"response": prior.get("response")})
         if restart_probe:
-            events = service.store.recovery_events(
-                sid, prior["turn_id"], compaction_revision=prior.get("event_compaction_revision"),
-            )
             if not _interruption_trace(prior, events):
                 return None
             found_key = find_loopx_turn_key_by_instance(
@@ -858,20 +862,13 @@ def quota_recovery_probe(
             attempt = {**request, "turn_instance_id": "managed-session." + slot} if source else request
             journal = _attempt_journal(root, attempt, prior, key)
             if quota_worker:
-                if not key or journal != "zero_write":
+                if journal != "zero_write":
                     return None
                 inspection = inspect_loopx_turn_journal(
                     root, goal_id=actor["goal_id"], agent_id=actor["agent_id"], turn_key=key, retry_failed=True,
                 )
             elif journal != "absent":
                 return None
-        selection_trace = False
-        if quota_worker or (choices and _selector_event(native) and native["agent_selection"].get("todo_id") is not None):
-            events = service.store.recovery_events(
-                sid, prior["turn_id"], compaction_revision=prior.get("event_compaction_revision"),
-            )
-            selection_trace = (not quota_worker and _only_selection_or_preparation(events, native)
-                               and events[-1].get("payload") == {"response": prior.get("response")})
         projected = _retry_result(native, quota_worker=quota_worker)
         if quota or native.get("error_code") == "turn_todo_selection_rejected":
             reset = _quota_reset_seconds(native)
@@ -894,7 +891,7 @@ def quota_recovery_probe(
             pre_dispatch_recovery=pre_dispatch,
             inspection=inspection,
             **({"preparation_source": source} if source else {}),
-            **({"worker_trace_clear": _quota_worker_trace(prior, events, native)} if quota_worker else {}),
+            **({"worker_trace_clear": worker_clear} if quota_worker else {}),
             **({"selection_event": projected} if selection_trace else {}),
         )
         if due is not None:
@@ -1515,10 +1512,7 @@ def _review_retry(
             if root is None:
                 break
             key = native.get("resume_turn_key") if native else None
-            journal = _inspect_turn_native_journals(
-                root, actor=actor, turn=prior, attempt_turn_instance_id="managed-session." + slot,
-                primary_resume_keys=[key] if key else [], replan_resume_keys=[], exact_attempt=True,
-            )
+            journal = _attempt_journal(root, {**request, "turn_instance_id": "managed-session." + slot}, prior, key)
             parent = None
             if source is not None:
                 parent = _retry_observation(source, _retry_result(completed_native_execution(source) or {}))

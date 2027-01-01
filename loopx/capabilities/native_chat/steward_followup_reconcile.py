@@ -169,14 +169,18 @@ def _inspect_turn_native_events(
             replan_verdicts.append(verdict)
             if isinstance(resume_key, str) and resume_key.strip():
                 replan_keys.append(resume_key.strip())
-    all_verdicts = primary_verdicts + replan_verdicts
-    if "committed" in all_verdicts:
-        return "committed", primary_keys, replan_keys
-    if "unknown" in all_verdicts:
-        return "unknown", primary_keys, replan_keys
-    if primary_verdicts and all(verdict == "zero_write" for verdict in primary_verdicts):
-        return "zero_write", primary_keys, replan_keys
-    return "absent", primary_keys, replan_keys
+    return _attempt_effects(primary_verdicts, replan_verdicts), primary_keys, replan_keys
+
+
+def _attempt_effects(primary: list[str], replans: list[str]) -> str:
+    """A committed effect on either path rules out rearming the attempt."""
+    if "committed" in primary or "committed" in replans:
+        return "committed"
+    if primary == ["host_outcome_unknown"] and not replans:
+        return "host_outcome_unknown"
+    if "unknown" in primary or "unknown" in replans:
+        return "unknown"
+    return "zero_write" if primary and all(v == "zero_write" for v in primary) else "absent"
 
 
 def resolve_followup_journal_runtime_root(
@@ -310,16 +314,7 @@ def _inspect_turn_native_journals(
 
     primary_verdicts = [v for key in primary_keys if (v := _inspect_key(key)) != "absent"]
     replan_verdicts = [v for key in replan_keys if (v := _inspect_key(key)) != "absent"]
-    all_verdicts = primary_verdicts + replan_verdicts
-    if "committed" in all_verdicts:
-        return "committed"
-    if primary_verdicts == ["host_outcome_unknown"] and not replan_verdicts:
-        return "host_outcome_unknown"
-    if "unknown" in all_verdicts:
-        return "unknown"
-    if primary_verdicts and all(verdict == "zero_write" for verdict in primary_verdicts):
-        return "zero_write"
-    return "absent"
+    return _attempt_effects(primary_verdicts, replan_verdicts)
 
 
 def terminal_followup_outcome(
@@ -347,6 +342,8 @@ def terminal_followup_outcome(
     elif isinstance(resp, Mapping):
         nl = resp.get("native_loopx")
         response_verdict = classify_native_payload_effects(nl)
+        if response_verdict == "committed":
+            return "committed"
         if isinstance(nl, Mapping):
             raw_key = nl.get("resume_turn_key")
             if isinstance(raw_key, str) and raw_key.strip():
@@ -355,6 +352,8 @@ def terminal_followup_outcome(
         response_verdict = "unknown"
 
     events_verdict, event_primary_keys, event_replan_keys = _inspect_turn_native_events(store, actor, turn, interrupted=interrupted)
+    if events_verdict == "committed":
+        return "committed"
     journal_verdict = _inspect_turn_native_journals(
         runtime_root,
         actor=actor,
@@ -365,7 +364,7 @@ def terminal_followup_outcome(
         interrupted_todo_id=todo_id if interrupted else None,
     )
 
-    if "committed" in (pre_dispatch_verdict, response_verdict, events_verdict, journal_verdict):
+    if journal_verdict == "committed":
         return "committed"
     if interrupted:
         # An interrupted Chat Turn is not evidence of zero writes. Require the
