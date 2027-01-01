@@ -285,7 +285,7 @@ export function productionScaleCoordinationFixture(
     lease_epoch: index + 1,
     acquired_at: observedAt(index),
     updated_at: observedAt(index),
-    expires_at: index < 2 ? "2027-01-01T00:00:00Z" : observedAt(index + 1),
+    expires_at: index < 2 ? "2098-01-01T00:00:00Z" : observedAt(index + 1),
     status: index < 2 ? "active" : "released",
   })).sort((left, right) => authorityUnicodeCompare(left.todo_id, right.todo_id));
   const completionLease = leases.find((lease) => lease.todo_id === completionTodo.todo_id)!;
