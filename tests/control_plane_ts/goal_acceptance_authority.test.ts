@@ -110,6 +110,9 @@ test("validator revisions and successor links preserve an existing acceptance bi
   assert.equal(guarded({...revised, completion_validation_required: false})?.state, "stale");
   assert.equal(guarded({...revised, completion_validation_revision_history: [{...receipt,
     declaration_sha256: "c".repeat(64)}]})?.state, "stale");
+  assert.equal(guarded({...revised, completion_validation_revision_history: [{...receipt,
+    previous_declaration_sha256: receipt.declaration_sha256}]})?.state, "stale",
+    "a revision without a declaration change cannot prove prior acceptance");
   const boundWithWait = {...state, bindings: [{...state.bindings[0],
     todo_semantic_digest: goalAcceptanceTodoDigest({...original, resume_when: "monitor_changed:todo_first"})}]};
   const changedWait = acceptanceWorkGuard(authorityProjectionFixture(goal,
