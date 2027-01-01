@@ -485,8 +485,25 @@ def _workbench_pytest_inputs(repo_root: Path) -> str:
     )
     # A clean Git tree can have no build, a daemon-only build, or a full build.
     # npm launchers can be links. Bind their contents as well as availability.
-    present = [path.resolve(strict=True) for path in inputs if path.exists()]
-    return digest(repo_root, present, include_file_identity=True)
+    present = []
+    missing = {}
+    for path in inputs:
+        if path.exists():
+            present.append(path.resolve(strict=True))
+            continue
+        # A build can appear during pytest and disappear before verification
+        # or restart. Track the directory entry without hashing its siblings.
+        try:
+            parent = path.parent.stat()
+        except FileNotFoundError:
+            continue
+        missing[path.relative_to(repo_root).as_posix()] = (
+            parent.st_dev, parent.st_ino, parent.st_mtime_ns, parent.st_ctime_ns,
+        )
+    return _canonical_sha256({
+        "present": digest(repo_root, present, include_file_identity=True),
+        "missing": missing,
+    })
 
 
 def shard_selection_fingerprint(

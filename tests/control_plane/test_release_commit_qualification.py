@@ -1320,6 +1320,11 @@ def test_release_resume_tracks_ignored_workbench_build(tmp_path: Path) -> None:
 import pytest
 
 adapter = Path(__file__).parents[1] / "apps/workbench/packages/daemon/dist/adapters/oar.js"
+temporary = Path(__file__).parents[2] / "temporary-build"
+dist = adapter.parents[1]
+transient = temporary.exists()
+if transient:
+    temporary.rename(dist)
 
 def test_always():
     pass
@@ -1333,6 +1338,8 @@ def test_adapter():
     restored = pending.with_name("restored.js")
     if restored.exists():
         restored.replace(adapter)
+    if transient:
+        dist.rename(temporary.with_name("retired-build"))
 """,
     })
     (repo / ".git/info/exclude").write_text("dist/\nnode_modules/\n")
@@ -1349,6 +1356,17 @@ def test_adapter():
         shard, = json.loads((out / "pytest-shards-process-summary.json").read_bytes())["shards"]
         assert shard["resumed"] is resumed
 
+    # An ignored build can exist only during collection and execution.
+    # Replaying that pass would hide the skip on an unbuilt checkout.
+    dist = adapter.parents[1]
+    dist.parent.mkdir(parents=True)
+    os.utime(dist.parent, (1, 1))  # Also distinguish the change on coarse clocks.
+    temporary = tmp_path / "temporary-build"
+    (temporary / "adapters").mkdir(parents=True)
+    (temporary / "adapters/oar.js").write_bytes(b"good")
+    with pytest.raises(RuntimeError, match="changed during qualification"):
+        run(2, 0)
+    assert not dist.exists() and not (out / "receipt-pytest.json").exists()
     run(1, 1)
     adapter.parent.mkdir(parents=True)
     adapter.write_bytes(b"good")
