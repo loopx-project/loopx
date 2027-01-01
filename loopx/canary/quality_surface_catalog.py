@@ -46,6 +46,32 @@ def _deferred(*, owner: str, rationale: str) -> dict[str, Any]:
     return {"status": "deferred", "owner": owner, "rationale": rationale}
 
 
+def _backlog_surface(profile: str, title: str, owners: list[str], test: str) -> dict[str, Any]:
+    return {
+        "surface_id": profile,
+        "title": title,
+        "risk": "high",
+        "canary_profile_id": profile,
+        "owner_paths": owners,
+        "semantic_oracle": {
+            "source_kind": "specification",
+            "refs": ["docs/architecture/rfcs/app-conversation-and-async-inbox-v0.md"],
+            "independence_rationale": (
+                "A delivered quota notice leaves work pending. Stop targets the original source "
+                "and observing health grants no authority to retry or deliver."
+            ),
+        },
+        "layers": {
+            "unit_contract": _covered(test),
+            "durable_smoke": _covered("examples/lark-private-backlog-smoke.py"),
+            "catalog_canary": _covered(profile),
+            "host_upgrade": _not_applicable("These reads use isolated journals without installation."),
+            "model_behavior": _not_applicable("Fixed failure and stop records require no model inference."),
+            "release_gate": _covered(f"loopx canary premerge --changed-file {test}"),
+        },
+    }
+
+
 QUALITY_SURFACE_CATALOG: tuple[dict[str, Any], ...] = (
     {
         "surface_id": "change-quality-exact-receipt",
@@ -454,6 +480,22 @@ QUALITY_SURFACE_CATALOG: tuple[dict[str, Any], ...] = (
             ),
         },
     },
+    _backlog_surface(
+        "lark-private-backlog",
+        "Lark private quota backlog",
+        [
+            "loopx/control_plane/collaboration/conversation_binding.ts",
+            "loopx/capabilities/native_chat/external_conversations.py",
+            "loopx/capabilities/native_chat/file_discovery_backlog.py",
+        ],
+        "tests/test_private_chat_backlog_projection.py",
+    ),
+    _backlog_surface(
+        "lark-private-conversation-backlog",
+        "Lark backlog on shared private conversation paths",
+        ["loopx/extensions/lark/private_conversations.py"],
+        "tests/test_lark_private_conversations.py",
+    ),
     {
         "surface_id": "first-connect",
         "title": "First-connect state and host activation",
