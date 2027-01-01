@@ -831,8 +831,12 @@ class StewardTurnHost:
             )
         if self.bindings is None:
             raise ValueError("the original steward binding is unavailable")
-        with ExitStack() as admission, controller.lock, exclusive_file_lock(
-                self.bindings.path, operation="admit_native_steward_turn"):
+        with ExitStack() as admission, ExitStack() as acceptance:
+            if work_kind != "monitor":
+                source = as_mapping(as_mapping(prepared["request"])["actor"])
+                admission.enter_context(controller._session_adapter_lock(str(source["session_id"])))
+            acceptance.enter_context(controller.lock)
+            acceptance.enter_context(exclusive_file_lock(self.bindings.path, operation="admit_native_steward_turn"))
             current = self._prepare_submission(
                 self._submission_binding(binding_id),
                 turn_instance_id=turn_instance_id,
@@ -883,7 +887,8 @@ class StewardTurnHost:
                 loopx_execution=True,
                 loopx_request=request,
             )
-            try:
+
+            def prepare_adapter() -> ChatRuntimeAdapter:
                 if (
                     not admitted["observation_only"]
                     and work_kind != "report"
@@ -907,23 +912,25 @@ class StewardTurnHost:
 
                     adapter: object = StewardObservationAdapter(as_optional_str(target_session.get("upstream_thread_id")))
                 else:
+                    # The accepted Turn now owns its worker and session.
+                    # History restoration must not block unrelated sessions.
+                    acceptance.close()
                     adapter = controller._ensure_adapter_locked(
                         session,
                         work_dir=Path(str(admitted["workspace_path"])),
                         objective="Maintain the original steward's authorized monitoring work.",
                         accepted_turn_id=str(accepted.turn["turn_id"]),
                     )
-                controller._start_accepted_turn_worker(
-                    session_id=target_session_id,
-                    turn_id=str(accepted.turn["turn_id"]),
-                    message=str(accepted.turn["message"]),
-                    attachments=[],
-                    adapter=cast("ChatRuntimeAdapter", adapter),
-                    loopx_execution=True,
-                )
-            except Exception as exc:
-                controller._fail_queue_preparation(target_session_id, str(accepted.turn["turn_id"]), exc)
-                raise
+                return cast("ChatRuntimeAdapter", adapter)
+
+            controller._start_accepted_turn_worker(
+                session_id=target_session_id,
+                turn_id=str(accepted.turn["turn_id"]),
+                message=str(accepted.turn["message"]),
+                attachments=[],
+                prepare_adapter=prepare_adapter,
+                loopx_execution=True,
+            )
             return accepted.turn, accepted.created
 
     def _steward_followup_context(

@@ -35,6 +35,20 @@ _TURN_KEY = "sha256:" + "a" * 64
 _TODO_ID = "todo_fixture0001"
 
 
+def test_network_disabled_codex_tool_uses_pipes_only_by_default(monkeypatch):
+    monkeypatch.delenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", raising=False)
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    monkeypatch.setenv("CODEX_SANDBOX_NETWORK_DISABLED", "1")
+    assert not effect_runtime._uses_stdio_runtime()
+    monkeypatch.setenv("CODEX_THREAD_ID", "fixture")
+    assert effect_runtime._uses_stdio_runtime() is (os.name == "posix")
+    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", "tcp")
+    assert not effect_runtime._uses_stdio_runtime()
+    monkeypatch.delenv("LOOPX_EFFECT_RUNTIME_TRANSPORT")
+    monkeypatch.delenv("CODEX_SANDBOX_NETWORK_DISABLED")
+    assert not effect_runtime._uses_stdio_runtime()
+
+
 @pytest.mark.parametrize(
     ("replacement", "owns_group"),
     [
@@ -279,16 +293,18 @@ def test_default_runtime_request_budget_covers_typed_projection_calls(
 
 
 @pytest.mark.parametrize("method", [
-    "runtime.run_context_retention.project", "quota.prior_host_turn_closeout.preflight",
+    "collaboration.inbox.read", "quota.settlement.read", "runtime.run_context_retention.project",
+    "quota.prior_host_turn_closeout.preflight",
     "todo.read", "quota.turn_envelope.evaluate", "goal.vision_checkpoint.evaluate",
     "turn_journal.find_instance", "turn_journal.find_instances",
     "turn_journal.find_settlement", "turn_journal.observed_capabilities",
+    "turn_journal.write", "turn_journal.confirm",
 ])
 @pytest.mark.parametrize(
     "transport",
     ["tcp", pytest.param("stdio", marks=pytest.mark.skipif(os.name == "nt", reason="stdio transport requires POSIX pipes"))],
 )
-def test_local_reads_separate_response_wait_from_dispatch(monkeypatch, method, transport):
+def test_local_observations_separate_response_wait_from_dispatch(monkeypatch, method, transport):
     # Spy at the last common boundary, after both automatic and explicit transport selection.
     seen = []
     monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", transport)
@@ -313,13 +329,18 @@ def test_local_reads_separate_response_wait_from_dispatch(monkeypatch, method, t
     monkeypatch.setattr(effect_runtime, "_request_with_info", respond)
     effect_runtime.effect_runtime_result(method, {})
     effect_runtime.effect_runtime_result(method, {}, timeout=2)
-    effect_runtime.effect_runtime_result("turn_journal.write", {})
+    effect_runtime.effect_runtime_result("quota.spend.commit", {})
+    history = method.startswith("turn_journal.find_") or method == "turn_journal.observed_capabilities"
     assert seen == [
-        (method, 10, effect_runtime.CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS),
-        (method, 2, None), ("turn_journal.write", 10, None),
+        (method, 10, 180 if history else effect_runtime.CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS),
+        (method, 2, None), ("quota.spend.commit", 10, None),
     ]
-    assert "may have committed" not in str(effect_runtime.EffectRuntimeResponseAmbiguous(method, timeout=2))
-    assert "may have committed" in str(effect_runtime.EffectRuntimeResponseAmbiguous("turn_journal.write", timeout=2))
+    # Inbox can record deliveries and settlement can acknowledge a spend.
+    # Waiting longer must not inherit the replay advice of a pure read.
+    diagnostic = str(effect_runtime.EffectRuntimeResponseAmbiguous(method, timeout=2))
+    assert ("may have committed" in diagnostic) == (method in {
+        "collaboration.inbox.read", "quota.settlement.read", "turn_journal.write", "turn_journal.confirm",
+    })
 
 
 def test_local_read_does_not_renew_wait_for_each_tcp_fragment(monkeypatch):

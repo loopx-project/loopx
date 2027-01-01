@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from importlib import import_module
 import os
 import shutil
@@ -363,6 +364,27 @@ def _uninstall_global_registry_reduction(
     )
 
 
+@contextmanager
+def _removal_scope(registry_path: Path, canonical_runtime_root: Path, target_goal_ids: set[str]) -> Iterator[None]:
+    from .control_plane.goals.turn_publication import deletion_barrier
+
+    with ExitStack() as stack:
+        # Fence every source before maintenance or archival, including when
+        # dropping the last Goal also removes the registry itself.
+        for goal_id in sorted(target_goal_ids):
+            stack.enter_context(deletion_barrier(registry_path, goal_id))
+        lock = _resolve("exclusive_cross_runtime_file_lock")
+        target = _resolve("shadow_maintenance_lock_target")
+        timeout = _resolve("CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS")
+        for goal_id in sorted(target_goal_ids):
+            stack.enter_context(lock(
+                target(canonical_runtime_root, goal_id),
+                operation="project_uninstall_canonical",
+                timeout_seconds=timeout,
+            ))
+        yield
+
+
 def uninstall_project(
     *,
     registry_path: Path,
@@ -461,23 +483,7 @@ def uninstall_project(
     wrote_global_registry = False
     if execute:
         canonical_runtime_root = global_path.expanduser().resolve().parent
-        with ExitStack() as stack:
-            exclusive_cross_runtime_file_lock = _resolve(
-                "exclusive_cross_runtime_file_lock"
-            )
-            shadow_maintenance_lock_target = _resolve("shadow_maintenance_lock_target")
-            authority_timeout = _resolve("CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS")
-            for goal_id in sorted(target_goal_ids):
-                stack.enter_context(
-                    exclusive_cross_runtime_file_lock(
-                        shadow_maintenance_lock_target(
-                            canonical_runtime_root,
-                            goal_id,
-                        ),
-                        operation="project_uninstall_canonical",
-                        timeout_seconds=authority_timeout,
-                    )
-                )
+        with _removal_scope(registry_path, canonical_runtime_root, target_goal_ids):
             if archive_state:
                 state_actions = [
                     _archive_state_directory(

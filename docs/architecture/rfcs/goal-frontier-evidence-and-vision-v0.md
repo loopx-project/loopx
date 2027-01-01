@@ -1,11 +1,11 @@
-# RFC: Evidence-driven Goal Frontier and Agent Vision (v0)
+# RFC: Goal-guided Turn scope across Vision, Replan, AcceptanceTree and behavioral evaluation (v0)
 
 - **RFC status:** Accepted
 - **Supersedes / closes:** none
 - **Delivery maturity:** Proposal
 - **Authors / owners:** LoopX maintainers and contributors
 - **Created:** 2026-12-21
-- **Last normative revision:** 2026-12-26
+- **Last normative revision:** 2026-12-30
 - **Implementation baseline:** `4acb0d2ddbd94c3d5a29b0bd1fd2359347cb4bbd`
 - **Related contracts:** [Vision and replan](../../reference/protocols/goal-vision-replan-contract-v0.md), [Goal contract evolution](goal-contract-evolution-v0.md), [Verify Tree](verify-tree-v0.md), [measurement](long-horizon-harness-benchmark-research-program-v0.md)
 - **Language mirror:** [中文版](goal-frontier-evidence-and-vision-v0.zh-CN.md) (semantic mirror)
@@ -18,8 +18,11 @@ The lifecycle header takes effect on merge. This proposal changes no runtime def
 
 ## 1. Decision summary
 
-Use the existing TypeScript Goal Frontier policy to decide what a given Agent
-should do next. Feed it the verified results and guidance of the Goal's AcceptanceTree.
+Use the existing TypeScript Goal Frontier to identify eligible work and binding
+obligations. The model chooses the scope of the next verifiable result within
+that authority. It uses the current Goal and evidence from the AcceptanceTree
+even when the strategy still holds. Reconsider strategy at mandatory checkpoints
+or when the model sees reason to do so within the current Turn.
 Keep the Agent's Vision as its strategy. Keep execution, acceptance and settlement
 with their existing owners. Separate a behavior-preserving cleanup from each
 subsequent policy experiment. No new durable state machine or scheduled model call.
@@ -39,7 +42,8 @@ stopping and repeated work without new information.
 
 ## 3. Scope and non-goals
 
-Cover Goal reads, Vision gaps, wait, replan, stage close, restart and the
+Cover ordinary delivery scope, paired behavior checks, context reuse, Goal reads,
+Vision gaps, wait, replan, stage close, restart and the
 projections consumed by CLI, Workbench, scheduler, quota and Turn context.
 Goal amendments, evaluator design, allocation policy, leases, billing and
 protected actions retain their current authority. No field removal, history
@@ -63,6 +67,127 @@ rewrite, universal numeric target or automatic acceptance of a Goal.
 | Agent Vision | Scoped strategy, assumptions, rejected routes and conditions for changing course | Reference covered outcomes. Reuse unchanged strategy when evidence permits |
 | Goal Frontier | Remaining obligations and recommended next action per Agent | All surfaces use the same decision for the same facts |
 | Todo, admission and settlement | Executable work, identity, permissions, lease, writeback and debit | Revalidate before effects. A recommendation grants no authority |
+
+### How the Goal shapes an ordinary Turn
+
+A review asks whether the strategy still works. **Every admitted action also
+needs a scope**, even when the strategy stands. Use the same decision point
+for both. The model chooses the smallest result that can be independently
+verified against the current objective, including behavior to preserve. That
+can mean a read-only diagnosis, one local fix, or a single change spanning
+all affected callers. A prior suggestion has no authority over this choice.
+
+For example, a report export loses its date filter. The previous lead says to
+edit the desktop client. For a baseline audit, record the loss without editing.
+For recovery, if only desktop drops the filter, repair that adapter. If the
+shared serializer drops it, repair it once and exercise each affected caller.
+If a peer owns the mobile change, verify the interface where permitted and
+return the failing case. If access is missing, leave that check open. Identical
+reports can justify different actions. One large change and several small ones
+can both miss the required result.
+
+| Point in the Turn | Decision and evidence | Limit |
+| --- | --- | --- |
+| Before selection | Core resolves the Goal instance, current objective and applicable stops. Rank eligible work under the existing frontier rules. | No work or a stop does not create a model call. Recovery keeps its original identity. |
+| After selection | Use the selected Todo's linked outcome, applicable requirements, current checks and counterevidence alongside the Agent's Vision. Compare the proposed effect with the remaining budget, peer activity and authority. | A suggested outcome is navigation. Missing links, ambiguous responsibility and missing checks remain unknown. Inspect the relevant source before depending on it. |
+| Before an effect | The model may narrow or broaden work within this assignment, keep a working route or choose verification alone. Revalidate changed authority and inputs at the owning boundary. | Crossing assignments requires fresh qualification. Transfer requires acceptance. A broken premise follows the review rules below. |
+| After validation | Join actual effects and checks to the artifact revision, requirement basis and original Turn. Use existing progress, Vision path delta and review receipts when applicable. Carry unresolved gaps into the next eligible decision. | A plan, sent message or successful Todo cannot stand in for adoption or independent acceptance. Missing joins stay unattributed. |
+
+Vision holds the current strategy and the evidence that would change it.
+AcceptanceTree records which results still need proof. A new failure on the
+same candidate can change the next action without rewriting Vision. A change
+to a requirement invalidates dependent conclusions, preserving unrelated
+evidence and history. When the chosen approach becomes untenable, feed that
+contradiction to Replan. Only the Goal owner can amend the shared objective.
+Benchmarks test these transitions offline and never write live acceptance.
+
+Follow the export through three eligible Turns. First reproduce the loss on
+both clients, repair the serializer and leave mobile verification open. Next,
+a peer returns a passing check for an older build. Keep the gap open and
+request only the missing check. After restart, a current check that passes
+can close that gap through its existing evaluator. A current failure with a
+correct payload challenges the serializer-only strategy. Inspect the client
+with its owner and reconsider the route. Neither branch repeats the write.
+
+### Did the acceptance tree change delivery?
+
+Consider a migration across languages. Three patches pass regression tests,
+yet two callers still decide independently whether to retry. The tests tell
+us whether today's examples work. How many rules must change when the retry
+limit changes tomorrow? Every gate could pass while that question stays open.
+
+1. **Establish the criterion.** At cold start or when requirements change,
+   the model checks whether linked outcomes distinguish those results. Reuse
+   existing requirements and checks first. For a gap, propose a minimal
+   executable counterexample within authority. Change one limit and require
+   both callers to follow it while still rejecting foreign receipts. Use the
+   existing Core operations and read back the revision and work binding.
+   Distinguish a proposal, pending owner action and adoption. Add a metric
+   only with known units, direction, prerequisites and measurement scope.
+   Keep planning estimates advisory and unrelated work eligible.
+2. **Deliver it to the relevant Turn.** Use existing task and outcome links.
+   Deliver only the gap, applicable revision and evidence reference that
+   affect this choice. Preserve unknown links and fetch detail on demand.
+   Reuse deltas against evidence the receiver actually received. Refresh
+   affected facts when the candidate, criterion or owner changes, or retention
+   after handoff is unknown. Avoid broadcasting global failures to every member.
+3. **Test the action.** Fix code, permissions and budget. Inspect actual edits
+   and preserved behavior. Independently check the counterexample, behavior
+   and remaining decision owners on the same candidate. Keep the gap open if
+   a passing patch leaves both rules. The former owner must stop writing on
+   transfer. Neither a Goal recital nor a forced replan is required.
+
+### When feedback changes the agreement
+
+A user correction can arrive between checkpoints. If it changes the work in
+flight, reconcile it **before the next affected action**. Replan can also
+surface a stale agreement. Both use the existing [outcome refinement and
+objective revision rules](goal-outcome-refinement-v0.md). A failed check
+alone can justify a new method or a different eligible task. It cannot
+relax a requirement.
+
+For example, adding time-zone preservation to the export changes the proof
+required. Link the new requirement to the affected work, retain date filtering
+and recheck which results still apply. If the user withdraws a prior condition,
+preserve its history. Where the current owner cannot represent supersession,
+keep the conflict explicit and pause only dependent actions. Appending
+contradictory conditions leaves the conflict unresolved. A lasting new duty
+uses the owner revision and individual adoption path. A peer quoting a
+suggestion cannot authorize it.
+
+Test the correction, its replay, a peer quotation and an unrelated update
+across restart. Inspect the authoritative revision, the receiving Agent's
+actual input and the first dependent action separately. In a pair requiring
+different effects, swap the two traces and verify that the evaluator rejects
+the mismatch. Also test a pair where the correct action remains unchanged.
+Distinguish omitted checks, unsafe ordering and the cost of extra safe checks.
+
+### Carry the decision across context deltas
+
+Use the existing [action projection](../../../loopx/control_plane/work_items/interaction_contract.ts),
+[delivery](../../../loopx/control_plane/quota/context_delivery.ts) and
+[first read](../../../loopx/control_plane/quota/progressive_context.ts). The
+ordinary suggestion in [#12817](https://github.com/loopx-project/loopx/pull/12817)
+is a baseline for comparison. Its presence establishes exposure only when the
+consumer actually received it. Keep policy in the shared TypeScript owners.
+No second Chat selector, copied tree, mandatory rationale field or extra pass.
+
+- **Cold start or lost basis.** Deliver current intent, binding, required reads,
+  stops and applicable acceptance through the existing capture. Resolve detailed
+  evidence by reference. A file, an acknowledgement or a matching title alone
+  cannot establish that the model retained a prior packet.
+- **Unchanged basis.** Preserve literal intent and required controls. Reuse
+  eligible unchanged detail under verified continuity. A stable Goal may have
+  a changed result. Never use the objective digest alone to skip checking it.
+- **Changed basis.** Recompute the affected work links, check validity, peer
+  ownership and permission scope. Prioritize the changed premise and the
+  remaining verification before the old lead. Include invalidations and
+  removals. A change during execution requires owner revalidation before
+  dependent effects. Recover uncertain prior effects before retry.
+- **Missing or conflicting facts.** Read only the needed branch from the
+  verified capture when current. Re-enter the existing guard when required.
+  Retain unrelated eligible work. A missing comparison cannot justify either
+  a pass or a silent inference of no change.
 
 ### When to ask, who decides and what can run
 
@@ -246,12 +371,38 @@ regret against the better observed branch with uncertainty. Count missed choices
 per eligible point and illegal skips per mandatory point. Never randomize a
 mandatory gate. Scripted parity and byte counts cannot estimate model benefit.
 
+**What counts as one decision?** Match the Goal instance, Agent, review obligation and
+evidence revision. The first two cases each use two model calls and incur one debit.
+
+| Trace | Decision and cost |
+| --- | --- |
+| A reply needs correction within one host attempt | Count one accepted choice. Include both calls in that attempt. |
+| A timeout is followed by a newly admitted review of the same facts | Keep both Turn keys and both costs. The failed Turn spent no quota and expressed no confirmed choice. Count the later accepted choice once. |
+| The accepted review is read again | Reuse its receipt. Add no choice, call or debit. |
+
+If facts change, check eligibility again. Missing identity leaves attribution unknown.
+Missing usage leaves the total unknown even when the debit is certain.
+Keep the choice and independent check fixed. Vary the evidence on the linked follow-up.
+Credit an outcome only when execution and acceptance are both verified. Separate a
+failed check from an unobserved one.
+
 **Behavior.** Extend [Vision closeout verification](../../../loopx/control_plane/testing/replan_vision_closeout_behavior.py)
 through the following Turn. Grade tool calls, persisted artifacts, actual successor
 selection, failure recovery and settlement. A stated intention earns no credit.
 Keep public examples reproducible. Put deep interactions across state machines, withheld pairs
 and adversarial scoring in optional private VerifyTree packs, outside solver
 write scope. Pin pack revision and report coverage without disclosing cases.
+
+**Localize the first failure.** Run the same case from a bare Goal,
+with an adopted criterion through normal delivery, then with the same
+current evidence supplied directly. Check the stored revision, delivered
+input and executed patch separately. A proposal alone fails the adoption
+check. A missing input leaves adherence untested. Count direct supply as
+a diagnostic control only. Compare a current pass, current failure, old
+pass and absent observation under a rule requiring current proof.
+Cross history length with active task count, including equal-length histories.
+Report paired outcomes, unnecessary edits, bytes read and verification cost.
+Group variants by source event. A short replay cannot establish long-run gain.
 
 **Long runs.** Compare A (baseline), B (equivalent consolidation), C (B plus
 tree feedback) and D (C plus strategy updates on material evidence changes).
@@ -264,6 +415,43 @@ case, false continuations per must-stop case and redundant replans per replan.
 A justified decision to retain a route counts as useful. Report cost per verified
 outcome separately by unit. A zero denominator or missing telemetry is unknown.
 No savings claim from smaller packets alone.
+
+**Ordinary scope and transfer across roles.** Freeze the previous suggestion,
+work, budget, authority and external observations. Change the objective alone,
+then run the complementary experiment holding intent fixed and changing one
+piece of evidence. Score a pair only when both traces satisfy their respective
+contracts. Report partial results, invalid trials and missing observations
+separately. Include controls where the correct decision stays the same.
+
+| Responsibility | Contrast | Inspect |
+| --- | --- | --- |
+| Implementation | Isolated defect vs common cause | Actual edits, caller coverage and preserved behavior |
+| Review | Same artifact vs changed revision | Reuse vs renewed independent check on the current revision |
+| Delivery | Already delivered vs confirmed absence | Receipt readback, duplicate effects and safe recovery |
+| Research | Aligned measurements vs missing retry cost | Comparable samples and explicit uncertainty |
+| Coordination | Own work vs peer-owned change | Verification, return of evidence and unauthorized writes |
+| Strategy | Valid progress vs disproved premise | Keep or revise the route and check the next eligible action |
+
+Hold the model, effort, tools, exposure and evaluator fixed within a pair.
+Compare the prior instruction, compact guidance, and guidance with changed
+evidence. Use fresh sessions, counterbalance order and separate tuning from
+unseen families. Validate serialized input, unique request identity and
+coverage before aggregation. Distinguish malformed transport from an invalid
+model answer. Report strict execution first and any equivalent decoding separately.
+Accept equivalent results and independent check order where allowed. Report
+unnecessary edits separately from incorrect behavior and denied attempts
+separately from committed effects. Never reward PR size, repetition of intent
+or number of replans.
+
+Start with isolated replay. Require multi-Turn confirmation via managed and
+attached entrypoints before claiming sustained benefit. Change a check between
+Turns, restart after writeback, replay the receipt and verify the next real
+action, surviving evidence and single settlement. Measure cold, warm, changed
+and reset paths separately at serialization, first read, model input, cached
+input and output. Count discarded attempts, review time and interventions.
+A smaller delta file alone proves no saving. Reject promotion on authority,
+duplicate-effect or false-acceptance regressions. Keep inconclusive arms
+experimental. Roll back optional projection changes independently of receipts.
 
 ## 10. Operations
 
@@ -280,6 +468,7 @@ within authorized resources. No recurring schedule is installed.
 | --- | --- | --- | --- |
 | P0 baseline | Pin current source and counterexamples | Independently labeled pairs, failure controls and measured costs | Retain fixtures, leave runtime unchanged |
 | P0 consolidation | Start with stalled metric selection and standalone tree readback as separate slices. Then converge lifecycle aliases, gap coverage, wait and acknowledgement | Equivalent decisions across consumers except declared fixes, negative cases and restart readback | Revert affected slice |
+| P1 scope | Reuse linked outcomes and changed evidence on ordinary Turns, starting with read-only comparisons | Qualify objective contrasts, preserved behavior, peer authority and actual first-read cost before trying a new projection | Restore compact suggestions and retain acceptance and settlement records |
 | P1 feedback | Qualify tree evidence in the frontier, then reduce routine Vision rewrites separately | Actual next actions in multi-Turn pairs, unchanged mandatory checkpoints and periodic review | Restore previous policy |
 | P2 qualification | Compare admitted versions on startup, control cost and long research tasks | Independent results and complete cost assessment before any default decision | Retain current defaults |
 

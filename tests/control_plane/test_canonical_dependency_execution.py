@@ -22,8 +22,13 @@ FALLBACK = "todo_fallback"
 pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
+@pytest.fixture
+def prior_wait():
+    return None
+
+
 @pytest.fixture(params=["file", "sqlite"])
-def canonical_dependency(request, tmp_path):
+def canonical_dependency(request, tmp_path, prior_wait):
     runtime, state, registry = tmp_path / "runtime", tmp_path / "state.md", tmp_path / "registry.json"
     state.write_text("# Synthetic dependency execution\n\n## Agent Todo\n")
     registry.write_text(json.dumps({"common_runtime_root": str(runtime), "goals": [{
@@ -42,6 +47,10 @@ def canonical_dependency(request, tmp_path):
         (WAITING, "Wait for the prerequisite before executing", "agent-a"),
         (FALLBACK, "Advance unrelated work while waiting", "agent-a"),
     ], 1)]
+    if prior_wait:
+        todos[0].update(status="done", done=True, archive_state=prior_wait,
+                        superseded_by=FALLBACK, successor_todo_ids=[FALLBACK])
+        todos[1].update(resume_when=f"todo_done:{PREREQUISITE}")
     projection = build_todo_runtime_shadow_projection(
         goal_id=GOAL, handoff_mode="hard_lease", leases=[], todos=todos,
     )
@@ -156,6 +165,13 @@ def test_actual_prerequisite_completion_restores_execution(canonical_dependency,
     resumed = _acquire(cli, WAITING, "agent-a", "waiting-next", version=1)
     assert resumed["acquired"]
     assert resumed["lease"]["lease_epoch"] == 2
+    request = ("--agent-id", "agent-a", "--note", "Observed original completion.",
+               "--update-operation-id", "unrelated-copy", "--task-lease-idempotency-key", "waiting-next",
+               "--task-lease-expected-version", resumed["lease"]["version"])
+    assert cli(["todo", "update"], WAITING, *request)["status"] == "applied"
+    assert cli(["todo", "update"], WAITING, *request)["status"] == "replayed"
+    retained = cli(["todo", "list"], WAITING)["todo"]
+    assert retained["resume_when"] == f"todo_done:{PREREQUISITE}" and retained["resume_ready"] is True
     assert _complete(cli, WAITING, "agent-a", "waiting-next", resumed["lease"]["version"])["completed"]
 
 
@@ -225,6 +241,208 @@ def test_explore_plans_follow_dependency_through_handoff_and_completion(canonica
     resumed = _acquire(cli, WAITING, "agent-a", "waiting-next", version=1)
     assert resumed["acquired"]
     assert _complete(cli, WAITING, "agent-a", "waiting-next", resumed["lease"]["version"])["completed"]
+
+
+def stage_review_fold(tmp_path, edges, ids):
+    """Complete a synthetic plan review. The reviewed Todos remain live."""
+    import hashlib
+    from loopx.control_plane.turn_driver.codex_context import codex_context_hook
+
+    directory = tmp_path / "context"
+    directory.mkdir(mode=0o700)
+
+    def hook(event, **kwargs):
+        result = codex_context_hook(str(directory), {
+            "session_id": "review", "cwd": str(tmp_path), "hook_event_name": event, **kwargs,
+        })
+        return result.get("hookSpecificOutput", {})
+
+    hook("SessionStart", source="startup")
+    waits = [f"{ids[a]} awaits todo_done:{ids[b]}" for a, b in edges]
+    source = tmp_path / "review.json"
+    source.write_text(json.dumps({"open_obligations": waits}))
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    unit = {"todo_id": "todo_review", "turn_instance_id": "review-1", "prefix_digest": digest}
+    hook("PostToolUse", semantic_unit_anchor={**unit, "anchor_step_index": 2, "anchor_surface_seq": 5})
+    folded = hook("PostToolUse", semantic_unit_fold={
+        **unit, "enabled": True, "now_step_index": 9, "now_surface_seq": 19,
+        "baseline_text": "Compare pending dependencies. " * 600,
+        "completion_receipt": {
+            "todo_id": unit["todo_id"], "completion_receipt_id": "review-receipt",
+            "exit_code": 0, "sha256": digest, "open_obligations": waits,
+            "source_ref": {"path": str(source), "sha256": digest},
+        },
+    })
+    assert folded["semanticUnitFold"]["operator"] == "FoldToReceipt", folded
+    hook("PreCompact")
+    return hook, waits
+
+
+@pytest.mark.parametrize("fold_before_new_wait", [False, True])
+def test_replan_waiting_chain_retires_only_the_named_waiter(canonical_dependency, tmp_path, fold_before_new_wait):
+    cli = canonical_dependency
+    ids = [PREREQUISITE, WAITING, FALLBACK]
+    leases = {}
+    checks = []
+
+    def snapshot():
+        edges = []
+        for index, todo in enumerate(ids):
+            read = cli(["todo", "list"], todo)
+            row = read["todo"]
+            if row["status"] != "done" and row.get("resume_when"):
+                assert row["resume_ready"] is False
+                target = row["resume_when"].removeprefix("todo_done:")
+                edges.append((index, ids.index(target)))
+        return read["authority_read"]["provider_revision"], edges
+
+    def terminal(command, todo, allowed):
+        nonlocal version
+        revision, edges = snapshot()
+        args = (["--reason", "Explicitly retire obsolete work", "--next-agent-todo", f"Review scope for {todo}"]
+                if command == "supersede" else ["--evidence", "Premature", "--no-follow-up"])
+        result = cli(["todo", command], todo, *leases[todo], *args, expected_exit=0 if allowed else 1)
+        if allowed:
+            assert result["superseded"], result
+        else:
+            assert result["error_code"] == "todo_dependency_pending", result
+        updated, remaining = snapshot()
+        changed = int(updated != revision)
+        assert changed == allowed
+        events.append(f".edit ({version}, .{command} {ids.index(todo)})")
+        version += changed
+        checks.append(f"example : step ⟨0, {edges}⟩ (0, .{command} {ids.index(todo)}) = "
+                      f"(⟨{changed}, {remaining}⟩ : Plan) := by decide")
+
+    independent = cli(["todo", "add"], None, "--claimed-by", "agent-a", "--role", "agent",
+                      "--task-class", "advancement_task", "--text", "Continue independent review")
+    for todo in ids:
+        owner = "agent-b" if todo == PREREQUISITE else "agent-a"
+        lease = _acquire(cli, todo, owner, todo)["lease"]
+        leases[todo] = ["--agent-id", owner, "--task-lease-idempotency-key", todo,
+                        "--task-lease-expected-version", lease["version"]]
+
+    def arm(waiter, target):
+        cli(["todo", "update"], waiter, *leases[waiter], "--resume-when", f"todo_done:{target}",
+            "--successor-todo-id", independent["todo_id"])
+
+    arm(FALLBACK, WAITING)
+    if not fold_before_new_wait:
+        arm(WAITING, PREREQUISITE)
+    reviewed = snapshot()
+    assert reviewed[1] == ([(2, 1)] if fold_before_new_wait else [(1, 0), (2, 1)])
+    hook, waits = stage_review_fold(tmp_path, reviewed[1], ids)
+    assert snapshot() == reviewed
+    events, version = [], 0
+    if fold_before_new_wait:
+        arm(WAITING, PREREQUISITE)
+        events.append(".edit (0, .requireWait (1, 0))")
+        version += 1
+    assert snapshot()[1] == [(1, 0), (2, 1)]
+    terminal("complete", WAITING, False)
+    terminal("supersede", WAITING, False)
+    terminal("supersede", FALLBACK, True)
+    transfer = cli(["task-lease", "transfer"], PREREQUISITE, "--owner", "agent-b",
+                   "--idempotency-key", PREREQUISITE, "--expected-version", leases[PREREQUISITE][-1],
+                   "--new-owner", "agent-a", "--new-idempotency-key", "receiver",
+                   "--ttl-seconds", "600", "--transfer-claim")
+    assert transfer["transferred"]
+    leases[PREREQUISITE] = ["--agent-id", "agent-a", "--task-lease-idempotency-key", "receiver",
+                            "--task-lease-expected-version", transfer["lease"]["version"]]
+    current = snapshot()
+    hook("PostCompact")
+    delivery = hook("SessionStart", source="compact")
+    summary, = delivery["semanticUnitCompactionHandoff"]["folds"]
+    assert summary["preserved_open_obligations"] == waits
+    assert all(wait in delivery["additionalContext"] for wait in waits)
+    assert "semanticUnitCompactionHandoff" not in hook("SessionStart", source="compact")
+    assert snapshot() == current
+    context = cli(["explore", "turn-context"], None, "--agent-id", "agent-a", via_subprocess=True)["harness"]
+    projected = []
+    for row in context["rejected_candidates"]:
+        if row["todo_id"] in ids and row.get("resume_when"):
+            assert row["resume_ready"] is False
+            projected.append((ids.index(row["todo_id"]), ids.index(row["resume_when"].removeprefix("todo_done:"))))
+    assert projected == current[1] == [(1, 0)]
+    # The retained notes are historical. Even a completely disjoint
+    # handoff must leave the live projection at the newer revision.
+    mapping = dict(zip(waits, reviewed[1], strict=True))
+    delivered = [mapping[note] for note in summary["preserved_open_obligations"]]
+    events.append(f".deliver {delivered}")
+    checks.append(f"example : ([{', '.join(events)}] : List ContextEvent).foldl receive "
+                  f"(⟨0, {reviewed[1]}⟩, []) = (⟨{version}, {projected}⟩, {delivered}) := by decide")
+    assert not {WAITING, FALLBACK} & {row["todo_id"] for row in context["selected_branches"]}
+    assert snapshot() == current
+    terminal("supersede", PREREQUISITE, False)
+    terminal("supersede", WAITING, True)
+    assert cli(["todo", "list"], PREREQUISITE, via_subprocess=True)["todo"]["status"] == "open"
+    terminal("supersede", PREREQUISITE, True)
+    assert not snapshot()[1]
+    _check_replan_trace(checks)
+
+
+def test_waiting_chain_rearmed_edge_survives_a_stale_release(canonical_dependency, tmp_path):
+    cli = canonical_dependency
+    lease = _acquire(cli, WAITING, "agent-a", "waiting-original")["lease"]["version"]
+    revisions = []
+    checks, events = [], []
+
+    def observe(pending):
+        read = cli(["todo", "list"], WAITING, via_subprocess=True)
+        revision = read["authority_read"]["provider_revision"]
+        if revision not in revisions:
+            revisions.append(revision)
+        row = read["todo"]
+        assert row["status"] == "open"
+        if pending:
+            assert row["resume_when"] == f"todo_done:{PREREQUISITE}" and row["resume_ready"] is False
+        else:
+            assert not row.get("resume_when")
+        edges = [(1, 0)] if row.get("resume_when") else []
+        checks.append(f"example : ([{', '.join(events)}] : List ContextEvent).foldl receive "
+                      f"(⟨0, [(1, 0)]⟩, []) = (⟨{revisions.index(revision)}, {edges}⟩, []) := by decide")
+        return revision
+
+    def release(version, operation, *, stale=False):
+        reply = cli(["todo", "update"], WAITING, "--agent-id", "agent-a", "--clear-resume-when",
+                    "--task-lease-idempotency-key", "waiting-original", "--task-lease-expected-version", lease,
+                    "--update-expected-provider-revision", revisions[version], "--update-operation-id", operation,
+                    expected_exit=int(stale), via_subprocess=True)
+        events.append(f".edit ({version}, .release (1, 0))")
+        return reply
+
+    _arm_wait(cli, lease)
+    observe(True)
+    assert release(0, "initial-release")["status"] == "applied"
+    cleared = observe(False)
+    assert len(revisions) == 2
+    hook, _ = stage_review_fold(tmp_path, [], [PREREQUISITE, WAITING])
+
+    _arm_wait(cli, lease)
+    events.append(".edit (1, .requireWait (1, 0))")
+    rearmed = observe(True)
+    assert rearmed != cleared and len(revisions) == 3
+    hook("PostCompact")
+    delivered, = hook("SessionStart", source="compact")["semanticUnitCompactionHandoff"]["folds"]
+    assert not delivered["preserved_open_obligations"]
+    events.append(".deliver []")
+    assert observe(True) == rearmed
+    assert release(0, "initial-release")["status"] == "replayed"
+    assert observe(True) == rearmed
+    assert release(0, "delayed-release", stale=True)["error_code"] == "provider_revision_mismatch"
+    assert observe(True) == rearmed
+    assert release(2, "current-release")["status"] == "applied"
+    observe(False)
+    assert len(revisions) == 4
+    _check_replan_trace(checks)
+
+
+def _check_replan_trace(checks):
+    if os.environ.get("LOOPX_VERIFY_REPLAN_LEAN") == "1":
+        model = (REPO / "regression" / "ReplanObligations.lean").read_text()
+        proof = subprocess.run(["lean", "-DwarningAsError=true", "--stdin"], text=True, timeout=60,
+                               input="\n".join([model, "open ReplanObligations", *checks, ""]), capture_output=True)
+        assert proof.returncode == 0, proof.stdout + proof.stderr
 
 
 def test_future_date_wait_fences_fresh_execution(canonical_dependency):
@@ -325,3 +543,79 @@ def test_owner_can_pause_and_reopen_released_future_date_wait(canonical_dependen
                    blocked["authority_read"]["provider_revision"])
     assert reopened["status"] == "applied"
     assert _acquire(cli, WAITING, "agent-a", "timed-after-reopen", version=1)["acquired"]
+
+
+@pytest.mark.parametrize("route", [("--successor-todo-id", FALLBACK),
+                                   ("--next-agent-todo", "Execute replacement work")])
+def test_replan_cannot_silently_discharge_wait(canonical_dependency, route):
+    cli = canonical_dependency
+    first = _acquire(cli, WAITING, "agent-a", "waiting-original")
+    _arm_wait(cli, first["lease"]["version"])
+    cli(["task-lease", "release"], WAITING, "--owner", "agent-a", "--idempotency-key", "waiting-original",
+        "--expected-version", "1")
+    lease = _acquire(cli, PREREQUISITE, "agent-b", "replan")["lease"]
+    before = cli(["todo", "list"], WAITING)
+    args = ("--agent-id", "agent-b", "--reason", "Replace the plan with existing work.",
+            *route, "--task-lease-idempotency-key", "replan",
+            "--task-lease-expected-version", lease["version"])
+    for mode in (["--dry-run"], []):
+        refused = cli(["todo", "supersede"], PREREQUISITE, *args, *mode, expected_exit=1)
+        assert refused["error_code"] == "todo_dependency_pending", refused
+        retained = cli(["todo", "list"], WAITING)
+        assert retained["authority_read"]["provider_revision"] == before["authority_read"]["provider_revision"]
+        assert retained["todo"]["resume_ready"] is False
+        assert cli(["task-lease", "inspect"], PREREQUISITE)["lease"] == lease
+    assert not _acquire(cli, WAITING, "agent-a", "premature", version=1, expected_exit=1)["ok"]
+
+    # The waiting owner explicitly retires the dependency without granting execution.
+    paused = cli(["todo", "update"], WAITING, "--agent-id", "agent-a", "--status", "blocked",
+                 "--clear-resume-when", "--reason", "Owner retired this prerequisite",
+                 "--update-operation-id", "retire-wait", "--update-expected-provider-revision",
+                 before["authority_read"]["provider_revision"])
+    assert paused["status"] == "applied"
+    assert cli(["todo", "supersede"], PREREQUISITE, *args)["superseded"]
+    assert cli(["todo", "list"], WAITING)["todo"]["status"] == "blocked"
+
+
+@pytest.mark.parametrize("route", [(), ("--successor-todo-id", FALLBACK)])
+@pytest.mark.parametrize("status", ["deferred", "blocked"])
+def test_new_wait_cannot_consume_a_replaced_prerequisite(canonical_dependency, route, status):
+    cli = canonical_dependency
+    lease = _acquire(cli, PREREQUISITE, "agent-b", "replace")["lease"]
+    cli(["todo", "supersede"], PREREQUISITE, "--agent-id", "agent-b", "--reason", "Use another route.",
+        *route, "--task-lease-idempotency-key", "replace",
+        "--task-lease-expected-version", lease["version"])
+    before = cli(["todo", "list"], WAITING)
+    request = ("--agent-id", "agent-a", "--status", status, "--reason", "Await actual completion.",
+               "--resume-when", f"todo_done:{PREREQUISITE}", "--update-operation-id", "late-wait",
+               "--update-expected-provider-revision", before["authority_read"]["provider_revision"])
+    for mode in (["--dry-run"], []):
+        refused = cli(["todo", "update"], WAITING, *request, *mode, expected_exit=1)
+        assert "todo_done dependency is already complete" in json.dumps(refused)
+        retained = cli(["todo", "list"], WAITING)
+        assert retained["authority_read"]["provider_revision"] == before["authority_read"]["provider_revision"]
+        assert retained["todo"] == before["todo"]
+
+
+@pytest.mark.parametrize("prior_wait", ["active", "archive"])
+def test_stored_wait_cannot_consume_replacement_as_completion(canonical_dependency, prior_wait):
+    cli = canonical_dependency
+    waiting = cli(["todo", "list"], WAITING)["todo"]
+    assert waiting["resume_ready"] is False
+    assert waiting["resume_condition"]["invalid_target"] is True
+    rejected = _acquire(cli, WAITING, "agent-a", "prior-wait", expected_exit=1)
+    assert rejected["error_code"] == "todo_dependency_invalid", rejected
+
+
+@pytest.mark.parametrize("state", ["open", "deferred"])
+def test_add_wait_cannot_consume_retirement_without_successor(canonical_dependency, state):
+    cli = canonical_dependency
+    lease = _acquire(cli, PREREQUISITE, "agent-b", "replace")["lease"]
+    cli(["todo", "supersede"], PREREQUISITE, "--agent-id", "agent-b", "--reason", "Retire.",
+        "--task-lease-idempotency-key", "replace", "--task-lease-expected-version", lease["version"])
+    before = cli(["todo", "list"], WAITING)
+    refused = cli(["todo", "add"], None, "--claimed-by", "agent-a", "--role", "agent",
+                  "--task-class", "advancement_task", "--text", "Review result",
+                  "--resume-when", f"todo_done:{PREREQUISITE}", "--status", state, expected_exit=1)
+    assert "todo_done dependency is already complete" in json.dumps(refused)
+    assert cli(["todo", "list"], WAITING)["authority_read"] == before["authority_read"]

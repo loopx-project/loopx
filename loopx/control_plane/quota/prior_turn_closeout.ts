@@ -44,7 +44,7 @@ export interface PriorHostTurnCloseoutCandidate extends JsonObject {
 interface CloseoutCandidateCheck {
   candidate: PriorHostTurnCloseoutCandidate;
   requireWritebackForRecovery: boolean;
-  dispatchJournal?: { turnKey: string; goalRef: unknown };
+  dispatchJournal?: { turnKey: string; goalRef: unknown; attemptOnly: boolean };
 }
 
 function candidate(
@@ -85,9 +85,10 @@ export function selectCloseoutCandidates(
   goalId: string,
   agentId: string,
   excludeTurnInstanceId: string | null,
-  { includeUnwrittenReplans = false, progressTodoId = null }: {
+  { includeUnwrittenReplans = false, progressTodoId = null, executionTurnInstanceId = null }: {
     includeUnwrittenReplans?: boolean;
     progressTodoId?: string | null;
+    executionTurnInstanceId?: string | null;
   } = {},
 ): { candidates: CloseoutCandidateCheck[]; turnsValidated: number } {
   const perTurn = new Map<string, { fact: HeartbeatReceiptFact; value: JsonObject }[]>();
@@ -142,14 +143,19 @@ export function selectCloseoutCandidates(
       let applicable = false;
       for (const entry of entries) {
         const details = heartbeatReceiptDetails(entry.value);
-        if (!Object.hasOwn(details, "host_dispatch_turn_key")) continue;
+        // A recorded attempt alone must not preempt quota previews, the
+        // original launch recheck or a different Todo. Full dispatch wins.
+        const attempt = !Object.hasOwn(details, "host_dispatch_turn_key");
+        if (attempt && (!Object.hasOwn(details, "host_attempt_turn_key") ||
+            binding.binding_kind !== "todo" || binding.binding_id !== progressTodoId || !executionTurnInstanceId)) continue;
         const recordedBinding = heartbeatReceiptBinding(goalId, agentId, entry.fact);
         if (recordedBinding?.identity_key !== binding.identity_key) continue;
-        const key = details.host_dispatch_turn_key;
+        const key = attempt ? details.host_attempt_turn_key : details.host_dispatch_turn_key;
         if (typeof key !== "string" || (dispatchJournal !== undefined && dispatchJournal.turnKey !== key)) {
           throw new EffectRuntimeRequestError("prior Host dispatch has a conflicting Turn journal locator");
         }
-        dispatchJournal = { turnKey: key, goalRef: entry.value.goal_ref };
+        const attemptOnly: boolean = attempt && dispatchJournal?.attemptOnly !== false;
+        dispatchJournal = { turnKey: key, goalRef: entry.value.goal_ref, attemptOnly };
         // Validated progress follows its selected Todo. An independent
         // sibling or unbound portfolio can still run. A full dispatch
         // recorded anywhere on this binding always takes precedence.
@@ -198,17 +204,18 @@ export function archivalDispatchConflict(
     if (event.event_kind !== "quota_should_run" || event.agent_id !== identity.agent_id ||
         !quotaOwnerOwnsProjection(owner, event.goal_ref)) continue;
     const details = heartbeatReceiptDetails(event);
-    if (!Object.hasOwn(details, "host_dispatch_turn_key")) continue;
+    const attempt = !Object.hasOwn(details, "host_dispatch_turn_key");
+    if (attempt && !Object.hasOwn(details, "host_attempt_turn_key")) continue;
     const bound = heartbeatReceiptBinding(identity.goal_id, identity.agent_id, heartbeatReceiptFactFromEvent(event));
     if (bound?.binding_kind !== identity.binding_kind || bound.binding_id !== identity.binding_id) continue;
-    const key = details.host_dispatch_turn_key;
+    const key = attempt ? details.host_attempt_turn_key : details.host_dispatch_turn_key;
     const journal = typeof key === "string" && (locator === undefined || locator === key)
       ? readDispatchJournalEvidence(root, key, identity, event.goal_ref) : null;
     if (!journal) {
       return new EffectRuntimeRequestError("side-effect-free Turn archival cannot verify the original dispatch journal",
         "side_effect_free_turn_archival_unavailable");
     }
-    if (!journal.stopped) {
+    if (!journal.stopped && (!attempt || journal.requiresOriginalTurn)) {
       return new EffectRuntimeRequestError("side-effect-free Turn archival cannot archive a Turn with an active unstopped dispatch journal",
         "active_dispatch_journal_present");
     }
@@ -264,6 +271,11 @@ export function assessCloseoutReceipts(
       const journal = readDispatchJournalEvidence(scope.runtimeRoot, check.dispatchJournal.turnKey,
         identity, check.dispatchJournal.goalRef);
       if (couldBeTypedStop && journal?.stopped) return undefined;
+      // A confirmed failure may be corrected. Never infer that from
+      // a missing journal, or discard an outstanding settlement receipt.
+      if (couldBeTypedStop && check.dispatchJournal.attemptOnly && journal && !journal.requiresOriginalTurn) {
+        return undefined;
+      }
       resumeJournalConfirmed = journal !== null && !journal.stopped;
     }
   }

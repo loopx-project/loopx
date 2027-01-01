@@ -31,6 +31,7 @@ from ..work_items.action_selection_contract import (
     action_portfolio_requires_explicit_selection,
 )
 from ..work_items.task_lease import lease_is_active
+from .states import AutomaticTurnPauseCause
 
 if TYPE_CHECKING:
     from .settlement import QuotaSettlementReadback, SettlementIdentity
@@ -736,6 +737,37 @@ def _todo_superseded_for_turn(
     )
 
 
+def check_waiting_execution(
+    *, runtime_root: Path, registry_path: Path, goal_id: str, agent_id: str,
+    todo_id: str, turn_instance_id: str, requested_proof: Mapping[str, Any],
+    allow_same_generation_lease_renewal: bool,
+) -> None:
+    """Cancel a stale first write only. Never authorize a write from a poll."""
+    from .settlement import SettlementIdentity, read_heartbeat_settlement
+
+    snapshot = _read_execution_snapshot(runtime_root, goal_id, todo_id)
+    if not snapshot or snapshot["todo"].get("status") != "open" or snapshot.get("handoff_mode") != "hard_lease":
+        return
+    current = _project_execution_facts(_execution_facts(snapshot, goal_id, todo_id, agent_id))
+    if current.get("state") == "ready" and current.get("lease_proof") == requested_proof:
+        return
+    # A previous attempt can already have committed. Only inspect the ledger
+    # when the requested proof changed, and leave all replay to locked admission.
+    prior = read_heartbeat_settlement(
+        runtime_root, registry_path=registry_path, goal_id=goal_id,
+        agent_id=agent_id, todo_id=todo_id, turn_instance_id=turn_instance_id, include_record_bodies=False,
+    )
+    if not prior or not prior.pending_writeback_for(SettlementIdentity(goal_id, agent_id, todo_id, turn_instance_id)):
+        return
+    if not _hard_lease_execution_bound(
+        snapshot=snapshot, goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
+        requested_proof=dict(requested_proof), settlement=prior,
+        allow_same_generation_lease_renewal=allow_same_generation_lease_renewal,
+        validation_recovery_turn_instance_id=None,
+    ):
+        raise RefreshTaskLeaseUnavailable("Execution lease changed while waiting for Turn writeback.")
+
+
 class WritebackLockBusy(LockAcquireTimeoutError):
     """A pending writeback lost a nonblocking acquisition before any append."""
 
@@ -838,22 +870,24 @@ def guard_first_writeback_execution(
                         and not _todo_superseded_for_turn(settlement, todo_id=todo_id, agent_id=agent_id)
                     ):
                         raise RefreshTaskLeaseUnavailable("The completed Todo is missing this Turn's completion receipt.")
-            if planning_only or (snapshot is not None and snapshot.get("handoff_mode") == "hard_lease"):
-                goal = locked_goal
-                if goal is None:
-                    from ..work_items.recommendation_source_io import load_recommendation_source_goal
+            # Stop governs the Goal, independently of the Todo claim mode.
+            goal = locked_goal
+            if goal is None:
+                from ..work_items.recommendation_source_io import load_recommendation_source_goal
 
-                    source, _ = load_recommendation_source_goal(registry_path, goal_id)
-                    invoked = registry_path.resolve()
-                    for registry in dict.fromkeys((source, invoked)):
-                        _enter_writeback_lock(
-                            locks, settlement, exclusive_cross_runtime_file_lock, registry, "refresh-state-registry",
-                        )
-                    current_source, goal = load_recommendation_source_goal(registry_path, goal_id)
-                    if current_source != source or goal is None:
-                        raise RefreshTaskLeaseUnavailable("The Goal source changed before this writeback committed.")
-                if goal_is_stopped(goal):
-                    raise RefreshTaskLeaseUnavailable("The Goal was stopped before this writeback committed.")
+                source, _ = load_recommendation_source_goal(registry_path, goal_id)
+                invoked = registry_path.resolve()
+                for registry in dict.fromkeys((source, invoked)):
+                    _enter_writeback_lock(
+                        locks, settlement, exclusive_cross_runtime_file_lock, registry, "refresh-state-registry",
+                    )
+                current_source, goal = load_recommendation_source_goal(registry_path, goal_id)
+                if current_source != source or goal is None:
+                    raise RefreshTaskLeaseUnavailable("The Goal source changed before this writeback committed.")
+            if goal_is_stopped(goal):
+                error = RefreshTaskLeaseUnavailable("The Goal was stopped before this writeback committed.")
+                error.code = AutomaticTurnPauseCause.GOAL_STOPPED.value
+                raise error
             yield
 
 

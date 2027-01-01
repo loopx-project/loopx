@@ -241,20 +241,22 @@ def test_runtime_admission_requires_the_committed_positive_receipt(
         with monkeypatch.context() as failure_scope:
             failure_scope.setattr(rollout_event_log, "_append_rollout_event_line", interrupt_at_append)
             rc, first = invoke("initial")
+        assert rc == 1 and first.get("effective_action") == "heartbeat_receipt_write_failed", json.dumps(first)
         if failure != "after_commit":
-            assert rc == 1 and first.get("effective_action") == "heartbeat_receipt_write_failed", json.dumps(first)
             assert receipts() == before
             rc, admitted = invoke("fresh")
             assert rc == 0 and admitted["effective_action"] == "autonomous_replan_required", admitted
             admitted_turn, waiting_turn = "fresh", "initial"
         else:
-            assert rc == 0 and first["effective_action"] == "autonomous_replan_required", first
+            # The line is readable but the parent sync was interrupted. Retry the same identity.
+            assert [row["run_id"] for row in receipts()[len(before):]] == ["initial"]
             admitted_turn, waiting_turn = "initial", "fresh"
         expected_wait_receipts = ("committed", "replayed")
     assert len(injected) == 1
 
     rc, replay = invoke(admitted_turn)
     assert rc == 0 and replay["effective_action"] == "autonomous_replan_required", replay
+    assert replay["heartbeat_receipt"]["status"] == "replayed"
     assert replay["heartbeat_receipt"]["settlement_identity"]["binding_kind"] == "autonomous_replan"
     for expected_status in expected_wait_receipts:
         rc, waiting = invoke(waiting_turn)

@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from ...chat.store import ChatSessionStore
 
 from ...agent_registry import load_goal_from_registry
-from ...file_lock import exclusive_file_lock, try_exclusive_file_lock
+from ...file_lock import exclusive_file_lock, try_exclusive_file_lock, try_execution_file_lock
 from ..periodic_report.cadence import report_cadence_next_due_at
 from ..periodic_report.cadence_journal import admit_cadence_window, cadence_intent, read_cadence_journal
 from ..periodic_report.goal_configuration import configuration_summary, normalize_configuration
@@ -316,27 +316,15 @@ class _StewardReportsBase:
         root = self.goal_runtime_root(goal_id)
         sid = str(actor["session_id"])
         turn = report_turn(store, actor, window)
-        if turn and turn.get("status") == "failed" and turn.get("upstream_turn_id") is None:
-            turn_id = str(turn.get("turn_id") or "")
-            if not turn_id:
-                return False
-            with try_exclusive_file_lock(
-                store.turn_execution_lock_path(sid, turn_id), operation="observe_failed_report_window", preserve_holder=True,
-            ) as ownership:
-                session = store.load_session(sid)
-                if (
-                    ownership is None or not session or session.get("active_turn_id")
-                    or store.queued_turns(sid, strict=True, include_reserved=True)
-                    or report_turn(store, actor, window) != turn
-                ):
-                    return False
-                return self._pre_dispatch_failed_report(actor, window, turn) is not None
-        if not self._has_attempt_source_only(attempt_directory(root, window)):
+        if not turn or not (turn_id := str(turn.get("turn_id") or "")):
             return False
-        if not turn or turn.get("status") != "completed" or not turn.get("upstream_turn_id"):
+        pre_dispatch = turn.get("status") == "failed" and turn.get("upstream_turn_id") is None
+        if not pre_dispatch and (
+            turn.get("status") != "completed" or not turn.get("upstream_turn_id")
+            or not self._has_attempt_source_only(attempt_directory(root, window))
+        ):
             return False
-        turn_id = str(turn["turn_id"])
-        with try_exclusive_file_lock(
+        with try_execution_file_lock(
             store.turn_execution_lock_path(sid, turn_id), operation="observe_failed_report_window", preserve_holder=True,
         ) as ownership:
             session = store.load_session(sid)
@@ -346,6 +334,8 @@ class _StewardReportsBase:
                 or report_turn(store, actor, window) != turn
             ):
                 return False
+            if pre_dispatch:
+                return self._pre_dispatch_failed_report(actor, window, turn) is not None
             parts = self._matched_report_parts(actor, window, turn)
             if not parts:
                 return False
@@ -427,8 +417,9 @@ class _StewardReportsBase:
         subscription = self.subscription(binding_id)
         if subscription is None:
             return None, None
-        actor = as_mapping(self.selected(binding_id)["actor"])
-        goal_id = str(actor["goal_id"])
+        # The subscription already resolved the actor. A second selection
+        # could pair that subscription with a different Goal's journal.
+        goal_id = str(subscription["goal_id"])
         journal = as_optional_dict(read_cadence_journal(runtime_root=self.goal_runtime_root(goal_id), goal_id=goal_id))
         return subscription, as_dict(journal["window"]) if journal else None
 
@@ -628,6 +619,10 @@ class StewardReports(_StewardReportsBase):
         if subscription is None or subscription["effective_revision"] != window["subscription_revision"] or current != window:
             return False
         selected = self.selected(binding_id)
+        actor = as_mapping(selected["actor"])
+        if (actor["goal_id"] != subscription["goal_id"]
+                or self.route_ref(as_mapping(selected["binding"]), actor) != subscription["route_ref"]):
+            return False
         session = as_dict(selected["session"])
         folder = attempt_directory(self.root, window)
         expected = as_mapping(json.loads((folder / "editorial-request.json").read_text(encoding="utf-8")))
@@ -973,7 +968,10 @@ class ManagedSessionReports(_StewardReportsBase):
         session = self.controller.store.load_session(session_id)
         if not session or not session.get("managed_agent_id"):
             raise ValueError("select the original registered Agent Session")
-        request = as_mapping(ManagedSessionTurn(self.controller)._request(session_id, str(session["managed_agent_id"]), "report-identity"))
+        # Build the actor from the same Session that the identity check validates.
+        request = as_mapping(ManagedSessionTurn(self.controller)._request(
+            session_id, str(session["managed_agent_id"]), "report-identity", session=session,
+        ))
         actor = as_dict(request["actor"])
         managed_session_identity(
             self.controller, goal_id=str(actor["goal_id"]), agent_id=str(actor["agent_id"]),

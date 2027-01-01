@@ -25,6 +25,7 @@ function fixture(t: TestContext) {
     console.log(JSON.stringify({ value, enabled: getCompileCacheDir() !== undefined }));\n`);
   const cache = join(root, "compile-cache");
   const environment = { ...process.env };
+  delete environment.LOOPX_EFFECT_RUNTIME_CACHE_ROOT;
   delete environment.NODE_COMPILE_CACHE;
   delete environment.NODE_DISABLE_COMPILE_CACHE;
   delete environment.NODE_COMPILE_CACHE_PORTABLE;
@@ -60,6 +61,41 @@ test("preload enables compilation before static TS imports; same-path edits inva
   assert.deepEqual(run(), { value: 1, enabled: true });
   writeFileSync(source, "export const value: number = 2;\n");
   assert.deepEqual(run(), { value: 2, enabled: true });
+});
+
+test("isolated locators reuse only the batch owner's compilation cache", t => {
+  const { root, run, cache } = fixture(t);
+  const batch = join(root, "batch");
+  mkdirSync(batch, { mode: 0o700 });
+  const env = { LOOPX_EFFECT_RUNTIME_CACHE_ROOT: batch };
+  const shared = join(batch, "compile-cache");
+  for (const name of ["first", "second"]) {
+    const runtime = join(root, name);
+    mkdirSync(runtime, { mode: 0o700 });
+    assert.deepEqual(run(env, join(runtime, "runtime.json")), { value: 1, enabled: true });
+    assert.deepEqual(readdirSync(runtime), []);
+    assert.ok(cacheFiles(shared).length > 0);
+  }
+  rmSync(batch, { recursive: true });
+  assert.equal(run(env).enabled, false, "do not recreate a retired batch");
+  assert.equal(run({ LOOPX_EFFECT_RUNTIME_CACHE_ROOT: "relative" }).enabled, false);
+  assert.ok(!readdirSync(root).includes("batch"));
+  assert.ok(!readdirSync(root).includes("compile-cache"));
+  assert.equal(run().enabled, true);
+  assert.ok(cacheFiles(cache).length > 0);
+});
+
+test("batch root respects opt-out and rejects a linked directory", t => {
+  const { root, run } = fixture(t);
+  const batch = join(root, "batch");
+  mkdirSync(batch, { mode: 0o700 });
+  assert.equal(run({ LOOPX_EFFECT_RUNTIME_CACHE_ROOT: batch,
+    NODE_DISABLE_COMPILE_CACHE: "1" }).enabled, false);
+  const link = join(root, "link");
+  symlinkSync(batch, link, "junction");
+  assert.equal(run({ LOOPX_EFFECT_RUNTIME_CACHE_ROOT: link }).enabled, false);
+  assert.equal(run({ LOOPX_EFFECT_RUNTIME_CACHE_ROOT: link + "/" }).enabled, false);
+  assert.deepEqual(readdirSync(batch), []);
 });
 
 test("corrupt code cache falls back to compiling the original source", t => {
@@ -185,6 +221,7 @@ function retirementFixture(t: TestContext, fault: string,
   `);
   function start() {
     const env: NodeJS.ProcessEnv = { ...process.env, NODE_V8_COVERAGE: "" };
+    delete env.LOOPX_EFFECT_RUNTIME_CACHE_ROOT;
     delete env.NODE_COMPILE_CACHE;
     delete env.NODE_DISABLE_COMPILE_CACHE;
     if (disabled) env.NODE_DISABLE_COMPILE_CACHE = "1";

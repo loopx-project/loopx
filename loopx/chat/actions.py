@@ -1573,7 +1573,7 @@ class ChatActionService(
             return {"proposal": persisted, "turn": None}
         parameters = proposal.get("normalized_parameters")
         action_kind = proposal.get("action_kind")
-        if isinstance(parameters, dict) and (action_kind in {"todo.create", "monitor.create"}
+        if isinstance(parameters, dict) and (action_kind in {"todo.create", "monitor.create", "pr.merge"}
                 or (action_kind == "goal.create" and (parameters.get("start_execution") is True
                     or parameters.get("permission") == "workspace_write_on_confirmation"))):
             with self._creation_lock(proposal_id) as held:

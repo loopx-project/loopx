@@ -138,15 +138,6 @@ def test_quoted_control_is_context_but_current_control_does_not_read_parent(ordi
         assert not any(event["parent_id"] in args for args in provider.calls[before:])
 
 
-def test_private_reply_rejects_changed_provider_ancestry(ordinary):  # noqa: F811
-    store, runtime, provider, transport = connect(ordinary)
-    event = quoted(provider)
-    provider.messages[event["message_id"]]["parent_id"] = "om_another_preview"
-    with closing(runtime):
-        assert transport.admit("notes-app", event)["status"] == "source_verification_failed"
-        assert store.list_sessions() == []
-
-
 def test_unquoted_provider_root_keeps_plain_input_and_no_parent_read(ordinary):  # noqa: F811
     _, runtime, provider, transport = connect(ordinary)
     event = provider.event("notes-app", "root", "Explain the project")
@@ -255,16 +246,20 @@ def test_long_astral_reference_is_readable_through_original_session_http(ordinar
 def test_original_source_can_continue_after_ancestry_verification_recovers(ordinary):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
     event = quoted(provider)
-    provider.messages[event["message_id"]]["parent_id"] = "om_different_parent"
+    child = provider.messages[event["message_id"]]
     with closing(runtime):
-        assert transport.admit("notes-app", event)["status"] == "source_verification_failed"
-        assert not store.list_sessions()
-        provider.messages[event["message_id"]]["parent_id"] = event["parent_id"]
+        for field in ("parent_id", "root_id"):
+            child[field] = "om_different_preview"
+            assert transport.admit("notes-app", event)["status"] == "source_verification_failed", field
+            assert not store.list_sessions() and not transport.core.pending() and not provider.writes
+            child[field] = event[field]
+
         assert transport.admit("notes-app", event)["status"] == "durably_accepted"
         row = native_request(transport, event)
         assert runtime.wait_for_turn(session_id=row["session_id"], turn_id=row["turn_id"], timeout_sec=10)["status"] == "completed"
-        transport.reconcile()
-        assert len(store.list_sessions()) == 1 and all(profile == "notes-app" for profile, _ in provider.writes)
+        assert transport.reconcile() == 1
+        assert len(store.list_sessions()) == 1
+        assert provider.writes == [("notes-app", "Runtime response.")]
         assert "local reading preview" in row["message"]
 
 

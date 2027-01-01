@@ -56,6 +56,7 @@ def read_run_index_snapshot(
     skip_invalid_encoding: bool,
     observe_source_revision: bool,
     retain_fields: tuple[str, ...] | None = None,
+    previous: RunIndexSnapshot | None = None,
 ) -> RunIndexSnapshot:
     """Read stable source facts and merge existing index overlays in source order."""
     try:
@@ -74,6 +75,26 @@ def read_run_index_snapshot(
     with stream:
         revision = _run_index_revision(os.fstat(stream.fileno())) if observe_source_revision else None
         rows_preserved = revision is not None
+        # A peer may have appended between selection and launch. Reopen and
+        # hash every byte as usual. Only a complete LF boundary permits
+        # carrying the old strict decode into the very same overlay loop.
+        prior = previous.source_revision if previous else None
+        if (previous and prior and revision and 0 < prior[2] < revision[2]
+                and retain_fields is None and not tolerate_undecodable and not skip_invalid_encoding):
+            remaining = prior[2]
+            chunk = b""
+            while remaining and (chunk := stream.read(min(remaining, _INDEX_BUFFER_BYTES))):
+                digest.update(chunk)
+                remaining -= len(chunk)
+            if not remaining and chunk.endswith(b"\n") and previous.digest == f"sha256:{digest.hexdigest()}":
+                # Keep overlay updates private to the new revision.
+                records = [row.copy() for row in previous.records]
+                positions = {index_identity(row): i for i, row in enumerate(records)}
+                raw_count, invalid_count = previous.raw_count, previous.invalid_count
+                rows_preserved = previous.rows_preserved
+            else:
+                stream.seek(0)
+                digest = hashlib.sha256()
         for encoded_line in stream:
             # File reads and large digest updates release the GIL. Batch both
             # so a busy worker need not reacquire it once per history row.

@@ -16,6 +16,8 @@ jobs:
     if: github.repository == 'loopx-project/loopx'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      source_commit: ${{ steps.candidate.outputs.source_commit }}
     steps:
       - name: Check out the tagged source
         uses: actions/checkout@v7
@@ -45,30 +47,9 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag }}
         run: python scripts/chat_bundle.py release-build --tag "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY"
       - name: Build and verify matching wheels and source distributions
+        id: candidate
         shell: bash
-        env:
-          PYTHONHASHSEED: "0"
-        run: |
-          release_dir="$PWD/dist/split-release-candidate"
-          staging_dir="$RUNNER_TEMP/split-release-sources"
-          meta_source="$staging_dir/loopx"
-          SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
-          export SOURCE_DATE_EPOCH
-          python packages/loopx-core/prepare.py --distribution loopx --output "$meta_source"
-          uv build --no-create-gitignore --sdist --wheel --out-dir "$release_dir/packages" "$meta_source"
-          while IFS= read -r requirement; do
-            distribution=${requirement%%==*}
-            source_dir="$staging_dir/$distribution"
-            python packages/loopx-core/prepare.py --distribution "$distribution" --output "$source_dir"
-            uv build --no-create-gitignore --sdist --wheel --out-dir "$release_dir/packages" "$source_dir"
-          done < "$meta_source/requires-release.txt"
-          python scripts/release_artifacts.py normalize-sdist --split --dist-dir "$release_dir/packages" \
-            --source-date-epoch "$SOURCE_DATE_EPOCH"
-          python scripts/release_artifacts.py write-checksums --split --dist-dir "$release_dir/packages" \
-            --output "$release_dir/SHA256SUMS"
-          python scripts/release_artifacts.py verify-checksums --split --dist-dir "$release_dir/packages" \
-            --checksum-file "$release_dir/SHA256SUMS"
-          git rev-parse HEAD > "$release_dir/SOURCE_COMMIT"
+        run: bash scripts/ci/build-split-candidate.sh
       - name: Validate publishable metadata
         run: |
           python -m pip install --disable-pip-version-check twine==6.2.0
@@ -82,7 +63,7 @@ jobs:
           wheelhouse="$RUNNER_TEMP/split-release-wheelhouse"
           release_pins="$RUNNER_TEMP/split-release-sources/loopx/requires-release.txt"
           python -m pip download --disable-pip-version-check --no-index --no-deps --only-binary=:all: \
-            --find-links "$package_dir" --dest "$wheelhouse" "loopx==${RELEASE_TAG#v}" --requirement "$release_pins"
+            --find-links "$package_dir" --dest "$wheelhouse" "loopx==${RELEASE_TAG#v}" "loopx-node-runtime==${RELEASE_TAG#v}" --requirement "$release_pins"
           python -m pip download --disable-pip-version-check --only-binary=:all: \
             --dest "$wheelhouse" "$wheelhouse"/*.whl
       - name: Qualify installed Core and Standard journeys from the split candidate
@@ -103,6 +84,7 @@ jobs:
             python -m pytest \
               tests/test_core_distribution.py::test_installed_core_starts_one_checked_task_from_goal_text \
               tests/test_core_distribution.py::test_installed_core_recovers_confirmed_result_after_process_loss \
+              tests/test_core_distribution.py::test_installed_core_refuses_unwitnessed_host_retry \
               tests/test_core_distribution.py::test_installed_core_executes_checks_and_replays_once \
               tests/test_core_distribution.py::test_installed_core_reads_empty_status_without_node \
               tests/test_core_distribution.py::test_installed_core_connect_reports_missing_node_before_writes \
@@ -141,6 +123,7 @@ jobs:
           python scripts/release_artifacts.py verify-split-install --dist-dir "$release_dir/packages" \
             --checksum-file "$release_dir/SHA256SUMS" --report "$install_report"
           "$install_dir/bin/python" -m pip check
+          "$install_dir/bin/python" -I -c 'import importlib.util; assert importlib.util.find_spec("loopx_node_runtime") is None'
           cd "$RUNNER_TEMP"
           "$install_dir/bin/loopx" --format json doctor --installation-only --deep
           "$install_dir/bin/loopx" --format json preset list > "$RUNNER_TEMP/split-presets.json"
@@ -165,10 +148,58 @@ jobs:
           PY
           "$install_dir/bin/loopx" --help > /dev/null
           "$install_dir/bin/loopx" --version > /dev/null
-      - name: Save the verified split candidate for review
+      - name: Qualify explicit Core runtime selection and removal
+        shell: bash
+        env:
+          LOOPX_USAGE_PING: "0"
+          LOOPX_EFFECT_RUNTIME_TRANSPORT: stdio
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          release_dir="$PWD/dist/split-release-candidate"
+          install_dir="$RUNNER_TEMP/split-core-runtime-install"
+          install_report="$RUNNER_TEMP/split-core-runtime-report.json"
+          python -m venv "$install_dir"
+          printf '#!/bin/sh\nexit 69\n' > "$install_dir/bin/node"
+          chmod +x "$install_dir/bin/node"
+          cp "$install_dir/bin/node" "$RUNNER_TEMP/node-before-install"
+          "$install_dir/bin/python" -m pip install --disable-pip-version-check --no-index --only-binary=:all: \
+            --find-links "$RUNNER_TEMP/split-release-wheelhouse" "loopx-core==${RELEASE_TAG#v}"
+          "$install_dir/bin/python" -I -c 'import importlib.util; assert importlib.util.find_spec("loopx_node_runtime") is None'
+          "$install_dir/bin/python" -m pip uninstall --yes loopx-core
+          "$install_dir/bin/python" -m pip install --disable-pip-version-check --no-index --only-binary=:all: \
+            --find-links "$RUNNER_TEMP/split-release-wheelhouse" --report "$install_report" "loopx-core[runtime]==${RELEASE_TAG#v}"
+          python scripts/release_artifacts.py verify-split-install --core-runtime --dist-dir "$release_dir/packages" \
+            --checksum-file "$release_dir/SHA256SUMS" --report "$install_report"
+          "$install_dir/bin/python" -m pip check
+          cd "$RUNNER_TEMP"
+          export HOME="$RUNNER_TEMP/split-core-runtime-home"
+          mkdir -p "$HOME"
+          unset LOOPX_NODE_BIN
+          PATH="$install_dir/bin:$PATH" "$install_dir/bin/python" -I -c 'import sysconfig; from pathlib import Path; from loopx.control_plane.runtime.node_probe import resolve_node_executable; assert Path(resolve_node_executable()) == Path(sysconfig.get_path("scripts")) / "node"'
+          LOOPX_NODE_BIN="$("$install_dir/bin/python" -I -m loopx_node_runtime)"
+          export LOOPX_NODE_BIN
+          "$install_dir/bin/loopx" --format json doctor --installation-only --deep
+          "$install_dir/bin/python" -m pip uninstall --yes loopx-node-runtime
+          cmp "$install_dir/bin/node" "$RUNNER_TEMP/node-before-install"
+          "$install_dir/bin/python" -I -c 'import importlib.util, loopx; assert importlib.util.find_spec("loopx_node_runtime") is None'
+          if "$install_dir/bin/loopx" --format json doctor --installation-only --deep > "$RUNNER_TEMP/removed-runtime.json"; then
+            echo "Doctor must reject the removed explicit Node path." >&2
+            exit 1
+          fi
+          "$install_dir/bin/python" -I -c 'import json, sys; result = json.load(open(sys.argv[1]))["typescript_control_plane"]; assert result["ready"] is False and result["status"] == "missing" and result["semantic_probe"] == "not_run"' "$RUNNER_TEMP/removed-runtime.json"
+          "$install_dir/bin/loopx" --help > /dev/null
+          "$install_dir/bin/loopx" --version > /dev/null
+      - name: Stage the checksum-verified candidate for native qualification
         uses: actions/upload-artifact@v7
         with:
           name: loopx-${{ inputs.tag }}-split-python-candidate
           path: dist/split-release-candidate
           if-no-files-found: error
           retention-days: 30
+
+  native-runtime:
+    needs: python
+    uses: ./.github/workflows/native-node-runtime.yml
+    with:
+      source_commit: ${{ needs.python.outputs.source_commit }}
+      candidate: loopx-${{ inputs.tag }}-split-python-candidate

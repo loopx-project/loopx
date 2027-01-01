@@ -562,18 +562,36 @@ def _run_scoped_node_compile_cache(
             })
 
 
+CANARY_TIMEOUT_HELP = "Override per-check timeouts (default 600s for local and Codex package installs, 120s otherwise)."
+
+
+def canary_timeout_seconds(override: float | None, script: str | None = None) -> float:
+    if override is not None:
+        return max(1.0, override)
+    # These checks build and install the distribution in a fresh environment.
+    if script in ("examples/install-local-smoke.py", "examples/codex-cli-packaged-install-smoke.py"):
+        return 600.0
+    return 120.0
+
+
+def _planned_check(check: dict[str, Any], repo_root: Path, timeout_seconds: float | None) -> dict[str, Any]:
+    normalized = normalize_canary_command(str(check.get("command") or ""), repo_root=repo_root)
+    timeout = canary_timeout_seconds(timeout_seconds, normalized.get("script"))
+    return {**check, "normalized": normalized, "timeout_seconds": timeout}
+
+
 def _run_check(
     check: dict[str, Any],
     *,
-    timeout_seconds: float,
+    timeout_seconds: float | None,
     check_index: int | None = None,
     check_count: int | None = None,
     repo_root: Path | None = None,
     cli_output_base_ref: str | None = None,
 ) -> dict[str, Any]:
     repo_root = (repo_root or REPO_ROOT).resolve()
-    normalized = normalize_canary_command(str(check.get("command") or ""), repo_root=repo_root)
-    result = {**check, "normalized": normalized}
+    result = _planned_check(check, repo_root, timeout_seconds)
+    normalized = result["normalized"]
     result.pop("maintainability_failure_paths", None)
     if check_index is not None and check_count is not None:
         result.update({"check_index": check_index, "check_count": check_count})
@@ -629,7 +647,7 @@ def _run_check(
                 launch_error = exc
             else:
                 try:
-                    stdout, stderr = process.communicate(timeout=timeout_seconds)
+                    stdout, stderr = process.communicate(timeout=result["timeout_seconds"])
                 except BaseException as interrupted:
                     # A failed or interrupted shutdown leaves the fixture
                     # available to any children whose exit is still uncertain.
@@ -714,13 +732,13 @@ def _run_check(
 def run_canary_smoke_check(
     check: dict[str, Any],
     *,
-    timeout_seconds: float = 120.0,
+    timeout_seconds: float | None = None,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Execute one normalized canary smoke-suite check through the runner contract."""
     repo_root = (repo_root or REPO_ROOT).resolve()
 
-    return _run_check(check, timeout_seconds=max(1.0, timeout_seconds), repo_root=repo_root)
+    return _run_check(check, timeout_seconds=timeout_seconds, repo_root=repo_root)
 
 
 def _smoke_script_relative(script: Path, repo_root: Path | None = None) -> str:
@@ -978,7 +996,7 @@ def build_canary_smoke_suite_run(
     offset: int = 0,
     limit: int = 0,
     execute: bool = True,
-    timeout_seconds: float = 120.0,
+    timeout_seconds: float | None = None,
     fail_fast: bool = False,
     allow_tracked_side_effects: bool = False,
     parallel_jobs: int = 1,
@@ -1065,10 +1083,7 @@ def build_canary_smoke_suite_run(
         selected = selected[normalized_offset:]
     if limit and limit > 0:
         selected = selected[:limit]
-    normalized = [
-        {**check, "normalized": normalize_canary_command(str(check.get("command") or ""), repo_root=repo_root)}
-        for check in selected
-    ]
+    normalized = [_planned_check(check, repo_root, timeout_seconds) for check in selected]
 
     results: list[dict[str, Any]] = []
     suite_guard_failures: list[dict[str, Any]] = []
@@ -1161,7 +1176,7 @@ def build_canary_smoke_suite_run(
         else:
             run_check = partial(
                 _run_check,
-                timeout_seconds=max(1.0, timeout_seconds),
+                timeout_seconds=timeout_seconds,
                 check_count=len(selected),
                 repo_root=repo_root,
             )
@@ -1379,7 +1394,7 @@ def build_canary_smoke_suite_run(
         "executes_checks": execute,
         "writes_evidence": bool(allow_tracked_side_effects),
         "creates_runtime_contract": False,
-        "timeout_seconds": max(1.0, timeout_seconds),
+        "timeout_seconds": canary_timeout_seconds(timeout_seconds),
         "fail_fast": fail_fast,
         "parallel_jobs": requested_parallel_jobs,
         "effective_parallel_jobs": effective_parallel_jobs,
@@ -1452,7 +1467,7 @@ def build_catalog_canary_run(
     max_checks_per_profile: int = 3,
     check_limit: int = 3,
     execute: bool = True,
-    timeout_seconds: float = 120.0,
+    timeout_seconds: float | None = None,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
     repo_root = (repo_root or REPO_ROOT).resolve()
@@ -1468,10 +1483,7 @@ def build_catalog_canary_run(
     )
     planned = flatten_catalog_canary_checks(plan)
     selected = planned[: max(0, check_limit)]
-    normalized = [
-        {**check, "normalized": normalize_canary_command(str(check.get("command") or ""), repo_root=repo_root)}
-        for check in selected
-    ]
+    normalized = [_planned_check(check, repo_root, timeout_seconds) for check in selected]
     results = []
     cleanup_failures: list[dict[str, object]] = []
     if execute:
@@ -1479,7 +1491,7 @@ def build_catalog_canary_run(
             results = [
                 _run_check(
                     check,
-                    timeout_seconds=max(1.0, timeout_seconds),
+                    timeout_seconds=timeout_seconds,
                     repo_root=repo_root,
                 )
                 for check in selected
@@ -1505,7 +1517,7 @@ def build_catalog_canary_run(
         "writes_evidence": False,
         "creates_runtime_contract": False,
         "check_limit": max(0, check_limit),
-        "timeout_seconds": max(1.0, timeout_seconds),
+        "timeout_seconds": canary_timeout_seconds(timeout_seconds),
         "planned_check_count": len(planned),
         "selected_check_count": len(selected),
         "executed_check_count": len(results),

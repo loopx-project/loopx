@@ -12,7 +12,7 @@ import { legacyDashboardPath } from "../legacy-dashboard-paths.mjs";
 export const researchNativeReadingScenario = {
   id: "research-native-reading",
   requiresBackendReadback: true,
-  async run({browser, collectCoverage}) {
+  async run({browser}) {
     const seriesValues = Array.from({length: 25}, (_, i) => i === 5 ? null : 7);
     const cases = [
       {id: "lower-negative", values: [-1, -3, -2], higher: false, retained: 0, expected: [-3, -1, -2, -1]},
@@ -109,7 +109,6 @@ export const researchNativeReadingScenario = {
       page = await browser.newPage({viewport: {width: 1280, height: 900}, hasTouch: true});
       const errors = [];
       page.on("pageerror", error => errors.push(error.message));
-      if (collectCoverage) await page.coverage.startJSCoverage({resetOnNavigation: false});
       await page.addInitScript(() => {if (!localStorage.getItem("loopx-pw-locale")) localStorage.setItem("loopx-pw-locale", "zh-CN");});
       await page.goto(`${owner.base}/chat/?goalId=${fixture.goal_id}&view=research&statusUrl=%2Fstatus.json`, {waitUntil: "domcontentloaded"});
       const native = page.getByRole("region", {name: "原生测量", exact: true});
@@ -384,7 +383,7 @@ export const researchNativeReadingScenario = {
       assert.equal(readback.source_unchanged, true);
       assert.equal(readback.mutation_attempts, 0);
       assert.deepEqual(errors, []);
-      return {backendReadbackVerified: true, coverageEntries: collectCoverage ? await page.coverage.stopJSCoverage() : [],
+      return {backendReadbackVerified: true, coverageEntries: [],
         note: "real-owner native roles and citations; literal command output, failure/empty/long text, raw preservation, unknown/malformed fallback, exact focus return, desktop/390 and Chinese/English; no mutation"};
     } finally {
       await page?.close();

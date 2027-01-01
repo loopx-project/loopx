@@ -15,7 +15,7 @@ pub(crate) enum NavigationRetry {
 
 pub(crate) struct WorkspaceHandoff {
     boot_url: Url,
-    workspace_url: Url,
+    workspace_url: Option<Url>,
     launch_workspace_url: Option<Url>,
     last_workspace_url: Option<Url>,
     retry: NavigationRetry,
@@ -30,15 +30,44 @@ impl WorkspaceHandoff {
         root.set_query(None);
         root.set_fragment(None);
         Self {
-            boot_url,
-            workspace_url: root,
+            workspace_url: Some(root),
             launch_workspace_url: Some(workspace_url),
+            ..Self::waiting(boot_url, retry)
+        }
+    }
+
+    pub(crate) fn waiting(boot_url: Url, retry: NavigationRetry) -> Self {
+        Self {
+            boot_url,
+            workspace_url: None,
+            launch_workspace_url: None,
             last_workspace_url: None,
             retry,
             pending: false,
             last_attempt: None,
         }
     }
+
+    // Called only with the validated CLI launch. A window gets one remote
+    // capability for its lifetime, even during reconnect and update recovery.
+    pub(crate) fn bind_workbench(
+        &mut self,
+        launch: &Url,
+        grant: impl FnOnce(&Url) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if let Some(current) = &self.workspace_url {
+            return if current.origin() == launch.origin() {
+                Ok(())
+            } else {
+                Err("Workbench origin changed; reopen the window".into())
+            };
+        }
+        let root = launch.join("/").map_err(|e| e.to_string())?;
+        grant(&root)?;
+        self.workspace_url = Some(root);
+        Ok(())
+    }
+
     pub(crate) fn reconnect(&mut self) {
         // Explicit runtime repair retains its established workspace-root handoff.
         self.launch_workspace_url = None;
@@ -56,16 +85,16 @@ impl WorkspaceHandoff {
         // An explicit same-origin launch URL (e.g. authenticated Workbench
         // access URL) takes precedence while rejecting foreign origins.
         let launch = destination
-            .filter(|url| url.origin() == self.workspace_url.origin())
+            .filter(|url| url.origin() == self.origin().origin())
             .or_else(|| self.launch_workspace_url.take());
         self.reconnect();
         self.last_workspace_url = launch;
     }
     pub(crate) fn origin(&self) -> &Url {
-        &self.workspace_url
+        self.workspace_url.as_ref().unwrap_or(&self.boot_url)
     }
     pub(crate) fn page_reached(&mut self, current: &Url) {
-        if current.origin() == self.workspace_url.origin() {
+        if self.workspace_url.is_some() && current.origin() == self.origin().origin() {
             self.last_workspace_url = Some(current.clone());
             self.pending = false;
         } else if current != &self.boot_url {
@@ -77,7 +106,7 @@ impl WorkspaceHandoff {
         // Capture the last URL once in the termination callback, including SPA
         // history updates. This is not URL polling or a navigation ACK.
         if let Some(current) = current {
-            if current.origin() == self.workspace_url.origin() {
+            if self.workspace_url.is_some() && current.origin() == self.origin().origin() {
                 self.last_workspace_url = Some(current.clone());
             } else if current.as_str() != "about:blank" {
                 return false;
@@ -107,7 +136,7 @@ impl WorkspaceHandoff {
     fn destination(&self) -> &Url {
         self.last_workspace_url
             .as_ref()
-            .unwrap_or(&self.workspace_url)
+            .unwrap_or_else(|| self.origin())
     }
     pub(crate) fn reconcile(handoff: &Mutex<Self>, app: &AppHandle) {
         let destination = {
@@ -151,6 +180,36 @@ pub(crate) fn content_lost(webview: &tauri::Webview) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn workbench_grants_only_the_first_verified_origin_across_repair() {
+        let boot: Url = "tauri://localhost/".parse().unwrap();
+        let access: Url = "http://127.0.0.1:8787/?session=fixture#access"
+            .parse()
+            .unwrap();
+        let root: Url = "http://127.0.0.1:8787/".parse().unwrap();
+        let mut h = WorkspaceHandoff::waiting(boot.clone(), NavigationRetry::UntilNativeCommit);
+        assert!(h.bind_workbench(&access, |_| Err("denied".into())).is_err());
+        assert_eq!(h.origin(), &boot);
+        assert!(!h.needs_navigation(Instant::now()));
+        h.bind_workbench(&access, |origin| {
+            assert_eq!(origin, &root);
+            Ok(())
+        })
+        .unwrap();
+        h.services_ready_at(Some(access.clone()));
+        assert_eq!(h.destination(), &access);
+        h.page_reached(&root);
+        h.reconnect();
+        h.bind_workbench(&root, |_| panic!("duplicate grant"))
+            .unwrap();
+        let other = "http://127.0.0.1:8796/".parse().unwrap();
+        assert!(h
+            .bind_workbench(&other, |_| panic!("foreign grant"))
+            .is_err());
+        assert_eq!(h.origin(), &root);
+        assert_eq!(h.destination(), &root);
+    }
+
     #[test]
     fn normal_launch_resumes_once_but_explicit_repair_keeps_its_root_handoff() {
         let launch: Url = "http://127.0.0.1:49123/chat/?goalId=example&view=tasks"

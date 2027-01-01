@@ -269,9 +269,11 @@ export async function previewTaskHandoff(token: string, source: ManagedSource, t
   const data = await call<ClaimRead & { target_agent_id: string; review_id?: string }>(token, path, undefined, signal, null);
   checkSource(data, source);
   const { preview } = data;
+  const idleReview = preview?.next_action === 'review_transfer' && preview.note_state === 'current'
+    && preview.source_session_matches === true;
   if (data.target_agent_id !== target || data.provider_revision !== fields.provider_revision
     || preview?.todo_id !== todoId || preview.can_adopt !== false || preview.execution_authority?.allowed !== false
-    || (preview.next_action !== 'inspect_with_proof' && preview.next_action !== 'resolve_execution')
+    || (!idleReview && preview.next_action !== 'inspect_with_proof' && preview.next_action !== 'resolve_execution')
     || (preview.note_state === 'current' ? typeof preview.source_session_matches !== 'boolean'
       : preview.source_session_matches !== null)) throw new Error('Unverified task preview');
   const outputs = preview.recorded_outputs;

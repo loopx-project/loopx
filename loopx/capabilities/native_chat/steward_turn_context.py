@@ -43,7 +43,7 @@ _STEWARD_ADVANCEMENT_INSTRUCTIONS = (
     "When `signal_snapshot.repository_snapshot.items` is present, each PR carries `mergeable`, `checks_summary`, `bypassed_gates`, `stalled_since`, `author_replied_after_request_changes`, optional `stalled_bucket` (`awaiting_maintainer_reply` | `under_24h` | `24h_to_72h` | `72h_plus` | `7d_plus`), and `review_summary` (`effective_verdict`, `has_review_conflict`, `stale_review_count`, `latest_request_changes_review_id`, `stalled_since`, `author_replied_after_request_changes`, `approval_sources` including `independent_review` for exact-head OWNER/MEMBER/COLLABORATOR/CONTRIBUTOR non-author non-bot approvals alongside model-declared approvals, and `exact_head_reviews` with `author_association`, `author_is_bot`, `independent_review`, `reviewer_declaration`, `valid_verdict_review`, `author_owned_fallback`). Keep triage read-only; never execute merges here. "
     "You may include optional top-level JSON fields alongside the normal kernel fields: "
     "`context_handoff` (single object or array <=32 of {goal_id, agent_id, brief} with `schema_version='collaboration_brief_v0'` and `inputs=[]` when referencing URLs/PRs, restricted to `context_delegation.targets`), "
-    "`steward_owner_report` (optional non-empty Markdown string <=24000 chars or `{markdown}` delivered once directly to the bound Steward App and Feishu conversation; omit or set `null` when silent/no report should be sent), "
+    "`steward_owner_report` (optional non-empty Markdown string <=24000 chars or `{markdown}`; for longer reports use only `{markdown_parts: string[]}`, 1..8 nonblank sections of <=24000 chars each joined with a newline in order. Keep all items and full links. One report goes to the bound Steward App and Feishu conversation; omit or set `null` when silent/no report should be sent), "
     "and `steward_user_actions` (array <=16 of {dedupe_key, priority:'P0'|'P1'|'P2', text}; do NOT emit per-PR `steward_user_actions` when the monitor prompt asks for an aggregated report). Keep each `work_evidence` and `validation_evidence` item <=200 chars (1-8 items, <=1200 chars total per field). Set `result_kind='validated_completion'` when triage/handoff/report/user-action preparation is complete.\n"
     "For a stalled delegation use only `{goal_id, agent_id, followup_key}` from an eligible observation in `context_handoff`. This flags the original Inbox item once. Never resend the brief or request execution. "
     "When `signal_snapshot.repository_snapshot.repositories` spans multiple repositories, each PR item carries `repository` (`owner/repo`); deduplicate by `owner/repo#PR@headRefOid` and never leak private-repository code, manifests, or internal details into public repositories or public channels.\n"
@@ -384,6 +384,37 @@ def resolve_steward_validation_context(
     return as_dict(context)
 
 
+MONITOR_REPORT_VALIDATOR = "steward_monitor_report"
+_REPORT_SECTION_LIMIT = 24000
+_REPORT_SECTION_COUNT = 8
+
+
+def section_monitor_report(candidate: dict[str, object]) -> None:
+    """Reshape only a standalone monitor document before the usual action validation."""
+    if candidate.get("result_kind") not in ("validated_progress", "validated_completion"):
+        return
+    if any(candidate.get(key) is not None for key in ("context_handoff", "steward_user_actions", "inbox_actions")):
+        return
+    raw = candidate.get("steward_owner_report")
+    if isinstance(raw, Mapping) and set(raw) == {"markdown"}:
+        raw = raw["markdown"]
+    if not isinstance(raw, str):
+        return
+    body = raw.strip()
+    if not _REPORT_SECTION_LIMIT < len(body) <= (_REPORT_SECTION_LIMIT + 1) * _REPORT_SECTION_COUNT - 1:
+        return
+    # Each removed newline is restored by the normalizer. Never split a row or discard a suffix.
+    sections: list[str] = []
+    start = 0
+    while len(body) - start > _REPORT_SECTION_LIMIT:
+        end = body.rfind("\n", start, start + _REPORT_SECTION_LIMIT + 1)
+        if end <= start or len(sections) >= _REPORT_SECTION_COUNT - 1:
+            return
+        sections.append(body[start:end])
+        start = end + 1
+    candidate["steward_owner_report"] = {"markdown_parts": [*sections, body[start:]]}
+
+
 def normalize_steward_actions(
     candidate: Mapping[str, object],
     context: Mapping[str, object],
@@ -395,6 +426,7 @@ def normalize_steward_actions(
         "context_handoff": None,
         "user_actions": [],
         "owner_report": None,
+        "report_failure": None,
         "validation_error": None,
     }
     delegation = as_mapping(context.get("context_delegation"))
@@ -447,15 +479,37 @@ def normalize_steward_actions(
         state["user_actions"] = cleaned
     raw_report = candidate.get("steward_owner_report")
     if raw_report is not None:
-        markdown = as_mapping(raw_report).get("markdown") if isinstance(raw_report, Mapping) else raw_report
-        if not isinstance(markdown, str):
-            state["validation_error"] = "steward_owner_report must be a markdown string or {markdown}"
-            return state
-        normalized_report = markdown.strip()
-        if not normalized_report or len(normalized_report) > 24000:
-            state["validation_error"] = "steward_owner_report markdown must be 1..24000 characters"
-            return state
-        state["owner_report"] = normalized_report
+        state["report_failure"] = "报告格式无效"
+        # Input sections are one document. Only the provider owns wire splitting and retries.
+        multipart = isinstance(raw_report, Mapping) and "markdown_parts" in raw_report
+        if multipart:
+            if len(as_mapping(raw_report)) != 1:
+                state["validation_error"] = "steward_owner_report must contain only markdown_parts for long reports"
+                return state
+            sections = as_mapping(raw_report)["markdown_parts"]
+            if not isinstance(sections, list) or not 1 <= len(sections) <= _REPORT_SECTION_COUNT:
+                state["validation_error"] = "steward_owner_report markdown_parts must be a list of 1..8 sections"
+                return state
+            parts = cast(list[object], sections)
+        else:
+            parts = [as_mapping(raw_report).get("markdown") if isinstance(raw_report, Mapping) else raw_report]
+        document: list[str] = []
+        for index, part in enumerate(parts, 1):
+            field = f"steward_owner_report markdown section {index}"
+            if not isinstance(part, str):
+                state["validation_error"] = f"{field} must be a string"
+                return state
+            if not part.strip():
+                state["report_failure"] = "报告正文为空" if len(parts) == 1 else "报告含空白分段"
+                state["validation_error"] = f"{field} is blank"
+                return state
+            if len(part if multipart else part.strip()) > _REPORT_SECTION_LIMIT:
+                state["report_failure"] = "报告分段超过长度上限"
+                state["validation_error"] = f"{field} exceeds 24000 characters; split at complete lines using markdown_parts"
+                return state
+            document.append(part)
+        state["report_failure"] = None
+        state["owner_report"] = "\n".join(document).strip()
     return state
 
 
@@ -531,6 +585,31 @@ def apply_steward_user_actions(
     return receipts
 
 
+def _followup_prompt(
+    context: Mapping[str, object],
+    capture: Callable[[dict[str, object]], Mapping[str, object]] | None,
+) -> str:
+    """Keep the monitor's exact observation available without replaying a large PR inventory."""
+    from .rollover_history import MAX_TOTAL_CHARS
+
+    snapshot = as_mapping(context.get("signal_snapshot"))
+    repo = as_mapping(snapshot.get("repository_snapshot"))
+    items = repo.get("items")
+    if capture and isinstance(items, list) and len(json.dumps(items, ensure_ascii=False)) > MAX_TOTAL_CHARS:
+        reference = capture(dict(snapshot))
+        if reference.get("select_command"):
+            summary = {k: v for k, v in repo.items() if k != "items"}
+            summary.update(item_count=len(items), items_capture=reference)
+            return (
+                "Read the frozen PR inventory in items_capture before triage. Use select_command with "
+                "/repository_snapshot/items/<index> or aggregate locally after verifying the file SHA-256. "
+                "Never infer absence or completion from unread records. Keep capture details private.\n"
+                + json.dumps({**context, "signal_snapshot": {**snapshot, "repository_snapshot": summary}},
+                             ensure_ascii=False)
+            )
+    return json.dumps(context, ensure_ascii=False)
+
+
 def build_steward_turn_prompt(
     host: StewardTurnHostProtocol,
     *,
@@ -546,6 +625,7 @@ def build_steward_turn_prompt(
     report_context: str,
     steward_actions_state: dict[str, object] | None = None,
     deliver_model_input: Callable[[str, Mapping[str, object], str], str] | None = None,
+    capture_snapshot: Callable[[dict[str, object]], Mapping[str, object]] | None = None,
 ) -> str:
     """Assemble the complete model prompt with portfolio context, reminders, and task criteria."""
     from ...control_plane.turn_driver.host_candidate import render_prompt
@@ -587,7 +667,7 @@ def build_steward_turn_prompt(
                 deliver_model_input=deliver_model_input if single_goal_managed else None,
             )
         )
-        if single_goal_managed and not governance_work and (request.get("todo_id") or request.get("advancement_choices")):
+        if single_goal_managed and (governance_work or request.get("todo_id") or request.get("advancement_choices")):
             prompt += ("\nBefore continuing, check the original task and any external effects. "
                        "A rejected reply does not undo work. Do not repeat a submission or publish "
                        "while its outcome is unknown.\n")
@@ -609,7 +689,7 @@ def build_steward_turn_prompt(
             steward_actions_state["monitor_id"] = as_mapping(followup_ctx.get("source_monitor")).get("todo_id")
         if as_mapping(followup_ctx.get("steward_owner_preferences")).get("owner_preferences"):
             prompt += " " + "When `steward_owner_preferences` is present in the context below, apply its `owner_preferences` to owner-facing `steward_owner_report` analysis, prioritization, and formatting without copying or leaking them into `context_handoff` briefs. "
-        prompt += _STEWARD_ADVANCEMENT_INSTRUCTIONS + json.dumps(followup_ctx, ensure_ascii=False)
+        prompt += _STEWARD_ADVANCEMENT_INSTRUCTIONS + _followup_prompt(followup_ctx, capture_snapshot)
     if request.get("work_kind") == "scheduled_task":
         from .session_calendar_tasks import SessionCalendarTasks
 
@@ -756,11 +836,15 @@ def finalize_steward_execution_response(
                 "turn_instance_id": request["turn_instance_id"],
                 "todo_id": (managed_lease_request or request).get("todo_id"),
                 "markdown": owner_report,
+                "report_sha256": hashlib.sha256(owner_report.encode("utf-8")).hexdigest(),
                 "created_at": datetime.now(timezone.utc).isoformat(),
                 "delivery_status": "pending",
                 "deliveries": {},
             },
         )
+    if steward_advancement and result.get("result_kind") == "validation_failed" and steward_actions_state.get("report_failure"):
+        prefix = "重规划已提交。" if steward_actions_state.get("replan_committed") else ""
+        managed_stop_answer = f"{prefix}{steward_actions_state['report_failure']}，报告校验失败，未入队。"
     committed_handoff = (
         steward_actions_state.get("context_handoff")
         if steward_advancement and result.get("status") == "committed"

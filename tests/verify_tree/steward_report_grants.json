@@ -1,6 +1,7 @@
 {
   "removal": {
     "extend_scope": false,
+    "revoke_after_part": null,
     "before_change": true,
     "during_change": false,
     "blocked_publications": 0,
@@ -10,6 +11,7 @@
   },
   "replacement": {
     "extend_scope": true,
+    "revoke_after_part": 1,
     "before_change": true,
     "during_change": false,
     "blocked_publications": 0,

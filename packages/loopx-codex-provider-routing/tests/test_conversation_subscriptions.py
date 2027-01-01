@@ -133,3 +133,105 @@ def test_failover_requires_explicit_owner_opt_in(tmp_path):
         result = owner.configure(expected_revision=revision, **policy, **change)
         assert result["policy"].get("managed_subscription_failover", False) is expected
         assert owner._load()["policy"] == result["policy"]
+
+
+@pytest.mark.parametrize("outcome", ["ready", "revoked", "idle", "stale", "next", "new"])
+def test_saved_pin_waits_only_for_one_active_observation(tmp_path, monkeypatch, outcome):
+    from loopx_codex_provider_routing import native
+
+    owner = NativeAccounts(tmp_path / "state")
+    elapsed = 0
+    reads = []
+    checking = {"state": "healthy", "checked_at": 100, "next_check_at": None}
+
+    def sleep(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+        if elapsed >= 17:
+            holder.close()
+
+    def health(enabled):
+        assert enabled
+        if outcome == "next" and elapsed >= 15:
+            return dict(checking, checked_at=112)
+        if outcome == "idle":
+            return dict(checking, next_check_at=160)
+        return dict(checking, state="overdue") if outcome == "stale" else checking
+
+    def status(*, adopt_current):
+        assert not adopt_current
+        reads.append(elapsed)
+        return {"active_slot": "first", "slots": ["first"], "current_login_matches": True,
+                "selection_revision": "held", "recovery_required": False}
+
+    home = tmp_path / "native"
+    account = SimpleNamespace(read_private=lambda _: b"synthetic", identity=lambda _: "a" * 64,
+                              auth_kind=lambda _: "subscription")
+    manager = SimpleNamespace(lock=lambda **kw: contextlib.nullcontext(), auth="active", slot=lambda name: name)
+    host = SimpleNamespace(manager=manager, status=status, accounts=account)
+    monkeypatch.setattr(native_host, "NativeHost", lambda *args, **kwargs: host)
+    monkeypatch.setattr(native, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep))
+    monkeypatch.setattr(owner, "observer_health", health)
+    owner.clock = lambda: 100 + elapsed
+    with contextlib.ExitStack() as holder:
+        holder.enter_context(owner._lock())
+        state = owner._load()
+        state.update(policy={"enabled": outcome != "revoked", "slots": ["first"]},
+                     adapter={"profile": {"home": str(home)}}, action="ready",
+                     accounts=[{"slot": "first", "availability": "available", "observed_at": 90}])
+        atomic(owner.path, state)
+        def resume():
+            return owner.conversation_subscription(codex_home=home, slot="first",
+                                                   account_ref=None if outcome == "new" else "a" * 64)
+
+        if outcome == "ready":
+            assert resume().account_ref == "a" * 64
+            assert len(reads) == 1 and reads[0] >= 17
+        else:
+            with pytest.raises(native_host.HostError if outcome == "revoked" else BlockingIOError):
+                resume()
+            assert not reads
+
+
+@pytest.mark.parametrize("case", ["busy", "timeout", "persistent", "replaced", "revoked", "refresh"])
+def test_pinned_login_rechecks_only_transient_reads(tmp_path, monkeypatch, case):
+    import subprocess
+
+    home = tmp_path / "native"
+    owner = NativeAccounts(tmp_path / "state", clock=lambda: 100)
+    owner.root.mkdir(parents=True, mode=0o700)
+    state = owner._load()
+    state.update(policy={"enabled": True, "slots": ["first"]}, adapter={"profile": {"home": str(home)}},
+                 action="ready", accounts=[{"slot": "first", "availability": "available", "observed_at": 90}])
+    atomic(owner.path, state)
+    account = SimpleNamespace(read_private=lambda _: b"synthetic", identity=lambda _: "a" * 64,
+                              auth_kind=lambda _: "subscription")
+    manager = SimpleNamespace(lock=lambda **kw: contextlib.nullcontext(), auth="active", slot=lambda name: name)
+    host = SimpleNamespace(manager=manager, accounts=account)
+    monkeypatch.setattr(native_host, "NativeHost", lambda *args, **kwargs: host)
+    monkeypatch.setattr(native_host, "model_login", lambda _: {"chatgptAccountId": "first"})
+    calls = []
+
+    def route(*args):
+        calls.append(len(calls))
+        if len(calls) == 2:
+            if case == "revoked":
+                raise native_host.HostError("subscription_unavailable")
+            if case == "replaced":
+                account.identity = lambda _: "b" * 64
+            if case == "timeout":
+                raise subprocess.TimeoutExpired("policy", 10)
+            raise BlockingIOError()
+        if case == "persistent" and len(calls) > 2:
+            raise BlockingIOError()
+        return {"slots": ["first"]}, "first"
+
+    monkeypatch.setattr(owner, "_conversation_slots", route)
+    pin = owner.conversation_subscription(codex_home=home, slot="first", account_ref="a" * 64)
+    if case in ("busy", "timeout"):
+        assert pin.read()["chatgptAccountId"] == "first"
+    else:
+        expected = native_host.HostError if case in ("replaced", "revoked") else BlockingIOError
+        with pytest.raises(expected):
+            pin.read(refresh=case == "refresh")
+    assert len(calls) == (2 if case in ("revoked", "refresh") else 3)

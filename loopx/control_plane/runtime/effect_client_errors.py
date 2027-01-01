@@ -154,15 +154,16 @@ def node_probe_diagnostic_fields(error: BaseException) -> dict[str, str]:
 
 # Only operations whose TypeScript handlers compute a value or read local
 # facts. Neither snapshot support nor retry_safe proves absence of writes.
-LOCAL_CONTROL_READS = frozenset({
+JOURNAL_HISTORY_READS = frozenset({
+    "turn_journal.find_instance", "turn_journal.find_instances",
+    "turn_journal.find_settlement", "turn_journal.observed_capabilities",
+})
+LOCAL_CONTROL_READS = JOURNAL_HISTORY_READS | frozenset({
     "quota.prior_host_turn_closeout.preflight",
     "runtime.run_context_retention.project",
     "todo.read",
     "quota.turn_envelope.evaluate",
     "goal.vision_checkpoint.evaluate",
-    # The same read-only journal scan backs recovery, settlement and capability evidence.
-    "turn_journal.find_instance", "turn_journal.find_instances",
-    "turn_journal.find_settlement", "turn_journal.observed_capabilities",
 })
 
 

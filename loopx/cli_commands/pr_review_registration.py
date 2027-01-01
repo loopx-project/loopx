@@ -3,6 +3,14 @@
 import argparse
 
 
+def register_merge_authorization(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--self-merge-authorization", choices=("yes", "no", "unknown"), action="append",
+        help="Report existing owner delegation for this PR once (required for --check-merge-readiness). "
+             "Use unknown if unverified. Does not grant merge or admin authority.",
+    )
+
+
 def register_review_target_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--target-exact-head",

@@ -578,14 +578,8 @@ fn start_workbench(
 ) -> Result<(WorkbenchLaunch, Option<tempfile::TempDir>), ServiceError> {
     let mut command = Command::new(&runtime.executable);
     configure_runtime_environment(&mut command);
-    if env::var_os("LOOPX_RUNTIME_ROOT").is_none() {
-        if let Some(home) = env::var_os("HOME") {
-            let preferred = PathBuf::from(home).join(".loopx");
-            if preferred.join("registry.global.json").is_file() {
-                command.arg("--runtime-root").arg(&preferred);
-            }
-        }
-    }
+    // Let the selected CLI resolve its defaults and reuse saved preferences.
+    // A guessed --runtime-root is an explicit reconfiguration request.
     command.args(["--format", "json", "workbench", "start"]);
     if let Some(dir) = workbench_dir {
         // The App's recovery bundle is a candidate, not an operator pin.
@@ -605,7 +599,12 @@ fn start_workbench(
             .arg("--state-dir")
             .arg(state_dir.path())
             .arg("--port")
-            .arg(endpoints.workbench_port().to_string());
+            .arg(
+                endpoints
+                    .workbench_port()
+                    .expect("isolated port")
+                    .to_string(),
+            );
         Some(state_dir)
     } else {
         None
@@ -631,7 +630,7 @@ fn absolute_payload_dir(value: Option<&str>) -> Option<PathBuf> {
 
 pub(crate) fn parse_workbench_launch(
     stdout: &str,
-    expected_port: u16,
+    expected_port: Option<u16>,
 ) -> Result<WorkbenchLaunch, ServiceError> {
     let payload: serde_json::Value = serde_json::from_str(stdout.trim()).map_err(|_| {
         ServiceError("LoopX Workbench returned an unreadable start response".to_string())
@@ -649,22 +648,41 @@ pub(crate) fn parse_workbench_launch(
             .unwrap_or("LoopX Workbench failed to start");
         return Err(ServiceError(reason.to_string()));
     }
-    let raw = payload["access_url"]
-        .as_str()
-        .or_else(|| payload["url"].as_str())
-        .ok_or_else(|| {
-            ServiceError("LoopX Workbench start response omitted its URL".to_string())
-        })?;
-    let parsed: tauri::Url = raw
-        .parse()
-        .map_err(|_| ServiceError("LoopX Workbench returned an invalid URL".to_string()))?;
-    if parsed.scheme() != "http"
-        || parsed.host_str() != Some("127.0.0.1")
-        || parsed.port_or_known_default() != Some(expected_port)
+    let invalid = || ServiceError("Workbench did not return a matching loopback address".into());
+    let address = |value: &serde_json::Value| {
+        value.as_str()?.parse::<tauri::Url>().ok().filter(|url| {
+            url.scheme() == "http"
+                && url.host_str() == Some("127.0.0.1")
+                && url.username().is_empty()
+                && url.password().is_none()
+                && matches!(url.port_or_known_default(), Some(1..=65534))
+        })
+    };
+    // Only the private lifecycle response selects a shared port. Never derive
+    // the privileged origin from a login link, a port scan or the WebView.
+    let reported = payload
+        .get("url")
+        .map(|v| address(v).ok_or_else(invalid))
+        .transpose()?;
+    let parsed = match payload.get("access_url") {
+        Some(value) => address(value).ok_or_else(invalid)?,
+        None => reported.clone().ok_or_else(invalid)?,
+    };
+    if reported
+        .as_ref()
+        .is_some_and(|url| url.origin() != parsed.origin())
     {
-        return Err(ServiceError(format!(
-            "LoopX Workbench URL did not match expected loopback port {expected_port}"
-        )));
+        return Err(invalid());
+    }
+    match expected_port {
+        Some(port) if parsed.port_or_known_default() == Some(port) => {}
+        None if reported.is_some()
+            && payload["service"] == "loopx-workbench"
+            && payload["state"] == "running"
+            && payload["instance_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty()) => {}
+        _ => return Err(invalid()),
     }
     let data_dir = absolute_payload_dir(payload["data_dir"].as_str()).or_else(|| {
         absolute_payload_dir(payload["state_dir"].as_str()).map(|dir| dir.join("data"))
@@ -680,7 +698,7 @@ pub(crate) fn parse_workbench_launch_url(
     stdout: &str,
     expected_port: u16,
 ) -> Result<tauri::Url, ServiceError> {
-    parse_workbench_launch(stdout, expected_port).map(|launch| launch.url)
+    parse_workbench_launch(stdout, Some(expected_port)).map(|launch| launch.url)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -2841,7 +2859,7 @@ mod tests {
                 "data_dir": effective_data.to_string_lossy(),
             })
             .to_string(),
-            8796,
+            Some(8796),
         )
         .unwrap();
         assert_eq!(launch.data_dir.as_deref(), Some(effective_data.as_path()));
@@ -2861,7 +2879,7 @@ mod tests {
                 "data_dir": "./relative-ignored",
             })
             .to_string(),
-            8796,
+            Some(8796),
         )
         .unwrap();
         assert_eq!(
@@ -2876,7 +2894,7 @@ mod tests {
                 "access_url": "http://127.0.0.1:8796/?session=fixture",
             })
             .to_string(),
-            8796,
+            Some(8796),
         )
         .unwrap();
         assert_eq!(
@@ -2902,7 +2920,7 @@ mod tests {
         let endpoints =
             ServiceEndpoints::allocate_for_surface(true, WorkspaceSurface::Workbench).unwrap();
         let chat_port = endpoints.port(ServiceKind::Chat);
-        let workbench_port = endpoints.workbench_port();
+        let workbench_port = endpoints.workbench_port().unwrap();
         let identity = serde_json::json!({
             "package_version": "2.4.3",
             "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

@@ -13,12 +13,11 @@ import { requireAgentCadenceReadback } from "../quota/automation_cadence.ts";
 import { EffectiveAction } from "../quota/effective_action.generated.ts";
 import { stripPythonWhitespace } from "../coordination/todo_agents.ts";
 import { pythonFieldText } from "../todos/read_codec.ts";
-import { continuationCandidates } from "../work_items/planning_inventory.ts";
 import { reviewedPathTodos } from "../work_items/replan_context.ts";
 import { interpretTurnJournal } from "./turn_journal.ts";
 import {
-  interruptedInvocation, interruptedTurnSpend, interruptedTurnWrite, interruptedSchedulerRead, matchesOriginalTask,
-  pendingReviewWrite, preparedSpend, preparedWriteback, selectedOriginalTask, unresolvedHostStart,
+  interruptedInvocation, interruptedInvocationEffects, interruptedTurnSpend, interruptedTurnWrite, interruptedSchedulerRead,
+  matchesOriginalTask, pendingReviewWrite, preparedSpend, preparedWriteback, selectedOriginalTask, unresolvedHostStart, unstartedHost,
 } from "./turn_journal_effect_readback.ts";
 import {
   blockedNoSpendWriteback, completionOutcome, ControllerTypeError, isUnspentAttempt, isValidatedWork,
@@ -148,7 +147,8 @@ function progressHistory(params: JsonObject): JsonObject {
       // Count only matching journal-backed waits. Model output errors and
       // ordinary dependencies must never extend one another's streak.
       const waiting = receipt.result_kind === "wait";
-      incomplete = waiting && proof.incomplete_result === true ? incomplete + 1 : 0;
+      const reason = proof.incomplete_result;
+      incomplete = waiting && (reason === true || typeof reason === "string") ? incomplete + 1 : 0;
       waits = waiting && !incomplete && ids.length === 1 && proof.delivered_live_steer !== true
         && closedTaskWindow(run, proof) ? waits + 1 : 0;
       if (final) stopWindow = taskStopWindow(receipt.result_kind, proof, incomplete, waits);
@@ -170,7 +170,9 @@ function progressHistory(params: JsonObject): JsonObject {
   requireThat(latest.size === ids.length && finalTodo === bounds.lineage.todo_id,
     "progress history must cover every Todo and end on the requested lineage");
   const exhausted = latest.get(finalTodo)?.status === "committed" && bounds.completed_turns === bounds.max_turns;
-  return {latest: [...latest.values()], exhausted, ...(stopWindow && {stop_window: stopWindow})};
+  const requires_decision = [...latest].filter(([, r]) => r.result_kind === "replan_required").map(([id]) => id);
+  return {latest: [...latest.values()], exhausted, ...(requires_decision.length && {requires_decision}),
+    ...(stopWindow && {stop_window: stopWindow})};
 }
 
 interface Rule {id: string; when: Record<string, readonly (string | boolean)[]>;
@@ -302,6 +304,26 @@ export function decideLoopDisposition(params: JsonObject): JsonObject {
     if (!Object.entries(rule.when).every(([name, values]) => values.includes(fact(name)))) continue;
     if (rule.check) { check(rule.check); continue; }
     const disposition = rule.disposition === "project_route" ? projectRoute() : rule.disposition;
+    if (params.operation === "progress_continuation") {
+      // The receipt and its fresh Quota decision have passed the same ordered
+      // checks as a normal Turn. A settled review must retain this exact task.
+      if (receipt?.status !== "committed") return {eligible: false};
+      const source = object(params.decision);
+      const selected = object(source.selected_todo ?? object(source.action).selected_todo);
+      const prep = object(params.preparation);
+      let next = disposition;
+      if (kind === "replan_required") {
+        const bounds = budget(params.budget);
+        if (!bounds || bounds.completed_turns >= bounds.max_turns || !isDeepStrictEqual(bounds.lineage, receiptLineage)
+            || next !== "replan" || selected.todo_id !== receiptLineage.todo_id
+            || (selected.claimed_by != null && selected.claimed_by !== receiptLineage.agent_id)
+            || chosen.todo_id !== receiptLineage.todo_id) return {eligible: false};
+        next = projectRoute();
+      } else if (kind !== "validated_progress") return {eligible: false};
+      return {eligible: next === "run_now" || (next === "wait" && source.effective_action === EffectiveAction.NORMAL_RUN
+        && (source.should_run === true || source.decision === "run") && prep.goal_id === receiptLineage.goal_id
+        && prep.agent_id === receiptLineage.agent_id && prep.todo_id === receiptLineage.todo_id)};
+    }
     const reasons = rule.reason;
     const reason = typeof reasons === "string" ? reasons : reasons?.[String(disposition)] ?? reasons?.default;
     requireThat(typeof reason === "string", `controller rule ${rule.id} has no reason for ${disposition}`);
@@ -661,27 +683,26 @@ function automaticReview(actor: JsonObject, proof: JsonObject, obligation: unkno
 }
 
 // A lost response gives no authority to run the original host again.
-function lostManagedReply(result: JsonObject, proof: JsonObject): boolean {
-  const observed = object(result.journal_observation), effects = object(result.effects);
-  const hook = turnStartHookMutation(result, true);
-  return proof.attempt === 1
+function interruptedManagedInvocation(result: JsonObject, proof: JsonObject, attempt: 0 | 1): boolean {
+  const observed = object(result.journal_observation);
+  return proof.attempt === attempt
     && object(proof.host).kind === proof.source && object(proof.host).executable === "built-in"
     && proof.has_attempted_effect === false && proof.settlement_matches === false
     && !has(proof, "host_failure") && !has(proof, "validation_stage")
     && !!text(proof.turn_key) && result.resume_turn_key === proof.turn_key
     && result.schema_version === "loopx_turn_execution_v0" && result.ok === false && interruptedInvocation(result)
     && !has(result, "agent_selection") && !has(result, "scheduler") && !has(result, "host_failure")
-    && effects.host_invoked === null && effects.quota_spent === null && effects.scheduler_acknowledged === null
-    && hook !== null && effects.state_written === (hook ? true : null)
+    && interruptedInvocationEffects(result)
     && observed.scope === "original_turn" && observed.status === "observed";
 }
 
-function interruptedLaunch(result: JsonObject, proof: JsonObject): boolean {
+function interruptedLaunch(result: JsonObject, proof: JsonObject, attempts: 0 | 1): boolean {
   const inspection = object(proof.inspection);
-  return lostManagedReply(result, proof) && proof.has_result === false && proof.receipt === null
+  const corroborates = attempts === 0 ? unstartedHost : unresolvedHostStart;
+  return interruptedManagedInvocation(result, proof, attempts)
+    && proof.has_result === false && proof.receipt === null
     && !has(proof, "task_validation") && isDeepStrictEqual(proof.completed_phases, [])
-    && inspection.replay_legal === false && unresolvedHostStart(object(result.journal_observation))
-    && unresolvedHostStart(inspection);
+    && inspection.replay_legal === false && corroborates(object(result.journal_observation)) && corroborates(inspection);
 }
 
 // The selector reserves the start. Its worker resumes the same reservation
@@ -941,15 +962,22 @@ function interruptedBoundAttempt(run: JsonObject, actor: JsonObject, proof: Json
   if (!todo || proof.bound_todo !== todo || proof.planned_todo !== todo || proof.has_usage !== false
       || (proof.source !== "codex-app-server" && proof.source !== "oar")) return false;
   if (proof.receipt === null) {
+    // A lock can interrupt the second journal write, before the durable
+    // host-attempt marker. Only a new nomination can open the next window.
+    if (run.error_code === "lock_acquire_timeout") {
+      const binding = automaticBinding(actor, proof);
+      return binding?.binding_kind === "todo" && binding.todo_id === todo && proof.source === proof.target
+        && turnStartHookMutation(run, true) === false && interruptedLaunch(run, proof, 0);
+    }
     return run.error_code === "goal_authority_unavailable"
-      && taskBinding(actor, proof, run, todo) === true && interruptedLaunch(run, proof);
+      && taskBinding(actor, proof, run, todo) === true && interruptedLaunch(run, proof, 1);
   }
   // Core can finish validation after Chat lost the reply. Only a terminal,
   // effect-free wait may reopen the task at the next normal admission.
   const receipt = object(proof.receipt), eligible = object(receipt.commit_eligibility);
   const validation = object(proof.task_validation), observed = object(run.journal_observation);
   const recovery = object(observed.recovery_decision);
-  return lostManagedReply(run, proof) && proof.source === proof.target && proof.has_result === true
+  return interruptedManagedInvocation(run, proof, 1) && proof.source === proof.target && proof.has_result === true
     && observed.journal_consistent === true && observed.journal_status === "in_progress"
     && recovery.action === "continue" && recovery.resume_from === "validation" && recovery.reinvoke_host === false
     && automaticBinding(actor, proof)?.todo_id === todo
@@ -962,12 +990,17 @@ function interruptedBoundAttempt(run: JsonObject, actor: JsonObject, proof: Json
     && unspentReceiptBinding(receipt, proof, receipt.status, receipt.result_kind)?.binding_kind === "todo";
 }
 
+function reviewedWorkerFailure(run: JsonObject, proof: JsonObject, todo: string): boolean {
+  return run.result_kind === "host_failure" && proof.automatic === true
+    && proof.source === proof.target && proof.reviewed_todo === todo
+    && object(run.host_failure).kind === "unknown" && run.error_code == null;
+}
+
 // A repair or blocked no-spend writeback closes only its own slot, without progress credit.
 // A recovered writeback must still explain the original interrupted invocation.
 function closedBoundWindow(run: JsonObject, actor: JsonObject, proof: JsonObject): boolean {
   const receipt = object(run.receipt), origin = object(receipt.lineage), todo = text(origin.todo_id);
-  const reviewed = run.result_kind === "host_failure" && proof.automatic === true && proof.reviewed_todo === todo
-    && object(run.host_failure).kind === "unknown" && run.error_code == null;
+  const reviewed = reviewedWorkerFailure(run, proof, todo);
   if (run.result_kind === "validation_failed" || reviewed) {
     const binding = unspentBinding(run, proof);
     return !!todo && proof.bound_todo === todo && !has(run, "agent_selection")
@@ -1029,7 +1062,9 @@ function retainedSelection(decision: JsonObject, actor: JsonObject, proof: JsonO
   const held = {exclude_todo_id: todo};
   let cooldown = 0;
   if (result.status === "failed") {
-    const delay = workerFailureDelay(result, proof);
+    // A settled replan may reopen the selected task. Its original selection
+    // stays terminal, and fresh admission still owns the next worker.
+    const delay = workerFailureDelay(result, proof, reviewedWorkerFailure(result, proof, todo));
     const sameHost = proof.source === proof.target;
     if (delay === null || proof.automatic !== true || !stoppedBeforeWriteback(result, proof)
         || proof.source !== proof.journal_host
@@ -1090,10 +1125,11 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
     const binding = automaticReview(actor, review, obligation);
     if (!binding) return {};
     if (result.error_code === "goal_authority_unavailable"
-        && (review.source === "codex-app-server" || (review.source === "oar" && review.admitted_scope === "read_only_advisory"))
-        && interruptedLaunch(result, review)) return replanFollowup(decision, waitCount, null);
-    // Only an enforced read-only review can be superseded on changed
-    // evidence. OAR's advisory scope cannot establish that guarantee.
+        && (review.source === "codex-app-server" || (review.source === "oar"
+          && (review.admitted_scope === "read_only_advisory" || review.admitted_scope === "workspace_write")))
+        && interruptedLaunch(result, review, 1)) return replanFollowup(decision, waitCount, null);
+    // A fresh decision on changed evidence never replays the old invocation.
+    // Require the original validated Codex result and uncommitted writeback.
     const validation = object(review.validation);
     if (result.ok !== false || result.schema_version !== "loopx_turn_execution_v0"
         || !text(review.turn_key) || result.resume_turn_key !== review.turn_key || review.receipt !== null
@@ -1256,7 +1292,6 @@ export function controllerRequest(params: JsonObject): JsonObject {
     switch (params.operation) {
       case "pending_after_failure": return {ok: true, value: pendingAfterFailure(params)};
       case "direct_progress": return {ok: true, value: {eligible: directProgress(params)}};
-      case "continuation_candidates": return {ok: true, value: continuationCandidates(params)};
       case "receipt": {
         const value = qualifyExecution(params.execution, object(params.integer_facts), params.request_identity);
         if (has(params, "original_task")) {
@@ -1287,6 +1322,7 @@ export function controllerRequest(params: JsonObject): JsonObject {
       }
       case "route": return {ok: true, value: {route: typedTurnRoute(object(params.decision),
         jsonObject(params.historical_route_text) ?? undefined)}};
+      case "progress_continuation":
       case "disposition": return {ok: true, value: decideLoopDisposition(params)};
       case "progress_history": return {ok: true, value: progressHistory(params)};
       case "reviewed_work": return {ok: true, value: reviewedWork(params)};

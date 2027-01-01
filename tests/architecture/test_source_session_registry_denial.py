@@ -16,6 +16,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DIRECT_LOADER_ALLOWLIST = {
     "loopx/extensions/lark/event_collector_routes.py",
     "loopx/runtime.py",
+    "loopx/quota.py",
     "loopx/authority.py",
     "loopx/control_plane/coordination/new_goal_storage_transport.py",
     "loopx/chat/server.py",
@@ -215,6 +216,16 @@ def test_recreation_metadata_exception_rejects_authority_calls(authority_call: s
     reader.body.insert(0, ast.parse(f"{authority_call}()").body[0])
     with pytest.raises(AssertionError):
         _assert_recreation_reader_is_location_only(tree)
+
+
+def test_quota_preview_denies_unbound_source_session(tmp_path: Path) -> None:
+    from loopx.control_plane.projects.registry_codec import ProjectRegistryProtocolError
+    from loopx.quota import build_quota_slot_preview
+
+    registry = tmp_path / "project.json"
+    registry.write_text('{"profile_id":"source_session_v1","goals":[]}', encoding="utf-8")
+    with pytest.raises(ProjectRegistryProtocolError, match="quota slot preview rejects lifecycle-only"):
+        build_quota_slot_preview({}, goal_id="goal-one", registry_path=registry)
 
 
 def test_generic_registry_decoder_enforces_source_session_denial() -> None:

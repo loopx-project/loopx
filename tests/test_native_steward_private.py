@@ -295,6 +295,8 @@ def test_existing_scanner_automatically_continues_legacy_failure_and_returns_ori
         store.update_session(row["session_id"], upstream_mode=UPSTREAM_MODE)
     elif fault == "current-context":
         store.update_session(row["session_id"], manager_context_version=MANAGER_CONTEXT_VERSION)
+        for i in range(30):
+            store.append_message(row["session_id"], role="agent", text=f"previous-answer-{i:02}")
     if fault in {"reservation-crash", "post-enqueue-crash"}:
         enqueue = runtime.enqueue_turn
         continued = None
@@ -328,7 +330,7 @@ def test_existing_scanner_automatically_continues_legacy_failure_and_returns_ori
     restored = LarkPrivateConversations(controller=runtime, runtime_root=store.root.parent,
         runner=provider, cli_bin="lark-cli")
     held = {"revoked", "source-changed", "native-effect", "unknown-native", "foreign-native-thread",
-        "wrong-native-turn", "policy-native-proof", "steered", "native-goal", "current-context"}
+        "wrong-native-turn", "policy-native-proof", "steered", "native-goal"}
     if fault in held:
         restored.reconcile()
     else:
@@ -370,7 +372,14 @@ def test_existing_scanner_automatically_continues_legacy_failure_and_returns_ori
     assert provider.writes == before_writes
     requests = [json.loads(line) for line in capture.read_text().splitlines()]
     assert sum(r["method"] == "turn/start" for r in requests) == 2
-    assert any(r["method"] == "thread/inject_items" for r in requests)
+    if fault == "current-context":
+        restored_history = json.dumps([r for r in requests if r["method"] == "thread/inject_items"])
+        assert "previous-answer-29" in restored_history and "previous-answer-00" not in restored_history
+        assert "typed terminal failure" not in restored_history
+        assert not any(r["method"] == "thread/resume" for r in requests)
+        assert store.load_session(row["session_id"])["upstream_thread_id"] == "recovered-thread"
+    else:
+        assert "typed terminal failure" not in json.dumps([r for r in requests if r["method"] == "thread/inject_items"])
     assert "request_recovery" in capture.read_text() and "legacy-overfull" in capture.read_text()
     if fault == "existing-return":
         assert "Prior verified completion" in capture.read_text()
@@ -1038,3 +1047,30 @@ def test_exact_commission_stop_keeps_other_app_running_and_replay_keeps_target(s
     transport.reconcile()
     assert store.load_turn(other["session_id"], other["turn_id"])["status"] == "completed"
     assert transport.core.actions.load(preview["proposal_id"])["receipt"]["resource_ids"] == resources
+
+
+def test_high_usage_alone_keeps_native_compaction_in_charge(steward, monkeypatch):
+    from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+    from loopx.chat.context_usage import build_context_usage, record_context_usage
+
+    store, runtime, provider, transport, binding, capture, _ = steward
+    def ask(key):
+        event = provider.event("steward-app", key, key)
+        assert transport.admit("steward-app", event)["status"] == "durably_accepted"
+        row = transport.core.read_request(identity_ref(binding["provider_ref"], event["message_id"]))
+        assert finish(runtime, row)["status"] == "completed"
+        transport.reconcile()
+        return row["session_id"]
+
+    sid = ask("remember-this")
+    record_context_usage(store, sid, build_context_usage(context_tokens=99, context_window=100))
+    monkeypatch.setattr(CodexAppServerAdapter, "answer_review_replaceable", lambda self: True)
+    fake = Path(runtime.codex_bin)
+    fake.write_text(fake.read_text().replace('"durable-thread"', '"fresh-thread"'))
+    assert ask("next-input") == sid
+    session = store.load_session(sid)
+    calls = [json.loads(line) for line in capture.read_text().splitlines()]
+    assert sum(r["method"] == "turn/start" for r in calls) == 2
+    assert session["upstream_thread_id"] == "durable-thread"
+    assert sum(r["method"] == "thread/start" for r in calls) == 1
+    assert not any(r["method"] == "thread/inject_items" for r in calls)

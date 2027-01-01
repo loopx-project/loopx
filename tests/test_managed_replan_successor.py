@@ -41,9 +41,10 @@ def test_successor_excludes_only_its_own_staging_from_review(steward, tmp_path, 
         def interleave(*args, **kwargs):
             staged, failure = materialize(*args, **kwargs)
             assert staged and not failure
+            # Only a new finding changes the review basis. A healthy future wait changes totals alone.
             cli(runtime, "todo", "add", "--goal-id", owner["goal_id"], "--role", "agent",
                 "--text", "Revisit a separate dependency.", "--action-kind", "validate", "--claimed-by", agent,
-                "--status", "deferred", "--resume-when", "resume_at:2099-01-01T00:00:00Z", "--execute")
+                "--status", "deferred", "--resume-when", "resume_at:2001-01-01T00:00:00Z", "--execute")
             return staged, failure
 
         monkeypatch.setattr(turn_run_once, "materialize_replan_successor_before_refresh", interleave)

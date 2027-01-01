@@ -77,10 +77,11 @@ export class EffectRuntimeTransientIOError extends EffectRuntimeBoundaryError {
 }
 
 export class EffectRuntimeLockTimeoutError extends EffectRuntimeBoundaryError {
+  static readonly code = "mutation_lock_timeout";
   readonly kind = "lock_timeout" as const;
 
   constructor(message = "Effect runtime mutation lock timed out") {
-    super(message, "mutation_lock_timeout");
+    super(message, EffectRuntimeLockTimeoutError.code);
   }
 }
 

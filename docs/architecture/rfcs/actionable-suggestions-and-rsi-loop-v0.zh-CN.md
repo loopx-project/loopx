@@ -68,7 +68,7 @@
 
 基于实现基线 `76ca8af63f` 核查：
 
-- **LoopX Core（`loopx/control_plane/`）：** 已持有标准 Goal、Todo（`user` / `agent` / `continuous_monitor`）、授权门禁及 [Dreaming 探索车道](../../product/roadmaps/dreaming-exploration-lane.md) 设计路线图；尚无持久化 `SuggestionProposal` 实体、降噪反例存储及 `adopt` / `dismiss` 转移。
+- **LoopX Core（`loopx/control_plane/`）：** 已持有标准 Goal、Todo（`user` / `agent` / `continuous_monitor`）、授权门禁及 [Dreaming 探索车道](../../product/roadmaps/dreaming-exploration-lane.md) 设计路线图；尚无持久化 `SuggestionProposal` 实体、降噪反例存储及 `adopt` / `dismiss` 转移。 现有 [Dreaming 决策流程](../../../loopx/dreaming.py) 已能查找已登记提案，批准时调用 `add_goal_todo` 并记录 `promoted_todo_id`。
 - **Workbench Daemon（`apps/workbench/packages/daemon/src/product-loops.ts`）：** 仅在旧 `ProductLoop` 记录下维护单条瞬态 `cycle.suggestion`（`title`、`hypothesis`、`expectedImpact`、`findings`、`sources`）与 `ingestSignal()`，未绑定至规范 Core Goal。
 - **Workbench Web AUI（`apps/workbench/packages/web/`）：** 仅具备带来源分类与证据等级标签的只读证据展示壳，缺少内嵌 UI/工程草稿、根因链路与一键转 Todo 能力。
 
@@ -76,7 +76,7 @@
 
 ### 归属与唯一权威
 
-- **单一决策归属（TypeScript 优先）：** `loopx/control_plane/work_items/suggestions.ts` 统一负责提案结构校验、指纹去重、降噪匹配、单周期数量上限（每 Goal `<= 5` 条活跃项）及状态转移（`open`、`deferred`、`adopted`、`dismissed`）。
+- **队列适配层** 由 `loopx/control_plane/work_items/suggestions.ts` 校验、去重、过滤已屏蔽项，每个 Goal 最多五张活跃卡。决策状态由下述 Core 唯一决策入口投影。
 - **存储边界：** 提案队列与降噪表通过现有状态提供者（File / SQLite / PostgreSQL）随 Goal 控制面一同持久化，禁止在 Workbench 侧另建独立真相库。
 - **禁止平行权威：** Workbench Daemon 与 Web AUI 仅作为类型化投影与动作转发层；在 Core 回读确认返回真实 `adopted_todo_id` 之前，前端严禁提前宣称启动成功。
 
@@ -156,13 +156,15 @@ export interface SuggestionProposal {
 ```
 
 - **幂等性：** 使用相同 `idempotency_key` 重复调用 `adopt`（或对已 `adopted` 提案重复点击）必须返回原有 `adopted_todo_id`，绝不创建重复 Todo。
-- **回读失败关闭：** 若 Core 写入失败或回读未确认 `adopted_todo_id`，前端保持提案可操作态并诚实展示未确认提示，禁止伪装成功收起。
+- **同一提案共用决策。** 开放采纳前，卡片和 `dreaming decide` 必须接入同一个 Core 状态转移入口，沿用相同权限检查。adopt/defer/dismiss 分别映射到 approve/defer/reject。跨入口和重试复用已登记的 `(goal_id, proposal_id)`，请求键和降噪指纹不作为提案身份。迁入历史决策，将 `promoted_todo_id` 投影为 `adopted_todo_id`。映射不明确时禁止写入。
+- **并发与恢复。** 核对预期版本后原子提交一种结果。批准时按提案唯一键写入一条 Todo 和回执，拒绝时同步写入屏蔽记录，暂缓时不创建 Todo。只有暂缓项重开后才能再次决策。拒绝旧版本的冲突操作。超时后显示未确认，仅允许查询或按原版本重放原请求，取回提交回执后才能显示成功。无法提供这些保证的存储后端禁用写入。每种后端都要测试双入口同时批准、采纳与忽略竞争以及提交后回读超时。
 
 ### 数据源适配契约
 
 只读挖掘器实现统一窄接口，输出带 `source_kind`、`observed_window`、`sample_denominator` 与 `redacted_evidence` 的候选观察：
 
-- **内生 RSI 轨迹源（仅本地、默认关闭需显式启用）：** 按有界周期（默认每日或手动触发）只读扫描本机会话日志与 Workbench 回合元数据，区分补偿性人工回合（催状态、查运行版本、手工传话、报错/UI 纠偏）与真实决策回合，下钻关联仓库代码定位根因后输出脱敏 `SuggestionProposal`。
+- **本地 RSI 挖掘器。** 只读适配器位于 Core 外，默认关闭，显式启用后手动触发。读取会话、回合元数据或仓库证据前，使用[限定范围的检索契约](worker-session-retrieval-v0.md)或等效授权投影。定位和读取前绑定调用者、Goal、工作单元及来源白名单。绑定缺失或跨 Goal 时拒绝访问。分类前排除私有推理，禁止回退到原始日志。区分卡点与真实决策，仅输出脱敏观察。
+- 拒读测试须确认分类器收到零内容。通过隔离测试并对照预先声明的预算实测成本后，定时运行仍须单独批准。
 - **外部可选源：** 消费社区提炼摘要、指标探针或开源拆解，不把 Core 耦合到特定聊天厂商或爬虫。
 
 ## 6. 备选方案与取舍
@@ -206,9 +208,12 @@ LoopX 是领域中立的长程控制面，不仅服务编程任务；同一套 `
 | 指标 | 定义口径 | 目标方向 |
 | --- | --- | --- |
 | **补偿性对话占比** | `(手工查状态 + 查运行版本 + 报错/UI 纠偏回合数) / 人工总回合数` | 相对 Goal 基线持续下降 |
-| **已修卡点 7 日复发率** | 已采纳并合入修复的同类卡点在 7 日内再次出现的次数 | 趋近 `0` |
+| **已修卡点 7 日复发次数** | 已采纳并合入修复的同类卡点在 7 日内再次出现的次数 | 趋近 `0` |
 | **提案采纳率** | 浮现 Top 3–5 提案中 `adopted / (adopted + dismissed)` 的比例 | 持续 `>= 30%` 且无打扰膨胀 |
+| **决策覆盖率** | `decided / eligible` | 与采纳率同时展示 |
 | **减法解决占比** | 通过根因修复/产品化/自动测试解决的采纳项占比（相对仅改 Prompt） | 绝大多数落于代码/产品/测试 |
+
+按 Goal、来源和周分组，周末按已展示的提案去重计数。分母 eligible 包括待处理和暂缓项，decided 仅计已确认的采纳与忽略。采纳一项、暂缓四项，采纳率为 100%，决策覆盖率为 20%。同时公布计数。分母为零时记为 N/A，不得据此达标或累计连续阈值周数。分别记录观察、Owner 决策和独立验证结果，Reflect 不能替代 SessionBench 独立验收。
 
 **推翻 / 停机条件：** 若连续 2 周产出提案采纳率低于 `30%`、补偿性对话占比无明显下降，或产出反复退化为表象复述而非源码根因，立即停止该数据源的自动浮现并收紧过滤与归因口径，绝不靠堆规则继续空转。
 
@@ -216,14 +221,13 @@ LoopX 是领域中立的长程控制面，不仅服务编程任务；同一套 `
 
 1. **切片 1 — Core TS 提案契约（`loopx/control_plane/`）：** 新增 `SuggestionProposal` 与 `SuggestionSuppression` 类型契约、状态提供者持久化、幂等 `adopt`（写入 Canonical Todo）/ `defer` / `dismiss` 命令及单测。
 2. **切片 2 — Workbench 视觉优先 AUI 建议页（`apps/workbench/`）：** 升级建议视图投影，渲染视觉优先草稿卡、单层完整草稿抽屉及回读失败关闭逻辑，覆盖 390px 与 1440px 亮/暗双主题验收。
-3. **切片 3 — 首个内生 RSI 本地轨迹源（默认关闭、显式启用）：** 落地本地脱敏轨迹 Pattern 与卡点挖掘器及有界调度，并接入 7 日 Reflect 前后对照指标。
+3. **切片 3。** 按第 5 节验收手动适配器，报告 7 日 Reflect 前后对照。
 4. **切片 4 — 可选外部源适配：** 将开源拆解与社区提炼摘要接入同一 Core 提案契约。
 
 ## 11. 待定决策
 
 1. **默认 Workbench 布局：** 在「视觉图卡画廊（桌面三列，推荐一眼挑图）」与「大图焦点流（首条展开，其余折叠单行）」间拍板默认值。
-2. **降噪解封冷却期：** 确认默认冷却策略（建议：同指纹永久屏蔽，仅在新的 7 日窗口频次翻倍时重新浮现）。
-3. **切片 3 初期触发方式：** 验证期先手动触发跑 1–2 周验证口径，还是直接开启每日后台定时扫描。
+2. **屏蔽冷却期。** 待定升级后是否允许新一轮审查。建议比较连续两个口径一致的 7 日窗口，同指纹重复报告数除以人工回合数所得比率须从正基线翻倍。仅次数增加或缺少曝光量均不解封。保留原拒绝记录。
 
 ## 附录 A：执行台账
 

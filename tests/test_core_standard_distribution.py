@@ -8,7 +8,9 @@ import sys
 
 import pytest
 
-from tests.test_core_distribution import _assert_committed, _environment, _run
+from tests.test_core_distribution import (
+    _assert_committed, _environment, _exercise_confirmed_recovery, _run,
+)
 from tests.test_core_distribution import task as task
 
 
@@ -29,10 +31,13 @@ def standard_wheelhouse():
 
 @pytest.fixture
 def core_python(tmp_path, standard_wheelhouse):
-    environment = tmp_path / "environment"
+    return _new_install(tmp_path / "environment", standard_wheelhouse, "loopx-core")
+
+
+def _new_install(environment, wheelhouse, requirement):
     subprocess.run(["uv", "venv", "--python", sys.executable, str(environment)], check=True, timeout=45)
     python = str(environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python"))
-    _install(python, standard_wheelhouse, "loopx-core")
+    _install(python, wheelhouse, requirement)
     return python
 
 
@@ -53,6 +58,12 @@ print(json.dumps({d.metadata["Name"]: d.version for d in distributions()
     return json.loads(result.stdout)
 
 
+def _assert_standard(python, workspace, core):
+    assert _installed_loopx_packages(python, workspace) == {
+        **core, **dict.fromkeys(STANDARD_DISTRIBUTIONS, core["loopx-core"]),
+    }
+
+
 def test_standard_installs_only_the_selected_capabilities_and_recovers_the_same_task(
     core_python, standard_wheelhouse, task,
 ):
@@ -62,9 +73,7 @@ def test_standard_installs_only_the_selected_capabilities_and_recovers_the_same_
     original = registry.read_bytes()
 
     _install(core_python, standard_wheelhouse, "loopx-core[standard]", "--reinstall-package", "loopx-core")
-    assert _installed_loopx_packages(core_python, workspace) == {
-        **core, **dict.fromkeys(STANDARD_DISTRIBUTIONS, core["loopx-core"]),
-    }
+    _assert_standard(core_python, workspace, core)
     assert registry.read_bytes() == original
     script = """
 import json, sys
@@ -88,6 +97,22 @@ for module in ("loopx.capabilities.agent_turn_recall.core",
     replay = json.loads(_run(core_python, [*arguments, "--resume-turn-key", turn_key], workspace).stdout)
     assert replay["replayed"] and not any(replay["effects"].values())
     assert _assert_committed(core_python, workspace, runtime, replay) == turn_key
+
+
+@pytest.mark.skipif(os.name == "nt", reason="recovery fixture injects a POSIX SIGKILL")
+@pytest.mark.parametrize("provider", ["sqlite", "file"])
+@pytest.mark.parametrize("start_standard", [False, True], ids=["add-companions", "remove-companions"])
+def test_confirmed_turn_survives_preset_change(
+    core_python, tmp_path, monkeypatch, provider, standard_wheelhouse, start_standard,
+):
+    standard = _new_install(tmp_path / "standard", standard_wheelhouse, "loopx-core[standard]")
+    bare = _installed_loopx_packages(core_python, tmp_path)
+    assert bare.keys() == {"loopx-core"}
+    _assert_standard(standard, tmp_path, bare)
+    original, recovery = (standard, core_python) if start_standard else (core_python, standard)
+    _exercise_confirmed_recovery(
+        original, tmp_path, monkeypatch, provider, lease_change=None, resume_python=recovery,
+    )
 
 
 def _command_entries(python, workspace) -> list[str]:
