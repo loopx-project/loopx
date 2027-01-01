@@ -13,6 +13,7 @@ export type Account = {
   availability: Availability;
   observed_at: number;
   reset_at: number | null;
+  first_reset_at?: number;
   primary_used: number | null;
   secondary_used: number | null;
   credits_available: boolean | null;
@@ -22,6 +23,15 @@ export type ApiRole = "disabled" | "fallback" | "primary";
 export type Policy = { enabled: boolean; slots: string[]; cooldown_seconds: number;
   restart_clients?: boolean; force_quit_clients?: boolean; api_fallback?: boolean;
   steward_api_role?: ApiRole; managed_subscription_failover?: boolean };
+
+// Recovery may need both windows to reset. The first reset already
+// invalidates a cached block. Older dual-window rows lack that evidence.
+function exhaustionDeadline(a: Account): number {
+  if (a.availability !== "exhausted" || !number(a.reset_at)) return 0;
+  if (a.primary_used !== 100 || a.secondary_used !== 100) return a.reset_at;
+  const first = a.first_reset_at;
+  return number(first) && first <= a.reset_at ? first : 0;
+}
 
 function remainingFirst(allowed: string[], active: string, accounts: Account[]) {
   const index = allowed.indexOf(active);
@@ -65,8 +75,7 @@ export function conversationSubscriptions({native, now, preferred}: {
       && !(native.action === "quota_unknown" && active?.availability === "unknown")) return {slots: []};
   const available = fresh.filter(a => a.availability === "available").map(a => a.slot);
   const fallback = preferred && native.policy.managed_subscription_failover === true
-    && fresh.some(a => a.slot === preferred && a.availability === "exhausted"
-      && number(a.reset_at) && a.reset_at > now)
+    && fresh.some(a => a.slot === preferred && exhaustionDeadline(a) > now)
     ? remainingFirst(fresh.map(a => a.slot), preferred, fresh) : undefined;
   return fallback ? {slots: available, fallback} : {slots: available};
 }
@@ -158,7 +167,7 @@ export function stewardRoute(input: {
       const a = observation(slot);
       // A measured block lasts only until its reset. A plan downgrade
       // instead requires a recent plan observation, regardless of resets.
-      if (a?.availability === "exhausted") return number(a.reset_at) && a.reset_at > input.now;
+      if (a?.availability === "exhausted") return exhaustionDeadline(a) > input.now;
       return a?.availability === "plan_ineligible" && input.now - a.observed_at <= 120;
     });
   const apiFallback = role === "fallback" || native.policy?.api_fallback === true;
@@ -245,10 +254,12 @@ export function account(observation: Observation, now: number): Account {
   if (values.some(v => v.used === null || (v.used === 100 && (v.reset === null || v.reset <= now)))) return result;
   const blocked = values.filter(v => v.used === 100);
   if (blocked.length) {
-    result.reset_at = Math.max(...blocked.map(v => v.reset!));
-        //  This observer never buys credits or invokes a paid reset.
+    const resets = blocked.map(v => v.reset!);
+    result.reset_at = Math.max(...resets);
+    // This observer never buys credits or invokes a paid reset.
     result.availability = result.credits_available === true ? "available"
       : result.credits_available === false ? "exhausted" : "unknown";
+    if (result.availability === "exhausted" && resets.length > 1) result.first_reset_at = Math.min(...resets);
   } else if (values.length && limits.allowed !== false && limits.limit_reached !== true) {
     result.availability = "available";
   }
@@ -272,7 +283,7 @@ export function decide(input: {
     // The host rechecks this exclusive deadline before changing the login.
     const deadlines = proofAccounts.map(a => {
       const expiry = a.observed_at + 120;
-      return a.availability === "exhausted" && number(a.reset_at) ? Math.min(expiry, a.reset_at) : expiry;
+      return a.availability === "exhausted" ? Math.min(expiry, exhaustionDeadline(a)) : expiry;
     });
     return { action, target, retry_at, accounts,
       restart_clients: action === "switch" && input.policy.restart_clients === true,

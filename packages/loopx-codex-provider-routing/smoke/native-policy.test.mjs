@@ -215,3 +215,27 @@ test("automatic handoff evidence expires at the first relevant quota reset", () 
   assert.equal(fallback.valid_until, now + 4);
   assert.equal(decide(input({policy, api, observations, now: now + 4})).target, null);
 });
+
+test("the first exhausted window invalidates a handoff even when recovery must wait longer", () => {
+  const api = {slot: "openai-api", ready: true};
+  const policy = {...input({}).policy, slots: ["a", "b"], api_fallback: true};
+  for (const earlyUsed of [100, 35]) {
+    const early = {used_percent: earlyUsed, reset_at: now + 4};
+    const late = {used_percent: 100, reset_at: now + 20};
+    for (const [primary_window, secondary_window] of [[early, late], [late, early]]) {
+      const spent = sample("a", 100, {rate_limit: {primary_window, secondary_window}});
+      const waiting = decide(input({observations: [spent]}));
+      assert.equal(waiting.accounts[0].reset_at, now + 20);
+      assert.equal(waiting.retry_at, now + 20);
+      for (const [peer, target] of [[sample("b"), "b"], [sample("b", 100), api.slot]]) {
+        const at = time => decide(input({policy, api, observations: [spent, peer], now: time}));
+        const deadline = earlyUsed === 100 ? now + 4 : now + 20;
+        assert.equal(at(now).target, target);
+        assert.equal(at(now).valid_until, deadline);
+        assert.equal(at(deadline - 1).target, target);
+        assert.equal(at(deadline).target, null);
+        assert.equal(at(deadline + 1).target, null);
+      }
+    }
+  }
+});
