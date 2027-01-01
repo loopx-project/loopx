@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Never
+from unittest.mock import Mock
 
 import pytest
 
 from loopx import global_registry
+from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat.lark_api import LarkChatRequestMixin
 from loopx.control_plane.quota.goal_boundary import goal_boundary
 from loopx.extensions.lark.cli_transport import CommandRunner
@@ -38,12 +41,18 @@ from loopx.extensions.lark.goal_topic_connections import (
     route_lark_topic_event,
 )
 from loopx.extensions.lark.goal_topic_batch import connect_lark_goal_topics
-from loopx.extensions.lark.goal_topic_runtime import LarkGoalTopicRuntimeService
+from loopx.extensions.lark.goal_topic_runtime_service import LarkGoalTopicRuntimeService
+from loopx.extensions.lark.manager_context import session_turn_effect
 from loopx.file_lock import LockAcquireTimeoutError
 from loopx.registry import atomic_write_json
 
 APP_ID = "cli_public_fixture"
 CHAT_ID = "oc_public_fixture"
+
+
+def _object(value: object) -> dict[str, Any]:
+    assert isinstance(value, dict)
+    return value
 
 
 def _registry(tmp_path: Path) -> dict[str, Any]:
@@ -70,7 +79,7 @@ def _connect_registered_agent(**kwargs: Any) -> dict[str, Any]:
     return connect_lark_goal_topic(**kwargs)
 
 
-def _runner(state: dict[str, Any]):
+def _runner(state: dict[str, Any]) -> CommandRunner:
     def run(args: list[str], _cwd: object, _timeout: object) -> dict[str, Any]:
         state.setdefault("calls", []).append(list(args))
         profile = args[args.index("--profile") + 1] if "--profile" in args else ""
@@ -106,7 +115,7 @@ def _runner(state: dict[str, Any]):
             }
         elif "+chat-list" in args or "+chat-search" in args:
             payload = {
-                "data": {"chats": [{"chat_id": CHAT_ID, "name": "Product group"}]}
+                "data": {"chats": [{"chat_id": CHAT_ID, "name": state.get("chat_name", "Product group")}]}
             }
         elif "chats" in args and "get" in args:
             payload = {"data": {"chat_id": CHAT_ID, "name": "Product group"}}
@@ -252,7 +261,7 @@ def test_batch_preflights_every_agent_before_any_provider_write(tmp_path: Path) 
     state: dict[str, Any] = {}
     base_runner = _runner(state)
 
-    def runner(args: list[str], cwd: object, timeout: object) -> dict[str, Any]:
+    def runner(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, Any]:
         profile = args[args.index("--profile") + 1] if "--profile" in args else ""
         if "auth" in args and "status" in args and profile == "broken":
             state.setdefault("calls", []).append(list(args))
@@ -299,7 +308,7 @@ def test_batch_retry_resumes_after_partial_provider_failure(tmp_path: Path) -> N
     fail_beta_once = True
     send_count = 0
 
-    def runner(args: list[str], cwd: object, timeout: object) -> dict[str, Any]:
+    def runner(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, Any]:
         nonlocal fail_beta_once, send_count
         if "+messages-send" in args:
             send_count += 1
@@ -309,7 +318,7 @@ def test_batch_retry_resumes_after_partial_provider_failure(tmp_path: Path) -> N
                 return {"returncode": 1, "stdout": "", "stderr": "temporary"}
         return base_runner(args, cwd, timeout)
 
-    kwargs = {
+    kwargs: dict[str, Any] = {
         "registry": registry,
         "goal_id": "goal-alpha",
         "target_path": tmp_path / "targets.json",
@@ -354,7 +363,7 @@ def test_batch_api_partial_success_starts_committed_app_worker(tmp_path: Path) -
     base_runner = _runner(state)
     send_count = 0
 
-    def runner(args: list[str], cwd: object, timeout: object) -> dict[str, Any]:
+    def runner(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, Any]:
         nonlocal send_count
         if "+messages-send" in args:
             send_count += 1
@@ -384,7 +393,7 @@ def test_batch_api_partial_success_starts_committed_app_worker(tmp_path: Path) -
     runtime = LarkGoalTopicRuntimeService(
         snapshot_provider=snapshot,
         runtime_root=tmp_path,
-        runtime_controller=SimpleNamespace(),
+        runtime_controller=Mock(spec=ChatRuntimeController),
         profile_poller=profile_poller,
     )
     responses: list[dict[str, Any]] = []
@@ -406,13 +415,13 @@ def test_batch_api_partial_success_starts_committed_app_worker(tmp_path: Path) -
                 "execute": True,
             }
 
-        def _goal_channel_context(self, _goal_id: str):
+        def _goal_channel_context(self, _goal_id: str) -> tuple[dict[str, Any], Path]:
             return registry, binding_path
 
         def _goal_channel_target_path(self) -> Path:
             return target_path
 
-        def _lark_runner(self):
+        def _lark_runner(self) -> CommandRunner:
             return runner
 
         def _send_json(self, payload: dict[str, Any], *, status: int = 200) -> None:
@@ -446,7 +455,9 @@ def test_concurrent_peer_connections_preserve_both_recipients(tmp_path: Path) ->
     state: dict[str, Any] = {}
     runner = _runner(state)
 
-    def delayed_runner(args, cwd, timeout):
+    def delayed_runner(
+        args: list[str], cwd: Path | None, timeout: float | None
+    ) -> dict[str, Any]:
         if "auth" in args and "status" in args:
             entered.set()
             assert release.wait(3)
@@ -493,11 +504,13 @@ def test_lists_group_chats_through_the_selected_app() -> None:
     assert call[call.index("--as") + 1] == "bot"
     assert "--types" not in call
 
-    list_lark_group_chats(
+    state["chat_name"] = "   "
+    listed = list_lark_group_chats(
         app_ref="mew",
         runner=_runner(state),
         cli_bin="fake-lark",
     )
+    assert listed == [{"chat_id": CHAT_ID, "chat_name": "Unnamed group"}]
     list_call = next(args for args in state["calls"] if "+chat-list" in args)
     assert list_call[list_call.index("--types") + 1] == "group"
     assert list_call[list_call.index("--as") + 1] == "bot"
@@ -618,16 +631,17 @@ def test_session_ingress_modes_require_and_persist_exact_session(
     )
     assert binding is not None
     assert binding["agent_id"] == "agent-alpha"
-    assert binding["topic"]["name"] == "Alpha delivery · agent-alpha"
+    assert _object(binding["topic"])["name"] == "Alpha delivery · agent-alpha"
     assert "Agent ID: agent-alpha" in state["sent"]["om_topic_alpha"]
     assert binding["session_id"] == "session-alpha"
-    assert binding["routing"]["ingress_mode"] == ingress_mode
-    assert binding["connector"]["schema_version"] == "agent_external_connector_v0"
-    assert binding["connector"]["agent_ref"] == "agent-alpha"
-    assert binding["connector"]["source_kind"] == "group_message"
-    assert binding["connector"]["ingress_policy"] == ingress_mode
-    assert binding["connector"]["session_ref"] == "session-alpha"
-    assert binding["connector"]["cursor_ref"].endswith("/processed.json")
+    assert _object(binding["routing"])["ingress_mode"] == ingress_mode
+    connector = _object(binding["connector"])
+    assert connector["schema_version"] == "agent_external_connector_v0"
+    assert connector["agent_ref"] == "agent-alpha"
+    assert connector["source_kind"] == "group_message"
+    assert connector["ingress_policy"] == ingress_mode
+    assert connector["session_ref"] == "session-alpha"
+    assert connector["cursor_ref"].endswith("/processed.json")
     assert "source_ref" not in connected["details"]["connector_status"]
     assert "cursor_ref" not in connected["details"]["connector_status"]
     rows = list_lark_connections(
@@ -803,14 +817,14 @@ def test_two_goals_share_one_connection_with_distinct_topics(tmp_path: Path) -> 
     assert alpha is not None
     assert beta is not None
     assert alpha["target_ref"] == beta["target_ref"]
-    assert alpha["topic"]["root_message_id"] == "om_topic_alpha"
-    assert beta["topic"]["root_message_id"] == "om_topic_beta"
+    assert _object(alpha["topic"])["root_message_id"] == "om_topic_alpha"
+    assert _object(beta["topic"])["root_message_id"] == "om_topic_beta"
     assert alpha["routing"] == {
         "incoming_mode": "mentions",
         "capture_scope": "addressed_only",
         "ingress_mode": "async_inbox",
         "reply_mode": "topic_reply",
-        "inbox_config_ref": alpha["routing"]["inbox_config_ref"],
+        "inbox_config_ref": _object(alpha["routing"])["inbox_config_ref"],
     }
 
     rows = list_lark_connections(
@@ -834,7 +848,9 @@ def test_two_goals_share_one_connection_with_distinct_topics(tmp_path: Path) -> 
     assert "om_" not in json.dumps(rows)
 
 
-def _connect_mentions_channel(tmp_path, target_path, binding_path, runner):
+def _connect_mentions_channel(
+    tmp_path: Path, target_path: Path, binding_path: Path, runner: CommandRunner
+) -> dict[str, Any]:
     return _connect_registered_agent(
         registry=_registry(tmp_path),
         goal_id="goal-alpha",
@@ -931,7 +947,7 @@ def test_connect_preview_uses_verified_bot_identity_without_user_oauth(
     state: dict[str, Any] = {}
     base_runner = _runner(state)
 
-    def runner(args: list[str], cwd: object, timeout: object) -> dict[str, Any]:
+    def runner(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, Any]:
         if "auth" in args and "check" in args:
             state.setdefault("calls", []).append(list(args))
             return {
@@ -1043,7 +1059,9 @@ def test_connection_health_reports_ambiguous_topic_context(tmp_path: Path) -> No
     assert rows[0]["health_error_code"] == "topic_context_ambiguous"
 
 
-def _connect_product_group(tmp_path, target_path, binding_path, state):
+def _connect_product_group(
+    tmp_path: Path, target_path: Path, binding_path: Path, state: dict[str, Any]
+) -> dict[str, Any]:
     return _connect_registered_agent(
         registry=_registry(tmp_path),
         goal_id="goal-alpha",
@@ -1136,7 +1154,7 @@ def test_new_topic_checks_the_acknowledged_message_chat(tmp_path: Path, chat: st
     state: dict[str, Any] = {}
     base = _runner(state)
 
-    def runner(args: list[str], cwd: object, timeout: object) -> dict[str, Any]:
+    def runner(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, Any]:
         result: dict[str, Any] = base(args, cwd, timeout)
         if "+messages-mget" in args:
             payload = json.loads(result["stdout"])
@@ -1164,7 +1182,7 @@ def test_connect_uses_bot_chat_access_when_member_listing_is_unavailable(
     state: dict[str, Any] = {}
     base_runner = _runner(state)
 
-    def runner(args: list[str], cwd: object, timeout: object) -> dict[str, Any]:
+    def runner(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, Any]:
         if "+chat-members-list" in args:
             state.setdefault("calls", []).append(list(args))
             return {
@@ -1193,7 +1211,7 @@ def test_existing_member_readback_failure_does_not_claim_external_write(
     state: dict[str, Any] = {}
     base_runner = _runner(state)
 
-    def runner(args: list[str], cwd: object, timeout: object) -> dict[str, Any]:
+    def runner(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, Any]:
         if "chats" in args and "get" in args and "--as" in args:
             if args[args.index("--as") + 1] == "bot":
                 state.setdefault("calls", []).append(list(args))
@@ -1223,7 +1241,7 @@ def test_connect_adds_a_missing_bot_and_retry_does_not_add_it_twice(
     base_runner = _runner(state)
     bot_added = False
 
-    def runner(args: list[str], cwd: object, timeout: object) -> dict[str, Any]:
+    def runner(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, Any]:
         nonlocal bot_added
         if "+chat-members-list" in args:
             state.setdefault("calls", []).append(list(args))
@@ -1277,7 +1295,7 @@ def test_connect_stops_before_topic_write_when_bot_add_fails(tmp_path: Path) -> 
     state: dict[str, Any] = {}
     base_runner = _runner(state)
 
-    def runner(args: list[str], cwd: object, timeout: object) -> dict[str, Any]:
+    def runner(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, Any]:
         if "+chat-members-list" in args:
             state.setdefault("calls", []).append(list(args))
             return {
@@ -1335,7 +1353,7 @@ def test_existing_target_cli_bin_has_priority_for_connection(tmp_path: Path) -> 
     assert {call[0] for call in state["calls"]} == {"target-lark-cli"}
 
 
-def _unaddressed_result(*, reason):
+def _unaddressed_result(*, reason: str) -> dict[str, Any]:
     return {
         "matched": False,
         "reason": reason,
@@ -1343,7 +1361,7 @@ def _unaddressed_result(*, reason):
     }
 
 
-def _topic_message(*, chat_id, root_id, mentioned):
+def _topic_message(*, chat_id: str, root_id: str, mentioned: bool) -> dict[str, Any]:
     return {
         "chat_id": chat_id,
         "root_id": root_id,
@@ -1376,7 +1394,7 @@ def test_routes_bound_topic_messages_and_replies_in_thread(tmp_path: Path) -> No
     invalid_binding = read_goal_channel_binding(binding_path)
     connection = binding_for_goal(invalid_binding, "goal-alpha")
     assert connection is not None
-    stored = invalid_binding["bindings"]["goal-alpha"]
+    stored = _object(invalid_binding["bindings"])["goal-alpha"]
     stored["connections"][connection["connection_id"]]["routing"]["ingress_mode"] = (
         "async-inbox"
     )
@@ -1396,7 +1414,7 @@ def test_routes_bound_topic_messages_and_replies_in_thread(tmp_path: Path) -> No
     all_binding = read_goal_channel_binding(binding_path)
     connection = binding_for_goal(all_binding, "goal-alpha")
     assert connection is not None
-    routing = all_binding["bindings"]["goal-alpha"]["connections"][
+    routing = _object(all_binding["bindings"])["goal-alpha"]["connections"][
         connection["connection_id"]
     ]["routing"]
     routing.pop("capture_scope")
@@ -1477,7 +1495,7 @@ def test_routes_bound_topic_messages_and_replies_in_thread(tmp_path: Path) -> No
     assert route is not None
     assert route["agent_id"] == "agent-alpha"
     assert route["ingress_mode"] == "async_inbox"
-    assert route["connector"]["agent_ref"] == "agent-alpha"
+    assert _object(route["connector"])["agent_ref"] == "agent-alpha"
     expected = {
         "app_ref": "mew",
         "connection_id": goal_channel_connection_id("goal-alpha", "agent-alpha"),
@@ -1566,7 +1584,7 @@ def test_provider_bot_open_id_is_persisted_and_routes_tokenized_mentions(
     state: dict[str, Any] = {}
     base_runner = _runner(state)
 
-    def runner(args: list[str], cwd: object, timeout: object) -> dict[str, Any]:
+    def runner(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, Any]:
         result = base_runner(args, cwd, timeout)
         if "auth" in args and "status" in args and result["returncode"] == 0:
             payload = json.loads(result["stdout"])
@@ -1791,7 +1809,7 @@ def test_disconnect_removes_only_the_selected_goal_topic(tmp_path: Path) -> None
         connection_id=str(connection["connection_id"]),
     )
     assert result["ok"] is True
-    bindings = read_goal_channel_binding(binding_path)["bindings"]
+    bindings = _object(read_goal_channel_binding(binding_path)["bindings"])
     assert set(bindings) == {"goal-beta"}
     assert len(read_goal_channel_targets(target_path)["targets"]) == 1
 
@@ -1837,7 +1855,7 @@ def test_disconnect_async_inbox_unregisters_only_selected_agent(
         binding_path=binding_path,
         registry_path=registry_path,
         goal_id="goal-alpha",
-        connection_id=alpha["connection_id"],
+        connection_id=str(alpha["connection_id"]),
     )
 
     assert result["ok"] is True
@@ -1853,12 +1871,9 @@ def test_disconnect_async_inbox_unregisters_only_selected_agent(
     assert alpha_boundary is None or "lark_event_inbox" not in alpha_boundary.get(
         "capabilities", {}
     )
-    assert (
-        goal_boundary(goal, agent_id="agent-beta", registry_path=registry_path)[
-            "capabilities"
-        ]["lark_event_inbox"]["enabled"]
-        is True
-    )
+    beta_boundary = goal_boundary(goal, agent_id="agent-beta", registry_path=registry_path)
+    assert beta_boundary is not None
+    assert beta_boundary["capabilities"]["lark_event_inbox"]["enabled"] is True
 
 
 def test_disconnect_reports_agent_inbox_cleanup_failure(
@@ -2037,7 +2052,7 @@ def test_invalid_default_fallback_selects_same_connection_as_disconnect(
     )
 
     assert result["ok"] is True
-    stored = read_goal_channel_binding(binding_path)["bindings"]["goal-alpha"]
+    stored = _object(read_goal_channel_binding(binding_path)["bindings"])["goal-alpha"]
     assert stored["default_connection_id"] == omega_id
 
 
@@ -2153,7 +2168,9 @@ def test_connection_readback_and_event_route_share_persisted_mode_rules(
     assert binding_path.read_bytes() == before
 
 
-def _connect_alpha_agent(registry, target_path, binding_path, state):
+def _connect_alpha_agent(
+    registry: dict[str, Any], target_path: Path, binding_path: Path, state: dict[str, Any]
+) -> dict[str, Any]:
     return _connect_registered_agent(
         registry=registry,
         goal_id="goal-alpha",
@@ -2194,7 +2211,7 @@ def test_reconnect_after_upgrade_reuses_legacy_topic_root_without_resend(
     )
     assert connection is not None
     assert connection["enabled"] is True
-    assert str(connection["topic"]["root_message_id"]) == "om_legacy_root"
+    assert str(_object(connection["topic"])["root_message_id"]) == "om_legacy_root"
 
 
 def test_reconnect_with_mismatched_target_ref_sends_new_topic(
@@ -2221,7 +2238,7 @@ def test_reconnect_with_mismatched_target_ref_sends_new_topic(
         agent_id="agent-alpha",
     )
     assert connection is not None
-    assert str(connection["topic"]["root_message_id"]) == "om_topic_alpha"
+    assert str(_object(connection["topic"])["root_message_id"]) == "om_topic_alpha"
 
 
 def test_set_connection_reconnect_reuses_root_without_resend(tmp_path: Path) -> None:
@@ -2260,8 +2277,9 @@ def test_set_connection_reconnect_reuses_root_without_resend(tmp_path: Path) -> 
         agent_id="agent-alpha",
     )
     assert connection is not None
-    assert str(connection["topic"]["root_message_id"]) == "om_topic_alpha"
-    assert connection.get("connection_id", "").startswith("lark_")
+    assert str(_object(connection["topic"])["root_message_id"]) == "om_topic_alpha"
+    assert isinstance(connection["connection_id"], str)
+    assert connection["connection_id"].startswith("lark_")
     assert connection.get("receipts"), "a reused root must keep its topic receipt"
 
 
@@ -2278,7 +2296,9 @@ def test_reconnect_unverified_root_preserves_binding(
     state: dict[str, Any] = {}
     normal = _runner(state)
 
-    def runner(args, cwd, timeout):
+    def runner(
+        args: list[str], cwd: Path | None, timeout: float | None
+    ) -> dict[str, Any]:
         if "+messages-mget" not in args:
             return normal(args, cwd, timeout)
         state.setdefault("readbacks", []).append(args)
@@ -2362,14 +2382,16 @@ def test_reconnect_isolates_other_agent_target(tmp_path: Path) -> None:
     assert result["external_write_performed"] is False
     assert result["readback_verified"] is True
     assert not any("+messages-send" in args for args in state["calls"])
-    saved = read_goal_channel_binding(binding_path)["bindings"]["goal-alpha"][
+    saved = _object(read_goal_channel_binding(binding_path)["bindings"])["goal-alpha"][
         "connections"
     ]
     assert saved[alpha_id]["topic"]["root_message_id"] == "om_existing"
     assert saved[beta_id] == beta
 
 
-def _upgrade_fixture(tmp_path: Path, *, agent_id: str = "", peers: bool = False):
+def _upgrade_fixture(
+    tmp_path: Path, *, agent_id: str = "", peers: bool = False
+) -> tuple[dict[str, Any], dict[str, Any]]:
     registry = _registry(tmp_path)
     registry["common_runtime_root"] = str(tmp_path / "runtime")
     registry["goals"][0]["coordination"] = {
@@ -2405,7 +2427,7 @@ def test_legacy_write_is_rejected_and_default_requires_agent(tmp_path: Path) -> 
             ValueError, match="registered agent_id|read-only compatibility"
         ):
             connect_lark_goal_topic(
-                **kwargs, **({"ingress_mode": mode} if mode else {})
+                **{**kwargs, **({"ingress_mode": mode} if mode else {})}
             )
     assert not state.get("calls")
 
@@ -2433,12 +2455,12 @@ def test_upgrade_default_preserves_identity_topic_and_receipts(
     assert connection["connection_id"] == kwargs["connection_id"]
     assert connection["agent_id"] == "agent-alpha"
     assert connection["session_id"] is None
-    assert connection["channel"]["table_id"] == "retained-table"
-    assert connection["topic"]["root_message_id"] == "om_legacy_root"
+    assert _object(connection["channel"])["table_id"] == "retained-table"
+    assert _object(connection["topic"])["root_message_id"] == "om_legacy_root"
     assert connection["automation"] == {"human_gate_auto_notify": True}
-    assert connection["routing"]["ingress_mode"] == "async_inbox"
-    assert connection["routing"]["capture_scope"] == "addressed_only"
-    assert connection["connector"]["agent_ref"] == "agent-alpha"
+    assert _object(connection["routing"])["ingress_mode"] == "async_inbox"
+    assert _object(connection["routing"])["capture_scope"] == "addressed_only"
+    assert _object(connection["connector"])["agent_ref"] == "agent-alpha"
     assert connection["receipts"]
     assert (
         len(
@@ -2474,7 +2496,7 @@ def test_upgrade_rejects_identity_or_scope_drift_before_effects(
         kwargs["capture_scope"] = "configured_chat_all"
     else:
         payload = read_goal_channel_binding(kwargs["binding_path"])
-        payload["bindings"]["goal-alpha"]["topic"]["root_message_id"] = ""
+        _object(payload["bindings"])["goal-alpha"]["topic"]["root_message_id"] = ""
         write_goal_channel_binding(kwargs["binding_path"], payload)
     before = kwargs["binding_path"].read_bytes()
     with pytest.raises(ValueError):
@@ -2497,6 +2519,7 @@ def test_unassigned_multi_agent_upgrade_needs_exact_mapping(tmp_path: Path) -> N
     row = binding_for_goal(
         read_goal_channel_binding(kwargs["binding_path"]), "goal-alpha"
     )
+    assert row is not None
     assert row["agent_id"] == "agent-beta"
 
 
@@ -2531,9 +2554,11 @@ def test_upgrade_verifies_exact_legacy_control_message(
 
 def test_upgrade_cannot_join_evidence_from_two_messages(tmp_path: Path) -> None:
     kwargs, state = _upgrade_fixture(tmp_path)
-    base_runner = kwargs["runner"]
+    base_runner: CommandRunner = kwargs["runner"]
 
-    def runner(args, cwd, timeout):
+    def runner(
+        args: list[str], cwd: Path | None, timeout: float | None
+    ) -> dict[str, Any]:
         if "+messages-mget" in args:
             return {
                 "returncode": 0,
@@ -2563,7 +2588,7 @@ def test_upgrade_cannot_join_evidence_from_two_messages(tmp_path: Path) -> None:
     assert kwargs["binding_path"].read_bytes() == before
 
 
-def _manager_fixture(tmp_path: Path):
+def _manager_fixture(tmp_path: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, object]]:
     kwargs, state = _upgrade_fixture(tmp_path, agent_id="agent-alpha", peers=True)
     result = connect_lark_goal_topic(
         **kwargs,
@@ -2669,7 +2694,7 @@ def test_manager_routes_structured_mentions_without_fabricating_a_topic(
     assert context_decision["route"]["capture_scope"] == "configured_chat_all"
 
 
-def _manager_mention(*, message_id):
+def _manager_mention(*, message_id: str) -> dict[str, Any]:
     return {
         "chat_id": CHAT_ID,
         "message_id": message_id,
@@ -2706,12 +2731,15 @@ def test_manager_waits_for_actual_turn_in_its_own_audience_session(
         "channel_id": route["manager_channel_id"],
         "status": "open",
     }
-    controller = SimpleNamespace(
+
+    def enqueue(**args: Any) -> tuple[dict[str, str], bool]:
+        calls.append(args)
+        return {"turn_id": "turn-one"}, True
+
+    controller = Mock(
+        spec=ChatRuntimeController,
         store=SimpleNamespace(load_session=lambda _id: session),
-        enqueue_turn=lambda **args: (
-            calls.append(args) or {"turn_id": "turn-one"},
-            True,
-        ),
+        enqueue_turn=enqueue,
         wait_for_turn=lambda **args: {
             "status": "completed",
             "response": {"message": "Current work summarized"},
@@ -2759,6 +2787,7 @@ def test_ambiguous_manager_does_not_fan_out(tmp_path: Path) -> None:
 
     kwargs, state, bindings = _manager_fixture(tmp_path)
     manager = binding_for_goal(bindings, "goal-alpha")
+    assert manager is not None
     save_goal_connection(
         binding_path=kwargs["binding_path"],
         payload=bindings,
@@ -2793,7 +2822,7 @@ def test_manager_upgrade_restores_old_route_after_any_write_failure(
     old_inbox = source_before["goals"][0]["control_plane"]["lark_event_inboxes"]
     assert "agent-alpha" in old_inbox
     fired = False
-    original_save = connections.save_goal_connection
+    from loopx.extensions.lark.goal_channel_contracts import save_goal_connection as original_save
     original_source_write = registry_codec.ProjectRegistryTransaction.commit
     original_global_write = global_registry.write_json
 
@@ -2803,23 +2832,23 @@ def test_manager_upgrade_restores_old_route_after_any_write_failure(
             fired = True
             raise OSError("injected upgrade write failure")
 
-    def source_write(*args, **options):
+    def source_write(*args: Any, **options: Any) -> bool:
         if failure == "source":
             fail_once()
         return original_source_write(*args, **options)
 
-    def global_write(*args, **options):
+    def global_write(*args: Any, **options: Any) -> None:
         if failure == "global":
             fail_once()
         return original_global_write(*args, **options)
 
-    def save(*args, **options):
+    def save(*args: Any, **options: Any) -> str:
         if failure == "binding_before":
             fail_once()
         result = original_save(*args, **options)
         if failure == "binding_after":
             # A peer's shared-registry update must survive our compensation.
-            def update_peer(current):
+            def update_peer(current: dict[str, Any]) -> global_registry.GlobalRegistryReduction:
                 for goal in current["goals"]:
                     if goal["id"] == "goal-beta":
                         goal["objective"] = "Concurrent peer progress"
@@ -2860,10 +2889,13 @@ def test_manager_upgrade_restores_old_route_after_any_write_failure(
     )
     assert retried["ok"]
     saved = binding_for_goal(read_goal_channel_binding(kwargs["binding_path"]), "goal-alpha")
-    assert saved["routing"]["ingress_mode"] == "session_queue"
+    assert saved is not None
+    assert _object(saved["routing"])["ingress_mode"] == "session_queue"
     assert saved["connection_id"] == kwargs["connection_id"]
-    assert saved["topic"]["root_message_id"] == "om_legacy_root"
-    assert saved["receipts"].keys() >= binding_for_goal(binding_before, "goal-alpha")["receipts"].keys()
+    assert _object(saved["topic"])["root_message_id"] == "om_legacy_root"
+    previous = binding_for_goal(binding_before, "goal-alpha")
+    assert previous is not None
+    assert _object(saved["receipts"]).keys() >= _object(previous["receipts"]).keys()
     for path in (kwargs["registry_path"], global_path):
         goal = next(g for g in json.loads(path.read_text())["goals"] if g["id"] == "goal-alpha")
         assert not goal["control_plane"].get("lark_event_inboxes", {}).get("agent-alpha")
@@ -2879,7 +2911,7 @@ def test_manager_upgrade_does_not_claim_preserved_route_when_compensation_fails(
     kwargs, _ = _upgrade_fixture(tmp_path, agent_id="agent-alpha")
     assert connect_lark_goal_topic(**kwargs)["ok"]
 
-    def fail(*args, **options):
+    def fail(*args: Any, **options: Any) -> Never:
         raise OSError("persistent storage failure")
 
     monkeypatch.setattr(connections, "save_goal_connection", fail)
@@ -2908,7 +2940,7 @@ def test_manager_upgrade_does_not_claim_preserved_route_when_compensation_fails(
         "ambiguous",
     ],
 )
-def test_manager_read_scope_follows_live_authorized_connection(tmp_path, mutation):
+def test_manager_read_scope_follows_live_authorized_connection(tmp_path: Path, mutation: str) -> None:
     from loopx.extensions.lark.manager_routing import authorized_manager_goal_ids
 
     kwargs, _state, bindings = _manager_fixture(tmp_path)
@@ -2926,7 +2958,7 @@ def test_manager_read_scope_follows_live_authorized_connection(tmp_path, mutatio
         "goal_id": "unrelated-old-anchor",
     }
     snapshot = {"target_payload": targets, "binding_payloads": {"goal-alpha": bindings}}
-    connections = bindings["bindings"]["goal-alpha"]["connections"]
+    connections = _object(bindings["bindings"])["goal-alpha"]["connections"]
     bound = connections[route["connection_id"]]
     if mutation == "disabled_binding":
         bound["enabled"] = False
@@ -2945,7 +2977,7 @@ def test_manager_read_scope_follows_live_authorized_connection(tmp_path, mutatio
     )
 
 
-def test_manager_explicit_audience_scope_still_requires_live_binding(tmp_path):
+def test_manager_explicit_audience_scope_still_requires_live_binding(tmp_path: Path) -> None:
     import json
     from loopx.extensions.lark.manager_routing import authorized_manager_goal_ids
     from loopx.capabilities.manager_context import POLICY_SCHEMA
@@ -3012,18 +3044,19 @@ def test_a_manager_connection_runs_on_the_executor_this_machine_selected(
     _machine_selects_steward_executor(runtime_root)
 
     def decision() -> dict[str, Any]:
-        return decide_lark_topic_event(
+        decision = decide_lark_topic_event(
             target_payload=read_goal_channel_targets(kwargs["target_path"]),
             binding_payloads={"goal-alpha": bindings},
             event=_manager_mention(message_id="om_manager_machine_endpoint"),
             runtime_root=runtime_root,
-        )["route"]
+        )
+        return _object(decision["route"])
 
     # The connection was created while the shipped default was still the
     # interactive CLI endpoint, and it keeps that value on disk.
     connection = binding_for_goal(bindings, "goal-alpha")
     assert connection is not None
-    assert connection["routing"]["executor_endpoint_id"] == "codex"
+    assert _object(connection["routing"])["executor_endpoint_id"] == "codex"
 
     route = decision()
 
@@ -3051,7 +3084,7 @@ def test_a_manager_connection_write_records_the_machine_resolution(
     stored = read_goal_channel_binding(kwargs["binding_path"])
     connection = binding_for_goal(stored, "goal-alpha")
     assert connection is not None
-    routing = stored["bindings"]["goal-alpha"]["connections"][
+    routing = _object(stored["bindings"])["goal-alpha"]["connections"][
         connection["connection_id"]
     ]["routing"]
     assert routing["executor_endpoint_id"] == "dsh"
@@ -3109,7 +3142,9 @@ def test_an_authorized_manager_session_must_run_on_the_machine_executor(
     ) == ["goal-alpha"]
 
 
-def test_manager_direct_group_messages_roundtrip_and_revoke(tmp_path, monkeypatch):
+def test_manager_direct_group_messages_roundtrip_and_revoke(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The real route/inbox pipeline admits live human input once after opt-in."""
     from datetime import UTC, datetime
     from loopx.extensions.lark import goal_topic_runtime as runtime
@@ -3117,6 +3152,7 @@ def test_manager_direct_group_messages_roundtrip_and_revoke(tmp_path, monkeypatc
 
     kwargs, _, bindings = _manager_fixture(tmp_path)
     binding = binding_for_goal(bindings, "goal-alpha")
+    assert binding is not None
     edit = {**kwargs, "agent_id": "loopx-manager", "connection_id": binding["connection_id"],
             "session_id": "manager-session", "conversation_kind": "manager"}
     before = kwargs["binding_path"].read_bytes()
@@ -3126,7 +3162,8 @@ def test_manager_direct_group_messages_roundtrip_and_revoke(tmp_path, monkeypatc
     assert connect_lark_goal_topic(**edit, turn_trigger="human_messages")["ok"]
     # Older clients editing another field must preserve the explicit choice.
     assert connect_lark_goal_topic(**edit)["details"]["turn_trigger"] == "human_messages"
-    def options():
+
+    def options() -> dict[str, Any]:
         return {"target_payload": read_goal_channel_targets(kwargs["target_path"]),
                 "binding_payloads": {"goal-alpha": read_goal_channel_binding(kwargs["binding_path"])}}
     event = {"chat_id": CHAT_ID, "message_id": "om_direct_request", "event_id": "evt_direct_request",
@@ -3135,20 +3172,29 @@ def test_manager_direct_group_messages_roundtrip_and_revoke(tmp_path, monkeypatc
     decision = decide_lark_topic_event(**options(), event=event)
     assert decision["route"]["authority_mode"] == "turn_authorized"
     assert decision["route"]["trigger_reason"] == "configured_human_message"
-    for patch in [{"sender_type": "app"}, {"sender_type": ""}, {"sender_id": ""},
-                  {"historical_context_only": True},
-                  {"historical_context_only": True, "mentions": [{"id": APP_ID}]}]:
+    patches: list[dict[str, object]] = [
+        {"sender_type": "app"},
+        {"sender_type": ""},
+        {"sender_id": ""},
+        {"historical_context_only": True},
+        {"historical_context_only": True, "mentions": [{"id": APP_ID}]},
+    ]
+    for patch in patches:
         assert decide_lark_topic_event(**options(), event={**event, **patch})["route"]["authority_mode"] == "context_only"
     monkeypatch.setattr(runtime, "ensure_lark_event_inbox_received_reaction", lambda **_: {"ok": True})
-    answers, replies = [], {}
-    def answer(route, text):
+    answers: list[str] = []
+    replies: dict[str, Any] = {}
+
+    def answer(route: Mapping[str, object], text: str) -> dict[str, Any]:
         answers.append(text)
-        return {"response_text": "已整理当前进展。", "effect_receipt": runtime._session_turn_effect(route)}
+        return {"response_text": "已整理当前进展。", "effect_receipt": session_turn_effect(route)}
+
     # Transport doubles do not replace the TS rule, JSON inbox, locks or receipts.
-    def reply_runner(args):
-        result = _reply_runner(replies)(args)
+    def reply_runner(args: Sequence[str]) -> dict[str, Any]:
+        result = _object(_reply_runner(replies)(args))
         result["stdout"] = result["stdout"].replace("linkmacbot", "LoopX Mew")
         return result
+
     result = runtime.process_lark_goal_topic_event(**options(), event=event,
         runtime_root=tmp_path / "runtime", answer=answer, reply_runner=reply_runner)
     assert result["status"] == "replied_and_acknowledged", json.dumps(result, ensure_ascii=False, indent=2)

@@ -57,12 +57,14 @@ from .goal_channel_targets import (
     goal_channel_target_for_name,
     read_goal_channel_targets,
 )
+from .identity_shapes import (
+    LARK_APP_ID_PATTERN as APP_ID_PATTERN,
+    LARK_CHAT_ID_SEARCH as CHAT_ID_PATTERN,
+    LARK_MESSAGE_ID_SEARCH as MESSAGE_ID_PATTERN,
+    LARK_OPEN_ID_SEARCH as OPEN_ID_PATTERN,
+)
 from .goal_channel_transport import (
-    APP_ID_PATTERN,
     BotChatMembershipResult,
-    CHAT_ID_PATTERN,
-    MESSAGE_ID_PATTERN,
-    OPEN_ID_PATTERN,
     app_profile_ref,
     bot_group_history_permission_guidance,
     bot_membership_verified,
@@ -291,7 +293,7 @@ def _chat_items(payload: Any) -> list[dict[str, str]]:
                 "chat_id": chat_id,
                 "chat_name": public_safe_compact_text(
                     item.get("name") or "Unnamed group", limit=60
-                ),
+                ) or "Unnamed group",
             }
         )
     return chats[:50]
@@ -679,6 +681,7 @@ def connect_lark_goal_topic(
             topic_text,
         )
     )
+    root_message_id: str | None
     if reusable_root:
         root_message_id = reusable_root
     else:
@@ -789,6 +792,7 @@ def connect_lark_goal_topic(
 
     inbox_config_ref: str | None = None
     if inbox_config is not None:
+        assert registry_path is not None  # Required before building inbox_config.
         inbox_config_ref = inbox_config[1]
         configured = configure_goal_with_global_sync(
             registry_path=registry_path,
@@ -962,16 +966,10 @@ def list_lark_connections(
             target = goal_channel_target_for_name(target_payload, target_ref)
             if target is None:
                 continue
-            channel = (
-                target.get("channel")
-                if isinstance(target.get("channel"), Mapping)
-                else {}
-            )
-            identity = (
-                target.get("identity")
-                if isinstance(target.get("identity"), Mapping)
-                else {}
-            )
+            raw_channel = target.get("channel")
+            channel = raw_channel if isinstance(raw_channel, Mapping) else {}
+            raw_identity = target.get("identity")
+            identity = raw_identity if isinstance(raw_identity, Mapping) else {}
             app_ref = str(identity.get("sender_profile") or "default")
             effective_cli_bin = str(identity.get("cli_bin") or "").strip() or cli_bin
             health_key = (app_ref, effective_cli_bin)

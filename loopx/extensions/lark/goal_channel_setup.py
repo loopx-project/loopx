@@ -26,10 +26,12 @@ from .goal_channel_contracts import (
     semantic_key,
     write_human_gate_auto_notify_marker,
 )
+from .identity_shapes import (
+    LARK_APP_ID_PATTERN as APP_ID_PATTERN,
+    LARK_CHAT_ID_SEARCH as CHAT_ID_PATTERN,
+    LARK_MESSAGE_ID_SEARCH as MESSAGE_ID_PATTERN,
+)
 from .goal_channel_transport import (
-    APP_ID_PATTERN,
-    CHAT_ID_PATTERN,
-    MESSAGE_ID_PATTERN,
     BotChatMembershipResult,
     auth_verified,
     call,
@@ -289,6 +291,8 @@ def setup_lark_goal_channel(
         chat_name or existing_channel.get("chat_name") or f"LoopX - {goal_id}",
         limit=60,
     )
+    if effective_chat_name is None:
+        raise ValueError("provide a public-safe Lark chat name")
     if execute and not auth_verified(
         runner=runner,
         cli_bin=effective_cli_bin,

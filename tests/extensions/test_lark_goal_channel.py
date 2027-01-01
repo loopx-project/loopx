@@ -564,6 +564,24 @@ def test_default_setup_preview_does_not_create_a_lock(tmp_path: Path) -> None:
     assert not binding_path.with_name(binding_path.name + ".lock").exists()
 
 
+def test_setup_rejects_blank_chat_name_before_provider_calls(tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+    binding_path = tmp_path / ".loopx" / "goal-channel.json"
+    with pytest.raises(ValueError, match="chat name"):
+        setup_lark_goal_channel(
+            registry=_registry(tmp_path),
+            registry_path=tmp_path / ".loopx" / "registry.json",
+            goal_id=GOAL_ID,
+            binding_path=binding_path,
+            chat_name="   ",
+            bot_app_id="cli_public_fixture",
+            execute=True,
+            runner=_fake_runner(calls),
+        )
+    assert not calls
+    assert not binding_path.exists()
+
+
 def test_setup_execute_persists_private_binding_after_verified_pin(
     tmp_path: Path,
 ) -> None:
