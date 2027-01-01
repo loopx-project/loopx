@@ -893,8 +893,13 @@ def _ancestor_shards(
             if collection is None:
                 with _PytestNamespace("lxq-collect-", keep_failed=False) as attempt:
                     try:
+                        # This namespace is discarded after collection. Avoid writing
+                        # bytecode here, but keep the isolated prefix for reads. Test
+                        # workers can still warm their own cache for child processes.
+                        cmd = attempt.command(python_bin)
+                        cmd.insert(1, "-B")
                         result = subprocess.run(
-                            [*attempt.command(python_bin), "--collect-only"], cwd=repo_root,
+                            [*cmd, "--collect-only"], cwd=repo_root,
                             env=_isolated_env(attempt.root, repo_root=repo_root, tool_path=tool_path),
                             stdout=subprocess.DEVNULL, check=False,
                         )

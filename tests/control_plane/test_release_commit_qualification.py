@@ -891,7 +891,21 @@ def test_release_rechecks_only_affected_partitions(tmp_path: Path) -> None:
     cases["test_1.py"] += "def value(): return 1\n"
     cases["test_4.py"] += "from test_1 import value as shared\n"
     cases["test_7.py"] = "def test_7():\n    from test_4 import shared\n    assert shared() == 1\n"
-    cases["conftest.py"] = "def shared_input():\n    import test_3\n    return test_3\n"
+    cases["collection_helper.py"] = "VALUE = 1"
+    cases["conftest.py"] = """from pathlib import Path
+
+def shared_input():
+    import test_3
+    return test_3
+
+def pytest_collection_finish(session):
+    if session.config.option.collectonly:
+        import collection_helper
+        assert collection_helper.VALUE == 1
+        from importlib.util import cache_from_source
+        marker = Path(__file__).parents[2] / "collection-cache"
+        marker.write_text(str(Path(cache_from_source(collection_helper.__file__)).exists()))
+"""
     repo = _clean_release_repo(tmp_path, cases)
     out = tmp_path / "results"
     args = ["--repo-root", str(repo), "--output-dir", str(out)]
@@ -906,6 +920,7 @@ def test_release_rechecks_only_affected_partitions(tmp_path: Path) -> None:
     (repo / "tests/test_0.py").write_text("def test_0(): assert 1\n", encoding="utf-8")
     _git(repo, "commit", "-am", "single test fix")
     after = run()
+    assert (tmp_path / "collection-cache").read_text() == "False"
     assert len(before) == 4 and sum(row["resumed"] for row in after) == 3
     assert all(row["source"] == old for row in after if row["resumed"])
     assert all(row["resumed"] for row in run())
