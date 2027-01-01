@@ -9,7 +9,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from threading import get_ident
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
+from typing import TYPE_CHECKING, NamedTuple, TypeVar
 
 from ...file_lock import LockAcquireTimeoutError, cross_runtime_lock_witness, exclusive_mutation_file_lock
 from ...file_lock import exclusive_cross_runtime_file_lock, try_execution_file_lock, try_exclusive_file_lock, try_shared_file_lock
@@ -45,16 +45,27 @@ def runtime_artifact_publication(
                 yield None
             return
 
-        # Collect the publication proof before trying maintenance.
-        # Only a miss before dispatch can reacquire. A failed write may have landed.
-        with admit() as proof, try_execution_file_lock(maintenance, operation=commit) as held:
-            if held is not None:
-                yield proof
-                return
-        with exclusive_cross_runtime_file_lock(maintenance, operation=commit, deadline=deadline):
-            pass
-        with admit() as proof, exclusive_cross_runtime_file_lock(maintenance, operation=commit, timeout_seconds=0):
-            yield proof
+        with ExitStack() as admission:
+            proof = admission.enter_context(admit())
+            yield acquire_admitted_maintenance(
+                admission, maintenance, commit, proof, admit, deadline=deadline,
+            )
+
+
+def acquire_admitted_maintenance(
+    admission: ExitStack, maintenance: Path, operation: str,
+    proof: _Proof, admit: Callable[[], AbstractContextManager[_Proof]], *,
+    deadline: float | None = None,
+) -> _Proof:
+    """The stack holds only renewable admission locks. Never retry a dispatched body."""
+    if admission.enter_context(try_execution_file_lock(maintenance, operation=operation)) is not None:
+        return proof
+    admission.close()
+    with exclusive_cross_runtime_file_lock(maintenance, operation=operation, deadline=deadline):
+        pass
+    proof = admission.enter_context(admit())
+    admission.enter_context(exclusive_cross_runtime_file_lock(maintenance, operation=operation, timeout_seconds=0))
+    return proof
 
 
 def _target(registry: Path, goal_id: str) -> Path:
