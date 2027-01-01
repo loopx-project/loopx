@@ -21,7 +21,7 @@ theorem authorized (n : Nat) (h : admits n = true) :
 -- Same-effect refresh after ordinary work. No monitor, checkpoint, external
 -- delivery or new vision. Missing workspace evidence requires a supplement.
 inductive Decision where
-  | append | reject | supplement_workspace | replay | repair_receipt
+  | append | reject | supplement_workspace | supplement_checkpoint | replay | repair_receipt
   deriving DecidableEq
 
 def recovery (prior receipt payloadChanged needsWorkspace : Bool) : Decision :=
@@ -38,5 +38,18 @@ theorem lostReceipt (changed workspace : Bool) :
     recovery true false changed workspace = .repair_receipt ↔
       changed = false ∧ workspace = false := by
   cases changed <;> cases workspace <;> decide
+
+-- A new vision judgment on an existing ordinary writeback. Neither an
+-- absent checkpoint nor a repeated original mutation authorizes a supplement.
+def checkpoint (missing unsatisfied superseded mutation workspace : Bool) : Decision :=
+  if !missing || !unsatisfied then .reject
+  else if superseded || mutation || workspace then .reject
+  else .supplement_checkpoint
+
+theorem additiveOnly (m u s a w : Bool) :
+    checkpoint m u s a w = .supplement_checkpoint ↔
+      m = true ∧ u = true ∧ s = false ∧ a = false ∧ w = false := by
+  simp [checkpoint]
+  grind
 
 end RecoveryParity

@@ -51,16 +51,41 @@ for (let n = 0; n < 64; n++) {
   rows.push(`example : recovery ${prior} ${receipt} ${changed || mutation} ${workspace && !waived} = .${decision} := by decide`);
 }
 
+// Supply the same mutation on the original and the retry. A changed mutation
+// would be rejected earlier and would not exercise additive-only recovery.
+for (let n = 0; n < 64; n++) {
+  const [missing, unsatisfied, later, mutation, workspace, receipt] =
+    Array.from({length: 6}, (_, i) => Boolean(n & (1 << i)));
+  const original = decodeRefreshRetry({
+    vision: null, unchanged_reason: null, merge_patch: false, workspace_requested: false,
+    mutation: mutation ? {next_action: "Review the result."} : {},
+    delivery_outcome: "outcome_progress", delivery_batch_scale: "implementation",
+    delivery_boundary: null, progress_observation: null,
+  });
+  const record = {
+    delivery_outcome: original.delivery_outcome, delivery_batch_scale: original.delivery_batch_scale,
+    refresh_recovery: refreshRecovery(original, null, false, undefined, false),
+    vision_checkpoint: {
+      decision: missing ? "missing_required" : "unchanged_with_reason", satisfied: !unsatisfied,
+    },
+  };
+  const retry = {...original, unchanged_reason: "Scope unchanged.", workspace_requested: workspace};
+  const {decision} = refreshRecovery(retry, record, receipt, undefined, later);
+  assert(["reject", "supplement_checkpoint"].includes(decision));
+  rows.push(`example : checkpoint ${missing} ${unsatisfied} ${later} ${mutation} ${workspace} = .${decision} := by decide`);
+}
+
 function check(cases) {
   const output = execFileSync("lean", ["--stdin"], {
     input: model + cases.join("\n") + "\n", encoding: "utf8", timeout: 60000,
   });
   assert.doesNotMatch(output, /declaration uses 'sorry'/);
 }
-assert.equal(rows.length, 592);
+assert.equal(rows.length, 656);
 check(rows);
-for (const fault of ["eligible 2 = true", "admits 256 = true", "recovery true false false false = .append"]) {
+for (const fault of ["eligible 2 = true", "admits 256 = true", "recovery true false false false = .append",
+  "checkpoint true true false true false = .supplement_checkpoint"]) {
   assert.throws(() => check([`example : ${fault} := by decide`]),
     e => e.status === 1 && e.stdout.includes("is false"));
 }
-console.log(`Lean checked ${rows.length} observations and rejected three negative controls.`);
+console.log(`Lean checked ${rows.length} observations and rejected four negative controls.`);
