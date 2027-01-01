@@ -681,11 +681,12 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(
     )
     expected = _source()
     monkeypatch.delenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", raising=False)
-    selection_fp = runner.shard_selection_fingerprint(
+    inputs = runner._shard_selection_inputs(
         repo_root=tmp_path,
-        shards=12, split_algorithm="duration_based_chunks", seed=None, extra_pytest_args=[],
+        split_algorithm="duration_based_chunks", seed=None, extra_pytest_args=[],
         python_bin=Path(sys.executable), tool_path=os.environ["PATH"],
     )
+    selection_fp = "sha256:" + digest({**inputs, "shards": 12})
     receipt = {
         "source": expected, "current_source": expected, "selection_fingerprint": selection_fp,
         "exit_code": 0, "group": 1, "groups": 12, "operator_state_used": False,
@@ -1625,7 +1626,10 @@ def test_qualify_release_commit_clean_durations_and_resume_seed_merge(tmp_path: 
 def test_release_resume_preserves_partition_when_throttling_workers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from unittest.mock import patch
+
     from scripts import qualify_release_commit as runner
+    from scripts import qualify_release_verify_tree as verify_tree
 
     monkeypatch.setattr(runner, "default_pytest_parallelism", lambda: 4)
     repo = _clean_release_repo(tmp_path, {
@@ -1651,6 +1655,13 @@ def test_release_resume_preserves_partition_when_throttling_workers(
     first.write_text("{")
     assert run("--max-workers", "1") == [False, True]
     assert run() == [True, True]
+    # An explicit single group leaves the older second group in place.
+    # When the first selection is stale, compare both layouts against one
+    # observation and check the toolchain again after the workers finish.
+    assert run("--shards", "1", "--pytest-arg=-v") == [False]
+    with patch.object(verify_tree, "release_toolchain", wraps=verify_tree.release_toolchain) as scans:
+        assert run("--max-workers", "1") == [False, True]
+        assert scans.call_count == 2
     assert run("--shards", "1") == [False]
     assert run("--max-workers", "2", "--no-resume") == [False, False]
     _git(repo, "commit", "--allow-empty", "-m", "freeze again")
