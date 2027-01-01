@@ -312,18 +312,18 @@ function independentReviewEvidence(reviews: readonly ProviderOpinion[],
       formalReviewIds: number[];
       commentedReviewIds: Map<string, number>;
     }>();
-    let authorReview: ProviderOpinion | undefined;
+    const authorReviews = new Map<string, number>();
     // Keep the latest qualified comment for each attributable family.
     // Process oldest first so an opinion change retires the prior coverage.
     for (const row of submitted.sort((a, b) => a.time - b.time || a.id - b.id)) {
       if (row.login === author && reviewerFamily !== null) {
-        if (row.state === "DISMISSED") authorReview = undefined;
+        const family = row.source.review_model_family;
+        if (row.state === "DISMISSED") authorReviews.clear();
         else if (row.state === "COMMENTED" && row.conclusion.valid === true
-          && row.source.review_model_family === reviewerFamily
-          && row.source.review_model_declaration_source === "runtime_reported") {
-          // A shared author account can establish model coverage without
-          // establishing independent GitHub approval.
-          authorReview = coversHead(row) ? row : undefined;
+          && typeof family === "string" && row.source.review_model_declaration_source === "runtime_reported") {
+          // Shared author coverage never counts as independent approval.
+          if (coversHead(row)) authorReviews.set(family, row.id);
+          else authorReviews.delete(family);
         }
       }
       if (!logins.has(row.login)) continue;
@@ -354,17 +354,22 @@ function independentReviewEvidence(reviews: readonly ProviderOpinion[],
     );
     evidence.independent_coverage_review_ids = coverageIds;
     if (reviewerFamily !== null) {
-      const qualifiedIds = new Set(coverageIds);
-      evidence.model_family_approved = authorReview?.conclusion.verdict === "APPROVE" || submitted.some(row =>
-        qualifiedIds.has(row.id) && row.source.review_model_family === reviewerFamily
-        && row.conclusion.verdict === "APPROVE");
-      // Only the selected objection can suppress repeat work. An older
-      // matching review must not mask a newer objection from another actor.
+      const qualifiedIds = new Set([...coverageIds, ...authorReviews.values()]);
+      const familyReviews = submitted.filter(row =>
+        qualifiedIds.has(row.id) && row.source.review_model_family === reviewerFamily);
+      evidence.model_family_approved = familyReviews.some(row => row.conclusion.verdict === "APPROVE");
+      // A second model on the same account can confirm the objection without
+      // reopening the first model's review. Never transfer work across accounts.
       const opinionId = opinion.source.review_id;
       evidence.model_family_dissent = opinion.conclusion.valid === true
         && opinion.conclusion.verdict === "REQUEST_CHANGES"
-        && opinion.source.review_model_family === reviewerFamily
-        && typeof opinionId === "number" && (opinionId === authorReview?.id || qualifiedIds.has(opinionId));
+        && typeof opinionId === "number" && qualifiedIds.has(opinionId)
+        && familyReviews.some(row => row.id === opinionId || (
+          row.login === opinion.login && row.conclusion.valid === true && row.conclusion.verdict === "REQUEST_CHANGES"
+          && row.source.review_model_declaration_source === "runtime_reported"
+          && opinion.source.review_model_declaration_source === "runtime_reported"
+          && typeof opinion.source.review_model_family === "string"
+        ));
     }
   }
   if (author) {
