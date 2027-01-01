@@ -1,17 +1,22 @@
 import assert from "node:assert/strict";
-import {mkdtemp, rm, writeFile} from "node:fs/promises";
+import {mkdtemp, readFile, rm, writeFile} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {spawnSync} from "node:child_process";
 import test from "node:test";
+import type {AuthorityStore, AuthorityStoreHead} from "../../loopx/control_plane/coordination/authority_store.ts";
+import {closeSqliteAuthorityHandles} from "../../loopx/control_plane/coordination/sqlite_authority_pool.ts";
 import {FileAuthorityStore} from "../../loopx/control_plane/coordination/file_authority_store.ts";
 import {sqliteAuthorityRuntime} from "../../loopx/control_plane/coordination/sqlite_runtime.ts";
 import {SqliteAuthorityStore} from "../../loopx/control_plane/coordination/sqlite_authority_store.ts";
 import {canonicalAuthoritySha256} from "../../loopx/control_plane/coordination/authority_store_codec.ts";
 import {TODO_DOMAIN_ITEM_SCHEMA, TODO_DOMAIN_READ_RECORD_SCHEMA, TODO_DOMAIN_RECORD_CONTRACT} from "../../loopx/control_plane/coordination/coordination_state_contract.ts";
 import {executeTodoContinuation} from "../../loopx/control_plane/coordination/todo_continuation.ts";
-import {executeCoordinationTodoClaim, evaluateCoordinationTodoClaimDecision} from "../../loopx/control_plane/coordination/todo_claim.ts";
-import {computeContinuationTodoFacts} from "../../loopx/control_plane/coordination/continuation_note.ts";
+import {type CoordinationTodoClaimInput, executeCoordinationTodoClaim, evaluateCoordinationTodoClaimDecision} from "../../loopx/control_plane/coordination/todo_claim.ts";
+import {
+  CONTINUATION_NOTE_MARKER, classifyContinuationNoteAdmissibility, classifyOptionalBoundedText,
+  computeContinuationTodoFacts, parseContinuationNote, validateContinuationNote, validateRawContext,
+} from "../../loopx/control_plane/coordination/continuation_note.ts";
 import {prepareCoordinationProjectionCommit, indexCoordinationProjection} from "../../loopx/control_plane/coordination/coordination_projection.ts";
 import {engageLegacyCoordinationWriterFence, LEGACY_COORDINATION_WRITER_FENCE_ENGAGE_REQUEST_SCHEMA, LEGACY_COORDINATION_WRITER_FENCE_SCHEMA} from "../../loopx/control_plane/coordination/legacy_writer_fence.ts";
 import {selectLocalSqliteAuthority, openLocalAuthorityStore} from "../../loopx/control_plane/coordination/local_authority_provider.ts";
@@ -19,11 +24,19 @@ import {resolveTestPython} from "../../scripts/test-python.mjs";
 
 const PYTHON = resolveTestPython();
 
-async function fixture(t: test.TestContext, mode = "soft_claim") {
+async function fixture(t: test.TestContext, mode = "soft_claim", backend: "file" | "sqlite" = "file") {
   const root = await mkdtemp(join(tmpdir(), "loopx-continuation-"));
-  t.after(() => rm(root, {recursive: true, force: true}));
-  const directory = join(root, "authority", "file-v0");
-  const store = new FileAuthorityStore(directory, "goal-a");
+  const directory = join(root, "authority", backend + "-v0");
+  t.after(() => {
+    if (backend === "sqlite") closeSqliteAuthorityHandles(directory);
+    return rm(root, {recursive: true, force: true});
+  });
+  const reopen = (): AuthorityStore => {
+    if (backend === "file") return new FileAuthorityStore(directory, "goal-a");
+    closeSqliteAuthorityHandles(directory);
+    return new SqliteAuthorityStore(directory, "goal-a");
+  };
+  const store = reopen();
   const todos = [{schema_version: TODO_DOMAIN_ITEM_SCHEMA, todo_id: "todo_a", role: "agent",
     status: "open", done: false, text: "Validate the selected implementation", archive_state: "active", claimed_by: "agent-a"}];
   await store.commitAuthority({operation_id: "seed", expected_provider_revision: null, events: [], receipts: [],
@@ -36,10 +49,10 @@ async function fixture(t: test.TestContext, mode = "soft_claim") {
   const initial = await inspect();
   const prepare = {...base, action: "prepare", operation_id: "prepare-1", expected_provider_revision: initial.provider_revision,
     rationale: "The narrow path preserves the existing authority boundary", source_refs: ["artifact:decision.md"]};
-  return {root, directory, store, base, inspect, prepare};
+  return {root, directory, store, base, inspect, prepare, reopen};
 }
 
-async function change(store: FileAuthorityStore, patch: Record<string, unknown>) {
+async function change(store: AuthorityStore, patch: Record<string, unknown>) {
   const head = await store.loadAuthority();
   assert.equal(head.status, "loaded");
   if (head.status !== "loaded") throw new Error("missing fixture");
@@ -954,3 +967,176 @@ test("hard-lease inspect reads context without pretending an unfenced receiver c
   assert.equal(packet.note_state, "missing");
   assert.equal((packet.execution_authority as Record<string, unknown>).allowed, false);
 });
+
+const invalidAction = {work_summary: "Ready", files_touched: [{path: "a.ts", action: ["edited"]}]};
+
+function* admissibilityCases() {
+  const bits = [false, true];
+  const texts = {absent: undefined, valid: "Ready", invalid: null};
+  for (const markerMatch of bits)
+  for (const factsMatch of bits)
+  for (const sourceSessionValid of bits)
+  for (const keysClosed of bits)
+  for (const [summary, work_summary] of Object.entries(texts))
+  for (const [rationaleState, rationale] of Object.entries(texts))
+  for (const optionalFieldsValid of bits) {
+    const observation = {markerMatch, factsMatch, sourceSessionValid, keysClosed,
+      workSummary: classifyOptionalBoundedText(work_summary, 2000),
+      rationale: classifyOptionalBoundedText(rationale, 600), optionalFieldsValid};
+    assert.equal(observation.workSummary, summary);
+    assert.equal(observation.rationale, rationaleState);
+    const raw = JSON.stringify({
+      kind: markerMatch ? CONTINUATION_NOTE_MARKER : "other",
+      todo_facts: factsMatch ? "current" : "old", source_session: sourceSessionValid ? "session" : "",
+      extra: keysClosed ? undefined : true, work_summary, rationale,
+      files_touched: optionalFieldsValid ? undefined : invalidAction.files_touched,
+    });
+    yield {observation, verdict: classifyContinuationNoteAdmissibility(observation),
+      observed: validateContinuationNote(raw, "current")};
+  }
+}
+
+test("all 288 continuation-note observations enforce first rejection and match parsed notes", () => {
+  let count = 0;
+  for (const {observation: o, verdict, observed} of admissibilityCases()) {
+    const checks = [
+      [o.markerMatch, "invalid_marker"], [o.factsMatch, "stale_todo_facts"],
+      [o.sourceSessionValid, "invalid_source_session"], [o.keysClosed, "unknown_keys"],
+      [o.workSummary !== "invalid", "invalid_work_summary"], [o.rationale !== "invalid", "invalid_rationale"],
+      [o.workSummary === "valid" || o.rationale === "valid", "missing_summary_and_rationale"],
+      [o.optionalFieldsValid, "invalid_optional_fields"],
+    ];
+    const reason = checks.find(([passed]) => !passed)?.[1] ?? null;
+    assert.deepEqual(verdict, {valid: reason === null, reason}, JSON.stringify(o));
+    assert.equal(observed.valid, verdict.valid, JSON.stringify(o));
+    assert.equal(observed.noteFacts, verdict.valid ? canonicalAuthoritySha256(observed.note) : "");
+    count++;
+  }
+  assert.equal(count, 288);
+});
+
+test("raw context and final authority agree on present text and nested fields", () => {
+  const check = (context: Record<string, unknown>, valid: boolean) => {
+    if (valid) assert.doesNotThrow(() => validateRawContext(context));
+    else assert.throws(() => validateRawContext(context));
+    const note = {kind: CONTINUATION_NOTE_MARKER, source_session: "session", todo_facts: "current", ...context};
+    assert.deepEqual(validateContinuationNote(JSON.stringify(note), "current"),
+      {valid, note, noteFacts: valid ? canonicalAuthoritySha256(note) : ""});
+  };
+  for (const value of ["", "   ", 123, null, {}, []]) {
+    check({work_summary: value, rationale: "Ready"}, false);
+    check({work_summary: "Ready", rationale: value}, false);
+  }
+  check({work_summary: "x".repeat(2001), rationale: "Ready"}, false);
+  check({work_summary: "Ready", rationale: "x".repeat(601)}, false);
+  check({}, false);
+  check(invalidAction, false);
+  for (const key of ["approaches_tried", "files_touched", "key_decisions"]) {
+    check({work_summary: "Ready", [key]: [[]]}, false);
+  }
+  check({work_summary: "Ready"}, true);
+  check({rationale: "Ready"}, true);
+  check({work_summary: "x".repeat(2000), rationale: "x".repeat(600),
+    files_touched: [{path: "a.ts", action: "edited"}]}, true);
+});
+
+test("Lean agrees with every classifier verdict and observed continuation-note validation", async t => {
+  const model = await readFile(new URL("../models/continuation_note/ContinuationNote.lean", import.meta.url), "utf8");
+  const examples = [];
+  for (const {observation: o, verdict, observed} of admissibilityCases()) {
+    const input = `⟨${o.markerMatch}, ${o.factsMatch}, ${o.sourceSessionValid}, ${o.keysClosed}, .${o.workSummary}, .${o.rationale}, ${o.optionalFieldsValid}⟩`;
+    const reason = verdict.valid ? "none" : `some .${verdict.reason}`;
+    examples.push(`example : classify ${input} = ⟨${verdict.valid}, ${reason}⟩ := by rfl`,
+      `example : (classify ${input}).valid = ${observed.valid} := by rfl`);
+  }
+  const run = spawnSync(process.env.LEAN_BIN ?? "lean", ["-DwarningAsError=true", "--stdin"],
+    {input: [model, ...examples].join("\n"), encoding: "utf8", timeout: 30000});
+  if (run.error && "code" in run.error && run.error.code === "ENOENT") return t.skip("Lean is not installed");
+  assert.ifError(run.error);
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  assert.doesNotMatch(run.stdout, /depends on axioms/);
+});
+
+function currentTodo(head: AuthorityStoreHead) {
+  return indexCoordinationProjection(head.head, "goal-a").todos.get("todo_a")!;
+}
+
+function matchingClaim(before: AuthorityStoreHead, operation_id: string): CoordinationTodoClaimInput {
+  const todo = currentTodo(before);
+  const parsed = parseContinuationNote(todo.note);
+  assert.ok(parsed);
+  assert.equal(todo.claimed_by, "agent-a");
+  assert.equal(parsed.todo_facts, computeContinuationTodoFacts(todo));
+  return {
+    goal_id: "goal-a", todo_id: "todo_a", actor_agent_id: "agent-b", claimed_by: "agent-b",
+    expected_role: "agent", registered_agents: ["agent-a", "agent-b"], operation_id,
+    dry_run: false, now: new Date(), expected_provider_revision: before.provider_revision,
+    transfer_grant: {schema_version: "todo_transfer_grant_v0", source_agent_id: "agent-a",
+      target_agent_id: "agent-b", todo_id: "todo_a", expected_revision: before.provider_revision,
+      continuation_note_facts: canonicalAuthoritySha256(parsed)},
+  };
+}
+
+for (const backend of ["file", "sqlite"] as const) {
+  for (const [field, context] of Object.entries({
+    work_summary: {work_summary: "", rationale: "Ready"},
+    rationale: {work_summary: "Ready", rationale: null},
+    action: invalidAction,
+  })) {
+    test(`${backend}: matching grant rejects invalid ${field} and transfers once after repair`,
+      {skip: backend === "sqlite" && sqliteSkipReason()}, async t => {
+        const f = await fixture(t, "soft_claim", backend);
+        const seed = await f.store.loadAuthority();
+        assert.equal(seed.status, "loaded");
+        const note = JSON.stringify({kind: CONTINUATION_NOTE_MARKER, source_session: f.base.session_id,
+          todo_facts: computeContinuationTodoFacts(currentTodo(seed)), ...context});
+        assert.equal((await change(f.store, {note})).status, "applied");
+
+        const store = f.reopen();
+        const before = await store.loadAuthority();
+        assert.equal(before.status, "loaded");
+        assert.equal(currentTodo(before).note, note);
+        const badClaim = matchingClaim(before, "reject");
+        const rejected = await executeCoordinationTodoClaim(store, badClaim);
+        assert.equal(rejected.status, "failed");
+        assert.equal(rejected.reason_code, "claim_owner_mismatch");
+        assert.equal(rejected.failure_kind, "decision_rejection");
+
+        const unchanged = f.reopen();
+        assert.deepEqual(await unchanged.loadAuthority(), before);
+        assert.equal((await unchanged.readReceipt(badClaim.operation_id)).status, "missing");
+        const inspect = {...f.base, action: "inspect", agent_id: "agent-b", session_id: "target-session"};
+        assert.equal((await executeTodoContinuation(unchanged, inspect)).can_adopt, false);
+        const prepared = await executeTodoContinuation(unchanged, {...f.prepare,
+          expected_provider_revision: before.provider_revision});
+        assert.equal(prepared.ok, true, JSON.stringify(prepared));
+
+        const repaired = f.reopen();
+        const ready = await repaired.loadAuthority();
+        assert.equal(ready.status, "loaded");
+        assert.equal((await executeTodoContinuation(repaired, inspect)).can_adopt, true);
+        const claim = matchingClaim(ready, "transfer");
+        const applied = await executeCoordinationTodoClaim(repaired, claim);
+        assert.equal(applied.status, "applied");
+        assert.equal(applied.claimed_by, "agent-b");
+
+        const committed = f.reopen();
+        const after = await committed.loadAuthority();
+        assert.equal(after.status, "loaded");
+        assert.equal(currentTodo(after).claimed_by, "agent-b");
+        assert.equal(after.provider_revision, applied.provider_revision);
+        assert.equal(after.cursor, applied.cursor);
+        assert.notEqual(after.cursor, ready.cursor);
+        assert.deepEqual(await committed.readReceipt(claim.operation_id), {status: "found",
+          cursor: after.cursor, provider_revision: after.provider_revision, receipts: [applied.original_receipt]});
+        assert.deepEqual(await executeCoordinationTodoClaim(committed, claim),
+          {...applied, status: "replayed", changed: false});
+
+        const replayed = f.reopen();
+        assert.deepEqual(await replayed.loadAuthority(), after);
+        const scan = await replayed.scanCommitted(ready.cursor, 10);
+        assert.equal(scan.status, "page");
+        assert.deepEqual(scan.transactions.map(tx => tx.operation_id), [claim.operation_id]);
+      });
+  }
+}

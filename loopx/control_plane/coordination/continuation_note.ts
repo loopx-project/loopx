@@ -8,7 +8,7 @@
  * - Legacy: rationale + source_refs (backward compatible)
  * - Rich: work_summary + structured context (approaches_tried, next_steps, etc.)
  * A note is valid if it carries the marker, current todo_facts, a source_session,
- * and at least one of (work_summary, rationale).
+ * and at least one of (work_summary, rationale). Every supplied field must be valid.
  */
 import type { JsonObject } from "../effect_program.ts";
 import { canonicalAuthorityObject, canonicalAuthoritySha256 } from "./authority_store_codec.ts";
@@ -103,8 +103,50 @@ const APPROACH_KEYS = new Set(["approach", "outcome", "reason"]);
 const FILE_KEYS = new Set(["path", "action", "summary"]);
 const DECISION_KEYS = new Set(["decision", "rationale"]);
 
-function boundedString(value: unknown, _name: string, max: number): value is string {
+function boundedString(value: unknown, max: number): value is string {
   return typeof value === "string" && value.trim().length > 0 && value.length <= max;
+}
+
+export type ContinuationNoteOptionalTextState = "absent" | "valid" | "invalid";
+
+export type ContinuationNoteRejectionReason =
+  | "invalid_marker" | "stale_todo_facts" | "invalid_source_session" | "unknown_keys"
+  | "invalid_work_summary" | "invalid_rationale" | "missing_summary_and_rationale"
+  | "invalid_optional_fields";
+
+export interface ContinuationNoteAdmissibilityObservation {
+  readonly markerMatch: boolean;
+  readonly factsMatch: boolean;
+  readonly sourceSessionValid: boolean;
+  readonly keysClosed: boolean;
+  readonly workSummary: ContinuationNoteOptionalTextState;
+  readonly rationale: ContinuationNoteOptionalTextState;
+  readonly optionalFieldsValid: boolean;
+}
+
+export type ContinuationNoteAdmissibilityVerdict =
+  | {readonly valid: true; readonly reason: null}
+  | {readonly valid: false; readonly reason: ContinuationNoteRejectionReason};
+
+export function classifyOptionalBoundedText(value: unknown, max: number): ContinuationNoteOptionalTextState {
+  if (value === undefined) return "absent";
+  return boundedString(value, max) ? "valid" : "invalid";
+}
+
+export function classifyContinuationNoteAdmissibility(
+  observation: ContinuationNoteAdmissibilityObservation,
+): ContinuationNoteAdmissibilityVerdict {
+  if (!observation.markerMatch) return {valid: false, reason: "invalid_marker"};
+  if (!observation.factsMatch) return {valid: false, reason: "stale_todo_facts"};
+  if (!observation.sourceSessionValid) return {valid: false, reason: "invalid_source_session"};
+  if (!observation.keysClosed) return {valid: false, reason: "unknown_keys"};
+  if (observation.workSummary === "invalid") return {valid: false, reason: "invalid_work_summary"};
+  if (observation.rationale === "invalid") return {valid: false, reason: "invalid_rationale"};
+  if (observation.workSummary === "absent" && observation.rationale === "absent") {
+    return {valid: false, reason: "missing_summary_and_rationale"};
+  }
+  if (!observation.optionalFieldsValid) return {valid: false, reason: "invalid_optional_fields"};
+  return {valid: true, reason: null};
 }
 
 function hasOnlyKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>): boolean {
@@ -112,29 +154,29 @@ function hasOnlyKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>)
 }
 
 function isApproachTried(value: unknown): value is ContinuationNoteApproachTried {
-  if (typeof value !== "object" || value === null) return false;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const v = value as Record<string, unknown>;
   if (!hasOnlyKeys(v, APPROACH_KEYS)) return false;
-  return boundedString(v.approach, "approach", FIELD_MAX.approach) &&
+  return boundedString(v.approach, FIELD_MAX.approach) &&
     typeof v.outcome === "string" && ["success", "partial", "failed"].includes(v.outcome) &&
-    boundedString(v.reason, "reason", FIELD_MAX.reason);
+    boundedString(v.reason, FIELD_MAX.reason);
 }
 
 function isFileTouched(value: unknown): value is ContinuationNoteFileTouched {
-  if (typeof value !== "object" || value === null) return false;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const v = value as Record<string, unknown>;
   if (!hasOnlyKeys(v, FILE_KEYS)) return false;
-  return boundedString(v.path, "path", FIELD_MAX.path) &&
-    ["read", "edited", "created", "deleted"].includes(String(v.action)) &&
-    (v.summary === undefined || boundedString(v.summary, "summary", FIELD_MAX.file_summary));
+  return boundedString(v.path, FIELD_MAX.path) &&
+    typeof v.action === "string" && ["read", "edited", "created", "deleted"].includes(v.action) &&
+    (v.summary === undefined || boundedString(v.summary, FIELD_MAX.file_summary));
 }
 
 function isDecision(value: unknown): value is ContinuationNoteDecision {
-  if (typeof value !== "object" || value === null) return false;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const v = value as Record<string, unknown>;
   if (!hasOnlyKeys(v, DECISION_KEYS)) return false;
-  return boundedString(v.decision, "decision", FIELD_MAX.decision) &&
-    boundedString(v.rationale, "decision_rationale", FIELD_MAX.decision_rationale);
+  return boundedString(v.decision, FIELD_MAX.decision) &&
+    boundedString(v.rationale, FIELD_MAX.decision_rationale);
 }
 
 // Validate the raw --from-context input against the closed bounded schema.
@@ -147,57 +189,57 @@ export function validateRawContext(input: JsonObject): asserts input is JsonObje
     const extra = Object.keys(input).filter(k => !CONTEXT_ROOT_KEYS.has(k));
     throw new Error(`unknown context field: ${extra.join(", ")}`);
   }
-  if (input.work_summary !== undefined) {
-    if (typeof input.work_summary !== "string" || !input.work_summary.trim() ||
-        input.work_summary.length > FIELD_MAX.work_summary) {
-      throw new Error(`work_summary must be non-empty text of at most ${FIELD_MAX.work_summary} characters`);
-    }
+  if (classifyOptionalBoundedText(input.work_summary, FIELD_MAX.work_summary) === "invalid") {
+    throw new Error(`work_summary must be non-empty text of at most ${FIELD_MAX.work_summary} characters`);
   }
-  if (input.rationale !== undefined) {
-    if (typeof input.rationale !== "string" || !input.rationale.trim() ||
-        input.rationale.length > FIELD_MAX.rationale) {
-      throw new Error(`rationale must be non-empty text of at most ${FIELD_MAX.rationale} characters`);
-    }
+  if (classifyOptionalBoundedText(input.rationale, FIELD_MAX.rationale) === "invalid") {
+    throw new Error(`rationale must be non-empty text of at most ${FIELD_MAX.rationale} characters`);
   }
+  const error = optionalFieldsError(input);
+  if (error) throw new Error(error);
+  if (!input.work_summary && !input.rationale) {
+    throw new Error("provide at least one of: work_summary (rich context) or rationale (legacy)");
+  }
+}
+
+function optionalFieldsError(input: JsonObject): string | null {
   if (input.source_refs !== undefined) {
     if (!Array.isArray(input.source_refs) || input.source_refs.length > 20 ||
-        !input.source_refs.every(v => boundedString(v, "source_ref", FIELD_MAX.source_ref))) {
-      throw new Error(`source_refs must be an array of at most 20 non-empty strings of at most ${FIELD_MAX.source_ref} characters`);
+        !input.source_refs.every(v => boundedString(v, FIELD_MAX.source_ref))) {
+      return `source_refs must be an array of at most 20 non-empty strings of at most ${FIELD_MAX.source_ref} characters`;
     }
   }
   if (input.approaches_tried !== undefined) {
     if (!Array.isArray(input.approaches_tried) || input.approaches_tried.length > 20 ||
         !input.approaches_tried.every(isApproachTried)) {
-      throw new Error("approaches_tried must be an array of at most 20 objects with approach/outcome/reason");
+      return "approaches_tried must be an array of at most 20 objects with approach/outcome/reason";
     }
   }
   if (input.next_steps !== undefined) {
     if (!Array.isArray(input.next_steps) || input.next_steps.length > 20 ||
-        !input.next_steps.every(v => boundedString(v, "next_step", FIELD_MAX.next_step))) {
-      throw new Error(`next_steps must be an array of at most 20 non-empty strings of at most ${FIELD_MAX.next_step} characters`);
+        !input.next_steps.every(v => boundedString(v, FIELD_MAX.next_step))) {
+      return `next_steps must be an array of at most 20 non-empty strings of at most ${FIELD_MAX.next_step} characters`;
     }
   }
   if (input.files_touched !== undefined) {
     if (!Array.isArray(input.files_touched) || input.files_touched.length > 50 ||
         !input.files_touched.every(isFileTouched)) {
-      throw new Error("files_touched must be an array of at most 50 objects with path/action[/summary]");
+      return "files_touched must be an array of at most 50 objects with path/action[/summary]";
     }
   }
   if (input.key_decisions !== undefined) {
     if (!Array.isArray(input.key_decisions) || input.key_decisions.length > 20 ||
         !input.key_decisions.every(isDecision)) {
-      throw new Error("key_decisions must be an array of at most 20 objects with decision/rationale");
+      return "key_decisions must be an array of at most 20 objects with decision/rationale";
     }
   }
   if (input.open_questions !== undefined) {
     if (!Array.isArray(input.open_questions) || input.open_questions.length > 20 ||
-        !input.open_questions.every(v => boundedString(v, "open_question", FIELD_MAX.open_question))) {
-      throw new Error(`open_questions must be an array of at most 20 non-empty strings of at most ${FIELD_MAX.open_question} characters`);
+        !input.open_questions.every(v => boundedString(v, FIELD_MAX.open_question))) {
+      return `open_questions must be an array of at most 20 non-empty strings of at most ${FIELD_MAX.open_question} characters`;
     }
   }
-  if (!input.work_summary && !input.rationale) {
-    throw new Error("provide at least one of: work_summary (rich context) or rationale (legacy)");
-  }
+  return null;
 }
 
 /** Decode only. Freshness and admissibility require validateContinuationNote. */
@@ -218,63 +260,17 @@ export function validateContinuationNote(
   if (parsed === null) {
     return { valid: false, note: null, noteFacts: "" };
   }
-  // Core invariant: marker, current todo_facts, source session (non-empty, bounded).
-  if (parsed.kind !== CONTINUATION_NOTE_MARKER || parsed.todo_facts !== currentTodoFacts ||
-      !boundedString(parsed.source_session, "source_session", FIELD_MAX.source_session)) {
-    return { valid: false, note: parsed, noteFacts: "" };
-  }
-  // Must have at least one of: work_summary (rich) or rationale (legacy).
-  const hasSummary = boundedString(parsed.work_summary, "work_summary", FIELD_MAX.work_summary);
-  const hasRationale = boundedString(parsed.rationale, "rationale", FIELD_MAX.rationale);
-  if (!hasSummary && !hasRationale) {
-    return { valid: false, note: parsed, noteFacts: "" };
-  }
-  // Reject unknown root keys — the schema is closed.
-  if (!hasOnlyKeys(parsed as Record<string, unknown>, NOTE_ROOT_KEYS)) {
-    return { valid: false, note: parsed, noteFacts: "" };
-  }
-  // Validate rich fields when present.
-  if (parsed.approaches_tried !== undefined) {
-    if (!Array.isArray(parsed.approaches_tried) || parsed.approaches_tried.length > 20 ||
-        !parsed.approaches_tried.every(isApproachTried)) {
-      return { valid: false, note: parsed, noteFacts: "" };
-    }
-  }
-  if (parsed.next_steps !== undefined) {
-    if (!Array.isArray(parsed.next_steps) || parsed.next_steps.length > 20 ||
-        !parsed.next_steps.every(v => boundedString(v, "next_step", FIELD_MAX.next_step))) {
-      return { valid: false, note: parsed, noteFacts: "" };
-    }
-  }
-  if (parsed.files_touched !== undefined) {
-    if (!Array.isArray(parsed.files_touched) || parsed.files_touched.length > 50 ||
-        !parsed.files_touched.every(isFileTouched)) {
-      return { valid: false, note: parsed, noteFacts: "" };
-    }
-  }
-  if (parsed.key_decisions !== undefined) {
-    if (!Array.isArray(parsed.key_decisions) || parsed.key_decisions.length > 20 ||
-        !parsed.key_decisions.every(isDecision)) {
-      return { valid: false, note: parsed, noteFacts: "" };
-    }
-  }
-  if (parsed.open_questions !== undefined) {
-    if (!Array.isArray(parsed.open_questions) || parsed.open_questions.length > 20 ||
-        !parsed.open_questions.every(v => boundedString(v, "open_question", FIELD_MAX.open_question))) {
-      return { valid: false, note: parsed, noteFacts: "" };
-    }
-  }
-  if (parsed.source_refs !== undefined) {
-    if (!Array.isArray(parsed.source_refs) || parsed.source_refs.length > 20 ||
-        !parsed.source_refs.every(v => boundedString(v, "source_ref", FIELD_MAX.source_ref))) {
-      return { valid: false, note: parsed, noteFacts: "" };
-    }
-  }
-  return {
-    valid: true,
-    note: parsed,
-    noteFacts: canonicalAuthoritySha256(parsed),
-  };
+  const verdict = classifyContinuationNoteAdmissibility({
+    markerMatch: parsed.kind === CONTINUATION_NOTE_MARKER,
+    factsMatch: parsed.todo_facts === currentTodoFacts,
+    sourceSessionValid: boundedString(parsed.source_session, FIELD_MAX.source_session),
+    keysClosed: hasOnlyKeys(parsed, NOTE_ROOT_KEYS),
+    workSummary: classifyOptionalBoundedText(parsed.work_summary, FIELD_MAX.work_summary),
+    rationale: classifyOptionalBoundedText(parsed.rationale, FIELD_MAX.rationale),
+    optionalFieldsValid: optionalFieldsError(parsed) === null,
+  });
+  if (!verdict.valid) return { valid: false, note: parsed, noteFacts: "" };
+  return { valid: true, note: parsed, noteFacts: canonicalAuthoritySha256(parsed) };
 }
 
 // Build the canonical continuation note object from a context input.
