@@ -215,6 +215,23 @@ export function mergeHistoryPage(previous: StoredEvent[], page: HistoryPage): St
   }]);
 }
 
+/**
+ * A running command's output grows with every update, so the daemon sends only what changed since
+ * the last one on this connection (its src/output-patch.ts). Everything past here sees it whole.
+ */
+function wholeOutput(ev: StoredEvent, outputs: Map<string, string>): StoredEvent {
+  if (ev.type !== 'tool.update' && ev.type !== 'tool.end') return ev;
+  const key = `${ev.turnId}:${String(ev.data.id)}`;
+  const { outputPatch: patch, ...data } = ev.data;
+  if (patch) {
+    const last = outputs.get(key) ?? '';
+    data.output = last.slice(0, patch.head) + patch.middle + last.slice(patch.tail) + patch.end;
+  }
+  if (ev.type === 'tool.end') outputs.delete(key);
+  else if (typeof data.output === 'string') outputs.set(key, data.output);
+  return patch ? { ...ev, data } : ev;
+}
+
 /** All conversation surfaces share snapshot/stream ordering and batched delivery. */
 export async function watchHistory(api: Api, id: string, signal: AbortSignal, callbacks: {
   page: (page: HistoryPage) => void;
@@ -256,9 +273,10 @@ export async function watchHistory(api: Api, id: string, signal: AbortSignal, ca
         }
         if (callbacks.maximumSeq !== undefined) return;
         callbacks.connection?.(true);
-        await api.stream(`/api/threads/${id}/stream?view=history&after=${after}`, (ev: StoredEvent) => {
+        const outputs = new Map<string, string>();
+        await api.stream(`/api/threads/${id}/stream?view=history&output=patch&after=${after}`, (ev: StoredEvent) => {
           after = Math.max(after, ev.seq);
-          buffer.push(ev);
+          buffer.push(wholeOutput(ev, outputs));
           timer ??= setTimeout(flush, 40);
         }, signal);
       } catch (error) {
