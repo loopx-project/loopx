@@ -1754,11 +1754,12 @@ class ChatSessionLifecycleMixin:
                 history_restore.check()
             rotated_changes: dict[str, Any] = {}
             rotation_cutover: AbstractContextManager[Any] = nullcontext(None)
-            if oar_bloat_rotated and manager_runtime is None:
+            if (oar_bloat_rotated or recovered_empty_oar_resume) and manager_runtime is None:
                 confirmed = adapter.confirmed_native_id if isinstance(adapter, OarChatAdapter) else None
                 if not confirmed or not _fresh_oar_thread(session, confirmed):
                     raise CodexChatAgentError("Expected a fresh provider thread.", error_code="resume_failed", gate=None)
-                rotated_changes = rotated_thread_history_changes(session, confirmed)
+                if oar_bloat_rotated:
+                    rotated_changes = rotated_thread_history_changes(session, confirmed)
                 if session.get("managed_agent_id"):
                     from ..managed_runtime import prepare_core_executor_cutover
 
@@ -1768,7 +1769,7 @@ class ChatSessionLifecycleMixin:
                         receiver={**session, "upstream_thread_id": confirmed},
                         from_executor=str(session.get("agent_id") or selected_agent),
                         to_executor=str(selected_agent),
-                        auto_rotation=True,
+                        auto_rotation=True, recover_empty=recovered_empty_oar_resume,
                     )
             with commit():
                 if quota_route:

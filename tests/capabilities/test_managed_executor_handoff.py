@@ -9,7 +9,7 @@ from loopx.capabilities.native_chat.managed_worktree import observed_worktree
 from loopx.capabilities.native_chat.model_settings_api import handle_managed_handoff
 from loopx.chat.agent import CodexChatAgentError
 from loopx.chat.oar_chat_adapter import OarChatAdapter
-from tests.capabilities.test_managed_delivery_worktree import _peer_checkout
+from tests.capabilities.test_managed_delivery_worktree import _peer_checkout, _progress_candidate
 from tests.capabilities.test_managed_turn_operator_inbox import _deliver, _worker_inbox
 from tests.control_plane.test_managed_turn_oar_agy import _FakeOarClient, _install_fake_cli
 from tests.test_native_steward_private import finish, steward as steward
@@ -122,6 +122,10 @@ def test_idle_peer_handoff_does_not_prepare_delivery(steward, tmp_path, monkeypa
     result = finish(runtime, accepted)
     assert result["status"] == "completed" and result["response"]["native_loopx"]["effects"]["host_invoked"]
     resumed = store.load_session(sid)
+    from loopx.control_plane.turn_driver.session_recovery import _handoff_ledger_path
+    ledger = json.loads(_handoff_ledger_path(runtime.coordination_runtime_root,
+                        goal_id=saved["goal_id"], agent_id=agent).read_text())
+    assert ledger["active_executor"]["native_session_id"] == resumed["upstream_thread_id"]
     assert attempts == [saved["upstream_thread_id"], None]
     assert resumed["managed_agent_id"] == agent and resumed["upstream_context_history"] == saved["upstream_context_history"]
     assert resumed["upstream_thread_id"] != saved["upstream_thread_id"]
@@ -803,8 +807,9 @@ def test_same_harness_in_place_handoff_preserves_identity_and_triggers_core_cuto
         replacement_session(store, saved, {**same_binding, "upstream_thread_id": before["upstream_thread_id"]})
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_oar_bloat_auto_rotation_uses_core_cutover_without_unbound_replan_stall(
-    steward, tmp_path, monkeypatch
+    steward, tmp_path, monkeypatch, provider
 ):
     """Bloated managed agy-cli auto-rotation writes Core pending_cutover (replan_required=False) and injects 3-pillar orientation."""
     from loopx.capabilities.native_chat.managed_handoff import previous_context
@@ -815,7 +820,7 @@ def test_oar_bloat_auto_rotation_uses_core_cutover_without_unbound_replan_stall(
     )
 
     store, runtime, *_ = steward
-    sid, client, post, _service, todo = _source(steward, tmp_path, monkeypatch, "sqlite")
+    sid, client, post, service, todo = _source(steward, tmp_path, monkeypatch, provider)
     store.append_message(sid, role="agent", text="Prior bloated thread answer.")
     assert post()[0] == 200
     before = store.load_session(sid)
@@ -885,12 +890,20 @@ def test_oar_bloat_auto_rotation_uses_core_cutover_without_unbound_replan_stall(
     assert "Delivered Phase 5C slice" in prompt
     assert str(store._session_dir(sid) / "messages.jsonl") in prompt
 
-    # First committed turn on the rotated thread automatically clears pending_cutover.
-    observe_turn_executor_activity(
-        runtime.coordination_runtime_root, goal_id=goal_id, agent_id=agent,
-        host="oar", runtime_id="antigravity", native_session_id=after["upstream_thread_id"],
-        work_attempted=True, turn_committed=True,
-    )
+    # A replacement may itself exceed the size limit before its first commit.
+    next_log = brain_root / after["upstream_thread_id"] / transcript.relative_to(transcript.parents[2])
+    next_log.parent.mkdir(parents=True)
+    next_log.write_text("x" * 2048)
+    runtime.adapters.pop(sid).close_session()
+    resumed = runtime._ensure_adapter(after, work_dir=worktree, objective="Continue work")
+    assert resumed.upstream_thread_id == after["upstream_thread_id"]
+    client.responses[:] = [json.dumps({"todo_id": todo}), json.dumps(dict(_progress_candidate(), result_kind="validated_completion"))]
+    accepted, created = service.submit(sid, agent_id=agent, operation_id="resume-rotated")
+    assert created
+    result = finish(runtime, accepted)["response"]["native_loopx"]
+    assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1, result.get("reason")
+    replay, created = service.submit(sid, agent_id=agent, operation_id="resume-rotated")
+    assert not created and replay["turn_id"] == accepted["turn_id"] and len(client.prompts) == 2
     assert render_executor_handoff_orientation(
         runtime.coordination_runtime_root, goal_id=goal_id, agent_id=agent,
     ) == ""

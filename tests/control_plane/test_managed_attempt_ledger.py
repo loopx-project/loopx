@@ -1186,7 +1186,8 @@ def test_agy_oar_bloat_thread_rotation(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setenv("LOOPX_AGY_BRAIN_ROOT", str(brain_root))
     monkeypatch.setenv("LOOPX_AGY_MAX_TRANSCRIPT_BYTES", "1000")
 
-    session = {"session_id": "s1", "managed_agent_id": "review-a", "agent_id": "agy-cli"}
+    monkeypatch.setattr("loopx.capabilities.native_chat.managed_progress.native_goal_source", lambda *_: (tmp_path, tmp_path))
+    session = {"session_id": "s1", "managed_agent_id": "review-a", "agent_id": "agy-cli", "goal_id": "g"}
     healthy = Mock()
     healthy.store.messages.return_value = []
 

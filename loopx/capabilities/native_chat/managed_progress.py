@@ -234,7 +234,7 @@ def managed_thread_rotation(
 ) -> bool:
     """Use the same evidence during scheduling and immediately before opening a replacement."""
     from ...chat.store import TERMINAL_TURN_STATES
-    from ...control_plane.turn_driver.session_recovery import settled_executor_thread
+    from ...control_plane.turn_driver.session_recovery import executor_rotation_allowed
     from ...hosts.agy.host_runtime import agy_transcript, terminal_stream_error
 
     if not (session.get("managed_agent_id") and selected_agent == "agy-cli" and native_resume):
@@ -243,8 +243,18 @@ def managed_thread_rotation(
     if not info:
         return False
     path, size, limit = info
+
+    def allowed(*, require_settled: bool = False) -> bool:
+        try:
+            goal = session["goal_id"]
+            _, root = native_goal_source(controller, goal)
+            return executor_rotation_allowed(root, goal_id=goal, agent_id=session["managed_agent_id"],
+                                             thread_id=native_resume, require_settled=require_settled)
+        except (KeyError, TypeError, OSError, RuntimeError, ValueError):
+            return False
+
     if size >= limit and stalled_turn is None:
-        return True
+        return allowed()
     timeout, errors = terminal_stream_error(path)
     short = size < max(1, limit // 3)
     if stalled_turn is not None and not errors:
@@ -273,9 +283,7 @@ def managed_thread_rotation(
                     or stops[0]["response"]["native_loopx"]["resume_turn_key"]
                     == stops[1]["response"]["native_loopx"]["resume_turn_key"]):
                 return False
-            goal = session["goal_id"]
-            _, root = native_goal_source(controller, goal)
-            return settled_executor_thread(root, goal_id=goal, agent_id=session["managed_agent_id"], thread_id=native_resume)
+            return allowed(require_settled=True)
         # Older timeout failures may be error rows, not completed replies.
         seen: set[str] = set()
         required = 2 if short else 1
@@ -297,7 +305,7 @@ def managed_thread_rotation(
                 return False
             required -= 1
             if not required:
-                return True
+                return allowed()
     except (KeyError, TypeError, OSError, RuntimeError, ValueError):
         pass
     return False

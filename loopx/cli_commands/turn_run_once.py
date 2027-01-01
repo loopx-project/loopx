@@ -111,6 +111,7 @@ def execute_turn_run_once(
     operator_inbox_urgency_projector: Callable[..., dict[str, Any]],
     turn_start_hook_dispatch: Mapping[str, Any] | None = None,
     native_host_runner: Callable[..., dict[str, Any]] | None = None,
+    native_thread_id: str | None = None,
     native_session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
     native_host_usage_readback: Callable[[], Mapping[str, Any] | None] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
@@ -943,7 +944,7 @@ def execute_turn_run_once(
             host_input_renderer=resolve_host_input_renderer(args.host, options=vars(args)),
         )
         return finalize_turn_run_once_result(
-            result,
+            result, native_thread_id=native_thread_id,
             args=args,
             payload=payload,
             transaction=transaction,

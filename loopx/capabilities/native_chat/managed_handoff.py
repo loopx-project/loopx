@@ -353,7 +353,7 @@ def _handoff_root(controller: Any, goal_id: str) -> Path:
 
 def prepare_core_executor_cutover(
     controller: Any, *, source: Mapping[str, Any], receiver: Mapping[str, Any],
-    from_executor: str, to_executor: str, auto_rotation: bool = False,
+    from_executor: str, to_executor: str, auto_rotation: bool = False, recover_empty: bool = False,
 ) -> AbstractContextManager[Any]:
     from ...control_plane.turn_driver.session_recovery import prepare_executor_cutover
     from .steward_managed_mode import managed_session_host_for_session
@@ -367,7 +367,8 @@ def prepare_core_executor_cutover(
         host=managed_session_host_for_session(receiver), native_session_id=str(receiver.get("upstream_thread_id") or "") or None,
         prior_transcript_path=transcript if transcript.is_file() and not transcript.is_symlink() else None,
         has_prior_work=_session_has_prior_native_work(controller.store, source),
-        auto_rotation=auto_rotation,
+        auto_rotation=auto_rotation, recover_empty=recover_empty,
+        rotation_source=source.get("upstream_thread_id") if auto_rotation else None,
     )
 
 

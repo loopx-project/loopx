@@ -1248,7 +1248,7 @@ def execute_steward_turn(
                 runtime_root_arg=str(runtime_root),
                 output_format=lambda *_a, **_kw: "json",
                 print_payload=lambda value, *_a: captured.update(as_mapping(value)),
-                native_host_runner=run,
+                native_host_runner=run, native_thread_id=original_thread,
                 native_session_binding_resolver=session_binding,
                 native_host_usage_readback=usage_readback,
                 native_operator_inbox_urgency_projector=managed_inbox_urgency_projector,
