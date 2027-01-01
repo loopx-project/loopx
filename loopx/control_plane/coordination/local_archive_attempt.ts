@@ -7,14 +7,13 @@ import { uncheckedAuthoritySource, type AuthoritySourceCheck } from "./authority
 import type { AuthorityStore } from "./authority_store.ts";
 import {
   canonicalAuthorityObject,
-  canonicalAuthoritySha256,
   hasExactAuthorityKeys,
   requireAuthorityStoreId,
 } from "./authority_store_codec.ts";
 import { shadowManagementDirectory } from "./shadow_management.ts";
 import {
   COORDINATION_TODO_ARCHIVE_RESULT_SCHEMA,
-  COORDINATION_TODO_ARCHIVE_RECEIPT_SCHEMA,
+  archiveReceipt,
   executeCoordinationTodoArchiveCompleted,
   type CoordinationTodoArchiveInput,
 } from "./todo_archive.ts";
@@ -166,19 +165,12 @@ export async function acknowledgeLocalArchiveAttempt(
   if (attempt.store_identity !== identity.store_identity) {
     throw new Error("archive acknowledgement belongs to a different authority store");
   }
-  const receipt = await store.readReceipt(operationId);
-  const original = receipt.status === "found" ? receipt.receipts[0] : undefined;
-  if (receipt.status !== "found" || receipt.receipts.length !== 1 ||
-      original?.schema_version !== COORDINATION_TODO_ARCHIVE_RECEIPT_SCHEMA ||
-      original.operation_id !== operationId || original.goal_id !== goalId ||
-      original.request_sha256 !== canonicalAuthoritySha256({
-        goal_id: goalId, role, max_active_done: attempt.max_active_done,
-        ...(attempt.todo_id === undefined ? {} : { todo_id: attempt.todo_id }),
-        dry_run: false,
-        ...(attempt.expected_provider_revision === null ? {} : {
-          expected_provider_revision: attempt.expected_provider_revision,
-        }),
-      })) return {
+  const replay = await archiveReceipt({
+    goal_id: goalId, role, operation_id: operationId, max_active_done: attempt.max_active_done,
+    todo_id: attempt.todo_id, expected_provider_revision: attempt.expected_provider_revision ?? undefined,
+    dry_run: false,
+  }).read(store);
+  if (replay?.status !== "replayed") return {
     ...result, status: "failed", changed: false,
     reason_code: "archive_ack_receipt_unavailable",
     reason: "archive projection acknowledgement requires its committed receipt",
