@@ -93,6 +93,7 @@ def _canonical_distribution_name(name: str) -> str:
 
 
 _DISTRIBUTION_NAME = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
+_NODE_RUNTIME = "loopx-node-runtime"
 
 
 def _read_split_metadata(artifact: Path, identity: ReleaseIdentity) -> Message:
@@ -162,6 +163,8 @@ def _split_dependency_names(metadata: Message, artifact: Path, identity: Release
                 f"split metapackage dependencies must be exact pins to {identity.version}: {artifact.name}"
             )
         name = _canonical_distribution_name(match[1])
+        if name == _NODE_RUNTIME:
+            raise ReleaseArtifactError(f"split metapackage must omit {_NODE_RUNTIME}: {artifact.name}")
         if not name.startswith("loopx-") or name in names:
             raise ReleaseArtifactError(f"split metapackage requires distinct LoopX packages: {artifact.name}")
         names.add(name)
@@ -191,7 +194,17 @@ def _split_artifact_release_pins(
         # Preserve selection across builds; inventory inclusion does not make it a Meta dependency.
         if name not in release_names and not name.startswith("loopx-"):
             continue
-        if pin := exact_version.fullmatch(specifier[match.end():].strip()):
+        pin = exact_version.fullmatch(specifier[match.end():].strip())
+        # Only the producer's explicit extra may select Node, even before
+        # discovery has added the optional companion to the release inventory.
+        if name == _NODE_RUNTIME and (
+            identity.name != "loopx-core" or pin is None
+            or not re.fullmatch(r"""extra\s*==\s*(?:"runtime"|'runtime')""", marker.strip())
+        ):
+            raise ReleaseArtifactError(
+                f"only loopx-core[runtime] may pin {_NODE_RUNTIME}=={identity.version}: {artifact.name}"
+            )
+        if pin:
             extras = sorted({
                 _canonical_distribution_name(extra.strip())
                 for extra in (pin["extras"] or "").split(",") if extra.strip()
@@ -400,7 +413,7 @@ def verify_split_install(
     required = _split_dependency_names(_read_split_metadata(meta_wheel, identity), meta_wheel, identity) | {"loopx"}
     requested_root = "loopx-core" if core_runtime else "loopx"
     if core_runtime:
-        required = {"loopx-core", "loopx-node-runtime"}
+        required = {"loopx-core", _NODE_RUNTIME}
     verified_wheels: dict[str, set[str]] = {}
     for line in manifest.splitlines():
         digest, filename = line.split("  ", 1)
@@ -443,6 +456,8 @@ def verify_split_install(
             )
         if core_runtime and installed - required:
             raise ReleaseArtifactError("Core runtime installation contains unrelated LoopX distributions")
+        if not core_runtime and _NODE_RUNTIME in installed:
+            raise ReleaseArtifactError(f"default Meta installation must omit {_NODE_RUNTIME}")
         missing = sorted(required - installed)
         if missing:
             raise ReleaseArtifactError("offline install omitted required distributions: " + ", ".join(missing))
