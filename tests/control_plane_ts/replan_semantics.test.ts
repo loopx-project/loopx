@@ -1590,6 +1590,17 @@ test("a cadence choice belongs to one admitted work context, never to a stall or
       stride_decision: reassess}}).accepted, true);
   }
   assert.equal(run().accepted, true);
+  const authoring = contract(true).vision_authoring as JsonObject;
+  const state = (authoring.minimal_example as JsonObject).state;
+  assert.equal(state, "vision_patch_proposed");
+  for (const outcome of ["continue", "no_change"]) {
+    const agent_vision: JsonObject = {...continuing, state, path_delta: {...vision.path_delta, outcome}};
+    assert.equal(run({agent_vision}).accepted, true);
+    assert.throws(() => run({agent_vision, runnable_bound_todo_id: "todo_other"}), /periodic_review/);
+  }
+  for (const state of [undefined, "vision_closed", "retired", "superseded", "custom_pending"]) {
+    assert.throws(() => run({agent_vision: {...continuing, state}}), /periodic_review/);
+  }
   const current = {...point.replan_context, context_id: "replan-context-" + "2".repeat(24)};
   const changed = {obligation: {...point, replan_context: current},
     observation_delta: {delta_kinds: ["new_surface"]}};
