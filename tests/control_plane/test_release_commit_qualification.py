@@ -664,6 +664,23 @@ def test_qualify_release_commit_parallelism_and_preflight_selection(
     ]
 
 
+@pytest.mark.parametrize("changed", [
+    "scripts/qualify_release_verify_tree.py",
+    "loopx/control_plane/verify_tree/release.ts",
+    "scripts/qualify_release_commit.py",
+    "loopx/control_plane/testing/release_commit_qualification.py",
+    "loopx/control_plane/testing/release_metadata.py",
+    "tests/control_plane/release_verify_tree_fixture.py",
+])
+def test_preflight_selects_release_verify_tree(changed: str) -> None:
+    from scripts.qualify_release_commit import select_preflight_tests
+
+    suite = "tests/control_plane/test_release_verify_tree.py"
+    assert (REPO_ROOT / changed).is_file()
+    assert suite in select_preflight_tests([changed], repo_root=REPO_ROOT)
+    assert select_preflight_tests([changed, suite], repo_root=REPO_ROOT).count(suite) == 1
+
+
 def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

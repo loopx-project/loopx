@@ -205,16 +205,26 @@ def select_preflight_tests(
             add("tests/test_chat_startup_isolation.py")
         if rel == "loopx/registry.py":
             add("tests/test_registry_git_probe.py")
-        if rel in {
+        shared_qualification = rel in {
             "scripts/qualify_release_commit.py",
+            "loopx/control_plane/testing/release_commit_qualification.py",
+        }
+        if shared_qualification or rel in {
             "scripts/ci/release_pytest.py",
             "scripts/qualify-doubao-model-behavior-live.py",
-            "loopx/control_plane/testing/release_commit_qualification.py",
             "loopx/control_plane/testing/release_evaluation_gate.py",
         } or rel.startswith("docs/product/releases/evaluations/"):
             add("tests/control_plane/test_release_commit_qualification.py")
             add("tests/control_plane/test_release_evaluation_gate.py")
             add("tests/control_plane/test_actual_default_model_behavior_live.py")
+        # The public pack tests exercise the launcher and the TypeScript reducer.
+        if shared_qualification or rel in {
+            "scripts/qualify_release_verify_tree.py",
+            "loopx/control_plane/verify_tree/release.ts",
+            "loopx/control_plane/testing/release_metadata.py",
+            "tests/control_plane/release_verify_tree_fixture.py",
+        }:
+            add("tests/control_plane/test_release_verify_tree.py")
         if rel == "pyproject.toml":
             add("tests/test_python_ci_workflow.py")
         if rel.startswith("packages/dsh-loopx-plugin/") or rel in {
