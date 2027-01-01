@@ -15,7 +15,7 @@ from ...control_plane.todos.quota_selection import StaleCanonicalQuotaSourceErro
 from ...control_plane.turn_driver.journal_store import find_loopx_turn_key_by_instance, load_turn_journal, turn_journal_path
 from ...control_plane.turn_driver.recovery import inspect_loopx_turn_journal
 from ...file_lock import try_execution_file_lock
-from .steward_commands import native_command, native_goal_source
+from .project_context import native_goal_source
 from .steward_turn_common import append_native_result, committed_steward_result_matches_request
 
 if TYPE_CHECKING:
@@ -402,7 +402,7 @@ def _committed_progress(
     )
     # A pending Vision checkpoint still belongs to Quota. It needs no live
     # executor after a committed receipt and both original effects are proven.
-    accounted = _accounted if held is not None else _settled
+    accounted = _accounted if held is not None and failure is not None else _settled
     if accounted(evidence, identity) or (failure is not None and _committed_no_spend_accounted(evidence, identity, journal)):
         return ProgressReadback(result, _original_summary(journal, journal["turn_key"]))
     return None
@@ -410,6 +410,7 @@ def _committed_progress(
 
 def _lost_reply(
     controller: ChatRuntimeController, store: ChatSessionStore, turn: Mapping[str, Any],
+    *, held: Mapping[str, object] | None = None,
 ) -> ProgressReadback | None:
     """The Chat worker exited without returning a native receipt. Never infer a retry."""
     from .managed_retry import _interruption_trace, advancement_operation, choice_operation, owns_attempt
@@ -442,7 +443,7 @@ def _lost_reply(
     results = [e["payload"] for e in events if e["kind"] == "native_loopx.result"]
     if len(results) > 1 or (results and (not isinstance(results[0], Mapping) or results[0].get("ok") is not True)):
         return None
-    recovered = _committed_progress(controller, turn, None, saved=results[0] if results else None)
+    recovered = _committed_progress(controller, turn, None, held=held, saved=results[0] if results else None)
     if not results or not recovered:
         return recovered
     fields = ("schema_version", "status", "result_kind", "resume_turn_key", "receipt")
@@ -451,29 +452,47 @@ def _lost_reply(
 
 def release_settled_holds(service: Any, actor: dict[str, Any], todos: set[str]) -> bool:
     """Reconcile by exact operation, even after a restart or unrelated later replies."""
+    from ...control_plane.goals.goal_ref_validation import exact_goal_ref
+    from ...control_plane.quota.settlement import read_quota_spend_precheck
     from ...control_plane.turn_driver.lane_fence import agent_lane_lock
+    from ...control_plane.work_items.task_lease import inspect_task_lease
     from ...managed_runtime.task_lease import release_execution_lease
 
     changed = False
     for todo in todos:
         try:
-            lease = native_command(service.controller, [
-                "task-lease", "inspect", "--goal-id", actor["goal_id"], "--todo-id", todo,
-            ]).get("lease")
+            goal, agent = actor["goal_id"], actor["agent_id"]
+            registry, root = native_goal_source(service.controller, goal)
+            lease = inspect_task_lease(
+                registry_path=registry, runtime_root=root, goal_id=goal, todo_id=todo,
+            ).get("lease")
             if not isinstance(lease, Mapping) or lease.get("status") != "active" or lease.get("owner") != actor["agent_id"]:
                 continue
             key = lease["idempotency_key"]
             if not isinstance(key, str) or not key.startswith("managed-session."):
                 continue
             turn = service.store.turn_for_client(actor["session_id"], "managed." + key.removeprefix("managed-session."))
-            if not turn or not same_managed_session(turn, service.store):
+            if not turn or turn["loopx_request"]["turn_instance_id"] != key:
                 continue
             request = turn["loopx_request"]
-            result = turn["response"]["native_loopx"]
-            if request["turn_instance_id"] != key or not _committed_progress(service.controller, turn, result, held=lease):
+            if same_managed_session(turn, service.store):
+                result = turn["response"]["native_loopx"]
+                if not _committed_progress(service.controller, turn, result, held=lease):
+                    continue
+            elif turn.get("status") == "failed":
+                # A missing debit rules out retirement without a journal scan.
+                # A present debit still needs the original Turn and generation.
+                instance = actor.get("goal_instance_id")
+                debit = read_quota_spend_precheck(
+                    root, registry_path=registry, goal_id=goal, agent_id=agent, todo_id=todo, turn_instance_id=key,
+                    goal_ref=exact_goal_ref(goal, instance) if instance is not None else None,
+                )
+                if (not debit or not debit.spend_run_present
+                        or not _lost_reply(service.controller, service.store, turn, held=lease)):
+                    continue
+            else:
                 continue
-            _, root = native_goal_source(service.controller, actor["goal_id"])
-            with agent_lane_lock(runtime_root=root, goal_id=actor["goal_id"], agent_id=actor["agent_id"]) as (_, lane):
+            with agent_lane_lock(runtime_root=root, goal_id=goal, agent_id=agent) as (_, lane):
                 if lane:
                     changed |= release_execution_lease(service.controller, {**request, "todo_id": todo}, turn["turn_id"], lease)
         except (KeyError, OSError, RuntimeError, TypeError, ValueError):
