@@ -300,6 +300,40 @@ def test_voided_spend_stays_cancelled_after_index_timestamp_rewrite(
     assert summary["goals"][0]["quota_spend_slots_7d"] == 0
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_index_rewrite_cannot_transfer_a_void_to_a_sibling(tmp_path: Path, reverse: bool) -> None:
+    from loopx.history import load_index_snapshot
+
+    root = tmp_path / "runtime"
+    _write_spend(root, STORED_AT, slots=2, name="first")
+    _write_spend(root, UTC_OFFSET, slots=1, name="second")
+    runs_dir = root / "goals" / GOAL_ID / "runs"
+    index = runs_dir / "index.jsonl"
+    rows = [json.loads(line) for line in index.read_text().splitlines()]
+    for row in rows:
+        del row["quota_event"]  # historical rows refer to the original external records
+    index.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    result = commit_quota_slot_void(
+        {"runtime_root": str(root)}, goal_id=GOAL_ID, voided_run_generated_at=STORED_AT,
+        before=_decision(3), execute=True, source="heartbeat", reason_summary="void the first debit",
+        generated_at=OTHER_AT,
+    )
+    assert result["ok"] and result["appended"]
+    first, second, correction = [json.loads(line) for line in index.read_text().splitlines()]
+    first["generated_at"], second["generated_at"] = UTC_Z, STORED_AT
+    ordered = [second, first] if reverse else [first, second]
+    index.write_text("".join(json.dumps(row) + "\n" for row in [*ordered, correction]))
+    records = load_index_snapshot(index, runs_dir=runs_dir, goal_id=GOAL_ID).records
+    now = datetime(2026, 8, 31, 2, 1, tzinfo=timezone.utc)
+    goal = {"id": GOAL_ID, "quota": {"compute": 1.0, "window_hours": 24, "slot_minutes": 1}}
+    ledger = goal_quota_with_spend_ledger(goal, records, runs_dir=runs_dir, now=now)
+    assert ledger.get("unreadable_event_count", 0) == 0
+    assert ledger["spent_slots"] == 1
+    summary = build_usage_summary({"runs": records}, parse_timestamp=parse_timestamp, now=now, runtime_root=root)
+    for window in ("24h", "7d"):
+        assert summary["goals"][0][f"quota_spend_slots_{window}"] == 1
+
+
 def test_void_preview_still_rejects_a_different_instant(tmp_path: Path) -> None:
     runtime_root = tmp_path / "runtime"
     _write_spend(runtime_root, STORED_AT)

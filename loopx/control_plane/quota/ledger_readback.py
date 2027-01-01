@@ -516,16 +516,21 @@ def _artifact_identity_conflict(
     return isinstance(event, dict) and _explicit_identity_conflict(index_row, event)
 
 
+class _QuotaEventSource(NamedTuple):
+    event: dict[str, Any]
+    generated_at: str | None
+
+
 def _read_quota_event_artifact(
     raw_json_path: str,
     *,
     index_row: dict[str, Any] | None = None,
     goal_id: str = "",
     isolate_event: bool = True,
-) -> tuple[dict[str, Any] | None, str | None]:
-    """Read the quota event out of one durable artifact.
+) -> tuple[_QuotaEventSource | None, str | None]:
+    """Read the event and its original timestamp from one durable artifact.
 
-    Returns ``(event, unreadable_reason)``. A readable artifact without a
+    Returns ``(source, unreadable_reason)``. A readable artifact without a
     usable quota event is still an integrity problem: the index row claims a
     spend or void happened, so the missing event must be reported instead of
     being treated as "no spend".
@@ -587,8 +592,9 @@ def _read_quota_event_artifact(
     if not event:
         return None, QUOTA_EVENT_UNREADABLE_EVENT_MISSING
     if isolate_event and cache_key is not None:
-        return clone_json_value(event), None
-    return event, None
+        event = clone_json_value(event)
+    stamp = record.get("generated_at")
+    return _QuotaEventSource(event, stamp if isinstance(stamp, str) else None), None
 
 
 def _artifact_goal_id(run: dict[str, Any], goal_id: str | None) -> str:
@@ -603,30 +609,7 @@ def load_quota_event_from_run(
     runs_dir: Path | None = None,
     goal_id: str | None = None,
 ) -> dict[str, Any] | None:
-    if str(run.get("classification") or "") not in {
-        QUOTA_SLOT_SPENT_CLASSIFICATION,
-        QUOTA_SLOT_VOIDED_CLASSIFICATION,
-    }:
-        return None
-    event = cast(dict[str, Any], run.get("quota_event")) if isinstance(run.get("quota_event"), dict) else None
-    if event:
-        return event
-
-    raw_json_path = str(run.get("json_path") or "")
-    if not raw_json_path:
-        return None
-    artifact_path = _quota_event_artifact_path(
-        raw_json_path,
-        runs_dir=runs_dir,
-        goal_id=_artifact_goal_id(run, goal_id),
-    )
-    if artifact_path is None:
-        return None
-    event, _reason = _read_quota_event_artifact(
-        artifact_path,
-        index_row=run,
-        goal_id=_artifact_goal_id(run, goal_id),
-    )
+    event, _reason = resolve_quota_event_from_run(run, runs_dir=runs_dir, goal_id=goal_id)
     return event
 
 
@@ -645,6 +628,20 @@ def resolve_quota_event_from_run(
     ``(None, None)`` means the row is not a quota event row at all.
     """
 
+    source, reason = _resolve_quota_event_source(
+        run, runs_dir=runs_dir, goal_id=goal_id, runs_real=runs_real, isolate_event=isolate_event,
+    )
+    return (source.event if source else None), reason
+
+
+def _resolve_quota_event_source(
+    run: dict[str, Any],
+    *,
+    runs_dir: Path | None,
+    goal_id: str | None,
+    runs_real: Any,
+    isolate_event: bool,
+) -> tuple[_QuotaEventSource | None, str | None]:
     classification = str(run.get("classification") or "")
     if classification not in {
         QUOTA_SLOT_SPENT_CLASSIFICATION,
@@ -653,7 +650,7 @@ def resolve_quota_event_from_run(
         return None, None
     event = cast(dict[str, Any], run.get("quota_event")) if isinstance(run.get("quota_event"), dict) else None
     if event:
-        return event, None
+        return _QuotaEventSource(event, None), None
     raw_json_path = str(run.get("json_path") or "")
     if not raw_json_path:
         return None, QUOTA_EVENT_UNREADABLE_MISSING_SOURCE
@@ -715,7 +712,7 @@ def quota_slot_observation(
     must report instead of silently dropping.
     """
 
-    event, reason = resolve_quota_event_from_run(
+    source, reason = _resolve_quota_event_source(
         run,
         runs_dir=runs_dir,
         goal_id=goal_id,
@@ -724,11 +721,14 @@ def quota_slot_observation(
     )
     if reason:
         return None, reason
-    if not event:
+    if source is None:
         return None, None
+    event = source.event
     event_type = str(event.get("event_type") or "")
     if event_type == QUOTA_SLOT_SPENT_CLASSIFICATION:
-        run_key = str(event.get("run_generated_at") or run.get("generated_at") or "")
+        # A rewritten index may now use another debit's original spelling.
+        # Never let that alias displace the verified artifact's own key.
+        run_key = str(event.get("run_generated_at") or source.generated_at or run.get("generated_at") or "")
         if not run_key:
             return None, QUOTA_EVENT_UNREADABLE_EVENT_INVALID
         slots = _slot_count(event.get("slots"))
