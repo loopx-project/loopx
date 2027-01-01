@@ -22,7 +22,6 @@ from ..agents.work_mode import agent_work_mode_for_goal
 from ..coordination.shadow_management import runtime_artifact_lock_target
 from ..effect_runtime import (
     CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS,
-    CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
     EffectRuntimeRemoteError,
     EffectRuntimeStartupError,
     effect_runtime_request_scope,
@@ -795,30 +794,14 @@ class FirstPartyHostGoalAdmission:
             self.require_running_snapshot(registry)
 
     @contextmanager
-    def source_journal_admission(
-        self,
-        *,
-        runtime_root: Path,
-    ) -> Iterator[dict[str, Any] | None]:
-        """Hand one journal mutation to the TS owner under the source guard."""
-
+    def journal_source_guard(self) -> Iterator[dict[str, Any]]:
+        """Issue a fresh handoff under the caller's runtime artifact lock."""
         if not self.source_profile:
-            yield None
-            return
-        target = guard_path(self.registry_path, self.goal_id)
+            raise RuntimeError("source journal admission was not produced")
         with exclusive_cross_runtime_file_lock(
-            runtime_artifact_lock_target(
-                runtime_root.expanduser().resolve(),
-                self.goal_id,
-            ),
-            operation="first_party_host_journal_runtime_artifact_guard",
-            timeout_seconds=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
+            guard_path(self.registry_path, self.goal_id), operation="first_party_host_journal_commit",
         ):
-            with exclusive_cross_runtime_file_lock(
-                target,
-                operation="first_party_host_journal_commit",
-            ):
-                yield self.source_journal_admission_locked()
+            yield self.source_journal_admission_locked()
 
     def source_journal_admission_locked(self) -> dict[str, Any]:
         """Build a TS handoff while the caller holds this Goal's source guard."""

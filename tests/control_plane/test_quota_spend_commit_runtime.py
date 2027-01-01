@@ -340,8 +340,9 @@ def test_spend_snapshot_limit_rejects_before_commit(
     assert not (runs_dir / ".transactions").exists()
 
 
+@pytest.mark.parametrize("during_wait", [False, True])
 def test_source_spend_rejects_stale_goal_before_any_write_and_stamps_successor(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, during_wait: bool,
 ) -> None:
     runtime_root = tmp_path / "runtime"
     registry_path = tmp_path / "project" / ".loopx" / "registry.json"
@@ -350,14 +351,25 @@ def test_source_spend_rejects_stale_goal_before_any_write_and_stamps_successor(
     _write_source_registry(registry_path, runtime_root, INSTANCE_A)
     preview_a = _preview(effect_ref="provider-effect-a#quota_spend")
 
-    _write_source_registry(registry_path, runtime_root, INSTANCE_B)
-    with pytest.raises(ValueError, match="stale_goal_instance"):
-        _commit(
-            runtime_root,
-            preview_a,
-            registry_path=registry_path,
-            goal_ref=goal_ref_a,
-        )
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+    from loopx import file_lock
+    from loopx.control_plane.coordination.shadow_management import shadow_maintenance_lock_target
+
+    def replace_goal(*_args):
+        peer.close()
+        _write_source_registry(registry_path, runtime_root, INSTANCE_B)
+
+    with ExitStack() as peer:
+        if during_wait:
+            target = shadow_maintenance_lock_target(runtime_root.resolve(), GOAL_ID)
+            peer.enter_context(file_lock.exclusive_cross_runtime_file_lock(target))
+            clock = SimpleNamespace(monotonic=file_lock.time.monotonic, sleep=replace_goal, time=file_lock.time.time)
+            monkeypatch.setattr(file_lock, "time", clock)
+        else:
+            replace_goal()
+        with pytest.raises(ValueError, match="stale_goal_instance"):
+            _commit(runtime_root, preview_a, registry_path=registry_path, goal_ref=goal_ref_a)
 
     runs_dir = runtime_root / "goals" / GOAL_ID / "runs"
     assert not (runs_dir / "index.jsonl").exists()

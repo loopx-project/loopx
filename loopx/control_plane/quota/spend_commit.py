@@ -2,20 +2,17 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Mapping
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
 
-from ...file_lock import exclusive_cross_runtime_file_lock
-from ..coordination.shadow_management import (
-    runtime_artifact_lock_target,
-    shadow_maintenance_lock_target,
-)
 from ..effect_program import SettlementIdentity
 from ..effect_runtime import (
     EffectRuntimeConflict,
     EffectRuntimeRejected,
     effect_runtime_result,
 )
+from ..goals.turn_publication import runtime_artifact_publication
 from ..runtime.time import now_local_iso
 from ..todos.contract import normalize_todo_claimed_by
 from .accounting_admission import quota_accounting_admission
@@ -323,9 +320,6 @@ def record_quota_slot_spend_from_preview(
                 raise FirstPartyHostRuntimeRejected("stale_goal_authority")
 
         resolved_runtime_root = runtime_root.resolve()
-        artifact_target = runtime_artifact_lock_target(resolved_runtime_root, safe_goal_id)
-        maintenance_target = shadow_maintenance_lock_target(resolved_runtime_root, safe_goal_id)
-
         def commit(
             source_admission: Mapping[str, Any] | None,
             publication_guard: Mapping[str, object] | None = None,
@@ -340,46 +334,30 @@ def record_quota_slot_spend_from_preview(
                 source_admission=source_admission,
             )
 
-        with exclusive_cross_runtime_file_lock(
-            artifact_target,
-            operation="quota_spend_runtime_artifact_guard",
-        ):
-            # Preserve maintenance-before-index order for alias commits.
-            if goal_ref is None:
+        def admit() -> AbstractContextManager[dict[str, Any] | None]:
+            return quota_accounting_admission(
+                runtime_root=runtime_root, registry_path=registry_path, goal_id=safe_goal_id,
+                goal_ref=goal_ref, operation="quota_spend_commit",
+                validate_legacy_spend=validate_legacy_spend if goal_ref is None else None,
+            )
+
+        with runtime_artifact_publication(
+            resolved_runtime_root, safe_goal_id, "quota_spend", admit=admit if goal_ref is not None else None,
+        ) as proof:
+            if goal_ref is not None:
+                result = commit(proof)
+            else:
+                # Alias publication takes maintenance before the index.
                 from ..goals.turn_publication import legacy_spend_guard
 
-                with exclusive_cross_runtime_file_lock(
-                    maintenance_target,
-                    operation="quota_spend_runtime_artifact_commit",
-                ), legacy_spend_guard(safe_goal_id) as guard:
-                    with quota_accounting_admission(
-                        runtime_root=runtime_root,
-                        registry_path=registry_path,
-                        goal_id=safe_goal_id,
-                        goal_ref=None,
-                        operation="quota_spend_commit",
-                        validate_legacy_spend=validate_legacy_spend,
-                    ) as source_admission:
-                        if stale_member:
-                            return {
-                                "ok": False, "execute": True, "appended": False, "goal_id": safe_goal_id,
-                                "error_code": "stale_goal_authority",
-                                "reason": "Agent membership changed. Refresh the original Turn before retrying.",
-                            }
-                        result = commit(source_admission, guard, registry_authority)
-            else:
-                with quota_accounting_admission(
-                    runtime_root=runtime_root,
-                    registry_path=registry_path,
-                    goal_id=safe_goal_id,
-                    goal_ref=goal_ref,
-                    operation="quota_spend_commit",
-                ) as source_admission:
-                    with exclusive_cross_runtime_file_lock(
-                        maintenance_target,
-                        operation="quota_spend_runtime_artifact_commit",
-                    ):
-                        result = commit(source_admission)
+                with legacy_spend_guard(safe_goal_id) as guard, admit() as source_admission:
+                    if stale_member:
+                        return {
+                            "ok": False, "execute": True, "appended": False, "goal_id": safe_goal_id,
+                            "error_code": "stale_goal_authority",
+                            "reason": "Agent membership changed. Refresh the original Turn before retrying.",
+                        }
+                    result = commit(source_admission, guard, registry_authority)
     else:
         result = _quota_spend_commit_result(
             preview, source=source, generated_at=None, execute=False,
