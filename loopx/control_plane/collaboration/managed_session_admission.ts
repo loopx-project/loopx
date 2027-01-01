@@ -650,8 +650,7 @@ function quotaRecoveryAttempt(
       return {retry_allowed: false};
     }
   } else if (parsed.is_primary && !restartRecovery && !transientPrehost
-      && (choices || !sameRequest || basis.pre_dispatch_recovery === true
-      || effects?.state_written !== true)) {
+      && (choices || !sameRequest || basis.pre_dispatch_recovery === true)) {
     return {retry_allowed: false};
   }
   const quotaAttempt = computeManagedQuotaAttempt(parsed);
@@ -714,10 +713,12 @@ function quotaRecoveryAttempt(
     }
     qualified = result.error_code === "quota_exhausted";
   } else if (typeof request.todo_id === "string" && !!request.todo_id) {
-    qualified = result.agent_selection == null && quotaWorkerRefusal(actor, request.todo_id, result, basis)
-      && (effects.state_written === false || (effects.host_invoked === true && result.replayed === false))
-      && (sameRequest || (effects.host_invoked === true && result.replayed === false
-        && boundQuotaHandoff(session, request, prior, nowMs)));
+    // A local hook can record an observation on any attempt. Only the worker
+    // trace can contradict an otherwise repeatable refusal after tool use.
+    qualified = basis.worker_trace_clear === true && prior.delta_count === 0
+      && effects.host_invoked === true && result.replayed === false && result.agent_selection == null
+      && (sameRequest || boundQuotaHandoff(session, request, prior, nowMs))
+      && quotaWorkerRefusal(actor, request.todo_id, result, basis);
   }
   if (!qualified) return {retry_allowed: false};
   return afterDelay("quota_exhausted", quotaCooldownSeconds(result, quotaAttempt));

@@ -564,6 +564,32 @@ def _interruption_trace(prior: Mapping[str, Any], events: list[Any]) -> bool:
             and isinstance(starts[0], Mapping) and starts[0].get("upstream_turn_id") == upstream)
 
 
+def _quota_worker_trace(prior: Mapping[str, Any], events: list[Any], result: Mapping[str, Any]) -> bool:
+    """Corroborate the refusal with the original opening and terminal records."""
+    if (not events or events[-1].get("payload") != {"response": prior.get("response")}
+            or events[0].get("payload") != {} or "upstream_turn_id" not in prior):
+        return False
+    if prior["upstream_turn_id"] is None:
+        return _only_selection_or_preparation(events, result)
+    request = prior.get("loopx_request")
+    if not isinstance(request, Mapping) or request.get("host") != "codex-app-server":
+        return _oar_launch_events(prior, events, result)
+    # Codex records the initial input even on a refusal. Extra items, steps,
+    # steering, output and incomplete logs all leave the worker unresolved.
+    phases = events[3:-2]
+    if (len(phases) < 3 or not _interruption_trace(prior, events)
+            or not _preparation_trace(events, ["turn.started", *["agent.phase"] * len(phases),
+                                               "native_loopx.result", "turn.completed"], result)):
+        return False
+    for row in phases:
+        payload = row.get("payload")
+        if not isinstance(payload, Mapping) or set(payload) - {"method", "label", "retry"}:
+            return False
+    return [row["payload"].get("method") for row in phases] == [
+        "turn/started", "item/started", "item/completed", *["error"] * (len(phases) - 3),
+    ]
+
+
 def _preparation_failure(prior: Mapping[str, Any], events: list[Any]) -> bool:
     return (prior.get("response") is None and "execution_dispatch" not in prior
             and [e.get("kind") for e in events] == ["turn.queued", "turn.failed"]
@@ -590,6 +616,8 @@ def recovery_probe(
         # A watch folds several windows. Report only its final disposition.
         if watch is None:
             record_check(service.controller, sid, "admission_failed")
+        if todo_id and not (choices or watch or obligation) and _is_quota_exhausted_native(completed_native_execution(prior) or {}):
+            return False  # quota_recovery_probe reads this worker's journal and events once.
         due_ms = quota_cooldown_due_ms(prior)
         if due_ms is not None and due_ms > time.time_ns() // 1_000_000:
             if watch is None:
@@ -838,11 +866,11 @@ def quota_recovery_probe(
             elif journal != "absent":
                 return None
         selection_trace = False
-        if choices and _selector_event(native) and native["agent_selection"].get("todo_id") is not None:
+        if quota_worker or (choices and _selector_event(native) and native["agent_selection"].get("todo_id") is not None):
             events = service.store.recovery_events(
                 sid, prior["turn_id"], compaction_revision=prior.get("event_compaction_revision"),
             )
-            selection_trace = (_only_selection_or_preparation(events, native)
+            selection_trace = (not quota_worker and _only_selection_or_preparation(events, native)
                                and events[-1].get("payload") == {"response": prior.get("response")})
         projected = _retry_result(native, quota_worker=quota_worker)
         if quota or native.get("error_code") == "turn_todo_selection_rejected":
@@ -866,6 +894,7 @@ def quota_recovery_probe(
             pre_dispatch_recovery=pre_dispatch,
             inspection=inspection,
             **({"preparation_source": source} if source else {}),
+            **({"worker_trace_clear": _quota_worker_trace(prior, events, native)} if quota_worker else {}),
             **({"selection_event": projected} if selection_trace else {}),
         )
         if due is not None:
