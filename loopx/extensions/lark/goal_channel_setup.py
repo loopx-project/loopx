@@ -628,25 +628,8 @@ def setup_lark_goal_channel(
     receipts = _mapping(existing.get("receipts"))
     control_receipt = _mapping(receipts.get(control_key))
     control_message_id = str(control_receipt.get("message_id") or "")
-    if execute and control_message_id:
-        control_verified = message_readback_verified(
-            runner=runner,
-            cli_bin=effective_cli_bin,
-            profile=effective_profile or None,
-            identity=effective_identity,
-            message_id=control_message_id,
-            expected_text=message,
-        ) and pin_readback_verified(
-            runner=runner,
-            cli_bin=effective_cli_bin,
-            profile=effective_profile or None,
-            identity=effective_identity,
-            chat_id=effective_chat_id,
-            message_id=control_message_id,
-        )
-        if not control_verified:
-            control_message_id = ""
-    if execute and not control_message_id:
+    sending = execute and not control_message_id
+    if sending:
         send = call(
             runner,
             lark_args(
@@ -688,6 +671,49 @@ def setup_lark_goal_channel(
                 external_write_performed=bool(external_writes),
             )
         external_writes += 1
+        # Record only the acknowledgement. A retry must verify this message
+        # before pinning it, even after a restart or a failed provider read.
+        receipts[control_key] = {
+            "kind": "control_message", "message_id": control_message_id, "verified_at": None,
+        }
+        pending = raw_existing or {
+            "goal_id": goal_id, "provider": "lark", "enabled": False,
+            **({"target_ref": effective_target_name} if effective_target_name else {}),
+        }
+        save_goal_binding(
+            binding_path=binding_path, payload=bindings_payload, goal_id=goal_id,
+            binding={**pending, "receipts": receipts},
+        )
+
+    if execute and not message_readback_verified(
+        runner=runner,
+        cli_bin=effective_cli_bin,
+        profile=effective_profile or None,
+        identity=effective_identity,
+        message_id=control_message_id,
+        expected_text=message,
+        expected_chat_id=effective_chat_id,
+    ):
+        return operation_packet(
+            ok=False, goal_id=goal_id, operation="setup", execute=True,
+            status="sent_unverified" if sending else "blocked",
+            blocker="readback_mismatch",
+            public_summary="the Goal Control message could not be verified in this channel",
+            external_write_performed=bool(external_writes),
+        )
+
+    def pinned() -> bool:
+        return pin_readback_verified(
+            runner=runner,
+            cli_bin=effective_cli_bin,
+            profile=effective_profile or None,
+            identity=effective_identity,
+            chat_id=effective_chat_id,
+            message_id=control_message_id,
+        )
+
+    readback_verified = not execute or (not sending and pinned())
+    if not readback_verified:
         pin = call(
             runner,
             lark_args(
@@ -718,28 +744,7 @@ def setup_lark_goal_channel(
                 external_write_performed=True,
             )
         external_writes += 1
-    readback_verified = bool(
-        not execute
-        or (
-            control_message_id
-            and message_readback_verified(
-                runner=runner,
-                cli_bin=effective_cli_bin,
-                profile=effective_profile or None,
-                identity=effective_identity,
-                message_id=control_message_id,
-                expected_text=message,
-            )
-            and pin_readback_verified(
-                runner=runner,
-                cli_bin=effective_cli_bin,
-                profile=effective_profile or None,
-                identity=effective_identity,
-                chat_id=effective_chat_id,
-                message_id=control_message_id,
-            )
-        )
-    )
+        readback_verified = pinned()
     if execute and not readback_verified:
         return operation_packet(
             ok=False,

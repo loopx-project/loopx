@@ -623,6 +623,57 @@ def test_setup_execute_persists_private_binding_after_verified_pin(
     _assert_public_packet(payload)
 
 
+@pytest.mark.parametrize("reuse", [False, True])
+def test_setup_rejects_a_control_message_in_another_chat(
+    tmp_path: Path, reuse: bool,
+) -> None:
+    calls: list[list[str]] = []
+    base = _fake_runner(calls)
+    binding = tmp_path / ".loopx" / "goal-channel.json"
+
+    def setup(runner: CommandRunner) -> dict[str, Any]:
+        return setup_lark_goal_channel(
+            registry=_registry(tmp_path), registry_path=binding.with_name("registry.json"),
+            goal_id=GOAL_ID, binding_path=binding,
+            kanban_config_path=binding.with_name("lark-kanban.json"),
+            bot_app_id="cli_public_fixture", execute=True, runner=runner,
+        )
+
+    def conflict(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, object]:
+        result = base(args, cwd, timeout)
+        if "+messages-mget" not in args:
+            return result
+        rows = json.loads(str(result["stdout"]))["data"]["items"]
+        rows[0]["chat_id"] = "oc_other"
+        rows.append({**rows[0], "message_id": "om_other", "chat_id": CHAT_ID})
+        return _result({"data": {"items": rows}})
+
+    if reuse:
+        assert setup(base)["ok"]
+        before = _bindings(read_goal_channel_binding(binding))[GOAL_ID]["receipts"]
+        calls.clear()
+    failed = setup(conflict)
+    assert not failed["ok"] and not failed["readback_verified"]
+    assert failed["blocker"] == "readback_mismatch"
+    assert not any("pins" in args and "create" in args for args in calls)
+    assert sum("+messages-send" in args for args in calls) == int(not reuse)
+    stored = _bindings(read_goal_channel_binding(binding))[GOAL_ID]
+    if reuse:
+        assert stored["receipts"] == before
+        assert setup(base)["ok"]
+        assert not any("+messages-send" in args for args in calls)
+    else:
+        assert not stored.get("enabled")
+        (receipt,) = stored["receipts"].values()
+        assert receipt["message_id"] == CONTROL_MESSAGE_ID
+        assert receipt["verified_at"] is None
+        assert setup(base)["ok"]
+        assert sum("+messages-send" in args for args in calls) == 1
+        recovered = _bindings(read_goal_channel_binding(binding))[GOAL_ID]
+        (verified,) = recovered["receipts"].values()
+        assert verified["message_id"] == CONTROL_MESSAGE_ID and verified["verified_at"]
+
+
 def test_setup_execute_defaults_human_gate_auto_notify_on(tmp_path: Path) -> None:
     registry_path = tmp_path / ".loopx" / "registry.json"
     binding_path = tmp_path / ".loopx" / "goal-channel.json"

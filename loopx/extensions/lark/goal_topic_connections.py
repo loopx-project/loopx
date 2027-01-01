@@ -726,7 +726,7 @@ def connect_lark_goal_topic(
         identity="bot",
         message_id=root_message_id,
         expected_text=f"Goal ID: {goal_id}" if reusable_root else topic_text,
-        expected_chat_id=safe_chat_id if reusable_root else None,
+        expected_chat_id=safe_chat_id,
         expected_goal_id=goal_id if reusable_root else None,
     ):
         return operation_packet(

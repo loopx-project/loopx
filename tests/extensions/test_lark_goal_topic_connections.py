@@ -12,6 +12,7 @@ import pytest
 from loopx import global_registry
 from loopx.chat.lark_api import LarkChatRequestMixin
 from loopx.control_plane.quota.goal_boundary import goal_boundary
+from loopx.extensions.lark.cli_transport import CommandRunner
 from loopx.extensions.lark.goal_channel_contracts import (
     GOAL_CHANNEL_BINDING_SCHEMA_VERSION,
     GOAL_CHANNEL_CONNECTION_SET_SCHEMA_VERSION,
@@ -1115,7 +1116,7 @@ def test_connection_health_drops_unknown_route_reason(tmp_path: Path) -> None:
     assert rows[0]["last_event_reason"] is None
 
 
-def _connect_default_product_group(tmp_path, runner):
+def _connect_default_product_group(tmp_path: Path, runner: CommandRunner) -> dict[str, Any]:
     return _connect_registered_agent(
         registry=_registry(tmp_path),
         goal_id="goal-alpha",
@@ -1128,6 +1129,33 @@ def _connect_default_product_group(tmp_path, runner):
         runner=runner,
         cli_bin="fake-lark",
     )
+
+
+@pytest.mark.parametrize("chat", [None, "oc_other"])
+def test_new_topic_checks_the_acknowledged_message_chat(tmp_path: Path, chat: str | None) -> None:
+    state: dict[str, Any] = {}
+    base = _runner(state)
+
+    def runner(args: list[str], cwd: object, timeout: object) -> dict[str, Any]:
+        result: dict[str, Any] = base(args, cwd, timeout)
+        if "+messages-mget" in args:
+            payload = json.loads(result["stdout"])
+            rows = payload["data"]["chats"]
+            rows.append({**rows[0], "message_id": "om_other"})
+            if chat is None:
+                del rows[0]["chat_id"]
+            else:
+                rows[0]["chat_id"] = chat
+            result["stdout"] = json.dumps(payload)
+        return result
+
+    result = _connect_default_product_group(tmp_path, runner)
+    assert sum("+messages-send" in call for call in state["calls"]) == 1
+    assert result["ok"] is (chat is None)
+    if chat:
+        assert result["status"] == "sent_unverified"
+        assert result["blocker"] == "readback_mismatch"
+        assert not (tmp_path / "goal-channel.json").exists()
 
 
 def test_connect_uses_bot_chat_access_when_member_listing_is_unavailable(
