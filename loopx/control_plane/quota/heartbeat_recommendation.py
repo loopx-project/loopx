@@ -5,7 +5,6 @@ from collections.abc import Mapping
 from .. import compact_control_plane_policy
 from ..effect_runtime import effect_runtime_result
 from ..goals.goal_frontier import (
-    build_autonomous_replan_recommendation,
     select_autonomous_replan_obligation,
 )
 from ..todos.user_gate import (
@@ -105,11 +104,6 @@ def build_heartbeat_recommendation(
         if select_replan_obligation
         else None
     )
-    replan_recommendation = (
-        build_autonomous_replan_recommendation(resolved_replan)
-        if should_run and resolved_replan and resolved_replan.get("required")
-        else None
-    )
     resolved_work_lane = (
         _as_payload(work_lane_contract)
         if work_lane_contract
@@ -157,7 +151,7 @@ def build_heartbeat_recommendation(
             "lifecycle_phase": item_payload.get("lifecycle_phase"),
             "lifecycle_flags": item_payload.get("lifecycle_flags"),
             "quota": _as_payload(item_payload.get("quota")),
-            "replan_recommendation": replan_recommendation,
+            "replan_obligation": resolved_replan if should_run else None,
             "waiting_notify_reason": waiting_notify_reason,
             "has_user_todos": has_user_todos,
             "has_agent_todos": has_agent_todos,

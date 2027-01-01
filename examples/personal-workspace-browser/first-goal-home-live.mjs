@@ -5,7 +5,7 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { resolveTestPython } from "../../scripts/test-python.mjs";
+import { testPythonScript } from "../../scripts/test-python.mjs";
 import { outputDir, repoRoot } from "./fixture.mjs";
 import { fetchWorkspaceBackend, openWorkspacePage } from "./scenario-context.mjs";
 
@@ -28,8 +28,8 @@ export const firstGoalHomeLiveScenario = {
     // Both lanes prepare the verified Chat bundle for the real backend. The
     // source lane keeps Vite's source maps while proxying this same owner.
     const root = await mkdtemp(join(tmpdir(), "loopx-first-goal-live-"));
-    const python = resolveTestPython({ repoRoot });
-    const child = spawn(python, ["-u", resolve(repoRoot, "examples/personal-workspace-browser/fresh-install-backend.py"), root], { cwd: repoRoot, env: { ...process.env, PYTHONPATH: repoRoot }, stdio: ["ignore", "pipe", "pipe"] });
+    const plan = testPythonScript(resolve(repoRoot, "examples/personal-workspace-browser/fresh-install-backend.py"), [root], { repoRoot });
+    const child = spawn(plan.command, plan.args, { cwd: repoRoot, env: process.env, stdio: ["ignore", "pipe", "pipe"] });
     const closed = once(child, "close");
     const lines = createInterface({ input: child.stdout });
     let diagnostics = "", session;

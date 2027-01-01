@@ -1,17 +1,17 @@
 import assert from "node:assert/strict";
+import {createHash} from "node:crypto";
 import {execFileSync} from "node:child_process";
 import {mkdtemp, readFile, rm} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {resolve} from "node:path";
 import {setTimeout as delay} from "node:timers/promises";
-import {resolveTestPython} from "../../scripts/test-python.mjs";
+import {testPythonCommand} from "../../scripts/test-python.mjs";
 import {outputDir, packaged, repoRoot} from "./fixture.mjs";
 import {startHistoryOwner} from "./research-history.mjs";
 import {fetchWorkspaceBackend} from "./scenario-context.mjs";
 
-async function readEmptyScope(page, results, message) {
+async function readEmptyScope(page, results, query, message = "No matching records. Try another term or clear the filters.") {
   const search = results.getByRole('searchbox');
-  const query = await search.inputValue();
   const trigger = results.getByRole('button',{name:'No matches in loaded records',exact:true});
   await trigger.focus();
   // Enter opens the help even when the trigger retained focus after an earlier
@@ -34,9 +34,8 @@ export const researchRecordSearchScenario = {
     try {
       const fixture = resolve(temporary, "capture.json");
       const otherFixture = resolve(temporary, "other.json");
-      execFileSync(resolveTestPython(), ["-c", `
-import json, sys
-from pathlib import Path
+      const prepare = testPythonCommand(`
+import json
 from loopx.capabilities.explore.result_log import build_explore_node_event, build_explore_finding_event
 goal='synthetic-record-search'
 events=[build_explore_node_event(goal_id=goal,node_id='question',title='Synthetic candidate comparison',recorded_at='2026-01-01T00:00:00Z')]
@@ -67,7 +66,13 @@ Path(sys.argv[2]).write_text(json.dumps({'goal_id':other,'display_name':'Other s
     build_explore_finding_event(goal_id=other,node_id='missing-anchor',finding_id='unlinked',title='Independent evidence scope',
         summary='This finding has an absent node.',status='tentative',recorded_at='2026-01-01T00:00:00Z'),
     negative]}))
-`, fixture, otherFixture], {cwd: repoRoot});
+`);
+      execFileSync(prepare.command, [...prepare.args, fixture, otherFixture], {cwd: repoRoot});
+      const digest = async path => createHash("sha256").update(await readFile(path)).digest("hex");
+      const expectedSources = {
+        "synthetic-record-search": await digest(fixture),
+        "synthetic-other-research": await digest(otherFixture),
+      };
       owner = await startHistoryOwner([fixture, otherFixture]);
       page = await browser.newPage({viewport: {width: 1440, height: 900}});
       if (collectCoverage) await page.coverage.startJSCoverage({resetOnNavigation: false});
@@ -83,11 +88,25 @@ Path(sys.argv[2]).write_text(json.dumps({'goal_id':other,'display_name':'Other s
           await route.fulfill({response: await fetchWorkspaceBackend(route, owner.base)});
         });
       }
-      await page.goto(entry.href);
       const history = page.locator(".research-history");
+      const openSearch = history.getByRole("button", {name: "Search research records", exact: true});
+      const refresh = history.getByRole("button", {name: "Refresh history", exact: true});
+      const historyResponse = (target, cursor) => page.waitForResponse(response => {
+        const request = new URL(response.url());
+        return response.request().method() === "GET" && request.origin === target.origin
+          && request.pathname === "/api/chat/explore-results" && request.searchParams.get("view") === "history"
+          && request.searchParams.get("goal_id") === target.searchParams.get("goalId")
+          && request.searchParams.has("cursor") === cursor;
+      });
+      // Arm before navigation so a failed read cannot become a missing-button timeout.
+      const openHistory = async target => {
+        const [response] = await Promise.all([historyResponse(target, false), page.goto(target.href)]);
+        assert.equal(response.status(), 200, `History read failed for ${target.searchParams.get("goalId")} (HTTP ${response.status()})`);
+      };
+      await openHistory(entry);
       await page.waitForFunction(() => document.querySelector('.research-history')?.getAttribute('aria-busy') === 'false');
       await page.screenshot({path: resolve(outputDir, "research-record-first-1440.png"), animations: "disabled"});
-      await history.getByRole("button", {name: "Search research records", exact: true}).click();
+      await openSearch.click();
       const search = history.getByRole("searchbox", {name: "Search research records"});
       const results = history.locator(".research-record-search");
       const downloadButton = results.getByRole("button", {name: "Download matches (JSON)", exact: true});
@@ -225,7 +244,7 @@ Path(sys.argv[2]).write_text(json.dumps({'goal_id':other,'display_name':'Other s
       assert.doesNotMatch(await results.locator("li").innerText(), /amber-v2|Later observation/);
       const status = results.getByRole("combobox", {name: "Recorded status"});
       await status.selectOption("confirmed");
-      await readEmptyScope(page, results, "No matching records. Try another term or clear the filters.");
+      await readEmptyScope(page, results, "AMBER-V1 run:old");
       assert.equal(await downloadButton.isDisabled(), true);
       await status.selectOption("refuted");
       await results.getByRole("status", {name: /^1 matches in 79 loaded records/}).waitFor();
@@ -342,7 +361,7 @@ Path(sys.argv[2]).write_text(json.dumps({'goal_id':other,'display_name':'Other s
       // A failed refresh keeps the selected query and old evidence visibly stale.
       await results.getByRole("combobox", {name: "Download format"}).selectOption("json");
       await page.route("**/api/chat/explore-results?*", route => route.fulfill({status: 503, json: {error: "Synthetic interruption"}}));
-      await history.getByRole("button", {name: "Refresh history", exact: true}).click();
+      await refresh.click();
       await results.getByRole("status", {name: /^1 matches in 79 loaded records/}).getByText(/Refresh failed/).waitFor();
       assert.equal(await search.inputValue(), "AMBER-V1 run:old");
       assert.equal(await results.locator("li").count(), 1);
@@ -365,14 +384,14 @@ Path(sys.argv[2]).write_text(json.dumps({'goal_id':other,'display_name':'Other s
       await results.evaluate(element => element.scrollIntoView({block: "start"}));
       await page.screenshot({path: resolve(outputDir, "research-record-export-stale.png")});
       await page.unroute("**/api/chat/explore-results?*");
-      await history.getByRole("button", {name: "Refresh history", exact: true}).click();
+      await refresh.click();
       await results.getByRole("status", {name: /^1 matches in 79 loaded records/}).waitFor();
       assert.equal((await download()).coverage.refresh_failed, false);
       await results.getByRole("button", {name: "Clear filters"}).click();
       await results.getByRole("button", {name: /Show more entries/}).click();
       assert.equal(await results.locator("li").count(), 79);
       await search.fill("no such evidence");
-      await readEmptyScope(page, results, "No matching records. Try another term or clear the filters.");
+      await readEmptyScope(page, results, "no such evidence");
       await results.getByRole("button", {name: "Clear filters"}).click();
       assert.equal(await results.locator("li").count(), 50, "A changed query resets display paging");
       // Fresh interrupted load searches only the explicitly partial snapshot.
@@ -395,9 +414,9 @@ Path(sys.argv[2]).write_text(json.dumps({'goal_id':other,'display_name':'Other s
       assert.equal(await history.locator(".research-phase, .research-phase-divider").count(), 0,
         "Incomplete pages cannot define the full history's periods");
       assert.equal(new URL(page.url()).searchParams.get("research_phase"), "2", "An incomplete read keeps the requested period");
-      await history.getByRole("button", {name: "Search research records", exact: true}).click();
+      await openSearch.click();
       await search.fill("amber-v1");
-      await readEmptyScope(page, results, "No matches in the loaded records; the remaining history is not verified.");
+      await readEmptyScope(page, results, "amber-v1", "No matches in the loaded records; the remaining history is not verified.");
       assert.equal(await downloadButton.isDisabled(), true);
       await results.getByRole("button", {name: "No matches in loaded records", exact: true}).click();
       await page.getByRole("tooltip").getByText("History is incomplete; remaining records have not been verified.", {exact: true}).waitFor();
@@ -420,9 +439,8 @@ Path(sys.argv[2]).write_text(json.dumps({'goal_id':other,'display_name':'Other s
       assert.equal(await phases.nth(2).getAttribute("aria-pressed"), "true", "Recovery applies the original period bookmark");
       const otherGoal = new URL(entry);
       otherGoal.searchParams.set("goalId", "synthetic-other-research");
-      await page.goto(otherGoal.href);
-      const openOtherSearch = history.getByRole("button", {name: "Search research records", exact: true});
-      await openOtherSearch.evaluate(button => {
+      await openHistory(otherGoal);
+      await openSearch.evaluate(button => {
         // Hold the frame from this one search activation until the reader moves focus.
         button.addEventListener("click", () => {
           const schedule = window.requestAnimationFrame;
@@ -435,7 +453,7 @@ Path(sys.argv[2]).write_text(json.dumps({'goal_id':other,'display_name':'Other s
           setTimeout(() => {window.requestAnimationFrame = schedule;}, 0);
         }, {once: true});
       });
-      await openOtherSearch.click();
+      await openSearch.click();
       await results.getByRole("status", {name: "4 matches in 4 loaded records · 3 entries", exact: true}).waitFor();
       assert.equal(await search.inputValue(), "", "Another Goal starts with its own search scope");
       assert.doesNotMatch(await results.innerText(), /amber|Earlier negative/);
@@ -495,9 +513,9 @@ Path(sys.argv[2]).write_text(json.dumps({'goal_id':other,'display_name':'Other s
       assert.equal(await comparison.count(), 0, "A single-version Goal offers no inferred comparison");
       assert(other.records.every(record => record.goal_id === other.goal_id));
       await search.fill("amber-v1");
-      await readEmptyScope(page, results, "No matching records. Try another term or clear the filters.");
-      await page.goto(entry.href);
-      await history.getByRole("button", {name: "Search research records", exact: true}).click();
+      await readEmptyScope(page, results, "amber-v1");
+      await openHistory(entry);
+      await openSearch.click();
       await search.fill("amber-v1");
       await results.getByRole("status", {name: /^1 matches in 79 loaded records/}).waitFor();
       let firstRecord, pageMode = "replay";
@@ -510,7 +528,7 @@ Path(sys.argv[2]).write_text(json.dumps({'goal_id':other,'display_name':'Other s
         } else [firstRecord] = historyPage.items;
         await route.fulfill({response, json: historyPage});
       });
-      await history.getByRole("button", {name: "Refresh history", exact: true}).click();
+      await refresh.click();
       await page.waitForFunction(() => document.querySelector(".research-history")?.getAttribute("aria-busy") === "false");
       const replayed = await download();
       assert.equal(replayed.coverage.history_complete, true);
@@ -518,10 +536,8 @@ Path(sys.argv[2]).write_text(json.dumps({'goal_id':other,'display_name':'Other s
       assert.deepEqual(replayed.records, selected.records, "Overlapping pages keep one copy per exact event ID");
       for (const invalid of ["conflict", "short"]) {
         pageMode = invalid;
-        const tail = page.waitForResponse(response => response.url().includes("/api/chat/explore-results?")
-          && new URL(response.url()).searchParams.has("cursor"));
-        await history.getByRole("button", {name: "Refresh history", exact: true}).click();
-        await tail;
+        const [tail] = await Promise.all([historyResponse(entry, true), refresh.click()]);
+        assert.equal(tail.status(), 200, "The reader must receive the malformed page over a successful HTTP response");
         await results.getByRole("status", {name: /1 matches in 79 loaded records.*Refresh failed/}).waitFor();
         const stale = await download();
         assert.deepEqual(stale.records, selected.records, "Invalid pages preserve the previous complete snapshot");
@@ -534,7 +550,7 @@ Path(sys.argv[2]).write_text(json.dumps({'goal_id':other,'display_name':'Other s
       const hold = new Promise(resolve => {release = resolve;});
       const seen = new Promise(resolve => {observed = resolve;});
       await page.route("**/api/chat/explore-results?*", async route => {observed(); await hold; await route.fallback();});
-      await history.getByRole("button", {name: "Refresh history", exact: true}).click();
+      await refresh.click();
       await seen;
       await page.waitForFunction(() => [...document.querySelectorAll(".research-record-filters button")].some(button => button.textContent.includes("Download matches") && button.disabled));
       assert.equal(await downloadButton.isDisabled(), true);
@@ -570,9 +586,14 @@ Path(sys.argv[2]).write_text(json.dumps({'goal_id':other,'display_name':'Other s
       assert.match(reportText, /\*\*数值:\*\* 未知/);
       assert.match(reportText, /\*\*数值:\*\* 0/);
       assert.match(reportText, /质量下降 — original negative evidence/);
-      const readback = await (await page.request.get(`${owner.base}/fixture/readback`)).json();
-      assert.ok(readback.ok && readback.history_reads >= 2, "Search uses the real paged history owner");
-      assert.ok(readback.source_unchanged && readback.mutation_attempts === 0, "Search leaves the source untouched");
+      const receipt = await page.request.get(`${owner.base}/fixture/readback`);
+      assert.equal(receipt.status(), 200);
+      const readback = await receipt.json();
+      assert.equal(readback.ok, true);
+      assert.deepEqual(readback.fixtures, expectedSources);
+      assert.ok(Number.isSafeInteger(readback.history_reads) && readback.history_reads >= 2);
+      assert.equal(readback.source_unchanged, true);
+      assert.equal(readback.mutation_attempts, 0);
       const coverageEntries = collectCoverage ? await page.coverage.stopJSCoverage() : [];
       if (collectCoverage) {
         assert.ok(coverageEntries.some(entry => new URL(entry.url).pathname === "/src/features/personal-workspace/research-record-browser.tsx"

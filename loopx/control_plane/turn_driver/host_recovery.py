@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..runtime.startup_timing import observe_turn_event, turn_stage
 from ...file_lock import write_bytes_atomic
 from ..content_digest import BARE_SHA256_PATTERN
 from ..quota.turn_envelope import COMPLETE_TURN_PLAN_SCHEMA_VERSION
@@ -21,6 +21,7 @@ from .recovery import (
     assess_existing_turn_recovery, assess_locked_turn_recovery, host_attempt_requirements,
 )
 from .session_recovery import SessionBindingResolver
+from .strict_json import strict_object
 from .transaction import TRANSACTION_PHASES
 from .turn_contract_generated import LoopXTurnResultKind
 from .command_validation import TaskValidator, normalize_host_argv
@@ -99,35 +100,6 @@ def _argv_digest(argv: Sequence[str]) -> str:
 
 def _digest(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
-
-
-def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    value: dict[str, Any] = {}
-    for key, item in pairs:
-        if key in value:
-            raise ValueError("duplicate JSON key in Host recovery")
-        value[key] = item
-    return value
-
-
-def _reject_constant(_token: str) -> None:
-    raise ValueError("non-finite JSON constant in Host recovery")
-
-
-def _finite_float(token: str) -> float:
-    value = float(token)
-    if not math.isfinite(value):
-        raise ValueError("non-finite JSON number in Host recovery")
-    return value
-
-
-def _strict_object(text: str) -> dict[str, Any]:
-    value = json.loads(
-        text, object_pairs_hook=_unique_object, parse_constant=_reject_constant, parse_float=_finite_float,
-    )
-    if not isinstance(value, dict):
-        raise ValueError("Host recovery requires a JSON object")
-    return value
 
 
 def _capture_path(journal_path: Path, attempt: int) -> Path:
@@ -239,7 +211,7 @@ def recover_host_candidate(
             raw = stream.read(_MAX_CAPTURE_BYTES + 1)
         if len(raw) > _MAX_CAPTURE_BYTES or hashlib.sha256(raw).hexdigest() != expected_sha256:
             return None
-        capture = _strict_object(raw.decode("utf-8"))
+        capture = strict_object(raw.decode("utf-8"))
         request = capture.get("stdin")
         if (
             capture.get("turn_key") != turn_key or capture.get("attempt") != attempt
@@ -261,11 +233,11 @@ def recover_host_candidate(
         )
         if process["outcome"] != "exited" or process["returncode"] != 0 or not process["output_complete"]:
             return None
-        response = _strict_object("".join(output))
+        response = strict_object("".join(output))
         if codex:
             # A trusted, pre-bound verifier must independently witness both
             # termination and the outcome of this exact dispatch.
-            witness = _strict_object(request)
+            witness = strict_object(request)
             digest = witness.get("native_session_sha256")
             if (witness.get("turn_key") == turn_key and witness.get("attempt") == attempt
                     and isinstance(digest, str) and BARE_SHA256_PATTERN.fullmatch(digest)
@@ -321,6 +293,7 @@ def _accept_codex_completion(
     return True
 
 
+@turn_stage("host_recovery")
 def assess_host_recovery(
     journal: dict[str, Any], plan: Mapping[str, Any], request: Mapping[str, Any], *,
     journal_path: Path, project: Path, goal_id: str, agent_id: str, turn_key: str,
@@ -428,4 +401,9 @@ def assess_host_recovery(
         )
         if assessment.decision.get("action") == "continue":
             journal.update(reconciled)
+    observe_turn_event("recovery_checked")
+    if original_result_recovered:
+        observe_turn_event("original_result_recovered")
+    if assessment.decision.get("action") == "return_existing":
+        observe_turn_event("return_existing")
     return assessment, original_result_recovered

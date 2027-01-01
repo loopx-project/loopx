@@ -94,6 +94,19 @@ the same capability and references, use the selected `candidate_revision` in
 the proposal. Leave it absent when the original candidate had no revision.
 Only supply public-safe revision identifiers.
 
+When preparing an [agreed Todo handoff](../../../docs/architecture/rfcs/cross-session-memory-substrate-v0.md#rich-handoff-context),
+record the attempt in `approaches_tried`. Include the original `trial_basis_digest`
+and a public-safe reference to the owner's result in the same context's
+`source_refs`. Two proposals can produce identical error output. Keep the
+mapping for each trial in the owner's record if several attempts share a note.
+
+Run `handoff inspect` with this Turn's CLI, keeping `--registry` and
+`--runtime-root` when present. If `note_state=current`, check
+`digest.approaches_tried` and `digest.source_refs` against the original
+records. If the match is ambiguous, continue independent work and verify
+the trial before reporting feedback or retrying it. A change of Agent makes
+the old feedback stale even when the Todo and its history travel together.
+
 For a later read, recheck applicability and enabled state with the original
 owner. Keep the selected version, configuration, effect and rollback references
 together. Once the owner records a result, attach `trial_feedback` to that

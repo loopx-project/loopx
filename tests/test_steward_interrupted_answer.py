@@ -717,9 +717,9 @@ def test_settled_native_error_releases_core_for_independent_input(tmp_path, lang
 
 
 @pytest.mark.parametrize("fault", [None, "stop", "source-changed", "unknown-native", "no-capacity", "native-changed",
-    "review-action", "post-enqueue-crash", "image-view", "checkpoint-live", "checkpoint-cold",
+    "review-action", "post-enqueue-crash", "image-view", "checkpoint-live", "checkpoint-cold", "checkpoint-returns",
     "checkpoint-before-review", "checkpoint-before-review-account-change",
-    "checkpoint-injection-unknown", "checkpoint-empty", "checkpoint-settings-change"])
+    "checkpoint-injection-unknown", "checkpoint-empty", "checkpoint-settings-change", "delivered-retry"])
 def test_restarted_codex_steward_gets_one_original_read_only_answer(steward, monkeypatch, fault):
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
     from loopx.chat.agent import CodexChatAgentError
@@ -787,7 +787,26 @@ def test_restarted_codex_steward_gets_one_original_read_only_answer(steward, mon
         return start_turn(adapter, message, observed, **kwargs)
 
     monkeypatch.setattr(CodexAppServerAdapter, "start_turn", restart_after_output)
-    event = provider.event("steward-app", "restart-original-question", "Explain the existing change")
+    question = "Explain the existing change"
+    event = provider.event("steward-app", "restart-original-question", question)
+    if fault == "delivered-retry":
+        # The same reply after a restart carries a longer thread excerpt.
+        root_id, thread_id = "om_original", "omt_repeat"
+        root = provider.messages[root_id] = {
+            "message_id": root_id, "chat_id": event["chat_id"], "msg_type": "text",
+            "sender": {"id": provider.profile_apps["steward-app"], "sender_type": "app"},
+            "content": "Change summary", "thread_id": thread_id,
+            "thread_message_position": "-1", "thread_replies": [],
+        }
+
+        def quote(item):
+            item.update(root_id=root_id, parent_id=root_id, thread_id=thread_id)
+            saved = provider.messages[item["message_id"]]
+            saved.update(item, thread_message_position=str(len(root["thread_replies"])))
+            root["thread_replies"].append(saved)
+            return item
+
+        quote(event)
     transport.admit("steward-app", event)
     ref = identity_ref(binding["provider_ref"], event["message_id"])
     original = transport.core.read_request(ref)
@@ -856,6 +875,34 @@ def test_restarted_codex_steward_gets_one_original_read_only_answer(steward, mon
         provider.messages[event["message_id"]]["content"] = "Revised original source"
     restarted = LarkPrivateConversations(controller=runtime, runtime_root=store.root.parent,
         runner=provider, cli_bin="lark-cli")
+    if fault == "delivered-retry":
+        original_before_retry = restarted.core.read_request(ref)
+        monkeypatch.setattr(CodexAppServerAdapter, "start_turn", start_turn)
+        retry = quote(provider.event("steward-app", "same-question", question))
+        restarted.admit("steward-app", retry)
+        retry_ref = identity_ref(binding["provider_ref"], retry["message_id"])
+        later = restarted.core.read_request(retry_ref)
+        sid = original["session_id"]
+        assert later["session_id"] == sid and later["message"] != original["message"]
+        assert runtime.wait_for_turn(session_id=sid, turn_id=later["turn_id"], timeout_sec=15)["status"] == "completed"
+        restarted.reconcile_request(restarted.root / f"{retry_ref}.json")
+        assert restarted.core.read_request(retry_ref)["delivery_verified"] is True
+        from loopx.extensions.managed_delivery import native_reply_context
+
+        session = store.load_session(sid)
+        before = native_reply_context(store, session, failed, original["message"])
+        after = native_reply_context(store, session, store.load_turn(sid, later["turn_id"]), later["message"])
+        assert before.same_request(after)
+        for change in ({"source_text": "New instruction"}, {"parent": {**after.view["parent"], "message_id": "other"}},
+                       {"parent": {**after.view["parent"], "complete": False}}):
+            assert not before.same_request(type(after)(after.scope, {**after.view, **change}))
+        assert not restarted.core.context_recovery_candidate(ref)
+        restarted.reconcile_request(path)
+        assert restarted.core.read_request(ref) == original_before_retry
+        assert not probes and not store.load_session(sid).get("answer_review")
+        assert store.load_session(sid)["manager_runtime_profile"] == "trusted_owner"
+        assert not runtime.adapters[sid].session.read_only_review
+        return
     review_trace_start = 0
     if cold_before_review:
         runtime.adapters.pop(original["session_id"]).close_session()
@@ -915,7 +962,19 @@ def test_restarted_codex_steward_gets_one_original_read_only_answer(steward, mon
             parked = review_session["parked_native_working"]
             assert parked["thread_id"] == "working-thread" and parked["review_turn_ids"] == [done["turn_id"]]
             assert review_session["upstream_thread_id"] == "review-thread"
-            if fault == "checkpoint-cold":
+            returns = ["First follow-up", "Second follow-up"] if fault == "checkpoint-returns" else []
+            for i, text in enumerate(returns):
+                store.append_message(sid, role="agent", text=text, turn_id=original["turn_id"],
+                                     origin="manager_followup", message_id=f"handoff.{i:064x}")
+            if returns:
+                from loopx.capabilities.native_chat.codex_adapter import NativeHistoryRestoration
+                guard = NativeHistoryRestoration(runtime, review_session, None, None, lambda: None, True)
+                history = store.messages(sid)
+                for invalid in ({"origin": None}, {"turn_id": "unrelated"}, {"attachments": [{}]},
+                                {"message_id": history[-2]["message_id"]}, {"message_id": ""}):
+                    changed = [*history[:-1], {**history[-1], **invalid}]
+                    assert guard._working_suffix(changed, parked) is None
+            if fault in {"checkpoint-cold", "checkpoint-returns"}:
                 runtime.adapters.pop(sid).close_session()
                 assert store.load_session(sid)["parked_native_working"] == parked
             monkeypatch.setattr(CodexAppServerAdapter, "start_turn", start_turn)
@@ -926,7 +985,7 @@ def test_restarted_codex_steward_gets_one_original_read_only_answer(steward, mon
             preparation = next_turn["native_context_preparation"]
             assert preparation["source_thread_id"] == "working-thread", "observe the inherited working thread, not the isolated review"
             assert preparation["planned_method"] == ("thread/resume" if fault == "checkpoint-empty" else "thread/fork")
-            assert preparation["history_message_count"] == (0 if fault == "checkpoint-empty" else 1)
+            assert preparation["history_message_count"] == (0 if fault == "checkpoint-empty" else 1 + len(returns))
             assert preparation["native_checkpoint_requested"] and preparation["working_checkpoint_available"]
             packets = [json.loads(line) for line in capture.read_text().splitlines()][len(calls):]
             methods = [packet["method"] for packet in packets]
@@ -945,7 +1004,7 @@ def test_restarted_codex_steward_gets_one_original_read_only_answer(steward, mon
                 injected = [p["params"] for p in packets if p["method"] == "thread/inject_items"]
                 assert len(injected) == 1 and injected[0]["threadId"] == "continued-thread"
                 suffix = [(item["role"], item["content"][0]["text"]) for item in injected[0]["items"]]
-                assert suffix == [("assistant", done["response"]["message"])]
+                assert suffix == [("assistant", text) for text in [done["response"]["message"], *returns]]
                 assert "Next independent question" not in str(suffix)
                 if fault == "checkpoint-injection-unknown":
                     assert next_turn["status"] == "failed" and "turn/start" not in methods
@@ -956,6 +1015,8 @@ def test_restarted_codex_steward_gets_one_original_read_only_answer(steward, mon
                     assert store.load_session(sid)["upstream_thread_id"] == "continued-thread"
             if fault not in {"checkpoint-injection-unknown", "checkpoint-settings-change"}:
                 assert store.load_session(sid).get("parked_native_working") is None
+                assert store.load_session(sid)["manager_runtime_profile"] == "trusted_owner"
+                assert not runtime.adapters[sid].session.read_only_review
     assert store._turn_path(original["session_id"], original["turn_id"]).read_bytes() == failure_bytes
     assert artifact.read_text() == "Original effect, do not repeat"
 

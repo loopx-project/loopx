@@ -482,9 +482,11 @@ function makeAgent(session, route) {{
     session.seq = session.events.length;
     emit("session/event", session, ev);
   }};
-  let currentRoute = {{ ...route }};
+  let currentRoute = {{ ...(IGNORE_EXTRA ? {{ ...route, maxTokens: undefined }} : route) }};
+  if (IGNORE_EXTRA) delete currentRoute.maxTokens;
   const agent = {{
     status: "idle",
+    options: {{ ...currentRoute }},
     session,
     scope: {{ ctx }},
     inbox: {{ nextTurn: [], nextStep: [], remove: () => false }},
@@ -512,6 +514,7 @@ function makeAgent(session, route) {{
           provider: currentRoute.provider,
           model: currentRoute.model,
           ...(currentRoute.reasoningEffort ? {{ reasoningEffort: currentRoute.reasoningEffort }} : {{}}),
+          ...(currentRoute.maxTokens !== undefined ? {{ maxTokens: currentRoute.maxTokens }} : {{}}),
         }}));
         const effectiveMaxTokens = LONG_TURN_DRIFT ? proposed.maxTokens + 1 : proposed.maxTokens ?? 256000;
         const header = {{

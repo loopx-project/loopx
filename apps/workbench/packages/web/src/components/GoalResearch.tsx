@@ -1,9 +1,11 @@
+import { Popover } from './Popover';
 import { ResearchUsageComparison } from './ResearchUsageComparison';
 import { ResearchTurnCosts } from './ResearchTurnCosts';
 import { ResearchCaseStudyArticle } from './ResearchCaseStudy';
 import { ExecutionObservationRow, GoalResearchTimeline } from './GoalResearchTimeline';
 import { AcceptanceTreeAdaptiveCard } from './GoalAcceptance';
-import { PAIRED_ABBA_VARIANCE_THRESHOLD, type AcceptanceTreeView } from '../loopx/acceptance';
+import { selectNewestAcceptanceTree } from './GoalHome';
+import { PAIRED_ABBA_VARIANCE_THRESHOLD, readAcceptance, type AcceptanceTreeView } from '../loopx/acceptance';
 import {
   readCaseStudyCatalog,
   type CaseStudyCatalogRead,
@@ -61,9 +63,13 @@ function formatMeasurementValue(value: number | null, unit: string): string {
 }
 
 function formatDeltaValue(delta: number | null, unit: string): string {
-  if (delta === null) return '—';
+  if (delta === null || !Number.isFinite(delta)) return '—';
   const normalized = Object.is(delta, -0) || delta === 0 ? 0 : delta;
-  const formatted = formatNumeric(normalized);
+  const rounded = formatNumeric(normalized);
+  // Preserve direction below the ordinary display precision without floating-point noise.
+  const formatted = normalized !== 0 && Number(rounded) === 0
+    ? Number(normalized.toPrecision(3)).toExponential()
+    : rounded;
   const signed = normalized > 0 ? `+${formatted}` : formatted;
   return unit ? `${signed} ${unit}` : signed;
 }
@@ -92,6 +98,11 @@ function ComparisonGroupCard({
   group: ExploreComparisonGroup;
   selectedCandidate: string | null;
 }) {
+  const [referenceId, setReferenceId] = useState<string | null>(null);
+  const referenceTrigger = useRef<HTMLButtonElement>(null);
+  const reference = group.arms.find(arm => arm.armId === referenceId);
+  const referenceLabel = referenceId === null ? t('loopx.research.bestLabel')
+    : reference ? `${reference.candidateRef} · ${reference.findingTitle}` : t('loopx.research.referenceMissing');
   const visibleArms = useMemo(
     () => (selectedCandidate ? group.arms.filter(arm => arm.candidateRef === selectedCandidate) : group.arms),
     [group.arms, selectedCandidate],
@@ -121,13 +132,36 @@ function ComparisonGroupCard({
         </div>
       </header>
 
+      <div className="goal-research-reference">
+        <Popover label={t('loopx.research.referenceLabel')} triggerRef={referenceTrigger}
+          triggerClassName="goal-task-btn" triggerTitle={referenceLabel}
+          trigger={<>{t('loopx.research.referenceLabel')}: {referenceLabel}</>}>
+          {close => {
+            const choose = (id: string | null) => {
+              setReferenceId(id); close(); referenceTrigger.current?.focus({ preventScroll: true });
+            };
+            return <>
+              <p className="pop-hint">{t('loopx.research.referenceHint')}</p>
+              <button className="pop-item" aria-pressed={referenceId === null} onClick={() => choose(null)}>{t('loopx.research.bestLabel')}</button>
+              {group.arms.map(arm => <button key={arm.armId} className="pop-item" disabled={arm.value === null}
+                aria-pressed={referenceId === arm.armId} onClick={() => choose(arm.armId)}>
+                <span className="pop-item-text"><span className="pop-item-label">{arm.candidateRef} · {formatMeasurementValue(arm.value, arm.unit)}</span>
+                  <small className="pop-item-hint">{arm.findingTitle} · {arm.recordedAt ? formatDateTime(arm.recordedAt) : '—'}{arm.superseded ? ` · ${t('loopx.research.superseded')}` : ''}</small>
+                </span>
+              </button>)}
+            </>;
+          }}
+        </Popover>
+        {referenceId !== null && !reference && <span role="status">{t('loopx.research.referenceMissingHint')}</span>}
+      </div>
+
       <div className="goal-research-table-wrap">
         <table className="goal-research-table">
           <thead>
             <tr>
               <th scope="col">{t('loopx.research.colCandidate')}</th>
               <th scope="col">{t('loopx.research.colValue')}</th>
-              <th scope="col">{t('loopx.research.colDelta')}</th>
+              <th scope="col">{t(referenceId === null ? 'loopx.research.colDelta' : 'loopx.research.colReferenceDelta')}</th>
               <th scope="col">{t('loopx.research.colFinding')}</th>
               <th scope="col">{t('loopx.research.colRecorded')}</th>
             </tr>
@@ -159,7 +193,9 @@ function ComparisonGroupCard({
                     </div>
                   </td>
                   <td className="goal-research-num">{formatMeasurementValue(arm.value, arm.unit)}</td>
-                  <td className="goal-research-num">{formatDeltaValue(arm.deltaFromBest, arm.unit)}</td>
+                  <td className="goal-research-num">{formatDeltaValue(referenceId === null ? arm.deltaFromBest
+                    : arm.value === null || reference?.value == null ? null
+                    : (group.higherIsBetter ? arm.value - reference.value : reference.value - arm.value), arm.unit)}</td>
                   <td>
                     <span>{arm.findingTitle}</span>
                     {arm.status && arm.status !== 'completed' && !isBlocked && (
@@ -828,7 +864,7 @@ function ExploreResearch({
 
           <div className="goal-research-groups">
             {projection.comparisonGroups.map(group => (
-              <ComparisonGroupCard key={group.key} group={group} selectedCandidate={selectedCandidate} />
+              <ComparisonGroupCard key={`${goalId}:${group.key}`} group={group} selectedCandidate={selectedCandidate} />
             ))}
           </div>
 
@@ -997,10 +1033,36 @@ function ResearchYardstickFidelity({ tree }: { tree: AcceptanceTreeView }) {
 }
 
 export function GoalResearch(props: Parameters<typeof ExploreResearch>[0] & { machineAvailable?: boolean; goal?: LoopxGoal }) {
-  const metricTree = props.goal?.acceptance?.goalId === props.goalId && props.goal.acceptance.contract?.acceptanceTree?.metrics.length
-    ? props.goal.acceptance.contract.acceptanceTree
-    : null;
   const canProbeCaseStudy = props.machineAvailable !== false && Boolean(props.token);
+  const [liveAcceptance, setLiveAcceptance] = useState<{ goalId: string; tree: AcceptanceTreeView | null }>({
+    goalId: props.goalId,
+    tree: null,
+  });
+  useEffect(() => {
+    setLiveAcceptance({ goalId: props.goalId, tree: null });
+    if (!canProbeCaseStudy || !props.token) return;
+    const controller = new AbortController();
+    void readAcceptance(props.token, props.goalId, controller.signal)
+      .then(readback => {
+        if (controller.signal.aborted || readback.goalId !== props.goalId) return;
+        const nextTree = readback.contract?.acceptanceTree ?? null;
+        setLiveAcceptance(prev => ({
+          goalId: props.goalId,
+          tree: prev.goalId === props.goalId ? selectNewestAcceptanceTree(nextTree, prev.tree) : nextTree,
+        }));
+      })
+      .catch(() => {
+        // Leave prop-backed tree and ExploreResearch intact when live acceptance is unavailable.
+      });
+    return () => controller.abort();
+  }, [canProbeCaseStudy, props.goalId, props.token]);
+
+  const propTree = props.goal?.acceptance?.goalId === props.goalId
+    ? (props.goal.acceptance.contract?.acceptanceTree ?? null)
+    : null;
+  const scopedLiveTree = liveAcceptance.goalId === props.goalId ? liveAcceptance.tree : null;
+  const activeTree = selectNewestAcceptanceTree(scopedLiveTree, propTree);
+  const metricTree = activeTree?.metrics.length ? activeTree : null;
   const [readingMode, setReadingMode] = useState<'case' | 'records'>('case');
   const [selectedPackId, setSelectedPackId] = useState<string | null>(null);
   const [caseState, setCaseState] = useState<{

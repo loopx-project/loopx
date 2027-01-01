@@ -1,8 +1,10 @@
+import {acceptanceKeys, acceptanceRequire, acceptanceText, list, unique, validationFiles} from "./acceptance_fields.ts";
+export {acceptanceKeys, acceptanceRequire, acceptanceText} from "./acceptance_fields.ts";
 import {NON_WORK_FIELDS, goalAcceptanceTodoDigest} from "./acceptance_work_basis.ts";
 export {goalAcceptanceTodoDigest} from "./acceptance_work_basis.ts";
 import {goalOutcomeCheckBasis, projectGoalOutcomes} from "./outcome_requirements.ts";
 import {projectGoalObjective, currentGoalObjective} from "./goal_objective.ts";
-import {projectGoalAcceptanceTree} from "./acceptance_tree.ts";
+import {GOAL_ACCEPTANCE_TREE_SCHEMA, projectGoalAcceptanceTree} from "./acceptance_tree.ts";
 /** Owner-configured acceptance basis.
  *  The Todo manifest is unchanged. */
 import type {JsonObject} from "../effect_program.ts";
@@ -15,7 +17,7 @@ import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import {parseWireExactGoalRef, readGoalAcceptanceLifecycle, sameExactGoalRef, type GoalAcceptanceLifecycle,
   type WireExactGoalRef} from "./acceptance_lifecycle.ts";
 
-import {normalizeAcceptanceOracle, normalizeOracleEvidence, projectAcceptanceOracle, validateOracleResults, type AcceptanceOracle} from "./acceptance_oracle.ts";
+import {conflictingOracleVersions, normalizeAcceptanceOracle, normalizeOracleEvidence, projectAcceptanceOracle, validateOracleResults, type AcceptanceOracle} from "./acceptance_oracle.ts";
 
 export const GOAL_ACCEPTANCE_SCHEMA = "loopx_goal_acceptance_v2";
 export interface AcceptanceCriterion extends JsonObject {
@@ -57,6 +59,7 @@ export interface AcceptanceVerification extends JsonObject {
   work_digest: string;
   todo_id: string | null;
   results: AcceptanceResult[];
+  regression_refs?: Record<string, string>;
 }
 export interface AcceptanceState extends JsonObject {
   schema_version: typeof GOAL_ACCEPTANCE_SCHEMA;
@@ -85,6 +88,15 @@ export function clearedGoalAcceptance(revision: number, goalRef: WireExactGoalRe
 export function configuredGoalChecks(value: JsonObject | null | undefined): JsonObject | null {
   return value && value.enabled !== false && Array.isArray(value.criteria) ? value : null;
 }
+
+/** A public tree informs work even in the absence of executable checks.
+ * Only configuredGoalChecks may activate the Todo guards. */
+export function hasGoalAcceptanceBasis(value: JsonObject | null | undefined): boolean {
+  const tree = value?.acceptance_tree as JsonObject | undefined;
+  return !!(configuredGoalChecks(value) || value?.outcome_requirements || value?.goal_objective ||
+    tree?.schema_version === GOAL_ACCEPTANCE_TREE_SCHEMA);
+}
+
 export type AcceptanceBindingState = "ready" | "unbound" | "stale";
 export interface AcceptanceTask extends JsonObject {
   todo_id: string;
@@ -114,18 +126,6 @@ export function acceptanceValidationEffects(requirements: AcceptanceCompletionRe
   }}));
 }
 
-export function acceptanceRequire(condition: unknown, message: string): asserts condition {
-  if (!condition) throw new AuthorityStoreProtocolError(message);
-}
-export function acceptanceKeys(value: JsonObject, required: readonly string[], optional: readonly string[] = []): void {
-  acceptanceRequire(required.every(key => Object.hasOwn(value, key)) &&
-    Object.keys(value).every(key => required.includes(key) || optional.includes(key)), "acceptance fields are missing or unsupported");
-}
-export function acceptanceText(value: unknown, label: string, limit = 4096): string {
-  acceptanceRequire(typeof value === "string" && value.trim().length > 0 &&
-    value.length <= limit && !value.includes("\0"), `${label} must be nonempty bounded text`);
-  return value.trim();
-}
 function id(value: unknown): string {
   const result = acceptanceText(value, "acceptance identifier", 128);
   acceptanceRequire(result === value && /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(result), "acceptance identifier must be a safe token");
@@ -139,33 +139,6 @@ function criterionId(value: unknown): string {
     "acceptance criterion identifier must be an opaque token");
   return result;
 }
-function list(value: unknown, label: string, max: number, min = 0): unknown[] {
-  acceptanceRequire(Array.isArray(value) && value.length >= min && value.length <= max, `${label} has invalid size`);
-  return value;
-}
-function unique(values: string[], label: string): string[] {
-  acceptanceRequire(new Set(values).size === values.length, `${label} contains duplicate identifiers`);
-  return values.sort(authorityUnicodeCompare);
-}
-
-/** Explicit file pins only. The host checks repository containment and bytes
- * before/after execution; pins do not attest transitive imports or dependencies. */
-function validationFiles(value: unknown): {path: string; sha256: string}[] {
-  const files = list(value, "validation files", 16).map(value => {
-    const file = canonicalAuthorityObject(value, "validation file");
-    acceptanceKeys(file, ["path", "sha256"]);
-    const path = acceptanceText(file.path, "validation file path", 1024);
-    acceptanceRequire(path === file.path && /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/.test(path) &&
-      path.split("/").every(part => part !== "." && part !== ".."),
-      "validation file path must be repository-relative with safe path segments; absolute paths, backslashes and dot segments are forbidden");
-    acceptanceRequire(typeof file.sha256 === "string" && /^[a-fA-F0-9]{64}$/.test(file.sha256),
-      "validation file sha256 must contain exactly 64 hexadecimal characters");
-    return {path, sha256: file.sha256.toLowerCase()};
-  });
-  unique(files.map(file => file.path), "validation file paths");
-  return files.sort((left, right) => authorityUnicodeCompare(left.path, right.path));
-}
-
 /** Scope is owner-authored identity, never inferred from prose, bindings or
  * mutable Todo role/class. Omission preserves the original Goal-wide contract
  * and its canonical bytes; an explicit subset may still contain unbound work. */
@@ -409,7 +382,8 @@ export function readGoalAcceptanceAuthority(head: JsonObject, goalId: string): G
   let verification: AcceptanceVerification | null = null;
   if (state.verification !== null) {
     const receipt = canonicalAuthorityObject(state.verification, "acceptance verification");
-    acceptanceKeys(receipt, ["operation_id", "contract_revision", "contract_digest", "work_digest", "todo_id", "results"]);
+    acceptanceKeys(receipt, ["operation_id", "contract_revision", "contract_digest", "work_digest", "todo_id", "results"],
+      ["regression_refs"]);
     const operationId = acceptanceText(receipt.operation_id, "verification operation id", 256);
     acceptanceRequire(operationId === receipt.operation_id, "verification operation id must be trimmed");
     acceptanceRequire(Number.isSafeInteger(receipt.contract_revision) && Number(receipt.contract_revision) > 0 &&
@@ -428,6 +402,12 @@ export function readGoalAcceptanceAuthority(head: JsonObject, goalId: string): G
     }
     verification = {...receipt, operation_id: operationId, todo_id: todoId,
       results: normalizeAcceptanceResults(receipt.results, expectedIds)} as AcceptanceVerification;
+    if (receipt.regression_refs !== undefined) {
+      const refs = canonicalAuthorityObject(receipt.regression_refs, "verification regression references");
+      const failed = new Set(verification.results.filter(row => !row.passed).map(row => row.criterion_id));
+      acceptanceRequire(todoId === null && Object.keys(refs).length > 0 && Object.entries(refs).every(([key, ref]) =>
+        failed.has(key) && typeof ref === "string" && BARE_SHA256_PATTERN.test(ref)), "invalid verification regression references");
+    }
     if (receipt.contract_revision === state.revision) validateOracleResults(document.criteria, verification.results);
   }
   return authority(legacy && state.enabled === false ? null : {
@@ -437,9 +417,11 @@ export function readGoalAcceptanceAuthority(head: JsonObject, goalId: string): G
 }
 
 export function readGoalAcceptance(head: JsonObject, goalId: string): AcceptanceState | null {
-  const authority = readGoalAcceptanceAuthority(head, goalId);
-  if (authority.kind === "legacy") return authority.state;
-  return authority.owner_matches ? authority.state : null;
+  return ownedAcceptanceState(readGoalAcceptanceAuthority(head, goalId));
+}
+
+function ownedAcceptanceState(authority: GoalAcceptanceAuthority): AcceptanceState | null {
+  return authority.kind === "legacy" || authority.owner_matches ? authority.state : null;
 }
 
 export function bindGoalAcceptanceStateOwner(
@@ -553,13 +535,12 @@ export class GoalAcceptanceRead {
     return state && criteria.length ? structuredClone({revision: state.revision, digest: state.digest, criteria}) : null;
   }
 
-  private checks(): JsonObject {
+  private checks(): JsonObject & {tasks?: AcceptanceTask[]} {
     const authority = this.readAuthority();
     const exactProjection = authority.kind === "exact"
       ? {lifecycle_state: authority.lifecycle.state, goal_ref: authority.lifecycle.goal_ref}
       : {};
-    const state = authority.kind === "legacy" ? authority.state
-      : authority.owner_matches ? authority.state : null;
+    const state = ownedAcceptanceState(authority);
     if (!state || authority.kind === "exact" && authority.lifecycle.state !== "active") {
       return {...exactProjection};
     }
@@ -577,6 +558,7 @@ export class GoalAcceptanceRead {
       if (receipt.contract_revision !== state.revision || receipt.contract_digest !== state.digest ||
           receipt.work_digest !== acceptanceWorkDigest(todos, state.document.scope, this.head)) status = "stale";
       else if (receipt.results.some(item => !item.passed)) status = "failed";
+      else if (conflictingOracleVersions(receipt.results)) status = "stale";
       else if (receipt.todo_id !== null) status = "partial";
       else status = "accepted";
     }
@@ -588,14 +570,36 @@ export class GoalAcceptanceRead {
         ...(criterion.oracle === undefined ? {} : {oracle: projectAcceptanceOracle(criterion, receipt?.results.find(row => row.criterion_id === criterion.id), status === "stale" || status === "held")})})),
       tasks, held_todo_ids: held.map(task => task.todo_id), status,
       verification: receipt ? {operation_id: receipt.operation_id, contract_revision: receipt.contract_revision,
-        contract_digest: receipt.contract_digest, todo_id: receipt.todo_id, results: receipt.results} : null};
+        contract_digest: receipt.contract_digest, todo_id: receipt.todo_id, results: receipt.results,
+        ...(receipt.regression_refs ? {regression_refs: receipt.regression_refs} : {})} : null};
   }
 
-  contract(registeredAgents?: unknown): JsonObject {
+  /** Checkpoint recovery needs the original owner document and only current,
+   * bound failures. Leave selection of the admitted work to the checkpoint. */
+  checkpointFacts(): JsonObject {
+    const authority = this.readAuthority();
+    const state = ownedAcceptanceState(authority);
+    const receipt = state?.verification;
+    const acceptance = {revision: state?.revision ?? null, contract_digest: state?.digest ?? null,
+      contract: state?.document ?? null};
+    if (!receipt?.results.some(result => !result.passed)) return {acceptance};
+    const checks = this.checks();
+    if (checks.status !== "failed" || !checks.tasks) return {acceptance};
+    const failed = new Set(receipt.results.filter(result => !result.passed).map(result => result.criterion_id));
+    const failures = checks.tasks.flatMap(task => {
+      if (!task.applicable || task.state !== "ready" ||
+          (receipt.todo_id !== null && receipt.todo_id !== task.todo_id)) return [];
+      const ids = task.criterion_ids.filter(id => failed.has(id));
+      return ids.length ? [{todo_id: task.todo_id, criterion_ids: ids}] : [];
+    });
+    return {acceptance, failed_checks: failures};
+  }
+
+  contract(registeredAgents?: unknown, options?: {inspectTree?: boolean}): JsonObject {
     const checks = structuredClone(this.checks());
     const outcomes = projectGoalOutcomes(this.head, this.goalId, checks, registeredAgents);
     const objective = projectGoalObjective(this.head, registeredAgents);
-    const acceptanceTree = projectGoalAcceptanceTree(this.head, this.goalId);
+    const acceptanceTree = projectGoalAcceptanceTree(this.head, this.goalId, options);
     return {
       ...checks,
       ...(outcomes === null ? {} : {outcome_requirements: outcomes}),
@@ -606,8 +610,7 @@ export class GoalAcceptanceRead {
 
   workGuards(todoIds: readonly string[]): Record<string, JsonObject> {
     const authority = this.readAuthority();
-    const state = authority.kind === "legacy" ? authority.state
-      : authority.owner_matches ? authority.state : null;
+    const state = ownedAcceptanceState(authority);
     if (!state) return {};
     this.validateTodoReadModel();
     const todos = this.read.todoIndex.todos, bindings = this.bindingIndex(state);
@@ -692,6 +695,8 @@ export function validateAcceptanceCompletion(head: JsonObject, goalId: string, t
   // Older completion receipts could omit oracle versions. Keep their task
   // outcome without treating it as a current observation of the artifact.
   validateOracleResults(requirements.criteria, results.filter(item => item.oracle_evidence !== undefined));
+  acceptanceRequire(!conflictingOracleVersions(results),
+    "Acceptance checks observed different versions of the same artifact. Rerun on a stable version.");
   return {...receipt, results};
 }
 

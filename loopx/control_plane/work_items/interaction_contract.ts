@@ -1,6 +1,6 @@
 import {completeGoalNarrative} from "./goal_context_source.ts";
 import {actionSelectionNeedsRecovery} from "./action_selection_admission.ts";
-import {configuredGoalChecks} from "../goals/acceptance_contract.ts";
+import {hasGoalAcceptanceBasis} from "../goals/acceptance_contract.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {projectTurnStartUnavailableContext} from "../capability_hooks.ts";
 import { createHash } from "node:crypto";
@@ -194,7 +194,9 @@ function quietModeAllowsNoop(
 }
 
 /** Select only Python-coded scalar/label views; never emulate Python str/repr here. */
-export function selectPrimaryActionInstruction(value: unknown, mode: string): string | null {
+export function selectPrimaryActionInstruction(
+  value: unknown, mode: string, selectedWork?: JsonObject | null,
+): string | null {
   const facts = requireJsonObject(value, "primary action instruction facts");
   const object = (key: string) => requireJsonObject(facts[key], `primary action ${key}`);
   const text = (source: JsonObject, key: string) => optionalString(source[key], `primary action ${key}`);
@@ -216,7 +218,12 @@ export function selectPrimaryActionInstruction(value: unknown, mode: string): st
   const firstCandidate = (): string | null => {
     const lane = object("agent_lane"), work = object("work_lane");
     const laneText = text(lane, requireBoolean(lane.next_step_truthy, "next_step_truthy") ? "next_step_label" : "label");
-    if (laneText) return addressed(lane, laneText);
+    if (laneText) {
+      const lead = addressed(lane, laneText);
+      if (!selectedWork?.todo_id || selectedWork.todo_id !== lane.todo_id) return lead;
+      return "Keep only actions needed for the current Goal. Drop stale steps, protect unchanged behavior "
+        + `and verify against current evidence. Earlier suggestion: ${lead}`;
+    }
     if (work.monitor_kind === "todo_monitor_due") {
       for (const item of rows(work, "monitor_due_items")) {
         const label = text(item, "label");
@@ -549,10 +556,12 @@ export function projectInteractionExecution(value: unknown): InteractionExecutio
   if (Object.hasOwn(request, "primary_action_facts")) {
     const packet = requireJsonObject(request.selection_packet, "selection packet");
     if (!actionSelectionNeedsRecovery(packet, {must_attempt: mustAttempt, delivery_allowed: deliveryAllowed})) {
-      decision.primary_action = mode === "autonomous_replan" && action === EffectiveAction.NORMAL_RUN && deliveryAllowed
-        ? "Review current evidence before work. If retaining this Todo, execute and validate it now. "
-          + "Settle once with the required stride decision, evidence and actual delivery classification."
-        : selectPrimaryActionInstruction(request.primary_action_facts, mode);
+      const normalWork = action === EffectiveAction.NORMAL_RUN && deliveryAllowed;
+      decision.primary_action = mode === "autonomous_replan" && normalWork
+        ? "Use the writeback contract to decide whether to reassess. If retaining this Todo, execute and validate it now. "
+          + "Settle once with the decision, evidence and actual delivery classification."
+        : selectPrimaryActionInstruction(request.primary_action_facts, mode,
+            normalWork && mode === "bounded_delivery" ? jsonObject(packet.selected_todo) : null);
     }
   }
   return decision;
@@ -870,6 +879,8 @@ function interactionRequiredReads(request: JsonObject): JsonObject {
     "goal_acceptance", "Use the canonical goal_objective before the older source text. Only if your adoption is missing/stale, review your own work, reconcile Todo/Vision changes, then use adopt-objective with your Agent id, exact revision/digest, own objective_work_digest and review_summary. New execution is held until your adoption. Other peers adopt independently; existing Turn settlement/release remains available. Preserve root acceptance, permissions and stops. Adopt once per objective revision, never per Turn or work/peer update. Reuse complete inline context without extra reads/writes.");
   if (checksPresent || request.goal_outcomes_present === true) add(`${prefix} --format json goal-acceptance inspect --goal-id ${goalArg}`,
     "goal_acceptance", request.goal_outcomes_present === true ? FULL_OUTCOME_READ_GUIDANCE : "Read full configured objective, non-goals and criteria with scope/revision. Scoped acceptance does not replace Goal intent or prove completion; Removed or changed checks require a fresh guard.");
+  if (request.goal_acceptance_tree_present === true) add(`${prefix} --format json goal-acceptance inspect --goal-id ${goalArg}`,
+    "goal_acceptance", "Use the current acceptance tree gates and metrics. Guidance alone cannot establish completion.");
   const combined = deliveryAllowed && request.effective_action === EffectiveAction.NORMAL_RUN
     && jsonObject(request.arbitration_facts)?.mode === "autonomous_replan";
   const todoId = hasReplan && !combined ? null : selectedWorkTodoId(request);
@@ -1038,7 +1049,10 @@ export function projectInteractionWorkContext(request: JsonObject): JsonObject {
         && sourceMatchesSelection;
     }
     if (valid && read.source === "goal_acceptance") {
-      valid = (!!configuredGoalChecks(jsonObject(content!.goal_acceptance_contract)) || !!jsonObject(content!.goal_acceptance_contract)?.outcome_requirements || !!jsonObject(content!.goal_acceptance_contract)?.goal_objective);
+      const contract = jsonObject(content!.goal_acceptance_contract);
+      const goal = jsonObject(request.source_context)?.goal_id;
+      valid = hasGoalAcceptanceBasis(contract) && (contract?.acceptance_tree == null ||
+        typeof goal === "string" && jsonObject(contract.acceptance_tree)?.goal_id === goal);
     }
     if (valid && read.source === "selected_todo") {
       content = compactTodoContextSource(content!);
@@ -1054,12 +1068,16 @@ export function projectInteractionWorkContext(request: JsonObject): JsonObject {
       sources.push({...read, content: content!});
       pending.push(read);
     } else if (read.source === "goal_state") {
-      if (completeGoalNarrative(content!)) sources.push({...read,
-        reason: content!.full_source === true
-          ? `${String(read.reason ?? "")} This registered source delivers the complete original Goal file inline, bound to its full-file revision; canonical Todo reads retain task authority.`
-          : `${String(read.reason ?? "")} This registered source delivers all text outside explicitly generated Todo regions inline, with full-file revision and excluded-region lineage; exact canonical Todo reads own task state/claims.${content!.excluded_monitor_receipts ? " Recognized historical Monitor receipt lines retain source lineage instead of repeating their encoded bodies; the original file remains available for receipt recovery." : ""}`,
-        content: content!});
-      else {
+      if (completeGoalNarrative(content!)) {
+        // The inline source already binds the file and revision. Leave the
+        // executable read only on outstanding obligations.
+        const {command: _command, ...delivered} = read;
+        sources.push({...delivered,
+          reason: content!.full_source === true
+            ? `${String(read.reason ?? "")} This registered source delivers the complete original Goal file inline, bound to its full-file revision; canonical Todo reads retain task authority.`
+            : `${String(read.reason ?? "")} This registered source delivers all text outside explicitly generated Todo regions inline, with full-file revision and excluded-region lineage; exact canonical Todo reads own task state/claims.${content!.excluded_monitor_receipts ? " Recognized historical Monitor receipt lines retain source lineage instead of repeating their encoded bodies; the original file remains available for receipt recovery." : ""}`,
+          content: content!});
+      } else {
         pending.push(read);
         if (Object.hasOwn(content!, "excluded_todo_regions") || Object.hasOwn(content!, "full_source")) failures.push({
           source: read.source, command: read.command, error_code: "context_source_unavailable",

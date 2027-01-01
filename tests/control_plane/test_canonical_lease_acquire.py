@@ -11,7 +11,6 @@ from pathlib import Path
 import pytest
 from canonical_authority_fixture import (
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
 )
 
 from loopx.cli import main as cli_main
@@ -21,11 +20,7 @@ from loopx.control_plane.coordination.local_authority import read_canonical_todo
 
 REPO = Path(__file__).resolve().parents[2]
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="canonical-lease-acquire-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def _invoke_in_process(entry_fn, cli_args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -237,4 +232,14 @@ def test_public_acquire_renew_complete_and_retired_retry(tmp_path, monkeypatch, 
     assert readback["todo"]["status"] == "done"
     terminal = cli(["task-lease", "inspect"], via_subprocess=True)
     assert terminal["lease"]["status"] == "released" and not terminal["active"]
+    from loopx.rollout_event_log import iter_rollout_events, rollout_event_log_path
+
+    log = rollout_event_log_path(runtime, goal)
+    [details] = [row["details"] for row in iter_rollout_events(log, strict=True)
+                 if row["event_kind"] == "todo_complete"]
+    assert details["authority_lease_fence"] == "required"
+    assert details["authority_lease_version"] == 3
+    assert details["authority_lease_epoch"] == 2
+    assert details["authority_released"] is True
+    assert "admission-next" not in json.dumps(details)
     assert (cli(["task-lease", "acquire"], *next_proof, "--ttl-seconds", "600", expected_exit=1))["error_code"] == "todo_not_open"

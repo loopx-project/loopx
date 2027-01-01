@@ -294,7 +294,11 @@ def receipt_bound_delegation_successor_candidate(
     """Qualify the original delegation or executor-handoff review using current canonical work."""
     if (
         review is None
-        or review.get("kind") not in ("unlinked_incoming_delegation", "executor_handoff_replan_required")
+        or review.get("kind") not in (
+            "unlinked_incoming_delegation",
+            "executor_handoff_replan_required",
+            "held_frontier_bypass",
+        )
         or not obligation_id
     ):
         return None
@@ -426,14 +430,16 @@ def _vision_gap_acknowledgement(
     latest_replan_ack: PayloadView | None,
     *,
     unbound_vision_observed_at: str | None = None,
+    held_intake: PayloadView | None = None,
 ) -> Payload:
     """Delegate acceptance coverage and its bounded recheck to the TS owner."""
 
-    if not acceptance_gaps or not isinstance(latest_replan_ack, dict):
+    if not (acceptance_gaps or held_intake) or not isinstance(latest_replan_ack, dict):
         return {"acknowledged": False}
     return project_replan_semantics(
         {
             "operation": "vision_ack",
+            **({"held_intake": held_intake} if held_intake else {}),
             "acceptance_gaps": list(acceptance_gaps),
             "ack": latest_replan_ack,
             "now": now_utc_iso(),

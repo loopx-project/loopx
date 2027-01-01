@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 import hashlib
 import json
 import sys
@@ -123,8 +124,8 @@ def test_single_view_delivery_does_not_compute_or_snapshot_unused_views(monkeypa
     read_snapshot = runtime._read_local_snapshot_response
 
     def track(method, params, **kwargs):
-        if method == "todo.context.page":
-            requests.append(params)
+        if method in {"todo.context.page", "work_item.delivery_response.project"}:
+            requests.append((method, params))
         return original(method, params, **kwargs)
 
     def snapshot(*args, **kwargs):
@@ -140,9 +141,21 @@ def test_single_view_delivery_does_not_compute_or_snapshot_unused_views(monkeypa
         result = project_delivery_response({"todo_id": "todo_0", "agent_id": "agent-a"}, source)
     assert result["schema_version"] == "delivery_response_v0"
     assert len(requests) == 1
-    assert set(requests[0]) == {"summary_display"}
-    assert requests[0]["summary_display"]["include_terminal"] is True
+    method, params = requests[0]
+    assert method == "work_item.delivery_response.project"
+    assert params["source"]["record"] == source
+    assert "todo" not in params
     assert snapshots == [], "a sub-limit single display must not materialize unused views"
+
+
+def test_delivery_uses_existing_snapshot_for_oversized_source():
+    from loopx.control_plane.work_items.delivery_history import project_delivery_response
+
+    run = {"todo_id": "todo_retained", "agent_id": "agent-a"}
+    source = {"items": [{"todo_id": "todo_retained", "text": "Work", "status": "open"}]}
+    expected = project_delivery_response(run, source)
+    source["items"].append({"todo_id": "todo_other", "text": "Other", "note": "x" * runtime.MAX_REQUEST_BYTES})
+    assert project_delivery_response(run, source) == expected
 
 
 def test_quota_caller_explicitly_composes_only_the_agent_source(monkeypatch):
@@ -412,3 +425,61 @@ def test_fold_meter_worker_and_modules_invalidate_same_path_revision(tmp_path, m
         previous = current
     (tmp_path / "unrelated.js").write_bytes(b"ignored")
     assert runtime._runtime_fingerprint() == previous
+
+
+@pytest.mark.parametrize("lane", ["items", "deferred_items", "blocker_items", "monitor_open_items"])
+def test_receipt_read_projects_only_the_bound_terminal_row(monkeypatch, tmp_path, lane):
+    from loopx.control_plane.quota import unsettled_host_turn as recovery
+    from loopx.control_plane.todos import summary_item
+
+    canonical = {"schema_version": "todo_summary_v0", "items": [{"todo_id": "todo_unrelated", "text": "Other"}]}
+    target = {"todo_id": "todo_target", "text": "Task", "status": "done", "note": "Terminal evidence"}
+    canonical.setdefault(lane, []).extend([{**target, "text": "   "}, target])
+    canonical.setdefault("monitor_open_items", []).append({**target, "note": "Shadowed"})
+    row = {"goal_id": "example", "agent_todos": canonical,
+           "project_asset": {"agent_todos": {"items": [{**target, "todo_id": "todo_missing"}]}}}
+    payload = {"attention_queue": {"items": [row]}}
+    before = deepcopy(payload)
+    project = summary_item._project
+    reads, lookups = [], []
+
+    def observe(request):
+        rows = project(request)
+        reads.append([(r["todo_id"], r.get("note")) for r in rows])
+        return rows
+
+    def provider(**kwargs):
+        lookups.append(kwargs["todo_id"])
+        return None
+
+    def restore(todo_id):
+        return recovery.restore_receipt_bound_todo_source(
+            payload, registry_path=tmp_path, runtime_root=tmp_path, goal_id="example",
+            todo_id=todo_id, replay_phase=recovery.ReceiptBoundReplayPhase.OPEN,
+        )
+
+    monkeypatch.setattr(summary_item, "_project", observe)
+    monkeypatch.setattr(recovery, "_bound_todo_item", provider)
+    assert restore("todo_target") is payload
+    assert reads == [[("todo_target", "Terminal evidence")]]
+    assert not lookups
+    with pytest.raises(ValueError, match="original receipt-bound Todo"):
+        restore("todo_missing")
+    assert reads[-1] == []
+    assert lookups == ["todo_missing"]
+    assert payload == before
+
+
+def test_exact_terminal_lookup_preserves_normalized_precedence_and_rejects_foreign_rows(monkeypatch):
+    from loopx.control_plane.todos import summary_item
+
+    canonical = {"items": [{"todo_id": "TODO_TARGET", "text": "First"}],
+                 "deferred_items": [{"todo_id": "todo_target", "text": "Shadowed"}]}
+    lookup = summary_item.todo_planning_source_items
+    assert lookup(canonical, include_terminal=True, todo_id_filter="todo_target") == []
+    with pytest.raises(ValueError):
+        lookup(canonical, todo_id_filter="todo_target")
+    for ids in (["todo_other"], ["todo_target", "todo_target"]):
+        monkeypatch.setattr(summary_item, "_project", lambda request: [{"todo_id": key} for key in ids])
+        with pytest.raises(ValueError, match="invalid exact Todo"):
+            lookup(canonical, include_terminal=True, todo_id_filter="todo_target")

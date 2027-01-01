@@ -195,3 +195,68 @@ test("orderPrReviewQueue enforces strict repository priority tiers under forward
     /repository/,
   );
 });
+
+test("anti_entropy_review normalizes booleans, rejects non-booleans, and inherits across Goal direction/CI overrides", () => {
+  const defaultResolved = prReviewConfiguration({
+    action: "resolve",
+    machine: null,
+    goal: null,
+    agent_id: null,
+    registered_agents: ["review-a", "review-b"],
+  });
+  assert.equal(Object.hasOwn(defaultResolved, "anti_entropy_review"), false);
+
+  assert.deepEqual(normalizePrReviewConfiguration({anti_entropy_review: true}, false), {
+    anti_entropy_review: true,
+  });
+  assert.deepEqual(normalizePrReviewConfiguration({anti_entropy_review: false}, true), {
+    anti_entropy_review: false,
+  });
+  for (const invalid of ["true", 1, 0, null, [], {}]) {
+    assert.throws(
+      () => normalizePrReviewConfiguration({anti_entropy_review: invalid}, true),
+      /anti_entropy_review must be a boolean/,
+    );
+  }
+
+  // Machine enabled, Goal overrides wait_for_ci + review_order + agent_orders without anti_entropy_review:
+  // machine anti_entropy_review must NOT be swallowed by legacy globalOverride.
+  const inherited = prReviewConfiguration({
+    action: "resolve",
+    machine: {wait_for_ci: true, review_order: "forward", anti_entropy_review: true},
+    goal: {
+      wait_for_ci: false,
+      review_order: "forward",
+      agent_orders: {"review-b": "reverse"},
+      repositories: ["loopx-project/loopx"],
+    },
+    agent_id: "review-b",
+    registered_agents: ["review-a", "review-b"],
+  });
+  assert.equal(inherited.anti_entropy_review, true);
+  assert.equal(inherited.wait_for_ci, false);
+  assert.equal(inherited.review_order, "reverse");
+  assert.deepEqual(inherited.repositories, ["loopx-project/loopx"]);
+
+  // Explicit Goal false overrides machine true.
+  const goalDisabled = prReviewConfiguration({
+    action: "resolve",
+    machine: {wait_for_ci: true, review_order: "forward", anti_entropy_review: true},
+    goal: {wait_for_ci: false, anti_entropy_review: false, agent_orders: {"review-b": "reverse"}},
+    agent_id: "review-b",
+    registered_agents: ["review-a", "review-b"],
+  });
+  assert.equal(goalDisabled.anti_entropy_review, false);
+  assert.equal(goalDisabled.wait_for_ci, false);
+  assert.equal(goalDisabled.review_order, "reverse");
+
+  // Explicit Goal true overrides machine false.
+  const goalEnabled = prReviewConfiguration({
+    action: "resolve",
+    machine: {wait_for_ci: true, review_order: "forward", anti_entropy_review: false},
+    goal: {anti_entropy_review: true},
+    agent_id: "review-b",
+    registered_agents: ["review-a", "review-b"],
+  });
+  assert.equal(goalEnabled.anti_entropy_review, true);
+});

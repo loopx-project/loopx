@@ -31,6 +31,10 @@ from .coordination_state_contract import (
     TODO_ITEM_SCHEMA_VERSION,
 )
 from .canonical_snapshot import read_canonical_snapshot
+from .coordination_state_contract_generated import (
+    LOCAL_COORDINATION_TODO_READ_REQUEST_SCHEMA,
+    LOCAL_COORDINATION_TODO_READ_RESULT_SCHEMA,
+)
 
 
 LOCAL_COORDINATION_TODO_LIST_TIMEOUT_SECONDS = 15.0
@@ -340,8 +344,9 @@ def claim_canonical_todo_if_promoted(
 def read_canonical_todos_if_promoted(
     *, runtime_root: Path, goal_id: str, include_leases: bool = False,
     projection_readback: Mapping[str, Any] | None = None,
+    omit_confirmed_todos: bool = False,
     include_summary: bool = False, rollout_events: Any = None, available_capabilities: Any = None,
-    include_contract_rows: bool = False,
+    contract_agents: list[str] | None = None,
     lease_todo_ids: set[str] | None = None,
     goal_ref: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
@@ -360,22 +365,20 @@ def read_canonical_todos_if_promoted(
     ):
         raise ValueError("lease selection requires leases without a Todo summary or projection readback")
 
-    contract_fields = None
-    if include_contract_rows:
-        if not include_summary or include_leases or projection_readback is not None:
-            raise ValueError("compact Todo contract rows require a read-only canonical summary")
-        from ..todos.contract import TODO_CONTRACT_DIAGNOSTIC_FIELDS
+    if omit_confirmed_todos and (projection_readback is None or include_leases or include_summary
+                                 or goal_ref is not None):
+        raise ValueError("row omission requires a projection confirmation without leases or summary")
 
-        # Status also needs the staged successor identity to decide whether it needs full rows.
-        contract_fields = (*TODO_CONTRACT_DIAGNOSTIC_FIELDS, "resume_when", "replan_obligation_id")
+    if contract_agents is not None and (include_leases or projection_readback is not None or goal_ref is not None):
+        raise ValueError("Todo contract diagnostics require a read-only source")
     projected = None
-    if include_summary:
+    if include_summary or contract_agents is not None:
         from ..todos.goal_todo_projection import project_todo_read
         from ..runtime.time import now_utc
 
         now = now_utc()
         projected = project_todo_read({"kind": "canonical_fields",
-            **({"canonical_contract_fields": list(contract_fields)} if contract_fields is not None else {}),
+            **({"canonical_contract": {"registered_agents": contract_agents, "summary": include_summary}} if contract_agents is not None else {}),
             "source": {"runtime_root": str(runtime_root.expanduser().resolve(strict=False)), "goal_id": goal_id,
                 "include_leases": include_leases, "projection_readback": dict(projection_readback) if projection_readback is not None else None},
             "rollout_events": list(rollout_events or []),
@@ -389,17 +392,58 @@ def read_canonical_todos_if_promoted(
             runtime_root=str(runtime_root.expanduser().resolve(strict=False)),
             goal_id=goal_id, include_leases=include_leases,
             projection_readback=projection_readback,
+            **({"omit_confirmed_todos": True} if omit_confirmed_todos else {}),
             timeout=LOCAL_COORDINATION_TODO_LIST_TIMEOUT_SECONDS,
             lease_todo_ids=lease_todo_ids,
             **({"goal_ref": goal_ref} if goal_ref is not None else {}),
         )
     payload = validate_canonical_todo_read(result, goal_id=goal_id, include_leases=include_leases,
-        projection_readback=projection_readback, contract_fields=contract_fields,
-        lease_only=lease_todo_ids is not None)
+        projection_readback=projection_readback, contract_read=contract_agents is not None,
+        lease_only=lease_todo_ids is not None, omit_confirmed_todos=omit_confirmed_todos)
     if projected is not None and "fields" in projected:
         from ..todos.goal_todo_projection import restore_todo_field_evaluations
         payload["_todo_fields"] = restore_todo_field_evaluations(projected)
     return payload
+
+
+def read_canonical_todo(
+    *, runtime_root: Path, goal_id: str, todo_id: str,
+) -> dict[str, Any] | None:
+    """Read one full canonical record; only a validated missing target is None.
+
+    The existing TS reader validates the complete provider snapshot. Do not
+    transport unrelated Todo prose or use display projections for write inputs.
+    """
+    result = effect_runtime_result("coordination.local_authority.todo_read", {
+        "schema_version": LOCAL_COORDINATION_TODO_READ_REQUEST_SCHEMA,
+        "runtime_root": str(runtime_root.expanduser().resolve(strict=False)),
+        "goal_id": goal_id, "todo_id": todo_id,
+    }, timeout=LOCAL_COORDINATION_TODO_LIST_TIMEOUT_SECONDS, large_local_snapshot=True)
+    payload = dict(result) if isinstance(result, Mapping) else {}
+    if payload.get("reason_code") == "canonical_authority_required":
+        raise CanonicalAuthorityRequired(goal_id=goal_id, operation="todo_read", payload=payload)
+    todo = payload.get("todo")
+    if (
+        payload.get("schema_version") != LOCAL_COORDINATION_TODO_READ_RESULT_SCHEMA
+        or payload.get("source_authority") not in LOCAL_AUTHORITY_SOURCES
+        or payload.get("decision_read_from_provider") is not True
+        or payload.get("legacy_fallback_used") is not False
+        or payload.get("todo_id") != todo_id
+        or not all(isinstance(payload.get(key), str) and payload[key] for key in ("provider_revision", "cursor"))
+        or not (
+            payload.get("status") == "missing" and "todo" not in payload
+            or payload.get("status") == "found" and isinstance(todo, Mapping) and todo.get("todo_id") == todo_id
+        )
+    ):
+        raise LocalCoordinationAuthorityUnavailable(
+            str(payload.get("reason") or "canonical Todo authority is unavailable"),
+            code=str(payload.get("reason_code") or (
+                "local_authority_todo_list_unavailable" if payload.get("status") == "missing"
+                else "local_authority_todo_read_invalid_result"
+            )),
+            payload=payload,
+        )
+    return dict(todo) if isinstance(todo, Mapping) else None
 
 
 class CanonicalTodoSnapshot:
@@ -413,19 +457,20 @@ class CanonicalTodoSnapshot:
     """
 
     def __init__(
-        self, *, runtime_root_for_goal: Callable[[str], Path] | None = None,
+        self, *, contract_source: Callable[[str], tuple[Path, list[str]]] | None = None,
     ) -> None:
-        self._runtime_root_for_goal = runtime_root_for_goal
-        self._routes: dict[str, Path | LocalCoordinationAuthorityUnavailable] = {}
+        self._contract_source = contract_source
+        self._routes: dict[str, tuple[Path, list[str]] | LocalCoordinationAuthorityUnavailable] = {}
         self._reads: dict[
             tuple[Path, str], dict[str, Any] | LocalCoordinationAuthorityUnavailable
         ] = {}
 
-    def _read_cached(self, *, runtime_root: Path, goal_id: str) -> dict[str, Any]:
-        if self._runtime_root_for_goal is not None:
+    def _read_cached(self, *, runtime_root: Path | None, goal_id: str) -> dict[str, Any]:
+        agents = None
+        if self._contract_source is not None:
             if goal_id not in self._routes:
                 try:
-                    self._routes[goal_id] = self._runtime_root_for_goal(goal_id)
+                    self._routes[goal_id] = self._contract_source(goal_id)
                 except LocalCoordinationAuthorityUnavailable as error:
                     self._routes[goal_id] = error
             route = self._routes[goal_id]
@@ -433,14 +478,15 @@ class CanonicalTodoSnapshot:
                 raise LocalCoordinationAuthorityUnavailable(
                     str(route), code=route.code, payload=clone_json_value(route.payload),
                 )
-            runtime_root = route
+            runtime_root, agents = route
+        assert runtime_root is not None
         key = (runtime_root.expanduser().resolve(strict=False), goal_id)
         if key not in self._reads:
             try:
                 from ..todos.resume_condition import TodoResumeRolloutEvents
                 self._reads[key] = read_canonical_todos_if_promoted(
                     runtime_root=key[0], goal_id=goal_id, include_summary=True,
-                    include_contract_rows=True,
+                    contract_agents=agents,
                     rollout_events=TodoResumeRolloutEvents([], runtime_root=key[0], goal_id=goal_id),
                 )
             except LocalCoordinationAuthorityUnavailable as error:
@@ -456,33 +502,55 @@ class CanonicalTodoSnapshot:
             )
         return result
 
+    def prefetch(self, runtime_root: Path, goal_ids: list[str]) -> None:
+        """Populate this request only. Diagnostics must see the same first failure."""
+        for goal_id in goal_ids:
+            try:
+                self._read_cached(runtime_root=runtime_root, goal_id=goal_id)
+            except LocalCoordinationAuthorityUnavailable:
+                # The original error is retained in _routes or _reads.
+                continue
+
     def read(self, *, runtime_root: Path, goal_id: str) -> dict[str, Any]:
         result = self._read_cached(runtime_root=runtime_root, goal_id=goal_id)
         # Summary enrichment mutates nested records. Never share those mutations
         # with contract checks, another role, or the retained snapshot itself.
         return clone_json_mapping(result)
 
-    def read_contract_rows(self, *, runtime_root: Path, goal_id: str) -> dict[str, Any]:
-        result = self._read_cached(runtime_root=runtime_root, goal_id=goal_id)
-        # Contract diagnostics only inspect diagnostic rows and never consume or
-        # mutate _todo_fields, avoiding a redundant full-field deep copy.
-        return {
-            key: clone_json_value(value)
-            for key, value in result.items()
-            if key != "_todo_fields"
-        }
+    def diagnostics(self, *, goal_id: str) -> dict[str, Any]:
+        if self._contract_source is None:
+            raise ValueError("missing canonical Todo contract source")
+        return clone_json_mapping(self._read_cached(runtime_root=None, goal_id=goal_id)["todo_contract_diagnostics"])
+
+
+def _valid_contract_projection(payload: Mapping[str, Any], rows: list[Mapping[str, Any]], count: Any) -> bool:
+    """The diagnostic population covers all Todos. Only successor locators may accompany it."""
+    result = payload.get("todo_contract_diagnostics")
+    return (
+        "todos" not in payload and "todo_ids" not in payload
+        and isinstance(result, Mapping) and result.get("schema_version") == "todo_contract_diagnostics_result_v0"
+        and type(count) is int and count >= len(rows)
+        and type(result.get("population")) is int and result["population"] == count
+        and type(result.get("checked")) is int and 0 <= result["checked"] <= count
+        and isinstance(result.get("diagnostics"), list)
+        and all(isinstance(item, Mapping) and "todo_id" in item and isinstance(item.get("code"), str)
+                and isinstance(item.get("detail"), str) and item.get("severity") in ("error", "warning")
+                for item in result["diagnostics"])
+        and all(row.get("todo_id") and row.get("replan_obligation_id") is not None for row in rows)
+    )
 
 
 def validate_canonical_todo_read(
     result: Any, *, goal_id: str, include_leases: bool = False,
     projection_readback: Mapping[str, Any] | None = None,
-    contract_fields: tuple[str, ...] | None = None,
+    contract_read: bool = False,
     lease_only: bool = False,
+    omit_confirmed_todos: bool = False,
 ) -> dict[str, Any]:
     """Decode a native source result without adding another provider read.
 
-    A lease-only response still describes the validated full Todo source in
-    its read model. Its transport population contains zero Todo rows.
+    Lease-only reads and explicitly requested successful projection confirmations
+    describe the validated full source but transport zero Todo rows.
     """
     if not isinstance(result, Mapping):
         raise LocalCoordinationAuthorityUnavailable(
@@ -495,10 +563,13 @@ def validate_canonical_todo_read(
         raise CanonicalAuthorityRequired(
             goal_id=goal_id, operation="todo_read", payload=payload,
         )
-    rows_key = "todo_contract_rows" if contract_fields is not None else "todos"
-    expected_fields = set(contract_fields) if contract_fields is not None else None
+    rows_key = "todo_contract_rows" if contract_read else "todos"
     todos = payload.get(rows_key)
     todo_read_model = payload.get("todo_read_model")
+    confirmation = payload.get("projection_readback")
+    omitted = (omit_confirmed_todos and projection_readback is not None
+               and isinstance(confirmation, Mapping)
+               and confirmation.get("status") in {"delivered", "current"})
     if (
         payload.get("status") != "loaded"
         or payload.get("source_authority") not in LOCAL_AUTHORITY_SOURCES
@@ -506,18 +577,16 @@ def validate_canonical_todo_read(
         or payload.get("legacy_fallback_used") is not False
         or not isinstance(todos, list)
         or any(not isinstance(item, Mapping) for item in todos)
-        or (
-            expected_fields is not None
-            and ("todos" in payload or "todo_ids" in payload
-                 or any(item.keys() != expected_fields for item in todos))
-        )
         or not isinstance(todo_read_model, Mapping)
         or todo_read_model.get("schema_version")
         not in {
             TODO_CANONICAL_READ_RECORD_SCHEMA_VERSION,
             TODO_DOMAIN_READ_RECORD_SCHEMA_VERSION,
         }
-        or (bool(todos) if lease_only else todo_read_model.get("todo_count") != len(todos))
+        or (omitted and (type(todo_read_model.get("todo_count")) is not int
+                         or todo_read_model["todo_count"] < 0))
+        or (not _valid_contract_projection(payload, todos, todo_read_model.get("todo_count")) if contract_read
+            else bool(todos) if lease_only or omitted else todo_read_model.get("todo_count") != len(todos))
     ):
         raise LocalCoordinationAuthorityUnavailable(
             str(payload.get("reason") or "canonical Todo authority is unavailable"),
@@ -543,7 +612,9 @@ def validate_canonical_todo_read(
             or confirmation.get("observed_provider_revision") != payload.get("provider_revision")
             or confirmation.get("status") not in {"pending", "delivered", "current"}
             or confirmation.get("next_action") not in {"retry", "finish"}
-            or (confirmation.get("next_action") == "retry" and confirmation.get("status") != "pending")):
+            or (confirmation.get("next_action") == "retry" and confirmation.get("status") != "pending")
+            or (omitted and (confirmation.get("next_action") != "finish"
+                            or payload.get("provider_revision") != projection_readback["provider_revision"]))):
             raise LocalCoordinationAuthorityUnavailable(
                 "canonical projection confirmation is missing or invalid",
                 code="local_authority_projection_confirmation_invalid", payload=payload,

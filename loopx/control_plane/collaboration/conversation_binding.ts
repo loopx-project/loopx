@@ -287,10 +287,22 @@ export function planConversationBinding(params: JsonObject): JsonObject {
       && session.status === "ready" && session.active_turn_id === null && params.queue_empty === true,
       "reconciliation requires the idle original steward and its adopted machine executor");
     const saved = requireJsonObject(session.steward_context, "original steward context");
+    // A topic cannot adopt defaults on behalf of the lobby. Before
+    // publishing the new endpoint, prove all open threads will still resolve.
+    ensure(saved.topic_ref === undefined && session.managed_agent_id == null && Array.isArray(params.topics),
+      "reconciliation requires the original steward and its topics");
+    const topics = params.topics.map(value => requireJsonObject(value, "steward topic"));
+    ensure(topics.every(topic => topic.status === "ready" && topic.active_turn_id === null
+      && topic.managed_agent_id == null && jsonObject(topic.steward_context)?.topic_ref !== undefined),
+      "reconciliation requires idle steward topics");
     const rows = replaceBinding(id, {executor_endpoint_id: endpoint});
-    resolveBoundConversation({current: {...current, bindings: rows}, binding_id: id, observation: params.observation,
-      available_projects: params.available_projects, available_goal_ids: params.available_goal_ids, source_ref: saved.source_ref,
-      sender_ref: previous.operator_ref, private_human_message: false, origin: "web", session_context: saved, session});
+    const sessions = [session, ...topics];
+    const visible = listLocalBoundSessions({current: {...current, bindings: rows}, binding_id: id,
+      observation: params.observation, available_projects: params.available_projects,
+      available_goal_ids: params.available_goal_ids, sessions});
+    ensure(Array.isArray(visible.session_ids) && visible.session_ids.length === sessions.length
+      && allUnique(sessions.map(item => item.channel_id)),
+      "reconciliation would detach a steward conversation");
     return previous.executor_endpoint_id === endpoint ? unchanged : commit(rows);
   }
   if (params.operation === "configure") {
@@ -506,7 +518,7 @@ export function planBoundConversationRequest(params: JsonObject): JsonObject {
   const request = ref(row.request_ref, "external request identity");
   const command = row.command;
   const imageCount = params.attachment_count ?? 0;
-  ensure(isSafeInt(imageCount, 0, 4), "invalid external image attachment count");
+  ensure(isSafeInt(imageCount, 0, 20), "invalid external image attachment count");
   if (params.history_answer_review !== undefined) {
     const observed = requireJsonObject(params.history_answer_review, "historical answer observation");
     const binding = requireJsonObject(params.binding, "conversation binding");
@@ -593,7 +605,7 @@ export function planBoundConversationRequest(params: JsonObject): JsonObject {
       && isNonEmptyStr(reservation.client_turn_id) && validGate;
     const invalidMetadata = validGate && gate.kind === "response_metadata_invalid";
     const unfinished = turn?.status === "completed" && response !== null
-      && (unfinishedProjectWork(response) !== null || continuationGate || invalidMetadata);
+      && (unfinishedWork(response) !== null || continuationGate || invalidMetadata);
     const metadataReceipts = response?.context_handoff_receipts;
     const metadataOwed = sameClient && reservation?.metadata_review === true && (turn?.status !== "completed"
       || !Array.isArray(metadataReceipts) || !Array.isArray(reservation.metadata_handoffs)
@@ -611,7 +623,7 @@ export function planBoundConversationRequest(params: JsonObject): JsonObject {
         && typeof reservation.completed_review_turn_id === "string" && !pureResultText(response))
       && originalResult?.status === "completed" && originalResult.session_id === row.session_id
       && originalResult.turn_id === reservation.failed_turn_id && originalResult.turn_id !== row.turn_id
-      && originalResponse !== null && unfinishedProjectWork(originalResponse) !== null
+      && originalResponse !== null && unfinishedWork(originalResponse) !== null
       && isDeepStrictEqual(originalResponse.unfinished_work, reservation.unfinished_work);
     const recovered = row.native_result_recovery == null ? null
       : requireJsonObject(row.native_result_recovery, "recovered native result");
@@ -945,7 +957,16 @@ function planContextRecovery(params: JsonObject, row: JsonObject, current: JsonO
   const exhaustedAnswer = steward && current.agent_id === "codex"
     ? planExhaustedStewardAnswer(recovery, row, current, failed, previous, version) : null;
   if (exhaustedAnswer !== null) return exhaustedAnswer;
-  if (failed.status === "completed" && !steward) {
+  if (failed.status === "completed") {
+    // An owner reply may continue settled work only on the same live executor.
+    // Cold result readers and historical conversations never acquire this grant.
+    if (steward && (current.agent_id !== "codex" || current.manager_runtime_profile !== "trusted_owner"
+        || current.manager_runtime_status !== "ready" || current.manager_context_version !== version
+        || failed.client_turn_id !== `external-${row.request_ref}` || failed.message !== row.message
+        || recovery.related_result_review != null || previous?.read_only_review === true
+        || (!(previous?.work_attempt === 1 && recovery.admitted_turn != null)
+          && (recovery.live_work_owner !== true || recovery.later_source_input_present !== false
+            || recovery.later_equivalent_input_present !== false)))) return NO_RECOVERY;
     return recovery.related_result_review != null
       ? planRelatedResultReview(recovery, row, current, failed, previous, selected, version)
       : planUnfinishedWork(recovery, row, current, failed, previous, version);
@@ -986,7 +1007,16 @@ function planContextRecovery(params: JsonObject, row: JsonObject, current: JsonO
     oldThreads.push(sessionIdentity(current.upstream_thread_id, "original native thread"));
   }
   const currentHostFailure = current.manager_context_version === version && failed.error_code === "host_gate";
-  const nativeThreads = currentHostFailure
+  // A full working thread need not be on a legacy prompt version. Only
+  // the original, unexecuted request may move to a fresh native context.
+  const overflow = failed.error_code === "context_window_exceeded";
+  const currentOverflow = overflow && current.manager_context_version === version;
+  if (currentOverflow && (current.agent_id !== "codex" || current.status !== "ready"
+      || !isNonEmptyStr(current.upstream_thread_id) || current.active_turn_id != null || !matchesOriginalTurn(failed, row)
+      || recovery.stop_observed !== false || recovery.later_equivalent_input_present !== false
+      || recovery.attachments_present !== false)) return NO_RECOVERY;
+  const nativeThreads = currentOverflow ? [sessionIdentity(current.upstream_thread_id, "full native thread")]
+    : currentHostFailure
     ? [sessionIdentity(current.upstream_thread_id, "current native thread"), ...oldThreads] : oldThreads;
   if (!nativeThreads.length) return NO_RECOVERY;
   const candidate = {...NO_RECOVERY, recovery_candidate: true, client_turn_id: client,
@@ -996,6 +1026,8 @@ function planContextRecovery(params: JsonObject, row: JsonObject, current: JsonO
   if (!nativeThreads.includes(String(observed.thread_id)) || observed.turn_id !== failed.upstream_turn_id
       || observed.only_original_user_item !== true || recovery.source_verified !== true) return candidate;
   const info = observed.codex_error_info;
+  if (currentOverflow) return {...candidate, recovery_eligible:
+    observed.thread_id === current.upstream_thread_id && info === "contextWindowExceeded"};
   let transient = (oldThreads.includes(String(observed.thread_id))
     && ["contextWindowExceeded", "serverOverloaded", "internalServerError"].includes(String(info)))
     || (currentHostFailure && observed.thread_id === current.upstream_thread_id && info === "other");
@@ -1214,7 +1246,7 @@ function nativeRecoveryCapacity(recovery: JsonObject, row: JsonObject, current: 
  * proposal alone grants nothing: only the original worker may reserve one
  * continuation after stable correlated-native/source/grant/stop checks.
  */
-function unfinishedProjectWork(result: JsonObject): JsonObject | null {
+function unfinishedWork(result: JsonObject): JsonObject | null {
   const work = jsonObject(result.unfinished_work);
   if (!work) return null;
   if (Object.keys(work).sort().join(",") !== "dependency,effects_settled,remaining"
@@ -1235,7 +1267,7 @@ function planWorkAfterResultReview(recovery: JsonObject, row: JsonObject, curren
   const continuing = previous.work_attempt === 1;
   const expected = continuing ? history.at(-1) : previous;
   const originalResp = jsonObject(original.response);
-  const work = originalResp ? unfinishedProjectWork(originalResp) : null;
+  const work = originalResp ? unfinishedWork(originalResp) : null;
   // A delivered read-only report retains intent. Only a fresh observation by
   // the original writable owner can admit the already bounded remaining work.
   if (selected.context_kind !== "project" || current.agent_id !== "codex" || work === null
@@ -1259,7 +1291,7 @@ function planWorkAfterResultReview(recovery: JsonObject, row: JsonObject, curren
 function planUnfinishedWork(recovery: JsonObject, row: JsonObject, current: JsonObject,
   completed: JsonObject, previous: JsonObject | null, version: number): JsonObject {
   const response = jsonObject(completed.response);
-  const work = response ? unfinishedProjectWork(response) : null;
+  const work = response ? unfinishedWork(response) : null;
   if (work === null) return NO_RECOVERY;
   if (completed.session_id !== current.session_id || completed.turn_id !== row.turn_id
       || recovery.steering_observed !== false || recovery.stop_observed !== false
@@ -1317,7 +1349,7 @@ function planRelatedResultReview(recovery: JsonObject, row: JsonObject, current:
   const reviewed = related?.turn as JsonObject | undefined;
   const reserved = sibling?.context_recovery as JsonObject | undefined;
   const original = reserved?.original_turn as JsonObject | undefined;
-  const work = original?.response ? unfinishedProjectWork(original.response as JsonObject) : null;
+  const work = original?.response ? unfinishedWork(original.response as JsonObject) : null;
   if (!related || related.steering_observed !== false || !sibling || !reviewed || !reserved || !original || !work
       || sibling.request_ref === row.request_ref || sibling.binding_id !== row.binding_id
       || sibling.session_id !== row.session_id || !isDeepStrictEqual(sibling.source, row.source)
@@ -1505,7 +1537,10 @@ function planResultReview(recovery: JsonObject, row: JsonObject, current: JsonOb
     return admittedRecoveryResult(recovery, row, current, failed.turn_id, client,
       {...NO_RECOVERY, ...review, read_only_review: true}, "admitted result review");
   }
-  if (!cooldownNotBefore(recovery, current, failed.completed_at, {requireQueueEmpty: false})) return NO_RECOVERY;
+  // A fresh Steward input takes priority. Never publish a stale read-only
+  // answer after a retry already delivered the result in the original lane.
+  if (!cooldownNotBefore(recovery, current, failed.completed_at,
+    steward ? {laterInput: "not_true"} : {requireQueueEmpty: false})) return NO_RECOVERY;
   const native = sessionIdentity(current.upstream_thread_id, "original native thread");
   const candidate = reviewCandidate(current, failed, client, [native], review);
   if (recovery.native_observation == null) return candidate;

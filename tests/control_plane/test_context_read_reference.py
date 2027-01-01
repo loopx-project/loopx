@@ -19,6 +19,8 @@ from loopx.control_plane.turn_driver.decision_capture import (
 from loopx.control_plane.turn_driver.native_selection_layout import selection_prefix_has_pointers
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
 
 def test_probe_advice_requires_complete_top_level_evidence_rows():
     decision = {"pointer": "/normal_delivery_allowed", "value": True}
@@ -316,6 +318,44 @@ def test_native_navigation_keeps_digests_in_immutable_reference(tmp_path):
     page = read(model["command"])
     assert page["schema_version"] == "context_capture_page_v1"
     assert capture_page_range(page, raw=raw, digest=machine["sha256"]) == (0, len(raw))
+
+
+@pytest.mark.parametrize("selected", [False, True])
+def test_capture_cursor_requires_explicit_terminal_fields(tmp_path, selected):
+    from loopx.control_plane.quota.turn_envelope import update_native_context_lifecycle
+
+    _, machine, model = fixture(tmp_path)
+    event = {"session_id": "reader", "cwd": str(tmp_path), "hook_event_name": "PostToolUse"}
+    reference = {"path": machine["path"], "sha256": machine["sha256"],
+                 "total_bytes": Path(machine["path"]).stat().st_size, "target": {"context_epoch": "e"}}
+    state = {**event, "context_epoch": "e", "source_recovery": reference, "recovery": reference}
+    page = read(model["command"], **({"select": ["/criterion"]} if selected else {}))
+    assert page["eof"] is True and page["next_offset"] is None
+    verified, = _verified_context_pages(state, [page])
+    assert verified["ok"] is True
+
+    def reduce_page(value):
+        return update_native_context_lifecycle(state, event, new_epoch="new", pages=[value], pages_verified=True)
+
+    result = reduce_page(verified)
+    assert bool(result.get("candidate")) is (not selected)
+    assert bool(result.get("confirmed_read_sections")) is selected
+    # Even with verified bytes, a numeric terminal cursor cannot replace eof.
+    ambiguous = dict(verified, next_offset=verified["total_bytes"])
+    del ambiguous["eof"]
+    rejected = reduce_page(ambiguous)
+    assert not rejected.get("candidate") and not rejected.get("confirmed_read_sections")
+    incomplete = dict(page)
+    del incomplete["next_offset"]
+    observed = _verified_context_pages(state, [incomplete])
+    assert not any(row.get("ok") is True for row in observed)
+    if not selected:
+        raw = Path(machine["path"]).read_bytes()
+        first = dict(page, content="{", eof=False, next_offset=1)
+        assert capture_page_range(first, raw=raw, digest=machine["sha256"]) == (0, 1)
+        for cursor in (True, None, 2):
+            partial = dict(page, content="{", eof=False, next_offset=cursor)
+            assert capture_page_range(partial, raw=raw, digest=machine["sha256"]) is None
 
 
 def test_selected_continuations_hide_both_digests_and_preserve_exact_values(tmp_path):

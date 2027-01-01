@@ -393,8 +393,16 @@ def run_remote_authority_wait_preflight(
         *,
         arbitration: SchedulerArbitration,
     ) -> dict[str, object]:
+        from .should_run_packet import _attach_automation_cadence_readback
+
         decision["agent_identity"] = build_quota_agent_identity(
             configured_goal, agent_id=agent_id
+        )
+        # The outstanding receipt still belongs to the local host after a
+        # remote switch. Use its cadence floor just as on ordinary admission.
+        _attach_automation_cadence_readback(
+            decision, goal_id=goal_id, agent_id=agent_id, automation_id=codex_app_automation_id,
+            runtime_root=runtime_root, resolved_scheduler_context=scheduler_context,
         )
         host = scheduler_context.context
         state = None

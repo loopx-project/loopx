@@ -7,7 +7,6 @@ from pathlib import Path
 from canonical_authority_fixture import (
     empty_todo_display,
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
 )
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.quota.turn_envelope import assert_complete_turn_decision
@@ -21,11 +20,7 @@ from loopx.control_plane.todos.quota_summary import (
 )
 from loopx.control_plane.todos.todo_summary import compact_todo_group
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="quota-selection-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def summary(items):

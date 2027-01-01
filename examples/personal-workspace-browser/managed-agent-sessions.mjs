@@ -3,7 +3,7 @@ import {spawn} from "node:child_process";
 import {resolve} from "node:path";
 import {repoRoot, outputDir} from "./fixture.mjs";
 import {openWorkspacePage} from "./scenario-context.mjs";
-import {resolveTestPython} from "../../scripts/test-python.mjs";
+import {testPythonScript} from "../../scripts/test-python.mjs";
 import {withManagedFixture} from "./managed-fixture-process.mjs";
 
 async function verifyQueuedEditor({page, origin, sessionId, turnId, composer, control}) {
@@ -224,7 +224,8 @@ async function verifyManagedTurnObservers({page, origin, sessions, panel, choose
 export const managedAgentSessionsScenario = {
   id: "managed-agent-sessions",
   async run({browser}) {
-    const child = spawn(resolveTestPython({repoRoot}), ["-u", "examples/personal-workspace-browser/managed_agent_fixture.py"],
+    const plan = testPythonScript("examples/personal-workspace-browser/managed_agent_fixture.py", [], {repoRoot});
+    const child = spawn(plan.command, plan.args,
       {cwd: repoRoot, stdio: ["pipe", "pipe", "pipe"]});
     return withManagedFixture(child, async fixture => {
       const {next, control} = fixture;

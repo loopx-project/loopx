@@ -12,17 +12,26 @@ for (const scenario of fixture.cases) {
   });
 }
 
-test("a separate governance validator must run before fresh periodic work", () => {
-  for (const separate of [true, false]) {
+test("periodic work needs a compatible validator and complete triggers", () => {
+  for (const [facts, expected] of [
+    [{}, true],
+    [{native_validation_scope: "selected_todo", completion_validation_required: true}, true],
+    [{native_validation_scope: "selected_todo"}, false],
+    [{native_validation_scope: "selected_todo", completion_validation_required: "true"}, false],
+    [{native_validation_scope: "all", completion_validation_required: true}, false],
+    [{native_validation_scope: "unknown"}, false],
+    [{trigger_count: 2}, false],
+    [{trigger_count: 2, omitted_trigger_kind_counts: {typed_progress_repeat: 1}}, false],
+  ] as [JsonObject, boolean][]) {
     const result = resolveQuotaRunDecision({...fixture.base_facts, replan_required: true, replan_applies: true,
       periodic_replan_work: {
         requested: "chosen", bound: null, phase: null, binding: null, receipt_action: null,
         candidate: {todo_id: "chosen", task_class: "advancement_task", status: "open"},
-        lane: "advancement_task", monitor_only: false, triggers: ["periodic_review_due"],
-        requires_separate_replan: separate, replan_obligation_id: "current",
+        lane: "advancement_task", monitor_only: false, triggers: [{kind: "periodic_review_due"}],
+        replan_obligation_id: "current", ...facts,
       }});
-    assert.equal(result.normal_delivery_allowed, !separate);
-    assert.equal(result.replan_decision_allowed, separate);
+    assert.equal(result.normal_delivery_allowed, expected, JSON.stringify(facts));
+    assert.equal(result.replan_decision_allowed, !expected);
   }
 });
 
@@ -30,7 +39,7 @@ test("periodic replan work resumes only for the same receipt obligation", () => 
   const work = {
     bound: "chosen", phase: "open", binding: "heartbeat_receipt",
     candidate: {todo_id: "chosen", task_class: "advancement_task", status: "open"},
-    lane: "advancement_task", monitor_only: false, triggers: ["periodic_review_due"],
+    lane: "advancement_task", monitor_only: false, triggers: [{kind: "periodic_review_due"}],
     receipt_action: "normal_run", receipt_delivery: true, replan_obligation_id: "current",
   };
   for (const id of ["current", "previous", null]) {
@@ -39,6 +48,27 @@ test("periodic replan work resumes only for the same receipt obligation", () => 
     assert.equal(result.normal_delivery_allowed, id === "current");
     assert.equal(result.replan_decision_allowed, id !== "current");
   }
+});
+
+test("direct Turn launch needs the current open task and its explicit delivery grant", () => {
+  const work = {
+    bound: "chosen", phase: "open", binding: null,
+    candidate: {todo_id: "chosen", task_class: "advancement_task", status: "open"},
+    lane: "advancement_task", monitor_only: false, triggers: [{kind: "periodic_review_due"}],
+    receipt_action: "turn_run_once", receipt_delivery: true, replan_obligation_id: "current",
+    receipt_replan_obligation_id: "current", lease_required: true, claim_epoch: 1,
+  };
+  const launch = (patch: JsonObject, pending = false) => resolveQuotaRunDecision({...fixture.base_facts,
+    replan_required: true, replan_applies: true, replan_execution_pending: pending,
+    periodic_replan_work: {...work, ...patch}});
+  assert.equal(launch({}).normal_delivery_allowed, true);
+  for (const patch of [{receipt_delivery: null}, {receipt_delivery: false}, {receipt_delivery: "true"},
+    {receipt_replan_obligation_id: "earlier"}, {bound: "other"}, {phase: "settlement_pending"},
+    {native_validation_scope: "all"}, {native_validation_scope: "selected_todo"}, {trigger_count: 2}, {binding: "heartbeat_receipt"}, {receipt_action: "normal_run"},
+    {triggers: [{kind: "periodic_review_due"}, {kind: "stagnation"}]}]) {
+    assert.equal(launch(patch).normal_delivery_allowed, false, JSON.stringify(patch));
+  }
+  assert.equal(launch({}, true).normal_delivery_allowed, false);
 });
 
 test("malformed admission facts cannot manufacture a runnable decision", () => {
@@ -126,6 +156,34 @@ test("Quota distinguishes new replan evidence from quiet waits and repeated reje
   for (const patch of [{context: "new", deliveredContext: "new"}, {context: "", deliveredContext: ""},
     {deliveredContext: "other"}, {obligation: "other"}, {deliveredObligation: "other"}]) {
     assert.deepEqual(replanFollowup(decision, 1, {...rejected, ...patch}), {});
+  }
+  const id = "a".repeat(64), pendingDelegation = id + ":2";
+  const same = {...rejected, context: "new", deliveredContext: "new", pendingDelegation};
+  for (const priorDelegation of [null, id + ":1", "b".repeat(64) + ":2"]) {
+    const prior = {...same, priorDelegation};
+    assert.deepEqual(replanFollowup(decision, 1, prior), {recheck_after_seconds: 0});
+    assert.deepEqual(replanFollowup(decision, 2, prior), {recheck_after_seconds: 120});
+    assert.deepEqual(replanFollowup({...decision, should_run: false}, 1, prior), {});
+    assert.deepEqual(replanFollowup(decision, 1, {...prior, deliveredObligation: "other"}), {});
+  }
+  for (const priorDelegation of [undefined, pendingDelegation, id + ":3", "invalid"]) {
+    assert.deepEqual(replanFollowup(decision, 1, {...same, priorDelegation}), {});
+  }
+  for (const missing of [undefined, null, id + ":0", "unverified"]) {
+    assert.deepEqual(replanFollowup(decision, 1, {...same, priorDelegation: null, pendingDelegation: missing}), {});
+  }
+  const second = "b".repeat(64) + ":1";
+  const both = [pendingDelegation, second];
+  const compare = (prior: unknown, current: unknown) =>
+    replanFollowup(decision, 2, {...same, priorDelegation: prior, pendingDelegation: current});
+  assert.deepEqual(compare(pendingDelegation, both), {recheck_after_seconds: 120});
+  assert.deepEqual(compare([id + ":1", second], [second, pendingDelegation]), {recheck_after_seconds: 120});
+  assert.deepEqual(compare(both, [second, pendingDelegation]), {});
+  assert.deepEqual(compare(both, second), {});
+  assert.deepEqual(compare(both, [second, id + ":1"]), {});
+  for (const bad of [[], [second, "bad"], [second, second], [second, "b".repeat(64) + ":2"]]) {
+    assert.deepEqual(compare(bad, both), {});
+    assert.deepEqual(compare(pendingDelegation, bad), {});
   }
   assert.deepEqual(replanFollowup(decision, 1, null, 600), {recheck_after_seconds: 600});
   assert.deepEqual(replanFollowup(decision, 4, null, 600), {recheck_after_seconds: 600});

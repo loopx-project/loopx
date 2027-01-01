@@ -13,31 +13,25 @@ import {
   decodePeerFrontiers,
   projectPeerCoordination,
   type CollaborationOpportunity,
-  type CollaborationOpportunityKind,
 } from "./peer_coordination.ts";
 import { sharedGoalWorkFacts } from "./shared_goal_work.ts";
 
+import {
+  COMPACT_KIND,
+  serializedDeltaBytes,
+  PEER_COORDINATION_DIGEST_SCHEMA_VERSION,
+  PEER_COORDINATION_DIGEST_MAX_BYTES,
+  PEER_COORDINATION_DIGEST_MIN_BYTES,
+} from "./peer_digest_contract.ts";
+export {
+  PEER_COORDINATION_DIGEST_SCHEMA_VERSION,
+  PEER_COORDINATION_DIGEST_MAX_BYTES,
+  PEER_COORDINATION_DIGEST_MIN_BYTES,
+  PEER_COORDINATION_DIGEST_FIELD_OVERHEAD_BYTES,
+} from "./peer_digest_contract.ts";
 export const PEER_COORDINATION_DIGEST_REQUEST_SCHEMA_VERSION = "peer_coordination_digest_request_v0";
 export const PEER_COORDINATION_DIGEST_PROJECTION_SCHEMA_VERSION = "peer_coordination_digest_projection_v0";
-export const PEER_COORDINATION_DIGEST_SCHEMA_VERSION = "peer_digest_v0";
-export const PEER_COORDINATION_DIGEST_MAX_BYTES = 300;
-export const PEER_COORDINATION_DIGEST_MIN_BYTES = 128;
-export const PEER_COORDINATION_DIGEST_FIELD_OVERHEAD_BYTES = Buffer.byteLength(
-  ',"peer_coordination_digest":',
-  "utf8",
-);
-
-const COMPACT_KIND: Partial<Record<CollaborationOpportunityKind, string>> = {
-  shared_target_collision_risk: "collision",
-  peer_verification_needed: "verify",
-  peer_unleased_lane_attention: "unleased",
-};
-
 const GOAL_ID_SAFE_PATTERN = /^[^\\/\s]+$/;
-
-function serializedDeltaBytes(digest: JsonObject): number {
-  return PEER_COORDINATION_DIGEST_FIELD_OVERHEAD_BYTES + Buffer.byteLength(JSON.stringify(digest), "utf8");
-}
 
 function makeDigestEnvelope(items: readonly JsonObject[], omittedCount: number): JsonObject {
   const digest: JsonObject = {
@@ -209,6 +203,12 @@ export function projectPeerCoordinationDigest(value: unknown): JsonObject {
 
   const omittedCount = newOpportunities.length - packed.length;
   const digest = makeDigestEnvelope(packed, omittedCount);
+  // Pack facts first. A display cursor deduplicates optional suggestions,
+  // without establishing a retained model baseline or an acknowledgement.
+  if (packed.length && !activeOpportunityIds.some(id => seenSet.has(id))) {
+    const optional = "agent-directory";
+    if (serializedDeltaBytes({...digest, optional}) <= maxBytes) digest.optional = optional;
+  }
   const serializedBytes = serializedDeltaBytes(digest);
   if (serializedBytes > maxBytes) {
     throw new EffectRuntimeRequestError(

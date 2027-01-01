@@ -182,7 +182,7 @@ authoritative-state and transition owners decide whether facts actually changed.
 ### L2: What does authoritative state look like?
 
 For orientation, first imagine the desired Goal control plane as this **conceptual aggregate view**. It
-describes the questions one read should answer, not a unified schema already implemented in LoopX 1.0:
+describes the questions one read should answer, not a unified schema already implemented in LoopX:
 
 ```yaml
 GoalControlSnapshot:                 # conceptual view; these fields are questions, not implemented field names
@@ -211,7 +211,7 @@ GoalControlSnapshot:                 # conceptual view; these fields are questio
       records_sha256: ...
 ```
 
-LoopX 1.0 does **not** expose one `GoalState` object that may be replaced wholesale. More importantly,
+LoopX does **not** expose one `GoalState` object that may be replaced wholesale. More importantly,
 `objective`, non-goals, acceptance, permissions, and terminal conditions do not yet have unified typed
 canonical storage. The `intent` block above is a target model; it must not be presented as an implemented
 authoritative envelope. Today's shared Goal alignment is a read-only aggregate: it obtains a source basis

@@ -9,16 +9,16 @@ from loopx.control_plane.coordination.local_authority import (
 )
 from loopx.control_plane.todos.active_state_editing import find_todo_block
 from loopx.todos import add_goal_todo, update_goal_todo
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from canonical_authority_fixture import initialize_canonical_authority
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 
 GOAL = "authoring-scope"
 
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
 
 @pytest.fixture(params=["file", "sqlite"])
-def authored_goal(tmp_path, monkeypatch, request):
-    if request.param == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
+def authored_goal(tmp_path, request):
     project = tmp_path / "project"
     project.mkdir()
     state = project / "ACTIVE_GOAL_STATE.md"

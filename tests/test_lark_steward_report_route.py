@@ -6,16 +6,21 @@ import pytest
 
 from test_native_steward_managed_mode import original, storage
 from test_native_steward_private import steward as steward_fixture, finish
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from loopx.capabilities.native_chat.steward_reports import StewardReports
 from loopx.extensions.lark.conversation_identity import identity_ref
 
 steward = steward_fixture
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "lark-stwd-rpt-rt-"):
+        yield
+
+
 @pytest.fixture(params=["file", "sqlite"])
-def rotated_steward(steward, tmp_path, monkeypatch, request):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def rotated_steward(steward, tmp_path, request):
     store, runtime, provider, transport, binding, capture, _ = steward
     # This real receipt sorts before both the /new command and current message.
     # Selection must use the actor's identity, never receipt-name chronology.

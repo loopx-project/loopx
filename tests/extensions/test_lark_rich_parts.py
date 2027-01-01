@@ -136,7 +136,7 @@ def test_preview_rejects_failed_or_multiple_requests_before_dispatch(tmp_path, m
                    for call in provider.calls)
 
 
-@pytest.mark.parametrize("fault", ["missing", "changed"])
+@pytest.mark.parametrize("fault", ["missing", "changed", "rewound"])
 def test_resume_cannot_replace_the_verified_plan_at_lock_acquisition(tmp_path, monkeypatch, fault):
     from loopx.extensions.lark import post_delivery
 
@@ -155,7 +155,12 @@ def test_resume_cannot_replace_the_verified_plan_at_lock_acquisition(tmp_path, m
                 journal.unlink()
             else:
                 state = json.loads(journal.read_text())
-                state["request_template"]["uuid"] = "other"
+                if fault == "rewound":
+                    # A different writer lost the locator after prefix readback.
+                    for key in ("delivery_part_started", "delivery_part_attempts", "delivery_part_attempt"):
+                        state.pop(key, None)
+                else:
+                    state["request_template"]["uuid"] = "other"
                 journal.write_text(json.dumps(state))
             yield
 
@@ -317,6 +322,31 @@ def test_each_part_rechecks_source_and_keeps_the_original_review_hook(tmp_path):
     )
     assert not result["reply_verified"] and len(provider.sent) == 1
     assert len(set(observations)) == 1 and len(reviews) == 1
+
+
+@pytest.mark.parametrize("fault", ["hole", "lost_cursor", "advanced_count", "invalid_attempts", "missing_count"])
+def test_resume_requires_an_intact_prefix(tmp_path, fault):
+    provider = RichProvider()
+    provider.unreadable.add("om_part_0")
+    attempts = []
+    args, _ = send(tmp_path, provider, "测" * 20000, delivery_attempt_recorder=attempts.append)
+    provider.unreadable.clear()
+    journal = next(Path(args["project"]).glob("**/manager-delivery/parts/*.json"))
+    state = json.loads(journal.read_text())
+    if fault == "hole":
+        state["delivery_part_attempts"]["2"] = state["delivery_part_attempts"]["0"]
+    elif fault == "lost_cursor":
+        state.pop("delivery_part_attempt")
+        state.pop("delivery_part_started")
+    elif fault == "missing_count":
+        state.pop("delivery_part_count")
+    elif fault == "invalid_attempts":
+        state["delivery_part_attempts"] = None
+    else:
+        state["delivery_parts_sent"] = 2
+    journal.write_text(json.dumps(state))
+    result = resume(args, attempts[0], resume_parts=True)
+    assert not result["reply_verified"] and len(provider.sent) == 1
 
 
 def test_changed_intent_or_part_plan_is_rejected_without_a_write(tmp_path):
@@ -482,3 +512,73 @@ def test_unexpected_preview_encoding_fails_without_recursing_or_text_fallback(tm
     with pytest.raises(LarkOutboundTextError, match="serialization"):
         send(tmp_path, html_escaped_preview, "<" * 6000)
     assert provider.sent == []
+
+
+def test_once_grant_revoked_during_tail_preview_stops_before_write(tmp_path):
+    from loopx.extensions.lark.joined_chat_speak_policy import joined_chat_route_key
+
+    provider = RichProvider()
+    config, inbox, project = _fixture(tmp_path, lifecycle=False)
+    chat = "oc_project_review"
+    mid = "om_reaction_fixture"
+    target = inbox.with_name(joined_chat_route_key(chat))
+    inbox.rename(target)
+    config.write_text(json.dumps({**json.loads(config.read_text()), "inbox_dir": str(target.relative_to(project))}))
+    policy = target.parent / "joined-chat-speak-policy.json"
+    grant = json.dumps({"schema_version": "lark_joined_chat_speak_policy_v0",
+                        "chats": {chat: {"approved_message_ids": [mid]}}})
+    policy.write_text(grant)
+    attempts = []
+
+    def revoke(args):
+        result = provider(args)
+        if "--dry-run" in args and len(provider.sent) == 1 and policy.exists():
+            policy.unlink()
+        return result
+
+    args = dict(project=project, config_path=config, message_id=mid, text="测" * 24000, runner=revoke)
+    first = reply_lark_event_inbox(**args, content_format="markdown", execute=True,
+                                   delivery_attempt_recorder=attempts.append)
+    assert not first["reply_verified"] and len(provider.sent) == 1
+    assert not resume(args, attempts[0], resume_parts=True)["reply_verified"]
+    assert len(provider.sent) == 1
+    policy.write_text(grant)
+    args["runner"] = provider
+    complete = resume(args, attempts[0], resume_parts=True)
+    assert complete["reply_verified"]
+    assert len(provider.sent) == complete["delivery_part_count"]
+    assert mid not in json.loads(policy.read_text())["chats"][chat]["approved_message_ids"]
+
+
+@pytest.mark.parametrize("retry", ["direct", "locator"])
+def test_a_broken_prefix_never_authorizes_a_fresh_post(tmp_path, retry):
+    provider = RichProvider()
+    provider.unreadable.add("om_part_0")
+    attempts = []
+    args, _ = send(tmp_path, provider, "测" * 20000, delivery_attempt_recorder=attempts.append)
+    provider.unreadable.clear()
+    journal = next(tmp_path.glob("**/manager-delivery/parts/*.json"))
+    state = json.loads(journal.read_text())
+    state.pop("delivery_part_started")
+    state.pop("delivery_part_attempt")
+    journal.write_text(json.dumps(state))
+    reads = len(provider.calls)
+    result = reply_lark_event_inbox(**args) if retry == "direct" else resume(args, attempts[0], resume_parts=True)
+    assert len(provider.sent) == 1
+    assert result["blocker"] == "provider_delivery_intent_conflict"
+    assert not any("+messages-mget" in call for call in provider.calls[reads:])
+
+
+
+def test_rechecking_an_unconfirmed_locator_does_not_send_a_stall_notice(tmp_path):
+    provider = RichProvider()
+    provider.unreadable.add("om_part_0")
+    attempts = []
+    args, _ = send(tmp_path, provider, "测" * 20000, delivery_attempt_recorder=attempts.append)
+    for _ in range(3):
+        assert not resume(args, attempts[0], resume_parts=True)["reply_verified"]
+    assert len(provider.sent) == 1
+    provider.unreadable.clear()
+    reads = len(provider.calls)
+    assert resume(args, attempts[0], resume_parts=True)["reply_verified"]
+    assert sum("+messages-mget" in call for call in provider.calls[reads:]) == len(provider.sent)

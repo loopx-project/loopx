@@ -70,7 +70,7 @@ export function AgentPanel({ api, memberApi, team, agents, leadAgent, memberMode
   start?: string | null;
   phone: boolean; onClose: () => void; onOpen: (thread: Thread) => void;
   /** Hands the member over to the lead, with what had been written to it so far. */
-  onAdjust: (name: string, draft: string) => void; onRefresh: () => void; onError: (err: unknown) => void;
+  onAdjust: (name: string, draft: string) => void; onRefresh: () => Promise<unknown> | void; onError: (err: unknown) => void;
   noteSignal?: { draftKey: string; note: DraftNote & { nonce: number } } | null;
   onNoteConsumed?: (id: string) => void;
   onNotesChange?: (target: string, notes: DraftNote[]) => void;
@@ -279,7 +279,8 @@ export function AgentPanel({ api, memberApi, team, agents, leadAgent, memberMode
         queued={thread.queued ?? []}
         onRemoveQueued={id => { void threadApi.removeQueued(thread.id, id).then(onRefresh).catch(onError); }}
         onEditQueued={async id => { const value = await threadApi.removeQueued(thread.id, id); onRefresh(); return { ...value, videos: restoreVideos(threadApi, thread.id, value.videos) }; }}
-        onSendQueuedNow={id => { void threadApi.sendQueuedNow(thread.id, id).then(onRefresh).catch(onError); }} />
+        onSendQueuedNow={id => { void threadApi.sendQueuedNow(thread.id, id).then(onRefresh).catch(onError); }}
+        onReorderQueued={ids => threadApi.reorderQueued(thread.id, ids).then(async () => { await onRefresh(); }).catch(e => { onError(e); throw e; })} />
     </div> : <footer className="agent-panel-footer">
       <button title={team.paused ? t('team.resumeHint') : t('team.stopHint')} onClick={() => { api.configureCoordination(team.rootId, { action: team.paused ? 'resume' : 'stop' }).then(onRefresh).catch(onError); }}>{team.paused ? t('team.resume') : t('team.stopAll')}</button>
     </footer>}

@@ -1,5 +1,6 @@
 """Status observes real native files/queue without creating model work."""
 from contextlib import closing
+import json
 import time
 
 import pytest
@@ -157,13 +158,20 @@ def test_status_after_new_observes_closed_original_without_reopening_it(ordinary
 def test_busy_status_reads_durable_queue_and_duplicate_retains_original_snapshot(ordinary):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
     with closing(runtime):
-        transport.admit("notes-app", provider.event("notes-app", "slow", "wait for interrupt"))
+        slow = provider.event("notes-app", "slow", "wait for interrupt")
+        transport.admit("notes-app", slow)
         first = transport.core.pending()[0]
         sid = first["session_id"]
         deadline = time.monotonic() + 10
-        while store.load_session(sid).get("active_turn_id") != first["turn_id"]:
+        while (
+            store.load_session(sid).get("active_turn_id") != first["turn_id"]
+            or (store.load_turn(sid, first["turn_id"]) or {}).get("status") not in {"starting", "running"}
+        ):
             assert time.monotonic() < deadline
             time.sleep(.01)
+        assert transport.admit("notes-app", slow)["status"] == "durably_accepted"
+        replay, = transport.core.pending()
+        assert (replay["session_id"], replay["turn_id"]) == (sid, first["turn_id"])
         transport.admit("notes-app", provider.event("notes-app", "queued", "follow-up"))
         status = provider.event("notes-app", "status", "/status")
         transport.admit("notes-app", status)
@@ -177,7 +185,12 @@ def test_busy_status_reads_durable_queue_and_duplicate_retains_original_snapshot
         runtime.wait_for_turn(session_id=sid, turn_id=queued["turn_id"], timeout_sec=10)
         transport.reconcile()
         before = len(provider.writes)
+        receipt = transport.root / f"{original['request_ref']}.json"
+        delivered = receipt.read_bytes()
+        assert json.loads(delivered)["status"] == "delivered"
         transport.admit("notes-app", {**status, "event_id": "redelivery"})
+        assert receipt.read_bytes() == delivered
+        assert transport.reconcile_request(receipt) == 0
         transport.reconcile()
         assert len(provider.writes) == before
         assert transport.core.read_request(original["request_ref"])["status_snapshot"] == original["status_snapshot"]

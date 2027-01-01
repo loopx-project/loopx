@@ -127,16 +127,6 @@ function suggestedActionProjection(candidate: ActionCandidate): JsonObject {
   return projected;
 }
 
-function allowedActionProjection(
-  candidate: ActionCandidate,
-  selectionRole: "recommended" | "alternative",
-): JsonObject {
-  return {
-    ...suggestedActionProjection(candidate),
-    selection_role: selectionRole,
-  };
-}
-
 function unavailableProjection(candidate: ActionCandidate): JsonObject {
   const projected: JsonObject = {
     todo_id: candidate.todo_id,
@@ -155,6 +145,11 @@ function unavailableProjection(candidate: ActionCandidate): JsonObject {
   return projected;
 }
 
+function automaticScope(request: JsonObject): ReadonlySet<string> | null {
+  return request.automatic_todo_ids === undefined ? null
+    : new Set(requireStringArray(request.automatic_todo_ids, "automatic_todo_ids"));
+}
+
 /**
  * Build the bounded, model-facing action set for one quota decision.
  *
@@ -165,6 +160,7 @@ function unavailableProjection(candidate: ActionCandidate): JsonObject {
  */
 function projectQuotaActionPortfolioV1(
   request: JsonObject,
+  automatic: ReadonlySet<string> | null,
   requirePlanningChoice = false,
 ): JsonObject | null {
   if (request.schema_version !== ACTION_PORTFOLIO_REQUEST_SCHEMA_VERSION) {
@@ -196,8 +192,22 @@ function projectQuotaActionPortfolioV1(
   }
 
   const rawCandidates = inventory.items.filter((item) => item.runnable_candidate);
+  // Only already admitted inventory members can occupy a choice slot. Keep
+  // both priority levels visible even if the continuity anchor is itself P2.
+  const choice = request.advancement_choice == null ? null :
+    requireJsonObject(request.advancement_choice, "advancement_choice");
+  const sibling = choice && rawCandidates.find(item =>
+    item.todo_id === (primary.priority === "P2" ? choice.primary_todo_id : choice.todo_id));
+  const progress = sibling && sibling.todo_id !== primary.todo_id &&
+    (primary.priority === "P1" || primary.priority === "P2")
+    ? requireStringArray(choice!.progress_todo_ids, "progress_todo_ids") : null;
+  if (progress && sibling) rawCandidates.unshift(sibling);
   const seen = new Set<string>([candidateIdentity(primary)]);
-  const alternativeActions: ActionCandidate[] = [];
+  // A session may retain attempts that are still runnable globally. Apply its
+  // display restriction before the cap, without changing inventory or binding.
+  const showPrimary = !automatic || automatic.has(primary.todo_id);
+  const alternativeLimit = showPrimary ? maximum : Math.min(maximum + 1, MAX_ALTERNATIVE_ACTIONS);
+  const alternatives: ActionCandidate[] = [];
   for (const [index, rawCandidate] of rawCandidates.entries()) {
     const candidate = actionCandidate(
       rawCandidate,
@@ -210,8 +220,9 @@ function projectQuotaActionPortfolioV1(
     const identity = candidateIdentity(candidate);
     if (seen.has(identity)) continue;
     seen.add(identity);
-    alternativeActions.push(candidate);
-    if (alternativeActions.length >= maximum) break;
+    if (automatic && !automatic.has(identity)) continue;
+    alternatives.push(candidate);
+    if (alternatives.length >= alternativeLimit) break;
   }
 
   const rawUnavailable = inventory.items.filter(
@@ -238,36 +249,43 @@ function projectQuotaActionPortfolioV1(
     if (unavailableHigherPriority.length >= MAX_ALTERNATIVE_ACTIONS) break;
   }
 
-  // A recommendation is not acceptance of unclaimed work, even when it is
-  // the only runnable candidate. Reuse the existing explicit-choice boundary.
-  const requiresExplicitTurnBinding = requirePlanningChoice ||
-    primary.claim_required_before_work === true || alternativeActions.length > 0;
+  // Count distinct runnable identities before session filtering. Hiding an
+  // alternative cannot turn an explicit choice into a direct delivery.
+  const requiresExplicitTurnBinding = !showPrimary || requirePlanningChoice ||
+    primary.claim_required_before_work === true || seen.size > 1;
   if (!requiresExplicitTurnBinding && unavailableHigherPriority.length === 0) {
     return null;
   }
+  // A retained global anchor cannot be the default for this session. Use
+  // the same unbound choice projection for the portfolio and its horizon.
+  const recommend = showPrimary && !progress;
+  const suggestions = showPrimary ? [primary, ...alternatives] : alternatives;
   return {
     schema_version: ACTION_PORTFOLIO_SCHEMA_VERSION,
-    primary: primaryProjection(primary),
+    ...(recommend ? {primary: primaryProjection(primary)} : {}),
     selection_policy: {
       decision_owner: "agent",
       mode: requiresExplicitTurnBinding
         ? "explicit_turn_binding"
         : "recommended_only",
-      recommendation_role: requiresExplicitTurnBinding
+      recommendation_role: !recommend ? "none" : requiresExplicitTurnBinding
         ? "default_not_binding"
         : "only_runnable_action",
       requires_explicit_turn_binding: requiresExplicitTurnBinding,
       direct_delivery_before_selection: !requiresExplicitTurnBinding,
-      max_alternative_actions: maximum,
+      max_alternative_actions: alternativeLimit,
       candidate_scope: "current_authoritative_eligible_todos",
       suggestions_exhaustive: false,
     },
-    suggested_actions: [
-      allowedActionProjection(primary, "recommended"),
-      ...alternativeActions.map((candidate) =>
-        allowedActionProjection(candidate, "alternative")
-      ),
-    ],
+    suggested_actions: progress
+      ? suggestions.sort((a, b) => a.todo_id.localeCompare(b.todo_id)).map(candidate => ({
+        ...suggestedActionProjection(candidate),
+        recent_progress_turns: progress.filter(id => id === candidate.todo_id).length,
+      }))
+      : suggestions.map(candidate => ({
+        ...suggestedActionProjection(candidate),
+        ...(showPrimary ? {selection_role: candidate === primary ? "recommended" : "alternative"} : {}),
+      })),
     unavailable_higher_priority: unavailableHigherPriority.map(
       unavailableProjection,
     ),
@@ -311,18 +329,22 @@ function projectQuotaPlanningPacket(request: JsonObject): JsonObject {
     schema_version: QUOTA_PLANNING_PACKET_SCHEMA_VERSION,
   };
   if (projectionEnabled || requirePlanningChoice) {
+    const automatic = automaticScope(request);
     const portfolio = projectQuotaActionPortfolioV1({
       schema_version: ACTION_PORTFOLIO_REQUEST_SCHEMA_VERSION,
       planning_inventory: inventory,
+      advancement_choice: request.advancement_choice,
       max_alternative_actions: DEFAULT_MAX_ALTERNATIVE_ACTIONS,
-    }, requirePlanningChoice);
+    }, automatic, requirePlanningChoice);
     if (portfolio !== null) projected.action_portfolio = portfolio;
+    const neutral = portfolio && (portfolio.selection_policy as JsonObject).recommendation_role === "none";
     const horizon = projectQuotaPlanningHorizon({
+      ...(neutral ? {choice_ids: (portfolio.suggested_actions as JsonObject[]).map(item => item.todo_id)} : {}),
       schema_version: PLANNING_HORIZON_REQUEST_SCHEMA_VERSION,
       planning_inventory: inventory,
       acceptance_gaps: request.acceptance_gaps,
       ...(request.goal_facts === undefined ? {} : {goal_facts: request.goal_facts}),
-    });
+    }, automatic);
     if (horizon !== null) projected.planning_horizon = horizon;
   }
   if (includeDetail) {
@@ -341,7 +363,7 @@ export function projectQuotaActionPortfolio(value: unknown): JsonObject | null {
   if (request.schema_version === QUOTA_PLANNING_PACKET_REQUEST_SCHEMA_VERSION) {
     return projectQuotaPlanningPacket(request);
   }
-  return projectQuotaActionPortfolioV1(request);
+  return projectQuotaActionPortfolioV1(request, automaticScope(request));
 }
 
 /**

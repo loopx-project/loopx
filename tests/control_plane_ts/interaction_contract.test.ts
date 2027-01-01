@@ -677,6 +677,9 @@ test("full original Goal delivery fulfills its read without excluding legacy tex
   assert.equal((fulfilled.work_context as JsonObject).complete, true);
   const [source] = (fulfilled.work_context as JsonObject).sources as JsonObject[];
   assert.deepEqual(source.content, content);
+  assert.equal(source.ordering, "before_work");
+  assert.ok(!Object.hasOwn(source, "command"));
+  assert.equal(read.command, "cat -- goal.md");
   for (const invalid of [null, {state_file: "goal.md", revision: content.revision},
     {...content, text: "Original intent\n"}, {...content, full_source: false},
     {...content, excluded_todo_regions: []}, {...content, read_complete: false}]) {
@@ -699,7 +702,10 @@ test("Goal narrative fulfillment needs complete source and ordered region lineag
   assert.deepEqual(fulfilled.required_reads, []);
   const [source] = (fulfilled.work_context as JsonObject).sources as JsonObject[];
   const {reason, ...captured} = source;
-  assert.deepEqual(captured, {...read, content});
+  assert.deepEqual(captured, {source: read.source, content});
+  const partial = project({...content, read_complete: false});
+  assert.deepEqual(partial.required_reads, [read]);
+  assert.equal(read.command, "cat -- goal.md");
   assert.match(String(reason), /all text outside explicitly generated Todo regions inline/);
   assert.match(String(reason), /full-file revision and excluded-region lineage/);
   assert.match(String(reason), /exact canonical Todo reads own task state\/claims/);
@@ -760,5 +766,28 @@ test("current typed instructions flow into legacy guidance after mode refinement
     assert.equal(guidance.agent_must_attempt, decision.must_attempt);
     assert.equal(guidance.spend_policy, "after current validation");
     assert.equal(Object.hasOwn(guidance, "command"), false);
+  }
+});
+
+test("an independent tree uses one acceptance read and cannot cross Goal boundaries", () => {
+  const facts: JsonObject = {...readFacts(), goal_state_file: null, selected_todo: null, required_reads: [],
+    goal_acceptance_tree_present: true};
+  for (const checks of [true, false]) {
+    const reads = projectInteractionRequiredReads({...facts, goal_acceptance_checks_present: checks})
+      .required_reads as JsonObject[];
+    assert.deepEqual(reads.map(read => read.source), ["goal_acceptance"]);
+    const tree = {schema_version: "loopx_goal_acceptance_tree_v0", goal_id: facts.goal_id};
+    const project = (content: JsonObject) => projectInteractionWorkContext({
+      required_reads: reads, source_context: {goal_id: facts.goal_id},
+      source_results: [{command: reads[0].command, content}],
+    }).work_context as JsonObject;
+    const content = {goal_acceptance_contract: {acceptance_tree: tree, ...(checks ? {criteria: []} : {})}};
+    assert.equal(project(content).complete, true);
+    for (const failure of [{...content, ok: false}, {goal_acceptance_contract: {}},
+      {goal_acceptance_contract: {...content.goal_acceptance_contract, acceptance_tree: {...tree, goal_id: "other"}}}]) {
+      const rejected = project(failure);
+      assert.equal(rejected.complete, false);
+      assert.equal(rejected.sources, undefined);
+    }
   }
 });

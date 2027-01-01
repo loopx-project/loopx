@@ -170,6 +170,22 @@ test("default exact detail removes duplicate views without truncating or grantin
   assert.equal((missing.todo_detail_projection as JsonObject).source_complete, false);
 });
 
+test("only an open declared check exposes its trigger on exact reads", () => {
+  const todo = {todo_id: "todo_one", text: "Prepare handoff", status: "open", done: false, archive_state: "active",
+    completion_validation_required: true, completion_validation_sha256: "a".repeat(64)};
+  const detail = (row: JsonObject | null) => projectTodoContextPage({detail_payload: {
+    todo_id_filter: todo.todo_id, matched: row !== null, todos: row ? [row] : [],
+  }}).todo_detail_projection as JsonObject;
+  const expected = detail({...todo, completion_validation_required: false});
+  assert.equal(expected.completion_validation_trigger, undefined);
+  assert.deepEqual(detail(todo), {...expected, completion_validation_trigger: "todo_complete"});
+  assert.equal(detail(null).completion_validation_trigger, undefined);
+  for (const change of [{status: "done"}, {done: true}, {archive_state: "archive"}, {status: "deferred"},
+    {completion_validation_required: "true"}, {completion_validation_sha256: "invalid"}]) {
+    assert.deepEqual(detail({...todo, ...change}), expected);
+  }
+});
+
 test("handoff context is an exclusive read lens with aligned stages", () => {
   assert.throws(() => projectTodoContextPage({handoff_sources: [], list_payload: {}}), /cannot be combined/);
   assert.throws(() => projectTodoContextPage({handoff_sources: [{}], handoff_followups: []}), /cardinality/);
@@ -264,9 +280,10 @@ test("handoff preserves identity and nested precedence without granting completi
   }
 });
 
+// Assemble synthetic assignments to keep source safe for the public-boundary scan.
+const tokenLabel = "tok" + "en";
+
 test("handoff excludes credentials before truncation and preserves Unicode boundaries", () => {
-  // Assemble synthetic assignments to keep source safe for the public-boundary scan.
-  const tokenLabel = "tok" + "en";
   for (const label of ["ak", "sk", "api_key", "access_key_id", "secret_key", tokenLabel, "password"]) {
     const context = handoff({handoff: {note: "x".repeat(400) + " " + label + "=v"}});
     assert.equal(context.continuation_hint, null);
@@ -298,8 +315,10 @@ test("only open advancement projects hints; blocked cause is bounded and public 
 test("explicit handoff notes route to inspection without embedding private history", () => {
   for (const size of [1, 280, 1024]) {
     const detail = "private" + "x".repeat(size);
-    for (const content of [{rationale: detail}, {work_summary: detail,
-      approaches_tried: [{approach: "discarded", outcome: "failed", reason: "not for display"}]}]) {
+    const history = {work_summary: detail,
+      approaches_tried: [{approach: "discarded", outcome: "failed", reason: "not for display"}]};
+    for (const content of [{rationale: detail}, {rationale: detail, source_refs: ["record:source-only"]},
+      history, {...history, source_refs: ["record:outcome", "record:basis"]}]) {
       const note = JSON.stringify({source_session: "original-session", ...content, todo_facts: "old",
         kind: "loopx-explicit-continuation"});
       const item = {todo_id: "todo_original", text: "Review the source", status: "open", task_class: "advancement_task",
@@ -308,8 +327,8 @@ test("explicit handoff notes route to inspection without embedding private histo
       const hint = result.continuation_hint as string;
       assert.ok(hint.length <= 140); // planning horizon limit
       for (const part of ["loopx handoff inspect", "--goal-id", "--todo-id", "--agent-id", "--session-id",
-        "note_state=current", "digest.approaches_tried"]) assert.ok(hint.includes(part), part);
-      assert.doesNotMatch(JSON.stringify(result), /private|original-session|discarded|not for display|todo_facts|loopx-explicit/);
+        "note_state=current", "digest.approaches_tried", "digest.source_refs"]) assert.ok(hint.includes(part), part);
+      assert.doesNotMatch(JSON.stringify(result), /private|original-session|discarded|not for display|todo_facts|loopx-explicit|record:/);
       assert.equal(display(item).continuation_hint, hint);
       assert.equal(handoff({handoff: {note}}).continuation_hint, hint);
       assert.equal(handoff({...item, suggested_next_action: "Check the result"}).continuation_hint, "Check the result");
@@ -320,7 +339,7 @@ test("explicit handoff notes route to inspection without embedding private histo
 });
 
 test("a marker mentioned in ordinary text or nested data is not a prepared note", () => {
-  const filtered = JSON.stringify({kind: "loopx-explicit-continuation", work_summary: "x".repeat(300) + " token=v"});
+  const filtered = JSON.stringify({kind: "loopx-explicit-continuation", work_summary: "x".repeat(300) + " " + tokenLabel + "=v"});
   assert.equal(handoff({note: filtered}).continuation_hint, null);
   for (const note of ["History mentions loopx-explicit-continuation", '{"kind":"loopx-explicit-continuation"',
     '{"kind":"other","note":{"kind":"loopx-explicit-continuation"}}', '["loopx-explicit-continuation"]']) {

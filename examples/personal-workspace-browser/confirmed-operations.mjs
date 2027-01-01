@@ -1,22 +1,15 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
-import { resolveTestPython } from "../../scripts/test-python.mjs";
+import { testPythonScript } from "../../scripts/test-python.mjs";
 import { outputDir, repoRoot } from "./fixture.mjs";
 import { openWorkspacePage } from "./scenario-context.mjs";
 
 export const confirmedOperationsScenario = {
   id: "confirmed-operations",
   async run({ browser, url }) {
-    const fixtureEnv = { ...process.env };
-    // An explicitly selected release interpreter must exercise its installed
-    // LoopX, not silently shadow the wheel with this source checkout.
-    if (!["LOOPX_TEST_PYTHON", "LOOPX_PYTHON_BIN", "LOOPX_PYTHON"].some(key => process.env[key])) {
-      fixtureEnv.PYTHONPATH = repoRoot;
-    }
-    const fixtures = JSON.parse(execFileSync(resolveTestPython(), [
-      resolve(repoRoot, "examples/personal-workspace-browser/confirmed-operation-fixtures.py"),
-    ], { cwd: repoRoot, env: fixtureEnv, encoding: "utf8" }));
+    const plan = testPythonScript("examples/personal-workspace-browser/confirmed-operation-fixtures.py", [], {repoRoot});
+    const fixtures = JSON.parse(execFileSync(plan.command, plan.args, {cwd: repoRoot, env: process.env, encoding: "utf8"}));
     const states = {
       confirmed: { en: "Confirmed; waiting for the bound managed Turn", "zh-CN": "已确认，等待绑定的受管回合" },
       waiting: { en: "Authorization consumed; waiting for the real result", "zh-CN": "授权已消费，等待真实结果" },
@@ -27,6 +20,7 @@ export const confirmedOperationsScenario = {
       for (const [state, labels] of Object.entries(states)) {
         const proposal = fixtures[state];
         const ui = await openWorkspacePage(browser, url, {
+          gotoWaitUntil: "domcontentloaded",
           viewport: { width, height: 982 },
           apiOptions: { initialActionProposals: [proposal] },
           beforeGoto: async (_api, page) => page.addInitScript(value => localStorage.setItem("loopx-pw-locale", value), locale),
@@ -55,9 +49,15 @@ export const confirmedOperationsScenario = {
           await ui.close();
         }
       }
+      // Keep one layout on real time. In the other layouts advance
+      // the page timers, then wait for the same HTTP-backed UI transitions.
+      const realTime = locale === "en" && width === 1512;
       const ui = await openWorkspacePage(browser, url, {
         viewport: {width, height: 982},
-        beforeGoto: async (_api, page) => page.addInitScript(value => localStorage.setItem("loopx-pw-locale", value), locale),
+        beforeGoto: async (_api, page) => {
+          if (!realTime) await page.clock.install();
+          await page.addInitScript(value => localStorage.setItem("loopx-pw-locale", value), locale);
+        },
       });
       try {
         const {page} = ui;
@@ -66,6 +66,7 @@ export const confirmedOperationsScenario = {
         assert.equal(await page.getByTestId('personal-brief-operations').count(), 0,
           'No pending card must leave no empty confirmation-delivery column');
         proposals.set(fixtures.prepared.proposal_id, fixtures.prepared);
+        if (!realTime) await page.clock.fastForward(5_000);
         const tile = page.getByTestId('personal-brief-operations');
         await tile.waitFor({state: 'attached', timeout: 12_000});
         const row = tile.locator(`[data-operation-id="${fixtures.prepared.proposal_id}"]`);
@@ -74,6 +75,7 @@ export const confirmedOperationsScenario = {
         const deliveryPending = locale === 'en' ? 'Prepared; confirmation card not delivered yet' : '请求已准备，确认卡尚未投递';
         await drawer.getByText(deliveryPending, {exact: true}).first().waitFor();
         proposals.set(fixtures.prepared.proposal_id, fixtures.delivered);
+        if (!realTime) await page.clock.fastForward(5_000);
         const confirmInGroup = locale === 'en' ? 'Confirm in Feishu group' : '前往飞书群确认';
         await drawer.getByText(confirmInGroup, {exact: true}).first().waitFor({timeout: 12_000});
         await tile.waitFor({state: 'detached', timeout: 12_000});
@@ -86,6 +88,7 @@ export const confirmedOperationsScenario = {
         await page.evaluate(expiresAt => {
           Date.now = () => Date.parse(expiresAt) + 1;
         }, fixtures.delivered.operation.expires_at);
+        if (!realTime) await page.clock.fastForward(5_000);
         const expired = locale === 'en' ? 'Confirmation request expired; ask the Agent for a fresh request'
           : '确认请求已过期，请 Agent 重新准备请求';
         await drawer.getByText(expired, {exact: true}).first().waitFor({timeout: 12_000});

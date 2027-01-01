@@ -332,3 +332,52 @@ def test_cleanup_failure_preserves_completed_checks(
     if entry == "smoke-suite":
         assert result["failures"] == ([check, failure] if exit_code else [failure])
     assert runner._ACTIVE_NODE_COMPILE_CACHE.get() is None
+
+
+@pytest.mark.parametrize("writer", ["late", "persistent", "replaced", "missing_child", "already_gone"])
+def test_compile_cache_cleanup_only_retries_a_late_write_to_the_same_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writer: str,
+) -> None:
+    _clear_compile_cache_env(monkeypatch, tmp_path)
+    remove_tree = runner.remove_owned_tree
+    attempts = []
+
+    def remove(root: Path) -> None:
+        attempts.append(root)
+        if writer == "missing_child":
+            (root / "missing").unlink()
+        if writer == "already_gone":
+            root.rmdir()
+            root.rmdir()
+        if writer == "persistent" or len(attempts) == 1:
+            # Simulate Node writing between enumeration and the final rmdir.
+            (root / "bytecode").touch()
+            try:
+                root.rmdir()
+            finally:
+                if writer == "replaced":
+                    root.rename(tmp_path / "old")
+                    root.mkdir()
+                    (root / "unrelated").write_text("keep", encoding="utf-8")
+        else:
+            remove_tree(root)
+
+    monkeypatch.setattr(runner, "remove_owned_tree", remove)
+    failures: list[dict[str, object]] = []
+    with runner._run_scoped_node_compile_cache(failures, enabled=True):
+        cache = runner._ACTIVE_NODE_COMPILE_CACHE.get()
+        assert cache is not None
+    assert runner._ACTIVE_NODE_COMPILE_CACHE.get() is None
+    if writer == "late":
+        assert attempts == [cache, cache]
+        assert not cache.exists() and not failures
+    elif writer == "already_gone":
+        assert not cache.exists() and not failures
+    elif writer == "missing_child":
+        assert cache.exists() and len(failures) == 1
+    elif writer == "persistent":
+        assert 1 < len(attempts) <= 4
+        assert cache.exists() and len(failures) == 1
+    else:
+        assert attempts == [cache] and len(failures) == 1
+        assert (cache / "unrelated").read_text(encoding="utf-8") == "keep"

@@ -1,7 +1,7 @@
 // Optimistic thread creation, optimistic user messages, and mobile/desktop composer guarantees.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { startDaemon, openUi, api, launchBrowser } from '../harness.mjs';
+import { startDaemon, openUi, api, startNewThread, launchBrowser } from '../harness.mjs';
 
 let daemon;
 let browser;
@@ -16,10 +16,20 @@ after(async () => {
   await daemon?.stop();
 });
 
+// The landing composer creates a Loop. These tests exercise the ordinary conversation send path.
+async function openNewConversation(page) {
+  await openUi(page, daemon);
+  if (await page.locator('.topbar .menu-btn').isVisible()) await page.locator('.topbar .menu-btn').click();
+  await startNewThread(page);
+  await page.locator('.topbar-title', { hasText: '新对话' }).waitFor();
+  await page.locator('.composer .context-btn').first().click();
+  await page.getByRole('menuitemradio', { name: /^pi/ }).click();
+}
+
 test('desktop new thread navigates immediately on send without waiting for createThread or GET /api/threads', async () => {
   const context = await browser.newContext({ viewport: { width: 1280, height: 820 } });
   const page = await context.newPage();
-  await openUi(page, daemon);
+  await openNewConversation(page);
 
   // Delay thread creation, turn start, and thread-list refresh to expose any non-optimistic blocking.
   await page.route('**/api/threads', async (route) => {
@@ -65,6 +75,7 @@ test('typing a follow-up during a slow send does not stick old sent text in the 
   const context = await browser.newContext({ viewport: { width: 1280, height: 820 } });
   const page = await context.newPage();
   await openUi(page, daemon);
+  await page.getByTestId('sidebar-seg-chat').click();
   await page.locator('.thread-item', { hasText: 'seed turn' }).click();
   await page.locator('.row.assistant .markdown').waitFor();
 
@@ -90,7 +101,7 @@ test('typing a follow-up during a slow send does not stick old sent text in the 
 test('failed first turn on a new thread rolls back to new thread, restores draft, and removes orphan thread', async () => {
   const context = await browser.newContext({ viewport: { width: 1280, height: 820 } });
   const page = await context.newPage();
-  await openUi(page, daemon);
+  await openNewConversation(page);
 
   const beforeThreads = await (await api(daemon, '/api/threads')).json();
   await page.route('**/api/threads/*/turns', async (route) => {
@@ -116,7 +127,7 @@ test('failed first turn on a new thread rolls back to new thread, restores draft
 test('dropped POST /turns response after completed turn preserves durable thread and shows reply', async () => {
   const context = await browser.newContext({ viewport: { width: 1280, height: 820 } });
   const page = await context.newPage();
-  await openUi(page, daemon);
+  await openNewConversation(page);
 
   let createdThreadId = null;
   await page.route('**/api/threads/*/turns', async (route) => {
@@ -157,7 +168,7 @@ test('mobile touch: optimistic new-thread send, IME blur without compositionend 
     hasTouch: true,
   });
   const page = await context.newPage();
-  await openUi(page, daemon);
+  await openNewConversation(page);
 
   await page.route('**/api/threads', async (route) => {
     if (route.request().method() === 'POST') await new Promise(r => setTimeout(r, 700));

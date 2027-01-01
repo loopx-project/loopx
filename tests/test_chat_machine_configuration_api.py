@@ -585,7 +585,7 @@ def test_machine_catalog_discovers_goal_features_without_granting_machine_writes
     assert [
         field["key"]
         for field in machine["pull_request_review"]["configuration_editor"]["fields"]
-    ] == ["wait_for_ci", "owner_logins", "review_order"]
+    ] == ["wait_for_ci", "owner_logins", "review_order", "anti_entropy_review"]
     assert "multi_subagent" in machine
     for capability_id, item in machine.items():
         assert "current" not in item
@@ -786,6 +786,7 @@ def test_the_steward_executor_namespace_is_editable_and_read_back(
         "executor_reasoning_effort",
     ]
     assert capability["configuration_editor"]["fields"][1]["options"] == [
+        "agy-cli",
         "antigravity",
         "codex",
         "dsh",

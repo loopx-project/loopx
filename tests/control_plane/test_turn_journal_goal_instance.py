@@ -11,6 +11,7 @@ from loopx.control_plane.effect_runtime import EffectRuntimeConflict
 from loopx.control_plane.goals.first_party_host_admission import (
     FirstPartyHostGoalAdmission,
 )
+from loopx.control_plane.goals import turn_publication
 from loopx.control_plane.goals.source_session_registry_state import guard_path
 from loopx.control_plane.projects.registry_codec import (
     source_session_registry_transaction,
@@ -174,15 +175,67 @@ def _commit_source(
     journal: dict[str, Any],
     admission: FirstPartyHostGoalAdmission,
 ) -> None:
-    with admission.source_journal_admission(
-        runtime_root=path.parents[3],
-    ) as source_admission:
-        assert source_admission is not None
-        write_turn_journal_checkpoint(
-            path,
-            journal,
-            source_admission=source_admission,
+    write_turn_journal_checkpoint(path, journal, goal_admission=admission)
+
+
+@pytest.mark.parametrize("maintenance", [False, True])
+@pytest.mark.parametrize("source", [False, True])
+@pytest.mark.parametrize("release", [False, True])
+def test_checkpoint_contends_with_a_peer_write_before_publication(tmp_path, monkeypatch, source, release, maintenance):
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+    import time
+
+    from loopx import file_lock
+    from loopx.control_plane.coordination.shadow_management import runtime_artifact_lock_target, shadow_maintenance_lock_target
+    from loopx.control_plane.effect_runtime import CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS
+
+    goal = "fixture-goal"
+    path = tmp_path / "goals" / goal / "turns" / ("a" * 64 + ".json")
+    journal = _journal(INSTANCE_A if source else None, TURN_A)
+    if source:
+        registry = tmp_path / "project" / ".loopx" / "registry.json"
+        _write_registry(registry, INSTANCE_A)
+        admission = FirstPartyHostGoalAdmission.for_plan(
+            registry_path=registry, goal_id=goal, planned_goal_ref=journal["plan"]["goal_ref"],
         )
+
+    def save():
+        if source:
+            _commit_source(path, journal, admission)
+        else:
+            write_turn_journal_checkpoint(path, journal)
+
+    save()
+    previous = path.read_bytes()
+    journal["completed_phases"] = ["host_execute", "typed_result"]
+    elapsed = 0.0
+    with ExitStack() as peer:
+        target = (shadow_maintenance_lock_target if maintenance else runtime_artifact_lock_target)(tmp_path, goal)
+        peer.enter_context(exclusive_cross_runtime_file_lock(target))
+
+        def advance(_interval):
+            nonlocal elapsed
+            assert path.read_bytes() == previous
+            assert elapsed < CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS
+            if maintenance and source:
+                with exclusive_cross_runtime_file_lock(guard_path(registry, goal), timeout_seconds=0):
+                    pass
+            if release and elapsed:
+                peer.close()
+            elapsed += 6.0  # Cross the generic mutation timeout with the marker still held.
+
+        clock = SimpleNamespace(monotonic=lambda: elapsed, sleep=advance, time=time.time)
+        monkeypatch.setattr(file_lock, "time", clock)
+        monkeypatch.setattr(turn_publication, "time", clock)
+        if release:
+            save()
+            assert elapsed and json.loads(path.read_text()) == journal
+            assert not file_lock.lock_incident_path(target).exists()
+        else:
+            with pytest.raises(file_lock.LockAcquireTimeoutError):
+                save()
+            assert path.read_bytes() == previous
 
 
 def test_source_journal_commit_is_fenced_by_current_exact_goal_ref(
@@ -269,7 +322,7 @@ def test_write_turn_journal_checkpoint_shares_single_effect_runtime_request_scop
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         Path(path).write_text(json.dumps(journal), encoding="utf-8")
 
-    monkeypatch.setattr(journal_store, "exclusive_cross_runtime_file_lock", spy_lock)
+    monkeypatch.setattr(turn_publication, "exclusive_cross_runtime_file_lock", spy_lock)
     monkeypatch.setattr(journal_store, "write_turn_journal", spy_write)
 
     target = tmp_path / "goals" / "fixture-goal" / "turns" / ("a" * 64 + ".json")
@@ -277,3 +330,47 @@ def test_write_turn_journal_checkpoint_shares_single_effect_runtime_request_scop
     assert len(revisions) == 3
     assert revisions[0] is not None and len(set(revisions)) == 1
     assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+
+@pytest.mark.parametrize("outcome", ["committed", "absent", "older", "different_number", "unreachable"])
+def test_lost_checkpoint_reply_confirms_only_exact_durable_snapshot(tmp_path, monkeypatch, outcome):
+    from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
+    from loopx.control_plane.turn_driver import turn_journal_runtime as bridge
+
+    path = tmp_path / "turn.json"
+    journal = _journal(None, TURN_A)
+    journal["plan"]["measurement"] = 1.0
+    initial = copy.deepcopy(journal)
+    if outcome == "different_number":
+        initial["plan"]["measurement"] = 1
+        initial["host_attempt_count"] = 1
+    if outcome != "absent":
+        write_turn_journal_checkpoint(path, initial)
+    journal["host_attempt_count"] = 1
+    calls = []
+    dispatch = bridge.effect_runtime_result
+    lost = EffectRuntimeResponseAmbiguous("turn_journal.write", timeout=10)
+
+    def drop_reply(method, params, **kwargs):
+        calls.append(method)
+        if method == "turn_journal.write":
+            if outcome in {"committed", "unreachable"}:
+                dispatch(method, params, **kwargs)
+            raise lost
+        if outcome == "unreachable":
+            raise EffectRuntimeResponseAmbiguous(method, timeout=10)
+        return dispatch(method, params, **kwargs)
+
+    monkeypatch.setattr(bridge, "effect_runtime_result", drop_reply)
+    if outcome == "committed":
+        write_turn_journal_checkpoint(path, journal)
+    else:
+        with pytest.raises(EffectRuntimeResponseAmbiguous) as exc:
+            write_turn_journal_checkpoint(path, journal)
+        assert exc.value is lost
+    assert calls == ["turn_journal.write", "turn_journal.confirm"]
+    if outcome == "absent":
+        assert not path.exists()
+    else:
+        expected = journal if outcome in {"committed", "unreachable"} else initial
+        assert json.dumps(json.loads(path.read_text()), sort_keys=True) == json.dumps(expected, sort_keys=True)

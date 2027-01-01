@@ -44,10 +44,12 @@ def pull_request_review_machine_configuration_namespace() -> MachineConfiguratio
         apply_public_update=lambda _current, update: dict(update),
         title="Pull-request review",
         description=(
-            "Forward/reverse PR review order and CI waiting, with Goal defaults "
-            "and registered-Agent direction overrides. Forward is the default. "
-            "Disabling CI waiting preserves required local validation "
-            "and grants no GitHub, Todo, push, or merge authority."
+            "Forward/reverse PR review order, CI waiting, and optional slow-lane "
+            "anti-entropy checklist (default off), with Goal defaults and "
+            "registered-Agent direction overrides. Forward is the default. "
+            "Disabling CI waiting or enabling slow-lane anti-entropy review "
+            "preserves required local validation and grants no GitHub, Todo, "
+            "push, or merge authority."
         ),
         default_configuration={
             "schema_version": PULL_REQUEST_REVIEW_MACHINE_DEFAULTS_SCHEMA,

@@ -21,6 +21,7 @@ from loopx.control_plane.goals.activation import (
     goal_activation_state,
 )
 from loopx.control_plane.goals.activation_service import set_goal_activation_state
+from loopx.control_plane.goals.turn_publication import deletion_barrier
 from loopx.control_plane.goals import deletion_service
 from loopx.control_plane.goals.deletion_service import delete_stopped_goal
 from loopx.control_plane.scheduler.execution_context import (
@@ -30,7 +31,7 @@ from loopx.control_plane.scheduler.execution_context import (
 from loopx.control_plane.testing.quota_fixtures import quota_status_payload
 from loopx.global_registry import sync_project_registry_to_global
 from loopx.history import load_registry
-from loopx.quota import build_quota_should_run, quota_status
+from loopx.quota import build_quota_plan, build_quota_should_run, quota_status
 from loopx.registry import registry_goals
 
 
@@ -924,6 +925,85 @@ def test_owner_confirmed_lifecycle_action_recovers_after_committed_stop(
     )
 
 
+def test_native_debit_allows_addition_but_serializes_member_removal_and_owner_resume(connected_registries):
+    from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
+    from loopx.control_plane.goals.turn_publication import legacy_spend_guard, turn_publication_scope
+    from loopx.control_plane.projects.registry_codec import project_registry_transaction
+
+    source, mirror = connected_registries
+
+    def register(agents):
+        with project_registry_transaction(source, operation="test_membership") as tx:
+            payload = tx.payload_copy()
+            goal = payload["goals"][0]
+            goal["registered_agents"] = ["worker-a"]
+            goal.setdefault("coordination", {})["registered_agents"] = agents
+            assert tx.commit(payload)
+
+    register(["worker-a"])
+    admission = FirstPartyHostGoalAdmission.for_plan(
+        registry_path=mirror, goal_id="goal-one", planned_goal_ref=None,
+    )
+    with turn_publication_scope(admission, recovering=False), legacy_spend_guard("goal-one"):
+        register(["worker-a", "worker-b"])
+        before = source.read_bytes()
+        with pytest.raises(ValueError, match="settlement is in flight"):
+            register(["worker-b"])  # The top-level alias still lists worker-a.
+        with pytest.raises(ValueError, match="settlement is in flight"):
+            set_goal_activation_state(
+                registry_path=source, goal_id="goal-one", state="active", actor_kind="owner",
+                owner_resume_action=True, execute=True,
+            )
+        assert source.read_bytes() == before
+    register(["worker-b"])
+
+
+def test_quota_change_holds_publication_until_compensation_finishes(connected_registries):
+    from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
+    from loopx.control_plane.goals.turn_publication import legacy_spend_guard, turn_publication_scope
+    from loopx.control_plane.projects.registry_codec import project_registry_transaction
+    from loopx.file_lock import LockAcquireTimeoutError
+
+    source, mirror = connected_registries
+    admission = FirstPartyHostGoalAdmission.for_plan(
+        registry_path=mirror, goal_id="goal-one", planned_goal_ref=None,
+    )
+    before = source.read_bytes()
+    with turn_publication_scope(admission, recovering=False):
+        with project_registry_transaction(source, operation="test_quota_edit") as tx:
+            changed = tx.payload_copy()
+            changed["goals"][0]["quota"]["allowed_slots"] = 0
+            assert tx.commit(changed)
+            with legacy_spend_guard("sibling") as other:
+                assert other is not None
+            with pytest.raises(LockAcquireTimeoutError) as busy, legacy_spend_guard("goal-one"):
+                pytest.fail("debit observed a provisional quota")
+            assert busy.value.waited_for("quota_spend_commit")
+            tx.restore()
+            assert source.read_bytes() == before
+        with legacy_spend_guard("goal-one") as guard:
+            assert guard is not None
+
+
+@pytest.mark.parametrize("route", ["source", "global"])
+def test_mirrored_native_debit_excludes_deletion_on_both_routes(connected_registries, route):
+    from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
+    from loopx.control_plane.goals.turn_publication import legacy_spend_guard, turn_publication_scope
+
+    source, mirror = connected_registries
+    admission = FirstPartyHostGoalAdmission.for_plan(
+        registry_path=mirror, goal_id="goal-one", planned_goal_ref=None,
+    )
+    assert _stop_goal(mirror)["written"]
+    registry = source if route == "source" else mirror
+    # No storage check yet, so only the cross-runtime marker can block deletion.
+    with turn_publication_scope(admission, recovering=False), legacy_spend_guard("goal-one") as guard:
+        assert guard["registry_path"] == str(source.resolve())
+        with pytest.raises(ValueError, match="settlement is in flight"):
+            delete_stopped_goal(registry_path=registry, goal_id="goal-one", execute=True)
+    assert delete_stopped_goal(registry_path=registry, goal_id="goal-one", execute=True)["ok"]
+
+
 @pytest.mark.parametrize(
     ("interrupt_after_write", "retry_from"),
     [(1, "source"), (1, "global"), (2, "source"), (2, "global")],
@@ -949,6 +1029,16 @@ def test_delete_stopped_goal_recovers_interrupted_registry_commit(
         expected_state_fingerprint=preview["observed_state_fingerprint"],
         expected_source_basis=preview["source_basis"],
     )
+    # Neither retry route may bypass a publisher using the source registry.
+    snapshots = [path.read_bytes() for path in connected_registries]
+    with deletion_barrier(source_registry, "goal-one"):
+        with pytest.raises(ValueError, match="settlement is in flight"):
+            delete_stopped_goal(
+                registry_path=retry_registry, goal_id="goal-one", execute=True,
+                expected_state_fingerprint=preview["observed_state_fingerprint"],
+                expected_source_basis=preview["source_basis"],
+            )
+    assert [path.read_bytes() for path in connected_registries] == snapshots
     recovered = delete_stopped_goal(
         registry_path=retry_registry,
         goal_id="goal-one",
@@ -970,6 +1060,39 @@ def test_delete_stopped_goal_recovers_interrupted_registry_commit(
     assert registry_goals(load_registry(global_registry)) == []
     with pytest.raises(ValueError, match="goal id not found in registry"):
         _delete_fixture_goal(registry_path=retry_registry, goal_id="goal-one", execute=False)
+
+
+def test_deletion_recovery_requires_exact_agent_generations(
+    connected_registries: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source, mirror = connected_registries
+    for path in (source, mirror):
+        payload = json.loads(path.read_text())
+        payload["goals"][0]["coordination"] = {"registered_agents": ["alice"]}
+        payload["goal_agent_generations"] = {"goal-one": {"alice": 3}}
+        _write_json(path, payload)
+    preview = _interrupt_goal_deletion(
+        global_registry=mirror, monkeypatch=monkeypatch, interrupt_after_write=1,
+    )
+    committed = json.loads(source.read_text())
+    assert committed["goal_agent_generations"] == {"goal-one": {"alice": 4}}
+
+    def recover():
+        return delete_stopped_goal(
+            registry_path=mirror, goal_id="goal-one", execute=True,
+            expected_state_fingerprint=preview["observed_state_fingerprint"],
+            expected_source_basis=preview["source_basis"],
+        )
+
+    before = mirror.read_bytes()
+    _write_json(source, {**committed, "goal_agent_generations": {"goal-one": {"alice": 5}}})
+    with pytest.raises(ValueError, match="conflicts with current registry state"):
+        recover()
+    assert mirror.read_bytes() == before
+    _write_json(source, committed)
+    assert recover()["recovered"] is True
+    assert json.loads(source.read_text()) == committed
 
 
 def test_delete_stopped_goal_recovery_rejects_concurrent_registry_change(
@@ -1679,3 +1802,49 @@ def test_owner_confirmed_typed_action_stops_orphaned_global_goal(
         goal_activation_state(_goal(global_registry, "orphaned-goal"))
         is GoalActivationState.STOPPED
     )
+
+
+def test_stopped_goal_quota_plan_preserves_configured_compute(
+    connected_registries: tuple[Path, Path],
+) -> None:
+    _source_registry, global_registry = connected_registries
+    assert _stop_goal(global_registry)["ok"] is True
+
+    stopped_goal = _goal(global_registry)
+    first_projection = quota_status(stopped_goal, waiting_on="codex")
+    assert first_projection["configured_compute"] == 1.0
+    assert first_projection["configured_allowed_slots"] == 4
+    assert first_projection["compute"] == 0.0
+    assert first_projection["allowed_slots"] == 0
+    assert first_projection["pause_cause"] == "goal_stopped"
+
+    # Re-projecting an already-projected stopped Goal row (as build_quota_plan
+    # does when reading run_history.goals from status) must preserve the
+    # configured quota while keeping effective allocation at zero.
+    projected_goal_row = {**stopped_goal, "registry_member": True, "quota": first_projection}
+    second_projection = quota_status(projected_goal_row, waiting_on="codex")
+    assert second_projection["configured_compute"] == 1.0
+    assert second_projection["configured_allowed_slots"] == 4
+    assert second_projection["compute"] == 0.0
+    assert second_projection["allowed_slots"] == 0
+    assert second_projection["state"] == "paused"
+    assert second_projection["pause_cause"] == "goal_stopped"
+
+    status_payload = {
+        "attention_queue": {"items": []},
+        "goals": [projected_goal_row],
+        "run_history": {"goals": [projected_goal_row]},
+    }
+    plan = build_quota_plan(status_payload, mode="status")
+    paused_rows = plan["groups"]["paused"]
+    goal_row = next(row for row in paused_rows if row["goal_id"] == "goal-one")
+    assert goal_row["quota"]["configured_compute"] == 1.0
+    assert goal_row["quota"]["configured_allowed_slots"] == 4
+    assert goal_row["quota"]["compute"] == 0.0
+    assert goal_row["quota"]["allowed_slots"] == 0
+    assert goal_row["quota"]["pause_cause"] == "goal_stopped"
+
+    should_run = build_quota_should_run(status_payload, goal_id="goal-one")
+    assert should_run["should_run"] is False
+    assert should_run["quota"]["configured_compute"] == 1.0
+    assert should_run["quota"]["compute"] == 0.0

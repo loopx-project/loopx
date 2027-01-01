@@ -6,21 +6,13 @@ import re
 from typing import Any
 
 
-GOAL_VISION_DEFAULT_STATE = "vision_patch_proposed"
-GOAL_VISION_CLOSED_STATES = frozenset(json.loads(
+_LIFECYCLE = json.loads(
     files("loopx.control_plane").joinpath("goal_vision_lifecycle.json").read_text(encoding="utf-8")
-)["closed_states"])
-GOAL_VISION_SUCCESSOR_REQUIRED_STATES = frozenset({"vision_closed"})
-GOAL_VISION_STATE_ALIASES = {
-    "closed": "vision_closed",
-    "satisfied": "vision_closed",
-    "vision_satisfied": "vision_closed",
-    "vision_retired": "retired",
-    "vision_superseded": "superseded",
-    "vision_no_followup": "no_followup",
-    "closed_no_followup": "no_followup",
-    "no_follow_up": "no_followup",
-}
+)
+GOAL_VISION_DEFAULT_STATE: str = _LIFECYCLE["default_state"]
+GOAL_VISION_CLOSED_STATES = frozenset(_LIFECYCLE["closed_states"])
+GOAL_VISION_SUCCESSOR_REQUIRED_STATES = frozenset({_LIFECYCLE["stage_closed_state"]})
+GOAL_VISION_STATE_ALIASES: dict[str, str] = _LIFECYCLE["aliases"]
 GOAL_VISION_STATE_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,79}$")
 
 

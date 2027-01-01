@@ -344,25 +344,35 @@ LOOPX_CHAT_ROLLING=1 "$snapshot/scripts/loopx" --format json update activate \
 ```
 
 Repeat with a sibling snapshot under the same `releases` directory. Keep the
-bootstrap snapshot and the selected snapshot installed. The listener keeps
-the port and routes live controls to the worker finishing each active Turn.
-New Turns use the selected snapshot after the background scheduler hands off.
-A further version change during drain returns `chat_work_pending`. Retry
-after drain. Verify the selected revision at `/api/chat/readiness`. To roll
+bootstrap snapshot and all live snapshots installed. The listener keeps the
+port across consecutive updates. Each retiring worker finishes its own Turns
+and handles their live controls until it exits. After each scheduler handoff,
+new work runs on the selected worker. A queued follow-up waits for its Session
+to be released. Verify the selected revision at `/api/chat/readiness`.
+
+Older listeners can still return `chat_work_pending` during a second switch.
+Updating a worker does not upgrade the listener. Replace the old listener
+during an idle window to enable consecutive updates. To roll
 back, select the previous snapshot. Set `LOOPX_CHAT_ROLLING=0` on activation
 to return to the single process. Changing interpreter or observer bindings
 still requires an idle window. A compatible full update keeps the listener.
 If Status needs a restart, LoopX verifies Status before switching Chat. A
 refused switch restores the previous Status launcher. Retry after drain.
+If the activation reply is lost, LoopX checks that the same Chat listener
+serves the requested release before keeping the new Status launcher. It
+does not resend the switch.
 
 **macOS 按会话滚动升级（可选）。** 首次用上面的命令接入托管 Chat 时需要空闲窗口。
-之后选择同一 `releases` 目录里的兼容版本，保留入口版本和当前版本。正在执行的轮次
-仍由原进程处理追问和停止，后台调度交接后新轮次使用新版。旧轮次结束前再次更换
-版本会返回 `chat_work_pending`，稍后重试。可从 `/api/chat/readiness` 核对版本，
+之后选择同一 `releases` 目录里的兼容版本，保留入口版本与所有仍在运行的版本。
+可以连续升级，各旧进程分别完成自己的轮次，处理追问和停止后自动退出。后台调度
+交接后，新任务使用当前版本。同一会话里排队的后续任务会等原进程释放会话。
+旧入口在连续升级时仍可能返回 `chat_work_pending`。切换工作进程不会更新入口，
+需在空闲时更换旧入口才能支持连续升级。可从 `/api/chat/readiness` 核对版本，
 用同一命令选回前一版本，或设 `LOOPX_CHAT_ROLLING=0` 恢复单进程。更换解释器、
 账号观察进程绑定仍需空闲窗口。更新全部服务时，兼容的版本会沿用现有 Chat 入口。
 如果 Status 需要重启，LoopX 会先验证 Status 再切换 Chat。切换被拒绝时会恢复原来的
-Status 启动配置，等上一版的轮次结束后可重试。
+Status 启动配置，等上一版的轮次结束后可重试。若切换回执丢失，LoopX 会核实原入口
+是否已提供目标版本的服务，确认后才保留新版 Status 配置。不会重复发起切换。
 
 **Isolated queue handoff check.** In a trusted source checkout, run
 `uv run --extra test python scripts/verify_chat_queue_rollover.py`. To check
@@ -372,13 +382,13 @@ The check runs two processes on a temporary store with a synthetic adapter.
 One session finishes on the original worker while a second session runs on
 the replacement. The queued follow-up must run exactly once on the replacement.
 This check does not change any installed service. Run `tests/test_chat_rollout.py` with pytest
-for the two-process HTTP, steering, interrupt and failed-start checks.
+for consecutive HTTP handoffs, steering, interruption and failed-start recovery.
 
 **隔离验证队列交接。** 在可信源码目录运行上面的命令，可用 `--successor PATH`
 指定另一份兼容的可信源码或安装目录。两端都需要支持队列交接。验证用两个进程、
 临时存储和模拟执行器，让旧进程完成当前轮，同时由新进程处理另一个会话，再检查
 已排队的下一轮只由新进程执行一次。验证不会修改已安装的服务。用 pytest 运行
-`tests/test_chat_rollout.py` 可验证双进程 HTTP 交接、追问、停止和启动失败回退。
+`tests/test_chat_rollout.py` 可验证连续 HTTP 交接、追问、停止和启动失败回退。
 
 The helper reads the full `/status.json` contract with a one-second connection
 deadline and a 15-second total deadline. A responding feed that takes longer

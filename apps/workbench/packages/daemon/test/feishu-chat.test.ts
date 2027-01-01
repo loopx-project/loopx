@@ -164,6 +164,7 @@ async function setup(config: Record<string, unknown> = {}, options: FeishuChatOp
   const chat = new FeishuChat(store, manager, {
     executable: resolve('test/fixtures/fake-lark-feishu.mjs'),
     timeoutMs: 1500,
+    leaseDir: dir,
     retryMs: 20,
     setupTimeoutMs: 3000,
     ...options,
@@ -894,7 +895,7 @@ test('CLIs whose receive lines omit the quoted message get it with one lookup be
 
 for (const mode of ['lookupFail', 'lookupTimeout', 'lookupGarbage']) {
   test(`a quote lookup that fails (${mode}) lets the message go to the active thread, without a failure on record`, async () => {
-    const h = await setup({ legacyEventSchema: true, [mode]: true }, { lookupTimeoutMs: 200 });
+    const h = await setup({ legacyEventSchema: true, [mode]: true }, mode === 'lookupTimeout' ? { lookupTimeoutMs: 1500 } : {});
     try {
       h.settings();
       h.deliver(event('om_seed', 'first topic'));
@@ -931,7 +932,7 @@ for (const mode of ['lookupFail', 'lookupTimeout', 'lookupGarbage']) {
 
 test('a /stop whose quoted conversation cannot be looked up stops nothing, and asks which one to stop', async () => {
   // lark-cli 1.0.65 names no quoted message on the event line. Here the lookup for it times out.
-  const h = await setup({ legacyEventSchema: true, lookupTimeout: true }, { lookupTimeoutMs: 200 });
+  const h = await setup({ legacyEventSchema: true, lookupTimeout: true }, { lookupTimeoutMs: 1500 });
   try {
     h.settings();
     h.deliver(event('om_a', 'approve hold'));
@@ -1038,7 +1039,7 @@ for (const source of ['event', 'lookup'] as const) {
 
 test('the conversation named on the stop confirmation stops only when its own button is pressed', async () => {
   // The lookup cannot say whether a message quotes anything, here because the API refuses it.
-  const h = await setup({ legacyEventSchema: true, lookupFail: true }, { lookupTimeoutMs: 200 });
+  const h = await setup({ legacyEventSchema: true, lookupFail: true });
   try {
     h.settings();
     h.deliver(event('om_hold', 'approve hold'));
@@ -1075,7 +1076,7 @@ test('the conversation named on the stop confirmation stops only when its own bu
 });
 
 test('an approval answer that may quote another conversation is held until its target is known', async () => {
-  const h = await setup({ legacyEventSchema: true, lookupFail: true }, { lookupTimeoutMs: 200 });
+  const h = await setup({ legacyEventSchema: true, lookupFail: true });
   try {
     h.settings();
     h.deliver(event('om_a', 'approve hold'));
@@ -1782,6 +1783,19 @@ test('a transient reply failure succeeds on the third attempt with one record', 
   }
 });
 
+test('a missing App holds both message and card listening until identity recovers', async () => {
+  const h = await setup({ configured: false });
+  try {
+    h.settings();
+    await wait(async () => ['live', 'unavailable'].includes((await h.chat.status()).realtime));
+    assert.equal(h.calls().some(call => call.args.includes('consume')), false);
+    h.changeConfig({ configured: true });
+    await wait(async () => (await h.chat.status()).realtime === 'live');
+    assert.equal(h.calls().filter(call => call.args.includes('im.message.receive_v1')
+      && call.args.includes('consume') && !call.args.includes('--dry-run')).length, 1);
+  } finally { await h.close(); }
+});
+
 test('unsupported card.action.trigger consumer does not degrade primary message realtime status', async () => {
   const h = await setup({ cardConsumerUnsupported: true });
   try {
@@ -1838,15 +1852,18 @@ test('identity distinguishes missing CLI, unconfigured profile and an unavailabl
 });
 
 test('QR setup returns a URL, adopts the authorized user and refuses replacing a configured bot', async () => {
-  const h = await setup({ configured: false, setupWait: true, openId: 'ou_authorized' });
+  const h = await setup({ configured: false, setupWait: true, openId: 'ou_authorized' }, { retryMs: 60_000 });
   try {
     assert.deepEqual((await h.chat.status()).setup, idleSetup);
+    h.settings({ owner: '' });
+    await wait(async () => (await h.chat.status()).realtime === 'unavailable');
     const waiting = await h.chat.startSetup();
     assert.deepEqual(waiting.setup, { state: 'waiting', url: createUrl, reason: null, kind: 'create' });
     await h.chat.startSetup();
     assert.equal(h.calls().filter(call => call.args[0] === 'config').length, 1);
     h.changeConfig({ setupFinish: true });
     await wait(async () => (await h.chat.status()).setup.state === 'done', 'setup completion');
+    await wait(async () => (await h.chat.status()).realtime === 'live', 'setup wakes the pending consumer');
     assert.equal(h.chat.getSettings().owner, 'ou_authorized');
     assert.equal((await h.chat.status()).configured, true);
     assert.deepEqual((await h.chat.status()).setup, { state: 'done', url: null, reason: null, kind: 'create' });
@@ -1887,11 +1904,14 @@ for (const owner of ['', 'ou_previous']) {
       h.chat.putSettings({ owner, agent: 'claude', cwd: h.dir, echoWeb: true });
       const before = h.chat.getSettings();
       assert.deepEqual((await h.chat.status()).setup, idleSetup);
-      const waiting = await h.chat.startLogin();
+      const [waiting, shared] = await Promise.all([h.chat.startLogin(), h.chat.startLogin()]);
+      assert.deepEqual(shared.setup, waiting.setup);
+      const calls = h.calls().length;
       assert.deepEqual(waiting.setup, { state: 'waiting', url: loginUrl, reason: null, kind: 'login' });
       assert.equal(h.chat.getSettings().owner, owner);
       assert.deepEqual((await h.chat.startLogin()).setup, waiting.setup);
       assert.deepEqual((await h.chat.startSetup()).setup, waiting.setup);
+      assert.equal(h.calls().length, calls, 'reusing the QR does not spawn another identity probe');
       const logins = h.calls().filter(call => call.args[3] === 'login');
       assert.equal(logins.length, 1);
       assert.deepEqual(logins[0].args, ['--profile', 'loopx-workbench', 'auth', 'login', '--domain', 'im']);
@@ -1973,6 +1993,8 @@ test('dispose stops the consumers, setup and in-flight sends and prevents reconn
   try {
     h.settings();
     assert.deepEqual((await h.chat.startSetup()).setup, { state: 'waiting', url: createUrl, reason: null, kind: 'create' });
+    // The CLI has written the profile but its setup process is still waiting.
+    h.changeConfig({ configured: true });
     await wait(async () => (await h.chat.status()).realtime === 'live');
     h.deliver(event('om_dispose'));
     await wait(() => h.replies().length === 1);
@@ -2185,7 +2207,8 @@ test('while the chat is live and carries a turn, the push stands back for its wa
     h.settings(); await h.live(); h.push.putSettings({ enabled: true, baseUrl: 'https://example.invalid' });
     // A turn started from Feishu: the chat answers in the conversation itself.
     h.deliver(event('om_ask', 'approve this')); await wait(() => h.replies().length === 1, 'the waiting notice');
-    assert.match(replyText(h.replies()[0]), /等你批准/); await pause(150);
+    assert.match(replyText(h.replies()[0]), /等你批准/);
+    await h.push.settle();
     assert.deepEqual(outcome((await h.push.status()).records[0]), ['approval', 'dropped', 'covered_by_feishu_chat']);
     assert.equal((await h.push.status()).dropped, 0, 'nothing was lost, so nothing counts as dropped');
     assert.equal(h.pushes().length, 0, 'and nothing was pushed');
@@ -2202,7 +2225,8 @@ test('while the chat is live and carries a turn, the push stands back for its wa
     // A failure of a carried turn is answered in the chat too.
     h.deliver(event('om_new', '/new')); await wait(() => h.replies().length === 2, 'the new conversation hint');
     h.deliver(event('om_flaky', 'flaky')); await wait(() => h.replies().length === 3, 'the failure notice');
-    assert.match(replyText(h.replies()[2]), /这一轮没跑完/); await pause(150);
+    assert.match(replyText(h.replies()[2]), /这一轮没跑完/);
+    await h.push.settle();
     assert.deepEqual(outcome((await h.push.status()).records[0]), ['failure', 'dropped', 'covered_by_feishu_chat']);
     assert.equal(h.pushes().length, 1);
   } finally { await h.close(); }
@@ -2335,4 +2359,33 @@ test('a turn is told once in the chat; a later question of the same turn is the 
     await pause(150);
     assert.equal(h.replies().filter(call => /等你批准|等你回答/.test(replyText(call))).length, 1, 'the chat does not announce a wait after the turn ended');
   } finally { await h.close(); }
+});
+
+test('a queued approval rechecks the current owner and enabled state before writing', async () => {
+  const h = await setup();
+  try {
+    h.settings();
+    h.deliver(event('om_queued_owner', 'approve install'));
+    await h.sent(1);
+    const messageId = botMessageIdFor(h.replies()[0]);
+    const id = h.manager.listPendingApprovals()[0].approvalId;
+    const click = cardAction(messageId, { a: 'approval', id, opt: 'allow' });
+    for (const change of [{ owner: 'ou_new_owner' }, { enabled: false }]) {
+      h.settings();
+      // Change the SQLite-backed settings between event admission and the queue's next microtask.
+      h.chat['handleEventLine'](click);
+      h.settings(change);
+      await h.chat['cards'].enqueueCardMessageAction(messageId, async () => {});
+      assert.deepEqual(h.manager.listPendingApprovals().map(a => a.approvalId), [id]);
+      assert.equal(h.cardUpdates().length, 0);
+      assert.deepEqual(h.store.hubSetting('feishu.handledCardActions', {}), {});
+    }
+    h.settings();
+    h.deliver(click);
+    await h.sent(2);
+    assert.equal(h.manager.listPendingApprovals().length, 0);
+    assert.deepEqual(h.cardVersions(messageId).map(tagOf), ['已批准']);
+  } finally {
+    await h.close();
+  }
 });

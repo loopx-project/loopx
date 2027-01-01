@@ -5,31 +5,81 @@ from __future__ import annotations
 import warnings
 from collections.abc import Callable, Mapping
 from datetime import datetime
+from importlib import import_module
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ...control_plane.capability_hooks import (
-    INTERACTION_PROJECTION_HOOK_RESULT_SCHEMA_VERSION,
-    InteractionProjectionHookRegistration,
-    PostWritebackHookRegistration,
-    TurnStartHookRegistration,
-    dispatch_turn_start_hooks,
-    load_scoped_registry,
-    merge_turn_start_dispatch,
-)
-from ...history import load_registry
-from ...paths import resolve_runtime_root
-from ...registry import find_registry_goal, registry_goals
-from .goal_configuration import (
-    configuration_summary,
-    managed_session_report_destination,
-    uses_default_review_destination,
-)
-from .machine_defaults import (
-    resolve_active_goal_periodic_report_subscription,
-    resolve_goal_periodic_report_subscription,
-)
-from .machine_store import read_periodic_report_machine_defaults
+if TYPE_CHECKING:
+    from ...control_plane.capability_hooks import (
+        InteractionProjectionHookRegistration,
+        PostWritebackHookRegistration,
+        TurnStartHookRegistration,
+    )
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "INTERACTION_PROJECTION_HOOK_RESULT_SCHEMA_VERSION": (
+        "loopx.control_plane.capability_hooks",
+        "INTERACTION_PROJECTION_HOOK_RESULT_SCHEMA_VERSION",
+    ),
+    "InteractionProjectionHookRegistration": (
+        "loopx.control_plane.capability_hooks",
+        "InteractionProjectionHookRegistration",
+    ),
+    "PostWritebackHookRegistration": (
+        "loopx.control_plane.capability_hooks",
+        "PostWritebackHookRegistration",
+    ),
+    "TurnStartHookRegistration": (
+        "loopx.control_plane.capability_hooks",
+        "TurnStartHookRegistration",
+    ),
+    "dispatch_turn_start_hooks": ("loopx.control_plane.capability_hooks", "dispatch_turn_start_hooks"),
+    "load_scoped_registry": ("loopx.control_plane.capability_hooks", "load_scoped_registry"),
+    "merge_turn_start_dispatch": ("loopx.control_plane.capability_hooks", "merge_turn_start_dispatch"),
+    "load_registry": ("loopx.history", "load_registry"),
+    "resolve_runtime_root": ("loopx.paths", "resolve_runtime_root"),
+    "find_registry_goal": ("loopx.registry", "find_registry_goal"),
+    "registry_goals": ("loopx.registry", "registry_goals"),
+    "configuration_summary": ("loopx.capabilities.periodic_report.goal_configuration", "configuration_summary"),
+    "managed_session_report_destination": (
+        "loopx.capabilities.periodic_report.goal_configuration",
+        "managed_session_report_destination",
+    ),
+    "uses_default_review_destination": (
+        "loopx.capabilities.periodic_report.goal_configuration",
+        "uses_default_review_destination",
+    ),
+    "resolve_active_goal_periodic_report_subscription": (
+        "loopx.capabilities.periodic_report.machine_defaults",
+        "resolve_active_goal_periodic_report_subscription",
+    ),
+    "resolve_goal_periodic_report_subscription": (
+        "loopx.capabilities.periodic_report.machine_defaults",
+        "resolve_goal_periodic_report_subscription",
+    ),
+    "read_periodic_report_machine_defaults": (
+        "loopx.capabilities.periodic_report.machine_store",
+        "read_periodic_report_machine_defaults",
+    ),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    target = _LAZY_IMPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    return getattr(import_module(module_name), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 PENDING_INTENT_SCHEMA = "pending_capability_intent_projection_v0"
@@ -42,11 +92,11 @@ def read_active_delivery_subscription(
 ) -> dict[str, Any] | None:
     """Resolve the current standing delivery authority for one pending report."""
 
-    registry = load_registry(registry_path)
-    goal = find_registry_goal(registry, goal_id)
-    subscription = resolve_active_goal_periodic_report_subscription(
+    registry = _resolve("load_registry")(registry_path)
+    goal = _resolve("find_registry_goal")(registry, goal_id)
+    subscription = _resolve("resolve_active_goal_periodic_report_subscription")(
         goal,
-        read_periodic_report_machine_defaults(runtime_root),
+        _resolve("read_periodic_report_machine_defaults")(runtime_root),
     )
     return dict(subscription) if subscription is not None else None
 
@@ -57,15 +107,15 @@ def periodic_report_cadence_hooks(
 ) -> tuple[TurnStartHookRegistration, ...]:
     if not agent_id:
         return ()
-    goal = find_registry_goal(
-        load_scoped_registry(registry_path, loader=load_registry),
+    goal = _resolve("find_registry_goal")(
+        _resolve("load_scoped_registry")(registry_path, loader=_resolve("load_registry")),
         goal_id,
     )
-    subscription = resolve_active_goal_periodic_report_subscription(
-        goal, read_periodic_report_machine_defaults(runtime_root))
+    subscription = _resolve("resolve_active_goal_periodic_report_subscription")(
+        goal, _resolve("read_periodic_report_machine_defaults")(runtime_root))
     if subscription is None or subscription.get("schedule") is None:
         return ()
-    if managed_session_report_destination(subscription) is not None:
+    if _resolve("managed_session_report_destination")(subscription) is not None:
         # The original Session producer elects its immutable registered Agent
         # and admits this calendar. A different lane's CLI hook must not reserve
         # that same Goal window for the first registration or a Goal Channel.
@@ -83,11 +133,11 @@ def extend_cadence_turn_start_dispatch(dispatch: dict, **kwargs) -> dict:
     """Same optional composition for quota and the managed turn driver."""
     extra: dict[str, object]
     try:
-        extra = dispatch_turn_start_hooks(periodic_report_cadence_hooks(**kwargs))
+        extra = _resolve("dispatch_turn_start_hooks")(periodic_report_cadence_hooks(**kwargs))
     except (OSError, TypeError, ValueError):
         extra = {"failures": [{"hook_id": "periodic_report.cadence",
             "capability_id": "periodic-report", "error_code": "cadence_configuration_unavailable"}]}
-    return merge_turn_start_dispatch(dispatch, extra, include_contexts=False)
+    return _resolve("merge_turn_start_dispatch")(dispatch, extra, include_contexts=False)
 
 
 def periodic_report_pending_intent_interaction_hook(
@@ -117,7 +167,7 @@ def periodic_report_pending_intent_interaction_hook(
         if (
             not intents
             or subscription.get("profile_preset") == "portfolio-progress"
-            or managed_session_report_destination(subscription) is not None
+            or _resolve("managed_session_report_destination")(subscription) is not None
         ):
             # This explicit source profile is consumed by the original Chat
             # host's admitted native report Todo. Projecting the Goal Channel
@@ -125,7 +175,7 @@ def periodic_report_pending_intent_interaction_hook(
             # substitute another source/destination. Calendar required reads
             # remain visible; no other profile's precedence changes.
             return {
-                "schema_version": INTERACTION_PROJECTION_HOOK_RESULT_SCHEMA_VERSION,
+                "schema_version": _resolve("INTERACTION_PROJECTION_HOOK_RESULT_SCHEMA_VERSION"),
                 "hook_id": HOOK_ID,
                 "capability_id": CAPABILITY_ID,
                 "phase": "interaction_projection",
@@ -137,13 +187,13 @@ def periodic_report_pending_intent_interaction_hook(
         from .post_writeback_hook import PERIODIC_REPORT_TRIGGER_EVALUATION_INTENT
 
         intent = intents[0]
-        steward_review = uses_default_review_destination(subscription)
+        steward_review = _resolve("uses_default_review_destination")(subscription)
         delivery_summary = (
             "publish it for review in the authorized private LoopX Steward."
             if steward_review else "queue its configured Goal Channel delivery."
         )
         return {
-            "schema_version": INTERACTION_PROJECTION_HOOK_RESULT_SCHEMA_VERSION,
+            "schema_version": _resolve("INTERACTION_PROJECTION_HOOK_RESULT_SCHEMA_VERSION"),
             "hook_id": HOOK_ID,
             "capability_id": CAPABILITY_ID,
             "phase": "interaction_projection",
@@ -173,7 +223,7 @@ def periodic_report_pending_intent_interaction_hook(
             },
         }
 
-    return InteractionProjectionHookRegistration(
+    return _resolve("InteractionProjectionHookRegistration")(
         hook_id=HOOK_ID,
         capability_id=CAPABILITY_ID,
         projection_slots=("pending_capability_intent",),
@@ -199,29 +249,29 @@ def periodic_report_post_writeback_hooks_for_goal(
     the CLI command that composes them.
     """
 
-    registry = load_registry(registry_path)
-    effective_runtime_root = runtime_root or resolve_runtime_root(
+    registry = _resolve("load_registry")(registry_path)
+    effective_runtime_root = runtime_root or _resolve("resolve_runtime_root")(
         registry,
         registry_path=registry_path,
     )
     goal = next(
         (
             item
-            for item in registry_goals(registry)
+            for item in _resolve("registry_goals")(registry)
             if str(item.get("id") or "").strip() == str(goal_id or "").strip()
         ),
         None,
     )
     if not isinstance(goal, Mapping):
         return ()
-    goal_override = configuration_summary(goal)
+    goal_override = _resolve("configuration_summary")(goal)
     try:
-        subscription = resolve_goal_periodic_report_subscription(
+        subscription = _resolve("resolve_goal_periodic_report_subscription")(
             goal,
             (
                 None
                 if goal_override
-                else read_periodic_report_machine_defaults(effective_runtime_root)
+                else _resolve("read_periodic_report_machine_defaults")(effective_runtime_root)
             ),
         )
     except (TypeError, ValueError) as exc:
@@ -232,7 +282,7 @@ def periodic_report_post_writeback_hooks_for_goal(
             stacklevel=2,
         )
         return ()
-    if subscription.get("enabled") is not True or uses_default_review_destination(subscription):
+    if subscription.get("enabled") is not True or _resolve("uses_default_review_destination")(subscription):
         return ()
     preset = str(subscription.get("profile_preset") or "").strip()
     if not preset:

@@ -346,7 +346,7 @@ def test_build_quota_should_run_projects_structured_cjk_reward_lesson_end_to_end
     assert "reward_lesson_projection_warning" not in guard_b
 
 
-def test_should_run_packet_compatibility_reexports_and_fallback_guidance_parity() -> None:
+def test_should_run_packet_compatibility_reexports() -> None:
     from loopx.control_plane.quota import (
         _supporting_projections,
         settlement_precedence,
@@ -360,7 +360,6 @@ def test_should_run_packet_compatibility_reexports_and_fallback_guidance_parity(
         assert getattr(should_run_packet, symbol) is getattr(_supporting_projections, symbol)
 
     for symbol in (
-        "reference_duplicate_fallback_guidance",
         "_execution_obligation",
     ):
         assert getattr(should_run_packet, symbol) is getattr(settlement_precedence, symbol)
@@ -372,28 +371,6 @@ def test_should_run_packet_compatibility_reexports_and_fallback_guidance_parity(
         "_resolve_quota_should_run_route",
     ):
         assert getattr(should_run_packet, vocabulary_symbol).__module__ == should_run_packet.__name__
-
-    matching = {
-        "blocked_priority_fallback": {"allowed": False, "count": 0},
-        "heartbeat_recommendation": {
-            "recommended_mode": "normal_run",
-            "blocked_priority_fallback": {"allowed": False, "count": 0},
-        },
-    }
-    compacted = should_run_packet.reference_duplicate_fallback_guidance(matching)
-    assert compacted["heartbeat_recommendation"]["blocked_priority_fallback_ref"] == "$.blocked_priority_fallback"
-    assert "blocked_priority_fallback" not in compacted["heartbeat_recommendation"]
-
-    type_divergent = {
-        "blocked_priority_fallback": {"allowed": False},
-        "heartbeat_recommendation": {
-            "recommended_mode": "normal_run",
-            "blocked_priority_fallback": {"allowed": 0},
-        },
-    }
-    preserved = should_run_packet.reference_duplicate_fallback_guidance(type_divergent)
-    assert preserved is type_divergent
-    assert preserved["heartbeat_recommendation"]["blocked_priority_fallback"] == {"allowed": 0}
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

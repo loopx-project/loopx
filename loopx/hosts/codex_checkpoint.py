@@ -384,7 +384,9 @@ def _verify_interrupted_guard(turns: list[dict], guard: dict) -> None:
     are unsupported, even if they eventually call quota. CLI parsing owns option
     semantics; this adapter binds the native command item to the Host's held packet and rejects any later native item.
     """
-    from loopx.cli import build_parser
+    from loopx.cli_runtime import add_subcommand_format, build_cli_parser
+    from loopx.cli_commands.quota_registration import register_quota_command
+    from loopx.cli_commands.support_control_heartbeat_registration import register_heartbeat_control_commands
 
     tail = turns[-1]
     items = tail.get("items") or []
@@ -395,7 +397,9 @@ def _verify_interrupted_guard(turns: list[dict], guard: dict) -> None:
             item.get("aggregatedOutput") is not None or not item.get("id") or
             item.get("cwd") != guard["workspace"]):
         raise ValueError("native checkpoint has output or work beyond its pending guard")
-    parser = build_parser()
+    parser, subparsers = build_cli_parser()
+    register_quota_command(subparsers)
+    register_heartbeat_control_commands(subparsers, add_subcommand_format)
 
     def arguments(command: str) -> dict[str, Any]:
         argv, parsed = _guard_cli_arguments(command, guard, parser)

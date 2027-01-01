@@ -39,6 +39,7 @@ GITHUB_PUBLIC_READ_FAILURE_CODES = (
 
 ALLOWED_GITHUB_REF_TYPES = {"issue", "pull", "discussion"}
 _REPO_PATTERN = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+GITHUB_PULL_URL = re.compile(rf"https://github\.com/{_REPO_PATTERN.pattern}/pull/(?P<number>\d+)")
 MAINTAINER_ASSOCIATIONS = {"COLLABORATOR", "MEMBER", "OWNER"}
 GITHUB_COMMENT_BODY_KEYS = {
     "body",
@@ -175,6 +176,38 @@ def github_public_read_failure_row(exc: BaseException) -> dict[str, Any]:
     if isinstance(status, int) and not isinstance(status, bool):
         row["provider_status"] = status
     return row
+
+
+def read_public_repository_delivery(lookup: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Bounded, anonymous GitHub observation. Never follow redirects or send local credentials."""
+    from http.client import HTTPException, HTTPSConnection
+
+    repo, pr = lookup["repository"], lookup.get("pr")
+    if not isinstance(repo, str) or not _REPO_PATTERN.fullmatch(repo) or {".", ".."}.intersection(repo.split("/")):
+        return None
+    if pr is not None and (type(pr) is not int or pr <= 0):
+        return None
+    suffix = f"pulls/{pr}" if pr is not None else "commits/main"
+    connection = HTTPSConnection("api.github.com", timeout=5)
+    try:
+        connection.request("GET", f"/repos/{repo}/{suffix}", headers={"User-Agent": "LoopX"})
+        response = connection.getresponse()
+        if response.status != 200:
+            return None
+        payload = response.read(2**20 + 1)
+        if len(payload) > 2**20:
+            return None
+        data = json.loads(payload)
+        if not isinstance(data, dict):
+            return None
+        if pr is None:
+            return {"url": data.get("html_url"), "head": data.get("sha"), "ref": "main"}
+        return {"url": data.get("html_url"), "head": data["head"]["sha"], "ref": data["base"]["ref"],
+                "pr": data["number"], "state": data["state"], "draft": data["draft"], "merged": data["merged"]}
+    except (OSError, HTTPException, ValueError, KeyError, TypeError):
+        return None
+    finally:
+        connection.close()
 
 
 def _fetch_issue_or_pull_metadata(ref: Mapping[str, Any], *, timeout_seconds: float) -> dict[str, Any]:

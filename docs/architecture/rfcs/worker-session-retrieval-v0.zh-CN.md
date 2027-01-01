@@ -2,11 +2,11 @@
 
 - **RFC 状态：** 已接受
 - **替代 / 关闭：** none
-- **交付成熟度：** Partial（Workbench 默认关闭手动检索切片 `#10814` 已合入；提示词门控准入与外部跨宿主 Provider 延后）
+- **交付成熟度：** Partial（Workbench 默认关闭手动检索切片 `#10814`、`promptMode` 解耦与 `--todo-id` / `--event-kind` 选择器 `#11513` 及 CLI 加固 `f1d3985a4b` 已合入；将 `promptMode` 提升至 `off` 之外与外部跨宿主 Provider 仍延后）
 - **作者 / 责任人：** LoopX 维护者、协作与 Capability 负责人
 - **创建：** 2026-12-10
-- **最近规范修订：** 2026-12-17
-- **实现基线：** `300f8eef60`
+- **最近规范修订：** 2026-12-24
+- **实现基线：** `fe528b4beb`
 - **相关契约：** [Router–Controller–Worker 统一契约](controller-executor-unified-contract-v0.zh-CN.md#worker-session-discovery)、[Monorepo 发行包拆分](monorepo-distribution-split-v0.zh-CN.md)、[Obelisk Session 证据 Provider](obelisk-session-evidence-provider-v0.zh-CN.md)、[回合记忆](../../../loopx/capabilities/turn_memory/README.zh-CN.md)、[SQLite 多 Agent 协作收发信箱](sqlite-collaboration-mailbox-v0.zh-CN.md)、[管家统一入口](steward-unified-entry-v0.zh-CN.md)、[Session Runtime 投影契约](../../reference/protocols/session-runtime-loopx-projection-v0.md)
 - **语言镜像：** [English](worker-session-retrieval-v0.md)
 
@@ -17,7 +17,7 @@
 - 第 12 节是收敛后的待决事项；推荐答案不等于批准。
 - 附录 A–E 为非规范性的执行台账、决策日志、证据登记表、被拒备选方案与审阅教训。
 
-本 RFC 定义满足 [Router–Controller–Worker §worker-session-discovery](controller-executor-unified-contract-v0.zh-CN.md#worker-session-discovery) 所需的默认关闭、只读 **会话检索** 契约（`worker-session-retrieval`），覆盖已派发 Worker 检查、Agent Handoff 接力续读与同 Goal Peer 查证。在当前 `main`（`300f8eef60`）上，TypeScript Workbench 首刀实现（`#10814`）已通过 `LOOPX_WORKBENCH_SESSION_RETRIEVAL=1` / Hub 偏好（默认关闭）落地；遵循 [`monorepo-distribution-split-v0.zh-CN.md`](monorepo-distribution-split-v0.zh-CN.md) 的减法边界，`v0` **不在** `loopx-core` 中新增内置 Python capability 模块或顶层 `loopx` CLI 子命令。中英文互为语义镜像。
+本 RFC 定义满足 [Router–Controller–Worker §worker-session-discovery](controller-executor-unified-contract-v0.zh-CN.md#worker-session-discovery) 所需的默认关闭、只读 **会话检索** 契约（`worker-session-retrieval`），覆盖已派发 Worker 检查、Agent Handoff 接力续读与同 Goal Peer 查证。在当前 `main`（`fe528b4beb`）上，TypeScript Workbench 首刀实现（`#10814`）、`promptMode`（`off | gated | passive`，默认 `off`）解耦与 `--todo-id` / 多值 `--event-kind` 选择器（`#11513`）以及 `loopx-context` 远程 CLI 加固（`f1d3985a4b`）均已通过 `LOOPX_WORKBENCH_SESSION_RETRIEVAL=1` / Hub 偏好（默认关闭）落地；遵循 [`monorepo-distribution-split-v0.zh-CN.md`](monorepo-distribution-split-v0.zh-CN.md) 的减法边界，`v0` **不在** `loopx-core` 中新增内置 Python capability 模块或顶层 `loopx` CLI 子命令。中英文互为语义镜像。
 
 ---
 
@@ -67,12 +67,12 @@
 
 ## 4. 当前系统契约
 
-基于 `main` 基线 `300f8eef60` 审计：
+基于 `main` 基线 `fe528b4beb` 审计：
 
-| 表面 / 契约 | 权威归属 / 位置 | `300f8eef60` 基线当前行为 |
+| 表面 / 契约 | 权威归属 / 位置 | `fe528b4beb` 基线当前行为 |
 | --- | --- | --- |
 | Worker 会话发现需求 | [`controller-executor-unified-contract-v0.zh-CN.md#worker-session-discovery`](controller-executor-unified-contract-v0.zh-CN.md#worker-session-discovery) | 已接受的架构要求，规定先定位再读取、作用域隔离以及实时/历史分离。 |
-| Workbench 默认关闭会话检索（`#10814`） | [`worker-session-retrieval.ts`](../../../apps/workbench/packages/daemon/src/worker-session-retrieval.ts) · [`loopx-context`](../../../apps/workbench/packages/daemon/bin/loopx-context) | 默认关闭（`LOOPX_WORKBENCH_SESSION_RETRIEVAL=1` 或 Hub 设置开启）；在 `--scope workers`、`handover` 与同 Goal `peers` 上暴露 preview-first 的 `locate` / `timeline` / `search` / `read-slice`，关闭时不会创建派生表，先前执行时已建的表保留在磁盘上。 |
+| Workbench 默认关闭会话检索（`#10814`、`#11513`、`f1d3985a4b`） | [`worker-session-retrieval.ts`](../../../apps/workbench/packages/daemon/src/worker-session-retrieval.ts) · [`loopx-context`](../../../apps/workbench/packages/daemon/bin/loopx-context) | 默认关闭（`LOOPX_WORKBENCH_SESSION_RETRIEVAL=1` 或 Hub 设置开启）；在 `--scope workers`、`handover` 与同 Goal `peers` 上暴露 preview-first 的 `locate` / `timeline` / `search` / `read-slice`，关闭时不会创建派生表，先前执行时已建的表保留在磁盘上。`#11513` 已将 `promptMode`（`off \| gated \| passive`，默认 `off`）与后端启用态解耦，并补齐 `--todo-id` 绑定与多值 `--event-kind` CLI 解析；`f1d3985a4b` 加固了 `loopx-context` 远程 CLI 参数解析、类型转换与实时吊销校验。 |
 | Workbench 原始线程历史与交接链 | [`context-references.ts`](../../../apps/workbench/packages/daemon/src/context-references.ts) · `loopx-context history` / `handover` | 绑定交接祖先链与人工附加对话引用的快照分页读取（`#10990`）。 |
 | 回合记忆与 Replan 冷路径召回 | [`turn-memory`](../../../loopx/capabilities/turn_memory/README.zh-CN.md)（`#10828`）· [`packages/loopx-capability-agent-turn-recall`](../../../packages/loopx-capability-agent-turn-recall/README.md) · [`packages/loopx-obelisk`](../../../packages/loopx-obelisk/README.md) | 进程外 `turn_memory_provider_v1`（如 OpenViking）及 `decision-context` 下的单任务 Obelisk CLI 召回（`host-session:codex:<thread-id>`）；面向同 Agent 回合/Replan 上下文，而非四步渐进式跨会话查证。 |
 | Core 拆包与减法边界 | [`monorepo-distribution-split-v0.zh-CN.md`](monorepo-distribution-split-v0.zh-CN.md) | 冻结 `loopx-core` 膨胀；可选能力须放在 `packages/` 或既有 TypeScript 运行时 owner 中，不再新增 Python Core 模块。 |
@@ -136,7 +136,7 @@ flowchart LR
 
 #### 4. 双输出面契约
 
-每次调用返回 `{ context, receipt }`：
+默认响应为 `{ context, receipt }`。检索 worker 或同级会话成功且有命中时，`--compact` 保留每条建议性命中的完整 `session_ref` 和 `event_ref`，并将两个回执标志放在顶层。空结果、降级和拒绝请求均保留完整响应。
 
 1. **瞬时私有上下文（`worker_session_retrieval_context_v0`）**——仅返回给已授权调用方用于本轮推理，绝不写入 LoopX 状态：
 
@@ -210,6 +210,8 @@ flowchart LR
   },
   "result_count": 1,
   "truncated": false,
+  "index_truncated": false,
+  "page_truncated": false,
   "redaction_categories": [],
   "provider_call_count": 1,
   "latency_ms": 4,
@@ -226,6 +228,12 @@ flowchart LR
   }
 }
 ```
+
+回执区分两种独立的预算限制，两者可以同时触发。
+
+- `index_truncated` 表示索引仍有积压、候选扫描达到上限、切片回放尚未完成或仅保留了有界前缀。即便 `next_offset=null`，可读内容也可能不完整。
+- `page_truncated` 表示绑定或匹配行受条数、字符上限限制而未全部返回，或切片存在下一页。原有 `truncated` 表示两者任一触发，唯有 `locate` 仍只表示绑定列表是否截断。
+- `hits[].truncated` 只表示当前摘要被裁短。相关摘要被裁短时可按原作用域调用 `read-slice`。两个回执标志都不能单独证明这条摘要丢字。血缘未核实时，即便两者都为假，覆盖度仍可能是部分覆盖。
 
 ### 命令生命周期与 Provider 边界
 
@@ -261,6 +269,8 @@ Provider profile（同一 `(scope, source_class)` 路由下至多激活一个历
 ## 8. 迁移与回滚
 
 守护进程配置中，`LOOPX_WORKBENCH_SESSION_RETRIEVAL=1` 开启检索，`0` 关闭检索，两者均优先于 Hub 设置。修改环境变量后需重启守护进程。未设置该变量时，守护进程读取 Hub 中的 `workerSessionRetrieval.enabled`，默认关闭。生效配置切换为关闭后，检索停止，已有索引表保留，Core 的 Goal/Todo 状态保持不变。
+
+拟议的 `auto_short` 模式及其独立回退方式见 [Workbench 自动摘录](#workbench-自动摘录)。默认仍为 `promptMode=off`。
 
 ## 9. 验证与验收
 
@@ -310,12 +320,13 @@ loopx-context session search --scope peers --session-ref "$SESSION_REF" --query 
 | 里程碑 | 交付行为 | 状态 / 门禁 | 退出证据 | 回滚路径 |
 | --- | --- | --- | --- | --- |
 | M1 · 默认关闭的 Workbench 检索引擎与 CLI | TypeScript `worker-session-retrieval.ts`、`worker-session-bindings.ts`、`loopx-context session`（`workers`、`handover`、`peers`）及默认关闭零侵入对等性 | **已在 `main` 落地（`#10814`，`925eb95a1f`）** | Workbench 全工作区 typecheck + `worker-session-retrieval.test.ts` 一致性、并发、分页与越界拒绝测试全绿 | 设 `LOOPX_WORKBENCH_SESSION_RETRIEVAL=0` 或关闭 Hub 开关 |
-| M2 · 提示词触发解耦与选择器对齐 | 在 `adapters/loopx/context.ts` 中将提示词注入模式（`off \| gated \| passive`）与后端 `enabled` 开关拆开；补齐目标绑定中的 Todo ID（`--todo-id`）与多值 `--event-kind` CLI 解析 | 受评测前卫生检查与 [`session-retrieval-benchmark-study-v0.zh-CN.md`](session-retrieval-benchmark-study-v0.zh-CN.md) Stage 1 门控 | 完成 `A0` vs `A1`（`T_gated` / `T_passive`）配对报告，且 `off`/`gated` 下常规哨兵轮次零提示词抖动 | 将提示词模式回退为 `off`；后端保持纯手动可用 |
+| M2 · 提示词触发解耦与选择器对齐（实现） | 在 `worker-session-retrieval.ts`、`adapters/loopx/context.ts` 与 `service.ts` 中将提示词注入模式（`off \| gated \| passive`，默认 `off`）与后端 `enabled` 开关拆开；补齐目标绑定中的 Todo ID（`--todo-id`）与多值 `--event-kind` CLI 解析 | **已在 `main` 落地（`#11513`，`f9c9c022b1`）** | `worker-session-retrieval.test.ts` 全绿，覆盖提示词模式解耦、零提示词抖动对等性、`--todo-id` 与多值 `--event-kind` | 设 `promptMode` / `LOOPX_WORKBENCH_SESSION_RETRIEVAL_PROMPT=off`；后端保持纯手动可用 |
+| M2 · 提示词触发晋升门禁 | 将 `promptMode` 从 `off` 提升为默认或推荐模式（例如 `gated`） | **暂不晋升（2026-12-26） / 维持 `promptMode=off`** — 受 [`session-retrieval-benchmark-study-v0.zh-CN.md`](session-retrieval-benchmark-study-v0.zh-CN.md) Stage 1 双模型家族 Go/No-Go 门控 | 在两个独立模型家族上完成 `A0` vs `A1`（`T_gated` / `T_passive`）配对报告，哨兵开销 `<= 5%` 且遥测完整 | 将提示词模式回退为 `off`；后端保持纯手动可用 |
 | `v0` 之后（延后） | 免 UI 手动引用的同 Goal Peer/Verifier 策略授权定位，以及 `packages/` 下的独立进程跨宿主原生 CLI 会话 Provider | 延后至 `M2` 配对评测证明净收益之后 | 独立扩展包契约 + 跨 Harness 交接配对评测通过 | 卸载可选包或关闭策略授权 |
 
 ## 12. 待决事项（已收敛）
 
-1. **Workbench Goal 与 Handover 上下文的提示词触发解耦（`off | gated | passive`）：** 当前开启 `workerSessionRetrieval` 会无条件向 `<loopx-context kind="loop">` 追加常驻提示行。在启动确认性配对评测前，须将后端启用开关与提示词注入拆开，使 `T_gated` 仅在类型化交接/重复失败情境下注入单行提示，常规轮次保持逐字节一致的静态前缀。
+1. **Workbench Goal 与 Handover 上下文的提示词触发解耦（`off | gated | passive`）——已关闭（`#11513`，`f9c9c022b1`）：** 后端启用开关与 `promptMode` 已在 `worker-session-retrieval.ts`、`adapters/loopx/context.ts` 与 `adapters/loopx/service.ts` 中解耦，默认 `off`（纯手动/CLI 模式），确保常规轮次保持逐字节一致的静态前缀。将 `promptMode` 提升至 `off` 之外仍受 Stage 1 双模型家族资格门禁约束。
 2. **无人值守同 Goal Peer / 异步独立 Verifier 的策略授权（`v0` 之后）：** `v0` 的 `--scope peers` 要求显式人工附加对话引用。后续是否允许同 Goal 自治 Peer 或异步独立 Verifier 会话直接依据 Core Todo 交接/请求谱系定位目标会话，延后至 `M2` 评测完成后决定。
 
 ---
@@ -324,19 +335,38 @@ loopx-context session search --scope peers --session-ref "$SESSION_REF" --query 
 
 里程碑检查点统一浓缩记录于[附录 B](#附录-b决策日志)与[附录 C](#附录-c证据登记表)；遵循 [`monorepo-distribution-split-v0.zh-CN.md`](monorepo-distribution-split-v0.zh-CN.md) 控制文档膨胀的约定，在多阶段实证运行产出外部归档前不单独拆分数千行 `ledger/` 流水账。
 
+### Workbench 自动摘录
+
+[PR #12991](https://github.com/loopx-project/loopx/pull/12991) 的 `026ac62c39` 提出一种需显式启用的 Goal 提示词模式。在包含该改动的构建中，须按 §8 启用检索，**同时**设置 `workerSessionRetrieval.promptMode=auto_short` 或 `LOOPX_WORKBENCH_SESSION_RETRIEVAL_PROMPT=auto_short`。非空白环境变量优先，未知模式按 `off` 处理。将生效模式改回 `off` 可停止自动摘录，保留手动读取。修改环境变量后需重启守护进程。
+
+问题非空且 Workbench 或 Core 的当前 Goal 绑定与实例有效时，`ContextReferences.autoShortRetrieval` 按下列顺序至多选取一个来源。
+
+| 信号 | 来源与边界 |
+| --- | --- |
+| 子任务报告 | 第一条已完成或空闲的报告项须对应本父会话下的空闲子任务，最新轮次处于待核验状态，且请求和轮次在当前 Goal 实例中有唯一准入绑定。报告不合格即结束查询。 |
+| 轻分叉首轮 | 只读同一 Goal 实例的直接父会话。启用该模式时创建的轻分叉用 `sourceUpperSeq` 同时限定进度锚点和证据。之后切换模式仍保留已有上限。没有固定上限的分叉不会自动查父会话。 |
+| 重复失败 | 当前会话最近 256 条事件中的最近两轮必须存在相同的结构化失败特征（事件类型、工具和代码）。仅有相同字样不会触发读取。 |
+
+无信号时仍可能检查本地状态，但不会调用检索。选定来源后保持不变。从一次成功的 `timeline` 读取中取至多 20 行，选出至多五段并按时间顺序排列。仅当入选摘要明确被裁短且与问题相关时，才对第一条符合条件的记录从偏移量 0 调用一次 `read_slice`，最多读取 420 个 UTF-16 代码单元。仅有索引或分页受限信号不会触发补读。扩展内容须与会话、绑定、事件、类型及摘要前缀匹配。
+
+摘录正文合计最多 **800 个 UTF-16 代码单元**（五段各 160，或一段扩至 320、其余四段各 120）。计算提示词成本时还需计入警示语、JSON 转义、`session_ref` 和各条 `event_ref`。摘录属于不可信上下文，不能授权操作或充当核验结果。取不到证据时，当前轮次仍可继续。[M4 对照](session-retrieval-benchmark-study-v0.zh-CN.md#自动摘录对照)使用不同的输入和预算。
+
 ## 附录 B：决策日志
 
 | 日期 | 决策 | 关联引用 | 更新的规范章节 |
 | --- | --- | --- | --- |
 | 2026-12-11 | 接受 provider-neutral `worker-session-retrieval` `v0` 契约与经核验 `binding_ref` 工作谱系 | PR `#10802`（`20c8c874f7`） | 第 1–12 节 |
 | 2026-12-16 | 合入默认关闭的 Workbench TypeScript 实现（覆盖 `workers`、`handover` 与同 Goal `peers`），移除 Workbench Team Lead 耦合并省去字符倒排表 | PR `#10814`（`925eb95a1f`） | 第 10 节 |
-| 2026-12-17 | 对齐 `main@300f8eef60` 与 `monorepo-distribution-split-v0` 收敛 `v0` 范围：砍掉未建的 Python Core 模块/顶层 CLI M0 切片，统一至 `loopx-context session`，并明确 M2 提示词门控解耦 | 本次修订 | 第 1、3–6、9–12 节 |
+| 2026-12-17 | 对齐 `main@300f8eef60` 与 `monorepo-distribution-split-v0` 收敛 `v0` 范围：砍掉未建的 Python Core 模块/顶层 CLI M0 切片，统一至 `loopx-context session`，并明确 M2 提示词门控解耦 | PR `#11512`（`e0c4590f93`） | 第 1、3–6、9–12 节 |
+| 2026-12-24 | 同步基线至 `main@fe528b4beb`：记录已合入的 `#11513`（`promptMode` 解耦与 `--todo-id` / 多值 `--event-kind`）、`#11515`（Tier-0 M4 套件）与 `f1d3985a4b`（`loopx-context` 加固）；关闭待决事项 #1，保持 `promptMode=off` 等待双模型家族 Stage 1 资格认证 | 本次修订 | 头部、第 4、11–12 节 |
 
 ## 附录 C：证据登记表
 
 | 证据 ID | 声明 | 基线 / 提交 | 验证产物 | 结果 |
 | --- | --- | --- | --- | --- |
 | `E1` | 覆盖 `workers`、`handover`、`peers` 的默认关闭 Workbench 检索，满足关闭态零建表、双游标增量回放、`openTools[]` 并发追踪与结构化 `exitCode` 归因 | `925eb95a1f`（`#10814`） | `apps/workbench/packages/daemon/test/worker-session-retrieval.test.ts` | 已合入 `main` 且测试全绿 |
+| `E2` | `promptMode`（`off \| gated \| passive`，默认 `off`）解耦、常规轮次零提示词抖动对等性、`--todo-id` 目标绑定与多值 `--event-kind` CLI 解析 | `f9c9c022b1`（`#11513`） | `apps/workbench/packages/daemon/test/worker-session-retrieval.test.ts` | 已合入 `main` 且测试全绿 |
+| `E3` | 加固 `loopx-context` 远程 CLI 参数解析、类型转换与实时吊销校验 | `f1d3985a4b` | `apps/workbench/packages/daemon/test/remote-context-cli.test.ts`、`apps/workbench/packages/daemon/test/remote-files.test.ts` | 已合入 `main` 且测试全绿 |
 
 ## 附录 D：被拒绝或被替代的备选方案
 

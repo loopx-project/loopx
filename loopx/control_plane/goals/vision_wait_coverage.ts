@@ -3,7 +3,7 @@ import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { optionalNonEmptyString, requireInteger, requireJsonObject, requireStringArray } from "../runtime_decode.ts";
 import { projectTodoResumePlanning } from "../todos/resume_planning.ts";
 import { automaticResumeFields, normalizedTodoId, selectPendingResume } from "../todos/automatic_resume.ts";
-import { ACCEPTANCE_HOLD_TRIGGERS, GOAL_OUTCOME_UNCOVERED_TRIGGER } from "../work_items/replan_semantics.ts";
+import { ACCEPTANCE_HOLD_TRIGGERS, GOAL_OUTCOME_UNCOVERED_TRIGGER, visionGapMatchesAgent } from "../work_items/replan_semantics.ts";
 
 const WAIT_STATE_SCHEMA = "goal_vision_wait_state_v0";
 const VISION_GAP = "vision_acceptance_gap";
@@ -160,6 +160,7 @@ function waitStatePayload(input: {causalIds: string[]; gapCount: number; selecte
 function projectVisionWaitFromFacts(input: {request: JsonObject; gaps: JsonObject[]; causalIds: string[]}): JsonObject | null {
   const {request, gaps, causalIds} = input;
   const agentId = optionalNonEmptyString(request.agent_id, "agent_id");
+  if (!gaps.every(gap => visionGapMatchesAgent(gap, agentId))) return null;
   const summary = request.agent_todo_summary === null ? {} : requireJsonObject(request.agent_todo_summary, "agent_todo_summary");
   // A blocked task holds that task. Only an explicit as-needed vision can
   // treat an unqualified task blocker as a reason to park its open acceptance.

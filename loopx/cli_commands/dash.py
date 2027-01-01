@@ -10,28 +10,51 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+from importlib import import_module
 from pathlib import Path
 import shlex
 from typing import Any
 from urllib.parse import quote
 
-from ..command_invocation import cli_option_args, explicit_global_cli_argv
-from ..control_plane.coordination.local_authority import (
-    LocalCoordinationAuthorityUnavailable,
-)
-from ..dash_server import (
-    DEFAULT_DASH_HOST,
-    DEFAULT_DASH_PORT,
-    DEFAULT_DASH_REFRESH_SECONDS,
-    normalize_dash_goal_id,
-    serve_dash,
-)
-from ..presentation.projections.session_dash import (
-    build_session_dash_projection,
-)
-from ..presentation.renderers.session_dash_html import render_session_dash_html
-from ..presentation.public_safety import scan_public_boundary_text
-from ..status import collect_status
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "cli_option_args": ("..command_invocation", "cli_option_args"),
+    "explicit_global_cli_argv": ("..command_invocation", "explicit_global_cli_argv"),
+    "LocalCoordinationAuthorityUnavailable": (
+        "..control_plane.coordination.local_authority",
+        "LocalCoordinationAuthorityUnavailable",
+    ),
+    "DEFAULT_DASH_HOST": ("..dash_server", "DEFAULT_DASH_HOST"),
+    "DEFAULT_DASH_PORT": ("..dash_server", "DEFAULT_DASH_PORT"),
+    "DEFAULT_DASH_REFRESH_SECONDS": ("..dash_server", "DEFAULT_DASH_REFRESH_SECONDS"),
+    "normalize_dash_goal_id": ("..dash_server", "normalize_dash_goal_id"),
+    "serve_dash": ("..dash_server", "serve_dash"),
+    "build_session_dash_projection": (
+        "..presentation.projections.session_dash",
+        "build_session_dash_projection",
+    ),
+    "render_session_dash_html": (
+        "..presentation.renderers.session_dash_html",
+        "render_session_dash_html",
+    ),
+    "scan_public_boundary_text": (
+        "..presentation.public_safety",
+        "scan_public_boundary_text",
+    ),
+    "collect_status": ("..status", "collect_status"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 PrintPayload = Callable[[dict[str, object], str, Callable[[dict[str, object]], str]], None]
@@ -100,9 +123,15 @@ def register_dash_commands(
         default=None,
         help="Narrow the panel or snapshot to one goal. Defaults to the whole fleet.",
     )
-    parser.add_argument("--host", default=DEFAULT_DASH_HOST, help="Loopback bind host.")
-    parser.add_argument("--port", type=int, default=DEFAULT_DASH_PORT)
-    parser.add_argument("--refresh-seconds", type=int, default=DEFAULT_DASH_REFRESH_SECONDS)
+    parser.add_argument(
+        "--host", default=_resolve("DEFAULT_DASH_HOST"), help="Loopback bind host."
+    )
+    parser.add_argument("--port", type=int, default=_resolve("DEFAULT_DASH_PORT"))
+    parser.add_argument(
+        "--refresh-seconds",
+        type=int,
+        default=_resolve("DEFAULT_DASH_REFRESH_SECONDS"),
+    )
     parser.add_argument("--verbose", action="store_true", help="Print HTTP request logs.")
     parser.add_argument(
         "--legacy",
@@ -207,7 +236,7 @@ def _handle_serve(
     registry_was_supplied: bool = False,
 ) -> int:
     try:
-        focus_goal_id = normalize_dash_goal_id(args.goal_id)
+        focus_goal_id = _resolve("normalize_dash_goal_id")(args.goal_id)
     except ValueError as exc:
         print_payload(
             {
@@ -225,7 +254,11 @@ def _handle_serve(
         from .workbench import workbench_cli_is_available
 
         workbench_cli_available = workbench_cli_is_available()
-        global_prefix = explicit_global_cli_argv(
+        cli_option_args = _resolve("cli_option_args")
+        default_dash_host = _resolve("DEFAULT_DASH_HOST")
+        default_dash_port = _resolve("DEFAULT_DASH_PORT")
+        default_dash_refresh_seconds = _resolve("DEFAULT_DASH_REFRESH_SECONDS")
+        global_prefix = _resolve("explicit_global_cli_argv")(
             args,
             registry_path=registry_path,
             registry_was_supplied=registry_was_supplied,
@@ -236,11 +269,14 @@ def _handle_serve(
         if focus_goal_id:
             export_parts.extend(cli_option_args("--goal-id", focus_goal_id))
             legacy_parts.extend(cli_option_args("--goal-id", focus_goal_id))
-        if getattr(args, "host", DEFAULT_DASH_HOST) != DEFAULT_DASH_HOST:
+        if getattr(args, "host", default_dash_host) != default_dash_host:
             legacy_parts.extend(cli_option_args("--host", args.host))
-        if getattr(args, "port", DEFAULT_DASH_PORT) != DEFAULT_DASH_PORT:
+        if getattr(args, "port", default_dash_port) != default_dash_port:
             legacy_parts.extend(["--port", str(args.port)])
-        if getattr(args, "refresh_seconds", DEFAULT_DASH_REFRESH_SECONDS) != DEFAULT_DASH_REFRESH_SECONDS:
+        if (
+            getattr(args, "refresh_seconds", default_dash_refresh_seconds)
+            != default_dash_refresh_seconds
+        ):
             legacy_parts.extend(["--refresh-seconds", str(args.refresh_seconds)])
         if bool(getattr(args, "verbose", False)):
             legacy_parts.append("--verbose")
@@ -292,7 +328,7 @@ def _handle_serve(
         )
         return 1
     try:
-        serve_dash(
+        _resolve("serve_dash")(
             registry_path=registry_path,
             runtime_root_override=runtime_root_arg,
             host=args.host,
@@ -324,7 +360,7 @@ def _handle_generate(
     output_format: FormatSelector,
 ) -> int:
     try:
-        focus_goal_id = normalize_dash_goal_id(args.goal_id)
+        focus_goal_id = _resolve("normalize_dash_goal_id")(args.goal_id)
     except ValueError as exc:
         print_payload(
             {
@@ -339,14 +375,15 @@ def _handle_generate(
             _render_markdown,
         )
         return 1
+    local_authority_unavailable = _resolve("LocalCoordinationAuthorityUnavailable")
     try:
-        status_payload = collect_status(
+        status_payload = _resolve("collect_status")(
             registry_path=registry_path,
             runtime_root_override=runtime_root_arg,
             limit=20,
             goal_id=focus_goal_id,
         )
-    except LocalCoordinationAuthorityUnavailable as exc:
+    except local_authority_unavailable as exc:
         print_payload(
             {
                 "ok": False,
@@ -360,7 +397,7 @@ def _handle_generate(
             _render_markdown,
         )
         return 1
-    projection = build_session_dash_projection(
+    projection = _resolve("build_session_dash_projection")(
         status_payload=status_payload,
         run_history=_as_mapping(status_payload.get("run_history")),
         todo_index=_as_mapping(status_payload.get("todo_index")),
@@ -395,12 +432,12 @@ def _handle_generate(
             _render_markdown,
         )
         return 1
-    html = render_session_dash_html(projection)
+    html = _resolve("render_session_dash_html")(projection)
 
     boundary_ok = True
     boundary_warnings: list[str] = []
     if not args.no_boundary_scan:
-        boundary = scan_public_boundary_text(html)
+        boundary = _resolve("scan_public_boundary_text")(html)
         boundary_ok = boundary.get("ok", False)
         boundary_warnings = [str(w) for w in boundary.get("warnings", [])]
 

@@ -35,6 +35,20 @@ _TURN_KEY = "sha256:" + "a" * 64
 _TODO_ID = "todo_fixture0001"
 
 
+def test_network_disabled_codex_tool_uses_pipes_only_by_default(monkeypatch):
+    monkeypatch.delenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", raising=False)
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    monkeypatch.setenv("CODEX_SANDBOX_NETWORK_DISABLED", "1")
+    assert not effect_runtime._uses_stdio_runtime()
+    monkeypatch.setenv("CODEX_THREAD_ID", "fixture")
+    assert effect_runtime._uses_stdio_runtime() is (os.name == "posix")
+    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", "tcp")
+    assert not effect_runtime._uses_stdio_runtime()
+    monkeypatch.delenv("LOOPX_EFFECT_RUNTIME_TRANSPORT")
+    monkeypatch.delenv("CODEX_SANDBOX_NETWORK_DISABLED")
+    assert not effect_runtime._uses_stdio_runtime()
+
+
 @pytest.mark.parametrize(
     ("replacement", "owns_group"),
     [
@@ -276,6 +290,85 @@ def test_default_runtime_request_budget_covers_typed_projection_calls(
         ("scheduler.monitor_target.select", effect_runtime.DEFAULT_REQUEST_TIMEOUT_SECONDS),
     ]
     assert effect_runtime.DEFAULT_REQUEST_TIMEOUT_SECONDS == 10.0
+
+
+@pytest.mark.parametrize("method", [
+    "collaboration.inbox.read", "quota.settlement.read", "runtime.run_context_retention.project",
+    "quota.prior_host_turn_closeout.preflight",
+    "todo.read", "quota.turn_envelope.evaluate", "goal.vision_checkpoint.evaluate",
+    "turn_journal.find_instance", "turn_journal.find_instances",
+    "turn_journal.find_settlement", "turn_journal.observed_capabilities",
+    "turn_journal.write", "turn_journal.confirm",
+])
+@pytest.mark.parametrize(
+    "transport",
+    ["tcp", pytest.param("stdio", marks=pytest.mark.skipif(os.name == "nt", reason="stdio transport requires POSIX pipes"))],
+)
+def test_local_observations_separate_response_wait_from_dispatch(monkeypatch, method, transport):
+    # Spy at the last common boundary, after both automatic and explicit transport selection.
+    seen = []
+    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", transport)
+    if transport == "stdio" and os.name != "posix":
+        with pytest.raises(effect_runtime.EffectRuntimeStartupError) as failure:
+            effect_runtime.effect_runtime_result(method, {})
+        assert failure.value.diagnostic_code == "unsupported_runtime_transport"
+        return
+    fixture_id = "fixture"
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint_for_request", lambda: fixture_id)
+    monkeypatch.setattr(effect_runtime, "_runtime_info_for_request", lambda *_a, **_kw: {"token": fixture_id})
+    pipe = SimpleNamespace(alive=True)
+    monkeypatch.setattr(effect_runtime, "_stdio_runtime", SimpleNamespace(
+        fingerprint=fixture_id, token=fixture_id, pipe=pipe,
+    ))
+
+    def respond(_info, **kw):
+        assert (kw.get("pipe") is pipe) == (transport == "stdio")
+        seen.append((kw["method"], kw["timeout"], kw.get("response_timeout")))
+        return {"result": {}}
+
+    monkeypatch.setattr(effect_runtime, "_request_with_info", respond)
+    effect_runtime.effect_runtime_result(method, {})
+    effect_runtime.effect_runtime_result(method, {}, timeout=2)
+    effect_runtime.effect_runtime_result("quota.spend.commit", {})
+    history = method.startswith("turn_journal.find_") or method == "turn_journal.observed_capabilities"
+    assert seen == [
+        (method, 10, 180 if history else effect_runtime.CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS),
+        (method, 2, None), ("quota.spend.commit", 10, None),
+    ]
+    # Inbox can record deliveries and settlement can acknowledge a spend.
+    # Waiting longer must not inherit the replay advice of a pure read.
+    diagnostic = str(effect_runtime.EffectRuntimeResponseAmbiguous(method, timeout=2))
+    assert ("may have committed" in diagnostic) == (method in {
+        "collaboration.inbox.read", "quota.settlement.read", "turn_journal.write", "turn_journal.confirm",
+    })
+
+
+def test_local_read_does_not_renew_wait_for_each_tcp_fragment(monkeypatch):
+    from loopx.control_plane.runtime import tcp_pool
+
+    clock = SimpleNamespace(now=0)
+    monkeypatch.setattr(tcp_pool, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    limits = []
+    sent = []
+
+    def receive(_size):
+        clock.now += 4
+        return b"x" if clock.now < 16 else b"\n"
+
+    peer = SimpleNamespace(settimeout=limits.append, sendall=sent.append, recv=receive)
+    with pytest.raises(TimeoutError):
+        tcp_pool._read_single_frame(peer, b"read\n", 2, 128, response_timeout=10)
+    assert limits == [2, 10, 6, 2]
+    assert sent == [b"read\n"]
+
+
+def test_local_read_rejects_eof_even_after_valid_json():
+    from loopx.control_plane.runtime import tcp_pool
+
+    fragments = iter([b"{}", b""])
+    peer = SimpleNamespace(settimeout=lambda _: None, sendall=lambda _: None, recv=lambda _: next(fragments))
+    with pytest.raises(ConnectionError, match="Incomplete"):
+        tcp_pool._read_single_frame(peer, b"read\n", 2, 128, response_timeout=10)
 
 
 def _shut_down_runtime():

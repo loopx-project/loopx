@@ -318,6 +318,13 @@ export function projectExploreMeasurementFeedback(
 }
 
 export function normalizeExploreMeasurementsRequest(params: JsonObject): JsonObject {
+  if (Object.hasOwn(params, "measurement_groups")) {
+    const groups = params.measurement_groups;
+    if (Object.keys(params).length !== 1 || !Array.isArray(groups) || !groups.length || groups.length > 48) {
+      throw new EffectRuntimeRequestError("measurement_groups requires one to 48 persisted measurement lists");
+    }
+    return {measurement_groups: groups.map(group => normalizeExploreMeasurements(group))};
+  }
   return {measurements: normalizeExploreMeasurements(params.measurements, params.measurement_context,
     params.execution_observation)};
 }

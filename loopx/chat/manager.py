@@ -21,6 +21,7 @@ from ..reasoning_effort import REASONING_EFFORTS
 # Every name stays importable from this module, which tests and smokes use.
 from ..capabilities.steward_executor.machine_defaults import (  # noqa: F401
     MANAGER_ENDPOINT_INDIVIDUAL,
+    MANAGER_ENDPOINT_AGY_CLI,
     MANAGER_ENDPOINT_KINDS,
     MANAGER_ENDPOINT_MANAGED,
     MANAGER_EXECUTOR_KIND_INDIVIDUAL,
@@ -425,6 +426,30 @@ def manager_capabilities_projection(
     )
 
 
+def manager_capabilities_with_steward_projection(
+    controller: Any, store: Any, *,
+    endpoint_capabilities: list[dict[str, Any]] | None = None,
+    host_container: str | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Compose the manager section and owner-scoped steward adapter rows.
+
+    The effective runtime profile is read from the manager projection first so
+    the top-level adapter list applies the same trusted-owner boundary without
+    enlarging the chat request handler with catalog projection logic.
+    """
+
+    rows = endpoint_capabilities or []
+    manager = manager_capabilities_projection(
+        controller, store, endpoint_capabilities=rows, host_container=host_container,
+    )
+    from .endpoint_catalog import project_steward_endpoint_capabilities
+
+    adapters = project_steward_endpoint_capabilities(
+        rows, manager.get("runtime", {}).get("runtime_profile"),
+    )
+    return manager, adapters
+
+
 def _machine_default_text(
     machine_defaults: Mapping[str, Any] | None, field: str
 ) -> str:
@@ -518,8 +543,15 @@ def _controller_endpoint_availability(
             return {}
     if not isinstance(rows, list):
         return {}
+    from .endpoint_catalog import steward_oar_available
+
+    resolver = getattr(controller, "manager_runtime_profile", None)
+    try:
+        runtime = resolver() if callable(resolver) else None
+    except Exception:  # noqa: BLE001 - availability readback remains advisory.
+        runtime = None
     return {
-        str(row.get("agent_id")): bool(row.get("available"))
+        str(row.get("agent_id")): row.get("available") is True or steward_oar_available(row, runtime)
         for row in rows
         if isinstance(row, Mapping) and str(row.get("agent_id") or "")
     }
@@ -1336,7 +1368,8 @@ def manager_session_model_allocation(
 #     conversations overfull and unable to compact before their next request.
 # 22: resolve role shorthand by subject evidence; a past handoff is not ownership.
 # 23: source-neutral discovery and task-search tools reach existing conversations.
-MANAGER_CONTEXT_VERSION = 23
+# 24: trusted owners can report settled work to the existing Turn continuation.
+MANAGER_CONTEXT_VERSION = 24
 
 # An installed manager workspace keeps the marker it was written with. The
 # writer refreshes that workspace skill while the file still carries any
@@ -1349,6 +1382,7 @@ MANAGED_SKILL_MARKER_V4 = "<!-- loopx-managed-manager-skill:v4 -->"
 MANAGED_SKILL_MARKER_V5 = "<!-- loopx-managed-manager-skill:v5 -->"
 MANAGED_SKILL_MARKER_V6 = "<!-- loopx-managed-manager-skill:v6 -->"
 MANAGED_SKILL_MARKER_V7 = "<!-- loopx-managed-manager-skill:v7 -->"
+MANAGED_SKILL_MARKER_V8 = "<!-- loopx-managed-manager-skill:v8 -->"
 MANAGED_SKILL_MARKERS = (
     MANAGED_SKILL_MARKER_V1,
     MANAGED_SKILL_MARKER_V2,
@@ -1357,8 +1391,9 @@ MANAGED_SKILL_MARKERS = (
     MANAGED_SKILL_MARKER_V5,
     MANAGED_SKILL_MARKER_V6,
     MANAGED_SKILL_MARKER_V7,
+    MANAGED_SKILL_MARKER_V8,
 )
-MANAGED_SKILL_CURRENT_MARKER = MANAGED_SKILL_MARKER_V7
+MANAGED_SKILL_CURRENT_MARKER = MANAGED_SKILL_MARKER_V8
 
 MANAGED_REPORTING_MARKER_V1 = "<!-- loopx-managed-reporting:v1 -->"
 MANAGED_REPORTING_MARKERS = (MANAGED_REPORTING_MARKER_V1,)
@@ -1374,7 +1409,7 @@ MANAGED_FOLLOWTHROUGH_CURRENT_MARKER = MANAGED_FOLLOWTHROUGH_MARKER_V1
 
 _MANAGER_WORKSPACE_COMPANION_INSTRUCTIONS = (
     "\n## Workspace companion specifications\n\n"
-    "- Read `.agents/skills/loopx-manager/SKILL.md` in this workspace when preparing a multi-lane team plan preview "
+    "- Read `.agents/skills/loopx-manager/SKILL.md` for existing monitor edits, a multi-lane team plan preview "
     "(`steward_team_plan_preview`), resolving peer directories or peer routes (`agent-directory` / `resolve-peer-route`), "
     "or prioritizing multiple PRs.\n"
     "- When the user asks for a report (such as “汇报” or a date-, project-, or decision-scoped variant), "
@@ -1388,23 +1423,31 @@ _MANAGER_WORKSPACE_COMPANION_INSTRUCTIONS = (
 )
 
 
-def has_managed_manager_workspace(work_dir: Path) -> bool:
-    """Return True iff `work_dir` carries LoopX-managed manager AGENTS.md and SKILL.md."""
+def native_manager_guidance(
+    work_dir: Path, *, runtime_profile: str, objective: str,
+) -> tuple[str, bool] | None:
+    """Return inline guidance and whether the host loads LoopX's objective from AGENTS.md."""
+    agents = work_dir / "AGENTS.md"
+    skill = work_dir / ".agents/skills/loopx-manager/SKILL.md"
     try:
-        agents_path = work_dir / "AGENTS.md"
-        skill_path = work_dir / ".agents/skills/loopx-manager/SKILL.md"
-        if (
-            agents_path.is_symlink()
-            or skill_path.is_symlink()
-            or not agents_path.is_file()
-            or not skill_path.is_file()
-        ):
-            return False
-        with agents_path.open(encoding="utf-8") as handle:
-            header = handle.readline()
-        return header == "# LoopX managed manager instructions\n"
-    except OSError:
-        return False
+        if (agents.is_symlink() or not agents.is_file() or not skill.is_file()
+                or any(path.is_symlink() for path in (skill, *skill.parents[:4]))):
+            return None
+        with agents.open(encoding="utf-8") as handle:
+            managed = handle.readline() == "# LoopX managed manager instructions\n"
+        canonical = manager_skill_text()
+        if runtime_profile != "trusted_owner":
+            return (canonical, True) if managed else None
+        expected = canonical.encode("utf-8")
+        with skill.open("rb") as handle:
+            if handle.read(len(expected) + 1) != expected:
+                return None
+    except (OSError, UnicodeError):
+        return None
+    # Custom instructions do not supply the product objective or the skill lookup rules.
+    if managed:
+        return "", True
+    return objective + "\n" + _MANAGER_WORKSPACE_COMPANION_INSTRUCTIONS, False
 
 
 def manager_skill_text() -> str:

@@ -9,15 +9,14 @@ import {
   requireInteger,
   requireJsonObject as requiredObject,
   requireNonEmptyString as requiredString,
-  requireStringArray,
 } from "../runtime_decode.ts";
 import {
   monitorSuccessorIntent,
   monitorSuccessorPriorities,
   monitorSuccessorRoute,
+  requireCanonicalSuccessorRoute,
 } from "../scheduler/monitor_successor.ts";
 import { planTodoCreationPriority, readTodoPriority } from "../todos/priority.ts";
-import { normalizeTodoCapabilities } from "../todos/work_requirements.ts";
 import {
   candidateMatches,
   LEASED_MONITOR_TODO_PROVIDER_PLAN_SCHEMA,
@@ -27,7 +26,6 @@ import {
   normalizedTodoId,
   objectArray,
   optionalTrimmed,
-  pythonJson,
   sharedObservationValues,
   type MonitorProviderPlan,
   type MonitorReceipt,
@@ -104,16 +102,6 @@ function requirePairMatch(
   requireProviderMatch(nextTodo[field], expected, `${roleLabel} next_todo ${field}`);
 }
 
-function requireProviderCapabilityMatch(
-  actual: unknown,
-  expected: readonly string[],
-  label: string,
-): void {
-  if (pythonJson(normalizeTodoCapabilities(actual, label)) !== pythonJson(normalizeTodoCapabilities(expected, label))) {
-    throw new EffectRuntimeRequestError(`${label} must match provider plan`);
-  }
-}
-
 function requiredProviderTodoId(value: unknown, label: string): string {
   const todoId = normalizedTodoId(value, label);
   if (!todoId) throw new EffectRuntimeRequestError(`${label} is required`);
@@ -139,17 +127,6 @@ function requireProviderSuccessorPriority(
   requireProviderTodoText(nextTodo.todo, String(expected.text), `${role} next_todo text`);
   requireProviderMatch(readTodoPriority(receipt), expected.priority, `${role} successor priority`);
   requireProviderMatch(readTodoPriority(nextTodo), expected.priority, `${role} next_todo priority`);
-}
-
-function requireCanonicalSuccessorRoute(value: JsonObject, expected: JsonObject, label: string): void {
-  for (const field of ["task_repository", "continuation_policy", "target_key", "claimed_by"] as const) {
-    requireProviderMatch(optionalTrimmed(value[field], `${label} ${field}`), expected[field], `${label} ${field}`);
-  }
-  requireProviderCapabilityMatch(
-    value.required_capabilities ?? [],
-    requireStringArray(expected.required_capabilities, "expected capabilities"),
-    `${label} required_capabilities`,
-  );
 }
 
 function validatedSuccessors(providerReceipt: JsonObject, plan: MonitorProviderPlan, todoId: string) {

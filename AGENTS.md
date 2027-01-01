@@ -64,7 +64,12 @@ Agent 团队的长程效果和长程效率：在可比预算下取得更好的�
    duplicate state machine, or
    indefinite dual-language Strangler-Fig fallback (cut over cleanly and delete
    superseded code in the same slice; stable domain providers and transport
-   adapters may stay Python with a placement rationale).
+   adapters may stay Python with a placement rationale). Across language
+   boundaries, never add parallel Python↔TS `batch` wire protocols, hand-written
+   wire allowlist/field-pruning shims, ad-hoc read-path caches/privilege bypasses,
+   or hand-rolled parsers (e.g. `.git`/lexers) around an existing canonical owner;
+   move loops to one owner side or reuse the single existing transport and delete
+   any superseded crossing in the same slice.
 7. **Pre-work authority & in-flight PR dedup + slice budget:** Before writing
    code, search existing canonical owners (`loop_controller.ts`,
    `host_harness_capabilities.ts`, `turn_envelope.ts`, capability/package owners)
@@ -120,7 +125,7 @@ Read linked owners **only when their trigger applies**:
 | New module, capability, extension, field, flag, fixture, or abstraction | [placement](docs/reference/extensions.md#placement-decision-for-agents), [scope fit](docs/development/README.md#scope-fit-review) | Name capabilities after caller outcomes; record capability/provider/origin and owner gap first; require active caller/contract; characterize before moving; derive tests from independent semantics; keep contracts typed and domain-neutral; disclose default changes. |
 | Automation & recurring watch Todos | [prompt layers](docs/heartbeat-automation-prompt.md#two-prompt-layers) | Keep generic heartbeat prompts free of one-off monitor policy; store watches in canonical `continuous_monitor` Todos (`claimed_by`, `unblocks_todo_id`, evidence); edit saved prompts only for lifecycle contract changes or explicit scheduler requests. |
 | Display / projection sinks | [projection contract](docs/product/core-control-plane/state-machine.md#7-projection-sink-machine) | Project bounded public-safe state with lineage; redact multi-user sinks; require explicit user auth for owner-only boards. A sink displays state; it never becomes authority. |
-| Smokes & benchmarks | [good smokes](docs/development/good-smokes.md), [benchmark boundaries](docs/development/good-smokes.md#benchmark-boundaries), [archives](benchmark/README.md#archive-placement) | Protect shipped contracts with independent semantic oracles and public-safe fixtures; review smokes over ~500 lines; keep raw tasks/trajectories/logs/credentials/private paths and archives out of CI. |
+| Smokes & benchmarks | [good smokes](docs/development/good-smokes.md), [benchmark boundaries](docs/development/good-smokes.md#benchmark-boundaries), [archives](benchmark/README.md#archive-placement) | Reuse a public L0/L1 case with an independent oracle and minimal counterexample. Keep deep combinations in private L2, held-out cases in L3 and one-off probes in PR evidence. Keep raw data and archives out of CI. |
 | VerifyTree invariants or core control-plane/host state machines | [VerifyTree RFC](docs/architecture/rfcs/verify-tree-v0.md) | Keep public L0/L1 checks and `tests/verify_tree/` fixtures free of private paths; any mounted external L2/L3 packs remain machine-private (`loopx machine-config`) and never grant Goal or merge authority. |
 
 ## Pinned Root Contracts
@@ -156,7 +161,8 @@ PR instead of writing placating code ([review disputes](docs/development/README.
 Before approval or merge, read [merge workflow](skills/loopx-pr-merge/SKILL.md)
 and its [self-merge rules](skills/loopx-pr-merge/SKILL.md#self-merge-eligibility-and-benchmark-exceptions).
 Propose and review the exact head, pass required validation, and run
-`uv run --extra test loopx pr-review --check-merge-readiness NUMBER@HEAD_OID`
+`uv run --extra test loopx pr-review --check-merge-readiness NUMBER@HEAD_OID --self-merge-authorization VALUE`
+(`yes` for confirmed delegation, `no` when absent, `unknown` when unverified)
 (`--goal-id GOAL` if Goal-managed) for that unchanged head. Normal merge
 requires `ready=true` and `admin_bypass_required=false`. Author-owned PRs
 publish a `COMMENTED` review carrying the approval conclusion and an English

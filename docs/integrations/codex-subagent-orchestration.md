@@ -154,6 +154,7 @@ catalog:
 | --- | --- | --- |
 | Codex CLI | `fresh`, `forked_snapshot` | `spawn_agent` with `fork_turns="none"` or `fork_turns="all"` |
 | Claude Code | `fresh` | `Task` |
+| Antigravity CLI (`agy-cli`) | `fresh` | `invoke_subagent` |
 
 `forked_snapshot` copies the parent conversation context. It does not create a
 workspace snapshot, transfer a lease, or grant write authority. The Goal's
@@ -161,10 +162,10 @@ admission must also allow `subagent_context_fork`; otherwise `fresh` remains
 the only Codex child context. Repository-writing children still need independent
 worktrees and admitted write scopes.
 
-The schema can express `resume`, but neither built-in adapter currently offers
-a native child-session resume operation. Resuming a registered peer task is a
-separate host workflow. An unknown adapter exposes no child contexts. Context
-choice cannot widen LoopX authority.
+The schema can express `resume`, but none of the built-in adapters currently
+offers a native child-session resume operation. Resuming a registered peer task
+is a separate host workflow. An unknown adapter exposes no child contexts.
+Context choice cannot widen LoopX authority.
 
 ## Receipt And Enforcement Boundary
 

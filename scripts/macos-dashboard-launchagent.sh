@@ -166,10 +166,9 @@ resolve_loopx_python() {
 
 resolve_global_registry() {
   # A Python stdin entry otherwise imports the caller's checkout before the
-  # selected distribution. Resolve defaults outside that checkout.
-  (
-  cd /
-  "$1" - "$chat_plist" "$registry_override" <<'PY'
+  # selected distribution. Open the here-document before changing directory
+  # so Bash can create its temporary input in a restricted checkout.
+  (cd / && "$1" - "$chat_plist" "$registry_override") <<'PY'
 import plistlib
 import shlex
 import sys
@@ -194,7 +193,6 @@ if not path.is_absolute():
     raise SystemExit("LoopX managed registry must be absolute")
 print(path.resolve())
 PY
-  )
 }
 
 resolve_chat_scan_paths() {
@@ -333,9 +331,7 @@ PY
 }
 
 resolve_chat_options() {
-  (
-  cd /
-  "$1" - "$chat_plist" "$registry" <<'PY'
+  (cd / && "$1" - "$chat_plist" "$registry") <<'PY'
 import json
 import math
 import os
@@ -443,7 +439,6 @@ if raw_scan_roots_file:
 options[variable] = raw_scan_roots_file
 print(json.dumps(options))
 PY
-  )
 }
 
 write_plists() {

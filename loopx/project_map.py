@@ -1,26 +1,48 @@
 from __future__ import annotations
 
 import json
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
-from .authority import compact_authority_registry
-from .feedback import validate_local_control_text, validate_public_safe_text
-from .history import load_registry
-from .paths import DEFAULT_PROJECT_GOALS, LEGACY_PROJECT_GOALS, rel_or_abs, resolve_runtime_root
-from .state_refresh import (
-    derive_recommended_action,
-    extract_section_lines,
-    now_local,
-    parse_frontmatter,
-    resolve_goal_state,
-    run_file_stem,
-)
-from .runtime import validate_goal_id_path_segment
-from .control_plane.runtime.shared_runtime_material_projection import (
-    finalize_material_projection,
-    prepare_material_projection_route,
-)
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "compact_authority_registry": (".authority", "compact_authority_registry"),
+    "validate_local_control_text": (".feedback", "validate_local_control_text"),
+    "validate_public_safe_text": (".feedback", "validate_public_safe_text"),
+    "load_registry": (".history", "load_registry"),
+    "DEFAULT_PROJECT_GOALS": (".paths", "DEFAULT_PROJECT_GOALS"),
+    "LEGACY_PROJECT_GOALS": (".paths", "LEGACY_PROJECT_GOALS"),
+    "rel_or_abs": (".paths", "rel_or_abs"),
+    "resolve_runtime_root": (".paths", "resolve_runtime_root"),
+    "derive_recommended_action": (".state_refresh", "derive_recommended_action"),
+    "extract_section_lines": (".state_refresh", "extract_section_lines"),
+    "now_local": (".state_refresh", "now_local"),
+    "parse_frontmatter": (".state_refresh", "parse_frontmatter"),
+    "resolve_goal_state": (".state_refresh", "resolve_goal_state"),
+    "run_file_stem": (".state_refresh", "run_file_stem"),
+    "validate_goal_id_path_segment": (".runtime", "validate_goal_id_path_segment"),
+    "finalize_material_projection": (
+        ".control_plane.runtime.shared_runtime_material_projection",
+        "finalize_material_projection",
+    ),
+    "prepare_material_projection_route": (
+        ".control_plane.runtime.shared_runtime_material_projection",
+        "prepare_material_projection_route",
+    ),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 DEFAULT_PROJECT_MAP_CLASSIFICATION = "read_only_project_map"
@@ -92,17 +114,19 @@ def collect_project_inventory(project: Path | None, *, goal_id: str | None = Non
             "files_checked": len(PROJECT_INVENTORY_PATHS),
             "checks": [],
         }
-    selected_goal_root = DEFAULT_PROJECT_GOALS
+    default_project_goals = _resolve("DEFAULT_PROJECT_GOALS")
+    legacy_project_goals = _resolve("LEGACY_PROJECT_GOALS")
+    selected_goal_root = default_project_goals
     if state_file is not None:
         try:
             relative_state = state_file.relative_to(project)
         except ValueError:
             relative_state = None
-        if relative_state is not None and relative_state.parts[:2] == LEGACY_PROJECT_GOALS.parts:
-            selected_goal_root = LEGACY_PROJECT_GOALS
+        if relative_state is not None and relative_state.parts[:2] == legacy_project_goals.parts:
+            selected_goal_root = legacy_project_goals
     checks = []
     for rel_path in PROJECT_INVENTORY_PATHS:
-        if rel_path == str(DEFAULT_PROJECT_GOALS):
+        if rel_path == str(default_project_goals):
             rel_path = str(selected_goal_root)
         path = project / rel_path
         checks.append(
@@ -127,7 +151,7 @@ def collect_project_inventory(project: Path | None, *, goal_id: str | None = Non
     if state_file:
         checks.append(
             {
-                "path": rel_or_abs(state_file, project),
+                "path": _resolve("rel_or_abs")(state_file, project),
                 "exists": state_file.exists(),
                 "kind": file_kind(state_file),
                 "role": "active_state_file",
@@ -161,6 +185,7 @@ def collect_project_inventory(project: Path | None, *, goal_id: str | None = Non
 
 def collect_state_sections(state_text: str) -> dict[str, Any]:
     sections = {}
+    extract_section_lines = _resolve("extract_section_lines")
     for heading in STATE_SECTIONS:
         lines = extract_section_lines(state_text, heading, limit=8)
         sections[heading] = {
@@ -191,7 +216,9 @@ def build_project_map_record(
     authority_source_count = len(authority_sources)
     if not authority_sources and isinstance(registry_goal.get("authority_source_count"), int):
         authority_source_count = int(registry_goal.get("authority_source_count") or 0)
-    authority_registry = compact_authority_registry(registry_goal, project=project)
+    authority_registry = _resolve("compact_authority_registry")(
+        registry_goal, project=project
+    )
     inventory = collect_project_inventory(project, goal_id=goal_id, state_file=state_file)
     state_sections = collect_state_sections(state_text)
     state_exists = state_file.exists()
@@ -212,7 +239,7 @@ def build_project_map_record(
         "health_check": health_check,
         "state": {
             "path": str(state_file),
-            "frontmatter": parse_frontmatter(state_text),
+            "frontmatter": _resolve("parse_frontmatter")(state_text),
         },
         "registry_goal": {
             "present": True,
@@ -472,17 +499,21 @@ def read_only_project_map_run(
     dry_run: bool,
     sync_global: bool = True,
 ) -> dict[str, Any]:
-    safe_goal_id = validate_goal_id_path_segment(goal_id)
-    validate_public_safe_text("classification", classification)
-    registry = load_registry(registry_path)
-    runtime_root = resolve_runtime_root(registry, runtime_root_override)
-    projection_route, compact_projection_route = prepare_material_projection_route(
+    safe_goal_id = _resolve("validate_goal_id_path_segment")(goal_id)
+    _resolve("validate_public_safe_text")("classification", classification)
+    registry = _resolve("load_registry")(registry_path)
+    runtime_root = _resolve("resolve_runtime_root")(registry, runtime_root_override)
+    projection_route, compact_projection_route = _resolve(
+        "prepare_material_projection_route"
+    )(
         registry_path=registry_path,
         goal_id=safe_goal_id,
         source_runtime_root=runtime_root,
         sync_global=sync_global,
     )
-    registry_goal, resolved_project, resolved_state_file = resolve_goal_state(
+    registry_goal, resolved_project, resolved_state_file = _resolve(
+        "resolve_goal_state"
+    )(
         registry=registry,
         goal_id=safe_goal_id,
         project_override=project,
@@ -518,9 +549,9 @@ def read_only_project_map_run(
             "do not append real run history or grant write-control."
         )
     else:
-        action = derive_recommended_action(state_text)
-    validate_local_control_text("recommended_action", action)
-    generated_at = now_local()
+        action = _resolve("derive_recommended_action")(state_text)
+    _resolve("validate_local_control_text")("recommended_action", action)
+    generated_at = _resolve("now_local")()
     record = build_project_map_record(
         goal_id=safe_goal_id,
         project=resolved_project,
@@ -536,7 +567,7 @@ def read_only_project_map_run(
     project_map = compact_project_map(record)
 
     runs_dir = runtime_root / "goals" / safe_goal_id / "runs"
-    stem = run_file_stem(generated_at)
+    stem = _resolve("run_file_stem")(generated_at)
     json_path = runs_dir / f"{stem}.json"
     markdown_path = runs_dir / f"{stem}.md"
     index_path = runs_dir / "index.jsonl"
@@ -579,7 +610,7 @@ def read_only_project_map_run(
         write_reserved_run_artifacts(runs_dir=runs_dir, generated_at=generated_at,
             record=record, index_record=index_record, payload=payload,
             render_markdown=render_read_only_project_map_markdown)
-    projection_result = finalize_material_projection(
+    projection_result = _resolve("finalize_material_projection")(
         registry_path=registry_path,
         source_runtime_root=runtime_root,
         goal_id=safe_goal_id,

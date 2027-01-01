@@ -14,6 +14,7 @@ import {
   claimFileMutationLock,
   mutationLockOwner,
   releaseFileMutationLock,
+  releaseFileMutationLockClaim,
 } from "../../loopx/control_plane/effect_runtime_io.ts";
 
 async function workspace(t: TestContext): Promise<string> {
@@ -45,8 +46,8 @@ for (const scenario of [
       const path = target + ".ts-effect.lock";
       let attempts = 0;
       const controlsDeadline = scenario.contended && scenario.persistent;
-      let now = Date.now();
-      if (controlsDeadline) mock.method(Date, "now", () => now);
+      let now = 0;
+      if (controlsDeadline) mock.method(performance, "now", () => now);
       if (scenario.contended) {
         await fs.writeFile(path, JSON.stringify({pid: process.pid, token: "live-holder"}));
       }
@@ -71,7 +72,7 @@ for (const scenario of [
       const io = await import(module);
       Object.defineProperty(process, "platform", {value: scenario.platform});
       let code = null;
-      const started = Date.now(); // Match the acquisition deadline's clock.
+      const started = performance.now(); // Match the acquisition deadline's clock.
       try {
         const lock = await io.acquireFileMutationLock(target, process.pid, scenario.timeout);
         assert.equal((await io.mutationLockOwner(target)).token, lock.token);
@@ -79,7 +80,7 @@ for (const scenario of [
         await assert.rejects(fs.stat(path), {code: "ENOENT"});
       } catch (error) { code = error.code ?? String(error); }
       if (scenario.writeFault) await assert.rejects(fs.stat(path), {code: "ENOENT"});
-      console.log(JSON.stringify({code, attempts, elapsed: Date.now() - started}));
+      console.log(JSON.stringify({code, attempts, elapsed: performance.now() - started}));
     `;
     const result = spawnSync(process.execPath, [
       "--no-warnings", "--experimental-test-module-mocks", "--experimental-strip-types",
@@ -245,6 +246,22 @@ test("token-safe release cannot remove a replacement lock", async (t) => {
     token: replacement.token,
   });
   assert.equal(await releaseFileMutationLock(target, replacement.token), true);
+});
+
+test("claim cleanup leaves a replacement inode intact even when the owner bytes match", async t => {
+  const target = join(await workspace(t), "state");
+  const lock = await acquireFileMutationLock(target);
+  const claim = await claimFileMutationLock(target, lock.token);
+  assert.ok(claim);
+  const bytes = await readFile(claim.claimPath);
+  linkSync(claim.claimPath, target + ".held");
+  await rm(claim.claimPath);
+  await writeFile(claim.claimPath, bytes);
+  await releaseFileMutationLockClaim(claim);
+  assert.deepEqual(await readFile(claim.claimPath), bytes);
+  assert.equal(await claimFileMutationLock(target, lock.token), null);
+  await rm(claim.claimPath);
+  assert.equal(await releaseFileMutationLock(target, lock.token), true);
 });
 
 test("release cleans its claim when the lock owner is replaced", async (t) => {

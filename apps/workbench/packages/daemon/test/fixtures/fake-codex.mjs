@@ -696,7 +696,9 @@ rl.on('line', (line) => {
       }
       if (images.length) say(`images:${images.map((i) => i.path).join(',')}`);
       if (skills.length) say(`skills:${skills.map((s) => `${s.name}@${s.path}`).join(',')};`);
-      setTimeout(() => runTurn(text, turnId, () => {
+      // Like the other RPC fixtures, trigger behaviors only from the new prompt.
+      const prompt = text.startsWith('[LoopX interrupted-turn context]\n') ? text.split('\nCurrent user message:\n').at(-1) : text;
+      setTimeout(() => runTurn(prompt, turnId, () => {
         activeTurn = null; finishTurn(turnId, 'completed');
         if (voiceAfterPrompt) {
           voiceAfterPrompt = false;

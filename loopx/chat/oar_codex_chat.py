@@ -60,6 +60,7 @@ from ..hosts.oar_client import (
     run_guarded_oar_turn,
 )
 from .oar_turn import oar_session_is_live
+from .context_usage import context_usage_from_oar_result
 
 OAR_CODEX_CHAT_ENV = "LOOPX_OAR_CODEX_CHAT"
 _OAR_PERMISSION_MODES = {"read-only": "read_only", "workspace-write": "workspace_write"}
@@ -274,7 +275,7 @@ def start_oar_codex_chat_session(
     model: str | None,
     reasoning_effort: str | None,
     thread_name: str | None = None,
-    response_timeout_sec: float,
+    response_timeout_sec: float | None,
     idle_timeout_sec: float | None,
     hard_timeout_sec: float | None,
     launch_guard: Callable[[], AbstractContextManager[None]] | None,
@@ -311,7 +312,7 @@ def start_oar_codex_chat_session(
     try:
         with launch_guard() if launch_guard is not None else nullcontext():
             try:
-                opened = client.open_session(open_params, timeout=max(30.0, response_timeout_sec),
+                opened = client.open_session(open_params, timeout=response_timeout_sec,
                                              client_environment=runtime_env)
             except (OSError, OarHostError) as exc:
                 if isinstance(exc, OSError) or exc.failure_kind == "transport_lost":
@@ -627,6 +628,13 @@ def send_oar_codex_chat_turn(
         )
     emit_activity(activity_steps.finish_turn(completed=True))
 
+    # The completed OAR run carries live context fullness plus session-cumulative
+    # token totals. Project truthfully (scope="session", cache write preserved) so
+    # the ring persists and renders the same reading as the other OAR paths.
+    context_usage = context_usage_from_oar_result(prompt_result)
+    if context_usage is not None and on_event is not None:
+        on_event("context_usage.updated", {"context_usage": context_usage})
+
     native_id = str(prompt_result.get("native_session_id") or "")
     if native_id:
         session.thread_id = native_id
@@ -728,7 +736,7 @@ def interrupt_oar_codex_chat(session: Any, turn_id: str | None) -> None:
         return
     # Chat publishes the turn ID before prompt dispatch. The control socket
     # can arrive first; retry only while the selected prompt is still in flight.
-    deadline = time.monotonic() + max(0.5, float(session.response_timeout_sec))
+    deadline = time.monotonic() + max(0.5, float(session.response_timeout_sec or 30.0))
     while session.current_turn_id == target:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -774,7 +782,7 @@ def compact_oar_codex_chat(session: Any, *, check: Callable[[], None] | None = N
         raise session._runtime_error("OAR Codex Chat history compaction requires an open session.")
     try:
         result = session._oar_client.compact(
-            session_key, timeout_ms=int(max(5.0, session.response_timeout_sec) * 1000),
+            session_key, timeout_ms=None if session.response_timeout_sec is None else max(1, int(session.response_timeout_sec * 1000)),
         )
     except (OarHostError, OSError) as exc:
         raise session._runtime_error(f"OAR Codex Chat history compaction failed: {exc}") from exc
@@ -822,7 +830,7 @@ class OarCodexChatBackend:
         model: str | None,
         reasoning_effort: str | None,
         thread_name: str | None = None,
-        response_timeout_sec: float,
+        response_timeout_sec: float | None,
         idle_timeout_sec: float | None,
         hard_timeout_sec: float | None,
         launch_guard: Callable[[], AbstractContextManager[None]] | None,

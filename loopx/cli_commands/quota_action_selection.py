@@ -3,36 +3,95 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping
 from dataclasses import dataclass
+from importlib import import_module
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-from ..control_plane.quota.effective_action import EffectiveAction
-from ..control_plane.quota.states import AutomaticTurnPauseCause
-from ..control_plane.quota.error_codes import (
-    HeartbeatReceiptIdentityConflictError,
-    QuotaActionSelectionConflictError,
-    QuotaActionSelectionConflictKind,
-    QuotaCommandValidationError,
-)
-from ..control_plane.quota.heartbeat_receipt import (
-    find_heartbeat_receipt,
-    heartbeat_receipt_pending_action_todo_id,
-    heartbeat_receipt_semantic_replan_obligation_id,
-    heartbeat_receipt_settlement_replan_obligation_id,
-    heartbeat_receipt_settlement_todo_id,
-    retain_pending_heartbeat_action_selection,
-)
-from ..control_plane.scheduler.execution_context import (
-    GUIDED_START_TURN_RUNTIME_PROFILES,
-    render_scheduler_execution_args,
-    resolve_scheduler_execution_context,
-)
-from ..control_plane.todos.contract import normalize_todo_id
-from ..control_plane.work_items.action_selection_contract import (
-    bind_action_selection_recovery_command,
-    build_action_selection_recovery_fields,
-    decision_selection_admission,
-)
-from .quota_context import QuotaCommandContext
+if TYPE_CHECKING:
+    from .quota_context import QuotaCommandContext
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "EffectiveAction": ("loopx.control_plane.quota.effective_action", "EffectiveAction"),
+    "AutomaticTurnPauseCause": ("loopx.control_plane.quota.states", "AutomaticTurnPauseCause"),
+    "HeartbeatReceiptIdentityConflictError": (
+        "loopx.control_plane.quota.error_codes",
+        "HeartbeatReceiptIdentityConflictError",
+    ),
+    "QuotaActionSelectionConflictError": (
+        "loopx.control_plane.quota.error_codes",
+        "QuotaActionSelectionConflictError",
+    ),
+    "QuotaActionSelectionConflictKind": (
+        "loopx.control_plane.quota.error_codes",
+        "QuotaActionSelectionConflictKind",
+    ),
+    "QuotaCommandValidationError": ("loopx.control_plane.quota.error_codes", "QuotaCommandValidationError"),
+    "find_heartbeat_receipt": ("loopx.control_plane.quota.heartbeat_receipt", "find_heartbeat_receipt"),
+    "heartbeat_receipt_pending_action_todo_id": (
+        "loopx.control_plane.quota.heartbeat_receipt",
+        "heartbeat_receipt_pending_action_todo_id",
+    ),
+    "heartbeat_receipt_semantic_replan_obligation_id": (
+        "loopx.control_plane.quota.heartbeat_receipt",
+        "heartbeat_receipt_semantic_replan_obligation_id",
+    ),
+    "heartbeat_receipt_settlement_replan_obligation_id": (
+        "loopx.control_plane.quota.heartbeat_receipt",
+        "heartbeat_receipt_settlement_replan_obligation_id",
+    ),
+    "heartbeat_receipt_settlement_todo_id": (
+        "loopx.control_plane.quota.heartbeat_receipt",
+        "heartbeat_receipt_settlement_todo_id",
+    ),
+    "retain_pending_heartbeat_action_selection": (
+        "loopx.control_plane.quota.heartbeat_receipt",
+        "retain_pending_heartbeat_action_selection",
+    ),
+    "GUIDED_START_TURN_RUNTIME_PROFILES": (
+        "loopx.control_plane.scheduler.execution_context",
+        "GUIDED_START_TURN_RUNTIME_PROFILES",
+    ),
+    "render_scheduler_execution_args": (
+        "loopx.control_plane.scheduler.execution_context",
+        "render_scheduler_execution_args",
+    ),
+    "resolve_scheduler_execution_context": (
+        "loopx.control_plane.scheduler.execution_context",
+        "resolve_scheduler_execution_context",
+    ),
+    "normalize_todo_id": ("loopx.control_plane.todos.contract", "normalize_todo_id"),
+    "bind_action_selection_recovery_command": (
+        "loopx.control_plane.work_items.action_selection_contract",
+        "bind_action_selection_recovery_command",
+    ),
+    "build_action_selection_recovery_fields": (
+        "loopx.control_plane.work_items.action_selection_contract",
+        "build_action_selection_recovery_fields",
+    ),
+    "decision_selection_admission": (
+        "loopx.control_plane.work_items.action_selection_contract",
+        "decision_selection_admission",
+    ),
+    "QuotaCommandContext": ("loopx.cli_commands.quota_context", "QuotaCommandContext"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    target = _LAZY_IMPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    return getattr(import_module(module_name), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,10 +139,10 @@ def _requested_quota_action_todo_id(
         or bool(getattr(args, "trae_app", False))
         or bool(getattr(args, "antigravity_app", False))
         or args.runtime_profile
-        in {profile.value for profile in GUIDED_START_TURN_RUNTIME_PROFILES}
+        in {profile.value for profile in _resolve("GUIDED_START_TURN_RUNTIME_PROFILES")}
     ):
         return None
-    return normalize_todo_id(args.todo_id)
+    return _resolve("normalize_todo_id")(args.todo_id)
 
 
 def load_requested_quota_action_selection(
@@ -126,7 +185,7 @@ def read_quota_action_selection(
             receipt_pending_action_todo_id=None,
             receipt_identity_upgraded=False,
         )
-    existing = find_heartbeat_receipt(
+    existing = _resolve("find_heartbeat_receipt")(
         runtime_root,
         goal_id=goal_id,
         agent_id=agent_id,
@@ -136,7 +195,7 @@ def read_quota_action_selection(
     if retained_todo_id is not None and existing:
         # A first-call inline retry has not published a receipt. A concurrent
         # caller acquiring this Turn must not be overwritten by its local choice.
-        raise HeartbeatReceiptIdentityConflictError(
+        raise _resolve("HeartbeatReceiptIdentityConflictError")(
             "heartbeat receipt appeared during first-call selection reentry; "
             "read the existing Turn receipt before retrying the original choice"
         )
@@ -155,18 +214,18 @@ def read_quota_action_selection(
     )
     # Recovery discovery can name a replan without admitting its settlement.
     # Only a bound Todo carries that generation beside its settlement identity.
-    receipt_todo_id = heartbeat_receipt_settlement_todo_id(existing)
+    receipt_todo_id = _resolve("heartbeat_receipt_settlement_todo_id")(existing)
     return RequestedQuotaActionSelection(
         requested_todo_id=requested_todo_id,
         receipt=existing,
         receipt_bound_todo_id=receipt_todo_id,
         receipt_bound_replan_obligation_id=(
-            (heartbeat_receipt_semantic_replan_obligation_id(existing)
+            (_resolve("heartbeat_receipt_semantic_replan_obligation_id")(existing)
              if receipt_todo_id else None)
-            or heartbeat_receipt_settlement_replan_obligation_id(existing)
+            or _resolve("heartbeat_receipt_settlement_replan_obligation_id")(existing)
         ),
         receipt_pending_action_todo_id=(
-            heartbeat_receipt_pending_action_todo_id(existing)
+            _resolve("heartbeat_receipt_pending_action_todo_id")(existing)
         ),
         receipt_identity_upgraded=(
             str(details.get("settlement_receipt_revision") or "") == "identity_upgrade"
@@ -183,7 +242,7 @@ def require_matching_receipt_todo(
     ),
 ) -> None:
     if requested_todo_id and requested_todo_id != receipt_bound_todo_id:
-        raise HeartbeatReceiptIdentityConflictError(conflict_message)
+        raise _resolve("HeartbeatReceiptIdentityConflictError")(conflict_message)
 
 
 def _requested_quota_action_selection_preflight(
@@ -200,20 +259,24 @@ def _requested_quota_action_selection_preflight(
     if receipt_bound_todo_id:
         require_matching_receipt_todo(requested_todo_id, receipt_bound_todo_id)
         return None
-    if payload.get("effective_action") == EffectiveAction.UNSETTLED_HOST_TURN_RECOVERY.value:
+    effective_action = _resolve("EffectiveAction")
+    pause_cause = _resolve("AutomaticTurnPauseCause")
+    conflict_err = _resolve("QuotaActionSelectionConflictError")
+    conflict_kind = _resolve("QuotaActionSelectionConflictKind")
+    if payload.get("effective_action") == effective_action.UNSETTLED_HOST_TURN_RECOVERY.value:
         # Recovery preempts the choice. Keep the exact recovery actions in the
         # response; the rollout owner leaves this Turn unbound until reentry.
         return None
     if (
-        payload.get("effective_action") == EffectiveAction.QUOTA_SKIP.value
-        and payload.get("pause_cause") == AutomaticTurnPauseCause.HOST_TURN_INTERRUPTED.value
+        payload.get("effective_action") == effective_action.QUOTA_SKIP.value
+        and payload.get("pause_cause") == pause_cause.HOST_TURN_INTERRUPTED.value
         and payload.get("should_run") is False
     ):
         # A Codex App Stop interrupt preempts any carried-over --todo-id choice
         # on the subsequent scheduled wake so the pause directive is delivered
         # cleanly without fabricating a selection conflict or binding this Turn.
         return None
-    selected_todo_id, admitted, agent_must_attempt, agent_delivery_allowed = decision_selection_admission(
+    selected_todo_id, admitted, agent_must_attempt, agent_delivery_allowed = _resolve("decision_selection_admission")(
         payload, requested_todo_id=requested_todo_id,
     )
     if receipt_bound_replan_obligation_id:
@@ -224,8 +287,8 @@ def _requested_quota_action_selection_preflight(
             return None
         if requested_todo_id == receipt_pending_action_todo_id:
             return None
-        raise QuotaActionSelectionConflictError(
-            QuotaActionSelectionConflictKind.CONFLICT,
+        raise conflict_err(
+            conflict_kind.CONFLICT,
             requested_todo_id=requested_todo_id,
             selected_todo_id=receipt_pending_action_todo_id,
             qualification_state=(
@@ -241,8 +304,8 @@ def _requested_quota_action_selection_preflight(
         qualification_value if isinstance(qualification_value, Mapping) else {}
     )
     if not isinstance(qualification_value, Mapping):
-        raise QuotaActionSelectionConflictError(
-            QuotaActionSelectionConflictKind.UNQUALIFIED,
+        raise conflict_err(
+            conflict_kind.UNQUALIFIED,
             requested_todo_id=requested_todo_id,
             selected_todo_id=selected_todo_id,
         )
@@ -276,8 +339,8 @@ def _requested_quota_action_selection_preflight(
                     blocked_preparation = {
                         "state": "blocked_by_conflict", "reason_code": reason_code, "reason": reason,
                     }
-            raise QuotaActionSelectionConflictError(
-                QuotaActionSelectionConflictKind.NOT_ADMITTED,
+            raise conflict_err(
+                conflict_kind.NOT_ADMITTED,
                 requested_todo_id=requested_todo_id,
                 selected_todo_id=selected_todo_id,
                 qualification_state=qualification_state,
@@ -287,13 +350,13 @@ def _requested_quota_action_selection_preflight(
                 admission_delivery_allowed=agent_delivery_allowed,
                 execution_preparation=blocked_preparation,
             )
-        raise QuotaActionSelectionConflictError(
-            QuotaActionSelectionConflictKind.CONFLICT,
+        raise conflict_err(
+            conflict_kind.CONFLICT,
             requested_todo_id=requested_todo_id,
             selected_todo_id=selected_todo_id,
             qualification_state=qualification_state,
         )
-    return build_action_selection_recovery_fields(payload)
+    return _resolve("build_action_selection_recovery_fields")(payload)
 
 
 def reconcile_requested_quota_action_selection(
@@ -326,13 +389,13 @@ def reconcile_requested_quota_action_selection(
     # A recovery command must be able to reproduce the caller's scheduler flags.
     scheduler = context.scheduler_context
     if scheduler is not None:
-        scheduler = resolve_scheduler_execution_context(scheduler)
+        scheduler = _resolve("resolve_scheduler_execution_context")(scheduler)
         if not scheduler.ok:
-            raise QuotaCommandValidationError(
+            raise _resolve("QuotaCommandValidationError")(
                 "invalid scheduler_execution_context: " + "; ".join(scheduler.errors)
             )
     payload.update(recovery)
-    bind_action_selection_recovery_command(
+    _resolve("bind_action_selection_recovery_command")(
         payload,
         registry_path=str(registry_path),
         runtime_root=str(context.runtime_root),
@@ -340,7 +403,7 @@ def reconcile_requested_quota_action_selection(
         agent_id=args.agent_id,
         turn_instance_id=context.heartbeat_turn_id,
         available_capabilities=args.available_capabilities,
-        scheduler_args=render_scheduler_execution_args(scheduler_execution_context=scheduler),
+        scheduler_args=_resolve("render_scheduler_execution_args")(scheduler_execution_context=scheduler),
         goal_ref=goal_ref,
         caller_guidance=getattr(args, "caller_guidance", None),
     )
@@ -385,7 +448,7 @@ def inline_action_selection_reentry_args(
     if preflight.receipt is None:
         if selection.receipt is not None:
             return None
-    elif heartbeat_receipt_pending_action_todo_id(preflight.receipt) != selection.requested_todo_id:
+    elif _resolve("heartbeat_receipt_pending_action_todo_id")(preflight.receipt) != selection.requested_todo_id:
         return None
     # Re-enter the real guard; changed quota, gates, leases and capabilities
     # must be read again. No explicit selection on this hop means no recursion.
@@ -407,7 +470,7 @@ def commit_requested_action_selection(
     if (
         requested_todo_id
         and isinstance(selected_todo, dict)
-        and normalize_todo_id(selected_todo.get("todo_id")) == requested_todo_id
+        and _resolve("normalize_todo_id")(selected_todo.get("todo_id")) == requested_todo_id
     ):
         selected_todo["selection_binding"] = "heartbeat_receipt"
 
@@ -432,7 +495,7 @@ def _retain_deferred_action_selection(
         or qualification.get("state") != "deferred"
     ):
         return selection.receipt, "replayed", False
-    retained, appended = retain_pending_heartbeat_action_selection(
+    retained, appended = _resolve("retain_pending_heartbeat_action_selection")(
         runtime_root,
         goal_id=args.goal_id,
         agent_id=args.agent_id,

@@ -133,6 +133,22 @@ existing conformance family can express the causal sequence.
 路径比较 pinned base/head，用历史失败或语义 mutation 证明敏感性；只保留持久反例；已有 conformance 测试族能表达因果序列时，
 不另建通用 harness。
 
+### Test Retention & Batch Performance Discipline / 测试保留依据与批量性能优化纪律
+
+Evaluate every new test on three dimensions: **sufficiency**, **independent
+regression value**, and **ongoing holding cost**. Choose the [VerifyTree distribution tier](good-smokes.md#start-with-the-contract--从合同开始)
+before committing test files.
+
+| Category / 类别 | Where it belongs / 归属位置 | Retention bar / 保留与停止依据 |
+| --- | --- | --- |
+| Temporary PR verification / PR 生命周期临时验证 | PR description & review evidence (not committed) / PR 说明与评审证据（不入库） | One-off before/after timings, cold-import module counts, equivalence probes, or migration checks. A PR with sufficient verification evidence does **not** need a new permanent unit test. / 一次性前后耗时、模块计数、等价性探针或迁移检查；有充分验证证据的 PR 无需为了“补测”新增永久单测。 |
+| Public L0/L1 regression & boundary tests / 公开回归与边界测试 | Existing suite or shared boundary harness in `tests/` / `examples/` | Must catch an independently detectable failure that existing suites miss. Always preserve independent positive/negative coverage for permissions, privacy, money/quota spend, persistence, concurrency, idempotency, irreversible operations, data corruption, and necessary cold-start process isolation; avoid copy-pasted subprocess harnesses, shallow `callable()` checks, or arbitrary internal module-count pins. / 必须能独立检出现有测试漏掉的真实故障；完整保留权限、隐私、资金/额度、持久化、并发、幂等、不可逆操作、数据损坏及必要冷启动进程隔离的正反例，避免复制子进程样板、浅层 `callable()` 检查和脆弱内部模块计数阈值。 |
+| Private VerifyTree / 私有验证树 | Mounted L2 or held-out L3 pack / 挂载的 L2 或留出的 L3 验证包 | Keep deep combinations and held-out inputs outside the public suite. Prove replacement coverage before removing checks. / 深度组合和留出输入保留在私仓。删减前先证明替代覆盖。 |
+| Dedicated performance & batch optimization series / 专项性能测试与批量性能优化 | Shared benchmark/boundary owner with real-entrypoint baseline / 真实入口基线与共享测试设施 | After the first batch of a multi-PR series (such as lazy-import sweeps), define the real user/CLI entrypoint baseline, measurable latency/resource gain, shared harness owner, and marginal-value stop condition. Internal module counts alone do not prove entrypoint benefit. / 多 PR 系列优化在首批完成后须明确真实用户/CLI 入口基线、实测耗时或资源收益、共享测试设施 owner 及边际收益停止条件；仅降低内部模块计数不足以证明入口收益。 |
+
+评估新增测试时应同时衡量**充分性、独立回归价值和长期持有成本**，避免以“每个 PR
+新建一份模板化测试文件”的方式累积维护与执行负担。
+
 ## Pull-Request Baseline / PR 基线
 
 ### Synthetic Runs Must Not Report Adoption / 合成运行不计入使用遥测
@@ -241,8 +257,13 @@ number keeps the same concurrency lane when the merged close event changes
 `github.ref` to the base branch. Closed events skip classification and the final
 gate; open PRs retain the same required jobs and cancellation failures.
 
-A trusted `pull_request_target` cleanup in **CI Maintenance** handles closed and
-synchronize events. Closed events cancel remaining runs of Python Tests, using
+Same-repository `pull_request` cleanup in **CI Maintenance** handles closed and
+synchronize events without `pull_request_target`, while read-only diff-base
+inspection runs for both same-repository and external fork PRs (external fork PR
+qualification lanes still retire via `Python Tests` per-PR concurrency plus a
+read-only PR state/head freshness guard at the start of `changes` that skips
+closed or superseded delayed runs before checkout and qualification because
+fork `pull_request` tokens are read-only). Closed events cancel remaining runs of Python Tests, using
 job-local `actions: write` without checking out PR code.
 It verifies the current closed PR, source repository/branch and close time;
 it preserves reopened PRs, another open PR on that branch, newer runs at a
@@ -257,8 +278,8 @@ it releases obsolete capacity rather than reserving release capacity or
 providing a GitHub shared-pool priority guarantee.
 
 PR 关闭或合并后，以 PR 编号维持原并发 lane，关闭事件跳过分类与最终门；开放
-PR 的必需检查及取消失败规则不变。来自目标分支的可信 `pull_request_target`
-CI Maintenance 清理任务处理 closed 与 synchronize 事件（更新规则见下方共享分片说明），
+PR 的必需检查及取消失败规则不变。基于 `pull_request` 的
+CI Maintenance 为本仓与外部 Fork PR 执行只读基线检查，并在本仓 PR 的 closed 与 synchronize 事件上执行旧运行清理（外部 Fork PR 因只读令牌限制交由 `Python Tests` 并发组与 `changes` 首步只读 PR 状态/head 新鲜度校验共同跳过已关闭或过时的迟到运行；更新规则见下方共享分片说明），
 仅自身持有 `actions: write`，不检出 PR 代码。它核验当前关闭
 状态、源仓库/分支与关闭时间，保留重开的 PR、同源分支上的其他开放 PR、不同 head 的更新
 运行及其他仓库；确切关闭 head 的延迟运行即使在关闭后创建也可清理，缺少 PR 关联时
@@ -728,7 +749,7 @@ the change only needs a few Python tests.
 | Validation scope / 验证范围 | Setup / 安装范围 |
 | --- | --- |
 | Selected Python unit tests using pytest, JSON Schema or YAML / 指定的基础 Python 单元测试 | `uv sync --extra test-core` |
-| Full Python suite, lint, integration tests or premerge / 完整 Python 测试、静态检查、集成测试或提交前验证 | `uv sync --extra test`; selected `semantic-vocabulary-drift-smoke.py` also needs root `npm ci --ignore-scripts` / 若选择全库语义检查，还需在根目录安装其 Node 依赖 |
+| Full Python suite, lint, integration tests or premerge / 完整 Python 测试、静态检查、集成测试或提交前验证 | `uv sync --extra test`. For the full suite, OAR Turn tests or `semantic-vocabulary-drift-smoke.py`, also run `npm ci --ignore-scripts` at the repository root / 跑完整测试、OAR Turn 用例或全库语义检查时，还需在仓库根目录安装 Node 依赖 |
 | Full control-plane TypeScript tests or coverage / 完整控制面 TypeScript 测试或覆盖率 | Root `npm ci` plus `uv sync --extra test` for Python subprocesses / 根目录 Node 依赖及测试子进程所需的 Python 环境 |
 | Control-plane typecheck / 控制面类型检查 | `npm ci` at the repository root / 仓库根目录 |
 | Dashboard build or browser tests / Dashboard 构建或浏览器测试 | `npm ci --prefix deprecated/dashboard`; browser tests also require their documented browser and backend setup / 浏览器测试另需其文档指定的浏览器与后端环境 |
@@ -873,8 +894,11 @@ the fixture; retain the real negative command, recovery and settlement checks.
 
 ```bash
 uv sync --extra test
-uv run --extra test python -m ruff check tests loopx/canary loopx/control_plane loopx/domain_packs loopx/presentation
+uv run --extra test python -m ruff check --ignore-noqa --config scripts/ci/external-request-lint.toml loopx packages scripts apps
+uv run --extra test python -m ruff check --ignore-noqa --config scripts/ci/external-transport-lint.toml loopx packages/*/src
+uv run --extra test python -m ruff check tests loopx scripts packages
 uv run --extra test python -m mypy
+uv run --extra test python -m mypy --no-incremental --follow-imports=silent loopx/cli_commands/todo_event.py loopx/control_plane/todos/markdown.py
 uv run --extra test python examples/control_plane/cli-output-budget-regression-smoke.py
 uv run --extra test python -m pytest -q
 uv run --extra test loopx canary premerge --from-git-diff
@@ -1241,8 +1265,13 @@ binary formats and unreadable text remain scan failures; SVG remains text.
 The complete public sweep remains explicit and bounded:
 
 ```bash
-loopx canary smoke-suite --suite full-public --jobs 4 --timeout-seconds 120
+loopx canary smoke-suite --suite full-public --jobs 4
 ```
+
+The local installer and Codex packaged installer checks have 600 seconds each
+to build and install from scratch. Other checks keep the 120-second default.
+An explicit `--timeout-seconds` applies to every check, including installs.
+Read each selected check's `timeout_seconds` for its effective limit.
 
 The smoke runner gives every check a disposable HOME, host configuration and
 temporary directory, removes inherited registry/runtime routes, disables usage
@@ -1422,6 +1451,15 @@ local-private; the workflow adds no profiler service or receipt gate.
   history layout. Keep backend-specific algorithms in their providers; do not
   duplicate authority in Python or invent a common cache to conceal those costs.
   Run the applicable real-backend validation above for every affected backend.
+- **Keep one cross-language transport and one parser/authority boundary.** When
+  optimizing Python↔TS or read-path hot spots, pick one of three paths:
+  (1) move the loop or aggregation cleanly to one canonical owner side;
+  (2) reuse the existing single `effect_runtime` or snapshot-bound transport
+  without adding parallel `*_batch` wire protocols or hand-written wire
+  allowlist/field-pruning shims; or (3) upgrade the existing crossing and delete
+  the superseded path in the same slice. Never add ad-hoc `stat`/full-file-hash
+  caches with read-path privilege bypasses or hand-rolled `.git`/language
+  parsers to avoid a canonical call.
 - **Treat migration as a hypothesis, not a cause.** Compare the same operation,
   revision, data/history size, runtime configuration and concurrency where
   possible. Separate cold/warm reads, alternating stores, writes and recovery
@@ -1449,6 +1487,11 @@ TS RFC 管语义 owner 与跨语言成本，shared-authority RFC 管后端容量
 - **共用合同，分别验证实现。** 选择、有界读取和观测复用归现有调用方或 typed owner；
   保留完整性、当前权限、回执重放及 lease/CAS。缓存失效、索引和历史布局可以因后端
   而异，不能在 Python 复制权威，也不强造统一缓存。受影响后端遵循上文真实路径验证。
+- **坚持单一跨语言通道与权威边界。** 优化 Python↔TS 或热点读路径时仅允许三选一：
+  （1）把循环/聚合收敛到单一权威侧消除跨界；（2）复用既有单一 `effect_runtime`
+  或 snapshot 分页通道，禁止另起 `*_batch` 双协议或手写 wire 白名单裁剪；
+  （3）若需升级既有协议本身，必须在同一 PR 切净并删除旧通道。禁止以性能名义添加
+  未归档大日志 `stat`/全文件哈希旁路缓存、读路径绕过特权开关，或手写 `.git`/词法解析器替代既有权威组件。
 - **迁移是待验证的原因。** 尽量控制操作、版本、数据与历史规模、配置、并发；按影响
   区分冷／热读、多存储交替、写入与恢复。没有受控前后对照就披露不确定性；晋升成功
   不证明长程延迟、容量和恢复等价。

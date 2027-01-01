@@ -6,9 +6,22 @@ import {pythonFieldText} from "./read_codec.ts";
 
 type Preference = {rank: number; matched_field: string | null};
 const neutral: Preference = Object.freeze({rank: 1, matched_field: null});
+const ACTION_KIND_RE = /^[a-z][a-z0-9_-]{0,63}$/;
+const ACTION_PATTERN_RE = /^[a-z0-9][a-z0-9_*-]{0,79}$/;
+const ACTION_PATTERN_REGEX_CACHE = new Map<string, RegExp>();
 
 export function isProfileAction(action: string): boolean {
-  return /^[a-z][a-z0-9_-]{0,63}$/.test(action);
+  return ACTION_KIND_RE.test(action);
+}
+
+function matchActionPattern(pattern: string, action: string): boolean {
+  if (!pattern.includes("*")) return pattern === action;
+  let regex = ACTION_PATTERN_REGEX_CACHE.get(pattern);
+  if (regex === undefined) {
+    regex = new RegExp("^" + pattern.split("*").join(".*") + "$", "u");
+    if (ACTION_PATTERN_REGEX_CACHE.size < 256) ACTION_PATTERN_REGEX_CACHE.set(pattern, regex);
+  }
+  return regex.test(action);
 }
 
 /** One advisory ranking owner, used by native materialization and the legacy codec. */
@@ -28,10 +41,10 @@ export function nativeProfilePreference(item: JsonObject, profile: JsonObject | 
   // Native profiles have already passed the registered profile grammar: only
   // literal action characters and '*' are allowed. Legacy fnmatch stays a codec.
   const matches = (value: unknown) => valid && Array.isArray(value) && value.some(pattern => {
-    if (typeof pattern !== "string" || !/^[a-z0-9][a-z0-9_*-]{0,79}$/.test(pattern)) {
+    if (typeof pattern !== "string" || !ACTION_PATTERN_RE.test(pattern)) {
       throw new EffectRuntimeRequestError("native quota profile requires normalized action patterns");
     }
-    return new RegExp("^" + pattern.split("*").join(".*") + "$", "u").test(action);
+    return matchActionPattern(pattern, action);
   });
   const explicit = stripPythonWhitespace(pythonFieldText(item, "task_class")).toLowerCase();
   return quotaProfilePreference({avoid: matches(profile.avoid_action_kinds), prefer: matches(profile.preferred_action_kinds),

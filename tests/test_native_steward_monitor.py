@@ -436,6 +436,50 @@ def test_session_resume_preserves_live_model_free_watch_after_client_restart(ste
     assert not any(row["kind"] == "turn.failed" for row in store.events_after(sid, turn["turn_id"], None))
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_accepted_background_watch_survives_lost_dispatch(steward, tmp_path, monkeypatch, provider):
+    import json
+
+    store, runtime, sender, transport, _, capture, _ = steward
+    _, actor, monitor = prepared(steward, tmp_path, monkeypatch, provider)
+    transport.reconcile()
+    watch = monitor.current(actor)
+    used, calls, writes = spent_slots(monitor, actor), capture.read_bytes(), list(sender.writes)
+    with monkeypatch.context() as stopped:
+        stopped.setattr(runtime, "_start_accepted_turn_worker", lambda **_kw: True)
+        queued, = pump_steward_monitors(runtime)
+    sid, tid = queued["session_id"], queued["turn_id"]
+    store.update_session(sid, last_error_code="runtime_error")  # from an earlier observation
+    transcript = store.messages(sid)
+    runtime._steward_monitor_next_check.clear()
+    resumed, = pump_steward_monitors(runtime)
+    assert resumed["turn_id"] == tid and resumed["loopx_request"] == queued["loopx_request"]
+    assert finish(runtime, resumed)["response"]["native_loopx"]["status"] == "observed"
+    assert monitor.current(actor)["next_due_at"] != watch["next_due_at"]
+    assert store.messages(sid)[:len(transcript)] == transcript
+    assert sum(row.get("turn_id") == tid and row.get("role") == "user" for row in store.messages(sid)) == 1
+    runtime._steward_monitor_next_check.clear()
+    assert not pump_steward_monitors(runtime)
+    rows = (runtime.coordination_runtime_root / "goals" / actor["goal_id"] / "runs" / "index.jsonl").read_text()
+    assert sum(json.loads(line).get("classification") == "quota_monitor_poll" for line in rows.splitlines()) == 1
+    transport.reconcile()
+    assert capture.read_bytes() == calls and sender.writes == writes and spent_slots(monitor, actor) == used
+
+
+def test_queued_watch_with_execution_evidence_stays_closed(steward, tmp_path, monkeypatch):
+    store, runtime, *_ = steward
+    _, actor, monitor = prepared(steward, tmp_path, monkeypatch)
+    watch = monitor.current(actor)
+    with monkeypatch.context() as stopped:
+        stopped.setattr(runtime, "_start_accepted_turn_worker", lambda **_kw: True)
+        queued, = pump_steward_monitors(runtime)
+    sid, tid = queued["session_id"], queued["turn_id"]
+    store.append_event(sid, tid, kind="agent.phase", payload={"phase": "manager_context"})
+    runtime._steward_monitor_next_check.clear()
+    assert not pump_steward_monitors(runtime)
+    assert store.load_turn(sid, tid)["status"] == "queued" and monitor.current(actor) == watch
+
+
 def stopped_watch(steward, tmp_path, monkeypatch, provider, audience):
     store, runtime, _, transport, _, capture, _ = steward
     if audience == "managed":
@@ -608,11 +652,11 @@ def test_restart_before_observation_recovers_the_original_due_watch_once(
 
 @pytest.mark.parametrize("provider", ["sqlite"])
 @pytest.mark.parametrize("audience", ["steward"])
-@pytest.mark.parametrize("fault", ["unknown_error", "native_started", "queued"])
+@pytest.mark.parametrize("fault", ["unknown_error", "native_started", "queued", "worker_busy", "marker_busy"])
 def test_stopped_watch_recovery_preserves_unknown_effects_user_priority_and_one_attempt(steward, tmp_path, monkeypatch, provider, audience, fault):
     from contextlib import nullcontext
     from loopx.control_plane.quota.monitor_poll import _monitor_poll_effect_id, _monitor_poll_receipt_path
-    from loopx.file_lock import exclusive_file_lock
+    from loopx.file_lock import exclusive_file_lock, exclusive_mutation_file_lock
     store, runtime, _, transport, _, capture, _ = steward
     foreground_sid, actor, todo_id, original_turn = stopped_watch(steward, tmp_path, monkeypatch, provider, audience)
     sid = original_turn["session_id"]
@@ -658,8 +702,8 @@ def test_stopped_watch_recovery_preserves_unknown_effects_user_priority_and_one_
     original = store.load_turn(sid, original_turn["turn_id"])
     watch, calls, writes = local_watch_row(runtime, actor, todo_id), capture.read_bytes(), list(steward[2].writes)
     runtime._steward_monitor_next_check.clear()
-    guard = (exclusive_file_lock(store.turn_execution_lock_path(sid, original_turn["turn_id"]), timeout_seconds=0)
-        if fault == "worker_busy" else nullcontext())
+    lock = {"worker_busy": exclusive_file_lock, "marker_busy": exclusive_mutation_file_lock}.get(fault)
+    guard = lock(store.turn_execution_lock_path(sid, original_turn["turn_id"]), timeout_seconds=0) if lock else nullcontext()
     with guard:
         recovered = pump_steward_monitors(runtime)
     background_recovered = fault == "queued" and audience == "steward"
@@ -681,13 +725,26 @@ def test_stopped_watch_recovery_preserves_unknown_effects_user_priority_and_one_
     if stopped_recovery is not None:
         assert store.load_turn(sid, stopped_recovery["turn_id"]) == stopped_recovery
     if background_recovered:
-        # The owning App conversation still mirrors the queued user input.
-        # The background observation must not add a provider message of its own.
+        # Editable input is private to the queue until the foreground host claims it.
+        assert queued_request is not None
+        assert all(row["turn_id"] != queued_request["turn_id"] for row in store.messages(foreground_sid))
+        transport._web_projection_scan_at = 0
+        transport.reconcile()
+        assert steward[2].writes == writes
+        claimed = store.claim_next_queued_turn(foreground_sid, host_claim_id="foreground")
+        assert claimed and claimed["turn_id"] == queued_request["turn_id"]
+        # Only the claimed user message is mirrored. Recovery adds no message of its own.
         transport._web_projection_scan_at = 0
         writes.append(("steward-app", "**你（App）**\n\n" + queued_request["message"]))
     transport.reconcile()
     transport.reconcile()
     assert capture.read_bytes() == calls and steward[2].writes == writes
+    if lock:
+        runtime._steward_monitor_next_check.clear()
+        resumed, = pump_steward_monitors(runtime)
+        assert finish(runtime, resumed)["status"] == "completed"
+        assert local_watch_row(runtime, actor, todo_id)["next_due_at"] != watch["next_due_at"]
+        assert capture.read_bytes() == calls
 
 
 def wait_for_next_observation_tick(todo):
@@ -868,6 +925,7 @@ def test_rejected_poll_reuses_the_due_watch_after_release(steward, tmp_path, mon
 
 
 @pytest.mark.parametrize(("error_code", "error_message", "fail_before_context"), [
+    ("runtime_error", "TypeScript Effect runtime returned no verifiable response for chat.store.transact (request budget 10s); the operation may have committed. Read its exact durable receipt before any retry", False),
     ("runtime_error", "disk I/O error", False),
     ("lock_acquire_timeout", "file lock acquisition timed out (recorded holder pid 4189)", False),
 ])
@@ -1279,3 +1337,89 @@ def test_pause_resume_cannot_let_old_collection_acquire_a_new_lease_generation(s
     assert "version" in str(result.get("error", "")).lower(), result
     assert monitor.current(actor).get("result_hash") == before.get("result_hash")
     assert capture.read_bytes() == calls
+
+
+def test_delegation_wake_service_notify_wakes_immediately_without_spinning(monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    import loopx.capabilities.native_chat.steward_monitor as steward_monitor
+    import loopx.chat.loopx_mode as loopx_mode
+
+    ticks = []
+    tick_events = [threading.Event(), threading.Event(), threading.Event()]
+    mid_tick_gate = threading.Event()
+    in_second_tick = threading.Event()
+
+    def fake_pump_wakes(*args, **kwargs):
+        return []
+
+    def fake_pump_monitors(controller, *, cancelled=None):
+        idx = len(ticks)
+        ticks.append(time.monotonic())
+        if idx == 1:
+            in_second_tick.set()
+            mid_tick_gate.wait(timeout=5.0)
+        if idx < len(tick_events):
+            tick_events[idx].set()
+        return []
+
+    monkeypatch.setattr(loopx_mode, "pump_delegation_wakes", fake_pump_wakes)
+    monkeypatch.setattr(steward_monitor, "pump_steward_monitors", fake_pump_monitors)
+
+    ctrl = SimpleNamespace(store=None)
+    service = DelegationWakeService(ctrl, interval=30.0).start()
+    try:
+        assert getattr(ctrl, "_steward_monitor_pump_notify", None) == service.notify
+        assert tick_events[0].wait(timeout=2.0), "initial tick did not run"
+        # Waking from an idle 30s wait must happen immediately, not after 30s.
+        t_wake = time.monotonic()
+        service.notify()
+        assert in_second_tick.wait(timeout=2.0), "notify did not wake sleeping pump"
+        assert time.monotonic() - t_wake < 1.0
+        # A notify arriving mid-tick must be coalesced and run exactly one follow-up tick.
+        service.notify()
+        mid_tick_gate.set()
+        assert tick_events[2].wait(timeout=2.0), "mid-tick notify was lost"
+        time.sleep(0.15)
+        assert len(ticks) == 3, f"pump busy-spun after notify: ticks={len(ticks)}"
+    finally:
+        mid_tick_gate.set()
+        t_close = time.monotonic()
+        service.close()
+        assert time.monotonic() - t_close < 2.0
+    assert getattr(ctrl, "_steward_monitor_pump_notify", None) is None
+
+
+def test_wake_managed_continuation_notifies_only_when_eligible():
+    from types import SimpleNamespace
+    import loopx.capabilities.native_chat.steward_monitor_pump as pump
+
+    notified = []
+    ctrl = SimpleNamespace(
+        store=SimpleNamespace(has_delivered_live_steer=lambda *_a, **_kw: False),
+        _steward_monitor_next_check={"session.s1": 9999.0, "stagger.s1": 9999.0, "failure.continuation.session.s1": 9999.0},
+        _steward_monitor_pump_notify=lambda: notified.append(True),
+    )
+
+    # Non-eligible turn (wait without live steer / replayed) must neither notify nor clear hints.
+    pump.wake_managed_continuation(
+        ctrl, "s1",
+        {"response": {"native_loopx": {"status": "stopped", "result_kind": "wait"}}},
+    )
+    assert notified == []
+    assert "session.s1" in ctrl._steward_monitor_next_check
+    assert "failure.continuation.session.s1" in ctrl._steward_monitor_next_check
+
+    # Eligible fresh committed validated_progress pops session/stagger hints, keeps failure deadline, and notifies.
+    pump.wake_managed_continuation(
+        ctrl, "s1",
+        {
+            "status": "completed",
+            "_automatic_continuation": True,
+            "response": {"native_loopx": {"status": "committed", "replayed": False, "result_kind": "validated_progress"}},
+        },
+    )
+    assert notified == [True]
+    assert "session.s1" not in ctrl._steward_monitor_next_check
+    assert "stagger.s1" not in ctrl._steward_monitor_next_check
+    assert "failure.continuation.session.s1" in ctrl._steward_monitor_next_check

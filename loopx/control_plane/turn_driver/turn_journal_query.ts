@@ -1,4 +1,5 @@
 /** Settlement-addressed File journal readback; observations never grant execution. */
+import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { open, readdir } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
@@ -31,6 +32,7 @@ interface JournalEvidence {
   turn_key: string;
   observed_capabilities: string[] | null;
   stopped: boolean;
+  requiresOriginalTurn: boolean;
 }
 
 function decodeIdentity(value: unknown): BoundSettlementIdentity {
@@ -83,21 +85,56 @@ function observedCapabilities(envelope: JsonObject): string[] {
 // for the original journal. Settlement and capability reads remain fully bound.
 type JournalAddress = Pick<BoundSettlementIdentity, "goal_id" | "agent_id" | "turn_instance_id">;
 
-function addressedJournal(value: unknown, expected: JournalAddress | BoundSettlementIdentity) {
-  const journal = jsonObject(value);
-  const plan = jsonObject(journal?.plan);
-  const transaction = jsonObject(plan?.transaction);
+function journalSelectors(transaction: JsonObject | null) {
   const rawIdentity = jsonObject(jsonObject(transaction?.settlement_plan)?.identity);
-  // An opaque file cannot establish absence. A known other Turn, including
-  // an old unbound Turn, can be ignored without inspecting its execution state.
-  const addresses = [transaction?.turn_instance_id, rawIdentity?.turn_instance_id];
-  if (!addresses.some(value => typeof value === "string" && value.trim())) {
+  const instances = [transaction?.turn_instance_id, rawIdentity?.turn_instance_id]
+    .filter((id): id is string => typeof id === "string");
+  if (!instances.some(id => id.trim())) {
     journalConflict("Turn journal history has no recovery address; reconcile it before retrying");
   }
-  const settlement = "effect_id" in expected ? expected : null;
-  return addresses.includes(expected.turn_instance_id) ||
-    (settlement !== null && rawIdentity?.effect_id === settlement.effect_id)
-    ? { journal, plan, transaction, settlement } : null;
+  const effect = rawIdentity?.effect_id;
+  return { instances, effect: typeof effect === "string" ? effect : null };
+}
+
+function addressedBy(selectors: ReturnType<typeof journalSelectors>, expected: JournalAddress | BoundSettlementIdentity) {
+  return selectors.instances.includes(expected.turn_instance_id) ||
+    ("effect_id" in expected && selectors.effect === expected.effect_id);
+}
+
+// Share only decoded routing strings across scans. Every lookup still enumerates
+// the directory and reads each file. Neither a path nor a timestamp proves absence.
+type Selectors = ReturnType<typeof journalSelectors>;
+const selectorsByDigest = new Map<string, Selectors>();
+// Preserve the old maximum string budget (2048 entries × 2048 code units).
+// Charge a minimum per entry so even short addresses have a hard count bound.
+function selectorCost({instances, effect}: Selectors): number {
+  return Math.max(512, (effect?.length ?? 0) + instances.reduce((sum, id) => sum + id.length, 0));
+}
+let remainingUnits = 2048 * 2048;
+
+function candidateSource(
+  bytes: Buffer, identities: (JournalAddress | BoundSettlementIdentity)[], prior: typeof selectorsByDigest,
+): string | null {
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  let selectors = selectorsByDigest.get(digest) ?? prior.get(digest);
+  const decode = () => new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  let source: string | undefined;
+  if (!selectors) {
+    source = decode();
+    const journal = jsonObject(JSON.parse(source));
+    selectors = journalSelectors(jsonObject(jsonObject(journal?.plan)?.transaction));
+    if (selectors.instances.every(id => id.length <= 512) && (selectors.effect?.length ?? 0) <= 1024) {
+      remainingUnits -= selectorCost(selectors);
+      while (remainingUnits < 0) {
+        const [oldest, previous] = selectorsByDigest.entries().next().value!;
+        selectorsByDigest.delete(oldest);
+        remainingUnits += selectorCost(previous);
+      }
+      selectorsByDigest.set(digest, selectors);
+    }
+  }
+  // A hit only selects bytes for full validation, including original numeric tokens.
+  return identities.some(item => addressedBy(selectors, item)) ? source ?? decode() : null;
 }
 
 function evidenceForJournal(
@@ -108,9 +145,11 @@ function evidenceForJournal(
   numbers: SourceNumbers,
   checkLegacyBinding = false,
 ): JournalEvidence | null {
-  const addressed = addressedJournal(value, expected);
-  if (addressed === null) return null;
-  const { journal, plan, transaction, settlement } = addressed;
+  const journal = jsonObject(value);
+  const plan = jsonObject(journal?.plan);
+  const transaction = jsonObject(plan?.transaction);
+  if (!addressedBy(journalSelectors(transaction), expected)) return null;
+  const settlement = "effect_id" in expected ? expected : null;
   if (journal?.schema_version !== "loopx_turn_journal_v0" || !transaction) {
     journalConflict("Turn journal history has an unsupported snapshot; reconcile it before retrying");
   }
@@ -147,6 +186,8 @@ function evidenceForJournal(
       actual.binding_id !== settlement.binding_id || actual.effect_id !== settlement.effect_id)) return null;
   return {
     turn_key: turnKey,
+    requiresOriginalTurn: inspection.recovery_decision.reason === "host_outcome_unknown" ||
+      (inspection.recovery_decision.action === "continue" && !inspection.recovery_decision.reinvoke_host),
     stopped: inspection.replay_legal && inspection.journal_status === "stopped" &&
       inspection.recorded_effects.state_written === false && inspection.recorded_effects.quota_spent === false,
     observed_capabilities: inspection.replay_legal
@@ -161,6 +202,21 @@ export function readDispatchJournalEvidence(
   runtimeRoot: string, turnKey: string, identity: BoundSettlementIdentity,
   goalRefValue: unknown,
 ): JournalEvidence | null {
+  return readBoundJournal(runtimeRoot, turnKey, identity, goalRefValue)?.evidence ?? null;
+}
+
+export function readCommittedHostResult(
+  runtimeRoot: string, turnKey: string, identity: BoundSettlementIdentity, goalRef: unknown,
+): JsonObject | null {
+  const journal = readBoundJournal(runtimeRoot, turnKey, identity, goalRef)?.journal;
+  if (journal?.status !== "committed" || jsonObject(journal.receipt)?.settlement_effect_id !== identity.effect_id ||
+      jsonObject(journal.task_validation)?.status !== "passed") return null;
+  return jsonObject(journal.host_result);
+}
+
+function readBoundJournal(
+  runtimeRoot: string, turnKey: string, identity: BoundSettlementIdentity, goalRefValue: unknown,
+) {
   const digest = ENVELOPED_SHA256_PATTERN.test(turnKey) ? turnKey.slice(7) : null;
   if (!digest || !isAbsolute(runtimeRoot) || runtimeRoot.includes("\0") ||
       [".", ".."].includes(identity.goal_id) || /[/\\\0]/u.test(identity.goal_id)) return null;
@@ -171,7 +227,8 @@ export function readDispatchJournalEvidence(
     try {
       if (!fstatSync(handle).isFile()) return null;
       const parsed = parseJsonSource(new TextDecoder("utf-8", {fatal: true}).decode(readFileSync(handle)));
-      return evidenceForJournal(parsed.value, turnKey, identity, goalRef, parsed.numbers, true);
+      const evidence = evidenceForJournal(parsed.value, turnKey, identity, goalRef, parsed.numbers, true);
+      return evidence ? {evidence, journal: jsonObject(parsed.value)} : null;
     } finally {
       closeSync(handle);
     }
@@ -205,6 +262,11 @@ async function queryTurnJournals(
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return matches;
     throw error;
   }
+  // A scan longer than the cache otherwise evicts every next hit in directory order.
+  // Keep only references to the bounded address entries, never bytes or lookup results.
+  const prior = new Map(selectorsByDigest);
+  const bufferLimit = 4 * 1024 * 1024;
+  let scratch: Buffer | undefined;
   for (const entry of entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) {
     if (!/^[a-f0-9]{64}\.json$/u.test(entry.name)) continue;
     if (!entry.isFile()) journalConflict("Turn journal history contains a non-regular snapshot; reconcile it before retrying");
@@ -214,14 +276,21 @@ async function queryTurnJournals(
     // not a snapshot of the directory or proof of provider-side absence.
     const handle = await open(join(directory, entry.name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
-      if (!(await handle.stat()).isFile()) journalConflict("Turn journal snapshot is not a regular file");
+      const info = await handle.stat();
+      if (!info.isFile()) journalConflict("Turn journal snapshot is not a regular file");
+      // Reuse one bounded buffer per scan. The extra byte detects growth.
+      // A short positional read leaves readFile's cursor at the start.
+      let bytes: Buffer | undefined;
+      if (info.size < bufferLimit) {
+        if (!scratch || scratch.length <= info.size) {
+          scratch = Buffer.alloc(Math.min(bufferLimit, Math.max(65536, 2 * info.size + 1)));
+        }
+        const { bytesRead } = await handle.read(scratch, 0, info.size + 1, 0);
+        if (bytesRead === info.size) bytes = scratch.subarray(0, bytesRead);
+      }
       try {
-        const source = new TextDecoder("utf-8", { fatal: true }).decode(await handle.readFile());
-        // Only string addresses decide relevance. Skip the per-value number
-        // reviver for other Turns, but always validate candidates from the
-        // same bytes with the original numeric spellings intact.
-        const snapshot: unknown = JSON.parse(source);
-        if (!identities.some(item => addressedJournal(snapshot, item) !== null)) continue;
+        const source = candidateSource(bytes ?? await handle.readFile(), identities, prior);
+        if (source === null) continue;
         parsed = parseJsonSource(source);
       } catch (error) {
         if (error instanceof SyntaxError || error instanceof TypeError) journalConflict("Turn journal history is unreadable; reconcile it before retrying");

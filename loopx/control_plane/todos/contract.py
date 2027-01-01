@@ -23,6 +23,12 @@ from .resume_condition import (
     normalize_todo_resume_when as normalize_todo_resume_when,
     require_supported_todo_resume_when as require_supported_todo_resume_when,
 )
+from .supervise_metadata import (
+    TODO_SUPERVISE_RECOMMENDATION_SCHEMA_VERSION as TODO_SUPERVISE_RECOMMENDATION_SCHEMA_VERSION,
+    _normalize_optional_supervise_recommendation_for_write,
+    normalize_todo_supervise_recommendation as normalize_todo_supervise_recommendation,
+    supervise_recommendation_metadata_value as supervise_recommendation_metadata_value,
+)
 from .text import (
     NEXT_ACTION_ADVANCEMENT_HINT_PATTERNS as NEXT_ACTION_ADVANCEMENT_HINT_PATTERNS,
     NEXT_ACTION_HARD_MONITOR_PATTERNS as NEXT_ACTION_HARD_MONITOR_PATTERNS,
@@ -176,19 +182,11 @@ def normalize_todo_completion_recovery(value: object) -> str | None:
 
 def require_todo_completion_metadata(key: str, value: object) -> str | None:
     raw = _completion_string_value(value)
-    if key == "completion_continuation":
-        normalized = _normalize_completion_cached("continuation", raw)
-        if normalized is None:
-            raise ValueError(
-                "completion_continuation must be one of: active_goal, successor, no_followup"
-            )
-    else:
-        normalized = _normalize_completion_cached("recovery", raw)
-        if normalized is None and raw != "":
-            raise ValueError(
-                "completion_recovery must be same_turn_terminal_closeout "
-                "or lifecycle_reentry_terminal_closeout"
-            )
+    continuation = key == "completion_continuation"
+    field = _TODO_METADATA_FIELD_BY_TOKEN["completion_continuation" if continuation else "completion_recovery"]
+    normalized = field.read_normalizer(raw)
+    if normalized is None and (continuation or raw != ""):
+        raise ValueError(field.invalid_message)
     return cast(str | None, normalized)
 
 
@@ -231,25 +229,13 @@ def normalize_todo_decision_scope(value: object) -> dict[str, str] | None:
     active-state comments. Status and quota expose the normalized object.
     """
 
-    raw_kind: object = None
-    raw_granularity: object = None
-    raw_scope_key: object = None
-    raw_decision_id: object = None
     if isinstance(value, dict):
-        raw_kind = value.get("kind")
-        raw_granularity = value.get("granularity")
-        raw_scope_key = value.get("scope_key")
-        raw_decision_id = value.get("decision_id")
+        parts = [value.get(key) for key in ("kind", "granularity", "scope_key")]
     else:
-        candidate = compact_todo_text(value).lower()
-        parts = candidate.split(":", 2)
+        parts = compact_todo_text(value).lower().split(":", 2)
         if len(parts) != 3:
             return None
-        raw_kind, raw_granularity, raw_scope_key = parts
-
-    kind = compact_todo_text(raw_kind).lower()
-    granularity = compact_todo_text(raw_granularity).lower()
-    scope_key = compact_todo_text(raw_scope_key).lower()
+    kind, granularity, scope_key = (compact_todo_text(part).lower() for part in parts)
     if kind not in TODO_DECISION_SCOPE_KIND_VALUES:
         return None
     if granularity not in TODO_DECISION_SCOPE_GRANULARITY_VALUES:
@@ -263,7 +249,7 @@ def normalize_todo_decision_scope(value: object) -> dict[str, str] | None:
         "granularity": granularity,
         "scope_key": scope_key,
     }
-    decision_id = normalize_todo_id(raw_decision_id)
+    decision_id = normalize_todo_id(value.get("decision_id")) if isinstance(value, dict) else None
     if decision_id:
         payload["decision_id"] = decision_id
     return payload
@@ -562,6 +548,12 @@ _TODO_METADATA_FIELD_SCHEMA = (
         invalid_when=lambda value: value is not None,
     ),
     _TodoMetadataField(
+        "supervise_recommendation", normalize_todo_supervise_recommendation,
+        write_normalizer=_normalize_optional_supervise_recommendation_for_write,
+        encoder=supervise_recommendation_metadata_value,
+        invalid_when=lambda value: value is not None,
+    ),
+    _TodoMetadataField(
         "required_decision_scopes", normalize_todo_required_decision_scopes,
         write_normalizer=_normalize_optional_required_decision_scopes_for_write,
         encoder=required_decision_scopes_metadata_value,
@@ -715,24 +707,13 @@ def _normalize_todo_metadata_for_write(values: Mapping[str, object]) -> dict[str
         if _metadata_value_is_present(value):
             normalized[field.key] = value
         if field.key == "removed_continuation_policy" and {
-            "continuation_policy",
-            "removed_continuation_policy",
+            "removed_continuation_policy", "continuation_policy",
         }.issubset(normalized):
-            raise ValueError(
-                "continuation_policy and removed_continuation_policy are mutually exclusive"
-            )
-        if field.key == "excluded_agents":
+            raise ValueError("continuation_policy and removed_continuation_policy are mutually exclusive")
+        if field.key == "excluded_agents" and isinstance(value, list):
             claimed_by = normalized.get("claimed_by")
-            excluded = normalized.get("excluded_agents")
-            if (
-                isinstance(claimed_by, str)
-                and claimed_by
-                and isinstance(excluded, list)
-                and claimed_by in excluded
-            ):
-                raise ValueError(
-                    f"claimed_by={claimed_by!r} cannot also appear in excluded_agents"
-                )
+            if isinstance(claimed_by, str) and claimed_by and claimed_by in value:
+                raise ValueError(f"claimed_by={claimed_by!r} cannot also appear in excluded_agents")
     return normalized
 
 
@@ -820,41 +801,31 @@ def format_todo_metadata_line(
     updated_at: str | None = None,
     superseded_by: str | None = None,
 ) -> str | None:
-    values = locals()
-    return _format_todo_metadata_values(values)
+    return _format_todo_metadata_values(locals())
 
 
-_BLOCK_READ_NORMALIZERS: dict[str, MetadataValueNormalizer] = {
-    "required_write_scopes": normalize_required_write_scopes,
-    "task_domain": normalize_todo_task_domain,
-    "task_repository": normalize_todo_task_repository,
-    "required_capabilities": normalize_required_capabilities,
-    "target_capabilities": normalize_target_capabilities,
-    "excluded_agents": normalize_todo_excluded_agents,
-    "explore_result_node_refs": normalize_explore_result_node_refs,
-    "continuation_policy": normalize_todo_continuation_policy,
-    "decision_scope": normalize_todo_decision_scope,
-    "required_decision_scopes": normalize_todo_required_decision_scopes,
-    "decision_outcome": normalize_todo_decision_outcome,
-    "decision_scope_outcomes": normalize_todo_decision_scope_outcomes,
-    "no_followup": normalize_todo_no_followup,
-    "completion_continuation": normalize_todo_completion_continuation,
-    "completion_recovery": normalize_todo_completion_recovery,
-    "global_gate": normalize_todo_global_gate,
-    "goal_bound": normalize_todo_global_gate,
+# Only these block values use the schema reader. Other fields retain their text form.
+_BLOCK_READ_NORMALIZERS = {
+    key: _TODO_METADATA_FIELD_BY_TOKEN[key].read_normalizer
+    for key in (
+        "required_write_scopes", "task_domain", "task_repository", "required_capabilities",
+        "target_capabilities", "excluded_agents", "explore_result_node_refs", "continuation_policy",
+        "decision_scope", "required_decision_scopes", "decision_outcome", "decision_scope_outcomes",
+        "no_followup", "completion_continuation", "completion_recovery", "global_gate", "goal_bound",
+    )
 }
 
 _BLOCK_TRUTHY_OR_POP_NORMALIZERS: dict[str, MetadataValueNormalizer] = {
-    "required_write_scopes": normalize_required_write_scopes,
-    "task_repository": normalize_todo_task_repository,
-    "required_capabilities": normalize_required_capabilities,
-    "target_capabilities": normalize_target_capabilities,
-    "excluded_agents": normalize_todo_excluded_agents,
-    "explore_result_node_refs": normalize_explore_result_node_refs,
-    "required_decision_scopes": require_todo_required_decision_scopes,
-    "decision_scope_outcomes": normalize_todo_decision_scope_outcomes,
-    "successor_todo_ids": normalize_todo_id_list,
+    key: _BLOCK_READ_NORMALIZERS[key]
+    for key in (
+        "required_write_scopes", "task_repository", "required_capabilities", "target_capabilities",
+        "excluded_agents", "explore_result_node_refs", "decision_scope_outcomes",
+    )
 }
+_BLOCK_TRUTHY_OR_POP_NORMALIZERS.update(
+    required_decision_scopes=require_todo_required_decision_scopes,
+    successor_todo_ids=normalize_todo_id_list,
+)
 
 _BLOCK_OPTIONAL_BOOL_NORMALIZERS: dict[str, Callable[[object], bool | None]] = {
     "no_followup": normalize_todo_no_followup,
@@ -1054,57 +1025,3 @@ def require_user_todo_task_class(
         registered_agents=[],
         goal_id="",
     )
-
-
-# Status asks the canonical reader for these same facts. Keep the wire
-# projection and the standalone diagnostics adapter on one field inventory.
-TODO_CONTRACT_DIAGNOSTIC_FIELDS = (
-    "todo_id",
-    "role",
-    "status",
-    "task_class",
-    "blocks_agent",
-    "global_gate",
-    "bound_agent",
-    "goal_bound",
-    "claimed_by",
-    "excluded_agents",
-    "removed_continuation_policy",
-    "archive_state",
-)
-
-
-def todo_contract_diagnostics(
-    *,
-    todos: list[dict[str, object]],
-    registered_agents: list[str],
-    terminal_statuses: set[str] | frozenset[str],
-) -> dict[str, object]:
-    """Read-only canonical Todo diagnostics; the shared TS owner keeps the rule."""
-    # Transport only bounded semantic facts, never narrative text.
-    rows = [
-        {field: todo.get(field) for field in TODO_CONTRACT_DIAGNOSTIC_FIELDS}
-        for todo in todos
-    ]
-    diagnostics: list[dict[str, object]] = []
-    checked = 0
-    for offset in range(0, len(rows), 512):
-        result = effect_runtime_result(
-            "todo.contract_diagnostics.evaluate",
-            {
-                "schema_version": "todo_contract_diagnostics_request_v0",
-                "todos": rows[offset : offset + 512],
-                "registered_agents": registered_agents,
-                "terminal_statuses": sorted(terminal_statuses),
-            },
-        )
-        if (
-            not isinstance(result, dict)
-            or result.get("schema_version") != "todo_contract_diagnostics_result_v0"
-            or not isinstance(result.get("diagnostics"), list)
-            or not isinstance(result.get("checked"), int)
-        ):
-            raise RuntimeError("TypeScript Todo contract diagnostics result shape mismatch")
-        checked += result["checked"]
-        diagnostics.extend(result["diagnostics"])
-    return {"checked": checked, "diagnostics": diagnostics}

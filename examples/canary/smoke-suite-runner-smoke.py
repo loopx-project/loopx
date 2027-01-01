@@ -655,9 +655,9 @@ def assert_unavailable_git_worktree_is_reported_explicitly() -> None:
     original_run_check = canary_runner._run_check
     original_tracked_change_paths = canary_runner._tracked_change_paths
 
-    def fake_tracked_change_paths(repo_root: Path | None = None) -> tuple[bool, list[bytes], str]:
+    def fake_tracked_change_paths(repo_root: Path | None = None) -> tuple[None, list[bytes], str]:
         assert repo_root == REPO_ROOT.resolve(), repo_root
-        return False, [], "not_a_git_worktree: fixture"
+        return None, [], "not_a_git_worktree: fixture"
 
     try:
         canary_runner._run_check = _fake_passed_check

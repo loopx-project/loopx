@@ -164,6 +164,7 @@ function mapProse(lines: string[], rewrite: (line: string) => string): string {
 
 /** Repair paired strong spans at Feishu post renderer punctuation boundaries. */
 export function normalizeLarkMarkdownEmphasis(text: string): string {
+  if (!text.includes("**")) return text;
   return mapProse(splitLinesKeepEnds(text), normalizeStrongLine);
 }
 
@@ -593,11 +594,12 @@ function splitMarkdownBlocks(text: string): string[] {
   return result;
 }
 
-function protectedInlineSpans(text: string): Array<[number, number]> {
+function protectedInlineSpans(text: string, preserveLinks: boolean): Array<[number, number]> {
   const re = /\\.|(`+)(?:(?!\1)[\s\S])*?\1|!?\[[^\]\n]*\]\((?:\\.|[^)\n])*\)|\*\*[^\n]+?\*\*|__[^\n]+?__/g;
+  const tokens = preserveLinks ? new RegExp(re.source + String.raw`|https?://[^\s<>]+`, "gi") : re;
   const spans: Array<[number, number]> = [];
   let m: RegExpExecArray | null;
-  while ((m = re.exec(text)) !== null) {
+  while ((m = tokens.exec(text)) !== null) {
     spans.push([m.index, m.index + m[0].length]);
   }
   return spans;
@@ -651,7 +653,8 @@ function splitTableRows(
 function splitLargeBlock(
   block: string,
   fits: (s: string) => boolean,
-  initialFirstPrefix = "",
+  initialFirstPrefix: string,
+  preserveRows: boolean,
 ): string[] {
   const lines = splitLinesKeepEnds(block);
   let prefix = "";
@@ -702,7 +705,16 @@ function splitLargeBlock(
         cut = nl + 1;
       }
     } else {
-      for (const [start, end] of protectedInlineSpans(body)) {
+      // Keep an entire list row (including bare links) in one post when it fits.
+      // An oversized single row still uses the existing inline-span safeguards.
+      if (preserveRows && !prefix && cut < body.length) {
+        const lineStart = body.lastIndexOf("\n", cut - 1) + 1;
+        const canMoveRow = lineStart > 0 || (result.length === 0 && firstPrefix.length > 0);
+        if (canMoveRow && /^ {0,3}(?:[-+*]|[0-9]+[.)])[ \t]/.test(body.slice(lineStart))) {
+          cut = lineStart;
+        }
+      }
+      for (const [start, end] of protectedInlineSpans(body, preserveRows)) {
         if (start < cut && cut < end) {
           cut = start;
           break;
@@ -728,6 +740,7 @@ export function splitLarkMarkdownPosts(
   text: string,
   template: Record<string, unknown>,
   maxBytes = LARK_POST_REQUEST_MAX_BYTES,
+  preserveRows = true,
 ): string[] {
   const bytes = postByteCounter(template);
   if (bytes(text) <= maxBytes) {
@@ -749,7 +762,7 @@ export function splitLarkMarkdownPosts(
         continue;
       }
       if (!fits(block)) {
-        pieces.push(...splitLargeBlock(block, fits, current));
+        pieces.push(...splitLargeBlock(block, fits, current, preserveRows));
         current = "";
       } else {
         if (current) pieces.push(current);
@@ -757,8 +770,11 @@ export function splitLarkMarkdownPosts(
       }
     }
     if (current) pieces.push(current);
-    if (pieces.length === total) break;
+    // Only the decimal width of the two counters affects the JSON byte budget.
+    // Keep the actual count for the final labels even when no repacking is needed.
+    const previousWidth = String(total).length;
     total = pieces.length;
+    if (String(total).length === previousWidth) break;
   }
   const parts = pieces.map((part, idx) => `（${idx + 1}/${total}）\n\n${part}`);
   if (parts.some((part) => bytes(part) > maxBytes)) {
@@ -780,4 +796,36 @@ export function measureMarkdownRequest({ text, template }: PostRequest): number 
 
 export function splitMarkdownRequest({ text, template, maxBytes }: PostRequest & { maxBytes?: number }): string[] {
   return splitLarkMarkdownPosts(text, template, maxBytes);
+}
+
+// Only journal shape crosses this boundary. The host keeps provider locators,
+// checks their receipts and compares the snapshot again under the write lock.
+type Recovery = PostRequest & {
+  legacySplit?: boolean;
+  count: number; sent: number; positions: string[]; started?: number;
+  cursor: boolean; matches: boolean; completed: boolean; attempted: boolean;
+  direct: boolean; resume: boolean;
+};
+
+export function planMarkdownRecovery(input: Recovery): {
+  parts: string[]; verify: number; action: "resume" | "complete" | "pending" | "missing";
+} | null {
+  const { count, sent, positions, started, cursor, matches, completed, attempted, direct, resume } = input;
+  const parts = splitLarkMarkdownPosts(input.text, input.template, undefined, !input.legacySplit);
+  const n = positions.length;
+  if (count !== parts.length || !Number.isSafeInteger(sent) || sent < 0 || n > count ||
+      sent > n || n > sent + 1 || (completed && sent !== count)) return null;
+  const keys = new Set(positions);
+  for (let i = 0; i < n; i++) if (!keys.has(String(i))) return null;
+  if (sent < n) {
+    if (started !== sent || !cursor || !matches) return null;
+  } else if (cursor || started !== undefined) {
+    if (cursor || started !== sent || sent === count) return null;
+    return { parts, verify: 0, action: "missing" };
+  }
+  if (n === 0 && (!direct || attempted)) return null;
+  // The in-flight part is reconciled once by the locked writer. Read-only
+  // callers instead verify every locator and can never initiate a send.
+  if (resume && sent < count) return { parts, verify: sent, action: "resume" };
+  return { parts, verify: n, action: n === count ? "complete" : "pending" };
 }

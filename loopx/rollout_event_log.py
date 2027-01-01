@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
+import os
+import stat
 from collections import Counter, deque
 from datetime import datetime, timezone
 from pathlib import Path
@@ -207,6 +210,49 @@ def _idempotency_body(payload: Mapping[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in payload.items() if key != "event_id"}
 
 
+def _open_rollout_log(path: Path, mode: str) -> BinaryIO:
+    """Bind tail repair, append and reads to a single regular file."""
+    if mode not in ("rb", "r+b", "a+b"):
+        raise ValueError("rollout logs require binary read, update or append mode")
+    append = mode == "a+b"
+
+    def checked_entry() -> os.stat_result:
+        entry = path.lstat()
+        if stat.S_ISLNK(entry.st_mode):
+            raise OSError(errno.ELOOP, "rollout log must not be a symlink", path)
+        if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+            raise OSError(errno.EINVAL, "expected an exclusive regular rollout log", path)
+        return entry
+
+    try:
+        before = checked_entry()
+    except FileNotFoundError:
+        if not append:
+            raise
+        before = None
+    flags = os.O_RDONLY if mode == "rb" else os.O_RDWR
+    if append:
+        flags |= os.O_APPEND
+    if before is None:
+        flags |= os.O_CREAT | os.O_EXCL
+    fd = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                 | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        opened = os.fstat(fd)
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                or not os.path.samestat(opened, checked_entry())
+                or (before is not None and not os.path.samestat(opened, before))):
+            raise OSError(errno.EINVAL, "rollout log changed while opening", path)
+        if append:
+            return os.fdopen(fd, "a+b")
+        if mode == "r+b":
+            return os.fdopen(fd, "r+b")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _iter_rollout_event_lines(
     log_path: Path,
     *,
@@ -214,8 +260,8 @@ def _iter_rollout_event_lines(
     committed_only: bool = False,
 ) -> Iterator[tuple[int, str]]:
     try:
-        handle = log_path.open("rb")
-    except OSError:
+        handle = _open_rollout_log(log_path, "rb")
+    except FileNotFoundError:
         return
     with handle:
         for line_number, encoded_line in enumerate(handle, start=1):
@@ -255,9 +301,11 @@ def _append_rollout_event_line(
         json.dumps(dict(payload), sort_keys=True, ensure_ascii=False).encode("utf-8")
         + b"\n"
     )
-    with log_path.open("a+b") as handle:
+    with _open_rollout_log(log_path, "a+b") as handle:
         _drop_unterminated_tail(handle)
         handle.write(encoded)
+        handle.flush()
+        os.fsync(handle.fileno())
 
 
 def _drop_unterminated_tail(handle: BinaryIO) -> None:
@@ -502,6 +550,35 @@ class RolloutAppendPreconditionChanged(RuntimeError):
     """The proposed transition needs to be recomputed before append."""
 
 
+def _sync_rollout_parent(path: Path) -> None:
+    if os.name == "posix":
+        fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _sync_existing_rollout_log(path: Path) -> None:
+    # A complete line can survive a writer exit before fsync. Never create
+    # a missing log or complete a torn tail while confirming a replay.
+    # Windows FlushFileBuffers requires write access even for an unchanged log.
+    with _open_rollout_log(path, "r+b" if os.name == "nt" else "rb") as handle:
+        os.fsync(handle.fileno())
+    _sync_rollout_parent(path)
+
+
+def confirm_rollout_replay(runtime_root: Path, goal_id: str) -> bool:
+    """Require fresh sync evidence for an already matched Turn receipt."""
+    path = rollout_event_log_path(runtime_root, goal_id)
+    try:
+        with exclusive_cross_runtime_file_lock(path, operation="sync_rollout_replay"):
+            _sync_existing_rollout_log(path)
+    except OSError:
+        return False
+    return True
+
+
 def append_rollout_event_once(
     log_path: Path,
     event: Mapping[str, Any],
@@ -529,6 +606,10 @@ def append_rollout_event_once(
     event_id = str(payload.get("event_id") or "").strip()
     if not event_id:
         raise ValueError("rollout event_id is required")
+    kind = payload.get("event_kind")
+    turn_receipt = kind in ("quota_spend", "quota_should_run") or (
+        "run_id" in fields and kind in ("refresh_state", "todo_complete")
+    )
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with exclusive_cross_runtime_file_lock(
         log_path, operation="append_rollout_event_once"
@@ -540,19 +621,24 @@ def append_rollout_event_once(
                 continue
             if not isinstance(existing, dict):
                 continue
-            if (
+            same_identity = (
                 all(existing.get(field) == payload.get(field) for field in fields)
                 and ("goal_ref" in existing) == ("goal_ref" in payload)
                 and existing.get("goal_ref") == payload.get("goal_ref")
-            ):
-                return existing, False
-            if existing.get("event_id") == event_id:
-                if _idempotency_body(existing) == _idempotency_body(payload):
-                    return existing, False
-                raise ValueError(f"conflicting rollout event_id: {event_id}")
+            )
+            if not same_identity:
+                if existing.get("event_id") != event_id:
+                    continue
+                if _idempotency_body(existing) != _idempotency_body(payload):
+                    raise ValueError(f"conflicting rollout event_id: {event_id}")
+            if turn_receipt:
+                _sync_existing_rollout_log(log_path)
+            return existing, False
         if precondition is not None:
             precondition()
         _append_rollout_event_line(log_path, payload)
+        if turn_receipt:
+            _sync_rollout_parent(log_path)
     return payload, True
 
 
@@ -590,12 +676,17 @@ def iter_rollout_events(
     *,
     strict: bool = False,
     committed_only: bool = False,
+    run_id: str | None = None,
 ) -> Iterator[dict[str, Any]]:
     for line_number, line in _iter_rollout_event_lines(
         log_path, strict=strict, committed_only=committed_only,
     ):
+        # Skip only impossible matches. Escaped strings and strict diagnostics
+        # still need the decoder. A literal hit never establishes identity.
+        if not strict and run_id and run_id not in line and "\\" not in line:
+            continue
         event = _parse_rollout_event_line(line, line_number=line_number, strict=strict)
-        if event is not None:
+        if event is not None and (run_id is None or event.get("run_id") == run_id):
             yield event
 
 
@@ -622,8 +713,8 @@ def _reverse_rollout_lines(handle: BinaryIO) -> Iterator[bytes]:
 def _recent_rollout_events(log_path: Path, *, limit: int) -> list[dict[str, Any]]:
     events: deque[dict[str, Any]] = deque(maxlen=limit)
     try:
-        handle = log_path.open("rb")
-    except OSError:
+        handle = _open_rollout_log(log_path, "rb")
+    except FileNotFoundError:
         return []
 
     def parsed_lines(lines: Iterable[bytes]) -> Iterator[dict[str, Any]]:
@@ -708,8 +799,8 @@ def iter_reverse_rollout_events_by_kind(
     def _iterate() -> Iterator[dict[str, Any]]:
         marker = event_kind.encode("utf-8")
         try:
-            handle = log_path.open("rb")
-        except OSError:
+            handle = _open_rollout_log(log_path, "rb")
+        except FileNotFoundError:
             return
         with handle:
             raw_lines: Iterator[bytes] = (

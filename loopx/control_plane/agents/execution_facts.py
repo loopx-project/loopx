@@ -81,7 +81,7 @@ def _lease_rank(lease: Mapping[str, Any]) -> int:
     if status == LEASE_STATUS_UNAVAILABLE:
         return 0
     if status == LEASE_STATUS_ACTIVE:
-        return 1 if lease.get("expired") is False else 2
+        return 2 if lease.get("expired") is False else 1
     return 3
 
 

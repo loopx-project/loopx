@@ -43,8 +43,8 @@ function first(source: JsonObject, keys: readonly string[], limit: number): stri
     // A summary lacks the canonical Todo facts. Route even stale notes to the
     // read-only inspection instead of truncating their JSON or trusting it.
     if (key === "note" && parseContinuationNote(value)?.kind === CONTINUATION_NOTE_MARKER) {
-      return "For history, use loopx handoff inspect (--goal-id --todo-id --agent-id --session-id). " +
-        "If note_state=current, read digest.approaches_tried.";
+      return "loopx handoff inspect (--goal-id --todo-id --agent-id --session-id). " +
+        "If note_state=current, see digest.approaches_tried, digest.source_refs.";
     }
     return text;
   }

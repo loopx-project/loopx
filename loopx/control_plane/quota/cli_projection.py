@@ -4,7 +4,6 @@ from collections.abc import Mapping
 from typing import Any, cast
 
 from .decision_summary import compact_quota_decision
-from .should_run_packet import reference_duplicate_fallback_guidance
 from .turn_envelope import _apply_context_projection_changes
 
 QUOTA_CLI_TODO_SUMMARY_DETAIL_COMMAND = (
@@ -235,109 +234,6 @@ def _compact_vision_continuation_audit(
     return compact
 
 
-def _deduplicate_next_action_warning(
-    warning: dict[str, Any],
-    *,
-    payload: dict[str, Any],
-) -> dict[str, Any]:
-    projection_fields = (
-        "active_state_next_action",
-        "latest_run_recommended_action",
-        "agent_lane_next_action",
-    )
-    compact = dict(warning)
-    projection_refs: dict[str, str] = {}
-    for key in projection_fields:
-        if key not in compact or key not in payload:
-            continue
-        projected_value = payload[key]
-        if key == "agent_lane_next_action" and isinstance(projected_value, dict):
-            projected_value = projected_value.get("text")
-        if compact[key] != projected_value:
-            continue
-        compact.pop(key)
-        projection_refs[key] = f"$.{key}"
-    if projection_refs:
-        compact["projection_refs"] = projection_refs
-    return compact
-
-
-def _deduplicate_agent_lane_next_action(item: dict[str, Any]) -> dict[str, Any]:
-    # Display-only omission stays local; exact source sharing runs once below.
-    text = item.get("text")
-    title = item.get("title")
-    if isinstance(title, str) and isinstance(text, str) and (text == title or text.endswith(f" {title}")):
-        compact = dict(item)
-        compact.pop("title", None)
-        return compact
-    return item
-
-
-def _compact_goal_route_hint(route: dict[str, Any]) -> dict[str, Any]:
-    other_actions = route.get("other_agent_next_actions")
-    if not isinstance(other_actions, list) or not other_actions:
-        return route
-    compact = dict(route)
-    compact.pop("other_agent_next_actions", None)
-    compact["other_agent_next_action_count"] = len(other_actions)
-    compact["other_agent_next_actions_detail_ref"] = (
-        QUOTA_CLI_TODO_SUMMARY_DETAIL_COMMAND
-    )
-    return compact
-
-
-def _compact_shadowed_action_projections(
-    payload: dict[str, Any],
-) -> dict[str, Any]:
-    """Keep the selected Todo as the only executable action on the hot path."""
-
-    selected = payload.get("selected_todo")
-    route = payload.get("goal_route_hint")
-    if not isinstance(selected, dict) or not isinstance(route, dict):
-        return payload
-    current = route.get("current_agent_next_action")
-    if (
-        not route.get("selected_action_differs_from_durable")
-        or not isinstance(current, dict)
-        or current.get("todo_id") != selected.get("todo_id")
-    ):
-        return payload
-
-    shadowed_fields = [
-        key
-        for key in (
-            "active_state_next_action",
-            "latest_run_recommended_action",
-        )
-        if payload.get(key)
-    ]
-    if not shadowed_fields:
-        return payload
-
-    compact = dict(payload)
-    for key in shadowed_fields:
-        compact.pop(key, None)
-
-    warning = compact.get("next_action_projection_warning")
-    if isinstance(warning, dict):
-        compact_warning = dict(warning)
-        projection_refs = compact_warning.get("projection_refs")
-        if isinstance(projection_refs, dict):
-            compact_refs = dict(projection_refs)
-            for key in shadowed_fields:
-                compact_refs.pop(key, None)
-            if compact_refs:
-                compact_warning["projection_refs"] = compact_refs
-            else:
-                compact_warning.pop("projection_refs", None)
-        for key in shadowed_fields:
-            compact_warning.pop(key, None)
-        compact_warning["shadowed_by"] = "$.selected_todo"
-        compact["next_action_projection_warning"] = compact_warning
-
-    return compact
-
-
 def _promote_runtime_capability_reentry(
     payload: dict[str, Any],
 ) -> dict[str, Any]:
@@ -393,7 +289,14 @@ def _reference_context(
     agent = contract.get("agent_channel") if isinstance(contract, dict) else None
     context = agent.get("work_context") if isinstance(agent, dict) else None
     sources = context.get("sources") if isinstance(context, dict) else None
-    needs_context = bool(sources) and (task_title or explore_guidance)
+    lane = payload.get("agent_lane_next_action")
+    project_actions = goal_acceptance and (
+        (isinstance(lane, dict) and ("content_revision" in lane or (task_title and "title" in lane)))
+        or (task_title and any(isinstance(payload.get(key), dict) for key in (
+            "goal_route_hint", "next_action_projection_warning", "blocked_priority_fallback",
+        )))
+    )
+    needs_context = project_actions or (bool(sources) and (task_title or explore_guidance))
     if not needs_context and (diagnostics is None or (
         diagnostics.get("agent_detail") is True and diagnostics.get("user_detail") is True
     )):
@@ -425,6 +328,13 @@ def _reference_context(
         "todo_summary_projection", "planning_horizon", "autonomous_replan_obligation",
         "interaction_contract", "agent_lane_next_action", "selected_todo",
     ) if key in payload}
+    if project_actions:
+        from .settlement_precedence import FALLBACK_PROJECTION_ROOTS
+
+        source.update((key, payload[key]) for key in (
+            "goal_route_hint", "active_state_next_action", "latest_run_recommended_action",
+            "next_action_projection_warning", *FALLBACK_PROJECTION_ROOTS,
+        ) if key in payload)
     if replan_authoring and "replan_action_packet" in payload:
         source["replan_action_packet"] = payload["replan_action_packet"]
     if (
@@ -458,6 +368,7 @@ def _reference_context(
     result = _turn_envelope_result("reference_context", payload=source,
         task_title=task_title, explore_guidance=explore_guidance,
         goal_acceptance=goal_acceptance,
+        **({"cli_action_detail": not task_title} if project_actions else {}),
         **({"vision_audit": True} if vision_audit else {}),
         **({"replan_authoring": True} if replan_authoring else {}),
         **({"diagnostics": diagnostics} if diagnostics is not None else {}))
@@ -506,31 +417,6 @@ def compact_quota_should_run_cli_payload(
     writeback = replan_action.get("writeback_contract") if isinstance(replan_action, dict) else None
     share_authoring = (not include_vision_detail and isinstance(writeback, dict)
         and bool({"vision_authoring", "vision_authoring_ref"}.intersection(writeback)))
-    if not include_todo_summary_detail:
-        warning = payload.get("next_action_projection_warning")
-        if isinstance(warning, dict):
-            compact = dict(compact)
-            compact["next_action_projection_warning"] = (
-                _deduplicate_next_action_warning(warning, payload=payload)
-            )
-        agent_lane_next_action = payload.get("agent_lane_next_action")
-        if isinstance(agent_lane_next_action, dict):
-            compact = dict(compact)
-            compact["agent_lane_next_action"] = _deduplicate_agent_lane_next_action(
-                agent_lane_next_action,
-            )
-        goal_route_hint = payload.get("goal_route_hint")
-        if isinstance(goal_route_hint, dict):
-            compact = dict(compact)
-            compact["goal_route_hint"] = _compact_goal_route_hint(goal_route_hint)
-        compact = _compact_shadowed_action_projections(compact)
-        compact = reference_duplicate_fallback_guidance(compact)
-    agent_lane_next_action = compact.get("agent_lane_next_action")
-    if isinstance(agent_lane_next_action, dict) and "content_revision" in agent_lane_next_action:
-        compact = dict(compact)
-        agent_lane_next_action = dict(agent_lane_next_action)
-        agent_lane_next_action.pop("content_revision", None)
-        compact["agent_lane_next_action"] = agent_lane_next_action
     diagnostics = None
     if ((not include_todo_summary_detail and isinstance(payload.get("agent_todo_summary"), dict))
             or (not include_user_todo_summary_detail and isinstance(payload.get("user_todo_summary"), dict))):

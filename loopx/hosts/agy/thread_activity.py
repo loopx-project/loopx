@@ -40,7 +40,10 @@ from ...thread_agent_binding import (
     normalize_thread_id,
 )
 
+from . import ANTIGRAVITY_CONVERSATION_ID_ENV
+
 ANTIGRAVITY_BRAIN_ROOT_ENV = "LOOPX_ANTIGRAVITY_BRAIN_ROOT"
+ANTIGRAVITY_APP_DATA_DIR_ENV = "ANTIGRAVITY_APP_DATA_DIR"
 ANTIGRAVITY_LAUNCH_AGENTS_DIR_ENV = "LOOPX_ANTIGRAVITY_LAUNCH_AGENTS_DIR"
 
 _TRANSCRIPT_TAIL_BYTES = 512 * 1024
@@ -93,8 +96,19 @@ def antigravity_brain_root(
     explicit = effective_env.get(ANTIGRAVITY_BRAIN_ROOT_ENV, "").strip()
     if explicit:
         return Path(explicit).expanduser()
+    app_data_dir = effective_env.get(ANTIGRAVITY_APP_DATA_DIR_ENV, "").strip()
+    if app_data_dir:
+        candidate = Path(app_data_dir).expanduser() / "brain"
+        if _is_non_symlink_dir(candidate):
+            return candidate
     base_home = Path.home() if user_home is None else user_home
-    return base_home.expanduser() / ".gemini" / "antigravity" / "brain"
+    default_brain = base_home.expanduser() / ".gemini" / "antigravity" / "brain"
+    if _is_non_symlink_dir(default_brain):
+        return default_brain
+    cli_brain = base_home.expanduser() / ".gemini" / "antigravity-cli" / "brain"
+    if _is_non_symlink_dir(cli_brain):
+        return cli_brain
+    return default_brain
 
 
 def antigravity_launch_agents_dir(
@@ -527,6 +541,16 @@ def observe_antigravity_threads(
     return results
 
 
+def _antigravity_model_reasoning_effort(selected_model: str) -> str | None:
+    from ...reasoning_effort import REASONING_EFFORTS
+
+    lowered = selected_model.strip().casefold()
+    for token in REASONING_EFFORTS:
+        if lowered.endswith((f"-{token}", f"_{token}", f" {token}")):
+            return token
+    return None
+
+
 def observe_antigravity_thread_execution_identity(
     thread_id: str,
     *,
@@ -534,6 +558,7 @@ def observe_antigravity_thread_execution_identity(
     env: Mapping[str, str] | None = None,
     user_home: Path | None = None,
     activity: HostThreadActivity | None = None,
+    allow_completed_turn: bool = True,
 ) -> dict[str, Any]:
     """Read the latest recorded model identity for a bound Antigravity conversation."""
     normalized = str(thread_id or "").strip()
@@ -557,6 +582,8 @@ def observe_antigravity_thread_execution_identity(
     effective_activity = activity if activity is not None else transcript_activity
     if effective_activity.state is HostThreadState.ARCHIVED:
         return {"status": "unavailable", "reason": "session_record_unavailable"}
+    if not allow_completed_turn and effective_activity.state is not HostThreadState.TURN_OPEN:
+        return {"status": "unavailable", "reason": "no_active_turn"}
     selected_model = (
         current_turn_model
         if effective_activity.state is HostThreadState.TURN_OPEN
@@ -570,15 +597,15 @@ def observe_antigravity_thread_execution_identity(
         and transcript_activity.state is HostThreadState.TURN_OPEN
         and current_turn_model is not None
     )
+    reasoning_effort = _antigravity_model_reasoning_effort(selected_model)
     observation_id = hashlib.sha256(
         json.dumps(
             [
                 "antigravity",
                 normalized,
                 selected_model,
+                reasoning_effort,
                 active_verified,
-                effective_activity.last_event_at,
-                effective_activity.state.value,
             ],
             separators=(",", ":"),
         ).encode("utf-8")
@@ -587,9 +614,30 @@ def observe_antigravity_thread_execution_identity(
         "status": "runtime_reported",
         "model": selected_model,
         "provider": "Google",
+        "reasoning_effort": reasoning_effort,
         "observation_id": observation_id,
         "active_turn_verified": active_verified,
     }
+
+
+def current_antigravity_execution_identity(
+    env: Mapping[str, str] | None = None,
+    *,
+    brain_root: Path | None = None,
+    user_home: Path | None = None,
+) -> dict[str, Any]:
+    """Read metadata for the exact invoking Antigravity CLI/App conversation."""
+    effective_env = os.environ if env is None else env
+    conversation_id = str(effective_env.get(ANTIGRAVITY_CONVERSATION_ID_ENV) or "").strip()
+    if not conversation_id:
+        return {"status": "unavailable", "reason": "session_not_bound"}
+    return observe_antigravity_thread_execution_identity(
+        conversation_id,
+        brain_root=brain_root,
+        env=effective_env,
+        user_home=user_home,
+        allow_completed_turn=False,
+    )
 
 
 def antigravity_thread_observers(
@@ -609,29 +657,6 @@ def antigravity_thread_observers(
         )
 
     return {surface: observe for surface in sorted(ANTIGRAVITY_THREAD_HOST_SURFACES)}
-
-
-def default_host_thread_observers(
-    *,
-    codex_homes: list[Path] | None = None,
-    codex_cache_root: Path | None = None,
-    brain_root: Path | None = None,
-    env: Mapping[str, str] | None = None,
-    user_home: Path | None = None,
-    discover_ls_fn: Callable[[], Mapping[str, Any] | None] | None = None,
-) -> dict[str, HostThreadObserver]:
-    """Return combined read-only observers across Codex and Antigravity surfaces."""
-    from ...codex_app_thread_activity import codex_thread_observers
-
-    return {
-        **codex_thread_observers(codex_homes, cache_root=codex_cache_root),
-        **antigravity_thread_observers(
-            brain_root=brain_root,
-            env=env,
-            user_home=user_home,
-            discover_ls_fn=discover_ls_fn,
-        ),
-    }
 
 
 def _extract_flag(tokens: list[str], name: str) -> str | None:
@@ -1083,34 +1108,6 @@ def inspect_goal_antigravity_watchdog_health(
         if preferred_missing or preferred_unknown:
             return {"missing": preferred_missing, "unknown": preferred_unknown}
     return {"missing": missing, "unknown": unknown}
-
-
-def resolve_missing_antigravity_watchdogs_for_goal(
-    registry_goal: Mapping[str, Any] | None,
-    *,
-    goal_id: str,
-    agent_id: str | None = None,
-    preferred_thread_id: str | None = None,
-    cli_bin: str = "loopx",
-    runtime_root: str | None = None,
-    launch_agents_dir: Path | None = None,
-    env: Mapping[str, str] | None = None,
-    user_home: Path | None = None,
-    platform: str | None = None,
-) -> list[dict[str, Any]]:
-    """Return bound macOS Antigravity sessions missing their plist or confirmed unloaded in launchd."""
-    return inspect_goal_antigravity_watchdog_health(
-        registry_goal,
-        goal_id=goal_id,
-        agent_id=agent_id,
-        preferred_thread_id=preferred_thread_id,
-        cli_bin=cli_bin,
-        runtime_root=runtime_root,
-        launch_agents_dir=launch_agents_dir,
-        env=env,
-        user_home=user_home,
-        platform=platform,
-    )["missing"]
 
 
 def _inspect_hooks_antigravity_watchdogs(

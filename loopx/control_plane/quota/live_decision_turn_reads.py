@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from typing import TypeVar
 
 from ..effect_runtime import EffectRuntimeRejected
 from ..todos.quota_selection import StaleCanonicalQuotaSourceError
@@ -16,17 +17,25 @@ from .live_decision_contracts import (
 
 # A host may retain every otherwise runnable attempt. This observation is
 # local to the current check, never authority to acknowledge or resume work.
-_idle_request: ContextVar[tuple[Path, str, str, str, str] | None] = ContextVar("idle_request", default=None)
+_held_review: ContextVar[tuple[Path, str, str, Mapping[str, str], Mapping[str, str] | None] | None] = ContextVar(
+    "held_review", default=None,
+)
 
 
 @contextmanager
-def idle_delegation_review(root: Path, goal: str, agent: str, evidence: Mapping[str, str]) -> Iterator[None]:
-    token = _idle_request.set((root.resolve(), goal, agent, evidence["frontier_revision"],
-                               evidence["held_advancement_digest"]))
+def held_review_scope(root: Path | None, actor: Mapping[str, str], proof: Mapping[str, str] | None,
+                      intake: Mapping[str, str] | None = None) -> Iterator[None]:
+    """Use the same ephemeral witness at selection and Turn admission."""
+    scope = None
+    if proof:
+        if root is None:
+            raise ValueError("held review requires a runtime root")
+        scope = (root.resolve(), actor["goal_id"], actor["agent_id"], dict(proof), dict(intake) if intake else None)
+    token = _held_review.set(scope)
     try:
         yield
     finally:
-        _idle_request.reset(token)
+        _held_review.reset(token)
 
 
 def _new_revision(request: Mapping[str, object]) -> str | None:
@@ -46,24 +55,48 @@ def unsupplied_delegation_revision(content: Mapping[str, object], agent_id: str)
     return _new_revision(_planning_item(content, agent_id))
 
 
-def pending_delegation_revision(guard: Mapping[str, object], agent_id: str) -> str | None:
-    """Return a hint only. The fresh manager hook must still confirm the revision."""
+def _pending_request(guard: Mapping[str, object], agent_id: str) -> Mapping[str, object]:
     contract = mapping_or_empty(guard.get("interaction_contract"))
     channel = mapping_or_empty(contract.get("agent_channel"))
     sources = mapping_or_empty(channel.get("work_context")).get("sources")
     for entry in sources if isinstance(sources, list) else ():
         row = mapping_or_empty(entry)
         if row.get("hook_id") == "manager.context_inbox":
-            return unsupplied_delegation_revision(mapping_or_empty(row.get("content")), agent_id)
-    return None
+            return _planning_item(mapping_or_empty(row.get("content")), agent_id)
+    return {}
 
 
-def manager_planning_request(
+def pending_delegation_revision(guard: Mapping[str, object], agent_id: str) -> str | None:
+    """Return a hint only. The fresh manager hook must still confirm the revision."""
+    return _new_revision(_pending_request(guard, agent_id))
+
+
+def review_delegations(guard: Mapping[str, object], agent_id: str) -> str | list[object] | None:
+    """Transport the scoped intake, leaving revision comparison to Core."""
+    request = _pending_request(guard, agent_id)
+    lead = _new_revision(request)
+    if not lead or "other_unsupplied" not in request:
+        return lead
+    extra = request["other_unsupplied"]
+    return [lead, *extra] if isinstance(extra, list) else []
+
+
+def review_requests(
     dispatch: Mapping[str, object] | None, agent_id: str | None, *, root: Path, goal_id: str, unbound: bool,
-) -> dict[str, object] | None:
-    """Transport only a witness from the scoped manager hook's own read."""
-    if not dispatch or not agent_id:
-        return None
+) -> dict[str, object]:
+    """Only the scoped manager hook can supply a delegation revision."""
+    requests: dict[str, object] = {}
+    if not agent_id:
+        return requests
+    scope = _held_review.get() if unbound else None
+    proof, intake = scope[3:] if scope and scope[:3] == (root.resolve(), goal_id, agent_id) else (None, None)
+    if proof and "frontier_revision" not in proof:
+        requests["held_frontier_bypass_request"] = {
+            "agent_id": agent_id, "frontier_revision": proof["held_advancement_digest"],
+            **({"intake": intake} if intake else {}),
+        }
+    if not dispatch:
+        return requests
     commands = {read["command"] for read in _turn_start_required_reads(dispatch)
                 if read.get("hook_id") == "manager.context_inbox"}
     contexts = dispatch.get("contexts")
@@ -73,11 +106,11 @@ def manager_planning_request(
             continue
         if request := _planning_item(mapping_or_empty(row.get("content")), agent_id):
             projected = {k: request.get(k) for k in ("agent_id", "request_id", "request_revision")}
-            idle = _idle_request.get()
-            if unbound and idle and idle[:4] == (root.resolve(), goal_id, agent_id, _new_revision(request)):
-                projected["held_advancement_digest"] = idle[4]
-            return projected
-    return None
+            if proof and "frontier_revision" in proof and proof["frontier_revision"] == _new_revision(request):
+                projected["held_advancement_digest"] = proof["held_advancement_digest"]
+            requests["delegation_planning_request"] = projected
+            break
+    return requests
 
 
 def _fresh_operator_inbox_observation_count(
@@ -217,13 +250,17 @@ def merge_turn_start_required_reads(
     return required_reads
 
 
+_Snapshot = TypeVar("_Snapshot")
+_Decision = TypeVar("_Decision")
+
+
 def read_live_quota_snapshot(
-    status: dict[str, object],
-    decide: Callable[[dict[str, object]], dict[str, object]],
-    reload_status: Callable[[], dict[str, object]] | None,
+    status: _Snapshot,
+    decide: Callable[[_Snapshot], _Decision],
+    reload_status: Callable[[], _Snapshot] | None,
     *,
     repair: Callable[[Exception], bool] | None = None,
-) -> tuple[dict[str, object], dict[str, object]]:
+) -> tuple[_Snapshot, _Decision]:
     """Refresh a rejected snapshot once. Keep all execution and ACKs outside the read."""
     try:
         return status, decide(status)

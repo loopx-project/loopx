@@ -29,14 +29,17 @@ import {
   type SettlementIdentity,
   type SettlementResult,
 } from "../effect_program.ts";
+import { withFileMutationLock } from "../effect_runtime_io.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { hasMonitorPollTransaction } from "./monitor_poll_commit.ts";
 import {
+  SpendClaims,
   readQuotaSpendEventFromRun,
-  verifyCommittedQuotaAccountingArtifactTransaction,
+  confirmIndexedQuotaSpend,
 } from "./accounting_artifact_transaction.ts";
 import {
   jsonObject,
+  requireBoolean,
   requireJsonObject,
   requireNonEmptyString,
 } from "../runtime_decode.ts";
@@ -257,49 +260,26 @@ function decodeRequest(
     request.runtime_root,
     request.goal_id,
   );
-  if (typeof request.infer_turn_instance_id !== "boolean") {
-    throw new EffectRuntimeRequestError("infer_turn_instance_id must be a boolean");
-  }
-  if (typeof request.allow_unbound_binding !== "boolean") {
-    throw new EffectRuntimeRequestError("allow_unbound_binding must be a boolean");
-  }
-  if (request.resolve_original_binding !== undefined &&
-      typeof request.resolve_original_binding !== "boolean") {
-    throw new EffectRuntimeRequestError("resolve_original_binding must be a boolean");
-  }
-  if (request.include_record_bodies !== undefined && typeof request.include_record_bodies !== "boolean") {
-    throw new EffectRuntimeRequestError("include_record_bodies must be a boolean");
-  }
+  const inferTurn = requireBoolean(request.infer_turn_instance_id, "infer_turn_instance_id");
+  const allowUnbound = requireBoolean(request.allow_unbound_binding, "allow_unbound_binding");
+  const optionalFlag = (key: string, fallback = false) =>
+    request[key] === undefined ? fallback : requireBoolean(request[key], key);
+  const resolveOriginal = optionalFlag("resolve_original_binding");
+  const includeBodies = optionalFlag("include_record_bodies", true);
   const inboxDirectory = optionalRequestString(request.inbox_observed_directory_sha256, "inbox_observed_directory_sha256");
   if (inboxDirectory !== null && !BARE_SHA256_PATTERN.test(inboxDirectory)) {
     throw new EffectRuntimeRequestError("inbox_observed_directory_sha256 must be a SHA-256 digest");
   }
-  if (
-    request.tolerate_malformed_history !== undefined &&
-    typeof request.tolerate_malformed_history !== "boolean"
-  ) {
-    throw new EffectRuntimeRequestError(
-      "tolerate_malformed_history must be a boolean",
-    );
-  }
-  if (request.resolve_original_binding === true && request.infer_turn_instance_id) {
+  const tolerateMalformed = optionalFlag("tolerate_malformed_history");
+  if (resolveOriginal && inferTurn) {
     throw new EffectRuntimeRequestError("original binding requires an explicit Turn identity");
   }
-  if (request.pending_closeout !== undefined && typeof request.pending_closeout !== "boolean") {
-    throw new EffectRuntimeRequestError("pending_closeout must be a boolean");
-  }
-  if (request.pending_closeout === true && (request.infer_turn_instance_id || request.allow_unbound_binding
-      || request.refresh_retry != null || request.heartbeat_reentry_guard != null || request.spend_precheck === true)) {
+  const pendingCloseout = optionalFlag("pending_closeout");
+  if (pendingCloseout && (inferTurn || allowUnbound || request.refresh_retry != null ||
+      request.heartbeat_reentry_guard != null || request.spend_precheck === true)) {
     throw new EffectRuntimeRequestError("pending closeout is a read-only receipt recovery, not inference or settlement admission");
   }
-  if (
-    request.borrow_source_admission !== undefined
-    && typeof request.borrow_source_admission !== "boolean"
-  ) {
-    throw new EffectRuntimeRequestError(
-      "borrow_source_admission must be a boolean",
-    );
-  }
+  const borrowAdmission = optionalFlag("borrow_source_admission");
   if (
     admittedOwner !== undefined
     && (request.goal_ref !== undefined || request.source_admission !== undefined)
@@ -324,7 +304,7 @@ function decodeRequest(
     runtimeRoot,
     goalId,
   });
-  if (request.borrow_source_admission === true && owner.kind !== "exact_source") {
+  if (borrowAdmission && owner.kind !== "exact_source") {
     throw new EffectRuntimeRequestError(
       "borrow_source_admission requires exact source admission",
       "quota_source_admission_invalid",
@@ -343,13 +323,13 @@ function decodeRequest(
       request.replan_obligation_id,
       "replan_obligation_id",
     ),
-    infer_turn_instance_id: request.infer_turn_instance_id,
-    allow_unbound_binding: request.allow_unbound_binding,
-    resolve_original_binding: request.resolve_original_binding === true,
-    pending_closeout: request.pending_closeout === true,
-    borrow_source_admission: request.borrow_source_admission === true,
-    include_record_bodies: request.include_record_bodies !== false,
-    tolerate_malformed_history: request.tolerate_malformed_history === true,
+    infer_turn_instance_id: inferTurn,
+    allow_unbound_binding: allowUnbound,
+    resolve_original_binding: resolveOriginal,
+    pending_closeout: pendingCloseout,
+    borrow_source_admission: borrowAdmission,
+    include_record_bodies: includeBodies,
+    tolerate_malformed_history: tolerateMalformed,
     refresh_retry: decodeRefreshRetry(request.refresh_retry),
     heartbeat_reentry_guard: request.heartbeat_reentry_guard == null ? null
       : requireJsonObject(request.heartbeat_reentry_guard, "heartbeat_reentry_guard"),
@@ -619,33 +599,34 @@ function contradictsBinding(record: JsonObject | null, identity: SettlementIdent
 }
 
 /** A legacy row can omit its binding, but a claimed effect cannot name two different Turns. */
-function conflictingRunBinding(snapshot: QuotaSettlementReadbackSnapshot, identity: SettlementIdentity,
-  owner: QuotaProjectionScope, turnRuns: readonly JsonObject[]): boolean {
+function runBindingConflict(snapshot: QuotaSettlementReadbackSnapshot, identity: SettlementIdentity,
+  owner: QuotaProjectionScope, turnRuns: readonly JsonObject[]): string | null {
+  const mismatch = "a Run claiming this effect names a different settlement binding";
   const writebacks = new Set(snapshot.runsByEffectRef.get(`${identity.effect_id}#durable_writeback`) ?? []);
   const candidates = new Set(turnRuns.filter(run => runMatchesBinding(run, identity)));
   for (const step of ["durable_writeback", "quota_spend"]) {
     for (const run of snapshot.runsByEffectRef.get(`${identity.effect_id}#${step}`) ?? []) candidates.add(run);
   }
+  const claims = new SpendClaims();
+  const goalRef = quotaGoalRef(owner);
   for (const run of candidates) {
-    if (!quotaOwnerOwnsProjection(owner, run.goal_ref)) continue;
     const spend = run.classification === "quota_slot_spent";
+    if (spend) claims.add(run, goalRef);
+    if (!quotaOwnerOwnsProjection(owner, run.goal_ref)) continue;
     if (!spend && !isTurnScopedSettlementOutcome(run.delivery_outcome, run.progress_observation, identity.binding_id)) {
       const observedWorkItem = optionalString(jsonObject(run.progress_observation)?.work_item_id);
       if (writebacks.has(run) && isTurnScopedSettlementOutcome(
         run.delivery_outcome, run.progress_observation, observedWorkItem,
-      )) return true;
+      )) return mismatch;
       continue;
     }
-    if (!runEffectMatches(run, identity, spend ? "quota_spend" : "durable_writeback")) return true;
-    if (contradictsBinding(run, identity) || contradictsBinding(jsonObject(run.settlement_identity), identity)) return true;
+    if (!runEffectMatches(run, identity, spend ? "quota_spend" : "durable_writeback")) return mismatch;
+    if (contradictsBinding(run, identity) || contradictsBinding(jsonObject(run.settlement_identity), identity)) return mismatch;
   }
-  return false;
+  return claims.ambiguous ? "multiple index rows claim one quota debit" : null;
 }
 
-function persistedIdentityMatches(
-  rawIdentity: unknown,
-  expectedEffectId: string,
-): boolean {
+function persistedIdentityMatches(rawIdentity: unknown, expectedEffectId: string): boolean {
   if (rawIdentity === undefined) return true;
   const identity = jsonObject(rawIdentity);
   if (!identity) return false;
@@ -925,19 +906,10 @@ function spendResult(
   )]);
 }
 
-/** Historical completions recorded under a non-delivery successor_replan_required
- * Turn (closeout_required=false) never owed writeback or quota spend receipts.
- * Fail closed for any delivery-admitted, closeout-required, dispatched,
- * partially accounted, or unverified Turn so normal spend gates stay strict. */
-export function isHistoricalNonCloseoutSuccessorReplanCompletion(
+function isLifecycleOnlySuccessorReplanAdmission(
   turnEvents: readonly JsonObject[],
   identity: SettlementIdentity,
   heartbeatReceipt: JsonObject | null,
-  completionEvent: JsonObject | null,
-  writebackEvent: JsonObject | null,
-  spendEvent: JsonObject | null,
-  writebackRun: JsonObject | null,
-  spendRun: JsonObject | null,
 ): boolean {
   if (identity.binding_kind !== "todo" || identity.todo_id === null) return false;
   const hbDetails = jsonObject(heartbeatReceipt?.details);
@@ -972,6 +944,24 @@ export function isHistoricalNonCloseoutSuccessorReplanCompletion(
       return false;
     }
   }
+  return true;
+}
+
+/** Historical completions recorded under a non-delivery successor_replan_required
+ * Turn (closeout_required=false) never owed writeback or quota spend receipts.
+ * Fail closed for any delivery-admitted, closeout-required, dispatched,
+ * partially accounted, or unverified Turn so normal spend gates stay strict. */
+export function isHistoricalNonCloseoutSuccessorReplanCompletion(
+  turnEvents: readonly JsonObject[],
+  identity: SettlementIdentity,
+  heartbeatReceipt: JsonObject | null,
+  completionEvent: JsonObject | null,
+  writebackEvent: JsonObject | null,
+  spendEvent: JsonObject | null,
+  writebackRun: JsonObject | null,
+  spendRun: JsonObject | null,
+): boolean {
+  if (!isLifecycleOnlySuccessorReplanAdmission(turnEvents, identity, heartbeatReceipt)) return false;
   if (
     writebackEvent !== null ||
     spendEvent !== null ||
@@ -1483,7 +1473,7 @@ function owedPriorTurnFromSnapshot(
           heartbeat_reentry_guard: null,
         },
         snapshot,
-        false,
+        {nameOwedPriorTurn: false, priorCloseout: true},
       ), check, closeoutScope)?.missingReceipts
       : null;
     if (missingReceipts != null) {
@@ -1511,7 +1501,8 @@ function readPendingCloseoutFromRequest(
   // immutable snapshot and admitted owner. Maintenance Run classifications
   // cannot conceal the guard's debt or select another Agent's work.
   const result = readQuotaSettlementFromRequest({...request, turn_instance_id: turn,
-    pending_closeout: false, resolve_original_binding: true}, snapshot, request.turn_instance_id !== null);
+    pending_closeout: false, resolve_original_binding: true}, snapshot,
+    {nameOwedPriorTurn: request.turn_instance_id !== null, priorCloseout: true});
   const identity = jsonObject(jsonObject(jsonObject(result.identity)?.result)?.value);
   const admission = jsonObject(result.native_child_admission);
   const originalReceipt = jsonObject(result.heartbeat_receipt);
@@ -1538,9 +1529,12 @@ function readPendingCloseoutFromRequest(
 function readQuotaSettlementFromRequest(
   request: ReadbackRequest,
   snapshot: QuotaSettlementReadbackSnapshot,
-  nameOwedPriorTurn = true,
-  matchedSpend?: MatchedSpendRecords,
-  includeOriginalPreparedReceipt = false,
+  {nameOwedPriorTurn = true, matchedSpend, includeOriginalPreparedReceipt, priorCloseout}: {
+    nameOwedPriorTurn?: boolean;
+    matchedSpend?: MatchedSpendRecords;
+    includeOriginalPreparedReceipt?: boolean;
+    priorCloseout?: boolean;
+  } = {},
 ): JsonObject {
   if (
     snapshot.runtimeRoot !== request.runtime_root ||
@@ -1556,8 +1550,9 @@ function readQuotaSettlementFromRequest(
   // Only latest-Turn inference needs the full run history. Explicit readback
   // must use the existing Turn indexes before applying the Goal owner fence;
   // otherwise a batch over N Turns repeatedly scans all N receipts.
+  const owns = (row: JsonObject) => quotaOwnerOwnsProjection(request.owner, row.goal_ref);
   const ownerRuns = request.infer_turn_instance_id
-    ? snapshot.runs.filter((run) => quotaOwnerOwnsProjection(request.owner, run.goal_ref))
+    ? snapshot.runs.filter(owns)
     : [];
   const explicitEvents = !request.infer_turn_instance_id &&
       explicitAgentId !== null && request.turn_instance_id !== null
@@ -1566,10 +1561,8 @@ function readQuotaSettlementFromRequest(
       request.goal_id,
       explicitAgentId,
       request.turn_instance_id,
-    ).filter((event) =>
-      quotaOwnerOwnsProjection(request.owner, event.goal_ref)
-    )
-    : snapshot.events.filter((event) => quotaOwnerOwnsProjection(request.owner, event.goal_ref));
+    ).filter(owns)
+    : snapshot.events.filter(owns);
   const identityResult = resolveIdentity(
     request,
     explicitEvents,
@@ -1603,12 +1596,9 @@ function readQuotaSettlementFromRequest(
     identity.goal_id,
     identity.agent_id,
     identity.turn_instance_id,
-  ).filter((event) =>
-    quotaOwnerOwnsProjection(request.owner, event.goal_ref)
-  );
-  const runs = indexedRuns(snapshot, identity).filter((run) =>
-    quotaOwnerOwnsProjection(request.owner, run.goal_ref)
-  );
+  ).filter(owns);
+  const turnRuns = indexedRuns(snapshot, identity);
+  const runs = turnRuns.filter(owns);
   const heartbeatReceipt = effectiveHeartbeatReceipt(events, identity);
   const admissionReceipt = admissionHeartbeatReceipt(events, identity);
   if (heartbeatReceipt === null) {
@@ -1635,15 +1625,12 @@ function readQuotaSettlementFromRequest(
   if (Object.hasOwn(receiptDetails, "prepared_lease_required") && receiptDetails.prepared_lease_required !== true) {
     throw new EffectRuntimeRequestError("Turn readiness requirement is malformed", "malformed_settlement_state");
   }
-  if (conflictingRunBinding(snapshot, identity, request.owner, runs)) {
-    return failedReadback(failedIdentity("a Run claiming this effect names a different settlement binding", "identity_mismatch"));
-  }
+  const conflict = runBindingConflict(snapshot, identity, request.owner, turnRuns);
+  if (conflict) return failedReadback(failedIdentity(conflict, "identity_mismatch"));
   const writebackRun = findWriteback(runs, identity);
   const writebackEvent = findStepEvent(events, identity, "refresh_state");
   const spendRun = findSpend(
-    spendCandidateRuns(snapshot, identity, runs).filter((run) =>
-      quotaOwnerOwnsProjection(request.owner, run.goal_ref)
-    ),
+    spendCandidateRuns(snapshot, identity, runs).filter(owns),
     identity,
   );
   const spendEvent = findStepEvent(events, identity, "quota_spend");
@@ -1651,6 +1638,12 @@ function readQuotaSettlementFromRequest(
     matchedSpend.run = spendRun;
     matchedSpend.receipt = spendEvent;
     matchedSpend.admissionSource = receiptDetails.quota_spend_source;
+  } else if (priorCloseout && spendRun !== null && spendEvent !== null) {
+    // Snapshot readers cannot open every historical debit artifact. Still
+    // reject explicit contradictions before a prior Turn can clear the gate.
+    // Exact reads below check the committed artifact under the accounting lock.
+    const conflict = admissionSpendConflict(receiptDetails.quota_spend_source, spendReceiptTerms(spendEvent));
+    if (conflict !== null) throw new EffectRuntimeRequestError(conflict, "malformed_settlement_state");
   }
   const completionEvent = findStepEvent(events, identity, "todo_complete");
   if (
@@ -1660,6 +1653,16 @@ function readQuotaSettlementFromRequest(
     throw new EffectRuntimeRequestError("completed lease takeover completion receipt mismatch", "malformed_settlement_state");
   }
   const supersedeEvent = findStepEvent(events, identity, "todo_supersede");
+  // This admission could retire the deferred Todo but could not execute it.
+  // Qualify only the exact committed lifecycle result, with no execution preparation.
+  const successorSupersedeWriteback = supersedeEvent?.status === "done" &&
+    optionalString(supersedeEvent.todo_id) === identity.todo_id &&
+    completionEvent === null &&
+    receiptDetails.should_run === true &&
+    receiptDetails.closeout_required === false &&
+    preparedLease === null &&
+    receiptDetails.prepared_lease_required !== true &&
+    isLifecycleOnlySuccessorReplanAdmission(events, identity, heartbeatReceipt);
   const executionLoss = writebackRun !== null && (
     writebackRun.classification === "execution_loss_closeout" ||
     writebackRun.execution_loss_closeout !== undefined || writebackRun.execution_loss_commit !== undefined ||
@@ -1930,6 +1933,7 @@ function readQuotaSettlementFromRequest(
     spend_event: includeRecords ? spendEvent : null,
     completion_event: includeRecords ? completionEvent : null,
     ...(includeRecords && supersedeEvent ? {supersede_event: supersedeEvent} : {}),
+    ...(successorSupersedeWriteback ? {successor_supersede_writeback: true} : {}),
     monitor_phase: monitorPhase,
     replay_phase: replayPhase,
     replan_execution_pending: replayPhase === "open" &&
@@ -1977,7 +1981,7 @@ export function settledTodoWritebackFromSnapshot(
     todo_id: identity.todo_id, turn_instance_id: identity.turn_instance_id,
     infer_turn_instance_id: false, allow_unbound_binding: false,
   });
-  const readback = readQuotaSettlementFromRequest({...request, owner}, snapshot, false);
+  const readback = readQuotaSettlementFromRequest({...request, owner}, snapshot, {nameOwedPriorTurn: false});
   if (jsonObject(readback.progress)?.state !== "settled" ||
       readback.replay_phase !== "settled" || readback.monitor_phase === "settled") return null;
   const run = jsonObject(readback.writeback_run);
@@ -2007,7 +2011,7 @@ export async function schedulerReplanHasBlockedCloseout(
     tolerate_malformed_history: true,
   });
   const snapshot = await readQuotaSettlementSnapshot(rollout.runtimeRoot, rollout.goalId, rollout, true);
-  const readback = readQuotaSettlementFromRequest({...request, owner}, snapshot, false);
+  const readback = readQuotaSettlementFromRequest({...request, owner}, snapshot, {nameOwedPriorTurn: false});
   const identity = jsonObject(jsonObject(jsonObject(readback.identity)?.result)?.value);
   const progress = jsonObject(readback.progress);
   return identity?.binding_kind === "autonomous_replan" && readback.replay_phase === "settled" &&
@@ -2018,10 +2022,9 @@ export async function schedulerReplanHasBlockedCloseout(
 export function readAdmittedQuotaSettlementFromSnapshot(
   value: unknown,
   snapshot: QuotaSettlementReadbackSnapshot,
-  options: {includeOriginalPreparedReceipt?: boolean} = {},
+  options: {includeOriginalPreparedReceipt?: boolean; priorCloseout?: boolean} = {},
 ): JsonObject {
-  return readQuotaSettlementFromRequest(decodeRequest(value), snapshot, true, undefined,
-    options.includeOriginalPreparedReceipt);
+  return readQuotaSettlementFromRequest(decodeRequest(value), snapshot, options);
 }
 
 /** Read under the parsed owner already admitted by the enclosing transaction. */
@@ -2031,8 +2034,7 @@ export function readQuotaSettlementForAdmittedOwnerFromSnapshot(
   snapshot: QuotaSettlementReadbackSnapshot,
   options: {includeOriginalPreparedReceipt?: boolean} = {},
 ): JsonObject {
-  return readQuotaSettlementFromRequest(decodeRequest(value, owner), snapshot, true, undefined,
-    options.includeOriginalPreparedReceipt);
+  return readQuotaSettlementFromRequest(decodeRequest(value, owner), snapshot, options);
 }
 
 export async function readQuotaSettlement(value: unknown): Promise<JsonObject> {
@@ -2051,6 +2053,10 @@ export async function readQuotaSettlement(value: unknown): Promise<JsonObject> {
   }
   const request = decodeRequest(value);
   const input = requireJsonObject(value, "quota settlement readback request");
+  const scope = {
+    runsDir: join(request.runtime_root, "goals", request.goal_id, "runs"),
+    goalRef: quotaGoalRef(request.owner) ?? undefined,
+  };
   const spendPrecheck = input.spend_precheck;
   if (spendPrecheck !== undefined && typeof spendPrecheck !== "boolean") {
     throw new EffectRuntimeRequestError("spend_precheck must be a boolean");
@@ -2061,69 +2067,64 @@ export async function readQuotaSettlement(value: unknown): Promise<JsonObject> {
       !Number.isSafeInteger(spendRequest.slots) || typeof spendRequest.source !== "string")) {
     throw new EffectRuntimeRequestError("spend_request requires spend_precheck, integer slots and a source");
   }
+  if (spendRequest?.execute !== undefined && typeof spendRequest.execute !== "boolean") {
+    throw new EffectRuntimeRequestError("spend_request.execute must be a boolean");
+  }
+  const acknowledgeSpend = input.acknowledge_spend;
+  if ((input.confirm_spend_ref !== undefined || input.allow_absent_spend !== undefined || acknowledgeSpend !== undefined) &&
+      (typeof input.confirm_spend_ref !== "string" || spendPrecheck || !request.include_record_bodies ||
+       (acknowledgeSpend !== undefined && typeof acknowledgeSpend !== "boolean") ||
+       (input.allow_absent_spend !== undefined && typeof input.allow_absent_spend !== "boolean") ||
+       (input.allow_absent_spend === true && acknowledgeSpend !== true))) {
+    throw new EffectRuntimeRequestError("spend confirmation requires a complete probe without precheck");
+  }
+  const cliReplay = input.confirm_cli_replay;
+  if (cliReplay !== undefined && (typeof cliReplay !== "boolean" || spendPrecheck ||
+      input.confirm_spend_ref !== undefined || request.pending_closeout || request.infer_turn_instance_id ||
+      request.allow_unbound_binding || request.resolve_original_binding || request.tolerate_malformed_history ||
+      request.refresh_retry || request.heartbeat_reentry_guard || !request.turn_instance_id || !request.agent_id)) {
+    throw new EffectRuntimeRequestError("CLI replay confirmation requires an exact Turn read");
+  }
   if (spendPrecheck) request.include_record_bodies = true;
-  const withOwner = request.borrow_source_admission
-    ? withBorrowedQuotaAccountingOwner
-    : withQuotaAccountingOwner;
-  return await withOwner(
-    request.owner,
-    async (indexLockHeld) => {
+  const withOwner = request.borrow_source_admission ? withBorrowedQuotaAccountingOwner : withQuotaAccountingOwner;
+  const lockIndex = cliReplay === true || spendRequest?.execute === true || input.confirm_spend_ref !== undefined;
+  return await withOwner(request.owner, async held => {
+    const read = async (indexLockHeld: boolean) => {
       const matchedSpend: MatchedSpendRecords = {run: null, receipt: null};
       const result = readQuotaSettlementFromRequest(request,
         await readQuotaSettlementSnapshot(
-          request.runtime_root,
-          request.goal_id,
-          undefined,
-          request.tolerate_malformed_history,
-        ), true, matchedSpend);
+          request.runtime_root, request.goal_id, undefined, request.tolerate_malformed_history,
+        ), {matchedSpend});
       const identity = jsonObject(jsonObject(jsonObject(result.identity)?.result)?.value);
       const receipt = spendReceiptTerms(matchedSpend.receipt);
-      // Only exact readback opens its matched debit artifact. Check its
-      // identity even when the receipt is missing or omits billing terms.
-      // Snapshot readers for history and guard discovery use the bounded index.
+      // Exact reads verify the debit even when the receipt omits billing terms.
       const retained = matchedSpend.run !== null
-        ? await readQuotaSpendEventFromRun(join(request.runtime_root, "goals", request.goal_id, "runs"),
-          matchedSpend.run, request.goal_id)
+        ? await readQuotaSpendEventFromRun(scope.runsDir, matchedSpend.run, request.goal_id)
         : null;
       const ledger = {slots: retained?.slots ?? undefined, source: retained?.source ?? undefined};
-      // A delayed Turn confirmation must be at least as strict about durable
-      // artifacts as the immediate lost-reply probe. Historical index-only
-      // projections do not opt into this proof and keep their existing rules.
-      if (input.confirm_spend_ref !== undefined) {
-        // Delivery binds the original identity and its writeback. Recheck
-        // both under this lock before an existing debit can settle the Turn.
-        if (jsonObject(jsonObject(result.delivery)?.result)?.failure !== null) {
-          throw new EffectRuntimeRequestError("original writeback is unconfirmed", "malformed_settlement_state");
-        }
-        const ref = input.confirm_spend_ref;
-        const run = matchedSpend.run;
-        const metadata = jsonObject(run?.quota_spend_commit);
-        if (typeof ref !== "string" || !ref || run?.effect_ref !== ref || metadata?.effect_id !== ref
-            || typeof metadata.request_digest !== "string" || ledger.slots !== ORIGINAL_TURN_SPEND_SLOTS) {
-          throw new EffectRuntimeRequestError("original debit is unconfirmed", "malformed_settlement_state");
-        }
-        const verified = await verifyCommittedQuotaAccountingArtifactTransaction({
-          kind: "spend", runsDir: join(request.runtime_root, "goals", request.goal_id, "runs"),
-          goalRef: quotaGoalRef(request.owner) ?? undefined, indexLockHeld, effectId: ref,
-          requestDigest: metadata.request_digest,
-        });
-        if (verified.status !== "committed") {
-          throw new EffectRuntimeRequestError(verified.reason, "malformed_settlement_state");
-        }
-      }
       let conflict = spendTermsConflict(ledger, receipt);
       if (retained === null && matchedSpend.run !== null && matchedSpend.receipt !== null) {
         // An index row identifies the original debit, but does not provide its
         // terms. Check explicit receipt terms against the matching admission.
         const source = matchedSpend.admissionSource ?? undefined;
-        conflict = spendTermsConflict(
-          {slots: ORIGINAL_TURN_SPEND_SLOTS, source}, receipt, "the original Turn admission",
-        ) ?? (source === undefined && receipt.source !== undefined
+        conflict = admissionSpendConflict(source, receipt) ?? (source === undefined && receipt.source !== undefined
           ? "the original Turn admission has no verifiable billing source for the quota spend receipt"
           : null);
       }
       if (conflict !== null && spendRequest === null) {
         throw new EffectRuntimeRequestError(conflict, "malformed_settlement_state");
+      }
+      // Only a delivered, single-slot Turn can confirm its indexed transaction.
+      if (input.confirm_spend_ref !== undefined) {
+        if (jsonObject(jsonObject(result.delivery)?.result)?.failure !== null) {
+          throw new EffectRuntimeRequestError("original writeback is unconfirmed", "malformed_settlement_state");
+        }
+        // Only an ordinary probe may report absence, from this same locked snapshot.
+        if (input.allow_absent_spend === true && matchedSpend.run === null && matchedSpend.receipt === null &&
+            identity?.effect_id && input.confirm_spend_ref === `${identity.effect_id}#quota_spend`) return result;
+        await confirmIndexedQuotaSpend(scope, indexLockHeld, input.confirm_spend_ref,
+          ledger.slots === ORIGINAL_TURN_SPEND_SLOTS ? matchedSpend.run : null,
+          {acknowledge: acknowledgeSpend === true});
       }
       if (identity && request.refresh_retry &&
           jsonObject(result.refresh_recovery)?.decision !== "reject" &&
@@ -2135,14 +2136,23 @@ export async function readQuotaSettlement(value: unknown): Promise<JsonObject> {
           "a stored Monitor poll may already have committed its observation; recover the exact monitor-poll before an unavailable closeout",
         );
       }
-      if (!spendPrecheck || result.found !== true) return result;
+      if (result.found !== true) return result;
+      const rejection = conflict === null
+        ? spendRequest && identity ? originalSpendRejection(result, spendRequest, ledger, receipt) : null
+        : rejectedSpend(conflict);
+      // A combined retry can already have all rollout receipts. Require the
+      // same indexed transaction as spend-slot even for compact readback.
+      const progress = cliReplay && jsonObject(result.progress);
+      const paidReplay = progress && progress.state === "settled" && !progress.closeout_kind;
+      if (paidReplay || (spendRequest?.execute && rejection === null && matchedSpend.run)) {
+        await confirmIndexedQuotaSpend(scope, indexLockHeld,
+          identity && `${identity.effect_id}#quota_spend`, matchedSpend.run, {acknowledge: true, allowLegacy: true});
+      }
+      if (!spendPrecheck) return result;
       // Preview still needs a fresh full read. The earlier replay check needs
       // only its receipts and whether a spend Run already needs receipt repair.
       const settlement = requireJsonObject(result.settlement, "quota settlement bundle");
       const outcome = requireJsonObject(settlement.result, "quota settlement result");
-      const rejection = conflict === null
-        ? spendRequest && identity ? originalSpendRejection(result, spendRequest, ledger, receipt) : null
-        : rejectedSpend(conflict);
       return {
         schema_version: result.schema_version,
         found: true,
@@ -2152,8 +2162,13 @@ export async function readQuotaSettlement(value: unknown): Promise<JsonObject> {
         spend_run_present: matchedSpend.run !== null,
         ...(rejection === null ? {} : {spend_request_rejection: bundle(rejection)}),
       };
-    },
-  );
+    };
+    // A source handoff already carries the lock. Legacy aliases need it
+    // across snapshot selection and acknowledgement, never just at sync.
+    return lockIndex && !held
+      ? await withFileMutationLock(join(scope.runsDir, "index.jsonl"), () => read(true))
+      : await read(held);
+  });
 }
 
 function spendReceiptTerms(event: JsonObject | null): SpendTerms {
@@ -2163,6 +2178,12 @@ function spendReceiptTerms(event: JsonObject | null): SpendTerms {
     slots: slots == null || slots === "" ? undefined : slots,
     source: source == null || source === "" ? undefined : source,
   };
+}
+
+function admissionSpendConflict(source: unknown, receipt: SpendTerms): string | null {
+  return spendTermsConflict(
+    {slots: ORIGINAL_TURN_SPEND_SLOTS, source: source ?? undefined}, receipt, "the original Turn admission",
+  );
 }
 
 function spendTermsConflict(

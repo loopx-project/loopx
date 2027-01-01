@@ -2,20 +2,17 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Mapping
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
 
-from ...file_lock import exclusive_cross_runtime_file_lock
-from ..coordination.shadow_management import (
-    runtime_artifact_lock_target,
-    shadow_maintenance_lock_target,
-)
 from ..effect_program import SettlementIdentity
 from ..effect_runtime import (
     EffectRuntimeConflict,
     EffectRuntimeRejected,
     effect_runtime_result,
 )
+from ..goals.turn_publication import runtime_artifact_publication
 from ..runtime.time import now_local_iso
 from ..todos.contract import normalize_todo_claimed_by
 from .accounting_admission import quota_accounting_admission
@@ -28,12 +25,41 @@ QUOTA_SPEND_COMMIT_REQUEST_SCHEMA = "loopx_quota_spend_commit_request_v0"
 QUOTA_SPEND_COMMIT_RESULT_SCHEMA = "loopx_quota_spend_commit_result_v0"
 
 
+def quota_spend_index_basis(
+    status_payload: Mapping[str, object], *, goal_id: str, legacy: bool = False,
+) -> tuple[dict[str, int] | None, dict[str, object]]:
+    """Keep the original membership observation paired with its index basis."""
+    from ..goals.turn_publication import publication_constraints
+    from ..runtime.run_history import goal_status_row, status_agent_generations
+
+    row = goal_status_row(status_payload, goal_id)
+    if row is None or "index_digest" not in row:
+        return None, {}
+    digest = row["index_digest"]
+    if digest is not None and not isinstance(digest, str):
+        raise ValueError("quota status index digest must be a string or null")
+    epochs = status_agent_generations(row)
+    if epochs is None:
+        raise ValueError("invalid Agent generations in quota status")
+    basis: dict[str, object] = {"expected_index_digest": digest}
+    # A running Turn already captured its own admission before reading status.
+    if legacy and not publication_constraints():
+        basis["expected_goal_digest"] = row.get("registry_goal_digest")
+    return epochs, basis
+
+
 def quota_spend_index_digest(index_path: Path) -> str | None:
     try:
         with index_path.open("rb") as handle:
             return f"sha256:{hashlib.file_digest(handle, 'sha256').hexdigest()}"
     except FileNotFoundError:
         return None
+
+
+def spend_preview_agent(preview: Mapping[str, Any]) -> str | None:
+    before = preview.get("before")
+    return (normalize_todo_claimed_by(preview.get("agent_id"))
+            or quota_decision_agent_id(before if isinstance(before, dict) else {}))
 
 
 def _quota_spend_commit_request(
@@ -58,12 +84,12 @@ def _quota_spend_commit_request(
     goal_id = validate_goal_id_path_segment(
         str(preview.get("goal_id") or "").strip()
     )
-    resolved_agent_id = (
-        normalize_todo_claimed_by(preview.get("agent_id"))
-        or quota_decision_agent_id(before)
-    )
+    resolved_agent_id = spend_preview_agent(preview)
     request_preview = dict(preview)
     request_preview.pop("expected_index_digest", None)
+    request_preview.pop("expected_agent_generation", None)
+    request_preview.pop("expected_goal_lifetime", None)
+    request_preview.pop("expected_goal_digest", None)
     request_preview["after_recommended_action"] = after.get("recommended_action")
     request = {
         "schema_version": QUOTA_SPEND_COMMIT_REQUEST_SCHEMA,
@@ -96,6 +122,8 @@ def _quota_spend_commit_result(
     settlement_identity: SettlementIdentity | None = None,
     goal_ref: Mapping[str, Any] | None = None,
     source_admission: Mapping[str, Any] | None = None,
+    publication_guard: Mapping[str, object] | None = None,
+    authority: Mapping[str, object] | None = None,
 ) -> Mapping[str, Any]:
     params = _quota_spend_commit_request(
         preview,
@@ -108,6 +136,10 @@ def _quota_spend_commit_result(
         source_admission=source_admission,
     )
     try:
+        if authority is not None:
+            params["registry_authority"] = authority
+        if publication_guard is not None:
+            params["publication_guard"] = publication_guard
         # The complete preview participates in the durable request digest. Keep
         # it intact when wide decision context exceeds the inline wire budget.
         result = effect_runtime_result(
@@ -125,6 +157,8 @@ def _quota_spend_commit_result(
     ):
         raise RuntimeError("TypeScript quota spend commit result shape mismatch")
     if result.get("status") == "conflict":
+        if result.get("reason_code") == "stale_goal_authority":
+            return result
         reason = str(result.get("reason") or "quota spend commit conflict")
         if result.get("reason_code") == QuotaRunIndexConflict.reason_code:
             raise QuotaRunIndexConflict(reason, settlement_identity=settlement_identity)
@@ -139,6 +173,7 @@ def replay_quota_spend_by_effect_ref(
     effect_ref: str,
     agent_id: str | None,
     read_only: bool = False,
+    spend_request: Mapping[str, object] | None = None,
     registry_path: Path | None = None,
     goal_ref: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -166,6 +201,7 @@ def replay_quota_spend_by_effect_ref(
         request: dict[str, Any] = {
             "schema_version": QUOTA_SPEND_COMMIT_REQUEST_SCHEMA,
             "operation": "replay",
+            "spend_request": spend_request,
             "runtime_root": str(runtime_root.expanduser()),
             "goal_id": safe_goal_id,
             "effect_id": normalized_effect_ref,
@@ -245,71 +281,87 @@ def record_quota_slot_spend_from_preview(
     ):
         raise ValueError("quota spend preview index basis must be a string or null")
     if execute:
-        resolved_runtime_root = runtime_root.resolve()
-        artifact_target = runtime_artifact_lock_target(
-            resolved_runtime_root,
-            safe_goal_id,
-        )
-        maintenance_target = shadow_maintenance_lock_target(
-            resolved_runtime_root,
-            safe_goal_id,
-        )
+        from ..goals.first_party_host_admission import FirstPartyHostRuntimeRejected
+        from ..goals.turn_publication import publication_constraints
 
-        def commit(source_admission: Mapping[str, Any] | None) -> Mapping[str, Any]:
+        if "expected_goal_digest" in preview and (registry_path is None or goal_ref is not None):
+            raise FirstPartyHostRuntimeRejected("stale_goal_authority")
+
+        stale_member = False
+        registry_authority: dict[str, object] | None = None
+
+        def validate_legacy_spend(current: Mapping[str, Any]) -> None:
+            nonlocal stale_member, registry_authority
+            from ...history import goal_registry_digest
+            from ..goals.activation_service import registry_lifetime_facts
+            from ..goals.first_party_host_admission import _legacy_source_registry
+
+            # The index and this registry snapshot stay locked through append.
+            agent = spend_preview_agent(preview)
+            epoch = current.get("goal_agent_generations", {}).get(safe_goal_id, {}).get(agent, 0)
+            stale_member = preview.get("expected_agent_generation", 0) != epoch
+            assert registry_path is not None
+            registry_authority = {
+                "ticket": preview.get("expected_goal_lifetime"),
+                "current": registry_lifetime_facts(current, safe_goal_id, registry_path),
+                "expected_agent": preview.get("expected_agent_generation", 0),
+                "current_agent": epoch,
+            }
+            # A standalone preview must retain the evidence it read. Pairing
+            # it with a newer status or a later admission cannot refresh it.
+            if stale_member or ("expected_goal_digest" not in preview and publication_constraints()):
+                return
+            # A mirror digest cannot witness its source. Only the routed
+            # command may choose a separate recovery ledger before planning.
+            if _legacy_source_registry(current, safe_goal_id, registry_path) is not None:
+                raise FirstPartyHostRuntimeRejected("stale_goal_authority")
+            rows = [row for row in current["goals"] if row.get("id") == safe_goal_id]
+            if len(rows) != 1 or preview.get("expected_goal_digest") != goal_registry_digest(rows[0]):
+                raise FirstPartyHostRuntimeRejected("stale_goal_authority")
+
+        resolved_runtime_root = runtime_root.resolve()
+        def commit(
+            source_admission: Mapping[str, Any] | None,
+            publication_guard: Mapping[str, object] | None = None,
+            authority: Mapping[str, object] | None = None,
+        ) -> Mapping[str, Any]:
             return _quota_spend_commit_result(
-                preview,
-                source=source,
-                generated_at=None,
-                execute=True,
-                runtime_root=runtime_root,
+                preview, source=source, generated_at=None, execute=True, runtime_root=runtime_root,
                 expected_index_digest=expected_index_digest,
                 settlement_identity=settlement_identity,
+                publication_guard=publication_guard, authority=authority,
                 goal_ref=goal_ref,
                 source_admission=source_admission,
             )
 
-        with exclusive_cross_runtime_file_lock(
-            artifact_target,
-            operation="quota_spend_runtime_artifact_guard",
-        ):
-            # Legacy commits have no source-lifetime guard, so maintenance must
-            # precede their index lock. Exact commits retain index -> source -> M.
-            if goal_ref is None:
-                with exclusive_cross_runtime_file_lock(
-                    maintenance_target,
-                    operation="quota_spend_runtime_artifact_commit",
-                ):
-                    with quota_accounting_admission(
-                        runtime_root=runtime_root,
-                        registry_path=registry_path,
-                        goal_id=safe_goal_id,
-                        goal_ref=None,
-                        operation="quota_spend_commit",
-                    ) as source_admission:
-                        result = commit(source_admission)
+        def admit() -> AbstractContextManager[dict[str, Any] | None]:
+            return quota_accounting_admission(
+                runtime_root=runtime_root, registry_path=registry_path, goal_id=safe_goal_id,
+                goal_ref=goal_ref, operation="quota_spend_commit",
+                validate_legacy_spend=validate_legacy_spend if goal_ref is None else None,
+            )
+
+        with runtime_artifact_publication(
+            resolved_runtime_root, safe_goal_id, "quota_spend", admit=admit if goal_ref is not None else None,
+        ) as proof:
+            if goal_ref is not None:
+                result = commit(proof)
             else:
-                with quota_accounting_admission(
-                    runtime_root=runtime_root,
-                    registry_path=registry_path,
-                    goal_id=safe_goal_id,
-                    goal_ref=goal_ref,
-                    operation="quota_spend_commit",
-                ) as source_admission:
-                    with exclusive_cross_runtime_file_lock(
-                        maintenance_target,
-                        operation="quota_spend_runtime_artifact_commit",
-                    ):
-                        result = commit(source_admission)
+                # Alias publication takes maintenance before the index.
+                from ..goals.turn_publication import legacy_spend_guard
+
+                with legacy_spend_guard(safe_goal_id) as guard, admit() as source_admission:
+                    if stale_member:
+                        return {
+                            "ok": False, "execute": True, "appended": False, "goal_id": safe_goal_id,
+                            "error_code": "stale_goal_authority",
+                            "reason": "Agent membership changed. Refresh the original Turn before retrying.",
+                        }
+                    result = commit(source_admission, guard, registry_authority)
     else:
         result = _quota_spend_commit_result(
-            preview,
-            source=source,
-            generated_at=None,
-            execute=False,
-            runtime_root=runtime_root,
-            expected_index_digest=expected_index_digest,
-            goal_ref=None,
-            source_admission=None,
+            preview, source=source, generated_at=None, execute=False,
+            runtime_root=runtime_root, expected_index_digest=expected_index_digest,
         )
     payload = result.get("payload")
     if not isinstance(payload, Mapping):

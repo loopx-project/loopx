@@ -23,11 +23,6 @@ from ..control_plane.quota.error_codes import (
     QuotaCommandValidationError,
     QuotaDecisionTransportError,
 )
-from ..control_plane.turn_driver.codex_execution_preparation import (
-    NativeRecoveryLeaseUnavailable,
-    guard_native_recovery_publication,
-    require_native_recovery_lease,
-)
 from ..control_plane.turn_driver.decision_capture import (
     CONTEXT_CAPTURE_NAVIGATION_GUIDANCE,
     CONTEXT_CAPTURE_READ_GUIDANCE,
@@ -54,6 +49,12 @@ from .quota_context_reader import (
 )
 
 _LOG = logging.getLogger(__name__)
+
+
+def _is_native_recovery_lease_unavailable(exc: BaseException) -> bool:
+    module = sys.modules.get("loopx.control_plane.turn_driver.codex_execution_preparation")
+    error_type = getattr(module, "NativeRecoveryLeaseUnavailable", None)
+    return isinstance(error_type, type) and isinstance(exc, error_type)
 
 
 def _saved_context_transport_failure(
@@ -181,6 +182,10 @@ def project_saved_context_capture(
             recovery=full_reference, reader_argv=reader_argv, source_unverified=True)
 
     if prepared_claim is not None:
+        from ..control_plane.turn_driver.codex_execution_preparation import (
+            guard_native_recovery_publication,
+            require_native_recovery_lease,
+        )
         from ..history import load_registry
         from ..paths import resolve_runtime_root
 
@@ -241,13 +246,15 @@ def project_saved_context_capture(
                 if delivery_proof is not None and isinstance(navigation, dict):
                     delivery_proof["captured_payload"] = payload
                 return navigation
-        except NativeRecoveryLeaseUnavailable as exc:
-            return authority_refusal(exc)
         except (QuotaDecisionTransportError, OSError, ValueError, EffectRuntimeRemoteError, EffectRuntimeStartupError) as exc:
             if complete:
                 return _saved_context_transport_failure(exc, args=args, receipt=receipt,
                     recovery=full_reference, reader_argv=reader_argv, source_unverified=True)
             # Historical readers keep their original fallback below.
+        except RuntimeError as exc:
+            if _is_native_recovery_lease_unavailable(exc):
+                return authority_refusal(exc)
+            raise
     try:
         from ..control_plane.turn_driver.codex_context import (
             NativePreparedSource, codex_context_directory, prepare_codex_context,
@@ -368,8 +375,6 @@ def project_saved_context_capture(
         mode, target = native_view["mode"], native_view.get("target")
         initial_reference = native_view.get("first_read_reference")
         native_view = model_context_reference(native_view, reader_argv=reader_argv)
-    except NativeRecoveryLeaseUnavailable as exc:
-        return authority_refusal(exc)
     except (EffectRuntimeRemoteError, EffectRuntimeStartupError) as exc:
         if not complete:
             raise
@@ -388,6 +393,10 @@ def project_saved_context_capture(
                 recovery=full_reference, reader_argv=reader_argv, source_unverified=complete and not native_prepared)
         # Off is inert; after native preparation an optional wire write can fall
         # back to the committed required view without leaving an older selector live.
+    except RuntimeError as exc:
+        if _is_native_recovery_lease_unavailable(exc):
+            return authority_refusal(exc)
+        raise
     result: dict[str, Any] = {"ok": True, "mode": mode, **reference, **({"target": target} if target else {}),
         "recovery": full_reference,
         "capture_sha256": args.capture_sha256,
@@ -404,8 +413,10 @@ def project_saved_context_capture(
             if delivery_proof is not None and isinstance(navigation, dict):
                 delivery_proof["captured_payload"] = payload
             return navigation
-    except NativeRecoveryLeaseUnavailable as exc:
-        return authority_refusal(exc)
+    except RuntimeError as exc:
+        if _is_native_recovery_lease_unavailable(exc):
+            return authority_refusal(exc)
+        raise
 
 
 def _handle_context_config(
@@ -462,11 +473,13 @@ def _handle_context_config(
 def _handle_context_hook(args: argparse.Namespace, *, activation: dict[str, Any]) -> int:
     import sys
     from ..control_plane.effect_runtime import MAX_REQUEST_BYTES
+    from ..hosts.codex_capabilities import CODEX_APP_HOST_CAPABILITIES
     from ..control_plane.turn_driver.codex_context import (
         CONTEXT_LIFECYCLE_HOOKS, codex_context_directory, codex_context_hook,
         native_context_event_eligible, native_execution_preparation_request,
         record_native_execution_preparation,
     )
+    from ..control_plane.turn_driver.native_context_profile import CODEX_APP_PREPARATION_SCENARIOS
     from ..control_plane.turn_driver.codex_execution_preparation import (
         LegacyNativePreparationCapture,
         NativeClaimRejected,
@@ -485,9 +498,11 @@ def _handle_context_hook(args: argparse.Namespace, *, activation: dict[str, Any]
             return 0
         raw = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
         event = json.loads(raw) if len(raw) <= MAX_REQUEST_BYTES else None
+        delta_only = getattr(args, "delta_hook_only", False)
+        events = CODEX_APP_HOST_CAPABILITIES.hook_events if delta_only else CONTEXT_LIFECYCLE_HOOKS
         if (isinstance(event, dict) and native_context_event_eligible(event)
                 and isinstance(event.get("session_id"), str) and event["session_id"]
-                and event.get("hook_event_name") in CONTEXT_LIFECYCLE_HOOKS):
+                and event.get("hook_event_name") in events):
             directory = codex_context_directory(directory=args.codex_context_dir,
                 root=getattr(args, "codex_context_root", None), session=event.get("session_id"), create=True)
             if directory is None:
@@ -499,7 +514,10 @@ def _handle_context_hook(args: argparse.Namespace, *, activation: dict[str, Any]
             preparation_context = ""
             try:
                 workspace = Path(event.get("cwd") or "")
-                if workspace.is_absolute() and workspace.resolve() == Path.cwd().resolve():
+                # Reservation writes the session journal. A context reader
+                # must never mark an App claim as attempted.
+                if (not delta_only and scenario in CODEX_APP_PREPARATION_SCENARIOS and workspace.is_absolute()
+                        and workspace.resolve() == Path.cwd().resolve()):
                     request = native_execution_preparation_request(directory, event)
                 if request is not None:
                     if "claim_source_sha256" not in request or not request.get("turn_instance_id"):
@@ -615,6 +633,10 @@ def handle_native_context_command(args: argparse.Namespace, *, print_payload: Ca
         print_payload(fit_failure({"ok": False, "reason": reason}), args.format, render)
         return 1
 
+    if getattr(args, "delta_hook_only", False) and not (
+        args.quota_command == "context-hook" and getattr(args, "codex_app", False)
+    ):
+        return reject_input("--delta-hook-only requires quota context-hook --codex-app")
     if getattr(args, "prepared_claim_operation_id", None) is not None and args.quota_command != "context-project":
         return reject_input("--prepared-claim-operation-id requires quota context-project")
     if getattr(args, "scheduler_observation", False):

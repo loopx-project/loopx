@@ -113,6 +113,29 @@ test("only explicit null can resolve absent checks; shared no_declaration retain
     basis: {...noChecks.basis, todo: {...noChecks.basis.todo, completion_validation_sha256: declarationSha256}}}));
 });
 
+test("ordinary lifecycle binds only current open work and never advertises a command", () => {
+  const ordinary = {...todo, task_class: "advancement_task", completion_validation_required: false,
+    completion_validation_sha256: null};
+  const plan = (delta: JsonObject = {}) => canonicalTaskValidationPlan({
+    todo_id: todo.todo_id, agent_id: "agent", declaration: null,
+    basis: {...basis, completion_requirements: null, todo: {...ordinary, ...delta}},
+  });
+  const original = plan();
+  assert.equal(original.reason, "no_declaration");
+  assert.equal(original.state, "unbound");
+  assert.deepEqual(original.effects, []);
+  assert.equal(typeof original.task_basis_sha256, "string");
+  for (const change of [{claimed_by: "peer"}, {claimed_by: null}, {role: "user"},
+    {task_class: "continuous_monitor"}, {archive_state: "archived"}, {status: "blocked"},
+    {done: true}, {completion_validation_required: true}, {completion_validation_required: "false"}]) {
+    assert.equal(plan(change).task_basis_sha256, undefined);
+  }
+  for (const change of [{text: "Broader work"}, {required_write_scopes: ["other"]}, {future_work: true}]) {
+    assert.notEqual(plan(change).task_basis_sha256, original.task_basis_sha256);
+  }
+  assert.deepEqual(plan({priority: "P2", note: "Checked output"}), original);
+});
+
 test("shared observation stays definition-only while delegation retains current oracle provenance", () => {
   const evidence = {check_id: "current", output_versions: [{ref: "output.json", sha256: "d".repeat(64)}]};
   const current = {...input, basis: {...basis, goal_acceptance_contract: {

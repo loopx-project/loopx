@@ -33,3 +33,23 @@ test('opening a report checks it is still the row that was listed', async () => 
   } finally { globalThis.fetch = original; }
   assert.equal(resultKey(listed), JSON.stringify(['t1', 'abc', 'codex', 'text/markdown']));
 });
+
+test('a listed report stays bound to its original source across a Goal remap', async () => {
+  const source = 'a'.repeat(64);
+  const listed = parseResultPage(page({ source_identity: source })).items[0];
+  for (const value of ['', null, 5]) assert.throws(() => parseResultPage(page({ source_identity: value })));
+  const answer = { ok: true, goal_id: 'g', todo_id: 't1', result: row, text: '# hi' };
+  const original = globalThis.fetch;
+  try {
+    let path = '';
+    for (const identity of [source, 'b'.repeat(64), undefined]) {
+      globalThis.fetch = async input => {
+        path = String(input);
+        return Response.json({ ...answer, source_identity: identity });
+      };
+      if (identity === source) assert.equal((await readResult('t', 'g', listed)).text, '# hi');
+      else await assert.rejects(readResult('t', 'g', listed));
+      assert.equal(new URL(path, 'https://example.invalid').searchParams.get('source_identity'), source);
+    }
+  } finally { globalThis.fetch = original; }
+});

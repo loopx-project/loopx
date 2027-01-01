@@ -841,12 +841,15 @@ if [[ "$promote_default" == "1" ]]; then
   LOOPX_PYTHON="$("$LOOPX_PYTHON" -I -B "$repo_root/loopx/hosts/native_provider_distribution.py")"
 fi
 update_stage frontend
-if [[ "${LOOPX_PREBUILT_RUNTIME:-0}" == "1" ]]; then
-  # A release may not silently turn a missing/corrupt bundle into a local build.
-  "${LOOPX_PYTHON:-python3}" "$repo_root/scripts/chat_bundle.py" verify --source
-fi
 previous_release=""
 chat_bundle_args=(ensure)
+if [[ "${LOOPX_PREBUILT_RUNTIME:-0}" == "1" ]]; then
+  # Runtime archives carry verified assets, not a dashboard source checkout.
+  chat_bundle_args+=(--prebuilt)
+  if [[ -n "${LOOPX_RESOLVED_SOURCE_GIT_COMMIT:-}" ]]; then
+    chat_bundle_args+=(--source-revision "$LOOPX_RESOLVED_SOURCE_GIT_COMMIT")
+  fi
+fi
 if [[ -L "$bin_dir/loopx" ]]; then
   previous_release="$("${LOOPX_PYTHON:-python3}" -c '
 from pathlib import Path
@@ -1094,6 +1097,9 @@ if summary.get("antigravity_app_skill_dir"):
 if not parts:
     parts.append("no supported surfaces selected")
 print("- slash commands: {} ({})".format("; ".join(parts), count_text))
+for entry in payload.get("installed", []):
+    if entry.get("mechanism") == "codex_context_hooks" and entry.get("next_action"):
+        print("- " + entry["next_action"])
 ' </dev/null
 )"
   else

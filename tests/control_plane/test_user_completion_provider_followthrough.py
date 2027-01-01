@@ -213,3 +213,82 @@ def test_public_gate_closure_without_decision_preserves_existing_contract(
     assert replay.returncode == 0, replay.stdout + replay.stderr
     assert after == {row["todo_id"]: row for row in list_goal_todos(
         registry_path=registry, goal_id=GOAL_ID)["todos"]}
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_public_approval_clears_prior_rejection_without_required_scope_and_unblocks_after_peer(
+    tmp_path: Path, provider: str,
+):
+    _repo, state, registry = _write_fixture(tmp_path)
+    config = json.loads(registry.read_text())
+    config["common_runtime_root"] = str(tmp_path / "runtime")
+    registry.write_text(json.dumps(config))
+    _initialize_authority(
+        tmp_path / "runtime",
+        state,
+        provider,
+        handoff_mode="soft_claim",
+    )
+    target, first_gate = _add_target_and_gate(
+        registry, required_scopes=[], target_status="blocked",
+    )
+    peer_action = add_goal_todo(
+        registry_path=registry,
+        goal_id=GOAL_ID,
+        role="user",
+        text="Confirm follow-up checklist",
+        task_class="user_action",
+        bound_agent=AGENT_ID,
+        unblocks_todo_id=target["todo_id"],
+    )
+    rejected = complete_goal_todo(
+        registry_path=registry,
+        goal_id=GOAL_ID,
+        todo_id=first_gate["todo_id"],
+        role="user",
+        agent_id=AGENT_ID,
+        decision_outcome="reject",
+        evidence="Initial draft declined",
+    )
+    assert rejected["unblock_resume"]["state"] == "decision_rejected"
+    rows = {row["todo_id"]: row for row in list_goal_todos(
+        registry_path=registry, goal_id=GOAL_ID)["todos"]}
+    assert rows[target["todo_id"]]["decision_scope_outcomes"][0]["outcome"] == "reject"
+
+    second_gate = add_goal_todo(
+        registry_path=registry,
+        goal_id=GOAL_ID,
+        role="user",
+        text="Approve revised publish release",
+        task_class="user_gate",
+        blocks_agent=AGENT_ID,
+        decision_scope=PUBLISH_SCOPE,
+        unblocks_todo_id=target["todo_id"],
+    )
+    approved = complete_goal_todo(
+        registry_path=registry,
+        goal_id=GOAL_ID,
+        todo_id=second_gate["todo_id"],
+        role="user",
+        agent_id=AGENT_ID,
+        decision_outcome="approve",
+        evidence="Revised draft approved",
+    )
+    assert approved["unblock_resume"]["state"] == "other_user_blockers_active"
+    rows = {row["todo_id"]: row for row in list_goal_todos(
+        registry_path=registry, goal_id=GOAL_ID)["todos"]}
+    assert not rows[target["todo_id"]].get("decision_scope_outcomes")
+
+    resumed = complete_goal_todo(
+        registry_path=registry,
+        goal_id=GOAL_ID,
+        todo_id=peer_action["todo_id"],
+        role="user",
+        agent_id=AGENT_ID,
+        evidence="Checklist completed",
+    )
+    assert resumed["unblock_resume"]["state"] == "resumed"
+    rows = {row["todo_id"]: row for row in list_goal_todos(
+        registry_path=registry, goal_id=GOAL_ID)["todos"]}
+    assert rows[target["todo_id"]]["status"] == "open"
+    assert not rows[target["todo_id"]].get("decision_scope_outcomes")

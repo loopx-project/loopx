@@ -1678,6 +1678,12 @@ for line in sys.stdin:
         result = {"thread": {"id": thread}}
     elif method == "turn/start":
         policy = params.get("sandboxPolicy", {})
+        prompt = "\n".join(item.get("text", "") for item in params["input"])
+        _, _, data = prompt.partition("\nSteward governance replan context (data):\n")
+        context = json.JSONDecoder().raw_decode(data)[0] if data else None
+        governance = context is not None
+        if governance:
+            assert context["review"]["obligation_id"]
         choices = Path(__file__).with_suffix(".choices")
         offered = []
         if choices.exists() and policy.get("type") == "readOnly":
@@ -1685,7 +1691,7 @@ for line in sys.stdin:
                 if "automatic_todo_ids" in item.get("text", ""):
                     offered = json.loads(item["text"].split("\n", 1)[1])["automatic_todo_ids"]
         with Path(__file__).with_suffix(".jsonl").open("a") as out:
-            print(json.dumps(dict(policy=policy, cwd=str(cwd), thread=params["threadId"],
+            print(json.dumps(dict(policy=policy, governance=governance, cwd=str(cwd), thread=params["threadId"],
                                   approval=params["approvalPolicy"],
                                   roots=params.get("runtimeWorkspaceRoots"), offered=offered)), file=out)
         key = "turn-" + str(request["id"])
@@ -1701,9 +1707,7 @@ for line in sys.stdin:
                 outcome = {"result_kind": "wait", "classification": "observation",
                            "summary": "Source material pending.", "next_action": "Check updated material."}
         elif Path(__file__).with_suffix(".progress").exists():
-            if policy.get("type") == "readOnly":
-                prompt = "\n".join(item.get("text", "") for item in params["input"])
-                context = json.JSONDecoder().raw_decode(prompt.split("Steward governance replan context (data):\n", 1)[1])[0]
+            if governance:
                 review = context["review"]
                 expected = Path(__file__).with_suffix(".progress").read_text()
                 assert any(t["kind"] == "periodic_review_due" and t["run_count"] == 6 for t in review["triggers"])
@@ -1735,7 +1739,7 @@ for line in sys.stdin:
                            "delivery_batch_scale": "implementation", "delivery_outcome": "outcome_progress",
                            "path_delta_mode": "unchanged", "agent_vision_json": json.dumps(vision),
                            "work_evidence": ["Checked the introduction."], "validation_evidence": ["Read the section."]}
-        elif policy.get("type") == "workspaceWrite":
+        elif not governance and policy.get("type") == "workspaceWrite":
             (cwd / "README.md").write_text("checked\n")
             if not Path(__file__).with_suffix(".dirty").exists():
                 subprocess.run(["git", "add", "--", "README.md"], check=True, cwd=cwd)
@@ -1841,7 +1845,7 @@ for line in sys.stdin:
             # A request may be delivered by reference even without a peer return.
             item, = [row for page in pages for row in page["items"] if row["request_id"] == rid]
             assert item["brief"]["context"] == "Return the introduction check"
-            if policy.get("type") == "readOnly":
+            if governance:
                 assert item["remaining_work"]["summary"] == "Check the follow-up."
                 assert item["latest_result_key"] == "conclusion"
                 outcome["inbox_actions"] = [{"request_id": rid, "phase": "conclusion",
@@ -1854,7 +1858,7 @@ for line in sys.stdin:
                     action["remaining_work"] = {"summary": "Check the follow-up.", "resume_when": "At review."}
                 outcome["inbox_actions"] = [action]
         if expected.exists():
-            outcome["inbox_actions"].append({"request_id": received["request_id"], "result_key": "conclusion",
+            outcome["inbox_actions"].append({"request_id": received["request_id"], "result_key": received["result_key"],
                 "read_token": received["read_token"], "disposition": "accepted"})
         response = "<loopx-review-json>" + json.dumps({"schema_version": "loopx_chat_agent_response_v0",
             "message": json.dumps(outcome), "proposals": [], "gate": None}) + "</loopx-review-json>"
@@ -2088,7 +2092,7 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
             )
             assert code == 0 and successor["ok"], successor
             _check_managed_replan_wake(request, route, owner, trace)
-            # The read-only review can return a final result on the same
+            # The governance review can return a final result on the same
             # request without replacing the original partial or spending a task.
             code, inbox, _ = _run_json(
                 *base, "manager-inbox", "read", "--goal-id", goal_id, "--agent-id", "peer",
@@ -2125,9 +2129,9 @@ def _check_managed_replan_wake(request, route, owner, trace):
         time.sleep(0.25)
     assert observation["state"] == "scheduled", observation
     assert observation["next_eligible_at_ms"] > time.time() * 1000
-    assert [json.loads(line)["policy"]["type"] for line in trace.read_text().splitlines()] == [
-        "workspaceWrite", "readOnly",
-    ]
+    calls = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert [call["governance"] for call in calls] == [False, True]
+    assert calls[0]["policy"] == calls[1]["policy"]
     assert not request(route, {**settings, "continue_goal": False})["continue_goal"]
 
 
@@ -2263,7 +2267,8 @@ def test_vt_turn_driver_08_waiting_choices_and_quota_reentry(tmp_path: Path, pro
         sent = _request_handbook_review(root, base, project, home, goal, worker)
         assert preview() in [*tasks, glossary]
         review = wake(8)
-        assert review[-1]["policy"]["type"] == "readOnly" and not review[-1]["offered"]
+        assert review[-1]["governance"] and not review[-1]["offered"]
+        assert review[-1]["policy"] == revised[-1]["policy"]
         assert review[-1]["thread"] == revised[-1]["thread"]
         assert wake(8, retained=True) == review
         receipts = [json.loads(p.read_text()) for p in (runtime / "goals" / goal / "turns").glob("*.json")]
@@ -2277,26 +2282,32 @@ def _assert_interval_settlements(rows, journals, goal, worker, todo):
     # Join both sides of settlement. Checking only from the charge side
     # misses a stray writeback from the final, unspent review.
     charges = [row for row in rows if row["classification"] == "quota_slot_spent"]
-    work = [row["settlement_identity"] for row in rows
-            if row["classification"] != "quota_slot_spent" and row.get("settlement_identity")]
+    work = [row for row in rows if row["classification"] != "quota_slot_spent"]
     assert len(work) == len(charges) == len({row["turn_instance_id"] for row in charges}) == 13
     assert [row.get("todo_id") for row in charges] == [todo] * 6 + [None] + [todo] * 6
-    assert work == [row["settlement_identity"] for row in charges]
 
     assert len(journals) == 14
     committed = {j["plan"]["transaction"]["turn_instance_id"]: j for j in journals if j["status"] == "committed"}
-    assert len(committed) == len({identity["effect_id"] for identity in work}) == 13
-    for row, identity in zip(charges, work, strict=True):
-        assert row["turn_instance_id"] == identity["turn_instance_id"]
-        assert row.get("todo_id") == identity.get("todo_id")
-        assert (identity["goal_id"], identity["agent_id"]) == (goal, worker)
-        assert row["effect_ref"] == identity["effect_id"] + "#quota_spend"
-        journal = committed[row["turn_instance_id"]]
-        assert journal["receipt"]["settlement_effect_id"] == identity["effect_id"]
-        assert journal["result_kind"] == ("validated_progress" if row.get("todo_id") else "replan_required")
+    assert len(committed) == len({row["settlement_identity"]["effect_id"] for row in charges}) == 13
+    for write, charge in zip(work, charges, strict=True):
+        identity = charge["settlement_identity"]
+        assert write["settlement_identity"] == identity
+        assert write["turn_instance_id"] == charge["turn_instance_id"] == identity["turn_instance_id"]
+        assert write.get("todo_id") == charge.get("todo_id") == identity.get("todo_id")
+        for record in (write, charge, identity):
+            assert (record["goal_id"], record["agent_id"]) == (goal, worker)
+        assert charge["effect_ref"] == identity["effect_id"] + "#quota_spend"
+        assert charge["quota_spend_commit"]["effect_id"] == charge["effect_ref"]
+        journal = committed[identity["turn_instance_id"]]
+        receipt = journal["receipt"]
+        assert receipt["settlement_effect_id"] == identity["effect_id"]
+        lineage = receipt["lineage"]
+        assert (lineage["goal_id"], lineage["agent_id"]) == (goal, worker)
+        assert lineage["todo_id"] == (identity.get("todo_id") or "")
+        assert journal["result_kind"] == ("validated_progress" if charge.get("todo_id") else "replan_required")
         assert journal["quota_spend"]["slots"] == 1
-        if not row.get("todo_id"):
-            assert journal["receipt"]["lineage"]["replan_obligation_id"] == identity["replan_obligation_id"]
+        if not charge.get("todo_id"):
+            assert lineage["replan_obligation_id"] == identity["replan_obligation_id"]
 
     # A scheduled HTTP view alone cannot prove that the second review stopped.
     waits = [j for j in journals if j["status"] == "stopped"]
@@ -2306,8 +2317,10 @@ def _assert_interval_settlements(rows, journals, goal, worker, todo):
     assert wait["plan"]["transaction"]["turn_instance_id"] not in committed
     assert not {"durable_writeback", "quota_spend"}.intersection(wait["completed_phases"])
     assert not any((wait.get(phase) or {}).get("appended") for phase in ("writeback", "quota_spend"))
-    first_review = work[6]["replan_obligation_id"]
-    second_review = wait["receipt"]["lineage"]["replan_obligation_id"]
+    lineage = wait["receipt"]["lineage"]
+    assert (lineage["goal_id"], lineage["agent_id"], lineage["todo_id"]) == (goal, worker, "")
+    first_review = charges[6]["settlement_identity"]["replan_obligation_id"]
+    second_review = lineage["replan_obligation_id"]
     assert first_review and second_review and second_review != first_review
 
 
@@ -2368,14 +2381,14 @@ def test_vt_turn_driver_09_managed_work_follows_quota_replan_intervals(tmp_path:
             pytest.fail("the follow-up wake did not return to a scheduled wait")
         assert view["state"] == "scheduled" and view["next_eligible_at_ms"] > time.time() * 1000, view
         calls = [json.loads(line) for line in trace.read_text().splitlines()]
-        assert [call["policy"]["type"] for call in calls] == (["workspaceWrite"] * 6 + ["readOnly"]) * 2
+        assert [call["governance"] for call in calls] == ([False] * 6 + [True]) * 2
+        assert all(call["policy"]["type"] == "workspaceWrite" for call in calls)
         assert len({call["thread"] for call in calls}) == 1
-        # Reuse within a work segment. Each policy transition starts cold,
-        # even on the same thread. Every supplied snapshot retained the request.
+        # The role changes without a policy transition. Reuse the same snapshot
+        # until compaction or the confirmed Inbox read changes its basis.
         reads = trace.with_suffix(".continuity").read_text().splitlines()
         # Native compaction after request two retires the old baseline once.
-        assert len(reads) == len(calls) and reads[:4] == ["full", "warm", "full", "warm"], reads
-        assert reads[6:] == ["full", "full"] + ["warm"] * 5 + ["full"], reads
+        assert reads == ["full", "warm", "full"] + ["warm"] * 10 + ["full"], reads
         journals = [json.loads(p.read_text()) for p in (runtime / "goals" / goal / "turns").glob("*.json")]
         _assert_interval_settlements(_read_run_index(runtime, goal), journals, goal, worker, todo)
         assert not request(route, {**settings, "continue_goal": False})["continue_goal"]

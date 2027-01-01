@@ -60,6 +60,7 @@ _RESUME_ITEM_FIELDS = (
     "status",
     "task_class",
     "archive_state",
+    "superseded_by",
     "source_section",
     "claimed_by",
     "task_repository",

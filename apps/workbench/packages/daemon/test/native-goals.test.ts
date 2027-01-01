@@ -15,6 +15,7 @@ import type { EmittedEvent } from '../src/events.js';
 import type { TurnHooks } from '../src/adapters/types.js';
 import { ThreadManager } from '../src/threads.js';
 import { Store } from '../src/store.js';
+import { StewardReplyRecoveryService } from '../src/steward-reply-recovery.js';
 import { AttachmentStore } from '../src/attachments.js';
 const here = dirname(fileURLToPath(import.meta.url));
 const input = (text: string) => ({ text, images: [] });
@@ -347,6 +348,102 @@ test('goal controls reject during startup and bypass a full queue without releas
     assert.equal(entries.filter(e => e.type === 'turn.error').length, 0);
   } finally {
     release();
+    await manager.shutdown();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const control of ['done', 'failed', 'pending', 'absent']) {
+  test(`restart recovers the running turn once with /goal control ${control}`, { timeout: 5000 }, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'goal-restart-'));
+    const adapter = new CodexAppServerAdapter([]);
+    const running = Promise.withResolvers<void>();
+    const pending = new Promise<never>(() => {});
+    adapter.start = async () => ({
+      agentSessionId: 'session',
+      prompt() { running.resolve(); return pending; },
+      async controlGoal() {
+        if (control === 'failed') throw new Error('goal unavailable');
+        return control === 'pending' ? pending : 'working';
+      },
+      async cancel() {},
+      async close() {},
+    });
+    let store = new Store(dir);
+    let manager = new ThreadManager(store, new Map([['codex', adapter]]), [dir], new AttachmentStore(dir));
+    t.after(async () => {
+      await manager.shutdown({ timeoutMs: 0 });
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const restart = async () => {
+      // The adapter never acknowledges the in-flight prompt before the hub stops.
+      await manager.shutdown({ timeoutMs: 0 });
+      store.close();
+      store = new Store(dir);
+      manager = new ThreadManager(store, new Map(), [dir], new AttachmentStore(dir));
+      return manager.recoverInterrupted();
+    };
+
+    const { id } = await manager.createThread({ agent: 'codex', cwd: dir });
+    const work = await manager.startTurn(id, { text: '/goal slow', fromUser: true });
+    assert.ok('turnId' in work);
+    await running.promise;
+    if (control !== 'absent') {
+      const settled = Promise.withResolvers<void>();
+      manager.subscribe(e => {
+        if (e.type === 'turn.done' || e.type === 'turn.error') settled.resolve();
+      });
+      const query = await manager.startTurn(id, { text: '/goal', queue: true });
+      assert.ok('turnId' in query);
+      if (control !== 'pending') await settled.promise;
+      assert.equal(store.listTurnEvents(id, query.turnId)[0].data.control, true);
+      assert.equal(store.turnEndEvent(id, query.turnId)?.type,
+        control === 'done' ? 'turn.done' : control === 'failed' ? 'turn.error' : undefined);
+      assert.equal(store.openTurn(id), control === 'pending' ? query.turnId : null);
+    }
+    assert.equal(store.getThread(id)?.status, 'running');
+    assert.equal(store.turnEndEvent(id, work.turnId), null);
+    const before = store.listEvents(id, 0, -1);
+    const interrupted = await restart();
+    assert.deepEqual(interrupted, [{ threadId: id, turnId: work.turnId }]);
+    const after = store.listEvents(id, 0, -1);
+    assert.deepEqual(after.slice(0, before.length), before);
+    assert.deepEqual(after.slice(before.length).map(e => [e.turnId, e.type, e.data.code]),
+      [[work.turnId, 'turn.error', 'interrupted']]);
+
+    if (control === 'done') {
+      const replies = new StewardReplyRecoveryService({ store, manager });
+      try {
+        replies.enqueueInterrupted(interrupted);
+        await replies.reconcilePending();
+        assert.equal(replies.get(work.turnId)?.status, 'suppressed');
+      } finally { replies.dispose(); }
+    }
+    assert.deepEqual(await restart(), []);
+    assert.deepEqual(store.listEvents(id, 0, -1), after);
+  });
+}
+
+test('restart stops at the settled foreground turn even with an older orphan and a pending control', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'goal-restart-'));
+  const store = new Store(dir);
+  const manager = new ThreadManager(store, new Map(), [dir], new AttachmentStore(dir));
+  try {
+    for (const end of ['turn.done', 'turn.error'] as const) {
+      const id = end;
+      store.createThread({ id, agent: 'codex', cwd: dir, title: 'x', permissionMode: 'ask', model: null, effort: null });
+      store.appendEvent(id, 'older', 'turn.started', { text: 'old work' });
+      store.appendEvent(id, 'work', 'turn.started', { text: 'work' });
+      store.appendEvent(id, 'query', 'turn.started', { text: '/goal', control: true });
+      store.appendEvent(id, 'work', end, {});
+      store.updateThread(id, { status: 'running' });
+      const before = store.listEvents(id, 0, -1);
+      assert.deepEqual(manager.recoverInterrupted(), []);
+      assert.deepEqual(store.listEvents(id, 0, -1), before);
+    }
+  } finally {
     await manager.shutdown();
     store.close();
     rmSync(dir, { recursive: true, force: true });

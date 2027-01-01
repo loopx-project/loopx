@@ -7,12 +7,35 @@ import re
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 
-from ...public_safe_text import find_private_text_match, find_public_safe_local_path
-from ..content_digest import BARE_SHA256_PATTERN
-from ..runtime.public_safety import validate_public_safe_value
+from ..runtime.held_out_verify_tree_attestation import (
+    HELD_OUT_VERIFY_TREE_ATTESTATION_SCHEMA_VERSION as HELD_OUT_VERIFY_TREE_ATTESTATION_SCHEMA_VERSION,
+    _HELD_OUT_VERIFY_TREE_ATTESTATION_FIELDS as _HELD_OUT_VERIFY_TREE_ATTESTATION_FIELDS,
+    _HEX_SHA_RE as _HEX_SHA_RE,
+    _HeldOutVerifyTreeAttestationCheck as _HeldOutVerifyTreeAttestationCheck,
+    _contains_private_verify_tree_text as _contains_private_verify_tree_text,
+    _inspect_held_out_verify_tree_attestation as _inspect_held_out_verify_tree_attestation,
+    _is_safe_attestation_token as _is_safe_attestation_token,
+    _is_valid_iso_timestamp as _is_valid_iso_timestamp,
+    validate_held_out_verify_tree_attestation as validate_held_out_verify_tree_attestation,
+)
+from .release_evaluation_guardrails import (
+    MINOR_RELEASE_GUARDRAILS_SCHEMA_VERSION as MINOR_RELEASE_GUARDRAILS_SCHEMA_VERSION,
+    FORMAL_GUARDRAILS_SERIES as _FORMAL_GUARDRAILS_SERIES,
+    MinorReleaseGuardrailsSpec as _MinorReleaseGuardrailsSpec,
+    _as_float,
+    _as_int,
+    _as_bool,
+    _as_str,
+    _as_mapping,
+    _as_sequence,
+    parse_minor_release_guardrails as _parse_minor_release_guardrails,
+    validate_paired_evidence as _validate_paired_evidence,
+    validate_public_evidence_refs as _validate_public_evidence_refs,
+    validate_rolling_main_context as _validate_rolling_main_context_impl,
+    validate_series_release_guardrails as _validate_series_release_guardrails,
+)
 from .release_metadata import checkout_release_metadata, read_release_json
 
 
@@ -22,36 +45,10 @@ RELEASE_EVALUATION_SCHEMA_VERSION = "loopx_release_evaluation_v0"
 RELEASE_EVALUATION_GATE_RECEIPT_SCHEMA_VERSION = (
     "release_evaluation_gate_receipt_v0"
 )
-HELD_OUT_VERIFY_TREE_ATTESTATION_SCHEMA_VERSION = (
-    "held_out_verify_tree_attestation_v0"
-)
 
 _SEMVER_RE = re.compile(
     r"^(?P<major>0|[1-9][0-9]*)\.(?P<minor>0|[1-9][0-9]*)\.(?P<patch>0|[1-9][0-9]*)"
     r"(?:[-+][0-9A-Za-z.-]+)?$"
-)
-_HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
-_SAFE_ATTESTATION_TOKEN_RE = re.compile(
-    r"^[A-Za-z0-9][A-Za-z0-9_.:@+/\-]{0,159}$"
-)
-_PRIVATE_SUITE_REF_RE = re.compile(
-    r"(?:^|[\s/\\'\"`(\[:=])suites[/\\]", re.IGNORECASE
-)
-_HELD_OUT_VERIFY_TREE_ATTESTATION_FIELDS = frozenset(
-    {
-        "schema_version",
-        "pack_id",
-        "tier",
-        "candidate_core_sha",
-        "pinned_tree_sha",
-        "manifest_sha256",
-        "passed_count",
-        "failed_count",
-        "skipped_count",
-        "exit_code",
-        "generated_at",
-        "attestation_sha256",
-    }
 )
 _DEFAULT_HELD_OUT_VERIFY_TREE_B_CAP = 16.0
 _EXPECTED_DOMAIN_IDS = ("D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8")
@@ -126,52 +123,16 @@ def _load_json_object(path: Path, *, label: str) -> dict[str, object]:
     return loaded
 
 
-def _as_float(value: object, *, field: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{field} must be a number")
-    return float(value)
-
-
 def _as_optional_float(value: object, *, field: str) -> float | None:
     if value is None:
         return None
     return _as_float(value, field=field)
 
 
-def _as_int(value: object, *, field: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{field} must be an integer")
-    return value
-
-
-def _as_bool(value: object, *, field: str) -> bool:
-    if not isinstance(value, bool):
-        raise ValueError(f"{field} must be a boolean")
-    return value
-
-
-def _as_str(value: object, *, field: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{field} must be a non-empty string")
-    return value.strip()
-
-
 def _as_optional_str(value: object, *, field: str) -> str | None:
     if value is None:
         return None
     return _as_str(value, field=field)
-
-
-def _as_mapping(value: object, *, field: str) -> Mapping[str, object]:
-    if not isinstance(value, Mapping):
-        raise ValueError(f"{field} must be an object")
-    return value
-
-
-def _as_sequence(value: object, *, field: str) -> Sequence[object]:
-    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
-        raise ValueError(f"{field} must be an array")
-    return value
 
 
 def _parse_caps(
@@ -626,210 +587,11 @@ def _validate_domain_map(
     computed_total = round(
         sum(normalized[did] * weights[did] for did in _EXPECTED_DOMAIN_IDS), 1
     )
-    if abs(computed_total - reported_total) > 0.1:
+    if computed_total != reported_total:
         issues.append(
             f"{label}_weighted_total_mismatch:expected_{computed_total}_got_{reported_total}"
         )
     return normalized
-
-
-def _contains_private_verify_tree_text(value: object) -> bool:
-    if isinstance(value, Mapping):
-        return any(
-            _contains_private_verify_tree_text(k)
-            or _contains_private_verify_tree_text(v)
-            for k, v in value.items()
-        )
-    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
-        return any(_contains_private_verify_tree_text(item) for item in value)
-    if not isinstance(value, str):
-        return False
-    return (
-        find_public_safe_local_path(value) is not None
-        or _PRIVATE_SUITE_REF_RE.search(value) is not None
-        or find_private_text_match(value) is not None
-    )
-
-
-def _is_safe_attestation_token(value: object) -> bool:
-    if not isinstance(value, str):
-        return False
-    text = value.strip()
-    if not text or ".." in text:
-        return False
-    if _SAFE_ATTESTATION_TOKEN_RE.fullmatch(text) is None:
-        return False
-    return not _contains_private_verify_tree_text(text)
-
-
-def _is_valid_iso_timestamp(value: object) -> bool:
-    if not isinstance(value, str) or not value.strip():
-        return False
-    text = value.strip()
-    try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
-        return False
-    return parsed.tzinfo is not None
-
-
-@dataclass(frozen=True)
-class _HeldOutVerifyTreeAttestationCheck:
-    qualified: bool
-    errors: list[str]
-    qualification_issues: list[str]
-
-
-def _inspect_held_out_verify_tree_attestation(
-    raw_attestation: object,
-    *,
-    expected_commit: str | None = None,
-) -> _HeldOutVerifyTreeAttestationCheck:
-    """Separate hard structural/public-safe errors from passing qualification status."""
-    if not isinstance(raw_attestation, Mapping):
-        return _HeldOutVerifyTreeAttestationCheck(
-            qualified=False,
-            errors=["held_out_verify_tree_attestation_must_be_object"],
-            qualification_issues=[],
-        )
-
-    errors: list[str] = []
-    qualification_issues: list[str] = []
-    private_leak = _contains_private_verify_tree_text(raw_attestation)
-    if not private_leak:
-        try:
-            validate_public_safe_value(
-                raw_attestation, path="held_out_verify_tree_attestation"
-            )
-        except ValueError:
-            private_leak = True
-    if private_leak:
-        errors.append("held_out_verify_tree_attestation_private_content")
-
-    unknown = sorted(
-        str(key)
-        for key in raw_attestation
-        if str(key) not in _HELD_OUT_VERIFY_TREE_ATTESTATION_FIELDS
-    )
-    if unknown:
-        errors.append(
-            f"held_out_verify_tree_attestation_unexpected_fields:{','.join(unknown)}"
-        )
-
-    missing = sorted(
-        field
-        for field in _HELD_OUT_VERIFY_TREE_ATTESTATION_FIELDS
-        if field not in raw_attestation
-    )
-    if missing:
-        errors.append(
-            f"held_out_verify_tree_attestation_missing_fields:{','.join(missing)}"
-        )
-
-    if (
-        "schema_version" in raw_attestation
-        and raw_attestation.get("schema_version")
-        != HELD_OUT_VERIFY_TREE_ATTESTATION_SCHEMA_VERSION
-    ):
-        errors.append("held_out_verify_tree_attestation_invalid_schema_version")
-
-    if "pack_id" in raw_attestation and not _is_safe_attestation_token(
-        raw_attestation.get("pack_id")
-    ):
-        errors.append("held_out_verify_tree_attestation_invalid_pack_id")
-
-    if "tier" in raw_attestation and not _is_safe_attestation_token(
-        raw_attestation.get("tier")
-    ):
-        errors.append("held_out_verify_tree_attestation_invalid_tier")
-
-    if "candidate_core_sha" in raw_attestation:
-        raw_core_sha = raw_attestation.get("candidate_core_sha")
-        if (
-            not isinstance(raw_core_sha, str)
-            or _HEX_SHA_RE.fullmatch(raw_core_sha.strip().lower()) is None
-        ):
-            errors.append(
-                "held_out_verify_tree_attestation_invalid_candidate_core_sha"
-            )
-        elif (
-            expected_commit is not None
-            and raw_core_sha.strip().lower() != expected_commit.strip().lower()
-        ):
-            qualification_issues.append(
-                "held_out_verify_tree_attestation_commit_mismatch"
-            )
-
-    if "pinned_tree_sha" in raw_attestation:
-        raw_tree_sha = raw_attestation.get("pinned_tree_sha")
-        if (
-            not isinstance(raw_tree_sha, str)
-            or _HEX_SHA_RE.fullmatch(raw_tree_sha.strip().lower()) is None
-        ):
-            errors.append(
-                "held_out_verify_tree_attestation_invalid_pinned_tree_sha"
-            )
-
-    for digest_field in ("manifest_sha256", "attestation_sha256"):
-        if digest_field in raw_attestation:
-            raw_digest = raw_attestation.get(digest_field)
-            if (
-                not isinstance(raw_digest, str)
-                or BARE_SHA256_PATTERN.fullmatch(raw_digest) is None
-            ):
-                errors.append(
-                    f"held_out_verify_tree_attestation_invalid_{digest_field}"
-                )
-
-    for count_field in ("passed_count", "failed_count", "skipped_count"):
-        if count_field in raw_attestation:
-            raw_count = raw_attestation.get(count_field)
-            if isinstance(raw_count, bool) or not isinstance(raw_count, int) or raw_count < 0:
-                errors.append(
-                    f"held_out_verify_tree_attestation_invalid_{count_field}"
-                )
-
-    if "exit_code" in raw_attestation:
-        raw_exit = raw_attestation.get("exit_code")
-        if isinstance(raw_exit, bool) or not isinstance(raw_exit, int):
-            errors.append("held_out_verify_tree_attestation_invalid_exit_code")
-
-    if "generated_at" in raw_attestation and not _is_valid_iso_timestamp(
-        raw_attestation.get("generated_at")
-    ):
-        errors.append("held_out_verify_tree_attestation_invalid_generated_at")
-
-    exit_code_val = raw_attestation.get("exit_code")
-    failed_count_val = raw_attestation.get("failed_count")
-    if (
-        not isinstance(exit_code_val, bool)
-        and isinstance(exit_code_val, int)
-        and not isinstance(failed_count_val, bool)
-        and isinstance(failed_count_val, int)
-        and failed_count_val >= 0
-        and (exit_code_val != 0 or failed_count_val != 0)
-    ):
-        qualification_issues.append("held_out_verify_tree_attestation_failed")
-
-    deduped_errors = sorted(set(errors))
-    deduped_qualification = sorted(set(qualification_issues))
-    return _HeldOutVerifyTreeAttestationCheck(
-        qualified=(not deduped_errors and not deduped_qualification),
-        errors=deduped_errors,
-        qualification_issues=deduped_qualification,
-    )
-
-
-def validate_held_out_verify_tree_attestation(
-    raw_attestation: object,
-    *,
-    expected_commit: str | None = None,
-) -> tuple[bool, list[str]]:
-    """Validate whether a public-safe held_out_verify_tree_attestation_v0 receipt qualifies."""
-    check = _inspect_held_out_verify_tree_attestation(
-        raw_attestation, expected_commit=expected_commit
-    )
-    return check.qualified, sorted(set([*check.errors, *check.qualification_issues]))
 
 
 def _extract_held_out_verify_tree_attestation(
@@ -866,7 +628,9 @@ def _validate_battlelines(
     issues: list[str],
     has_valid_held_out_attestation: bool = False,
     enforce_held_out_attestation_cap: bool = True,
-) -> None:
+    require_verifiable_paired_evidence: bool = False,
+    require_public_evidence_refs: bool = False,
+) -> tuple[float | None, dict[str, float] | None]:
     raw_lines = _as_sequence(evaluation.get("battlelines"), field="evaluation.battlelines")
     seen_scores: dict[str, float] = {}
     benchmark_uplift_claimed = _as_bool(
@@ -885,6 +649,8 @@ def _validate_battlelines(
         if bid in seen_scores:
             issues.append(f"duplicate_battleline:{bid}")
             continue
+        if line.get("domain_id") != spec.battleline_meta[bid][0]:
+            issues.append(f"battleline_domain_mismatch:{bid}")
         dims = _as_mapping(line.get("dimensions"), field=f"battlelines.{bid}.dimensions")
         dim_values = {
             key: _as_float(dims.get(key), field=f"battlelines.{bid}.dimensions.{key}")
@@ -895,7 +661,7 @@ def _validate_battlelines(
                 issues.append(f"dimension_out_of_range:{bid}:{key}")
         score = _as_float(line.get("score"), field=f"battlelines.{bid}.score")
         expected_score = round(sum(dim_values.values()), 1)
-        if abs(expected_score - score) > 0.1:
+        if expected_score != score:
             issues.append(f"battleline_sum_mismatch:{bid}")
         paired = _as_bool(
             line.get("paired_public_evidence"),
@@ -907,6 +673,18 @@ def _validate_battlelines(
         )
         if not paired and dim_values["C"] > spec.c_cap:
             issues.append(f"c_cap_exceeded_without_paired_evidence:{bid}")
+        _validate_paired_evidence(
+            line,
+            bid=bid,
+            c_value=dim_values["C"],
+            c_cap=spec.c_cap,
+            paired=paired,
+            benchmark_uplift_claimed=benchmark_uplift_claimed,
+            require_verifiable=require_verifiable_paired_evidence,
+            issues=issues,
+        )
+        if require_public_evidence_refs:
+            _validate_public_evidence_refs(line, bid=bid, issues=issues)
         if default_off and dim_values["D"] > spec.d_cap:
             issues.append(f"d_cap_exceeded_when_default_off:{bid}")
         if spec.b_dual_stack_ci_cap is not None:
@@ -950,12 +728,12 @@ def _validate_battlelines(
     missing = sorted(set(spec.battleline_meta) - set(seen_scores))
     if missing:
         issues.append(f"missing_battlelines:{','.join(missing[:5])}")
-        return
+        return None, None
 
     for did in _EXPECTED_DOMAIN_IDS:
         ids = spec.domain_battlelines[did]
         mean_a = round(sum(seen_scores[bid] for bid in ids) / len(ids), 1)
-        if abs(mean_a - a_domains[did]) > 0.1:
+        if mean_a != a_domains[did]:
             issues.append(f"domain_a_average_mismatch:{did}")
 
     b_scale = _as_mapping(evaluation.get("b_scale"), field="evaluation.b_scale")
@@ -982,10 +760,32 @@ def _validate_battlelines(
         core_count += len(core_ids)
         if core_ids:
             mean_b = round(sum(seen_scores[bid] for bid in core_ids) / len(core_ids), 1)
-            if abs(mean_b - b_domains[did]) > 0.1:
+            if mean_b != b_domains[did]:
                 issues.append(f"domain_b_average_mismatch:{did}")
     if _as_int(b_scale.get("battleline_count"), field="b_scale.battleline_count") != core_count:
         issues.append("b_scale_battleline_count_mismatch")
+    return b_reported, b_domains
+
+
+def _validate_rolling_main_context(
+    evaluation: Mapping[str, object],
+    *,
+    spec: _RubricSpec,
+    top_a_score: float,
+    top_b_score: float | None,
+    candidate_major: int,
+    issues: list[str],
+) -> None:
+    _validate_rolling_main_context_impl(
+        evaluation,
+        weights=spec.weights,
+        top_a_score=top_a_score,
+        top_b_score=top_b_score,
+        candidate_major=candidate_major,
+        validate_domain_map=_validate_domain_map,
+        validate_battlelines=lambda ev, **kw: _validate_battlelines(ev, spec=spec, **kw),
+        issues=issues,
+    )
 
 
 def _validate_source_and_git(
@@ -1331,6 +1131,7 @@ def _validate_evaluation_against_specs(
     tag_objects: Mapping[tuple[str, str], str] | None = None,
     enforce_clean_gate: bool = True,
     disk_archived_specs: Mapping[str, _RubricSpec] | None = None,
+    minor_release_guardrails: _MinorReleaseGuardrailsSpec | None = None,
 ) -> list[str]:
     issues: list[str] = []
     if evaluation.get("schema_version") != RELEASE_EVALUATION_SCHEMA_VERSION:
@@ -1408,7 +1209,7 @@ def _validate_evaluation_against_specs(
             issues.append("missing_delta_from_prior")
         else:
             expected_delta = round(a_reported - prior_a, 1)
-            if abs(_as_float(delta_val, field="a_scale.delta_from_prior") - expected_delta) > 0.1:
+            if _as_float(delta_val, field="a_scale.delta_from_prior") != expected_delta:
                 issues.append(f"delta_from_prior_mismatch:expected_{expected_delta}")
 
     scope = _as_str(
@@ -1421,6 +1222,11 @@ def _validate_evaluation_against_specs(
     elif enforce_clean_gate and scope != "full_41_battlelines":
         issues.append("clean_gate_requires_full_41_battlelines")
 
+    expected_semver = parse_semver_tuple(expected_version)
+    require_verifiable_paired = expected_semver >= _FORMAL_GUARDRAILS_SERIES
+    b_reported_final: float | None = None
+    b_domains_final: dict[str, float] | None = None
+
     for spec in specs_to_check:
         a_domains = _validate_domain_map(
             a_scale.get("domain_scores"),
@@ -1430,15 +1236,38 @@ def _validate_evaluation_against_specs(
             issues=issues,
         )
         if scope_valid and scope == "full_41_battlelines":
-            candidate_major = parse_semver_tuple(expected_version)[0]
-            _validate_battlelines(
+            candidate_major = expected_semver[0]
+            b_reported_final, b_domains_final = _validate_battlelines(
                 evaluation,
                 spec=spec,
                 a_domains=a_domains,
                 candidate_major=candidate_major,
                 issues=issues,
                 has_valid_held_out_attestation=has_valid_held_out_attestation,
+                require_verifiable_paired_evidence=require_verifiable_paired,
+                require_public_evidence_refs=require_verifiable_paired,
             )
+
+    _validate_rolling_main_context(
+        evaluation,
+        spec=active_spec,
+        top_a_score=a_reported,
+        top_b_score=b_reported_final,
+        candidate_major=expected_semver[0],
+        issues=issues,
+    )
+
+    if enforce_clean_gate:
+        _validate_series_release_guardrails(
+            evaluation,
+            expected_version=expected_version,
+            guardrails=minor_release_guardrails,
+            parse_semver=parse_semver_tuple,
+            a_reported=a_reported,
+            b_reported=b_reported_final,
+            b_domains=b_domains_final,
+            issues=issues,
+        )
 
     _validate_archived_assessments(
         evaluation,
@@ -1479,6 +1308,7 @@ def validate_evaluation_document(
 ) -> list[str]:
     """Validate one release evaluation payload against horizon rules and return issues."""
     active_spec, archived_specs, exit_gates_by_major = _validate_horizon(horizon)
+    minor_guardrails = _parse_minor_release_guardrails(horizon, parse_semver=parse_semver_tuple)
     parity_issues: list[str] = []
     disk_specs: dict[str, _RubricSpec] | None = None
     if evaluations_dir is not None:
@@ -1502,6 +1332,7 @@ def validate_evaluation_document(
         tag_repo=repo_root if verify_git_tags else None,
         enforce_clean_gate=enforce_clean_gate,
         disk_archived_specs=disk_specs,
+        minor_release_guardrails=minor_guardrails,
     )
     return sorted(set([*parity_issues, *doc_issues]))
 
@@ -1544,6 +1375,7 @@ def validate_release_evaluation_gate(
     evaluation_json: Path | None = None,
     repo_root: Path | None = None,
     verify_git_tags: bool = False,
+    patch_change_summary: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Run the deterministic a/b/c release evaluation gate for a candidate source."""
     candidate_version = _as_str(
@@ -1551,16 +1383,24 @@ def validate_release_evaluation_gate(
     )
     transition_kind = classify_semver_transition(candidate_version, prior_stable_version)
     (
-        _horizon,
+        horizon,
         active_spec,
         archived_specs,
         exit_gates_by_major,
         parity_issues_by_file,
         disk_specs,
     ) = _load_validated_ledger_rubrics(evaluations_dir)
+    minor_guardrails = _parse_minor_release_guardrails(horizon, parse_semver=parse_semver_tuple)
     parity_issues = [
         item for file_issues in parity_issues_by_file.values() for item in file_issues
     ]
+    missing_prior_issues: list[str] = []
+    if (
+        transition_kind in {"major", "minor"}
+        and parse_semver_tuple(candidate_version) >= _FORMAL_GUARDRAILS_SERIES
+        and (prior_stable_version is None or not prior_stable_version.strip())
+    ):
+        missing_prior_issues.append("missing_prior_stable_version_for_formal_release")
 
     if evaluation_json is not None and transition_kind != "patch":
         resolved_path: Path | None = evaluation_json if evaluation_json.is_file() else None
@@ -1587,7 +1427,7 @@ def validate_release_evaluation_gate(
             "evaluation_path": None,
             "a_scale_score": None,
             "b_scale_score": None,
-            "issues": sorted(set([*parity_issues, issue])),
+            "issues": sorted(set([*parity_issues, *missing_prior_issues, issue])),
         }
 
     evaluation = _load_json_object(resolved_path, label="release evaluation")
@@ -1624,11 +1464,13 @@ def validate_release_evaluation_gate(
                 prior_major_for_gate=None,
                 enforce_clean_gate=parse_semver_tuple(prior_expected_ver) >= (2, 3, 0),
                 disk_archived_specs=disk_specs,
+                minor_release_guardrails=minor_guardrails,
             )
             extra_issues.extend(f"prior_evaluation:{item}" for item in prior_doc_issues)
         else:
             extra_issues.append(f"missing_prior_stable_evaluation:v{prior_ver}")
 
+    patch_reevaluation: dict[str, object] | None = None
     if transition_kind == "patch":
         parent_version = str(inherited_tag or "").removeprefix("v")
         issues = _validate_evaluation_against_specs(
@@ -1643,7 +1485,34 @@ def validate_release_evaluation_gate(
             tag_repo=repo_root if verify_git_tags else None,
             enforce_clean_gate=parse_semver_tuple(parent_version) >= (2, 3, 0),
             disk_archived_specs=disk_specs,
+            minor_release_guardrails=minor_guardrails,
         )
+        if patch_change_summary is not None:
+            from .patch_reevaluation_policy import evaluate_patch_reevaluation_trigger
+
+            candidate_commit = str(candidate_source.get("git_commit") or "").strip() or None
+            eval_doc: Mapping[str, object] = evaluation
+            if evaluation_json is not None and evaluation_json.is_file():
+                eval_doc = _load_json_object(
+                    evaluation_json, label="candidate patch evaluation"
+                )
+            else:
+                current_path = evaluations_dir / "current.json"
+                if current_path.is_file():
+                    eval_doc = _load_json_object(
+                        current_path, label="current release evaluation"
+                    )
+            patch_reevaluation = evaluate_patch_reevaluation_trigger(
+                candidate_version=candidate_version,
+                candidate_commit=candidate_commit,
+                patch_change_summary=patch_change_summary,
+                evaluation_document=eval_doc,
+            )
+            patch_issues = patch_reevaluation.get("issues")
+            if isinstance(patch_issues, list):
+                extra_issues.extend(
+                    str(item) for item in patch_issues if isinstance(item, str)
+                )
     else:
         candidate_major = parse_semver_tuple(candidate_version)[0]
         if transition_kind == "major":
@@ -1667,8 +1536,9 @@ def validate_release_evaluation_gate(
             tag_repo=repo_root if verify_git_tags else None,
             enforce_clean_gate=True,
             disk_archived_specs=disk_specs,
+            minor_release_guardrails=minor_guardrails,
         )
-    issues = sorted(set([*parity_issues, *issues, *extra_issues]))
+    issues = sorted(set([*parity_issues, *missing_prior_issues, *issues, *extra_issues]))
 
     a_scale = evaluation.get("a_scale")
     b_scale = evaluation.get("b_scale")
@@ -1685,6 +1555,11 @@ def validate_release_evaluation_gate(
         "a_scale_score": a_score,
         "b_scale_score": b_score,
         "issues": issues,
+        **(
+            {"patch_reevaluation": patch_reevaluation}
+            if patch_reevaluation is not None
+            else {}
+        ),
     }
 
 
@@ -1751,6 +1626,7 @@ def validate_evaluation_ledger_tree(
         parity_issues_by_file,
         disk_specs,
     ) = _load_validated_ledger_rubrics(evaluations_dir)
+    minor_guardrails = _parse_minor_release_guardrails(horizon, parse_semver=parse_semver_tuple)
     history_dir = evaluations_dir / "history"
     history_files = sorted(
         history_dir.glob("v*.json"),
@@ -1787,6 +1663,7 @@ def validate_evaluation_ledger_tree(
             tag_objects=tag_objects,
             enforce_clean_gate=parsed >= (2, 3, 0),
             disk_archived_specs=disk_specs,
+            minor_release_guardrails=minor_guardrails,
         )
         if issues:
             all_issues[path.name] = issues
@@ -1810,6 +1687,7 @@ def validate_evaluation_ledger_tree(
             prior_major_for_gate=None,
             enforce_clean_gate=parse_semver_tuple(current_ver) >= (2, 3, 0),
             disk_archived_specs=disk_specs,
+            minor_release_guardrails=minor_guardrails,
         )
         if current_issues:
             all_issues["current.json"] = current_issues

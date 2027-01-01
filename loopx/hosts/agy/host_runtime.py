@@ -7,7 +7,7 @@ events and reserves continuation decisions before replying to the host.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
@@ -23,12 +23,20 @@ import urllib.error
 import urllib.request
 from uuid import uuid4
 
+from ...capabilities.native_chat.antigravity_contracts import (
+    AntigravityEndpointDict,
+    as_endpoint_dict,
+)
 from ...capabilities.native_chat.antigravity_discovery import (
     _NO_PROXY_OPENER,
+    _default_run_command,
+    _default_uid,
     _index_step_batch,
     _local_url,
     _read_trajectory_steps,
     _rpc_post,
+    CommandRunner,
+    RpcPostFn,
     discover_antigravity_language_server,
 )
 from ...command_invocation import loopx_cli_argv
@@ -38,7 +46,7 @@ from ...file_lock import exclusive_file_lock
 from ...public_safe_text import HOST_DIAGNOSTIC_CREDENTIAL_PATTERN
 from ..errors import CodexChatAgentError
 from . import AGY_HOST_CAPABILITIES as AGY_HOST_CAPABILITIES
-from . import AGY_STOP_HOOK_TIMEOUT_SECONDS
+from . import AGY_STOP_HOOK_TIMEOUT_SECONDS, DEFAULT_AGY_HOME
 from .launchd_watchdog import (
     DEFAULT_LAUNCHD_INTERVAL_SECONDS,
     DEFAULT_LONG_IDLE_SECONDS,
@@ -46,6 +54,85 @@ from .launchd_watchdog import (
     build_antigravity_launchd_plist as build_antigravity_launchd_plist,
     install_launchd as install_launchd,
 )
+from .thread_activity import (
+    _TRANSCRIPT_TAIL_BYTES,
+    _is_non_symlink_file,
+    _read_tail_lines,
+    _safe_conversation_dir,
+)
+
+DEFAULT_AGY_OAR_MAX_TRANSCRIPT_BYTES = 12 * 1024 * 1024
+_AGY_THREAD_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_AGY_STREAM_TIMEOUT_MARKERS = ("stream idle timeout", "context deadline exceeded")
+
+
+def _agy_oar_max_transcript_bytes() -> int:
+    raw = os.environ.get("LOOPX_AGY_MAX_TRANSCRIPT_BYTES")
+    if raw is not None and raw.strip():
+        try:
+            return int(raw.strip())
+        except ValueError:
+            return DEFAULT_AGY_OAR_MAX_TRANSCRIPT_BYTES
+    return DEFAULT_AGY_OAR_MAX_TRANSCRIPT_BYTES
+
+
+def agy_transcript(thread_id: str) -> tuple[Path, int, int] | None:
+    """Use the CLI brain only. A desktop conversation is not OAR session evidence."""
+    max_bytes = _agy_oar_max_transcript_bytes()
+    if max_bytes <= 0:
+        return None
+    brain_root_raw = os.environ.get("LOOPX_AGY_BRAIN_ROOT")
+    brain_root = (
+        Path(brain_root_raw).expanduser()
+        if brain_root_raw and brain_root_raw.strip()
+        else Path.home() / ".gemini" / "antigravity-cli" / "brain"
+    )
+    directory = _safe_conversation_dir(brain_root, thread_id)
+    if directory is None or not _AGY_THREAD_ID_RE.fullmatch(thread_id):
+        return None
+    transcript = directory / ".system_generated" / "logs" / "transcript.jsonl"
+    try:
+        if not _is_non_symlink_file(transcript) or not transcript.resolve().is_relative_to(directory):
+            return None
+        size = transcript.stat().st_size
+    except (OSError, RuntimeError):
+        return None
+    if not size:
+        return None
+    return transcript, size, max_bytes
+
+
+def terminal_stream_error(transcript: Path) -> tuple[bool, tuple[datetime, ...]]:
+    """Keep provider events local. A later reply, tool, new input or torn tail supersedes an error."""
+    _, lines = _read_tail_lines(transcript, root=transcript.parents[2], max_bytes=_TRANSCRIPT_TAIL_BYTES)
+    times: list[datetime] = []
+    try:
+        # A recovered retry is not a failed request. Inspect only the terminal
+        # pair of each prompt, never user text or command output.
+        records = (json.loads(line) for line in reversed(lines))
+        for index in range(2):
+            for _ in range(2):
+                event = next(records)
+                if not isinstance(event, dict):
+                    return False, ()
+                error = event.get("error")
+                if not times and isinstance(error, str) and any(m in error.lower() for m in _AGY_STREAM_TIMEOUT_MARKERS):
+                    return True, ()
+                if (event.get("type") != "ERROR_MESSAGE" or event.get("source") != "SYSTEM"
+                        or event.get("status") != "DONE" or not isinstance(error, str)
+                        or not error.endswith(": EOF") or not error.startswith("API error (attempt ")):
+                    return False, ()
+                at = datetime.fromisoformat(str(event.get("created_at")).replace("Z", "+00:00"))
+                if at.tzinfo is None or (times and times[-1] <= at):
+                    return False, ()
+                times.append(at)
+            if not index:
+                next(e for e in records if isinstance(e, dict) and e.get("type") == "USER_INPUT"
+                     and e.get("source") == "USER_EXPLICIT")
+    except (ValueError, RecursionError, StopIteration):
+        return False, ()
+    return False, tuple(times)
+
 
 DEFAULT_STALL_COOLDOWN_SECONDS = MIN_STALL_COOLDOWN_SECONDS
 MIN_INBOX_WAKE_COOLDOWN_SECONDS = 60
@@ -373,6 +460,10 @@ def _native_input(
     if not address and not token:
         endpoint = discover_antigravity_language_server(deadline=deadline)
         if endpoint is None:
+            conv_id = getattr(args, "conversation_id", None)
+            if isinstance(conv_id, str) and conv_id.strip():
+                endpoint = discover_antigravity_cli_endpoint(conv_id, deadline=deadline)
+        if endpoint is None:
             return None
         address, token = endpoint["url"], endpoint["csrf_token"]
     elif not address or not token:
@@ -541,13 +632,159 @@ def _process_start_epoch(pid: int) -> float | None:
         return None
 
 
-def _discover_endpoint() -> tuple[str, str, int | None] | None:
-    endpoint = discover_antigravity_language_server()
+def discover_antigravity_cli_endpoint(
+    conversation_id: str,
+    env: Mapping[str, str] | None = None,
+    *,
+    deadline: float | None = None,
+    rpc_post_fn: RpcPostFn = _rpc_post,
+    run_command_fn: CommandRunner = _default_run_command,
+    getuid_fn: Callable[[], int | None] = _default_uid,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+) -> AntigravityEndpointDict | None:
+    """Discover the live ``agy`` CLI daemon owning ``conversation_id``.
+
+    Antigravity CLI processes share on-disk conversation state and all answer
+    ``ConversationService/GetConversation`` (returning ``RUN_STATE_IDLE`` for
+    conversations loaded in a sibling process), so ownership must be verified
+    against ``GetAllCascadeTrajectories.trajectorySummaries``. Kept local to
+    ``loopx.hosts.agy`` so desktop/Steward discovery never picks up CLI TUIs.
+    """
+    conv_id = str(conversation_id or "").strip()
+    if not conv_id:
+        return None
+    source_env = os.environ if env is None else env
+    explicit_token = str(source_env.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
+    explicit_ls_url = str(source_env.get("ANTIGRAVITY_LS_URL") or "").strip()
+    inherited_ls_address = str(
+        (source_env.get("ANTIGRAVITY_LS_ADDRESS") if explicit_token else "") or ""
+    ).strip()
+    if explicit_ls_url or (explicit_token and not inherited_ls_address):
+        return None
+    if inherited_ls_address:
+        raw_url = (
+            f"http://{inherited_ls_address}"
+            if "://" not in inherited_ls_address
+            else inherited_ls_address
+        )
+        try:
+            _local_url(raw_url)
+        except ValueError:
+            return None
+
+    raw_cli_home = str(source_env.get("AGY_CLI_HOME") or "").strip()
+    if raw_cli_home:
+        cli_home = Path(raw_cli_home).expanduser()
+    else:
+        raw_home = str(source_env.get("HOME") or "").strip()
+        cli_home = (Path(raw_home).expanduser() if raw_home else Path.home()) / DEFAULT_AGY_HOME
+    daemon_dir = cli_home / "daemon"
+    if daemon_dir.is_symlink() or not daemon_dir.is_dir():
+        return None
+    meta_files: list[tuple[float, Path]] = []
+    for file_path in daemon_dir.glob("cli_*.json"):
+        try:
+            if not file_path.is_symlink() and file_path.is_file():
+                meta_files.append((file_path.stat().st_mtime, file_path))
+        except OSError:
+            continue
+    if not meta_files:
+        return None
+
+    process_timeout = 3.0 if deadline is None else min(3.0, deadline - monotonic_fn())
+    if process_timeout <= 0:
+        return None
+    try:
+        uid = getuid_fn()
+        if uid is None:
+            return None
+        ps_out = run_command_fn(
+            ["ps", "-u", str(uid), "-o", "pid=,command="],
+            timeout=process_timeout,
+        )
+    except Exception:
+        return None
+
+    cli_pids: dict[int, bool] = {}
+    for line in ps_out.splitlines():
+        match = re.match(r"^\s*(\d+)\s+(\S+)(.*)$", line)
+        if not match:
+            continue
+        pid, exe, rest = int(match.group(1)), match.group(2), match.group(3)
+        if pid <= 0 or Path(exe).name != "agy":
+            continue
+        cli_pids[pid] = bool(re.search(r"(?:^|\s)server\s+run(?:\s|$)", rest))
+    if not cli_pids:
+        return None
+
+    seen: set[tuple[int, int]] = set()
+    candidates: list[tuple[bool, float, int, int, str]] = []
+    for mtime, file_path in sorted(meta_files, key=lambda item: item[0], reverse=True):
+        try:
+            data: object = json.loads(file_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        pid_raw, port_raw, token_raw = data.get("pid"), data.get("httpPort"), data.get("csrfToken")
+        if (
+            type(pid_raw) is not int
+            or pid_raw <= 0
+            or pid_raw not in cli_pids
+            or data.get("subclientType") not in (None, "cli")
+            or type(port_raw) is not int
+            or not (1 <= port_raw <= 65535)
+            or not isinstance(token_raw, str)
+            or not token_raw.strip()
+            or (pid_raw, port_raw) in seen
+        ):
+            continue
+        seen.add((pid_raw, port_raw))
+        candidates.append((cli_pids[pid_raw], mtime, pid_raw, port_raw, token_raw.strip()))
+    # Probe shared `agy ... server run` daemons before individual TUI sessions.
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+    discovery_deadline = monotonic_fn() + 4.0
+    probe_deadline = min(discovery_deadline, deadline) if deadline is not None else discovery_deadline
+    for _, _, pid_val, port_val, token_val in candidates:
+        remaining = probe_deadline - monotonic_fn()
+        if remaining <= 0:
+            break
+        url = f"http://127.0.0.1:{port_val}"
+        try:
+            resp = rpc_post_fn(
+                url,
+                token_val,
+                "GetAllCascadeTrajectories",
+                {},
+                timeout=min(1.5, remaining),
+            )
+        except CodexChatAgentError:
+            continue
+        summaries = resp.get("trajectorySummaries")
+        if isinstance(summaries, dict) and isinstance(summaries.get(conv_id), dict):
+            return as_endpoint_dict({
+                "url": url,
+                "csrf_token": token_val,
+                "pid": pid_val,
+                "source": "cli_daemon_discovery",
+            })
+    return None
+
+
+def _endpoint_tuple(endpoint: Mapping[str, object] | None) -> tuple[str, str, int | None] | None:
     if endpoint is None:
+        return None
+    url, token = endpoint.get("url"), endpoint.get("csrf_token")
+    if not isinstance(url, str) or not isinstance(token, str):
         return None
     raw_pid = endpoint.get("pid")
     pid = raw_pid if type(raw_pid) is int and raw_pid > 0 else None
-    return endpoint["url"], endpoint["csrf_token"], pid
+    return url, token, pid
+
+
+def _discover_endpoint() -> tuple[str, str, int | None] | None:
+    return _endpoint_tuple(discover_antigravity_language_server())
 
 
 def _probe_conversation_service(
@@ -1120,6 +1357,10 @@ def _probe_wake_blockers(
 def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
     """Wake an idle Antigravity conversation on LS restart, new Inbox attention, or stall."""
     endpoint = _discover_endpoint()
+    if endpoint is None:
+        conv_id = getattr(args, "conversation_id", None)
+        if isinstance(conv_id, str) and conv_id.strip():
+            endpoint = _endpoint_tuple(discover_antigravity_cli_endpoint(conv_id))
     if endpoint is None:
         return {"ok": True, "action": "skipped", "reason": "language_server_unavailable"}
     url, token, ls_pid = endpoint

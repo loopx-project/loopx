@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from canonical_authority_fixture import initialize_canonical_authority
 
 from loopx.control_plane.goals.goal_channel import attach_goal_channel_projection
 from loopx.control_plane.goals.goal_channel_projection import (
@@ -19,6 +19,8 @@ from loopx.control_plane.work_items.task_lease import (
     task_lease_dir,
     task_lease_path,
 )
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 GOAL_ID = "goal-hard-lease-visibility"
@@ -344,7 +346,6 @@ def test_status_attention_queue_surfaces_hard_lease_end_to_end(
     from loopx.control_plane.todos.todo_summary import canonical_todo_read_record, structured_todo_item
     from loopx.status import collect_status
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, repo, runtime_root = _write_status_workspace(tmp_path)
     todo_id = TODO_ID
     lease = _write_active_lease(runtime_root, owner="agent-a", todo_id=todo_id)
@@ -405,7 +406,6 @@ def test_decision_status_read_omits_only_presentation_projections(
     from loopx.control_plane.todos.todo_summary import canonical_todo_read_record, structured_todo_item
     from loopx.status import collect_status
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, repo, runtime_root = _write_status_workspace(tmp_path)
     lease = _write_active_lease(runtime_root, owner="agent-a")
     initialize_canonical_authority(

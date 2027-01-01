@@ -645,13 +645,9 @@ export function computeTurnParentPrefixDigest(params: {
   if (Array.isArray(rawExp)) {
     for (let idx = 0; idx < rawExp.length; idx++) {
       const item = rawExp[idx];
-      const obj = asPlainRecord(item);
-      if (obj) {
-        const itemTodo = typeof obj.todo_id === "string" ? obj.todo_id.trim() : "";
-        if (ignoreTodo && itemTodo === ignoreTodo) {
-          break;
-        }
-      }
+      // An earlier receipt for the same Todo is part of the prefix.
+      // Stop at the first item the span partition can actually replace.
+      if (ignoreTodo && isBoundExploratoryItem(item, ignoreTodo)) break;
       const nextIdx = retainedItems.length;
       retainedItems.push(item);
       const itemToken = rawExpNumbers?.get(String(idx));

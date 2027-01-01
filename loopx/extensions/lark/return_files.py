@@ -12,20 +12,50 @@ import time
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager
 from functools import partial
+from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from .cli_resolution import run_lark_command_with_dispatch_guard
-from .identity_shapes import reply_parent_observations
-from .inbox_reply import _default_runner, _json_object, _message
-from .post_delivery import attachment_reply
-from ..ts_runtime import invoke_ts_module_export
-from ...capabilities.native_chat.file_discovery import read_reply_image, reply_image_attachment
-from ...chat.attachments import normalize_chat_image_attachments
-from ...control_plane.collaboration.inbox import _hash, _read, _root, _write
-from ...control_plane.collaboration.result_files import read_result_file
-from ...file_lock import exclusive_file_lock
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "run_lark_command_with_dispatch_guard": (
+        "loopx.extensions.lark.cli_resolution",
+        "run_lark_command_with_dispatch_guard",
+    ),
+    "reply_parent_observations": ("loopx.extensions.lark.identity_shapes", "reply_parent_observations"),
+    "_default_runner": ("loopx.extensions.lark.inbox_reply", "_default_runner"),
+    "_json_object": ("loopx.extensions.lark.inbox_reply", "_json_object"),
+    "_message": ("loopx.extensions.lark.inbox_reply", "_message"),
+    "attachment_reply": ("loopx.extensions.lark.post_delivery", "attachment_reply"),
+    "invoke_ts_module_export": ("loopx.extensions.ts_runtime", "invoke_ts_module_export"),
+    "read_reply_image": ("loopx.capabilities.native_chat.file_discovery", "read_reply_image"),
+    "reply_image_attachment": ("loopx.capabilities.native_chat.file_discovery", "reply_image_attachment"),
+    "normalize_chat_image_attachments": ("loopx.chat.attachments", "normalize_chat_image_attachments"),
+    "_hash": ("loopx.control_plane.collaboration.inbox", "_hash"),
+    "_read": ("loopx.control_plane.collaboration.inbox", "_read"),
+    "_root": ("loopx.control_plane.collaboration.inbox", "_root"),
+    "_write": ("loopx.control_plane.collaboration.inbox", "_write"),
+    "read_result_file": ("loopx.control_plane.collaboration.result_files", "read_result_file"),
+    "exclusive_file_lock": ("loopx.file_lock", "exclusive_file_lock"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    target = _LAZY_IMPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    return getattr(import_module(module_name), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 # An upload acknowledgement is the resource prefix plus 1-240 token characters.
@@ -46,7 +76,7 @@ def _private_answer_image(url: str, *, allowed_urls: set[str], deadline: float, 
     host = urlsplit(url).hostname
     same_host_urls = {candidate for candidate in allowed_urls if urlsplit(candidate).hostname == host}
     _, mime, data = fetch(url, deadline=deadline, allowed_urls=same_host_urls)
-    return reply_image_attachment(data, mime, index)
+    return _resolve("reply_image_attachment")(data, mime, index)
 
 
 def read_answer_images(source: str, targets: list[str | dict[str, Any] | None], cached: list | None,
@@ -69,11 +99,11 @@ def read_answer_images(source: str, targets: list[str | dict[str, Any] | None], 
             continue
         if local_scope is None or not isinstance(target, dict) or set(target) != {"name", "sha256"}:
             raise ValueError("reply image was not captured in the original Turn")
-        mime, data = read_reply_image(*local_scope, target["name"])
+        mime, data = _resolve("read_reply_image")(*local_scope, target["name"])
         if hashlib.sha256(data).hexdigest() != target["sha256"]:
             raise ValueError("original reply image bytes changed")
-        images.append(reply_image_attachment(data, mime, index))
-    images = normalize_chat_image_attachments(images)
+        images.append(_resolve("reply_image_attachment")(data, mime, index))
+    images = _resolve("normalize_chat_image_attachments")(images)
     # Older queued bytes were fetched before redirect authorization. Keep
     # any recorded provider intent tied to the same bytes.
     if cached is not None and cached != images:
@@ -84,7 +114,7 @@ def _image_upload_scope_rejected(result):
     """Recognize the CLI's explicit App rejection before resource creation."""
     if result.get("returncode") != 3 or str(result.get("stdout") or "").strip():
         return False
-    rejected = _json_object(result.get("stderr"))
+    rejected = _resolve("_json_object")(result.get("stderr"))
     error = rejected.get("error")
     return (
         rejected.get("ok") is False and rejected.get("identity") == "bot"
@@ -100,9 +130,11 @@ def _call(args, cwd, *, runner, private_transport, dispatch_guard=None):
         if private_transport is not None:
             command = [private_transport.cli_bin, *args[1:]]
             if dispatch_guard is not None:
-                return run_lark_command_with_dispatch_guard(private_transport.runner, command, cwd, 30, dispatch_guard)
+                return _resolve("run_lark_command_with_dispatch_guard")(
+                    private_transport.runner, command, cwd, 30, dispatch_guard,
+                )
             return private_transport.runner(command, cwd, 30)
-        return runner(args) if runner is not None else _default_runner(args, cwd=cwd)
+        return runner(args) if runner is not None else _resolve("_default_runner")(args, cwd=cwd)
     except (OSError, subprocess.SubprocessError):
         return {"returncode": 1}
 
@@ -117,13 +149,13 @@ def uploaded_result_files(*, root, profile, provider_ref, attachments, runner=No
     return _uploaded_resources(root=root, profile=profile, provider_ref=provider_ref, attachments=attachments,
         cache_dir="lark-result-files", resource="files", key_field="file_key",
         key_pattern=RESULT_FILE_KEY_PATTERN,
-        read_bytes=lambda attachment: read_result_file(root, attachment),
+        read_bytes=lambda attachment: _resolve("read_result_file")(root, attachment),
         upload_data=lambda attachment: {"file_type": "stream", "file_name": attachment["name"]},
         runner=runner, private_transport=private_transport, before_upload=before_upload, verify_only=verify_only)
 
 
 def _chat_images(attachments):
-    images = normalize_chat_image_attachments(attachments)
+    images = _resolve("normalize_chat_image_attachments")(attachments)
     for image in images:
         image["raw"] = base64.b64decode(image.pop("data_url").split(",", 1)[1], validate=True)
         image["sha256"] = hashlib.sha256(image["raw"]).hexdigest()
@@ -148,7 +180,7 @@ def _restore_unstarted_upload(cache, saved):
     if saved is None:
         cache.unlink()
     else:
-        _write(cache, saved)
+        _resolve("_write")(cache, saved)
 
 
 @contextmanager
@@ -181,13 +213,19 @@ def _authorize_upload_dispatch(guard, source_check, cache, saved, *, guards_spaw
 def _uploaded_resources(*, root, profile, provider_ref, attachments, cache_dir, resource,
                         key_field, key_pattern, read_bytes, upload_data, runner, private_transport,
                         before_upload, verify_only, fence_upload=False, dispatch_guard=None, dispatch_source_check=None):
+    root_fn = _resolve("_root")
+    hash_fn = _resolve("_hash")
+    read_fn = _resolve("_read")
+    write_fn = _resolve("_write")
+    lock_file = _resolve("exclusive_file_lock")
+    json_object_fn = _resolve("_json_object")
     keys = []
     for attachment in attachments:
         identity = {"profile": profile, "provider_ref": provider_ref,
                     "sha256": attachment["sha256"], "name": attachment["name"], "size": attachment["size"]}
-        cache = _root(root) / cache_dir / (_hash(identity) + ".json")
-        with exclusive_file_lock(cache):
-            saved = _read(cache) if cache.exists() else None
+        cache = root_fn(root) / cache_dir / (hash_fn(identity) + ".json")
+        with lock_file(cache):
+            saved = read_fn(cache) if cache.exists() else None
             if saved is not None:
                 if saved.get("identity") != identity:
                     raise ValueError("resource upload identity conflict or acknowledgement unavailable")
@@ -214,7 +252,7 @@ def _uploaded_resources(*, root, profile, provider_ref, attachments, cache_dir, 
                 if not before_upload():
                     raise ValueError("result file return authority revoked")
                 if fence_upload:
-                    _write(cache, {"identity": identity, "upload_started": True})
+                    write_fn(cache, {"identity": identity, "upload_started": True})
                 guard = None
                 if dispatch_guard is not None:
                     guard = partial(
@@ -224,14 +262,14 @@ def _uploaded_resources(*, root, profile, provider_ref, attachments, cache_dir, 
                 uploaded = _call(args, cwd, runner=runner, private_transport=private_transport,
                                  dispatch_guard=guard)
                 if fence_upload and _image_upload_scope_rejected(uploaded):
-                    _write(cache, {"identity": identity, "upload_rejected_scope": LARK_APP_SCOPE_NOT_APPLIED})
+                    write_fn(cache, {"identity": identity, "upload_rejected_scope": LARK_APP_SCOPE_NOT_APPLIED})
                     raise ValueError("result file upload unavailable")
-                payload = _json_object(uploaded.get("stdout"))
+                payload = json_object_fn(uploaded.get("stdout"))
                 data = payload.get("data")
                 key = data.get(key_field) if isinstance(data, dict) else None
                 if uploaded.get("returncode") != 0 or payload.get("ok") is False or not key_pattern.fullmatch(str(key or "")):
                     raise ValueError("result file upload unavailable")
-            _write(cache, {"identity": identity, key_field: key})
+            write_fn(cache, {"identity": identity, key_field: key})
             keys.append(key)
     return tuple(keys)
 
@@ -239,7 +277,7 @@ def _uploaded_resources(*, root, profile, provider_ref, attachments, cache_dir, 
 def verify_result_files(*, project, config_path, profile, chat_id, source_message_id, attempt, text,
                         attachments, keys, runner=None, private_transport=None):
     """Verify resources on the recorded attachment post, including split replies."""
-    text, file_attempt = attachment_reply(project=project, config_path=config_path, attempt=attempt, text=text)
+    text, file_attempt = _resolve("attachment_reply")(project=project, config_path=config_path, attempt=attempt, text=text)
     return _verify_post_resources(profile=profile, chat_id=chat_id, message_id=file_attempt["message_ref"],
         text=text, attachments=attachments, keys=keys, resource_type="file", source_message_id=source_message_id,
         runner=runner, private_transport=private_transport)
@@ -248,7 +286,7 @@ def verify_result_files(*, project, config_path, profile, chat_id, source_messag
 def image_post_matches(
     message: Mapping | None, chat_id: str, text: str, keys: tuple[str, ...], *, bot_ids: tuple[str, str] | None = None,
 ) -> bool:
-    return message is not None and invoke_ts_module_export(
+    return message is not None and _resolve("invoke_ts_module_export")(
         "packages/loopx-lark/src/markdown-post.ts", "imagePostMatches",
         {"message": message, "chatId": chat_id, "text": text, "imageKeys": keys, "botIds": bot_ids},
     ) is True
@@ -270,15 +308,15 @@ def _verify_post_resources(*, profile, chat_id, message_id, text, attachments, k
         result = _call(["lark-cli", "--profile", profile, "im", "+messages-mget",
                         "--message-ids", message_id, "--as", "bot", "--no-reactions", "--format", "json"],
                        cwd, runner=runner, private_transport=private_transport)
-        payload = _json_object(result.get("stdout"))
+        payload = _resolve("_json_object")(result.get("stdout"))
         if result.get("returncode") != 0 or not payload or payload.get("ok", True) is not True:
             return {"reply_verified": False, "verification_performed": False, "blocker": "provider_verification_unavailable"}
-        message = _message(payload, message_id) or {}
+        message = _resolve("_message")(payload, message_id) or {}
         params = {"kind": resource_type, "message": message, "chatId": chat_id, "text": text, "keys": keys}
         if resource_type == "file":
-            params.update(sourceId=source_message_id, parents=reply_parent_observations(message),
+            params.update(sourceId=source_message_id, parents=_resolve("reply_parent_observations")(message),
                           names=[attachment["name"] for attachment in attachments])
-        resources = invoke_ts_module_export("packages/loopx-lark/src/markdown-post.ts", "postResourceKeys", params)
+        resources = _resolve("invoke_ts_module_export")("packages/loopx-lark/src/markdown-post.ts", "postResourceKeys", params)
         if not isinstance(resources, list) or len(resources) != len(attachments):
             return {"reply_verified": False, "verification_performed": True, "blocker": "provider_delivery_mismatch"}
         return _verify_resource_bytes(cwd=cwd, profile=profile, message_id=message_id,

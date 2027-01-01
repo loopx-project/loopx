@@ -5,7 +5,9 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 import sqlite3
+import subprocess
 from pathlib import Path
 
 REQUIREMENT = (
@@ -87,12 +89,39 @@ def assert_turn_observations(observed: dict, plan: dict, *, host: int, writeback
         assert [call["step"] for call in calls] == ["writeback"] * writebacks + ["spend"] * debits
         for call in calls:
             assert_run_rows(call["rows"], identity, plan.get("goal_ref"), int(call["step"] == "writeback"), int(call["step"] == "spend"))
+        if debits:
+            spend, = (call for call in calls if call["step"] == "spend")
+            row, = (r for r in observed["runs"] if r["classification"] == "quota_slot_spent")
+            assert row["quota_spend_commit"] == spend["rows"][0]["quota_spend_commit"]
+            assert_debit(row, identity, plan.get("goal_ref"), spend["requested_slots"])
     receipts = observed["receipts"]
     assert [r["event_kind"] for r in receipts] == ["refresh_state"] * writeback_receipts + ["quota_spend"] * debit_receipts
     for row in receipts:
         assert row["details"]["settlement_effect_id"] == identity["effect_id"]
         assert row.get("goal_ref") == plan.get("goal_ref") and row["run_id"] == identity["turn_instance_id"]
         assert all(row[field] == identity[field] for field in ("agent_id", "goal_id", "todo_id"))
+
+
+def assert_debit(row: dict, identity: dict, goal_ref, requested: int) -> None:
+    """Read the physical charge again at each cut, independently of the request."""
+    record = json.loads(Path(row["json_path"]).read_text())
+    assert_run_rows([record], identity, goal_ref, 0, 1)
+    assert record["quota_spend_commit"] == row["quota_spend_commit"]
+    event = record["quota_event"]
+    # Provider spends carry the settlement by effect_ref. Extra attribution,
+    # when present, must also agree with the original Turn.
+    for source in (row, record, event):
+        for key in ("goal_id", "todo_id", "turn_instance_id"):
+            if source.get(key) is not None:
+                assert source[key] == identity[key]
+        if source.get("settlement_identity") is not None:
+            assert source["settlement_identity"] == identity
+    assert event["agent_id"] == identity["agent_id"]
+    assert event.get("goal_ref") == goal_ref
+    assert event["event_type"] == "quota_slot_spent"
+    assert event["effect_ref"] == identity["effect_id"] + "#quota_spend"
+    assert type(requested) is int and requested > 0
+    assert type(event["slots"]) is int and event["slots"] == requested
 
 
 def assert_host_stopped(workspace: Path) -> None:
@@ -117,3 +146,48 @@ def assert_host_stopped(workspace: Path) -> None:
             return  # A zombie cannot execute tools.
         assert time.monotonic() < deadline, f"old Host {pid} still executes"
         time.sleep(0.02)
+
+
+def recovery_cut(observed, journal, canonical, revisions):
+    """Number only successful authority revisions and known synthetic obligations."""
+    contract = canonical.get("goal_acceptance_contract") or {}
+    outcomes = contract.get("outcome_requirements", {}).get("outcomes", [])
+    keys = {
+        ("headers", "headers", "Document all column names"): 2,
+        ("encoding", "encoding", "Document the export encoding"): 3,
+    }
+    obligations = sorted((
+        keys[outcome["id"], item["id"], item["description"]]
+        for outcome in outcomes for item in outcome["requirements"]
+    ), reverse=True)
+    debits = sum(row["classification"] == "quota_slot_spent" for row in observed["runs"])
+    receipts = [row["event_kind"] for row in observed["receipts"]]
+    phases = journal["completed_phases"]
+    return (len(observed["runs"]) - debits, debits, receipts.count("refresh_state"),
+            int("durable_writeback" in phases), receipts.count("quota_spend"),
+            int(journal["status"] == "committed"),
+            revisions.index(canonical["provider_revision"]) + 1, obligations)
+
+
+def check_recovery_trace(trace):
+    assert [row[-1] for row in trace] == [[], [2], [3, 2], [3, 2]]
+    if os.environ.get("LOOPX_VERIFY_RECOVERY_LEAN") != "1":
+        return  # The ordinary Python suite does not install Lean.
+    model = Path(__file__).resolve().parents[2] / "regression" / "CrashRecovery.lean"
+    # Only integer tuples and lists from recovery_cut reach Lean. No names,
+    # provider revisions, requirement text or file paths enter the examples.
+    def encode(rows):
+        return "[" + ", ".join("⟨" + ", ".join(map(str, row)) + "⟩" for row in rows) + "]"
+
+    checks = [f"example : exportTrace = {encode(trace)} := by decide"]
+    for column, value in [(1, 0), (1, 2), (5, 1), (6, 2), (7, [2])]:
+        changed = list(trace)
+        row = list(trace[2])
+        row[column] = value
+        changed[2] = tuple(row)
+        checks.append(f"example : exportTrace ≠ {encode(changed)} := by decide")
+    result = subprocess.run(
+        ["lean", "-DwarningAsError=true", "--stdin"], text=True, timeout=60, capture_output=True,
+        input="\n".join([model.read_text(), "open CrashRecovery.RecoveryChain", *checks, ""]),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

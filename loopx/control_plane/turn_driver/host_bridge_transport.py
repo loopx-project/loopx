@@ -50,12 +50,13 @@ _RUNNING_CHECK_SECONDS = 1.0
 class GuardedHostBridge:
     """Keep at most one transient output frame while stdin is backpressured."""
 
-    def __init__(self, process: subprocess.Popen[str], *, deadline: float, cleanup_timeout: float) -> None:
+    def __init__(self, process: subprocess.Popen[str], *, deadline: float | None, cleanup_timeout: float) -> None:
         assert process.stdout is not None
         self.output = process.stdout
         self.process, self.deadline, self.cleanup_timeout = process, deadline, cleanup_timeout
         self.pending: queue.Queue[str | BaseException | None] = queue.Queue(maxsize=1)
         self._stop_reading = threading.Event()
+        self._ready = False
         self.requested = self.cancelled = self.not_launched = False
         self.result: dict[str, Any] | None = None
         self._next_running_check = 0.0
@@ -103,9 +104,15 @@ class GuardedHostBridge:
             raise RuntimeError("invalid managed Host bridge observation")
         return event
 
-    def send(self, frame: str) -> None:
+    def wait_ready(self) -> None:
+        if self._ready:
+            return
         if self.next(deadline=self.deadline) != {"kind": "ready"}:
             raise RuntimeError("managed Host bridge did not become ready")
+        self._ready = True
+
+    def send(self, frame: str) -> None:
+        self.wait_ready()
         self.requested = True
         _export("write_process_stdin_before_deadline")(self.process, frame, deadline=self.deadline,
             cancel_and_reap=self.cancel)

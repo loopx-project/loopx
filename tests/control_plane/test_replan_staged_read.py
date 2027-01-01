@@ -13,7 +13,6 @@ import pytest
 
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 
-from canonical_authority_fixture import managed_module_sqlite_runtime
 from loopx.control_plane.effect_runtime import EffectRuntimeRejected, restart_effect_runtime
 from loopx.control_plane.quota.turn_envelope import (
     _turn_envelope_result, build_turn_envelope, quota_action_signature_document,
@@ -29,11 +28,7 @@ from test_replan_progress_native_cli import (
 def json_bytes(value):
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="replan-staged-read-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def without_example(contract, source=None):
@@ -1141,7 +1136,10 @@ def test_explore_uses_its_own_incremental_budget_and_real_result_log(tmp_path):
         "reference_decision_ref", "adoption", "information_gain", "goal_gain", "evidence_refs", "lesson",
     }
     assert example["previous_review"]["reference_decision_ref"] == control["previous_decision_ref"]
-    assert {example["previous_review"][key] for key in ("adoption", "information_gain", "goal_gain")} == {"unknown"}
+    assert example["previous_review"]["adoption"] == "unknown"
+    assert example["previous_review"]["information_gain"] == "new_evidence"
+    assert example["previous_review"]["goal_gain"] == "unknown"
+    assert example["previous_review"]["evidence_refs"]
     assert set(example["explore_review"]) >= {"revision", "disposition", "considered_refs", "reason"}
     assert example["explore_review"]["revision"] == basis["revision"]
     basis_ref = control["explore_basis"]

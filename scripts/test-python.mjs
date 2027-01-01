@@ -97,3 +97,13 @@ if ${installed ? "package == source_package" : "package != source_package"}:
     args: ["-I", "-u", "-c", bootstrap + code],
   };
 }
+
+/** Run a fixture script with the same package origin as inline test commands. */
+export function testPythonScript(script, args = [], options = {}) {
+  const plan = testPythonCommand(`
+import runpy
+sys.argv[0] = ${JSON.stringify(resolve(options.repoRoot ?? repositoryRoot, script))}
+runpy.run_path(sys.argv[0], run_name="__main__")
+`, options);
+  return { command: plan.command, args: [...plan.args, ...args] };
+}

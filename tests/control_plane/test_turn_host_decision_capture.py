@@ -20,16 +20,12 @@ from loopx.control_plane.turn_driver.journal_store import load_loopx_turn_plan_f
 from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
-    isolate_sqlite_runtime,
-    managed_module_sqlite_runtime,
+    share_module_sqlite_runtime_for_request,
 )
 from tests.control_plane.host_process_fixture import assert_host_task_context
+from tests.test_loopx_turn_codex_cli import _session_files
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="turn-host-decision-capture-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def _fixture_module():
@@ -50,7 +46,9 @@ def complete_host_request(tmp_path, monkeypatch, request):
     from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_request
     from loopx.control_plane.quota.turn_envelope import build_turn_envelope
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    share_module_sqlite_runtime_for_request(
+        tmp_path, request, monkeypatch, prefix="complete-host-request"
+    )
     fixture = _fixture_module()
     project, runtime, workspace, registry = fixture._write_fixture(tmp_path, turn_count=2)
     state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
@@ -770,11 +768,12 @@ def test_todo_scope_turn_requires_unambiguous_native_identity(tmp_path, provider
         codex_bin=executable, model=None, timeout_seconds=20,
         expected_marker=expected_marker, turn_instance_id="native-session-authority")
     code, result = fixture._run_cli([*argv, "--session-scope", "todo", "--execute"])
-    bindings = list((runtime / "goals" / fixture.GOAL_ID / "turn-sessions").glob("*.json"))
+    bindings = _session_files(runtime)
     if returned_id == "session-fixture-0001":
         assert fixture._marker_matches(workspace, expected_marker)
         assert code == 0 and result["status"] == "committed", result
         assert len(bindings) == 1
+        assert bindings[0].parent == runtime / "goals" / fixture.GOAL_ID / "turn-sessions"
         assert json.loads(bindings[0].read_bytes())["session_id"] == returned_id
         assert fixture._quota_spend_count(runtime) == 1
     else:

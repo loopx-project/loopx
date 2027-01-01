@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass
 from enum import Enum
 from typing import cast
 
-from ...effect_runtime import effect_runtime_result
+from ...effect_runtime import effect_runtime_projection_result, effect_runtime_result
 from ...todos.succession_warning import TODO_SUCCESSION_WARNING_REASON_CODE
 from .long_todo_chain import LongTodoChainAckDecision, LongTodoChainObservation
 
@@ -83,6 +83,7 @@ class GoalFrontierReplanFacts:
     monitor_schedule_gap_count: int = 0
     future_monitor_schedule_present: bool = False
     monitor_lane_semantically_valid: bool = True
+    idle_delegation: bool = False
 
 
 @dataclass(frozen=True)
@@ -157,13 +158,94 @@ def _wire_obligation_inputs(
 
 
 def _evaluate(operation: str, **payload: object) -> Payload:
-    response = effect_runtime_result(
+    invoke = effect_runtime_projection_result if operation == "outcome_continuity" else effect_runtime_result
+    response = invoke(
         _POLICY_METHOD,
         {"schema_version": _POLICY_REQUEST_SCHEMA, "operation": operation, **payload},
     )
     if not isinstance(response, dict) or response.get("schema_version") != _POLICY_RESULT_SCHEMA:
         raise RuntimeError("TypeScript goal-frontier replan rules result shape mismatch")
     return response
+
+
+def _checkpoint_wire(run: object) -> Payload | None:
+    """Transport checkpoint fields without the enclosing Run's artifacts."""
+    if not isinstance(run, Mapping):
+        return None
+    fields = ("goal_id", "agent_id", "generated_at", "vision_checkpoint", "agent_vision")
+    return {key: run[key] for key in fields if key in run}
+
+
+def _outcome_history_wire(goal: PayloadView, lanes: Sequence[PayloadView]) -> Payload:
+    # outcomeCheckpointRunsForGoal reads the index for every named lane,
+    # including index misses. Keep the raw source for mixed and legacy reads.
+    wire: Payload = {"id": goal.get("id")}
+    history = goal.get("semantic_history")
+    if isinstance(history, Mapping):
+        agents = history.get("agents")
+        wire["semantic_history"] = {"agents": [
+            {"agent_id": item.get("agent_id"), "latest_outcome_vision_checkpoint_run":
+                _checkpoint_wire(item.get("latest_outcome_vision_checkpoint_run"))}
+            for item in agents if isinstance(item, Mapping)
+        ] if isinstance(agents, list) else []}
+        if all(lane.get("agent_id") for lane in lanes):
+            return wire
+    runs = goal.get("latest_runs")
+    if isinstance(runs, list):
+        # Preserve all inputs to acceptedBlockedReplanHistoryIndexes in order.
+        evidence = ("todo_id", "turn_instance_id", "replan_obligation_id", "settlement_identity",
+                    "delivery_outcome", "progress_observation", "autonomous_replan_ack")
+        wire["latest_runs"] = [
+            {**(_checkpoint_wire(run) or {}), **{key: run[key] for key in evidence if key in run}}
+            for run in runs if isinstance(run, Mapping)
+        ]
+    return wire
+
+
+def project_goal_outcomes(
+    *, goal_id: str, lanes: Sequence[PayloadView],
+    status_payload: PayloadView | None = None, run: PayloadView | None = None,
+) -> list[dict]:
+    """Share one Goal history across every observed agent, preserving lane order."""
+    from .semantic_history import _run_history_goal
+
+    if not lanes:
+        return []
+    status = None
+    if status_payload is not None:
+        goal = _run_history_goal(status_payload, goal_id=goal_id) or {}
+        status = {"run_history": {"goals": [_outcome_history_wire(goal, lanes)]}}
+    result = _evaluate(
+        "outcome_continuity", goal_id=goal_id, status_payload=status,
+        run=_checkpoint_wire(run), lanes=_wire_sequence(lanes),
+    )
+    projections = result.get("projections")
+    if not isinstance(projections, list) or len(projections) != len(lanes):
+        raise RuntimeError("Invalid outcome continuity count")
+    for projection in projections:
+        for key in ("missing_gaps", "outcome_gaps", "completion_gaps"):
+            gaps = projection.get(key) if isinstance(projection, dict) else None
+            if not isinstance(gaps, list) or not all(isinstance(entry, dict) for entry in gaps):
+                raise RuntimeError("Invalid outcome continuity projection")
+    return projections
+
+
+def project_outcome_continuity(
+    *, goal_id: str, agent_id: str | None, agent_vision: PayloadView | None,
+    status_payload: PayloadView | None = None, run: PayloadView | None = None,
+    missing_checkpoint: PayloadView | None = None, agent_todo_summary: PayloadView | None = None,
+    completed_todo_threshold: int | None = None,
+) -> dict:
+    """Use the same evidence projection for writeback and frontier reads."""
+    return project_goal_outcomes(
+        goal_id=goal_id, status_payload=status_payload, run=run, lanes=[{
+            "agent_id": agent_id, "agent_vision": _wire_mapping(agent_vision),
+            "missing_checkpoint": _wire_mapping(missing_checkpoint),
+            "agent_todo_summary": {"recent_completed_advancement_items":
+                (agent_todo_summary or {}).get("recent_completed_advancement_items")},
+            "completed_todo_threshold": completed_todo_threshold,
+        }],
+    )[0]
 
 
 def _decode_decision(raw: object) -> GoalFrontierReplanRuleDecision:
@@ -220,6 +302,14 @@ def build_rule_replan_obligation(
     return cast(Payload | None, response.get("obligation"))
 
 
+@dataclass(frozen=True)
+class ReceiptSources:
+    obligation_id: str
+    candidates: Sequence[PayloadView | None]
+    unbound_vision_observed_at: str | None
+    now: str
+
+
 def evaluate_goal_frontier_replan_obligation(
     facts: GoalFrontierReplanFacts,
     *,
@@ -234,23 +324,39 @@ def evaluate_goal_frontier_replan_obligation(
     capability_obligation: Payload | None,
     latest_replan_ack: PayloadView | None,
     prior_rearm_ack: PayloadView | None,
+    receipt_sources: ReceiptSources | None = None,
 ) -> Payload | None:
-    """Select the frontier rule and derive its obligation in a single TS crossing."""
-    response = _evaluate(
-        "evaluate",
-        facts=asdict(facts),
-        **_wire_obligation_inputs(
-            agent_id=agent_id,
-            agent_counts=agent_counts,
-            future_schedule_present=future_schedule_present,
-            compact_acceptance_gaps=compact_acceptance_gaps,
-            succession_gap_items=succession_gap_items,
-            long_chain_observation=long_chain_observation,
-            long_chain_ack_decision=long_chain_ack_decision,
-            monitor_no_change_trigger=monitor_no_change_trigger,
-            capability_obligation=capability_obligation,
-            latest_replan_ack=latest_replan_ack,
-            prior_rearm_ack=prior_rearm_ack,
-        ),
+    """Send invariant facts once per batch. Only the TS policy selects a match."""
+    inputs = _wire_obligation_inputs(
+        agent_id=agent_id,
+        agent_counts=agent_counts,
+        future_schedule_present=future_schedule_present,
+        compact_acceptance_gaps=compact_acceptance_gaps,
+        succession_gap_items=succession_gap_items,
+        long_chain_observation=long_chain_observation,
+        long_chain_ack_decision=long_chain_ack_decision,
+        monitor_no_change_trigger=monitor_no_change_trigger,
+        capability_obligation=capability_obligation,
+        latest_replan_ack=latest_replan_ack,
+        prior_rearm_ack=prior_rearm_ack,
     )
-    return cast(Payload | None, response.get("obligation"))
+    inputs["facts"] = asdict(facts)
+    if receipt_sources is None:
+        return cast(Payload | None, _evaluate("evaluate", **inputs).get("obligation"))
+
+    # Preserve order, including the empty predecessor. Bound each frame, not
+    # the history searched. All batches observe the same evidence and clock.
+    if long_chain_observation is not None:
+        inputs["long_chain_observation"] = asdict(long_chain_observation)
+    candidates = receipt_sources.candidates
+    for offset in range(0, len(candidates), 64):
+        match = _evaluate(
+            "match_receipt", **inputs, obligation_id=receipt_sources.obligation_id,
+            source_acks=candidates[offset:offset + 64], now=receipt_sources.now,
+            unbound_vision_observed_at=receipt_sources.unbound_vision_observed_at,
+        ).get("obligation")
+        if match is not None:
+            if not isinstance(match, dict) or match.get("obligation_id") != receipt_sources.obligation_id:
+                raise RuntimeError("receipt reconstruction returned a different obligation")
+            return match
+    return None

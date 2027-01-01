@@ -8,6 +8,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import cast
 
 from ...turn_identity import normalize_turn_instance_id
+from ..content_digest import BARE_SHA256_PATTERN
 from ..effect_runtime import (
     EffectRuntimeRejected,
     effect_runtime_request_scope,
@@ -111,6 +112,27 @@ def _digest(value: PayloadView) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
 
 
+def _execution_delta(value: object) -> dict[str, object] | None:
+    """Optional host evidence. Incomplete diagnostics must never reject a writeback."""
+    if not isinstance(value, Mapping) or value.get("activity") != "execution":
+        return None
+    revision = value.get("todo_revision")
+    count = value.get("unblocked_count")
+    if not isinstance(revision, str) or not normalize_progress_identifier(revision):
+        return None
+    if type(count) is not int or not 0 <= count <= 2**53 - 1:
+        return None
+    delta: dict[str, object] = {
+        "activity": "execution", "todo_revision": revision.strip(), "unblocked_count": count,
+    }
+    for key in ("artifact_before", "artifact_after", "validation_before", "validation_after"):
+        digest = value.get(key)
+        if not isinstance(digest, str) or not BARE_SHA256_PATTERN.fullmatch(digest):
+            return None
+        delta[key] = digest
+    return delta
+
+
 def normalize_progress_observation(
     value: PayloadView,
     *,
@@ -173,6 +195,9 @@ def normalize_progress_observation(
             "or evidence identifier"
         )
     observation["fingerprint"] = _digest(identity_fields)
+    # Keep diagnostics outside the fingerprint and the review baseline.
+    if (delta := _execution_delta(value.get("execution_delta"))) is not None:
+        observation["execution_delta"] = delta
     return observation
 
 
@@ -399,10 +424,16 @@ def semantic_delta_from_writeback(
     source_review = None
     stride = vision.get("stride_decision")
     review = stride.get("previous_review") if isinstance(stride, Mapping) else None
-    if runs is not None and context is not None and context.get("decision_followthrough") and isinstance(review, Mapping):
+    if runs is not None and context is not None and context.get("decision_followthrough"):
         from .replan_context_codec import replay_stride_review_evidence
 
-        source_review = replay_stride_review_evidence(context=context, review=review, runs=runs)
+        if isinstance(review, Mapping):
+            source_review = replay_stride_review_evidence(context=context, review=review, runs=runs)
+        elif (stride is None and bound_work_todo_id and isinstance(vision.get("periodic_review"), Mapping)
+              and isinstance(vision.get("path_delta"), Mapping)):
+            source_review = replay_stride_review_evidence(
+                context=context, review=vision["path_delta"], runs=novelty_runs, continuation_todo_id=bound_work_todo_id,
+            )
     try:
         result = project_replan_semantics({
             "operation": "qualify", "obligation": dict(obligation),

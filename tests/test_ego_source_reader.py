@@ -349,6 +349,49 @@ def test_only_confirmed_missing_owned_space_is_replaced_once(configured, monkeyp
     assert reader._OWNED_SPACE.space == 20 and len(calls) == 4
 
 
+@pytest.mark.parametrize("code,message,inventory,auto,recover", [
+    ("EGO_TASK_SPACE_NOT_FOUND", "Task space 19 was not found", [], True, True),
+    ("EGO_TASK_SPACE_NOT_FOUND", "localized", [], True, True),
+    ("EGO_TASK_SPACE_NOT_FOUND", "localized", [], False, False),
+    ("EGO_TASK_SPACE_NOT_FOUND", "localized", [{"id": 19, "ownership": "agent"}], True, False),
+    ("EGO_TASK_SPACE_NOT_FOUND", "localized", [{"id": 19, "ownership": "user"}], True, False),
+    ("EGO_TASK_SPACE_NOT_FOUND", "localized", None, True, False),
+    ("EGO_OPERATION_FAILED", "task space not found", [], True, False),
+    ("EGO_TASK_SPACE_INACTIVE", "task space not found", [], True, False),
+])
+def test_space_recovery_uses_native_cause_and_inventory(
+    configured, monkeypatch, code, message, inventory, auto, recover,
+):
+    if auto:
+        auto_config(monkeypatch)
+    else:
+        monkeypatch.setenv("LOOPX_EGO_READ_TASK_SPACE", "19")
+    calls = []
+    creations = []
+
+    def run(_executable, script, **_kwargs):
+        calls.append(script)
+        if 'taskSpace("LoopX public-source reader ' in script:
+            creations.append(script)
+            return space_response(18 + len(creations))
+        # Execute the actual lookup, including its signal to the Python retry loop.
+        # A second loss must terminate this call without a third creation.
+        harness = (
+            "async function listTaskSpaces(){return " + json.dumps(inventory) + ";}"
+            "async function taskSpace(){throw Object.assign(Error(" + json.dumps(message)
+            + "),{error_code:" + json.dumps(code) + "});}"
+            "(async()=>{" + script + "})().catch(()=>{process.exitCode=1;});"
+        )
+        return subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=10)
+
+    monkeypatch.setattr(reader, "_run", run)
+    result = reader.read_public_url(URL)
+    assert result["ok"] is False
+    assert len(creations) == int(auto) + int(recover)
+    assert len(calls) == len(creations) + 1 + int(recover)
+    assert all("claimTaskSpace" not in s and "takeOver" not in s for s in calls)
+
+
 @pytest.mark.parametrize("auto", [True, False])
 def test_shutdown_only_finishes_its_created_space_once(configured, monkeypatch, auto):
     if auto:

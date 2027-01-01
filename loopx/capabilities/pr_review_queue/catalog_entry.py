@@ -9,6 +9,7 @@ PR_REVIEW_INSTALL_HINT = f"Install the matching {PR_REVIEW_DISTRIBUTION} wheel i
 # RECORD alone cannot detect a missing module when its row is missing too.
 PR_REVIEW_MODULES = (
     "loopx.cli_commands.pr_review",
+    "loopx.cli_commands.pr_review_registration",
     "loopx.pr_review",
     "loopx.pr_review_merge_readiness",
     f"{__package__}.approval_closeout",
@@ -19,6 +20,7 @@ PR_REVIEW_MODULES = (
     f"{__package__}.merge_readiness",
     f"{__package__}.model_coverage",
     f"{__package__}.multirepo_scan",
+    f"{__package__}.private_verify_tree",
     f"{__package__}.readiness_observation",
     f"{__package__}.repository_experience",
     f"{__package__}.repository_profile",
@@ -77,7 +79,7 @@ PR_REVIEW_CATALOG_ENTRY: dict[str, Any] = {
     ),
     "commands": [
         {
-            "command": "loopx pr-review --repo <owner/repo> --check-merge-readiness NUMBER@HEAD_OID --format json",
+            "command": "loopx pr-review --repo <owner/repo> --check-merge-readiness NUMBER@HEAD_OID --self-merge-authorization unknown --format json",
             "purpose": "Fail closed on exact-head, approval-body, configured CI, thread, or merge-state drift immediately before merge.",
             "write_boundary": "reads live public GitHub state and writes one compact public-safe Goal observation; does not approve, merge, bypass policy, or grant merge authority",
         },

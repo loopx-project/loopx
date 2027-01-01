@@ -1619,3 +1619,193 @@ test('GoalResearchTimeline separates cross-result_id superseded findings from cu
     globalThis.fetch = saved;
   }
 });
+
+for (const higher of [true, false]) test(`recorded comparison reference preserves ranking, missing values and selection identity (${higher})`, async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  const calls: string[] = [];
+  const records = [5, 9, 0, null, 3, 0.500049, 0.500051, 1e-12, 2e-12, 1.2345e-8].map((value, index) => makeFinding({
+    event_id: `record-${index}`, result_id: `finding-${index}`, title: `Measurement-${index}`,
+    measurements: [{ metric: 'quality', value, unit: 'points', higher_is_better: higher,
+      comparison_scope: 'fixed', input_revision: 'input', evaluation_ref: 'method',
+      candidate_ref: index === 4 ? 'candidate-0' : `candidate-${index}`, evidence_ref: 'result:synthetic' }],
+  }));
+  globalThis.fetch = async (input, init) => {
+    calls.push(String(input)); assert.equal(init?.method ?? 'GET', 'GET');
+    return Response.json({ ok: true, goal_id: 'g-res', items: records, total: records.length, next_cursor: null });
+  };
+  const text = (node: ReactTestInstance | string): string => typeof node === 'string' ? node : node.children.map(text).join('');
+  try {
+    await act(async () => { renderer = create(React.createElement(GoalResearch, { goalId: 'g-res' })); await tick(); });
+    const group = () => renderer!.root.findByProps({ className: 'goal-research-group' });
+    const row = (title: string) => group().findAllByType('tr').find(r => text(r).includes(title))!;
+    const delta = (title: string) => text(row(title).findAllByType('td')[2]);
+    const leaders = () => group().findAllByType('tr').filter(r => r.props.className === 'is-leader').map(text);
+    const beforeLeaders = leaders().map(s => s.split('Measurement')[1]);
+    const choose = async (title: string) => {
+      await act(async () => group().find(n => n.type === 'button' && n.props['aria-haspopup'] === 'menu').props.onClick());
+      const option = group().find(n => n.type === 'button' && n.props.className === 'pop-item' && text(n).includes(title));
+      await act(async () => option.props.onClick());
+    };
+    await choose('Measurement-0');
+    assert.equal(delta('Measurement-1'), `${higher ? '+4' : '-4'} points`);
+    assert.equal(delta('Measurement-0'), '0 points');
+    assert.equal(delta('Measurement-3'), '—');
+    assert.deepEqual(leaders().map(s => s.split('Measurement')[1]), beforeLeaders);
+    await choose('Measurement-4'); // Same candidate ref, distinct immutable measurement.
+    assert.equal(delta('Measurement-1'), `${higher ? '+6' : '-6'} points`);
+    await choose('Measurement-2');
+    assert.equal(delta('Measurement-1'), `${higher ? '+9' : '-9'} points`);
+    await choose('Measurement-0');
+    const search = renderer!.root.find(n => n.type === 'input' && n.props.type === 'search');
+    await act(async () => search.props.onChange({ target: { value: 'Measurement-1' } }));
+    assert.equal(delta('Measurement-1'), '—');
+    assert.match(text(group()), new RegExp(t('loopx.research.referenceMissingHint')));
+    await act(async () => search.props.onChange({ target: { value: '' } }));
+    assert.equal(delta('Measurement-1'), `${higher ? '+4' : '-4'} points`);
+    await act(async () => group().find(n => n.type === 'button' && n.props['aria-haspopup'] === 'menu').props.onClick());
+    const unknown = group().find(n => n.type === 'button' && n.props.className === 'pop-item' && text(n).includes('Measurement-3'));
+    assert.equal(unknown.props.disabled, true);
+    await act(async () => group().find(n => n.type === 'button' && n.props['aria-haspopup'] === 'menu').props.onClick());
+    await choose('Measurement-5');
+    assert.equal(delta('Measurement-6'), `${higher ? '+' : '-'}2e-6 points`);
+    assert.equal(delta('Measurement-5'), '0 points');
+    assert.equal(delta('Measurement-3'), '—');
+    await choose('Measurement-6');
+    assert.equal(delta('Measurement-5'), `${higher ? '-' : '+'}2e-6 points`);
+    await choose('Measurement-7');
+    assert.equal(delta('Measurement-8'), `${higher ? '+' : '-'}1e-12 points`);
+    await choose('Measurement-2');
+    assert.equal(delta('Measurement-9'), `${higher ? '+' : '-'}1.23e-8 points`);
+    assert.equal(calls.length, 1, 'reference and filters never fetch or write');
+  } finally { await act(async () => renderer?.unmount()); globalThis.fetch = saved; }
+});
+
+
+test('GoalResearch hydrates live Core AcceptanceTree by monotonic revision and isolates Goal switches', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  const makeWireTree = (goalId: string, revision: number, bestValue: number, ref: string) => ({
+    ok: true,
+    goal_id: goalId,
+    provider_revision: `sqlite:abc:${revision}`,
+    goal_acceptance_contract: {
+      lifecycle_state: 'active',
+      outcomes: [],
+      checks: null,
+      acceptance_tree: {
+        schema_version: 'loopx_goal_acceptance_tree_v0',
+        goal_id: goalId,
+        revision,
+        objective: 'Lower retrieval P95 <= 150ms',
+        capability_profile: { first_screen_mode: 'climbing_curve', active_tier: 'default_on', paired_abba_active: false, out_of_tree_seal_active: false, l4_stall_branching_active: false },
+        milestone_status: 'ratchet_promoted',
+        gates: [{ id: 'gate.recall', title: 'Zero recall loss', tier: 'default_on', verdict: 'passed', added_by: 'cold_start' }],
+        metrics: [{
+          id: 'metric.p95', title: 'Retrieval P95', metric: 'retrieval_p95_ms', unit: 'ms',
+          higher_is_better: false, primary: true, runner_strategy: 'single_shot',
+          ratchet: { baseline_value: 210, best_value: bestValue, best_candidate_ref: ref, l4_counterfactual_escalated: false },
+          history: [
+            { turn_index: 1, candidate_ref: 'baseline', value: 210, status: 'promoted', runner_strategy: 'single_shot', recorded_at: '2026-12-25T00:00:00Z', failing_gate_ids: [] },
+            { turn_index: 2, candidate_ref: ref, value: bestValue, status: 'promoted', runner_strategy: 'single_shot', recorded_at: '2026-12-25T00:05:00Z', failing_gate_ids: [] },
+          ],
+        }],
+        pending_owner_gate: null,
+      },
+    },
+  });
+
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes('/api/chat/goal-acceptance?goal_id=g-res')) {
+      return Response.json(makeWireTree('g-res', 5, 118, 'pr#12374'));
+    }
+    if (url.includes('/api/chat/goal-acceptance?goal_id=g-other')) {
+      return Response.json({ ok: true, goal_id: 'g-other', provider_revision: 'sqlite:abc:1', goal_acceptance_contract: {} });
+    }
+    if (url.includes('explore-results')) {
+      return Response.json({ ok: true, goal_id: url.includes('g-other') ? 'g-other' : 'g-res', items: [], total: 0, next_cursor: null });
+    }
+    return Response.json({ ok: false }, { status: 404 });
+  };
+
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalResearch, {
+        token: 'tok-live',
+        goalId: 'g-res',
+        goal,
+        machineAvailable: true,
+      }));
+      await tick();
+      await tick();
+    });
+    const text1 = JSON.stringify(renderer!.toJSON());
+    assert.ok(text1.includes('118'), 'live AcceptanceTree metric value should render on direct Research mount');
+    assert.ok(text1.includes('pr#12374'), 'live best candidate ref should render in YardstickFidelity');
+
+    const newerPropGoal: LoopxGoal = {
+      ...goal,
+      acceptance: {
+        goalId: 'g-res',
+        coverage: 'partial',
+        missingSources: [],
+        truncated: false,
+        gaps: [],
+        guards: [],
+        nextAction: null,
+        historicalCount: 0,
+        contract: {
+          lifecycleState: 'active',
+          outcomes: [],
+          checks: null,
+          acceptanceTree: {
+            revision: 7,
+            objective: 'Lower retrieval P95 <= 150ms',
+            firstScreenMode: 'climbing_curve',
+            activeTier: 'default_on',
+            pairedAbbaActive: false,
+            outOfTreeSealActive: false,
+            l4BranchingActive: false,
+            milestoneStatus: 'ratchet_promoted',
+            gates: [{ id: 'gate.recall', title: 'Zero recall loss', tier: 'default_on', verdict: 'passed', thresholdLabel: null, counterexampleRef: null, sealedHoldout: false, externalPackId: null, addedBy: 'cold_start' }],
+            metrics: [{
+              id: 'metric.p95', title: 'Retrieval P95', metric: 'retrieval_p95_ms', unit: 'ms',
+              higherIsBetter: false, primary: true, runnerStrategy: 'single_shot', sealedHoldout: false,
+              baselineValue: 210, bestValue: 94, bestCandidateRef: 'pr#12399', l4Escalated: false,
+              history: [{ turnIndex: 3, candidateRef: 'pr#12399', value: 94, status: 'promoted', runnerStrategy: 'single_shot', recordedAt: '2026-12-25T00:10:00Z', failingGateIds: [] }],
+            }],
+            pendingOwnerGate: null,
+          },
+        },
+      },
+    };
+    await act(async () => {
+      renderer!.update(React.createElement(GoalResearch, {
+        token: 'tok-live',
+        goalId: 'g-res',
+        goal: newerPropGoal,
+        machineAvailable: true,
+      }));
+      await tick();
+    });
+    const text2 = JSON.stringify(renderer!.toJSON());
+    assert.ok(text2.includes('94') && text2.includes('pr#12399'), 'newer prop tree rev 7 must win over older live rev 5');
+
+    await act(async () => {
+      renderer!.update(React.createElement(GoalResearch, {
+        token: 'tok-live',
+        goalId: 'g-other',
+        goal: { ...goal, goalId: 'g-other', title: 'Other Goal' },
+        machineAvailable: true,
+      }));
+      await tick();
+      await tick();
+    });
+    const text3 = JSON.stringify(renderer!.toJSON());
+    assert.ok(!text3.includes('118') && !text3.includes('pr#12374') && !text3.includes('pr#12399'), 'Goal A tree must not leak into Goal B');
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});

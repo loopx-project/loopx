@@ -77,7 +77,14 @@ test("a correction has its own FIFO identity and cannot reuse a historical answe
     client_turn_id: first.client_turn_id, collaboration_request: first.collaboration_request};
   assert.equal(first.client_turn_id, `peer-${initial.request_id}`, "persisted original Turn keys remain readable");
   const legacy = {...turn, collaboration_request: {request_id: initial.request_id, recipient}};
-  assert.doesNotThrow(() => planOriginalConversationContinuation({entry: initial, turn: legacy}));
+  assert.deepEqual(planOriginalConversationContinuation({entry: initial, turn: legacy}).collaboration_request,
+    legacy.collaboration_request);
+  assert.deepEqual(planOriginalConversationContinuation({entry: initial, turn}).collaboration_request,
+    {request_id: initial.request_id, recipient, request_revision: 1, request_digest: before.revision_digest});
+  for (const partial of [{request_revision: 1}, {request_digest: before.revision_digest}]) {
+    assert.throws(() => planOriginalConversationContinuation({entry: initial,
+      turn: {...legacy, collaboration_request: {...legacy.collaboration_request, ...partial}}}), /different request/);
+  }
   const source = {actor: "source", actor_agent_id: requester.agent_id, actor_requester: requester,
     recipient_active: true, observed_at: at};
   const correction = planRequestControl({entry: initial, source, input: {operation: "revise", operation_id: "correct",

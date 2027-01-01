@@ -20,6 +20,10 @@ from collections.abc import Callable, Mapping
 from contextlib import suppress
 from threading import Lock
 
+from .effect_client_errors import EffectRuntimeHostPermissionError, EffectRuntimeResponseAmbiguous
+
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+
 
 def encode_rpc_json(value: Mapping[str, object]) -> bytes:
     # Count and transmit UTF-8 bytes; lone surrogates retain valid JSON escapes.
@@ -183,13 +187,27 @@ if hasattr(os, "register_at_fork"):
 atexit.register(close_all_pooled_connections)
 
 
-def _read_single_frame(sock: socket.socket, encoded: bytes, timeout: float, max_response_bytes: int) -> bytes:
+def _read_single_frame(
+    sock: socket.socket, encoded: bytes, timeout: float, max_response_bytes: int,
+    response_timeout: float | None = None,
+) -> bytes:
     chunks: list[bytes] = []
     size = 0
     sock.settimeout(timeout)
     # sendall can fail after dispatch. From here a retry needs a receipt.
     sock.sendall(encoded)
-    while chunk := sock.recv(64 * 1024):
+    deadline = time.monotonic() + response_timeout if response_timeout is not None else None
+    while True:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Effect runtime response timed out")
+            sock.settimeout(remaining)
+        chunk = sock.recv(64 * 1024)
+        if not chunk:
+            if deadline is not None:
+                raise ConnectionError("Incomplete Effect runtime response")
+            break
         chunks.append(chunk)
         size += len(chunk)
         if size > max_response_bytes:
@@ -200,49 +218,40 @@ def _read_single_frame(sock: socket.socket, encoded: bytes, timeout: float, max_
 
 
 def exchange_tcp_frame(
-    *,
-    host: str,
-    port: int,
-    token: str,
+    info: Mapping[str, object],
     encoded: bytes,
+    *,
+    method: str,
     timeout: float,
-    max_response_bytes: int,
-    connect_fn: Callable[..., socket.socket],
-    use_pool: bool,
-    permission_error: Callable[[], BaseException],
-    ambiguous_error: Callable[[], BaseException],
+    response_timeout: float | None = None,
 ) -> bytes:
-    """Send one NDJSON request frame and read one NDJSON response frame."""
+    """Exchange one NDJSON frame. Only failures before send are retryable."""
+    port_value = info["port"]
+    if not isinstance(port_value, (int, str, bytes)):
+        raise TypeError(f"invalid runtime port: {type(port_value).__name__}")
+    host, port, token = str(info["host"]), int(port_value), str(info.get("token", ""))
+    use_pool = tcp_keepalive_eligible(method=method, connect_fn=socket.create_connection)
+    if method == "runtime.shutdown":
+        close_pooled_endpoint(host, port)
     key = (host, port, token)
     max_age = _max_idle_age_seconds() if use_pool else 0.0
-    if max_age <= 0.0:
-        try:
-            connection = connect_fn((host, port), timeout=timeout)
-        except PermissionError as exc:
-            raise permission_error() from exc
-        with connection:
-            try:
-                return _read_single_frame(connection, encoded, timeout, max_response_bytes)
-            except (OSError, RuntimeError) as exc:
-                raise ambiguous_error() from exc
-
-    sock: socket.socket | None = _checkout_socket(key, max_age)
+    sock = _checkout_socket(key, max_age) if max_age > 0 else None
     if sock is None:
         try:
-            sock = connect_fn((host, port), timeout=timeout)
+            sock = socket.create_connection((host, port), timeout=timeout)
         except PermissionError as exc:
-            raise permission_error() from exc
-        if connect_fn is _DEFAULT_CREATE_CONNECTION:
+            raise EffectRuntimeHostPermissionError() from exc
+        if max_age > 0 and socket.create_connection is _DEFAULT_CREATE_CONNECTION:
             with suppress(OSError):
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
     reusable = False
     try:
-        frame = _read_single_frame(sock, encoded, timeout, max_response_bytes)
+        frame = _read_single_frame(sock, encoded, timeout, MAX_RESPONSE_BYTES, response_timeout)
         # Only reuse when the server kept the connection alive (unauthenticated
         # or malformed responses are closed by the server via socket.end).
         if (
-            frame.endswith(b"\n")
+            max_age > 0 and frame.endswith(b"\n")
             and frame.find(b"\n") == len(frame) - 1
             and b'"authentication_failed"' not in frame
             and b'"malformed_json"' not in frame
@@ -251,7 +260,7 @@ def exchange_tcp_frame(
             reusable = True
         return frame
     except (OSError, RuntimeError) as exc:
-        raise ambiguous_error() from exc
+        raise EffectRuntimeResponseAmbiguous(method, timeout=response_timeout or timeout) from exc
     finally:
         if reusable:
             _checkin_socket(key, sock)

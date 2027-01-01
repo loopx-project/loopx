@@ -112,6 +112,15 @@ function conversation(parentThreadId?: string | null) {
   };
 }
 
+test('repair and replan decisions interrupt verified batches', () => withConversation(async c => {
+  c.data.turns = Array.from({ length: 8 }, (_, i) => turn(i + 1));
+  c.data.turns[3] = turn(4, { status: 'repair_required' });
+  c.data.turns[4] = turn(5, { status: 'replan_required' });
+  await c.refresh();
+  assert.doesNotMatch(c.text, /展开更早/);
+  assert.match(c.text, /Review 4需修复.*Review 5需重新规划/);
+}));
+
 test('only contiguous verified batches fold; cards expand evidence, safe artifacts and child links in place', () => withConversation(async c => {
   c.data.turns = [...Array.from({ length: 6 }, (_, i) => turn(i + 1)),
     turn(7, { source: 'co_create', threadId: 'child', evidenceSummary: 'Build passed', rationale: 'Priority',
@@ -369,6 +378,14 @@ test('multiple questions and legacy input open the actual child without posting 
     assert.equal(c.child, 'source');
     assert.equal(c.posts.length, 0);
   }
+}));
+
+test('an unconfirmed dispatch has no approval gate or worker result', () => withConversation(async c => {
+  c.data.turns = [turn(1, { source: 'co_create', status: 'paused', phase: 'dispatch_unconfirmed' })];
+  await c.refresh();
+  assert.match(c.text, /启动未确认/);
+  assert.doesNotMatch(c.text, /已暂停|已完成/);
+  assert.equal(c.root.findAllByProps({ className: 'turn-gate' }).length, 0);
 }));
 
 test('cancelled tasks and restricted tool options cannot imply pause or approval', () => withConversation(async c => {

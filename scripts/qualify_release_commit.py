@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -23,7 +24,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if sys.path[0] != str(REPO_ROOT):
@@ -34,6 +35,7 @@ from loopx.control_plane.testing.release_commit_qualification import (  # noqa: 
     EXACT_RELEASE_CHECK_RECEIPT_SCHEMA_VERSION,
     EXPECTED_RESULT_SCHEMA_BY_QUALIFICATION,
     collect_release_source_identity,
+    release_input_delta,
     validate_release_verify_tree,
 )
 from loopx.control_plane.testing.release_metadata import (  # noqa: E402
@@ -44,8 +46,8 @@ from loopx.file_lock import LockAcquireTimeoutError, exclusive_file_lock, write_
 
 PYTEST_SUMMARY_SCHEMA_VERSION = EXPECTED_RESULT_SCHEMA_BY_QUALIFICATION["pytest"]
 _STRIPPED_ENV_PREFIXES = ("CODEX_", "LOOPX_", "ANTIGRAVITY_")
-# Local options and plugins can silently deselect tests in both preflight and shards.
-_PYTEST_SELECTION_ENV = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")
+# Local options can deselect tests or strip assertions from imported helpers.
+_PYTEST_EXCLUDED_ENV = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONOPTIMIZE")
 _MAX_DEFAULT_SHARDS = 12
 _MAX_DARWIN_DEFAULT_SHARDS = 8
 _MAX_SHARD_TEMP_BASE_DIR_LEN = 32
@@ -67,13 +69,27 @@ def default_pytest_parallelism(
     *,
     platform_name: str | None = None,
 ) -> int:
-    """Choose single-wave shard concurrency; cap macOS at 8 (half CPUs) to avoid P-core contention."""
+    """Size one wave. An explicit CPU count models a host without probing this one."""
     cpus = cpu_count if cpu_count is not None else (os.cpu_count() or 4)
     if cpus < 1:
         cpus = 1
     platform = (platform_name or sys.platform).lower()
     if platform == "darwin":
-        return min(_MAX_DARWIN_DEFAULT_SHARDS, max(1, cpus // 2))
+        limit = min(_MAX_DARWIN_DEFAULT_SHARDS, max(1, cpus // 2))
+        if cpu_count is not None or limit == 1:
+            return limit
+        # The fastest CPU tier can be smaller than half the logical CPUs.
+        # An absent or unusable topology hint keeps the existing ceiling.
+        try:
+            raw = subprocess.check_output(
+                ["/usr/sbin/sysctl", "-n", "hw.perflevel0.physicalcpu"],
+                stderr=subprocess.DEVNULL, timeout=1,
+            ).strip()
+            if raw.isdigit() and 0 < (cores := int(raw)) < limit:
+                return cores
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+        return limit
     return max(1, min(_MAX_DEFAULT_SHARDS, round(cpus * 2 / 3)))
 
 
@@ -81,11 +97,13 @@ def _pytest_layout(shards: int | None, max_workers: int | None) -> tuple[int, in
     """Size automatic partitions for one wave. Explicit partitions can span waves."""
     if shards is not None and shards < 1:
         raise ValueError("--shards must be at least 1")
-    default = default_pytest_parallelism()
-    limit = default if max_workers is None else max(1, max_workers)
-    if shards is None:
-        shards = min(default, limit)
-    return shards, min(shards, limit)
+    if shards is not None:
+        limit = default_pytest_parallelism() if max_workers is None else max(1, max_workers)
+        return shards, min(shards, limit)
+    wave = default_pytest_parallelism()
+    if max_workers is not None:
+        wave = min(wave, max(1, max_workers))
+    return wave, wave
 
 
 def _is_direct_test_path(rel_path: str) -> bool:
@@ -189,6 +207,7 @@ def select_preflight_tests(
             add("tests/test_registry_git_probe.py")
         if rel in {
             "scripts/qualify_release_commit.py",
+            "scripts/ci/release_pytest.py",
             "scripts/qualify-doubao-model-behavior-live.py",
             "loopx/control_plane/testing/release_commit_qualification.py",
             "loopx/control_plane/testing/release_evaluation_gate.py",
@@ -333,8 +352,7 @@ def _isolated_env(
     root: Path,
     *,
     repo_root: Path,
-    python_bin: Path,
-    extra_bin_dirs: Sequence[Path],
+    tool_path: str,
 ) -> dict[str, str]:
     home = root / "home"
     tmp = root / "tmp"
@@ -360,15 +378,12 @@ def _isolated_env(
         key: value
         for key, value in os.environ.items()
         if key != "PYTHONHOME"
-        and key not in _PYTEST_SELECTION_ENV
+        and key not in _PYTEST_EXCLUDED_ENV
         and not key.startswith(_STRIPPED_ENV_PREFIXES)
     }
-    path_parts = [str(python_bin.parent), *(str(item) for item in extra_bin_dirs)]
-    if env.get("PATH"):
-        path_parts.append(env["PATH"])
     env.update(
         {
-            "PATH": os.pathsep.join(path_parts),
+            "PATH": tool_path,
             "PYTHONPATH": str(repo_root),
             "HOME": str(home),
             "USERPROFILE": str(home),
@@ -410,6 +425,38 @@ def _isolated_env(
     return env
 
 
+_SIG_DFL_EXEC_TRAMPOLINE = (
+    "import os, signal, sys; "
+    "signal.signal(signal.SIGINT, signal.SIG_DFL); "
+    "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])"
+)
+
+
+def _command_with_default_sigint(
+    cmd: Sequence[str],
+    *,
+    sigint_handler: Any | None = None,
+    os_name: str | None = None,
+) -> list[str]:
+    """Restore SIGINT=SIG_DFL in POSIX Python children when launched under SIG_IGN.
+
+    Background shells commonly ignore SIGINT, which child processes inherit across
+    exec and which causes SIGINT-sensitive tests to hang until timeout. Using an
+    inline exec trampoline avoids preexec_fn inside ThreadPoolExecutor and leaves
+    interactive runs completely unchanged.
+    """
+    argv = [str(part) for part in cmd]
+    if not argv:
+        return argv
+    effective_os = os.name if os_name is None else os_name
+    if effective_os != "posix":
+        return argv
+    handler = signal.getsignal(signal.SIGINT) if sigint_handler is None else sigint_handler
+    if handler != signal.SIG_IGN:
+        return argv
+    return [argv[0], "-c", _SIG_DFL_EXEC_TRAMPOLINE, *argv[1:]]
+
+
 def _split_inputs(
     repo_root: Path, durations_path: Path | None, *, store_durations: bool,
 ) -> tuple[str, bytes | None]:
@@ -425,46 +472,74 @@ def _split_inputs(
 
 def shard_selection_fingerprint(
     *,
+    python_bin: Path,
+    tool_path: str,
     shards: int,
     split_algorithm: str | None,
     seed: bytes | None,
     extra_pytest_args: Sequence[str],
 ) -> str:
-    """Bind resume to the algorithm and bytes actually supplied to every worker."""
+    """Bind resume to the worker command, search path and frozen partition inputs."""
+    from scripts.qualify_release_verify_tree import release_toolchain
+
     return _canonical_sha256(
         {
+            # Keep the launch path: different virtualenvs can symlink the same interpreter.
+            "python": str(python_bin),
+            "toolchain": release_toolchain(tool_path, [
+                Path(__file__), REPO_ROOT / "scripts/ci/release_pytest.py",
+            ]),
+            "path": tool_path,
             "shards": shards,
             "split_algorithm": split_algorithm,
             "durations_sha256": hashlib.sha256(seed).hexdigest() if seed is not None else None,
             "extra_pytest_args": list(extra_pytest_args),
-            # Earlier shards could have run with unrecorded operator filters.
-            "excluded_pytest_env": _PYTEST_SELECTION_ENV,
+            # Invalidate shards run before the current isolation rules.
+            "collection_hook": "pytest_itemcollected",
+            "excluded_pytest_env": _PYTEST_EXCLUDED_ENV,
             "plugin_autoload_disabled": bool(os.environ.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD")),
         }
     )
 
 
+class _JUnitReport(NamedTuple):
+    sha256: str
+    counts: dict[str, int]
+    cases_sha256: str
+
+
 def _junit_report(
     path: Path, *, publish_to: Path | None = None,
-) -> tuple[str, dict[str, int]] | None:
+) -> _JUnitReport | None:
     """Hash and count the same pytest report, including skip-only shards."""
     try:
         raw = path.read_bytes()
         root = ET.fromstring(raw)
-        suites = [root] if root.tag == "testsuite" else root.findall(".//testsuite")
+        cases: list[tuple[str, str, bool]] = []
         passed = failed = skipped = 0
-        for suite in suites:
+        # Include the root and its descendants regardless of the optional wrapper.
+        for suite in root.iter("testsuite"):
             tests, failures, errors, skips = (
                 int(suite.attrib[key]) for key in ("tests", "failures", "errors", "skipped")
             )
-            # Check pytest's totals against the same case records on fresh runs and resume.
-            if (
-                tests < failures + errors + skips
-                or tests != len(suite.findall("testcase"))
-                or failures != len(suite.findall("testcase/failure"))
-                or errors != len(suite.findall("testcase/error"))
-                or skips != len(suite.findall("testcase/skipped"))
-            ):
+            records = suite.findall("testcase")
+            if tests < failures + errors + skips or tests != len(records):
+                return None
+            # Count direct outcome elements while collecting case identities.
+            # Keep duplicate names and skip outcomes, ignoring order and timings.
+            seen_failures = seen_errors = seen_skips = 0
+            for case in records:
+                is_skipped = False
+                for child in case:
+                    if child.tag == "failure":
+                        seen_failures += 1
+                    elif child.tag == "error":
+                        seen_errors += 1
+                    elif child.tag == "skipped":
+                        seen_skips += 1
+                        is_skipped = True
+                cases.append((case.get("classname", ""), case.get("name", ""), is_skipped))
+            if (seen_failures, seen_errors, seen_skips) != (failures, errors, skips):
                 return None
             passed += tests - failures - errors - skips
             failed += failures + errors
@@ -475,8 +550,19 @@ def _junit_report(
         return None
     if publish_to is not None:
         write_bytes_atomic(publish_to, raw)
-    return hashlib.sha256(raw).hexdigest(), {
+    counts = {
         "passed_count": passed, "failed_count": failed, "skipped_count": skipped,
+    }
+    return _JUnitReport(
+        hashlib.sha256(raw).hexdigest(), counts, hashlib.sha256(json.dumps(sorted(cases)).encode()).hexdigest(),
+    )
+
+
+def _with_junit(row: dict[str, Any], report: _JUnitReport | None) -> dict[str, Any]:
+    # Counts and case identities are reconstructed from XML on every resume.
+    return {
+        **row, "counts": report.counts if report else {},
+        "junit_cases_sha256": report.cases_sha256 if report else None,
     }
 
 
@@ -507,9 +593,55 @@ def _reusable_shard(
         if not isinstance(source, dict) or source.get("git_dirty") is not False or source != expected_source:
             return None
     report = _junit_report(xml_path)
-    if not report or report[0] != data.get("junit_sha256") or report[1]["failed_count"]:
+    if not report or report.sha256 != data.get("junit_sha256") or report.counts["failed_count"]:
         return None
-    return {**data, "resumed": True, "counts": report[1]}
+    row = _with_junit({**data, "resumed": True}, report)
+    return row if _valid_partition(row) else None
+
+
+def _partition_matches_junit(
+    part: Mapping[str, Any], counts: Mapping[str, int], cases_sha256: str,
+) -> bool:
+    """Each completed item contributes one parent case, even with successful subtests."""
+    if not isinstance(part.get("completed"), list):
+        return False
+    collected, skipped = part.get("collection_skips"), part.get("item_skips")
+    return (
+        part.get("cases_sha256") == cases_sha256
+        and type(collected) is int and collected >= 0
+        and type(skipped) is int and 0 <= skipped <= len(part["completed"])
+        and counts.get("skipped_count") == collected + skipped
+        and counts.get("passed_count") == len(part["completed"]) - skipped
+    )
+
+
+def _valid_partition(row: Mapping[str, Any]) -> bool:
+    part = row.get("partition")
+    if not isinstance(part, dict) or not _partition_matches_junit(
+        part, row["counts"], row["junit_cases_sha256"],
+    ):
+        return False
+    size, completed = part.get("size"), part["completed"]
+    return (
+        type(size) is int and size > 0
+        and isinstance(part.get("collection_sha256"), str)
+        and re.fullmatch("[0-9a-f]{64}", part["collection_sha256"]) is not None
+        and bool(completed)
+        and all(type(i) is int and 0 <= i < size for i in completed)
+        and row.get("partition_digest") == _canonical_sha256([row["junit_sha256"], part])
+    )
+
+
+def _complete_partition(results: list[dict[str, Any]]) -> bool:
+    # Matching totals alone can hide a duplicate in place of a missing test.
+    if not all(_valid_partition(row) for row in results):
+        return False
+    parts = [row["partition"] for row in results]
+    if len({(part["collection_sha256"], part["size"]) for part in parts}) != 1:
+        return False
+    completed = [i for part in parts for i in part["completed"]]
+    size: int = parts[0]["size"]
+    return len(completed) == len(set(completed)) == size
 
 
 def _reduce_shards(output_dir: Path, results: list[dict[str, Any]]) -> tuple[dict[str, int], bool]:
@@ -539,60 +671,56 @@ def _require_clean_source(repo_root: Path) -> dict[str, Any]:
     return source
 
 
+def _packages_chat_bundle(repo_root: Path) -> bool:
+    # Use the candidate's distribution inputs. Neither generated assets nor
+    # the verifier itself are reliable indicators when a checkout is incomplete.
+    with (repo_root / "pyproject.toml").open("rb") as stream:
+        tool = tomllib.load(stream).get("tool", {})
+    packages = tool.get("setuptools", {}).get("package-data", {})
+    return any(pattern.startswith("web/chat/") for pattern in packages.get("loopx", ()))
+
+
 def _ensure_chat_bundle(
     *,
     repo_root: Path,
     python_bin: Path,
-    extra_bin_dirs: Sequence[Path] = (),
-) -> dict[str, Any]:
-    """Verify the source chat bundle, building and re-verifying if missing or stale."""
+    allow_build: bool,
+    tool_path: str,
+) -> None:
+    """Check source assets before the wave. Only explicit repair may install dependencies."""
     script_path = repo_root / "scripts" / "chat_bundle.py"
     if not script_path.is_file():
         raise RuntimeError(f"chat bundle script not found: {script_path}")
     env = dict(os.environ)
-    prefix_bins = [str(python_bin.parent), *(str(item) for item in extra_bin_dirs)]
-    if env.get("PATH"):
-        prefix_bins.append(env["PATH"])
-    env["PATH"] = os.pathsep.join(prefix_bins)
-    verify_cmd = [str(python_bin), str(script_path), "verify", "--source"]
-    verify_first = subprocess.run(
-        verify_cmd,
-        cwd=repo_root,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if verify_first.returncode == 0:
-        return {"verified_initially": True, "built": False}
-    build_cmd = [str(python_bin), str(script_path), "build", "--install"]
-    build_res = subprocess.run(
-        build_cmd,
-        cwd=repo_root,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if build_res.returncode != 0:
-        detail = (build_res.stderr or build_res.stdout).strip()
-        raise RuntimeError(
-            f"chat_bundle.py build --install failed (exit {build_res.returncode}): {detail}"
+    env["PATH"] = tool_path
+
+    def run(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(python_bin), str(script_path), *args],
+            cwd=repo_root, env=env, capture_output=True, text=True, check=False,
         )
-    verify_second = subprocess.run(
-        verify_cmd,
-        cwd=repo_root,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if verify_second.returncode != 0:
-        detail = (verify_second.stderr or verify_second.stdout).strip()
+
+    verified = run("verify", "--source")
+    if verified.returncode == 0:
+        return
+    if not allow_build:
         raise RuntimeError(
-            f"chat_bundle.py verify --source failed after build (exit {verify_second.returncode}): {detail}"
+            f"chat_bundle.py verify --source failed (exit {verified.returncode}). "
+            "Check the candidate assets or retry with --ensure-chat-bundle to install and rebuild. "
+            f"{(verified.stderr or verified.stdout).strip()}"
         )
-    return {"verified_initially": False, "built": True}
+    built = run("build", "--install")
+    if built.returncode != 0:
+        raise RuntimeError(
+            f"chat_bundle.py build --install failed (exit {built.returncode}): "
+            f"{(built.stderr or built.stdout).strip()}"
+        )
+    verified = run("verify", "--source")
+    if verified.returncode != 0:
+        raise RuntimeError(
+            f"chat_bundle.py verify --source failed after build (exit {verified.returncode}): "
+            f"{(verified.stderr or verified.stdout).strip()}"
+        )
 
 
 class _PytestNamespace:
@@ -603,11 +731,24 @@ class _PytestNamespace:
         self.remove = not keep_failed
 
     def command(self, python_bin: Path) -> list[str]:
+        # Keep the candidate first on PYTHONPATH, never the helper directory.
         return [
-            str(python_bin), "-m", "pytest", "-q",
+            str(python_bin), "-P", str(REPO_ROOT / "scripts/ci/release_pytest.py"),
+            str(self.root / "partition.json"), "-q",
             "-o", "tmp_path_retention_policy=failed",
             "-o", f"cache_dir={self.root / 'pytest-cache'}",
         ]
+
+    def partition_evidence(self, report: _JUnitReport | None, exit_code: int) -> dict[str, Any]:
+        evidence: dict[str, Any] = {"junit_sha256": report.sha256 if report else None}
+        if exit_code == 0:
+            try:
+                partition = read_release_json(self.root / "partition.json")
+            except (OSError, ValueError):
+                return evidence  # Missing partition fails validation and prevents reuse.
+            evidence["partition"] = partition
+            evidence["partition_digest"] = _canonical_sha256([evidence["junit_sha256"], partition])
+        return evidence
 
     def shutdown(self, runtime_stopper: Any) -> None:
         if runtime_stopper is not None:
@@ -631,7 +772,7 @@ def run_preflight(
     repo_root: Path,
     output_dir: Path,
     python_bin: Path,
-    extra_bin_dirs: Sequence[Path],
+    tool_path: str,
     git_ref: str,
     runtime_stopper: Any,
     keep_failed_namespaces: bool = True,
@@ -654,29 +795,126 @@ def run_preflight(
         return receipt
     with _PytestNamespace("lxq-preflight-", keep_failed=keep_failed_namespaces) as attempt:
         root = attempt.root
-        env = _isolated_env(root, repo_root=repo_root, python_bin=python_bin, extra_bin_dirs=extra_bin_dirs)
+        env = _isolated_env(root, repo_root=repo_root, tool_path=tool_path)
         cmd = attempt.command(python_bin)
         cmd.extend(["--junitxml=" + str(root / "report.xml"), *selected])
         start = time.perf_counter()
         try:
             with (output_dir / "preflight.log").open("w", encoding="utf-8") as stream:
                 result = subprocess.run(
-                    cmd, cwd=repo_root, env=env, stdout=stream, stderr=subprocess.STDOUT, check=False
+                    _command_with_default_sigint(cmd),
+                    cwd=repo_root, env=env, stdout=stream, stderr=subprocess.STDOUT, check=False
                 )
         finally:
             attempt.shutdown(runtime_stopper)
         report = _junit_report(root / "report.xml", publish_to=published)
         exit_code = result.returncode
-        if exit_code == 0 and (report is None or report[1]["failed_count"]):
+        if exit_code == 0 and (report is None or report.counts["failed_count"]):
             reason = "is missing or invalid" if report is None else "contains failures or errors"
             print(f"Release preflight JUnit report {reason}. See preflight.log.", file=sys.stderr)
             exit_code = 1
         if exit_code == 0:
-            attempt.remove = True
+            evidence = attempt.partition_evidence(report, exit_code)
+            if _complete_partition([_with_junit(evidence, report)]):
+                attempt.remove = True
+            else:
+                print(
+                    "Release preflight partition is incomplete or disagrees with JUnit. See preflight.log.",
+                    file=sys.stderr,
+                )
+                exit_code = 1
         receipt["wall_seconds"] = time.perf_counter() - start
         receipt["exit_code"] = exit_code
     summary.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     return receipt
+
+
+def _affected_test_modules(
+    repo_root: Path, commit: str, changed: frozenset[str], collected: set[str],
+) -> frozenset[str] | None:
+    """Expand a test-only delta through possible Python consumers in the frozen tree."""
+    affected = pending = changed
+    while pending:
+        # Test modules export helpers, including via local imports and re-exports.
+        # Literal references can only exclude reuse. A consumer without a known
+        # test ordinal (e.g. conftest.py) invalidates the whole prior partition.
+        if not pending <= collected:
+            return None
+        names = {Path(path).stem for path in pending}
+        try:
+            result = subprocess.run(
+                ["git", "grep", "-a", "-l", "-z", "-w", "-F", "-f", "-", commit, "--", "*.py"],
+                cwd=repo_root, input="\n".join(sorted(names)).encode(), capture_output=True,
+            )
+        except OSError:
+            return None
+        if result.stderr or result.returncode not in (0, 1):
+            return None
+        pending = frozenset(
+            os.fsdecode(path).removeprefix(commit + ":")
+            for path in result.stdout.split(b"\0") if path
+        ) - affected
+        affected |= pending
+    return affected
+
+
+def _ancestor_shards(
+    *, output_dir: Path, repo_root: Path, source: Mapping[str, Any], shards: int,
+    selection_fingerprint: str, python_bin: Path, tool_path: str, runtime_stopper: Any,
+) -> dict[int, tuple[dict[str, Any], str]]:
+    """Keep original provenance. Recollect once to locate affected test ordinals."""
+    reusable: dict[int, tuple[dict[str, Any], str]] = {}
+    changes: dict[str, frozenset[str] | None] = {}
+    impacts: dict[frozenset[str], frozenset[str] | None] = {}
+    collection = None
+    for group in range(1, shards + 1):
+        try:
+            row = read_release_json(output_dir / f"pytest-shard-{group}-process-summary.json")
+        except (OSError, ValueError):
+            continue
+        if (not isinstance(row, dict) or row.get("selection_fingerprint") != selection_fingerprint
+                or row.get("exit_code") != 0 or row.get("groups") != shards):
+            continue
+        prior = row.get("source")
+        if not isinstance(prior, dict) or prior == source:
+            continue
+        key = _canonical_sha256(prior)
+        if key not in changes:
+            changes[key] = release_input_delta(repo_root, source, prior)
+        delta = changes[key]
+        part = row.get("partition")
+        digest = row.get("partition_digest")
+        if delta is None or not isinstance(part, dict) or not isinstance(digest, str):
+            continue
+        if delta:
+            if collection is None:
+                with _PytestNamespace("lxq-collect-", keep_failed=False) as attempt:
+                    try:
+                        result = subprocess.run(
+                            [*attempt.command(python_bin), "--collect-only"], cwd=repo_root,
+                            env=_isolated_env(attempt.root, repo_root=repo_root, tool_path=tool_path),
+                            stdout=subprocess.DEVNULL, check=False,
+                        )
+                        if result.returncode:
+                            raise RuntimeError("cannot verify the release test collection")
+                        nodes = json.loads((attempt.root / "partition.json").read_bytes())
+                    finally:
+                        attempt.shutdown(runtime_stopper)
+                collection = hashlib.sha256(json.dumps(nodes).encode()).hexdigest()
+                modules = [node.partition("::")[0] for node in nodes]
+                present = set(modules)
+            if part.get("collection_sha256") != collection:
+                continue
+            if delta not in impacts:
+                impacts[delta] = _affected_test_modules(repo_root, source["git_commit"], delta, present)
+            affected = impacts[delta]
+            if (affected is None
+                    or part.get("size") != len(modules) or not isinstance(part.get("completed"), list)
+                    or any(type(n) is not int or not 0 <= n < len(modules) or modules[n] in affected
+                           for n in part["completed"])):
+                continue
+        reusable[group] = prior, digest
+    return reusable
 
 
 def _run_shard(
@@ -686,7 +924,7 @@ def _run_shard(
     repo_root: Path,
     output_dir: Path,
     python_bin: Path,
-    extra_bin_dirs: Sequence[Path],
+    tool_path: str,
     source: Mapping[str, Any],
     selection_fingerprint: str,
     split_algorithm: str | None,
@@ -696,6 +934,7 @@ def _run_shard(
     keep_failed_namespaces: bool,
     runtime_stopper: Any,
     resume: bool,
+    ancestor: tuple[dict[str, Any], str] | None = None,
 ) -> tuple[dict[str, Any], bytes | None]:
     name = f"pytest-shard-{group}"
     summary_path = output_dir / f"{name}-process-summary.json"
@@ -703,10 +942,10 @@ def _run_shard(
     timing_cache = output_dir / f"{name}-durations.json"
     if resume:
         cached = _reusable_shard(
-            summary_path, xml_path, expected_source=source, group=group, groups=shards,
+            summary_path, xml_path, expected_source=ancestor[0] if ancestor else source, group=group, groups=shards,
             selection_fingerprint=selection_fingerprint,
         )
-        if cached is not None:
+        if cached is not None and (ancestor is None or cached["partition_digest"] == ancestor[1]):
             if not store_durations:
                 return cached, None
             # Only reuse measurements from this exact successful attempt.
@@ -723,7 +962,7 @@ def _run_shard(
     xml_path.unlink(missing_ok=True)
     with _PytestNamespace(f"lxq-{group}-", keep_failed=keep_failed_namespaces) as attempt:
         root = attempt.root
-        env = _isolated_env(root, repo_root=repo_root, python_bin=python_bin, extra_bin_dirs=extra_bin_dirs)
+        env = _isolated_env(root, repo_root=repo_root, tool_path=tool_path)
         timings = root / "durations.json"
         cmd = attempt.command(python_bin)
         if (repo_root / "scripts" / "ci" / "pytest_timing.py").is_file():
@@ -758,7 +997,8 @@ def _run_shard(
         try:
             with (output_dir / f"{name}.log").open("w", encoding="utf-8") as stream:
                 result = subprocess.run(
-                    cmd, cwd=repo_root, env=env, stdout=stream, stderr=subprocess.STDOUT, check=False
+                    _command_with_default_sigint(cmd),
+                    cwd=repo_root, env=env, stdout=stream, stderr=subprocess.STDOUT, check=False
                 )
             wall_seconds = time.perf_counter() - start
             completed_at_unix = time.time()
@@ -768,18 +1008,21 @@ def _run_shard(
         finally:
             attempt.shutdown(runtime_stopper)
         report = _junit_report(attempt_xml, publish_to=xml_path)
+        evidence = attempt.partition_evidence(report, result.returncode)
         measured = timings.read_bytes() if result.returncode == 0 and store_durations else None
         if measured is not None:
             write_bytes_atomic(timing_cache, measured)
         # Keep the originals until the shard's evidence has been published.
-        if result.returncode == 0 and report is not None and not report[1]["failed_count"]:
+        if (
+            result.returncode == 0 and report is not None and not report.counts["failed_count"]
+            and _valid_partition(_with_junit(evidence, report))
+        ):
             attempt.remove = True
         cleanup = "removed_after_runtime_shutdown" if attempt.remove else "retained_for_diagnosis"
     receipt: dict[str, Any] = {
         "source": dict(source),
         "current_source": current_source,
         "selection_fingerprint": selection_fingerprint,
-        "junit_sha256": report[0] if report else None,
         "group": group,
         "groups": shards,
         "exit_code": result.returncode,
@@ -790,10 +1033,11 @@ def _run_shard(
         "resumed": False,
         "operator_state_used": False,
     }
+    receipt.update(evidence)
     if measured is not None:
         receipt["timings_sha256"] = hashlib.sha256(measured).hexdigest()
     write_bytes_atomic(summary_path, (json.dumps(receipt, indent=2) + "\n").encode())
-    return {**receipt, "counts": report[1] if report else {}}, measured
+    return _with_junit(receipt, report), measured
 
 
 def _load_durations_mapping(raw: bytes) -> dict[str, float]:
@@ -834,28 +1078,34 @@ def _parser() -> argparse.ArgumentParser:
         description="Run isolated, single-wave exact-commit pytest release qualification."
     )
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
+    parser.add_argument("--release-repo", help="Verify the frozen branch and main integration on GitHub (OWNER/REPO).")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--python", type=Path, default=Path(sys.executable))
     parser.add_argument(
         "--shards", type=int,
-        help="Fix the partition count for retries. Defaults to one wave within the worker limit.",
+        help="Fix the partition count for retries. Defaults to the previous matching layout or one fresh wave.",
     )
     parser.add_argument(
         "--max-workers", type=int,
-        help="Limit simultaneous pytest processes. Defaults to the host limit even with --shards.",
+        help="Limit simultaneous pytest processes. The default respects the macOS performance-core limit "
+             "even with --shards. Set both options to override it.",
     )
-    parser.add_argument("--preflight-since", type=str, default=None)
-    parser.add_argument("--only-preflight", action="store_true")
+    parser.add_argument("--preflight-since", metavar="REF",
+                        help="Run changed-path diagnostics only. Use --finalize to continue to full qualification.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--only-preflight", action="store_true")
+    mode.add_argument("--finalize", action="store_true",
+                      help="Run full qualification on the frozen candidate after any requested preflight.")
     parser.add_argument("--verify-tree-repo", type=Path,
                         help="Run the full offline release profile from this trusted, clean Git checkout.")
     parser.add_argument("--verify-tree-revision", help="Required with --verify-tree-repo. Supply the reviewed full commit SHA.")
     parser.add_argument("--verify-tree-diagnostics-dir", type=Path,
                         help="New private directory outside both checkouts and the receipt directory. "
                              "Retain only the last 64 KiB of a failed pack's output locally.")
-    parser.add_argument("--only-verify-tree", action="store_true",
+    mode.add_argument("--only-verify-tree", action="store_true",
                         help="Write only the required VerifyTree release receipt, without running pytest shards.")
-    parser.add_argument("--resume", action="store_true",
-                        help="Resume matching successful pytest shards and complete offline VerifyTree packs.")
+    parser.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True,
+                        help="Reuse verified shards and whole packs by default. --no-resume forces fresh execution.")
     parser.add_argument("--durations-path", type=Path, default=None)
     parser.add_argument("--durations-out", type=Path, default=None)
     parser.add_argument("--no-pytest-split", action="store_true")
@@ -868,7 +1118,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--ensure-chat-bundle",
         action="store_true",
-        help="Verify scripts/chat_bundle.py --source and build+re-verify if missing or stale.",
+        help="Full runs verify packaged Chat assets automatically. Allow build --install and "
+             "re-verification on failure. Also request the check on standalone runs.",
     )
     return parser
 
@@ -893,18 +1144,30 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
     # A full retry supersedes its aggregate even if preparation or preflight fails.
     # Keep individual shard evidence for validated resume and standalone checks.
     pytest_receipt = output_dir / "receipt-pytest.json"
-    if not args.only_preflight and not args.only_verify_tree:
+    full_run = not args.only_verify_tree and (args.preflight_since is None or args.finalize)
+    if not args.only_verify_tree and not args.only_preflight:
         pytest_receipt.unlink(missing_ok=True)
     receipt_path = output_dir / "receipt-verify-tree.json"
+    previous = None
     reviewed_revision = args.verify_tree_revision or ""
     if (args.only_verify_tree or args.verify_tree_repo or args.verify_tree_revision is not None
             or args.verify_tree_diagnostics_dir):
+        if args.resume and not receipt_path.is_symlink() and receipt_path.is_file():
+            try:
+                previous = read_release_json(receipt_path)
+            except (OSError, ValueError, RecursionError):
+                pass
         # Even an omitted release pin must invalidate an older success.
         receipt_path.unlink(missing_ok=True)
         if not args.verify_tree_repo or not reviewed_revision:
             parser.error("VerifyTree requires --verify-tree-repo and a reviewed --verify-tree-revision")
-    if args.verify_tree_repo and args.only_preflight:
-        parser.error("--only-preflight cannot qualify release packs")
+    if args.preflight_since is not None:
+        if not args.preflight_since.strip():
+            parser.error("--preflight-since requires a nonempty revision")
+        if args.only_verify_tree:
+            parser.error("--only-verify-tree cannot run a pytest preflight")
+        if args.verify_tree_repo and not args.finalize:
+            parser.error("Use --finalize to qualify release packs after --preflight-since")
     if args.only_preflight and not args.preflight_since:
         parser.error("--only-preflight requires --preflight-since")
     # Hashing arbitrary argv cannot freeze response files, external ini
@@ -920,18 +1183,65 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
     shards, workers = _pytest_layout(args.shards, args.max_workers)
     repo_root = args.repo_root.expanduser().resolve()
     python_bin = Path(os.path.abspath(os.fspath(args.python.expanduser())))
-    extra_bins = [path.expanduser().resolve() for path in args.extra_bin_dir]
+    # Freeze the same search order for Chat, preflight and every pytest worker.
+    bins = [str(python_bin.parent), *(str(path.expanduser().resolve()) for path in args.extra_bin_dir)]
+    if inherited := os.environ.get("PATH"):
+        bins.append(inherited)
+    tool_path = os.pathsep.join(bins)
 
     source = _require_clean_source(repo_root)
-    if args.ensure_chat_bundle:
+
+    def check_branch() -> None:
+        if args.release_repo is None:
+            return
+        from scripts.release_artifacts import ReleaseArtifactError, load_identity, release_branch
+
+        try:
+            checked = release_branch(repo_root, load_identity(repo_root), args.release_repo)
+        except (ReleaseArtifactError, subprocess.CalledProcessError, OSError) as exc:
+            parser.error(f"release branch verification failed: {exc}")
+        if checked["candidate"] != source["git_commit"]:
+            parser.error("release checkout changed during qualification")
+
+    if full_run and (repo_root / "loopx/control_plane/oar/session_host_server.ts").is_file():
+        # The tool and the product may be separate checkouts. Chat installs
+        # dashboard dependencies only, while Turn tests use the root adapter.
+        from loopx.hosts.oar_client import oar_dependency
+
+        _, error = oar_dependency(checkout=repo_root)
+        if error:
+            raise RuntimeError(error)
+    check_branch()
+    if args.ensure_chat_bundle or (full_run and _packages_chat_bundle(repo_root)):
         _ensure_chat_bundle(
+            allow_build=args.ensure_chat_bundle,
             repo_root=repo_root,
             python_bin=python_bin,
-            extra_bin_dirs=extra_bins,
+            tool_path=tool_path,
         )
         post_bundle_source = _require_clean_source(repo_root)
         if post_bundle_source != source:
             raise RuntimeError("candidate source changed while ensuring chat bundle")
+    stopper = None if args.only_verify_tree else _load_runtime_stopper(repo_root)
+
+    if args.preflight_since:
+        preflight = run_preflight(
+            repo_root=repo_root,
+            output_dir=output_dir,
+            python_bin=python_bin,
+            tool_path=tool_path,
+            git_ref=args.preflight_since,
+            keep_failed_namespaces=not args.no_keep_failed_namespaces,
+            runtime_stopper=stopper,
+        )
+        if preflight["exit_code"] == 0:
+            if _require_clean_source(repo_root) != source:
+                raise RuntimeError("candidate source changed during preflight")
+            check_branch()
+        if preflight["exit_code"] != 0 or not full_run:
+            print(json.dumps({"source": source, "preflight": preflight, "diagnostic_only": True}, indent=2))
+            return int(preflight["exit_code"])
+
     (output_dir / "source-identity.json").write_text(
         json.dumps(source, indent=2) + "\n", encoding="utf-8"
     )
@@ -953,19 +1263,21 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
                         raise ValueError("Keep VerifyTree diagnostics outside both checkouts and release receipts")
                 except (OSError, RuntimeError):
                     raise ValueError("Cannot verify private VerifyTree diagnostics directory") from None
-            summary = run_release_verify_tree(
+            summary, retained = run_release_verify_tree(
                 core=repo_root, source=source, pack_repo=args.verify_tree_repo,
                 expected_revision=reviewed_revision, diagnostics=diagnostics,
-                output_dir=output_dir, resume=args.resume,
+                output_dir=output_dir, resume=args.resume, previous=previous,
             )
             digest = _canonical_sha256(summary)
-            issues = validate_release_verify_tree(summary, commit=source["git_commit"], digest=digest)
+            origin = retained["source"] if retained else source
+            issues = validate_release_verify_tree(summary, commit=origin["git_commit"], digest=digest)
             if issues:
                 raise ValueError("incomplete VerifyTree release evidence")
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
             return 1
-        evidence = {
+        check_branch()
+        evidence = retained or {
             "schema_version": EXACT_RELEASE_CHECK_RECEIPT_SCHEMA_VERSION,
             "source": source, "status": "passed",
             "result_schema_version": EXPECTED_RESULT_SCHEMA_BY_QUALIFICATION["verify_tree"],
@@ -978,22 +1290,6 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
         if args.only_verify_tree:
             print(json.dumps(evidence, indent=2))
             return 0
-    stopper = _load_runtime_stopper(repo_root)
-
-    if args.preflight_since:
-        preflight = run_preflight(
-            repo_root=repo_root,
-            output_dir=output_dir,
-            python_bin=python_bin,
-            extra_bin_dirs=extra_bins,
-            git_ref=args.preflight_since,
-            keep_failed_namespaces=not args.no_keep_failed_namespaces,
-            runtime_stopper=stopper,
-        )
-        if preflight["exit_code"] != 0 or args.only_preflight:
-            print(json.dumps({"source": source, "preflight": preflight}, indent=2))
-            return int(preflight["exit_code"])
-
     started = time.perf_counter()
     results: list[dict[str, Any]] = []
     measurements: dict[int, tuple[bool, bytes]] = {}
@@ -1004,12 +1300,51 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
             repo_root, args.durations_path.expanduser() if args.durations_path else None,
             store_durations=store_durations,
         )
-    selection_fp = shard_selection_fingerprint(
-        shards=shards,
-        split_algorithm=split_algorithm,
-        seed=seed,
-        extra_pytest_args=args.pytest_arg,
-    )
+
+    def fingerprint(groups: int) -> str:
+        return shard_selection_fingerprint(
+            python_bin=python_bin,
+            tool_path=tool_path,
+            shards=groups,
+            split_algorithm=split_algorithm,
+            seed=seed,
+            extra_pytest_args=args.pytest_arg,
+        )
+
+    # A different venv can symlink this executable and load different packages.
+    resume_shards = args.resume and python_bin == Path(sys.executable)
+    # Share toolchain scans for equal layouts only during selection. After
+    # the wave, fingerprint the chosen layout again to detect tool changes.
+    layouts: dict[int, str] = {}
+    if resume_shards and args.shards is None:
+        # A previous wave may have stopped before publishing its aggregate.
+        # Use a matching worker only to size the grid. _run_shard still checks
+        # every report and timing cache before skipping any work.
+        for group in range(1, _MAX_DEFAULT_SHARDS + 1):
+            try:
+                row = read_release_json(output_dir / f"pytest-shard-{group}-process-summary.json")
+            except (OSError, ValueError):
+                continue
+            if not isinstance(row, dict) or row.get("source") != source:
+                continue
+            previous = row.get("groups")
+            if (
+                type(previous) is not int or not group <= previous <= _MAX_DEFAULT_SHARDS
+                or type(row.get("group")) is not int or row["group"] != group
+                or type(row.get("exit_code")) is not int or row["exit_code"] != 0
+            ):
+                continue
+            if previous not in layouts:
+                layouts[previous] = fingerprint(previous)
+            if row.get("selection_fingerprint") == layouts[previous]:
+                shards, workers = previous, min(previous, workers)
+                break
+    selection_fp = layouts.get(shards) or fingerprint(shards)
+    ancestors = _ancestor_shards(
+        output_dir=output_dir, repo_root=repo_root, source=source, shards=shards,
+        selection_fingerprint=selection_fp, python_bin=python_bin, tool_path=tool_path,
+        runtime_stopper=stopper,
+    ) if resume_shards else {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {
             pool.submit(
@@ -1019,7 +1354,7 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
                 repo_root=repo_root,
                 output_dir=output_dir,
                 python_bin=python_bin,
-                extra_bin_dirs=extra_bins,
+                tool_path=tool_path,
                 source=source,
                 selection_fingerprint=selection_fp,
                 split_algorithm=split_algorithm,
@@ -1028,7 +1363,7 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
                 extra_pytest_args=args.pytest_arg,
                 keep_failed_namespaces=not args.no_keep_failed_namespaces,
                 runtime_stopper=stopper,
-                resume=args.resume,
+                resume=resume_shards, ancestor=ancestors.get(group),
             ): group
             for group in range(1, shards + 1)
         }
@@ -1042,8 +1377,19 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
     if final_source != source:
         raise RuntimeError("candidate source changed during qualification")
 
+    if fingerprint(shards) != selection_fp:
+        raise RuntimeError("release tools changed during qualification")
     counts, all_ok = _reduce_shards(output_dir, results)
+    if all_ok and not _complete_partition(results):
+        print(
+            "Pytest partition is incomplete, overlaps or disagrees with JUnit cases. "
+            "Check shard reports and rerun with --no-resume if collection changed.",
+            file=sys.stderr,
+        )
+        all_ok = False
     passed = all_ok and counts["passed_count"] > 0
+    if passed:
+        check_branch()
     if passed and store_durations and args.durations_out is not None:
         _merge_shard_durations(measurements, args.durations_out.expanduser().resolve(), seed=seed)
     completed_at = datetime.now(timezone.utc).isoformat()

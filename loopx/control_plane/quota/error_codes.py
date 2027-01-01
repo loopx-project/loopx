@@ -50,6 +50,22 @@ class MalformedSettlementStateError(ValueError):
     diagnostic_code = "malformed_settlement_state"
 
 
+def stale_spend_preview(
+    reply: Mapping[str, object], identity: Mapping[str, object], effect_ref: str,
+) -> bool:
+    """Recognize only the debit provider's pre-write refusal for this exact binding."""
+    from ..todos.quota_selection import StaleCanonicalQuotaSourceError
+
+    return (
+        isinstance(reply, Mapping) and bool(identity.get("effect_id"))
+        and reply.get("ok") is False and reply.get("appended") is False
+        and reply.get("mode") == "spend-slot" and reply.get("dry_run") is False
+        and reply.get("error_code") == StaleCanonicalQuotaSourceError.code
+        and reply.get("effect_ref") == effect_ref == f"{identity.get('effect_id')}#quota_spend"
+        and reply.get("settlement_identity") == identity
+    )
+
+
 class QuotaRunIndexConflict(ValueError):
     """A quota spend was definitively rejected by the run-index CAS."""
 

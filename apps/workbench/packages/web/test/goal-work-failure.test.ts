@@ -4,7 +4,7 @@ import { test, type TestContext } from 'node:test';
 import { createElement, useState } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { failureLabel } from '../src/loopx/status.js';
-import { useConversationOpening, useGoalCapabilities, useLoopxStatus, useStewardLedger } from '../src/loopx/use-status.js';
+import { useDirectoryPreview, useConversationOpening, useGoalCapabilities, useLoopxStatus, useStewardLedger } from '../src/loopx/use-status.js';
 import { t } from '../src/i18n/index.js';
 
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -483,4 +483,28 @@ test('the steward ledger yields to each client’s first page unless the board i
   await advance(4000);
   await advance();
   assert.deepEqual(reads, ['next', 'initial', 'stalled']);
+});
+
+test('directory preview is names only, scoped to the pending local owner', async context => {
+  const requests = holdRequests(context);
+  let rows: ReturnType<typeof useDirectoryPreview>;
+  function Directory({ token }: { token?: string }) {
+    rows = useDirectoryPreview(token);
+    return null;
+  }
+  const page = (token?: string) => createElement(Directory, { token });
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(page('first')); });
+  assert.equal(requests[0].path, '/api/loopx/status.json?view=workspace-directory');
+  const goal = { registry_member: true, display_name: 'Local', id: 'a', activation_state: 'active' };
+  const data = { ok: true, schema_version: 'loopx_workspace_directory_v1', goals: [goal, { ...goal, source_access: {} }] };
+  await act(async () => { requests[0].send(data); await tick(); });
+  assert.deepEqual(rows?.map(row => [row.title, row.activationState, row.registeredAgents]), [['Local', 'unknown', undefined]]);
+  await act(async () => ui.update(page('second')));
+  assert.equal(rows, undefined);
+  await act(async () => ui.update(page()));
+  assert.equal(requests[1].signal.aborted, true);
+  await act(async () => { requests[1].send(data); await tick(); });
+  assert.equal(rows, undefined);
+  await act(async () => ui.unmount());
 });

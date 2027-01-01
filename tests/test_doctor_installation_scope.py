@@ -387,6 +387,57 @@ def test_runtime_projection_diagnostics_bound_one_stalled_source_and_retry(
     assert second["counts"]["single_runtime"] == 2
 
 
+@pytest.mark.parametrize(("core_location", "loopx_location", "loopx_record", "conflict"), [
+    ("active", "active", "loopx/python_install_owner.py", True),
+    ("active", "active", "loopx-0.1.0.dist-info/METADATA", False),
+    ("active", "other", "loopx/python_install_owner.py", False),
+    ("other", "active", "loopx/python_install_owner.py", False),
+    (None, "active", "loopx/python_install_owner.py", False),
+])
+def test_doctor_rejects_overlapping_runtime_owners_only(
+    tmp_path, monkeypatch, core_location, loopx_location, loopx_record, conflict,
+):
+    from loopx import release_candidate
+
+    installed = {}
+    for name, location in (("loopx", loopx_location), ("loopx-core", core_location)):
+        if location is None:
+            continue
+        info = tmp_path / location / f"{name.replace('-', '_')}-0.1.0.dist-info"
+        info.mkdir(parents=True)
+        (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: 0.1.0\n")
+        record = loopx_record if name == "loopx" else "loopx/python_install_owner.py"
+        (info / "RECORD").write_text(f"{record},,\n")
+        member = info.parent / record
+        if not member.exists():
+            member.parent.mkdir(parents=True, exist_ok=True)
+            member.write_text("# installed runtime\n")
+        installed[name] = PathDistribution(info)
+
+    def lookup(name):
+        if name not in installed:
+            raise PackageNotFoundError(name)
+        return installed[name]
+
+    package = tmp_path / "active" / "loopx"
+    monkeypatch.setattr(python_install_owner, "__file__", str(package / "python_install_owner.py"))
+    monkeypatch.setattr(release_candidate, "__file__", str(package / "release_candidate.py"))
+    monkeypatch.setattr(python_install_owner, "distribution", lookup)
+    monkeypatch.setattr(release_candidate, "distribution", lookup)
+    companions, checks, fix = release_candidate.collect_companion_distribution_diagnostics()
+    assert companions == []
+    if conflict:
+        assert checks == [{
+            "id": "python_runtime_distribution_exclusive", "required": True, "ok": False,
+            "detail": "The ordinary loopx distribution and loopx-core own the same runtime files.",
+        }]
+        assert "separate clean environment" in fix
+        assert "Do not uninstall" in fix
+    else:
+        assert checks == []
+        assert fix is None
+
+
 def test_collect_companion_distribution_diagnostics_covers_all_core_companions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -395,8 +446,10 @@ def test_collect_companion_distribution_diagnostics_covers_all_core_companions(
     from loopx import release_candidate, release_manifest
     from loopx.capabilities.agent_turn_recall import catalog_entry as recall_catalog
     from loopx.capabilities.benchmark_catalog import catalog_entry as benchmark_catalog
+    from loopx.capabilities.content_ops import catalog_entry as content_ops_catalog
     from loopx.capabilities.deep_research import catalog_entry as research_catalog
     from loopx.capabilities.issue_fix import catalog_entry as issue_fix_catalog
+    from loopx.capabilities.material_lifecycle import catalog_entry as material_lifecycle_catalog
     from loopx.capabilities.pr_review_queue import catalog_entry as pr_review_catalog
     from loopx import cli_runtime, python_install_owner
 
@@ -458,6 +511,8 @@ def test_collect_companion_distribution_diagnostics_covers_all_core_companions(
         (recall_catalog, "inspect_agent_turn_recall_distribution", "loopx-capability-agent-turn-recall"),
         (pr_review_catalog, "inspect_pull_request_review_distribution", "loopx-capability-pull-request-review"),
         (issue_fix_catalog, "inspect_issue_fix_workflow_distribution", "loopx-capability-issue-fix"),
+        (material_lifecycle_catalog, "inspect_material_lifecycle_distribution", "loopx-capability-material-lifecycle"),
+        (content_ops_catalog, "inspect_content_ops_distribution", "loopx-capability-content-ops"),
         (research_catalog, "inspect_research_workflow_distribution", "loopx-capability-research"),
         (python_install_owner, "inspect_cli_compatibility_distribution", "loopx-cli-compat"),
     )
@@ -1162,8 +1217,9 @@ def test_split_cli_compatibility_requires_exact_release_metadata(
     version = "2.0.0"
     packages = (
         "loopx-core", "loopx-workspace", "loopx-capability-agent-turn-recall",
-        "loopx-capability-benchmark-toolkit", "loopx-capability-issue-fix",
-        "loopx-capability-pull-request-review", "loopx-capability-research",
+        "loopx-capability-benchmark-toolkit", "loopx-capability-content-ops", "loopx-capability-issue-fix",
+        "loopx-capability-material-lifecycle", "loopx-capability-pull-request-review",
+        "loopx-capability-research",
     )
     compatibility_assets = python_install_owner.CLI_COMPAT_RESOURCES
     if assembly == "unowned-handler":

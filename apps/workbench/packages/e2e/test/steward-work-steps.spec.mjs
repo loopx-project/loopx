@@ -138,10 +138,12 @@ test('packaged Steward live details yield to terminal and reopened history', asy
         emit(response, 'agent.phase', { label: 'Reading fixture', step });
         const toggle = page.locator('[data-steward-progress-bar="steps"]');
         await toggle.waitFor({ timeout: 10000 });
-        assert.match((await toggle.textContent())?.trim() ?? '', /^处理中 · \d+ 秒\s*· 运行中：Read synthetic fixture$/);
+        assert.match((await toggle.textContent())?.trim() ?? '', /^处理中 · \d+ 秒\s*· 1 步$/);
         assert.equal(await page.locator('.steward-steps').count(), 0);
         assert.equal(await page.getByText(step.detail, { exact: true }).count(), 0);
-        await toggle.focus(); await page.keyboard.press('Enter');
+        const run = page.locator('.steward-work-steps .run-head');
+        assert.equal(await run.getAttribute('aria-expanded'), 'false');
+        await run.focus(); await page.keyboard.press('Enter');
         await page.locator('[data-steward-steps-panel="true"]').waitFor();
         // Raw command detail stays collapsed until the user clicks the individual step row.
         assert.equal(await page.getByText(step.detail, { exact: true }).count(), 0);
@@ -170,7 +172,9 @@ test('packaged Steward live details yield to terminal and reopened history', asy
         });
         emit(response, 'turn.completed', { response: { message: 'Temporary streamed answer' } }); response.end();
         await page.locator('.steward-chat .row.assistant').getByText('Stored authoritative answer').waitFor();
-        assert.equal(await page.locator('.steward-work-steps').count(), 0);
+        assert.equal(await page.locator('.steward-work-steps:not(.stored-turn-work)').count(), 0);
+        assert.equal(await page.locator('[data-stored-turn-work]').last().getAttribute('aria-expanded'), 'false');
+        assert.equal(await page.locator('[data-work-step]').count(), 0);
         // Stored assistant message exposes ThreadView-style Copy / Quote / More / Timestamp actions.
         const actionRow = page.locator('.steward-message-actions').last();
         await actionRow.waitFor();
@@ -182,16 +186,19 @@ test('packaged Steward live details yield to terminal and reopened history', asy
         assert.equal(await page.locator('.steward-composer .notes').count(), 0);
         const dropped = await send('Observe an interrupted transport');
         emit(dropped, 'agent.phase', { label: 'Reading fixture', step });
-        await page.locator('[data-steward-progress-bar="steps"]').click();
+        await run.click();
         await page.locator('[data-work-step="fixture-read"] button').click();
         await page.getByText(step.detail, { exact: true }).waitFor();
         unavailable.add(`turn-${sequence}`); dropped.destroy();
+        await toggle.filter({ hasText: '结果未确认' }).waitFor();
+        await toggle.click();
+        await run.click();
         await page.locator('[data-work-step="fixture-read"]').getByText('结果未确认').waitFor();
         const old = await send('Leave before the next event');
         await page.goto(hub.base + '/');
         emit(old, 'agent.phase', { label: 'OLD_LABEL', step: { ...step, detail: 'OLD_DETAIL' } }); old.end();
         await page.goto(hub.base + '/#/steward'); await box.waitFor();
-        assert.equal(await page.locator('.steward-work-steps').count(), 0);
+        assert.equal(await page.locator('.steward-work-steps:not(.stored-turn-work)').count(), 0);
         assert.equal(await page.getByText('OLD_DETAIL').count(), 0);
         await page.locator('.steward-chat .row.assistant').getByText('Stored authoritative answer').waitFor();
       } finally { await context.close(); }
@@ -324,7 +331,7 @@ test('Slice 5: denoises 16 status lines and renders 24-step compact timeline on 
           await statusOnly.getByText('正在读取授权范围内的 Goal 状态').waitFor({ timeout: 10000 });
           assert.match(await statusOnly.innerText(), /处理中 · \d+ 秒\s*· 正在读取授权范围内的 Goal 状态/);
           assert.equal(await page.locator('.steward-steps').count(), 0);
-          const statusOnlyHeight = await page.locator('.steward-work-steps').evaluate(el => el.getBoundingClientRect().height);
+          const statusOnlyHeight = await page.locator('.steward-work-steps:not(.stored-turn-work)').evaluate(el => el.getBoundingClientRect().height);
           assert.ok(statusOnlyHeight < 52, `status-only bar height ${statusOnlyHeight}px must stay < 52px`);
 
           // 2) Full 16 status spam + 24 realistic steps (collapsed ThreadView state).
@@ -339,11 +346,13 @@ test('Slice 5: denoises 16 status lines and renders 24-step compact timeline on 
           const trigger = page.locator('[data-steward-progress-bar="steps"]');
           await trigger.waitFor({ timeout: 10000 });
           await page.waitForFunction(() =>
-            document.querySelector('[data-steward-progress-bar="steps"]')?.textContent?.includes('构建与类型检查'),
+            document.querySelector('[data-steward-progress-bar="steps"]')?.textContent?.includes('24 步'),
           );
+          assert.equal(await page.locator('[data-work-step]').count(), 0);
+          await trigger.click();
 
           const collapsedAudit = await page.evaluate(() => {
-            const section = document.querySelector('.steward-work-steps');
+            const section = document.querySelector('.steward-work-steps:not(.stored-turn-work)');
             const bar = document.querySelector('[data-steward-progress-bar="steps"]');
             const cs = bar ? getComputedStyle(bar) : null;
             return {
@@ -360,7 +369,7 @@ test('Slice 5: denoises 16 status lines and renders 24-step compact timeline on 
           assert.equal(collapsedAudit.breathDotCount, 1, 'live borderless bar renders subtle breathing dot');
           assert.equal(collapsedAudit.barBg, 'rgba(0, 0, 0, 0)', 'collapsed progress bar is borderless transparent text');
           assert.equal(collapsedAudit.barBorderTop, '0px', 'collapsed progress bar has zero outer card border');
-          assert.match(collapsedAudit.barText, /^处理中 · \d+ 秒\s*· 运行中：构建与类型检查\s*· 1 步失败$/);
+          assert.match(collapsedAudit.barText, /^处理中 · \d+ 秒\s*· 24 步\s*· 1 步失败$/);
           assert.ok(collapsedAudit.sectionHeight < 52, `collapsed progress height ${collapsedAudit.sectionHeight}px must be < 52px on ${width}px`);
           assert.ok(collapsedAudit.overflow <= 0, `zero horizontal overflow collapsed on ${width}px (${collapsedAudit.overflow}px)`);
           assert.deepEqual(await findSub12pxText(page), [], `zero < 12px UI text collapsed on ${width}px ${theme}`);
@@ -374,9 +383,10 @@ test('Slice 5: denoises 16 status lines and renders 24-step compact timeline on 
           const panel = page.locator('[data-steward-steps-panel="true"]');
           await panel.waitFor();
 
+          await panel.locator('.run-head').click();
           const expandedAudit = await page.evaluate((longFile) => {
             const bar = document.querySelector('[data-steward-progress-bar="steps"]');
-            const panelEl = document.querySelector('[data-steward-steps-panel="true"]');
+            const panelEl = document.querySelector('[data-steward-steps-panel="true"] .run-body');
             const panelCs = panelEl ? getComputedStyle(panelEl) : null;
             const longRow = document.querySelector('[data-work-step="s6"] .steward-work-step-row');
             const failRow = document.querySelector('[data-work-step="s7"]');
@@ -474,8 +484,7 @@ test('Slice 8: reattaching to active_turn on reopen, instant 0-step bar on send,
   let activeTurn = null;
   let sequence = 0;
   let eventId = 0;
-  let holdNextTurnPost = false;
-  let releaseTurnPost = null;
+  let heldTurnPost;
   const streams = new Map();
   const core = createServer(async (req, res) => {
     const path = new URL(req.url, 'http://localhost').pathname;
@@ -502,9 +511,9 @@ test('Slice 8: reattaching to active_turn on reopen, instant 0-step bar on send,
         activeTurn = { turn_id: id, status: 'running', started_at: new Date().toISOString() };
         json({ turn_id: id, events_url: `/api/chat/sessions/s8-session/turns/${id}/events` });
       };
-      if (holdNextTurnPost) {
-        holdNextTurnPost = false;
-        releaseTurnPost = finishPost;
+      if (heldTurnPost) {
+        heldTurnPost.resolve(finishPost);
+        heldTurnPost = undefined;
         return;
       }
       return finishPost();
@@ -563,7 +572,7 @@ test('Slice 8: reattaching to active_turn on reopen, instant 0-step bar on send,
           await zeroStepBar.waitFor({ timeout: 10000 });
           const zeroText = (await zeroStepBar.textContent())?.trim() ?? '';
           assert.match(zeroText, /^正在思考… · 1[89] 秒$/);
-          const zeroHeight = await page.locator('.steward-work-steps').evaluate(el => el.getBoundingClientRect().height);
+          const zeroHeight = await page.locator('.steward-work-steps:not(.stored-turn-work)').evaluate(el => el.getBoundingClientRect().height);
           assert.ok(zeroHeight < 52, `reattached 0-step bar height ${zeroHeight}px must stay < 52px`);
 
           // Replay realistic Goal progress steps and verify ThreadView-aligned borderless bar + left hairline expanded timeline.
@@ -587,11 +596,13 @@ test('Slice 8: reattaching to active_turn on reopen, instant 0-step bar on send,
           const stepsBar = page.locator('[data-steward-progress-bar="steps"]');
           await stepsBar.waitFor({ timeout: 10000 });
           await page.waitForFunction(() =>
-            document.querySelector('[data-steward-progress-bar="steps"]')?.textContent?.includes('检查工作区状态'),
+            document.querySelector('[data-steward-progress-bar="steps"]')?.textContent?.includes('4 步'),
           );
+          assert.equal(await page.locator('[data-work-step]').count(), 0);
+          await stepsBar.click();
           const stepsBarText = (await stepsBar.textContent())?.trim() ?? '';
-          assert.match(stepsBarText, /^处理中 · (?:1[89]|2\d) 秒\s*· 运行中：检查工作区状态$/);
-          const barHeight = await page.locator('.steward-work-steps').evaluate(el => el.getBoundingClientRect().height);
+          assert.match(stepsBarText, /^处理中 · (?:1[89]|2\d) 秒\s*· 4 步$/);
+          const barHeight = await page.locator('.steward-work-steps:not(.stored-turn-work)').evaluate(el => el.getBoundingClientRect().height);
           assert.ok(barHeight < 52, `steps bar height ${barHeight}px must stay < 52px`);
           assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'zero horizontal overflow collapsed');
           assert.deepEqual(await findSub12pxText(page), [], `zero < 12px UI text collapsed (${width} ${theme})`);
@@ -621,13 +632,12 @@ test('Slice 8: reattaching to active_turn on reopen, instant 0-step bar on send,
           emit(stream, 'turn.completed', { response: { message: 'Temporary streamed summary' } });
           stream.end();
           await page.locator('.steward-chat .row.assistant').getByText('所有 Goal 进度汇总：2 个推进中，0 个阻塞。').waitFor({ timeout: 10000 });
-          assert.equal(await page.locator('.steward-work-steps').count(), 0);
+          assert.equal(await page.locator('.steward-work-steps:not(.stored-turn-work)').count(), 0);
           assert.equal(await page.locator('.steward-composer .send-btn.stop').count(), 0);
           assert.equal(await page.locator('.steward-message-actions button[aria-label="分叉"]').count(), 0);
 
           // 2) Instant 0-step progress bar during sending (POST pending) -> streaming (0 SSE events yet).
-          holdNextTurnPost = true;
-          releaseTurnPost = null;
+          const pending = heldTurnPost = Promise.withResolvers();
           const nextTurnId = `turn-${sequence + 1}`;
           await page.locator('.steward-composer textarea').fill('检查一下待审批事项');
           await page.locator('.steward-composer .send-btn').click();
@@ -635,13 +645,14 @@ test('Slice 8: reattaching to active_turn on reopen, instant 0-step bar on send,
           const sendingBar = page.locator('[data-steward-progress-bar="status-only"][data-turn-state="sending"]');
           await sendingBar.waitFor({ timeout: 10000 });
           assert.match((await sendingBar.textContent())?.trim() ?? '', /^正在发送给管家…/);
-          const sendingHeight = await page.locator('.steward-work-steps').evaluate(el => el.getBoundingClientRect().height);
+          const sendingHeight = await page.locator('.steward-work-steps:not(.stored-turn-work)').evaluate(el => el.getBoundingClientRect().height);
           assert.ok(sendingHeight < 52, `sending bar height ${sendingHeight}px must stay < 52px`);
           if (shotDir && theme === 'light') {
             await page.screenshot({ path: join(shotDir, `steward-sending-0step-${width}-${theme}.png`) });
           }
 
-          assert.ok(releaseTurnPost, 'POST /turns must be in flight');
+          // Rendering the sending bar can precede the server receiving the POST.
+          const releaseTurnPost = await pending.promise;
           releaseTurnPost();
           const secondStream = await waitForStream(nextTurnId);
           const thinkingBar = page.locator('[data-steward-progress-bar="status-only"][data-turn-state="streaming"]');

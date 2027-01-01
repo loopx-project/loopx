@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import secrets
-from contextlib import AbstractContextManager, nullcontext
-from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -14,12 +14,15 @@ from typing import Any
 from ...authority import validate_public_safe_text
 from ...file_lock import exclusive_file_lock
 from ..effect_runtime import EffectRuntimeConflict
-from ..quota.spend_commit import QuotaRunIndexConflict
+from ..quota.error_codes import QuotaRunIndexConflict, stale_spend_preview
+from ..todos.quota_selection import StaleCanonicalQuotaSourceError
+from ..runtime.startup_timing import turn_stage
 from ..effect_program import (
     SettlementStepKind,
     interpret_turn_result_packet,
     settlement_result_payload,
 )
+from ..goals.turn_publication import turn_publication_scope
 from ..goals.first_party_host_admission import (
     FirstPartyHostGoalAdmission,
     FirstPartyHostRuntimeRejected,
@@ -76,12 +79,15 @@ from .host_recovery import (
 )
 from .host_candidate import (
     HOST_RESULT_EVIDENCE_LIMITS as HOST_RESULT_EVIDENCE_LIMITS,
+    TEXT_LIMITS,
     LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION as LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION,
     REQUIRED_HOST_RESULT_EVIDENCE_FIELDS as REQUIRED_HOST_RESULT_EVIDENCE_FIELDS,
     TurnHostReplayRequest,
     _assemble_loopx_turn_host_request,
     _complete_loopx_turn_host_request,
     build_loopx_turn_host_request as build_loopx_turn_host_request,
+    spend_launch_bound_result_fields,
+    spend_launch_bound_readback_errors,
     validate_turn_preview_request,
 )
 from .host_binding import (
@@ -93,6 +99,7 @@ from .host_failure import (
     PRE_DISPATCH_RE_RAISED_LAUNCH_CODES,
     BuiltInHostError,
     host_runner_exception_observation,
+    quota_reset_fields,
     record_failed_host_stage_journal,
     record_predispatch_launch_rejection,
 )
@@ -166,13 +173,7 @@ __all__ = [
 LOOPX_TURN_JOURNAL_INSPECTION_SCHEMA_VERSION = "loopx_turn_journal_inspection_v1"
 LOOPX_TURN_TASK_VALIDATION_SCHEMA_VERSION = "loopx_turn_task_validation_v0"
 HOST_REWARD_MEMORY_REFLECTION_JSON_MAX_CHARS = 2_400
-HOST_RESULT_TEXT_LIMITS = (
-    ("classification", 120),
-    ("recommended_action", 1_200),
-    ("next_action", 1_200),
-    ("vision_unchanged_reason", 240),
-    ("summary", 400),
-)
+HOST_RESULT_TEXT_LIMITS = tuple(TEXT_LIMITS.items())
 MATERIAL_HOST_RESULT_KINDS = {
     LoopXTurnResultKind.VALIDATED_PROGRESS,
     LoopXTurnResultKind.VALIDATED_COMPLETION,
@@ -316,6 +317,7 @@ def validate_loopx_turn_host_result(
             "type": "string", "maxLength": HOST_REWARD_MEMORY_REFLECTION_JSON_MAX_CHARS,
         }
     allowed_fields = HOST_RESULT_FIELDS | subagent.subagent_host_result_fields(plan) | set(optional_fields)
+    allowed_fields = allowed_fields | spend_launch_bound_result_fields(plan)
     if from_journal:
         allowed_fields = allowed_fields | {"agent_vision", "progress_observation", "replan_successor"}
     unknown = sorted(set(result) - allowed_fields)
@@ -323,6 +325,7 @@ def validate_loopx_turn_host_result(
         errors.append("unsupported host result fields: " + ", ".join(unknown))
     if result.get("schema_version") != LOOPX_TURN_RESULT_SCHEMA_VERSION:
         errors.append("unsupported host result schema_version")
+    errors.extend(spend_launch_bound_readback_errors(plan, result))
 
     transaction = (
         plan.get("transaction") if isinstance(plan.get("transaction"), dict) else {}
@@ -671,6 +674,7 @@ def _host_failure(
     }
 
 
+@turn_stage("host")
 def _run_host_runner(
     request: Mapping[str, Any],
     *,
@@ -699,6 +703,7 @@ def _run_host_runner(
             "reason": exc.reason,
             "returncode": None,
             "failure_kind": exc.failure_kind,
+            **quota_reset_fields(exc, exc.failure_kind),
             **(
                 {"recovery_kind": exc.recovery_kind, "native_session_sha256": exc.native_session_sha256}
                 if exc.recovery_kind is not None
@@ -890,6 +895,7 @@ def _host_result_stage(
     persist_journal: JournalPersist,
     effects: dict[str, bool],
     confirm_start: Callable[[], None] | None = None,
+    bind_dispatch: Callable[[], None] | None = None,
     usage_runtime_root: Path | None = None,
     usage_goal_id: str = "",
     host_usage_readback: Callable[[], Mapping[str, Any] | None] | None = None,
@@ -924,6 +930,10 @@ def _host_result_stage(
         # reservation. Confirmation failure stops before the host starts.
         if confirm_start is not None:
             confirm_start()
+        # A new Turn cannot discover an uncertain attempt by key alone.
+        # Publish the durable journal locator before handing work to the host.
+        if bind_dispatch is not None:
+            bind_dispatch()
         from ...usage_goal import observe_goal_execution
 
         rejected_launch = None
@@ -1035,6 +1045,14 @@ def _host_result_stage(
             validation_plan, request, result, validation, host_runner,
             completion_lifecycle_configured=completion_lifecycle_configured,
         )
+    # Keep the bound readback as its own typed fact: the caller that settles
+    # the hold needs to know whether this launch proved it applied the bound,
+    # separately from whether the Host started and what usage it reported.
+    if isinstance(validation_plan.get("spend_launch_bound"), Mapping):
+        journal["spend_launch_bound_readback"] = (
+            "rejected" if spend_launch_bound_readback_errors(validation_plan, result or {})
+            else "accepted"
+        )
     if not validation.get("ok"):
         failure = _host_failure(
             plan,
@@ -1084,6 +1102,7 @@ def _host_result_stage(
     return normalized, completed_phases, None
 
 
+@turn_stage("validation")
 def _task_validation_stage(
     plan: Mapping[str, Any],
     result: Mapping[str, Any],
@@ -1221,6 +1240,7 @@ def _ensure_turn_settlement_plan(
     return lineage
 
 
+@turn_stage("settlement")
 def _typed_settlement_stage(
     plan: Mapping[str, Any],
     result: dict[str, Any],
@@ -1239,6 +1259,7 @@ def _typed_settlement_stage(
     scheduler: Scheduler,
     post_settlement: PostSettlement | None,
     adopt_session_candidate: Callable[[Mapping[str, Any]], bool] | None,
+    legacy_admission: FirstPartyHostGoalAdmission | None,
     source_effects: TurnSettlementEffectAdmission | None,
     persist_source_journal: SourceJournalPersist | None,
 ) -> dict[str, Any]:
@@ -1285,19 +1306,21 @@ def _typed_settlement_stage(
             return invoke_result_effect(completion_writeback, result, effect_ref)
         return invoke_result_effect(writeback, result, effect_ref)
 
+    spend_refusal: dict[str, str] = {}
+
     def spend_effect(effect_ref: str) -> Mapping[str, Any]:
+        spend_refusal.clear()
+        expected = transaction_plan["settlement_plan"]["identity"]
         try:
-            return invoke_turn_effect(spend, effect_ref)
+            reply = invoke_turn_effect(spend, effect_ref)
         except QuotaRunIndexConflict as exc:
-            # A failed run-index precondition proves this spend did not commit.
-            # Project it as a settlement rejection; ambiguous provider errors
-            # must remain prepared for readback and recovery.
-            return {
-                "ok": False,
-                "appended": False,
-                "reason": str(exc),
-                "reason_code": exc.reason_code,
-            }
+            identity = exc.settlement_identity
+            if identity is not None and identity.as_dict() == expected and effect_ref == identity.effect_id + "#quota_spend":
+                spend_refusal.update(error_code=exc.reason_code, effect_ref=effect_ref)
+            return {"ok": False, "appended": False, "reason": str(exc), "reason_code": exc.reason_code}
+        if stale_spend_preview(reply, expected, effect_ref):
+            spend_refusal.update(error_code=StaleCanonicalQuotaSourceError.code, effect_ref=effect_ref)
+        return reply
 
     blocked = result.get("delivery_outcome") == "outcome_gap" and "quota_spend" not in completed_phases
     tail_step = (
@@ -1320,6 +1343,32 @@ def _typed_settlement_stage(
         assert terminal_closeout is not None
         terminal_effect = partial(invoke_result_effect, terminal_closeout, result)
         terminal_checkpoint = journal_adapter.checkpoint_terminal
+
+    @contextmanager
+    def admission() -> Iterator[None]:
+        # Source sessions have their own journal and effect admission below.
+        if legacy_admission is None:
+            yield
+            return
+        try:
+            with legacy_admission.running_lifetime(operation="turn_settlement_prepare"):
+                yield
+        except FirstPartyHostRuntimeRejected as exc:
+            # A prior step may have completed in this invocation.
+            setattr(exc, "execution_effects", dict(effects))
+            raise
+
+    def prepare_effect(step: SettlementStepKind, ref: str) -> None:
+        # Serialize with the registry writer only through this step's journal
+        # prepare. Release before provider I/O. A write never admits a debit.
+        with admission():
+            journal_adapter.prepare(step, ref)
+
+    def allow_reexecute(step: SettlementStepKind, ref: str) -> bool:
+        # Prepared evidence survives a crash. Permission to reissue an absent
+        # effect does not. Confirmed effects take the readback path.
+        with admission():
+            return journal_adapter.allows_absent_reexecute(step, ref)
 
     settlement_result = execute_turn_driver_settlement(
         transaction_plan,
@@ -1350,10 +1399,10 @@ def _typed_settlement_stage(
         ),
         terminal_closeout=terminal_effect,
         terminal_checkpoint=terminal_checkpoint,
-        prepare=journal_adapter.prepare,
+        prepare=prepare_effect,
         resume_prepare=journal_adapter.prepare if source_effects is not None else None,
         abort=journal_adapter.abort,
-        allow_absent_reexecute=journal_adapter.allows_absent_reexecute,
+        allow_absent_reexecute=allow_reexecute,
         effect_attempts=journal_adapter.effect_attempts,
         effect_resolvers=effect_resolvers,
         spend_confirmation_only=spend_confirmation_only,
@@ -1378,14 +1427,17 @@ def _typed_settlement_stage(
             reason=failure["reason"],
             receipt=failure["receipt"],
         )
+        # Every attempt replaces settlement_result. A budget refusal after
+        # a failed recovery must never inherit a previous writer's conflict.
+        if result_kind != LoopXTurnResultKind.QUOTA_SPEND_FAILED:
+            spend_refusal.clear()
+        if spend_refusal:
+            journal["settlement_result"]["failure"].update(spend_refusal)
         persist_journal(journal)
-        return execution_payload(
-            plan,
-            journal,
-            execute=True,
-            replayed=False,
-            effects=effects,
-        )
+        execution = execution_payload(plan, journal, execute=True, replayed=False, effects=effects)
+        if spend_refusal:
+            execution["error_code"] = spend_refusal["error_code"]
+        return execution
 
     settlement_state = settlement_result.value
     if settlement_state is None:
@@ -1598,6 +1650,7 @@ def run_loopx_turn_once(
     defer_progress_settlement: Callable[[], bool] | None = None,
     admit_start: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
     confirm_start: Callable[[], None] | None = None,
+    bind_dispatch: Callable[[], None] | None = None,
     goal_admission: FirstPartyHostGoalAdmission | None = None,
     host_launch_guard: Callable[[], AbstractContextManager[None]] | None = None,
     epoch_prefetch: Mapping[str, Any] | None = None,
@@ -1654,16 +1707,7 @@ def run_loopx_turn_once(
             _write_journal(journal_path, snapshot)
             return
         try:
-            with goal_admission.source_journal_admission(
-                runtime_root=runtime_root,
-            ) as source_admission:
-                if source_admission is None:
-                    raise RuntimeError("source journal admission was not produced")
-                _write_journal(
-                    journal_path,
-                    snapshot,
-                    source_admission=source_admission,
-                )
+            _write_journal(journal_path, snapshot, goal_admission=goal_admission)
         except EffectRuntimeConflict as exc:
             if exc.diagnostic_code in {
                 "goal_not_registered",
@@ -1693,12 +1737,7 @@ def run_loopx_turn_once(
         recovery_decision: dict[str, Any] | None = None
         if journal is not None:
             if goal_admission is not None:
-                # One lifetime owner checks source instances and legacy registrations;
-                # recovery does not reserve another quota interval.
-                with goal_admission.launch_lifetime(
-                    operation="turn_recovery_lifetime",
-                ):
-                    pass
+                goal_admission.require_turn_recovery(journal)
             if recorded_plan is not None:
                 # Recovery uses the recorded source through Host dispatch,
                 # cached-result validation and settlement.
@@ -1811,6 +1850,8 @@ def run_loopx_turn_once(
         if journal is None or reserved_start:
             journal = journal or {
                 "schema_version": LOOPX_TURN_JOURNAL_SCHEMA_VERSION,
+                **({"goal_authority_generation": goal_admission.turn_generation}
+                   if goal_admission is not None and not goal_admission.enabled else {}),
                 "turn_key": turn_key,
                 "goal_id": goal_id,
                 "status": "in_progress",
@@ -1866,6 +1907,7 @@ def run_loopx_turn_once(
             persist_journal=persist_journal,
             effects=effects,
             confirm_start=confirm_start if reserved_start else None,
+            bind_dispatch=bind_dispatch,
             host_launch_guard=host_launch_guard,
             capture_dispatch=checkpoint_dispatch if host_recovery is not None and (argv is not None or host_runner is not None) else None,
             finalize_request=_host_request_finalizer(
@@ -1891,7 +1933,10 @@ def run_loopx_turn_once(
         if terminal is not None:
             return finish_recovery(terminal)
 
-        with settlement_admission() if settlement_admission is not None else nullcontext():
+        with (
+            settlement_admission() if settlement_admission is not None else nullcontext(),
+            turn_publication_scope(goal_admission, recovering=recovery_decision is not None),
+        ):
             settled = _typed_settlement_stage(
                 plan,
                 result,
@@ -1913,6 +1958,9 @@ def run_loopx_turn_once(
                 scheduler=scheduler,
                 post_settlement=post_settlement,
                 adopt_session_candidate=adopt_session_candidate,
+                legacy_admission=(
+                    goal_admission if goal_admission is not None and not goal_admission.enabled else None
+                ),
                 source_effects=(
                     goal_admission.turn_effect_admission(
                         turn_key=turn_key,

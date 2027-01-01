@@ -1,3 +1,4 @@
+import {buildAutonomousReplanRecommendation, requiredReplan} from "../goals/goal_frontier/frontier_read_model.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {requireBoolean, requireJsonObject} from "../runtime_decode.ts";
@@ -233,7 +234,7 @@ interface RecommendationFacts {
   readonly lifecycle_phase: unknown;
   readonly lifecycle_flags: unknown;
   readonly quota: JsonObject;
-  readonly replan_recommendation: JsonObject | null;
+  readonly replan_obligation: JsonObject | null;
   readonly waiting_notify_reason: string;
   readonly has_user_todos: boolean;
   readonly has_agent_todos: boolean;
@@ -265,7 +266,7 @@ function decodeFacts(params: JsonObject): RecommendationFacts {
     lifecycle_phase: request.lifecycle_phase ?? null,
     lifecycle_flags: request.lifecycle_flags ?? null,
     quota: asObject(request.quota),
-    replan_recommendation: optionalObject(request.replan_recommendation),
+    replan_obligation: optionalObject(request.replan_obligation),
     waiting_notify_reason: typeof request.waiting_notify_reason === "string" ? request.waiting_notify_reason : "",
     has_user_todos: requireBoolean(request.has_user_todos, "has_user_todos"),
     has_agent_todos: requireBoolean(request.has_agent_todos, "has_agent_todos"),
@@ -350,8 +351,8 @@ function chooseRecommendation(facts: RecommendationFacts): JsonObject {
   }
 
   // 3. Autonomous replan obligation
-  if (facts.should_run && facts.replan_recommendation) {
-    return recommendation(facts.replan_recommendation);
+  if (facts.should_run && requiredReplan(facts.replan_obligation)) {
+    return recommendation(buildAutonomousReplanRecommendation(facts.replan_obligation));
   }
 
   // 4. Waiting user todo

@@ -72,7 +72,10 @@ async function fixture(t: TestContext) {
 
 test('approval cleanup: prompted completion cancels only its own approval', { timeout: 5000 }, async t => {
   const f = await fixture(t);
+  const idle = f.manager.pendingApprovalRevision;
   const prompted = f.hooks.requestApproval(permission);
+  const waiting = f.manager.pendingApprovalRevision;
+  assert.notEqual(waiting, idle);
   const promptedId = String(f.requests().at(-1)!.data.approvalId);
   const native = f.beginNative('background');
   const background = native.requestApproval(permission);
@@ -82,8 +85,11 @@ test('approval cleanup: prompted completion cancels only its own approval', { ti
   assert.deepEqual(await prompted, { cancelled: true });
   assert.equal(f.manager.resolveApproval(promptedId, { optionId: 'allow' }), false);
   assert.equal(f.manager.threadView(f.thread.id).waitingReason, 'approval');
+  assert.notEqual(f.manager.pendingApprovalRevision, waiting, 'one different approval remains');
+  const remaining = f.manager.pendingApprovalRevision;
   assert.equal(f.manager.resolveApproval(backgroundId, { optionId: 'allow' }), true, 'the live native turn retains its decision');
   assert.deepEqual(await background, { optionId: 'allow' });
+  assert.notEqual(f.manager.pendingApprovalRevision, remaining);
   assert.deepEqual(await f.hooks.requestApproval(permission), { cancelled: true }, 'finished prompted hooks cannot borrow the native lock');
   assert.equal(f.requests().length, 2);
   f.finishNative('background');

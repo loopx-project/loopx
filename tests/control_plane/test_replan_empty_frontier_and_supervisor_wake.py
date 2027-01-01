@@ -405,6 +405,136 @@ def test_supervisor_peer_alerts_truncate_stale_turn_journal_after_newer_recovery
     ]
 
 
+def test_supervisor_peer_alerts_clear_on_healthy_stopped_wait_and_ignore_degraded_waits(
+    tmp_path: Path,
+) -> None:
+    import os
+    from datetime import UTC, datetime, timedelta
+    from loopx.control_plane.agents.supervisor import project_supervised_peer_alerts
+    from loopx.control_plane.turn_driver.transaction import LOOPX_TURN_RESULT_SCHEMA_VERSION
+
+    turns_dir = tmp_path / "goals" / GOAL_ID / "turns"
+    turns_dir.mkdir(parents=True)
+    base_ts = datetime(2026, 12, 26, 10, 0, 0, tzinfo=UTC)
+
+    goal = {
+        "id": GOAL_ID,
+        "coordination": {
+            "registered_agents": [SUPERVISOR_ID, PEER_ID],
+            "supervisor": {
+                "enabled": True,
+                "agent_id": SUPERVISOR_ID,
+                "supervised_agents": [PEER_ID],
+            },
+        },
+    }
+    status_payload = {"runtime_root": str(tmp_path)}
+
+    def write_turn(name: str, payload: dict[str, object], offset_minutes: int) -> None:
+        path = turns_dir / f"{name}.json"
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        ts = (base_ts + timedelta(minutes=offset_minutes)).timestamp()
+        os.utime(path, (ts, ts))
+
+    def receipt_for(turn_key: str, *, ok: bool = True) -> dict[str, object]:
+        return {
+            "ok": ok,
+            "turn_key": turn_key,
+            "lineage": {"goal_id": GOAL_ID, "agent_id": PEER_ID, "todo_id": "todo_monitor"},
+        }
+
+    for idx, offset in enumerate((0, 60), start=1):
+        key = f"sha256:{str(idx) * 64}"
+        write_turn(
+            f"fail-{idx}",
+            {
+                "turn_key": key,
+                "status": "failed",
+                "result_kind": "validation_failed",
+                "receipt": receipt_for(key),
+            },
+            offset,
+        )
+
+    woken = project_supervised_peer_alerts(
+        goal=goal, current_agent_id=SUPERVISOR_ID, status_payload=status_payload, latest_runs=[],
+    )
+    assert woken is not None and woken["alerts"] == [
+        {"agent_id": PEER_ID, "reason_code": "peer_consecutive_failures", "consecutive_failures": 2}
+    ]
+
+    degraded_cases = [
+        ("missing-evidence", "wait", True, {"classification": "missing_host_execution_evidence"}),
+        ("no-typed", "wait", True, {"classification": "no_typed_host_result"}),
+        ("report-not-admitted", "wait", True, {"classification": "report_replan_not_admitted", "summary": "hold"}),
+        ("context-unreadable", "wait", True, {"classification": "manager_context_unreadable", "summary": "hold"}),
+        ("iteration-failed", "iteration_failed", True, {"summary": "stopped"}),
+        ("receipt-not-ok", "wait", False, {"summary": "healthy wait prose"}),
+    ]
+    for idx, (label, kind, rec_ok, host_extra) in enumerate(degraded_cases, start=1):
+        key = f"sha256:{chr(ord('a') + idx) * 64}"
+        write_turn(
+            f"degraded-{label}",
+            {
+                "turn_key": key,
+                "status": "stopped",
+                "result_kind": kind,
+                "receipt": receipt_for(key, ok=rec_ok),
+                "host_result": {
+                    "schema_version": LOOPX_TURN_RESULT_SCHEMA_VERSION,
+                    "turn_key": key,
+                    "result_kind": kind,
+                    **host_extra,
+                },
+            },
+            90 + idx,
+        )
+
+    still_woken = project_supervised_peer_alerts(
+        goal=goal, current_agent_id=SUPERVISOR_ID, status_payload=status_payload, latest_runs=[],
+    )
+    assert still_woken is not None and still_woken["alerts"] == [
+        {"agent_id": PEER_ID, "reason_code": "peer_consecutive_failures", "consecutive_failures": 2}
+    ]
+
+    healthy_key = "sha256:" + "9" * 64
+    write_turn(
+        "healthy-wait",
+        {
+            "turn_key": healthy_key,
+            "status": "stopped",
+            "result_kind": "wait",
+            "receipt": receipt_for(healthy_key, ok=True),
+            "host_result": {
+                "schema_version": LOOPX_TURN_RESULT_SCHEMA_VERSION,
+                "turn_key": healthy_key,
+                "result_kind": "wait",
+                "summary": "Monitor tick completed with no new alerts.",
+            },
+        },
+        120,
+    )
+    assert project_supervised_peer_alerts(
+        goal=goal, current_agent_id=SUPERVISOR_ID, status_payload=status_payload, latest_runs=[],
+    ) is None
+
+    # One newer failure after a healthy wait must not stitch onto pre-wait historical failures.
+    later_fail_key = "sha256:" + "8" * 64
+    write_turn(
+        "fail-3",
+        {
+            "turn_key": later_fail_key,
+            "status": "failed",
+            "result_kind": "validation_failed",
+            "receipt": receipt_for(later_fail_key),
+        },
+        150,
+    )
+    assert project_supervised_peer_alerts(
+        goal=goal, current_agent_id=SUPERVISOR_ID, status_payload=status_payload, latest_runs=[],
+    ) is None
+
+
 def test_supervisor_peer_alert_wake_projects_intervention_primary_action_and_preserves_peer_ownership(
     tmp_path: Path,
 ) -> None:

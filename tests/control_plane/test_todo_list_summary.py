@@ -179,3 +179,65 @@ def test_summary_fits_its_own_budget_in_both_public_formats(queue_cli):
         rendered = json.dumps(payload, ensure_ascii=False, indent=2) + "\n" if output_format == "json" else payload
         assert_cli_output_mode_variant(spec, output_format=output_format, text=rendered,
                                        measurement=measure_cli_output(rendered, output_format=output_format))
+
+
+def test_large_markdown_todo_list_uses_bounded_projection_snapshot(tmp_path, monkeypatch):
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    monkeypatch.setenv("LOOPX_USAGE_PING", "0")
+
+    def _run_markdown(case_name: str, per_role: int, suffix: str) -> str:
+        case_dir = tmp_path / case_name
+        project = case_dir / "project"
+        project.mkdir(parents=True)
+        state = project / "state.md"
+        state.write_text("# Disposable queue display\n", encoding="utf-8")
+        runtime, registry = case_dir / "runtime", case_dir / "registry.json"
+        registry.write_text(json.dumps({"common_runtime_root": str(runtime), "goals": [{
+            "id": GOAL, "repo": str(project), "state_file": state.name,
+            "coordination": {"registered_agents": ["agent-a", "agent-b"]},
+        }]}), encoding="utf-8")
+        rows = []
+        for role in ("user", "agent"):
+            for index in range(per_role):
+                rows.append({
+                    "schema_version": "todo_item_v0",
+                    "todo_id": f"todo_{role}_{index}",
+                    "role": role,
+                    "text": f"{role} requirement {index} {suffix}",
+                    "priority": "P1",
+                    "status": "open",
+                    "done": False,
+                    "archive_state": "active",
+                    "index": index + 1,
+                    "source_section": f"{role.title()} Todo",
+                    "task_class": "user_action" if role == "user" else "advancement_task",
+                })
+        projection = build_todo_runtime_shadow_projection(goal_id=GOAL, todos=rows, handoff_mode="soft_claim")
+        initialize_canonical_authority(runtime, GOAL, projection, state_path=state, provider="file")
+        result = subprocess.run(
+            [sys.executable, "-m", "loopx.cli", "--registry", str(registry), "--runtime-root", str(runtime),
+             "--format", "markdown", "todo", "list", "--goal-id", GOAL],
+            cwd=REPO, capture_output=True, text=True, encoding="utf-8", timeout=120, check=False,
+            env={**os.environ, "PYTHONPATH": str(REPO)},
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
+
+    try:
+        small_md = _run_markdown("small", 4, "short")
+        assert "todo_user_0" in small_md
+        assert "todo_agent_3" in small_md
+
+        suffix = "汉🙂" * 340
+        large_md = _run_markdown("large", 1800, suffix)
+        assert "todo_user_0" in large_md
+        assert "todo_user_1799" in large_md
+        assert "todo_agent_0" in large_md
+        assert "todo_agent_1799" in large_md
+        assert "agent requirement 1799 汉🙂" in large_md
+        assert large_md.count("<!-- todo_id=todo_") == 3600
+    finally:
+        subprocess.run([sys.executable, "-c", (
+            "from loopx.control_plane.effect_runtime import effect_runtime_result;"
+            "effect_runtime_result('runtime.shutdown', {}, retry_safe=False)")],
+            cwd=REPO, capture_output=True, text=True, encoding="utf-8", timeout=30, check=True)

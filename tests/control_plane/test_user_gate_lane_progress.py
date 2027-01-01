@@ -486,6 +486,58 @@ def test_empty_authoritative_user_source_ignores_stale_summary_gate() -> None:
     assert repair is None
 
 
+@pytest.mark.parametrize(
+    ("global_gate", "expect_repair"),
+    [
+        (True, False),
+        ("yes", False),
+        ("y", False),
+        ("global_gate", False),
+        ("global-gate", False),
+        (False, True),
+    ],
+)
+def test_runtime_recovery_gate_respects_all_global_gate_aliases(
+    global_gate: object,
+    expect_repair: bool,
+) -> None:
+    gate_item = {
+        "todo_id": "todo_gate_alias",
+        "status": "open",
+        "done": False,
+        "task_class": "user_gate",
+        "action_kind": "restore_local_runtime_endpoint",
+        "unblocks_todo_id": "todo_agent_alias",
+        "blocks_agent": AGENT_ID,
+        "global_gate": global_gate,
+    }
+    agent_item = {
+        "todo_id": "todo_agent_alias",
+        "status": "open",
+        "done": False,
+        "task_class": "advancement_task",
+        "claimed_by": AGENT_ID,
+        "required_capabilities": ["cli_bridge"],
+    }
+
+    repair = build_runtime_capability_user_gate_repair_hint(
+        user_todo_summary={"items": [gate_item]},
+        agent_todo_summary={"items": [agent_item]},
+        user_todo_source_items=[gate_item],
+        agent_todo_source_items=[agent_item],
+        agent_id=AGENT_ID,
+        available_capabilities=["cli_bridge"],
+    )
+
+    if expect_repair:
+        assert repair is not None
+        assert repair["trigger"] == "runtime_capability_user_gate_overreach"
+        assert repair["gate_todo_id"] == "todo_gate_alias"
+        assert repair["target_todo_id"] == "todo_agent_alias"
+    else:
+        assert repair is None
+
+
 def test_runtime_recovery_gate_with_decision_scope_remains_owner_gate() -> None:
     payload = build_quota_should_run(
         _runtime_recovery_gate_status(

@@ -114,6 +114,15 @@ def _reward_memory_rule_kwargs(
     }
 
 
+def _heartbeat_policy_args(material_rule: str | None, permission_rule: str | None) -> str:
+    # Bind explicit rules to a single argv element, including dash-prefixed values.
+    return "".join(
+        " " + shell_arg_for_host(f"{flag}={value}")
+        for flag, value in (("--material-rule", material_rule), ("--permission-rule", permission_rule))
+        if value
+    )
+
+
 def _heartbeat_regeneration_commands(prefix: str, goal_id: str, suffix: str) -> dict[str, str]:
     return {
         f"{name}_prompt_command": f"{prefix} heartbeat-prompt --{mode} --goal-id {goal_id}{suffix}"
@@ -426,6 +435,7 @@ def build_heartbeat_prompt(
                 brief=brief,
                 thin=thin,
                 registered_agents=normalized_registered_agents,
+                policy_args=_heartbeat_policy_args(material_queue_rule, permission_rule),
             )
         )
     if normalized_agent_id:
@@ -482,7 +492,7 @@ def build_heartbeat_prompt(
         native_goal_host=native_goal_host,
         traex_visible_goal=traex_visible_goal,
         active_state_arg=active_state_arg,
-        agent_args=agent_args,
+        agent_args=agent_args + _heartbeat_policy_args(material_queue_rule, permission_rule),
         capability_args=capability_args,
         turn_identity_arg=turn_identity_arg,
         decision_output_root=decision_output_root,
@@ -708,7 +718,9 @@ def build_heartbeat_prompt_error_payload(
         "agent_scope_source": "argument" if projected_agent_scopes else None,
         "agent_profile": None,
         "registered_agents": normalized_registered_agents,
-        **_heartbeat_regeneration_commands(command_prefix, goal_id, f"{active_state_arg}{agent_args}{capability_args}"),
+        **_heartbeat_regeneration_commands(
+            command_prefix, goal_id, f"{active_state_arg}{agent_args}{capability_args}" + _heartbeat_policy_args(material_queue_rule, permission_rule),
+        ),
         "quota_guard_command": None,
         "quota_spend_command": None,
         "cli_preflight": None,

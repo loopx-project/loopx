@@ -1,41 +1,91 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-from ..control_plane.presentation.global_manager_contract import (
-    GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION,
-)
-from ..goal_portfolio import build_goal_portfolio, render_goal_portfolio
-from ..global_risks import (
-    build_global_risks,
-    build_global_risks_error,
-    render_global_risks_markdown,
-)
-from ..global_todos import (
-    build_global_todos,
-    build_global_todos_error,
-    render_global_todos_markdown,
-)
-from ..summary_all import (
-    build_global_gates,
-    build_global_gates_error,
-    build_summary_all,
-    render_global_gates_markdown,
-    render_summary_all_markdown,
-)
-from .global_lifecycle import (
-    build_global_lifecycle,
-    build_global_lifecycle_error,
-    render_global_lifecycle_markdown,
-)
+if TYPE_CHECKING:
+    from ..control_plane.presentation.global_manager_contract import (
+        GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION,
+    )
+    from ..goal_portfolio import build_goal_portfolio, render_goal_portfolio
+    from ..global_risks import (
+        build_global_risks,
+        build_global_risks_error,
+        render_global_risks_markdown,
+    )
+    from ..global_todos import (
+        build_global_todos,
+        build_global_todos_error,
+        render_global_todos_markdown,
+    )
+    from ..summary_all import (
+        build_global_gates,
+        build_global_gates_error,
+        build_summary_all,
+        render_global_gates_markdown,
+        render_summary_all_markdown,
+    )
+    from .global_lifecycle import (
+        build_global_lifecycle,
+        build_global_lifecycle_error,
+        render_global_lifecycle_markdown,
+    )
 
 from .summary_all_registration import (
     GLOBAL_LIFECYCLE_SUBCOMMAND,
     register_summary_all_command as register_summary_all_command,
 )
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION": (
+        "..control_plane.presentation.global_manager_contract",
+        "GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION",
+    ),
+    "build_goal_portfolio": ("..goal_portfolio", "build_goal_portfolio"),
+    "render_goal_portfolio": ("..goal_portfolio", "render_goal_portfolio"),
+    "build_global_risks": ("..global_risks", "build_global_risks"),
+    "build_global_risks_error": ("..global_risks", "build_global_risks_error"),
+    "render_global_risks_markdown": ("..global_risks", "render_global_risks_markdown"),
+    "build_global_todos": ("..global_todos", "build_global_todos"),
+    "build_global_todos_error": ("..global_todos", "build_global_todos_error"),
+    "render_global_todos_markdown": ("..global_todos", "render_global_todos_markdown"),
+    "build_global_gates": ("..summary_all", "build_global_gates"),
+    "build_global_gates_error": ("..summary_all", "build_global_gates_error"),
+    "build_summary_all": ("..summary_all", "build_summary_all"),
+    "render_global_gates_markdown": ("..summary_all", "render_global_gates_markdown"),
+    "render_summary_all_markdown": ("..summary_all", "render_summary_all_markdown"),
+    "build_global_lifecycle": (".global_lifecycle", "build_global_lifecycle"),
+    "build_global_lifecycle_error": (".global_lifecycle", "build_global_lifecycle_error"),
+    "render_global_lifecycle_markdown": (
+        ".global_lifecycle",
+        "render_global_lifecycle_markdown",
+    ),
+}
+
+
+def _ensure_lazy_exports(*names: str) -> None:
+    module_cache: dict[str, Any] = {}
+    module_globals = globals()
+    for name in names:
+        if name in module_globals:
+            continue
+        module_name, attr_name = _LAZY_EXPORTS[name]
+        module = module_cache.get(module_name)
+        if module is None:
+            module = importlib.import_module(module_name, __package__)
+            module_cache[module_name] = module
+        module_globals[name] = getattr(module, attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        _ensure_lazy_exports(name)
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 PrintPayload = Callable[
@@ -76,6 +126,7 @@ def handle_summary_all_command(
             print_payload(payload, output_format(args), lambda p: json.dumps(p, ensure_ascii=False, indent=2))
             return 0 if payload.get("ok") else 1
         try:
+            _ensure_lazy_exports("build_goal_portfolio", "render_goal_portfolio")
             payload = build_goal_portfolio(
                 registry_path=registry_path,
                 runtime_root_override=runtime_root_arg,
@@ -92,6 +143,11 @@ def handle_summary_all_command(
         print_payload(payload, output_format(args), render_goal_portfolio)
         return 0 if payload.get("ok") else 1
     if args.command == GLOBAL_LIFECYCLE_SUBCOMMAND:
+        _ensure_lazy_exports(
+            "build_global_lifecycle",
+            "build_global_lifecycle_error",
+            "render_global_lifecycle_markdown",
+        )
         phases = list(getattr(args, "lifecycle_phases", None) or [])
         try:
             payload = build_global_lifecycle(
@@ -108,6 +164,11 @@ def handle_summary_all_command(
         print_payload(payload, output_format(args), render_global_lifecycle_markdown)
         return 0 if payload.get("ok") else 1
     if args.command == "global-risks":
+        _ensure_lazy_exports(
+            "build_global_risks",
+            "build_global_risks_error",
+            "render_global_risks_markdown",
+        )
         try:
             payload = build_global_risks(
                 registry_path=registry_path,
@@ -121,6 +182,11 @@ def handle_summary_all_command(
         print_payload(payload, output_format(args), render_global_risks_markdown)
         return 0 if payload.get("ok") else 1
     if args.command == "global-gates":
+        _ensure_lazy_exports(
+            "build_global_gates",
+            "build_global_gates_error",
+            "render_global_gates_markdown",
+        )
         try:
             payload = build_global_gates(
                 registry_path=registry_path,
@@ -133,6 +199,11 @@ def handle_summary_all_command(
         print_payload(payload, output_format(args), render_global_gates_markdown)
         return 0 if payload.get("ok") else 1
     if args.command == "global-todos":
+        _ensure_lazy_exports(
+            "build_global_todos",
+            "build_global_todos_error",
+            "render_global_todos_markdown",
+        )
         try:
             payload = build_global_todos(
                 registry_path=registry_path,
@@ -145,6 +216,11 @@ def handle_summary_all_command(
         print_payload(payload, output_format(args), render_global_todos_markdown)
         return 0 if payload.get("ok") else 1
 
+    _ensure_lazy_exports(
+        "GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION",
+        "build_summary_all",
+        "render_summary_all_markdown",
+    )
     try:
         payload = build_summary_all(
             registry_path=registry_path,

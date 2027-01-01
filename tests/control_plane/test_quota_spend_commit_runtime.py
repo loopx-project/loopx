@@ -199,12 +199,24 @@ def test_python_facade_uses_typed_event_and_durable_transaction(
     )
 
 
+@pytest.mark.parametrize("registered", [False, True])
 def test_python_facade_serializes_concurrent_exact_effect_retries(
-    tmp_path: Path,
+    tmp_path: Path, registered: bool,
 ) -> None:
+    registry = tmp_path / "registry.json"
+    registry.write_text(json.dumps({
+        "goals": [{"id": GOAL_ID, "coordination": {"registered_agents": [AGENT_ID]}}],
+        "goal_agent_generations": {GOAL_ID: {AGENT_ID: 1}},
+    }))
     preview = _preview(effect_ref="provider-effect#quota_spend")
+    if registered:
+        from loopx.history import goal_registry_digest
+
+        preview["expected_agent_generation"] = 1
+        preview["expected_goal_digest"] = goal_registry_digest(json.loads(registry.read_text())["goals"][0])
     with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(lambda _: _commit(tmp_path, preview), range(2)))
+        path = registry if registered else None
+        results = list(pool.map(lambda _: _commit(tmp_path, preview, registry_path=path), range(2)))
 
     assert sorted(result["appended"] for result in results) == [False, True]
     assert sum(bool(result["idempotent_replay"]) for result in results) == 1
@@ -328,8 +340,9 @@ def test_spend_snapshot_limit_rejects_before_commit(
     assert not (runs_dir / ".transactions").exists()
 
 
+@pytest.mark.parametrize("during_wait", [False, True])
 def test_source_spend_rejects_stale_goal_before_any_write_and_stamps_successor(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, during_wait: bool,
 ) -> None:
     runtime_root = tmp_path / "runtime"
     registry_path = tmp_path / "project" / ".loopx" / "registry.json"
@@ -338,14 +351,25 @@ def test_source_spend_rejects_stale_goal_before_any_write_and_stamps_successor(
     _write_source_registry(registry_path, runtime_root, INSTANCE_A)
     preview_a = _preview(effect_ref="provider-effect-a#quota_spend")
 
-    _write_source_registry(registry_path, runtime_root, INSTANCE_B)
-    with pytest.raises(ValueError, match="stale_goal_instance"):
-        _commit(
-            runtime_root,
-            preview_a,
-            registry_path=registry_path,
-            goal_ref=goal_ref_a,
-        )
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+    from loopx import file_lock
+    from loopx.control_plane.coordination.shadow_management import shadow_maintenance_lock_target
+
+    def replace_goal(*_args):
+        peer.close()
+        _write_source_registry(registry_path, runtime_root, INSTANCE_B)
+
+    with ExitStack() as peer:
+        if during_wait:
+            target = shadow_maintenance_lock_target(runtime_root.resolve(), GOAL_ID)
+            peer.enter_context(file_lock.exclusive_cross_runtime_file_lock(target))
+            clock = SimpleNamespace(monotonic=file_lock.time.monotonic, sleep=replace_goal, time=file_lock.time.time)
+            monkeypatch.setattr(file_lock, "time", clock)
+        else:
+            replace_goal()
+        with pytest.raises(ValueError, match="stale_goal_instance"):
+            _commit(runtime_root, preview_a, registry_path=registry_path, goal_ref=goal_ref_a)
 
     runs_dir = runtime_root / "goals" / GOAL_ID / "runs"
     assert not (runs_dir / "index.jsonl").exists()
@@ -480,7 +504,8 @@ def test_unsettled_host_turn_recovery_shares_effect_runtime_request_scope_and_un
     (runtime_root / "goals" / "goal-scoped" / "runs").mkdir(parents=True)
     registry_path = tmp_path / "registry.json"
     registry_path.write_text(
-        json.dumps({"schema_version": 1, "common_runtime_root": str(runtime_root), "goals": []}),
+        json.dumps({"schema_version": 1, "common_runtime_root": str(runtime_root), "goals": [
+            {"id": "goal-scoped", "repo": str(tmp_path), "state_file": "GOAL.md"}]}),
         encoding="utf-8",
     )
 
@@ -523,11 +548,6 @@ def test_unsettled_host_turn_recovery_shares_effect_runtime_request_scope_and_un
 
     for target in (effect_runtime, unsettled_mod):
         monkeypatch.setattr(target, "effect_runtime_result", fake_rpc)
-    monkeypatch.setattr(
-        unsettled_mod,
-        "_bound_todo_item",
-        lambda **_k: {"todo_id": "todo_missing", "status": "open"},
-    )
 
     # 1. unsettled recovery preflight -> recover chain shares one request scope
     payload: dict[str, object] = {"should_run": True, "blocked_priority_fallback": False}

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from copy import deepcopy
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -8,6 +10,7 @@ import queue
 import threading
 from typing import Any, Callable, Iterable
 
+from .run_index_source import RunIndexSourceRevision, matches_run_index_source, read_run_index_snapshot
 from ..goals.activation import (
     GoalActivationState,
     goal_activation_state,
@@ -262,10 +265,10 @@ def resolve_goal_source_runtime_route(
 
 def resolve_goal_command_source(
     registry_path: Path, runtime_root_override: str | None, goal_id: str | None,
-    *, registry: dict[str, Any] | None = None,
+    *, registry: dict[str, Any] | None = None, bind_matching_source: bool = False,
 ) -> tuple[Path, str | None]:
-    """Bind ordinary Goal commands to a declared source before reading or writing."""
-    if not goal_id or runtime_root_override:
+    """Keep an explicit storage target, optionally binding its declared source policy."""
+    if not goal_id or (runtime_root_override and not bind_matching_source):
         return registry_path, runtime_root_override
     from ...agent_registry import load_goal_from_registry
 
@@ -278,6 +281,11 @@ def resolve_goal_command_source(
         if not goal or not goal.get("source_registry"):
             return registry_path, runtime_root_override
         route = resolve_goal_source_runtime_route(registry_path=registry_path, goal_id=goal_id, registry=registry)
+        if runtime_root_override and route["routed_to_source_registry"]:
+            # Resolve a relative override against the invoked registry before switching registries.
+            target = resolve_runtime_root(registry or {}, runtime_root_override, registry_path=registry_path)
+            if not _same_path(target, Path(str(route["source_runtime_root"]))):
+                return registry_path, runtime_root_override
     except (OSError, RuntimeError, ValueError) as exc:
         raise ValueError(
             "Goal source_registry is unavailable. Repair the registry route before retrying."
@@ -538,29 +546,48 @@ def compact_runtime_projection_route(route: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+class _RouteObservation:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.revision: RunIndexSourceRevision | None = None
+        self.digest: str | None = None
+        self.row: dict[str, Any] | None = None
+
+
+@lru_cache(maxsize=8)
+def _route_observation(path: Path, route_id: str) -> _RouteObservation:
+    return _RouteObservation()
+
+
 def _latest_route_source_row(
     *,
     runtime_root: Path,
     goal_id: str,
     route_id: str,
 ) -> dict[str, Any] | None:
-    from ...history import load_index_snapshot
-
-    # Route selection matches index metadata only. Artifact existence is a
-    # separate observation used by history, doctor, and projection currency.
-    rows = load_index_snapshot(
-        runtime_root / "goals" / goal_id / "runs" / "index.jsonl",
-        include_artifact_status=False,
-    ).records
-    for row in reversed(rows):
-        marker = row.get("runtime_projection_route")
-        if (
-            isinstance(marker, dict)
-            and marker.get("route_id") == route_id
-            and marker.get("projection_enabled") is not False
-        ):
-            return row
-    return None
+    path = runtime_root / "goals" / goal_id / "runs" / "index.jsonl"
+    saved = _route_observation(path, route_id)
+    # Concurrent status polls share the decode, never the currency check.
+    # Target artifacts and registry membership are still observed by the caller.
+    with saved.lock:
+        if matches_run_index_source(path, saved.revision, saved.digest):
+            return deepcopy(saved.row)
+        snapshot = read_run_index_snapshot(
+            path, tolerate_undecodable=False, skip_invalid_encoding=False, observe_source_revision=True,
+            retain_fields=("generated_at", "json_path", "markdown_path", "runtime_projection_route"),
+        )
+        selected = None
+        for row in reversed(snapshot.records):
+            marker = row.get("runtime_projection_route")
+            if (
+                isinstance(marker, dict)
+                and marker.get("route_id") == route_id
+                and marker.get("projection_enabled") is not False
+            ):
+                selected = row
+                break
+        saved.revision, saved.digest, saved.row = snapshot.source_revision, snapshot.digest, selected
+        return deepcopy(selected)
 
 
 def _route_projection_is_current(

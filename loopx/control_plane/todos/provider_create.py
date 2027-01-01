@@ -14,7 +14,7 @@ from ..coordination.local_authority import (
     LOCAL_AUTHORITY_SOURCES,
     LocalCoordinationAuthorityUnavailable,
     raise_canonical_write_failure,
-    read_canonical_todos_if_promoted,
+    read_canonical_todo,
 )
 from ..effect_runtime import (
     CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
@@ -204,9 +204,9 @@ def create_canonical_todo_if_promoted(
         # Never deliberately regress the compatibility alias after a revision.
         current_todo = canonical_todo
         if result.get("status") in {"recovered", "replayed"}:
-            current = read_canonical_todos_if_promoted(runtime_root=runtime_root, goal_id=goal_id)
-            current_todo = next((item for item in (current or {}).get("todos", [])
-                                 if item.get("todo_id") == canonical_todo_id), {})
+            current_todo = read_canonical_todo(
+                runtime_root=runtime_root, goal_id=goal_id, todo_id=canonical_todo_id,
+            ) or {}
         if current_todo.get("completion_validation_sha256") == expected_digest:
             persist_completion_validation_declaration(
                 runtime_root=runtime_root, goal_id=goal_id, todo_id=canonical_todo_id,

@@ -282,10 +282,24 @@ test("same hash cannot author duplicate work; distinct later evidence advances g
   assert.equal((await executeCoordinationMonitorPoll(store, later)).status, "failed");
   assert.deepEqual(await store.loadAuthority(), before);
   const changed = await executeCoordinationMonitorPoll(store, {...later,
-    observation: {...later.observation, result_hash: "result-b"},
-    intent: {...request.intent, next_agent_todo: "Deliver a different change"}});
+    observation: {...later.observation, result_hash: "result-b"}});
   assert.equal(changed.status, "applied", JSON.stringify(changed));
   assert.equal((changed.writeback as JsonObject).material_change_generation, 2);
+
+  // The original result returns while both targets are active. Text cannot
+  // decide which earlier handoff to reuse or authorize a renamed duplicate.
+  const back = {...later, operation_id: "poll-c",
+    observation: {...later.observation, generated_at: "2026-09-01T02:00:00Z"}};
+  const prior = await store.loadAuthority();
+  const renamed = await executeCoordinationMonitorPoll(store, {...back,
+    intent: {...request.intent, next_agent_todo: "Rename the handoff"}});
+  assert.equal(renamed.status, "failed");
+  assert.ok(renamed.no_effect);
+  assert.deepEqual(await store.loadAuthority(), prior);
+  const returned = await executeCoordinationMonitorPoll(store, back);
+  assert.equal(returned.status, "applied", JSON.stringify(returned));
+  assert.deepEqual((returned.writeback as JsonObject).successor_receipts,
+    ((await executeCoordinationMonitorPoll(store, request)).writeback as JsonObject).successor_receipts);
 });
 
 test("retained lease and stale observation cannot mutate either half", async () => {
@@ -369,6 +383,50 @@ test("current leased Monitor atomically observes and creates work without renewi
     now: new Date("2026-09-02T00:00:00Z")})).status, "failed");
 });
 
+
+test("timezone-less monitor observation stamps successor clocks in UTC", async () => {
+  const previousTz = process.env.TZ;
+  process.env.TZ = "Asia/Shanghai";
+  try {
+    const observe = async (generatedAt: string) => {
+      const {store, request} = await seeded();
+      const result = await executeCoordinationMonitorPoll(store, {
+        ...request, observation: {...request.observation, generated_at: generatedAt},
+      });
+      assert.equal(result.status, "applied", JSON.stringify(result));
+      const after = await store.loadAuthority();
+      assert.equal(after.status, "loaded");
+      if (after.status !== "loaded") throw new Error("authority unavailable");
+      const todos = after.head.todos as JsonObject[];
+      const monitor = todos.find(todo => todo.todo_id === "todo_monitor")!;
+      const successor = todos.find(todo => todo.todo_id !== monitor.todo_id)!;
+      return {monitor, successor};
+    };
+    const naive = await observe("2026-09-01T12:00:00");
+    assert.equal(naive.monitor.next_due_at, "2026-09-01T13:00:00Z");
+    assert.equal(naive.successor.updated_at, "2026-09-01T12:00:00Z");
+    const offset = await observe("2026-09-01T20:00:00+08:00");
+    assert.equal(offset.monitor.next_due_at, "2026-09-01T13:00:00Z");
+    assert.equal(offset.successor.updated_at, "2026-09-01T12:00:00Z");
+    const utc = await observe("2026-09-01T12:00:00Z");
+    assert.equal(utc.monitor.next_due_at, "2026-09-01T13:00:00Z");
+    assert.equal(utc.successor.updated_at, "2026-09-01T12:00:00Z");
+    const padded = await observe("2026-09-01 12:00:00+00:00 ");
+    assert.equal(padded.monitor.next_due_at, "2026-09-01T13:00:00Z");
+    assert.equal(padded.successor.updated_at, "2026-09-01T12:00:00Z");
+    const {store, request} = await seeded();
+    const before = await store.loadAuthority();
+    const rejected = await executeCoordinationMonitorPoll(store, {
+      ...request, observation: {...request.observation, generated_at: "not-a-timestamp"},
+    });
+    assert.equal(rejected.status, "failed");
+    assert.match(String(rejected.reason), /generated_at must be an ISO timestamp/);
+    assert.deepEqual(await store.loadAuthority(), before);
+  } finally {
+    if (previousTz === undefined) delete process.env.TZ;
+    else process.env.TZ = previousTz;
+  }
+});
 
 test("guarded canonical requests require the versioned receiver contract", async () => {
   const {pollLocalCoordinationMonitor} = await import("../../loopx/control_plane/coordination/local_authority_runtime.ts");

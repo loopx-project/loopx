@@ -199,8 +199,33 @@ async function indexMessages(source: NativeSource): Promise<Entry[]> {
   }
 }
 
+// Share bounded offset indexes across OriginalConversations and AgentHandoff so
+// multi-GB transcripts are indexed once per verified revision.
+const cachedIndexes = new Map<string, Promise<SessionIndex>>();
+
 export async function sessionIndex(source: NativeSource): Promise<SessionIndex> {
   return { schema: 'loopx_native_session_index_v1', source, receiver: null, entries: await indexMessages(source) };
+}
+
+export async function cachedSessionIndex(source: NativeSource): Promise<SessionIndex> {
+  if ((await nativeSource(source, source.path)).revision !== source.revision) {
+    cachedIndexes.delete(source.revision);
+    throw new Error('Session is being written');
+  }
+  let index = cachedIndexes.get(source.revision);
+  if (!index) {
+    const oldest = cachedIndexes.keys().next().value;
+    if (oldest && cachedIndexes.size >= 4) cachedIndexes.delete(oldest);
+    index = sessionIndex(source);
+    cachedIndexes.set(source.revision, index);
+    index.catch(() => cachedIndexes.delete(source.revision));
+  }
+  const resolved = await index;
+  if ((await nativeSource(source, source.path)).revision !== source.revision) {
+    cachedIndexes.delete(source.revision);
+    throw new Error('Session is being written');
+  }
+  return resolved;
 }
 
 function latestAnswer(entries: Entry[]) {
@@ -210,7 +235,7 @@ function latestAnswer(entries: Entry[]) {
 
 /** Check the source before creating a receiver. Only pin the offsets once its id is known. */
 export async function prepareSession(source: NativeSource) {
-  const index = await sessionIndex(source);
+  const index = await cachedSessionIndex(source);
   const latest = latestAnswer(index.entries);
   if (!latest) throw new Error('No readable answer in the original session');
   return { index, latest };

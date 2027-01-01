@@ -1,6 +1,8 @@
 import type {JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {jsonObject, requireBoolean, requireJsonObject} from "../runtime_decode.ts";
+import {newDelegationReview, onlyPeriodic} from "../work_items/replan_semantics.ts";
+import {hostFailureRetryCheck, normalizeHostFailure} from "../turn_driver/host_failure.ts";
 import {EffectiveAction} from "./effective_action.generated.ts";
 import {boundVisionBaselineAdmission} from "./vision_baseline_admission.ts";
 
@@ -26,7 +28,7 @@ interface RunFacts {
   replan_settlement_pending: boolean;
   goal_health_ok: boolean;
   inbox_reply_due: boolean;
-  inbox_material_review_due: boolean;
+  inbox_material_review_due?: boolean;
   terminal_no_followup: boolean;
   task_orchestration_contract: JsonObject | null;
   task_orchestration_lane_count: number;
@@ -86,7 +88,9 @@ function decodeRunFacts(params: JsonObject): RunFacts {
       : requireBoolean(params.replan_settlement_pending, "replan_settlement_pending"),
     goal_health_ok: requireBoolean(params.goal_health_ok, "goal_health_ok"),
     inbox_reply_due: requireBoolean(params.inbox_reply_due, "inbox_reply_due"),
-    inbox_material_review_due: requireBoolean(params.inbox_material_review_due, "inbox_material_review_due"),
+    inbox_material_review_due: params.inbox_material_review_due === undefined
+      ? false
+      : requireBoolean(params.inbox_material_review_due, "inbox_material_review_due"),
     terminal_no_followup: requireBoolean(params.terminal_no_followup, "terminal_no_followup"),
     task_orchestration_lane_count: nonNegativeCount(params.task_orchestration_lane_count,
       "task_orchestration_lane_count"),
@@ -159,7 +163,18 @@ function quotaEffectiveAction(facts: RunFacts, decision: RunDecision): string {
 
 export const QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS = 600;
 export const QUOTA_EXHAUSTED_MAX_COOLDOWN_SECONDS = 18000;
-export const QUOTA_EXHAUSTED_FALLBACK_MAX_SECONDS = 3600;
+// A longer initial delay must not multiply the fallback ceiling. An
+// explicit provider reset or caller minimum is handled separately.
+function waitRecheckSeconds(attempt: number, initialSeconds = 60): number {
+  return Math.min(3600, initialSeconds * 2 ** Math.min(attempt - 1, 6));
+}
+
+export function isQuotaExhaustedHostFailure(result: JsonObject): boolean {
+  const failureKind = jsonObject(result.host_failure)?.kind;
+  return result.status === "failed" && result.result_kind === "host_failure"
+    && (failureKind === "quota_exhausted"
+      || (result.error_code === "quota_exhausted" && failureKind === "unknown"));
+}
 
 /** Single authority for quota-exhausted retry cooldown and multi-wave backoff. */
 export function quotaCooldownSeconds(result: JsonObject | null | undefined, quotaAttempt = 1): number {
@@ -168,16 +183,54 @@ export function quotaCooldownSeconds(result: JsonObject | null | undefined, quot
     return Math.max(QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS, Math.min(QUOTA_EXHAUSTED_MAX_COOLDOWN_SECONDS, explicit));
   }
   const normalizedAttempt = Number.isSafeInteger(quotaAttempt) && quotaAttempt >= 1 ? quotaAttempt : 1;
-  return Math.min(
-    QUOTA_EXHAUSTED_FALLBACK_MAX_SECONDS,
-    QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS * (2 ** Math.min(normalizedAttempt - 1, 3)),
-  );
+  return waitRecheckSeconds(normalizedAttempt, QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS);
+}
+
+/** Duration only. A failed work wake cannot grant admission or retry authority. */
+export function quotaCooldownRequest(params: JsonObject): number | null {
+  if (!Object.hasOwn(params, "turn"))
+    return quotaCooldownSeconds(params, typeof params.quota_attempt === "number" ? params.quota_attempt : 1);
+  const turn = jsonObject(params.turn);
+  if (turn?.status !== "failed" || turn.result_kind !== "host_failure") return null;
+  const failure = normalizeHostFailure(turn.host_failure);
+  if (isQuotaExhaustedHostFailure(turn)) return quotaCooldownSeconds(turn, Number(failure.attempt));
+  return hostFailureRetryCheck(failure, true)?.outcome === "passed"
+    ? Number((failure.retry as JsonObject).backoff_seconds) : null;
+}
+
+/** A stopped task can yield to planning or request a fresh check. Neither
+ * grants execution. A missing answer can outlast a provider outage. */
+export function taskStopWindow(kind: unknown, proof: JsonObject, incomplete: number, waits: number): JsonObject | undefined {
+  if (kind === "user_action_required") return {review_if_idle: true};
+  if (proof.delivered_live_steer === true) return {recheck: true};
+  if (!incomplete && !waits) return;
+  // The first verified wait also needs its own nomination when the
+  // preferred task cannot run. Scheduled followup still checks cadence.
+  if (incomplete === 1 || waits === 1) return {recheck: true};
+  const now = proof.observed_at_ms;
+  // Only a journal-confirmed absence can keep cooling down after four
+  // incomplete replies. Malformed claims still need intervention.
+  if (incomplete > 4 && proof.incomplete_result !== "no_typed_host_result") return {};
+  if (typeof now !== "number" || !Number.isSafeInteger(now)
+      || typeof proof.stop !== "string" || !proof.stop.includes("T")) return {};
+  // Only reconsider a bound, stopped attempt. Opening the receiver rechecks
+  // the same evidence and an outstanding handoff cannot request another one.
+  if (incomplete >= 2 && proof.incomplete_result === "no_typed_host_result" && proof.stalled_thread === true
+      && proof.automatic === true && proof.source === "oar" && proof.journal_host === proof.source
+      && proof.target === proof.source && Number.isFinite(Date.parse(proof.stop)) && now >= Date.parse(proof.stop))
+    return {recheck: true};
+  const seconds = incomplete ? waitRecheckSeconds(incomplete - 1, 300) : waitRecheckSeconds(waits);
+  const due = Date.parse(proof.stop) + seconds * 1000;
+  if (!Number.isSafeInteger(due)) return {};
+  if (now >= due) return {recheck: true};
+  return {next_eligible_at_ms: due, ...(!incomplete && {review_if_idle: true})};
 }
 
 /** Narrow an already admitted Quota decision using a qualified prior attempt.
  * A quiet wait has no rejected basis. Neither branch can grant a new Turn. */
 export function replanFollowup(decision: JsonObject, attempt: number | null, rejected: {
   obligation: unknown; deliveredObligation: unknown; context: unknown; deliveredContext: unknown;
+  priorDelegation?: unknown; pendingDelegation?: unknown; retryAfterSeconds?: number;
 } | null, minDelaySeconds = 0): JsonObject {
   if (typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt < 1
       || decision.should_run !== true || decision.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
@@ -191,14 +244,20 @@ export function replanFollowup(decision: JsonObject, attempt: number | null, rej
         || obligation !== stride?.reference_obligation_id || obligation !== rejected.obligation
         || obligation !== rejected.deliveredObligation || typeof context !== "string" || !context
         || context !== stride.reference_context_id || typeof rejected.context !== "string" || !rejected.context
-        || rejected.context !== rejected.deliveredContext || context === rejected.context) return {};
-    // Honor the fresh grant once. Further failures on the obligation still
-    // back off, even if its context keeps changing on each attempt.
-    if (attempt === 1) return {recheck_after_seconds: 0};
+        || rejected.context !== rejected.deliveredContext) return {};
+    // The periodic review can itself hold every nominally runnable Todo.
+    // Its Goal digest excludes receiver-local requests. Compare the same
+    // scoped inbox projection from both grants, without minting a new obligation.
+    if (context === rejected.context && !newDelegationReview(rejected.priorDelegation, rejected.pendingDelegation)) {
+      if (rejected.retryAfterSeconds === undefined) return {};
+      minDelaySeconds = rejected.retryAfterSeconds;
+    } else if (attempt === 1) {
+      // Honor fresh evidence once. Subsequent reviews still back off.
+      return {recheck_after_seconds: 0};
+    }
   }
-  const baseDelay = 60 * Math.min(60, 2 ** Math.min(attempt - 1, 6));
   const boundedMin = Number.isInteger(minDelaySeconds) && minDelaySeconds > 0 ? minDelaySeconds : 0;
-  return {recheck_after_seconds: Math.max(boundedMin, baseDelay)};
+  return {recheck_after_seconds: Math.max(boundedMin, waitRecheckSeconds(attempt))};
 }
 
 // A periodic replan can share a Turn with a chosen Todo. The replan still needs
@@ -213,25 +272,33 @@ function allowsPeriodicReplanWork(facts: RunFacts, decision: RunDecision): boole
       || candidate.task_class !== "advancement_task" || candidate.status !== "open"
       || typeof candidate.todo_id !== "string" || !candidate.todo_id.trim()
       || typeof work.replan_obligation_id !== "string" || !work.replan_obligation_id.trim()
-      || !Array.isArray(work.triggers) || work.triggers.length !== 1
-      || work.triggers[0] !== "periodic_review_due") return false;
+      || !onlyPeriodic(work)) return false;
+  // The host supplies the scope of its validator, never a routing decision.
+  // Whole-result validators cannot independently check a combined response.
+  const compatible = work.native_validation_scope == null ||
+    (work.native_validation_scope === "selected_todo" && work.completion_validation_required === true);
   if (work.bound === null) {
-    return work.requires_separate_replan !== true
+    return compatible
       && !facts.replan_execution_pending && work.requested === candidate.todo_id
       && work.binding === null && work.phase === null && work.receipt_action === null;
+  }
+  if (work.bound !== candidate.todo_id || work.phase !== "open"
+      || work.receipt_replan_obligation_id !== work.replan_obligation_id) return false;
+  const admitted = work.receipt_delivery === true && !facts.replan_execution_pending;
+  // Direct Turn launch rechecks a frozen delivery grant without a CLI claim phase.
+  if (work.receipt_action === "turn_run_once") {
+    return work.binding === null && compatible && admitted;
   }
   // A normal admission awaiting its projected claim must re-enter preparation.
   // Neither a planning-only receipt nor the claim itself grants execution.
   const claimPending = work.receipt_delivery === false && work.lease_required === true
     && typeof work.claim_epoch === "number" && Number.isSafeInteger(work.claim_epoch) && work.claim_epoch > 0;
-  return work.bound === candidate.todo_id && work.phase === "open" && work.binding === "heartbeat_receipt"
-    && work.receipt_action === EffectiveAction.NORMAL_RUN
-    && work.receipt_replan_obligation_id === work.replan_obligation_id
-    && (claimPending || (work.receipt_delivery === true && !facts.replan_execution_pending));
+  return work.binding === "heartbeat_receipt" && work.receipt_action === EffectiveAction.NORMAL_RUN
+    && (claimPending || admitted);
 }
 
 function applyGoalOverrides(facts: RunFacts, decision: RunDecision): void {
-  const inboxPriority = facts.inbox_reply_due || facts.inbox_material_review_due;
+  const inboxPriority = facts.inbox_reply_due;
   const replanSelected = !inboxPriority && facts.replan_required && facts.replan_applies
     && facts.goal_health_ok && !facts.automation_prompt_upgrade_required;
   const quotaExhausted = facts.state === "throttled" || (facts.quota_allowed_slots !== null
@@ -239,8 +306,7 @@ function applyGoalOverrides(facts: RunFacts, decision: RunDecision): void {
   const budgetAllowsReplan = !quotaExhausted || facts.replan_execution_pending || facts.replan_settlement_pending;
   const combined = replanSelected && !quotaExhausted && allowsPeriodicReplanWork(facts, decision);
   decision.replan_decision_allowed = replanSelected && budgetAllowsReplan && !combined;
-  if (combined) decision.reason = "Review the current evidence and record the required stride decision. "
-    + "If the selected Todo remains appropriate, execute and validate it in this Turn before one semantic closeout.";
+  if (combined) decision.reason = "Periodic review and the selected Todo share one Turn. Follow the writeback contract.";
   if (replanSelected && !budgetAllowsReplan) {
     clearExecutionLanes(decision);
     decision.should_run = false;
@@ -283,17 +349,12 @@ function applyInboxOverrides(facts: RunFacts, decision: RunDecision): void {
   if (facts.automation_prompt_upgrade_required && !facts.terminal_no_followup) {
     decision.should_run = false;
     decision.effective_action = EffectiveAction.AUTOMATION_PROMPT_UPGRADE_REQUIRED;
-  } else if (facts.inbox_reply_due || facts.inbox_material_review_due) {
+  } else if (facts.inbox_reply_due) {
     clearExecutionLanes(decision);
     decision.should_run = true;
     decision.normal_delivery_allowed = true;
-    if (facts.inbox_reply_due) {
-      decision.effective_action = EffectiveAction.LARK_INBOX_REPLY_DUE;
-      decision.reason = "a direct Lark question, bot mention, or verified reply to the bot is pending reply";
-    } else {
-      decision.effective_action = EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE;
-      decision.reason = "captured unaddressed operator-inbox material is pending bounded review";
-    }
+    decision.effective_action = EffectiveAction.LARK_INBOX_REPLY_DUE;
+    decision.reason = "a direct Lark question, bot mention, or verified reply to the bot is pending reply";
   }
 }
 

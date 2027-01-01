@@ -20,6 +20,7 @@ from loopx.canary.premerge import (  # noqa: E402
     _public_boundary_changed_files_run,
     apply_change_quality_verification,
     build_premerge_validation_gate,
+    classify_premerge_surfaces,
     downgrade_inherited_baseline_failures,
 )
 
@@ -165,7 +166,7 @@ def assert_agent_facing_cli_change_selects_output_qualification() -> None:
     assert expected in payload["validation_summary"]["selected_commands"], payload
 
 
-def assert_benchmark_sensitive_change_blocks_self_merge() -> None:
+def assert_benchmark_sensitive_change_requires_review() -> None:
     payload = build_premerge_validation_gate(
         changed_files=["loopx/capabilities/benchmark_toolkit/integrity.py"],
         execute=False,
@@ -174,6 +175,18 @@ def assert_benchmark_sensitive_change_blocks_self_merge() -> None:
     assert payload["classification"]["manual_holds"], payload
     assert payload["gate"]["status"] == "manual_review_required", payload
     assert payload["gate"]["self_merge_allowed"] is False, payload
+    assert not payload["gate"]["automated_checks_passed"]
+    for path in ("benchmark/tests/test_clock.py", "benchmark/scoring.py"):
+        holds = classify_premerge_surfaces([path])["manual_holds"]
+        assert [hold["kind"] for hold in holds] == ["benchmark_sensitive"]
+        assert "authorized self-review" in holds[0]["reason"]
+        for ok in (True, False):
+            gate = _gate_status(execute=True, changed_files=[path], direct_checks=[{"ok": ok}],
+                                catalog_run=None, risk_profile_run=None, boundary_run=None, manual_holds=holds)
+            assert gate["automated_checks_passed"] is ok
+            assert gate["status"] == ("manual_review_required" if ok else "failed")
+            assert gate["manual_hold_count"] == 1 and not gate["self_merge_allowed"]
+
 
 
 def assert_lark_kanban_change_keeps_surface_without_reviewer_hold() -> None:
@@ -357,6 +370,7 @@ def assert_passed_validation_does_not_grant_self_merge_authority() -> None:
     assert status["status"] == "passed", status
     assert status["merge_gate_passed"] is True, status
     assert status["self_merge_validation_passed"] is True, status
+    assert status["automated_checks_passed"] is True, status
     assert status["self_merge_allowed"] is False, status
     assert status["self_merge_authority"] == {
         "granted": False,
@@ -380,6 +394,7 @@ def assert_passed_validation_does_not_grant_self_merge_authority() -> None:
     )
     assert payload["gate"]["merge_gate_passed"] is False, payload
     assert payload["gate"]["self_merge_validation_passed"] is False, payload
+    assert not payload["gate"]["automated_checks_passed"]
     assert payload["gate"]["self_merge_allowed"] is False, payload
 
 
@@ -605,7 +620,7 @@ def main() -> None:
     assert_public_boundary_scan_executes_in_process()
     assert_changed_python_gets_compile_check()
     assert_agent_facing_cli_change_selects_output_qualification()
-    assert_benchmark_sensitive_change_blocks_self_merge()
+    assert_benchmark_sensitive_change_requires_review()
     assert_lark_kanban_change_keeps_surface_without_reviewer_hold()
     assert_extension_change_selects_provider_lifecycle_validation()
     assert_dsh_plugin_change_selects_complete_package_validation()

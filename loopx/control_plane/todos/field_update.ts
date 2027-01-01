@@ -34,7 +34,7 @@ const STRING_FIELDS = ["note", "evidence", "completion_turn_key", "reason", "tas
   "action_kind", "task_domain", "task_repository", "continuation_policy"] as const;
 const PRESENT_FIELDS = ["required_write_scopes", "required_capabilities", "target_capabilities",
   "explore_result_node_refs", "decision_scope", "required_decision_scopes", "decision_outcome",
-  "decision_scope_outcomes"] as const;
+  "decision_scope_outcomes", "supervise_recommendation"] as const;
 const FLAGS = ["clear_claim", "claim_only", "clear_user_binding", "clear_blocks_agent",
   "clear_global_gate", "clear_resume_when"] as const;
 const INTENT_FIELDS = new Set<string>([...STRING_FIELDS, ...PRESENT_FIELDS, ...FLAGS,

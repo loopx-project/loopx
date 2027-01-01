@@ -1,3 +1,4 @@
+import {planSupervisorLog} from "./supervisor_event_append.ts";
 import {createHash} from "node:crypto";
 import {compactPythonWhitespace} from "../coordination/python_whitespace.ts";
 import type {JsonObject, JsonValue} from "../effect_program.ts";
@@ -1029,6 +1030,8 @@ export function evaluateSupervisorPolicy(value: unknown): JsonObject {
   const request = requireJsonObject(value, "agent supervisor policy request");
   const operation = typeof request.operation === "string" ? request.operation : "";
   switch (operation) {
+    case "event_log":
+      return planSupervisorLog(request, normalizeSupervisorDecision);
     case "normalize_peer_supervisor":
       return {result: normalizePeerSupervisor(request.raw, request.registered_agents)};
     case "peer_supervisor_for_goal":

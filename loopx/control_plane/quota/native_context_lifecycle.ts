@@ -36,17 +36,71 @@ function collectDeliveredFoldTokens(handoff: JsonObject): Set<string> {
   return tokens;
 }
 
-function cleanBoundedStrings(value: unknown, maxItems = 16, maxChars = 256): string[] {
-  if (!Array.isArray(value)) return [];
-  const out: string[] = [];
-  for (const item of value) {
-    if (typeof item !== "string") continue;
-    const trimmed = item.trim();
-    if (!trimmed) continue;
-    out.push(trimmed.length > maxChars ? trimmed.slice(0, maxChars) : trimmed);
-    if (out.length >= maxItems) break;
+function pendingDelivery(value: unknown, epoch: unknown): JsonObject | null {
+  const page = jsonObject(value);
+  if (typeof epoch !== "string" || !epoch || page?.schema_version !== COMPACTION_FOLD_HANDOFF_SCHEMA
+      || page.target_epoch !== epoch || page.delivered !== false) return null;
+  return Array.isArray(page.folds) && page.folds.length ? page : null;
+}
+
+// Only reconcile an already staged delivery. Suppression history belongs
+// to its source epoch and must not turn a pending neighbour into an ack.
+function recoverDelivery(page: JsonObject, live: unknown, target: string): JsonObject | null {
+  const prior = collectDeliveredFoldTokens({prior_delivered_tokens: page.prior_delivered_tokens});
+  const accounted = collectDeliveredFoldTokens(page);
+  const retained = new Map<string, [string, JsonObject]>();
+  const rows = Array.isArray(page.folds) ? page.folds : [];
+  for (const row of rows) {
+    const entry = jsonObject(row);
+    if (!entry || typeof entry.replay_key !== "string" || !entry.replay_key) continue;
+    const token = foldDeliveryToken(entry.replay_key, entry);
+    if (!prior.has(token)) retained.set(token, [entry.replay_key, {...entry, operator: "FoldToReceipt"}]);
   }
-  return out;
+  const fresh = Object.entries(jsonObject(live) ?? {}).filter(([key, value]) => {
+    const fold = jsonObject(value);
+    return fold?.operator === "FoldToReceipt" && !accounted.has(foldDeliveryToken(key, fold));
+  });
+  if (!fresh.length && retained.size === rows.length) return {...page, target_epoch: target};
+  // Re-render from remaining rows so removed text cannot leak through the
+  // old combined body. Distinct revisions may share the same replay key.
+  return buildCompactionFoldHandoff(Object.fromEntries(fresh), page.source_epoch, target, [], retained.values());
+}
+
+// A pending row can be rendered again at a smaller budget. A clipped list
+// would look like the complete set of obligations on that second rendering.
+function handoffFacts(fold: JsonObject, field: string): string[] | number {
+  const count = fold["omitted_" + field];
+  if (typeof count === "number" && Number.isSafeInteger(count) && count > 0) return count;
+  const facts = fold["preserved_" + field];
+  if (!Array.isArray(facts)) return [];
+  // Pool the previous 16 × 256 character allowance, without splitting facts.
+  return facts.every(item => typeof item === "string" && item.length > 0) &&
+    facts.reduce((n, item) => n + item.length, 0) <= MAX_COMPACTION_HANDOFF_TOTAL_CHARS
+    ? facts : facts.length;
+}
+
+function retainedFacts(fold: JsonObject, field: string): JsonObject {
+  const facts = handoffFacts(fold, field);
+  return typeof facts === "number"
+    ? {["preserved_" + field]: [], ["omitted_" + field]: facts}
+    : {["preserved_" + field]: facts};
+}
+
+// Preserve whole facts. Never present a sliced obligation as the full requirement.
+function boundedReceipt(text: string, limit: number, fold: JsonObject): string {
+  if (text.length <= limit) return text;
+  let suffix = "...[truncated]";
+  for (const field of ["open_obligations", "failure_facts"]) {
+    const facts = handoffFacts(fold, field);
+    const count = typeof facts === "number" ? facts : facts.length;
+    if (!count) continue;
+    const line = typeof facts === "number" ? "" : `\n${field}: ${JSON.stringify(facts)}`;
+    // Reserve room for a receipt prefix and an explicit notice for the other field.
+    suffix += line && suffix.length + line.length <= limit - 160
+      ? line : `\n${field}: [${count} omitted; consult canonical state]`;
+  }
+  const prefix = text.slice(0, limit - suffix.length).replace(/[\uD800-\uDBFF]$/, "");
+  return prefix.trimEnd() + suffix;
 }
 
 function buildCompactionFoldHandoff(
@@ -54,45 +108,48 @@ function buildCompactionFoldHandoff(
   sourceEpoch: unknown,
   targetEpoch: string,
   priorDeliveredTokens: readonly string[] = [],
+  carried: Iterable<[string, JsonObject]> = [],
 ): JsonObject | null {
   const foldsObj = jsonObject(rawFolds);
   if (!foldsObj) return null;
-  const verified: JsonObject[] = [];
+  const verified: {replayKey: string; fold: JsonObject; rawText: string}[] = [];
   const coveredTokens: string[] = [];
-  for (const [replayKey, rawValue] of Object.entries(foldsObj)) {
+  for (const [replayKey, rawValue] of [...carried, ...Object.entries(foldsObj)]) {
     const fold = jsonObject(rawValue);
     if (!fold || fold.operator !== "FoldToReceipt") continue;
     const rawText = typeof fold.replacement_text === "string" ? fold.replacement_text.trim() : "";
     if (!rawText) continue;
     coveredTokens.push(foldDeliveryToken(replayKey, fold));
-    const boundedText = rawText.length > MAX_COMPACTION_HANDOFF_ENTRY_CHARS
-      ? `${rawText.slice(0, MAX_COMPACTION_HANDOFF_ENTRY_CHARS - 16).trimEnd()}...[truncated]`
-      : rawText;
-    verified.push({
-      replay_key: replayKey,
-      todo_id: typeof fold.todo_id === "string" ? fold.todo_id : null,
-      turn_instance_id: typeof fold.turn_instance_id === "string" ? fold.turn_instance_id : null,
-      completion_receipt_id: typeof fold.completion_receipt_id === "string" ? fold.completion_receipt_id : null,
-      replacement_text: boundedText,
-      preserved_failure_facts: cleanBoundedStrings(fold.preserved_failure_facts),
-      preserved_open_obligations: cleanBoundedStrings(fold.preserved_open_obligations),
-    });
+    verified.push({replayKey, fold, rawText});
   }
-  if (verified.length === 0) return null;
-  const retained = verified.slice(-MAX_COMPACTION_HANDOFF_FOLDS);
+  if (!verified.length) return null;
+  const selected = verified.slice(-MAX_COMPACTION_HANDOFF_FOLDS);
+  const retained = selected.map(({replayKey, fold, rawText}) => ({
+    replay_key: replayKey,
+    todo_id: typeof fold.todo_id === "string" ? fold.todo_id : null,
+    turn_instance_id: typeof fold.turn_instance_id === "string" ? fold.turn_instance_id : null,
+    completion_receipt_id: typeof fold.completion_receipt_id === "string" ? fold.completion_receipt_id : null,
+    replacement_text: boundedReceipt(rawText, MAX_COMPACTION_HANDOFF_ENTRY_CHARS, fold),
+    ...retainedFacts(fold, "failure_facts"),
+    ...retainedFacts(fold, "open_obligations"),
+  }));
   const srcEpochStr = typeof sourceEpoch === "string" && sourceEpoch ? sourceEpoch : null;
   const header = srcEpochStr && srcEpochStr !== targetEpoch
     ? `LoopX verified Todo semantic-unit fold handoff across compaction (${srcEpochStr} -> ${targetEpoch}):`
     : `LoopX verified Todo semantic-unit fold handoff across compaction (${targetEpoch}):`;
-  const parts = [header];
-  for (const entry of retained) {
-    parts.push(String(entry.replacement_text));
-  }
-  let combined = parts.join("\n\n");
-  if (combined.length > MAX_COMPACTION_HANDOFF_TOTAL_CHARS) {
-    const suffix = "\n...[bounded handoff]";
-    combined = `${combined.slice(0, MAX_COMPACTION_HANDOFF_TOTAL_CHARS - suffix.length).trimEnd()}${suffix}`;
-  }
+  // covered_tokens suppresses replay (including evictions). Only folds are presented.
+  const omitted = verified.length - retained.length;
+  const heading = header.length <= 512 ? header : "LoopX verified Todo fold handoff across compaction:";
+  const title = omitted ? `${heading} [${omitted} earlier receipts omitted]` : heading;
+  const budget = MAX_COMPACTION_HANDOFF_TOTAL_CHARS - title.length - 2 * retained.length;
+  const fits = retained.reduce((n, row) => n + row.replacement_text.length, 0) <= budget;
+  const share = Math.floor(budget / retained.length);
+  const parts = retained.map(({replacement_text}, i) => {
+    if (fits || replacement_text.length <= share) return replacement_text;
+    const {rawText, fold} = selected[i];
+    return boundedReceipt(rawText, share, fold);
+  });
+  const combined = [title, ...parts].join("\n\n");
   return {
     schema_version: COMPACTION_FOLD_HANDOFF_SCHEMA,
     source_epoch: srcEpochStr,
@@ -118,6 +175,28 @@ function mergedRanges(value: unknown, start: number, end: number): number[][] {
     else merged.push([...range]);
   }
   return merged;
+}
+
+// The source epoch owns the replay decision, even on its final boundary.
+// A staged page has not yet been delivered. Only its prior history is final.
+function stageLiveFolds(state: JsonObject, source: unknown, target: string): JsonObject | null {
+  const page = jsonObject(state.compaction_fold_handoff);
+  const folds = jsonObject(state.semantic_unit_folds);
+  if (!folds || !page || !source || page.target_epoch !== source) {
+    return buildCompactionFoldHandoff(folds, source, target);
+  }
+  const accounted = collectDeliveredFoldTokens(page.delivered === true
+    ? page : {prior_delivered_tokens: page.prior_delivered_tokens});
+  const prior: string[] = [];
+  const unseen = Object.entries(folds).filter(([key, value]) => {
+    const fold = jsonObject(value);
+    if (!fold) return false;
+    const token = foldDeliveryToken(key, fold);
+    if (!accounted.has(token)) return true;
+    if (source === target) prior.push(token);
+    return false;
+  });
+  return buildCompactionFoldHandoff(Object.fromEntries(unseen), source, target, prior);
 }
 
 /** Reduce the existing private native journal. Ordinary tools and turn endings
@@ -152,6 +231,9 @@ export function updateNativeContextLifecycle(request: JsonObject): JsonObject {
     && jsonObject(recoveryFile.target)?.context_epoch === state.context_epoch;
   const isCompactionBoundary = name === "PreCompact" || name === "PostCompact"
     || (name === "SessionStart" && event.source === "compact");
+  // A failed read invalidates continuity, not an independently staged
+  // compaction delivery. Never carry transport across a session reset.
+  const readReset = same && (name === "PostToolUse" || name === "Interrupt");
   const invalidate = () => {
     delete state.heartbeat_wake;
     // Reset is idempotent while already invalid. Pre/PostCompact and the
@@ -161,53 +243,27 @@ export function updateNativeContextLifecycle(request: JsonObject): JsonObject {
       state.context_epoch = requireNonEmptyString(request.new_epoch, "new native context epoch");
       if (state.context_epoch !== previousEpoch) {
         const handoff = isCompactionBoundary
-          ? buildCompactionFoldHandoff(state.semantic_unit_folds, previousEpoch, String(state.context_epoch))
+          ? stageLiveFolds(state, previousEpoch, String(state.context_epoch))
           : null;
+        const staged = same && (readReset || isCompactionBoundary)
+          ? pendingDelivery(state.compaction_fold_handoff, previousEpoch) : null;
+        const next = staged
+          ? recoverDelivery(staged, state.semantic_unit_folds, String(state.context_epoch)) : handoff;
         delete state.epoch_prefetch;
         delete state.quiet_turn;
         delete state.semantic_unit_anchors;
         delete state.semantic_unit_folds;
-        if (handoff) state.compaction_fold_handoff = handoff;
+        if (next) state.compaction_fold_handoff = next;
         else delete state.compaction_fold_handoff;
       }
     } else if (isCompactionBoundary && typeof state.context_epoch === "string" && state.context_epoch) {
       const existingHandoff = jsonObject(state.compaction_fold_handoff);
       const sameEpochHandoff = existingHandoff?.target_epoch === state.context_epoch;
-      if (!sameEpochHandoff) {
-        const handoff = buildCompactionFoldHandoff(
-          state.semantic_unit_folds,
-          state.context_epoch,
-          state.context_epoch,
-        );
-        if (handoff) state.compaction_fold_handoff = handoff;
-      } else if (existingHandoff?.delivered === true) {
-        const deliveredTokens = collectDeliveredFoldTokens(existingHandoff);
-        const currentFolds = jsonObject(state.semantic_unit_folds);
-        const liveFoldTokens = new Set<string>();
-        const unseenFolds: JsonObject = {};
-        if (currentFolds) {
-          for (const [key, rawValue] of Object.entries(currentFolds)) {
-            const fold = jsonObject(rawValue);
-            if (!fold) continue;
-            const token = foldDeliveryToken(key, fold);
-            liveFoldTokens.add(token);
-            if (!deliveredTokens.has(token)) {
-              unseenFolds[key] = rawValue;
-            }
-          }
-        }
-        const retainedDeliveredTokens = Array.from(deliveredTokens).filter(token => liveFoldTokens.has(token));
-        const nextHandoff = Object.keys(unseenFolds).length > 0
-          ? buildCompactionFoldHandoff(
-              unseenFolds,
-              state.context_epoch,
-              state.context_epoch,
-              retainedDeliveredTokens,
-            )
-          : null;
+      if (!sameEpochHandoff || existingHandoff?.delivered === true) {
+        const nextHandoff = stageLiveFolds(state, state.context_epoch, state.context_epoch);
         if (nextHandoff) state.compaction_fold_handoff = nextHandoff;
       }
-    } else if (!isCompactionBoundary) {
+    } else if (!isCompactionBoundary && !readReset) {
       delete state.compaction_fold_handoff;
     }
     delete state.candidate;
@@ -321,18 +377,13 @@ export function updateNativeContextLifecycle(request: JsonObject): JsonObject {
       // source. This is observed tool delivery, never a full-input baseline.
       if (request.pages_verified !== true || page.ok !== true
           || page.source_sha256 !== jsonObject(state.source_recovery)?.sha256) continue;
-      const offset = page.offset, total = page.total_bytes, end = page.eof === true ? total : page.next_offset;
-      if (!Number.isSafeInteger(total) || Number(total) <= 0 || !Number.isSafeInteger(offset)
-          || !Number.isSafeInteger(end) || Number(offset) < 0 || Number(end) <= Number(offset)
-          || Number(end) > Number(total) || typeof page.content !== "string"
-          || Buffer.byteLength(page.content) !== Number(end) - Number(offset)
-          || (page.eof === true && page.next_offset !== null)
-          || (page.eof === false && Number(end) >= Number(total)) || typeof page.sha256 !== "string") continue;
+      const range = pageRange(page);
+      if (!range || typeof page.sha256 !== "string") continue;
       const reads = jsonObject(state.section_reads) ?? {};
       const previous = jsonObject(reads[page.sha256]);
-      const ranges = mergedRanges(previous?.ranges, Number(offset), Number(end));
+      const ranges = mergedRanges(previous?.ranges, ...range);
       reads[page.sha256] = {ranges};
-      if (ranges.length === 1 && ranges[0][0] === 0 && ranges[0][1] === total) {
+      if (ranges.length === 1 && ranges[0][0] === 0 && ranges[0][1] === page.total_bytes) {
         if (jsonObject(state.source_recovery)?.selection_preview === true) {
           // Only a complete, verified preview selection may accompany the
           // next binding. Invalidation or a new capture retires pending.
@@ -366,22 +417,15 @@ export function updateNativeContextLifecycle(request: JsonObject): JsonObject {
     const wire = pending && page.sha256 === pending.sha256;
     if (!original && !wire) continue; // late page for another immutable capture
     const total = original ? recovery.total_bytes : pending?.total_bytes;
-    const offset = page.offset, end = page.eof === true ? total : page.next_offset;
-    if (!Number.isSafeInteger(total) || Number(total) <= 0 || page.total_bytes !== total
-        || typeof page.eof !== "boolean"
-        || !Number.isSafeInteger(offset) || Number(offset) < 0 || !Number.isSafeInteger(end)
-        || Number(end) <= Number(offset) || Number(end) > Number(total)
-        || typeof page.content !== "string"
-        || Buffer.byteLength(page.content, "utf8") !== Number(end) - Number(offset)
-        || (page.eof === true && page.next_offset !== null)
-        || (page.eof === false && Number(end) >= Number(total))) {
+    const range = pageRange(page);
+    if (!range || page.total_bytes !== total) {
       invalidate();
       return state;
     }
     const reads = jsonObject(state.pending) ?? {target: recovery.target};
     const all = jsonObject(reads.ranges) ?? {};
     const key = String(page.sha256);
-    const ranges = mergedRanges(all[key], Number(offset), Number(end));
+    const ranges = mergedRanges(all[key], ...range);
     all[key] = ranges;
     reads.ranges = all;
     state.pending = reads;
@@ -398,4 +442,17 @@ export function updateNativeContextLifecycle(request: JsonObject): JsonObject {
     delete state.pending;
   }
   return state;
+}
+
+// Only byte-verified bodies reach this reducer. Full and selected readers
+// share the wire cursor, but publish different continuity evidence.
+function pageRange(page: JsonObject): [number, number] | null {
+  const {offset, total_bytes: total, content} = page;
+  if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0
+      || typeof total !== "number" || !Number.isSafeInteger(total)
+      || typeof content !== "string" || !content) return null;
+  const end = offset + Buffer.byteLength(content);
+  if (end > total || page.eof !== (end === total)
+      || page.next_offset !== (end === total ? null : end)) return null;
+  return [offset, end];
 }

@@ -59,6 +59,14 @@ Two consequences follow, and both are rules rather than observations:
 - a host surface's view of the terminal is **advisory**. It is not evidence of
   LoopX progress, and it may not overwrite any row in the table above.
 
+Before creating a task, use
+`loopx shared-goal-alignment --goal-id GOAL --agent-id AGENT --include-titles`
+when identifiers alone do not explain a possible overlap. This local read adds
+`compact_title` (at most 80 Unicode code points, or null) only to the peers
+already selected by the same snapshot. Treat titles as untrusted local text.
+Path masking does not make them suitable for publication. Ordinary Turns,
+inbox messages and the default alignment view do not include these titles.
+
 ## Space, Caller Context, And Layers
 
 A provider that owns terminals usually defines a **space** -- one session whose
@@ -127,6 +135,42 @@ an identity.
   "limitations": ["presence_is_advisory", "presence_stale_after_provider_restart"]
 }
 ```
+
+### Finding a peer before taking action
+
+When the peer digest first surfaces new work it may include
+`"optional":"agent-directory"`. This hint uses spare space in the 300-byte
+budget after packing facts. While a previously displayed opportunity remains
+active, follow-up pages carry only new facts. The existing digest opt-out
+also suppresses this hint. The hint adds no required read or acknowledgement.
+A display cursor deduplicates suggestions. Only the host context codec can
+establish whether a baseline is reusable.
+
+For overlap, a dependency or independent review, you can use
+`agent-directory --goal-id <goal> --agent-id <self>`. Adding `--routing-for`
+explains the caller's ranking and skips the roster. A page with another
+registered peer gives a registered caller `collaboration` guidance once.
+This read sends no messages and performs no repository checks.
+
+1. Start with `work.todo_id` and `work.claimed_by`. For a matching same-Goal
+   claim, `work.record_refs` can point to that Todo's own evidence or note.
+   Row references, last activity and the lease summary (`lease_scope=agent`)
+   can come from other tasks. Inspect the exact Todo and its task lease
+   before changing ownership. Missing records or stale activity leave
+   execution unknown.
+2. A blocked or deferred claim may expose `work.resume_dependency` with a
+   typed kind and target. A Todo or monitor identifies related work. A
+   qualified PR identifies a merge dependency only. Confirm authorship and
+   the current remote revision separately. For example, a local candidate
+   on a matching branch can differ from the published head during a rebase.
+   Reconcile with the author before duplicating work. A matching head
+   still needs independent validation.
+3. Where authorized, look up linked requests with `manager-inbox status`
+   and `--related-todo-id`. Reuse the existing request where possible.
+   For same-host assistance, use `manager-inbox request` or bound
+   `request_peer`. Check delivery, returned evidence and the requester's
+   disposition separately. Transferring execution additionally requires
+   receiver acceptance and the handoff and ownership checks.
 
 Rules:
 

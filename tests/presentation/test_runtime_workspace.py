@@ -236,12 +236,17 @@ def test_invalid_selector_does_not_invalidate_authorized_history(
     assert all(path.read_bytes() == data for path, data in original.items())
 
 
-def test_cli_agent_and_app_use_the_same_reader_and_source_binding(tmp_path):
+@pytest.mark.parametrize("workspace_available", [True, False])
+def test_cli_agent_and_app_use_the_same_reader_and_source_binding(tmp_path, workspace_available):
     source = Source("original")
     with serving(source, tmp_path) as server:
         description = read_endpoint(server.status_url, "describe")
         assert description["read_only"] and not description["operations"]["analysis"]
-        cli = subprocess.run([sys.executable, "-m", "loopx.control_plane.status.goal_source",
+        module = "loopx.control_plane.status.goal_source"
+        entry = ["-m", module] if workspace_available else ["-c",
+            "import runpy,sys;sys.modules['loopx.chat']=None;"
+            f"runpy.run_module('{module}',run_name='__main__')"]
+        cli = subprocess.run([sys.executable, *entry,
                               "goals", "--endpoint", server.status_url],
                              capture_output=True, text=True, check=True, timeout=10)
         assert json.loads(cli.stdout)["source"]["namespace"] == source.namespace

@@ -12,6 +12,7 @@ from heapq import merge
 from itertools import chain, islice
 from pathlib import Path
 
+from .control_plane.runtime.startup_timing import turn_stage
 from .file_lock import exclusive_run_index_lock
 from .control_plane.presentation.goal_metadata import goal_parent_fields
 from .authority import goal_authority_registry_summary
@@ -50,14 +51,18 @@ from .control_plane.runtime.run_context_retention import (
 from .control_plane.runtime.run_index_duplicates import (
     classify_index_duplicate_records,
     duplicate_repair_decision,
-    index_identity,
 )
-from .control_plane.runtime.run_index_source import RunIndexObserver, RunIndexSnapshot, read_run_index_snapshot
+from .control_plane.runtime.json_clone import clone_json_value
+from .control_plane.runtime.run_index_source import (
+    RunIndexObserver, RunIndexSnapshot, TurnHistoryEntry, TurnHistorySource, read_run_index_snapshot,
+    concurrent_status_index, retain_workspace_source, workspace_history_sources,
+)
 from .control_plane.runtime.run_index_rebuild import (
     apply_reviewed_collision_rebuild,
     build_collision_rebuild_plan,
     collision_review_groups,
-    split_index_lines,
+    iter_physical_index_lines_with_offsets,
+    stream_duplicate_index_groups,
     validate_reviewed_collision_plan,
 )
 from .control_plane.runtime.time import chronology_key, now_local_iso, parse_timestamp
@@ -153,24 +158,6 @@ def _index_command_payload(
         "ok": True, "registry": str(registry_path), "runtime_root": str(runtime_root),
         "goal_filter": goal_id, "checked_goal_count": checked_goal_count, **extra,
     }
-
-
-def _group_index_lines(
-    lines: Iterable[str],
-) -> tuple[int, dict[tuple[str, str, str], list[tuple[int, dict[str, object]]]]]:
-    raw_count = 0
-    grouped: dict[tuple[str, str, str], list[tuple[int, dict[str, object]]]] = {}
-    for line_number, line in enumerate(lines, start=1):
-        if not line.strip():
-            continue
-        raw_count += 1
-        try:
-            item = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(item, dict):
-            grouped.setdefault(index_identity(item), []).append((line_number, item))
-    return raw_count, grouped
 
 
 def goal_registry_digest(goal: Mapping[str, object]) -> str:
@@ -542,6 +529,7 @@ def load_index_snapshot(
     runs_dir: Path | None = None,
     goal_id: str | None = None,
     observe_source_revision: bool = False,
+    _previous: RunIndexSnapshot | None = None,
 ) -> RunIndexSnapshot:
     """Decode the complete index; derived artifact status is optional internally.
 
@@ -558,7 +546,7 @@ def load_index_snapshot(
     """
     snapshot = read_run_index_snapshot(
         path, tolerate_undecodable=tolerate_undecodable, skip_invalid_encoding=skip_invalid_encoding,
-        observe_source_revision=observe_source_revision,
+        observe_source_revision=observe_source_revision, previous=_previous,
     )
     if include_artifact_status and snapshot.digest is not None:
         observed_runs = runs_dir
@@ -577,7 +565,6 @@ def load_index_snapshot(
             goal_id=observed_goal,
         )
     return snapshot
-
 
 
 def load_index(
@@ -621,6 +608,7 @@ def collect_history(
     registry: Mapping[str, object] | None = None,
     tolerate_undecodable: bool = False,
     index_observer: RunIndexObserver | None = None,
+    _turn_source: TurnHistorySource | None = None,
 ) -> dict[str, object]:
     from .capabilities.machine_configuration.builtins import (
         read_builtin_goal_machine_configuration,
@@ -658,30 +646,53 @@ def collect_history(
     run_count = 0
     recent_limit = max(0, limit)
 
-    for current_goal_id in discover_goal_ids(
-        runtime_root, resolved_registry, normalized_goal_id,
-        include_runtime_goals=include_runtime_goals and activation_filter is None,
-    ):
+    # Keep full indexes and partially consumed merge iterators local to one
+    # Goal. Only selected evidence should survive into the next index read.
+    def collect_goal(current_goal_id: str) -> None:
+        nonlocal recent_runs, run_count, undated_run_count
         registry_member = current_goal_id in goal_meta
         meta = goal_meta.get(current_goal_id) or {}
         activation_state = goal_activation_state(meta) if registry_member else GoalActivationState.ACTIVE
         if activation_filter is not None and activation_state is not activation_filter:
-            continue
+            return
         index_path = runtime_root / "goals" / current_goal_id / "runs" / "index.jsonl"
-        index_snapshot = load_index_snapshot(
-            index_path, include_artifact_status=False, tolerate_undecodable=tolerate_undecodable,
-            observe_source_revision=index_observer is not None,
-        )
+        source = _turn_source if not tolerate_undecodable and normalized_goal_id == current_goal_id else None
+        workspace = workspace_history_sources.get() if (
+            normalized_goal_id is None and index_observer and not tolerate_undecodable and registry_member
+        ) else None
+        if workspace is not None:
+            source = workspace.get(index_path) or TurnHistorySource()
+        index_snapshot = source.verified(index_path) if source else None
+        if index_snapshot is None:
+            previous = source.entry if source is not None and workspace is None else None
+            if source:
+                source.entry = None
+
+            def decode() -> RunIndexSnapshot:
+                return load_index_snapshot(
+                    index_path, include_artifact_status=False, tolerate_undecodable=tolerate_undecodable,
+                    observe_source_revision=index_observer is not None,
+                    _previous=previous.snapshot if previous and previous.path == index_path else None,
+                )
+
+            # Only the strict status path detaches nested output after selection.
+            # Keep each Turn's semantic positions and clock checks private.
+            scoped = source is not None and index_observer is not None and workspace is None
+            index_snapshot = concurrent_status_index(index_path, decode) if scoped else decode()
+            if source and index_snapshot.source_revision is not None:
+                source.entry = TurnHistoryEntry(index_path, index_snapshot)
+                if workspace is not None:
+                    retain_workspace_source(workspace, index_path, source)
         if index_observer is not None and index_snapshot.source_revision is not None:
             index_observer(current_goal_id, index_path, index_snapshot.source_revision, index_snapshot)
         raw_count = index_snapshot.raw_count
-        runs = [
-            run for _, run in sorted(
-                enumerate(index_snapshot.records),
-                key=lambda item: (*_chronology_key(item[1].get("generated_at")), item[0]),
-                reverse=True,
-            )
-        ]
+        # Reverse a stable sort so ties prefer later source positions.
+        # Keep the observer's snapshot in its original overlay order.
+        # Status observes raw source rows before normalization. Only the top
+        # level changes here. Detach nested values in the reduced result below.
+        records = [row.copy() for row in index_snapshot.records] if source else index_snapshot.records
+        runs = sorted(records, key=lambda run: _chronology_key(run.get("generated_at")))
+        runs.reverse()
         for run in runs:
             run["goal_id"] = str(run.get("goal_id") or current_goal_id)
         # Explicit history drill-down scopes the complete source before its
@@ -719,7 +730,12 @@ def collect_history(
             limit=limit,
             agent_lane_id=None if scoped_agent_id else agent_lane_id,
         )
-        semantic_history = goal_semantic_history_from_runs(runs)
+        # Only the complete, identically ordered Goal history shares positions.
+        # A lane window changes latest_runs, never the semantic source.
+        entry = source.entry if source and not scoped_agent_id and not time_filtered else None
+        semantic_history = goal_semantic_history_from_runs(
+            runs, _indexes=entry.semantic_indexes if entry and entry.snapshot is index_snapshot else None,
+        )
         if time_filtered:
             # Active retry is a current fact, not an as-of-window state. Later
             # progress outside the display range must still supersede an old
@@ -793,10 +809,23 @@ def collect_history(
             goal_id=current_goal_id,
         )
         if registry_member:
+            from .control_plane.projects.registry_codec import observed_agent_generations
+
+            epochs = observed_agent_generations(resolved_registry, registry_goal_meta[current_goal_id])
+            if epochs:
+                goal_record["registry_agent_generations"] = epochs
             for field in REGISTRY_STATUS_FIELDS:
                 if meta.get(field):
                     goal_record[field] = meta.get(field)
+        if source:
+            goal_record, recent_runs = clone_json_value((goal_record, recent_runs), memo={})
         goals.append(goal_record)
+
+    for current_goal_id in discover_goal_ids(
+        runtime_root, resolved_registry, normalized_goal_id,
+        include_runtime_goals=include_runtime_goals and activation_filter is None,
+    ):
+        collect_goal(current_goal_id)
 
     return {
         "ok": True,
@@ -857,17 +886,20 @@ def history_for_registry_members(history: Mapping[str, object], *, limit: int) -
     }
 
 
+@turn_stage("history")
 def collect_status_history(
     *, registry_path: Path, runtime_root: Path, goal_id: str | None, limit: int,
     status_include_runtime_goals: bool,
     activation_state_filter: GoalActivationState | str | None = None,
     agent_lane_id: str | None = None, registry: Mapping[str, object] | None = None,
     index_observer: RunIndexObserver | None = None,
+    _turn_source: TurnHistorySource | None = None,
 ) -> StatusHistoryCollection:
     history = collect_history(
         registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, limit=limit,
         include_runtime_goals=True, activation_state_filter=activation_state_filter,
         agent_lane_id=agent_lane_id, registry=registry, index_observer=index_observer,
+        _turn_source=_turn_source,
     )
     audit = build_run_history_audit(
         history, registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id,
@@ -899,8 +931,7 @@ def inspect_index_duplicates(
     for current_goal_id, index_path in goal_indexes:
         if not index_path.exists():
             continue
-        with index_path.open(encoding="utf-8") as f:
-            file_raw_count, grouped = _group_index_lines(f)
+        file_raw_count, grouped = stream_duplicate_index_groups(index_path)
         raw_index_records += file_raw_count
 
         for key, records in grouped.items():
@@ -985,8 +1016,7 @@ def repair_index_duplicates(
             if execute else nullcontext()
         )
         with lock:
-            raw_lines = split_index_lines(index_path.read_text(encoding="utf-8"))
-            file_raw_count, grouped = _group_index_lines(raw_lines)
+            file_raw_count, grouped = stream_duplicate_index_groups(index_path)
             raw_index_records += file_raw_count
 
             remove_lines: set[int] = set()
@@ -1019,9 +1049,14 @@ def repair_index_duplicates(
                 })
 
             if execute and remove_lines:
-                rewritten = [line for ln, line in enumerate(raw_lines, start=1) if ln not in remove_lines]
                 tmp_path = index_path.with_suffix(index_path.suffix + ".tmp")
-                tmp_path.write_text("".join(line + "\n" for line in rewritten), encoding="utf-8")
+                with tmp_path.open("wb") as out_stream:
+                    for line_number, _, _, line_bytes in iter_physical_index_lines_with_offsets(
+                        index_path
+                    ):
+                        if line_number not in remove_lines:
+                            out_stream.write(line_bytes)
+                            out_stream.write(b"\n")
                 tmp_path.replace(index_path)
 
     limited_groups = groups[: max(0, limit)]

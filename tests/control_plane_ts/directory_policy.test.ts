@@ -141,3 +141,34 @@ test("buildPeerAgentDirectoryPacket enforces caller authorization, paging, and l
     /unsupported agent directory operation/,
   );
 });
+
+test("only claimed same-Goal waits expose typed dependencies to registered peers", () => {
+  const row = {agent_id: "worker", claimed_by: "worker", todo_goal_id: "demo", todo_status: "deferred",
+    normalized_todo_id: "todo_job", todo_id: "todo_job", resume_when: "pr_merged:Demo/Project#42",
+    title: "Review demo/other#77", lease_status: "released"};
+  function directory(delta: JsonObject = {}, caller: string | null = "reader", registered = ["reader", "worker"]) {
+    return buildPeerAgentDirectoryPacket({resolved_goal: "demo", registered_ids: registered,
+      caller, sanitized_rows: [{...row, ...delta}]});
+  }
+  function work(packet: JsonObject) {
+    return (packet.rows as JsonObject[])[0]?.work as JsonObject;
+  }
+  const page = directory();
+  assert.deepEqual(work(page).resume_dependency, {kind: "pr_merged", target: "demo/project#42"});
+  assert.equal(work(page).lease_scope, "agent");
+  assert.match(String((page.collaboration as JsonObject).revision), /published revision/);
+  assert.deepEqual(work(directory({resume_when: "todo_done:todo_other"})).resume_dependency,
+    {kind: "todo_done", target: "todo_other"});
+  for (const delta of [{todo_status: "open"}, {todo_goal_id: "other"}, {claimed_by: "other"},
+    {normalized_todo_id: null}, {resume_when: null}, {resume_when: "pr_merged:#42"},
+    {resume_when: "pr_merged:../repo#42"}, {resume_when: "pr_merged:demo/project#42 later"}]) {
+    const packet = directory(delta);
+    assert.equal(work(packet).resume_dependency, undefined);
+    assert.equal((packet.collaboration as JsonObject).revision, undefined);
+  }
+  for (const packet of [directory({}, null), directory({}, "reader", ["reader"]), directory({}, "outsider")]) {
+    assert.equal(packet.collaboration, undefined);
+    assert.equal(work(packet)?.resume_dependency, undefined);
+  }
+  assert.equal(directory({}, "worker", ["worker"]).collaboration, undefined);
+});

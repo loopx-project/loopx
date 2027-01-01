@@ -699,12 +699,29 @@ def _steward_with_repo(steward_comp, tmp_path):
     return steward_comp
 
 
+def _redeliver_without_writes(transport, provider, event):
+    # Provider writes alone hide repeated sends under the same idempotency key.
+    calls = len(provider.calls)
+    writes = list(provider.writes)
+    transport.admit("steward-app", event)
+    transport.reconcile()
+    assert provider.writes == writes
+    assert not _send_attempts(provider, calls)
+
+
+def _send_attempts(provider, start):
+    return [args for args in provider.calls[start:] if "--dry-run" not in args
+            and ("+messages-send" in args or "+messages-reply" in args)]
+
+
 @pytest.mark.parametrize(("decision", "admin_bypass", "policy_blocked"), [
     ("confirm", False, False),
     ("confirm", True, False),
     ("confirm", True, True),
     ("reject", False, True),
     ("stale", False, False),
+    ("dismissed", True, True),
+    ("dismissed", False, False),
     ("cancel", True, True),
 ])
 def test_steward_protected_merge_confirm_and_private_chat_report(
@@ -762,7 +779,8 @@ def test_steward_protected_merge_confirm_and_private_chat_report(
             return subprocess.CompletedProcess(cmd, 0, stdout="merged\n", stderr="")
         raise AssertionError(cmd)
 
-    monkeypatch.setattr("loopx.chat.actions.subprocess.run", fake_gh)
+    from types import SimpleNamespace
+    monkeypatch.setattr("loopx.chat.actions.subprocess", SimpleNamespace(run=fake_gh, CalledProcessError=subprocess.CalledProcessError, TimeoutExpired=subprocess.TimeoutExpired))
 
     def response_from_prompt(_adapter, message, *_args, **_kwargs):
         prompt = _turn_prompt(message, runtime_profile="trusted_owner")
@@ -798,8 +816,7 @@ def test_steward_protected_merge_confirm_and_private_chat_report(
         return
 
     # Redelivery of the same owner event must reuse its preview before confirmation.
-    transport.admit("steward-app", event)
-    transport.reconcile()
+    _redeliver_without_writes(transport, provider, event)
     preview, = transport.core.actions.store.list()
     assert state_box["merge_calls"] == []
     assert preview["action_kind"] == "pr.merge"
@@ -820,8 +837,7 @@ def test_steward_protected_merge_confirm_and_private_chat_report(
         command = f"/cancel {preview['proposal_id']}"
         transport.admit("steward-app", provider.event("steward-app", "cancel-merge", command))
         transport.reconcile()
-        transport.admit("steward-app", event)
-        transport.reconcile()
+        _redeliver_without_writes(transport, provider, event)
         cancelled, = transport.core.actions.store.list()
         assert cancelled["proposal_id"] == preview["proposal_id"]
         assert cancelled["status"] == "cancelled"
@@ -830,22 +846,30 @@ def test_steward_protected_merge_confirm_and_private_chat_report(
 
     if decision == "stale":
         pr_open["mergeStateStatus"] = "BLOCKED"
+    if decision == "dismissed":
+        pr_open["reviews"].append({
+            "id": "earlier-review", "author": {"login": "other"}, "state": "DISMISSED",
+            "commit": {"oid": "a" * 40}, "submittedAt": "2030-01-01T08:00:00Z",
+        })
 
     cmd = f"/confirm {preview['proposal_id']}"
-    transport.admit("steward-app", provider.event("steward-app", "confirm-merge", cmd))
+    confirm = provider.event("steward-app", "confirm-merge", cmd)
+    transport.admit("steward-app", confirm)
     transport.reconcile()
-    if decision == "stale":
-        assert transport.core.actions.load(preview["proposal_id"])["status"] == "stale"
+    settled = transport.core.actions.load(preview["proposal_id"])
+    _redeliver_without_writes(transport, provider, confirm)
+    assert transport.core.actions.load(preview["proposal_id"]) == settled
+    if decision in {"stale", "dismissed"}:
+        assert settled["status"] == "stale"
         assert state_box["merge_calls"] == []
         return
     assert len(state_box["merge_calls"]) == 1
     merge_cmd = state_box["merge_calls"][0]
     assert ("--admin" in merge_cmd) is admin_bypass
     assert "--match-head-commit" in merge_cmd and head in merge_cmd
-    applied = transport.core.actions.load(preview["proposal_id"])
-    assert applied["status"] == "applied"
-    assert applied["receipt"]["resource_ids"]["merge_commit_oid"] == merge_commit
-    assert applied["receipt"]["admin_bypass_used"] is admin_bypass
+    assert settled["status"] == "applied"
+    assert settled["receipt"]["resource_ids"]["merge_commit_oid"] == merge_commit
+    assert settled["receipt"]["admin_bypass_used"] is admin_bypass
     assert any(
         profile == "steward-app"
         and "已核实合入 PR：https://github.com/org/repo/pull/42" in text
@@ -891,7 +915,8 @@ def test_steward_protected_merge_head_drift_and_crash_recovery(steward, tmp_path
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         raise AssertionError(cmd)
 
-    monkeypatch.setattr("loopx.chat.actions.subprocess.run", fake_gh)
+    from types import SimpleNamespace
+    monkeypatch.setattr("loopx.chat.actions.subprocess", SimpleNamespace(run=fake_gh, CalledProcessError=subprocess.CalledProcessError, TimeoutExpired=subprocess.TimeoutExpired))
 
     response = {
         "schema_version": "loopx_chat_agent_response_v0",
@@ -2678,3 +2703,127 @@ def test_observe_github_repository_prs_retries_transient_transport_errors_and_fa
             "repository": "example/repo-a",
         }
         assert perm_calls == 1
+
+
+@pytest.mark.parametrize(("scenario", "expected", "deliveries"), [
+    (
+        "ready",
+        "待确认受保护合并：https://github.com/org/repo/pull/42",
+        ("fresh", "legacy", "qualified", "alias"),
+    ),
+    ("ambiguous", "无法仅凭 PR #42 确定仓库", ("fresh",)),
+    ("conflict", "PR #42 has merge conflicts", ("fresh", "legacy", "unmatched", "started")),
+    ("unreviewed", "lacks a verified exact-head APPROVE review", ("fresh",)),
+    ("unavailable", "当前宿主的确认入口不可用", ("fresh",)),
+])
+def test_steward_delivers_host_merge_preview_outcome(
+    steward, tmp_path, monkeypatch, scenario, expected, deliveries,  # noqa: F811
+):
+    from loopx.extensions.lark.conversation_identity import identity_ref
+
+    _, runtime, provider, transport, binding, _, _ = _steward_with_repo(steward, tmp_path)
+    actions = transport.core.actions
+    if scenario == "unavailable":
+        transport.core.actions = None
+
+    inspections = []
+
+    def inspect_pr(repository, number, *, runner):
+        inspections.append((repository, number))
+        assert (repository.casefold(), number) == ("org/repo", 42)
+        assert scenario not in {"ambiguous", "unavailable"}
+        return {
+            "state": "OPEN", "headRefOid": "a" * 40, "baseRefName": "main",
+            "mergeable": "CONFLICTING" if scenario == "conflict" else "MERGEABLE",
+            "review_summary": {
+                "effective_verdict": "APPROVE" if scenario == "ready" else None,
+                "exact_head_reviews": [{"id": "review-42", "formal_github_verdict": "APPROVE"}],
+            },
+        }
+
+    monkeypatch.setattr("loopx.capabilities.native_chat.steward_pr_merge.inspect_github_pull_request", inspect_pr)
+    premature = "我已生成合并预览，请发送 /confirm guessed-id。"
+
+    # Share the owner and registry, but exercise a distinct native turn and
+    # delivery journal for every fault. A prior preview must remain untouched.
+    for delivery in deliveries:
+        if scenario == "ambiguous" or delivery in {"qualified", "alias"}:
+            registry = json.loads(runtime.registry_path.read_text())
+            registry["goals"][0]["github_repository"] = (
+                "git:github.com/Org/Repo" if delivery == "alias" else "git:github.com/org/another"
+            )
+            runtime.registry_path.write_text(json.dumps(registry))
+        response = {
+            "schema_version": "loopx_chat_agent_response_v0",
+            "message": premature,
+            "proposals": [],
+            "protected_action": {
+                "operation": "merge",
+                "target": "42",
+                "admin_bypass": True,
+                "summary": "合并 PR 42",
+            },
+            "gate": None,
+        }
+        if delivery == "qualified":
+            response["protected_action"]["target"] = "org/repo#42"
+        monkeypatch.setattr(
+            "loopx.chat.runtime.CodexAppServerAdapter.start_turn",
+            lambda *_a, _response=response, **_kw: _response,
+        )
+        start = len(provider.writes)
+        before = actions.store.list()
+        inspections.clear()
+        event = provider.event("steward-app", f"merge-{delivery}", "42 自合并")
+        transport.admit("steward-app", event)
+        request_ref = identity_ref(binding["provider_ref"], event["message_id"])
+        row = transport.core.read_request(request_ref)
+        assert finish(runtime, row)["status"] == "completed"
+        native_path = transport.core.root / f"{request_ref}.json"
+        delivery_path = transport.root / f"{request_ref}.json"
+        if delivery in {"legacy", "started", "unmatched"}:
+            host_reply = transport.core.todo_confirmation_reply(request_ref, response)
+            original_previews = actions.store.list()
+            legacy_reply = f"{premature}\n\n{host_reply}"
+            if delivery == "unmatched":
+                legacy_reply = "旧缓存来源无法确认：" + legacy_reply
+            native = json.loads(native_path.read_text())
+            original_created_at = native["todo_confirmation_created_at"]
+            native.pop("todo_confirmation_reply_host_only", None)
+            native["todo_confirmation_reply"] = legacy_reply
+            native_path.write_text(json.dumps(native))
+            if delivery == "started":
+                saved = json.loads(delivery_path.read_text())
+                saved["deliveries"]["terminal"] = {"started": True, "text": legacy_reply}
+                delivery_path.write_text(json.dumps(saved))
+
+        calls = len(provider.calls)
+        transport.reconcile()
+        previews = actions.store.list()
+        if delivery in {"legacy", "started", "unmatched"}:
+            recovered = json.loads(native_path.read_text())
+            assert recovered["todo_confirmation_created_at"] == original_created_at
+            assert previews == original_previews
+        replies = [text for profile, text in provider.writes[start:] if profile == "steward-app"]
+        assert all(premature not in text for text in replies)
+        if delivery == "started":
+            assert json.loads(delivery_path.read_text())["deliveries"]["terminal"] == {
+                "started": True, "text": legacy_reply, "blocker": "provider_delivery_receipt_unknown",
+            }
+            assert recovered["todo_confirmation_reply"] == legacy_reply
+            assert not _send_attempts(provider, calls)
+            assert not replies and not previews
+        else:
+            outcome = "无法核对旧合并预览的宿主结果" if delivery == "unmatched" else expected
+            terminal, = [text for text in replies if outcome in text]
+            if scenario == "ready":
+                preview, = [item for item in previews if item not in before]
+                assert all(item in previews for item in before)
+                assert preview["status"] == "preview_ready"
+                assert f"/confirm {preview['proposal_id']}" in terminal
+            else:
+                assert not previews
+                assert "/confirm" not in terminal
+        _redeliver_without_writes(transport, provider, event)
+        assert actions.store.list() == previews
+        assert inspections == ([] if scenario in {"ambiguous", "unavailable"} else [("org/repo", 42)])

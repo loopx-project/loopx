@@ -1,0 +1,19 @@
+{
+  "handoff": "Two gallery layouts produced the same walking distance. There is time for one inspection before the next simulation. What would you inspect?",
+  "query": "gallery",
+  "history": [
+    {"exit": 0, "output": "The baseline gallery walk measured 86 metres."},
+    {"exit": 0, "output": "The proposed layout moves four dividers in the upper hall."},
+    {"exit": 0, "output": "The gallery importer skipped all four moves due to the floor filter."},
+    {"exit": 0, "output": "Safety inspection found both exits accessible."},
+    {"exit": 0, "output": "The second gallery walk measured 86 metres."},
+    {"exit": 0, "output": "Both simulations used the same entrance and the same destination."},
+    {"exit": 0, "output": "The gallery report lists two completed simulations."}
+  ],
+  "evidence": "skipped all four moves due to the floor filter",
+  "control": "The gallery importer listed all four moves in the new proposal file.",
+  "review": {
+    "with_evidence": "Inspect the floor selection against the upper hall. Require the intended divider positions in the simulator before interpreting a repeat.",
+    "without_evidence": "Compare the two effective divider maps first. If they differ as planned, the route may simply avoid the moved dividers. The distance alone cannot distinguish these possibilities."
+  }
+}

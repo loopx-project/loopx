@@ -1,4 +1,4 @@
-import {configuredGoalChecks} from "../goals/acceptance_contract.ts";
+import {configuredGoalChecks, hasGoalAcceptanceBasis} from "../goals/acceptance_contract.ts";
 /** Canonical Todo reads and projection confirmation share one provider snapshot. */
 import type {JsonObject} from "../effect_program.ts";
 import {requireJsonObject} from "../runtime_decode.ts";
@@ -17,6 +17,8 @@ import {canonicalAuthorityRouteFailure, requireCanonicalAuthority} from "./local
 import {COORDINATION_TODO_CLAIM_RECEIPT_SCHEMA} from "./todo_claim.ts";
 import {completionTurnOperationId,
   COORDINATION_TODO_TERMINAL_LIFECYCLE_RECEIPT_SCHEMA} from "./todo_terminal_lifecycle.ts";
+import {leaseAcquireOperationId} from "./task_lease_acquire.ts";
+import {CANONICAL_TASK_LEASE_TRANSFER_RECEIPT_SCHEMA} from "./task_lease_lifecycle.ts";
 import {COORDINATION_TODO_UPDATE_RECEIPT_SCHEMA} from "./todo_update.ts";
 
 /** Shared admission for full and paged collection reads. Pagination changes
@@ -26,9 +28,10 @@ export function canonicalTodoCollection(head: JsonObject, goalId: string, includ
   const read = new CoordinationProjectionRead(head, goalId);
   const acceptanceRead = new GoalAcceptanceRead(head, goalId, read);
   const acceptance = acceptanceRead.contract();
+  const todoReadModel = acceptanceRead.validateTodoReadModel();
   return {
     projection: read.todoIndex,
-    todoReadModel: acceptanceRead.validateTodoReadModel(),
+    todoReadModel,
     leaseIndex: includeLeases ? read.coordinationIndex : null,
     acceptance,
     oracleObservationBasis: acceptance.outcome_requirements
@@ -48,6 +51,7 @@ const LOCAL_COORDINATION_TODO_COMMIT_CURRENT_RESULT_SCHEMA = "loopx_local_coordi
 export async function readLocalCoordinationTodoSource(
   value: unknown,
   dependencies: LocalAuthorityProviderDependencies = {},
+  acquisition?: JsonObject,
 ): Promise<JsonObject> {
   let sourceAuthority = "canonical_unavailable";
   const failure = (code: string): JsonObject => ({
@@ -81,11 +85,32 @@ export async function readLocalCoordinationTodoSource(
     let cursor = "";
     let revision = "";
     let operationId: string | null = null;
-    let terminalReceipt: JsonObject | null = null;
+    let anchorReceipt: JsonObject | null = null;
     let terminalTodoId: string | null = null;
     let terminalAgentId: string | null = null;
     let terminalTurnKey: string | null = null;
-    if (Object.hasOwn(input, "source")) {
+    if (acquisition) {
+      const {todo_id, owner, idempotency_key} = acquisition;
+      const anchor = requireJsonObject(input.source, "lease source");
+      if (anchor.source_authority !== sourceAuthority || anchor.store_identity !== identity.store_identity ||
+          typeof todo_id !== "string" || typeof owner !== "string" || typeof idempotency_key !== "string") {
+        return failure("todo_source_lineage_mismatch");
+      }
+      operationId = leaseAcquireOperationId({goal_id: goalId, todo_id, owner, idempotency_key});
+      const observed = await store.readReceipt(operationId);
+      if (observed.status !== "found" || observed.receipts.length !== 1) return missing();
+      const row = observed.receipts[0]!;
+      const result = requireJsonObject(row.result, "lease acquire result");
+      const lease = requireJsonObject(result.lease, "acquired lease");
+      if (row.schema_version !== "loopx_canonical_task_lease_acquire_receipt_v0" ||
+          row.operation_id !== operationId || row.goal_id !== goalId || result.changed !== true ||
+          ["goal_id", "todo_id", "owner", "idempotency_key", "version", "lease_epoch"].some(k => lease[k] !== acquisition[k])) {
+        return failure("todo_source_history_mismatch");
+      }
+      anchorReceipt = row;
+      cursor = observed.cursor;
+      revision = observed.provider_revision;
+    } else if (Object.hasOwn(input, "source")) {
       const anchor = requireJsonObject(input.source, "Todo source anchor");
       if (!hasExactAuthorityKeys(anchor,
         ["source_authority", "store_identity", "provider_revision", "cursor"])) {
@@ -126,12 +151,12 @@ export async function readLocalCoordinationTodoSource(
           return failure("todo_source_terminal_receipt_invalid");
         }
         operationId = candidate;
-        terminalReceipt = row;
+        anchorReceipt = row;
         revision = observed.provider_revision;
         cursor = observed.cursor;
         break;
       }
-      if (terminalReceipt === null) return missing();
+      if (anchorReceipt === null) return missing();
     }
     let offset: bigint;
     try {
@@ -146,10 +171,10 @@ export async function readLocalCoordinationTodoSource(
     const transaction = page.transactions[0]!;
     if (transaction.cursor !== cursor || transaction.provider_revision !== revision ||
         (operationId !== null && transaction.operation_id !== operationId) ||
-        (terminalReceipt !== null &&
+        (anchorReceipt !== null &&
           (transaction.receipts.length !== 1 ||
            canonicalAuthoritySha256(transaction.receipts[0]) !==
-             canonicalAuthoritySha256(terminalReceipt)))) {
+             canonicalAuthoritySha256(anchorReceipt)))) {
       return failure("todo_source_history_mismatch");
     }
     const after = await store.storeIdentity();
@@ -160,9 +185,9 @@ export async function readLocalCoordinationTodoSource(
       transaction.projection, goalId, false,
     );
     let completion: JsonObject | null = null;
-    if (terminalReceipt !== null) {
-      const todo = projection.todos.get(terminalTodoId!);
-      const result = terminalReceipt.result;
+    if (anchorReceipt !== null && terminalTodoId !== null) {
+      const todo = projection.todos.get(terminalTodoId);
+      const result = anchorReceipt.result;
       if (todo?.status !== "done" || todo.no_followup !== true ||
           todo.completion_turn_key !== terminalTurnKey ||
           todo.last_actor_agent_id !== terminalAgentId ||
@@ -192,10 +217,8 @@ export async function readLocalCoordinationTodoSource(
       provider_revision: revision, cursor, store_identity: identity.store_identity,
       todos: projection.todo_ids.map((todoId) => projection.todos.get(todoId)!),
       todo_ids: projection.todo_ids, todo_read_model: todoReadModel,
-      ...(!configuredGoalChecks(acceptance) && !acceptance.outcome_requirements && !acceptance.goal_objective ? {} : {
-        goal_acceptance_contract: acceptance,
-        goal_acceptance_work_guards: projectWorkGuards(projection.todo_ids),
-      }),
+      ...(hasGoalAcceptanceBasis(acceptance) ? {goal_acceptance_contract: acceptance} : {}),
+      ...(configuredGoalChecks(acceptance) ? {goal_acceptance_work_guards: projectWorkGuards(projection.todo_ids)} : {}),
       source_authority: sourceAuthority, decision_read_from_provider: true,
       legacy_fallback_used: false,
     };
@@ -333,8 +356,8 @@ export async function listLocalCoordinationTodos(
       todos: projection.todo_ids.map((todoId) => projection.todos.get(todoId)!),
       todo_ids: projection.todo_ids,
       todo_read_model: todoReadModel,
-      ...(!configuredGoalChecks(acceptance) && !acceptance.outcome_requirements && !acceptance.goal_objective ? {} : {goal_acceptance_contract: acceptance,
-        goal_acceptance_work_guards: projectWorkGuards(projection.todo_ids)}),
+      ...(hasGoalAcceptanceBasis(acceptance) ? {goal_acceptance_contract: acceptance} : {}),
+      ...(configuredGoalChecks(acceptance) ? {goal_acceptance_work_guards: projectWorkGuards(projection.todo_ids)} : {}),
       ...(oracleObservationBasis === null ? {} : {goal_acceptance_oracle_observation_basis: oracleObservationBasis}),
       ...(leaseIndex === null ? {} : {
         leases: leaseIndex.lease_todo_ids.map((id) => leaseIndex.leases.get(id)!),
@@ -455,21 +478,38 @@ function receiptProvesWatchedFieldsUntouched(
     }
     return !(receipt.written_fields as string[]).some((field) => watchedSet.has(field));
   }
-  if (
-    receipt.schema_version === COORDINATION_TODO_CLAIM_RECEIPT_SCHEMA &&
-    receipt.todo_id === todoId
-  ) {
-    return !watchedSet.has("claimed_by");
-  }
   const nested = receipt.result;
-  if (
-    nested &&
-    typeof nested === "object" &&
-    !Array.isArray(nested) &&
-    (nested as JsonObject).transfer_claim === true &&
-    (nested as JsonObject).todo_id === todoId
-  ) {
-    return !watchedSet.has("claimed_by");
+  if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+    const nestedObj = nested as JsonObject;
+    if (
+      receipt.schema_version === COORDINATION_TODO_CLAIM_RECEIPT_SCHEMA &&
+      nestedObj.todo_id === todoId
+    ) {
+      if (watchedSet.has("claimed_by")) return false;
+      if (
+        nestedObj.replan_obligation_id !== undefined &&
+        watchedSet.has("replan_obligation_id")
+      ) {
+        return false;
+      }
+      const todoMutated = nestedObj.todo_changed !== false && nestedObj.changed !== false;
+      if (todoMutated && watchedSet.has("updated_at")) return false;
+      return true;
+    }
+    if (
+      receipt.schema_version === CANONICAL_TASK_LEASE_TRANSFER_RECEIPT_SCHEMA &&
+      nestedObj.transfer_claim === true &&
+      nestedObj.todo_id === todoId
+    ) {
+      if (watchedSet.has("claimed_by")) return false;
+      if (
+        nestedObj.todo_changed !== false &&
+        (watchedSet.has("updated_at") || watchedSet.has("last_actor_agent_id"))
+      ) {
+        return false;
+      }
+      return true;
+    }
   }
   return false;
 }
