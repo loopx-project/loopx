@@ -32,6 +32,11 @@ export async function checkpointTurnProgress(params: JsonObject): Promise<JsonOb
   const last_activity_at = requireNonEmptyString(progress.last_activity_at, "last_activity_at");
   const { first_event_at, delta_count } = progress;
   const starting = Object.hasOwn(progress, "upstream_turn_id");
+  const initial = progress.initial_start === true;
+  if ((Object.hasOwn(progress, "initial_start") && typeof progress.initial_start !== "boolean") ||
+      (initial && (!starting || !progress.upstream_turn_id))) {
+    throwChatValueError("invalid initial Turn binding");
+  }
   if (typeof params.force !== "boolean" || typeof delta_count !== "number" || !Number.isSafeInteger(delta_count) || delta_count < 0 ||
       (first_event_at != null && typeof first_event_at !== "string") ||
       (starting && (!params.force || (progress.upstream_turn_id !== null && typeof progress.upstream_turn_id !== "string")))) {
@@ -48,13 +53,13 @@ export async function checkpointTurnProgress(params: JsonObject): Promise<JsonOb
         last_activity_at, delta_count, ...(first_event_at ? { first_event_at } : {}),
         ...(starting ? { status: "running", upstream_turn_id: progress.upstream_turn_id } : {}),
       },
-    }, timeoutMs);
+    }, timeoutMs, initial);
     if (turn) {
       await updateSession({ ...target, changes: { last_activity_at } }, timeoutMs);
     } else if (starting && progress.upstream_turn_id) {
       // Stop won the race. Bind only its interrupt target, never revive the Turn.
       await updateTurn({ ...target, turn_id, expected_statuses: ["interrupting"],
-        changes: { upstream_turn_id: progress.upstream_turn_id } }, timeoutMs);
+        changes: { upstream_turn_id: progress.upstream_turn_id } }, timeoutMs, initial);
     }
     return { deferred: false };
   } catch (error) {

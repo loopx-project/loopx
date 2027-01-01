@@ -366,7 +366,7 @@ export async function retainNativeResult(params: JsonObject): Promise<JsonObject
   return { ok: true };
 }
 
-export async function updateTurn(params: JsonObject, timeoutMs = STREAM_WRITE_LOCK_MS): Promise<JsonObject> {
+export async function updateTurn(params: JsonObject, timeoutMs = STREAM_WRITE_LOCK_MS, initialStart = false): Promise<JsonObject> {
   const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
   const sessionId = requireNonEmptyString(params.session_id, "session_id");
   const turnId = requireNonEmptyString(params.turn_id, "turn_id");
@@ -396,6 +396,12 @@ export async function updateTurn(params: JsonObject, timeoutMs = STREAM_WRITE_LO
         expectedStatuses !== null &&
         (typeof payload.status !== "string" || !expectedStatuses.has(payload.status))
       ) {
+        return { turn: null };
+      }
+      // A delayed initial checkpoint must not replace a later upstream Turn,
+      // rewind live progress or redirect an interrupt to the wrong target.
+      if (initialStart && (payload.status === "running" || payload.upstream_turn_id != null || payload.response != null)) {
+        if (payload.upstream_turn_id !== changes.upstream_turn_id) throwChatValueError("Turn start binding changed");
         return { turn: null };
       }
       if (Object.hasOwn(changes, "execution_dispatch")) {

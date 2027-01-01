@@ -25,7 +25,7 @@ import pytest
 
 
 @pytest.mark.parametrize("failure", [
-    "deferred", "lost-before", "lost-after", "lost-start", "lost-unbound", "lost-foreign",
+    "deferred", "lost-before", "lost-after", "lost-start", "lost-unbound", "lost-foreign", "dropped-start", "raced-start",
     "lost-close", "lost-reservation", "dropped-reservation", "missing-reservation",
     "full-at-close", "permission", "stop", "identity-space", "journal-space", "journal-busy",
     "append-before", "append-after", "append-close",
@@ -70,6 +70,16 @@ def test_progress_storage_failure_does_not_replay_or_discard_work(tmp_path, monk
                 return execute(method, params, **kwargs) if params["force"] else {"deferred": True}
             if failure == "lost-close" and not params["force"]:
                 return {"deferred": True}
+            if failure in {"dropped-start", "raced-start"}:
+                if len(write_failures) == 1:
+                    raise effect_runtime.EffectRuntimeResponseAmbiguous(method, timeout=10)
+                if failure == "raced-start":
+                    execute(method, {**params, "progress": {**params["progress"], "upstream_turn_id": "other"}}, **kwargs)
+                    return execute(method, params, **kwargs)
+                if params["force"]:
+                    execute(method, params, **kwargs)
+                    raise effect_runtime.EffectRuntimeResponseAmbiguous(method, timeout=10)
+                return execute(method, params, **kwargs)
             if failure.startswith("lost-"):
                 if failure == "lost-foreign":
                     params["progress"] = {**params["progress"], "upstream_turn_id": "another"}
@@ -115,7 +125,7 @@ def test_progress_storage_failure_does_not_replay_or_discard_work(tmp_path, monk
 
         def start_turn(self, message, event_sink):
             calls.append(message)
-            if failure in {"identity-space", "lost-start", "lost-unbound", "lost-foreign"} and len(calls) == 1:
+            if failure in {"identity-space", "lost-start", "lost-unbound", "lost-foreign", "dropped-start", "raced-start"} and len(calls) == 1:
                 pressure.append(True)
             try:
                 event_sink("turn.started", {"upstream_turn_id": "native-" + str(len(calls))})
@@ -150,10 +160,11 @@ def test_progress_storage_failure_does_not_replay_or_discard_work(tmp_path, monk
         assert write_failures
         if failure.endswith("-reservation"):
             assert len(reservations) == (1 if failure == "lost-reservation" else 2)
-        if failure in {"lost-close", "lost-reservation", "dropped-reservation", "deferred", "lost-before",
+        if failure in {"dropped-start", "lost-close", "lost-reservation", "dropped-reservation", "deferred", "lost-before",
                        "lost-after", "lost-start", "journal-busy", "append-before", "append-after"}:
-            assert write_failures == ([True, False, False, False] if failure == "lost-start" else [False] * 3)
-            assert starts == ["turn.checkpoint_progress"]
+            attempts = 2 if failure == "dropped-start" else 1
+            assert write_failures == ([True] * attempts if failure in {"lost-start", "dropped-start"} else []) + [False] * 3
+            assert starts == ["turn.checkpoint_progress"] * attempts
             assert result["upstream_turn_id"] == "native-1"
             assert result["first_event_at"] is not None
             assert result["status"] == "completed"
@@ -173,7 +184,10 @@ def test_progress_storage_failure_does_not_replay_or_discard_work(tmp_path, monk
             assert result["status"] == "failed"
             assert result["response"] is None
             assert result["error_code"] == "runtime_error"
-            if failure in {"lost-unbound", "lost-foreign", "missing-reservation", "append-close"}:
+            if failure == "raced-start":
+                assert result["upstream_turn_id"] == "other"
+                assert len(starts) == 2
+            elif failure in {"lost-unbound", "lost-foreign", "missing-reservation", "append-close"}:
                 assert write_failures[-1] == (failure in {"lost-unbound", "lost-foreign"})
                 assert "no verifiable response" in result["error"]
             else:

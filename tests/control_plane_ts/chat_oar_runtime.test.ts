@@ -30,6 +30,7 @@ import {
   eventsAfter,
   recoveryEvents,
 } from "../../loopx/control_plane/chat/chat_event_store.ts";
+import { checkpointTurnProgress } from "../../loopx/control_plane/chat/chat_turn_buffer.ts";
 import {
   TsChatOarRuntime,
   TsChatOarRuntimeError,
@@ -273,6 +274,30 @@ test("a busy progress lock preserves streamed events and close catches up withou
       ["step", "step", "pending"]);
     const session = (await loadSession({ runtime_root: root, session_id })).session as JsonObject;
     assert.equal(session.last_activity_at, saved.last_activity_at);
+  });
+});
+
+test("a delayed first start cannot rewind progress or replace a later interrupt target", async () => {
+  await withTempRuntime(async ({ root, workDir }) => {
+    const session_id = String((await createManagedSession(root, workDir)).session_id);
+    const accepted = await acceptManagedTurn({ runtime_root: root, session_id,
+      client_turn_id: "lost-start", message: "Review", origin: "web" });
+    const target = { runtime_root: root, session_id, turn_id: (accepted.turn as JsonObject).turn_id };
+    const start = { ...target, force: true, progress: { initial_start: true, upstream_turn_id: "first",
+      last_activity_at: "2026-01-01T12:00:00Z", delta_count: 0 } };
+    await updateTurn({ ...target, changes: { status: "starting" } });
+    await checkpointTurnProgress(start);
+    await updateTurn({ ...target, changes: { delta_count: 3 } });
+    await checkpointTurnProgress(start);
+    assert.equal(((await loadTurn(target)).turn as JsonObject).delta_count, 3);
+    await checkpointTurnProgress({ ...start, progress: { ...start.progress, initial_start: false, upstream_turn_id: "next" } });
+    for (const status of ["running", "interrupting"]) {
+      await updateTurn({ ...target, changes: { status } });
+      await assert.rejects(checkpointTurnProgress(start), /Turn start binding changed/);
+      const saved = (await loadTurn(target)).turn as JsonObject;
+      assert.equal(saved.status, status);
+      assert.equal(saved.upstream_turn_id, "next");
+    }
   });
 });
 
