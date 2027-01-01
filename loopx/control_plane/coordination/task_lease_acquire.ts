@@ -70,7 +70,7 @@ export async function executeCanonicalTaskLeaseAcquire(store: AuthorityStore, ra
       if (lease.bound_turn_instance_id !== input.bound_turn_instance_id
           || !sameLeaseWorkspace(lease.write_workspace, input.write_workspace) || JSON.stringify(scopes) !== JSON.stringify(comparisonWriteScopes(input.write_scopes).sort()) ||
           (lease.acquire_ttl_seconds != null && lease.acquire_ttl_seconds !== input.ttl_seconds) ||
-          (payload.changed && input.expected_version !== null && leaseVersion(lease) !== input.expected_version + 1)) {
+          (input.expected_version !== null && leaseVersion(lease) !== input.expected_version + (payload.changed ? 1 : 0))) {
         throw new AuthorityStoreProtocolError("acquire receipt does not match its original parameters");
       }
       if (lease.owner !== input.owner || lease.idempotency_key !== input.idempotency_key || lease.status !== "active" ||
