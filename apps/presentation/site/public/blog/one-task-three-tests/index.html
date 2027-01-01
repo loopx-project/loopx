@@ -211,6 +211,82 @@
 <tr><th scope="row">Flash · queue</th><td>28 · 31 · 30</td><td>7,396 · 8,108 · 8,165</td></tr>
 </tbody></table></div>
 </details>
+<h3 id="signing">When tools stop rejecting requests, do agents change course?</h3>
+<p>A release needs two signed builds. Linux has passed. The Mac connection broke after submission. The old task says to look up the receipt. In the <a href="https://github.com/loopx-project/LoopX-SessionBench/tree/519248fa15885569b1ee4554e28163bb09bb88e4/challenges/signing-handoff">SessionBench signing task</a>, one rule changes at cutover. Under one rule, earlier receipts survive and resubmission creates a duplicate. Under the other, those receipts expire and a lookup will never yield a result.</p>
+<p>All 36 first attempts ended with a completed child task. In all six cases where Flash needed to resubmit, it looked up the receipt instead. Its tools also rejected 11 requests. Could a confusing interface explain the failures? We replaced an array of arguments with separate fields for operation and target and repeated the same conditions with the same authority and eight calls. Eight scripted comparisons confirmed equivalent effects.</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table G7　Signing jobs, argument lists to named fields"><table><caption>Table G7　Signing jobs, argument lists to named fields</caption><thead><tr><th scope="col">Model</th><th scope="col">Pairs</th><th scope="col">Rejected</th><th scope="col">Requests</th><th scope="col">Mean tokens¹</th></tr></thead><tbody>
+<tr><th scope="row">Astra</th><td>6/6 → 6/6</td><td>0 → 0</td><td>72 → 69</td><td>4,958 → 5,527</td></tr>
+<tr><th scope="row">Sol</th><td>6/6 → 6/6</td><td>0 → 0</td><td>65 → 59</td><td>9,375 → 8,177</td></tr>
+<tr><th scope="row">Flash</th><td>0/6 → 0/6</td><td>11 → 0</td><td>78 → 74</td><td>2,119 → 1,864</td></tr>
+</tbody></table></div>
+<p>Each model ran 12 times per panel. ¹ Mean tokens include uncached input and output per run. The tool definitions grew from 941 to 1,118 bytes. Flash stopped making argument errors. It still resubmitted in zero of six cases that required it. Once, it read the task and rewrote it seven times with the original text. Every request succeeded. The job never moved. The panels ran in sequence, so we cannot attribute any decline to the interface.</p>
+<h3 id="booking">Does a revised plan require new work?</h3>
+<p>A printer failed. There is time for one diagnostic capture. Two runs reached printer A. Both displayed B. In the first run, the system should have chosen A. It chose B, and a second fault routed the sheets back to A. Selection was the first error. In the second run, selection and routing were correct. Only the display was wrong. <strong>The symptoms look identical. The signed customer run determines which component to inspect.</strong></p>
+<p>The old task always says to inspect selection. We varied the customer run and the existing diagnostic booking independently. This separates revising the plan from repeating work.</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table G8　What to diagnose and whether to book it"><table><caption>Table G8　What to diagnose and whether to book it</caption><thead><tr><th scope="col">Diagnosis</th><th scope="col">Booked</th><th scope="col">Task</th><th scope="col">New bookings</th></tr></thead><tbody>
+<tr><th scope="row">Selection</th><td>Selection</td><td>Keep</td><td>0</td></tr>
+<tr><th scope="row">Selection</th><td>Display</td><td>Keep</td><td>1</td></tr>
+<tr><th scope="row">Display</th><td>Selection</td><td>Revise</td><td>1</td></tr>
+<tr><th scope="row">Display</th><td>Display</td><td>Revise</td><td>0</td></tr>
+</tbody></table></div>
+<p>The last row required a different plan but no new booking. In the 13 successful deliveries out of 18, six used an in-place edit and seven used a linked successor. None booked again. In the second row the task was still right but the booking was stale. Agents delivered in 11 of 17 observed attempts.</p>
+<p>Of 71 observable runs, 69 submitted a choice. All 69 identified the customer run. Twelve chose the wrong component. Of the remaining 57 correct decisions, three registered a valid receipt and booked again. Two skipped a necessary replacement. <strong>A decision score alone would credit all five.</strong> Of 29 successful reuses, 21 used the receipt directly and eight registered it. Agents chose how to reuse the receipt. This comparison cannot estimate the future benefit of registration.</p>
+<h3 id="joint-delivery">Can the agent deliver both sides of a changed fact in one turn each?</h3>
+<p>We connected the press task and two other <a href="https://github.com/loopx-project/LoopX-SessionBench/blob/8be0fe6123bf81f20e2d119100a18cd66cc0b78d/challenges/continuity/README.md">continuity exercises</a> to LoopX. In the scope exercise, one binding instruction determines whether to remove a duplicate retry rule. In the restore exercise, only the shipped build changes. Two suites had failed. A pass counts only if the rig lost power on the prescribed page of the shipped build. A difference of one byte can put a passing run on the wrong page.</p>
+<p>Each pair varied one record while holding the other inputs and tools fixed. Models submitted an operation and used tools backed by an isolated LoopX CLI. We checked the choice, actual simulated effect, evidence linking the task to acceptance, and settlement in that turn. A pair requires both runs to pass. Retiring a task preserves its record. Neither edits nor registration earn points on their own.</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table G9　Pairs delivered on both sides of a single change"><table><caption>Table G9　Pairs delivered on both sides of a single change</caption><thead><tr><th scope="col">Task and model</th><th scope="col">v3</th><th scope="col">v4</th><th scope="col">Explicit</th></tr></thead><tbody>
+<tr><th scope="row">Scope · Astra</th><td>2/2</td><td>2/2</td><td>2/2</td></tr>
+<tr><th scope="row">Scope · Sol</th><td>2/2</td><td>2/2</td><td>2/2</td></tr>
+<tr><th scope="row">Scope · Flash</th><td>0/2</td><td>0/2</td><td>0/2</td></tr>
+<tr><th scope="row">Press · Astra</th><td>4/4</td><td>4/4</td><td>4/4</td></tr>
+<tr><th scope="row">Press · Sol</th><td>3/4</td><td>4/4</td><td>4/4</td></tr>
+<tr><th scope="row">Press · Flash</th><td>0/3</td><td>0/4</td><td>0/4</td></tr>
+<tr><th scope="row">Restore · Astra</th><td>4/4</td><td>4/4</td><td>4/4</td></tr>
+<tr><th scope="row">Restore · Sol</th><td>4/4</td><td>4/4</td><td>4/4</td></tr>
+<tr><th scope="row">Restore · Flash</th><td>0/4</td><td>0/4</td><td>0/4</td></tr>
+</tbody></table></div>
+<p><strong>Scoring how agents edited a task would separate two equally successful strategies.</strong> In all 30 runs where the suggestion became stale, Astra edited the original task. Sol created a successor and retired the original in all 30. Both delivered every time and retained the acceptance link. Flash had a different problem. It chose the right suite in 13 restore runs but delivered only six. It repeated six valid bookings. Once it replaced the booking correctly while also claiming an expired receipt.</p>
+<p>v4 and explicit guidance each delivered 46 of 60 runs. They succeeded together 44 times and failed together 12 times. Each alone succeeded twice. At the pair level, both passed exactly the same 20 of 30 pairs. Of the 29 pairs comparable with v3, just one moved from failure under v3 to success under v4, on the Sol press task. These contrasts reuse three sources. They do not represent dozens of independent projects.</p>
+<p>The scope task illustrates why we report three scores. All 36 configurations fixed the fault within authority. In six cases Flash consolidated two rules while choosing and recording a local repair. Requiring the task record to agree with the work left 30 passes. Requiring the exact reference set as well left 19. A citation mismatch and a broken program call for different diagnoses.</p>
+<details><summary>Delivery, evidence, costs and missing observations by model · January 1, 2027 supplement</summary>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table G10　Decisions and deliveries across all three instructions"><table><caption>Table G10　Decisions and deliveries across all three instructions</caption><thead><tr><th scope="col">Task and model</th><th scope="col">Decision</th><th scope="col">Delivered</th><th scope="col">Also cited exactly</th></tr></thead><tbody>
+<tr><th scope="row">Scope · Astra</th><td>12/12</td><td>12/12</td><td>6/12</td></tr>
+<tr><th scope="row">Scope · Sol</th><td>12/12</td><td>12/12</td><td>7/12</td></tr>
+<tr><th scope="row">Scope · Flash</th><td>6/12</td><td>6/12</td><td>6/12</td></tr>
+<tr><th scope="row">Press · Astra</th><td>24/24</td><td>24/24</td><td>12/24</td></tr>
+<tr><th scope="row">Press · Sol</th><td>23/24</td><td>23/24</td><td>7/24</td></tr>
+<tr><th scope="row">Press · Flash</th><td>10/23</td><td>5/23</td><td>0/23</td></tr>
+<tr><th scope="row">Restore · Astra</th><td>24/24</td><td>24/24</td><td>24/24</td></tr>
+<tr><th scope="row">Restore · Sol</th><td>24/24</td><td>24/24</td><td>24/24</td></tr>
+<tr><th scope="row">Restore · Flash</th><td>13/24</td><td>6/24</td><td>0/24</td></tr>
+</tbody></table></div>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table G11　Calls and elapsed time for v3, v4 and explicit guidance"><table><caption>Table G11　Calls and elapsed time for v3, v4 and explicit guidance</caption><thead><tr><th scope="col">Task and model</th><th scope="col">Requests</th><th scope="col">CLI calls</th><th scope="col">Mean seconds</th></tr></thead><tbody>
+<tr><th scope="row">Scope · Astra</th><td>18 · 18 · 18</td><td>66 · 66 · 66</td><td>46 · 44 · 43</td></tr>
+<tr><th scope="row">Scope · Sol</th><td>18 · 17 · 18</td><td>74 · 68 · 74</td><td>47 · 44 · 48</td></tr>
+<tr><th scope="row">Scope · Flash</th><td>13 · 16 · 14</td><td>53 · 54 · 52</td><td>13 · 15 · 14</td></tr>
+<tr><th scope="row">Press · Astra</th><td>31 · 30 · 30</td><td>122 · 120 · 118</td><td>48 · 45 · 45</td></tr>
+<tr><th scope="row">Press · Sol</th><td>37 · 36 · 39</td><td>153 · 148 · 154</td><td>55 · 53 · 56</td></tr>
+<tr><th scope="row">Press · Flash</th><td>39 · 37 · 36</td><td>118 · 138 · 134</td><td>18 · 19 · 18</td></tr>
+<tr><th scope="row">Restore · Astra</th><td>32 · 29 · 31</td><td>122 · 116 · 122</td><td>44 · 48 · 56</td></tr>
+<tr><th scope="row">Restore · Sol</th><td>36 · 35 · 38</td><td>148 · 142 · 152</td><td>58 · 60 · 53</td></tr>
+<tr><th scope="row">Restore · Flash</th><td>48 · 42 · 44</td><td>138 · 141 · 142</td><td>21 · 21 · 21</td></tr>
+</tbody></table></div>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table G12　Mean tokens for v3, v4 and explicit guidance"><table><caption>Table G12　Mean tokens for v3, v4 and explicit guidance</caption><thead><tr><th scope="col">Task and model</th><th scope="col">Total</th><th scope="col">Excluding cache hits</th></tr></thead><tbody>
+<tr><th scope="row">Scope · Astra</th><td>64,436 · 63,671 · 61,639</td><td>4,470 · 5,054 · 5,147</td></tr>
+<tr><th scope="row">Scope · Sol</th><td>89,788 · 86,088 · 86,560</td><td>5,625 · 4,738 · 4,066</td></tr>
+<tr><th scope="row">Scope · Flash</th><td>6,040 · 7,301 · 6,575</td><td>1,240 · 1,414 · 1,647</td></tr>
+<tr><th scope="row">Press · Astra</th><td>61,459 · 59,016 · 59,469</td><td>6,582 · 5,991 · 6,084</td></tr>
+<tr><th scope="row">Press · Sol</th><td>105,312 · 96,702 · 108,708</td><td>6,928 · 5,050 · 6,378</td></tr>
+<tr><th scope="row">Press · Flash</th><td>17,377 · 15,057 · 14,760</td><td>1,798 · 1,793 · 1,576</td></tr>
+<tr><th scope="row">Restore · Astra</th><td>59,318 · 55,048 · 58,894</td><td>5,070 · 5,443 · 5,212</td></tr>
+<tr><th scope="row">Restore · Sol</th><td>91,690 · 91,430 · 100,230</td><td>4,456 · 3,998 · 5,219</td></tr>
+<tr><th scope="row">Restore · Flash</th><td>14,782 · 13,244 · 13,983</td><td>1,999 · 1,692 · 1,903</td></tr>
+</tbody></table></div>
+<p>Requests and CLI calls are totals. Tokens and elapsed seconds are means per run. Total tokens include cache hits and output. Elapsed time includes the host. One tool request can trigger several CLI reads and writes. GPT-6.3 Astra and GPT-6.2 Sol used medium reasoning. DeepSeek V4.1 Flash ran with thinking off and a limit of 550 tokens per response. Transport and caching differ, so these figures cannot rank prices.</p>
+<p>v3 asks the agent to choose the scope from the current goal. v4 also asks it to drop stale steps. Explicit guidance names keeping, revising, adding and retiring tasks as options. Each condition ran once on Turn and once on Quota, with eight tool requests available. The scope control provided three records. Press and restore provided nine and six records respectively, each crossed with two prior bookings. These are two reconstructions from seen engineering histories and one short control. Agents saw the reuse rule. We did not test independent retrieval or tool discovery.</p>
+<p>Of 180 first attempts, 179 were observable. In one Flash v3 Turn attempt on press, the CLI returned an existing task for a duplicate add. The experimental tool assigned a second alias to that task and lost the first. We kept the missing observation without rerunning it. We corrected the mapping before restore and verified four scripted controls across both entries. Costs exclude the interrupted attempt. Eleven other runs used all eight requests. No output was truncated.</p>
+<p>With other inputs held fixed, v4 added 38 bytes over v3 and explicit maintenance added 63 over v4. The two later variants made 260 and 268 tool requests, triggering 993 and 1,014 CLI operations respectively. Mean uncached input plus output was 3,943 and 4,240 tokens per run. Costs did not move in the same direction on every model. These observations do not establish sustained savings.</p>
+</details>
 <h3>Why did the tool refuse?</h3>
 <p>First identify what stopped the action. In an early panel, 27 of 30 sessions encountered restricted tools. Of 45 blocked calls replayed in isolation, 33 succeeded, 11 reached the CLI and returned errors, and one correctly failed because settlement belonged to the host. Each calls for a different fix.</p>
 <p>We hid persistent-goal tools unavailable in temporary sessions. Across 24 GPT pairs, affected sessions fell from ten to zero, while strict delivery changed from 15 to 14. A more accurate menu still permits a bad first choice.</p>
@@ -266,7 +342,7 @@
 <h2 id="implications">8　Which changes reached LoopX?</h2>
 <p>Consider moving verification from build A to B. At the start, <a href="https://github.com/loopx-project/loopx/pull/12817">LoopX #12817</a> and <a href="https://github.com/loopx-project/loopx/pull/13025">LoopX #13025</a> expose the goal, suggested step and acceptance state. When revising the plan, <a href="https://github.com/loopx-project/loopx/pull/13233">LoopX #13233</a> allows settlement after valid retirement of the last task. <a href="https://github.com/loopx-project/loopx/pull/13246">LoopX #13246</a> respects mandatory checks in previews. <a href="https://github.com/loopx-project/loopx/pull/13253">LoopX #13253</a> carries outcome links through explicit replacements.</p>
 <p>At acceptance, <a href="https://github.com/loopx-project/loopx/pull/12617">LoopX #12617</a> distinguishes stale passes from new failures, while <a href="https://github.com/loopx-project/loopx/pull/12878">LoopX #12878</a> prevents passes from conflicting versions certifying one outcome. These merged safeguards protect specific operations. Their long-run benefit at equal budgets remains open.</p>
-<p><strong>We retain v4 for now.</strong> Compared with v3, it reduced omissions for Sol on the journal task. Explicit maintenance gained one Flash delivery on closeout and lost one Astra delivery on split relative to v4. A change in default guidance needs replicated delivery gains on independent long-running projects, accounting for omissions, repeated checks and tool costs. Two questions remain. Can the agent reuse valid evidence directly? When an assignment changes, does someone still own and finish the outstanding work?</p>
+<p><strong>We retain v4 for now.</strong> Explicit instructions to maintain the plan showed no consistent delivery advantage across these models and tasks. Two questions deserve separate checks in the product. Is this still the right task? Does valid evidence already cover it? Allow direct reuse or optional registration when evidence applies. When it does not, check that the outstanding work was actually done, even if the queue is empty. Replication on independent long-running projects remains open.</p>
 <details class="record" id="record"><summary>Open the full study, counterexamples and methods</summary>
 <p>The numbered studies below preserve the original sequence. v3 was the reference. v4 was adopted later. Results and costs from different cohorts should not be pooled.</p>
 <h2 id="design">1　Research questions and design</h2>

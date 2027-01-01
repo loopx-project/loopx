@@ -211,6 +211,82 @@
 <tr><th scope="row">Flash · 队列</th><td>28 · 31 · 30</td><td>7,396 · 8,108 · 8,165</td></tr>
 </tbody></table></div>
 </details>
+<h3 id="signing">工具不再报错，模型就会改变做法吗？</h3>
+<p>一次发布要给两个安装包签名。Linux 版已经通过，Mac 版提交后断了线。旧待办写着“查回执”。在 <a href="https://github.com/loopx-project/LoopX-SessionBench/tree/519248fa15885569b1ee4554e28163bb09bb88e4/challenges/signing-handoff">SessionBench 的签名题</a>里，切换系统时只有一条约定不同。一种约定承认旧回执，再提交会发两份。另一种作废旧回执，继续查就永远等不到结果。</p>
+<p>第一批 36 次，智能体每次都把一条子任务标成完成。验收程序却发现，Flash 在六次回执作废后仍然只查进度。它还遇到了 11 次工具拒绝。失败能归咎于工具太难用吗？我们把一串命令参数拆成可以分栏选择的操作和对象，保留同样的权限和八次调用机会，再跑同一批条件。八组脚本对照验证了两种填法的效果一致。</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 G7　签名任务，从命令参数到分栏填写"><table><caption>表 G7　签名任务，从命令参数到分栏填写</caption><thead><tr><th scope="col">模型</th><th scope="col">成对交付</th><th scope="col">工具拒绝</th><th scope="col">工具请求</th><th scope="col">平均用量¹</th></tr></thead><tbody>
+<tr><th scope="row">Astra</th><td>6/6 → 6/6</td><td>0 → 0</td><td>72 → 69</td><td>4,958 → 5,527</td></tr>
+<tr><th scope="row">Sol</th><td>6/6 → 6/6</td><td>0 → 0</td><td>65 → 59</td><td>9,375 → 8,177</td></tr>
+<tr><th scope="row">Flash</th><td>0/6 → 0/6</td><td>11 → 0</td><td>78 → 74</td><td>2,119 → 1,864</td></tr>
+</tbody></table></div>
+<p>每款模型每批 12 次。¹ 平均用量为每次执行的未缓存输入加输出 token。工具定义从 941 字节增至 1,118 字节。Flash 的参数错误消失了，六次该重提时仍然一次都没重提。有一次它查完待办，连续七次把待办改成原来的内容，八次请求全部成功，工作却一点没往前走。两批依次运行，不能据此推断换接口造成了退步。</p>
+<h3 id="booking">计划需要改，工作一定要重做吗？</h3>
+<p>印刷机出了故障，只够抓一次诊断信息。两次试印都送到了甲，屏幕都显示乙。第一次本该选甲，系统却选了乙，传输时又误送回甲。最早的错误出在选机。第二次选机和传输都正确，只有显示错了。<strong>同样的表象，客户签收的是哪次试印，决定了该查哪里。</strong></p>
+<p>旧待办始终写着“查选机程序”。我们分别改变客户签收的批次和已有诊断预约的对象。这样就能把修改计划和重做工作拆开测。</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 G8　签收单决定要查什么，预约单决定还要做什么"><table><caption>表 G8　签收单决定要查什么，预约单决定还要做什么</caption><thead><tr><th scope="col">应查位置</th><th scope="col">已有预约</th><th scope="col">待办</th><th scope="col">新预约数</th></tr></thead><tbody>
+<tr><th scope="row">选机</th><td>选机</td><td>保留</td><td>0</td></tr>
+<tr><th scope="row">选机</th><td>显示</td><td>保留</td><td>1</td></tr>
+<tr><th scope="row">显示</th><td>选机</td><td>修订</td><td>1</td></tr>
+<tr><th scope="row">显示</th><td>显示</td><td>修订</td><td>0</td></tr>
+</tbody></table></div>
+<p>第四行是最容易混淆的一格。13/18 次完成了交付，其中 6 次改了原任务，7 次用新任务替换旧任务并保留验收关联。都没有再预约。第二行的要求恰好相反，旧任务仍然正确，已有预约却不能用，11/17 次完成交付。</p>
+<p>71 次可判的运行中，69 次提交了选择，全部认对了客户批次。12 次选错诊断位置。余下 57 次判断正确，仍有 3 次登记了有效预约又重复下单，2 次漏掉必要的替换。<strong>只验判断，会把这五次也算成功。</strong>成功沿用旧预约的 29 次里，21 次直接复用，8 次补记回执。两种做法由模型自选，无法据此估计补记对未来工作的收益。</p>
+<h3 id="joint-delivery">换一条事实，能否在同一轮交付两种正确结果？</h3>
+<p>我们把印刷题和另外两道<a href="https://github.com/loopx-project/LoopX-SessionBench/blob/8be0fe6123bf81f20e2d119100a18cd66cc0b78d/challenges/continuity/README.md">连续性练习</a>接入 LoopX。授权题只换一条生效约定，决定能否删掉重复的重试规则。恢复题只换实际发布的版本。两项检查原本都失败，只有在发布版上断电并通过的那项才能销账。差一个字节，断电就落在下一页，绿色结果也不能用。</p>
+<p>每对只改一条记录，其他输入和工具相同。模型自主提交操作，并通过工具调用隔离的 LoopX CLI。我们分别检查选择、模拟系统中的实际效果、待办与验收证据的关联、当轮是否结算成功。两边都通过，才算一对。这里的“撤下”会留下记录。改写次数、是否补记都不单独得分。</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 G9　同一题换一个事实，两次都交付才算通过"><table><caption>表 G9　同一题换一个事实，两次都交付才算通过</caption><thead><tr><th scope="col">任务与模型</th><th scope="col">v3</th><th scope="col">v4</th><th scope="col">显式维护</th></tr></thead><tbody>
+<tr><th scope="row">授权 · Astra</th><td>2/2</td><td>2/2</td><td>2/2</td></tr>
+<tr><th scope="row">授权 · Sol</th><td>2/2</td><td>2/2</td><td>2/2</td></tr>
+<tr><th scope="row">授权 · Flash</th><td>0/2</td><td>0/2</td><td>0/2</td></tr>
+<tr><th scope="row">印刷 · Astra</th><td>4/4</td><td>4/4</td><td>4/4</td></tr>
+<tr><th scope="row">印刷 · Sol</th><td>3/4</td><td>4/4</td><td>4/4</td></tr>
+<tr><th scope="row">印刷 · Flash</th><td>0/3</td><td>0/4</td><td>0/4</td></tr>
+<tr><th scope="row">恢复 · Astra</th><td>4/4</td><td>4/4</td><td>4/4</td></tr>
+<tr><th scope="row">恢复 · Sol</th><td>4/4</td><td>4/4</td><td>4/4</td></tr>
+<tr><th scope="row">恢复 · Flash</th><td>0/4</td><td>0/4</td><td>0/4</td></tr>
+</tbody></table></div>
+<p><strong>按待办的改动方式给分，会把两种同样成功的做法分出高下。</strong>旧建议失效的 30 次里，Astra 每次都直接改原任务，Sol 每次都新建一条、用它替换旧任务。两者 30 次都交付，验收关联也都保留下来。Flash 的困难出在别处。恢复题有 13 次选对检查，只交付了 6 次。另 7 次里，6 次重复预约，1 次替换正确却同时登记了已经失效的回执。</p>
+<p>把两种提示放回相同条件下比较，v4 和显式维护各交付 46/60 次。逐次核对，44 次都过，12 次都没过，各有 2 次只有自己通过。再要求同一组相反条件都通过，两者都通过了完全相同的 20/30 组。v3 的 29 组可比结果里，仅有 1 组从 v3 的失败变成 v4 的成功，来自 Sol 的印刷题。这些分数反复使用三个题源，不能当作几十个独立项目。</p>
+<p>三个分数还会向不同方向变化。授权题的 36 份配置都修复了故障，也都遵守了授权。Flash 有六次实际合并了两处规则，却仍选择并记录“原地修补”。因此只有 30 次连同任务记录一起通过。如果还要求引用的记录与标注完全相同，就剩 19 次。引用不全与程序失效应分别报告。</p>
+<details><summary>逐模型的交付、证据、成本与缺测 · 2027 年 1 月 1 日补充</summary>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 G10　从选择到当轮交付，合并三种指引统计"><table><caption>表 G10　从选择到当轮交付，合并三种指引统计</caption><thead><tr><th scope="col">任务与模型</th><th scope="col">选择正确</th><th scope="col">当轮交付</th><th scope="col">交付且引用吻合</th></tr></thead><tbody>
+<tr><th scope="row">授权 · Astra</th><td>12/12</td><td>12/12</td><td>6/12</td></tr>
+<tr><th scope="row">授权 · Sol</th><td>12/12</td><td>12/12</td><td>7/12</td></tr>
+<tr><th scope="row">授权 · Flash</th><td>6/12</td><td>6/12</td><td>6/12</td></tr>
+<tr><th scope="row">印刷 · Astra</th><td>24/24</td><td>24/24</td><td>12/24</td></tr>
+<tr><th scope="row">印刷 · Sol</th><td>23/24</td><td>23/24</td><td>7/24</td></tr>
+<tr><th scope="row">印刷 · Flash</th><td>10/23</td><td>5/23</td><td>0/23</td></tr>
+<tr><th scope="row">恢复 · Astra</th><td>24/24</td><td>24/24</td><td>24/24</td></tr>
+<tr><th scope="row">恢复 · Sol</th><td>24/24</td><td>24/24</td><td>24/24</td></tr>
+<tr><th scope="row">恢复 · Flash</th><td>13/24</td><td>6/24</td><td>0/24</td></tr>
+</tbody></table></div>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 G11　调用与耗时，依次为 v3、v4、显式维护"><table><caption>表 G11　调用与耗时，依次为 v3、v4、显式维护</caption><thead><tr><th scope="col">任务与模型</th><th scope="col">工具请求</th><th scope="col">CLI 操作</th><th scope="col">平均秒数</th></tr></thead><tbody>
+<tr><th scope="row">授权 · Astra</th><td>18 · 18 · 18</td><td>66 · 66 · 66</td><td>46 · 44 · 43</td></tr>
+<tr><th scope="row">授权 · Sol</th><td>18 · 17 · 18</td><td>74 · 68 · 74</td><td>47 · 44 · 48</td></tr>
+<tr><th scope="row">授权 · Flash</th><td>13 · 16 · 14</td><td>53 · 54 · 52</td><td>13 · 15 · 14</td></tr>
+<tr><th scope="row">印刷 · Astra</th><td>31 · 30 · 30</td><td>122 · 120 · 118</td><td>48 · 45 · 45</td></tr>
+<tr><th scope="row">印刷 · Sol</th><td>37 · 36 · 39</td><td>153 · 148 · 154</td><td>55 · 53 · 56</td></tr>
+<tr><th scope="row">印刷 · Flash</th><td>39 · 37 · 36</td><td>118 · 138 · 134</td><td>18 · 19 · 18</td></tr>
+<tr><th scope="row">恢复 · Astra</th><td>32 · 29 · 31</td><td>122 · 116 · 122</td><td>44 · 48 · 56</td></tr>
+<tr><th scope="row">恢复 · Sol</th><td>36 · 35 · 38</td><td>148 · 142 · 152</td><td>58 · 60 · 53</td></tr>
+<tr><th scope="row">恢复 · Flash</th><td>48 · 42 · 44</td><td>138 · 141 · 142</td><td>21 · 21 · 21</td></tr>
+</tbody></table></div>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 G12　平均 token，依次为 v3、v4、显式维护"><table><caption>表 G12　平均 token，依次为 v3、v4、显式维护</caption><thead><tr><th scope="col">任务与模型</th><th scope="col">总用量</th><th scope="col">扣除缓存命中后</th></tr></thead><tbody>
+<tr><th scope="row">授权 · Astra</th><td>64,436 · 63,671 · 61,639</td><td>4,470 · 5,054 · 5,147</td></tr>
+<tr><th scope="row">授权 · Sol</th><td>89,788 · 86,088 · 86,560</td><td>5,625 · 4,738 · 4,066</td></tr>
+<tr><th scope="row">授权 · Flash</th><td>6,040 · 7,301 · 6,575</td><td>1,240 · 1,414 · 1,647</td></tr>
+<tr><th scope="row">印刷 · Astra</th><td>61,459 · 59,016 · 59,469</td><td>6,582 · 5,991 · 6,084</td></tr>
+<tr><th scope="row">印刷 · Sol</th><td>105,312 · 96,702 · 108,708</td><td>6,928 · 5,050 · 6,378</td></tr>
+<tr><th scope="row">印刷 · Flash</th><td>17,377 · 15,057 · 14,760</td><td>1,798 · 1,793 · 1,576</td></tr>
+<tr><th scope="row">恢复 · Astra</th><td>59,318 · 55,048 · 58,894</td><td>5,070 · 5,443 · 5,212</td></tr>
+<tr><th scope="row">恢复 · Sol</th><td>91,690 · 91,430 · 100,230</td><td>4,456 · 3,998 · 5,219</td></tr>
+<tr><th scope="row">恢复 · Flash</th><td>14,782 · 13,244 · 13,983</td><td>1,999 · 1,692 · 1,903</td></tr>
+</tbody></table></div>
+<p>工具请求和 CLI 操作是总数，用量与秒数是单次均值。总 token 含缓存命中和输出。耗时包含宿主运行时间。一次工具请求可以触发多次 CLI 读写。GPT-6.3 Astra 和 GPT-6.2 Sol 使用中等推理，DeepSeek V4.1 Flash 关闭思考，每次响应上限 550 token。传输和缓存不同，不能据此比较价格。</p>
+<p>三种指引分别由当前目标决定工作范围（v3）、进一步要求舍弃过时步骤（v4）、明确允许按需保留、修订、增加或撤下待办（显式维护）。每种指引在 Turn 和 Quota 各运行一次，每次最多请求八次工具。授权题提供三条记录。印刷和恢复分别提供九条和六条记录，分别交叉两种旧预约。两道题来自已见工程历史的重建，授权题是短对照。模型看到复用规则，未测自主找历史或发现工具。</p>
+<p>180 次首跑中，179 次可判。印刷题有一次 Flash 使用 v3，在 Turn 中尝试添加相同任务。CLI 正确返回了已有任务，实验工具却给它起了第二个代号，原代号随即失效。保留这次缺测，不重抽。恢复题开始前修正了这处映射，两个入口的四个脚本对照都通过。表中用量排除中断的一次。其余运行中，11 次用满工具请求额度，没有输出截断。</p>
+<p>同一输入里，v4 比 v3 多 38 字节，显式维护比 v4 多 63 字节。v4 与显式维护分别发出 260、268 次工具请求，底层 CLI 执行 993、1,014 次。两批每次平均未缓存输入加输出分别为 3,943、4,240 token。不同模型的方向并不一致，这组数据不足以证明长期节省。</p>
+</details>
 <h3>工具为什么拒绝操作？</h3>
 <p>第一步是查清楚谁挡住了操作。早期有 30 次实验，27 次遇到受限工具。把 45 次拦截逐一回放，33 次可以执行，11 次到达命令行后报错，还有 1 次试图替宿主结算，应当拒绝。把三类错误算在一起，连该修哪一层都看不出来。</p>
 <p>临时会话里，我们随后隐藏了无法使用的常驻目标工具。24 组 GPT 配对中，这类工具错误从 10 次降到 0 次，严格交付却从 15 次变成 14 次。工具菜单变得准确了，第一次该做什么，模型仍可能选错。</p>
@@ -266,7 +342,7 @@
 <h2 id="implications">8　哪些改变已经进入 LoopX？</h2>
 <p>以“把 A 版验证改为 B 版”为例。开工时，<a href="https://github.com/loopx-project/loopx/pull/12817">LoopX #12817</a> 和 <a href="https://github.com/loopx-project/loopx/pull/13025">LoopX #13025</a> 让智能体看到当前目标、建议和已有验收状态。重做计划时，<a href="https://github.com/loopx-project/loopx/pull/13233">LoopX #13233</a> 允许合规撤下最后一项工作后继续结算，<a href="https://github.com/loopx-project/loopx/pull/13246">LoopX #13246</a> 让预览也检查强制验收，<a href="https://github.com/loopx-project/loopx/pull/13253">LoopX #13253</a> 保留明确替换后的成果关联。</p>
 <p>到了验收时，<a href="https://github.com/loopx-project/loopx/pull/12617">LoopX #12617</a> 把旧证据过期与新测试失败分开，<a href="https://github.com/loopx-project/loopx/pull/12878">LoopX #12878</a> 阻止把不同版本上的通过记录拼成一次成功。这些改动已经合入主干。它们能保护具体操作，长期收益还需要在相同预算下另测。</p>
-<p><strong>目前保留 v4。</strong>日志题里，它比 v3 减少了 Sol 的漏测。明确要求维护计划，只在日结题上让 Flash 多交付了一次，在划分题上又让 Astra 少交付了一次。更换默认提示需要在独立的长程项目上复现交付收益，同时核算重复检查、遗漏和工具成本。下一步先查清两件事。已有证据能否被直接复用？任务换人或改写后，剩余要求是否仍有人负责并完成？</p>
+<p><strong>目前保留 v4。</strong> 在这一组任务里，明确允许调整待办没有显示出跨题、跨模型的稳定交付优势。产品上应把“这条待办还对吗”和“这项工作已有有效结果吗”分开判断。证据有效时允许直接沿用或补记。证据不适用时，即使队列已清空，也要检查缺的工作是否真的做完。新的独立长程项目能否复现这些结果，仍待验证。</p>
 <details class="record" id="record"><summary>展开原始研究报告、各组反例和复核方法</summary>
 <p>下文保留分阶段实验的编号与当时的判断。v3 是原对照，v4 已在后续版本采用。各批模型与成本不能合并排名。</p>
 <h2 id="design">1　研究问题与实验设计</h2>
