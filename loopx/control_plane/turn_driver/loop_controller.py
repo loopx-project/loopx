@@ -261,7 +261,7 @@ def turn_start_hook_facts(execution: Mapping[str, Any], *, retry: bool = False) 
             return {}
         facts = {k: row.get(k) for k in ("local_private_state_mutated", "external_writes_performed")}
         if retry:
-            facts.update({k: row.get(k) for k in ("schema_version", "phase", "status")})
+            facts.update({k: row.get(k) for k in ("schema_version", "phase", "status", "observation_count")})
             facts["has_error"] = row.get("error_code") is not None
             if isinstance(row.get("agent_read_required"), bool):
                 facts["agent_read_required"] = row["agent_read_required"]

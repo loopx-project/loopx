@@ -82,6 +82,28 @@ def test_quota_cooldown_respects_reset_window_and_blocks_early_precommit_retry()
     assert _is_precommit_retryable_advancement_turn(turn, now=now.timestamp()) is False
     # Once the 2h30m reset window has elapsed, retry becomes eligible.
     assert _is_precommit_retryable_advancement_turn(turn, now=now.timestamp() + 9000) is True
+    turn.update(_automatic_continuation=True, loopx_request={"todo_id": "todo_one"})
+    assert not _is_precommit_retryable_advancement_turn(turn, now=now.timestamp() + 9000)
+
+
+def test_quota_failure_after_worker_activity_is_not_an_initial_refusal():
+    result = {"error_code": "quota_exhausted"}
+    response = {"native_loopx": result}
+    prior = {"upstream_turn_id": "one", "response": response, "status": "completed", "delta_count": 0}
+    for host, phases in (
+        ("oar", [{"label": "connecting"}]),
+        ("codex-app-server", [{"method": m} for m in ("turn/started", "item/started", "item/completed", "error")]),
+    ):
+        prior["loopx_request"] = {"host": host}
+        rows = [("turn.queued", {}), ("agent.phase", {"phase": "native_loopx_preparation"}),
+                ("turn.started", {"upstream_turn_id": "one"}), *(("agent.phase", p) for p in phases),
+                ("native_loopx.result", result), ("turn.completed", {"response": response})]
+        events = [dict(sequence=i, event_id=str(i), kind=k, payload=p) for i, (k, p) in enumerate(rows, 1)]
+        assert mr._quota_worker_trace(prior, events, result)
+        assert not mr._quota_worker_trace({**prior, "upstream_turn_id": "two"}, events, result)
+        assert not mr._quota_worker_trace(prior, events[1:], result)
+        events[3]["payload"]["step"] = {"type": "command"}
+        assert not mr._quota_worker_trace(prior, events, result)
 
 
 def _selection_admission() -> dict[str, Any]:
@@ -582,6 +604,7 @@ def test_ts_admits_multi_wave_bound_quota_recovery_and_fails_closed_on_non_quota
             "continuation_retry": {
                 "quota_recovery": True,
                 "quota_attempt": quota_attempt,
+                "worker_trace_clear": True,
                 "now_ms": now_ms,
                 "prior": {
                     "session_id": session_id,
@@ -709,7 +732,15 @@ def test_ts_admits_multi_wave_bound_quota_recovery_and_fails_closed_on_non_quota
         prior["loopx_request"] = params["request"] = {**req, "turn_instance_id": "managed-session." + base_op + suffix}
         prior["client_turn_id"] = "managed." + base_op + suffix
         native = prior["response"]["native_loopx"]
+        assert effect_runtime_result(admit, params) == {"retry_allowed": False, "reason": "quota_exhausted", "next_eligible_at_ms": due}
+        retry["now_ms"] = due
+        assert effect_runtime_result(admit, params) == {"retry_allowed": True, "retry_operation": base_op + successor}
+        del retry["worker_trace_clear"]
+        assert effect_runtime_result(admit, params) == {"retry_allowed": False}
         row = _local_observation(native)
+        retry["worker_trace_clear"] = False
+        assert effect_runtime_result(admit, params) == {"retry_allowed": False}
+        retry.update(worker_trace_clear=True, now_ms=due - 1)
         assert effect_runtime_result(admit, params) == {"retry_allowed": False, "reason": "quota_exhausted", "next_eligible_at_ms": due}
         retry["now_ms"] = due
         assert effect_runtime_result(admit, params) == {"retry_allowed": True, "retry_operation": base_op + successor}
@@ -1124,12 +1155,13 @@ def test_phase5c_live_recovery_invariants(tmp_path: Path, monkeypatch: pytest.Mo
     assert admit_retry(slot + ".precommit-retry", {}, {"pre_dispatch_recovery": True, "journal": "zero_write"})["retry_allowed"] is False
 
     # 2b. Missing evidence or an explicit Stop cannot become restart authority.
-    silent = {"status": "interrupted", "error_code": None, "upstream_turn_id": "u-1"}
+    silent = {"status": "interrupted", "error_code": None, "upstream_turn_id": None}
     assert admit_retry(slot, silent, {})["retry_allowed"] is False
     for intent in (True, None, 0, "false"):
         assert admit_retry(slot, {**silent, "interrupt_requested": intent}, {})["retry_allowed"] is False
     silent["interrupt_requested"] = False
     assert admit_retry(slot, silent, {})["retry_operation"] == slot + ".precommit-retry"
+    assert admit_retry(slot, {**silent, "upstream_turn_id": "u-1"}, {})["retry_allowed"] is False
     assert admit_retry(slot, {**silent, "delta_count": 1}, {})["retry_allowed"] is False
 
     # 2c. lock_acquire_timeout with null effects and absent journal recovers; state_written=True fails closed.
@@ -1202,3 +1234,49 @@ def test_phase5c_live_recovery_invariants(tmp_path: Path, monkeypatch: pytest.Mo
     assert seen_allows and seen_allows[0]["automation_cadence_readback"] == pre_cad
     assert returned["automation_cadence_readback"] == wait_cad
     assert _interrupted_facts(lock_nl)["interrupted"]["error_code"] == "lock_acquire_timeout"
+
+
+def test_only_a_known_journal_can_rule_out_absence_without_discovery(tmp_path: Path) -> None:
+    from loopx.control_plane.turn_driver import journal_store
+
+    actor = {"session_id": "session", "goal_id": "goal", "agent_id": "worker"}
+    service = Mock()
+    service._request.return_value = {"actor": actor, "turn_instance_id": "slot"}
+    probe = mr.quota_recovery_probe(service, actor, todo_id="task")
+    key = "sha256:" + "a" * 64
+    native = {"ok": False, "error_code": "lock_acquire_timeout", "resume_turn_key": key}
+    prior = {"turn_id": "prior", "status": "completed", "completed_at": "2026-01-01T00:00:00Z",
+             "response": {"native_loopx": native}}
+    path = journal_store.turn_journal_path(tmp_path, goal_id="goal", turn_key=key)
+    path.parent.mkdir(parents=True)
+    path.write_text("{}", encoding="utf-8")  # Even an unreadable result cannot establish absence.
+    with patch.object(mr, "native_goal_source", return_value=(None, tmp_path)), patch.object(
+        journal_store, "find_loopx_turn_keys_by_instance", return_value={"slot": None, "slot.replan": key},
+    ) as discover:
+        assert probe("slot", "slot", prior) is None
+        discover.assert_not_called()
+        # A missing terminal event cannot prove an initial refusal.
+        # A clean opening still requires discovery of competing replans.
+        native["error_code"] = "quota_exhausted"
+        prior["upstream_turn_id"] = None
+        rows = [("turn.queued", {}), ("agent.phase", {"phase": "native_loopx_preparation"}),
+                ("native_loopx.result", native), ("turn.completed", {"response": prior["response"]})]
+        events = [dict(sequence=i, event_id=str(i), kind=k, payload=p) for i, (k, p) in enumerate(rows, 1)]
+        service.store.recovery_events.return_value = events[:-1]
+        assert probe("slot", "slot", prior) is None
+        discover.assert_not_called()
+        service.store.recovery_events.return_value = events
+        assert probe("slot", "slot", prior) is None
+        discover.assert_called_once()
+        discover.reset_mock()
+        native["error_code"] = "lock_acquire_timeout"
+        path.unlink()
+        assert probe("slot", "slot", prior) is None
+        discover.assert_called_once_with(tmp_path, goal_id="goal", agent_id="worker",
+                                         turn_instance_ids=["slot", "slot.replan"])
+        service.admit.assert_not_called()
+        discover.return_value = {"slot": None, "slot.replan": None}
+        service.admit.return_value = {"retry_allowed": False}
+        assert probe("slot", "slot", prior) is None
+        service.admit.assert_called_once()
+        assert service.admit.call_args.kwargs["continuation_retry"]["journal"] == "absent"

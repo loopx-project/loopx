@@ -5,7 +5,7 @@ import {acceptanceWorkGuard} from "../goals/acceptance_contract.ts";
 import type {AuthorityStore} from "./authority_store.ts";
 import {AuthorityStoreProtocolError, canonicalAuthoritySha256} from "./authority_store_codec.ts";
 import {CoordinationCommandReceipt, commandReceiptResult} from "./command_receipt.ts";
-import {indexCoordinationProjection, validateCoordinationTodoReadModel} from "./coordination_projection.ts";
+import {CoordinationProjectionRead, type CoordinationProjectionIndex} from "./coordination_projection.ts";
 import {computeContinuationTodoFacts, validateContinuationNote} from "./continuation_note.ts";
 import {evaluateCanonicalTaskLeaseProof, type TaskLeaseProof} from "./task_lease_proof.ts";
 import {todoExecutionDependencyRejection} from "./todo_execution_dependency.ts";
@@ -15,9 +15,16 @@ interface ExecutionInput {
   registered_agents: readonly string[]; proof: TaskLeaseProof | null;
 }
 
-export function continuationExecutionAuthority(head: JsonObject, input: ExecutionInput) {
-  validateCoordinationTodoReadModel(head, input.goal_id);
-  const index = indexCoordinationProjection(head, input.goal_id);
+/** Bind task selection and execution checks to one validated head. Construct
+ * a fresh read for every write fence and receipt readback, including replay. */
+export function continuationRead(head: JsonObject, input: Omit<ExecutionInput, "todo_id">) {
+  const read = new CoordinationProjectionRead(head, input.goal_id);
+  read.validateTodoReadModel();
+  const projection = read.coordinationIndex;
+  return {projection, execution: (todo_id: string) => executionAt(head, projection, {...input, todo_id})};
+}
+
+function executionAt(head: JsonObject, index: CoordinationProjectionIndex, input: ExecutionInput) {
   const todo = index.todos.get(input.todo_id);
   if (!todo) return {allowed: false, reason_code: "todo_not_found"};
   const guard = acceptanceWorkGuard(head, input.goal_id, input.todo_id);
@@ -60,9 +67,10 @@ export async function sealLeasedContinuationAdoption(store: AuthorityStore, inpu
   if (head.provider_revision !== input.expected_provider_revision) {
     return failure("provider_revision_mismatch", "Inspect the current context and lease before adopting");
   }
-  const execution = continuationExecutionAuthority(head.head, input);
+  const current = continuationRead(head.head, input);
+  const execution = current.execution(input.todo_id);
   if (!execution.allowed) return failure(execution.reason_code, "Current execution authority does not admit adoption");
-  const todo = indexCoordinationProjection(head.head, input.goal_id).todos.get(input.todo_id)!;
+  const todo = current.projection.todos.get(input.todo_id)!;
   const note = validateContinuationNote(todo.note, computeContinuationTodoFacts(todo));
   if (todo.claimed_by !== input.agent_id || !note.valid || note.noteFacts !== input.note_facts ||
       note.note?.source_session === input.session_id) {

@@ -301,3 +301,39 @@ def test_dependency_observation_reuses_effect_runtime_request_scope(tmp_path, mo
     assert aggregate["state"] == "current"
     assert len(links) == 3 and all(link["state"] == "current" for link in links)
     assert len(fingerprints) == 1
+
+
+def test_status_read_does_not_block_legacy_debit_and_discards_goal_changes(service, monkeypatch):
+    from loopx.control_plane.collaboration import delegation_results
+    from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
+    from loopx.control_plane.goals.turn_publication import legacy_spend_guard, turn_publication_scope
+
+    _, runner = service
+    monkeypatch.setattr(runner, "_spawn", lambda _: None)
+    runner.start("analysis", "analysis-1", brief())
+    admission = FirstPartyHostGoalAdmission.for_plan(
+        registry_path=runner.registry, goal_id=runner.goal_id, planned_goal_ref=None,
+    )
+    read = delegation_results._entry
+    published = []
+
+    def overlapping_read(*args, **kwargs):
+        with turn_publication_scope(admission, recovering=True), legacy_spend_guard(runner.goal_id) as guard:
+            assert guard is not None
+            published.append(runner.goal_id)
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(delegation_results, "_entry", overlapping_read)
+    assert runner.read("analysis-1")["status"] == "prepared"
+    assert published == [runner.goal_id]
+
+    def racing_read(*args, **kwargs):
+        entry = read(*args, **kwargs)
+        registry = json.loads(runner.registry.read_bytes())
+        registry["goals"][0]["title"] = "Changed during observation"
+        runner.registry.write_text(json.dumps(registry), encoding="utf-8")
+        return entry
+
+    monkeypatch.setattr(delegation_results, "_entry", racing_read)
+    with pytest.raises(ValueError, match="Goal changed during observation"):
+        runner.read("analysis-1")

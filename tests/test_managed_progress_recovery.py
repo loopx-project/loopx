@@ -55,6 +55,44 @@ def _managed_progress(steward, tmp_path, monkeypatch, provider, *, checkpoint=Fa
     return service, sid, actor, tid, capture
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_managed_poll_recovers_only_the_accepted_unstarted_turn(steward, tmp_path, monkeypatch, provider, interrupted):
+    from loopx.capabilities.native_chat.managed_goal_continuation import advancement_turn_id
+
+    service, sid, actor, tid, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
+    store, runtime, *_ = steward
+    row = next(r for r in commands.native_agent_todos(runtime, actor) if r["todo_id"] == tid)
+    with monkeypatch.context() as lost:
+        lost.setattr(runtime, "_start_accepted_turn_worker", lambda **kwargs: True)
+        turn, created = service.submit(sid, agent_id=actor["agent_id"], operation_id=advancement_turn_id(row),
+                                       todo_id=tid, _automatic=True)
+    assert created and turn["status"] == "queued"
+    original = capture.read_bytes(), store.messages(sid)
+    turn_id = turn["turn_id"]
+
+    def poll():
+        getattr(runtime, "_steward_monitor_next_check", {}).clear()
+        pump_managed_session_monitors(runtime)
+
+    store.update_session(sid, continue_goal=False)
+    poll()
+    assert store.load_turn(sid, turn_id)["status"] == "queued"
+    store.update_session(sid, continue_goal=True)
+    if interrupted:
+        store.append_event(sid, turn_id, kind="agent.phase", payload={"phase": "manager_context"})
+        poll()
+        assert store.load_turn(sid, turn_id)["status"] == "queued"
+        assert (capture.read_bytes(), store.messages(sid)) == original
+        return
+    poll()
+    done = runtime.wait_for_turn(session_id=sid, turn_id=turn_id, timeout_sec=30)
+    assert done["response"]["native_loopx"]["result_kind"] == "validated_progress"
+    assert done["loopx_request"] == turn["loopx_request"]
+    assert store.messages(sid)[:len(original[1])] == original[1]
+    assert sum(e["kind"] == "turn.started" for e in store.events_after(sid, turn_id, None)) == 1
+
+
 def _expired_turn(steward, tmp_path, monkeypatch, provider, *, automatic=False):
     service, sid, actor, tid, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
     _, runtime, *_ = steward
@@ -711,13 +749,26 @@ def test_prepared_spend_lock_timeout_resumes_original_effect_once(steward, tmp_p
             raise LockAcquireTimeoutError(incident={}, incident_recorded=False, incident_channel="test")
         return commit(method, request, **kwargs)
 
+    # Losing the event acknowledgement must not hide the original debit failure.
+    append = store.append_event
+    published = []
+
+    def lose_ack(*args, **kwargs):
+        if kwargs.get("kind") != "native_loopx.result":
+            return append(*args, **kwargs)
+        published.append(kwargs["payload"])
+        append(*args, **kwargs)
+        raise EffectRuntimeResponseAmbiguous("chat.store.transact", timeout=10)
+
     with monkeypatch.context() as patch:
+        patch.setattr(store, "append_event", lose_ack)
         patch.setattr(spend_commit, "effect_runtime_result", locked)
         submitted, created = service.submit(sid, agent_id=actor["agent_id"], operation_id="spend-lock", todo_id=tid)
         assert created
         turn = runtime.wait_for_turn(session_id=sid, turn_id=submitted["turn_id"], timeout_sec=45)
     failed, req = turn["response"]["native_loopx"], turn["loopx_request"]
     assert failed["error_code"] == "lock_acquire_timeout"
+    assert published == [failed]
     saved = capture.read_bytes()
     facts = progress._settlement_facts(service, turn, failed, root)
     assert facts["writeback_confirmed"] and not facts["spend_run"]
@@ -1216,8 +1267,35 @@ def test_finished_work_recovers_only_its_missing_debit(steward, tmp_path, monkey
                      kind="validated_completion", displaced=displaced)
 
 
+def _lose_debit_reply(service, actor, monkeypatch, *, committed):
+    commit = spend_commit.effect_runtime_result
+    attempts = []
+
+    def lose_reply(method, request, **kwargs):
+        if method != "quota.spend.commit" or request.get("execute") is not True:
+            return commit(method, request, **kwargs)
+        if request.get("operation") == "verify_committed":
+            raise OSError("readback temporarily unavailable")
+        attempts.append(method)
+        if committed:
+            commit(method, request, **kwargs)
+        raise EffectRuntimeResponseAmbiguous(method, timeout=10)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(spend_commit, "effect_runtime_result", lose_reply)
+        with pytest.raises(ValueError, match="no confirmed receipt"):
+            progress.settle_idle_progress(service, actor)
+    assert attempts == ["quota.spend.commit"]
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("interruption", ["before", "after", "scheduler", "twice"])
+def test_debit_recovery_can_itself_be_interrupted(steward, tmp_path, monkeypatch, provider, interruption):
+    _competing_index(steward, tmp_path, monkeypatch, provider, 2, True, True, interruption=interruption)
+
+
 def _competing_index(steward, tmp_path, monkeypatch, provider, conflicts, checkpoint, automatic,
-                     *, kind="validated_progress", displaced=False):
+                     *, kind="validated_progress", displaced=False, interruption=None):
     from loopx.control_plane.quota import slot_accounting
 
     service, sid, actor, tid, capture = _managed_progress(steward, tmp_path, monkeypatch, provider, checkpoint=checkpoint, kind=kind)
@@ -1314,6 +1392,25 @@ def _competing_index(steward, tmp_path, monkeypatch, provider, conflicts, checkp
             assert not progress.recovered_progress(store, turn)
             continuation.advance_idle_session(service, req["actor"])
             assert store.messages(sid) == messages and store.previous_reply_turn(sid)["turn_id"] == later["turn_id"]
+        if interruption:
+            if interruption == "scheduler":
+                _interrupt_scheduler(service, req["actor"], monkeypatch)
+                _interrupt_scheduler(service, req["actor"], monkeypatch)
+            else:
+                if interruption == "twice":
+                    _lose_debit_reply(service, req["actor"], monkeypatch, committed=False)
+                _lose_debit_reply(service, req["actor"], monkeypatch, committed=interruption == "after")
+            current = progress._settlement_facts(service, turn, result, root)
+            admission = service.admit(req, progress_settlement=current)
+            assert admission["resume_progress"] and bool(admission.get("retry_spend")) == (interruption in ("before", "twice"))
+            for change in ({"later": []}, {"inspection": {**current["inspection"], "last_recovery": None}},
+                           {"failure": {**current["failure"], "error_code": "quota_exhausted"}},
+                           {"spend_run": {"effect_ref": "other#quota_spend"}}):
+                assert not service.admit(req, progress_settlement={**current, **change})["resume_progress"]
+            if interruption != "scheduler":
+                for field in ("attempt", "spend_refusal"):
+                    wrong = {**current[field], "effect_ref": "other#quota_spend"}
+                    assert not service.admit(req, progress_settlement={**current, field: wrong})["resume_progress"]
         if automatic:
             if conflicts == 4:
                 assert progress.settle_idle_progress(service, req["actor"])
@@ -1323,7 +1420,8 @@ def _competing_index(steward, tmp_path, monkeypatch, provider, conflicts, checkp
             assert not progress.settle_idle_progress(service, req["actor"])
             recovered = progress.recovered_progress(store, turn)
             assert recovered and recovered["receipt"]["settlement_effect_id"] + "#quota_spend" == ref
-            assert [a[0] for a in attempts] == [ref] * (conflicts + 1)
+            uncommitted = {"before": 1, "twice": 2}.get(interruption, 0)
+            assert [a[0] for a in attempts] == [ref] * (conflicts + 1 + uncommitted)
             assert capture.read_bytes() == saved and progress.load_turn_journal(path)["writeback"] == journal["writeback"]
             assert recovered["result_kind"] == kind
             if kind == "validated_completion":

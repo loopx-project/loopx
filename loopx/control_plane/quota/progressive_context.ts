@@ -17,7 +17,7 @@ import {FULL_OUTCOME_READ_GUIDANCE, PROGRESSIVE_OUTCOME_READ_GUIDANCE, hasUnboun
   from "../work_items/interaction_contract.ts";
 import {quotaSummaryReferences, contextSourceIdentity, contextProjectionChanges,
   TODO_CONTEXT_REFERENCE_INSTRUCTION, type ProjectionSourceValues} from "./diagnostic_projection.ts";
-import {encodeContextDelivery, fileNavigationPaths, supportingIndexSource,
+import {acceptanceTreeDecisionPaths, encodeContextDelivery, fileNavigationPaths, supportingIndexSource,
   SUPPORTING_INDEX_HEADER_FIELDS} from "./context_delivery.ts";
 import {capturedContextSelection} from "./context_selection.ts";
 import {quotaTurnContextInputPaths} from "../turn_driver/capability_context.ts";
@@ -1176,7 +1176,7 @@ function managedInboxPlan(context: JsonObject, scope: JsonObject, identity: Retu
     const row = jsonObject(value), brief = jsonObject(row?.brief);
     if (!row || typeof row.request_id !== "string" || !BARE_SHA256_PATTERN.test(row.request_id)
         || brief?.schema_version !== "collaboration_brief_v0"
-        || !known(brief, ["schema_version", "purpose", "context", "constraints", "acceptance", "return_requirement", "inputs"])
+        || !known(brief, ["schema_version", "purpose", "context", "constraints", "acceptance", "return_requirement", "inputs", "repository_delivery"])
         || typeof brief.purpose !== "string" || !brief.purpose.trim() || typeof brief.context !== "string"
         || !Array.isArray(brief.constraints) || !Array.isArray(brief.acceptance)
         || !Array.isArray(brief.inputs) || typeof brief.return_requirement !== "string") return;
@@ -2143,6 +2143,7 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
         if (object(row)?.agent_id === actor) include(...goal, "peer_adoption", index);
       });
       include(...basis, "acceptance_tree", "pending_owner_gate");
+      for (const path of acceptanceTreeDecisionPaths(content)) include(...basis, ...path);
     }
     const requirements = object(contract?.outcome_requirements);
     const outcomes = requirements?.outcomes;

@@ -507,10 +507,18 @@ def test_only_a_later_direct_turn_on_this_waited_todo_can_supply_progress(tmp_pa
     assert located() is None
     following = {"turn_id": "third", "created_at": "2026-01-01T10:03:00Z"}
     assert located(next_turn=following) is None
-    messages.write_bytes(note + after)
+    # Keep a complete reply at the byte boundary, but never parse a partial first row.
+    request_line = b'{"role":"user","turn_id":"second"}\n'
+    tail = note + after
+    padding = 512 * 1024 - len(tail)
+    for extra, expected in ((1, None), (0, progress), (-1, progress)):
+        messages.write_bytes(request_line + b" " * (padding + extra) + tail)
+        assert located(next_turn=following) == expected
+    messages.write_bytes(tail)
     assert located(next_turn=following) == progress
     assert located(next_turn={**following, "created_at": direct["completed_at"]}) is None
-    for data in (note[:-1], after, note + b"{\n", b'{"role":"agent","turn_id":"second","text":"' + b"x" * 600_000 + b'"}\n'):
+    for data in (note[:-1], after, note + b"{\n", note + b'{"role":"agent","turn_id":"bad id"}\n',
+                 b'{"role":"agent","turn_id":"second","text":"' + b"x" * 600_000 + b'"}\n'):
         messages.write_bytes(data)
         assert store.previous_reply_turn("original") is None
 
@@ -783,6 +791,24 @@ def test_unbound_choice_quota_exhausted_with_local_hook_observation_recovers(suf
         assert denied_u["retry_allowed"] is False
 
 
+def test_only_cross_host_selection_needs_absence_evidence(tmp_path, monkeypatch):
+    request = {"actor": {"goal_id": "g"}, "host": "oar", "advancement_choices": {}}
+    prior = {"loopx_request": request, "_automatic_continuation": True, "delta_count": 0}
+    failure = {"resume_turn_key": "key", "journal_observation": {"scope": "original_turn", "status": "unavailable"}}
+    controller = SimpleNamespace(store=object())
+    lookup = Mock(return_value="unknown")
+    monkeypatch.setattr(managed_retry, "native_goal_source", lambda *_: (None, tmp_path))
+    monkeypatch.setattr(managed_retry, "_settled_selection_events", lambda *a, **kw: True)
+    monkeypatch.setattr(managed_retry, "_attempt_journal", lookup)
+    same = {"agent_id": "agy-cli", "executor_endpoint_id": "agy-cli", "adapter_kind": "oar_runtime"}
+    proof = managed_retry._selection_observation(controller, same, prior, failure)
+    lookup.assert_not_called()
+    assert proof["source"] == proof["target"] == "oar" and "journal" not in proof
+    proof = managed_retry._selection_observation(controller, {"agent_id": "codex"}, prior, failure)
+    lookup.assert_called_once_with(tmp_path, request, prior, "key")
+    assert proof["journal"] == "unknown" and proof["target"] == "codex-app-server"
+
+
 def test_stale_selection_requires_unbound_offer_and_exact_trace_for_delayed_retry():
     admit, slot, _, session, goal, request, prior, native = _unbound_choice_fixture(
         suffix=".precommit-retry", error_code="quota_canonical_source_changed", local_hook_write=False,
@@ -957,7 +983,8 @@ def test_consecutive_incomplete_result_waits_recheck_after_bounded_cooldown(monk
 
     reviews = []
 
-    def run(count, elapsed, *, nominated="todo_other", reset=False, steer=False, dependency=False):
+    def run(count, elapsed, *, nominated="todo_other", reset=False, steer=False, dependency=False,
+            failure="no_typed_host_result", stalled=False, target="oar"):
         waits, rechecked, executions, proofs = [], [], [], {}
         lineage = {"todo_id": "todo_a", "agent_id": "review-a", "goal_id": "g1"}
         effects = dict(host_invoked=True, state_written=False, quota_spent=False, scheduler_acknowledged=False)
@@ -980,10 +1007,12 @@ def test_consecutive_incomplete_result_waits_recheck_after_bounded_cooldown(monk
                 inspection=dict(schema_version="loopx_turn_journal_inspection_v1", journal_consistent=True,
                                 replay_legal=True, journal_status="stopped", turn_key_matches=True, goal_matches=True,
                                 owner_matches=True, recorded_effects=effects),
-                incomplete_result=not dependency and (not reset or i == count - 1),
+                incomplete_result=failure if not dependency and (not reset or i == count - 1) else None,
                 delivered_live_steer=steer and i == count - 1,
                 stop=stopped, observed_at_ms=end_ms + elapsed,
             )
+            if stalled:
+                proofs[key].update(stalled_thread=True, source="oar", journal_host="oar", target=target)
         turns = {
             f"managed.advancement.{'a' * 40}" + (f".progress.{i}" if i else ""): {
                 "turn_id": f"t{i}",
@@ -1011,7 +1040,6 @@ def test_consecutive_incomplete_result_waits_recheck_after_bounded_cooldown(monk
         )
         monkeypatch.setattr(continuation, "continuation_decision", lambda dec: dec)
         monkeypatch.setattr(continuation, "_progress_after_wait", lambda *_a, **_kw: None)
-        monkeypatch.setattr("loopx.capabilities.native_chat.managed_route.reviewed_after_wait", lambda *_a, **_kw: False)
 
         def dec_for(tid, _turn_id):
             rechecked.append(tid)
@@ -1032,14 +1060,24 @@ def test_consecutive_incomplete_result_waits_recheck_after_bounded_cooldown(monk
         )
         return op, rechecked, waits
 
-    for count, delay in [(2, 300_000), (3, 600_000), (4, 1_200_000)]:
+    # A proven transport stall can nominate a fresh check, even late in a
+    # streak. A changed executor or a malformed answer keeps its own stop.
+    for n in (2, 7):
+        assert run(n, 0, stalled=True)[1] == ["todo_a"]
+    assert run(2, 0, stalled=True, target="codex")[0] is None
+    assert run(2, 0, stalled=True, failure="unsupported_host_result_kind")[0] is None
+    # Missing answers start at five minutes, but share the one-hour fallback
+    # ceiling with ordinary waits. The deadline only permits a fresh check.
+    for count, minutes in enumerate((5, 10, 20, 40, 60, 60, 60, 60), start=2):
+        delay = minutes * 60_000
         for nomination in ("todo_other", "todo_a"):
             assert run(count, delay - 1, nominated=nomination) == (None, [], [(False, end_ms + delay)])
             op, checks, waits = run(count, delay, nominated=nomination)
             assert op == f"advancement.{'a' * 40}.progress.{count}" and not waits
             assert checks == ([] if nomination == "todo_a" else ["todo_a"])
     for nomination in ("todo_other", "todo_a"):
-        assert run(5, 3_600_000, nominated=nomination) == (None, [], [(False, None)])
+        for reason in (True, "unsupported_host_result_kind", "missing_host_execution_evidence"):
+            assert run(5, 86_400_000, nominated=nomination, failure=reason) == (None, [], [(False, None)])
     assert run(5, 0, reset=True)[1] == ["todo_a"]
     assert run(5, 0, steer=True, nominated="todo_a")[0].endswith(".progress.5")
     assert not reviews
@@ -1047,6 +1085,8 @@ def test_consecutive_incomplete_result_waits_recheck_after_bounded_cooldown(monk
     # Genuine waits yield to other work or a Goal review. Even a very
     # long run of unchanged waits must retain a bounded path back.
     assert run(1, 0, dependency=True, nominated="todo_a")[0].endswith(".progress.1")
+    assert run(1, 0, dependency=True)[1] == ["todo_a"]
+    assert run(3, 0, dependency=True, steer=True)[1] == ["todo_a"]
     for count, delay in [(2, 120_000), (3, 240_000), (8, 3_600_000)]:
         assert run(count, delay - 1, dependency=True, nominated="todo_a") == (None, [], [(False, end_ms + delay)])
         assert run(count, delay, dependency=True, nominated="todo_a")[0].endswith(f".progress.{count}")

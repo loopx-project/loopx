@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from enum import Enum
@@ -209,6 +209,16 @@ def load_project_registry(path: Path) -> dict[str, Any]:
     return payload
 
 
+def observed_agent_generations(registry: Mapping[str, Any], goal: dict[str, Any]) -> dict[str, int]:
+    """Expose only live members with a nonzero epoch, never departed identities."""
+    from ...agent_registry import registered_agent_ids_for_goal
+
+    epochs = registry.get("goal_agent_generations", {}).get(goal["id"], {})
+    if not epochs:
+        return {}
+    return {agent: epochs[agent] for agent in registered_agent_ids_for_goal(goal) if agent in epochs}
+
+
 def decode_project_registry(raw_bytes: bytes) -> dict[str, Any]:
     """Decode one project-registry snapshot without rereading its path."""
 
@@ -364,8 +374,11 @@ def _require_source_session_writer(document: _ProjectRegistryDocument) -> None:
         )
 
 
-def _retain_agent_generations(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
-    """Derive revocations from the locked preimage, including legacy membership aliases."""
+def project_registry_commit_postimage(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    """Derive the committed payload from the locked or backed-up registry preimage."""
+    if before.get("profile_id") == SOURCE_SESSION_PROFILE_ID:
+        return after
+
     from ...agent_registry import registered_agent_ids_for_goal
 
     key = "goal_agent_generations"
@@ -433,8 +446,8 @@ class ProjectRegistryTransaction:
         if not isinstance(payload, dict):
             raise TypeError("project registry payload must be a JSON object")
         _require_current_goal_activation(payload)
-        if self._existed and self._document.payload.get("profile_id") != SOURCE_SESSION_PROFILE_ID:
-            payload = _retain_agent_generations(self._document.payload, payload)
+        if self._existed:
+            payload = project_registry_commit_postimage(self._document.payload, payload)
         wrote = not self._existed or payload != self._document.payload
         if not wrote:
             self._finished = True

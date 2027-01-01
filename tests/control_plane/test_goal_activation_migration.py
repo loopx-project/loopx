@@ -155,6 +155,20 @@ def test_null_activation_retains_the_existing_active_default(tmp_path, stored_al
         assert upgraded["results"][0]["status"] == "current" and path.read_bytes() == before
 
 
+def test_upgrade_serializes_retired_activation_with_publication(tmp_path):
+    from loopx.control_plane.goals.turn_publication import deletion_barrier
+
+    path = tmp_path / "registry.json"
+    path.write_text(json.dumps({"goals": [{"id": "example", "activation_state": None}]}), encoding="utf-8")
+    before = path.read_bytes()
+    with deletion_barrier(path, "example"):
+        with pytest.raises(ValueError, match="settlement is in flight"):
+            upgrade_goal_activation_registries([path], execute=True)
+        assert path.read_bytes() == before
+    upgrade_goal_activation_registries([path], execute=True)
+    assert load_registry(path)["goals"][0]["activation"]["state"] == "active"
+
+
 def test_failed_shared_commit_can_resume_without_losing_the_source_pause(tmp_path, monkeypatch):
     from loopx.control_plane.projects.registry_codec import ProjectRegistryTransaction
     source, shared = tmp_path / "registry.json", tmp_path / "registry.global.json"
@@ -208,3 +222,55 @@ def test_normal_writer_cannot_reintroduce_retired_pause_metadata(tmp_path, field
         with pytest.raises(ValueError, match="activation metadata requires upgrade"):
             transaction.commit(payload)
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("identity", [
+    {"goal_instance_id": None}, {"goal_instance_id": ""}, {"goal_instance_id": 1},
+    {"lifetime": None}, {"lifetime": True}, {"lifetime": -1}, {"lifetime": 2**53},
+])
+def test_upgrade_rejects_invalid_provenance_before_propagating_pause(tmp_path, identity):
+    source, shared = tmp_path / "registry.json", tmp_path / "registry.global.json"
+    source.write_text(json.dumps({"goals": [{"id": "same", "status": "active"}]}))
+    shared.write_text(json.dumps({"goals": [{"id": "same", "status": "paused",
+                                             "source_registry": str(source), **identity}]}))
+    before = {path: path.read_bytes() for path in (source, shared)}
+    for execute in (False, True):
+        with pytest.raises(RuntimeError, match="invalid Goal (instance|lifetime)"):
+            upgrade_goal_activation_registries([shared, source], execute=execute)
+        assert {path: path.read_bytes() for path in before} == before
+        assert not (tmp_path / "backups").exists()
+
+
+@pytest.mark.parametrize("source_lifetime", [0, 1])
+def test_activation_upgrade_only_propagates_pause_within_same_lifetime(tmp_path, source_lifetime):
+    source, shared = tmp_path / "registry.json", tmp_path / "registry.global.json"
+    goal = {"id": "same", "goal_instance_id": "ginst_" + "a" * 32}
+    source.write_text(json.dumps({"goals": [{**goal, "lifetime": source_lifetime, "status": "active"}]}))
+    shared.write_text(json.dumps({"goals": [{**goal, "lifetime": 0, "status": "paused",
+                                             "source_registry": str(source)}]}))
+    before = source.read_bytes()
+    upgrade_goal_activation_registries([shared, source], execute=True)
+    if source_lifetime:
+        assert source.read_bytes() == before
+    else:
+        assert load_registry(source)["goals"][0]["activation"]["state"] == "stopped"
+    assert load_registry(shared)["goals"][0]["activation"]["state"] == "stopped"
+    after = {path: path.read_bytes() for path in (source, shared)}
+    upgrade_goal_activation_registries([source, shared], execute=True)
+    assert {path: path.read_bytes() for path in after} == after
+
+
+@pytest.mark.parametrize("stamped", ["source", "shared"])
+def test_partial_lifetime_cannot_discard_a_pause(tmp_path, stamped):
+    source, shared = tmp_path / "registry.json", tmp_path / "registry.global.json"
+    for path in (source, shared):
+        goal = {"id": "same", "status": "active"}
+        if path == shared:
+            goal.update(status="paused", source_registry=str(source))
+        if path == (source if stamped == "source" else shared):
+            goal["lifetime"] = 0
+        path.write_text(json.dumps({"goals": [goal]}))
+    before = {path: path.read_bytes() for path in (source, shared)}
+    with pytest.raises(RuntimeError, match="incomplete Goal lifetime"):
+        upgrade_goal_activation_registries([source, shared], execute=True)
+    assert {path: path.read_bytes() for path in before} == before

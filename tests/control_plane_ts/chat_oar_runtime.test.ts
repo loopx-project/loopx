@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
+import { EffectRuntimeLockTimeoutError } from "../../loopx/control_plane/effect_runtime_errors.ts";
 import { acquireFileMutationLock, releaseFileMutationLock } from "../../loopx/control_plane/effect_runtime_io.ts";
 import type { JsonObject } from "../../loopx/control_plane/effect_program.ts";
 import { OarSessionHub } from "../../loopx/control_plane/oar/session_hub.ts";
@@ -227,6 +228,15 @@ test("a busy progress lock preserves streamed events and close catches up withou
       turnId: turn_id, metadataCheckpointIntervalMs: 0 });
     try {
       await buffer.emit("turn.started", { upstream_turn_id: "original" });
+      const reading = { ...target, value: { context_tokens: 234 } };
+      const sessionFile = sessionPath(paths, session_id);
+      await recordContextUsage(reading);
+      const before = await readFile(sessionFile, "utf8");
+      for (const foreign of ["retired", [turn_id], null]) {
+        await assert.rejects(recordContextUsage({ ...reading, turn_id: foreign, value: { context_tokens: 1 } }),
+          (err: unknown) => (err as { code?: string }).code === "chat_value_error");
+      }
+      assert.equal(await readFile(sessionFile, "utf8"), before);
       let count = 0;
       for (const path of [turnPath(paths, session_id, turn_id), sessionPath(paths, session_id)]) {
         const lock = await acquireFileMutationLock(path);
@@ -238,14 +248,54 @@ test("a busy progress lock preserves streamed events and close catches up withou
           assert.equal(await releaseFileMutationLock(path, lock.token), true);
         }
       }
+      const turn = turnPath(paths, session_id, turn_id);
+      const journal = eventPath(paths, session_id, turn_id);
+      const lock = await acquireFileMutationLock(turn);
+      try {
+        const busy = await acquireFileMutationLock(journal);
+        try {
+          await buffer.emit("answer.delta", { text: "pending" });
+          await assert.rejects(buffer.flush(true), EffectRuntimeLockTimeoutError);
+        } finally {
+          assert.equal(await releaseFileMutationLock(journal, busy.token), true);
+        }
+      } finally {
+        assert.equal(await releaseFileMutationLock(turn, lock.token), true);
+      }
     } finally {
       await buffer.close();
     }
     const saved = (await loadTurn(target)).turn as JsonObject;
     assert.equal(saved.upstream_turn_id, "original");
-    assert.equal(saved.delta_count, 2);
+    assert.equal(saved.delta_count, 3);
+    const events = await eventsAfter(paths, session_id, turn_id, null);
+    assert.deepEqual(events.filter(e => e.kind === "answer.delta").map(e => (e.payload as JsonObject).text),
+      ["step", "step", "pending"]);
     const session = (await loadSession({ runtime_root: root, session_id })).session as JsonObject;
     assert.equal(session.last_activity_at, saved.last_activity_at);
+  });
+});
+
+test("a start racing stop binds the interrupt target without reopening the Turn", async () => {
+  await withTempRuntime(async ({ root, workDir }) => {
+    const session_id = String((await createManagedSession(root, workDir)).session_id);
+    const accepted = await acceptManagedTurn({ runtime_root: root, session_id,
+      client_turn_id: "stop-race", message: "Review", origin: "web" });
+    const turn_id = String((accepted.turn as JsonObject).turn_id);
+    const target = { runtime_root: root, session_id, turn_id };
+    const buffer = await TurnEventBuffer.create({ runtimeRoot: root, sessionId: session_id, turnId: turn_id });
+    try {
+      await updateTurn({ ...target, changes: { status: "interrupting" } });
+      await buffer.emit("turn.started", { upstream_turn_id: "interrupt-target" });
+      const saved = (await loadTurn(target)).turn as JsonObject;
+      assert.equal(saved.status, "interrupting");
+      assert.equal(saved.upstream_turn_id, "interrupt-target");
+      await updateTurn({ ...target, changes: { status: "interrupted" } });
+      await buffer.emit("turn.started", { upstream_turn_id: "late" });
+      assert.equal(((await loadTurn(target)).turn as JsonObject).upstream_turn_id, "interrupt-target");
+    } finally {
+      await buffer.close();
+    }
   });
 });
 

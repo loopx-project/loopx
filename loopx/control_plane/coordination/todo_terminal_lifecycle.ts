@@ -20,6 +20,7 @@ export type TodoTerminalEvidenceGuard = (context: {
 }) => Promise<JsonObject>;
 import {todoUpdateAdmissionRejection} from "./todo_update_admission.ts";
 import { createHash } from "node:crypto";
+import {GoalOutcomeValidationError, linkReplacementWork} from "../goals/outcome_requirements.ts";
 import {acceptanceWorkGuard, acceptanceCompletionRequirements, acceptanceCompletionEvidence,
   acceptanceCriterionFailure, acceptanceSourceBinding, acceptedCompletionResult,
   acceptanceValidationEffects, selectedWorkCompletionVerification,
@@ -70,6 +71,7 @@ import {
 } from "../work_items/task_lease_acquire.ts";
 import {prepareCoordinationTodoTerminalSuccessors, successorPathReturnsTo} from "./todo_successor_derivation.ts";
 import { BARE_SHA256_PATTERN } from "../content_digest.ts";
+import {localTodoCompletionIdentity} from "../todos/completion_fence.ts";
 import {todoDoneResumeTargetId} from "../todos/resume_condition.ts";
 import {todoExecutionDependencyRejection} from "./todo_execution_dependency.ts";
 import {parseIsoTimestamp} from "../runtime_timestamp.ts";
@@ -571,17 +573,12 @@ async function commitTerminalResult(
 ): Promise<CoordinationTodoTerminalLifecycleResult> {
   if (!await authoritySourcesCurrent()) return terminalFailure(AUTHORITY_SOURCE_CHANGED.code,
     AUTHORITY_SOURCE_CHANGED.reason, {}, "decision_rejection");
-  if (input.dry_run) {
-    return {
-      ...result,
-      schema_version: COORDINATION_TODO_TERMINAL_LIFECYCLE_RESULT_SCHEMA,
-      status: result.changed === true ? "planned" : "no_change",
-      dry_run: true,
-      provider_revision: head.provider_revision,
-      cursor: head.cursor,
-    };
-  }
-  const commit: AuthorityStoreCommit = mutations.length > 0
+  const replacements = result.changed === true && input.command === "supersede" &&
+    input.actor_agent_id !== null && input.registered_agents.includes(input.actor_agent_id) &&
+    head.head.goal_outcomes !== undefined && Array.isArray(result.successor_todo_ids)
+    ? result.successor_todo_ids as string[] : [];
+  // A preview needs the prospective index only when resolving replacement IDs.
+  const commit: AuthorityStoreCommit = mutations.length > 0 && (!input.dry_run || replacements.length > 0)
     ? prepareCoordinationProjectionCommit({
       goal_id: input.goal_id,
       operation_id: input.operation_id,
@@ -596,14 +593,37 @@ async function commitTerminalResult(
       events: [],
       receipts: [],
     };
+  const next = commit.next_projection;
+  if (replacements.length && input.actor_agent_id !== null) {
+    try {
+      const update = linkReplacementWork(next, input.goal_id, input.actor_agent_id, input.todo_id, replacements);
+      if (update) {
+        commit.next_projection = {...next, goal_outcomes: update.goal_outcomes};
+        result = {...result, outcome_work_link: update.refinement};
+      }
+    } catch (error) {
+      if (!(error instanceof GoalOutcomeValidationError)) throw error;
+      return terminalFailure("goal_outcome_refinement_failed", error.message, {}, "decision_rejection");
+    }
+  }
+  if (input.dry_run) {
+    return {
+      ...result,
+      schema_version: COORDINATION_TODO_TERMINAL_LIFECYCLE_RESULT_SCHEMA,
+      status: result.changed === true ? "planned" : "no_change",
+      dry_run: true,
+      provider_revision: head.provider_revision,
+      cursor: head.cursor,
+    };
+  }
   if (result.changed === true && result.goal_acceptance_completion !== undefined) {
     const verified = selectedWorkCompletionVerification(commit.next_projection, input.goal_id, input.todo_id,
       input.operation_id, canonicalAuthorityObject(result.goal_acceptance_completion, "task acceptance evidence"));
-    if (verified !== null) {
-      commit.next_projection = {...commit.next_projection, goal_acceptance: verified};
-      const projectionDigest = canonicalAuthoritySha256(commit.next_projection);
-      commit.events = commit.events.map(event => ({...event, next_projection_sha256: projectionDigest}));
-    }
+    if (verified !== null) commit.next_projection = {...commit.next_projection, goal_acceptance: verified};
+  }
+  if (commit.next_projection !== next) {
+    const projectionDigest = canonicalAuthoritySha256(commit.next_projection);
+    commit.events = commit.events.map(event => ({...event, next_projection_sha256: projectionDigest}));
   }
   commit.receipts = [{
     schema_version: COORDINATION_TODO_TERMINAL_LIFECYCLE_RECEIPT_SCHEMA,
@@ -726,7 +746,13 @@ function terminalTarget(
     // leaves the Goal itself active. Keep that durable continuation marker so
     // status/quota consumers do not infer an unclassified terminal record.
     next.completion_continuation = "active_goal";
-    if (successorIds.length > 0) next.superseded_by = successorIds[0];
+    if (successorIds.length > 0) {
+      next.superseded_by = successorIds[0];
+    } else if (next.role === "agent" && next.task_class === "advancement_task") {
+      // Bind the same local identity that lifecycle closeout will require,
+      // before admission hashes the trigger. Retirement supplies no evidence.
+      next.completion_turn_key ??= localTodoCompletionIdentity(input.goal_id, input.todo_id);
+    }
   }
   if (completion?.decision === "commit") {
     Object.assign(next, completion.metadata_updates);
@@ -1042,9 +1068,10 @@ export async function executeCoordinationTodoTerminalLifecycle(
     // preview instead of guessing from lease expiry or teaching callers to
     // copy internal key/version fields. Explicit stale proof remains rejected.
     let recovery: JsonObject | undefined;
-    if (input.command === "complete" && handoffMode === "hard_lease" && authorityTodo.role === "agent" &&
-        input.actor_agent_id !== null && normalized.claim_operation_id === undefined &&
-        input.lease_idempotency_key === null && input.lease_expected_version === null &&
+    const missingProof = handoffMode === "hard_lease" && authorityTodo.role === "agent" &&
+      normalized.claim_operation_id === undefined && input.lease_idempotency_key === null &&
+      input.lease_expected_version === null;
+    if (missingProof && input.command === "complete" && input.actor_agent_id !== null &&
         ["handoff_mode_requires_lease", "lease_fence_required"].includes(authority.code)) {
       const preview = await executeCoordinationTodoClaim(store, {
         goal_id: input.goal_id, todo_id: input.todo_id, actor_agent_id: input.actor_agent_id,
@@ -1068,11 +1095,11 @@ export async function executeCoordinationTodoTerminalLifecycle(
           reason_code: preview.reason_code, reason: typeof preview.reason === "string"
             ? preview.reason : "Task preparation is not currently available."};
       }
-    } else if ((input.command === "complete" || input.command === "supersede") &&
-        handoffMode === "hard_lease" && authorityTodo.role === "agent" &&
-        input.actor_agent_id === null && normalized.claim_operation_id === undefined &&
-        input.lease_idempotency_key === null && input.lease_expected_version === null &&
-        authority.code === "handoff_mode_requires_lease") {
+    } else if (missingProof && input.actor_agent_id === null &&
+        (input.command === "complete" || input.command === "supersede") &&
+        (authority.code === "handoff_mode_requires_lease" ||
+          (authority.code === "actor_required" && input.registered_agents.length > 0))) {
+      // Owned items can fail the actor check before reaching the lease check.
       recovery = actorlessHardLeaseRecovery(input.registered_agents);
     }
     return terminalFailure(
@@ -1406,7 +1433,10 @@ export async function executeCoordinationTodoTerminalLifecycle(
     }, [], authoritySourcesCurrent);
   }
 
-  if (acceptanceRequirements !== null && !input.dry_run && acceptanceEvidence === null) {
+  // Only complete can run pending checks. A supersede preview must report
+  // the same refusal as the write, even after a passing Goal verification.
+  if (acceptanceRequirements !== null && acceptanceEvidence === null &&
+      !(input.command === "complete" && input.dry_run)) {
     return terminalFailure("goal_acceptance_validation_required",
       input.command === "complete"
         ? "Completion requires fresh execution of the owner-configured acceptance criteria."

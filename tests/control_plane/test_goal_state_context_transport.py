@@ -104,7 +104,9 @@ def test_goal_availability_transport_preserves_full_read_and_recovery(tmp_path, 
         return code, json.loads(output.getvalue())
 
     def assert_complete_goal(channel, expected_bytes):
-        goals = [row["content"] for row in channel["work_context"]["sources"] if row["source"] == "goal_state"]
+        rows = [row for row in channel["work_context"]["sources"] if row["source"] == "goal_state"]
+        assert all("command" not in row and row["ordering"] == "before_work" for row in rows)
+        goals = [row["content"] for row in rows]
         assert goals == [{"state_file": str(state), "revision": "sha256:" + sha256(expected_bytes).hexdigest(),
                           "text": expected_bytes.decode(), "full_source": True}]
         assert not any(row["source"] == "goal_state" for row in channel["required_reads"])

@@ -194,16 +194,31 @@ def _quota_markdown_field_observations(text: str) -> dict[str, str]:
         for key, child in values.items()}
 
 
-def _quota_goal_material(source: dict) -> dict[str, str] | None:
-    """Compare delivered full bytes with the original fixture's pending cat."""
-    channel = source.get("action") if source.get("schema_version") == "loopx_turn_envelope_v0" else source.get("interaction_contract", {}).get("agent_channel", {})
-    reads = source.get("required_reads", []) if source.get("schema_version") == "loopx_turn_envelope_v0" else channel.get("required_reads", [])
-    for row in channel.get("work_context", {}).get("sources", []):
+def _inline_goal_material(sources: list) -> dict[str, str] | None:
+    """Compare delivered content with the legacy read without executing it."""
+    for row in sources:
         content = row.get("content", {})
         if row.get("source") == "goal_state" and content.get("full_source") is True:
             revision = "sha256:" + hashlib.sha256(content["text"].encode("utf-8")).hexdigest()
             assert revision == content["revision"] and row["ordering"] == "before_work"
-            return {"command": row["command"], "ordering": row["ordering"], "revision": revision}
+            if "command" in row:
+                command = row["command"]
+                if "state_file" in content:
+                    assert shlex.split(command) == ["cat", "--", content["state_file"]]
+            else:
+                assert content["state_file"]
+                command = shlex.join(["cat", "--", content["state_file"]])
+            return {"command": command, "ordering": row["ordering"], "revision": revision}
+    return None
+
+
+def _quota_goal_material(source: dict) -> dict[str, str] | None:
+    """Compare delivered full bytes with the original fixture's pending cat."""
+    channel = source.get("action") if source.get("schema_version") == "loopx_turn_envelope_v0" else source.get("interaction_contract", {}).get("agent_channel", {})
+    reads = source.get("required_reads", []) if source.get("schema_version") == "loopx_turn_envelope_v0" else channel.get("required_reads", [])
+    material = _inline_goal_material(channel.get("work_context", {}).get("sources", []))
+    if material is not None:
+        return material
     for row in reads:
         words = shlex.split(row.get("command", ""))
         if row.get("source") == "goal_state" and row.get("ordering") == "before_work" and words[:2] == ["cat", "--"] and len(words) == 3:
@@ -242,12 +257,7 @@ def _receipt_row(
             detail_cost = {"reader_calls": calls, "reader_stdout_utf8_bytes": reader_bytes,
                            "body_utf8_bytes": len(body.encode("utf-8"))}
         sources = plan["work_contract"]["interaction_contract"]["agent_channel"]["work_context"]["sources"]
-        for row in sources:
-            content = row.get("content", {})
-            if row.get("source") == "goal_state" and content.get("full_source") is True:
-                revision = "sha256:" + hashlib.sha256(content["text"].encode("utf-8")).hexdigest()
-                assert revision == content["revision"] and row["ordering"] == "before_work"
-                material = {"command": row["command"], "revision": revision, "ordering": row["ordering"]}
+        material = _inline_goal_material(sources)
     elif isinstance(plan, dict) and plan.get("schema_version") == "loopx_turn_plan_v0":
         for row in plan["turn_envelope"]["required_reads"]:
             command = shlex.split(row.get("command", ""))

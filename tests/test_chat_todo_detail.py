@@ -236,6 +236,8 @@ def test_handoff_requires_the_selected_claim_receiver_and_reviewed_source(tmp_pa
             assert json.loads(read("detail", task)["note"])["next_steps"] == ["Verify the table"]
         picked = choice()
         review = request(picked)
+        assert review["preview"]["next_action"] == "review_transfer"
+        assert not review["preview"]["execution_authority"]["allowed"]
         assert review["preview"]["recorded_outputs"] == {"count": 1, "ready": True}
         assert "review_id" not in request(picked, owner=False)
         assert "review_id" not in request({**attached, **task, **read("detail", task)["review_basis"],
@@ -257,10 +259,15 @@ def test_handoff_requires_the_selected_claim_receiver_and_reviewed_source(tmp_pa
             hold.setattr(server.chat_store, "queued_turns", lambda *args, **kwargs: [{}])
             request(picked, confirm, expected=409)
         report.unlink()
-        assert "review_id" not in request(picked)
+        incomplete = request(picked)
+        assert "review_id" not in incomplete
+        assert incomplete["preview"]["next_action"] == "restore_inputs"
+        assert incomplete["preview"]["execution_authority"]["allowed"] is False
+        assert incomplete["preview"]["recorded_outputs"] == {"count": 1, "ready": False}
         request(picked, confirm, expected=409)
         report.write_text("First check")
         assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=goal["id"]) == prepared
+        assert request(picked)["review_id"] == confirm["review_id"]
         sent = request(picked, confirm)
         assert sent["claimed_by"] == "agent-b" and sent["review_id"] == confirm["review_id"]
         assert not any(field in json.dumps(sent) for field in ("idempotency_key", detail["note"], report.name))

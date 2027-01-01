@@ -2679,7 +2679,7 @@ fn busy_chat_opens_only_the_shared_workbench_without_claiming_the_target_runtime
     endpoints.surface = WorkspaceSurface::LegacyDashboard;
     assert!(ServiceSet::open_workspace(&runtime, &endpoints, busy(), no_launch).is_err());
     endpoints.surface = WorkspaceSurface::Workbench;
-    let url: tauri::Url = endpoints.workspace_origin().parse().unwrap();
+    let url: tauri::Url = endpoints.workspace_origin().unwrap().parse().unwrap();
     let pending =
         ServiceSet::open_workspace(&runtime, &endpoints, busy(), || Ok((url.clone(), None)))
             .unwrap();
@@ -2835,4 +2835,69 @@ fn foreign_listener_on_shared_port_returns_service_port_occupied_without_stoppin
     foreign.kill().expect("stop foreign fixture");
     foreign.wait().expect("reap foreign fixture");
     fs::remove_dir_all(&fixture_root).expect("remove foreign fixture dir");
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_workbench_uses_cli_launch_preferences_and_reported_port() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let cli = dir.path().join("loopx");
+    fs::write(
+        &cli,
+        r#"#!/bin/sh
+[ "$*" = "--format json workbench start" ] || exit 2
+echo '{"ok":true,"state":"running","service":"loopx-workbench","instance_id":"fixture","url":"http://127.0.0.1:8787","access_url":"http://127.0.0.1:8787/?session=fixture"}'
+"#,
+    ).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    let runtime = SelectedRuntime {
+        executable: cli.to_string_lossy().into_owned(),
+        identity: None,
+    };
+    let shared = ServiceEndpoints::allocate(false).unwrap();
+    let (launch, state) = start_workbench(&runtime, &shared, None, None).unwrap();
+    assert!(state.is_none());
+    assert_eq!(
+        launch.url.as_str(),
+        "http://127.0.0.1:8787/?session=fixture"
+    );
+}
+
+#[test]
+fn shared_workbench_requires_one_running_loopback_origin() {
+    let receipt = serde_json::json!({
+        "ok": true, "service": "loopx-workbench", "state": "running", "instance_id": "fixture",
+        "url": "http://127.0.0.1:8796", "access_url": "http://127.0.0.1:8796/?session=fixture"
+    });
+    assert!(parse_workbench_launch(&receipt.to_string(), None).is_ok());
+    assert!(parse_workbench_launch(&receipt.to_string(), Some(8787)).is_err());
+    for (field, value) in [
+        ("service", "other"),
+        ("state", "stopping"),
+        ("instance_id", ""),
+        ("url", "http://127.0.0.1:8787"),
+        ("access_url", "http://127.0.0.1:8787"),
+        ("access_url", "http://user@127.0.0.1:8796/"),
+    ] {
+        let mut invalid = receipt.clone();
+        invalid[field] = value.into();
+        assert!(
+            parse_workbench_launch(&invalid.to_string(), None).is_err(),
+            "{field}"
+        );
+    }
+    for url in [
+        "https://127.0.0.1:8787",
+        "http://example.invalid:8787",
+        "http://127.0.0.1:0",
+    ] {
+        let mut invalid = receipt.clone();
+        invalid["url"] = url.into();
+        invalid["access_url"] = url.into();
+        assert!(parse_workbench_launch(&invalid.to_string(), None).is_err());
+    }
+    let mut missing = receipt;
+    missing.as_object_mut().unwrap().remove("url");
+    assert!(parse_workbench_launch(&missing.to_string(), None).is_err());
 }

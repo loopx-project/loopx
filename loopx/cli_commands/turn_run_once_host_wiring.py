@@ -96,6 +96,7 @@ def bind_turn_completion_workspace(
 
 @dataclass(frozen=True)
 class TurnExecutionWiring:
+    native_thread_id: str | None
     dispatch_operation: str | None
     strategy_config: dict[str, Any]
     planned_binding_scope: str
@@ -490,6 +491,7 @@ def resolve_turn_execution_wiring(
         )
 
     return TurnExecutionWiring(
+        native_thread_id=getattr(native_host_runner, "native_thread_id", None),
         dispatch_operation=dispatch_operation,
         strategy_config=strategy_config,
         planned_binding_scope=planned_binding_scope,
@@ -605,6 +607,7 @@ def finalize_turn_run_once_result(
         observe_turn_executor_activity(
             runtime_root, goal_id=args.goal_id, agent_id=args.agent_id, host=args.host,
             runtime_id=getattr(args, "oar_runtime", None),
+            native_session_id=wiring.native_thread_id,
             work_attempted=bool(
                 isinstance(effects, Mapping)
                 and effects.get("host_invoked") is True
@@ -764,25 +767,20 @@ def build_turn_settlement_callbacks(
         return spent
 
     def spend(*, effect_ref: str) -> dict[str, object]:
+        retry = True
         try:
             spent = spend_once(effect_ref)
         except LockAcquireTimeoutError as timeout:
-            # The index/source lock is taken before the debit writer. A
-            # timeout alone says nothing about another writer or a lost reply.
-            if (not todo or not timeout.waited_for("quota_spend_commit")
-                    or effect_ref != work.effect_id + "#quota_spend"):
+            # A task and a no-Todo review both carry an exact debit identity.
+            # A lock miss proves neither absence nor ownership of the debit.
+            if (not (todo or work.replan_obligation_id) or not timeout.waited_for("quota_spend_commit")
+                    or effect_ref != work.effect_id + "#quota_spend"
+                    or not original_settlement().pending_spend_for(work)):
                 raise
-            original = original_settlement()
-            if not original.pending_spend_for(work):
-                raise
-            retry = True
         except QuotaRunIndexConflict as conflict:
             if conflict.settlement_identity is not None and conflict.settlement_identity != work:
                 raise
-            retry = True
         else:
-            # Quota can also reject the snapshot before entering the debit
-            # writer. Require its exact typed refusal for this original effect.
             retry = native_task and stale_spend_preview(spent, work.as_dict(), effect_ref)
         if retry:
             # One shared budget across refusal kinds. Rebuild status and

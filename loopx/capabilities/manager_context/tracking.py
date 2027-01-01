@@ -169,6 +169,19 @@ def _return_replies(request, state, statuses):
     ]
 
 
+def _receipt_pages(root, rows, *, owner_scope, related_todo_id, include_checked_outputs):
+    # One scoped inventory per observation. Bound each existing receipt read,
+    # keeping the revision, agenda and return state together for each request.
+    for start in range(0, len(rows), 12):
+        page = rows[start:start + 12]
+        snapshot = read_inbox_transaction(root, {
+            "operation": "receipt_states", "rows": page, "include_agenda": True,
+            "include_requester_disposition": owner_scope,
+            **({"checked_output_todo_id": related_todo_id} if include_checked_outputs else {}),
+        })
+        yield from zip(page, snapshot["items"], snapshot["agenda_items"], snapshot["return_items"], strict=True)
+
+
 def query(
     root,
     registry_path,
@@ -184,8 +197,12 @@ def query(
     include_checked_outputs=False,
     offset=0,
     limit=8,
+    monitor_goals=None,
 ):
     """External callers see only requests from their exact audience, never raw text."""
+    if monitor_goals is not None and (not source_session_id or not channel_id or offset != 0
+                                      or related_todo_id is not None or agent_id or request_id):
+        raise ValueError("monitor observation requires the original session and channel without page filters")
     observation = nullcontext()
     if include_checked_outputs and related_todo_id is None:
         raise ValueError("Checked outputs require a selected Task")
@@ -292,16 +309,10 @@ def query(
                 unreadable += links["unreadable"]
                 selected.extend(row for row, matches in zip(batch, links["matches"], strict=True) if matches)
             rows = selected
-        page = rows[offset : offset + limit]
-        # One bounded read supplies the current revision, result deliveries and
-        # agenda to every surface. Joining separate snapshots mixes revisions.
-        snapshot = read_inbox_transaction(root, {
-            "operation": "receipt_states", "rows": page, "include_agenda": True,
-            "include_requester_disposition": owner_scope,
-            **({"checked_output_todo_id": related_todo_id} if include_checked_outputs else {}),
-        }) if page else {"items": [], "agenda_items": [], "return_items": []}
-        for row, state, agenda, return_statuses in zip(
-            page, snapshot["items"], snapshot["agenda_items"], snapshot["return_items"], strict=True,
+        selected_rows = rows if monitor_goals is not None else rows[offset : offset + limit]
+        for row, state, agenda, return_statuses in _receipt_pages(
+            root, selected_rows, owner_scope=owner_scope, related_todo_id=related_todo_id,
+            include_checked_outputs=include_checked_outputs,
         ):
             read, read_error = _receipt(root, "reads", row)
             decision, decision_error = _receipt(root, "decisions", row)
@@ -374,17 +385,20 @@ def query(
                     item["read"] = {"status": "unavailable", "at": None}
                     item["decision"] = {"status": "unavailable", "at": None}
             projected.append(item)
+    coverage = {
+        "scan_complete": len(paths) <= 2000,
+        "legacy_audience_scan_complete": owner_scope or len(ingress_paths) <= 2000,
+        "unreadable": unreadable,
+    }
+    if monitor_goals is not None:
+        return delegation_snapshot(projected, coverage, monitor_goals)
     return {
         "source": "manager_context_receipts_and_core_todos",
         "observed_at": _now(),
         "rows": projected,
         "matched": len(rows),
         **({"related_todo_id": related_todo_id} if related_todo_id is not None else {}),
-        "coverage": {
-            "scan_complete": len(paths) <= 2000,
-            "legacy_audience_scan_complete": owner_scope or len(ingress_paths) <= 2000,
-            "unreadable": unreadable,
-        },
+        "coverage": coverage,
         "limitations": [
             "Missing historical timestamps remain unknown; file mtime is not an event time.",
             "Read receipt proves CLI provision, not model comprehension.",

@@ -25,7 +25,7 @@
 | [RFC：Agent 会话执行模式（v0）](agent-session-execution-modes-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：LoopX 反熵增治理——通用 TypeScript SDLC Capability 与统一收敛路线（v0）](anti-entropy-governance-v0.zh-CN.md) | 已接受 | 无 | — |
 | [App 会话与可复用的异步工作投递](app-conversation-and-async-inbox-v0.zh-CN.md) | 已接受 | none | — |
-| [RFC：原子内核验证（v0）](atomic-kernel-verification-v0.zh-CN.md) | 已接受 | 无 | — |
+| [RFC：原子内核验证（v0）](atomic-kernel-verification-v0.zh-CN.md) | 已接受 | 无 | [1 条](ledger/atomic-kernel-verification-v0/) |
 | [RFC：自动执行准入（v0）](automatic-execution-admission-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC: Benchmark Study Upload and Dashboard Projection v0](benchmark-study-upload-dashboard-v0.md) | 已接受 | none | — |
 | [RFC：强能力 Agent 管家与语义工作交接（v0）](capable-manager-semantic-handoff-v0.zh-CN.md) | 已接受 | [个人事项持续跟进独立提案](personal-follow-through-v0.zh-CN.md) | [2 条](ledger/capable-manager-semantic-handoff-v0/) |
@@ -39,7 +39,7 @@
 | [RFC: Goal Channel 协作模型 v0](goal-channel-collaboration-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：Goal 契约演化与有界工作上下文（v0）](goal-contract-evolution-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：Goal Direction Baseline（目标方向基线）v0](goal-direction-baseline-v0.zh-CN.md) | 已接受 | 无 | — |
-| [RFC：以验收证据驱动 Goal Frontier 与 Agent Vision（v0）](goal-frontier-evidence-and-vision-v0.zh-CN.md) | 已接受 | 无 | — |
+| [RFC：以 Goal 决定每轮交付范围，贯通 Vision、Replan、验收树与行为验证（v0）](goal-frontier-evidence-and-vision-v0.zh-CN.md) | 已接受 | 无 | — |
 | [后续设计：重启与实例替换中的 Goal 连续性](goal-immutability-coherence-defense-v0.zh-CN.md) | 已接受 | none | — |
 | [Goal 实例身份与孤儿状态恢复（v0）](goal-instance-identity-and-orphan-recovery-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：面向目标的多 Agent 自主协同协议（v0）](goal-oriented-multi-agent-coordination-v0.zh-CN.md) | 已接受 | 无 | — |

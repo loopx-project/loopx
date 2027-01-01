@@ -156,19 +156,29 @@ test('inconsistent snapshots and execution grants never appear as a reviewed han
   const { has, open, choose, click } = controls(ui);
   for (patch of [{ todo_id: 'appendix' }, { claimed_by: 'editor' }, { provider_revision: 'r0' },
     { execution_authority: { allowed: true } }, { can_adopt: true }, { next_action: 'review_adoption' },
+    { next_action: 'review_transfer', source_session_matches: false },
+    { next_action: 'restore_inputs' },
+    { next_action: 'restore_inputs', recorded_outputs: { ready: true, count: 1 } },
+    { next_action: 'restore_inputs', source_session_matches: false, recorded_outputs: { ready: false, count: 1 } },
+    { next_action: 'review_transfer', note_state: 'stale', source_session_matches: null },
     { note_state: 'stale', source_session_matches: null, failed_attempt_count: 0 }]) {
     await open();
     await choose('editor');
     assert.ok(has(t('loopx.handoff.tasksUnavailable')) && !has(t('loopx.handoff.proofNeeded')));
     await click(t('common.cancel'));
   }
+  patch = { next_action: 'restore_inputs', recorded_outputs: { ready: false, count: 1 } };
+  await open();
+  await choose('editor');
+  assert.ok(has(t('loopx.handoff.restoreFiles')) && !has(t('loopx.handoff.tasksUnavailable')));
+  await click(t('common.cancel'));
   patch = { source_session_matches: false };
   await open();
   await choose('editor');
   assert.ok(has(t('loopx.handoff.differentSession')));
 });
 
-test('a reviewed idle transfer binds one receiver and retries the exact request until ownership is verified', async ctx => {
+for (const action of ['resolve_execution', 'review_transfer']) test(`a reviewed idle transfer binds the verified receiver and retries the same request (${action})`, async ctx => {
   const id = 'a'.repeat(64);
   let owner = 'writer', changes = 0;
   const posts: string[] = [];
@@ -187,7 +197,7 @@ test('a reviewed idle transfer binds one receiver and retries the exact request 
       return Response.json({ ok: true, goal_id: 'book', todo_id: 'chapter', claimed_by: owner, review_id: id });
     }
     reviewed = path;
-    return Response.json({ ...reply, review_id: id, preview: { ...preview, next_action: 'resolve_execution',
+    return Response.json({ ...reply, review_id: id, preview: { ...preview, next_action: action,
       recorded_outputs: { ready: true, count: 1 } } });
   });
   let ui!: ReactTestRenderer;

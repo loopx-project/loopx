@@ -93,10 +93,24 @@ for (const provider of ["file", "sqlite"] as const) {
   test(`${provider}: idle handoff refuses a live execution, stale review, changed registration or note`, async t => {
     const f = await idleHandoff(t, provider);
     const busy = await loaded(f.store);
+    const inspect = async (extra: JsonObject = {}) => {
+      const result = await executeTodoContinuation(f.store, {...f.base, action: "inspect",
+        target_agent_id: "agent-b", ...extra}, async () => { throw new Error("No code worktree"); });
+      return (result.preview as JsonObject).next_action;
+    };
+    const missing = {artifacts: ["missing.txt"]};
+    assert.equal(await inspect(), "inspect_with_proof");
+    assert.equal(await inspect(missing), "inspect_with_proof");
     assert.equal((await executeTodoContinuation(f.store, f.request)).reason_code, "todo_lease_conflict");
     assert.deepEqual(await loaded(f.store), busy);
     const request = await f.release();
     const before = await loaded(f.store);
+    assert.equal(await inspect(), "review_transfer");
+    assert.equal(await inspect(missing), "restore_inputs");
+    for (const extra of [{session_id: "other"}, {lease_proof: f.sourceProof}]) {
+      assert.equal(await inspect({...extra, ...missing}), "resolve_execution");
+      assert.equal(await inspect(extra), "resolve_execution");
+    }
     assert.equal((await executeTodoContinuation(f.store, f.request)).reason_code, "provider_revision_mismatch");
     for (const extra of [{agent_id: "agent-b", target_agent_id: "agent-a"}, {target_agent_id: "agent-a"},
       {session_id: "other"}, {target_agent_id: "absent"}, {lease_proof: f.sourceProof},
@@ -111,6 +125,8 @@ for (const provider of ["file", "sqlite"] as const) {
     for (const change of [{text: "New requirements"}, {note: "Keep this ordinary note"}, {note: null}]) {
       await patch(f.store, f.base.todo_id, change);
       const head = await loaded(f.store);
+      assert.equal(await inspect(), "resolve_execution");
+      assert.equal(await inspect(missing), "resolve_execution");
       const result = await executeTodoContinuation(f.store, {...request, expected_provider_revision: head.provider_revision});
       assert.equal(result.reason_code, "continuation_not_ready");
       assert.deepEqual(await loaded(f.store), head);
@@ -594,13 +610,30 @@ for (const provider of ["file", "sqlite"] as const) test(`${provider}: idle hand
   const {handoff} = await handoffCli(f);
   await f.release();
   const committed = await loaded(f.store);
-  const preview = await handoff("inspect", "agent-a", "source", ["--target-agent-id", "agent-b"]);
+  const source = await handoff("inspect", "agent-a", "source");
+  assert.equal(source.preview.execution_authority.allowed, false);
+  assert.equal(source.preview.can_adopt, false);
+  assert.match(source.next_step, /--target-agent-id/u);
+  assert.doesNotMatch(source.next_step, /--transfer-claim/u);
+  assert.deepEqual(await loaded(f.store), committed);
+  const inputs = ["--target-agent-id", "agent-b", "--artifact", "report.txt"];
+  await rm(f.artifact);
+  const missing = await handoff("inspect", "agent-a", "source", inputs);
+  assert.equal(missing.preview.next_action, "restore_inputs");
+  assert.equal(missing.preview.missing_artifact_count, 1);
+  assert.equal(missing.preview.execution_authority.allowed, false);
+  assert.equal(missing.preview.can_adopt, false);
+  assert.deepEqual(await loaded(f.store), committed);
+  await writeFile(f.artifact, "Ready");
+  const preview = await handoff("inspect", "agent-a", "source", inputs);
   assert.equal(preview.provider_revision, committed.provider_revision);
   assert.equal(preview.target_agent_id, "agent-b");
+  assert.equal(preview.preview.next_action, "review_transfer");
+  assert.equal(preview.preview.execution_authority.allowed, false);
+  assert.equal(preview.preview.can_adopt, false);
   assert.equal(preview.digest, undefined);
   assert.deepEqual(await loaded(f.store), committed);
-  const args = ["--target-agent-id", "agent-b", "--operation-id", "send-one",
-    "--expected-revision", preview.provider_revision, "--artifact", "report.txt"];
+  const args = [...inputs, "--operation-id", "send-one", "--expected-revision", preview.provider_revision];
   const sent = await handoff("transfer", "agent-a", "source", args);
   assert.equal(sent.result.claimed_by, "agent-b");
   assert.doesNotMatch(JSON.stringify(sent), /idempotency_key|claim-|work_summary/u);
@@ -887,6 +920,45 @@ for (const provider of ["file", "sqlite"] as const) {
       expected_provider_revision: preview.provider_revision, draft_id: (preview.draft as JsonObject).id});
     return {...f, run, inspectDraft: inspect, confirm};
   }
+
+  test(`${provider}: recorded outputs gate idle review and transfer at the same revision`, async t => {
+    const f = await idleDraft(t);
+    await f.release();
+    assert.equal((await f.run(f.confirm(await f.run(f.inspectDraft)))).ok, true);
+    const before = await loaded(f.store);
+    const request = {...f.request, review_outputs: true, artifacts: [], expected_provider_revision: before.provider_revision};
+    const inspect = async (session_id = f.base.session_id) => (await f.run({...f.base, session_id, action: "inspect",
+      target_agent_id: request.target_agent_id, review_outputs: true})).preview as JsonObject;
+    assert.equal((await inspect()).next_action, "review_transfer");
+    await rm(f.artifact);
+    assert.equal((await inspect("other")).recorded_outputs, undefined);
+    const missing = await inspect();
+    assert.equal(missing.next_action, "restore_inputs");
+    assert.deepEqual(missing.recorded_outputs, {ready: false, count: 1});
+    assert.doesNotMatch(JSON.stringify(missing), /report.txt|idempotency_key|first attempt/u);
+    assert.equal((await f.run(request)).reason_code, "continuation_not_ready");
+    assert.deepEqual(await loaded(f.store), before);
+    await writeFile(f.artifact, "Restored");
+    assert.equal((await inspect()).next_action, "review_transfer");
+    // A file can disappear again between sender preparation and the transfer CAS.
+    const commit = f.store.commitAuthority.bind(f.store);
+    f.store.commitAuthority = async command => {
+      f.store.commitAuthority = commit;
+      const result = await commit(command);
+      await rm(f.artifact);
+      return result;
+    };
+    const interrupted = await f.run(request);
+    assert.equal(interrupted.ok, false);
+    assert.equal(interrupted.sender_prepared, true);
+    const pending = await loaded(f.store);
+    assert.equal(indexCoordinationProjection(pending.head, f.base.goal_id).todos.get(f.base.todo_id)?.claimed_by, "agent-a");
+    await writeFile(f.artifact, "Restored");
+    assert.equal((await f.run(request)).ok, true);
+    const moved = await loaded(f.store);
+    assert.equal((await f.run(request)).ok, true);
+    assert.deepEqual(await loaded(f.store), moved);
+  });
 
   test(`${provider}: idle draft plans without writing, then saves and releases in a single commit`, async t => {
     const f = await idleDraft(t);

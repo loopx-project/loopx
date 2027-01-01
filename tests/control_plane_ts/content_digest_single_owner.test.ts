@@ -207,6 +207,7 @@ const CANONICAL_CONSUMERS = [
   "control_plane/todos/backlog_hygiene.ts",
   "control_plane/todos/completion_transaction.ts",
   "control_plane/todos/completion_validation_revision.ts",
+  "control_plane/todos/context_projection.ts",
   "control_plane/todos/read_transport.ts",
   "control_plane/turn_driver/capability_context.ts",
   "control_plane/turn_driver/chat_queue_steering.ts",

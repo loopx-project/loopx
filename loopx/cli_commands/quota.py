@@ -237,6 +237,7 @@ def _dispatch_quota_turn_start_hooks(
 def _prepare_quota_command_execution(
     args: argparse.Namespace,
     *,
+    scope: ExitStack,
     registry_path: Path,
     runtime_root_arg: str | None,
     operator_inbox_urgency_projector: Callable[..., dict[str, object]] | None = None,
@@ -246,6 +247,12 @@ def _prepare_quota_command_execution(
     QuotaCommandContext,
 ]:
     goal_ref = _quota_goal_ref(args, registry_path=registry_path)
+    admission = None
+    if args.quota_command == "spend-slot" and args.execute and args.goal_id:
+        from ..control_plane.goals.turn_publication import standalone_spend_admission, turn_publication_scope
+
+        # The status read and its index digest belong to this admission, even on retry.
+        admission = standalone_spend_admission(registry_path, args.goal_id, args.agent_id, goal_ref)
     turn_start_hook_dispatch: dict[str, object] | None = None
 
     def observe_turn_start(turn_instance_id: str | None) -> bool:
@@ -270,6 +277,13 @@ def _prepare_quota_command_execution(
         ),
         before_status_collection=observe_turn_start,
     )
+    if admission is not None:
+        from ..control_plane.quota.spend_sources import TURN_SCOPED_SLOT_SPEND_SOURCES
+
+        scope.enter_context(turn_publication_scope(
+            admission, recovering=False, revalidate_spend=True,
+            pin_receipt=args.source is None or args.source in TURN_SCOPED_SLOT_SPEND_SOURCES,
+        ))
     return goal_ref, turn_start_hook_dispatch, context
 
 
@@ -500,6 +514,7 @@ def handle_quota_command(
                 scope.enter_context(effect_runtime_request_scope())
             return _execute_quota_command(
                 args,
+                scope=scope,
                 guard_workspace=guard_workspace,
                 registry_path=source_registry,
                 runtime_root_arg=source_runtime,
@@ -520,6 +535,7 @@ def handle_quota_command(
 def _execute_quota_command(
     args: argparse.Namespace,
     *,
+    scope: ExitStack,
     registry_path: Path,
     runtime_root_arg: str | None,
     print_payload: PrintPayload,
@@ -555,6 +571,7 @@ def _execute_quota_command(
         goal_ref, turn_start_hook_dispatch, context = (
             _prepare_quota_command_execution(
                 args,
+                scope=scope,
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
                 operator_inbox_urgency_projector=operator_inbox_urgency_projector,
@@ -745,6 +762,7 @@ def _execute_quota_command(
         reentry_args, retained_todo_id = reentry
         return _execute_quota_command(
             reentry_args,
+            scope=scope,
             guard_workspace=guard_workspace,
             registry_path=registry_path,
             runtime_root_arg=runtime_root_arg,
@@ -802,6 +820,7 @@ def _execute_quota_command(
             if retry_execution:
                 return _execute_quota_command(
                     args,
+                    scope=scope,
                     guard_workspace=guard_workspace,
                     registry_path=registry_path,
                     runtime_root_arg=runtime_root_arg,

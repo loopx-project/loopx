@@ -130,6 +130,7 @@ def native_command(
     operator_inbox_urgency_projector: Callable[..., dict[str, Any]] | None = None,
     guard_workspace: Path | None = None,
     guard_turn_host: str | None = None,
+    bound_turn_instance_id: str | None = None,
     claim_expected_provider_revision: str | None = None,
     claim_expected_registry_sha256: str | None = None,
 ) -> dict[str, Any]:
@@ -199,7 +200,7 @@ def native_command(
             operator_inbox_urgency_projector=operator_inbox_urgency_projector,
         )
     else:
-        code = handle_task_lease_command(args, **kwargs, output_format=lambda *_a, **_kw: "json")
+        code = handle_task_lease_command(args, **kwargs, bound_turn_instance_id=bound_turn_instance_id, output_format=lambda *_a, **_kw: "json")
     if code or result.get("ok") is not True:
         raise NativeStewardCommandError(result)
     return result
@@ -261,7 +262,7 @@ def _is_adoptable_same_agent_claim_lease(
         return False
     if retained.get("owner") != owner:
         return False
-    return is_preparation_lease_key(retained.get("idempotency_key"))
+    return "bound_turn_instance_id" not in retained and is_preparation_lease_key(retained.get("idempotency_key"))
 
 
 def _has_active_unsettled_turn_for_claim(
@@ -564,6 +565,7 @@ def acquire_steward_task_lease(
                 "--expected-version",
                 str(version),
             ],
+            bound_turn_instance_id=request["turn_instance_id"],
         ).get("lease")
 
     try:
@@ -652,6 +654,7 @@ class ExternalStewardCommissionMixin:
 
     def todo_confirmation_reply(
         self, request_ref: str, response: dict[str, Any], *, terminal_delivery_started: bool = False,
+        reply_view: Mapping[str, Any] | None = None,
     ) -> str:
         """Project the completed reply and optional Todo or PR-merge preview through Core.
 
@@ -725,7 +728,7 @@ class ExternalStewardCommissionMixin:
                     f"取消：/cancel {proposal['proposal_id']}。")
             if protected is not None:
                 lines.append(steward_pr_merge.preview_reply_block(
-                    self, request_ref=request_ref, context=context,
+                    self, request_ref=request_ref, context=context, reply_view=reply_view,
                     audience={key: context[key] for key in _AUDIENCE_KEYS},
                     created=created, expiry=proposal_context["expires_at"], protected=protected))
             reply_text = "\n\n".join(lines)

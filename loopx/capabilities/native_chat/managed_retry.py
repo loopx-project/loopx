@@ -467,6 +467,8 @@ def _retry_observation(
     observed["response"] = {"native_loopx": projected} if projected is not None else None
     # Retaining an ambiguous wait and authorizing a retry require
     # different evidence. Do not infer automatic origin from a caller ID.
+    if "_managed_source_thread_id" in prior:
+        observed["accepted_thread_id"] = prior["_managed_source_thread_id"]
     if "_automatic_continuation" in prior:
         observed["automatic_advancement"] = prior["_automatic_continuation"] is True
     return observed
@@ -506,9 +508,7 @@ def _handoff_attempt(controller: Any, session: Mapping[str, Any], prior: Mapping
     if (not _only_selection_or_preparation(events, native) or events[-1].get("payload") != {"response": response}
             or events[0].get("payload") != {} or not _zero_write_hook_rows(native)):
         return None
-    journal = _inspect_turn_native_journals(
-        root, actor=actor, turn=prior, attempt_turn_instance_id=request["turn_instance_id"],
-        primary_resume_keys=[key] if key else [], replan_resume_keys=[], exact_attempt=True)
+    journal = _attempt_journal(root, request, prior, key)
     return {"prior": _retry_observation(prior, _retry_result(native)), "journal": journal}
 
 
@@ -562,6 +562,32 @@ def _interruption_trace(prior: Mapping[str, Any], events: list[Any]) -> bool:
             and isinstance(starts[0], Mapping) and starts[0].get("upstream_turn_id") == upstream)
 
 
+def _quota_worker_trace(prior: Mapping[str, Any], events: list[Any], result: Mapping[str, Any]) -> bool:
+    """Corroborate the refusal with the original opening and terminal records."""
+    if (not events or events[-1].get("payload") != {"response": prior.get("response")}
+            or events[0].get("payload") != {} or "upstream_turn_id" not in prior):
+        return False
+    if prior["upstream_turn_id"] is None:
+        return _only_selection_or_preparation(events, result)
+    request = prior.get("loopx_request")
+    if not isinstance(request, Mapping) or request.get("host") != "codex-app-server":
+        return _oar_launch_events(prior, events, result)
+    # Codex records the initial input even on a refusal. Extra items, steps,
+    # steering, output and incomplete logs all leave the worker unresolved.
+    phases = events[3:-2]
+    if (len(phases) < 3 or not _interruption_trace(prior, events)
+            or not _preparation_trace(events, ["turn.started", *["agent.phase"] * len(phases),
+                                               "native_loopx.result", "turn.completed"], result)):
+        return False
+    for row in phases:
+        payload = row.get("payload")
+        if not isinstance(payload, Mapping) or set(payload) - {"method", "label", "retry"}:
+            return False
+    return [row["payload"].get("method") for row in phases] == [
+        "turn/started", "item/started", "item/completed", *["error"] * (len(phases) - 3),
+    ]
+
+
 def _preparation_failure(prior: Mapping[str, Any], events: list[Any]) -> bool:
     return (prior.get("response") is None and "execution_dispatch" not in prior
             and [e.get("kind") for e in events] == ["turn.queued", "turn.failed"]
@@ -588,6 +614,8 @@ def recovery_probe(
         # A watch folds several windows. Report only its final disposition.
         if watch is None:
             record_check(service.controller, sid, "admission_failed")
+        if todo_id and not (choices or watch or obligation) and _is_quota_exhausted_native(completed_native_execution(prior) or {}):
+            return False  # quota_recovery_probe reads this worker's journal and events once.
         due_ms = quota_cooldown_due_ms(prior)
         if due_ms is not None and due_ms > time.time_ns() // 1_000_000:
             if watch is None:
@@ -656,9 +684,7 @@ def recovery_probe(
                 return False
             journal = "unknown"  # Never reclassify an interrupted journal as a terminal failure.
         else:
-            journal = _inspect_turn_native_journals(root, actor=actor, turn=prior,
-                attempt_turn_instance_id=request["turn_instance_id"], primary_resume_keys=[key] if key else [],
-                replan_resume_keys=[], exact_attempt=True)
+            journal = _attempt_journal(root, request, prior, key)
         inspection = None
         idle_thread = None
         if key and (launch or ((obligation or oar_input_refused) and journal == "zero_write")):
@@ -751,7 +777,8 @@ def quota_recovery_probe(
 ) -> QuotaRecover:
     """Collect original attempts for delayed recovery. Core owns eligibility and backoff."""
     def probe(slot: str, operation: str, prior: Mapping[str, Any]) -> str | None:
-        from ...control_plane.turn_driver.journal_store import find_loopx_turn_key_by_instance
+        from ...control_plane.turn_driver.journal_store import find_loopx_turn_key_by_instance, turn_journal_path
+        from ...paths import validate_goal_id_path_segment
         from .managed_goal_continuation import record_check
 
         sid = actor["session_id"]
@@ -794,11 +821,21 @@ def quota_recovery_probe(
             source = _retry_observation(first)
         native = native or {}
         key = native.get("resume_turn_key")
+        key = key if isinstance(key, str) and key else None
+        quota_worker = quota and not choices
         inspection = None
+        selector = choices and _selector_event(native) and native["agent_selection"].get("todo_id") is not None
+        events = service.store.recovery_events(
+            sid, prior["turn_id"], compaction_revision=prior.get("event_compaction_revision"),
+        ) if restart_probe or quota_worker or selector else []
+        # Discovery cannot repair an incomplete opening or undo worker activity.
+        # A clean trace still requires the original journal and Core admission.
+        worker_clear = quota_worker and key and _quota_worker_trace(prior, events, native)
+        if quota_worker and not worker_clear:
+            return None
+        selection_trace = (selector and _only_selection_or_preparation(events, native)
+                           and events[-1].get("payload") == {"response": prior.get("response")})
         if restart_probe:
-            events = service.store.recovery_events(
-                sid, prior["turn_id"], compaction_revision=prior.get("event_compaction_revision"),
-            )
             if not _interruption_trace(prior, events):
                 return None
             found_key = find_loopx_turn_key_by_instance(
@@ -813,29 +850,26 @@ def quota_recovery_probe(
                 except (OSError, ValueError, RuntimeError):
                     return None
         else:
-            journal = _inspect_turn_native_journals(
-                # Check both the slot and its retry in one journal lookup.
-                root, actor=actor, turn=prior,
-                attempt_turn_instance_id="managed-session." + slot if source else request["turn_instance_id"],
-                primary_resume_keys=[key] if isinstance(key, str) and key else [],
-                replan_resume_keys=[], exact_attempt=True,
-            )
-            if quota and not choices:
-                if not isinstance(key, str) or not key or journal != "zero_write":
+            # Only a quota worker can retry with an existing journal. A file can
+            # rule out absence, but a miss cannot exclude a sibling or replan.
+            if key and not quota_worker:
+                try:
+                    goal = validate_goal_id_path_segment(actor["goal_id"])
+                    if turn_journal_path(root, goal_id=goal, turn_key=key).is_file():
+                        return None
+                except (OSError, ValueError):
+                    return None
+            attempt = {**request, "turn_instance_id": "managed-session." + slot} if source else request
+            journal = _attempt_journal(root, attempt, prior, key)
+            if quota_worker:
+                if journal != "zero_write":
                     return None
                 inspection = inspect_loopx_turn_journal(
                     root, goal_id=actor["goal_id"], agent_id=actor["agent_id"], turn_key=key, retry_failed=True,
                 )
             elif journal != "absent":
                 return None
-        selection_trace = False
-        if choices and _selector_event(native) and native["agent_selection"].get("todo_id") is not None:
-            events = service.store.recovery_events(
-                sid, prior["turn_id"], compaction_revision=prior.get("event_compaction_revision"),
-            )
-            selection_trace = (_only_selection_or_preparation(events, native)
-                               and events[-1].get("payload") == {"response": prior.get("response")})
-        projected = _retry_result(native, quota_worker=quota and not choices)
+        projected = _retry_result(native, quota_worker=quota_worker)
         if quota or native.get("error_code") == "turn_todo_selection_rejected":
             reset = _quota_reset_seconds(native)
             if reset is not None:
@@ -857,6 +891,7 @@ def quota_recovery_probe(
             pre_dispatch_recovery=pre_dispatch,
             inspection=inspection,
             **({"preparation_source": source} if source else {}),
+            **({"worker_trace_clear": worker_clear} if quota_worker else {}),
             **({"selection_event": projected} if selection_trace else {}),
         )
         if due is not None:
@@ -1283,6 +1318,12 @@ def task_stop_observation(
         # Historical windows never need another scan of the ingress ledger.
         if latest and execution.get("result_kind") == "wait" and steered_wait(controller.store, turn):
             proof["delivered_live_steer"] = True
+        if latest and proof.get("incomplete_result") == "no_typed_host_result" and session.get("agent_id") == "agy-cli":
+            from .managed_progress import managed_thread_rotation
+
+            proof["stalled_thread"] = managed_thread_rotation(
+                controller, session, "agy-cli", session.get("upstream_thread_id"), stalled_turn=turn,
+            )
         if needs_settlement_journal(execution) and execution.get("replayed") is True:
             proof.update(_interrupted_facts(completed_native_execution(turn)))
         proof.update(_executor_window(session, turn, following), observed_at_ms=time.time_ns() // 1_000_000,
@@ -1336,8 +1377,8 @@ def _journal_observation(
         if execution.get("result_kind") == "wait" and isinstance(receipt, Mapping):
             from ...control_plane.turn_driver.host_candidate import stopped_result_reason
 
-            if stopped_result_reason(journal, receipt) not in (None, "wait"):
-                facts["incomplete_result"] = True
+            if (reason := stopped_result_reason(journal, receipt)) not in (None, "wait"):
+                facts["incomplete_result"] = reason
         if "status" not in execution:
             facts["inspection"].update(recovery_decision=proof["recovery_decision"], completed_phases=journal["completed_phases"])
         if isinstance(journal.get("host"), Mapping):
@@ -1471,10 +1512,7 @@ def _review_retry(
             if root is None:
                 break
             key = native.get("resume_turn_key") if native else None
-            journal = _inspect_turn_native_journals(
-                root, actor=actor, turn=prior, attempt_turn_instance_id="managed-session." + slot,
-                primary_resume_keys=[key] if key else [], replan_resume_keys=[], exact_attempt=True,
-            )
+            journal = _attempt_journal(root, {**request, "turn_instance_id": "managed-session." + slot}, prior, key)
             parent = None
             if source is not None:
                 parent = _retry_observation(source, _retry_result(completed_native_execution(source) or {}))
@@ -1714,14 +1752,18 @@ def _selection_observation(
         return task_stop_observation(controller, session, request["actor"], turn, execution)
     if turn.get("upstream_turn_id") or turn.get("delta_count") != 0:
         return None
+    window = _executor_window(session, turn)
+    # Only cross-executor selection gaps consume an absence proof. Let Core
+    # observe the window without claiming absence or reading unrelated history.
+    if window["source"] == window["target"]:
+        return window
     _, root = native_goal_source(controller, request["actor"]["goal_id"])
     if root is None or not _settled_selection_events(
         controller.store, turn, execution, following=None, actor=request["actor"],
         choices=request["advancement_choices"], root=root,
     ):
         return None
-    return dict(selection_only=True, journal=_attempt_journal(root, request, turn, key),
-                **_executor_window(session, turn))
+    return dict(selection_only=True, journal=_attempt_journal(root, request, turn, key), **window)
 
 
 def superseded_stop(
@@ -1761,6 +1803,7 @@ def held_choice_ids(
 ) -> set[str]:
     """Only a selected task revision can retain a stop. Chat ordering is irrelevant."""
     from .managed_history import managed_history
+    from .managed_route import reviewed_after_wait
 
     index = index or managed_history(store, actor["session_id"], revisions)
     stopped: list[ScheduledTurnCheck] = []
@@ -1787,6 +1830,9 @@ def held_choice_ids(
             continue
         if execution.get("status") in ("stopped", "failed") or execution.get("result_kind") == "repair_required":
             proof = task_stop_observation(controller, session, owner, turn, execution, latest=True)
+            if (controller is not None and proof and execution.get("result_kind") == "host_failure"
+                    and reviewed_after_wait(store, controller, actor, index, turn, tid)):
+                proof["reviewed_todo"] = tid
             if proof and execution.get("status") == "failed" and (reset := _quota_reset_seconds(execution)):
                 execution = {**execution, "quota_reset_seconds": reset}
             if execution.get("status") == "stopped" and execution.get("result_kind") == "user_action_required":

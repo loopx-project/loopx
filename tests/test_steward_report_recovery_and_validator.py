@@ -1799,7 +1799,7 @@ def test_acquire_steward_task_lease_rotates_idempotency_key_when_expired_lease_c
 
     calls: list[list[str]] = []
 
-    def fake_native_command(_controller, argv: list[str]) -> dict[str, object]:
+    def fake_native_command(_controller, argv: list[str], *, bound_turn_instance_id=None) -> dict[str, object]:
         calls.append(list(argv))
         if argv[:2] == ["task-lease", "inspect"]:
             return {
@@ -1812,7 +1812,7 @@ def test_acquire_steward_task_lease_rotates_idempotency_key_when_expired_lease_c
                     "idempotency_key": "advancement.same-instance",
                 },
             }
-        assert argv[:2] == ["task-lease", "acquire"]
+        assert argv[:2] == ["task-lease", "acquire"] and bound_turn_instance_id == "advancement.same-instance"
         return {
             "ok": True,
             "lease": {
@@ -2121,6 +2121,16 @@ def test_followup_rearm_reconciles_persisted_native_effects_before_terminal_rear
         },
         "schema_version": "loopx_turn_execution_v0",
     }
+    # A rejected report does not erase the separate replan write or its charge.
+    mixed = FakeStore(interrupted_turn, events=[
+        {"kind": "native_loopx.replan_result", "payload": {
+            **committed_without_chat_delivery["response"]["native_loopx"], "result_kind": "replan_required",
+        }},
+        {"kind": "native_loopx.result", "payload": zero_write_failed_payload},
+    ])
+    assert is_terminal_rearmable_followup_todo(mixed, actor, todo, now=after_cooldown) is False
+    assert _run_rearm(mixed, allow_terminal_rearm=True) == (False, [])
+
     zero_write_event_store = FakeStore(
         interrupted_turn,
         events=[{"kind": "native_loopx.result", "payload": zero_write_failed_payload}],

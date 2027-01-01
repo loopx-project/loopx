@@ -511,6 +511,7 @@ function publicChatTurn(turn: JsonObject | null): JsonObject | null {
       k === "_acceptance" ||
       k === "_automatic_continuation" ||
       k === "_managed_wake_id" ||
+      k === "_managed_source_thread_id" ||
       (k === "response" && reserved)
     ) {
       continue;
@@ -1511,6 +1512,7 @@ export async function restoreManagedSessionIfIdle(params: JsonObject): Promise<J
 export async function recordContextUsage(params: JsonObject): Promise<JsonObject> {
   const paths = chatStorePaths(String(params.runtime_root));
   const sessionId = String(params.session_id);
+  const live = Object.hasOwn(params, "turn_id");
   const inputNumbers = applySourceNumberTokens(params, params.source_number_tokens);
   const normalized = coerceContextUsage(params.value, inputNumbers);
   if (normalized === null) {
@@ -1525,27 +1527,22 @@ export async function recordContextUsage(params: JsonObject): Promise<JsonObject
       const parsed = await loadSessionParsed(sPath, paths);
       if (parsed === null) throwChatKeyError("chat session was not found");
       const payload = parsed.value;
-      if (jsonDeepEqualWithNumbers(payload.latest_context_usage, parsed.numbers, normalized, undefined)) {
-        const out: JsonObject = { session: payload };
-        return {
-          ...out,
-          source_number_tokens: collectOutputNumberTokens(out, parsed.numbers),
-        };
+      if (live && (typeof params.turn_id !== "string" || !params.turn_id || payload.active_turn_id !== params.turn_id)) {
+        throwChatValueError("context usage does not belong to the active Turn");
       }
-      payload.latest_context_usage = normalized;
-      parsed.numbers.get(payload)?.delete("latest_context_usage");
-      await atomicWriteChatJson(sPath, payload, {
-        preserveMode: true,
-        numbers: parsed.numbers,
-        paths,
-      });
+      if (!jsonDeepEqualWithNumbers(payload.latest_context_usage, parsed.numbers, normalized, undefined)) {
+        payload.latest_context_usage = normalized;
+        parsed.numbers.get(payload)?.delete("latest_context_usage");
+        await atomicWriteChatJson(sPath, payload, { preserveMode: true, numbers: parsed.numbers, paths });
+      }
       const out: JsonObject = { session: payload };
       return {
         ...out,
         source_number_tokens: collectOutputNumberTokens(out, parsed.numbers),
       };
     },
-    { heldLocks },
+    // A live reading is optional. Never queue the provider behind a Session writer.
+    { heldLocks, timeoutMs: live ? 0 : undefined },
   );
 }
 

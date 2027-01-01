@@ -18,16 +18,18 @@ import {DEFAULT_TASK_LEASE_TTL_SECONDS, LEASE_WORKSPACE_DIVERGENCE} from "../wor
 import {matchesObservedLeaseWorkspace, observeLeaseWorktree, sameLeaseWorkspace} from "../work_items/task_lease_workspace.ts";
 import type {AuthorityStore} from "./authority_store.ts";
 import {canonicalAuthorityObject, canonicalAuthoritySha256, requireAuthorityStoreId} from "./authority_store_codec.ts";
-import {indexCoordinationProjection, validateCoordinationTodoReadModel} from "./coordination_projection.ts";
+import {indexCoordinationProjection} from "./coordination_projection.ts";
 import {executeCoordinationTodoUpdate, idleDraftOperation} from "./todo_update.ts";
 import {decodeTaskLeaseProof} from "./task_lease_proof.ts";
-import {continuationExecutionAuthority, sealLeasedContinuationAdoption} from "./continuation_adoption.ts";
+import {continuationRead, sealLeasedContinuationAdoption} from "./continuation_adoption.ts";
 import {COORDINATION_TODO_CLAIM_RECEIPT_SCHEMA, executeCoordinationTodoClaim, todoClaimRequestIdentity} from "./todo_claim.ts";
 import {claimExecutionKey, claimExecutionProof, prepareClaimExecution, type ClaimWorkspaceObserver} from "./claim_execution.ts";
 import {registryAuthoritySourceCheck, requireReviewedRegistrySha256} from "./authority_source.ts";
 import {canonicalTaskLease} from "./task_lease_state.ts";
 import {leaseVersion, leaseIsActive} from "../work_items/task_lease_acquire.ts";
 import {executeCanonicalTaskLeaseLifecycle} from "./task_lease_lifecycle.ts";
+import {goalObjectiveWorkGuard} from "../goals/goal_objective.ts";
+import {todoExecutionDependencyRejection} from "./todo_execution_dependency.ts";
 import {planLeaseClaimTransfer} from "./lease_claim_transfer.ts";
 import {
   CONTINUATION_NOTE_MARKER,
@@ -203,6 +205,22 @@ async function recordedOutputs(workspace: string, note: JsonObject) {
   }
 }
 
+// Planning the pair never grants execution or commits the proposed change.
+function transferPairRejection(head: JsonObject, todo: JsonObject | undefined, owner: string, target: string,
+  registered: string[]) {
+  const plan = planLeaseClaimTransfer({requested: true,
+    handoff_mode: typeof head.handoff_mode === "string" ? head.handoff_mode : "legacy",
+    todo, owner, new_owner: target, registered_agents: registered, updated_at: new Date().toISOString()});
+  if (plan.status === "rejected") return reject(plan.code, "Review the selected task and its proposed receiver");
+  return plan.status === "transfer" ? null : reject("invalid_continuation_request", "Select a different receiver");
+}
+
+async function transferInputs(input: JsonObject, note: JsonObject, environment: {ready: boolean}) {
+  const outputs = environment.ready && input.review_outputs === true
+    ? await recordedOutputs(String(input.workspace), note) : undefined;
+  return {ready: environment.ready && (!outputs || outputs.ready), outputs};
+}
+
 /** A ready session owns no running execution. Obtain a new sender preparation
  * at the reviewed head, then move the claim and lease at exactly that commit.
  * An interrupted transfer can recover only its own preparation receipt. */
@@ -224,26 +242,18 @@ async function transferIdleTodo(store: AuthorityStore, input: JsonObject, goalId
     ...(input.review_outputs === true ? {review_outputs: true} : {})});
   const preparation = "handoff-source:" + request;
   const execution = {...scope, actor_agent_id: owner, registered_agents: registered};
-  const currentInputs = async (head: JsonObject) => {
-    if (!(await availability(workspace, artifacts, null)).ready) return false;
-    if (input.review_outputs === true) {
-      const todo = indexCoordinationProjection(head, goalId).todos.get(todoId)!;
-      const note = validateContinuationNote(todo.note, computeContinuationTodoFacts(todo));
-      if (!note.valid || !note.note || !(await recordedOutputs(workspace, note.note)).ready) return false;
-    }
-    return sourceCurrent();
-  };
+  const currentInputs = async (note: JsonObject) =>
+    (await transferInputs(input, note, await availability(workspace, artifacts, null))).ready && await sourceCurrent();
   const inspectSource = (head: JsonObject) => {
     const index = indexCoordinationProjection(head, goalId);
     const todo = index.todos.get(todoId);
-    const plan = planLeaseClaimTransfer({requested: true, handoff_mode: String(head.handoff_mode),
-      todo, owner, new_owner: target, registered_agents: registered, updated_at: new Date().toISOString()});
-    if (plan.status === "rejected") return reject(plan.code, "Review the selected task and its proposed receiver");
+    const refusal = transferPairRejection(head, todo, owner, target, registered);
+    if (refusal) return {refusal};
     const note = todo && validateContinuationNote(todo.note, computeContinuationTodoFacts(todo));
     if (!note?.valid || note.note?.source_session !== session) {
-      return reject("continuation_not_ready", "Use the original session and a current, explicitly prepared handoff note");
+      return {refusal: reject("continuation_not_ready", "Use the original session and a current, explicitly prepared handoff note")};
     }
-    return null;
+    return {note: note.note, lease: index.leases.get(todoId)};
   };
   const sender = {...execution, operation_id: preparation, expected_role: "agent", claimed_by: owner,
     expected_provider_revision: revision, manage_execution: true, dry_run: false, now: new Date()};
@@ -252,13 +262,13 @@ async function transferIdleTodo(store: AuthorityStore, input: JsonObject, goalId
     const head = await store.loadAuthority();
     if (head.status !== "loaded") return {ok: false, ...head};
     if (head.provider_revision !== revision) return reject("provider_revision_mismatch", "Review the task again before transferring");
-    const refusal = inspectSource(head.head);
-    if (refusal) return refusal;
-    const lease = indexCoordinationProjection(head.head, goalId).leases.get(todoId);
+    const source = inspectSource(head.head);
+    if (source.refusal) return source.refusal;
+    const {lease} = source;
     if (lease && leaseIsActive(canonicalTaskLease(lease, goalId, todoId), new Date())) {
       return reject("todo_lease_conflict", "An execution still holds the task. Wait for it to finish or use its authorized transfer");
     }
-    if (!await currentInputs(head.head)) return reject("continuation_not_ready", "Restore required inputs and check the original registration");
+    if (!await currentInputs(source.note)) return reject("continuation_not_ready", "Restore required inputs and check the original registration");
     const claimed = await executeCoordinationTodoClaim(store, {...sender, required_handoff_mode: "hard_lease",
       now: new Date()}, sourceCurrent, observeWorkspace);
     receipt = await store.readReceipt(preparation);
@@ -291,11 +301,13 @@ async function transferIdleTodo(store: AuthorityStore, input: JsonObject, goalId
     expected_provider_revision: receipt.provider_revision, required_handoff_mode: "hard_lease",
     ttl_seconds: DEFAULT_TASK_LEASE_TTL_SECONDS, registered_agents: registered, now: new Date()}, async () => {
       const current = await store.loadAuthority();
-      if (current.status !== "loaded" || current.provider_revision !== receipt.provider_revision || inspectSource(current.head)) {
+      if (current.status !== "loaded" || current.provider_revision !== receipt.provider_revision) {
         throw new Error("Review the changed task before transferring");
       }
+      const source = inspectSource(current.head);
+      if (source.refusal) throw new Error(String(source.refusal.reason));
       await claimExecutionProof(store, current.head, {...execution, now: new Date()}, preparation, observeWorkspace);
-      if (!await currentInputs(current.head)) throw new Error("Restore required inputs and check the original registration");
+      if (!await currentInputs(source.note)) throw new Error("Restore required inputs and check the original registration");
     });
   if (!accepted.has(String(moved.status))) return {...reject(String(moved.reason_code ?? moved.conflict_kind ?? "continuation_not_ready"),
     "Sender preparation was recorded. Inspect current ownership and retry only the original request"), sender_prepared: true};
@@ -355,8 +367,9 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
       input.expected_provider_revision !== head.provider_revision) {
     return reject("provider_revision_mismatch", "Refresh the selected task before inspecting the handoff");
   }
-  validateCoordinationTodoReadModel(head.head, goalId);
-  const projection = indexCoordinationProjection(head.head, goalId);
+  const actor = {goal_id: goalId, agent_id: agentId, registered_agents: registered, proof};
+  const read = continuationRead(head.head, actor);
+  const {projection} = read;
   let todoId = selected;
   if (todoId === null) {
     let count = 0;
@@ -372,19 +385,12 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
   if (!todo) return reject("todo_not_found", "The stable Todo ID no longer exists; do not recreate it from text");
   if (todo.status !== "open" || todo.archive_state !== "active") return reject("todo_not_open", "Todo is no longer open and active");
   if (input.action === "inspect" && targetAgentId !== null) {
-    // Reuse the exact claim planner without applying its proposed mutation.
-    // This checks the pairing only. It neither supplies nor grants a lease.
-    const plan = planLeaseClaimTransfer({requested: true,
-      handoff_mode: typeof head.head.handoff_mode === "string" ? head.head.handoff_mode : "legacy",
-      todo, owner: agentId, new_owner: targetAgentId, registered_agents: registered, updated_at: new Date().toISOString()});
-    if (plan.status === "rejected") return reject(plan.code, "Review the selected task and its proposed receiver");
-    if (plan.status !== "transfer") return reject("invalid_continuation_request", "Select a different receiver");
+    const refusal = transferPairRejection(head.head, todo, agentId, targetAgentId, registered);
+    if (refusal) return refusal;
   }
   const leased = ![undefined, "legacy", "soft_claim"].includes(head.head.handoff_mode as string | undefined)
     || projection.leases.has(todoId);
-  const authorityInput = {goal_id: goalId, todo_id: todoId, agent_id: agentId,
-    registered_agents: registered, proof};
-  const execution = leased ? continuationExecutionAuthority(head.head, authorityInput)
+  const execution = leased ? read.execution(todoId)
     : {allowed: true, reason_code: "lease_not_required"};
   const common = {goal_id: goalId, todo_id: todoId, expected_role: "agent",
     actor_agent_id: agentId, registered_agents: registered, dry_run: false, now: new Date()};
@@ -498,10 +504,11 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
     // retried. Keep its original receipt, but verify the owner-bound facts
     // and execution authority again even when the note bytes still match.
     const committed = accepted.has(String(result.status));
-    const saved = current.status === "loaded" ? indexCoordinationProjection(current.head, goalId).todos.get(todoId) : undefined;
+    const latest = current.status === "loaded" ? continuationRead(current.head, actor) : null;
+    const saved = latest?.projection.todos.get(todoId);
     const verified = committed && current.status === "loaded" && saved?.note === note &&
       computeContinuationTodoFacts(saved) === todoFacts &&
-      (!leased || continuationExecutionAuthority(current.head, authorityInput).allowed);
+      (!leased || latest?.execution(todoId).allowed === true);
     return {ok: verified, action: "prepare", result,
       ...(committed && !verified ? {reason_code: "continuation_not_ready",
         reason: "Preparation was recorded but current authority or context could not be verified. Inspect before transferring."} : {}),
@@ -532,9 +539,29 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
   const sameSession = validNote && note!.source_session === sessionId;
   const canAdopt = validNote && environment.ready === true && !sameSession &&
     (!leased || (execution.allowed && !otherTarget));
+  // The selected pair already passed planLeaseClaimTransfer. A prepared idle
+  // sender cannot execute now, but transferIdleTodo can acquire execution.
+  // Check the same head without claiming or forwarding the proposed lease.
+  let outputs;
+  let idleAction: InspectionAction | undefined;
+  if (input.action === "inspect" && otherTarget && sameSession && note && environment.workspace_available &&
+      !proof && execution.reason_code === "handoff_mode_requires_lease" && observeWorkspace &&
+      !goalObjectiveWorkGuard(head.head, agentId) && !todoExecutionDependencyRejection(projection.todos, todoId, common.now)) {
+    const lease = projection.leases.get(todoId);
+    if (!lease || !leaseIsActive(canonicalTaskLease(lease, goalId, todoId), common.now)) {
+      const plan = await prepareClaimExecution(head.head, {...common, claimed_by: agentId,
+        operation_id: "handoff-preview"}, observeWorkspace).catch(() => null);
+      if (plan && "lease" in plan) {
+        const review = await transferInputs(input, note, environment);
+        outputs = review.outputs;
+        idleAction = review.ready ? "review_transfer" : "restore_inputs";
+      }
+    }
+  }
   // Keep localized displays independent of both recovery prose and task text.
   // These are inspection hints only. Writes still validate the current head.
   const inspectionStep = (): [InspectionAction, unknown] => {
+    if (idleAction) return [idleAction, null]; // Targeted previews expose the action only.
     if (canAdopt && environment.workspace_matches === false) {
       return ["resolve_execution", `You can adopt the context here. ${LEASE_WORKSPACE_DIVERGENCE.reason}`];
     }
@@ -542,6 +569,9 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
     if (leased && !execution.allowed) {
       if (owner && execution.reason_code === "lease_fence_required") {
         return ["inspect_with_proof", "Repeat handoff inspect with your current --task-lease-idempotency-key and --task-lease-expected-version."];
+      }
+      if (owner && sameSession && execution.reason_code === "handoff_mode_requires_lease") {
+        return ["resolve_execution", "Execution is blocked. Review reassignment with handoff inspect --target-agent-id. Transfer requires authorization."];
       }
       return ["resolve_execution", "Resolve execution_authority first. Changing owners requires an authorized task-lease transfer --transfer-claim."];
     }
@@ -569,16 +599,6 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
   if (input.action === "inspect") {
     // Forward only the allowlisted preview to an authorized display. A missing
     // or stale account of earlier attempts cannot establish zero failures.
-    const lease = projection.leases.get(todoId);
-    let outputs;
-    if (input.review_outputs === true && targetAgentId && sameSession && note && environment.ready &&
-        observeWorkspace && (!lease || !leaseIsActive(canonicalTaskLease(lease, goalId, todoId), common.now))) {
-      // Run the existing, pure acquisition plan. A repository root can hold the
-      // recorded files but still be ineligible for an isolated code assignment.
-      const plan = await prepareClaimExecution(head.head, {...common, claimed_by: agentId,
-        operation_id: "handoff-preview"}, observeWorkspace).catch(() => null);
-      if (plan && "lease" in plan) outputs = await recordedOutputs(String(input.workspace), note);
-    }
     const preview = {...facts, ...(outputs ? {recorded_outputs: outputs} : {}), agent_id: agentId, claimed_by: todo.claimed_by ?? null,
       source_session_matches: validNote ? sameSession : null,
       execution_authority: leased ? {allowed: execution.allowed, reason_code: execution.reason_code} : null,
@@ -614,7 +634,7 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
     continuation_note_facts: noteValidation.noteFacts,
   } : undefined;
   const result = leased
-    ? await sealLeasedContinuationAdoption(store, {...authorityInput, session_id: sessionId,
+    ? await sealLeasedContinuationAdoption(store, {...actor, todo_id: todoId, session_id: sessionId,
         operation_id: requireAuthorityStoreId(input.operation_id, "operation id"),
         expected_provider_revision: requireAuthorityStoreId(input.expected_provider_revision, "expected revision"),
         note_facts: noteValidation.noteFacts})
@@ -624,11 +644,12 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
     transfer_grant: transferGrant});
   // Historical receipt replay alone never proves current authority.
   const current = await store.loadAuthority();
-  const currentTodo = current.status === "loaded" ? indexCoordinationProjection(current.head, goalId).todos.get(todoId) : undefined;
+  const latest = current.status === "loaded" ? continuationRead(current.head, actor) : null;
+  const currentTodo = latest?.projection.todos.get(todoId);
   const verified = currentTodo?.status === "open" && currentTodo.archive_state === "active" &&
     currentTodo.claimed_by === adoptOwnerId && currentTodo.note === todo.note && stableFacts(currentTodo) === preClaimFacts &&
     current.status === "loaded" && current.provider_revision === result.provider_revision &&
-    (!leased || continuationExecutionAuthority(current.head, authorityInput).allowed);
+    (!leased || latest?.execution(todoId).allowed === true);
   return {...packet, action: "adopt", ok: accepted.has(String(result.status)) && verified,
     ...(leased ? {adoption: result} : {claim: result}), current_authority_verified: verified, target_agent_id: adoptOwnerId,
     provider_revision: current.status === "loaded" ? current.provider_revision : null};

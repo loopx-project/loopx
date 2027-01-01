@@ -256,6 +256,42 @@ const MANAGED_REUSABLE_TASK_KEYS = new Set([
   "task_orchestration_contract", "execution_policy", "todo_backlog_hygiene",
 ]);
 
+const CORE_GOAL_INTENT_FIELDS =
+  ["objective", "objective_missing", "objective_source", "objective_revision", "objective_digest"];
+
+/** When both sources and horizon move to a reader, preserve the same
+ * intent as a Quota delta. Never truncate an objective to fit the budget. */
+export function compactSelectedHorizon(decision: JsonObject, value: unknown, selectedId: string, limit: number): JsonObject | null {
+  const horizon = jsonObject(value);
+  if (!horizon || typeof horizon.goal_id !== "string" || !horizon.goal_id.trim()
+      || typeof horizon.agent_id !== "string" || !horizon.agent_id.trim()
+      || horizon.goal_id !== decision.goal_id || horizon.agent_id !== jsonObject(decision.agent_identity)?.agent_id
+      || horizon.selected_todo_id !== selectedId) return null;
+  const core = jsonObject(horizon.core_goal);
+  if (!core || core.objective_missing !== false || typeof core.objective !== "string" || !core.objective.trim()) return null;
+  const intent = Object.fromEntries(CORE_GOAL_INTENT_FIELDS.filter(key => Object.hasOwn(core, key))
+    .map(key => [key, core[key]]));
+  if (Object.values(intent).some(value => value !== null && typeof value === "object")) return null;
+  const summary = {core_goal: intent, offloaded: true, pointer: "/planning_horizon"};
+  return bytes(summary) <= limit ? summary : null;
+}
+
+// A tree digest identifies the checks. Their verdicts can change under
+// the same digest. Leave evidence and histories in the captured source.
+export function acceptanceTreeDecisionPaths(content: JsonObject | null | undefined): Path[] {
+  if (content?.status !== "loaded" || content.ok === false || content.read_complete === false) return [];
+  const tree = jsonObject(jsonObject(content.goal_acceptance_contract)?.acceptance_tree);
+  if (!tree) return [];
+  const paths: Path[] = [];
+  for (const field of ["revision", "milestone_status"]) {
+    if (Object.hasOwn(tree, field)) paths.push(["acceptance_tree", field]);
+  }
+  if (typeof jsonObject(tree.turn_guidance)?.recommended_action === "string") {
+    paths.push(["acceptance_tree", "turn_guidance", "recommended_action"]);
+  }
+  return paths;
+}
+
 /** Keep intent readable without the baseline. Only verified task navigation
  * can select an outcome. Its evidence and peer history stay reusable. */
 function intentPaths(context: JsonObject, surface: Surface): Path[] {
@@ -273,7 +309,7 @@ function intentPaths(context: JsonObject, surface: Surface): Path[] {
   const horizon = surface === "turn_envelope" ? ["action", "planning_horizon"] : ["planning_horizon"];
   for (const carrier of [horizon, ["autonomous_replan_obligation", "replan_context"]]) {
     pin([...prefix, ...carrier, "core_goal"], descend(task, carrier)?.core_goal,
-      ["objective", "objective_missing", "objective_source", "objective_revision", "objective_digest"]);
+      CORE_GOAL_INTENT_FIELDS);
   }
   const work = surface === "work_context" ? [] : surface === "turn_envelope" ? ["work_context"]
     : ["interaction_contract", "agent_channel", "work_context"];
@@ -287,6 +323,7 @@ function intentPaths(context: JsonObject, surface: Surface): Path[] {
     const contract = jsonObject(content?.goal_acceptance_contract);
     const base = [...prefix, ...work, "sources", index, "content", "goal_acceptance_contract"];
     pin([...base, "goal_objective"], contract?.goal_objective, ["objective", "revision", "digest"]);
+    for (const path of acceptanceTreeDecisionPaths(content)) paths.push([...base, ...path]);
     const rows = jsonObject(contract?.outcome_requirements)?.outcomes;
     const selected = capturedOutcomeSelection(task, source);
     if (!Array.isArray(rows) || !selected?.expanded) return;

@@ -526,8 +526,9 @@ export async function readExecutionPreparationSource(input: JsonObject, dependen
     }
   }
   const leases = await Promise.all(selected.map(async ({todo_id, schema_version, status, owner, acquired_at, updated_at, expires_at,
-      idempotency_key, version, lease_epoch, write_repository, write_workspace}) =>
+      idempotency_key, version, lease_epoch, write_repository, write_workspace, bound_turn_instance_id}) =>
       ({todo_id, schema_version, status, owner, expires_at, idempotency_key, version, lease_epoch,
+        ...(bound_turn_instance_id !== undefined ? {bound_turn_instance_id} : {}),
         ...(takeover ? {acquired_at, updated_at, write_repository} : {}),
         ...(status === "active" && write_workspace != null && observe !== undefined
           ? {workspace_matches: await matchesObservedLeaseWorkspace(write_workspace, observe)} : {})})));
@@ -569,8 +570,10 @@ async function todoListPayload(input: JsonObject, original: JsonObject[], fields
   const roles: unknown[] = query.role == null ? ["user", "agent"] : [query.role];
   const select = async (source: JsonObject) => selectTodoReadFields({...input, fields: source.fields,
     field_evaluations: source.field_evaluations, roles, status: query.status ?? null,
-    // The queue formatter applies its own row cap and needs the unshortened titles.
-    todo_id: query.todo_id ?? null, agent_id: query.agent_id ?? null, limit: summary ? null : query.limit ?? null, source_name: sourceName});
+    // Summaries apply their own cap. Exact reads must retain all fields and
+    // detect ambiguity before any list limit can hide another matching row.
+    todo_id: query.todo_id ?? null, agent_id: query.agent_id ?? null,
+    limit: summary || query.todo_id ? null : query.limit ?? null, source_name: sourceName});
   let selected = await select(fields);
   if (selected.rejection) return selected;
   let projection = requireJsonObject(selected.projection, "Todo read projection");

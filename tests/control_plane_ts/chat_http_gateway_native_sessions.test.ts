@@ -378,6 +378,57 @@ test("native store-backed GET /api/chat/sessions filters locally and proxies spe
   });
 });
 
+test("native SSE drains an in-flight failure even when the first suffix is empty", async () => {
+  await withEnvAndTemp(async ({ root }) => {
+    const upstream = await startMockUpstream();
+    const oarRuntime = new TsChatOarRuntime({ runtimeRoot: root, hub: new OarSessionHub() });
+    const gateway = createChatHttpGateway({
+      upstreamUrl: upstream.url, pythonVersion: "3.12", runtimeRoot: root,
+      oarRuntime, ownsOarRuntime: true, ssePollIntervalMs: 10, sseHeartbeatIntervalMs: 10,
+    });
+    try {
+      const port = await listenGateway(gateway);
+      const session = { runtime_root: root, session_id: "sess-drain" };
+      await createSession({
+        ...session, goal_id: "goal-drain", agent_id: "opencode",
+        adapter_kind: "oar_runtime", upstream_thread_id: "t-drain",
+      });
+      const accepted = await acceptManagedTurn({
+        ...session, client_turn_id: "ct-drain", message: "stream", origin: "web",
+      });
+      const turn = { ...session, turn_id: String((accepted.turn as JsonObject).turn_id) };
+      // Pause the producer between failTurn's status write and its event append.
+      oarRuntime.hasInflightTurn = (sid, tid) => sid === turn.session_id && tid === turn.turn_id;
+      await updateTurn({ ...turn, changes: { status: "failed" } });
+      const url = `/api/chat/sessions/${turn.session_id}/turns/${turn.turn_id}/events?after=1`;
+      const stream = openSseStream(port, url);
+      try {
+        const response = await stream.waitHeaders;
+        assert.equal(response.statusCode, 200);
+        await stream.waitFrames((frames) => response.readableEnded || frames.some((f) => f.event === "heartbeat"));
+        assert.equal(response.readableEnded, false, "closed before the failure was appended");
+        await appendEventsBatch({
+          ...turn,
+          events: [{
+            schema_version: CHAT_EVENT_SCHEMA_VERSION, kind: "turn.failed",
+            created_at: new Date().toISOString(), payload: { error_code: "test_failure" },
+          }],
+        });
+        // Cleanup may still be in progress. Once delivered, EOF must not wait for it.
+        const frames = await stream.waitFrames(() => response.readableEnded);
+        assert.equal(frames.at(-1)?.event, "turn.failed");
+        assert.deepEqual(frames.filter((f) => f.id).map((f) => [f.id, f.event]), [["2", "turn.failed"]]);
+        assert.equal(upstream.requests.length, 0);
+      } finally {
+        stream.close();
+      }
+    } finally {
+      await gateway.close();
+      await upstream.close();
+    }
+  });
+});
+
 test("native SSE /events streams, redacts unqualified reasoning, reconnects, replays terminal, heartbeats, and falls back properly", async () => {
   await withEnvAndTemp(async ({ root, workDir }) => {
     const upstream = await startMockUpstream();

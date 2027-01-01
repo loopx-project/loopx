@@ -1628,7 +1628,8 @@ export async function continueLocalTodo(
       const store = await openRuntimeStore(root, goalId, dependencies);
       evidence.source_authority = sourceAuthorityFor(store);
       return {...await executeTodoContinuation(store, input,
-        input.action === "transfer" || input.review_outputs === true || input.idle === true
+        input.action === "transfer" || input.review_outputs === true || input.idle === true ||
+        (input.action === "inspect" && input.target_agent_id != null)
           ? claimWorkspaceObserver(input.workspace) : undefined), ...evidence};
     }, {businessWrite: input.action === "transfer" ? "task_lease_transfer" : "todo_update"});
   } catch (error) {

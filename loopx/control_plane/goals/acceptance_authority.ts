@@ -1,3 +1,4 @@
+import {withOutcomeCheckEvidence} from "./outcome_requirements.ts";
 import {bindGoalOutcomesStateOwner, GoalOutcomeValidationError, goalOutcomeCheckBasis, refineGoalOutcome, handoffGoalOutcomes,
   outcomeContextNavigation, outcomePlanningReadback, serializeGoalOutcomes} from "./outcome_requirements.ts";
 /** Acceptance effects use the existing canonical head, CAS and operation journal.
@@ -11,7 +12,7 @@ import {AuthorityStoreProtocolError, canonicalAuthorityObject, canonicalAuthorit
 import {CoordinationCommandReceipt} from "../coordination/command_receipt.ts";
 import {withCanonicalWriter} from "../coordination/local_authority_write.ts";
 import {openLocalAuthorityStore, localAuthorityOpenFailure} from "../coordination/local_authority_provider.ts";
-import {GOAL_ACCEPTANCE_SCHEMA, clearedGoalAcceptance, acceptanceKeys, acceptanceRequire, acceptanceTask,
+import {GoalAcceptanceRead, GOAL_ACCEPTANCE_SCHEMA, clearedGoalAcceptance, acceptanceKeys, acceptanceRequire, acceptanceTask,
   acceptanceText, acceptanceTodos, acceptanceCompletionRequirements, bindGoalAcceptanceStateOwner,
   goalAcceptanceTodoDigest, goalAcceptanceWorkDigest, normalizeAcceptanceResults,
   resolveGoalAcceptanceDocument, projectGoalAcceptance, readGoalAcceptance, readGoalAcceptanceAuthority,
@@ -433,6 +434,21 @@ export async function commitGoalAcceptanceVerification(store: AuthorityStore, va
   const verification: AcceptanceVerification = {operation_id: String(request.operation_id),
     contract_revision: state.revision, contract_digest: state.digest, todo_id: todoId,
     work_digest: goalAcceptanceWorkDigest(head.head, goalId, state.document.scope), results};
+  // A previous ACK for failure must not silence a regression after a pass.
+  // Anchor only the affected checks to the intervening pass. Repeated failed
+  // verification operations must keep the same checkpoint.
+  const prior = state.verification;
+  if (head.head.goal_outcomes && todoId === null && prior?.todo_id === null &&
+      prior.contract_revision === state.revision && prior.work_digest === verification.work_digest) {
+    const passed = new Set(prior.results.filter(row => row.passed).map(row => row.criterion_id));
+    const refs = new Map<string, string>();
+    for (const {criterion_id: id, passed: ok} of results) {
+      if (ok) continue;
+      if (passed.has(id)) refs.set(id, canonicalAuthoritySha256([prior.operation_id, id]));
+      else if (prior.regression_refs && Object.hasOwn(prior.regression_refs, id)) refs.set(id, prior.regression_refs[id]!);
+    }
+    if (refs.size) verification.regression_refs = Object.fromEntries(refs);
+  }
   return commit(store, request, head, {...state, verification}, command, "verify");
 }
 
@@ -652,7 +668,9 @@ export async function inspectGoalAcceptance(
     ...(state ? acceptanceTask(key, todo, state)
       : {todo_id: key, state: "unbound", criterion_ids: [], applicable: false}),
   }));
-  const contract = projectGoalAcceptance(head.head, goalId, registeredAgents);
+  const contract = new GoalAcceptanceRead(head.head, goalId).contract(registeredAgents, {
+    inspectTree: includeWorkDetails && todoId === undefined && contextAgentId === undefined,
+  });
   const context = !includeWorkDetails && contextAgentId !== undefined
     ? outcomeContextNavigation(head.head, goalId, contextAgentId, todoId ?? null, contract) : null;
   if (context && (!Array.isArray(registeredAgents) || !registeredAgents.includes(contextAgentId))) {
@@ -670,6 +688,18 @@ export async function inspectGoalAcceptance(
     ...(context === null ? {} : {outcome_context: {...context, provider_revision: head.provider_revision}}),
     ...(agentId === undefined ? {} : {planning_requirements: outcomePlanningReadback(contract, agentId)}),
     goal_acceptance_contract: contract});
+}
+
+export function matchesTreeRunPlan(
+  document: JsonObject,
+  tree: Pick<AcceptanceTreeState, "digest" | "revision">,
+  cold: boolean,
+  goalInstanceId: string | null,
+): boolean {
+  return document.expected_goal_instance_id === goalInstanceId &&
+    document.auto_bootstrap === cold &&
+    document.expected_tree_digest === tree.digest &&
+    document.expected_tree_revision === tree.revision;
 }
 
 export async function mutateGoalAcceptanceTree(
@@ -805,13 +835,11 @@ export async function mutateGoalAcceptanceTree(
       );
     }
     if (existingTree !== null && actor !== null) {
-      return source(
-        store,
-        failure(
-          "acceptance_tree_already_initialized",
-          "AcceptanceTree is already initialized for this Goal; Agents must use evolve-tree (append-only tightening) rather than re-bootstrapping.",
-        ),
-      );
+      const detail = "AcceptanceTree already exists. Inspect it first. Use evolve-tree with update_gates for an existing gate or append_gates for a new one. Replacing a configured command requires owner approval.";
+      return source(store, {
+        ...failure("acceptance_tree_already_initialized", detail),
+        error_detail: detail,
+      });
     }
     const resolvedObjective = resolveGoalObjectiveText();
     const explicitOwnerDefinition =
@@ -884,11 +912,10 @@ export async function mutateGoalAcceptanceTree(
         owner_goal_ref: goalRef,
       });
       autoBootstrapped = true;
-    } else if (
-      typeof doc.expected_tree_digest === "string" &&
-      doc.expected_tree_digest.length > 0 &&
-      baseTree.digest !== doc.expected_tree_digest
-    ) {
+    }
+    // The digest describes the contract. A peer verdict advances only the
+    // revision, and a cold plan must never attach to a peer-created tree.
+    if (!matchesTreeRunPlan(doc, baseTree, existingTree === null, goalRef?.goal_instance_id ?? null)) {
       return source(
         store,
         failure(
@@ -1044,7 +1071,9 @@ async function local(
         ? commitGoalAcceptanceVerification(store, request)
         : transitionGoalAcceptanceLifecycle(store, request);
     };
-    return kind === "inspect" ? await run() : await withCanonicalWriter(root, goalId, request.dry_run === true, run);
+    const result = kind === "inspect" ? await run() : await withCanonicalWriter(root, goalId, request.dry_run === true, run);
+    if (!result.goal_acceptance_contract || (kind === "inspect" && request.include_work_details === false)) return result;
+    return {...result, goal_acceptance_contract: withOutcomeCheckEvidence(result.goal_acceptance_contract as JsonObject)};
   } catch (error) {
     // Preserve the canonical task guard's diagnosis on exact private reads.
     // An unbound/stale task must never look like an absent contract eligible

@@ -15,6 +15,14 @@ export function fixtureHosted(scenario) {
   };
 }
 
+// A mixed journey still exercises the selected build in both jobs. Its
+// self-hosted part can only use the browser, never the runner URL or collector.
+export async function runWithSharedFixture({browser, collectCoverage, url, pairedBundle = false}) {
+  const note = pairedBundle ? undefined : await this.runFixture(browser);
+  const result = await this.runWorkspace({browser, collectCoverage, url});
+  return note ? {...result, note: `${note} ${result.note}`} : result;
+}
+
 // Partition first so the remaining journeys never move between shards.
 export function selectScenarioShard(catalog, shard, {pairedBundle = false} = {}) {
   if (shard === undefined) return catalog;

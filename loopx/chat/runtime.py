@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, nullcontext, suppress
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -37,7 +37,7 @@ from ..capabilities.native_chat.turn_release import (
     QueueClaimGate, SteeringWrites, TurnReleaseWakeup, guard_control, guard_submission, leased_worker, session_owner,
 )
 from ..control_plane.collaboration import conversation_scope
-from ..control_plane.runtime.effect_client_errors import EffectRuntimeResponseAmbiguous
+from ..control_plane.runtime.effect_client_errors import EffectRuntimeLockTimeout, EffectRuntimeResponseAmbiguous
 from ..capabilities.manager_runtime import load_bound_manager_runtime_profile
 from ..capabilities.manager_context.team_plan import (
     TeamPlanProjector,
@@ -186,7 +186,7 @@ class _TurnEventBuffer:
     def _flush_loop(self) -> None:
         while not self.stop_event.wait(self.event_flush_interval_sec):
             try:
-                self.store.flush_events(self.session_id, self.turn_id)
+                self.store.flush_events(self.session_id, self.turn_id, defer_if_busy=True)
             except Exception:
                 # Pending rows remain queued; retry after the normal flush interval.
                 continue
@@ -199,15 +199,28 @@ class _TurnEventBuffer:
             return
         progress = self.progress if start is None else {**self.progress, "upstream_turn_id": start.get("upstream_turn_id")}
         try:
-            saved = self.store.checkpoint_turn_progress(self.session_id, self.turn_id, progress, force=force)
+            # Only close joins the queue writers. Start must still publish
+            # the upstream identity, and optional progress can defer.
+            with self.store._session_dispatch_lock(self.session_id) if self.closed else nullcontext():
+                saved = self.store.checkpoint_turn_progress(self.session_id, self.turn_id, progress, force=force)
         except EffectRuntimeResponseAmbiguous:
             if force:
-                raise
+                # Only the exact persisted start can stand in for its lost reply.
+                if not start or not start.get("upstream_turn_id"):
+                    raise
+                turn = self.store.load_turn(self.session_id, self.turn_id) or {}
+                if (turn.get("status") != "running" or turn.get("turn_id") != self.turn_id
+                        or turn.get("session_id") != self.session_id
+                        or any(turn.get(k) != v for k, v in progress.items())):
+                    raise
             # A missing progress acknowledgement cannot invalidate a host reply.
             # Keep the snapshot dirty, never resend the upstream invocation.
             saved = False
-        if not saved:
-            self.store.flush_events(self.session_id, self.turn_id)
+        if not saved and not force:
+            # The store keeps the same append IDs even if the acknowledgement
+            # was lost after publication. Mandatory close still drains the queue.
+            with suppress(EffectRuntimeLockTimeout, EffectRuntimeResponseAmbiguous):
+                self.store.flush_events(self.session_id, self.turn_id, defer_if_busy=True)
         self.metadata_dirty = not saved
         self.last_checkpoint_at = now
 
@@ -565,7 +578,8 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
 
     def _start_accepted_turn_worker(
         self, *, session_id: str, turn_id: str, message: str,
-        attachments: list[AttachmentPayload], adapter: ChatRuntimeAdapter, loopx_execution: bool,
+        attachments: list[AttachmentPayload], loopx_execution: bool, adapter: ChatRuntimeAdapter | None = None,
+        prepare_adapter: Callable[[], ChatRuntimeAdapter] | None = None,
     ) -> bool:
         key = (session_id, turn_id)
         done_event = threading.Event()
@@ -579,13 +593,23 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             if self.queue_claims:
                 lease.enter_context(session_owner(self, session_id))
                 target = leased_worker(lease, target)
+            if prepare_adapter is not None:
+                # Publish ownership before slow preparation so a concurrent
+                # queue drain cannot claim the same queued Turn.
+                adapter = prepare_adapter()
+            if adapter is None:
+                raise ValueError("accepted Turn requires an adapter")
             worker = threading.Thread(target=target, kwargs={
                 "session_id": session_id, "turn_id": turn_id, "message": message, "attachments": attachments,
                 "adapter": adapter, "loopx_execution": loopx_execution, "done_event": done_event}, daemon=True)
             worker.start()
-        except Exception:
-            lease.close()
-            self._release_done_event(key, done_event, drop_before_notify=True)
+        except Exception as exc:
+            try:
+                if prepare_adapter is not None:
+                    self._fail_queue_preparation(session_id, turn_id, exc)
+            finally:
+                lease.close()
+                self._release_done_event(key, done_event, drop_before_notify=True)
             raise
         return True
 
@@ -1097,50 +1121,37 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         # here so the first binding never wipes Turn 1's freshly recorded usage.
         turn_context_usage: dict[str, object] | None = None
 
+        def publish_usage(reading: dict[str, object]) -> None:
+            from .context_usage import record_context_usage
+
+            # A lost display update must not cancel the provider or strand a
+            # reserved completion. Only a later reading or binding can refresh it.
+            try:
+                record_context_usage(self.store, session_id, reading, turn_id=turn_id)
+            except (KeyError, ValueError, OSError, EffectRuntimeLockTimeout, EffectRuntimeResponseAmbiguous):
+                logging.getLogger(__name__).debug("Context usage unavailable", exc_info=True)
+
         def event_sink(kind: str, payload: dict[str, Any]) -> None:
             nonlocal turn_context_usage
-            if kind == "turn.started" and payload.get("upstream_turn_id"):
-                # A later session model change cannot describe an earlier squad run.
-                if loopx_execution and native_request.get("squad") and isinstance(adapter, CodexAppServerAdapter):
-                    payload = {
-                        **payload,
-                        "lead_model_id": adapter.current_model_id,
-                        "lead_reasoning_effort": adapter.model_settings.get("agent_reasoning_effort"),
-                    }
-                # Bind even if stop won the starting race. This is identity
-                # evidence only: it must not revive an interrupting Core Turn.
-                self.store.update_turn(
-                    session_id, turn_id,
-                    expected_statuses={"starting", "running", "interrupting"},
-                    upstream_turn_id=payload["upstream_turn_id"],
-                )
-                event_buffer.steering_wakeup.set()
             if kind == "agent.model_config":
                 self.store.update_session(session_id, agent_model_id=payload.get("model_id"),
                     **({"agent_reasoning_effort": payload["agent_reasoning_effort"]} if "agent_reasoning_effort" in payload else {}))
                 return
             with self.lock:
-                if (session_id, turn_id) in self.cancelled_turns:
-                    return
+                cancelled = (session_id, turn_id) in self.cancelled_turns
+            if cancelled:
+                # No event after cancellation. Stop still needs the native target.
+                if kind == "turn.started" and payload.get("upstream_turn_id"):
+                    self.store.update_turn(session_id, turn_id, expected_statuses={"interrupting"},
+                                           upstream_turn_id=payload["upstream_turn_id"])
+                return
             if kind == "context_usage.updated":
-                # Provider telemetry is persisted on the session record for the
-                # snapshot/read-back projections. It is not a turn event: the
-                # latest reading is all the ring needs, and write-skip keeps
-                # frequent tokenUsage notifications cheap.
-                context_usage = payload.get("context_usage")
-                if isinstance(context_usage, Mapping):
-                    try:
-                        from .context_usage import coerce_context_usage, record_context_usage
+                from .context_usage import coerce_context_usage
 
-                        normalized_usage = coerce_context_usage(context_usage)
-                        if normalized_usage is not None:
-                            record_context_usage(self.store, session_id, normalized_usage)
-                            turn_context_usage = normalized_usage
-                    except (KeyError, ValueError, OSError):
-                        logging.getLogger(__name__).debug(
-                            "context usage persistence skipped for session %s", session_id,
-                            exc_info=True,
-                        )
+                reading = coerce_context_usage(payload.get("context_usage"))
+                if reading is not None:
+                    turn_context_usage = reading
+                    publish_usage(reading)
                 return
             if kind == "turn.native_result":
                 if getattr(adapter, "adapter_kind", None) != "antigravity_ls":
@@ -1152,7 +1163,17 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     # answer. Missing facts still cannot authorize recovery.
                     logging.getLogger(__name__).warning("Native completion capture unavailable: %s", type(exc).__name__)
                 return
+            if (kind == "turn.started" and payload.get("upstream_turn_id")
+                    and loopx_execution and native_request.get("squad") and isinstance(adapter, CodexAppServerAdapter)):
+                # A later session model change cannot describe an earlier squad run.
+                payload = {
+                    **payload,
+                    "lead_model_id": adapter.current_model_id,
+                    "lead_reasoning_effort": adapter.model_settings.get("agent_reasoning_effort"),
+                }
             event_buffer.emit(kind, payload)
+            if kind == "turn.started" and payload.get("upstream_turn_id"):
+                event_buffer.steering_wakeup.set()
             if kind == "native_goal.status":
                 self.store.update_session(session_id, native_goal=payload)
 
@@ -1365,7 +1386,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                             error_code="host_gate", gate=None,
                         )
                     retry_binding["sha256"] = binding
-                    if (session.get("project_context") is not None
+                    if ((session.get("project_context") is not None or session.get("steward_context") is not None)
                             and self.project_contexts.conversation_bindings is not None):
                         from ..capabilities.native_chat.external_conversations import ChatExternalConversations
                         message = ChatExternalConversations.for_controller(self).prepare_continuation_input(
@@ -1476,19 +1497,9 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 else:
                     self.store.update_session(session_id, upstream_thread_id=adapter.upstream_thread_id)
                 if turn_context_usage is not None:
-                    # The identity write above intentionally invalidates the
-                    # ring for a real rotation; but Turn 1's placeholder ->
-                    # native binding is that same write, so restore this Turn's
-                    # own freshly recorded reading instead of leaving it wiped.
-                    try:
-                        from .context_usage import record_context_usage
-
-                        record_context_usage(self.store, session_id, turn_context_usage)
-                    except (KeyError, ValueError, OSError):
-                        logging.getLogger(__name__).debug(
-                            "context usage writeback skipped for session %s", session_id,
-                            exc_info=True,
-                        )
+                    # Binding clears the prior thread's reading. Only restore
+                    # the measurement delivered by this Turn.
+                    publish_usage(turn_context_usage)
             if not native_loopx and scope.get("bound_steward") is True:
                 try:
                     from ..capabilities.steward_memory.runtime import commit_steward_memory_after_turn

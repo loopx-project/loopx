@@ -190,6 +190,7 @@ def owed_host_turn_recovery(
     runtime_root: Path,
     goal_id: str,
     agent_id: str,
+    progress_todo_id: str | None = None,
     goal_ref: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Return the recovery the agent's newest unsettled Turn still owes, or None.
@@ -205,7 +206,7 @@ def owed_host_turn_recovery(
             runtime_root=runtime_root,
             goal_id=goal_id,
             agent_id=agent_id,
-            current_turn_instance_id=None,
+            current_turn_instance_id=None, progress_todo_id=progress_todo_id,
             goal_ref=goal_ref,
         )
     return None if verdict is None else dict(verdict["recovery"])

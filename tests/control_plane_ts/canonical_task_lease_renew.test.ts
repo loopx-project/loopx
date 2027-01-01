@@ -59,7 +59,7 @@ function sqliteSkipReason(): string | undefined {
   try { sqliteAuthorityRuntime(); return undefined; }
   catch { return "requires a WAL-fixed SQLite runtime with finalized statements"; }
 }
-async function fixture(t: TestContext, provider: "file" | "sqlite") {
+async function fixture(t: TestContext, provider: "file" | "sqlite", key = "execution-a") {
   const root = await mkdtemp(join(tmpdir(), "loopx-canonical-renew-"));
   t.after(() => rm(root, {recursive: true, force: true}));
   const runtime = join(root, "runtime"), goal = "renew-goal", state = join(root, "state.md");
@@ -70,7 +70,7 @@ async function fixture(t: TestContext, provider: "file" | "sqlite") {
   const todo = {todo_id: "todo_renew", role: "agent", status: "open", done: false,
     text: "Renew the canonical lease", archive_state: "active", claimed_by: "agent-a", task_class: "advancement_task"};
   const lease = {schema_version: "task_lease_v0", goal_id: goal, todo_id: "todo_renew", owner: "agent-a",
-    idempotency_key: "execution-a", version: 1, lease_epoch: 7, status: "active", write_scopes: ["src/**"],
+    idempotency_key: key, version: 1, lease_epoch: 7, status: "active", write_scopes: ["src/**"],
     acquire_ttl_seconds: 600, acquired_at: "2026-09-13T10:00:00Z", updated_at: "2026-09-13T10:00:00Z", expires_at: "2026-09-13T10:10:00Z"};
   const projection = authorityProjectionFixture(goal, [todo], [lease], "native", {handoff_mode: "hard_lease"});
   assert.equal((await store.commitAuthority({expected_provider_revision: null, operation_id: "seed",
@@ -84,7 +84,7 @@ async function fixture(t: TestContext, provider: "file" | "sqlite") {
       state: "engaged", goal_id: goal, fence_id: "renew-fixture", source_version: "state:1",
       source_projection_sha256: canonicalAuthoritySha256(projection), expected_shadow_provider_revision: head.provider_revision}})).status, "applied");
   const request = {schema_version: TASK_LEASE_CANONICAL_RENEW_REQUEST_SCHEMA, operation: "renew" as const, runtime_root: runtime,
-    goal_id: goal, todo_id: "todo_renew", owner: "agent-a", idempotency_key: "execution-a", expected_version: 1, ttl_seconds: 600,
+    goal_id: goal, todo_id: "todo_renew", owner: "agent-a", idempotency_key: key, expected_version: 1, ttl_seconds: 600,
     authority: {handoff_mode: "hard_lease", registered_agent_candidates: [["agent-a", "agent-b"]], todos: [todo],
       todo_projection_error: null, source_receipts: [{source_id: "state", path: state, state: "file", sha256: createHash("sha256").update(content).digest("hex")}]}};
   return {root, runtime, goal, state, store, request, lease, projection};
@@ -292,6 +292,21 @@ for (const provider of ["file", "sqlite"] as const) {
       assert.deepEqual(await store.loadAuthority(), final);
     });
   }
+  providerTest(`${provider} native acquisition replay keeps the original Turn even with a different lease key`, async t => {
+    const {store, request} = await fixture(t, provider);
+    const manual = acquireRequest(request);
+    const command = {...manual, bound_turn_instance_id: "native-turn"};
+    const run = (input: typeof manual) => executeTaskLeaseAcquire(input, {now: () => acquireNow});
+    const result = await run(command);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal((result.lease as JsonObject).bound_turn_instance_id, "native-turn");
+    const saved = await store.loadAuthority();
+    assert.equal((await run(command)).status, "replayed");
+    for (const changed of [manual, {...command, bound_turn_instance_id: "another-turn"}]) {
+      assert.equal((await run(changed)).ok, false);
+    }
+    assert.deepEqual(await store.loadAuthority(), saved);
+  });
   providerTest(`${provider} legacy lifecycle wire requires canonical authority`, async t => {
     const {store, request} = await fixture(t, provider); const before = await store.loadAuthority();
     const result = await executeTaskLeaseLifecycle({...request, schema_version: TASK_LEASE_LIFECYCLE_REQUEST_SCHEMA_VERSION}, {now: () => NOW});
@@ -434,6 +449,23 @@ for (const provider of ["file", "sqlite"] as const) {
       assert.deepEqual(await store.loadAuthority(), final);
     });
   }
+  providerTest(`${provider} adoption binds only the transferred generation through renewal`, async t => {
+    const {request} = await fixture(t, provider, "claim-" + "a".repeat(64));
+    const transfer = {...request, schema_version: TASK_LEASE_CANONICAL_LIFECYCLE_REQUEST_SCHEMA,
+      operation: "transfer", new_owner: request.owner, new_idempotency_key: "native-turn"};
+    const adopted = await executeTaskLeaseLifecycle(transfer, {now: () => NOW});
+    assert.equal(adopted.ok, true);
+    assert.equal((adopted.lease as JsonObject).bound_turn_instance_id, "native-turn");
+    const renewed = await executeTaskLeaseLifecycle({...request, idempotency_key: "native-turn",
+      expected_version: 2}, {now: () => NOW});
+    assert.equal(renewed.ok, true);
+    assert.equal((renewed.lease as JsonObject).bound_turn_instance_id, "native-turn");
+    const rotated = await executeTaskLeaseLifecycle({...transfer, idempotency_key: "native-turn",
+      expected_version: 3, new_idempotency_key: "manual-key"}, {now: () => NOW});
+    assert.equal(rotated.ok, true);
+    assert.equal((rotated.lease as JsonObject).bound_turn_instance_id, undefined);
+  });
+
   for (const operation of ["transfer", "release"] as const) {
     providerTest(`${provider} canonical ${operation} preserves source and maintenance fences`, async t => {
       const {store, request, state, runtime, goal} = await fixture(t, provider);

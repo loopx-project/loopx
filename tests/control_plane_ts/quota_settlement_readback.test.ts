@@ -335,7 +335,7 @@ async function fixture(options: {
    */
   guardDeferred?: boolean;
   writeback?: boolean;
-  spend?: boolean;
+  spend?: boolean | "native";
   completion?: boolean;
   noFollowup?: boolean;
   workspace?: boolean;
@@ -447,6 +447,7 @@ async function fixture(options: {
     });
   }
   if (options.spend) {
+    const effectRef = `${fixtureIdentity.effect_id}#quota_spend`;
     events.push({
       schema_version: "loopx_rollout_event_v0",
       event_id: "event-spend",
@@ -464,6 +465,10 @@ async function fixture(options: {
       todo_id: todoId,
       turn_instance_id: fixtureTurnId,
       settlement_identity: fixtureIdentity,
+      ...(options.spend === "native" ? {
+        effect_ref: effectRef,
+        quota_spend_commit: { effect_id: effectRef },
+      } : {}),
       ...ownerProjection,
     });
   }
@@ -2027,29 +2032,36 @@ test("does not pair a spend run when effect identities conflict either way", asy
   }
 });
 
-test("pairs a native spend row only when both persisted effect identities agree", async () => {
-  const runtimeRoot = await fixture({ spend: true });
-  await appendFile(
-    join(runtimeRoot, "goals", goalId, "runs", "index.jsonl"),
-    `${JSON.stringify({
-      classification: "quota_slot_spent",
-      goal_id: goalId,
-      agent_id: agentId,
-      todo_id: todoId,
-      turn_instance_id: turnId,
-      settlement_identity: identity,
-      quota_spend_commit: { effect_id: `${identity.effect_id}#quota_spend` },
-      effect_ref: `${identity.effect_id}#quota_spend`,
-    })}\n`,
-  );
+test("pairs a native spend row only when both persisted effect identities agree", async t => {
+  const root = await fixture({ spend: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const index = join(root, "goals", goalId, "runs", "index.jsonl");
+  // The fixture already issued the debit and its receipt. Upgrade that row in place.
+  const debit = requireJsonObject(JSON.parse(await readFile(index, "utf8")), "fixture debit");
+  const ref = `${identity.effect_id}#quota_spend`;
+  const native = { ...debit, effect_ref: ref, quota_spend_commit: { effect_id: ref } };
+  await writeFile(index, `${JSON.stringify(native)}\n`);
 
-  const result = await readQuotaSettlement(request(runtimeRoot));
-
+  const result = await readQuotaSettlement(request(root));
   assert.equal((result.spend as any).payload.ok, true);
-  assert.equal(
-    (result.spend_run as any).quota_spend_commit.effect_id,
-    `${identity.effect_id}#quota_spend`,
-  );
+  assert.deepEqual(result.spend_run, native);
+});
+
+test("a native debit and a legacy debit for the same Turn cannot confirm settlement", async t => {
+  for (const nativeFirst of [false, true]) {
+    const runtimeRoot = await fixture({ spend: nativeFirst ? "native" : true });
+    t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
+    await appendSpendRun(runtimeRoot, nativeFirst
+      ? { effect_ref: undefined }
+      : { quota_spend_commit: { effect_id: `${identity.effect_id}#quota_spend` } });
+
+    const result = await readQuotaSettlement(request(runtimeRoot));
+
+    assert.equal((result.spend as any).payload.ok, false);
+    assert.equal((result.spend as any).result.failure.kind, "identity_mismatch");
+    assert.equal(result.spend_run, null);
+    assert.equal(result.replay_phase, null);
+  }
 });
 
 test("does not pair a spend row with malformed native effect metadata", async () => {
@@ -2526,6 +2538,16 @@ test("returns not-found when compatibility inference has no typed run", async ()
 test("rejects malformed request authority at the runtime boundary", async () => {
   const runtimeRoot = await fixture();
 
+  for (const overrides of [
+    {pending_closeout: true}, {infer_turn_instance_id: true}, {turn_instance_id: null},
+    {tolerate_malformed_history: true}, {resolve_original_binding: true}, {allow_unbound_binding: true},
+    {agent_id: null}, {spend_precheck: true}, {confirm_cli_replay: "yes"},
+  ]) {
+    await assert.rejects(
+      readQuotaSettlement(request(runtimeRoot, {confirm_cli_replay: true, ...overrides})),
+      /CLI replay confirmation requires an exact Turn read/,
+    );
+  }
   await assert.rejects(
     readQuotaSettlement(request(runtimeRoot, { agent_id: [agentId] })),
     /agent_id must be a string or null/,
@@ -3036,7 +3058,7 @@ test("readQuotaSettlementSnapshot reuses frozen index maps and rebuilds after ap
     assert.equal(second.runsByTurn, first.runsByTurn);
     assert.equal(second.runsByEffectRef, first.runsByEffectRef);
     assert.equal(second.runPositions, first.runPositions);
-    assert.ok(Object.isFrozen(second.eventsByTurn.get(`${goalId}\u0000${agentId}\u0000${turnId}`)));
+    assert.ok(Object.isFrozen(second.eventsByTurn.get(`${goalId}^@${agentId}^@${turnId}`)));
 
     await appendFile(
       runsPath,
@@ -3103,14 +3125,14 @@ test("shallow-frozen synthetic rolloutSnapshot does not cache stale eventsByTurn
     assert.equal(isDeeplyFrozenReceiptLogRecords(syntheticSnapshot.events), false);
 
     const first = await readQuotaSettlementSnapshot(root, goalId, syntheticSnapshot);
-    assert.deepEqual(first.eventsByTurn.get(`${goalId}\u0000${agentId}\u0000${turnId}`), [mutableEvent]);
+    assert.deepEqual(first.eventsByTurn.get(`${goalId}^@${agentId}^@${turnId}`), [mutableEvent]);
 
     mutableEvent.run_id = "turn-settlement-mutated";
     const second = await readQuotaSettlementSnapshot(root, goalId, syntheticSnapshot);
     assert.notEqual(second.eventsByTurn, first.eventsByTurn);
-    assert.equal(second.eventsByTurn.get(`${goalId}\u0000${agentId}\u0000${turnId}`), undefined);
+    assert.equal(second.eventsByTurn.get(`${goalId}^@${agentId}^@${turnId}`), undefined);
     assert.deepEqual(
-      second.eventsByTurn.get(`${goalId}\u0000${agentId}\u0000turn-settlement-mutated`),
+      second.eventsByTurn.get(`${goalId}^@${agentId}^@turn-settlement-mutated`),
       [mutableEvent],
     );
 
