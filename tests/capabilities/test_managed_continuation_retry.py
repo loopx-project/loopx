@@ -1040,7 +1040,10 @@ def test_consecutive_incomplete_result_waits_recheck_after_bounded_cooldown(monk
         )
         return op, rechecked, waits
 
-    for count, delay in [(2, 300_000), (3, 600_000), (4, 1_200_000), (5, 2_400_000), (8, 18_000_000), (9, 18_000_000)]:
+    # Missing answers start at five minutes, but share the one-hour fallback
+    # ceiling with ordinary waits. The deadline only permits a fresh check.
+    for count, minutes in enumerate((5, 10, 20, 40, 60, 60, 60, 60), start=2):
+        delay = minutes * 60_000
         for nomination in ("todo_other", "todo_a"):
             assert run(count, delay - 1, nominated=nomination) == (None, [], [(False, end_ms + delay)])
             op, checks, waits = run(count, delay, nominated=nomination)
