@@ -55,6 +55,44 @@ def _managed_progress(steward, tmp_path, monkeypatch, provider, *, checkpoint=Fa
     return service, sid, actor, tid, capture
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_managed_poll_recovers_only_the_accepted_unstarted_turn(steward, tmp_path, monkeypatch, provider, interrupted):
+    from loopx.capabilities.native_chat.managed_goal_continuation import advancement_turn_id
+
+    service, sid, actor, tid, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
+    store, runtime, *_ = steward
+    row = next(r for r in commands.native_agent_todos(runtime, actor) if r["todo_id"] == tid)
+    with monkeypatch.context() as lost:
+        lost.setattr(runtime, "_start_accepted_turn_worker", lambda **kwargs: True)
+        turn, created = service.submit(sid, agent_id=actor["agent_id"], operation_id=advancement_turn_id(row),
+                                       todo_id=tid, _automatic=True)
+    assert created and turn["status"] == "queued"
+    original = capture.read_bytes(), store.messages(sid)
+    turn_id = turn["turn_id"]
+
+    def poll():
+        getattr(runtime, "_steward_monitor_next_check", {}).clear()
+        pump_managed_session_monitors(runtime)
+
+    store.update_session(sid, continue_goal=False)
+    poll()
+    assert store.load_turn(sid, turn_id)["status"] == "queued"
+    store.update_session(sid, continue_goal=True)
+    if interrupted:
+        store.append_event(sid, turn_id, kind="agent.phase", payload={"phase": "manager_context"})
+        poll()
+        assert store.load_turn(sid, turn_id)["status"] == "queued"
+        assert (capture.read_bytes(), store.messages(sid)) == original
+        return
+    poll()
+    done = runtime.wait_for_turn(session_id=sid, turn_id=turn_id, timeout_sec=30)
+    assert done["response"]["native_loopx"]["result_kind"] == "validated_progress"
+    assert done["loopx_request"] == turn["loopx_request"]
+    assert store.messages(sid)[:len(original[1])] == original[1]
+    assert sum(e["kind"] == "turn.started" for e in store.events_after(sid, turn_id, None)) == 1
+
+
 def _expired_turn(steward, tmp_path, monkeypatch, provider, *, automatic=False):
     service, sid, actor, tid, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
     _, runtime, *_ = steward
