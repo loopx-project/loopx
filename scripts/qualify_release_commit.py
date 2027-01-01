@@ -858,10 +858,14 @@ def _affected_test_modules(
     return affected
 
 
+class _CollectionFailure(NamedTuple):
+    report: _JUnitReport | None
+
+
 def _ancestor_shards(
     *, output_dir: Path, repo_root: Path, source: Mapping[str, Any], shards: int,
     selection_fingerprint: str, python_bin: Path, tool_path: str, runtime_stopper: Any,
-) -> dict[int, tuple[dict[str, Any], str]]:
+) -> dict[int, tuple[dict[str, Any], str]] | _CollectionFailure:
     """Keep original provenance. Recollect once to locate affected test ordinals."""
     reusable: dict[int, tuple[dict[str, Any], str]] = {}
     changes: dict[str, frozenset[str] | None] = {}
@@ -890,13 +894,17 @@ def _ancestor_shards(
             if collection is None:
                 with _PytestNamespace("lxq-collect-", keep_failed=False) as attempt:
                     try:
+                        xml = attempt.root / "collection.xml"
                         result = subprocess.run(
-                            [*attempt.command(python_bin), "--collect-only"], cwd=repo_root,
+                            [*attempt.command(python_bin), "--collect-only", f"--junitxml={xml}"], cwd=repo_root,
                             env=_isolated_env(attempt.root, repo_root=repo_root, tool_path=tool_path),
                             stdout=subprocess.DEVNULL, check=False,
                         )
                         if result.returncode:
-                            raise RuntimeError("cannot verify the release test collection")
+                            print(f"Release test collection failed (exit {result.returncode})", file=sys.stderr)
+                            return _CollectionFailure(
+                                _junit_report(xml, publish_to=output_dir / "pytest-collection.xml")
+                            )
                         nodes = json.loads((attempt.root / "partition.json").read_bytes())
                     finally:
                         attempt.shutdown(runtime_stopper)
@@ -1147,6 +1155,7 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
     full_run = not args.only_verify_tree and (args.preflight_since is None or args.finalize)
     if not args.only_verify_tree and not args.only_preflight:
         pytest_receipt.unlink(missing_ok=True)
+        (output_dir / "pytest-collection.xml").unlink(missing_ok=True)
     receipt_path = output_dir / "receipt-verify-tree.json"
     previous = None
     reviewed_revision = args.verify_tree_revision or ""
@@ -1340,11 +1349,19 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
                 shards, workers = previous, min(previous, workers)
                 break
     selection_fp = layouts.get(shards) or fingerprint(shards)
-    ancestors = _ancestor_shards(
+    selection = _ancestor_shards(
         output_dir=output_dir, repo_root=repo_root, source=source, shards=shards,
         selection_fingerprint=selection_fp, python_bin=python_bin, tool_path=tool_path,
         runtime_stopper=stopper,
     ) if resume_shards else {}
+    # Failed collection rules out both reuse and execution. Still verify the
+    # source and tool fingerprint before publishing this attempt's failure.
+    if isinstance(selection, dict):
+        ancestors = selection
+        groups = range(1, shards + 1)
+    else:
+        ancestors = {}
+        groups = range(0)
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {
             pool.submit(
@@ -1365,7 +1382,7 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
                 runtime_stopper=stopper,
                 resume=resume_shards, ancestor=ancestors.get(group),
             ): group
-            for group in range(1, shards + 1)
+            for group in groups
         }
         for future in concurrent.futures.as_completed(futures):
             receipt, measured = future.result()
@@ -1380,6 +1397,10 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
     if fingerprint(shards) != selection_fp:
         raise RuntimeError("release tools changed during qualification")
     counts, all_ok = _reduce_shards(output_dir, results)
+    if isinstance(selection, _CollectionFailure):
+        all_ok = False
+        if selection.report is not None:
+            counts = selection.report.counts
     if all_ok and not _complete_partition(results):
         print(
             "Pytest partition is incomplete, overlaps or disagrees with JUnit cases. "
