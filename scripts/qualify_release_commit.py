@@ -485,7 +485,8 @@ def _workbench_pytest_inputs(repo_root: Path) -> str:
     )
     # A clean Git tree can have no build, a daemon-only build, or a full build.
     # npm launchers can be links. Bind their contents as well as availability.
-    return digest(repo_root, [path.resolve(strict=True) for path in inputs if path.exists()])
+    present = [path.resolve(strict=True) for path in inputs if path.exists()]
+    return digest(repo_root, present, include_file_identity=True)
 
 
 def shard_selection_fingerprint(

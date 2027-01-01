@@ -37,11 +37,19 @@ def file_digest(path: Path) -> bytes:
         return hashlib.file_digest(stream, "sha256").digest()
 
 
-def digest(root: Path, paths: list[Path], *, source: bool = False, parallel_files: bool = False) -> str:
+def digest(
+    root: Path, paths: list[Path], *, source: bool = False, parallel_files: bool = False,
+    include_file_identity: bool = False,
+) -> str:
     def visit(path: Path) -> Iterator[tuple[bytes, Path | None]]:
         relative = path.relative_to(root)
-        mode = path.lstat().st_mode
+        info = path.lstat()
+        mode = info.st_mode
         metadata = os.fsencode(relative) + b"\0" + str(mode).encode() + b"\0"
+        if include_file_identity:
+            # Local pytest resume must notice rebuilds even if the original bytes
+            # return. Staging and upgrade digests must still match across copies.
+            metadata += f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_ctime_ns}\0".encode()
         if stat.S_ISLNK(mode):
             target = path.readlink()
             if target.is_absolute() or not path.resolve().is_relative_to(root):

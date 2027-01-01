@@ -1330,6 +1330,9 @@ def test_adapter():
     if pending.exists():
         pending.replace(adapter)
     assert adapter.read_bytes() == b"good"
+    restored = pending.with_name("restored.js")
+    if restored.exists():
+        restored.replace(adapter)
 """,
     })
     (repo / ".git/info/exclude").write_text("dist/\nnode_modules/\n")
@@ -1367,6 +1370,15 @@ def test_adapter():
     assert not (out / "receipt-pytest.json").exists()
     assert adapter.read_bytes() == b"good"
     adapter.write_bytes(b"oops")
+    run(1, 0, failed=1)
+
+    # The old bytes can also return before the final fingerprint is taken.
+    (tmp_path / "pending.js").write_bytes(b"good")
+    (tmp_path / "restored.js").write_bytes(b"oops")
+    with pytest.raises(RuntimeError, match="changed during qualification"):
+        run(2, 0)
+    assert adapter.read_bytes() == b"oops"
+    assert not (out / "receipt-pytest.json").exists()
     run(1, 0, failed=1)
 
 
