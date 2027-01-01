@@ -153,8 +153,8 @@ interface DraftBox {
   update: (change: Partial<Draft>, durable?: boolean) => void;
   focus: () => void;
 }
-// Pending edits outlive the originating box. Two rows in one draft can be edited independently.
-const pendingEdits = new Set<{ key: string }>();
+// A queue hand-back can outlive its originating box or overlap another send.
+const pendingReturns = new Set<{ key: string }>();
 // A waiting row can be edited from a fresh box before this send settles.
 const queueSends = new Map<string, { sent: Draft; hasFollowUp?: boolean }>();
 /** Mounted composers own their live content before the storage debounce. */
@@ -385,7 +385,8 @@ interface Props {
   onSend: (text: string, images: PreparedImage[], mentions?: AgentMention[], videos?: PreparedVideo[], onCreated?: (draftKey: string | null) => void, references?: string[], identity?: DraftSendIdentity, mode?: 'send' | 'queue' | 'steer') => Promise<void> | void;
   /** When the receiver supports idempotent sends, correlate local drafts with its receipts. */
   delivery?: { scope: string | null; receipts: readonly DraftSendIdentity[] };
-  onStop: () => void;
+  /** Some callers return the waiting messages that Stop removed from the queue. */
+  onStop: () => void | Promise<void | { dropped: string[]; mentions?: AgentMention[] }>;
   /** Strip above the text area: which agent and which directory. */
   header: ReactNode;
   /** Native planning is offered in the add menu only when the agent supports it. */
@@ -1176,26 +1177,43 @@ export function Composer({
     ref.current?.focus();
   };
 
-  // A waiting message goes back in the box, in front of anything typed, pictures included.
-  const editQueued = async (id: string) => {
-    // The daemon removes the row before replying. Each part belongs to the original draft,
-    // even if the box has switched threads or unmounted while the request was in flight.
-    const sourceKey = draftKey;
-    const pending = sourceKey === undefined ? null : { key: sourceKey };
+  // The daemon removes the queue entries before replying. Keep their owner and any concurrent
+  // send's recovery copy, even if the originating box switches threads or unmounts.
+  const beginDraftReturn = () => {
+    const pending = draftKey === undefined ? null : { key: draftKey };
     if (pending) {
-      pendingEdits.add(pending);
+      pendingReturns.add(pending);
       if (sendingRef.current?.key === pending.key) queueSends.set(pending.key, sendingRef.current);
     }
-    const mergeIntoSource = (edit: (current: Draft, preparing: number) => Partial<Draft>, focus = false) => {
-      const box = activeBox() ?? (sourceKey !== undefined ? liveDraft(sourceKey) : undefined);
-      if (box) {
-        box.update(edit(box.current, box.preparing));
-        if (focus) box.focus();
-      } else if (sourceKey !== undefined) {
-        const current = loadDraft(sourceKey) ?? { text: '', notes: [], images: [] };
-        keepDraft(sourceKey, changedDraft(current, edit(current, 0)));
+    return () => { if (pending) pendingReturns.delete(pending); };
+  };
+  const mergeIntoSource = (edit: (current: Draft, preparing: number) => Partial<Draft>, focus = false) => {
+    const box = activeBox() ?? (draftKey !== undefined ? liveDraft(draftKey) : undefined);
+    if (box) {
+      box.update(edit(box.current, box.preparing));
+      if (focus) box.focus();
+    } else if (draftKey !== undefined) {
+      const current = loadDraft(draftKey) ?? { text: '', notes: [], images: [] };
+      keepDraft(draftKey, changedDraft(current, edit(current, 0)));
+    }
+  };
+
+  const stop = async () => {
+    const finish = beginDraftReturn();
+    try {
+      const result = await onStop();
+      if (result && (result.dropped.length || result.mentions?.length)) {
+        mergeIntoSource(current => ({
+          ...prependMessage(messageDraft(result.dropped.join('\n\n')), current),
+          mentions: [...(result.mentions ?? []), ...(current.mentions ?? [])],
+        }), true);
       }
-    };
+    } finally { finish(); }
+  };
+
+  // A waiting message goes back in the box, in front of anything typed, pictures included.
+  const editQueued = async (id: string) => {
+    const finish = beginDraftReturn();
 
     // The row goes at once; waiting for the thread list to say so left it standing beside its own text.
     setTaking(current => [...current, id]);
@@ -1226,7 +1244,7 @@ export function Composer({
         onError(e instanceof Error ? e.message : t('composer.takeBackFailed'));
       }
     } finally {
-      if (pending) pendingEdits.delete(pending);
+      finish();
     }
   };
 
@@ -1474,7 +1492,7 @@ export function Composer({
     const sentFrom = draftKey;
     const sentDraft = { ...sent, sending: mark };
     const sendOwner = { key: sentFrom, origin: sentFrom, scope, sent: sentDraft };
-    if (sentFrom !== undefined && (runningQueueSteerActive || unconfirmed?.length || queued.length || [...pendingEdits].some(edit => edit.key === sentFrom))) {
+    if (sentFrom !== undefined && (runningQueueSteerActive || unconfirmed?.length || queued.length || [...pendingReturns].some(returned => returned.key === sentFrom))) {
       queueSends.set(sentFrom, sendOwner);
     }
     sendingRef.current = sendOwner;
@@ -2325,7 +2343,7 @@ export function Composer({
             {!collapsed && right}
             {composerActions}
             {running && !slow && (
-              <button className="send-btn stop" onClick={onStop} aria-label={t('composer.stop')} title={t('composer.stopTurn')}>
+              <button className="send-btn stop" onClick={stop} aria-label={t('composer.stop')} title={t('composer.stopTurn')}>
                 <IconStop size={16} />
               </button>
             )}

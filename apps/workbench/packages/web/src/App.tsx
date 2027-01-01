@@ -3169,19 +3169,18 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   };
 
   // Stopping means stopping: messages that were waiting are not sent. Their text goes back in the box.
-  const stop = () => {
+  const stop = async () => {
     if (!selectedId) return;
     if (isOptimisticThreadId(selectedId)) {
       const pending = pendingCreations.current.get(selectedId);
       if (pending) pending.cancelled = true;
       return;
     }
-    api
-      .cancel(selectedId)
-      .then(({ dropped, mentions }) => {
-        if (dropped.length || mentions?.length) setRestore({ text: dropped.join('\n\n'), mentions, nonce: Date.now() });
-      })
-      .catch(handleError);
+    try {
+      const result = await api.cancel(selectedId);
+      // A host switch keeps the same login, but a replaced login must not receive its old reply.
+      if (api.ownsLoginCache) return result;
+    } catch (error) { handleError(error); }
   };
 
   const removeQueued = (queuedId: string) => {

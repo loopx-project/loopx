@@ -430,7 +430,7 @@ export function SideChat({
           running={running}
           placeholder={running ? t('sideChat.queuePlaceholder') : t('sideChat.placeholder')}
           onSend={send}
-          onStop={() => threadId && api.cancel(threadId).then(result => { if (result.dropped.length) setRestore({ text: result.dropped.join('\n\n'), nonce: Date.now() }); }).catch(onError)}
+          onStop={async () => { if (threadId) await api.cancel(threadId).then(result => { if (result.dropped.length) setRestore({ text: result.dropped.join('\n\n'), nonce: Date.now() }); }).catch(onError); }}
           header={null}
           left={null}
           right={modelPicker}
