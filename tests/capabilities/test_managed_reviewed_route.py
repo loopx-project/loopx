@@ -273,7 +273,12 @@ def test_reopened_quota_retry_does_not_reissue_a_missing_precommit_attempt(tmp_p
     decisions, probes = [], []
     failed = {"ok": False, "status": "failed", "result_kind": "host_failure", "error_code": "quota_exhausted",
               "effects": {"host_invoked": True, "state_written": False, "quota_spent": False, "scheduler_acknowledged": False}}
-    primary = save(0, "", failed)
+    save(0, "", failed)
+    assert reopen() is None and probes == [base] and not decisions
+    probes.clear()
+    # Only the later retry hit quota in this mixed chain. Its parent must
+    # independently qualify for precommit before testing missing ancestors.
+    primary = save(0, "", {**failed, "error_code": "transport_disconnected"})
     assert reopen() == base + ".precommit-retry"
     retry = save(1, ".precommit-retry", {"ok": False, "error_code": "action_selection_required"} if nested else failed)
     parents = [primary, retry]
