@@ -582,7 +582,6 @@ def execute_turn_run_once(
                     "LoopX Turn validated completion: "
                     + str(result.get("summary") or result["classification"])
                 ),
-                note=str(result["next_action"]),
                 agent_id=args.agent_id,
                 completion_delivery_workspace=workspace.capture(),
                 completion_validation_workspace_path=workspace.validation_path,
