@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import py_compile
 import subprocess
 import sys
 from typing import Any
@@ -134,6 +135,10 @@ def head(path):
     return subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
 fault = (root / "fault").read_text() if (root / "fault").exists() else ""
 requested = args.pack
+if fault == "stale":
+    from pack_rule import passed
+    if not passed:
+        raise SystemExit("current rule failed")
 if fault == "swap":
     requested = {"loopx-held-out-eval": "loopx-held-out-bench",
                  "loopx-held-out-bench": "loopx-held-out-eval"}.get(requested, requested)
@@ -292,6 +297,24 @@ if fault == "move":
     run("", False)
     run(pin, True, expected=[])
     run("0" * 40, False)
+    # An ignored timestamp cache can outlive a same-size checkout within one second.
+    (pack / ".git/info/exclude").write_text("__pycache__/\n", encoding="utf-8")
+    helper = runner.with_name("pack_rule.py")
+    helper.write_text("passed = 1\n", encoding="utf-8")
+    stamp = int(helper.stat().st_mtime)
+    with monkeypatch.context() as compiler:
+        compiler.setattr(sys, "pycache_prefix", None)
+        cache = Path(py_compile.compile(
+            str(helper), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,
+        ))
+    original = cache.read_bytes()
+    helper.write_text("passed = 0\n", encoding="utf-8")
+    os.utime(helper, (stamp, stamp))
+    (pack / "fault").write_text("stale", encoding="utf-8")
+    diagnostics = tmp_path / "bytecode"
+    run(seal(pack), False, attempts=1, logs=diagnostics)
+    assert b"current rule failed" in (diagnostics / f"{packs[0]}.log").read_bytes()
+    assert cache.read_bytes() == original and not checkpoint(0).exists()
     # A swapped pair of L3 replies still forms a valid set. Bind each one to its invocation.
     for fault, attempts in (("conflict", 1), ("swap", 2), ("interrupt", 1), ("move", 1)):
         (pack / "fault").write_text(fault, encoding="utf-8")
