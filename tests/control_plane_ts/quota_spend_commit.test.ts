@@ -2462,3 +2462,66 @@ test("two native writers recover one physical debit after every spend cut", asyn
     });
   }
 });
+
+test("registry_authority validates agent generations fail-closed and blocks stale authority", async (t) => {
+  const validCurrent = { present: true, source: "source-registry-1", watermark: 0 };
+
+  for (const badGate of [
+    { ticket: validCurrent, current: validCurrent },
+    { ticket: validCurrent, current: validCurrent, expected_agent: null, current_agent: null },
+    { ticket: validCurrent, current: validCurrent, expected_agent: "0", current_agent: "0" },
+    { ticket: validCurrent, current: validCurrent, expected_agent: -1, current_agent: -1 },
+    { ticket: validCurrent, current: validCurrent, expected_agent: 1.5, current_agent: 1.5 },
+    { ticket: validCurrent, current: validCurrent, expected_agent: true, current_agent: true },
+    { ticket: validCurrent, current: validCurrent, expected_agent: Number.MAX_SAFE_INTEGER + 1, current_agent: Number.MAX_SAFE_INTEGER + 1 },
+    { current: validCurrent, expected_agent: 0, current_agent: 0 },
+  ]) {
+    const runtimeRoot = await tempRuntime(t);
+    await assert.rejects(
+      evaluateQuotaSpendCommit({
+        ...request(runtimeRoot, { effect_id: "bad-authority" }),
+        registry_authority: badGate,
+      }),
+      EffectRuntimeRequestError,
+    );
+    await assert.rejects(readFile(join(runtimeRoot, "goals", goalId, "runs", "index.jsonl"), "utf8"), {
+      code: "ENOENT",
+    });
+  }
+
+  for (const staleGate of [
+    { ticket: validCurrent, current: validCurrent, expected_agent: 0, current_agent: 1 },
+    { ticket: validCurrent, current: { ...validCurrent, present: false }, expected_agent: 0, current_agent: 0 },
+    { ticket: validCurrent, current: { ...validCurrent, watermark: 1 }, expected_agent: 0, current_agent: 0 },
+    {
+      ticket: { ...validCurrent, goal_instance_id: instanceA },
+      current: { ...validCurrent, goal_instance_id: instanceB },
+      expected_agent: 0,
+      current_agent: 0,
+    },
+  ]) {
+    const runtimeRoot = await tempRuntime(t);
+    const outcome = await evaluateQuotaSpendCommit({
+      ...request(runtimeRoot, { effect_id: "stale-authority" }),
+      registry_authority: staleGate,
+    });
+    assert.equal(outcome.status, "conflict");
+    assert.equal(outcome.reason_code, "stale_goal_authority");
+    await assert.rejects(readFile(join(runtimeRoot, "goals", goalId, "runs", "index.jsonl"), "utf8"), {
+      code: "ENOENT",
+    });
+  }
+
+  // Legacy null ticket succeeds with omitted watermark and matching non-negative integer generation.
+  const runtimeRoot = await tempRuntime(t);
+  const legacyOk = await evaluateQuotaSpendCommit({
+    ...request(runtimeRoot, { effect_id: "legacy-null-ticket" }),
+    registry_authority: {
+      ticket: null,
+      current: { present: true, source: "source-registry-1" },
+      expected_agent: 0,
+      current_agent: 0,
+    },
+  });
+  assert.equal(legacyOk.status, "written");
+});

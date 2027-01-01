@@ -1069,6 +1069,13 @@ async function evaluateQuotaSpendVerifyCommitted(
   );
 }
 
+function registryAgentGeneration(value: unknown, label: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new EffectRuntimeRequestError(`${label} must be a non-negative integer`);
+  }
+  return value;
+}
+
 export async function evaluateQuotaSpendCommit(
   value: unknown,
 ): Promise<QuotaSpendCommitResult> {
@@ -1086,7 +1093,9 @@ export async function evaluateQuotaSpendCommit(
   if (request.execute && rawRequest.registry_authority !== undefined) {
     const gate = requiredObject(rawRequest.registry_authority, "registry authority");
     const current = requiredObject(gate.current, "current Goal");
-    if (gate.expected_agent !== gate.current_agent ||
+    const expectedAgent = registryAgentGeneration(gate.expected_agent, "expected agent generation");
+    const currentAgent = registryAgentGeneration(gate.current_agent, "current agent generation");
+    if (expectedAgent !== currentAgent ||
         !sameRegistryLifetime(request.goal_id, gate.ticket, current)) {
       const reason = "Goal lifetime or Agent membership changed. Refresh the original Turn before retrying.";
       return result(request, fingerprint, "conflict", null, reason, null,

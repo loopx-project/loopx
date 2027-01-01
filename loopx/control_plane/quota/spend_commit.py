@@ -287,11 +287,10 @@ def record_quota_slot_spend_from_preview(
         if "expected_goal_digest" in preview and (registry_path is None or goal_ref is not None):
             raise FirstPartyHostRuntimeRejected("stale_goal_authority")
 
-        stale_member = False
         registry_authority: dict[str, object] | None = None
 
         def validate_legacy_spend(current: Mapping[str, Any]) -> None:
-            nonlocal stale_member, registry_authority
+            nonlocal registry_authority
             from ...history import goal_registry_digest
             from ..goals.activation_service import registry_lifetime_facts
             from ..goals.first_party_host_admission import _legacy_source_registry
@@ -299,7 +298,6 @@ def record_quota_slot_spend_from_preview(
             # The index and this registry snapshot stay locked through append.
             agent = spend_preview_agent(preview)
             epoch = current.get("goal_agent_generations", {}).get(safe_goal_id, {}).get(agent, 0)
-            stale_member = preview.get("expected_agent_generation", 0) != epoch
             assert registry_path is not None
             registry_authority = {
                 "ticket": preview.get("expected_goal_lifetime"),
@@ -309,7 +307,7 @@ def record_quota_slot_spend_from_preview(
             }
             # A standalone preview must retain the evidence it read. Pairing
             # it with a newer status or a later admission cannot refresh it.
-            if stale_member or ("expected_goal_digest" not in preview and publication_constraints()):
+            if "expected_goal_digest" not in preview and publication_constraints():
                 return
             # A mirror digest cannot witness its source. Only the routed
             # command may choose a separate recovery ledger before planning.
@@ -334,12 +332,6 @@ def record_quota_slot_spend_from_preview(
         with runtime_artifact_publication(runtime_root.resolve(), safe_goal_id, "quota_spend", admit=admit) as proof:
             assert proof is not None
             source_admission, guard = proof
-            if stale_member:
-                return {
-                    "ok": False, "execute": True, "appended": False, "goal_id": safe_goal_id,
-                    "error_code": "stale_goal_authority",
-                    "reason": "Agent membership changed. Refresh the original Turn before retrying.",
-                }
             result = _quota_spend_commit_result(
                 preview, source=source, generated_at=None, execute=True, runtime_root=runtime_root,
                 expected_index_digest=expected_index_digest, settlement_identity=settlement_identity,
