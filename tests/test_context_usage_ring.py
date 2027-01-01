@@ -509,7 +509,13 @@ def test_run_turn_first_native_thread_binding_preserves_turn_usage(
         if method == "chat.store.transact" and params["op"] == "session.record_context_usage":
             readings.append(params["value"]["context_tokens"])
             if fault == "busy" and len(readings) == 1:
-                raise EffectRuntimeLockTimeout("busy", diagnostic_code="mutation_lock_timeout")
+                # A live provider must not borrow a lock across the RPC.
+                assert not params.get("held_locks")
+                assert params["turn_id"] == turn["turn_id"]
+                with store._locked_session_path(session_id, "competing_writer"):
+                    with pytest.raises(EffectRuntimeLockTimeout) as busy:
+                        execute(method, params, **kwargs)
+                    raise busy.value
             if (fault == "stream" and len(readings) == 1) or (fault == "binding" and len(readings) == 2):
                 raise EffectRuntimeResponseAmbiguous(method, timeout=10)
             if fault == "lost" and len(readings) == 2:

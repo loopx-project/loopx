@@ -1120,7 +1120,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             # A lost display update must not cancel the provider or strand a
             # reserved completion. Only a later reading or binding can refresh it.
             try:
-                record_context_usage(self.store, session_id, reading)
+                record_context_usage(self.store, session_id, reading, turn_id=turn_id)
             except (KeyError, ValueError, OSError, EffectRuntimeLockTimeout, EffectRuntimeResponseAmbiguous):
                 logging.getLogger(__name__).debug("Context usage unavailable", exc_info=True)
 
