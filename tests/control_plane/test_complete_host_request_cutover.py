@@ -2,6 +2,7 @@
 from copy import deepcopy
 import json
 from pathlib import Path
+import sys
 
 import pytest
 
@@ -384,3 +385,62 @@ def test_real_callback_receives_published_complete_input_and_replay_has_no_effec
     replay = run_loopx_turn_once(plan, **options)
     assert replay["replayed"] and replay["status"] == "committed"
     assert effects == ["host", "validation", "writeback", "spend", "scheduler"]
+
+
+@pytest.mark.parametrize("conflict", ['"result_kind":"wait"', '"turn_key":"foreign"'], ids=["kind", "key"])
+def test_ambiguous_host_output_waits_for_one_unambiguous_receipt(complete_host_request, tmp_path, conflict):
+    from loopx.control_plane.turn_driver import TurnRecoveryBlockedError, run_loopx_turn_once
+    from loopx.control_plane.turn_driver.decision_capture import private_capture_supported
+    from loopx.control_plane.turn_driver.host_recovery import GenericHostRecoveryDescriptor
+    from tests.test_loopx_turn_executor import _callbacks, _host_result, _passing_validator
+
+    if not private_capture_supported():
+        pytest.skip("Host recovery requires private dispatch capture support")
+    _, contract = complete_host_request
+    plan = _plan(contract)
+    candidate = json.dumps(_host_result(plan))
+    receipt = tmp_path / "candidate.json"
+    receipt.write_text("{" + conflict + "," + candidate[1:], encoding="utf-8")
+    adapter = """
+import json, sys
+from pathlib import Path
+
+request = json.load(sys.stdin)
+raw = Path("candidate.json").read_text(encoding="utf-8")
+if sys.argv[1] == "execute":
+    with open("attempts", "a") as attempts:
+        attempts.write("x")
+    print(raw)
+else:
+    assert sys.argv[1] == request["turn_key"]
+    print('{"ok":true,"candidate":' + raw + '}')
+"""
+    calls = {"validation": 0, "writeback": 0, "spend": 0, "scheduler": 0}
+    writeback, spend, scheduler = _callbacks(calls)
+
+    def validate(plan, result):
+        calls["validation"] += 1
+        return _passing_validator(plan, result)
+
+    options = dict(
+        host_argv=[sys.executable, "-c", adapter, "execute"],
+        host_adapter_request_schema="loopx_turn_host_request_v1",
+        host_recovery=GenericHostRecoveryDescriptor((sys.executable, "-c", adapter)),
+        project=tmp_path, runtime_root=Path(contract["runtime_root"]), goal_id=contract["goal_id"],
+        timeout_seconds=10, execute=True, task_validator=validate,
+        writeback=writeback, spend=spend, scheduler=scheduler,
+        require_decision_capture=True, decision_capture_payload=contract,
+    )
+
+    assert run_loopx_turn_once(plan, **options)["status"] == "in_progress"
+    resume = dict(options, explicit_replay=True, resume_existing_turn=True)
+    with pytest.raises(TurnRecoveryBlockedError) as blocked:
+        run_loopx_turn_once(plan, **resume)
+    assert blocked.value.decision["reason"] == "host_outcome_unknown"
+    assert not any(calls.values())
+
+    receipt.write_text(candidate, encoding="utf-8")
+    assert run_loopx_turn_once(plan, **resume)["status"] == "committed"
+    assert run_loopx_turn_once(plan, **resume)["replayed"]
+    assert (tmp_path / "attempts").read_text() == "x"
+    assert calls == {"validation": 1, "writeback": 1, "spend": 1, "scheduler": 1}

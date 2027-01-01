@@ -159,6 +159,28 @@ def test_real_generic_host_roundtrip_and_stream_budget(tmp_path: Path) -> None:
     assert overflow["reason"] == "host stdout exceeded the result budget"
 
 
+@pytest.mark.parametrize("detail", ['{"n":1,"n":2}', "NaN", "Infinity", "-Infinity", "1e999"])
+def test_generic_host_rejects_ambiguous_or_nonfinite_json(tmp_path: Path, detail: str) -> None:
+    result = _run_host(
+        {},
+        argv=[sys.executable, "-c", "import sys;sys.stdin.read();print(sys.argv[1])",
+              '{"detail":' + detail + '}'],
+        project=tmp_path,
+        timeout_seconds=5,
+    )
+    assert result == {"ok": False, "reason": "host stdout is not one JSON value", "returncode": 0}
+
+
+def test_generic_host_preserves_non_object_json_diagnostic(tmp_path: Path) -> None:
+    result = _run_host(
+        {},
+        argv=[sys.executable, "-c", "import sys;sys.stdin.read();print('[]')"],
+        project=tmp_path,
+        timeout_seconds=5,
+    )
+    assert result == {"ok": False, "reason": "host stdout must be one JSON object", "returncode": 0}
+
+
 @pytest.mark.parametrize("deadline", [None, 20])
 def test_callback_failure_waits_for_owned_host_cleanup(tmp_path: Path, deadline) -> None:
     def reject(_text: str) -> None:

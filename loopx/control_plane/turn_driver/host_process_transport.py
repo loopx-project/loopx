@@ -17,6 +17,7 @@ from ...file_lock import lock_holder_host_label
 from ..effect_runtime import _node_executable
 from ..runtime.node_probe import node_typescript_flags
 from .host_bridge_transport import GuardedHostBridge
+from .strict_json import strict_decoder
 
 HOST_RESULT_MAX_BYTES = 12_000
 HostRequestFinalizer = Callable[[Mapping[str, Any]], Mapping[str, Any]]
@@ -670,8 +671,8 @@ def run_generic_cli_host(
             "stderr_chars": stderr_chars,
         }
     try:
-        value = json.loads("".join(stdout))
-    except json.JSONDecodeError:
+        value = strict_decoder().decode("".join(stdout))
+    except (ValueError, RecursionError):
         return {
             "ok": False,
             "reason": "host stdout is not one JSON value",
