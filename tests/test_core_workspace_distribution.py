@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -22,7 +23,11 @@ from loopx.paths import global_registry_path
 from tests.control_plane.codex_checkpoint_fixture import reference_metadata_oracle, read_cli_policy_payload
 from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 from tests.control_plane.test_peer_source_store import source_request
-from tests.test_core_distribution import AGENT, GOAL, _assert_committed, _environment, _run
+from tests.managed_effect_runtime_fixture import stop_disposable_effect_runtimes
+from tests.test_core_distribution import (
+    AGENT, GOAL, HOST_SOURCE, VALIDATOR_SOURCE, _assert_committed, _command, _environment,
+    _prepare_task, _resume_without_adapter, _run, _spends,
+)
 from tests.test_core_distribution import task as task
 
 
@@ -37,14 +42,90 @@ def wheels():
 
 @pytest.fixture
 def core_python(tmp_path, wheels):
+    return _install(tmp_path / "environment", wheels[0])
+
+
+def _install(environment, *packages):
     uv = shutil.which("uv")
     assert uv, "uv is required to qualify a clean split installation"
-    environment = tmp_path / "environment"
     subprocess.run([uv, "venv", "--python", sys.executable, str(environment)], check=True, timeout=45)
     python = str(environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python"))
-    subprocess.run([uv, "pip", "install", "--offline", "--python", python, str(wheels[0])],
+    subprocess.run([uv, "pip", "install", "--offline", "--python", python, *packages],
                    check=True, timeout=45)
     return python
+
+
+def _assert_replay(python, workspace, runtime, journal, key, run):
+    before = journal.read_bytes()
+    replay = run()
+    assert {"host_invoked", "state_written", "quota_spent"} <= replay["effects"].keys()
+    assert replay["replayed"] is True and all(value is False for value in replay["effects"].values())
+    assert journal.read_bytes() == before
+    assert _assert_committed(python, workspace, runtime, replay) == key
+
+
+@pytest.mark.skipif(os.name != "posix", reason="injects SIGKILL during validation")
+@pytest.mark.parametrize("provider", ["sqlite", "file"])
+@pytest.mark.parametrize("recover_with_workspace", [False, True])
+def test_confirmed_turn_recovers_after_original_installation_removed(
+    core_python, tmp_path, monkeypatch, wheels, provider, recover_with_workspace,
+):
+    original = tmp_path / "original-core"
+    original_python = _install(original, wheels[0])
+    workspace, runtime, _, arguments = _prepare_task(
+        tmp_path, monkeypatch, original_python, provider=provider, claim=False,
+    )
+    adapter = workspace / "original-adapter.py"
+    adapter.write_text(HOST_SOURCE)
+    arguments[arguments.index("--host-adapter-command-json") + 1] = json.dumps([original_python, "-I", str(adapter)])
+    pause = workspace / "pause-validator"
+    pause.touch()
+    process = subprocess.Popen(_command(original_python, arguments), cwd=workspace,
+                               env=_environment(original_python), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        deadline = time.monotonic() + 45
+        while not (workspace / "validator-ready").exists():
+            if process.poll() is not None:
+                pytest.fail(str(process.communicate()))
+            assert time.monotonic() < deadline, "validator did not start"
+            time.sleep(0.05)
+        journal, = (p for p in (runtime / "goals" / GOAL / "turns").glob("*.json")
+                    if not p.name.endswith(".lock.holder.json"))
+        before = journal.read_bytes()
+        confirmed = json.loads(before)
+        assert "typed_result" in confirmed["completed_phases"]
+        key = confirmed["turn_key"]
+        process.kill()
+        assert process.wait(timeout=10) == -signal.SIGKILL
+    finally:
+        if process.poll() is None:
+            process.kill()
+        pause.unlink()
+        process.communicate(timeout=10)
+
+    # An existing Effect process must not supply code from the deleted install.
+    stop_disposable_effect_runtimes(tmp_path)
+    shutil.rmtree(original)
+    adapter.unlink()
+    assert not original.exists() and not adapter.exists() and _spends(runtime) == 0
+    if recover_with_workspace:
+        subprocess.run(["uv", "pip", "install", "--offline", "--python", core_python, wheels[1]],
+                       check=True, timeout=45)
+
+    replay = _resume_without_adapter(arguments, key, needs_validator=False)
+    assert "--host-adapter-command-json" not in replay and "--validation-command-json" not in replay
+    refused = json.loads(_run(core_python, replay, workspace, expected=1).stdout)
+    assert refused["status"] == "unavailable" and "--validation-command-json" in refused["reason"]
+    assert not any(refused["effects"].values())
+    assert journal.read_bytes() == before and _spends(runtime) == 0
+    validator = "with open('recovery-validations', 'a') as log: print('called', file=log)\n" + VALIDATOR_SOURCE
+    resume = [*replay, "--validation-command-json", json.dumps([core_python, "-I", "-c", validator])]
+    result = json.loads(_run(core_python, resume, workspace).stdout)
+    assert result["effects"]["host_invoked"] is False and result["effects"]["quota_spent"] is True
+    assert _assert_committed(core_python, workspace, runtime, result) == key
+    _assert_replay(core_python, workspace, runtime, journal, key,
+                   lambda: json.loads(_run(core_python, replay, workspace).stdout))
+    assert (workspace / "recovery-validations").read_text().splitlines() == ["called"]
 
 
 def test_installed_doctor_rejects_changed_workspace_assets_and_recovers(core_python, wheels, tmp_path):
@@ -275,6 +356,139 @@ def _python_json(python, cwd, source):
     result = subprocess.run([python, "-I", "-c", source], cwd=cwd, env=_environment(python),
                             capture_output=True, text=True, check=True, timeout=30)
     return json.loads(result.stdout)
+
+
+def _assert_no_services(root):
+    # A stdio child can still be exiting on EOF when the parent returns.
+    deadline = time.monotonic() + 5
+    while True:
+        processes = subprocess.check_output(
+            ["ps", "-ww", "-U", str(os.getuid()), "-o", "pid=,command="], text=True, errors="replace",
+        )
+        survivors = [line.split()[0] for line in processes.splitlines() if str(root) + os.sep in line]
+        if not survivors:
+            break
+        assert time.monotonic() < deadline, f"processes still using this installation or runtime: {survivors}"
+        time.sleep(0.05)
+    assert not (root / "runtime" / "chat").exists()
+
+
+def _normalized_request(raw, root):
+    """Keep the full request, including instructions, reads, leases and hook results."""
+    request = json.loads(raw)
+    contract = request["work_contract"]
+    agent = contract["interaction_contract"]["agent_channel"]
+    assert agent["work_context"]["instruction"] and "required_reads" in agent
+    assert contract["turn_start_capability_hook_dispatch"]["results"]
+    captured = request["detail_ref"]["captured_decision"]
+    assert captured["turn_key"] == request["turn_key"]
+    assert captured["sha256"] == sha256(Path(captured["path"]).read_bytes()).hexdigest()
+    assert contract["contract_binding"]["content_hash"] == request["source_decision_hash"]
+    # These identities digest the individual run's timestamped observations.
+    # Preserve references to the same identity, and leave content_revision intact.
+    identities = {}
+
+    def normalize(value, field=""):
+        if isinstance(value, dict):
+            return {key: normalize(item, key) for key, item in value.items()}
+        if isinstance(value, list):
+            return [normalize(item) for item in value]
+        if field in {"staleness_seconds", "duration_ms"} and isinstance(value, (int, float)):
+            return "<elapsed>"
+        if not isinstance(value, str):
+            return value
+        if field in {"sha256", "source_decision_hash", "content_hash", "next_action_basis",
+                     "revision", "records_sha256"} and re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", value):
+            return identities.setdefault(value, f"<identity-{len(identities)}>")
+        value = value.replace(str(root), "<root>").replace(request["turn_key"].removeprefix("sha256:"), "<turn>")
+        value = re.sub(r"sqlite:[0-9a-f]{32}:", "sqlite:<database>:", value)
+        value = re.sub(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)", "<time>", value)
+        return re.sub(r"^PR observation duration_ms: \d+$", "PR observation duration_ms: <elapsed>", value)
+
+    return json.dumps(normalize(request), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def _fixed_journey(root, packages, expected):
+    root.mkdir()
+    python = _install(root / "environment", *packages)
+    _assert_no_services(root)
+    installed = _python_json(python, root, """
+import importlib.metadata, json
+from packaging.utils import canonicalize_name
+print(json.dumps(sorted(canonicalize_name(d.name) for d in importlib.metadata.distributions())))
+""")
+    assert [name for name in installed if name.startswith("loopx")] == expected
+    doctor = json.loads(_run(python, ["--format", "json", "doctor", "--installation-only", "--deep"], root).stdout)
+    assert doctor["ok"]
+    boundary = next(c for c in doctor["checks"] if c["id"] == "node_runtime_dependency_boundary")
+    assert boundary["required"] and boundary["ok"]
+    with pytest.MonkeyPatch.context() as patch:
+        workspace, runtime, registry, arguments = _prepare_task(root, patch, python, provider="sqlite", claim=True)
+        modules = {}
+
+        def measure(step, argv):
+            probe = _python_json(python, workspace, f"""
+import contextlib, io, json, socket, sys, threading
+listeners = []
+listen = socket.socket.listen
+def record_listen(sock, *args, **kwargs):
+    listeners.append(sock.family)
+    return listen(sock, *args, **kwargs)
+socket.socket.listen = record_listen
+from loopx.entrypoint import main
+with contextlib.redirect_stdout(io.StringIO()) as output:
+    code = main({argv!r})
+print(json.dumps(dict(code=code, stdout=output.getvalue(), threads=threading.active_count(), listeners=listeners,
+    modules=sorted(m for m in sys.modules if m == 'loopx' or m.startswith('loopx.')))))
+""")
+            assert probe["code"] == 0, probe["stdout"]
+            assert probe["threads"] == 1 and not probe["listeners"]
+            _assert_no_services(root)
+            modules[step] = probe["modules"]
+            assert not any(name == "loopx.chat" or name.startswith("loopx.chat.") or name in {
+                "loopx.chat_server", "loopx.dashboard_launcher", "loopx.presentation.configuration_api",
+            } for name in modules[step])
+            return probe["stdout"]
+
+        measure("help", ["--help"])
+        measure("commands", ["commands", "--format", "json"])
+        measure("quota", ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+                          "quota", "should-run", "--goal-id", GOAL, "--agent-id", AGENT, "--dry-run"])
+        host = HOST_SOURCE.replace("request=json.load(sys.stdin)", """raw=sys.stdin.buffer.read()
+pathlib.Path("host-request.json").write_bytes(raw)
+request=json.loads(raw)""")
+        arguments[arguments.index("--host-adapter-command-json") + 1] = json.dumps([python, "-I", "-c", host])
+        result = json.loads(measure("turn", arguments))
+        key = _assert_committed(python, workspace, runtime, result)
+        journal = runtime / "goals" / GOAL / "turns" / f"{key.removeprefix('sha256:')}.json"
+        replay = _resume_without_adapter(arguments, key, needs_validator=False)
+        _assert_replay(python, workspace, runtime, journal, key, lambda: json.loads(measure("replay", replay)))
+        _assert_no_services(root)
+        raw = (workspace / "host-request.json").read_bytes()
+        context = _normalized_request(raw, root)
+        print(expected, len(installed), {step: len(names) for step, names in modules.items()},
+              "request bytes", len(raw), "normalized", len(context))
+        return modules, context, (workspace / "squares.json").read_bytes()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses POSIX process inspection and the stdio Effect transport")
+def test_fixed_journey_five_dimension_comparison_core_vs_workspace(tmp_path, wheels, monkeypatch):
+    # Use the supported pipe transport to measure a journey with no TCP service,
+    # including Core's own Effect runtime.
+    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", "stdio")
+    bare, request, artifact = _fixed_journey(tmp_path / "bare", wheels[:1], ["loopx-core"])
+    plus, other_request, other_artifact = _fixed_journey(tmp_path / "plus", wheels, ["loopx-core", "loopx-workspace"])
+    # Discovery can load Core package parents while locating optional modules.
+    # No executable module owned by the Workspace wheel belongs on these routes.
+    with ZipFile(wheels[1]) as archive:
+        workspace_modules = {name[:-3].replace("/", ".").removesuffix(".__init__")
+                             for name in archive.namelist() if name.endswith(".py")}
+    for step, names in plus.items():
+        assert not workspace_modules.intersection(names), step
+    for step in ("quota", "turn", "replay"):
+        assert bare[step] == plus[step]
+    assert request == other_request
+    assert artifact == other_artifact
 
 
 _RUNTIME_IDENTITY = "from loopx.release_manifest import release_runtime_identity; print(json.dumps(release_runtime_identity()))"

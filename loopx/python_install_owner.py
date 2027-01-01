@@ -205,7 +205,33 @@ def split_cli_compatibility_ready() -> bool:
 @dataclass(frozen=True)
 class PythonRuntimeDistribution:
     distribution: Distribution
-    matched_meta_requirements: frozenset[str] = frozenset()
+    raw_meta_requirements: tuple[str, ...] = ()
+
+    @property
+    def matched_meta_requirements(self) -> frozenset[str]:
+        return frozenset(line.replace(" ", "") for line in self.raw_meta_requirements)
+
+    def node_runtime_dependency_error(self) -> str | None:
+        """Check split metadata without changing which RECORD owns the runtime."""
+        try:
+            from packaging.requirements import Requirement
+            from packaging.utils import canonicalize_name
+
+            for name, lines in (
+                ("loopx", self.raw_meta_requirements),
+                ("loopx-core", self.distribution.requires or ()),
+            ):
+                for line in lines:
+                    requirement = Requirement(line)
+                    if canonicalize_name(requirement.name) != "loopx-node-runtime":
+                        continue
+                    if name == "loopx":
+                        return "The split loopx metapackage must not require loopx-node-runtime."
+                    if str(requirement.marker) != 'extra == "runtime"':
+                        return 'loopx-core may require loopx-node-runtime only with extra == "runtime".'
+        except (ImportError, OSError, ValueError):
+            return "Cannot verify the optional Node runtime boundary in split package requirements."
+        return None
 
 
 def installed_loopx_distribution(lookup: Callable[[str], Distribution]) -> Distribution:
@@ -227,8 +253,7 @@ def resolve_loopx_distribution(lookup: Callable[[str], Distribution]) -> PythonR
         if not declared:
             return PythonRuntimeDistribution(installed)
         version = installed.version
-        requirements = frozenset(requirement.replace(" ", "") for requirement in declared)
-        if f"loopx-core=={version}" not in requirements:
+        if not any(line.replace(" ", "") == f"loopx-core=={version}" for line in declared):
             return PythonRuntimeDistribution(installed)
         info = Path(f"loopx-{version}.dist-info")
         records = distribution_recorded_files(installed)
@@ -239,7 +264,8 @@ def resolve_loopx_distribution(lookup: Callable[[str], Distribution]) -> PythonR
             return PythonRuntimeDistribution(installed)
         core = lookup("loopx-core")
         if core.name == "loopx-core" and core.version == version:
-            return PythonRuntimeDistribution(core, requirements)
+            # Preserve original syntax for Doctor, including malformed lines.
+            return PythonRuntimeDistribution(core, tuple(declared))
     except (PackageNotFoundError, OSError, ValueError):
         # Missing dependencies or unreadable metadata cannot establish ownership.
         pass

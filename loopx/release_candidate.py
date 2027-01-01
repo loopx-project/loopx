@@ -368,8 +368,19 @@ def collect_companion_distribution_diagnostics(
         for item in (inspect_fn(builtin_cli_present=False) for inspect_fn in inspectors)
         if item["installed"] or f"{item['distribution']}=={item['core_version']}" in required_pins
     ]
-    checks: list[dict[str, Any]] = []
+    boundary_error = owner.node_runtime_dependency_error()
+    checks: list[dict[str, Any]] = [{
+        "id": "node_runtime_dependency_boundary",
+        "required": True,
+        "ok": boundary_error is None,
+        "detail": boundary_error or "loopx-node-runtime is optional in the split installation.",
+    }]
     fix_parts: list[str] = []
+    if boundary_error:
+        fix_parts.append(
+            "Reinstall matching split packages that keep loopx-node-runtime optional "
+            "under `loopx-core[runtime]`."
+        )
     # RECORD ownership alone cannot prove the dashboard can serve the bundle.
     # Keep content verification on the Doctor path, off ordinary CLI dispatch.
     for item in companions:
