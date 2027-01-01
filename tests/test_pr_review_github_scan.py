@@ -1842,11 +1842,11 @@ def test_formal_approval_survives_author_review_handoff(author_first):
     )["reviews"][0]
     own["submittedAt"] = "2026-09-09T11:14:00Z" if author_first else "2026-09-09T11:14:02Z"
 
-    def check(*reviews):
+    def check(*reviews, delegation="yes"):
         return merge_readiness_module.build_pr_merge_readiness_packet(
             pull_request={**pr, "reviews": list(reviews)}, repository="owner/repo",
             expected_exact_head=f"4110@{HEAD_1}", reviewer_login="contributor",
-            review_threads=_complete_review_threads(), source="fixture", self_merge_delegation="yes",
+            review_threads=_complete_review_threads(), source="fixture", self_merge_delegation=delegation,
         )
 
     ready = check(own, formal)
@@ -1855,6 +1855,14 @@ def test_formal_approval_survives_author_review_handoff(author_first):
     assert not ready["author_owned_commented_approval"]
     for stale in ({"commit": {"oid": HEAD_2}}, {"body": "ok"}, {"submittedAt": "2026-09-09T11:13:58Z"}):
         assert check(own, {**formal, **stale})["author_owned_commented_approval"]
+    pr["reviewDecision"] = "REVIEW_REQUIRED"
+    both = check(own, formal)
+    assert both["ready"] and both["admin_bypass_required"] and both["author_owned_commented_approval"]
+    assert both["review_conclusion"]["state"] == "APPROVED"
+    assert not check(formal)["ready"]
+    assert not check(own, formal, delegation="unknown")["ready"]
+    for stale in ({"commit": {"oid": HEAD_2}}, {"body": "ok"}):
+        assert not check({**own, **stale}, formal)["ready"]
     objection = _full_review_body(HEAD_1, verdict="REQUEST_CHANGES", author_fallback=True)
     assert not check({**own, "body": objection}, formal)["ready"]
 
@@ -2037,6 +2045,13 @@ def test_repository_merge_entry_rechecks_live_gates_before_one_pinned_write(tmp_
     result = attempt(*delegated, "--admin", remote=remote, packet=packet)
     assert result.returncode == 0, result.stderr
     assert writes.read_text().splitlines()[-1].endswith(f"--match-head-commit {head} --admin")
+    both = remote | {"reviews": {"totalCount": 2, "nodes": [approval, *remote["reviews"]["nodes"]]}}
+    formal = packet | {"review_conclusion": ready["review_conclusion"]}
+    preview = ("--self-merge-authorization", "yes", "--admin")
+    assert not attempt(*preview, remote=both, packet=formal).returncode
+    assert attempt(*preview, remote=both, packet=formal | {"author_owned_commented_approval": False}).returncode
+    assert attempt(*preview, remote=both, packet=formal | {"admin_bypass_required": False}).returncode
+    assert attempt(*preview, remote=remote, packet=formal).returncode
     newer = git("commit-tree", "HEAD^{tree}", "-p", base, "-m", "advance")
     env.update(BASE=newer, PARENTS=json.dumps([newer, head]))
     remote["mergeStateStatus"] = packet["merge_state"] = "BEHIND"

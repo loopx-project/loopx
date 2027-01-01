@@ -52,8 +52,9 @@ if (![pr.changedFiles, pr.additions, pr.deletions].every(n => Number.isSafeInteg
 const reviews = pr.reviews?.nodes;
 const author = pr.author?.login?.toLowerCase();
 if (!author || !Array.isArray(reviews) || reviews.length !== pr.reviews.totalCount) hold("incomplete review history");
-if (!delegated && (pr.reviewDecision !== "APPROVED" || !reviews.some(r => r.state === "APPROVED" && r.author?.login
-      && r.author.login.toLowerCase() !== author && r.commit?.oid === head))) {
+const independent = reviews.some(r => r.state === "APPROVED" && r.author?.login
+  && r.author.login.toLowerCase() !== author && r.commit?.oid === head);
+if (!delegated && (pr.reviewDecision !== "APPROVED" || !independent)) {
   hold("independent exact-head approval required");
 }
 
@@ -86,7 +87,9 @@ const ready = JSON.parse(run("uv", ["run", "--extra", "test", "loopx", "--format
 const admin = ready.admin_bypass_required === true;
 const approved = ready.review_decision === "APPROVED" && ready.review_conclusion?.state === "APPROVED";
 const selfReviewed = delegated && ready.author_owned_commented_approval === true
-  && ready.review_conclusion?.state === "COMMENTED";
+  && (ready.review_conclusion?.state === "COMMENTED"
+    || (admin && independent && pr.reviewDecision === "REVIEW_REQUIRED" && ready.review_conclusion?.state === "APPROVED"
+      && reviews.some(r => r.state === "COMMENTED" && r.author?.login?.toLowerCase() === author && r.commit?.oid === head)));
 if (ready.ok !== true || ready.source !== "github_cli" || ready.repository !== repo
     || ready.expected_exact_head !== target || ready.observed_exact_head !== target
     || ready.self_merge_delegation !== authorization || ready.material_state?.base_oid !== pr.baseRefOid

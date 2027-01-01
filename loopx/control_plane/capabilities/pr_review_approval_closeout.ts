@@ -221,10 +221,11 @@ function effectiveOpinions<T extends Opinion>(reviews: readonly T[], author: str
   // formal approval needed at merge. Both callers retain all live objections.
   const approvals = effective.filter(row => row.head === head
     && conclusions.get(row.id)!.valid === true && conclusions.get(row.id)!.verdict === "APPROVE");
+  const authorApproval = approvals.find(row => row.state === "COMMENTED" && row.login.toLowerCase() === author);
   const approval = approvals.find(row => row.state === "APPROVED" && row.login
     && row.login.toLowerCase() !== author && coversHeadCommit(row.head, row.submittedTimeMs ?? null, head, headCommitTime))
-    ?? approvals.find(row => row.state === "COMMENTED" && row.login.toLowerCase() === author);
-  return {effective, approval};
+    ?? authorApproval;
+  return {effective, approval, authorApproval};
 }
 
 /** Submitted review activity establishes account-level evidence. Model coverage
@@ -449,7 +450,7 @@ export function selectPrReviewConclusion(value: unknown): JsonObject {
   const author = typeof request.author === "string" ? request.author.toLowerCase() : null;
   const head = requireNonEmptyString(request.head, "current head").toLowerCase();
   const headCommitTime = parseHeadCommitTime(request.head_committed_at);
-  const {effective, approval} = effectiveOpinions(reviews, author, conclusions, head, headCommitTime);
+  const {effective, approval, authorApproval} = effectiveOpinions(reviews, author, conclusions, head, headCommitTime);
   // Unformatted dissent remains dissent. A different reviewer's later approval
   // cannot erase it; complete closeout still reconciles blockers on older heads.
   const requestsChanges = (row: ProviderOpinion) => row.state === "CHANGES_REQUESTED"
@@ -468,6 +469,8 @@ export function selectPrReviewConclusion(value: unknown): JsonObject {
   const crossModelReviewNeeded = reviewerFamily !== null && complete && modelApproved !== true && modelDissent !== true
     && (conclusions.get(selected.id)!.valid === true || evidence.independent_review !== undefined);
   return {index: history.length - selected.id, ...evidence,
+    ...(authorApproval && selected === approval && selected.state === "APPROVED"
+      ? {author_owned_commented_approval: true} : {}),
     ...(requiresReapproval(reviews, author, head, headCommitTime) ? {reapproval_required: true} : {}),
     ...(crossModelReviewNeeded ? {cross_model_review_needed: true} : {})};
 }

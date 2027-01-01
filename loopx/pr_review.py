@@ -1028,10 +1028,9 @@ def _review_conclusion(
     index = cast(int, selection["index"])
     independent = selection.get("independent_review")
     conclusion = dict(evaluations[index][0])
-    if selection.get("reapproval_required") is True:
-        conclusion["reapproval_required"] = True
-    if selection.get("cross_model_review_needed") is True:
-        conclusion["cross_model_review_needed"] = True
+    for flag in ("reapproval_required", "cross_model_review_needed", "author_owned_commented_approval"):
+        if selection.get(flag) is True:
+            conclusion[flag] = True
     if isinstance(selection.get("author_exact_head_approved_families"), list):
         conclusion["author_exact_head_approved_families"] = list(
             selection["author_exact_head_approved_families"]

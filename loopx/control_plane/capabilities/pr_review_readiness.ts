@@ -25,7 +25,10 @@ export function qualifyMergeReadiness(request: JsonObject): JsonObject {
   const approved = review.valid === true && review.verdict === "APPROVE";
   const reapproval = facts.review_decision === "CHANGES_REQUESTED" || facts.review_decision === "DISMISSED"
     || review.state === "CHANGES_REQUESTED" || review.state === "DISMISSED" || review.reapproval_required === true;
-  const fallback = !reapproval && request.author_owned === true && approved && review.state === "COMMENTED";
+  // A formal opinion stays primary without erasing a qualified author review.
+  const paired = delegated === "yes" && facts.review_decision === "REVIEW_REQUIRED"
+    && review.state === "APPROVED" && review.author_owned_commented_approval === true;
+  const fallback = !reapproval && request.author_owned === true && approved && (review.state === "COMMENTED" || paired);
   const blocked: string[] = [];
   if (facts.state !== "OPEN") blocked.push("pull_request_not_open");
   if (facts.is_draft) blocked.push("draft_pull_request");
@@ -65,7 +68,7 @@ export function qualifyMergeReadiness(request: JsonObject): JsonObject {
         ? "review_profile_digest_stale" : "review_profile_digest_missing_or_invalid");
     }
   }
-  const bypass = behind || ((fallback || !wait) && state === "BLOCKED");
+  const bypass = behind || (paired && fallback) || ((fallback || !wait) && state === "BLOCKED");
   // Only reviewer assignment can yield to delegation. Keep even overridable
   // policy holds visible and never infer separate admin authority.
   const needsReview = blocked.includes("current_head_review_missing_or_invalid");
