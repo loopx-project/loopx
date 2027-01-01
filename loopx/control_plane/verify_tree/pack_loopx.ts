@@ -262,6 +262,10 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
         adapter("LifetimeParity.mjs", "spec_prototype", "Lifetime"),
         proof("MutationWait"),
         adapter("MutationWaitParity.mjs", "production_parity", "MutationWait"),
+        proof("ClaimRecovery", [
+          nodeTest(["effect_runtime_io.test.ts", "task_lease_lifecycle.test.ts"]),
+          { argv: ["python", "-m", "pytest", "-q", "tests/test_file_lock.py"] },
+        ]),
         proof("WriterFence"),
         adapter("WriterFenceParity.py", "production_parity", "WriterFence"),
         RELEASE_INVARIANTS_LEAF,

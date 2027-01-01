@@ -967,3 +967,80 @@ def test_publication_readers_exclude_deletion_until_last_release(tmp_path: Path)
         assert writer is not None
         with try_shared_file_lock(target) as late:
             assert late is None
+
+
+def test_python_late_publication_and_pid_zero_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import shutil
+    import sqlite3
+    target, lock_path = tmp_path / "state", file_lock._effect_mutation_lock_path(tmp_path / "state")
+    coord_path = file_lock._effect_mutation_coord_path(target)
+    probe_cmd = [sys.executable, "-c", "import sqlite3,sys;c=sqlite3.connect(sys.argv[1],timeout=0.0,isolation_level=None)\ntry:c.execute('BEGIN EXCLUSIVE');print('OPEN')\nexcept sqlite3.OperationalError as e:print('LOCKED' if 'locked' in str(e).lower() or 'busy' in str(e).lower() else e)", str(coord_path)]
+    coord = sqlite3.connect(str(coord_path), timeout=0.0, isolation_level=None)
+    coord.execute("BEGIN EXCLUSIVE")
+    try:
+        assert subprocess.run(probe_cmd, capture_output=True, text=True, check=True).stdout.strip() == "LOCKED"
+        with pytest.raises(LockAcquireTimeoutError):
+            with exclusive_mutation_file_lock(target, timeout_seconds=0):
+                pytest.fail("writer entered while SQLite retirement slot was busy")
+        assert lock_path.read_text(encoding="utf-8") == "" and file_lock._claim_effect_mutation_lock(lock_path, "late") is None
+        assert file_lock._with_effect_coordination_slot(target, lambda _c: "entered") is file_lock._COORD_BUSY
+        assert subprocess.run(probe_cmd, capture_output=True, text=True, check=True).stdout.strip() == "LOCKED"
+    finally:
+        coord.execute("ROLLBACK")
+        coord.close()
+    coord_path.unlink(missing_ok=True)
+    assert file_lock._with_effect_coordination_slot(target, lambda _c: True) is True
+    assert os.name != "posix" or (coord_path.stat().st_mode & 0o777) == 0o600
+    lock_path.unlink(missing_ok=True)
+    orig_fsync, replaced = os.fsync, False
+    def replace_on_fsync(fd: int) -> None:
+        nonlocal replaced
+        orig_fsync(fd)
+        if not replaced:
+            replaced = True
+            rep = tmp_path / "rep"
+            rep.write_text(json.dumps({"pid": os.getpid(), "token": "succ"}), encoding="utf-8")
+            rep.replace(lock_path)
+    monkeypatch.setattr(os, "fsync", replace_on_fsync)
+    with pytest.raises(LockAcquireTimeoutError):
+        with exclusive_mutation_file_lock(target, timeout_seconds=0):
+            pytest.fail("replaced inode must not yield")
+    assert json.loads(lock_path.read_text(encoding="utf-8"))["token"] == "succ"
+    lock_path.write_text(json.dumps({"pid": 0, "token": "zero"}), encoding="utf-8")
+    assert file_lock._read_effect_mutation_owner(lock_path) is None
+    if node := shutil.which("node"):
+        mod = (Path(__file__).resolve().parents[1] / "loopx/control_plane/effect_runtime_io.ts").as_uri()
+        out = subprocess.run([node, "--no-warnings", "--experimental-strip-types", "--input-type=module", "-e",
+            f"import {{mutationLockOwner}} from {json.dumps(mod)}; console.log(JSON.stringify(await mutationLockOwner({json.dumps(str(target))})));"],
+            capture_output=True, text=True, check=True, timeout=10)
+        assert out.stdout.strip() == "null"
+
+
+def test_cross_runtime_python_node_dead_claim_recovery_is_exclusive(tmp_path: Path) -> None:
+    import shutil
+    if not (node := shutil.which("node")):
+        pytest.skip("node unavailable")
+    repo, mod = Path(__file__).resolve().parents[1], (Path(__file__).resolve().parents[1] / "loopx/control_plane/effect_runtime_io.ts").as_uri()
+    py_code = ("import os, sys, time; from pathlib import Path\nfrom loopx.file_lock import exclusive_mutation_file_lock, LockAcquireTimeoutError\n"
+        "t, g, a = map(Path, sys.argv[1:4]); print('READY', flush=True)\nwhile not g.exists(): time.sleep(0.002)\n"
+        "try:\n  with exclusive_mutation_file_lock(t, timeout_seconds=0.04):\n"
+        "    os.close(os.open(a, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)); time.sleep(0.12); a.unlink(); print('WON')\nexcept LockAcquireTimeoutError: print('BUSY')\n")
+    ts_code = (f"import {{existsSync, openSync, closeSync, unlinkSync}} from 'node:fs';import {{acquireFileMutationLock, releaseFileMutationLock}} from {json.dumps(mod)};\n"
+        "const [t, g, a] = process.argv.slice(1); console.log('READY');\nwhile (!existsSync(g)) await new Promise(r => setTimeout(r, 2));\n"
+        "try { const l = await acquireFileMutationLock(t, process.pid, 40); closeSync(openSync(a, 'wx', 0o600)); await new Promise(r => setTimeout(r, 120)); unlinkSync(a); await releaseFileMutationLock(t, l.token); console.log('WON'); }"
+        " catch (e) { if (e?.code !== 'mutation_lock_timeout') throw e; console.log('BUSY'); }\n")
+    env = {**os.environ, "PYTHONPATH": str(repo)}
+    for idx in range(4):
+        target, ready, active = tmp_path / f"race-{idx}", tmp_path / f"go-{idx}", tmp_path / f"active-{idx}"
+        lock_path = file_lock._effect_mutation_lock_path(target)
+        d1, d2 = subprocess.Popen([sys.executable, "-c", "pass"]), subprocess.Popen([sys.executable, "-c", "pass"])
+        (d1.wait(timeout=5), d2.wait(timeout=5))
+        lock_path.write_text(json.dumps({"pid": d1.pid, "token": "dead"}), encoding="utf-8")
+        file_lock._effect_mutation_claim_path(lock_path, "dead").write_text(json.dumps({"pid": d2.pid, "token": "dead"}), encoding="utf-8")
+        p1 = subprocess.Popen([sys.executable, "-c", py_code, str(target), str(ready), str(active)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        p2 = subprocess.Popen([node, "--no-warnings", "--experimental-strip-types", "--input-type=module", "-e", ts_code, str(target), str(ready), str(active)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        assert p1.stdout and p2.stdout and p1.stdout.readline().strip() == "READY" and p2.stdout.readline().strip() == "READY"
+        ready.write_text("go", encoding="utf-8")
+        (o1, e1), (o2, e2) = p1.communicate(timeout=15), p2.communicate(timeout=15)
+        assert p1.returncode == 0 and p2.returncode == 0, f"py={e1!r} node={e2!r}"
+        assert "WON" in (o1.strip(), o2.strip()) and not active.exists() and not list(tmp_path.glob(f"{lock_path.name}*"))

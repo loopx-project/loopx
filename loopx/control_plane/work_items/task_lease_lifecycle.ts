@@ -17,6 +17,7 @@ import {
   acquireFileMutationLock,
   atomicWriteJson,
   claimFileMutationLock,
+  mutationLockClaimIsCurrent,
   mutationLockOwner,
   releaseFileMutationLock,
   releaseFileMutationLockClaim,
@@ -334,6 +335,7 @@ async function persistFenceReceipt(
     verifyResponse?: JsonObject | null;
     closeRequestDigest?: string | null;
     base?: FenceReceipt | null;
+    beforePublish?: () => Promise<void>;
   },
 ): Promise<void> {
   const operationId = options.operationId ?? fenceOperationId(request);
@@ -376,7 +378,7 @@ async function persistFenceReceipt(
     lease: options.lease,
     response: options.response,
     verify_response: verifyResponse,
-  });
+  }, undefined, options.beforePublish);
 }
 
 async function findFenceReceiptByToken(
@@ -1301,10 +1303,16 @@ async function fenceClose(
         "fence_token_invalid",
       );
     }
-    const claimedOwner = await mutationLockOwner(lockPath);
-    if (!claimedOwner || claimedOwner.token !== request.lock_token) {
-      throw new EffectRuntimeConflictError("task lease fence token is no longer held", "fence_token_invalid");
-    }
+    // Staging can outlive a claim. Recheck owner and claim generation after
+    // syncing each temporary file before publishing.
+    const held = claim;
+    const requireHeld = async () => {
+      const owner = await mutationLockOwner(lockPath);
+      if (owner?.token !== request.lock_token || !(await mutationLockClaimIsCurrent(lockPath, held))) {
+        throw new EffectRuntimeConflictError("task lease fence token is no longer held", "fence_token_invalid");
+      }
+    };
+    await requireHeld();
     if (request.committed && request.release_lease) {
       await requireLegacyCoordinationPrimaryWriteAllowed(request.runtime_root, request.goal_id);
       const at = lifecycleNow(request, dependencies);
@@ -1372,14 +1380,10 @@ async function fenceClose(
       } else if (lease.status !== "active") {
         throw new TaskLeaseLifecycleError("task lease fence no longer references an active lease record", "fence_state_invalid", { lease_path: leasePath, status: lease.status ?? null }, "durable_writeback");
       }
-      const ownerBeforeWrite = await mutationLockOwner(lockPath);
-      if (!ownerBeforeWrite || ownerBeforeWrite.token !== request.lock_token) {
-        throw new EffectRuntimeConflictError("task lease fence token is no longer held", "fence_token_invalid");
-      }
       if (!alreadyReleased) {
         const next = releasedLease(lease, at);
         await dependencies.beforeWrite?.(next);
-        await atomicWriteJson(leasePath, next);
+        await atomicWriteJson(leasePath, next, undefined, requireHeld);
         released = true;
       }
     }
@@ -1404,6 +1408,7 @@ async function fenceClose(
       fenceExpectedVersion: request.fence_expected_version ?? receipt?.fence_expected_version,
       fenceExpectedLeaseEpoch: request.fence_expected_lease_epoch ?? receipt?.fence_expected_lease_epoch,
       closeRequestDigest: fenceCloseRequestDigest(request),
+      beforePublish: requireHeld,
     });
     return response;
   } catch (error) {

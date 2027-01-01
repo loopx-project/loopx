@@ -70,6 +70,8 @@ const WORKBENCH_SIBLING_DIRS = new Set(["workbench", "loochat"]);
 const GLOBAL_LOCK_OBSERVATION_FILES = new Set([
   `${GLOBAL_REGISTRY_FILENAME}.lock`,
   `${GLOBAL_REGISTRY_FILENAME}.ts-effect.lock`,
+  `${GLOBAL_REGISTRY_FILENAME}.ts-recovery.sqlite`,
+  `${GLOBAL_REGISTRY_FILENAME}.ts-recovery.sqlite-journal`,
   `${GLOBAL_REGISTRY_FILENAME}.lock.holder`,
   `${GLOBAL_REGISTRY_FILENAME}.lock.holder.json`,
   `${GLOBAL_REGISTRY_FILENAME}.lock.incidents.jsonl`,

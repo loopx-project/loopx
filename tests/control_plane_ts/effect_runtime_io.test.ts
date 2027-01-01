@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import {spawnSync} from "node:child_process";
+import { createHash } from "node:crypto";
 import { linkSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, open, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, open, readFile, readdir, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -12,10 +14,12 @@ import {
   appendJsonLine,
   appendJsonLineSync,
   claimFileMutationLock,
+  mutationLockClaimIsCurrent,
   mutationLockOwner,
   releaseFileMutationLock,
   releaseFileMutationLockClaim,
 } from "../../loopx/control_plane/effect_runtime_io.ts";
+import { resolveTestPython } from "../../scripts/test-python.mjs";
 
 async function workspace(t: TestContext): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), "loopx-effect-runtime-io-"));
@@ -387,4 +391,55 @@ test("acquire rejects success when its lock inode is replaced before owner publi
     prototype.writeFile = writeFileToHandle;
     await rm(lockPath, { force: true });
   }
+});
+
+test("non-positive PIDs require grace, generation CAS fences displaced claims, and cutover/rollback stays clean", async (t) => {
+  const root = await workspace(t), target = join(root, "state"), other = join(root, "other"), lockPath = `${target}.ts-effect.lock`;
+  for (const badPid of [0, -1]) {
+    await writeFile(lockPath, JSON.stringify({ pid: badPid, token: "bad-pid" }));
+    assert.equal(await mutationLockOwner(target), null);
+    await assert.rejects(acquireFileMutationLock(target, process.pid, 0), { code: "mutation_lock_timeout" });
+    await rm(lockPath, { force: true });
+  }
+  const dead = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+  const claimPath = `${lockPath}.claim.${createHash("sha256").update("legacy-dead").digest("hex")}`;
+  await writeFile(lockPath, JSON.stringify({ pid: dead.pid, token: "legacy-dead" }));
+  await writeFile(claimPath, JSON.stringify({ pid: dead.pid, token: "legacy-dead" }));
+  const first = await acquireFileMutationLock(target, process.pid, 0);
+  const heldClaim = await claimFileMutationLock(target, first.token);
+  assert.ok(heldClaim);
+  assert.equal(await mutationLockClaimIsCurrent(target, heldClaim), true);
+  assert.equal(await mutationLockClaimIsCurrent(other, heldClaim), false);
+  assert.equal(await releaseFileMutationLock(other, first.token, heldClaim), false);
+  await releaseFileMutationLockClaim(heldClaim);
+  const successor = await claimFileMutationLock(target, first.token);
+  assert.ok(successor && successor.claimGeneration > heldClaim.claimGeneration);
+  assert.equal(await mutationLockClaimIsCurrent(target, heldClaim), false);
+  assert.equal(await releaseFileMutationLock(target, first.token, successor), true);
+  assert.deepEqual((await readdir(root)).filter((n) => n.startsWith("state.ts-effect.lock")), []);
+});
+
+test("pending SQLite retirement slot blocks late publication and preserves cross-process exclusivity", async (t) => {
+  const root = await workspace(t), target = join(root, "state"), lockPath = `${target}.ts-effect.lock`, coordPath = `${target}.ts-recovery.sqlite`;
+  const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
+  const probe = () => spawnSync(resolveTestPython(), ["-c", "import sqlite3,sys;c=sqlite3.connect(sys.argv[1],timeout=0.0,isolation_level=None)\ntry:c.execute('BEGIN EXCLUSIVE');print('OPEN')\nexcept sqlite3.OperationalError as e:print('LOCKED' if 'locked' in str(e).lower() or 'busy' in str(e).lower() else e)", coordPath], { encoding: "utf8" });
+  const holder = new DatabaseSync(coordPath);
+  holder.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;");
+  try {
+    if (process.platform !== "win32") assert.equal(probe().stdout.trim(), "LOCKED");
+    await assert.rejects(acquireFileMutationLock(target, process.pid, 0), { code: "mutation_lock_timeout" });
+    assert.equal(await readFile(lockPath, "utf8"), "");
+    assert.equal(await claimFileMutationLock(target, "late-claim"), null);
+    if (process.platform !== "win32") assert.equal(probe().stdout.trim(), "LOCKED");
+    assert.equal(holder.isTransaction, true);
+  } finally { holder.exec("ROLLBACK;"); holder.close(); }
+  await rm(coordPath, { force: true });
+  await utimes(lockPath, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
+  const dead = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+  await writeFile(lockPath, JSON.stringify({ pid: dead.pid, token: "race" }));
+  await writeFile(`${lockPath}.claim.${createHash("sha256").update("race").digest("hex")}`, JSON.stringify({ pid: dead.pid, token: "race" }));
+  const won = (await Promise.allSettled([acquireFileMutationLock(target, process.pid, 0), acquireFileMutationLock(target, process.pid, 0)])).filter((r) => r.status === "fulfilled");
+  assert.equal(won.length, 1);
+  if (process.platform !== "win32") assert.equal((await stat(coordPath)).mode & 0o777, 0o600);
+  assert.equal(await releaseFileMutationLock(target, won[0]!.value.token), true);
 });
