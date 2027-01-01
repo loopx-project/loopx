@@ -1566,9 +1566,16 @@ def test_release_resume_preserves_partition_when_throttling_workers(
     assert run("--max-workers", "1") == [False, True]
     assert run() == [True, True]
     assert run("--shards", "1") == [False]
+    assert run("--max-workers", "2") == [True]
+    # A stale single-group summary must not hide the surviving second group.
+    (out / "pytest-shard-1.xml").write_bytes((out / "pytest-shard-2.xml").read_bytes())
+    assert run("--max-workers", "1") == [False, True]
     assert run("--max-workers", "2", "--no-resume") == [False, False]
     _git(repo, "commit", "--allow-empty", "-m", "freeze again")
     assert run("--max-workers", "1") == [False]
+    # With no usable alternative the old layout still sizes a fresh run.
+    (out / "pytest-shard-1.xml").unlink()
+    assert run("--max-workers", "2") == [False]
 
 
 def test_release_resume_preserves_unseeded_measurements_and_repairs_only_damaged_shards(

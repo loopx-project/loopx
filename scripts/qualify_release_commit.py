@@ -1295,15 +1295,36 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
             extra_pytest_args=args.pytest_arg,
         )
 
+    def reusable_group(
+        group: int, groups: int, selection_fp: str,
+        ancestor: tuple[dict[str, Any], str] | None = None,
+    ) -> tuple[dict[str, Any], bytes | None] | None:
+        name = f"pytest-shard-{group}"
+        cached = _reusable_shard(
+            output_dir / f"{name}-process-summary.json", output_dir / f"{name}.xml",
+            expected_source=ancestor[0] if ancestor else source, group=group, groups=groups,
+            selection_fingerprint=selection_fp,
+        )
+        if cached is None or (ancestor is not None and cached["partition_digest"] != ancestor[1]):
+            return None
+        if not store_durations:
+            return cached, None
+        try:
+            raw = (output_dir / f"{name}-durations.json").read_bytes()
+        except OSError:
+            return None
+        return (cached, raw) if hashlib.sha256(raw).hexdigest() == cached.get("timings_sha256") else None
+
     # A different venv can symlink this executable and load different packages.
     resume_shards = args.resume and python_bin == Path(sys.executable)
     # Share toolchain scans for equal layouts only during selection. After
     # the wave, fingerprint the chosen layout again to detect tool changes.
     layouts: dict[int, str] = {}
+    selected = None
     if resume_shards and args.shards is None:
-        # A previous wave may have stopped before publishing its aggregate.
-        # Use a matching worker only to size the grid. Check the reports,
-        # timings and combined coverage separately before skipping any work.
+        # An explicit retry can overwrite only the first few groups. A stale
+        # summary must not hide a later group with usable reports and timings.
+        fallback = None
         for group in range(1, _MAX_DEFAULT_SHARDS + 1):
             try:
                 row = read_release_json(output_dir / f"pytest-shard-{group}-process-summary.json")
@@ -1320,9 +1341,19 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
                 continue
             if previous not in layouts:
                 layouts[previous] = fingerprint(previous)
-            if row.get("selection_fingerprint") == layouts[previous]:
-                shards, workers = previous, min(previous, workers)
+            candidate_fp = layouts[previous]
+            if row.get("selection_fingerprint") != candidate_fp:
+                continue
+            # If all reports are damaged, retain the original sizing hint.
+            # Expanding a small suite can otherwise produce empty groups.
+            fallback = fallback or previous
+            selected = reusable_group(group, previous, candidate_fp)
+            if selected is not None:
+                shards = previous
                 break
+        else:
+            shards = fallback or shards
+        workers = min(shards, workers)
     selection_fp = layouts.get(shards) or fingerprint(shards)
     ancestors = _ancestor_shards(
         output_dir=output_dir, repo_root=repo_root, source=source, shards=shards,
@@ -1331,22 +1362,9 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
     ) if resume_shards else {}
 
     def resume_group(group: int) -> tuple[dict[str, Any], bytes | None] | None:
-        name = f"pytest-shard-{group}"
-        ancestor = ancestors.get(group)
-        cached = _reusable_shard(
-            output_dir / f"{name}-process-summary.json", output_dir / f"{name}.xml",
-            expected_source=ancestor[0] if ancestor else source, group=group, groups=shards,
-            selection_fingerprint=selection_fp,
-        )
-        if cached is None or (ancestor is not None and cached["partition_digest"] != ancestor[1]):
-            return None
-        if not store_durations:
-            return cached, None
-        try:
-            raw = (output_dir / f"{name}-durations.json").read_bytes()
-        except OSError:
-            return None
-        return (cached, raw) if hashlib.sha256(raw).hexdigest() == cached.get("timings_sha256") else None
+        if selected is not None and selected[0]["group"] == group:
+            return selected
+        return reusable_group(group, shards, selection_fp, ancestors.get(group))
 
     groups = range(1, shards + 1)
     wave: dict[int, tuple[dict[str, Any], bytes | None]] = {}
