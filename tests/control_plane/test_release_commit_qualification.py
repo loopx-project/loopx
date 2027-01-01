@@ -254,29 +254,45 @@ def release_source_repo(tmp_path: Path) -> Path:
     return source_repo
 
 
-def test_release_source_keeps_commit_and_tree_together_across_checkout(
-    release_source_repo: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("change", ["checkout", "edit"])
+def test_release_source_rechecks_checkout_after_version_read(
+    release_source_repo: Path, monkeypatch: pytest.MonkeyPatch, change: str,
 ) -> None:
     from loopx.control_plane.testing import release_commit_qualification as qualification
 
     repo = release_source_repo
     first = collect_release_source_identity(repo)
-    (repo / "source.txt").write_text("next release\n", encoding="utf-8")
-    _git(repo, "commit", "-am", "new tree")
-    second = collect_release_source_identity(repo)
-    _git(repo, "checkout", "--detach", first["git_commit"])
-    read = qualification._git
+    read = qualification._checkout_package_version
 
-    def switch_after_head(root: Path, *args: str) -> str:
-        result = read(root, *args)
-        if "HEAD" in args:
-            monkeypatch.setattr(qualification, "_git", read)
-            _git(repo, "checkout", "--detach", second["git_commit"])
-        return result
+    def change_after_version(root: Path) -> str:
+        version = read(root)
+        (repo / "source.txt").write_text("next release\n", encoding="utf-8")
+        if change == "checkout":
+            _git(repo, "commit", "-am", "new tree")
+        return version
 
-    monkeypatch.setattr(qualification, "_git", switch_after_head)
-    assert collect_release_source_identity(repo) == first
-    assert collect_release_source_identity(repo) == second
+    with monkeypatch.context() as patch:
+        patch.setattr(qualification, "_checkout_package_version", change_after_version)
+        if change == "checkout":
+            with pytest.raises(ValueError, match="changed"):
+                collect_release_source_identity(repo)
+        else:
+            assert collect_release_source_identity(repo)["git_dirty"]
+
+    if change == "edit":
+        _git(repo, "restore", "source.txt")
+    current = collect_release_source_identity(repo)
+    assert not current["git_dirty"]
+    assert current["git_commit"] == _git(repo, "rev-parse", "HEAD")
+    assert current["git_tree"] == _git(repo, "rev-parse", "HEAD^{tree}")
+    assert (current == first) == (change == "edit")
+
+
+def test_release_source_includes_untracked_inputs_hidden_by_git_config(release_source_repo: Path) -> None:
+    repo = release_source_repo
+    _git(repo, "config", "status.showUntrackedFiles", "no")
+    (repo / "loopx" / "extra.py").touch()
+    assert collect_release_source_identity(repo)["git_dirty"]
 
 
 @pytest.mark.parametrize("boundary", ["time", "receipt", "source", "id", "conflict"])

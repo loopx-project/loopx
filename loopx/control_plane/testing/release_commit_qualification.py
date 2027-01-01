@@ -717,14 +717,28 @@ def _git(repo_root: Path, *args: str) -> str:
     return completed.stdout if "-z" in args else completed.stdout.strip()
 
 
+def _release_status(repo_root: Path) -> tuple[str, bool]:
+    # Include untracked inputs regardless of the user's status display settings.
+    status = _git(
+        repo_root, "status", "--porcelain=v2", "--branch", "--no-ahead-behind",
+        "--untracked-files=normal", "--ignore-submodules=none", "-z",
+    )
+    records = status.removesuffix("\0").split("\0")
+    prefix = "# branch.oid "
+    commit, = (line.removeprefix(prefix) for line in records if line.startswith(prefix))
+    return _hex_id(commit, field="git_commit"), any(not line.startswith("# ") for line in records)
+
+
 def clean_release_revision(repo_root: Path, *, tracked_path: str | None = None) -> str:
     """Require the exact checkout root, including any script selected for execution."""
-    if (Path(_git(repo_root, "rev-parse", "--show-toplevel")).resolve() != repo_root
-            or _git(repo_root, "status", "--porcelain", "--untracked-files=all")):
+    if Path(_git(repo_root, "rev-parse", "--show-toplevel")).resolve() != repo_root:
         raise ValueError("release verification requires a clean repository root")
     if tracked_path:
         _git(repo_root, "ls-files", "--error-unmatch", "--", tracked_path)
-    return _git(repo_root, "rev-parse", "HEAD")
+    commit, dirty = _release_status(repo_root)
+    if dirty:
+        raise ValueError("release verification requires a clean repository root")
+    return commit
 
 
 def _checkout_package_version(repo_root: Path) -> str:
@@ -739,13 +753,15 @@ def _checkout_package_version(repo_root: Path) -> str:
 
 def collect_release_source_identity(repo_root: Path) -> dict[str, Any]:
     root = repo_root.expanduser().resolve()
-    status = _git(root, "status", "--porcelain")
-    package_version = _checkout_package_version(root)
     commit, tree = _head_commit_tree(root)
+    package_version = _checkout_package_version(root)
+    observed_commit, dirty = _release_status(root)
+    if observed_commit != commit:
+        raise ValueError("release checkout changed while reading the package version")
     return {
         "git_commit": commit,
         "git_tree": tree,
-        "git_dirty": bool(status),
+        "git_dirty": dirty,
         "package_version": package_version,
         "version_tag": f"v{package_version}",
     }
