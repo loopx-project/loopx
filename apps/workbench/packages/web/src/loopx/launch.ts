@@ -714,7 +714,7 @@ export const permissionCopy = (p: GoalPermission, cap?: GoalAgentCapability): { 
 };
 
 /** The core's status words for the bar; a status the hub has no word for shows as the core said it, without the underscores. */
-export function statusWord(status: string): string {
+export function statusWord(status: string, fallback?: string): string {
   switch (status) {
     case 'active': return t('loopx.running');
     case 'stopped': return t('loopx.stoppedShort');
@@ -728,6 +728,6 @@ export function statusWord(status: string): string {
     case 'run_artifact_missing': return t('loopx.goal.status.run_artifact_missing');
     case 'side_effect_free_turn_archived': return t('loopx.goal.status.side_effect_free_turn_archived');
     case 'unknown': return t('loopx.goal.status.unknown');
-    default: return status.replace(/_/g, ' ');
+    default: return fallback ?? status.replace(/_/g, ' ');
   }
 }

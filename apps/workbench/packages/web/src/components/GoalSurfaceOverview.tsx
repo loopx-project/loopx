@@ -2,7 +2,7 @@ import { GoalDispatchOverview, type GoalDispatchProps } from './GoalDispatchedAg
 import { useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Thread } from '../api';
 import { GoalConversationsList, type GoalConversationActions } from './GoalConversationsList';
-import type { GoalSurfaceDataModel } from '../a2ui/goal-surface';
+import { goalSurfaceStatusWord, type GoalSurfaceDataModel } from '../a2ui/goal-surface';
 import type { SinceChangeItem } from '../a2ui/since-last-view';
 import { formatDateTime, formatNumber, t } from '../i18n';
 import type { AcceptanceTreeView } from '../loopx/acceptance';
@@ -307,6 +307,9 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
   const page = batch < pages ? batch : 0;
   const title = goalDisplayTitle(goal.title || data.goal.title, goal.objective);
   const status = detail?.status ?? goal.status;
+  // The daemon can return a Core code or a display label before scoped detail arrives.
+  const statusLabel = !detail && data.goal.status
+    ? goalSurfaceStatusWord(data.goal.status, data.goal.status) : data.goal.status;
   const finished = ['done', 'completed', 'archived'].includes(status) || goal.activationState === 'archived';
   const gate = turns?.readFailed ? undefined : turns?.turns.find(turn => turn.gate && turn.status === 'needs_user')?.gate;
   const decision = tree?.pendingOwnerGate;
@@ -348,7 +351,7 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
         <IconTarget size={16} />{t('loopx.home.read')}<IconChevron size={14} open={source} />
       </button>
       <h1>{title}</h1>
-      <p role="status">{[(!active || finished || stopped) && goalDisplayTitle(data.goal.status || t('loopx.goal.status.unknown')),
+      <p role="status">{[(!active || finished || stopped) && goalDisplayTitle(statusLabel || t('loopx.goal.status.unknown')),
         active && (decision || gate || scene === 'decision') && t('loopx.goalsPage.filterNeedsYou'),
         checks, activity, !checks && !activity && data.latestProgress && t('loopx.delivery.progress')].filter(Boolean).join(' · ')}</p>
       {acceptanceGates && acceptanceGates.total >= 1 ? <div className="gs-progress" aria-label={checks!}>
