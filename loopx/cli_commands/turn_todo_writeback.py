@@ -59,13 +59,13 @@ def resolve_codex_completion_lease(
 
 def write_turn_validated_completion(
     *, registry_path: Path, runtime_root_arg: str | None, goal_id: str, todo_id: str,
-    completion_turn_key: str, evidence: str, note: str, agent_id: str | None,
+    completion_turn_key: str, evidence: str, agent_id: str | None,
     expected_todo_text_sha256: str | None = None,
     completion_delivery_workspace: Mapping[str, Any] | None = None,
     completion_validation_workspace_path: Path | None = None,
     task_lease_idempotency_key: str | None = None, task_lease_expected_version: int | None = None,
 ) -> dict[str, Any]:
-    """Complete one validated Todo under the effective runtime root."""
+    """Complete with evidence and leave the next action in the Turn journal."""
     try:
         return complete_goal_todo(
             registry_path=registry_path, goal_id=goal_id, todo_id=todo_id, role="agent",
@@ -75,7 +75,7 @@ def write_turn_validated_completion(
             completion_validation_workspace_path=completion_validation_workspace_path,
             task_lease_idempotency_key=task_lease_idempotency_key,
             task_lease_expected_version=task_lease_expected_version,
-            evidence=evidence, note=note, agent_id=agent_id,
+            evidence=evidence, agent_id=agent_id,
             project=None, dry_run=False, runtime_root_arg=runtime_root_arg,
         )
     except LocalCoordinationAuthorityRejection as exc:
@@ -178,6 +178,9 @@ def refresh_turn_candidate(
     )
     if dry_run:
         return refresh_state_fn(**kwargs)
+    from ..control_plane.goals.turn_publication import publication_constraints
+
+    kwargs.update(publication_constraints())
     try:
         return refresh_state_fn(**kwargs)
     except RefreshTaskLeaseUnavailable:

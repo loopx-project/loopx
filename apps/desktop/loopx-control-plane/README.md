@@ -869,7 +869,7 @@ The shell:
 1. immediately renders an embedded startup surface instead of a blank WebView;
 2. verifies or starts the unified Core service (`loopx chat`) on `127.0.0.1:8767`
    (serving both `/status.json` and Chat APIs) and, on the default Workbench
-   surface, starts the Workbench daemon on `127.0.0.1:8796`;
+   surface, asks the selected CLI to start or reuse its Workbench daemon;
 3. loads the versioned LoopX workspace only after Core readiness is verified,
    retrying transient service replacement;
 4. opens the existing personal workspace in one native window;
@@ -911,8 +911,10 @@ restricted to loopback CORS and the existing preview/apply authority boundary.
 ## Coexistence With `loopx dashboard`
 
 The normal packaged App and `loopx dashboard` share the single machine Core
-endpoint on `8767` (with Workbench on `8796` for the default surface). The
-supervisor first qualifies the existing
+endpoint on `8767`. The CLI selects the shared Workbench port (default `8796`)
+using its saved configuration. The window binds navigation and update permissions
+to the exact loopback origin reported at launch. Reopen the App after intentionally
+changing that port. The supervisor first qualifies the existing
 LoopX listener and its exact runtime identity. It reuses a matching service and
 keeps a loaded standard LaunchAgent as its owner; opening a window does not
 create another Chat store or external-message consumer. A foreign or

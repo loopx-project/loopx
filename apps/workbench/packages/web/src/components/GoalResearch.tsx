@@ -4,7 +4,8 @@ import { ResearchTurnCosts } from './ResearchTurnCosts';
 import { ResearchCaseStudyArticle } from './ResearchCaseStudy';
 import { ExecutionObservationRow, GoalResearchTimeline } from './GoalResearchTimeline';
 import { AcceptanceTreeAdaptiveCard } from './GoalAcceptance';
-import { PAIRED_ABBA_VARIANCE_THRESHOLD, type AcceptanceTreeView } from '../loopx/acceptance';
+import { selectNewestAcceptanceTree } from './GoalHome';
+import { PAIRED_ABBA_VARIANCE_THRESHOLD, readAcceptance, type AcceptanceTreeView } from '../loopx/acceptance';
 import {
   readCaseStudyCatalog,
   type CaseStudyCatalogRead,
@@ -1032,10 +1033,36 @@ function ResearchYardstickFidelity({ tree }: { tree: AcceptanceTreeView }) {
 }
 
 export function GoalResearch(props: Parameters<typeof ExploreResearch>[0] & { machineAvailable?: boolean; goal?: LoopxGoal }) {
-  const metricTree = props.goal?.acceptance?.goalId === props.goalId && props.goal.acceptance.contract?.acceptanceTree?.metrics.length
-    ? props.goal.acceptance.contract.acceptanceTree
-    : null;
   const canProbeCaseStudy = props.machineAvailable !== false && Boolean(props.token);
+  const [liveAcceptance, setLiveAcceptance] = useState<{ goalId: string; tree: AcceptanceTreeView | null }>({
+    goalId: props.goalId,
+    tree: null,
+  });
+  useEffect(() => {
+    setLiveAcceptance({ goalId: props.goalId, tree: null });
+    if (!canProbeCaseStudy || !props.token) return;
+    const controller = new AbortController();
+    void readAcceptance(props.token, props.goalId, controller.signal)
+      .then(readback => {
+        if (controller.signal.aborted || readback.goalId !== props.goalId) return;
+        const nextTree = readback.contract?.acceptanceTree ?? null;
+        setLiveAcceptance(prev => ({
+          goalId: props.goalId,
+          tree: prev.goalId === props.goalId ? selectNewestAcceptanceTree(nextTree, prev.tree) : nextTree,
+        }));
+      })
+      .catch(() => {
+        // Leave prop-backed tree and ExploreResearch intact when live acceptance is unavailable.
+      });
+    return () => controller.abort();
+  }, [canProbeCaseStudy, props.goalId, props.token]);
+
+  const propTree = props.goal?.acceptance?.goalId === props.goalId
+    ? (props.goal.acceptance.contract?.acceptanceTree ?? null)
+    : null;
+  const scopedLiveTree = liveAcceptance.goalId === props.goalId ? liveAcceptance.tree : null;
+  const activeTree = selectNewestAcceptanceTree(scopedLiveTree, propTree);
+  const metricTree = activeTree?.metrics.length ? activeTree : null;
   const [readingMode, setReadingMode] = useState<'case' | 'records'>('case');
   const [selectedPackId, setSelectedPackId] = useState<string | null>(null);
   const [caseState, setCaseState] = useState<{

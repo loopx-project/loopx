@@ -1,3 +1,4 @@
+import {todoDoneResumeTargetId, todoDoneTargetRejection} from "../todos/resume_condition.ts";
 import {planTodoCreationPriority} from "../todos/priority.ts";
 import {planMonitorSchedule} from "../todos/monitor_metadata.ts";
 import {AUTHORITY_SOURCE_CHANGED, requireReviewedRegistrySha256, uncheckedAuthoritySource, type AuthoritySourceCheck} from "./authority_source.ts";
@@ -212,6 +213,9 @@ export function planCoordinationTodoCreate(
   if (todos.has(String(input.todo.todo_id))) {
     return failure("todo_already_exists", "Todo id already exists in canonical authority", {todo_id: input.todo.todo_id});
   }
+  const target = todoDoneResumeTargetId(candidate.resume_when);
+  const retired = target && todoDoneTargetRejection(todos.get(target));
+  if (retired) return failure(retired.code, retired.reason);
   return {schema_version: COORDINATION_TODO_CREATE_RESULT_SCHEMA, status: "planned",
     changed: true, todo_id: input.todo.todo_id, todo: candidate};
 }

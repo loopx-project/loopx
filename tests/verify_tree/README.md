@@ -4,7 +4,17 @@
 
 ## 3-Tier Distribution
 
-1. **L0/L1 Public Core Suites (7 suites in `tests/verify_tree/`):**
+Use the [good smoke guide](../../docs/development/good-smokes.md) to decide
+what contributors can reproduce from this repository. The labels below
+describe distribution. The [VerifyTree design](../../docs/architecture/rfcs/verify-tree-v0.md)
+also uses levels to trace a goal to a journey, invariant and counterexample.
+A leaf counterexample can belong in a public test. Choose when to run it
+separately from where it lives.
+
+下列层级区分验证材料的分发范围。验证树从目标追踪到场景、不变量和反例，
+叶子上的关键反例也可以放在公仓。运行频率另按风险和成本决定。
+
+1. **L0/L1 Public Core Suites in `tests/verify_tree/`:**
    - `test_nextgen_portable_contract_tree.py` — rewrite-portable CLI black-box contracts
    - `test_nextgen_cli_entrypoint_tree.py` — CLI entrypoint, routing, and exit contracts
    - `test_nextgen_quota_settlement_tree.py` — quota reservation, spend, and idempotent settlement
@@ -16,8 +26,18 @@
    - Hosted out-of-tree in `loopx-project/loopx-verify-trees` and declared in `external_pack_bindings.json` by pack identity (`pack_id`, `repository`, `tier`, `mount_env_var`, `manifest_relpath`).
    - `pinned_revision` and `manifest_sha256` are **optional** and omitted from default public bindings so routine iteration in `loopx-project/loopx-verify-trees` does not require lockstep public commits; release lockfiles or attestations may still specify them for strict SHA pinning.
    - Narrow minimal fault/integration counterexamples for public regressions remain in regular `tests/` (for example, Steward crash/lease counterexamples in `tests/test_native_steward_reports.py` and `tests/test_native_steward_monitor.py`).
-3. **L3 Held-Out Evaluation (`L3_private_eval`):**
+3. **L3 Held-Out Evaluation (`L3_private_eval` or `L3_held_out`):**
    - Hosted in `loopx-project/loopx-verify-trees` and referenced in public reviews only via public-safe attestation summaries.
+
+For a public bug found in a private matrix, reproduce the failure with
+synthetic data and keep the minimal assertion here or in a regular test.
+Leave the original cases, inputs and evaluator output private. A skipped
+mount check proves nothing about private coverage. Follow the
+[release requirements](../../docs/development/testing-and-quality.md)
+when qualifying a release.
+
+私仓发现公开缺陷时，用合成数据在公开套件或普通测试中保留最小反例。
+原始样本、输入和评测输出留在私仓。未挂载时如实报告跳过，发布验收另按发布规则执行。
 
 ## Steward report delivery after a partial read
 
@@ -26,9 +46,12 @@ Goals. Only one yields readable evidence. Freeze the report and the identities
 of both Goals. In the replacement case, also authorize a third Goal after
 generation. Check delivery eligibility before the change, then remove the
 unread Goal or replace it with a different instance under the same name.
-Neither change permits a send. Restore the original grant and verify one
-publication to the original audience and no additional publication on replay.
-Count complete reports across all message parts.
+Neither change permits a send. Restore the original grant. In the replacement
+case, repeat the substitution immediately after the first part succeeds.
+The next poll must leave the remaining parts unsent and the cursor unset.
+Restore the grant again and resume only the missing parts. For both cases,
+count requests before provider deduplication. Require one request per part,
+one complete publication to the original audience and a stable cursor on replay.
 
 The native adapter uses SQLite and synthetic model and message transports.
 Run it with `uv run --extra test python -m pytest tests/test_native_steward_reports.py -k partial_read_coverage`.

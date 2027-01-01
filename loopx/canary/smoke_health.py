@@ -316,12 +316,13 @@ def _receipt_health(
                 if isinstance(duration_raw, (int, float)) and not isinstance(duration_raw, bool)
                 else None
             )
+            limit = check.get("timeout_seconds")
             observation = {
                 "source": source,
                 "status": status,
                 "ok": passed,
                 "duration_seconds": duration,
-                "timeout_seconds": timeout_seconds,
+                "timeout_seconds": limit if isinstance(limit, (int, float)) and not isinstance(limit, bool) else timeout_seconds,
             }
             observations[script].append(observation)
             status_counts[status] += 1

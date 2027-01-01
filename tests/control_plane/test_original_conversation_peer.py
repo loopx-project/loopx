@@ -272,6 +272,47 @@ def test_outgoing_agenda_refuses_a_changed_original_requester(project_peer, monk
     assert not any(json.loads(line).get("method") == "turn/start" for line in f["capture"].read_text().splitlines())
 
 
+def test_republish_recovers_a_legacy_first_revision_in_the_original_fifo(project_peer, monkeypatch):
+    f = project_peer
+    allow(f)
+    store, service = f["store"], f["service"]
+    sid = f["session"]["session_id"]
+    with monkeypatch.context() as patch:
+        patch.setattr(f["runtime"], "resume_session_queue", lambda **_: None)
+        first = service.publish(f["body"])
+        path = store._turn_path(sid, first["turn_id"])
+        turn = json.loads(path.read_bytes())
+        reference = turn["collaboration_request"]
+        assert reference.pop("request_revision") == 1
+        digest = reference.pop("request_digest")
+        path.write_text(json.dumps(turn))
+        legacy = path.read_bytes()
+        service.validate_turn(sid, turn)
+        replay = service.publish(f["body"])
+        assert replay["replayed"] and replay["turn_id"] == first["turn_id"]
+        assert path.read_bytes() == legacy
+        assert [t["turn_id"] for t in store.queued_turns(sid)] == [first["turn_id"]]
+
+        for change in ({"request_revision": 1}, {"request_digest": digest},
+                       {"recipient": {**reference["recipient"], "binding_id": "0" * 24}}):
+            path.write_text(json.dumps({**turn, "collaboration_request": {**reference, **change}}))
+            before = path.read_bytes()
+            with pytest.raises(ValueError, match="different request"):
+                service.publish(f["body"])
+            assert path.read_bytes() == before
+        path.write_bytes(legacy)
+
+    resumed = service.publish(f["body"])
+    assert resumed["turn_id"] == first["turn_id"]
+    done = f["runtime"].wait_for_turn(session_id=sid, turn_id=first["turn_id"], timeout_sec=15)
+    assert done["status"] == "completed", done
+    assert done["collaboration_answer"]["request_revision"] == 1
+    assert done["collaboration_answer"]["request_digest"] == digest
+    assert service.publish(f["body"])["turn_id"] == first["turn_id"]
+    packets = [json.loads(line) for line in f["capture"].read_text().splitlines()]
+    assert sum(packet.get("method") == "turn/start" for packet in packets) == 1
+
+
 def test_queue_recovery_and_concurrent_retry_preserve_fifo_and_original_session(project_peer, monkeypatch):
     f = project_peer
     sid = f["session"]["session_id"]

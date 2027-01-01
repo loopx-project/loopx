@@ -132,29 +132,36 @@ def reconcile_steward_executor_flow(
             return None
         return roots[0], sorted(topics, key=lambda topic: str(topic["session_id"]))
 
+    # A saved binding can outlive its transport. Check local adoption
+    # before consulting the provider, without holding the bindings lock.
+    snapshot = inventory()
+    if snapshot is None:
+        return
+    root_id, topics = snapshot
+    session = store.load_session(root_id)
+    saved = session.get("steward_context") if session is not None else None
+    stored = session.get("manager_executor_allocation") if session is not None else None
+    if (
+        not session
+        or not isinstance(saved, dict)
+        or not isinstance(stored, dict)
+        or session.get("status") != "ready"
+        or session.get("active_turn_id") is not None
+        or session.get("agent_id") != endpoint
+        or session.get("executor_endpoint_id") != endpoint
+        or stored.get("selection_policy") != defaults["selection_policy"]
+        or store.queued_turns(str(session["session_id"]), strict=True, include_reserved=True)
+    ):
+        return
+
     observation = observe_fn(str(row["transport_ref"]))
     with lock_fn(bindings_path, operation="reconcile_steward_executor"):
         current = read_fn()
         if row not in current["bindings"] or steward_machine_defaults(controller) != defaults:
             return
-        snapshot = inventory()
-        if snapshot is None:
-            return
-        root_id, topics = snapshot
-        session = store.load_session(root_id)
-        saved = session.get("steward_context") if session is not None else None
-        stored = session.get("manager_executor_allocation") if session is not None else None
-        if (
-            not session
-            or not isinstance(saved, dict)
-            or not isinstance(stored, dict)
-            or session.get("status") != "ready"
-            or session.get("active_turn_id") is not None
-            or session.get("agent_id") != endpoint
-            or session.get("executor_endpoint_id") != endpoint
-            or stored.get("selection_policy") != defaults["selection_policy"]
-            or store.queued_turns(str(session["session_id"]), strict=True, include_reserved=True)
-        ):
+        if (store.load_session(root_id) != session
+                or store.queued_turns(root_id, strict=True, include_reserved=True)
+                or inventory() != snapshot):
             return
         allocation: BindingPayload | None = None
         if stored.get("configuration_revision") == defaults.get("configuration_revision"):

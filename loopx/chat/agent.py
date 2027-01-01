@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -110,6 +111,30 @@ def _workspace_system_tools(config: dict[str, Any], profile_id: str) -> dict[str
             "PATH": str(binary.parent) + os.pathsep + environment["set"]["PATH"],
         }},
     }
+
+
+def _custom_provider_native_defaults(
+    base_home: Path,
+    selected: Mapping[str, Any] | None,
+) -> tuple[str | None, str | None]:
+    config: Mapping[str, Any]
+    if selected is not None:
+        config = selected
+    else:
+        config_path = base_home / "config.toml"
+        try:
+            parsed = tomllib.loads(config_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None, None
+        config = parsed if isinstance(parsed, Mapping) else {}
+    provider = config.get("model_provider")
+    if not isinstance(provider, str) or not provider.strip() or provider.strip().lower() == "openai":
+        return None, None
+    native_model = config.get("model")
+    native_effort = config.get("model_reasoning_effort")
+    resolved_model = native_model.strip() if isinstance(native_model, str) and native_model.strip() else None
+    resolved_effort = native_effort.strip() if isinstance(native_effort, str) and native_effort.strip() else None
+    return resolved_model, resolved_effort
 
 
 @contextmanager
@@ -307,6 +332,8 @@ class CodexChatAgentSession:
         oar_runtime_id: str = "codex",
         oar_scripted_turns: list[dict[str, Any]] | None = None,
         workspace_instructions_loaded: bool = False,
+        vendor_default_model: bool = False,
+        vendor_default_effort: bool = False,
     ) -> "CodexChatAgentSession":
         resolved = shutil.which(codex_bin)
         if not resolved and oar_client is None and oar_scripted_turns is None:
@@ -558,6 +585,7 @@ class CodexChatAgentSession:
             follow_native_provider = bool(existing_thread_id and not execution_mode
                 and (not permissions_profile or metadata_review_context is not None) and not provider_override)
             read_native_config = inherit_model or bool(permissions_profile) or owner_git_write or follow_native_provider or api_transport is not None or retain_transport
+            selected_native_config: dict[str, Any] | None = None
             if read_native_config:
                 # Inherit current model and reader limits. Preserve Core sandbox and approval policy.
                 config_result = session._request(
@@ -609,6 +637,7 @@ class CodexChatAgentSession:
                 if managed_context_reader and host_config is not None:
                     session.bulk_context_reader = native_context_profile.managed_reader_profile(effective, host_config)
                 selected = {**effective, **(host_config or {})}
+                selected_native_config = selected
                 if follow_native_provider:
                     provider = selected.get("model_provider")
                     if provider is not None and (not isinstance(provider, str) or not provider.strip()):
@@ -623,6 +652,19 @@ class CodexChatAgentSession:
                     raise session._runtime_error("Codex returned invalid project model settings.")
                 if subscription is not None:
                     catalog = managed_subscription.authenticate(session, subscription, config_result, model, reasoning_effort)
+            if (
+                vendor_default_model
+                and subscription is None
+                and session._host_model_auth is None
+                and api_transport is None
+            ):
+                custom_model, custom_effort = _custom_provider_native_defaults(
+                    base_home, selected_native_config
+                )
+                if custom_model is not None:
+                    model = custom_model
+                if vendor_default_effort and custom_effort is not None:
+                    reasoning_effort = custom_effort
             if expected_native_provider and provider_override and provider_override != expected_native_provider:
                 raise session._runtime_error("Codex native history belongs to a different model provider.")
             thread_method = "thread/fork" if fork_thread_id else "thread/resume" if resume_thread_id else "thread/start"
@@ -1079,15 +1121,13 @@ class CodexChatAgentSession:
                         self._message_dispatch_lock.release()
                 break
             if message.get("id") == request_id:
-                if message.get("error"):
-                    if method in {
-                        "thread/start",
-                        "thread/resume",
-                    } and _is_legacy_model_catalog_error(message.get("error")):
+                if error := message.get("error"):
+                    if method in {"thread/start", "thread/resume"} and _is_legacy_model_catalog_error(error):
                         raise _LegacyModelCatalogSchemaError
-                    raise self._runtime_error(
-                        f"Codex app-server rejected {method}."
-                    )
+                    failure = self._runtime_error(f"Codex app-server rejected {method}.")
+                    if method == "account/read":
+                        failure.native_routing_timeout = _routing_discovery_timeout(error, account_read_rpc=True)
+                    raise failure
                 result = message.get("result")
                 return result if isinstance(result, dict) else {}
             raise self._runtime_error(
@@ -1424,6 +1464,7 @@ class CodexChatAgentSession:
                 reply_documents=reply_documents,
                 workspace_instructions_loaded=self.workspace_instructions_loaded and not self.read_only_review,
                 session_primed=is_primed,
+                managed_member=self._managed_goal_read_default,
             )
         turn_input = native_user_inputs(text, attachments)
         from ..control_plane.turn_driver.codex_resume_usage import CodexAppAttemptUsage

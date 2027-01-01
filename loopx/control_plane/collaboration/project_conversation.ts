@@ -80,7 +80,7 @@ export function planOriginalConversationContinuation(params: JsonObject): JsonOb
   const recipient = normalizeOriginalConversationRecipient(entry.recipient);
   const view = requestControlView(entry);
   const key = (revision: number) => `peer-${entry.request_id}${revision === 1 ? "" : `-r${revision}`}`;
-  const reference = {request_id: entry.request_id, recipient,
+  let reference: JsonObject = {request_id: entry.request_id, recipient,
     request_revision: view.revision, request_digest: view.revision_digest};
   if (params.turn !== undefined) {
     const turn = requireJsonObject(params.turn, "original conversation Turn");
@@ -92,6 +92,9 @@ export function planOriginalConversationContinuation(params: JsonObject): JsonOb
         || (!legacy && (ref.request_revision !== view.revision || ref.request_digest !== view.revision_digest))) {
       throw new EffectRuntimeRequestError("original conversation Turn belongs to a stale, cancelled or different request");
     }
+    // Match the exact reference persisted by the original writer. New queue
+    // entries and every later revision retain both revision fields.
+    if (legacy) reference = {request_id: entry.request_id, recipient};
   }
   return {client_turn_id: key(Number(view.revision)), collaboration_request: reference,
     message: (view.brief as JsonObject).purpose,

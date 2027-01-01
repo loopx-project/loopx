@@ -498,3 +498,29 @@ def test_paused_monitor_cannot_publish_an_in_flight_followup(tmp_path: Path, mon
     source["status"] = "paused"
     with pytest.raises(ValueError, match="no longer active"):
         publish()
+
+
+def test_large_monitor_inventory_is_exact_and_only_offloaded_for_local_readers(tmp_path):
+    from functools import partial
+    import json
+
+    from loopx.capabilities.native_chat.steward_turn_context import _followup_prompt
+    from loopx.cli_commands.context_machine import OpeningRetention
+    from loopx.control_plane.turn_driver.decision_capture import read_context_capture_file
+
+    capture = partial(OpeningRetention().capture, runtime_root=tmp_path)
+    repo = {"items": [{"number": 1, "title": "first"}], "truncated": False}
+    snapshot = {"repository_snapshot": repo, "result_hash": "original"}
+    context = {"signal_snapshot": snapshot, "selected_todo": {"todo_id": "task"}}
+    assert json.loads(_followup_prompt(context, capture)) == context
+    repo["items"].append({"number": 2, "title": "尾" * 50000})
+    assert json.loads(_followup_prompt(context, None)) == context
+    assert json.loads(_followup_prompt(context, lambda _: {"available": False})) == context
+    rendered = _followup_prompt(context, capture)
+    assert len(rendered) < 5000
+    opening = json.loads(rendered.splitlines()[-1])
+    assert opening["selected_todo"] == context["selected_todo"]
+    view = opening["signal_snapshot"]["repository_snapshot"]
+    assert view["item_count"] == 2 and view["truncated"] is False and "items" not in view
+    ref = view["items_capture"]
+    assert read_context_capture_file(ref["path"], ref["sha256"], private=True)[2] == snapshot

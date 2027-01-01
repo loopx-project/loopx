@@ -72,8 +72,13 @@ def selection_prefix_has_pointers(content: str, required: set[str]) -> bool:
 
 
 def native_opening_prefix_threshold(plan: dict[str, Any] | None, output_bytes: int | None) -> int | None:
-    """Budget the pinned selection independently of the action or a possible split."""
-    return output_bytes if plan and plan.get("initial") is True else None
+    """Compare layouts on budgeted openings, even when raw JSON fits.
+
+    The outer page escapes the selection and adds the capture address. Its
+    output limit is not a lower bound on the bytes that can spill. The writer
+    still pins the flat layout if prefix encoding would not save space.
+    """
+    return 0 if output_bytes is not None and plan and plan.get("initial") is True else None
 
 
 def prefix_selection_document(rows: list[dict[str, Any]]) -> dict[str, Any]:

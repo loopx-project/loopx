@@ -158,6 +158,7 @@ function resumeLineageItem(
     role: row.role ?? null,
     status,
     task_class: normalizedTaskClass,
+    superseded_by: row.superseded_by ?? null,
     archive_state: row.archive_state ?? "active",
     source_section: overrideSourceSection ? fallbackSection : (row.source_section ?? fallbackSection),
   };

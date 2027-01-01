@@ -42,6 +42,16 @@ fn boot_url(app: &AppHandle) -> Url {
     }
 }
 
+fn grant_maintenance(app: &AppHandle, origin: &Url) -> tauri::Result<()> {
+    app.add_capability(
+        CapabilityBuilder::new("desktop-loopx-chat")
+            .remote(maintenance_origin(origin))
+            .permission("allow-desktop-update")
+            .permission("allow-desktop-update-status")
+            .window("main"),
+    )
+}
+
 fn maintenance_origin(url: &Url) -> String {
     // Custom-protocol IPC carries the HTTP Origin header (no /chat/ path).
     // postMessage carries the page URL. Both must match the same exact origin.
@@ -70,7 +80,8 @@ fn boot_failure_message(error: &str) -> String {
             .to_string();
     }
     if error == "service_port_occupied" {
-        return "本地服务端口被其他程序占用，请停止或修改占用端口的程序后等待自动重连。".to_string();
+        return "本地服务端口被其他程序占用，请停止或修改占用端口的程序后等待自动重连。"
+            .to_string();
     }
     if error == "workbench_not_installed" {
         return "当前运行时未安装 LoopX Workbench；请按 apps/workbench/docs/install-agent.md 安装 Workbench 后点击重试。"
@@ -163,10 +174,9 @@ pub fn run() {
     )
     .expect("could not allocate LoopX loopback endpoints");
     #[cfg(dev)]
-    let web_origin = "http://127.0.0.1:5173".to_string();
+    let web_origin = Some("http://127.0.0.1:5173".to_string());
     #[cfg(not(dev))]
     let web_origin = endpoints.workspace_origin();
-    let navigation_origin: Url = web_origin.parse().expect("valid desktop origin");
     let lifecycle = ServiceLifecycle::new();
     let lifecycle_for_setup = lifecycle.clone();
 
@@ -191,15 +201,6 @@ pub fn run() {
             }
         })
         .setup(move |app| {
-            let origin: Url = web_origin.parse()?;
-            app.add_capability(
-                CapabilityBuilder::new("desktop-loopx-chat")
-                    .remote(maintenance_origin(&origin))
-                    .permission("allow-desktop-update")
-                    .permission("allow-desktop-update-status")
-                    .window("main"),
-            )?;
-
             // Other engines report Started before commit. Preserve their
             // existing one-request handoff rather than treating it as WebKit's
             // acknowledgement or introducing an unqualified retry policy.
@@ -209,11 +210,19 @@ pub fn run() {
                 NavigationRetry::SingleAttempt
             };
             let boot_origin = boot_url(app.handle());
-            let handoff = Arc::new(Mutex::new(WorkspaceHandoff::new(
-                boot_origin.clone(),
-                workspace_location::launch_destination(app.handle(), &origin),
-                retry,
-            )));
+            let handoff = Arc::new(Mutex::new(match &web_origin {
+                Some(address) => {
+                    let origin = address.parse()?;
+                    grant_maintenance(app.handle(), &origin)?;
+                    WorkspaceHandoff::new(
+                        boot_origin.clone(),
+                        workspace_location::launch_destination(app.handle(), &origin),
+                        retry,
+                    )
+                }
+                None => WorkspaceHandoff::waiting(boot_origin.clone(), retry),
+            }));
+            let navigation = Arc::clone(&handoff);
             app.manage(Arc::clone(&handoff));
             let handoff_for_load = Arc::clone(&handoff);
             WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
@@ -232,6 +241,7 @@ pub fn run() {
                         .page_reached(payload.url());
                 })
                 .on_navigation(move |url| {
+                    let navigation_origin = navigation.lock().expect("workspace handoff lock").origin().clone();
                     workspace_navigation(url, &navigation_origin, &boot_origin, |destination| {
                         open::that_detached(destination)
                     })
@@ -295,6 +305,18 @@ pub fn run() {
                     } else {
                         maintenance::start_services(&handle, &endpoints)
                     };
+                    let started = started.and_then(|services| {
+                        if web_origin.is_none() {
+                            if let Some(started) = &services {
+                                let url = started.workspace_launch_url().ok_or("Missing Workbench launch")?;
+                                handoff.lock().expect("workspace handoff lock")
+                                    .bind_workbench(url, |origin| {
+                                        grant_maintenance(&handle, origin).map_err(|e| e.to_string())
+                                    })?;
+                            }
+                        }
+                        Ok(services)
+                    });
                     match started {
                         Ok(None) => {
                             std::thread::sleep(std::time::Duration::from_millis(200));

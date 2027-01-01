@@ -32,6 +32,7 @@ interface JournalEvidence {
   turn_key: string;
   observed_capabilities: string[] | null;
   stopped: boolean;
+  requiresOriginalTurn: boolean;
 }
 
 function decodeIdentity(value: unknown): BoundSettlementIdentity {
@@ -102,7 +103,14 @@ function addressedBy(selectors: ReturnType<typeof journalSelectors>, expected: J
 
 // Share only decoded routing strings across scans. Every lookup still enumerates
 // the directory and reads each file. Neither a path nor a timestamp proves absence.
-const selectorsByDigest = new Map<string, ReturnType<typeof journalSelectors>>();
+type Selectors = ReturnType<typeof journalSelectors>;
+const selectorsByDigest = new Map<string, Selectors>();
+// Preserve the old maximum string budget (2048 entries × 2048 code units).
+// Charge a minimum per entry so even short addresses have a hard count bound.
+function selectorCost({instances, effect}: Selectors): number {
+  return Math.max(512, (effect?.length ?? 0) + instances.reduce((sum, id) => sum + id.length, 0));
+}
+let remainingUnits = 2048 * 2048;
 
 function candidateSource(
   bytes: Buffer, identities: (JournalAddress | BoundSettlementIdentity)[], prior: typeof selectorsByDigest,
@@ -116,7 +124,12 @@ function candidateSource(
     const journal = jsonObject(JSON.parse(source));
     selectors = journalSelectors(jsonObject(jsonObject(journal?.plan)?.transaction));
     if (selectors.instances.every(id => id.length <= 512) && (selectors.effect?.length ?? 0) <= 1024) {
-      if (selectorsByDigest.size >= 2048) selectorsByDigest.delete(selectorsByDigest.keys().next().value!);
+      remainingUnits -= selectorCost(selectors);
+      while (remainingUnits < 0) {
+        const [oldest, previous] = selectorsByDigest.entries().next().value!;
+        selectorsByDigest.delete(oldest);
+        remainingUnits += selectorCost(previous);
+      }
       selectorsByDigest.set(digest, selectors);
     }
   }
@@ -173,6 +186,8 @@ function evidenceForJournal(
       actual.binding_id !== settlement.binding_id || actual.effect_id !== settlement.effect_id)) return null;
   return {
     turn_key: turnKey,
+    requiresOriginalTurn: inspection.recovery_decision.reason === "host_outcome_unknown" ||
+      (inspection.recovery_decision.action === "continue" && !inspection.recovery_decision.reinvoke_host),
     stopped: inspection.replay_legal && inspection.journal_status === "stopped" &&
       inspection.recorded_effects.state_written === false && inspection.recorded_effects.quota_spent === false,
     observed_capabilities: inspection.replay_legal

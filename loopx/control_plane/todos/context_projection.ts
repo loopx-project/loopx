@@ -8,6 +8,7 @@ import {projectTodoHandoffContext} from "./handoff_projection.ts";
 import type { JsonObject } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { requireBoolean, requireInteger, requireJsonObject } from "../runtime_decode.ts";
+import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import { canonicalAuthorityJson } from "../coordination/authority_store_codec.ts";
 import {compactThinTodoRead, compactTodoReadSummary, compactThinTodoReadSummary} from "./read_presentation.ts";
 import {TODO_DECISION_SCOPE_OUTCOME_SCHEMA_VERSION} from "./user_completion_types.ts";
@@ -222,6 +223,12 @@ function projectTodoDetailPayload(input: JsonObject): JsonObject {
   result.todo_detail_projection = {
     schema_version: "todo_detail_projection_v0", body_path: "todo.text",
     source_complete: todo !== null, omitted_views: omitted,
+    // Identify the lifecycle trigger only. This read neither resolves private
+    // command arguments nor certifies a run, a result or execution authority.
+    ...(todo?.status === "open" && todo.done === false && todo.archive_state === "active" &&
+      todo.completion_validation_required === true && typeof todo.completion_validation_sha256 === "string" &&
+      BARE_SHA256_PATTERN.test(todo.completion_validation_sha256)
+      ? {completion_validation_trigger: "todo_complete"} : {}),
   };
   return result;
 }
@@ -295,6 +302,10 @@ function compactSummaryRecord(item: JsonObject, body: unknown): JsonObject {
 export function projectTodoSummaryDisplay(input: JsonObject, onSource?: (key: string, index: number) => void): JsonObject[] {
   const planning = input.include_terminal !== undefined, terminal = input.include_terminal === true;
   const source = input.source === undefined ? null : decodeTodoReadSource(requireJsonObject(input.source, "summary source"));
+  const target = input.todo_id_filter;
+  if (target !== undefined && (!terminal || !source || typeof target !== "string" || !target)) {
+    throw new EffectRuntimeRequestError("exact Todo reads require a terminal planning source and an id");
+  }
   const ready = new Set((Array.isArray(input.handoff_gates) ? input.handoff_gates : []).flatMap(value => {
     const gate = object(value);
     return gate.gate_state === "cleared_with_successor" && Array.isArray(gate.successor_todo_ids) ? gate.successor_todo_ids.map(id).filter(Boolean) : [];
@@ -303,7 +314,7 @@ export function projectTodoSummaryDisplay(input: JsonObject, onSource?: (key: st
   const rawIds = new Set<unknown>();
   const coordinates = new Map<unknown, {all: Set<string>; anonymous?: Set<string>}>();
   if (source) {
-    for (const key of planning ? PLANNING_SOURCES : SUMMARY_SOURCES) {
+    lanes: for (const key of planning ? PLANNING_SOURCES : SUMMARY_SOURCES) {
       for (const [index, value] of (Array.isArray(source[key]) ? source[key] as unknown[] : []).entries()) {
         if (!value || typeof value !== "object" || Array.isArray(value)) continue;
         const item = value as JsonObject, body = stripPythonWhitespace(pythonFieldText(item, "text"));
@@ -325,8 +336,12 @@ export function projectTodoSummaryDisplay(input: JsonObject, onSource?: (key: st
           }
         }
         if (todo) seen.add(todo);
+        // Preserve the first eligible row for each normalized id. Compare its
+        // original spelling, as a lookup in the complete terminal view would.
+        if (target !== undefined && item.todo_id !== target) continue;
         selected.push({item, text: body});
         onSource?.(key, index);
+        if (target !== undefined) break lanes;
       }
     }
   } else {

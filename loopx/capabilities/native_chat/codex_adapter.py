@@ -1123,6 +1123,8 @@ class CodexAppServerAdapter:
         oar_scripted_turns: list[JsonDict] | None = None,
         workspace_instructions_loaded: bool = False,
         managed_context_reader: bool = False,
+        vendor_default_model: bool = False,
+        vendor_default_effort: bool = False,
     ) -> CodexAppServerAdapter:
         if working_continuation is not None:
             if resume_thread_id or history is not None or history_check is None:
@@ -1146,6 +1148,10 @@ class CodexAppServerAdapter:
                 managed_reader_kwargs: _ManagedContextReaderKwargs = (
                     {"managed_context_reader": True} if managed_context_reader else {}
                 )
+                if vendor_default_model:
+                    managed_reader_kwargs["vendor_default_model"] = True
+                if vendor_default_effort:
+                    managed_reader_kwargs["vendor_default_effort"] = True
                 session = CodexChatAgentSession.start(
                     codex_bin=codex_bin, work_dir=work_dir, goal_id=goal_id, objective=objective,
                     response_timeout_sec=startup_timeout_sec, idle_timeout_sec=idle_timeout_sec,
@@ -1464,6 +1470,8 @@ class NativeRuntimeContextDict(TypedDict, total=False):
 
 class _ManagedContextReaderKwargs(TypedDict, total=False):
     managed_context_reader: bool
+    vendor_default_model: bool
+    vendor_default_effort: bool
 
 
 class _NativeStartupKwargs(_ManagedContextReaderKwargs, total=False):
@@ -1475,7 +1483,7 @@ def native_runtime_context(controller: ChatRuntimeController, *, goal_id: str | 
                            execution_mode: bool, work_dir: Path | None = None,
                            agent_id: str | None = None) -> NativeRuntimeContextDict:
     """Compose the shared native adapter inputs in their construction owner."""
-    from ...chat.manager import MANAGER_AGENT_GOAL_ID, has_managed_manager_workspace, manager_skill_text
+    from ...chat.manager import MANAGER_AGENT_GOAL_ID, native_manager_guidance
 
     runtime_profile = str(manager_profile["runtime_profile"]) if manager_profile else "restricted"
     if (
@@ -1483,16 +1491,14 @@ def native_runtime_context(controller: ChatRuntimeController, *, goal_id: str | 
         and goal_id == MANAGER_AGENT_GOAL_ID
         and agent_id in {"codex", "antigravity"}
         and not execution_mode
-        and has_managed_manager_workspace(work_dir)
     ):
-        # Codex and Antigravity natively load work_dir/AGENTS.md into session context.
-        # In trusted_owner mode they can also read .agents/skills/loopx-manager/SKILL.md on demand.
-        deduped_objective = "" if runtime_profile == "trusted_owner" else manager_skill_text()
-        return {
-            "objective": deduped_objective,
-            "runtime_profile": runtime_profile,
-            "workspace_instructions_loaded": True,
-        }
+        guidance = native_manager_guidance(work_dir, runtime_profile=runtime_profile, objective=objective)
+        if guidance is not None:
+            inline, managed = guidance
+            if managed:
+                return {"objective": inline, "runtime_profile": runtime_profile, "workspace_instructions_loaded": True}
+            if not project_coordination:
+                return {"objective": inline, "runtime_profile": runtime_profile}
     return {
         "objective": controller._session_objective(
             goal_id=goal_id,
@@ -1516,7 +1522,11 @@ def start_runtime_adapter(controller: ChatRuntimeController, *, work_dir: Path, 
     """Build the native adapter from already-authorized runtime arguments."""
     from ...chat import coordination as _coordination
     from ...chat.loopx_mode import TOOL as COLLABORATION_TOOL
-    from ...chat.manager import MANAGER_AGENT_GOAL_ID, is_private_global_manager_scope
+    from ...chat.manager import (
+        MANAGER_AGENT_GOAL_ID,
+        MANAGER_MODEL_SOURCE_VENDOR_DEFAULT,
+        is_private_global_manager_scope,
+    )
     from ..manager_context.inspection import CONTEXT_READ_TOOL, READ_TOOL, STEWARD_LEDGER_TOOLS, STEWARD_WORKBENCH_TOOLS
 
     review_context = metadata_review_context or answer_review_context
@@ -1551,6 +1561,10 @@ def start_runtime_adapter(controller: ChatRuntimeController, *, work_dir: Path, 
         managed_read_default or isinstance(raw_scope, Mapping) and raw_scope.get("bound_steward") is True
     ):
         startup_kwargs["managed_context_reader"] = True
+    if model_config.get("model_source") == MANAGER_MODEL_SOURCE_VENDOR_DEFAULT:
+        startup_kwargs["vendor_default_model"] = True
+        if not model_config.get("configured_reasoning_effort"):
+            startup_kwargs["vendor_default_effort"] = True
     adapter = CodexAppServerAdapter.start(
         codex_bin=controller.codex_bin, account_runtime_root=controller.coordination_runtime_root,
         subscription=subscription,

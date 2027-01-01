@@ -176,5 +176,87 @@ def test_activation_reads_owner_policy_before_selecting_schedule():
         registered_agents=["agent"],
     )
     assert "automation-cadence" in packet["commands"]["automation_cadence_json"]
+    assert any("--check-codex-heartbeat" in step for step in packet["activation_steps"])
     assert any("configured minimum" in step for step in packet["activation_steps"])
     assert any("verify its actual RRULE" in step for step in packet["activation_steps"])
+
+
+def test_codex_heartbeat_check_tracks_host_lifecycle(tmp_path, monkeypatch):
+    import sqlite3
+
+    from loopx.control_plane.heartbeat.automation_upgrade import bootstrap_prompt
+
+    registry, runtime, project = write_cli_fixture(tmp_path / "fixture", scoped_agents=True)
+    goal_id = "needs-operator"
+    data = json.loads(registry.read_text())
+    goal = next(g for g in data["goals"] if g["id"] == goal_id)
+    goal.setdefault("coordination", {})["thread_agent_bindings"] = [
+        {"host_surface": "codex-app", "thread_id": "fixture-thread", "agent_id": SCOPED_AGENT_ID}
+    ]
+    registry.write_text(json.dumps(data))
+    home = tmp_path / "codex"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    monkeypatch.setenv("CODEX_THREAD_ID", "fixture-thread")
+    common = ["automation-cadence", "--goal-id", goal_id, "--agent-id", SCOPED_AGENT_ID]
+    kwargs = dict(registry_path=registry, runtime_root=runtime, cwd=project)
+
+    def check():
+        code, result = run_json_cli_result(*common, "--check-codex-heartbeat", **kwargs)
+        assert code == 0, result
+        return result["codex_heartbeat"]
+
+    assert "codex_heartbeat" not in run_json_cli_result(*common, **kwargs)[1]
+    assert check()["action"] == "hold"  # Missing store is not evidence of absence.
+    (home / "sqlite").mkdir(parents=True)
+    directory = home / "automations" / "fixture"
+    directory.mkdir(parents=True)
+    manifest = directory / "automation.toml"
+    db = sqlite3.connect(home / "sqlite/codex.db")
+    db.execute("CREATE TABLE automations(id, kind, prompt, status, target_thread_id, rrule)")
+    assert check() == {"action": "create", "ready": False, "interval_minutes": 3}
+    code, _ = run_json_cli_result(*common, "--min-interval-minutes", "60",
+        "--expected-revision", "0", "--owner-reference", "fixture", "--execute", **kwargs)
+    assert code == 0 and check()["interval_minutes"] == 60
+    prompt = bootstrap_prompt(registry=registry, goal_id=goal_id, agent_id=SCOPED_AGENT_ID,
+                              runtime_root=str(runtime))
+    row = dict(id="fixture", kind="heartbeat", prompt=prompt, status="ACTIVE",
+               target_thread_id="fixture-thread", rrule="FREQ=MINUTELY;INTERVAL=120")
+
+    def install(**changes):
+        item = {**row, **changes}
+        manifest.write_text("".join(f"{k} = {json.dumps(v)}\n" for k, v in item.items()))
+        db.execute("DELETE FROM automations")
+        db.execute("INSERT INTO automations VALUES (?,?,?,?,?,?)", tuple(item.values()))
+        db.commit()
+
+    install()
+    before = manifest.read_bytes()
+    assert check() == {"action": "preserve", "ready": True, "automation_id": "fixture",
+                       "rrule": row["rrule"]}
+    assert manifest.read_bytes() == before
+    install(rrule="FREQ=MINUTELY;INTERVAL=3")
+    assert check()["reason"] == "minimum_interval_unconfirmed"
+    install(status="PAUSED")
+    assert check()["action"] == "hold"
+    install()
+    db.execute("UPDATE automations SET status='PAUSED'")
+    db.commit()
+    assert check()["action"] == "hold"
+    install(prompt="private task")
+    assert check()["action"] == "hold" and "private task" not in str(check())
+    install(prompt=prompt.replace(goal_id, "another-goal"))
+    assert check()["action"] == "hold"
+    install()
+    db.execute("DELETE FROM automations")
+    db.commit()
+    assert check()["action"] == "hold"
+    manifest.unlink()
+    assert check()["action"] == "create"  # Same bound thread after prior cleanup.
+    goal["activation"] = {"state": "stopped"}
+    registry.write_text(json.dumps(data))
+    assert check()["action"] == "hold"
+    del goal["activation"]
+    registry.write_text(json.dumps(data))
+    monkeypatch.setenv("CODEX_THREAD_ID", "unbound-thread")
+    assert check()["action"] == "hold"
+    db.close()

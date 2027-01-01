@@ -64,7 +64,7 @@ def test_managed_review_can_name_existing_work_and_attached_can_revisit_it(
 
     def review(adapter, prompt, sink, policy, **kwargs):
         with adapter.session._launch_guard():
-            assert policy["type"] == "readOnly"
+            assert policy["type"] == "workspaceWrite"
             assert rid in _worker_inbox(prompt)
             prompts.append(prompt)
             context, _ = json.JSONDecoder().raw_decode(

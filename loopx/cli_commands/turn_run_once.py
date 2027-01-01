@@ -437,12 +437,10 @@ def execute_turn_run_once(
             reason_code = payload_map.get("reason_code")
             if isinstance(reason_code, str) and reason_code:
                 writeback_abort_metadata["reason_code"] = reason_code
-            staged_val = payload_map.get("staged_replan_successor")
-            if isinstance(staged_val, Mapping):
-                writeback_abort_metadata["staged_replan_successor"] = dict(staged_val)
-            cleanup_val = payload_map.get("cleanup_diagnostics")
-            if isinstance(cleanup_val, Mapping):
-                writeback_abort_metadata["cleanup_diagnostics"] = dict(cleanup_val)
+            for key in ("staged_replan_successor", "cleanup_diagnostics"):
+                value = payload_map.get(key)
+                if isinstance(value, Mapping):
+                    writeback_abort_metadata[key] = dict(value)
 
         def writeback(
             result: dict[str, object],
@@ -486,7 +484,7 @@ def execute_turn_run_once(
                 _record_abort_metadata(materialization_failure)
                 return materialization_failure
             committed = False
-            cleanup_done = False
+            cleanup: dict[str, object] = {}
             try:
                 refresh = refresh_candidate(
                     result,
@@ -529,33 +527,20 @@ def execute_turn_run_once(
                                 goal_ref=goal_ref, settlement_identity=settlement_identity,
                             ))
                         return {**refresh, "appended": True}
-                if staged_successor is not None:
-                    staged_info, cleanup_diag = cleanup_staged_replan_successor_on_abort(
-                        registry_path=registry_path,
-                        runtime_root_arg=runtime_root_arg,
-                        settlement_identity=settlement_identity,
-                        staged_successor=staged_successor,
-                    )
-                    cleanup_done = True
-                    aborted = {
-                        **refresh,
-                        "staged_replan_successor": staged_info,
-                        **({"cleanup_diagnostics": cleanup_diag} if cleanup_diag is not None else {}),
-                    }
-                    _record_abort_metadata(aborted)
-                    return aborted
                 _record_abort_metadata(refresh)
-                return refresh
             finally:
-                if not committed and not cleanup_done and staged_successor is not None:
-                    staged_info_exc, cleanup_diag_exc = cleanup_staged_replan_successor_on_abort(
+                # Both rejection and exception paths retire the same staged successor.
+                # A committed refresh survives a later receipt failure.
+                if not committed and staged_successor is not None:
+                    staged_info, cleanup_diag = cleanup_staged_replan_successor_on_abort(
                         registry_path=registry_path, runtime_root_arg=runtime_root_arg,
                         settlement_identity=settlement_identity, staged_successor=staged_successor,
                     )
-                    _record_abort_metadata({
-                        "staged_replan_successor": staged_info_exc,
-                        **({"cleanup_diagnostics": cleanup_diag_exc} if cleanup_diag_exc is not None else {}),
-                    })
+                    cleanup["staged_replan_successor"] = staged_info
+                    if cleanup_diag is not None:
+                        cleanup["cleanup_diagnostics"] = cleanup_diag
+                    _record_abort_metadata(cleanup)
+            return {**refresh, **cleanup} if cleanup else refresh
 
         def completion_intent(_result: dict[str, object]) -> dict[str, object]:
             todo_id = str(selected_todo.get("todo_id") or "")
@@ -597,7 +582,6 @@ def execute_turn_run_once(
                     "LoopX Turn validated completion: "
                     + str(result.get("summary") or result["classification"])
                 ),
-                note=str(result["next_action"]),
                 agent_id=args.agent_id,
                 completion_delivery_workspace=workspace.capture(),
                 completion_validation_workspace_path=workspace.validation_path,
@@ -852,6 +836,12 @@ def execute_turn_run_once(
                     prior_launch_decision = current
             return launch
 
+        def bind_todo_dispatch() -> None:
+            from ..control_plane.effect_program import SettlementBindingKind
+
+            if settlement_identity.binding_kind == SettlementBindingKind.TODO:
+                bind_heartbeat_settlement_receipt(host_attempt_turn_key=transaction["turn_key"])
+
         wiring = resolve_turn_execution_wiring(
             args=args,
             payload=payload,
@@ -934,6 +924,7 @@ def execute_turn_run_once(
             ) if args.execute else None),
             admit_start=wiring.admit_managed_start if args.execute else None,
             confirm_start=wiring.confirm_managed_start if args.execute else None,
+            bind_dispatch=bind_todo_dispatch if args.host in {"generic-cli", "codex-cli"} else None,
             goal_admission=goal_admission,
             host_launch_guard=(partial(
                 goal_admission.with_launch_decision(current_launch_decision).launch_lifetime,

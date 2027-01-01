@@ -157,7 +157,7 @@ def _add_checkout(
     try:
         subprocess.run(
             ["git", "-C", str(project), "worktree", "add", *options],
-            env=workspace_git_environment(), check=True, timeout=90, creationflags=no_console_creationflags(),
+            env=workspace_git_environment(), check=True, creationflags=no_console_creationflags(),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
     except (OSError, subprocess.SubprocessError):

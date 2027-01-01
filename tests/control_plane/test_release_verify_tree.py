@@ -159,6 +159,9 @@ if fault == "move":
         git("commit", "--quiet", "-m", "synthetic release source")
         return git("rev-parse", "HEAD")
 
+    (core / "tests").mkdir()
+    case = core / "tests/test_example.py"
+    case.write_text("def test_example(): pass")
     seal(core)
     pin = seal(pack)
 
@@ -167,14 +170,14 @@ if fault == "move":
 
     def run(
         revision: str | None, success: bool, *, attempts: int = 0, logs: Path | None = None,
-        resume: bool = False, expected: list[str] | None = None,
+        resume: bool | None = None, expected: list[str] | None = None, retained: bytes | None = None,
     ) -> None:
         invocations.unlink(missing_ok=True)
         outcome = subprocess.run([
             sys.executable, str(ROOT / "scripts/qualify_release_commit.py"),
             "--repo-root", str(core), "--output-dir", str(output),
             "--only-verify-tree", "--verify-tree-repo", str(pack),
-            *(["--resume"] if resume else []),
+            *([] if resume is None else ["--resume" if resume else "--no-resume"]),
             *(["--verify-tree-diagnostics-dir", str(logs)] if logs else []),
             *(["--verify-tree-revision", revision] if revision is not None else []),
         ], capture_output=True, text=True,
@@ -189,7 +192,10 @@ if fault == "move":
         assert receipt.is_file() is success
         if success:
             value = json.loads(receipt.read_text(encoding="utf-8"))
-            assert value["source"] == collect_release_source_identity(core)
+            if retained is not None:
+                assert receipt.read_bytes() == retained
+            else:
+                assert value["source"] == collect_release_source_identity(core)
             assert value["summary"]["pinned_tree_sha"] == revision
             assert str(tmp_path) not in json.dumps(value)
             assert len(value["summary"]["packs"]) == 3
@@ -213,11 +219,11 @@ if fault == "move":
     # Interrupt the second pack after it emitted an otherwise valid report.
     failure = tmp_path / ("fail-" + packs[1])
     failure.touch()
-    run(pin, False, resume=True, attempts=2)
+    run(pin, False, attempts=2)
     assert checkpoint(0).is_file() and not checkpoint(1).exists()
     previous = checkpoint(0).read_bytes()
     failure.unlink()
-    run(pin, True, resume=True, expected=packs[1:])
+    run(pin, True, expected=packs[1:])
     assert checkpoint(0).read_bytes() == previous
     run(pin, True, resume=True, expected=[])
     # A tooling venv must not certify dependencies of a different candidate venv.
@@ -250,6 +256,13 @@ if fault == "move":
     checkpoint(0).write_text(json.dumps(entry), encoding="utf-8")
     checkpoint(2).write_text("{", encoding="utf-8")
     run(pin, True, resume=True, expected=packs[::2])
+    retained = (output / "receipt-verify-tree.json").read_bytes()
+    case.write_text("def test_example(): assert True")
+    seal(core)
+    run(pin, True, expected=[], retained=retained)
+    # A missing checkpoint cannot be replaced by a pack from another commit.
+    checkpoint(1).unlink()
+    run(pin, True)
     (core / "new-source").touch()
     seal(core)
     run(pin, True, resume=True)
@@ -260,12 +273,12 @@ if fault == "move":
     run(pin, True, resume=True)
     # A fresh retry may never expose a previous success after failing.
     failure.touch()
-    run(pin, False, attempts=2)
+    run(pin, False, resume=False, attempts=2)
     failure.unlink()
     run(pin, True, resume=True, expected=packs[:2])
 
     private = tmp_path / "private"
-    run(pin, True, logs=private)
+    run(pin, True, logs=private, expected=[])
     assert not list(private.iterdir())
     for unsafe in (private, output / "logs", core / "logs", pack / "logs"):
         run(pin, False, logs=unsafe)
@@ -277,7 +290,7 @@ if fault == "move":
     # Never turn whatever is checked out into the reviewed release pin.
     run(None, False)
     run("", False)
-    run(pin, True)
+    run(pin, True, expected=[])
     run("0" * 40, False)
     # A swapped pair of L3 replies still forms a valid set. Bind each one to its invocation.
     for fault, attempts in (("conflict", 1), ("swap", 2), ("interrupt", 1), ("move", 1)):

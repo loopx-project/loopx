@@ -265,10 +265,10 @@ def resolve_goal_source_runtime_route(
 
 def resolve_goal_command_source(
     registry_path: Path, runtime_root_override: str | None, goal_id: str | None,
-    *, registry: dict[str, Any] | None = None,
+    *, registry: dict[str, Any] | None = None, bind_matching_source: bool = False,
 ) -> tuple[Path, str | None]:
-    """Bind ordinary Goal commands to a declared source before reading or writing."""
-    if not goal_id or runtime_root_override:
+    """Keep an explicit storage target, optionally binding its declared source policy."""
+    if not goal_id or (runtime_root_override and not bind_matching_source):
         return registry_path, runtime_root_override
     from ...agent_registry import load_goal_from_registry
 
@@ -281,6 +281,11 @@ def resolve_goal_command_source(
         if not goal or not goal.get("source_registry"):
             return registry_path, runtime_root_override
         route = resolve_goal_source_runtime_route(registry_path=registry_path, goal_id=goal_id, registry=registry)
+        if runtime_root_override and route["routed_to_source_registry"]:
+            # Resolve a relative override against the invoked registry before switching registries.
+            target = resolve_runtime_root(registry or {}, runtime_root_override, registry_path=registry_path)
+            if not _same_path(target, Path(str(route["source_runtime_root"]))):
+                return registry_path, runtime_root_override
     except (OSError, RuntimeError, ValueError) as exc:
         raise ValueError(
             "Goal source_registry is unavailable. Repair the registry route before retrying."

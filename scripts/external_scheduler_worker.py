@@ -527,7 +527,7 @@ def _turn_work_cooldown_identity(payload: dict[str, Any], args: argparse.Namespa
 def _uncommitted_replan_resumable_turn(
     result: CappedProcessResult, attempt: dict[str, Any],
 ) -> tuple[str, int | None] | None:
-    """Qualify a wrapped mode=turn uncommitted validation or retryable host failure carrying resume_turn_key."""
+    """Bind original quota settlement for readback. Return only automatic retry instructions."""
     turn_exec = _uncommitted_turn(result)
     if not turn_exec:
         return None
@@ -551,7 +551,6 @@ def _uncommitted_replan_resumable_turn(
             or str(lineage.get("todo_id") or "") != ""
             or lineage.get("replan_obligation_id") != attempt["obligation_id"]):
         return None
-    retry_backoff: int | None = None
     if result_kind == "validation_failed":
         if (turn_exec.get("validation_stage") not in {"host_result_contract", "task_postcondition"}
                 or receipt.get("result_kind") != "validation_failed"
@@ -562,10 +561,6 @@ def _uncommitted_replan_resumable_turn(
                 or receipt.get("failed_phase") != "host_execute"
                 or receipt.get("completed_phases") != []):
             return None
-        qualified_host = _qualified_retryable_turn_host_failure(turn_exec.get("host_failure"))
-        if qualified_host is None:
-            return None
-        retry_backoff = qualified_host["backoff_seconds"]
     else:
         return None
     try:
@@ -576,14 +571,60 @@ def _uncommitted_replan_resumable_turn(
         return None
     if not isinstance(pending_turn, dict) or pending_turn.get("resume_turn_key") != resume_key:
         return None
-    return resume_key, retry_backoff
+    if result_kind == "validation_failed":
+        return resume_key, None
+    qualified_host = _qualified_retryable_turn_host_failure(turn_exec.get("host_failure"))
+    if qualified_host is not None:
+        return resume_key, qualified_host["backoff_seconds"]
+    # An explicitly repaired quota failure can settle later. Retain its
+    # original identity for readback only, never a scheduler retry key.
+    _retain_quota_settlement(attempt, turn_exec, pending_turn, result)
+    return None
+
+
+def _retain_quota_settlement(
+    attempt: dict[str, Any], turn: dict[str, Any], pending: dict[str, Any], result: CappedProcessResult,
+) -> None:
+    from loopx.control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
+
+    failure = _mapping(turn.get("host_failure"))
+    if ("settlement_identity" in attempt or failure.get("kind") != "quota_exhausted"
+            or failure.get("retryable") is not False or turn.get("replayed") is not False
+            or turn.get("dry_run") is not False or _mapping(turn.get("effects")).get("host_invoked") is not True):
+        return
+    # The wrapper was decoded by _uncommitted_turn. Match the original
+    # instance, which can differ from the directory of a recovery wake.
+    wake = json.loads(result.stdout)
+    instance = pending.get("turn_instance_id")
+    if (wake.get("stage") != "execute" or wake.get("ok") is not False
+            or wake.get("turn_instance_id") != instance or type(failure.get("attempt")) is not int):
+        return
+    key = turn["resume_turn_key"]
+    try:
+        path = turn_journal_path(Path(attempt["runtime_root"]), goal_id=attempt["goal_id"], turn_key=key)
+        if path.resolve() != path:
+            return
+        journal = _mapping(load_turn_journal(path))
+        transaction = _mapping(_mapping(journal.get("plan")).get("transaction"))
+        original = _mapping(transaction.get("settlement_plan")).get("identity")
+        identity = _attempt_settlement_identity({**attempt, "settlement_identity": original})
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return
+    if (journal.get("turn_key") == key and journal.get("status") == "failed"
+            and journal.get("result_kind") == "host_failure" and journal.get("completed_phases") == []
+            and journal.get("receipt") == turn["receipt"] and journal.get("host_failure") == failure
+            and type(journal.get("host_attempt_count")) is int
+            and journal["host_attempt_count"] == failure["attempt"]
+            and instance == transaction.get("turn_instance_id") == identity.turn_instance_id
+            and identity.effect_id == turn["receipt"].get("settlement_effect_id")):
+        attempt["settlement_identity"] = identity.as_dict()
 
 
 def _uncommitted_replan_validation_turn(
     result: CappedProcessResult, attempt: dict[str, Any],
 ) -> str | None:
     """Compatibility wrapper returning the qualified resume_turn_key when present."""
-    qualified = _uncommitted_replan_resumable_turn(result, attempt)
+    qualified = _uncommitted_replan_resumable_turn(result, dict(attempt))
     return qualified[0] if qualified is not None else None
 
 

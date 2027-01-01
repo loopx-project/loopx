@@ -237,3 +237,71 @@ def test_typed_missing_os_fact_helper_rejects(snapshot,helper):
     assert r.returncode==0,r.stderr
     result = json.loads(r.stdout)
     assert result["accepted"] is False and result["effects"] == 0
+
+
+def test_windows_same_directory_alias_admitted_and_external_link_rejected(snapshot, tmp_path, monkeypatch):
+    path, payload = snapshot
+    # Real NTFS hard link inside the same verified private parent (nlink == 2)
+    # models an 8.3 alias / multi-name leaf in the same private directory.
+    same_dir_alias = path.with_name("response-alias.json")
+    os.link(path, same_dir_alias)
+    with path.open("rb") as opened:
+        assert os.fstat(opened.fileno()).st_nlink == 2
+    permissions.require_private_path(path)
+    assert typed(path, op="read") == {"accepted": True, "effects": 1}
+    assert typed(path, op="sink") == {"accepted": True, "effects": 1}
+    assert pyread(path) == payload
+
+    # Verify --verify-snapshot emits lossless fixed-width hex identity matching os.fstat().
+    helper = Path(permissions.__file__).resolve()
+    probe = subprocess.run(
+        [sys.executable, "-I", str(helper), "--verify-snapshot", str(path)],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert probe.returncode == 0, probe.stderr
+    identity = json.loads(probe.stdout)
+    with path.open("rb") as fh:
+        st = os.fstat(fh.fileno())
+    assert identity == {
+        "volume_serial_number": f"{st.st_dev & 0xFFFFFFFF:08x}",
+        "file_index": f"{st.st_ino & 0xFFFFFFFFFFFFFFFF:016x}",
+        "file_index_high": f"{(st.st_ino >> 64) & 0xFFFFFFFFFFFFFFFF:016x}",
+    }
+
+    # Any hard link outside the verified private parent (including a nested subdir) fails closed.
+    subdir = path.parent / "nested"
+    subdir.mkdir()
+    nested_link = subdir / "escape.json"
+    os.link(path, nested_link)
+    try:
+        with pytest.raises(OSError, match="private IO path is not a regular owned leaf"):
+            permissions.require_private_path(path)
+        assert typed(path, op="sink")["accepted"] is False
+        protect_probe = subprocess.run(
+            [sys.executable, "-I", str(helper), "--protect-locator", str(path)],
+            capture_output=True, text=True, timeout=15,
+        )
+        assert protect_probe.returncode == 1
+    finally:
+        nested_link.unlink(missing_ok=True)
+        subdir.rmdir()
+        same_dir_alias.unlink(missing_ok=True)
+
+    # Cross-drive checks: temp leaf on system TEMP drive (while cwd is repo drive),
+    # and repo-drive leaf while process cwd is switched to the TEMP drive root.
+    with tempfile.TemporaryDirectory(prefix="loopx-effect-") as temp_dir:
+        temp_parent = Path(temp_dir)
+        permissions.protect_private_path(temp_parent, directory=True)
+        temp_leaf = temp_parent / "response.json"
+        temp_leaf.write_text('{"ok":true}', encoding="utf8")
+        permissions.protect_private_path(temp_leaf)
+        permissions.require_private_path(temp_leaf)
+        assert typed(temp_leaf, op="sink") == {"accepted": True, "effects": 1}
+        assert typed(temp_leaf, op="read") == {"accepted": True, "effects": 1}
+
+    temp_anchor = Path(tempfile.gettempdir()).anchor
+    if temp_anchor and temp_anchor.casefold() != path.anchor.casefold():
+        monkeypatch.chdir(temp_anchor)
+        permissions.require_private_path(path)
+        assert typed(path, op="sink") == {"accepted": True, "effects": 1}
+        assert typed(path, op="read") == {"accepted": True, "effects": 1}
