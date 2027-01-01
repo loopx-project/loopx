@@ -1093,11 +1093,13 @@ def test_original_steward_quota_recovery_uses_its_api_pool_not_subscription(tmp_
 
 
 def _app_projection_journey(fixture):
+    from pathlib import Path
+
     store, runtime, provider, transport = connect(fixture)
     event = provider.event("notes-app", "original-app-chat", "Original source conversation")
     transport.admit("notes-app", event)
     original = next(row for row in transport.core.pending() if row["message"] == event["content"])
-    runtime.wait_for_turn(session_id=original["session_id"], turn_id=original["turn_id"], timeout_sec=10)
+    assert runtime.wait_for_turn(session_id=original["session_id"], turn_id=original["turn_id"], timeout_sec=10)["status"] == "completed"
     transport.reconcile()
     before = len(provider.writes)
     turns = []
@@ -1108,7 +1110,45 @@ def _app_projection_journey(fixture):
         assert runtime.wait_for_turn(session_id=original["session_id"],
             turn_id=result["turn_id"], timeout_sec=10)["status"] == "completed"
         turns.append(result["turn_id"])
-    return store, runtime, provider, transport, original, turns, before
+    assert len(set(turns)) == 2
+    status, snapshot = fixture[3](f"/api/chat/sessions/{original['session_id']}")
+    assert status == 200
+    messages = [m for m in snapshot["messages"]
+                if m.get("turn_id") in turns and m["role"] in {"user", "agent"}]
+    assert [(m["turn_id"], m["role"]) for m in messages] == [
+        (turn, role) for turn in turns for role in ("user", "agent")]
+    assert all(m["origin"] == "web" and m["text"] == "Same App input" for m in messages[::2])
+    requests, calls = fixture[4].read_bytes(), len(provider.calls)
+    expected = json.loads((Path(__file__).parent / "verify_tree" / "lark_app_projection.json").read_text())
+
+    def check(stage):
+        # The provider deduplicates writes. Count real requests even if their keys match.
+        sends = [args for args in provider.calls[calls:] if "--dry-run" not in args
+                 and ("+messages-send" in args or "+messages-reply" in args)]
+        journal, = (transport.root / "web-projections").glob("*.json")
+        row = json.loads(journal.read_text())
+        assert row["session_id"] == original["session_id"]
+        assert row["status"] == ("delivered" if stage == "restored" else "pending")
+        phases = row["deliveries"]
+        verified = sum(p.get("verified") is True for p in phases.values())
+        assert {"send_requests": len(sends), "verified": verified} == expected[stage], stage
+        assert len(provider.writes) == before + len(sends)
+        assert fixture[4].read_bytes() == requests
+        if stage == "restored":
+            # Match each canonical message to its own recipient-side effect.
+            refs = [phases["web." + m["message_id"]]["attempt"]["message_ref"] for m in messages]
+            assert refs == list(provider.delivery_ids.values())[before:]
+            assert len(set(refs)) == len(messages)
+            for message, ref in zip(messages, refs, strict=True):
+                received = provider.messages[ref]
+                assert received["chat_id"] == event["chat_id"]
+                assert message["text"] in received["body"]["content"]
+        if sends:
+            first = phases["web." + messages[0]["message_id"]]
+            assert first["verified"] is bool(verified)
+            return first["attempt"]["message_ref"]
+
+    return store, runtime, provider, transport, check
 
 
 def _drain_app_projection(transport, predicate):
@@ -1201,36 +1241,51 @@ def test_unreadable_private_delivery_does_not_hold_other_original_replies(fast_o
     assert sum(json.loads(line)["method"] == "turn/start" for line in requests.splitlines()) == 2 * len(faults)
 
 
-def test_app_projection_recovers_original_receipt_and_revocation_blocks_remaining_messages(ordinary):  # noqa: F811
-    store, runtime, provider, transport, original, turns, before = _app_projection_journey(ordinary)
-    provider.verify_replies = False
+def test_app_projection_recovers_original_receipt_and_revocation_blocks_remaining_messages(ordinary, monkeypatch):  # noqa: F811
+    from loopx.extensions.lark import private_conversations as private
+
+    store, runtime, provider, transport, check = _app_projection_journey(ordinary)
     with closing(runtime):
-        _drain_app_projection(transport, lambda: len(provider.writes) > before)
-        attempted = list(provider.writes)
+        # Advance just the delivery worker to the next discovery pass. Keep the
+        # warm transcript cache and the actual HTTP, journal and grant checks.
+        monkeypatch.setattr(private, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + 10, time=time.time))
+        provider.verify_replies = False
         transport.reconcile()
-        assert provider.writes == attempted
+        attempted = list(provider.writes)
+        ref = check("hidden_receipt")
+        assert provider.messages[ref]["chat_id"] == "oc_notes_app"
+        transport.reconcile()
+        assert check("still_hidden") == ref
         provider.verify_replies = True
         transport.reconcile()
-        # A verified old receipt may advance; the remaining canonical messages
-        # retain the same grant and are denied after revocation.
+        assert check("visible_again") == ref
+
         binding = transport._binding("notes-app")
         transport.bindings.disconnect(binding["binding_id"], expected_revision=transport.bindings.read()["revision"])
-        revoked_writes = list(provider.writes)
         for _ in range(3):
             transport.reconcile()
-        assert provider.writes == revoked_writes
+            assert check("disconnected") == ref
+        assert provider.writes == attempted
         assert len(store.list_sessions()) == 1
 
 
 def test_app_projection_refuses_a_replaced_provider_identity(ordinary):  # noqa: F811
-    store, runtime, provider, transport, original, turns, before = _app_projection_journey(ordinary)
+    store, runtime, provider, transport, check = _app_projection_journey(ordinary)
+    app = provider.profile_apps["notes-app"]
     provider.profile_apps["notes-app"] = "cli_replaced_app"
     with closing(runtime):
         restarted = LarkPrivateConversations(controller=runtime, runtime_root=transport.runtime_root,
             runner=provider, cli_bin="lark-cli")
         for _ in range(3):
             restarted.reconcile()
-        assert len(provider.writes) == before
+            check("replaced_app_on_restart")
+        provider.profile_apps["notes-app"] = app
+        # Two input/answer pairs, then settlement and idle replay.
+        for _ in range(5):
+            restarted.reconcile()
+        check("restored")
+        restarted.reconcile()
+        check("restored")
         assert len(store.list_sessions()) == 1
 
 

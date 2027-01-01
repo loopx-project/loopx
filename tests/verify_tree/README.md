@@ -39,6 +39,25 @@ when qualifying a release.
 私仓发现公开缺陷时，用合成数据在公开套件或普通测试中保留最小反例。
 原始样本、输入和评测输出留在私仓。未挂载时如实报告跳过，发布验收另按发布规则执行。
 
+## App messages mirrored to a private Lark conversation
+
+[The public cases](lark_app_projection.json) start after the original Lark
+reply and two HTTP turns with identical input and distinct IDs. Count actual
+send requests before provider deduplication and verified messages in the
+outbox, both cumulatively from this point.
+
+- Hide the first mirrored message for two passes. Restore visibility and
+  verify the same receipt. Disconnect the binding before the remaining
+  messages can be sent. The worker clock advances to the next discovery
+  pass on a warm cache, so this case does not measure polling latency.
+- In a fresh session, replace the app identity and restart the delivery
+  worker. After three passes with no sends, restore the original identity.
+  Match both input/answer pairs in HTTP history to four distinct receipts
+  in the original chat, in order. An idle replay must leave them unchanged.
+
+Neither case may start more model work. Run both with
+`uv run --extra test python -m pytest tests/test_lark_private_conversations.py -k app_projection`.
+
 ## Steward report delivery after a partial read
 
 [The public fixture](steward_report_grants.json) starts with two authorized

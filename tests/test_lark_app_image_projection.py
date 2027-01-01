@@ -111,17 +111,15 @@ def test_app_images_reach_same_original_chat_in_order_once_and_survive_restart(o
         for _ in range(3):
             restarted.reconcile()
         assert provider.writes == written and io.uploads == 2
+        assert io.sends == len(written)
         assert ordinary[4].read_text() == requests and len(store.list_sessions()) == 1
         assert len([m for m in store.messages(sid) if m.get("origin") == "web"]) == 1
 
 
-@pytest.mark.parametrize("changes", [
-    pytest.param((None, {"deleted": True}), id="corrupt-or-deleted"),
-    pytest.param(({"chat_id": "other"}, {"sender": {"sender_type": "user"}}), id="wrong-chat-or-sender"),
-])
-def test_image_byte_readback_failure_recovers_same_receipt_without_send_or_upload(ordinary, monkeypatch, changes):  # noqa: F811
+def test_image_byte_readback_failure_recovers_same_receipt_without_send_or_upload(ordinary, monkeypatch):  # noqa: F811
     from loopx.extensions.lark import return_files
 
+    changes = (None, {"deleted": True}, {"chat_id": "other"}, {"sender": {"sender_type": "user"}})
     _, runtime, provider, transport, io, sid, before = _journey(ordinary)
     read = return_files._call
     observed = []
@@ -186,11 +184,12 @@ def test_unknown_media_effect_never_reuploads_or_resends_after_restart(ordinary,
         transport.reconcile()
         assert io.uploads == 1
         sent = list(provider.writes)
-        assert len(sent) == before + (effect == "send")
+        assert io.sends == len(sent) == before + (effect == "send")
         restarted = _restart(runtime, transport, io)
         for _ in range(3):
             restarted.reconcile()
         assert provider.writes == sent and io.uploads == 1
+        assert io.sends == len(sent)
         assert _projection(restarted)["status"] == "pending"
 
 
@@ -201,10 +200,10 @@ def test_revoked_image_source_after_upload_cannot_send_or_continue(ordinary):  #
         expected_revision=transport.bindings.read()["revision"])
     with closing(runtime):
         transport.reconcile()
-        assert io.uploads == 1 and len(provider.writes) == before
+        assert io.uploads == 1 and io.sends == len(provider.writes) == before
         restarted = _restart(runtime, transport, io)
         restarted.reconcile()
-        assert io.uploads == 1 and len(provider.writes) == before
+        assert io.uploads == 1 and io.sends == len(provider.writes) == before
 
 
 @pytest.mark.parametrize("long_caption,preview_number,allowed_prefix", [
@@ -229,7 +228,7 @@ def test_disconnect_during_send_preview_stops_every_remaining_part(
         transport.reconcile()
         assert previews >= preview_number
         assert io.uploads == 1
-        assert len(provider.writes) == before + allowed_prefix
+        assert io.sends == len(provider.writes) == before + allowed_prefix
         assert not any('"tag":"img"' in m.get("body", {}).get("content", "")
                        for m in provider.messages.values())
         row = _projection(transport)
@@ -238,7 +237,7 @@ def test_disconnect_during_send_preview_stops_every_remaining_part(
         # confirmed parts stay frozen; restart cannot upload or send the rest.
         attempts = list(provider.writes)
         _restart(runtime, transport, io).reconcile()
-        assert provider.writes == attempts and io.uploads == 1
+        assert provider.writes == attempts and io.uploads == 1 and io.sends == len(attempts)
 
 
 def test_long_app_caption_puts_images_only_in_last_concrete_post(ordinary):  # noqa: F811
@@ -255,6 +254,7 @@ def test_long_app_caption_puts_images_only_in_last_concrete_post(ordinary):  # n
         sent = list(provider.writes)
         _restart(runtime, transport, io).reconcile()
         assert provider.writes == sent and ordinary[4].read_text() == requests
+        assert io.sends == len(sent)
 
 
 def test_resumed_parts_recheck_disconnect_after_preview_without_replaying_prefix(ordinary):  # noqa: F811
@@ -283,7 +283,7 @@ def test_resumed_parts_recheck_disconnect_after_preview_without_replaying_prefix
         assert provider.writes == sent and io.uploads == 1
         assert _projection(restarted)["status"] != "delivered"
         restarted.reconcile()
-        assert provider.writes == sent and io.uploads == 1
+        assert provider.writes == sent and io.uploads == 1 and io.sends == len(sent)
 
 
 def test_old_verified_placeholder_remains_partial_without_supplemental_send(ordinary):  # noqa: F811
@@ -303,4 +303,5 @@ def test_old_verified_placeholder_remains_partial_without_supplemental_send(ordi
         restarted = _restart(runtime, transport, io)
         _drain_app_projection(restarted, lambda: _projection(restarted)["status"] == "partial")
         assert provider.writes.count(sent_placeholder) == 1 and io.uploads == 0
+        assert io.sends == len(provider.writes)
         assert _projection(restarted)["deliveries"][phase]["text"] == text
