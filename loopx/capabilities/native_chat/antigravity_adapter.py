@@ -28,6 +28,7 @@ from .manager_input import (
     extract_manager_user_message as _extract_manager_user_message,
     manager_input_matches as manager_input_matches,
     manager_turn_input as _manager_turn_input,
+    project_input_matches,
 )
 from .rollover_history import (
     MAX_MESSAGES as ANTIGRAVITY_ROLLOVER_MAX_MESSAGES,
@@ -198,7 +199,7 @@ class AntigravityAdapter:
     @staticmethod
     def quota_failure_observation(
         *, cascade_id: str, request_ref: str, message: str,
-        started_at: str, completed_at: str, input_anchor: JsonMap,
+        started_at: str, completed_at: str, input_anchor: JsonMap, project_request: bool = False,
     ) -> JsonDict | None:
         """Prove one native input ended at quota before any model/tool output."""
         return _obs.observe_quota_failure(
@@ -206,7 +207,7 @@ class AntigravityAdapter:
             started_at=started_at, completed_at=completed_at, input_anchor=input_anchor,
             discover_fn=discover_antigravity_language_server, rpc_post_fn=_rpc_post,
             now_epoch_fn=lambda: time.time(),
-            manager_input_matches_fn=manager_input_matches,
+            manager_input_matches_fn=project_input_matches if project_request else manager_input_matches,
         )
 
     @staticmethod
@@ -567,6 +568,11 @@ class AntigravityAdapter:
                 failure.add_note(note)
                 if isinstance(failure, CodexChatAgentError):
                     failure.args = (f"{failure} {note}",)
+            if (event_sink is not None and isinstance(failure, CodexChatAgentError)
+                    and failure.error_code == "antigravity_step_error"):
+                notice = _obs.terminal_quota_notice(failure.native_error_info)
+                if notice is not None:
+                    event_sink("agent.phase", notice)
             raise
         finally:
             self._active_turn_id = None

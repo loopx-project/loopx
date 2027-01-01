@@ -36,6 +36,9 @@ def opaque_digest(*values: Any) -> str:
     return hashlib.sha256(joined.encode("utf-8")).hexdigest()[:32]
 
 
+FAILURES_WITH_PHASE_EVENTS = frozenset({"host_gate", "response_timeout", "resume_failed", "antigravity_step_error"})
+
+
 def manager_failure_reply(
     error: Exception | Mapping[str, Any], *, retry_info: Any = None,
     preparation_recovery: bool = False, phase_events: list[dict[str, Any]] | None = None,
@@ -81,6 +84,23 @@ def manager_failure_reply(
     )
     code = source_code if source_code in labels else "processing_failed"
     events = phase_events or []
+    if source_code == "antigravity_step_error":
+        notice = next((event.get("payload") for event in reversed(events)
+                       if event.get("kind") == "agent.phase"), None)
+        if isinstance(notice, Mapping) and notice.get("method") == "native/quota":
+            scope = notice.get("scope")
+            if scope in ("model", "account_credits"):
+                label = "模型额度已用尽" if scope == "model" else "账户余额不足"
+                reset = notice.get("reset_at")
+                hint = ""
+                if scope == "model" and isinstance(reset, str) and len(reset) <= 40:
+                    try:
+                        instant = datetime.fromisoformat(reset)
+                        if instant.tzinfo is not None:
+                            hint = f"上游预计于 {instant.astimezone():%m-%d %H:%M %z} 重置。"
+                    except (OSError, OverflowError, ValueError):
+                        pass
+                return code, f"原生助手{label}，本轮未完成。{hint}请先用 /status 查看进度并核对已有结果，避免重复提交。"
     if code == "host_gate" and retry_info is None:
         retry_info = next((event.get("payload", {}).get("retry", {}).get("codex_error_info")
             for event in reversed(events) if event.get("kind") == "agent.phase"
