@@ -141,6 +141,19 @@ def test_ordinary_comment_does_not_retire_approval_or_override_another_blocker()
     assert [row["review_id"] for row in result["blocking_reviews"]] == [1]
 
 
+def test_author_fallback_does_not_replace_formal_closeout_evidence():
+    author = review(51, "COMMENTED", login="contributor", head=HEAD)
+    data = request([author, review(1, "CHANGES_REQUESTED")])
+    data["pull_request"]["author"] = {"login": "contributor"}
+    data["review_conclusions"][0]["valid"] = True
+    for _ in range(2):
+        result = plan_approval_closeout(data)
+        assert result["approval_snapshot"]["review_id"] == 50
+        assert result["status"] == "verification_required"
+        assert [row["review_id"] for row in result["blocking_reviews"]] == [1]
+        data["reviews"].reverse()
+
+
 def test_author_commented_fallback_can_be_read_by_another_operator():
     author = review(1, "COMMENTED", login="contributor", head=HEAD)
     data = request([])
@@ -469,21 +482,27 @@ def test_cross_entrypoint_parity_non_author_commented_request_changes(
 
 
 @pytest.mark.parametrize("reverse_order", [False, True])
+@pytest.mark.parametrize("same_declaration", [False, True])
 def test_cross_entrypoint_parity_declared_shared_account_commented_request_changes(
     monkeypatch: pytest.MonkeyPatch,
     reverse_order: bool,
+    same_declaration: bool,
 ) -> None:
+    objection_declaration = "model_agent · gpt-6.2-sol · OpenAI · runtime_reported · xhigh"
     declared_rc = (
-        "Reviewer: model_agent · gpt-6.2-sol · OpenAI · runtime_reported · xhigh\n\n"
+        f"Reviewer: {objection_declaration}\n\n"
         f"Blocking issue on {HEAD[:12]}.\n\n"
         "English verdict: REQUEST_CHANGES - missing closeout parity.\n"
+    )
+    approval_declaration = (
+        objection_declaration if same_declaration else "model_agent · Gemini-3.1-Pro · Google · runtime_reported"
     )
     approve_row = review(20, "COMMENTED", login="shared-agent", head=HEAD) | {
         "author_association": "MEMBER",
         "body": _valid_bilingual_body(
             HEAD,
             verdict="APPROVE",
-            reviewer_declaration="model_agent · Gemini-3.1-Pro · Google · runtime_reported",
+            reviewer_declaration=approval_declaration,
             author_owned_fallback=True,
         ),
         "submitted_at": "2026-12-08T05:10:00Z" if not reverse_order else "2026-12-08T05:20:00Z",

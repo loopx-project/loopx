@@ -81,7 +81,8 @@ def _build_archive(root: Path, revision: str, staging: Path) -> Path:
     ).strip()
     archive_paths = [
         *RUNTIME_SOURCE_PATHS,
-        *(["apps/workbench"] if workbench_entries else []),
+        # Vite reads the base config extended by packages/loopx-lark/tsconfig.json.
+        *(["apps/workbench", "tsconfig.control-plane.json"] if workbench_entries else []),
         *npm_inputs,
     ]
     subprocess.run(

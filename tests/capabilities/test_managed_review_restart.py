@@ -212,7 +212,7 @@ def test_interrupted_review_finishes_original_write_once(steward, tmp_path, monk
     saved = load_turn_journal(path)
     assert saved["status"] == "committed" and saved["scheduler"]["completed"]
     assert saved["host_result"] == original["host_result"] and saved["host_attempt_count"] == 1
-    assert not settle_interrupted_review(service, actor, packet, restarted=False)
+    assert not settle_interrupted_review(service, actor, packet)
     assert calls == ["workspaceWrite"]
     identity = original["plan"]["transaction"]["settlement_plan"]["identity"]
     rows = [r for r in map(json.loads, index.read_text().splitlines()) if r.get("settlement_identity") == identity]
@@ -222,7 +222,137 @@ def test_interrupted_review_finishes_original_write_once(steward, tmp_path, monk
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_restart_finishes_original_review_only_with_matching_invocation(steward, tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("spend_lock,interruption", [
+    (True, None), (False, None), (False, "scheduler"), (False, "lost-receipt"), (False, "unconfirmed"),
+])
+def test_review_write_lock_then_debit_conflict_preserves_both_failures(
+    steward, tmp_path, monkeypatch, provider, spend_lock, interruption,
+):
+    from loopx.capabilities.native_chat import managed_progress as progress
+    from loopx.capabilities.native_chat.managed_route import _reviewed_work
+    from loopx.cli_commands import turn_run_once
+    from loopx.control_plane.quota import spend_commit
+    from loopx.control_plane.quota.error_codes import QuotaRunIndexConflict
+    from loopx.file_lock import LockAcquireTimeoutError
+    from test_native_steward_private import finish
+
+    store, runtime, *_ = steward
+    service, sid, actor, calls = _automatic_review(steward, tmp_path, monkeypatch, provider)
+    root, goal = runtime.coordination_runtime_root, actor["goal_id"]
+    refresh = turn_run_once.refresh_turn_candidate
+
+    def contend(result, **kwargs):
+        if kwargs["dry_run"]:
+            return refresh(result, **kwargs)
+        raise LockAcquireTimeoutError(incident={}, incident_recorded=False, incident_channel="fixture")
+
+    def reject(*args, **kwargs):
+        raise QuotaRunIndexConflict("concurrent append", settlement_identity=kwargs["settlement_identity"])
+
+    def busy(*args, **kwargs):
+        raise LockAcquireTimeoutError(incident={}, incident_recorded=False, incident_channel="fixture")
+
+    with monkeypatch.context() as patch:
+        if spend_lock:
+            patch.setattr(spend_commit, "_quota_spend_commit_result", busy)
+        else:
+            patch.setattr(turn_run_once, "refresh_turn_candidate", contend)
+        turn = finish(runtime, continuation.advance_idle_session(service, actor))
+    original = turn["response"]["native_loopx"]
+    assert original["error_code"] == "lock_acquire_timeout"
+    path = turn_journal_path(root, goal_id=goal, turn_key=original["resume_turn_key"])
+    with monkeypatch.context() as patch:
+        patch.setattr(spend_commit, "_quota_spend_commit_result", reject)
+        assert continuation.advance_idle_session(service, actor) is None
+        assert load_turn_journal(path)["result_kind"] == "quota_spend_failed"
+        facts = progress._settlement_facts(service, turn, original, root)
+        assert facts["pending_spend"] and facts["writeback_confirmed"] and not facts["original_receipt"]
+        for change in (
+            {"journal_receipt": {**facts["journal_receipt"], "turn_key": "other"}},
+            {"spend_refusal": {**facts["spend_refusal"], "effect_ref": "other#quota_spend"}},
+            {"spend_refusal": {**facts["spend_refusal"], "error_code": "quota_exhausted"}},
+            {"inspection": {**facts["inspection"], "last_recovery": None}},
+            {"failure": {**facts["failure"], "error_code": "unknown"}},
+            {"attempt": {"status": "prepared"}}, {"writeback_confirmed": False}, {"pending_spend": False},
+            {"settled": True}, {"later": []},
+        ):
+            assert not service.admit(turn["loopx_request"], progress_settlement={**facts, **change})["resume_progress"]
+        assert progress.settle_idle_progress(service, actor)
+        assert load_turn_journal(path)["status"] == "failed"
+    if interruption == "scheduler":
+        from test_managed_progress_recovery import _interrupt_scheduler
+
+        _interrupt_scheduler(service, actor, monkeypatch)
+    elif interruption:
+        from test_managed_progress_recovery import _lose_debit_reply
+
+        _lose_debit_reply(service, actor, monkeypatch, committed=interruption == "lost-receipt")
+        if interruption == "unconfirmed":
+            assert not progress.settle_idle_progress(service, actor)
+            pending = progress._settlement_facts(service, turn, original, root)
+            assert pending["pending_spend"] and not pending["spend_run"] and calls == ["workspaceWrite"]
+            return
+    if interruption:
+        paid = progress._settlement_facts(service, turn, original, root)
+        if interruption == "scheduler":
+            assert paid["inspection"]["recovery_decision"]["resume_from"] == "scheduler_apply"
+            invalid = [{"settled": False}, {"journal": {**paid["journal"], "effect_attempts": {}}}]
+        else:
+            assert paid["spend_receipt_missing"] and not paid["settled"]
+            invalid = [{"spend_receipt_missing": False}, {"pending_spend": True}, {"attempt": None},
+                       {"attempt": {**paid["attempt"], "effect_ref": "other#quota_spend"}}]
+        admission = service.admit(turn["loopx_request"], progress_settlement=paid)
+        assert admission["resume_progress"] and not admission.get("retry_spend")
+        for change in (
+            *invalid, {"spend_run": {}}, {"later": []},
+            {"spend_run": {**paid["spend_run"], "effect_ref": "other#quota_spend"}},
+            {"failure": {**paid["failure"], "error_code": "unknown"}},
+            {"inspection": {**paid["inspection"], "recorded_effects": {}}},
+        ):
+            assert not service.admit(turn["loopx_request"], progress_settlement={**paid, **change})["resume_progress"]
+
+        def forbid_repeat(*args, **kwargs):
+            pytest.fail("confirmation must not write or spend again")
+
+        monkeypatch.setattr(turn_run_once, "refresh_turn_candidate", forbid_repeat)
+        monkeypatch.setattr(turn_run_once, "spend_quota_slot", forbid_repeat)
+        if interruption == "lost-receipt":
+            from loopx.cli_commands import turn_settlement_probes as probes
+            from loopx.file_lock import exclusive_mutation_file_lock
+
+            before = path.read_bytes()
+            with exclusive_mutation_file_lock(store.turn_execution_lock_path(sid, turn["turn_id"]), timeout_seconds=0):
+                assert progress.settle_idle_progress(service, actor)
+            assert path.read_bytes() == before
+
+            # The ledger can become unavailable after admission. Confirmation
+            # must recheck its artifacts under the Turn lock without charging.
+            probe = probes.read_original_settlement
+
+            def unavailable(**kwargs):
+                if kwargs.get("confirm_spend_ref") == paid["attempt"]["effect_ref"]:
+                    raise OSError("debit artifacts unavailable")
+                return probe(**kwargs)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(probes, "read_original_settlement", unavailable)
+                with pytest.raises(ValueError, match="no confirmed receipt"):
+                    progress.settle_idle_progress(service, actor)
+            assert load_turn_journal(path)["status"] == "in_progress"
+    assert progress.settle_idle_progress(service, actor)
+    assert not progress.settle_idle_progress(service, actor)
+    saved = load_turn_journal(path)
+    assert saved["status"] == "committed" and saved["host_attempt_count"] == 1
+    assert store.load_turn(sid, turn["turn_id"])["response"]["native_loopx"] == original
+    assert calls == ["workspaceWrite"] and _reviewed_work(runtime, actor, turn)
+    index = root / "goals" / goal / "runs" / "index.jsonl"
+    rows = [r for r in map(json.loads, index.read_text().splitlines()) if r.get("settlement_identity") == facts["identity"]]
+    assert [row["classification"] for row in rows] == ["periodic_review", "quota_slot_spent"]
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("exit_code", ["server_restarted", "execution_worker_exited"])
+def test_restart_finishes_original_review_only_with_matching_invocation(steward, tmp_path, monkeypatch, provider, exit_code):
     store, runtime, *_ = steward
     service, sid, actor, calls = _automatic_review(steward, tmp_path, monkeypatch, provider)
     agent, goal = actor["agent_id"], actor["goal_id"]
@@ -235,7 +365,7 @@ def test_restart_finishes_original_review_only_with_matching_invocation(steward,
     def simulate_restart(session, tid, *, kind, **kwargs):
         # A dead worker cannot publish the exception handler's synthetic failure receipt.
         if kind == "native_loopx.result":
-            runtime._fail_turn(session, tid, "server_restarted", "Worker exited", status="failed")
+            runtime._fail_turn(session, tid, exit_code, "Worker exited", status="failed")
             raise RuntimeError("Worker stopped")
         return append(session, tid, kind=kind, **kwargs)
 
@@ -244,7 +374,7 @@ def test_restart_finishes_original_review_only_with_matching_invocation(steward,
         patch.setattr(store, "append_event", simulate_restart)
         turn = continuation.advance_idle_session(service, actor)
         tid = turn["turn_id"]
-        assert runtime.wait_for_turn(session_id=sid, turn_id=tid, timeout_sec=60)["error_code"] == "server_restarted"
+        assert runtime.wait_for_turn(session_id=sid, turn_id=tid, timeout_sec=60)["error_code"] == exit_code
     marker = store.native_result(sid, tid)
     path = turn_journal_path(runtime.coordination_runtime_root, goal_id=goal, turn_key=marker["turn_key"])
     original = load_turn_journal(path)
@@ -267,10 +397,17 @@ def test_restart_finishes_original_review_only_with_matching_invocation(steward,
         assert continuation.advance_idle_session(service, actor) is None
         assert load_turn_journal(path) == original
     stale = observed[0]
+    events = store.recovery_events(sid, tid)
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "recovery_events", lambda *_a, **_kw: events[:1] + events[2:])
+        assert continuation.advance_idle_session(service, actor) is None
+        assert len(observed) == 1 and load_turn_journal(path) == original
     request = store.load_turn(sid, tid)["loopx_request"]
     for changed in ({"current_context": "stale"}, {"current_obligation": "different"},
                     {"journal": {**stale["journal"], "host_attempt_count": 2}},
                     {"prior": {**stale["prior"], "error_code": "resume_failed"}},
+                    {"prior": {**stale["prior"], "error_code": "execution_worker_exited_before_dispatch"}},
+                    {"invocation": {}}, {"later": []},
                     {"prior": {**stale["prior"], "interrupt_requested": True}},
                     {"invocation": {**marker, "upstream_turn_id": "other"}}):
         facts = {**stale, "invocation": marker, **changed}

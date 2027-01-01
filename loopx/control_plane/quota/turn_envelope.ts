@@ -31,7 +31,7 @@ import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import {
   omitUnboundExploreResultWriteback,
 } from "../capabilities/explore_context_delivery.ts";
-import { compactRunnableCandidates, compactTodoContextSource, outcomeReadPlan, prepareContextDelivery, restoreContextDelivery } from "./context_delivery.ts";
+import { compactRunnableCandidates, compactSelectedHorizon, compactTodoContextSource, outcomeReadPlan, prepareContextDelivery, restoreContextDelivery } from "./context_delivery.ts";
 import { updateNativeContextLifecycle } from "./native_context_lifecycle.ts";
 import {
   buildSemanticUnitFoldSwap,
@@ -1020,10 +1020,10 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
   const origWork = jsonObject(jsonObject(jsonObject(decision.interaction_contract)?.agent_channel)?.work_context);
   const selectedId = selectedWorkTodoId(decision);
   const gate = jsonObject(thin.capability_gate);
-  if (!isReplanTurn && decision.effective_action === EffectiveAction.NORMAL_RUN && decision.normal_delivery_allowed === true
-      && agent?.must_attempt === true && agent.delivery_allowed === true && work?.complete === true
-      && selectedId && selectedId === selectedTodoRow?.todo_id
-      && gate && !Object.hasOwn(gate, "runnable_candidate_prose_pointer")
+  const selectedDelivery = !isReplanTurn && decision.effective_action === EffectiveAction.NORMAL_RUN
+    && decision.normal_delivery_allowed === true && agent?.must_attempt === true && agent.delivery_allowed === true
+    && work?.complete === true && selectedId && selectedId === selectedTodoRow?.todo_id;
+  if (selectedDelivery && gate && !Object.hasOwn(gate, "runnable_candidate_prose_pointer")
       && isDeepStrictEqual(gate, decision.capability_gate)) {
     const compact = compactRunnableCandidates(gate, selectedId);
     if (compact && jsonByteLength(gate.runnable_candidates) - jsonByteLength(compact) > THIN_INLINE_SECTION_CAP_BYTES) {
@@ -1033,20 +1033,20 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
     }
   }
 
+  const sourcesPointer = "/interaction_contract/agent_channel/work_context/sources";
   if (interaction && agent && work) {
     const compactWork: JsonObject = {...work};
     if (!isReplanTurn && Array.isArray(origWork?.sources) && origWork.sources.length > 0
         && Object.hasOwn(compactWork, "sources") && !keepProjectedSources(origWork.sources, compactWork.sources, projected)) {
       const origSources = origWork.sources;
-      const pointer = "/interaction_contract/agent_channel/work_context/sources";
-      recordOffload(pointer, origSources);
+      recordOffload(sourcesPointer, origSources);
       delete compactWork.sources;
       compactWork.sources_offloaded = true;
-      compactWork.sources_pointer = pointer;
+      compactWork.sources_pointer = sourcesPointer;
       compactWork.source_count = origSources.length;
       compactWork.source_index = origSources.slice(0, THIN_SOURCE_INDEX_LIMIT).map((entry, index) => {
         const row = object(entry);
-        const address = {pointer: `${pointer}/${index}`};
+        const address = {pointer: `${sourcesPointer}/${index}`};
         return {
           index,
           source: typeof row.source === "string" ? row.source : null,
@@ -1141,7 +1141,10 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
   for (const field of THIN_OFFLOAD_TOP_LEVEL_KEYS) {
     if (Object.hasOwn(thin, field) && thin[field] !== null && thin[field] !== undefined) {
       recordOffload(`/${field}`, decision[field] ?? thin[field]);
-      delete thin[field];
+      const summary = field === "planning_horizon" && selectedDelivery && digests.has(sourcesPointer)
+        ? compactSelectedHorizon(decision, thin[field], selectedId, THIN_INLINE_SECTION_CAP_BYTES) : null;
+      if (summary) thin[field] = summary;
+      else delete thin[field];
     }
   }
   if (Object.hasOwn(thin, "recommended_action") && typeof agent?.primary_action === "string" && agent.primary_action) {

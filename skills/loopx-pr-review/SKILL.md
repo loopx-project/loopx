@@ -166,10 +166,12 @@ token `APPROVE` or `REQUEST_CHANGES`, followed by the head, finding and validati
 Follow the packet's `problem_context` publication rule and body floors; verify the
 published body through the same check-result/readback loop above.
 
-For smoke/example-only PRs and mixed PRs adding or changing tests, execute the
-current plan's required `durable_smoke_value` evidence: its fields and rule own
-shipped-value, existing-coverage reuse, sibling-batch holding cost, consolidation,
-and smoke-only repeat-offender judgment; passing tests alone never justify approval.
+For test and example changes, follow the packet's `durable_smoke_value` rule.
+Link `repository_local_case_ids` to existing required, passed validation rows.
+Verify that a contributor can reproduce the boundary from this repository.
+For public PRs, check the minimal L0/L1 case without private inputs. Keep deep
+combinations in L2 and held-out evidence opaque. Preserve the packet's separate
+smoke-only escalation rule.
 
 ## Autonomous Queue
 

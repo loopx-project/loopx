@@ -33,7 +33,7 @@ impl WorkspaceSurface {
 #[derive(Clone, Copy)]
 pub(crate) struct ServiceEndpoints {
     chat: u16,
-    workbench: u16,
+    workbench: Option<u16>,
     pub isolated: bool,
     pub surface: WorkspaceSurface,
 }
@@ -75,7 +75,8 @@ impl ServiceEndpoints {
         if !isolated {
             return Ok(Self {
                 chat: 8767,
-                workbench: 8796,
+                // Only the CLI knows the active shared Workbench address.
+                workbench: None,
                 isolated,
                 surface,
             });
@@ -86,7 +87,7 @@ impl ServiceEndpoints {
         let workbench = reserve_private_endpoint()?;
         Ok(Self {
             chat: chat.local_addr()?.port(),
-            workbench: workbench.local_addr()?.port(),
+            workbench: Some(workbench.local_addr()?.port()),
             isolated,
             surface,
         })
@@ -112,7 +113,7 @@ impl ServiceEndpoints {
         let workbench = reserve()?;
         Ok(Self {
             chat: chat.local_addr()?.port(),
-            workbench: workbench.local_addr()?.port(),
+            workbench: Some(workbench.local_addr()?.port()),
             isolated: true,
             surface: WorkspaceSurface::LegacyDashboard,
         })
@@ -124,7 +125,7 @@ impl ServiceEndpoints {
         }
     }
 
-    pub fn workbench_port(self) -> u16 {
+    pub fn workbench_port(self) -> Option<u16> {
         self.workbench
     }
 
@@ -133,10 +134,14 @@ impl ServiceEndpoints {
     }
 
     #[cfg(any(not(dev), test))]
-    pub fn workspace_origin(self) -> String {
+    pub fn workspace_origin(self) -> Option<String> {
         match self.surface {
-            WorkspaceSurface::Workbench => format!("http://127.0.0.1:{}/", self.workbench),
-            WorkspaceSurface::LegacyDashboard => format!("http://127.0.0.1:{}/chat/", self.chat),
+            WorkspaceSurface::Workbench => self
+                .workbench
+                .map(|port| format!("http://127.0.0.1:{port}/")),
+            WorkspaceSurface::LegacyDashboard => {
+                Some(format!("http://127.0.0.1:{}/chat/", self.chat))
+            }
         }
     }
 }
@@ -165,9 +170,9 @@ mod tests {
             let endpoints = ServiceEndpoints::for_window(choice).unwrap();
             assert_eq!(endpoints.surface, WorkspaceSurface::Workbench);
             assert_eq!(endpoints.port(ServiceKind::Chat), 8767);
-            assert_eq!(endpoints.workbench_port(), 8796);
+            assert_eq!(endpoints.workbench_port(), None);
             assert_eq!(endpoints.required_services(), &[ServiceKind::Chat]);
-            assert_eq!(endpoints.workspace_origin(), "http://127.0.0.1:8796/");
+            assert_eq!(endpoints.workspace_origin(), None);
             assert!(!endpoints.isolated);
         }
         assert!(
@@ -184,7 +189,10 @@ mod tests {
                 ServiceEndpoints::for_window_with_surface(None, Some(OsStr::new(choice))).unwrap();
             assert_eq!(endpoints.surface, WorkspaceSurface::LegacyDashboard);
             assert_eq!(endpoints.required_services(), &[ServiceKind::Chat]);
-            assert_eq!(endpoints.workspace_origin(), "http://127.0.0.1:8767/chat/");
+            assert_eq!(
+                endpoints.workspace_origin().unwrap(),
+                "http://127.0.0.1:8767/chat/"
+            );
         }
         let invalid =
             ServiceEndpoints::for_window_with_surface(None, Some(OsStr::new("unknown"))).err();
@@ -208,7 +216,7 @@ mod tests {
     fn vite_keeps_its_proxy_endpoints() {
         let endpoints = ServiceEndpoints::allocate(false).unwrap();
         assert_eq!(endpoints.port(ServiceKind::Chat), 8767);
-        assert_eq!(endpoints.workbench_port(), 8796);
+        assert_eq!(endpoints.workbench_port(), None);
         assert!(!endpoints.isolated);
     }
 
@@ -216,18 +224,19 @@ mod tests {
     fn packaged_windows_do_not_use_shared_or_duplicate_endpoints() {
         let endpoints = ServiceEndpoints::allocate(true).unwrap();
         assert!(endpoints.isolated);
-        assert_ne!(endpoints.chat, endpoints.workbench);
+        let port = endpoints.workbench.unwrap();
+        assert_ne!(endpoints.chat, port);
         assert!(![8767, 8796].contains(&endpoints.chat));
-        assert!(![8767, 8796].contains(&endpoints.workbench));
+        assert!(![8767, 8796].contains(&port));
         assert_eq!(
-            endpoints.workspace_origin(),
-            format!("http://127.0.0.1:{}/", endpoints.workbench)
+            endpoints.workspace_origin().unwrap(),
+            format!("http://127.0.0.1:{port}/")
         );
         let legacy =
             ServiceEndpoints::allocate_for_surface(true, WorkspaceSurface::LegacyDashboard)
                 .unwrap();
         assert_eq!(
-            legacy.workspace_origin(),
+            legacy.workspace_origin().unwrap(),
             format!("http://127.0.0.1:{}/chat/", legacy.chat)
         );
     }

@@ -49,6 +49,8 @@ _UNAVAILABLE_STATUSES = frozenset(
         "unavailable_version_mismatch",
     }
 )
+# Machine pack configuration and external bindings use different held-out labels.
+_L3_TIERS = ("L3_held_out", "L3_private_eval")
 _L3_ALLOWED_RECEIPT_FIELDS = frozenset(
     {
         "schema_version",
@@ -216,7 +218,7 @@ def _resolve_machine_verify_tree_mount(
                     "status": "mounted_verified" if pin_verified else "mounted_unverified",
                     "pinned_revision": git_head,
                     "manifest_sha256": manifest_sha,
-                    "opaque_receipt_only": "L3_held_out" in tiers,
+                    "opaque_receipt_only": any(t in _L3_TIERS for t in tiers),
                 }
             )
         except PermissionError:
@@ -608,9 +610,16 @@ def check_private_verify_tree_receipts(
         is_required = required is True
         tier = str(raw.get("tier") or "").strip()
 
-        if tier == "L3_held_out":
-            extra_l3 = sorted(set(str(k) for k in raw) - _L3_ALLOWED_RECEIPT_FIELDS)
-            if extra_l3:
+        attestation = raw.get("attestation")
+        att = attestation if isinstance(attestation, Mapping) else {}
+        pack_id = str(raw.get("pack_id") or att.get("pack_id") or "").strip()
+        mounted_pack = mounted_by_id.get(pack_id)
+        held_out = tier in _L3_TIERS or att.get("tier") in _L3_TIERS
+        if held_out or (mounted_pack and mounted_pack.get("opaque_receipt_only") is True):
+            # The runner appends a boolean ok after checking the receipt. It is
+            # never proof of success and cannot carry arbitrary output.
+            extra = raw.keys() - _L3_ALLOWED_RECEIPT_FIELDS
+            if extra and not (extra == {"ok"} and type(raw["ok"]) is bool):
                 blockers.append(f"{key}:l3_opaque_receipt_violation")
 
         # Repository & exact-head binding checks apply to all non-skipped receipts.
@@ -651,7 +660,6 @@ def check_private_verify_tree_receipts(
             blockers.append(f"{key}:invalid_status")
             continue
 
-        attestation = raw.get("attestation")
         if not isinstance(attestation, Mapping):
             blockers.append(f"{key}:missing_attestation")
             continue
@@ -683,10 +691,17 @@ def check_private_verify_tree_receipts(
             if expected_sig != str(attestation["attestation_sha256"]).strip().lower():
                 blockers.append(f"{key}:attestation_sha256_mismatch")
 
-        pack_id = str(raw.get("pack_id") or attestation.get("pack_id") or "").strip()
+        if status == "passed" and "ok" in raw and raw["ok"] is not True:
+            blockers.append(f"{key}:inconsistent_success")
+        att_tier = attestation.get("tier")
+        tiers = mounted_pack.get("tiers") if mounted_pack else None
+        if (tier and tier != att_tier and not (tier in _L3_TIERS and att_tier in _L3_TIERS)) or (
+            tiers and att_tier not in tiers
+            and not (att_tier in _L3_TIERS and any(t in _L3_TIERS for t in tiers))
+        ):
+            blockers.append(f"{key}:tier_mismatch")
         if pack_id and isinstance(attestation.get("pack_id"), str) and attestation["pack_id"] != pack_id:
             blockers.append(f"{key}:pack_id_mismatch")
-        mounted_pack = mounted_by_id.get(pack_id)
         if mounted_pack is not None:
             mounted_rev = str(mounted_pack.get("pinned_revision") or "").strip().lower()
             att_rev = str(attestation.get("pinned_tree_sha") or "").strip().lower()

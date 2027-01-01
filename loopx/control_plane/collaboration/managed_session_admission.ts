@@ -5,6 +5,7 @@
  * scheduling and execution retain their owners; a prepared identity never
  * advertises a running monitor or enabled host.
  */
+import {queuedAutomaticBinding} from "../turn_driver/chat_turn_acceptance.ts";
 import { createHash } from "node:crypto";
 import {posix, win32} from "node:path";
 import {isDeepStrictEqual} from "node:util";
@@ -13,7 +14,7 @@ import { jsonObject, requireJsonObject, requireNonEmptyString } from "../runtime
 import { floorEpochSecondsMicros, parseIsoTimestamp, parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
-import { unresolvedHostStart } from "../turn_driver/turn_journal_effect_readback.ts";
+import { unresolvedHostStart, unstartedHost } from "../turn_driver/turn_journal_effect_readback.ts";
 import {
   goalAgentConversationIdentity,
   resolveConversationScope,
@@ -223,11 +224,18 @@ function lastExecutorHandoff(session: JsonObject) {
   return {previous, source, at};
 }
 
+// Legacy attempts can lack both observations. Every recorded binding must agree.
+function matchesAttemptThread(prior: JsonObject, thread: unknown): boolean {
+  return [prior.accepted_thread_id, prior.source_thread_id].every(id =>
+    id === undefined || (typeof id === "string" && !!id && id === thread));
+}
+
 /** The immediately preceding executor may differ. Never change the
  * revision set, checkout or actor and never authorize a task replay. */
 function sameWorkAfterHandoff(session: JsonObject, request: JsonObject, prior: JsonObject, receiverStart?: bigint): boolean {
   const move = lastExecutorHandoff(session);
-  if (!move || !isDeepStrictEqual(prior.loopx_request, {...request, host: move.source.host})) return false;
+  if (!move || !matchesAttemptThread(prior, move.previous.thread_id)
+      || !isDeepStrictEqual(prior.loopx_request, {...request, host: move.source.host})) return false;
   const {previous, source, at: cutover} = move;
   const history = session.upstream_context_history;
   // Original cutovers recorded only the endpoint. Within one transport
@@ -419,6 +427,7 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
     && operation.startsWith("advancement.") && (request.advancement_choices !== undefined || request.todo_id != null)
     && session.status === "ready" && session.active_turn_id == null;
   const moved = automatic && sameWorkAfterHandoff(session, request, prior);
+  if (!moved && !matchesAttemptThread(prior, session.upstream_thread_id)) return false;
   if (basis.selection_event !== undefined) {
     const receiver = operation.endsWith(".precommit-retry");
     // An older untyped failure with a verified missing claim can use
@@ -618,7 +627,8 @@ function quotaRecoveryAttempt(
       || prior.origin !== "native_loopx" || prior.loopx_execution !== true || prior.automatic_advancement !== true) {
     return {retry_allowed: false};
   }
-  const sameRequest = isDeepStrictEqual(prior.loopx_request, request);
+  const sameRequest = isDeepStrictEqual(prior.loopx_request, request)
+    && matchesAttemptThread(prior, session.upstream_thread_id);
   const completedMicros = typeof prior.completed_at === "string" ? parseTodoTimestampMicros(prior.completed_at) : null;
   const nowMs = typeof basis.now_ms === "number" && Number.isFinite(basis.now_ms) ? basis.now_ms : null;
   // Derive the next slot and backoff from the exact recorded attempt. A caller
@@ -641,8 +651,7 @@ function quotaRecoveryAttempt(
       return {retry_allowed: false};
     }
   } else if (parsed.is_primary && !restartRecovery && !transientPrehost
-      && (choices || !sameRequest || basis.pre_dispatch_recovery === true
-      || effects?.state_written !== true)) {
+      && (choices || !sameRequest || basis.pre_dispatch_recovery === true)) {
     return {retry_allowed: false};
   }
   const quotaAttempt = computeManagedQuotaAttempt(parsed);
@@ -655,19 +664,18 @@ function quotaRecoveryAttempt(
     ? request.todo_id === null
     : typeof request.todo_id === "string" && !!request.todo_id;
   if (restartRecovery) {
-    // Stop is durable before Chat changes status. Even server_restarted can mask it.
-    if (!sameRequest || !validTarget || prior.interrupt_requested !== false
-        || (prior.source_thread_id !== undefined && (typeof prior.source_thread_id !== "string"
-            || !prior.source_thread_id || prior.source_thread_id !== session.upstream_thread_id))) {
+    // Neither a missing nor an earlier journal can clear a recorded Stop or upstream launch.
+    if (!sameRequest || !validTarget || prior.interrupt_requested !== false || prior.upstream_turn_id !== null) {
       return {retry_allowed: false};
     }
     const inspection = jsonObject(basis.inspection);
-    const unspentRestartJournal = basis.journal === "absent" ? basis.inspection == null : (
+    // A worker can finish externally after Chat restarts. Respect the original Turn decision.
+    const restartable = basis.journal === "absent" ? basis.inspection == null : (
       basis.journal === "present" && matchesTurnJournal(inspection)
-      && unresolvedHostStart(inspection)
+      && unstartedHost(inspection)
       && isDeepStrictEqual(inspection.effects, [])
     );
-    if (!unspentRestartJournal) return {retry_allowed: false};
+    if (!restartable) return {retry_allowed: false};
     return afterDelay("server_restarted");
   }
   if (transientPrehost) {
@@ -706,10 +714,12 @@ function quotaRecoveryAttempt(
     }
     qualified = result.error_code === "quota_exhausted";
   } else if (typeof request.todo_id === "string" && !!request.todo_id) {
-    qualified = result.agent_selection == null && quotaWorkerRefusal(actor, request.todo_id, result, basis)
-      && (effects.state_written === false || (effects.host_invoked === true && result.replayed === false))
-      && (sameRequest || (effects.host_invoked === true && result.replayed === false
-        && boundQuotaHandoff(session, request, prior, nowMs)));
+    // A local hook can record an observation on any attempt. Only the worker
+    // trace can contradict an otherwise repeatable refusal after tool use.
+    qualified = basis.worker_trace_clear === true && prior.delta_count === 0
+      && effects.host_invoked === true && result.replayed === false && result.agent_selection == null
+      && (sameRequest || boundQuotaHandoff(session, request, prior, nowMs))
+      && quotaWorkerRefusal(actor, request.todo_id, result, basis);
   }
   if (!qualified) return {retry_allowed: false};
   return afterDelay("quota_exhausted", quotaCooldownSeconds(result, quotaAttempt));
@@ -1062,10 +1072,12 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     }
   }
   const creation = jsonObject(request.creation_request);
-  const queuedCreation = turn !== null && creation !== null && turn.status === "queued"
+  const queued = turn !== null && turn.status === "queued"
     && turn.started_at === null && turn.upstream_turn_id === null && turn.delta_count === 0
     && !Object.hasOwn(turn, "_acceptance")
-    && turn.client_turn_id === `managed.${creation.operation_id}`;
+    && (creation !== null ? turn.client_turn_id === `managed.${creation.operation_id}`
+      : typeof params.resume_queued_turn_id === "string" && params.resume_queued_turn_id === turn.turn_id
+        && queuedAutomaticBinding(session, turn, request));
   const activeInboxMention = turn !== null
     && session.continue_goal === true
     && !restoring
@@ -1086,7 +1098,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     && turn.client_turn_id.startsWith("inbox.")
     && BARE_SHA256_PATTERN.test(turn.client_turn_id.slice("inbox.".length));
   if (turn ? (!activeInboxMention && (turn.session_id !== session.session_id || turn.turn_id !== session.active_turn_id
-      || !(["starting", "running"].includes(String(turn.status)) || queuedCreation) || turn.origin !== "native_loopx"
+      || !(["starting", "running"].includes(String(turn.status)) || queued) || turn.origin !== "native_loopx"
       || turn.loopx_execution !== true || JSON.stringify(turn.loopx_request) !== JSON.stringify(request)))
     : session.active_turn_id || params.queued_turn_count !== 0) {
     throw new EffectRuntimeRequestError("the original conversation is busy or no longer owns this Turn; retain its current work");
@@ -1108,6 +1120,9 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     const resolution = !turn && params.workspace_repair === undefined && params.continuation_retry === undefined
       ? recoverableProgress(session, request, actor, requireJsonObject(params.progress_settlement, "managed progress"))
       : null;
+    if (resolution?.validate_progress && requireManagedPermission(session, expectedHost) === "read_only") {
+      return {resume_progress: false};
+    }
     return {resume_progress: resolution !== null, ...resolution};
   }
   if (params.continuation_retry !== undefined) {

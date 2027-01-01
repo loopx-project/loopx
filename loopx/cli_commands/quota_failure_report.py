@@ -37,6 +37,7 @@ from ..control_plane.quota.effective_action import EffectiveAction
 from ..control_plane.quota.error_codes import (
     CloseoutQueryUnavailableError,
     HeartbeatReceiptIdentityConflictError,
+    MalformedSettlementStateError,
     QuotaActionSelectionConflictError,
     QuotaCommandValidationError,
     QuotaDecisionTransportError,
@@ -173,6 +174,9 @@ def quota_failure_payload(
         **lock_timeout_fields,
         **node_diagnostic,
     }
+    if command == "spend-slot" and isinstance(error, MalformedSettlementStateError):
+        payload.update(error_code=error.diagnostic_code, reason=str(error),
+                       recommended_action="Verify the original Turn receipts before retrying the same identity.")
     if payload["error_code"] == "quota_unexpected_collection_error":
         payload["error_class"] = type(error).__name__
         diagnostic_code = getattr(error, "diagnostic_code", None)

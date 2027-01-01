@@ -2361,6 +2361,34 @@ def test_pinned_value_pages_replay_the_resolved_paths(tmp_path, monkeypatch):
     ]
 
 
+def test_initial_selection_that_fits_raw_still_needs_room_for_the_reader_page(tmp_path):
+    from loopx.control_plane.turn_driver.decision_capture import (
+        write_decision_capture, write_initial_context_read_reference,
+    )
+    from loopx.control_plane.turn_driver.native_selection_layout import native_opening_prefix_threshold
+
+    parent = "acceptance_checks_for_the_current_shift"
+    checks = {f"check-{i}": {"verdict": "passed"} for i in range(60)}
+    payload = {parent: checks}
+    capture = tmp_path / "decision.json"
+    digest = write_decision_capture(capture, payload)
+    rows = [{"pointer": f"/{parent}/{key}", "path": [parent, key]} for key in checks]
+    flat_ref, flat = write_initial_context_read_reference(capture, digest, payload, rows)
+    limit = len(flat) + 1
+    threshold = native_opening_prefix_threshold({"initial": True}, limit)
+    ref, raw = write_initial_context_read_reference(
+        capture, digest, payload, rows, prefix_layout_minimum_bytes=threshold)
+
+    def page(reference):
+        return read_context_capture(Namespace(reference_file=str(reference), format="json",
+            offset=0, page_bytes=limit, max_page_output_bytes=limit))
+
+    assert page(flat_ref)["eof"] is False
+    current = page(ref)
+    assert current["eof"] and current["content"].encode() == raw
+    assert selected_context_rows(raw) == json.loads(flat)["selections"]
+
+
 def test_native_packed_selection_keeps_exact_order_values_and_original_recovery(tmp_path):
     from loopx.control_plane.turn_driver.decision_capture import (
         read_context_read_reference, write_context_read_reference, write_decision_capture,

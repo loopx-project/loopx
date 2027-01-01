@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import lru_cache
 from pathlib import Path
 
@@ -850,37 +850,41 @@ def requalify_bound_heartbeat_receipt(
     goal_ref: Mapping[str, object] | None,
 ) -> tuple[dict[str, object], bool]:
     """Transport current guard facts; TS owns same-binding work qualification."""
+    from .accounting_admission import quota_accounting_admission
     from .settlement import read_heartbeat_settlement
 
+    operation = "requalify_heartbeat_work"
     log_path = rollout_event_log_path(runtime_root, goal_id)
+
+    @contextmanager
+    def admit() -> Iterator[Mapping[str, object] | None]:
+        admission = quota_accounting_admission(
+            runtime_root=runtime_root, registry_path=registry_path, goal_id=goal_id,
+            goal_ref=goal_ref, operation=operation, lock_legacy_index=False,
+        ) if goal_ref is not None else nullcontext()
+        with admission as source, exclusive_cross_runtime_file_lock(log_path, operation=operation):
+            yield source
+
     with ExitStack() as locks:
-        locks.enter_context(exclusive_cross_runtime_file_lock(log_path, operation="requalify_heartbeat_work"))
+        source = locks.enter_context(admit())
         events = _committed_agent_events(
             log_path, goal_id=goal_id, agent_id=agent_id, turn_instance_id=turn_instance_id, goal_ref=goal_ref,
         )
         original, observed_binding = _effective_heartbeat_receipt(_guard_events(events))
         original_details_value = original.get("details") if original else None
         original_details = original_details_value if isinstance(original_details_value, Mapping) else {}
-        # Snapshot only the changed-generation path. The TS receipt owner alone
-        # decides eligibility. A nonblocking maintenance fence avoids reversing
-        # the ordinary maintenance -> receipt lock order while keeping the source
-        # unchanged through the append below.
+        # Pin the original event across any wait. TS rechecks current settlement
+        # and lease facts below before we accept its qualification for that event.
         guard_details = dict(details)
         guard_details.pop("lease_takeover_source", None)
-        changed_open_generation = bool(
-            todo_id and original_details.get("prepared_lease_key_sha256")
-            and details.get("prepared_lease_key_sha256")
-            and (original_details.get("prepared_lease_key_sha256") != details.get("prepared_lease_key_sha256")
-                 or original_details.get("prepared_lease_epoch") != details.get("prepared_lease_epoch"))
-        )
-        completed_takeover_candidate = False
-        if (
-            not changed_open_generation
-            and todo_id
-            and observed_binding is not None
-            and original_details.get("prepared_lease_key_sha256")
-            and not details.get("prepared_lease_key_sha256")
-        ):
+        original_key = original_details.get("prepared_lease_key_sha256")
+        current_key = details.get("prepared_lease_key_sha256")
+        needs_source = bool(todo_id and original_key and (
+            details.get("claim_lease_epoch")
+            or (current_key and (current_key != original_key
+                                 or original_details.get("prepared_lease_epoch") != details.get("prepared_lease_epoch")))
+        ))
+        if not needs_source and todo_id and observed_binding is not None and original_key and not current_key:
             expected_effect_id = observed_binding[2]
             turn_kinds = {
                 event.get("event_kind")
@@ -891,21 +895,24 @@ def requalify_bound_heartbeat_receipt(
             if "todo_complete" in turn_kinds and not (turn_kinds & {"refresh_state", "quota_spend", "todo_supersede"}):
                 from ..coordination.local_authority import local_authority_is_promoted
 
-                completed_takeover_candidate = local_authority_is_promoted(
+                needs_source = local_authority_is_promoted(
                     runtime_root=runtime_root, goal_id=goal_id,
                 )
-        if changed_open_generation or completed_takeover_candidate:
+        if needs_source:
             assert todo_id is not None
             from ..coordination.shadow_management import (
                 require_shadow_primary_write_allowed, shadow_maintenance_lock_target,
             )
+            from time import monotonic
+            from ..effect_runtime import CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS
+            from ..goals.turn_publication import acquire_admitted_maintenance
             from ..runtime.time import now_local_iso
             from .execution_preparation import _read_execution_snapshot
 
-            locks.enter_context(exclusive_cross_runtime_file_lock(
-                shadow_maintenance_lock_target(runtime_root, goal_id), timeout_seconds=0,
-                operation="requalify_heartbeat_work",
-            ))
+            source = acquire_admitted_maintenance(
+                locks, shadow_maintenance_lock_target(runtime_root, goal_id), operation, source, admit,
+                deadline=monotonic() + CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
+            )
             require_shadow_primary_write_allowed(runtime_root, goal_id)
             snapshot = _read_execution_snapshot(runtime_root, goal_id, todo_id, include_takeover_basis=True)
             if snapshot is not None:
@@ -913,12 +920,13 @@ def requalify_bound_heartbeat_receipt(
         readback = read_heartbeat_settlement(
             runtime_root, goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
             turn_instance_id=turn_instance_id, replan_obligation_id=replan_obligation_id,
-            registry_path=registry_path, goal_ref=goal_ref, heartbeat_reentry_guard=guard_details,
+            registry_path=registry_path, goal_ref=goal_ref, source_admission=source,
+            borrow_source_admission=source is not None, heartbeat_reentry_guard=guard_details,
         )
         if original is None or readback is None or readback.identity.value is None:
             raise ValueError("work requalification requires the original admitted settlement identity")
         if readback.heartbeat_receipt is None or readback.heartbeat_receipt.get("event_id") != original.get("event_id"):
-            raise ValueError("work requalification receipt readback changed")
+            raise HeartbeatReceiptIdentityConflictError("work requalification receipt readback changed")
         qualification = readback.heartbeat_reentry_qualification
         if not isinstance(qualification, Mapping) or not isinstance(qualification.get("append"), bool):
             raise RuntimeError("TypeScript heartbeat work qualification shape mismatch")

@@ -544,6 +544,21 @@ export function buildSettlementFoldEvalRequest(rawInput: JsonObject): JsonObject
   const recordedBaseline = rawInput.recorded_baseline ?? null;
   const sourceNumbers = resolveSourceNumbers(rawInput);
 
+  // Carry only the receipt actually projected for this turn. The latest
+  // store entry may already belong to a concurrent turn.
+  const delivered = asJsonRecord(journal.semantic_unit_fold);
+  const sanitizedFoldCfg: JsonObject = {...foldCfg};
+  if (delivered.operator === "FoldToReceipt" && delivered.status === "committed" &&
+      delivered.replayed === true && delivered.context_epoch === contextEpoch) {
+    for (const key of ["open_obligations", "failure_facts"]) {
+      const prior = delivered[`preserved_${key}`];
+      const current = foldCfg[key];
+      if (Array.isArray(prior) && prior.length > 0 && (current == null || Array.isArray(current))) {
+        sanitizedFoldCfg[key] = [...prior, ...(current ?? [])];
+      }
+    }
+  }
+
   let completionReceipt: JsonObject | null;
   if (foldCfg.completion_receipt === false) {
     completionReceipt = null;
@@ -555,8 +570,8 @@ export function buildSettlementFoldEvalRequest(rawInput: JsonObject): JsonObject
       completion_receipt_id: receiptId,
       exit_code: 0,
       sha256: sha256Hex(stableJsonStringify(completionRecord, sourceNumbers)),
-      failure_facts: foldCfg.failure_facts ?? [],
-      open_obligations: foldCfg.open_obligations ?? [],
+      failure_facts: sanitizedFoldCfg.failure_facts ?? [],
+      open_obligations: sanitizedFoldCfg.open_obligations ?? [],
       source_ref: sourceRef,
     };
   }
@@ -620,7 +635,6 @@ export function buildSettlementFoldEvalRequest(rawInput: JsonObject): JsonObject
   const forcedSessionMode = optionalForcedSessionMode(foldCfg.forced_session_mode);
   const surfaceOp = optionalSurfaceOp(foldCfg.surface_op);
 
-  const sanitizedFoldCfg: JsonObject = {...foldCfg};
   delete sanitizedFoldCfg.host_id;
   delete sanitizedFoldCfg.supported_capabilities;
   delete sanitizedFoldCfg.iteration_context;

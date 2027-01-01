@@ -367,7 +367,6 @@ def test_turn_validated_completion_blocked_without_canonical_override(
         todo_id=ADVANCE_ID,
         completion_turn_key="turn_splitroot_0001",
         evidence="LoopX Turn validated completion: slice merged",
-        note="advance to the next bounded slice",
         agent_id=AGENT_ID,
     )
 

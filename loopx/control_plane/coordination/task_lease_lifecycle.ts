@@ -20,10 +20,13 @@ import {leaseEpoch, leaseIsActive, leaseVersion, normalizeGoalId,
 import {taskLeaseOperationIdentity, taskLeaseOperationRequestDigest} from "../work_items/task_lease_operation_identity.ts";
 import {todoExecutionDependencyRejection} from "./todo_execution_dependency.ts";
 
+export const CANONICAL_TASK_LEASE_TRANSFER_RECEIPT_SCHEMA =
+  "loopx_canonical_task_lease_transfer_receipt_v0";
+
 // The shipped renewal receipt namespace and request digest stay unchanged.
 const CONTRACTS = {
   renew: {result: "loopx_canonical_task_lease_renew_result_v0", receipt: "loopx_canonical_task_lease_renew_receipt_v0", field: "renewed"},
-  transfer: {result: "loopx_canonical_task_lease_transfer_result_v0", receipt: "loopx_canonical_task_lease_transfer_receipt_v0", field: "transferred"},
+  transfer: {result: "loopx_canonical_task_lease_transfer_result_v0", receipt: CANONICAL_TASK_LEASE_TRANSFER_RECEIPT_SCHEMA, field: "transferred"},
   release: {result: "loopx_canonical_task_lease_release_result_v0", receipt: "loopx_canonical_task_lease_release_receipt_v0", field: "released"},
 } as const;
 

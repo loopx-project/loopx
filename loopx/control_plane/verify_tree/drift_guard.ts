@@ -19,6 +19,7 @@ import type {
   ExternalPackBindingResult,
   ExternalPullRequestSummary,
   JourneyNode,
+  KernelCheck,
   LeafBindingLifecycle,
   LedgerCheckpointBinding,
   OpenPrRadarEntry,
@@ -46,6 +47,12 @@ const VERIFY_TREE_SENSITIVE_PR_PREFIXES = [
 function normalizeRelPath(relPath: string): string {
   const normalized = relPath.split(path.sep).join("/");
   return normalized.startsWith("./") ? normalized.slice(2) : normalized;
+}
+
+// Local evidence keys must agree with path.join during disk checks, even
+// when validating a declaration without a checkout. Keep mount validation separate.
+function evidencePath(relPath: string): string {
+  return path.posix.normalize(relPath.split(path.sep).join("/"));
 }
 
 function isTokenBoundaryChar(ch: string | undefined): boolean {
@@ -883,6 +890,69 @@ export function observeExternalVerifyTreeBinding(
   return { result, findings };
 }
 
+// Only active SYS bindings authorize regression execution. Pending reservations
+// and journey references are useful for planning but cannot cover a new file.
+function kernelLeaves(pack: DomainVerifyTreePack): VerifierLeafBinding[] {
+  return pack.systemInvariants.flatMap(node =>
+    node.leafBindings.filter(leaf => leaf.lifecycle === "active" && leaf.kernel),
+  );
+}
+
+function checkKernelBindings(pack: DomainVerifyTreePack, root: string, findings: DriftFinding[]): void {
+  const active = new Map<string, VerifierLeafBinding>();
+  const reject = (subject: string, message: string) =>
+    findings.push({ code: "ORPHAN_VERIFY_TREE_TEST", severity: "error", subject, message });
+  const isKernelFile = (name: string) =>
+    name.endsWith(".lean") || name.endsWith("Parity.mjs") || name.endsWith("Parity.py");
+  const dir = path.join(root, "regression");
+  for (const leaf of kernelLeaves(pack)) {
+    const file = path.posix.basename(leaf.path);
+    if (leaf.path !== `regression/${file}` || !isKernelFile(file) || active.has(leaf.path)) {
+      reject(leaf.path, "Expected a unique top-level kernel binding.");
+    }
+    active.set(leaf.path, leaf);
+  }
+  for (const [rel, leaf] of active) {
+    const { bindingClass, models } = leaf.kernel!;
+    if (rel.endsWith(".lean")) {
+      if (bindingClass !== "spec_prototype" || models !== undefined) {
+        reject(rel, "A standalone specification cannot qualify production parity.");
+      }
+    } else if (!models?.length || models.some(m => !m.endsWith(".lean") || !active.has(m)) ||
+        (bindingClass !== "production_parity" && bindingClass !== "spec_prototype")) {
+      reject(rel, "A parity adapter requires an evidence class and active Lean models.");
+    }
+  }
+  if (!existsSync(dir)) return; // Active file checks already diagnose missing files.
+  for (const file of readdirSync(dir, { withFileTypes: true })) {
+    if (!isKernelFile(file.name)) continue;
+    const rel = `regression/${file.name}`;
+    if (!file.isFile() || !active.has(rel)) {
+      reject(rel, "Register this regular file as an active SYS kernel leaf in pack_loopx.ts.");
+    }
+  }
+}
+
+function kernelPlan(root: string): KernelCheck[] {
+  const plan: KernelCheck[] = [];
+  for (const leaf of kernelLeaves(LOOPX_VERIFY_TREE_PACK)) {
+    const { bindingClass, checks } = leaf.kernel!;
+    const file = leaf.path;
+    const argv: KernelCheck["argv"] = file.endsWith(".lean")
+      ? ["lean", "-DwarningAsError=true", file]
+      : file.endsWith(".py")
+        ? ["python", "-m", "regression." + path.basename(file, ".py")]
+        : ["node", file];
+    plan.push({ argv, bindingClass });
+    for (const check of checks ?? []) {
+      if (!check.whenPresent || existsSync(path.join(root, check.whenPresent))) {
+        plan.push(check);
+      }
+    }
+  }
+  return plan;
+}
+
 /**
  * Validates any `DomainVerifyTreePack` (Pack 0 self-hosting or customer BYOC RSI pack)
  * and, when `checkRepoFilesystem` is enabled, enforces zero-orphan test/ledger/RFC parity
@@ -1020,8 +1090,7 @@ export function evaluateVerifyTreeDrift(
   }>();
   const reservedPathsToTargets = new Map<string, Set<string>>();
 
-  const recordReservation = (relPath: string, nodeId: string): void => {
-    const norm = normalizeRelPath(relPath);
+  const recordReservation = (norm: string, nodeId: string): void => {
     let set = reservedPathsToTargets.get(norm);
     if (!set) {
       set = new Set<string>();
@@ -1052,8 +1121,9 @@ export function evaluateVerifyTreeDrift(
         message: `Node '${nodeId}' must bind at least one VerifierLeafBinding (active or pending_pr_reservation).`,
       });
     }
-    for (const leaf of leaves) {
-      const normPath = normalizeRelPath(leaf.path);
+    for (const binding of leaves) {
+      const normPath = evidencePath(binding.path);
+      const leaf = normPath === binding.path ? binding : { ...binding, path: normPath };
       const leafKey = `${leaf.id}:${normPath}`;
       const existing = allLeafBindings.get(leafKey);
       if (existing) {
@@ -1104,8 +1174,8 @@ export function evaluateVerifyTreeDrift(
     }
     if (ledgers) {
       for (const ledger of ledgers) {
-        const en = normalizeRelPath(ledger.englishPath);
-        const zh = normalizeRelPath(ledger.chinesePath);
+        const en = evidencePath(ledger.englishPath);
+        const zh = evidencePath(ledger.chinesePath);
         // Check every distinct mirror pair, even when several share the English path.
         const key = JSON.stringify([en, zh]);
         let pair = allLedgerBindings.get(key);
@@ -1307,7 +1377,7 @@ export function evaluateVerifyTreeDrift(
   };
 
   for (const leaf of allLeafBindings.values()) {
-    const norm = normalizeRelPath(leaf.path);
+    const norm = leaf.path;
     boundLeafPaths.add(norm);
     if (leaf.lifecycle === "active") {
       activeLeafCount += 1;
@@ -1321,7 +1391,7 @@ export function evaluateVerifyTreeDrift(
       }
     } else {
       pendingReservationCount += 1;
-      if (checkRepoFilesystem && hasEvidenceFile(norm)) {
+      if (checkRepoFilesystem && !pathLifecycles.get(norm)?.has("active") && hasEvidenceFile(norm)) {
         autoPromotedSet.add(norm);
       }
     }
@@ -1379,6 +1449,7 @@ export function evaluateVerifyTreeDrift(
   }
 
   if (checkRepoFilesystem) {
+    if (pack.packId === LOOPX_VERIFY_TREE_PACK.packId) checkKernelBindings(pack, repoRoot, findings);
     const pyVerifyDir = path.join(repoRoot, "tests/verify_tree");
     if (existsSync(pyVerifyDir)) {
       for (const entry of readdirSync(pyVerifyDir).sort()) {
@@ -1488,7 +1559,7 @@ export function evaluateVerifyTreeDrift(
 
   for (const pr of options.openPullRequests ?? []) {
     const rawPaths = pr.files.map((item) =>
-      normalizeRelPath(typeof item === "string" ? item : item.path),
+      evidencePath(typeof item === "string" ? item : item.path),
     );
     const sensitivePaths = rawPaths.filter((p) =>
       VERIFY_TREE_SENSITIVE_PR_PREFIXES.some((prefix) => p.startsWith(prefix)),
@@ -1599,6 +1670,10 @@ function runCli(argv: readonly string[]): number {
     failOnUnmappedOpenPrs,
   });
 
+  if (report.ok && argv.includes("--kernel-plan")) {
+    process.stdout.write(JSON.stringify(kernelPlan(repoRoot ?? path.resolve(import.meta.dirname, "../../.."))) + "\n");
+    return 0;
+  }
   if (formatJson) {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   } else if (report.ok) {

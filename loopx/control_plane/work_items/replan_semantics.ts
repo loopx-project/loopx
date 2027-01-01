@@ -72,7 +72,15 @@ function projectExecutorHandoff(request: JsonObject): JsonObject {
   const acknowledged = Array.isArray(ledger.acknowledged_revisions) ? ledger.acknowledged_revisions : [];
   const revision = readHandoffReviewFrontierRevision(EXECUTOR_HANDOFF_REPLAN_KIND, pending.frontier_revision);
   const reviewDue = pending.replan_required === true && revision && !acknowledged.includes(revision);
+  // Check the same source before opening a replacement and again on the publication snapshot.
+  const sourceThread = request.rotation_source;
+  const bound = current?.native_session_id;
+  const ownsSource = !bound || sourceThread === bound;
+  const keepReview = Boolean(reviewDue && pending.to_executor === current?.executor_id);
+  const canRotate = ledger.pending_cutover === null || keepReview;
   if (request.event === "pending") {
+    if (sourceThread) return {allowed: request.require_settled === true
+      ? sourceThread === bound && ledger.pending_cutover === null : ownsSource && canRotate};
     return {review: reviewDue
       ? {agent_id: ledger.agent_id, frontier_revision: revision} : null};
   }
@@ -91,7 +99,8 @@ function projectExecutorHandoff(request: JsonObject): JsonObject {
     if ((request.work_attempted === true || committed) && ledger.has_prior_work !== true) {
       changes.has_prior_work = true;
     }
-    if (!committed || pending.to_executor !== target || !revision) return {changes};
+    if (!committed || pending.to_executor !== target || !revision ||
+        (pending.native_session_id && pending.native_session_id !== session)) return {changes};
     if (pending.replan_required === true && !(Array.isArray(request.triggers) && request.triggers.some(item => {
       const trigger = object(item);
       return readHandoffReviewFrontierRevision(trigger.kind, trigger.frontier_revision) === revision;
@@ -106,8 +115,14 @@ function projectExecutorHandoff(request: JsonObject): JsonObject {
   const priorWork = ledger.has_prior_work === true || request.prior_work === true;
   const rotation = request.event === "cutover" && request.auto_rotation === true &&
     request.source_executor === target && (!current || current.executor_id === target) && request.explicit_replan !== true;
+  const reconnect = request.recover_empty === true;
+  // Direct ledger recording has no provider launch. Managed publication supplies the original thread.
+  if ((request.event === "cutover" && sourceThread && (!rotation || !ownsSource || !session || session === sourceThread)) ||
+      (rotation && !canRotate && !(reconnect && sourceThread))) {
+    throw new EffectRuntimeRequestError("executor rotation no longer owns the source thread");
+  }
   // Reopening a thread during a handoff must preserve the trigger already admitted for this Turn.
-  if (request.event === "ensure" || (rotation && reviewDue && pending.to_executor === target)) {
+  if (request.event === "ensure" || (rotation && (reconnect || keepReview))) {
     if (!current?.executor_id) return {changes: {active_executor: receiver, has_prior_work: priorWork}};
     if (current.executor_id === target) {
       if (session && session !== current.native_session_id) {

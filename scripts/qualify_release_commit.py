@@ -35,6 +35,7 @@ from loopx.control_plane.testing.release_commit_qualification import (  # noqa: 
     EXACT_RELEASE_CHECK_RECEIPT_SCHEMA_VERSION,
     EXPECTED_RESULT_SCHEMA_BY_QUALIFICATION,
     collect_release_source_identity,
+    release_input_delta,
     validate_release_verify_tree,
 )
 from loopx.control_plane.testing.release_metadata import (  # noqa: E402
@@ -514,28 +515,32 @@ def _junit_report(
     try:
         raw = path.read_bytes()
         root = ET.fromstring(raw)
-        suites = [root] if root.tag == "testsuite" else root.findall(".//testsuite")
         cases: list[tuple[str, str, bool]] = []
         passed = failed = skipped = 0
-        for suite in suites:
+        # Include the root and its descendants regardless of the optional wrapper.
+        for suite in root.iter("testsuite"):
             tests, failures, errors, skips = (
                 int(suite.attrib[key]) for key in ("tests", "failures", "errors", "skipped")
             )
             records = suite.findall("testcase")
-            # Check pytest's totals against the same case records on fresh runs and resume.
-            if (
-                tests < failures + errors + skips
-                or tests != len(records)
-                or failures != len(suite.findall("testcase/failure"))
-                or errors != len(suite.findall("testcase/error"))
-                or skips != len(suite.findall("testcase/skipped"))
-            ):
+            if tests < failures + errors + skips or tests != len(records):
                 return None
-            # Keep duplicates and skip outcomes, ignoring report order and timings.
-            cases.extend(
-                (case.get("classname", ""), case.get("name", ""), case.find("skipped") is not None)
-                for case in records
-            )
+            # Count direct outcome elements while collecting case identities.
+            # Keep duplicate names and skip outcomes, ignoring order and timings.
+            seen_failures = seen_errors = seen_skips = 0
+            for case in records:
+                is_skipped = False
+                for child in case:
+                    if child.tag == "failure":
+                        seen_failures += 1
+                    elif child.tag == "error":
+                        seen_errors += 1
+                    elif child.tag == "skipped":
+                        seen_skips += 1
+                        is_skipped = True
+                cases.append((case.get("classname", ""), case.get("name", ""), is_skipped))
+            if (seen_failures, seen_errors, seen_skips) != (failures, errors, skips):
+                return None
             passed += tests - failures - errors - skips
             failed += failures + errors
             skipped += skips
@@ -824,6 +829,94 @@ def run_preflight(
     return receipt
 
 
+def _affected_test_modules(
+    repo_root: Path, commit: str, changed: frozenset[str], collected: set[str],
+) -> frozenset[str] | None:
+    """Expand a test-only delta through possible Python consumers in the frozen tree."""
+    affected = pending = changed
+    while pending:
+        # Test modules export helpers, including via local imports and re-exports.
+        # Literal references can only exclude reuse. A consumer without a known
+        # test ordinal (e.g. conftest.py) invalidates the whole prior partition.
+        if not pending <= collected:
+            return None
+        names = {Path(path).stem for path in pending}
+        try:
+            result = subprocess.run(
+                ["git", "grep", "-a", "-l", "-z", "-w", "-F", "-f", "-", commit, "--", "*.py"],
+                cwd=repo_root, input="\n".join(sorted(names)).encode(), capture_output=True,
+            )
+        except OSError:
+            return None
+        if result.stderr or result.returncode not in (0, 1):
+            return None
+        pending = frozenset(
+            os.fsdecode(path).removeprefix(commit + ":")
+            for path in result.stdout.split(b"\0") if path
+        ) - affected
+        affected |= pending
+    return affected
+
+
+def _ancestor_shards(
+    *, output_dir: Path, repo_root: Path, source: Mapping[str, Any], shards: int,
+    selection_fingerprint: str, python_bin: Path, tool_path: str, runtime_stopper: Any,
+) -> dict[int, tuple[dict[str, Any], str]]:
+    """Keep original provenance. Recollect once to locate affected test ordinals."""
+    reusable: dict[int, tuple[dict[str, Any], str]] = {}
+    changes: dict[str, frozenset[str] | None] = {}
+    impacts: dict[frozenset[str], frozenset[str] | None] = {}
+    collection = None
+    for group in range(1, shards + 1):
+        try:
+            row = read_release_json(output_dir / f"pytest-shard-{group}-process-summary.json")
+        except (OSError, ValueError):
+            continue
+        if (not isinstance(row, dict) or row.get("selection_fingerprint") != selection_fingerprint
+                or row.get("exit_code") != 0 or row.get("groups") != shards):
+            continue
+        prior = row.get("source")
+        if not isinstance(prior, dict) or prior == source:
+            continue
+        key = _canonical_sha256(prior)
+        if key not in changes:
+            changes[key] = release_input_delta(repo_root, source, prior)
+        delta = changes[key]
+        part = row.get("partition")
+        digest = row.get("partition_digest")
+        if delta is None or not isinstance(part, dict) or not isinstance(digest, str):
+            continue
+        if delta:
+            if collection is None:
+                with _PytestNamespace("lxq-collect-", keep_failed=False) as attempt:
+                    try:
+                        result = subprocess.run(
+                            [*attempt.command(python_bin), "--collect-only"], cwd=repo_root,
+                            env=_isolated_env(attempt.root, repo_root=repo_root, tool_path=tool_path),
+                            stdout=subprocess.DEVNULL, check=False,
+                        )
+                        if result.returncode:
+                            raise RuntimeError("cannot verify the release test collection")
+                        nodes = json.loads((attempt.root / "partition.json").read_bytes())
+                    finally:
+                        attempt.shutdown(runtime_stopper)
+                collection = hashlib.sha256(json.dumps(nodes).encode()).hexdigest()
+                modules = [node.partition("::")[0] for node in nodes]
+                present = set(modules)
+            if part.get("collection_sha256") != collection:
+                continue
+            if delta not in impacts:
+                impacts[delta] = _affected_test_modules(repo_root, source["git_commit"], delta, present)
+            affected = impacts[delta]
+            if (affected is None
+                    or part.get("size") != len(modules) or not isinstance(part.get("completed"), list)
+                    or any(type(n) is not int or not 0 <= n < len(modules) or modules[n] in affected
+                           for n in part["completed"])):
+                continue
+        reusable[group] = prior, digest
+    return reusable
+
+
 def _run_shard(
     *,
     group: int,
@@ -841,6 +934,7 @@ def _run_shard(
     keep_failed_namespaces: bool,
     runtime_stopper: Any,
     resume: bool,
+    ancestor: tuple[dict[str, Any], str] | None = None,
 ) -> tuple[dict[str, Any], bytes | None]:
     name = f"pytest-shard-{group}"
     summary_path = output_dir / f"{name}-process-summary.json"
@@ -848,10 +942,10 @@ def _run_shard(
     timing_cache = output_dir / f"{name}-durations.json"
     if resume:
         cached = _reusable_shard(
-            summary_path, xml_path, expected_source=source, group=group, groups=shards,
+            summary_path, xml_path, expected_source=ancestor[0] if ancestor else source, group=group, groups=shards,
             selection_fingerprint=selection_fingerprint,
         )
-        if cached is not None:
+        if cached is not None and (ancestor is None or cached["partition_digest"] == ancestor[1]):
             if not store_durations:
                 return cached, None
             # Only reuse measurements from this exact successful attempt.
@@ -1054,9 +1148,15 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
     if not args.only_verify_tree and not args.only_preflight:
         pytest_receipt.unlink(missing_ok=True)
     receipt_path = output_dir / "receipt-verify-tree.json"
+    previous = None
     reviewed_revision = args.verify_tree_revision or ""
     if (args.only_verify_tree or args.verify_tree_repo or args.verify_tree_revision is not None
             or args.verify_tree_diagnostics_dir):
+        if args.resume and not receipt_path.is_symlink() and receipt_path.is_file():
+            try:
+                previous = read_release_json(receipt_path)
+            except (OSError, ValueError, RecursionError):
+                pass
         # Even an omitted release pin must invalidate an older success.
         receipt_path.unlink(missing_ok=True)
         if not args.verify_tree_repo or not reviewed_revision:
@@ -1103,6 +1203,14 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
         if checked["candidate"] != source["git_commit"]:
             parser.error("release checkout changed during qualification")
 
+    if full_run and (repo_root / "loopx/control_plane/oar/session_host_server.ts").is_file():
+        # The tool and the product may be separate checkouts. Chat installs
+        # dashboard dependencies only, while Turn tests use the root adapter.
+        from loopx.hosts.oar_client import oar_dependency
+
+        _, error = oar_dependency(checkout=repo_root)
+        if error:
+            raise RuntimeError(error)
     check_branch()
     if args.ensure_chat_bundle or (full_run and _packages_chat_bundle(repo_root)):
         _ensure_chat_bundle(
@@ -1155,20 +1263,21 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
                         raise ValueError("Keep VerifyTree diagnostics outside both checkouts and release receipts")
                 except (OSError, RuntimeError):
                     raise ValueError("Cannot verify private VerifyTree diagnostics directory") from None
-            summary = run_release_verify_tree(
+            summary, retained = run_release_verify_tree(
                 core=repo_root, source=source, pack_repo=args.verify_tree_repo,
                 expected_revision=reviewed_revision, diagnostics=diagnostics,
-                output_dir=output_dir, resume=args.resume,
+                output_dir=output_dir, resume=args.resume, previous=previous,
             )
             digest = _canonical_sha256(summary)
-            issues = validate_release_verify_tree(summary, commit=source["git_commit"], digest=digest)
+            origin = retained["source"] if retained else source
+            issues = validate_release_verify_tree(summary, commit=origin["git_commit"], digest=digest)
             if issues:
                 raise ValueError("incomplete VerifyTree release evidence")
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
             return 1
         check_branch()
-        evidence = {
+        evidence = retained or {
             "schema_version": EXACT_RELEASE_CHECK_RECEIPT_SCHEMA_VERSION,
             "source": source, "status": "passed",
             "result_schema_version": EXPECTED_RESULT_SCHEMA_BY_QUALIFICATION["verify_tree"],
@@ -1204,6 +1313,9 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
 
     # A different venv can symlink this executable and load different packages.
     resume_shards = args.resume and python_bin == Path(sys.executable)
+    # Share toolchain scans for equal layouts only during selection. After
+    # the wave, fingerprint the chosen layout again to detect tool changes.
+    layouts: dict[int, str] = {}
     if resume_shards and args.shards is None:
         # A previous wave may have stopped before publishing its aggregate.
         # Use a matching worker only to size the grid. _run_shard still checks
@@ -1213,14 +1325,26 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
                 row = read_release_json(output_dir / f"pytest-shard-{group}-process-summary.json")
             except (OSError, ValueError):
                 continue
-            if not isinstance(row, dict) or row.get("source") != source or row.get("exit_code") != 0:
+            if not isinstance(row, dict) or row.get("source") != source:
                 continue
             previous = row.get("groups")
-            if type(previous) is int and group <= previous <= _MAX_DEFAULT_SHARDS:
-                if previous != shards and row.get("selection_fingerprint") == fingerprint(previous):
-                    shards, workers = previous, min(previous, workers)
+            if (
+                type(previous) is not int or not group <= previous <= _MAX_DEFAULT_SHARDS
+                or type(row.get("group")) is not int or row["group"] != group
+                or type(row.get("exit_code")) is not int or row["exit_code"] != 0
+            ):
+                continue
+            if previous not in layouts:
+                layouts[previous] = fingerprint(previous)
+            if row.get("selection_fingerprint") == layouts[previous]:
+                shards, workers = previous, min(previous, workers)
                 break
-    selection_fp = fingerprint(shards)
+    selection_fp = layouts.get(shards) or fingerprint(shards)
+    ancestors = _ancestor_shards(
+        output_dir=output_dir, repo_root=repo_root, source=source, shards=shards,
+        selection_fingerprint=selection_fp, python_bin=python_bin, tool_path=tool_path,
+        runtime_stopper=stopper,
+    ) if resume_shards else {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {
             pool.submit(
@@ -1239,7 +1363,7 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
                 extra_pytest_args=args.pytest_arg,
                 keep_failed_namespaces=not args.no_keep_failed_namespaces,
                 runtime_stopper=stopper,
-                resume=resume_shards,
+                resume=resume_shards, ancestor=ancestors.get(group),
             ): group
             for group in range(1, shards + 1)
         }

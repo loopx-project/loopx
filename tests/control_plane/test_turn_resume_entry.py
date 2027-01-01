@@ -57,14 +57,43 @@ def _invoke(argv):
     return result.returncode, json.loads(result.stdout)
 
 
+def _check_fresh_timing(stderr):
+    if not stderr:
+        return
+    summary, *details = stderr.splitlines()
+    match = re.fullmatch(
+        r"Slow LoopX Turn start_ms=(\d+) elapsed_ms=(\d+) capped=(True|False) "
+        r"stage_wall_ms_cpu_ms_calls_exchange_ms=(\[.*\])", summary,
+    )
+    assert match and int(match[2]) >= 5000, stderr
+    rows = json.loads(match[4])
+    assert rows and all(
+        isinstance(row, list) and len(row) == 5 and isinstance(row[0], str)
+        and all(type(n) is int and n >= 0 for n in row[1:]) for row in rows
+    )
+    if details:
+        detail, = details
+        costs = re.fullmatch(
+            rf"LoopX Turn detail start_ms={match[1]} elapsed_ms={match[2]} omitted_calls=\d+ "
+            r"events=\{\} row_operation_calls_wall_us_exchange_us_peak_us_snapshot_requests=(\[.*\])",
+            detail,
+        )
+        assert costs and isinstance(json.loads(costs[1]), list), stderr
+
+
 def _committed_turn(root, provider):
     project, runtime, registry = _write_live_fixture(root, provider=provider)
     host, validator = _completion_host_and_validation_scripts()
     host = host.replace("request = json.load(sys.stdin)",
         'request = json.load(sys.stdin)\npathlib.Path("host-calls").open("a").write("host\\n")')
     argv = _turn_run_once_completion_argv(project, runtime, registry, host, validator)
-    code, completed = _invoke(argv)
-    assert code == 0 and completed["status"] == "committed", completed
+    result = subprocess.run(
+        [sys.executable, "-m", "loopx.entrypoint", *argv],
+        cwd=REPO, text=True, capture_output=True, timeout=60,
+    )
+    _check_fresh_timing(result.stderr)
+    completed = json.loads(result.stdout)
+    assert result.returncode == 0 and completed["status"] == "committed", completed
     return argv, project, runtime, registry, completed["resume_turn_key"]
 
 

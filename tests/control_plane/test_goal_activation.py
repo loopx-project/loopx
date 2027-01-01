@@ -962,6 +962,7 @@ def test_quota_change_holds_publication_until_compensation_finishes(connected_re
     from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
     from loopx.control_plane.goals.turn_publication import legacy_spend_guard, turn_publication_scope
     from loopx.control_plane.projects.registry_codec import project_registry_transaction
+    from loopx.file_lock import LockAcquireTimeoutError
 
     source, mirror = connected_registries
     admission = FirstPartyHostGoalAdmission.for_plan(
@@ -975,8 +976,9 @@ def test_quota_change_holds_publication_until_compensation_finishes(connected_re
             assert tx.commit(changed)
             with legacy_spend_guard("sibling") as other:
                 assert other is not None
-            with pytest.raises(ValueError, match="settlement is in flight"), legacy_spend_guard("goal-one"):
+            with pytest.raises(LockAcquireTimeoutError) as busy, legacy_spend_guard("goal-one"):
                 pytest.fail("debit observed a provisional quota")
+            assert busy.value.waited_for("quota_spend_commit")
             tx.restore()
             assert source.read_bytes() == before
         with legacy_spend_guard("goal-one") as guard:
@@ -1058,6 +1060,39 @@ def test_delete_stopped_goal_recovers_interrupted_registry_commit(
     assert registry_goals(load_registry(global_registry)) == []
     with pytest.raises(ValueError, match="goal id not found in registry"):
         _delete_fixture_goal(registry_path=retry_registry, goal_id="goal-one", execute=False)
+
+
+def test_deletion_recovery_requires_exact_agent_generations(
+    connected_registries: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source, mirror = connected_registries
+    for path in (source, mirror):
+        payload = json.loads(path.read_text())
+        payload["goals"][0]["coordination"] = {"registered_agents": ["alice"]}
+        payload["goal_agent_generations"] = {"goal-one": {"alice": 3}}
+        _write_json(path, payload)
+    preview = _interrupt_goal_deletion(
+        global_registry=mirror, monkeypatch=monkeypatch, interrupt_after_write=1,
+    )
+    committed = json.loads(source.read_text())
+    assert committed["goal_agent_generations"] == {"goal-one": {"alice": 4}}
+
+    def recover():
+        return delete_stopped_goal(
+            registry_path=mirror, goal_id="goal-one", execute=True,
+            expected_state_fingerprint=preview["observed_state_fingerprint"],
+            expected_source_basis=preview["source_basis"],
+        )
+
+    before = mirror.read_bytes()
+    _write_json(source, {**committed, "goal_agent_generations": {"goal-one": {"alice": 5}}})
+    with pytest.raises(ValueError, match="conflicts with current registry state"):
+        recover()
+    assert mirror.read_bytes() == before
+    _write_json(source, committed)
+    assert recover()["recovered"] is True
+    assert json.loads(source.read_text()) == committed
 
 
 def test_delete_stopped_goal_recovery_rejects_concurrent_registry_change(

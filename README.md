@@ -944,7 +944,9 @@ all welcome.
 - **Make your first contribution:** pick a public task from
   [Contributor Tasks](docs/development/contributor-tasks.md), or bring a
   self-contained fix. The [contribution guide](CONTRIBUTING.md) covers setup,
-  validation and the PR process; larger changes start with a discussion.
+  validation and the PR process. Discuss larger changes first.
+  [Choose a public regression check](docs/development/good-smokes.md)
+  that anyone can run without private VerifyTree packs.
 - [**LoopX-SessionBench**](https://github.com/loopx-project/LoopX-SessionBench) measures session retrieval across long tasks.
   [Contribute a synthetic history or challenge a case](https://github.com/loopx-project/LoopX-SessionBench/blob/main/CONTRIBUTING.md) with your agent. Keep real sessions local.
 - **Join the conversation:** [Discord](https://discord.gg/XmGgQyCFZd) ·

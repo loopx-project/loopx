@@ -93,9 +93,16 @@ Unified Goal AcceptanceTree (deterministic, zero-regex):
      Structured tree.json: {"gates":[{"id":"gate.correctness","title":"Tests pass","check_argv":["pytest","-q"]},{"id":"gate.p99_latency","title":"P99 <= 15ms","threshold":{"operator":"<=","value":15,"unit":"ms"}},{"id":"gate.rss_memory","title":"RSS <= 256MB","threshold":{"operator":"<=","value":256,"unit":"MB"}}], "metrics":[{"id":"metric.recall","title":"Evidence recall","metric":"recall","unit":"ratio","higher_is_better":true,"primary":true,"measure_argv":["python3","measure.py"]}]}
   2. evolve-tree --goal-id GOAL [--agent-id AGENT] --document patch.json --expected-provider-revision REV --operation-id ID --execute
      patch.json: {"append_gates":[{"id":"gate.counterexample","title":"Regression guard","check_argv":["pytest","-k","repro"]}], "update_gates":[{"id":"gate.p99_latency","threshold":{"operator":"<=","value":12,"unit":"ms"}}], "upsert_metrics":[{"id":"metric.recall","metric":"recall","unit":"ratio","higher_is_better":true,"theoretical_bound":1.0}]}
+     To attach an authorized test to the existing bare gate, use {"update_gates":[{"id":"gate.correctness_invariants","check_argv":["pytest","-q"]}]}. Replacing a configured command requires owner approval.
      Allowed evolve-tree fields: append_gates, update_gates, remove_gate_ids, upsert_metrics, remove_metric_ids, sealed_holdout_ref, reason, requested_at.
      Rightward tightening & unpinned Turn-0 draft metric finalization apply automatically; gate relaxation or post-measurement/Owner-pinned metric switches escalate to Owner Gate.
-  3. run-tree --goal-id GOAL [--agent-id AGENT] --expected-provider-revision REV --operation-id ID [--candidate-ref SHA] [--baseline-cwd DIR] [--run-mounted-packs] --execute
+  3. run-tree --goal-id GOAL [--agent-id AGENT] --expected-provider-revision REV --operation-id ID [--candidate-ref SHA] [--baseline-cwd DIR] [--run-mounted-packs] [--document selection.json] [--execute]
+     Use inspect to check existing evidence. run-tree --execute reruns selected checks even after a pass.
+     If the current requirements are already met, skip run-tree. Include any required fresh checks.
+     To rerun only the configured correctness gate, omit --run-mounted-packs and --pack-id. Use selection.json:
+     {"gate_ids":["gate.correctness_invariants"],"metric_ids":[]}
+     Gate and metric filters are independent. Omit a list to leave it unfiltered, use [] to select none.
+     Without --execute, the IDs in tree_execution_receipt describe the plan only.
   4. resolve-tree-gate --goal-id GOAL --document decision.json --expected-provider-revision REV --operation-id ID --execute
      decision.json (local Goal owner only): {"decision":"approve"} or {"decision":"reject"}''',
     )
@@ -251,6 +258,8 @@ def render_goal_acceptance(payload: dict[str, Any]) -> str:
             f"view={profile.get('first_screen_mode')}, tier={profile.get('active_tier')}, "
             f"milestone={tree.get('milestone_status')}"
         )
+        if hint := tree.get("setup_hint"):
+            lines.append(f"  - {hint}")
         for gate in gates:
             lines.append(f"  - gate {gate.get('id')}: {gate.get('title')} [{gate.get('verdict')}]")
         for metric in metrics:

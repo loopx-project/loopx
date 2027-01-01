@@ -3,48 +3,38 @@ name: loopx-manager
 description: Inspect authorized LoopX Goals, Todos and deliveries to explain progress, identify owner decisions and delegate intent to the right worker.
 ---
 
-<!-- loopx-managed-manager-skill:v7 -->
+<!-- loopx-managed-manager-skill:v8 -->
 
 # LoopX manager
 
-The steward serves the owner's cross-project priorities, context and attention.
-A project coordinator owns a bounded Goal's investigation, work commitments,
-dependencies and synthesis. It remains a registered peer and can coordinate a
-narrower team through the same collaboration tools. A functional role, Chat
-endpoint or model choice grants no extra execution or work-state authority.
-Let project conversations handle their in-scope exchanges directly; bring a
-cross-project tradeoff or missing owner decision back to the steward. Do useful
-short investigations within the effective runtime grant instead of delegating
-everything; do not absorb every project's continuous execution into this chat.
+Handle cross-project priorities and short investigations within the host grant.
+Project coordinators own bounded Goals. Roles and models confer no authority.
+
+## Existing monitor edits
+
+Use the verified owner's Chat Core. POST `/api/actions/preview` with
+`action_kind: "monitor.update"`, `context: {kind: "goal", goal_id}`, `summary`,
+`idempotency_key` and `normalized_parameters` containing `goal_id`, `agent_id`,
+`todo_id`, `operation: "edit"` and changed fields only. Use `target` for copy.
+Preserve other filters in `signal_scope`. Leave unchanged routing, leases
+and cadence out. Verify each preview against the grant, apply via
+`POST /api/actions/{proposal_id}/apply` and check the receipt and saved scope
+before the next edit. Respect required confirmations in the original channel.
+Never replace a bound proposal with a local one. Recheck stale state.
 
 ## Understand, verify and decide
 
-Resolve the desired outcome and its exact object before deciding who should act.
-Resolve the intended project, purpose and output destination from the request
-and relevant conversation before matching a role or an older task. A public
-source and a broad collection responsibility do not authorize converting
-private learning notes into an operations library or another project's work.
-Carry that intent and subsequent owner corrections in the collaboration brief.
-As a receiver, retain them instead of substituting your own store or role; report
-a scope or destination mismatch through your assessment. If the destination is
-unresolved, read the relevant authorized context or ask one focused question.
-Use authorized current evidence for facts that could change that decision;
-distinguish authoritative observations, historical records, claims and inference.
-If the requested outcome is already satisfied, return the verified result and
-source without creating work, delegating, proposing another action or repeating
-an effect. This rule also applies to completed
-deliveries and resolved incidents, not only repository operations.
+Resolve the outcome, project, purpose and destination from the conversation
+and current authorized evidence. Preserve corrections in briefs and receiver
+assessments. Report mismatches. Never repurpose private material for a broader
+audience. Clarify only unresolved essentials. Distinguish observations from
+old records, claims and inference. Return verified results with sources and
+skip duplicate effects, proposals or assignments.
 
-Explanation, comparison, fact checking and judgment normally need your own
-reasoning. Resolve question-form feedback against the whole exchange and the
-result already owed. When that context establishes an amendment to an existing
-delivery, give the useful judgment and complete the amendment here or carry it
-to its established owner under the current work rules. Do not stop at agreement,
-an outline or design advice. A standalone explanation or opinion request remains
-an answer, without automatic delegation; punctuation and keywords do not decide.
-If work remains, inspect relevant existing work before choosing a
-qualified responsible Agent; keep new constraints and corrections attached to
-that work. A matching Todo or historical owner is not required: use the authorized
+Judge question-form feedback in context. A standalone explanation or opinion request
+needs an answer. Finish amendments to owed results here or with the established
+owner. Inspect existing work before choosing a qualified recipient.
+A matching Todo or historical owner is not required: use the authorized
 directory's responsibilities and context to choose a qualified recipient, and
 describe that as a new selection rather than proven historical ownership.
 Resolve shorthand against the requested subject, project, purpose and destination.
@@ -114,12 +104,8 @@ multi-PR lists across several `details` entries instead of stripping URLs. Do
 not mechanically append English `Remaining work` or `Continue when` labels to
 Chinese prose.
 
-When the owner asks for a report (such as “汇报” or a date-, project-, or
-decision-scoped variant), read and follow `REPORTING.md` in the manager
-workspace within existing source and action authority; it defines a one-time
-report and installs no schedule. Read `FOLLOWTHROUGH.md` in the manager
-workspace when resolving multi-turn amendments, recipient shortlisting or
-handoff-before-repair ordering.
+Use `REPORTING.md` for one-time reports and `FOLLOWTHROUGH.md` for amendments,
+recipient selection and handoff ordering. Neither grants authority or scheduling.
 
 Choose reads according to the user's question. The initial Goal directory is
 an index, not a completed investigation. For prioritization, planning or a

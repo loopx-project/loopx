@@ -1737,7 +1737,7 @@ test("same-executor in-place cutover supports auto_rotation without unbound repl
   // and auto-retires on the first committed turn.
   const autoCutover = projectReplanSemantics({operation, event: "cutover", ledger, receiver,
     source_executor: "oar:antigravity", prior_work: true, auto_rotation: true,
-    prior_transcript_path: "messages.jsonl"}).changes as JsonObject;
+    rotation_source: ledger.active_executor.native_session_id, prior_transcript_path: "messages.jsonl"}).changes as JsonObject;
   const autoPending = autoCutover.pending_cutover as JsonObject;
   assert.equal(autoPending.from_executor, "oar:antigravity");
   assert.equal(autoPending.to_executor, "oar:antigravity");
@@ -1748,9 +1748,24 @@ test("same-executor in-place cutover supports auto_rotation without unbound repl
   assert.deepEqual(autoCutover.cutover_history, []);
   const afterAuto = {...ledger, ...autoCutover};
   assert.equal(projectReplanSemantics({operation, event: "pending", ledger: afterAuto}).review, null);
+  for (const native_session_id of [null, "thread-old-001", "other"]) {
+    assert.deepEqual(projectReplanSemantics({operation, event: "observe", ledger: afterAuto,
+      receiver: {...receiver, native_session_id}, turn_committed: true}).changes, {});
+  }
+  assert.throws(() => projectReplanSemantics({operation, event: "cutover", ledger: afterAuto,
+    source_executor: receiver.executor_id, auto_rotation: true, rotation_source: receiver.native_session_id,
+    receiver: {...receiver, native_session_id: "third"}}), /rotation/);
+  const probe = (rotation_source: string, snapshot: JsonObject) =>
+    projectReplanSemantics({operation, event: "pending", ledger: snapshot, rotation_source}).allowed;
+  assert.equal(probe(receiver.native_session_id, afterAuto), false);
   const autoObserved = projectReplanSemantics({operation, event: "observe", receiver, ledger: afterAuto,
     turn_committed: true, triggers: []}).changes as JsonObject;
   assert.equal(autoObserved.pending_cutover, null);
+  const settled = {...afterAuto, ...autoObserved};
+  assert.equal(probe(receiver.native_session_id, settled), true);
+  assert.equal(probe("thread-old-001", settled), false);
+  assert.throws(() => projectReplanSemantics({operation, event: "cutover", ledger: settled, receiver,
+    source_executor: receiver.executor_id, auto_rotation: true, rotation_source: "thread-old-001"}), /rotation/);
   assert.deepEqual(autoObserved.acknowledged_revisions, [autoPending.frontier_revision]);
 
   // Explicit same-executor in-place handoff (auto_rotation omitted/false): keeps replan_required=true on prior work.
@@ -1767,7 +1782,7 @@ test("same-executor in-place cutover supports auto_rotation without unbound repl
   const next = {...receiver, native_session_id: "thread-new-002"};
   const rotating = {...ledger, ...explicitCutover};
   const rotated = {...rotating, ...projectReplanSemantics({operation, event: "cutover", ledger: rotating,
-    receiver: next, source_executor: receiver.executor_id, auto_rotation: true}).changes as JsonObject};
+    receiver: next, source_executor: receiver.executor_id, auto_rotation: true, rotation_source: receiver.native_session_id}).changes as JsonObject};
   assert.deepEqual(rotated.pending_cutover, {...explicitPending, native_session_id: next.native_session_id});
   const observe = {operation, event: "observe", ledger: rotated, turn_committed: true,
     triggers: [{kind: "executor_handoff_replan_required", frontier_revision: explicitPending.frontier_revision}]};

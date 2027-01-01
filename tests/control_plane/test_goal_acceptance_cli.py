@@ -560,7 +560,7 @@ def test_real_cli_stale_binding_is_projected_for_agent_replan(acceptance_goal):
 
 def test_preview_discloses_the_criteria_the_real_call_will_run(acceptance_goal):
     """A preview that hid this showed an unconditional close the real call gates."""
-    _, document, cli, run = acceptance_goal
+    project, document, cli, run = acceptance_goal
     configured = _configure(cli, document)
     common = ("--todo-id", "todo_export", "--goal-id", "goal-acceptance", "--agent-id", "agent-a")
     code, preview = run("todo", "complete", *common, "--dry-run")
@@ -572,6 +572,19 @@ def test_preview_discloses_the_criteria_the_real_call_will_run(acceptance_goal):
     }
     assert "validation_argv" not in json.dumps(preview)
     assert cli("inspect")[1]["goal_acceptance_contract"]["verification"] is None
+
+    # A previous pass still cannot make supersede run the bound checks.
+    (project / "artifact.txt").write_text("accepted")
+    code, checked = cli("verify", "--execute")
+    assert code == 0 and checked["checks_passed"], checked
+    before = cli("inspect")[1]
+    for flags in (("--dry-run",), ()):
+        code, refused = run("todo", "supersede", *common, "--reason", "covered", *flags)
+        assert code == 1 and refused["reason_code"] == "goal_acceptance_validation_required", refused
+        assert "goal_acceptance_pending" not in refused and "validation_argv" not in json.dumps(refused)
+    after = cli("inspect")[1]
+    assert after["provider_revision"] == before["provider_revision"]
+    assert after["goal_acceptance_contract"] == before["goal_acceptance_contract"]
 
 
 def test_unbound_work_projects_recovery_without_changing_acceptance(acceptance_goal):
@@ -707,6 +720,37 @@ def test_goal_only_checks_keep_local_work_free_and_outcome_unmet(acceptance_goal
     assert {outcome["id"]: outcome["requirements"][0]["status"] for outcome in outcomes} == {
         "campaign": "accepted", "independent": "unverified"}
     assert {gap["outcome_id"] for gap in current["outcome_requirements"]["acceptance_gaps"]} == {"independent"}
+
+
+def test_replanning_does_not_recommend_an_incumbent_after_its_gate_fails(acceptance_goal):
+    _, document, cli, _ = acceptance_goal
+
+    def submit(operation, **payload):
+        document.write_text(json.dumps(payload))
+        code, result = cli("bootstrap-tree" if operation == "create" else "evaluate-tree",
+            "--document", str(document), "--operation-id", operation, "--agent-id", "agent-a",
+            "--expected-provider-revision", cli("inspect")[1]["provider_revision"], "--execute")
+        assert code == 0, result
+        tree = cli("inspect")[1]["goal_acceptance_contract"]["acceptance_tree"]
+        assert tree == result["goal_acceptance_contract"]["acceptance_tree"]
+        return tree
+
+    submit("create", objective="Keep correct output fast", gates=[{"id": "check", "title": "Correct"}],
+           metrics=[{"id": "speed", "metric": "latency", "unit": "ms", "higher_is_better": False}])
+    passed = [{"gate_id": "check", "passed": True}]
+    for turn, (candidate, value) in enumerate([("A", 12), ("B", 12.2), ("C", 12.1)], 1):
+        stalled = submit(candidate, candidate_ref=candidate, gate_results=passed,
+            metric_readings=[{"metric_id": "speed", "value": value, "candidate_ref": candidate, "turn_index": turn}])
+    assert stalled["turn_guidance"]["stalled_metrics"][0]["best_candidate_ref"] == "A"
+    failed = submit("fail", candidate_ref="A", gate_results=[{"gate_id": "check", "passed": False}])
+    assert failed["milestone_status"] == "blocked_m1_prerequisite"
+    peer = submit("peer", candidate_ref="B", gate_results=passed)
+    assert "A" not in peer["gates"][0]["verified_candidate_refs"]
+    assert peer["milestone_status"] == "gates_verified"
+    assert "turn_guidance" not in peer
+    assert peer["metrics"][0]["ratchet"] == stalled["metrics"][0]["ratchet"]
+    restored = submit("restore", candidate_ref="A", gate_results=passed)
+    assert restored["turn_guidance"]["stalled_metrics"][0]["best_candidate_ref"] == "A"
 
 
 def test_run_tree_retries_failed_gate_before_repeating_dependent_measurement(acceptance_goal):
@@ -850,6 +894,14 @@ def test_run_tree_requires_same_measurement_files_in_both_arms(acceptance_goal):
                    "--agent-id", "agent-a", "--expected-provider-revision", boot["provider_revision"],
                    "--operation-id", op, "--execute")
 
+    # Inspect can add setup guidance absent from the bootstrap receipt.
+    # Compare the complete readback before and after every refused run.
+    code, initial = cli("inspect")
+    assert code == 0 and initial["provider_revision"] == boot["provider_revision"]
+    original = initial["goal_acceptance_contract"]["acceptance_tree"]
+    assert original["digest"] == boot["goal_acceptance_contract"]["acceptance_tree"]["digest"]
+    assert original["metrics"][0]["validation_files"] == pins
+
     # Matching programs in both arms can still differ from the pinned evaluator.
     for op, roots, name, value, reason in [
         ("baseline", (baseline,), "scale", "20", "declared baseline"),
@@ -863,7 +915,7 @@ def test_run_tree_requires_same_measurement_files_in_both_arms(acceptance_goal):
         assert reason in drift["error"], drift
         current = cli("inspect")[1]
         assert current["provider_revision"] == boot["provider_revision"]
-        assert current["goal_acceptance_contract"]["acceptance_tree"] == boot["goal_acceptance_contract"]["acceptance_tree"]
+        assert current["goal_acceptance_contract"]["acceptance_tree"] == original
         for root in roots:
             (root / name).write_text(files[name])
     code, accepted = run("unchanged")

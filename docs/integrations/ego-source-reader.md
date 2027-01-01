@@ -183,7 +183,9 @@ private configuration backup and the installed/source revision for rollback.
 
 In `auto` mode, URL/configuration/origin validation runs before creation.
 The process reuses its space for text and image calls, and replaces it once only
-when Ego explicitly reports `task space not found`. Other browser errors,
+when the live inventory lacks its id and resolving that id raises
+`EGO_TASK_SPACE_NOT_FOUND`. Error wording alone never authorizes recovery.
+Other browser errors,
 verification walls and user-control stops do not create replacements. An
 ambiguous creation receipt never triggers another creation attempt.
 

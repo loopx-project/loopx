@@ -11,7 +11,7 @@
 - **Language mirror:** [中文版](atomic-kernel-verification-v0.zh-CN.md)
 
 Section 4 records baseline behavior. Sections 1–3 and 5–11 define the proposed verification contract.
-Section 12 lists decisions still open. Keep both languages aligned and dated results in the tracking issue.
+Section 12 defines the legacy upgrade boundary. Keep both languages aligned and phase timings in the [kernel ledger](ledger/atomic-kernel-verification-v0/2026-12-30-kernel-registration.md).
 
 ## 1. Decision
 
@@ -133,7 +133,17 @@ Publish contracts, Lean proofs, TypeScript comparisons and minimal synthetic cou
 Keep dense journeys in `L2_private_deep`, independent holdouts in `L3_private_eval` and raw private traces out of Git.
 Report unmounted packs as skipped.
 
-## 12. Open decision
+Register leaves only in [Verify Tree](verify-tree-v0.md). Section 5 specifies four observations per command. Verify those independently of the execution phases of Turn settlement.
 
-Before changing storage, provider owners must choose how to retain and check lifetime identity for legacy records.
-Prefer explicit provenance. Require same-name recreation tests, mixed-version readback and rollback evidence before cutover.
+## 12. Legacy upgrade and cutover criteria
+
+On the first authoritative open, activation or load of a legacy Goal, the TypeScript
+store must fill only missing `goal_instance_id` and `lifetime` fields in one write
+transaction. Derive the initial identity from durable provenance. Reopening must
+return the same pair. Historical reads stay read-only. Reject writes on ambiguous
+provenance. Recreating a deleted name must advance the retained generation.
+
+Both File and SQLite must compare the pair atomically with the ledger commit.
+A stale writer must leave no business record. Test concurrent first loads,
+same-name recreation, mixed-version readback and rollback before cutover.
+An isolated prototype cannot qualify production migration.

@@ -652,6 +652,7 @@ class ExternalStewardCommissionMixin:
 
     def todo_confirmation_reply(
         self, request_ref: str, response: dict[str, Any], *, terminal_delivery_started: bool = False,
+        reply_view: Mapping[str, Any] | None = None,
     ) -> str:
         """Project the completed reply and optional Todo or PR-merge preview through Core.
 
@@ -725,7 +726,7 @@ class ExternalStewardCommissionMixin:
                     f"取消：/cancel {proposal['proposal_id']}。")
             if protected is not None:
                 lines.append(steward_pr_merge.preview_reply_block(
-                    self, request_ref=request_ref, context=context,
+                    self, request_ref=request_ref, context=context, reply_view=reply_view,
                     audience={key: context[key] for key in _AUDIENCE_KEYS},
                     created=created, expiry=proposal_context["expires_at"], protected=protected))
             reply_text = "\n\n".join(lines)

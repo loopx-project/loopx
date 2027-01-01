@@ -570,6 +570,7 @@ class ManagedSessionTurn:
         ])
 
     def admit(self, request: dict[str, Any], *, turn: dict[str, Any] | None = None,
+              resume_queued_turn_id: str | None = None,
               settlement_recovery: dict[str, Any] | None = None,
               selection_recovery: dict[str, Any] | None = None,
               frozen_contract_recovery: dict[str, Any] | None = None,
@@ -649,6 +650,7 @@ class ManagedSessionTurn:
                 steward_recovery_basis.update(steward_host.monitor_restart_basis(request))
         admission: dict[str, Any] = {
             "session": session, "request": request, "turn": turn,
+            **({"resume_queued_turn_id": resume_queued_turn_id} if resume_queued_turn_id else {}),
             **({"observed_worktree": str(checkout)} if checkout else {}),
             **(repair or {}),
             **({"progress_settlement": progress_settlement} if progress_settlement is not None else {}),
@@ -1023,6 +1025,7 @@ class ManagedSessionTurn:
                scheduled_window: dict[str, Any] | None = None,
                _automatic: bool = False, _creation_request: dict[str, Any] | None = None,
                _registered_watch: dict[str, Any] | None = None,
+               _resume_queued_turn_id: str | None = None,
                _observed_activity_at: str | None = None,
                _held_review: dict[str, str] | None = None,
                _material_review_page_ref: str | None = None,
@@ -1042,7 +1045,7 @@ class ManagedSessionTurn:
                 if not row or row.get("continue_goal") is not True:
                     refusal = ManagedContinuationPaused if row and row.get("continue_goal") is False else ValueError
                     raise refusal("the original managed Session is unavailable for automatic continuation")
-                if (row.get("active_turn_id") or self.store.queued_turns(session_id)
+                if (row.get("active_turn_id") != _resume_queued_turn_id or self.store.queued_turns(session_id)
                         or (_observed_activity_at is not None and _observed_activity_at != row.get("last_activity_at"))):
                     raise ChatTurnPreconditionFailed("the managed conversation advanced during admission")
                 if _held_review is not None:
@@ -1081,7 +1084,13 @@ class ManagedSessionTurn:
             existing = self.store.turn_for_client(session_id, "managed." + operation_id)
             selection_recovery = None
             client_id = "managed." + operation_id
-            if existing is not None:
+            if _resume_queued_turn_id is not None:
+                # Rebuild the original request from the current binding. Never turn
+                # a lost dispatch into fresh work or reconstruct a richer request.
+                if (not _automatic or not existing or existing.get("turn_id") != _resume_queued_turn_id
+                        or existing.get("loopx_request") != request or existing.get("status") != "queued"):
+                    raise ChatTurnPreconditionFailed("the original automatic Turn changed before dispatch")
+            elif existing is not None:
                 frozen = dict(existing.get("loopx_request") or {})
                 if monitor_deadline is not None:
                     # The original attempt owns its captured lease generation.
@@ -1112,7 +1121,7 @@ class ManagedSessionTurn:
                         return recovery["turn"], False
                     request, client_id, existing = recovery["request"], recovery["client_id"], None
                     request["monitor_lease_version"] = retained["version"] if retained else 0
-            if existing is not None:
+            if existing is not None and _resume_queued_turn_id is None:
                 if selection_recovery is None:
                     return existing, False  # Failed/unknown work is never replayed.
                 client_id += ".admission-retry"
@@ -1142,7 +1151,8 @@ class ManagedSessionTurn:
             commit = managed_session_goal_commit(store=self.store,
                 registry_path=registry_path, session_id=session_id)
             with commit():
-                admitted = self.admit(request, selection_recovery=selection_recovery)
+                admitted = self.admit(request, turn=existing if _resume_queued_turn_id else None,
+                                      resume_queued_turn_id=_resume_queued_turn_id, selection_recovery=selection_recovery)
                 if _creation_request is not None:
                     self._validation_source(request, _creation_request["todo_id"])
                     if not self._creation_allowance(request):
@@ -1151,7 +1161,7 @@ class ManagedSessionTurn:
                     # A pause or queued correction can win after admission. Use the same
                     # locked Session precondition as first launch, before creating a Turn.
                     expected_updated_at=row["updated_at"] if _automatic else if_session_updated_at,
-                    managed_wake_id=self._wake_id,
+                    managed_wake_id=self._wake_id, resume_queued_turn_id=_resume_queued_turn_id,
                     message="Advance the currently admitted native LoopX work.",
                     display_message="生成本期定时报告。" if report_window is not None else
                         "执行本期定时任务。" if scheduled_window is not None else

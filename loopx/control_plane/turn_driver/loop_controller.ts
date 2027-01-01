@@ -16,8 +16,8 @@ import { pythonFieldText } from "../todos/read_codec.ts";
 import { reviewedPathTodos } from "../work_items/replan_context.ts";
 import { interpretTurnJournal } from "./turn_journal.ts";
 import {
-  interruptedInvocation, interruptedTurnSpend, interruptedTurnWrite, interruptedSchedulerRead, matchesOriginalTask,
-  pendingReviewWrite, preparedSpend, preparedWriteback, selectedOriginalTask, unresolvedHostStart, unstartedHost,
+  interruptedInvocation, interruptedInvocationEffects, interruptedTurnSpend, interruptedTurnWrite, interruptedSchedulerRead,
+  matchesOriginalTask, pendingReviewWrite, preparedSpend, preparedWriteback, selectedOriginalTask, unresolvedHostStart, unstartedHost,
 } from "./turn_journal_effect_readback.ts";
 import {
   blockedNoSpendWriteback, completionOutcome, ControllerTypeError, isUnspentAttempt, isValidatedWork,
@@ -147,7 +147,8 @@ function progressHistory(params: JsonObject): JsonObject {
       // Count only matching journal-backed waits. Model output errors and
       // ordinary dependencies must never extend one another's streak.
       const waiting = receipt.result_kind === "wait";
-      incomplete = waiting && proof.incomplete_result === true ? incomplete + 1 : 0;
+      const reason = proof.incomplete_result;
+      incomplete = waiting && (reason === true || typeof reason === "string") ? incomplete + 1 : 0;
       waits = waiting && !incomplete && ids.length === 1 && proof.delivered_live_steer !== true
         && closedTaskWindow(run, proof) ? waits + 1 : 0;
       if (final) stopWindow = taskStopWindow(receipt.result_kind, proof, incomplete, waits);
@@ -683,8 +684,7 @@ function automaticReview(actor: JsonObject, proof: JsonObject, obligation: unkno
 
 // A lost response gives no authority to run the original host again.
 function interruptedManagedInvocation(result: JsonObject, proof: JsonObject, attempt: 0 | 1): boolean {
-  const observed = object(result.journal_observation), effects = object(result.effects);
-  const hook = turnStartHookMutation(result, true);
+  const observed = object(result.journal_observation);
   return proof.attempt === attempt
     && object(proof.host).kind === proof.source && object(proof.host).executable === "built-in"
     && proof.has_attempted_effect === false && proof.settlement_matches === false
@@ -692,8 +692,7 @@ function interruptedManagedInvocation(result: JsonObject, proof: JsonObject, att
     && !!text(proof.turn_key) && result.resume_turn_key === proof.turn_key
     && result.schema_version === "loopx_turn_execution_v0" && result.ok === false && interruptedInvocation(result)
     && !has(result, "agent_selection") && !has(result, "scheduler") && !has(result, "host_failure")
-    && effects.host_invoked === null && effects.quota_spent === null && effects.scheduler_acknowledged === null
-    && hook !== null && effects.state_written === (hook ? true : null)
+    && interruptedInvocationEffects(result)
     && observed.scope === "original_turn" && observed.status === "observed";
 }
 
@@ -991,12 +990,17 @@ function interruptedBoundAttempt(run: JsonObject, actor: JsonObject, proof: Json
     && unspentReceiptBinding(receipt, proof, receipt.status, receipt.result_kind)?.binding_kind === "todo";
 }
 
+function reviewedWorkerFailure(run: JsonObject, proof: JsonObject, todo: string): boolean {
+  return run.result_kind === "host_failure" && proof.automatic === true
+    && proof.source === proof.target && proof.reviewed_todo === todo
+    && object(run.host_failure).kind === "unknown" && run.error_code == null;
+}
+
 // A repair or blocked no-spend writeback closes only its own slot, without progress credit.
 // A recovered writeback must still explain the original interrupted invocation.
 function closedBoundWindow(run: JsonObject, actor: JsonObject, proof: JsonObject): boolean {
   const receipt = object(run.receipt), origin = object(receipt.lineage), todo = text(origin.todo_id);
-  const reviewed = run.result_kind === "host_failure" && proof.automatic === true && proof.reviewed_todo === todo
-    && object(run.host_failure).kind === "unknown" && run.error_code == null;
+  const reviewed = reviewedWorkerFailure(run, proof, todo);
   if (run.result_kind === "validation_failed" || reviewed) {
     const binding = unspentBinding(run, proof);
     return !!todo && proof.bound_todo === todo && !has(run, "agent_selection")
@@ -1058,7 +1062,9 @@ function retainedSelection(decision: JsonObject, actor: JsonObject, proof: JsonO
   const held = {exclude_todo_id: todo};
   let cooldown = 0;
   if (result.status === "failed") {
-    const delay = workerFailureDelay(result, proof);
+    // A settled replan may reopen the selected task. Its original selection
+    // stays terminal, and fresh admission still owns the next worker.
+    const delay = workerFailureDelay(result, proof, reviewedWorkerFailure(result, proof, todo));
     const sameHost = proof.source === proof.target;
     if (delay === null || proof.automatic !== true || !stoppedBeforeWriteback(result, proof)
         || proof.source !== proof.journal_host

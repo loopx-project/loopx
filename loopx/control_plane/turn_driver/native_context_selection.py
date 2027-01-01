@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from .decision_capture import (
-    context_selection_view, context_vision_audit_view, read_context_capture_file, read_context_read_reference,
+    capture_cursor_matches, context_selection_view, context_vision_audit_view,
+    read_context_capture_file, read_context_read_reference,
 )
 
 
@@ -122,10 +123,7 @@ def verified_context_selection(
         presentation_pointers = set(selection.get("presentation_pointers", []))
     if pointers is None or actual_digest != view_digest or len(raw) != total or raw[offset:offset + len(actual)] != actual:
         return None
-    end = offset + len(actual)
-    if ((page.get("eof") is True and (end != total or page.get("next_offset") is not None))
-            or (page.get("eof") is False and (end >= total or page.get("next_offset") != end))
-            or type(page.get("eof")) is not bool):
+    if not capture_cursor_matches(page, end=offset + len(actual), total=total):
         return None
     # The reducer only publishes digests after complete coverage. A nonterminal
     # batch without a previously observed terminal range cannot complete it.

@@ -6,13 +6,13 @@ from collections.abc import Callable, Mapping, Sequence
 import inspect
 import math
 from pathlib import Path
-from typing import Protocol, cast
+from typing import Protocol
 
 from ...chat.store import _atomic_write_json
 from ...control_plane.runtime.time import now_utc
 from ..issue_fix.github_public import _REPO_PATTERN
 from .steward_commands import NativeStewardCommandError, native_command
-from .steward_followup_reconcile import resolve_followup_journal_runtime_root
+from .steward_followup_reconcile import rejected_followup_after_replan, resolve_followup_journal_runtime_root
 from .steward_monitor_turns import (
     FOLLOWUP_TARGET_PREFIX,
     StewardAcquireLeaseFn,
@@ -226,10 +226,6 @@ def _read_repository_snapshot(
     return result
 
 
-_MAX_DELEGATION_SCAN_ROWS = 120
-_DELEGATION_PAGE_SIZE = 12
-
-
 def _read_delegation_snapshot(
     *,
     controller: StewardControllerProtocol,
@@ -259,9 +255,8 @@ def _read_delegation_snapshot(
             "error": "delegation_tracking_unavailable",
         }
     from ...control_plane.collaboration import conversation_scope
-    from ..manager_context.tracking import delegation_snapshot, query as tracking_query
+    from ..manager_context.tracking import query as tracking_query
 
-    query_fn = cast(Callable[..., Mapping[str, object]], tracking_query)
     actor_goal_id = str(actor.get("goal_id") or "")
     try:
         source_session_id = str(actor["session_id"])
@@ -293,55 +288,17 @@ def _read_delegation_snapshot(
                 "coverage": {"scan_complete": True, "unreadable": 0},
                 "items": [],
             }
-        items: list[dict[str, object]] = []
-        offset = 0
-        matched = 0
-        scan_complete = True
-        unreadable = 0
-        latest_observed_at = observed_at
-        while offset < _MAX_DELEGATION_SCAN_ROWS:
-            page_result = query_fn(
-                runtime_root,
-                registry_path,
-                goal_ids=target_goal_ids,
-                owner_scope=scope["private_conversation"],
-                source_store=controller.store,
-                channel_id=session["channel_id"],
-                source_session_id=source_session_id,
-                offset=offset,
-                limit=_DELEGATION_PAGE_SIZE,
-            )
-            if not isinstance(page_result, Mapping):
-                raise TypeError("delegation tracking query returned invalid payload")
-            raw_rows = page_result.get("rows")
-            if not isinstance(raw_rows, list):
-                raise TypeError("delegation tracking rows must be a list")
-            raw_matched = page_result.get("matched")
-            matched = raw_matched if isinstance(raw_matched, int) and not isinstance(raw_matched, bool) else 0
-            coverage = page_result.get("coverage")
-            if isinstance(coverage, Mapping):
-                if coverage.get("scan_complete") is False:
-                    scan_complete = False
-                raw_unreadable = coverage.get("unreadable")
-                if isinstance(raw_unreadable, int) and raw_unreadable > unreadable:
-                    unreadable = raw_unreadable
-            obs_at = page_result.get("observed_at")
-            if isinstance(obs_at, str) and obs_at:
-                latest_observed_at = obs_at
-            for row in raw_rows:
-                if not isinstance(row, Mapping):
-                    raise TypeError("delegation receipt must be a mapping")
-                items.append({str(k): v for k, v in row.items()})
-            offset += len(raw_rows)
-            if not raw_rows or offset >= matched:
-                break
-        return {
-            "status": "ok",
-            "truncated": matched > _MAX_DELEGATION_SCAN_ROWS,
-            "observed_at": latest_observed_at,
-            **delegation_snapshot(items, {"scan_complete": scan_complete, "unreadable": unreadable},
-                                  context.get("goals", [])),
-        }
+        snapshot = tracking_query(
+            runtime_root,
+            registry_path,
+            goal_ids=target_goal_ids,
+            owner_scope=scope["private_conversation"],
+            source_store=controller.store,
+            channel_id=session["channel_id"],
+            source_session_id=source_session_id,
+            monitor_goals=context.get("goals") or [],
+        )
+        return {"status": "ok", "truncated": False, "observed_at": observed_at, **snapshot}
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         return {
             "status": "unavailable",
@@ -541,8 +498,9 @@ def rearm_exhausted_followup_if_needed(
     release_lease: StewardReleaseLeaseFn,
     run_command: StewardNativeCommandFn = native_command,
     allow_terminal_rearm: bool = False,
+    fresh_signal_hash: str | None = None,
 ) -> bool:
-    """Re-arm the same proven zero-write attempt under its current task lease."""
+    """Fence a zero-write retry or a new observation under the current follow-up lease."""
     monitor_id = monitor_todo["todo_id"]
     followup_key = f"{FOLLOWUP_TARGET_PREFIX}{monitor_id}"
 
@@ -569,8 +527,12 @@ def rearm_exhausted_followup_if_needed(
     journal_root, journal_root_failed = resolve_followup_journal_runtime_root(controller, actor)
     if journal_root_failed:
         return False
-    if not is_exhausted_zero_write_followup_todo(
+    zero_write = is_exhausted_zero_write_followup_todo(
         controller.store, actor, followup, runtime_root=journal_root, allow_terminal_rearm=allow_terminal_rearm,
+    )
+    if not zero_write and not (
+        fresh_signal_hash and journal_root and allow_terminal_rearm
+        and rejected_followup_after_replan(controller, actor, followup, journal_root)
     ):
         return False
     rearm_key = f"rearm-followup.{poll_turn_instance_id}"
@@ -589,6 +551,17 @@ def rearm_exhausted_followup_if_needed(
         current = open_followup()
         if current is None or advancement_turn_id(current) != checked_attempt:
             return False
+        if not zero_write:
+            # New poll only. The old attempt and both journal entries remain terminal.
+            if not journal_root or not rejected_followup_after_replan(controller, actor, current, journal_root):
+                return False
+            sources = [row for row in read_todos(actor) if row.get("todo_id") == monitor_id]
+            if (len(sources) != 1 or sources[0].get("status") != "open"
+                    or sources[0].get("task_class") != "continuous_monitor"
+                    or sources[0].get("claimed_by") != actor["agent_id"]
+                    or sources[0].get("target_key") != monitor_todo.get("target_key")
+                    or sources[0].get("result_hash") != fresh_signal_hash):
+                return False
         run_command(
             controller,
             [

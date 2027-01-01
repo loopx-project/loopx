@@ -297,6 +297,47 @@ def test_oversized_todos_and_attention_offload_even_without_delivery_history(tmp
     assert _read(result["context_read"]["recovery_command"]) == original
 
 
+@pytest.mark.parametrize("agent", ["codex", "antigravity"])
+def test_native_manager_with_owner_instructions_keeps_objective_and_reads_installed_skill_on_demand(tmp_path, agent):
+    from types import SimpleNamespace
+
+    from loopx.capabilities.native_chat.codex_adapter import native_runtime_context
+    from loopx.chat.manager import MANAGER_AGENT_GOAL_ID, manager_skill_text, manager_workspace
+    from loopx.chat.runtime import ChatRuntimeController
+
+    ws = manager_workspace(tmp_path, runtime_profile="trusted_owner")
+    instructions = ws / "AGENTS.md"
+    instructions.write_text("Owner instructions")
+    skill = ws / ".agents/skills/loopx-manager/SKILL.md"
+    controller = SimpleNamespace(_session_objective=ChatRuntimeController._session_objective)
+
+    def context(profile="trusted_owner", *, execution_mode=False, coordination=False):
+        return native_runtime_context(
+            controller, goal_id=MANAGER_AGENT_GOAL_ID, objective="Keep this objective.",
+            manager_profile={"runtime_profile": profile}, project_coordination=coordination,
+            execution_mode=execution_mode, work_dir=ws, agent_id=agent,
+        )
+
+    native = context()
+    assert not native.get("workspace_instructions_loaded")
+    assert native["objective"].startswith("Keep this objective.")
+    assert ".agents/skills/loopx-manager/SKILL.md" in native["objective"]
+    assert manager_skill_text() not in native["objective"]
+    assert instructions.read_text() == "Owner instructions"
+    full = "Keep this objective.\n" + manager_skill_text()
+    assert context("restricted")["objective"] == full
+    assert context(execution_mode=True)["objective"] == full
+    assert manager_skill_text() in context(coordination=True)["objective"]
+    skill.write_text(manager_skill_text() + "Owner change")
+    assert context()["objective"] == full
+    skill.unlink()
+    assert context()["objective"] == full
+    copy = tmp_path / "copy"
+    copy.write_text(manager_skill_text())
+    skill.symlink_to(copy)
+    assert context()["objective"] == full
+
+
 def test_managed_manager_workspace_deduplicates_instructions_and_primes_subsequent_turns(tmp_path):
     from types import SimpleNamespace
 
@@ -309,7 +350,6 @@ def test_managed_manager_workspace_deduplicates_instructions_and_primes_subseque
     )
     from loopx.chat.manager import (
         MANAGER_AGENT_GOAL_ID,
-        has_managed_manager_workspace,
         manager_agent_objective,
         manager_skill_text,
         manager_workspace,
@@ -317,11 +357,9 @@ def test_managed_manager_workspace_deduplicates_instructions_and_primes_subseque
     from loopx.chat.runtime import ChatRuntimeController
 
     ws = manager_workspace(tmp_path, runtime_profile="trusted_owner", private_global_scope=True)
-    assert has_managed_manager_workspace(ws) is True
     agents_bytes = (ws / "AGENTS.md").read_bytes()
     assert len(agents_bytes) <= 24_000
     assert b".agents/skills/loopx-manager/SKILL.md" in agents_bytes
-    assert has_managed_manager_workspace(tmp_path) is False
 
     controller = SimpleNamespace(_session_objective=ChatRuntimeController._session_objective)
     objective = manager_agent_objective("trusted_owner", private_global_scope=True)
