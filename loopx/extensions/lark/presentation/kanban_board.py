@@ -595,6 +595,16 @@ def setup_lark_kanban_board(
     updated_field_names: list[str] = []
     config_payload: dict[str, Any] | None = None
 
+    wrote = False
+
+    def run_write(args: list[str]) -> dict[str, Any]:
+        nonlocal wrote
+        result = kanban.cli_transport.run_command(args, execute=execute, runner=runner)
+        commands.append(result)
+        if result["executed"] and result["ok"]:
+            wrote = True
+        return result
+
     def save_usable_config() -> None:
         nonlocal config_payload
         if not execute or not effective_base_token or not effective_table_id:
@@ -610,7 +620,7 @@ def setup_lark_kanban_board(
     def setup_fail(error: str | None = None) -> dict[str, Any]:
         return _setup_payload(
             False, execute, config_path, commands, warnings,
-            effective_base_token, effective_table_id, error=error,
+            effective_base_token, effective_table_id, error=error, external_write_performed=wrote,
         )
 
     def partial_enrichment_payload(command_result: dict[str, Any]) -> dict[str, Any]:
@@ -619,7 +629,7 @@ def setup_lark_kanban_board(
         return _setup_payload(
             True, execute, config_path, commands, warnings,
             effective_base_token, effective_table_id,
-            config=config_payload, partial=True, enrichment_error=error,
+            config=config_payload, partial=True, enrichment_error=error, external_write_performed=wrote,
         )
 
     def fail_or_partial(command_result: dict[str, Any]) -> dict[str, Any]:
@@ -632,14 +642,12 @@ def setup_lark_kanban_board(
 
     if not effective_base_token:
         created_base = True
-        create = kanban.cli_transport.run_command(
+        create = run_write(
             _base_cmd(
                 cli_bin, "+base-create", identity,
                 "--name", base_name, "--table-name", table_name, "--fields", fields_json,
-            ),
-            execute=execute, runner=runner,
+            )
         )
-        commands.append(create)
         if execute:
             if not create.get("ok"):
                 return setup_fail()
@@ -672,13 +680,11 @@ def setup_lark_kanban_board(
                 effective_table_id = "<table-id-from-base-block-list>"
         else:
             created_table = True
-            table_create = kanban.cli_transport.run_command(
+            table_create = run_write(
                 _table_create_cmd(
                     cli_bin, identity, effective_base_token, table_name, fields_json, views_json
-                ),
-                execute=execute, runner=runner,
+                )
             )
-            commands.append(table_create)
             if execute:
                 if not table_create.get("ok"):
                     return setup_fail()
@@ -704,32 +710,28 @@ def setup_lark_kanban_board(
         for definition in kanban.issue_fix_surface.missing_field_definitions(
             field_list.get("json"), definitions
         ):
-            field_create = kanban.cli_transport.run_command(
+            field_create = run_write(
                 _base_cmd(
                     cli_bin, "+field-create", identity,
                     "--json", json.dumps(definition, ensure_ascii=False),
                     base_token=effective_base_token, table_id=effective_table_id,
-                ),
-                execute=True, runner=runner,
+                )
             )
-            commands.append(field_create)
             if not field_create.get("ok"):
                 return partial_enrichment_payload(field_create)
             created_field_names.append(str(definition.get("name") or ""))
         for migration in kanban.issue_fix_surface.field_definition_migrations(
             field_list.get("json"), definitions
         ):
-            field_update = kanban.cli_transport.run_command(
+            field_update = run_write(
                 _base_cmd(
                     cli_bin, "+field-update", identity,
                     "--field-id", str(migration["field_id"]),
                     "--json", json.dumps(migration["definition"], ensure_ascii=False),
                     "--yes",
                     base_token=effective_base_token, table_id=effective_table_id,
-                ),
-                execute=True, runner=runner,
+                )
             )
-            commands.append(field_update)
             if not field_update.get("ok"):
                 return partial_enrichment_payload(field_update)
             updated_field_names.append(str(migration["name"]))
@@ -743,15 +745,13 @@ def setup_lark_kanban_board(
 
     missing_view_names = [view["name"] for view in views if view["name"] not in view_ids]
     if missing_view_names and (created_base or not created_table):
-        view_create = kanban.cli_transport.run_command(
+        view_create = run_write(
             _base_cmd(
                 cli_bin, "+view-create", identity, "--json",
                 json.dumps([v for v in views if v["name"] in missing_view_names], ensure_ascii=False),
                 base_token=effective_base_token, table_id=effective_table_id,
-            ),
-            execute=execute, runner=runner,
+            )
         )
-        commands.append(view_create)
         if execute and not view_create.get("ok"):
             return fail_or_partial(view_create)
         if execute:
@@ -767,8 +767,7 @@ def setup_lark_kanban_board(
         cli_bin=cli_bin, identity=identity, base_token=effective_base_token,
         table_id=effective_table_id, view_ids=view_ids,
     ):
-        result = kanban.cli_transport.run_command(command, execute=execute, runner=runner)
-        commands.append(result)
+        result = run_write(command)
         if execute and not result.get("ok"):
             return fail_or_partial(result)
 
@@ -779,6 +778,7 @@ def setup_lark_kanban_board(
         "schema_version": LARK_KANBAN_SCHEMA_VERSION,
         "execute": execute,
         "config_path": str(config_path),
+        "external_write_performed": wrote,
         "created_base": created_base,
         "created_table": created_table,
         "created_fields": created_field_names,
@@ -809,11 +809,13 @@ def _setup_payload(
     config: dict[str, Any] | None = None,
     partial: bool = False,
     enrichment_error: str | None = None,
+    external_write_performed: bool = False,
 ) -> dict[str, Any]:
     from . import kanban
 
     payload: dict[str, Any] = {
         "ok": ok,
+        "external_write_performed": external_write_performed,
         "schema_version": LARK_KANBAN_SCHEMA_VERSION,
         "execute": execute,
         "config_path": str(config_path),

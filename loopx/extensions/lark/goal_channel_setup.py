@@ -558,6 +558,8 @@ def setup_lark_goal_channel(
         execute=execute,
         runner=runner,
     )
+    if kanban.get("external_write_performed"):
+        external_writes += 1
     if not kanban.get("ok"):
         return operation_packet(
             ok=False,
@@ -567,12 +569,8 @@ def setup_lark_goal_channel(
             status="failed",
             blocker="provider_api_failed",
             public_summary="the Lark Kanban board could not be prepared",
-            external_write_performed=bool(
-                execute and (external_writes or kanban.get("created_base"))
-            ),
+            external_write_performed=bool(external_writes),
         )
-    if execute and (kanban.get("created_base") or kanban.get("created_table")):
-        external_writes += 1
     board_payload = read_lark_kanban_local_config(effective_kanban_path)
     board = _mapping(board_payload.get("board"))
     kanban_url = str(board.get("base_url") or "").strip()
@@ -717,7 +715,8 @@ def setup_lark_goal_channel(
         )
 
     readback_verified = not execute or (not sending and pinned())
-    if readback_verified is False:
+    needs_pin = readback_verified is False
+    if needs_pin:
         pin = call(
             runner,
             lark_args(
@@ -755,7 +754,7 @@ def setup_lark_goal_channel(
             goal_id=goal_id,
             operation="setup",
             execute=True,
-            status="sent_unverified" if external_writes else "blocked",
+            status="sent_unverified" if needs_pin else "blocked",
             blocker="readback_mismatch",
             public_summary="the Goal Control pin could not be verified in this channel",
             external_write_performed=bool(external_writes),

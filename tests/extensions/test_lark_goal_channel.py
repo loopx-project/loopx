@@ -42,6 +42,8 @@ from loopx.extensions.lark.goal_topic_connections import disconnect_lark_goal_to
 from loopx.file_lock import exclusive_file_lock, LockAcquireTimeoutError
 from loopx.extensions.lark.presentation.kanban import (
     lark_kanban_schema_payload,
+    lark_kanban_views,
+    setup_lark_kanban_board,
     save_lark_kanban_board_config,
 )
 
@@ -734,10 +736,62 @@ def test_setup_retry_only_repins_after_confirmed_absence(
     assert sum("pins" in a and "create" in a for a in calls) == creates
     assert sum("pins" in a and "list" in a for a in calls) == pages
     assert result["ok"] is result["readback_verified"] is verified
+    assert any("+view-set-filter" in a and "--help" not in a for a in calls)
+    assert result["external_write_performed"] is True
     if not verified:
         assert result["blocker"] == "readback_mismatch"
-        assert not result["external_write_performed"]
+        assert result["status"] == "blocked"
         assert binding.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("failure", "wrote"),
+    [("+field-list", False), ("+view-set-filter", False), ("+view-set-group", True), (None, True)],
+)
+def test_setup_retry_reports_only_successful_board_writes(
+    tmp_path: Path, failure: str | None, wrote: bool,
+) -> None:
+    calls: list[list[str]] = []
+    base = _fake_runner(calls)
+    binding = tmp_path / ".loopx" / "goal-channel.json"
+    assert _setup_control(binding, base)["ok"]
+    calls.clear()
+
+    def retry(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, object]:
+        result = base(args, cwd, timeout)
+        if "--help" not in args:
+            if failure and failure in args:
+                return _result({"ok": False})
+            if "+view-list" in args:
+                items = [dict(view, view_id=f"vew_{i}") for i, view in enumerate(lark_kanban_views())]
+                return _result({"data": {"items": items}})
+        return result
+
+    result = _setup_control(binding, retry)
+    assert result["ok"] and result["readback_verified"]
+    assert not any("+messages-send" in a or ("pins" in a and "create" in a) for a in calls)
+    assert not any("+view-create" in a and "--help" not in a for a in calls)
+    if failure:
+        assert any(failure in a and "--help" not in a for a in calls)
+    assert result["external_write_performed"] is wrote
+
+
+@pytest.mark.parametrize(("execute", "accepted"), [(False, True), (True, False), (True, True)])
+def test_board_creation_write_survives_missing_token(
+    tmp_path: Path, execute: bool, accepted: bool,
+) -> None:
+    base = _fake_runner([])
+
+    def create(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, object]:
+        if "+base-create" in args and "--help" not in args:
+            return _result({"ok": accepted})
+        return base(args, cwd, timeout)
+
+    result = setup_lark_kanban_board(
+        config_path=tmp_path / "board.json", base_name="Test", execute=execute, runner=create,
+    )
+    assert result["ok"] is not execute
+    assert result["external_write_performed"] is (execute and accepted)
 
 
 def test_setup_execute_defaults_human_gate_auto_notify_on(tmp_path: Path) -> None:
