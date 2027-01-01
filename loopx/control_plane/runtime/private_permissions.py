@@ -51,7 +51,8 @@ def _normalize_windows_comparable_path(path_text: str) -> str:
         if len(normalized) == 3 and normalized[1] == ":":
             break
         normalized = normalized[:-1]
-    return normalized.casefold()
+    # Compare expanded on-disk names, preserving case-sensitive directory entries.
+    return normalized
 
 
 def _require_windows_exclusive_leaf_names(
@@ -169,9 +170,10 @@ def _win_open_no_reparse_handle(kernel: Any, path: Path, desired_access: int) ->
     import ctypes as ct
 
     invalid = ct.c_void_p(-1).value
+    # Request FILE_READ_ATTRIBUTES for handle metadata alongside the caller's ACL access.
     # FILE_SHARE_READ|WRITE|DELETE, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS.
     handle = kernel.CreateFileW(
-        _win_extended_path(path), desired_access, 0x7, None, 3, 0x02200000, None,
+        _win_extended_path(path), desired_access | 0x80, 0x7, None, 3, 0x02200000, None,
     )
     if handle == invalid:
         raise OSError("private IO path is not a regular owned leaf")
@@ -208,14 +210,12 @@ def _win_read_handle_facts(kernel: Any, handle: int, *, directory: bool) -> tupl
         raise OSError("private IO path is not a regular owned leaf")
 
     vol_serial = int(bh.dwVolumeSerialNumber) & 0xFFFFFFFF
-    low_64 = ((int(bh.nFileIndexHigh) & 0xFFFFFFFF) << 32) | (int(bh.nFileIndexLow) & 0xFFFFFFFF)
-    high_64 = 0
+    # The legacy index does not establish that the upper half of FileId is zero.
     fid = _FileIdInfo()
-    if kernel.GetFileInformationByHandleEx(raw_handle, 0x12, ct.byref(fid), ct.sizeof(fid)):
-        raw_id = bytes(fid.FileId)
-        low_64 = int.from_bytes(raw_id[:8], "little")
-        high_64 = int.from_bytes(raw_id[8:], "little")
-    return vol_serial, low_64, high_64
+    if not kernel.GetFileInformationByHandleEx(raw_handle, 0x12, ct.byref(fid), ct.sizeof(fid)):
+        raise OSError("private IO file identity is unavailable")
+    raw_id = bytes(fid.FileId)
+    return vol_serial, int.from_bytes(raw_id[:8], "little"), int.from_bytes(raw_id[8:], "little")
 
 
 def _win_growing_unicode_call(call: Callable[[Any, int], int], initial_cap: int = 512) -> str:

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {execFile} from "node:child_process";
 import {createHash} from "node:crypto";
-import {mkdir, mkdtemp, writeFile, chmod, symlink, rm, link, readFile, lstat} from "node:fs/promises";
+import {mkdir, mkdtemp, writeFile, chmod, symlink, rm, link, readFile, lstat, open} from "node:fs/promises";
 import {join} from "node:path";
 import {test} from "node:test";
 import {promisify} from "node:util";
@@ -32,6 +32,17 @@ async function protectWindowsFixture(directory: string, path: string) {
     "protect_private_path(Path(sys.argv[2]))",
   ].join("\n");
   await execute(python, ["-c", source, directory, path], {timeout: 10_000});
+}
+
+// Use the same handle-based identity source on Windows as the production reader.
+async function fixtureStat(path: string) {
+  if (process.platform !== "win32") return lstat(path, {bigint: true});
+  const file = await open(path, "r");
+  try {
+    return await file.stat({bigint: true});
+  } finally {
+    await file.close();
+  }
 }
 
 async function removeFixture(directory: string) {
@@ -65,13 +76,13 @@ async function hardLinkedPrivateLeaf(name: string): Promise<{
       return null;
     }
     await protectWindowsFixture(directory, path);
-    const entry = await lstat(path);
-    const external = await lstat(sentinel);
+    const entry = await fixtureStat(path);
+    const external = await fixtureStat(sentinel);
     assert.equal(entry.isSymbolicLink(), false);
     assert.equal(entry.isFile(), true);
     assert.equal(entry.dev, external.dev);
     assert.equal(entry.ino, external.ino);
-    assert.equal(entry.nlink, 2);
+    assert.equal(entry.nlink, 2n);
     assert.deepEqual(await readFile(sentinel), bytes);
     return {directory, outside, path, sentinel, bytes};
   } catch (error) {
@@ -237,7 +248,7 @@ test("win32 admission accepts helper-verified nlink=2 leaves and fails closed on
       t.skip("this host cannot create a hard link");
       return;
     }
-    const stat = await lstat(path, {bigint: true});
+    const stat = await fixtureStat(path);
     assert.equal(stat.nlink, 2n);
     const exactReceipt = JSON.stringify({
       volume_serial_number: (stat.dev & 0xffffffffn).toString(16).padStart(8, "0"),

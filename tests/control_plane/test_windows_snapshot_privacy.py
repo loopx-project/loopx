@@ -245,7 +245,8 @@ def test_windows_same_directory_alias_admitted_and_external_link_rejected(snapsh
     # models an 8.3 alias / multi-name leaf in the same private directory.
     same_dir_alias = path.with_name("response-alias.json")
     os.link(path, same_dir_alias)
-    assert path.lstat().st_nlink == 2
+    with path.open("rb") as opened:
+        assert os.fstat(opened.fileno()).st_nlink == 2
     permissions.require_private_path(path)
     assert typed(path, op="read") == {"accepted": True, "effects": 1}
     assert typed(path, op="sink") == {"accepted": True, "effects": 1}
