@@ -33,6 +33,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "read_goal_channel_targets": ("..extensions.lark.goal_channel", "read_goal_channel_targets"),
     "setup_lark_goal_channel": ("..extensions.lark.goal_channel", "setup_lark_goal_channel"),
     "sync_lark_goal_channel": ("..extensions.lark.goal_channel", "sync_lark_goal_channel"),
+    "assert_public_packet": ("..extensions.lark.goal_channel_contracts", "assert_public_packet"),
+    "goal_from_registry": ("..extensions.lark.goal_channel_contracts", "goal_from_registry"),
     "binding_for_goal": ("..extensions.lark.goal_channel_contracts", "binding_for_goal"),
     "notification_request_snapshot": (
         "..extensions.lark.goal_channel_contracts",
@@ -319,7 +321,8 @@ def _provider_target(
     target_path: Path,
     target_name: str,
 ) -> dict[str, Any] | None:
-    return _lazy("goal_channel_target_for_name")(
+    resolve: Callable[..., dict[str, Any] | None] = _lazy("goal_channel_target_for_name")
+    return resolve(
         _lazy("read_goal_channel_targets")(target_path),
         target_name,
     )
@@ -367,9 +370,10 @@ def _attach_goals(
     provider_target: Mapping[str, Any],
     execute: bool,
 ) -> dict[str, Any]:
+    operation_packet: Callable[..., dict[str, Any]] = _lazy("operation_packet")
     unique_goal_ids = list(dict.fromkeys(str(goal_id) for goal_id in goal_ids))
     if not unique_goal_ids:
-        return _lazy("operation_packet")(
+        return operation_packet(
             ok=False,
             goal_id=None,
             operation="attach",
@@ -380,7 +384,7 @@ def _attach_goals(
             details={"goal_count": 0, "completed_count": 0},
         )
     if len(unique_goal_ids) > 8:
-        return _lazy("operation_packet")(
+        return operation_packet(
             ok=False,
             goal_id=None,
             operation="attach",
@@ -391,64 +395,84 @@ def _attach_goals(
             details={"goal_count": len(unique_goal_ids), "completed_count": 0},
         )
     results: list[dict[str, Any]] = []
-    external_write_performed = False
-    readback_verified = True
+    # Validate labels before dispatch. A rejected batch packet must not
+    # erase earlier writes or echo an untrusted input in the error path.
+    check_public = _lazy("assert_public_packet")
+    check_public({"target_name": target_name})
+    interruption = None
+    interrupted_status = None
     for goal_id in unique_goal_ids:
-        source_registry, source_registry_path, binding_path, _ = _source_context(
-            registry=registry,
-            registry_path=registry_path,
-            goal_id=goal_id,
-        )
-        result = _lazy("setup_lark_goal_channel")(
-            registry=source_registry,
-            registry_path=source_registry_path,
-            goal_id=goal_id,
-            binding_path=binding_path,
-            target_name=target_name,
-            provider_target=provider_target,
-            execute=execute,
-        )
-        external_write_performed = bool(
-            external_write_performed or result.get("external_write_performed") is True
-        )
-        readback_verified = bool(
-            readback_verified and result.get("readback_verified") is True
-        )
-        results.append(
-            {
-                "goal_id": goal_id,
-                "ok": bool(result.get("ok")),
-                "status": str(result.get("status") or ""),
-                **(
-                    {"blocker": str(result["blocker"])} if result.get("blocker") else {}
-                ),
-            }
-        )
-        if execute and not result.get("ok"):
+        write_possible = False
+        try:
+            source_registry, source_registry_path, binding_path, _ = _source_context(
+                registry=registry, registry_path=registry_path, goal_id=goal_id,
+            )
+            _lazy("goal_from_registry")(source_registry, goal_id)
+            check_public({"goal_id": goal_id})
+            setup = _lazy("setup_lark_goal_channel")
+            write_possible = execute
+            result = setup(
+                registry=source_registry, registry_path=source_registry_path,
+                goal_id=goal_id, binding_path=binding_path, target_name=target_name,
+                provider_target=provider_target, execute=execute,
+            )
+        except Exception as exc:
+            # A binding save may fail after a successful provider write.
+            interruption = (
+                "invalid_configuration" if isinstance(exc, ValueError) else "provider_api_failed"
+            )
+            interrupted_status = "unknown" if write_possible else "not_attempted"
+            break
+        row: dict[str, Any] = {
+            "goal_id": goal_id,
+            "ok": bool(result.get("ok")),
+            "status": str(result.get("status") or ""),
+            "external_write_performed": result.get("external_write_performed") is True,
+            "readback_verified": execute and result.get("readback_verified") is True,
+        }
+        if result.get("blocker"):
+            row["blocker"] = str(result["blocker"])
+        details = result.get("details")
+        pin_status = details.get("pin_write_status") if isinstance(details, Mapping) else None
+        if pin_status in ("unknown", "not_performed"):
+            row["pin_write_status"] = pin_status
+        results.append(row)
+        if execute and not row["ok"]:
             break
     ok = len(results) == len(unique_goal_ids) and all(item["ok"] for item in results)
-    return _lazy("operation_packet")(
+    summary = (
+        "attached the selected goals to one shared provider target"
+        if execute and ok
+        else "previewed the selected shared-target attachments"
+        if ok
+        else "shared-target attachment stopped at the first failed goal"
+    )
+    batch: dict[str, object] = {
+        "target_name": target_name,
+        "goal_count": len(unique_goal_ids),
+        "completed_count": len(results),
+        "results": results,
+    }
+    if interrupted_status:
+        batch["interrupted_write_status"] = interrupted_status
+        summary = (
+            "attachment interrupted during setup, check provider state before retrying"
+            if interrupted_status == "unknown"
+            else "attachment stopped before the next Goal could write"
+        )
+    return operation_packet(
         ok=ok,
         goal_id=None,
         operation="attach",
         execute=execute,
         status="configured" if execute and ok else "preview_ready" if ok else "blocked",
-        blocker=None if ok else "goal_attach_failed",
-        public_summary=(
-            "attached the selected goals to one shared provider target"
-            if execute and ok
-            else "previewed the selected shared-target attachments"
-            if ok
-            else "shared-target attachment stopped at the first failed goal"
+        blocker=None if ok else interruption or "goal_attach_failed",
+        public_summary=summary,
+        external_write_performed=(
+            interrupted_status == "unknown" or any(item["external_write_performed"] for item in results)
         ),
-        external_write_performed=external_write_performed,
-        readback_verified=bool(execute and ok and readback_verified),
-        details={
-            "target_name": target_name,
-            "goal_count": len(unique_goal_ids),
-            "completed_count": len(results),
-            "results": results,
-        },
+        readback_verified=ok and all(item["readback_verified"] for item in results),
+        details=batch,
     )
 
 
@@ -465,7 +489,7 @@ def _quota_packet(
         limit=20,
         goal_id=goal_id,
     )
-    packet = _lazy("build_quota_should_run")(
+    packet: dict[str, Any] = _lazy("build_quota_should_run")(
         status,
         goal_id=goal_id,
         agent_id=agent_id,
