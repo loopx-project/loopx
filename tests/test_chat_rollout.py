@@ -386,8 +386,11 @@ def test_retirement_waits_for_unvisited_queue_without_blocking_control(monkeypat
             assert generation.receive(control)["protocol"] == 1
             command(start)
             assert scanning.wait(5)
-            command(b"D")
-            until(lambda: command(b"S")["background_stopped"])
+            # An in-flight callback can hold the controller lock while
+            # stopping. The listener must still be able to route connections.
+            with controller.lock:
+                command(b"D")
+                until(lambda: command(b"S")["background_stopped"])
             state = command(b"R")
             assert state["owned"] == state["wake"] == []
             assert state["busy"]
