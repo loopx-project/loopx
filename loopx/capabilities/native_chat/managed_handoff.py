@@ -361,6 +361,8 @@ def prepare_core_executor_cutover(
     goal_id, agent_id, sid = str(receiver.get("goal_id") or ""), str(receiver.get("managed_agent_id") or ""), str(receiver.get("session_id") or "")
     if not (goal_id and agent_id and sid):
         raise ManagedHandoffConflict("Missing managed executor identity or runtime.")
+    if auto_rotation and not source.get("upstream_thread_id"):
+        raise ManagedHandoffConflict("Missing source thread for automatic rotation.")
     transcript = controller.store._session_dir(sid) / "messages.jsonl"
     return prepare_executor_cutover(
         _handoff_root(controller, goal_id), goal_id=goal_id, agent_id=agent_id, from_executor=from_executor, to_executor=to_executor,

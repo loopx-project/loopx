@@ -75,12 +75,12 @@ function projectExecutorHandoff(request: JsonObject): JsonObject {
   // Check the same source before opening a replacement and again on the publication snapshot.
   const sourceThread = request.rotation_source;
   const bound = current?.native_session_id;
-  const ownsSource = !!sourceThread && (!bound || sourceThread === bound);
+  const ownsSource = !bound || sourceThread === bound;
   const keepReview = Boolean(reviewDue && pending.to_executor === current?.executor_id);
-  const canRotate = ownsSource && (ledger.pending_cutover === null || keepReview);
+  const canRotate = ledger.pending_cutover === null || keepReview;
   if (request.event === "pending") {
     if (sourceThread) return {allowed: request.require_settled === true
-      ? sourceThread === bound && ledger.pending_cutover === null : canRotate};
+      ? sourceThread === bound && ledger.pending_cutover === null : ownsSource && canRotate};
     return {review: reviewDue
       ? {agent_id: ledger.agent_id, frontier_revision: revision} : null};
   }
@@ -116,8 +116,9 @@ function projectExecutorHandoff(request: JsonObject): JsonObject {
   const rotation = request.event === "cutover" && request.auto_rotation === true &&
     request.source_executor === target && (!current || current.executor_id === target) && request.explicit_replan !== true;
   const reconnect = request.recover_empty === true;
-  if (request.event === "cutover" && (sourceThread || rotation) &&
-      (!rotation || !(reconnect ? ownsSource : canRotate) || !session || session === sourceThread)) {
+  // Direct ledger recording has no provider launch. Managed publication supplies the original thread.
+  if ((request.event === "cutover" && sourceThread && (!rotation || !ownsSource || !session || session === sourceThread)) ||
+      (rotation && !canRotate && !(reconnect && sourceThread))) {
     throw new EffectRuntimeRequestError("executor rotation no longer owns the source thread");
   }
   // Reopening a thread during a handoff must preserve the trigger already admitted for this Turn.

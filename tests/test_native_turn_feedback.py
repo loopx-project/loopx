@@ -535,8 +535,7 @@ def test_two_terminal_transport_stops_offer_one_in_place_handoff(tmp_path, monke
     assert not offer()
     turns[0]["completed_at"] = "2026-01-01T00:02:03Z"
     assert offer()
-    record_executor_cutover(tmp_path, **dict(binding, native_session_id="replacement"),
-                            from_executor="agy-cli", to_executor="agy-cli", rotation_source="original", auto_rotation=True)
+    record_executor_cutover(tmp_path, **binding, from_executor="agy-cli", to_executor="agy-cli", auto_rotation=True)
     assert not offer()
 
 

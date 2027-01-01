@@ -96,6 +96,7 @@ def bind_turn_completion_workspace(
 
 @dataclass(frozen=True)
 class TurnExecutionWiring:
+    native_thread_id: str | None
     dispatch_operation: str | None
     strategy_config: dict[str, Any]
     planned_binding_scope: str
@@ -490,6 +491,7 @@ def resolve_turn_execution_wiring(
         )
 
     return TurnExecutionWiring(
+        native_thread_id=getattr(native_host_runner, "native_thread_id", None),
         dispatch_operation=dispatch_operation,
         strategy_config=strategy_config,
         planned_binding_scope=planned_binding_scope,
@@ -509,7 +511,6 @@ def resolve_turn_execution_wiring(
 def finalize_turn_run_once_result(
     result: dict[str, Any],
     *,
-    native_thread_id: str | None = None,
     args: argparse.Namespace,
     payload: Mapping[str, Any],
     transaction: Mapping[str, Any],
@@ -606,7 +607,7 @@ def finalize_turn_run_once_result(
         observe_turn_executor_activity(
             runtime_root, goal_id=args.goal_id, agent_id=args.agent_id, host=args.host,
             runtime_id=getattr(args, "oar_runtime", None),
-            native_session_id=native_thread_id,
+            native_session_id=wiring.native_thread_id,
             work_attempted=bool(
                 isinstance(effects, Mapping)
                 and effects.get("host_invoked") is True
