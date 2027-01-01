@@ -11,7 +11,7 @@ import {coordinationTodoWriteScopes} from "./todo_write_scopes.ts";
 import {decideTaskLeaseAcquire} from "../work_items/task_lease_acquire_decision.ts";
 import {leaseOwnerRejection, leaseExecutionTargetRejection} from "../work_items/task_lease_eligibility.ts";
 import type {CoordinationTodoUpdateInput} from "./todo_update_intent.ts";
-import {deferredReopenRejection, isDeferredReopen, isOwnerDeferral} from "./todo_deferred_lifecycle.ts";
+import {type PauseResumeLeaseState, deferredReopenRejection, isDeferredReopen, isOwnerDeferral} from "./todo_deferred_lifecycle.ts";
 import {blockedLifecycleRejection, isBlockedLifecycleTransition} from "./todo_blocked_lifecycle.ts";
 import {TODO_WORK_REQUIREMENT_FIELDS} from "../todos/work_requirements.ts";
 import {isOwnerWorkRequirementsRevision} from "./todo_work_requirements_lifecycle.ts";
@@ -124,7 +124,7 @@ export function evaluateCanonicalTaskLeaseProof(input: {
 export type TodoUpdateLeaseRecovery = JsonObject & {
   action: "inspect_current_proof" | "reconcile_lease_owner" | "resolve_acquire_rejection" |
     "resolve_lifecycle_edit" | "acquire_fresh_lease" | "claim_task";
-  lease_state: "absent" | "active" | "released" | "expired";
+  lease_state: PauseResumeLeaseState;
   owner_relation: "none" | "same_owner" | "foreign_owner";
 };
 
@@ -214,7 +214,7 @@ export function todoUpdateLeaseRecovery(head: JsonObject, input: CoordinationTod
   const reopen = {...input, patch: {}, clear_fields: [], planning_intent: {
     status: "open", reason: "Reviewed lifecycle recovery", clear_resume_when: true,
   }};
-  const lifecycleFacts = {goal_id: input.goal_id, todo_id: input.todo_id,
+  const lifecycleFacts = {todo, goal_id: input.goal_id, todo_id: input.todo_id,
     actor_agent_id: input.actor_agent_id, registered_agents: input.registered_agents,
     lease: lease === null ? undefined : index.leases.get(input.todo_id),
     lease_idempotency_key: input.lease_idempotency_key ?? null,
@@ -323,10 +323,7 @@ export function todoUpdateLeaseRecovery(head: JsonObject, input: CoordinationTod
   if (dependency !== null && mode === "hard_lease" && leaseState === "released" &&
       sameOwner && todo.claimed_by === input.actor_agent_id && todo.task_class === "advancement_task" &&
       isBlockedLifecycleTransition(dependencyPause, todo) &&
-      blockedLifecycleRejection({goal_id: input.goal_id, todo_id: input.todo_id,
-        actor_agent_id: input.actor_agent_id, registered_agents: input.registered_agents,
-        lease: index.leases.get(input.todo_id), lease_idempotency_key: null,
-        lease_expected_version: null, now: input.now}) === null) {
+      blockedLifecycleRejection({...lifecycleFacts, lease_idempotency_key: null, lease_expected_version: null}) === null) {
     return {...base, action: "resolve_lifecycle_edit", reason_code: dependency.code,
       reason: "Keep waiting if the dependency remains valid. For an evidence-backed owner replan, first block the unchanged Todo and clear its obsolete wait through the existing lifecycle, then reopen it. Each step requires fresh provider CAS and its own operation identity; neither consumes an old lease or grants execution. Optional note/evidence may accompany the transition; text, requirements and ownership edits remain separate. Actual execution still needs a fresh lease afterwards.",
       lifecycle_replan: {condition: "owner_reviewed_obsolete_dependency", steps: [

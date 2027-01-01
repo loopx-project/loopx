@@ -215,12 +215,7 @@ export function todoUpdateAdmissionRejection(
           lease_expected_version: input.lease_expected_version ?? null, now: input.now});
         if (fence.outcome !== "apply") return withRecovery(reject(String(fence.code), "Explicit execution proof is stale or unavailable; inspect this Todo before retrying"));
       }
-      if (lease !== undefined) {
-        const repository = ownerAdministrativeRepositoryRejection(todo,
-          canonicalTaskLease(lease, input.goal_id, input.todo_id), input.actor_agent_id);
-        if (repository !== null) return withRecovery(reject(repository, "Lifecycle change must preserve the execution repository"));
-      }
-      return withRecovery(blockedLifecycleRejection({goal_id: input.goal_id, todo_id: input.todo_id,
+      return withRecovery(blockedLifecycleRejection({todo, goal_id: input.goal_id, todo_id: input.todo_id,
         actor_agent_id: input.actor_agent_id, registered_agents: input.registered_agents,
         lease, lease_idempotency_key: input.lease_idempotency_key ?? null,
         lease_expected_version: input.lease_expected_version ?? null, now: input.now,
@@ -232,7 +227,7 @@ export function todoUpdateAdmissionRejection(
   }
   if ((mode === "hard_lease" || lease !== undefined) && isDeferredReopen(input, todo)) {
     try {
-      return withRecovery(deferredReopenRejection({goal_id: input.goal_id, todo_id: input.todo_id,
+      return withRecovery(deferredReopenRejection({todo, goal_id: input.goal_id, todo_id: input.todo_id,
         actor_agent_id: input.actor_agent_id, registered_agents: input.registered_agents,
         lease, lease_idempotency_key: input.lease_idempotency_key ?? null,
         lease_expected_version: input.lease_expected_version ?? null, now: input.now}));
