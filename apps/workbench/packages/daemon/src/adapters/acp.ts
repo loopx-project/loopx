@@ -1193,16 +1193,22 @@ export abstract class AcpAdapter implements AgentAdapter {
     return this.withAgent(tmpdir(), async (peer) => {
       const out: AgentSessionSummary[] = [];
       let cursor: string | undefined;
-      // Pages are followed until the agent stops giving a cursor; the cap is only a guard against a loop.
-      for (let page = 0; page < 50; page++) {
+      const cursors = new Set<string>();
+      // ACP agents choose the page size. Allow even one-row pages to fill the
+      // local session window, but bound agents that keep minting new cursors.
+      const maxPages = 2_000;
+      for (;;) {
         const res = await peer.request('session/list', cursor ? { cursor } : {});
         for (const s of res?.sessions ?? []) {
           out.push({ id: String(s.sessionId), cwd: String(s.cwd ?? ''), title: sanitizeSessionTitle(String(s.title ?? '')), updatedAt: s.updatedAt ?? null });
         }
         cursor = res?.nextCursor ?? undefined;
-        if (!cursor) break;
+        if (!cursor) return out;
+        // Reject incomplete scans so LocalSessions retains its last good index.
+        if (cursors.has(cursor)) throw new Error('ACP returned a repeated session cursor');
+        cursors.add(cursor);
+        if (cursors.size >= maxPages) throw new Error('ACP session list exceeded the page limit');
       }
-      return out;
     });
   }
 

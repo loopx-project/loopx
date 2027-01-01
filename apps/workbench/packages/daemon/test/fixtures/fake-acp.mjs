@@ -286,7 +286,7 @@ rl.on('line', (line) => {
       const all = file && existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : [];
       const start = msg.params?.cursor ? Number(msg.params.cursor) : 0;
       const page = all.slice(start, start + 2);
-      const next = start + 2 < all.length ? String(start + 2) : undefined;
+      const next = process.env.FAKE_ACP_REPEAT_CURSOR ? '2' : start + 2 < all.length ? String(start + 2) : undefined;
       return out({ jsonrpc: '2.0', id: msg.id, result: { sessions: page, ...(next ? { nextCursor: next } : {}) } });
     }
     case 'session/fork':
