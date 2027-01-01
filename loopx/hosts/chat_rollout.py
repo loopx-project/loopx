@@ -141,7 +141,8 @@ def _session_route(conn: socket.socket) -> str | None:
 class _Listener:
     def __init__(self, releases: Path, args: list[str], pin: Path, initial: Message):
         self.releases, self.args, self.pin = releases, args, pin
-        self.lock = threading.Lock()
+        self.lock = threading.Condition()
+        self.restarting = False
         self.active = _Generation(releases, initial, args)
         # Routing hints only. The queue claim gate still owns each Session.
         self.draining: dict[_Generation, set[str]] = {}
@@ -152,18 +153,32 @@ class _Listener:
         # The control loop and each route hold the same lock. Replace an
         # exited worker only before transferring a new connection. A lost
         # acknowledgement after transfer must never trigger a second dispatch.
-        if self.active.process.poll() is not None:
+        self.lock.wait_for(lambda: not self.restarting)
+        if self.active in self.draining or self.active.process.poll() is not None:
             self._replace_active()
         return self.active
 
     def _replace_active(self) -> None:
-        self.active.close()
-        replacement = _Generation(self.releases, self.active.identity, self.args)
+        # Only fresh admissions need the replacement. Keep the ordered control
+        # channels of surviving owners available while the new worker starts.
+        old = self.active
+        rollback = old in self.draining
+        if not rollback:
+            old.close()
+        op = b"A" if rollback else (b"F" if self.draining else b"I")
+        self.restarting = True
+        self.lock.release()
         try:
-            replacement.command(b"F" if self.draining else b"I")
-        except (OSError, EOFError, ValueError):
-            replacement.close()
-            raise
+            replacement = _Generation(self.releases, old.identity, self.args)
+            try:
+                replacement.command(op)
+            except BaseException:
+                replacement.close()
+                raise
+        finally:
+            self.lock.acquire()
+            self.restarting = False
+            self.lock.notify_all()
         self.active = replacement
 
     def route(self, conn: socket.socket) -> None:
@@ -204,8 +219,11 @@ class _Listener:
             owned = self._census(worker, state)
             if owned or state["busy"]:
                 return owned
-        del self.draining[worker]
-        worker.close()
+        # Keep retirement visible until a replacement acknowledges startup,
+        # even if the last Session finishes while the lock is released.
+        if worker is not self.active:
+            del self.draining[worker]
+            worker.close()
         return set()
 
     def advance(self) -> None:
@@ -231,23 +249,22 @@ class _Listener:
             # Continue serving on the old worker while scheduled callbacks
             # finish. Only the claim barrier and commit serialize with ingress.
             with self.lock:
-                state = self.active.command(b"D")
+                old = self._live_active()
+                state = old.command(b"D")
             while not state["background_stopped"]:
                 time.sleep(.1)
                 with self.lock:
-                    state = self.active.command(b"S")
+                    state = old.command(b"S")
             with self.lock:
-                old = self.active
                 self._census(old, old.command(b"R"))
                 try:
                     write_json_atomic(self.pin, identity, mode=0o600, fsync_directory=True)
                     candidate.command(b"A")
                 except (OSError, EOFError, ValueError):
-                    # Retired claims are irreversible. Recover the last known
-                    # release as a fresh worker, preserving old live controls.
-                    self.active = _Generation(self.releases, old.identity, self.args)
-                    self.active.command(b"A")
+                    # A restart must not select the rejected release even
+                    # if starting the fallback also fails.
                     write_json_atomic(self.pin, old.identity, mode=0o600, fsync_directory=True)
+                    self._replace_active()
                     raise
                 self.active = candidate
         finally:
