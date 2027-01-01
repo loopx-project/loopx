@@ -286,16 +286,19 @@ def chat_verified(
         ),
     )
     response = json_payload(result)
+    data = response.get("data", response)
     # A successful get by ID need not echo the ID. Reject explicit disagreement.
     return (
-        bool(response) and response.get("identity", identity) == identity and not command_failed(result, response)
+        isinstance(data, Mapping) and bool(data)
+        and response.get("identity", identity) == identity
+        and not any(command_failed(result, record) for record in (response, data))
         and all(value == chat_id for value in chat_response_ids(response))
     )
 
 
 def _listed_bot(
     *, runner: CommandRunner, cli_bin: str, profile: str | None, chat_id: str,
-    app_id: str, before_invite: bool = False,
+    app_id: str, before_invite: bool = False, require_access: bool = False,
 ) -> bool | None:
     """Only a complete bot list can establish absence for an invitation."""
     def query(identity: str) -> Mapping[str, Any]:
@@ -307,11 +310,14 @@ def _listed_bot(
             ],
         ))
 
+    def can_access() -> bool:
+        return chat_verified(runner=runner, cli_bin=cli_bin, profile=profile, identity="bot", chat_id=chat_id)
+
     identity = "bot"
     result = query(identity)
     if result.get("returncode") != 0:
         # Some tenants deny enumeration even to a member. Check the selected bot.
-        if chat_verified(runner=runner, cli_bin=cli_bin, profile=profile, identity="bot", chat_id=chat_id):
+        if can_access():
             return True
         if not before_invite:
             return None
@@ -339,6 +345,9 @@ def _listed_bot(
             return None
         ids.add(member)
     if app_id in ids:
+        # A failed access check is inconclusive, never consent to invite.
+        if require_access and not can_access():
+            return None
         return True
     # The raw items shape can establish presence, but only the shortcut's
     # bot bucket includes its own completeness information.
@@ -411,7 +420,7 @@ def ensure_bot_chat_membership(
 
     present = _listed_bot(
         runner=runner, cli_bin=cli_bin, profile=bot_profile,
-        chat_id=chat_id, app_id=app_id, before_invite=True,
+        chat_id=chat_id, app_id=app_id, before_invite=True, require_access=True,
     )
     if present is None:
         return BotChatMembershipResult.ALREADY_UNVERIFIED
@@ -429,18 +438,13 @@ def ensure_bot_chat_membership(
             or data.get("invalid_id_list") or data.get("not_existed_id_list") or data.get("pending_approval_id_list")
         ):
             return BotChatMembershipResult.ADD_UNKNOWN
-        if not bot_membership_verified(
-            runner=runner, cli_bin=cli_bin, profile=bot_profile, chat_id=chat_id, app_id=app_id,
-        ):
+        if _listed_bot(
+            runner=runner, cli_bin=cli_bin, profile=bot_profile, chat_id=chat_id,
+            app_id=app_id, require_access=True,
+        ) is not True:
             return BotChatMembershipResult.ADDED_UNVERIFIED
-    if not chat_verified(
-        runner=runner, cli_bin=cli_bin, profile=bot_profile, identity="bot", chat_id=chat_id,
-    ):
-        return (
-            BotChatMembershipResult.ALREADY_UNVERIFIED if present
-            else BotChatMembershipResult.ADDED_UNVERIFIED
-        )
-    return BotChatMembershipResult.ALREADY_VERIFIED if present else BotChatMembershipResult.ADDED_VERIFIED
+        return BotChatMembershipResult.ADDED_VERIFIED
+    return BotChatMembershipResult.ALREADY_VERIFIED
 
 
 def message_readback_verified(

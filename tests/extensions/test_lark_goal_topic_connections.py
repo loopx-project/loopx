@@ -1289,8 +1289,29 @@ def test_connect_uses_bot_chat_access_when_member_listing_is_unavailable(
         for call in state["calls"]
         if "chats" in call and "get" in call and "--as" in call
     ]
-    assert bot_chat_checks
+    assert len(bot_chat_checks) == 1
     assert all(call[call.index("--as") + 1] == "bot" for call in bot_chat_checks)
+
+
+@pytest.mark.parametrize("data", [
+    {"chat_id": CHAT_ID, "ok": False},
+    {"chat_id": CHAT_ID, "code": 43},
+    {"chat_id": CHAT_ID, "error": "unavailable"},
+    None,
+])
+def test_chat_error_cannot_verify_listed_bot(tmp_path: Path, data: object) -> None:
+    state: dict[str, Any] = {}
+    base = _runner(state)
+
+    def runner(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, Any]:
+        if "chats" in args and "get" in args:
+            return {"returncode": 0, "stdout": json.dumps({"ok": True, "data": data})}
+        return base(args, cwd, timeout)
+
+    result = _connect_default_product_group(tmp_path, runner)
+    assert result["blocker"] == "channel_membership_unverified"
+    assert not result["external_write_performed"]
+    assert not any("+messages-send" in call or "chat.members" in call for call in state["calls"])
 
 
 def test_existing_member_readback_failure_does_not_claim_external_write(
