@@ -1213,7 +1213,7 @@ def _open_writeback_lock_timeout_unsettled(
 def _choice_needs_progress(execution: Mapping[str, Any]) -> bool:
     """Fetch evidence for the controller, which alone decides whether a stop can clear."""
     return "status" not in execution or execution.get("result_kind") in (
-        "repair_required", "validation_failed", "host_failure",
+        "repair_required", "validation_failed", "host_failure", "wait",
     )
 
 
@@ -1304,7 +1304,7 @@ def task_stop_observation(
 ) -> dict[str, Any] | None:
     request = turn["loopx_request"]
     needs_window = (_choice_needs_progress(execution)
-                    or execution.get("result_kind") in ("wait", "user_action_required")
+                    or execution.get("result_kind") == "user_action_required"
                     or needs_settlement_journal(execution))
     if controller is None or not needs_window or not request.get("host"):
         return stopped_turn_observation(controller, actor, turn, execution)
@@ -1812,6 +1812,7 @@ def held_choice_ids(
     index = index or managed_history(store, actor["session_id"], revisions)
     stopped: list[ScheduledTurnCheck] = []
     user_action_tids: set[str] = set()
+    superseded: set[str] = set()
     for turn in index.earlier_choices(store, actor["session_id"], revisions):
         request, execution = turn.get("loopx_request"), completed_native_execution(turn)
         if not isinstance(request, Mapping) or not execution:
@@ -1823,8 +1824,6 @@ def held_choice_ids(
         owner = retained_choice_owner(store, session, actor, turn)
         if not _owned_execution(owner, turn, operation, choices):
             continue
-        if superseded_stop(execution, owner_wake, index, turn.get("completed_at")):
-            continue
         if (controller is not None and _choice_needs_progress(execution)
                 and _indexed_progress(store, actor, tid, turn, None, controller, index, revision=choices[tid])):
             continue
@@ -1833,6 +1832,10 @@ def held_choice_ids(
                 and _progress_after_wait(store, actor, tid, turn, None, controller=controller, index=index)):
             continue
         if execution.get("status") in ("stopped", "failed") or execution.get("result_kind") == "repair_required":
+            # New input can lift a hold. Keep Core's positive renewal too:
+            # otherwise we retry the same occupied choice instead of its due task.
+            if superseded_stop(execution, owner_wake, index, turn.get("completed_at")):
+                superseded.add(tid)
             proof = task_stop_observation(controller, session, actor, turn, execution, latest=True, review=(index, turn, tid))
             if proof and execution.get("status") == "failed" and (reset := _quota_reset_seconds(execution)):
                 execution = {**execution, "quota_reset_seconds": reset}
@@ -1846,7 +1849,7 @@ def held_choice_ids(
     outcomes = scheduled_turn_followups(guard, stopped, actor=actor)
     if renewed is not None:
         renewed.update(item["resume_todo_id"] for item in outcomes if "resume_todo_id" in item)
-    excluded = {item["exclude_todo_id"] for item in outcomes if "exclude_todo_id" in item}
+    excluded = {item["exclude_todo_id"] for item in outcomes if "exclude_todo_id" in item} - superseded
     if user_action_held is not None:
         user_action_held.update(excluded & user_action_tids)
     return excluded

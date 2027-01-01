@@ -1307,3 +1307,47 @@ def test_reviewed_failed_choice_opens_fresh_task_without_replaying_selection(ste
     assert result["receipt"]["lineage"]["todo_id"] == task
     assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
     assert store.load_turn(sid, failed["turn_id"])["response"]["native_loopx"] == original
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_owner_recheck_preserves_a_due_selected_wait(steward, tmp_path, monkeypatch, provider):
+    import time
+    from types import SimpleNamespace
+    from loopx.capabilities.native_chat import managed_retry
+    from test_managed_progress_recovery import _managed_progress
+    from test_native_steward_private import finish
+
+    service, sid, owner, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
+    store, runtime, *_ = steward
+    agent = owner["agent_id"]
+    actor = service._request(sid, agent, "preview")["actor"]
+    sibling = _add_sibling(runtime, actor)
+    guard = continuation.check_continuation(service, actor, (), session=store.load_session(sid))[1]
+    chosen = guard["selected_todo"]["todo_id"]
+    calls = _select_task(monkeypatch, chosen)
+    with monkeypatch.context() as patch:
+        _wait_then_review(patch, capture, [])
+        first = finish(runtime, continuation.advance_idle_session(service, actor))
+    assert set(first["loopx_request"]["advancement_choices"]) == {task, sibling}
+    stopped = first["response"]["native_loopx"]
+    assert stopped["result_kind"] == "wait" and stopped["quota_slot_spend_count"] == 0
+
+    monkeypatch.setattr(managed_retry, "time", SimpleNamespace(time_ns=lambda: time.time_ns() + 3_600_000_000_000))
+    wake = dict(agent_id=agent, operation_id="recheck-due", owner_wake=True)
+    resumed, created = service.advance(sid, **wake)
+    assert created and resumed["loopx_request"]["todo_id"] == chosen
+    result = finish(runtime, resumed)["response"]["native_loopx"]
+    assert result["result_kind"] == "validated_progress" and result["quota_slot_spend_count"] == 1
+    previous, created = service.advance(sid, **wake)
+    assert not created and previous["turn_id"] == resumed["turn_id"]
+    assert calls == ["readOnly", "workspaceWrite", "workspaceWrite"]
+    assert store.load_turn(sid, first["turn_id"])["response"]["native_loopx"] == stopped
+
+    # Consuming the reservation must not keep the sibling out of future choices.
+    other, = {task, sibling} - {chosen}
+    calls = _select_task(monkeypatch, other)
+    fresh = continuation.advance_idle_session(service, actor)
+    assert fresh and set(fresh["loopx_request"]["advancement_choices"]) == {task, sibling}
+    final = finish(runtime, fresh)["response"]["native_loopx"]
+    assert final["receipt"]["lineage"]["todo_id"] == other
+    assert calls == ["readOnly", "workspaceWrite"]
