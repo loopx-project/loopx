@@ -383,6 +383,20 @@ def test_unverified_send_survives_interrupt_and_retries_only_the_read(tmp_path: 
     assert mismatch["external_write_performed"] is False
     assert mismatch["status"] == "sent_unverified" and mismatch["pending_count"] == 1
     assert receipt()["verified_at"] is None
+    def wrong_destination(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, Any]:
+        result = transport(args, cwd, timeout)
+        if "+messages-mget" in args:
+            payload = json.loads(result["stdout"])
+            rows = payload["data"]["items"]
+            rows[0]["chat_id"] = "oc_other_fixture"
+            rows.append({**rows[0], "message_id": "om_sibling", "chat_id": CHAT_ID})
+            result["stdout"] = json.dumps(payload)
+        return result
+
+    wrong = refresh(wrong_destination)
+    assert wrong["readback_verified"] is False and wrong["pending_count"] == 1
+    assert receipt()["state"] == "sent_unverified"
+    # The CLI may omit the chat field on the correct row of a sent message.
     for _ in range(2):
         recovered = refresh(transport)
         assert recovered["readback_verified"] is True and recovered["pending_count"] == 0
@@ -392,7 +406,7 @@ def test_unverified_send_survives_interrupt_and_retries_only_the_read(tmp_path: 
     assert final["sent_at"] == saved["sent_at"]
     assert sum("+messages-send" in args for args in calls) == 1
     reads = [args[args.index("--message-ids") + 1] for args in calls if "+messages-mget" in args]
-    assert reads == [MESSAGE_ID, MESSAGE_ID]
+    assert reads == [MESSAGE_ID] * 3
 
 
 @pytest.mark.parametrize("invalid_id", [None, "", "invalid", 42])

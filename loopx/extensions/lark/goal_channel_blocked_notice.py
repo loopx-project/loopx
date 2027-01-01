@@ -352,7 +352,7 @@ def deliver_blocked_notices(
         changed = False
         if not message_readback_verified(
             runner=runner, cli_bin=cli_bin, profile=profile, identity="bot",
-            message_id=message_id, expected_text=message,
+            message_id=message_id, expected_text=message, expected_chat_id=chat_id,
         ):
             result.update(ok=False, status="sent_unverified", blocker="readback_mismatch")
             continue
