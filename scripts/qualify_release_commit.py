@@ -470,8 +470,27 @@ def _split_inputs(
     return "least_duration", durations_path.read_bytes()
 
 
+def _workbench_pytest_inputs(repo_root: Path) -> str:
+    """Include ignored build outputs and prerequisites used by Workbench CLI tests."""
+    from loopx.cli_commands.workbench_build import digest
+
+    app = repo_root / "apps/workbench"
+    oar = repo_root / "node_modules/@botiverse/oar"
+    inputs = (
+        app / "packages/daemon/dist",
+        app / "packages/web/dist",
+        app / "node_modules/.bin/tsc",
+        oar / "package.json",
+        oar / "dist",
+    )
+    # A clean Git tree can have no build, a daemon-only build, or a full build.
+    # npm launchers can be links. Bind their contents as well as availability.
+    return digest(repo_root, [path.resolve(strict=True) for path in inputs if path.exists()])
+
+
 def shard_selection_fingerprint(
     *,
+    repo_root: Path,
     python_bin: Path,
     tool_path: str,
     shards: int,
@@ -486,6 +505,7 @@ def shard_selection_fingerprint(
         {
             # Keep the launch path: different virtualenvs can symlink the same interpreter.
             "python": str(python_bin),
+            "workbench": _workbench_pytest_inputs(repo_root),
             "toolchain": release_toolchain(tool_path, [
                 Path(__file__), REPO_ROOT / "scripts/ci/release_pytest.py",
             ]),
@@ -1303,6 +1323,7 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
 
     def fingerprint(groups: int) -> str:
         return shard_selection_fingerprint(
+            repo_root=repo_root,
             python_bin=python_bin,
             tool_path=tool_path,
             shards=groups,

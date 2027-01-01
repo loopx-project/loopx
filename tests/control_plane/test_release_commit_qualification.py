@@ -682,6 +682,7 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(
     expected = _source()
     monkeypatch.delenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", raising=False)
     selection_fp = runner.shard_selection_fingerprint(
+        repo_root=tmp_path,
         shards=12, split_algorithm="duration_based_chunks", seed=None, extra_pytest_args=[],
         python_bin=Path(sys.executable), tool_path=os.environ["PATH"],
     )
@@ -1309,6 +1310,53 @@ def test_release_rejects_unfrozen_selection_before_reuse(
         os.umask(mask)
     assert error.value.code == 2 and "reporting options only" in capsys.readouterr().err
     assert not receipt.exists()
+
+
+def test_release_resume_tracks_ignored_workbench_build(tmp_path: Path) -> None:
+    from scripts.qualify_release_commit import main
+
+    repo = _clean_release_repo(tmp_path, {
+        "test_build.py": """from pathlib import Path
+import pytest
+
+adapter = Path(__file__).parents[1] / "apps/workbench/packages/daemon/dist/adapters/oar.js"
+
+def test_always():
+    pass
+
+@pytest.mark.skipif(not adapter.exists(), reason="Build the daemon first")
+def test_adapter():
+    assert adapter.read_bytes() == b"good"
+""",
+    })
+    (repo / ".git/info/exclude").write_text("dist/\nnode_modules/\n")
+    adapter = repo / "apps/workbench/packages/daemon/dist/adapters/oar.js"
+    out = tmp_path / "results"
+
+    def run(passed: int, skipped: int, *, resumed: bool = False, failed: int = 0) -> None:
+        assert main([
+            "--repo-root", str(repo), "--output-dir", str(out), "--shards", "1",
+            "--no-pytest-split", "--no-keep-failed-namespaces",
+        ]) == failed
+        receipt = json.loads((out / "receipt-pytest.json").read_bytes())
+        assert receipt["summary"] == dict(passed_count=passed, skipped_count=skipped, failed_count=failed)
+        shard, = json.loads((out / "pytest-shards-process-summary.json").read_bytes())["shards"]
+        assert shard["resumed"] is resumed
+
+    run(1, 1)
+    adapter.parent.mkdir(parents=True)
+    adapter.write_bytes(b"good")
+    run(2, 0)
+    unrelated = repo / "node_modules/unrelated"
+    unrelated.mkdir(parents=True)
+    (unrelated / "note").write_bytes(b"unrelated")
+    run(2, 0, resumed=True)
+    adapter.unlink()
+    run(1, 1)
+    adapter.write_bytes(b"good")
+    run(2, 0)
+    adapter.write_bytes(b"oops")
+    run(1, 0, failed=1)
 
 
 def test_release_resume_requires_the_same_python_and_tool_order(tmp_path: Path) -> None:
