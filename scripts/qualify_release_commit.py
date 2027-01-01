@@ -965,7 +965,7 @@ def _run_shard(
     # A retry can reuse a shard even if the coordinator never reached its
     # final fingerprint check. Check PATH precedence on both sides of the run.
     def check_tools() -> None:
-        if verify_tree.release_tool_paths(tool_path) != tools:
+        if verify_tree.release_tool_paths(tool_path, cwd=repo_root) != tools:
             raise RuntimeError(f"release tools changed during qualification of shard {group}")
 
     with _PytestNamespace(f"lxq-{group}-", keep_failed=keep_failed_namespaces) as attempt:
@@ -1309,7 +1309,7 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
             store_durations=store_durations,
         )
 
-    tools = verify_tree.release_tool_paths(tool_path)
+    tools = verify_tree.release_tool_paths(tool_path, cwd=repo_root)
 
     def fingerprint(groups: int, paths: tuple[str, ...]) -> str:
         return shard_selection_fingerprint(
@@ -1389,7 +1389,7 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
     if final_source != source:
         raise RuntimeError("candidate source changed during qualification")
 
-    if fingerprint(shards, verify_tree.release_tool_paths(tool_path)) != selection_fp:
+    if fingerprint(shards, verify_tree.release_tool_paths(tool_path, cwd=repo_root)) != selection_fp:
         raise RuntimeError("release tools changed during qualification")
     counts, all_ok = _reduce_shards(output_dir, results)
     if all_ok and not _complete_partition(results):

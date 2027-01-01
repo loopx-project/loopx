@@ -1374,6 +1374,44 @@ def test_tool():
     assert json.loads((out / "receipt-pytest.json").read_text())["status"] == "failed"
 
 
+def test_release_retry_looks_up_relative_tools_from_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts.qualify_release_commit import main
+
+    repo = _clean_release_repo(tmp_path, {
+        "test_tool.py": """import shutil
+from pathlib import Path
+
+def test_tool():
+    with Path("../visits").open("ab") as visits:
+        visits.write(Path(shutil.which("uv")).read_bytes())
+""",
+    })
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    name = "uv.exe" if os.name == "nt" else "uv"
+    for owner in (tmp_path, caller):
+        (owner / "tools").mkdir()
+        tool = owner / "tools" / name
+        tool.write_bytes(b"a")
+        tool.chmod(0o755)
+    (caller / "nested").mkdir()
+    monkeypatch.chdir(caller / "nested")
+    monkeypatch.setenv("PATH", "../tools" + os.pathsep + os.environ["PATH"])
+    args = [
+        "--repo-root", str(repo), "--output-dir", str(tmp_path / "out"),
+        "--shards", "1", "--no-pytest-split", "--no-keep-failed-namespaces",
+    ]
+    assert main(args) == 0
+    (tmp_path / "tools" / name).write_bytes(b"b")
+    assert main(args) == 0
+    assert (tmp_path / "visits").read_bytes() == b"ab"
+    (caller / "tools" / name).write_bytes(b"c")
+    assert main(args) == 0
+    assert (tmp_path / "visits").read_bytes() == b"ab"
+
+
 def test_release_retry_excludes_shard_that_saw_a_new_tool(tmp_path: Path) -> None:
     from scripts.qualify_release_commit import main
 

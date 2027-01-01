@@ -74,7 +74,16 @@ def _file_digest(path: Path, *, executable: bool = False) -> str:
         ))
 
 
-def release_tool_paths(tool_path: str) -> tuple[str, ...]:
+def release_tool_paths(tool_path: str, *, cwd: Path | None = None) -> tuple[str, ...]:
+    # Keep the child environment unchanged. Empty PATH entries also mean
+    # the child's working directory. Preserve symlinks and subsequent "..".
+    entries = tool_path.split(os.pathsep)
+    if cwd is not None:
+        tool_path = os.pathsep.join(os.path.join(cwd, entry) for entry in entries)
+    else:
+        # A pack runs in a fresh temporary home. Only absolute entries
+        # can be checked across invocations from the coordinator.
+        tool_path = os.pathsep.join(entry for entry in entries if os.path.isabs(entry))
     paths = (shutil.which(name, path=tool_path) for name in ("node", "git", "uv"))
     return (sys.executable, *(path for path in paths if path))
 
@@ -196,7 +205,10 @@ def run_release_verify_tree(
             diagnostics.mkdir(mode=0o700)
         except OSError:
             raise ValueError("VerifyTree diagnostics require a new private directory") from None
-    context = _inputs(core, packs, source, pinned) if resume else None
+    inputs = _inputs(core, packs, source, pinned) if resume else None
+    # Relative lookups can differ for every pack. Keep checking the other
+    # inputs during execution, but never reuse or publish a checkpoint.
+    context = inputs if all(os.path.isabs(entry) for entry in os.get_exec_path()) else None
     pack_ids = required_release_verify_tree_packs()
     if context and isinstance(previous, dict) and previous.get("source") != source:
         # The same reducer verifies ancestry, schema, original commit and all
@@ -232,16 +244,17 @@ def run_release_verify_tree(
             print(f"Resuming verified offline pack {pack_id}", file=sys.stderr, flush=True)
         if clean_release_revision(packs) != pinned or collect_release_source_identity(core) != source:
             raise ValueError("VerifyTree source changed during release qualification")
-        if context and _inputs(core, packs, source, pinned) != context:
+        if inputs and _inputs(core, packs, source, pinned) != inputs:
             raise ValueError("VerifyTree inputs changed during release qualification")
-        if context and fresh:
+        if inputs and fresh:
             digest = release_payload_digest({"pinned_tree_sha": pinned, "packs": [report]})
             if not reusable_verify_tree_pack(
                 report, pack=pack_id, commit=source["git_commit"], pin=pinned, digest=digest,
             ):
                 raise ValueError("incomplete VerifyTree pack evidence")
-            entry = {"inputs": context, "digest": digest, "report": report}
-            entry["binding"] = release_payload_digest(entry)
-            write_bytes_atomic(checkpoint, json.dumps(entry).encode(), mode=0o600)
+            if context:
+                entry = {"inputs": context, "digest": digest, "report": report}
+                entry["binding"] = release_payload_digest(entry)
+                write_bytes_atomic(checkpoint, json.dumps(entry).encode(), mode=0o600)
         results.append(report)
     return {"pinned_tree_sha": pinned, "packs": results}, None

@@ -218,10 +218,19 @@ if fault == "move":
     tool = tools / ("uv.exe" if os.name == "nt" else "uv")
     tool.write_bytes(b"original")
     tool.chmod(0o755)
-    monkeypatch.setenv("PATH", str(tools) + os.pathsep + os.environ["PATH"])
+    absolute = [entry for entry in os.get_exec_path() if os.path.isabs(entry)]
+    monkeypatch.setenv("PATH", os.pathsep.join([str(tools), *absolute]))
 
     def checkpoint(index: int) -> Path:
         return output / f"verify-tree-{packs[index]}.checkpoint.json"
+
+    # Each pack runs in a different temporary directory. A relative
+    # lookup there cannot be certified by inspecting the caller's directory.
+    with monkeypatch.context() as relative:
+        relative.setenv("PATH", "../tools" + os.pathsep + os.environ["PATH"])
+        run(pin, True)
+        run(pin, True)
+        assert not any(checkpoint(i).exists() for i in range(len(packs)))
 
     # Interrupt the second pack after it emitted an otherwise valid report.
     failure = tmp_path / ("fail-" + packs[1])
