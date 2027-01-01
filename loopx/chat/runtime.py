@@ -174,6 +174,7 @@ class _TurnEventBuffer:
         self.closed = False
         self.last_checkpoint_at = time.monotonic()
         turn = store.load_turn(session_id, turn_id) or {}
+        self._initial_start = turn.get("status") == "starting" and turn.get("upstream_turn_id") is None
         self.progress: dict[str, Any] = {
             "last_activity_at": turn.get("last_activity_at") or utc_now(),
             "first_event_at": turn.get("first_event_at"),
@@ -205,17 +206,24 @@ class _TurnEventBuffer:
         if not force and now - self.last_checkpoint_at < self.metadata_checkpoint_interval_sec:
             return
         progress = self.progress if start is None else {**self.progress, "upstream_turn_id": start.get("upstream_turn_id")}
+        initial = bool(start and start.get("upstream_turn_id") and self._initial_start)
+        if start is not None:
+            self._initial_start = False
+        checkpoint = {**progress, "initial_start": True} if initial else progress
         try:
-            # Only close joins the queue writers. Start must still publish
-            # the upstream identity, and optional progress can defer.
+            # Only close joins the queue writers.
             with self.store._session_dispatch_lock(self.session_id) if self.closed else nullcontext():
-                saved = self.store.checkpoint_turn_progress(self.session_id, self.turn_id, progress, force=force)
+                saved = self.store.checkpoint_turn_progress(self.session_id, self.turn_id, checkpoint, force=force)
         except EffectRuntimeResponseAmbiguous:
+            # Only the first binding has an empty-slot guard in the store.
+            # Repeat that checkpoint once, never the provider or a later start.
+            if initial and self.read_checkpoint(status="starting", upstream_turn_id=None, response=None):
+                with suppress(EffectRuntimeResponseAmbiguous):
+                    self.store.checkpoint_turn_progress(self.session_id, self.turn_id, checkpoint, force=True)
             if force and (not start or not start.get("upstream_turn_id")
                           or not self.read_checkpoint(status="running", **progress)):
                 raise
-            # A missing progress acknowledgement cannot invalidate a host reply.
-            # Keep the snapshot dirty, never resend the upstream invocation.
+            # Keep the snapshot dirty without resending the upstream invocation.
             saved = False
         if not saved and not force:
             # The store keeps the same append IDs even if the acknowledgement
@@ -231,18 +239,11 @@ class _TurnEventBuffer:
                 return
             now = utc_now()
             self.progress["last_activity_at"] = now
-            if not self.progress.get("first_event_at"):
-                self.progress["first_event_at"] = now
+            self.progress["first_event_at"] = self.progress.get("first_event_at") or now
             if kind in {"answer.delta", "assistant.delta"}:
                 self.progress["delta_count"] = int(self.progress.get("delta_count") or 0) + 1
             self.metadata_dirty = True
-            self.store.append_event(
-                self.session_id,
-                self.turn_id,
-                kind=kind,
-                payload=payload,
-                buffered=True,
-            )
+            self.store.append_event(self.session_id, self.turn_id, kind=kind, payload=payload, buffered=True)
             self._checkpoint_locked(force=kind in {"turn.started", "native_goal.status"},
                                     start=payload if kind == "turn.started" else None)
 
