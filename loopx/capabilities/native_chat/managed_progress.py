@@ -435,7 +435,7 @@ def _lost_reply(
     events = store.recovery_events(
         turn["session_id"], turn["turn_id"], compaction_revision=turn.get("event_compaction_revision"),
     )
-    if not _interruption_trace(turn, events) or any(e["kind"] == "turn.interrupt_requested" for e in events):
+    if not (trace := _interruption_trace(turn, events)) or trace["interrupt_requested"]:
         return None
     # The exit may bracket delivery of the Chat event. A present receipt must
     # agree with Core, but cannot replace the journal and both Quota effects.
@@ -641,10 +641,9 @@ def _settlement_facts(
         events = service.store.recovery_events(
             turn["session_id"], turn["turn_id"], compaction_revision=turn.get("event_compaction_revision"),
         )
-        if not _interruption_trace(turn, events):
+        if not (trace := _interruption_trace(turn, events)):
             return None
-        basis["prior"].update(_fields(turn, "turn_id", "upstream_turn_id", "error_code"))
-        basis["prior"]["interrupt_requested"] = any(e.get("kind") == "turn.interrupt_requested" for e in events)
+        basis["prior"].update(trace, **_fields(turn, "turn_id", "error_code"))
         basis["invocation"] = failure
         return basis
     if "status" not in failure:
