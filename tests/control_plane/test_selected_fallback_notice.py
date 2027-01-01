@@ -1,9 +1,12 @@
 """Blocker explanations name the work actually selected by the native guard."""
 from __future__ import annotations
 
+from copy import deepcopy
+
 import pytest
 
 from canonical_authority_fixture import initialize_canonical_authority
+from loopx.capabilities.manager_context.goal_notice import current_notice_revision
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.quota.blocked_transition_notice import collect_blocked_transition_notices
 from loopx.control_plane.quota.turn_envelope import build_turn_envelope
@@ -78,6 +81,23 @@ def test_native_fallback_notice_tracks_final_selection(tmp_path, monkeypatch, pr
         return notice
 
     original = assert_notice(packet)
+    # The gate consumes the whole fallback, the blocker sender only its selection.
+    def revision(continuation):
+        return current_notice_revision(registry_path=registry, runtime_root=runtime,
+            goal_id=goal, facts={"continuation": continuation}, scope_valid=lambda: True)
+
+    fallback = packet["blocked_priority_fallback"]
+    canonical = next(row for row in before["todos"] if row["todo_id"] == chosen)
+    original_packet = deepcopy(fallback)
+    for facts in (fallback, {"selected_executable": fallback["selected_executable"]}):
+        assert revision(facts) == revision({**facts, "selected_executable": canonical})
+    assert fallback == original_packet
+    for field, value in (("schema_version", "unknown"), ("claimed_by", "agent-b"),
+                         ("content_revision", "outdated"), ("status", "blocked")):
+        stale = dict(fallback["selected_executable"], **{field: value})
+        with pytest.raises(ValueError, match="continuation changed"):
+            revision({"selected_executable": stale})
+
     prior = provisional["blocked_priority_fallback"]["blocked_transition_notices"][0]
     assert {key: value for key, value in original.items() if key not in {"impact", "next_action"}} == {
         key: value for key, value in prior.items() if key not in {"impact", "next_action"}}

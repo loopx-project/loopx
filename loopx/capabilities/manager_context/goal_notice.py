@@ -91,7 +91,15 @@ def current_notice_revision(
     continuation = facts.get("continuation") or {}
     related = list(continuation.get("blocked_items") or [])
     if continuation.get("selected_executable"):
-        related.append(continuation["selected_executable"])
+        from ...control_plane.agents.agent_lane_recommendation import AGENT_LANE_NEXT_ACTION_SCHEMA_VERSION
+        from ...control_plane.coordination.coordination_state_contract import TODO_ITEM_SCHEMA_VERSION
+
+        # The lane wraps a compact Todo with its own transport schema. Compare
+        # its Todo facts without changing the packet or accepting other schemas.
+        executable = dict(continuation["selected_executable"])
+        if executable.get("schema_version") == AGENT_LANE_NEXT_ACTION_SCHEMA_VERSION:
+            executable["schema_version"] = TODO_ITEM_SCHEMA_VERSION
+        related.append(executable)
     sources = []
     for selected in related:
         record = records.get(selected.get("todo_id"))
