@@ -44,8 +44,24 @@ theorem retryStable (s : State) (owner : Nat) (i : Intent) :
   unfold submit
   split <;> simp_all
 
-def observe (rev : Nat) (sealed : Option Intent) (i : Intent) : Bool × Bool × Bool :=
+-- One operation key. Revisions are commit ordinals, not provider tokens.
+-- Adoption is receipt-only: the reviewed business projection is unchanged.
+def audit (rev : Nat) (sealed : Option Intent) (i : Intent) : Bool × Nat × Nat :=
   let next := submit ⟨rev, sealed⟩ 1 i
-  (current next 1 i, next.sealed.isSome, next.revision != rev)
+  (current next 1 i, next.revision, next.sealed.isSome.toNat)
+
+theorem historicalOnly (rev : Nat) (prior retry : Intent)
+    (advanced : prior.reviewed + 1 < rev) :
+    audit rev (some prior) retry = (false, rev, 1) := by
+  simp [audit, submit, current]
+  grind
+
+example : audit 0 none ⟨0, 0, 1⟩ = (false, 0, 0) := by decide
+example : audit 1 none ⟨0, 1, 1⟩ = (false, 1, 0) := by decide
+example : audit 1 (some ⟨0, 1, 1⟩) ⟨0, 1, 2⟩ = (false, 1, 1) := by decide
+
+def observe (rev : Nat) (sealed : Option Intent) (i : Intent) : Bool × Bool × Bool :=
+  let (ok, version, count) := audit rev sealed i
+  (ok, count != 0, version != rev)
 
 end HandoffParity
