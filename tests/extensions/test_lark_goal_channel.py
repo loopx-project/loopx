@@ -1062,8 +1062,9 @@ def test_refresh_gate_noop_has_no_extra_provider_calls_or_failure(
     assert calls == []
 
 
+@pytest.mark.parametrize("wrong_chat", [False, True])
 def test_refresh_rechecks_an_unverified_send_without_sending_again(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wrong_chat: bool,
 ) -> None:
     binding_path, run = _refresh_gate_fixture(tmp_path, monkeypatch)
     calls: list[list[str]] = []
@@ -1074,7 +1075,13 @@ def test_refresh_rechecks_an_unverified_send_without_sending_again(
     ) -> dict[str, object]:
         result: dict[str, object] = base(args, cwd, timeout)
         if "+messages-mget" in args:
-            return _result({"data": {"items": []}})
+            if not wrong_chat:
+                return _result({"data": {"items": []}})
+            payload = json.loads(str(result["stdout"]))
+            rows = payload["data"]["items"]
+            rows[0]["chat_id"] = "oc_other_fixture"
+            rows.append({**rows[0], "message_id": "om_other", "chat_id": CHAT_ID})
+            return _result(payload)
         return result
 
     first = run(stale)

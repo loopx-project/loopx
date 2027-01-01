@@ -342,8 +342,12 @@ export function larkGoalChannelReadbackMatches(options: {
   const matches = rows.map(asObj).filter(row => row.message_id === messageId);
   const message = matches[0];
   if (matches.length !== 1 || !message || !successfulResponse(message) ||
-      (message.deleted !== undefined && message.deleted !== false) ||
-      (expectedChatId !== null && message.chat_id !== expectedChatId)) return false;
+      (message.deleted !== undefined && message.deleted !== false)) return false;
+
+  // A send receipt can be checked against a CLI row that omits the chat.
+  // Reusing an existing topic root always requires positive chat evidence.
+  if (expectedChatId !== null && (expectedGoalId !== null || message.chat_id !== undefined) &&
+      message.chat_id !== expectedChatId) return false;
 
   // A literal text notice can itself be JSON. Compare the raw content
   // before decoding the provider's serialized text envelope.

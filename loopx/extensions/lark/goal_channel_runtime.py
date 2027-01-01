@@ -804,7 +804,7 @@ def notify_lark_goal_channel_gate(
         # An authorized refresh may retry observation, never synthesis or send.
         if not message_readback_verified(
             runner=runner, cli_bin=cli_bin, profile=profile, identity="bot",
-            message_id=retry_message[0], expected_text=retry_message[1],
+            message_id=retry_message[0], expected_text=retry_message[1], expected_chat_id=chat_id,
         ):
             return replay_result(False)
         receipts[prior_key] = {**prior, "verified_at": now_iso(), "readback_verified": True}
@@ -895,6 +895,7 @@ def notify_lark_goal_channel_gate(
         identity="bot",
         message_id=message_id,
         expected_text=message,
+        expected_chat_id=chat_id,
     )
     mutable_receipts = dict(receipts)
     mutable_receipts[key] = {
