@@ -33,6 +33,7 @@ CONTROL_PLANE_QUALIFICATION_PROFILES: tuple[dict[str, Any], ...] = (
             "loopx/extensions/lark/goal_channel_lifecycle.py",
             "loopx/extensions/lark/goal_channel_runtime.py",
             "loopx/extensions/lark/goal_channel_transport.py",
+            "loopx/extensions/lark/goal_channel_gate_contracts.py",
             "packages/loopx-lark/src/outbound-readback.ts",
             "tests/extensions/test_lark_goal_channel.py",
             "tests/extensions/test_lark_goal_channel_lifecycle.py",

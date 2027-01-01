@@ -128,13 +128,13 @@ def prepare_lark_reply(
     topic_root: str | None, limit: int | None, markdown: bool,
 ) -> PreparedLarkReply:
     # Keep message bodies and sender information out of the routing projection.
-    return _call_ts_outbound({
+    return cast(PreparedLarkReply, _call_ts_outbound({
         "op": "prepare_reply", "value": text, "limit": limit, "preserveFormat": markdown,
         "policy": policy, "topicRoot": topic_root,
         "source": None if source is None else {
             key: source.get(key) for key in ("chat_type", "chat_mode", "thread_id", "root_id", "parent_id")
         },
-    })
+    }))
 
 
 def split_lark_outbound_text(

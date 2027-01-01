@@ -7,7 +7,7 @@ import json
 from collections.abc import Mapping
 from enum import Enum
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import NotRequired, TypedDict, cast
 
 from ...control_plane.runtime.public_safety import public_safe_compact_text
 from .private_json import write_private_json_atomic
@@ -16,10 +16,11 @@ Payload = dict[str, object]
 PayloadView = Mapping[str, object]
 
 
-class GateNoticeProjection(TypedDict, total=False):
-    goal_id: str
-    items: list[Payload]
-    requests: list[Payload]
+class GateNoticeProjection(TypedDict):
+    source: str
+    items: list[dict[str, str]]
+    incomplete: NotRequired[list[dict[str, str]]]
+
 
 # Compatibility export for older callers. Scheduler-projected reminder windows
 # now own repeat-notification timing.
@@ -73,7 +74,8 @@ BLOCKED_NOTICE_RETIRED_STATES = frozenset(
 )
 
 
-def semantic_key(*parts: str) -> str:
+def semantic_key(*parts: str | None) -> str:
+    # Existing gate receipts encode a redacted question as JSON null.
     digest = hashlib.sha256(
         json.dumps(parts, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     ).hexdigest()

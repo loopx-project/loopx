@@ -35,11 +35,11 @@ from ...control_plane.runtime.public_safety import public_safe_compact_text
 from ...control_plane.quota.blocked_transition_notice import collect_blocked_transition_notices
 from .goal_channel_notice import render_channel_notice
 from .identity_shapes import (
+    LARK_APP_ID_PATTERN as APP_ID_PATTERN,
     LARK_CHAT_ID_SEARCH as CHAT_ID_PATTERN,
     LARK_MESSAGE_ID_SEARCH as MESSAGE_ID_PATTERN,
 )
 from .goal_channel_transport import (
-    APP_ID_PATTERN,
     auth_verified,
     call,
     chat_verified,
@@ -645,18 +645,22 @@ def notify_lark_goal_channel_gate(
     question = public_safe_compact_text(quota_packet.get("gate_prompt")
         or quota_packet.get("operator_question") or quota_packet.get("reason")
         or "A human decision is required.", limit=900)
-    facts = {"goal_id": goal_id,
-        "objective": public_safe_compact_text(goal_objective(goal), limit=500),
-        "decision_notice": _gate_notice_projection(goal_id=goal_id, quota_packet=quota_packet),
-        "continuation": quota_packet.get("blocked_priority_fallback") or {},
-        "kanban_url": str(kanban.get("base_url") or "")}
+    decision = _gate_notice_projection(goal_id=goal_id, quota_packet=quota_packet)
     requests = (quota_packet.get("request_snapshot") or {}).get("items", [])
     blockers, _ = collect_blocked_transition_notices({"attention_queue": {"items": [{
         "goal_id": goal_id, "user_todos": {"items": requests}}]}}, goal_id, quota_packet,
         fallback_assessed=bool(quota_packet.get("blocked_priority_fallback")))
-    request_ids = {r["request_id"] for r in facts["decision_notice"]["items"]}
-    facts["blockers"] = [b for b in blockers if b["task"]["todo_id"] in request_ids]
-    covered_blockers = {b["blocker_identity"]: b["blocker_revision"] for b in facts["blockers"]}
+    request_ids = {item["request_id"] for item in decision["items"]}
+    selected = [b for b in blockers if b["task"]["todo_id"] in request_ids]
+    covered_blockers = {b["blocker_identity"]: b["blocker_revision"] for b in selected}
+    facts = {
+        "goal_id": goal_id,
+        "objective": public_safe_compact_text(goal_objective(goal), limit=500),
+        "decision_notice": decision,
+        "continuation": quota_packet.get("blocked_priority_fallback") or {},
+        "kanban_url": str(kanban.get("base_url") or ""),
+        "blockers": selected,
+    }
     gate_identity = quota_human_gate_identity(quota_packet)
     state_generation = quota_human_gate_state_generation(quota_packet)
     reminder_generation = quota_human_gate_reminder_generation(quota_packet)
@@ -676,6 +680,7 @@ def notify_lark_goal_channel_gate(
     # Select an existing effect before admitting any provider calls. Preserve
     # the original key even if a reminder delivered this material state.
     prior_key = key
+    legacy_key: str | None = None
     receipt_key: str | None = key
     prior = existing_receipt if existing_receipt.get("message_id") else {}
     if not prior:
@@ -717,16 +722,23 @@ def notify_lark_goal_channel_gate(
 
     retry_message: tuple[str, str] | None = None
     if prior:
+        prior_id = prior.get("message_id")
+        # A legacy key with a null question can match unrelated redacted
+        # prompts. Do not verify or resend an ambiguous prior delivery.
+        if (
+            not isinstance(prior_id, str) or not MESSAGE_ID_PATTERN.fullmatch(prior_id)
+            or (prior_key == legacy_key and question is None)
+        ):
+            return operation_packet(
+                ok=False, goal_id=goal_id, operation="notify_gate", execute=execute,
+                status="blocked", blocker="readback_mismatch", idempotency_key=key,
+                public_summary="the saved receipt cannot identify this human gate notification",
+            )
         # Earlier verified receipts predate the explicit readback flag.
         if prior.get("readback_verified", bool(prior.get("verified_at"))) is True:
             return replay_result(True)
-        prior_id = prior.get("message_id")
         prior_text = prior.get("delivery_text")
-        if not (
-            execute and retry_readback
-            and isinstance(prior_id, str) and MESSAGE_ID_PATTERN.fullmatch(prior_id)
-            and isinstance(prior_text, str) and prior_text
-        ):
+        if not (execute and retry_readback and isinstance(prior_text, str) and prior_text):
             return replay_result(False)
         retry_message = (prior_id, prior_text)
     if not execute:

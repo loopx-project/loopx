@@ -158,7 +158,9 @@ def run_loopx(
         raise AssertionError(
             f"{operation} failed\nstdout:\n{completed.stdout}\nstderr:\n{completed.stderr}"
         )
-    return json.loads(completed.stdout)
+    result = json.loads(completed.stdout)
+    assert isinstance(result, dict), operation
+    return result
 
 
 def run_refresh(
@@ -305,7 +307,9 @@ def write_project(root: Path) -> tuple[Path, Path]:
         execute=True,
     )
     binding = read_goal_channel_binding(binding_path)
-    binding["bindings"][GOAL_ID]["identity"]["cli_bin"] = "lark-cli"
+    bindings = binding["bindings"]
+    assert isinstance(bindings, dict)
+    bindings[GOAL_ID]["identity"]["cli_bin"] = "lark-cli"
     write_goal_channel_binding(binding_path, binding)
     return registry_path, binding_path
 
@@ -382,9 +386,9 @@ def assert_gate_delivery(provider: str) -> None:
             sum(MESSAGE_SEND_COMMAND in args for args in third_fake_state["calls"])
             == send_count + 1
         )
-        receipts = read_goal_channel_binding(binding_path)["bindings"][GOAL_ID][
-            "receipts"
-        ]
+        bindings = read_goal_channel_binding(binding_path)["bindings"]
+        assert isinstance(bindings, dict)
+        receipts = bindings[GOAL_ID]["receipts"]
         assert set(receipts) == {first_key, third_key}, receipts
         facts = json.loads((bin_dir / "model-facts.json").read_text())
         assert len(facts) == 2, "Deduplication must precede paid synthesis"
