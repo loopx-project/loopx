@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import replace
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -26,12 +27,12 @@ _LEDGER_RECEIPT_CLASSIFICATIONS = frozenset(
 )
 
 
+def _window_cutoff(current: datetime, window: str) -> datetime:
+    return current - (timedelta(hours=24) if window == "24h" else timedelta(days=7))
+
+
 def _usage_coverage(
-    records: list[dict[str, Any]],
-    window: str,
-    unit: str,
-    *,
-    now: Any = None,
+    records: list[dict[str, Any]], cutoff: datetime, unit: str,
 ) -> tuple[bool, bool]:
     """Require every subject run in the rule's window to carry the bounded metric.
 
@@ -39,10 +40,6 @@ def _usage_coverage(
     Aggregates can be non-empty while another run in the same scope and window
     has no usage row, and a partial aggregate is not a measured upper bound.
     """
-    from datetime import timedelta
-
-    current = now if now is not None else now_utc()
-    cutoff = current - (timedelta(hours=24) if window == "24h" else timedelta(days=7))
     complete = True
     has_subject_runs = False
     for record in records:
@@ -136,6 +133,7 @@ def _observe_scope(
         if agent_id is None or record.get("agent_id") == agent_id
     ]
     current = now_utc() if now is None else now
+    cutoff = _window_cutoff(current, window)
     partial = bool(snapshot.invalid_count)
     try:
         summary = build_usage_summary(
@@ -145,9 +143,7 @@ def _observe_scope(
     except (OSError, ValueError, UsageRowError):
         # A present but illegal usage row is an unmeasured row, never zero.
         return {"unit": unit, "observed": 0, "coverage": "partial"}
-    complete_usage, has_subject_runs = _usage_coverage(
-        records, window, unit, now=current,
-    )
+    complete_usage, has_subject_runs = _usage_coverage(records, cutoff, unit)
     bucket = next(
         (row for row in summary.get("goals") or []
          if str(row.get("goal_id")) == goal_id),
@@ -263,15 +259,8 @@ def _visible_from_snapshot(
     """
     if not tracked or snapshot is None or snapshot is _UNREADABLE_SNAPSHOT:
         return {}
-    from datetime import timedelta
-
     current = now if now is not None else now_utc()
-    cutoffs = {
-        window: current - (
-            timedelta(hours=24) if window == "24h" else timedelta(days=7)
-        )
-        for window in windows
-    }
+    cutoffs = {window: _window_cutoff(current, window) for window in windows}
     visible: dict[str, dict[str, Any]] = {}
     for record in snapshot.records:
         # State-refresh rows carry the Turn identity as ``turn_instance_id``;
