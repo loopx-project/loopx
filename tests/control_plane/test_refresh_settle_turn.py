@@ -1841,6 +1841,7 @@ def test_owed_command_checks_child_receipts_or_recovers_without_another_debit(tm
     pytest.param("file", "other_settles_before_readback", id="concurrent-settlement-file"),
     pytest.param("sqlite", "lock_once", id="launch-contention-sqlite"),
     pytest.param("file", "lock_once", id="launch-contention-file"),
+    pytest.param("file", "lock_commit_once", id="commit-contention-file"),
     pytest.param("file", "lock_persistent", id="persistent-lock-file"),
     pytest.param("sqlite", "lock_other", id="unrelated-lock-sqlite"),
     pytest.param("sqlite", "lock_paid", id="after-spend-sqlite"),
@@ -1873,8 +1874,20 @@ def test_combined_settlement_recovers_only_one_rejected_index_write(
         attempts.append(argv)
         original_argv = argv
         lock = interleaving.startswith("lock_")
-        reject = interleaving not in {"once", "lock_once"} or len(attempts) == 1
-        if reject and lock:
+        reject = interleaving not in {"once", "lock_once", "lock_commit_once"} or len(attempts) == 1
+        if reject and interleaving == "lock_once":
+            # Block the real standalone admission before preview. The child
+            # must supply the waiter operation, not the test.
+            interleave = """
+from loopx.control_plane.goals import first_party_host_admission as host
+from loopx.file_lock import exclusive_file_lock
+def contend(path, *, operation):
+    with exclusive_file_lock(path, operation="native_conversation_turn_launch"):
+        with exclusive_file_lock(path, operation=operation, timeout_seconds=0):
+            raise AssertionError("lock not contested")
+host.host_registry_snapshot = contend
+"""
+        elif reject and lock:
             # Contend inside the actual child after preview, with a zero wait
             # instead of spending five seconds at each lock boundary.
             interleave = f"""
@@ -1941,7 +1954,7 @@ slot_accounting.record_quota_slot_spend_from_preview = commit_after_competitor
     assert attempts == [attempts[0]] * expected_attempts, outcome
     assert outcome["settlement_identity"] == identity and outcome["appended"]
     assert _heartbeat_receipt_count(runtime, TURN_ID) == 1
-    expected_spends = {"lock_once": 1, "lock_paid": 1, "lock_other": 0, "lock_persistent": 0,
+    expected_spends = {"lock_once": 1, "lock_commit_once": 1, "lock_paid": 1, "lock_other": 0, "lock_persistent": 0,
                        "other_settles_before_readback": 3}.get(interleaving, 2)
     assert _spend_run_count(runtime) == expected_spends
     receipts = outcome["settlement_result"]["receipts"]
