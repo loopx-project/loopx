@@ -819,6 +819,22 @@ def _clean_release_repo(tmp_path: Path, tests: dict[str, str]) -> Path:
     return repo
 
 
+def test_preflight_maps_both_sides_of_a_rename(tmp_path: Path) -> None:
+    from scripts.qualify_release_commit import git_changed_paths_since, select_preflight_tests
+
+    tests = {"test_registry_git_probe.py": "", "test_replacement.py": ""}
+    repo = _clean_release_repo(tmp_path, tests)
+    (repo / "loopx/registry.py").write_text("value = 1\n", encoding="utf-8")
+    _git(repo, "add", "loopx/registry.py")
+    _git(repo, "commit", "-m", "original entry")
+    _git(repo, "mv", "loopx/registry.py", "loopx/replacement.py")
+    _git(repo, "commit", "-m", "move entry")
+    _git(repo, "config", "diff.renames", "true")
+
+    changed = git_changed_paths_since(repo, "HEAD^")
+    assert set(select_preflight_tests(changed, repo_root=repo)) == {f"tests/{name}" for name in tests}
+
+
 def test_release_reuses_only_verified_unchanged_inputs(tmp_path: Path) -> None:
     repo = _clean_release_repo(tmp_path, {"test_change.py": "def test_value(): pass\n"})
     old = collect_release_source_identity(repo)

@@ -234,7 +234,8 @@ def select_preflight_tests(
 
 def git_changed_paths_since(repo_root: Path, git_ref: str) -> list[str]:
     completed = subprocess.run(
-        ["git", "-C", str(repo_root), "diff", "--name-only", "-z", f"{git_ref}..HEAD", "--"],
+        # Rename detection reports only the destination and hides checks mapped to the old path.
+        ["git", "-C", str(repo_root), "diff", "--no-renames", "--name-only", "-z", f"{git_ref}..HEAD", "--"],
         check=True,
         capture_output=True,
     )
