@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import type { AddressInfo } from 'node:net';
 import { createHttpServer } from '../src/http.js';
@@ -295,6 +296,51 @@ test('per-turn stats are stored when a turn ends, backfilled for old ones, and n
     assert.equal(store.telemetry.turnStatsRows(id).size, 3, 'ended turn gets stored by the read');
   } finally {
     server.close();
+    await manager.shutdown();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the first stats read of an imported conversation lists its turns once and stores them in one commit', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loochat-turn-stats-import-'));
+  const store = new Store(dir);
+  const manager = new ThreadManager(store, new Map([['pi', new PiRpcAdapter(['echo'], {})]]), [dir], new AttachmentStore(dir));
+  const other = new DatabaseSync(join(dir, 'hub.db'), { readOnly: true });
+  try {
+    const { id } = await manager.createThread({ agent: 'pi', cwd: dir, title: 'imported' });
+    const turnIds = Array.from({ length: 40 }, (_, i) => `t${i}`);
+    for (const [i, turnId] of turnIds.entries()) {
+      store.appendEvent(id, turnId, 'turn.started', { text: `question ${i}`, imported: true });
+      // A late event of an earlier turn belongs to neither neighbour's timing.
+      if (i) store.appendEvent(id, turnIds[i - 1], 'tool.start', { id: 'late', tool: 'Bash' });
+      store.appendEvent(id, turnId, 'tool.start', { id: 'a', tool: 'Bash' });
+      store.appendEvent(id, turnId, 'tool.end', { id: 'a', status: 'completed' });
+      store.appendEvent(id, turnId, 'message.delta', { text: 'answer' });
+      store.appendEvent(id, turnId, 'turn.done', { stopReason: 'end_turn', imported: true });
+    }
+    let listings = 0;
+    const listTurns = store.listTurns.bind(store);
+    store.listTurns = (threadId) => { listings++; return listTurns(threadId); };
+    const visible: number[] = [];
+    const committed = other.prepare('SELECT COUNT(*) AS n FROM telemetry_turn_stats');
+    const record = store.telemetry.recordTurnStats.bind(store.telemetry);
+    store.telemetry.recordTurnStats = (...args) => { record(...args); visible.push(Number(committed.get()!.n)); };
+
+    const stats = manager.threadStats(id);
+    assert.equal(listings, 1);
+    assert.deepEqual(visible, turnIds.map(() => 0), 'nothing is committed turn by turn');
+    assert.equal(Number(committed.get()!.n), turnIds.length);
+    assert.equal(stats.turns, turnIds.length);
+    assert.equal(stats.steps, 3 * turnIds.length);
+    const rows = store.telemetry.turnStatsRows(id);
+    for (const turnId of turnIds) {
+      const events = store.turnEvents(id, turnId);
+      const trace = buildTrace(events);
+      assert.deepEqual(rows.get(turnId), statsOfTrace(trace, trace.endedAt ?? events.at(-1)!.ts));
+    }
+  } finally {
+    other.close();
     await manager.shutdown();
     store.close();
     rmSync(dir, { recursive: true, force: true });
